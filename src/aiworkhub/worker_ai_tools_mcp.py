@@ -8388,8 +8388,15 @@ def quality_review_submit(
     try:
         if path.is_symlink() or not path.is_file():
             return _violation(ctx, tool, "quality_review_packet_invalid")
-        if path.stat().st_size > MAX_QUALITY_REVIEW_PACKET_BYTES:
-            return _violation(ctx, tool, "quality_review_packet_too_large")
+        measured = path.stat().st_size
+        if measured > MAX_QUALITY_REVIEW_PACKET_BYTES:
+            return _violation(
+                ctx,
+                tool,
+                quality_reviewer.packet_too_large_refusal(
+                    measured, MAX_QUALITY_REVIEW_PACKET_BYTES
+                ),
+            )
         packet = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return _violation(ctx, tool, "quality_review_packet_unreadable")
@@ -8731,8 +8738,15 @@ def quality_review_packet_read(
     try:
         if path.is_symlink() or not path.is_file():
             return _violation(ctx, tool, "quality_review_packet_invalid")
-        if path.stat().st_size > MAX_QUALITY_REVIEW_PACKET_BYTES:
-            return _violation(ctx, tool, "quality_review_packet_too_large")
+        measured = path.stat().st_size
+        if measured > MAX_QUALITY_REVIEW_PACKET_BYTES:
+            return _violation(
+                ctx,
+                tool,
+                quality_reviewer.packet_too_large_refusal(
+                    measured, MAX_QUALITY_REVIEW_PACKET_BYTES
+                ),
+            )
         before = path.read_bytes()
         # NF-2026-00794: bound to the sealed snapshot of the packet's exact
         # request, never to a live worktree that has since moved on.

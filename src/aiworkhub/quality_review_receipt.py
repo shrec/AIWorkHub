@@ -195,8 +195,14 @@ def _verified_quality_review_receipt(
     try:
         if packet_path.is_symlink() or not packet_path.is_file():
             raise WorkspaceError("quality_review_packet_invalid")
-        if packet_path.stat().st_size > worker_ai_tools_mcp.MAX_QUALITY_REVIEW_PACKET_BYTES:
-            raise WorkspaceError("quality_review_packet_too_large")
+        measured = packet_path.stat().st_size
+        if measured > worker_ai_tools_mcp.MAX_QUALITY_REVIEW_PACKET_BYTES:
+            raise WorkspaceError(
+                quality_reviewer.packet_too_large_refusal(
+                    measured,
+                    worker_ai_tools_mcp.MAX_QUALITY_REVIEW_PACKET_BYTES,
+                )
+            )
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise WorkspaceError("quality_review_packet_unreadable") from exc

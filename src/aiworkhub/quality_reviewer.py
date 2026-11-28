@@ -316,6 +316,28 @@ class ReviewerEvidenceError(ValueError):
     """Raised when reviewer evidence is not bound to its exact execution."""
 
 
+# NF-2026-01007: a packet over its bound is refused with the stable prefix
+# callers match, naming the measured size and the limit it exceeded.  A byte
+# bound (the sealed packet file) reads ``bytes=<n>:limit=<m>``; a character
+# bound (one source excerpt, the source-evidence total) is labelled as such,
+# ``chars=<n>:limit_chars=<m>``, so the unit in the reason is the unit measured.
+PACKET_TOO_LARGE_PREFIX = "quality_review_packet_too_large:"
+
+
+def packet_too_large_refusal(measured: int, limit: int, *, unit: str = "bytes") -> str:
+    if unit == "bytes":
+        return f"{PACKET_TOO_LARGE_PREFIX}bytes={measured}:limit={limit}"
+    if unit == "chars":
+        return f"{PACKET_TOO_LARGE_PREFIX}chars={measured}:limit_chars={limit}"
+    raise ValueError(f"packet_too_large_refusal_unknown_unit:{unit}")
+
+
+# NF-2026-01007: a data file (JSON and similar) above this many characters is
+# carried in the packet by path, size and sha256 only, never by content.
+MAX_DATA_FILE_EXCERPT_CHARS = 8192
+DATA_FILE_SUFFIXES = (".json", ".jsonl", ".ndjson", ".csv", ".tsv")
+
+
 # NF-2026-02234: the dispositions of a reviewer card that already exists when a
 # launch tries to create it.  A requeued (pending, unclaimed) card is relaunched
 # under the new attempt; a card that already produced a review is never
@@ -519,6 +541,91 @@ def _packet_overflow() -> ReviewerEvidenceError:
     total), MAX_SOURCE_EVIDENCE_CHARS (one source excerpt) and
     MAX_SOURCE_EVIDENCE_TOTAL_CHARS (source evidence total)."""
     return ReviewerEvidenceError("review_packet_overflow")
+
+
+# NF-2026-01007: a changed file over the per-path bound is carried as its
+# changed lines plus at most this many unchanged context lines on each side of
+# every changed run, never whole.
+HUNK_CONTEXT_LINES = 3
+# The line that stands for one dropped run of unchanged context lines.  It
+# never starts with ``@@``, ``+``, ``-`` or a space, so it cannot be read as a
+# hunk header, a changed line or a context line.
+HUNK_CONTEXT_DROPPED_MARKER = "...\n"
+
+
+def _hunks_with_context(excerpt: str) -> str | None:
+    """Reduce a unified-diff excerpt to its changed lines and bounded context.
+
+    The excerpt is the producer's unified diff: ``@@`` hunk headers, each
+    followed by ``' '`` context, ``'-'`` baseline and ``'+'`` candidate lines.
+    Every header and every ``'+'``/``'-'`` line is kept; of each run of context
+    lines only the HUNK_CONTEXT_LINES next to a changed run on either side
+    survive, and one HUNK_CONTEXT_DROPPED_MARKER line replaces each dropped
+    run.  Context never bridges two hunks: a header ends the run before it.
+    Returns None only when the excerpt holds no changed line at all.
+    """
+
+    keep = HUNK_CONTEXT_LINES
+    kept: list[str] = []
+    context: list[str] = []
+    changed_any = False
+    after_change = False
+
+    def flush(before_change: bool) -> None:
+        # ``context`` is one run of unchanged lines; keep its head when a
+        # changed line precedes it and its tail when one follows it.
+        if not context:
+            return
+        head = keep if after_change else 0
+        tail = keep if before_change else 0
+        if head + tail >= len(context):
+            kept.extend(context)
+        else:
+            kept.extend(context[:head])
+            kept.append(HUNK_CONTEXT_DROPPED_MARKER)
+            kept.extend(context[len(context) - tail :])
+        context.clear()
+
+    # A unified diff ends its lines at "\n" only; str.splitlines would also
+    # split one changed line on \r, \f, U+2028 ... and misread the fragments.
+    pieces = excerpt.split("\n")
+    lines = [piece + "\n" for piece in pieces[:-1]]
+    if pieces[-1]:
+        lines.append(pieces[-1])
+    for line in lines:
+        if line.startswith("@@"):
+            flush(False)
+            after_change = False
+            kept.append(line)
+        elif line.startswith(("+", "-")):
+            flush(True)
+            after_change = True
+            changed_any = True
+            kept.append(line)
+        else:
+            context.append(line)
+    flush(False)
+    if not changed_any:
+        return None
+    return "".join(kept)
+
+
+# A source-evidence row's omission_reason may name several omissions; each one
+# the reviewer adds is appended after this separator, never overwriting the
+# producer's ``changed_hunks_omitted:N``, which always stays first.
+OMISSION_REASON_SEPARATOR = ";"
+
+
+def _omitted_hunks_in_reason(omission_reason: str) -> int | None:
+    """Return N of a leading ``changed_hunks_omitted:N``, or None when absent.
+
+    Raises ValueError when the count is not an integer.
+    """
+
+    head = omission_reason.split(OMISSION_REASON_SEPARATOR, 1)[0]
+    if not head.startswith("changed_hunks_omitted:"):
+        return None
+    return int(head.split(":", 1)[1])
 
 
 def build_review_packet(
@@ -858,8 +965,11 @@ def verify_review_packet_candidate(
     try:
         if packet_path.is_symlink() or not packet_path.is_file():
             raise ReviewerEvidenceError("quality_review_packet_invalid")
-        if packet_path.stat().st_size > max_packet_bytes:
-            raise ReviewerEvidenceError("quality_review_packet_too_large")
+        measured = packet_path.stat().st_size
+        if measured > max_packet_bytes:
+            raise ReviewerEvidenceError(
+                packet_too_large_refusal(measured, max_packet_bytes)
+            )
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
     except ReviewerEvidenceError:
         raise
@@ -960,8 +1070,11 @@ def _review_packet_request_id(packet_path: Path, *, max_packet_bytes: int) -> st
     try:
         if packet_path.is_symlink() or not packet_path.is_file():
             raise ReviewerEvidenceError("quality_review_packet_invalid")
-        if packet_path.stat().st_size > max_packet_bytes:
-            raise ReviewerEvidenceError("quality_review_packet_too_large")
+        measured = packet_path.stat().st_size
+        if measured > max_packet_bytes:
+            raise ReviewerEvidenceError(
+                packet_too_large_refusal(measured, max_packet_bytes)
+            )
         packet = json.loads(packet_path.read_text(encoding="utf-8"))
     except ReviewerEvidenceError:
         raise
@@ -1627,7 +1740,9 @@ def build_review_prompt(
     if use_file_transport and packet_file is not None:
         _write_review_packet_file(Path(packet_file), encoded, packet_root=packet_root)
     elif packet_file is not None and len(encoded.encode("utf-8")) > max_inline_bytes:
-        raise ReviewerEvidenceError("quality_review_packet_too_large")
+        raise ReviewerEvidenceError(
+            packet_too_large_refusal(len(encoded.encode("utf-8")), max_inline_bytes)
+        )
     packet_evidence = (
         f"QUALITY_REVIEW_PACKET_FILE: {packet_file}\n"
         f"PACKET_SHA256: {packet_digest}\n"
@@ -4079,28 +4194,72 @@ def _source_evidence_rows(
         excerpt = row.get("excerpt")
         if not isinstance(excerpt, str):
             raise ReviewerEvidenceError("invalid_candidate_source_evidence")
-        if len(excerpt) > MAX_SOURCE_EVIDENCE_CHARS:
-            raise _packet_overflow()
-        total += len(excerpt)
-        if total > MAX_SOURCE_EVIDENCE_TOTAL_CHARS:
-            raise _packet_overflow()
+        segments = segment_rows(row.get("segments"))
+        # The declared sizes are bound to the excerpt the producer emitted,
+        # BEFORE any reduction below: an added file's unified diff (an ``@@``
+        # header plus ``+`` lines) is legitimately larger than the file.
+        original = excerpt
         source_bytes = bounded_int(row.get("source_bytes"), "source_bytes")
         excerpt_bytes = bounded_int(row.get("excerpt_bytes"), "excerpt_bytes")
-        if excerpt_bytes > max(source_bytes, len(excerpt.encode("utf-8"))):
+        if excerpt_bytes > max(source_bytes, len(original.encode("utf-8"))):
             raise ReviewerEvidenceError("invalid_candidate_source_evidence")
-        segments = segment_rows(row.get("segments"))
-        omission_reason = str(row.get("omission_reason") or "")[:MAX_TEXT_CHARS]
-        if omission_reason.startswith("changed_hunks_omitted:"):
-            try:
-                omitted_hunks = int(omission_reason.split(":", 1)[1])
-            except (TypeError, ValueError) as exc:
+        # Policy and config under .aiworkhub/ (e.g. .aiworkhub/quality.json)
+        # always keep their content: they are never carried by hash alone.
+        policy_path = path.replace("\\", "/").removeprefix("./").casefold()
+        data_file = path.endswith(DATA_FILE_SUFFIXES) and not policy_path.startswith(
+            ".aiworkhub/"
+        )
+        reduction = ""
+        if data_file and len(excerpt) > MAX_DATA_FILE_EXCERPT_CHARS:
+            # A large data file keeps its changed hunks when that reduced form
+            # fits the data bound; only otherwise is it carried by path, size
+            # and sha256, so its content cannot overflow the packet.
+            reduced = _hunks_with_context(excerpt)
+            if reduced is not None and len(reduced) <= MAX_DATA_FILE_EXCERPT_CHARS:
+                excerpt = reduced
+                reduction = "hunks_with_context"
+            else:
+                excerpt = ""
+                reduction = "data_file_omitted"
+        elif len(excerpt) > MAX_SOURCE_EVIDENCE_CHARS:
+            # A changed file over the per-path bound keeps every changed line
+            # and bounded context, never the whole file.  Only a file whose
+            # reduced form is still over the bound is refused, naming its size.
+            reduced = _hunks_with_context(excerpt)
+            if reduced is None or len(reduced) > MAX_SOURCE_EVIDENCE_CHARS:
                 raise ReviewerEvidenceError(
-                    "invalid_candidate_source_evidence"
-                ) from exc
-            if omitted_hunks < 1 or sum(
-                1 for segment in segments if segment["truncated"]
-            ) < omitted_hunks:
-                raise ReviewerEvidenceError("invalid_candidate_source_evidence")
+                    packet_too_large_refusal(
+                        len(excerpt), MAX_SOURCE_EVIDENCE_CHARS, unit="chars"
+                    )
+                )
+            excerpt = reduced
+            reduction = "hunks_with_context"
+        total += len(excerpt)
+        if total > MAX_SOURCE_EVIDENCE_TOTAL_CHARS:
+            raise ReviewerEvidenceError(
+                packet_too_large_refusal(
+                    total, MAX_SOURCE_EVIDENCE_TOTAL_CHARS, unit="chars"
+                )
+            )
+        omission_reason = str(row.get("omission_reason") or "")
+        if reduction:
+            # Appended, never overwritten: an existing changed_hunks_omitted:N
+            # keeps its omitted-hunk accounting ahead of the reduction.
+            omission_reason = (
+                omission_reason + OMISSION_REASON_SEPARATOR + reduction
+                if omission_reason
+                else reduction
+            )
+        omission_reason = omission_reason[:MAX_TEXT_CHARS]
+        try:
+            omitted_hunks = _omitted_hunks_in_reason(omission_reason)
+        except ValueError as exc:
+            raise ReviewerEvidenceError("invalid_candidate_source_evidence") from exc
+        if omitted_hunks is not None and (
+            omitted_hunks < 1
+            or sum(1 for segment in segments if segment["truncated"]) < omitted_hunks
+        ):
+            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
         if not excerpt and not omission_reason and not segments:
             raise ReviewerEvidenceError("invalid_candidate_source_evidence")
         truncated = bool(row.get("truncated"))
@@ -4115,6 +4274,10 @@ def _source_evidence_rows(
             diff_complete = diff_complete_raw
         else:
             raise ReviewerEvidenceError("invalid_candidate_source_evidence")
+        if reduction:
+            # The omitted body, or the unchanged lines dropped around the
+            # hunks, is not in the packet, so it cannot be complete.
+            diff_complete = False
         if diff_complete and (
             truncated or omission_reason not in ("", "empty_diff")
         ):
@@ -4244,12 +4407,10 @@ def candidate_hunk_inspection_coverage(
             and digest == declared[path]
         )
         omission_reason = str(row.get("omission_reason") or "")
-        omitted_hunks = 0
-        if omission_reason.startswith("changed_hunks_omitted:"):
-            try:
-                omitted_hunks = max(0, int(omission_reason.split(":", 1)[1]))
-            except (TypeError, ValueError):
-                return {**empty, "reason": "candidate_source_evidence_invalid"}
+        try:
+            omitted_hunks = max(0, _omitted_hunks_in_reason(omission_reason) or 0)
+        except ValueError:
+            return {**empty, "reason": "candidate_source_evidence_invalid"}
         segments = row.get("segments")
         paths.append(
             {

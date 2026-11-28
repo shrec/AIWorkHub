@@ -681,6 +681,8 @@ def launch_isolated(
                     )
                     if refused is not None:
                         raise LaunchRejected(refused)
+                # Prewarm is an optimisation, never a correctness precondition;
+                # a size refusal is reported alone (NF-2026-01007).
                 try:
                     worker_ai_tools_mcp.prewarm_quality_review_source_graph(
                         review_packet_path,
@@ -688,47 +690,16 @@ def launch_isolated(
                         authority_repo=authority_repo,
                     )
                 except worker_ai_tools_mcp.WorkerToolError as exc:
-                    # Prewarm prebuilds the reviewer's candidate Source Graph
-                    # overlay only to make its queries fast; it is an
-                    # optimisation, never a correctness precondition, because
-                    # the sealed review packet already carries every
-                    # candidate's content.  A path Source Graph *deliberately*
-                    # does not index -- an eval artifact, a generated fixture,
-                    # an unsupported extension -- is therefore skipped and
-                    # recorded, and the reviewer still launches from the
-                    # packet alone.  Every other prewarm failure (a hash
-                    # mismatch against the sealed packet, an
-                    # unreadable-but-indexable file, a path-safety violation,
-                    # a clone/backup I/O error) is a genuine problem on a file
-                    # that SHOULD be indexable and is re-raised loudly so it
-                    # is never swallowed.
-                    skip = quality_review.classify_prewarm_error(str(exc))
-                    if not skip["tolerated"]:
-                        if prewarm_progress is not None:
-                            prewarm_progress(
-                                "reviewer_source_graph_prewarm_failed"
-                            )
-                        raise LaunchRejected(
-                            "quality_review_source_graph_prewarm_failed:"
-                            + str(exc)[:240]
-                        ) from exc
-                    if prewarm_progress is not None:
-                        prewarm_progress(
-                            "reviewer_source_graph_prewarm_skipped_excluded",
-                            skip["reason"],
-                        )
+                    prewarm_refusal = reviewer_prewarm_refusal(exc, prewarm_progress)
+                    if prewarm_refusal is not None:
+                        raise prewarm_refusal from exc
                 except BaseException:
-                    # Any other exit (a non-WorkerToolError bug, an interrupt)
-                    # must still retire the durable started phase; left behind,
-                    # the reservation reads as a live prewarm (NF-2026-00027).
                     if prewarm_progress is not None:
                         prewarm_progress("reviewer_source_graph_prewarm_failed")
                     raise
                 else:
                     if prewarm_progress is not None:
-                        prewarm_progress(
-                            "reviewer_source_graph_prewarm_complete"
-                        )
+                        prewarm_progress("reviewer_source_graph_prewarm_complete")
                 # Any further exception in this block belongs to worker MCP
                 # runtime registration, not the reviewer Source Graph
                 # prewarm this block just completed -- restore the phase so
@@ -1832,9 +1803,12 @@ def launch_isolated(
                 )[:200]
         # Cancel the VS Code LM claim BEFORE deleting the request workspace
         # it refers to, so a claim never outlives its workspace.
-        for release_error in _release_launch_request_resources(
-            bridge_request=bridge_request,
-            workspace=workspace,
+        # NF-2026-01007: a reviewer's retained live candidate is not a failure.
+        for release_error in launch_release_failures(
+            _release_launch_request_resources(
+                bridge_request=bridge_request, workspace=workspace
+            ),
+            reviewer=quality_review_binding is not None,
         ):
             reason += ":" + release_error
         if spec_path is not None:
@@ -2221,3 +2195,62 @@ def bind_review_contract(
     sandbox_visibility = launch_sandbox_visibility(process_dir, target_request_id)
     if sandbox_visibility is not None:
         contract["sandbox_visibility"] = sandbox_visibility
+
+
+def reviewer_prewarm_refusal(
+    exc: BaseException,
+    progress: Callable[..., Any] | None,
+) -> Exception | None:
+    """Map a caught reviewer prewarm ``WorkerToolError`` to its launch refusal.
+
+    Prewarm only makes the reviewer's queries fast; it is never a correctness
+    precondition, because the sealed packet already carries the candidate.  A
+    path Source Graph deliberately does not index (an eval artifact, a
+    generated fixture, an unsupported extension) is skipped and recorded, and
+    ``None`` is returned.  Every other prewarm failure -- a hash mismatch
+    against the sealed packet, an unreadable-but-indexable file, a path-safety
+    violation, a clone/backup I/O error -- maps to
+    ``quality_review_source_graph_prewarm_failed``.  NF-2026-01007: a packet
+    refused on size is not a prewarm failure; the launch reports only that
+    refusal, with its measured bytes and limit.  The caller keeps the prewarm
+    call itself inline (its ordering after the target re-check is asserted by
+    NF-2026-02357) and raises the returned refusal from ``exc``.
+    """
+    from . import process_launcher as _pl
+    from .quality_reviewer import PACKET_TOO_LARGE_PREFIX
+
+    text = str(exc)
+    # Only an error whose code IS the size refusal is relabelled: the
+    # substring inside any other message (a path in an integrity error) keeps
+    # that message's full prewarm-failed reason.
+    size_refusal = text.startswith(PACKET_TOO_LARGE_PREFIX)
+    skip = _pl.quality_review.classify_prewarm_error(text)
+    if not size_refusal and skip["tolerated"]:
+        if progress is not None:
+            progress("reviewer_source_graph_prewarm_skipped_excluded", skip["reason"])
+        return None
+    if progress is not None:
+        progress("reviewer_source_graph_prewarm_failed")
+    if size_refusal:
+        return _pl.LaunchRejected(text[:240])
+    return _pl.LaunchRejected(
+        "quality_review_source_graph_prewarm_failed:" + text[:240]
+    )
+
+
+# A cleanup refused because a non-terminal card still names the workspace.
+LIVE_CANDIDATE_RETAINED = "cleanup_failed:workspace_cleanup_live_candidate_retained:"
+
+
+def launch_release_failures(errors: list[str], *, reviewer: bool) -> list[str]:
+    """The release errors that are failures of this launch (NF-2026-01007).
+
+    A reviewer launch refused before going live has already moved its card to
+    a non-terminal state, so the cleanup hold on that workspace is the
+    intended retention of the candidate, not a cleanup failure; chaining it
+    onto the refusal buried the real cause.  Every other error is kept.
+    """
+    return [
+        error for error in errors
+        if not (reviewer and error.startswith(LIVE_CANDIDATE_RETAINED))
+    ]
