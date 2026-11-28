@@ -3237,8 +3237,15 @@ tbody tr.is-selected td:first-child {
     border-top: 1px solid var(--line);
   }
 
+  /* Collapsed below 900px: pin the 44px bar to the viewport bottom so the
+     Expand button stays reachable instead of trailing the whole column. */
   #manager-chat-sidebar.is-collapsed {
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
     max-height: 44px;
+    background: var(--surface);
+    border-top: 1px solid var(--line);
   }
 
   #manager-chat-sidebar.is-collapsed .dialog-heading {
