@@ -1421,6 +1421,7 @@ _PYTEST_FIRST_FAILURE_TAIL_CHARS = 3_000
 _PYTEST_FIRST_FAILURE_TRUNCATION_MARKER = "\n...[truncated]...\n"
 PYTEST_FAILURE_DIGEST_SCHEMA = "aiworkhub.pytest_failure_digest.v1"
 _PYTEST_DIGEST_MAX_FAILURES = 40
+_PYTEST_DIGEST_MAX_NODEIDS = 200  # accept_neighbour_tests.MAX_RERUN_NODES
 _PYTEST_DIGEST_MESSAGE_MAX_CHARS = 300
 _PYTEST_SHORT_SUMMARY_HEADER_RE = re.compile(r"^=+\s*short test summary info\s*=+$")
 _PYTEST_SHORT_SUMMARY_ENTRY_RE = re.compile(r"^(FAILED|ERROR) (\S.*)$")
@@ -1607,12 +1608,17 @@ def _pytest_failure_digest(stdout: str) -> dict[str, Any] | None:
     totals = _pytest_totals_line(lines)
     if not failures:
         return None
-    return {
+    digest: dict[str, Any] = {
         "schema": PYTEST_FAILURE_DIGEST_SCHEMA,
         "failures": failures[:_PYTEST_DIGEST_MAX_FAILURES],
         "totals": totals,
         "omitted": max(0, len(failures) - _PYTEST_DIGEST_MAX_FAILURES),
     }
+    if digest["omitted"]:
+        # NF-2026-01037: names only past the message cap, so the neighbour rerun
+        # can match a red set up to its node cap against the totals line.
+        digest["nodeids"] = [item["test"] for item in failures[:_PYTEST_DIGEST_MAX_NODEIDS]]
+    return digest
 
 
 def pytest_validation_evidence(stdout: str, returncode: int | None) -> dict[str, Any]:

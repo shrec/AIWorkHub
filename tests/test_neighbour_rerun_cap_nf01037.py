@@ -206,3 +206,33 @@ def test_prefix_lstat_unchained_missing_prefix_propagates(
     monkeypatch.setattr(os, "lstat", missing)
     with pytest.raises(FileNotFoundError):
         probe()
+
+
+def test_real_digest_past_its_message_cap_still_reruns_and_meets_base() -> None:
+    """Measured: 50 failed + 131 errors left a 40-item digest, so the parsed
+    set never matched the totals and the rerun was skipped. The digest now
+    carries the bare node ids past its message cap."""
+    from aiworkhub import validation_runner
+
+    failed, errors = _nodes(50), [f"{_OTHER}::test_setup_{i}" for i in range(131)]
+    summary = [f"FAILED {node} - denied" for node in failed]
+    summary += [f"ERROR {node} - denied" for node in errors]
+    stdout = "\n".join([
+        "=========================== short test summary info ============================",
+        *summary,
+        "===== 50 failed, 3 passed, 131 errors in 9.00s =====",
+    ])
+    digest = validation_runner._pytest_failure_digest(stdout)
+    assert digest is not None and digest["omitted"] == 141
+    assert len(digest["nodeids"]) == 181
+    red = {"returncode": 1, "timed_out": False, "stdout_tail": "", "pytest_failure_digest": digest}
+    evidence = _run(_Runner([red, red], base=red))
+    assert evidence["base_red"]["nodes"] == [*failed, *errors]
+
+
+def test_small_digest_carries_no_nodeids() -> None:
+    from aiworkhub import validation_runner
+
+    stdout = "== short test summary info ==\nFAILED tests/t.py::a - x\n== 1 failed in 0.10s =="
+    digest = validation_runner._pytest_failure_digest(stdout)
+    assert digest is not None and "nodeids" not in digest

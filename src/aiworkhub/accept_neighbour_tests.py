@@ -1209,6 +1209,14 @@ def _digest_entries(row: Mapping[str, Any]) -> tuple[list[tuple[str, str]], int]
         if isinstance(message, str) and message.strip():
             line = f"{line} - {message.strip()}"
         entries.append((name, line))
+    # NF-2026-01037: a digest over its message cap also lists the bare node ids,
+    # so a red set up to MAX_RERUN_NODES can be matched against the totals.
+    nodeids = digest.get("nodeids")
+    for name in nodeids if isinstance(nodeids, (list, tuple)) else ():
+        if isinstance(name, str) and name.strip() and name not in seen:
+            seen.add(name)
+            entries.append((name, f"FAILED {name}"))
+            omitted_count = max(0, omitted_count - 1)
     return entries, omitted_count
 
 
