@@ -94,13 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.17
+## What's new in 0.13.18
 
-- AIWorkHub never defines a virtual `Z:` drive; Windows validation uses a short repo-local temp path instead.
-- Linux and hosted projects: validation accepts `cmake -D` host paths beneath a card's `read_roots` and `ctest` build dirs made by an earlier `cmake -B` row; non-Python cards classify as `custom_validation`; the Linux worker sandbox enforces a read allow-list; host-local AIWorkHub files stay out of the hosted repo's git.
-- Node validation rows get the extension's repository assets, so `extension-regression` runs in gate worktrees.
-- Blocked-card recovery accepts a candidate that deletes files; "neighbour tests unrunnable" names its real cause; `task_amend_pending` edits `objective` and `required_outputs`.
-- OpenCode workers get their tools again; `manager_callback_watch --follow` streams one JSON line per callback.
+- Linux: when chmod has no metadata broker (for example WSL, whose init already holds the seccomp listener), Landlock validation names the reason, and the real broker tests skip there instead of failing.
+- Reviewer preparation no longer fails forever on a stale `read_first` path that exists neither in the repository nor in the candidate.
+- A large single-file candidate gets a bounded diff-aware reviewer packet instead of `quality_review_packet_too_large`.
+- Source Graph keeps one durable cross-process writer per repository; `needfix_convert` never adopts an unrelated card for a reused NeedFix id.
 
 ## Get started
 

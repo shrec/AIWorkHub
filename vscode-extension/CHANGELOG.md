@@ -1,5 +1,11 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.18 — 2026-11-28
+
+### Fixed
+
+- Bundles runtime 0.13.18: Linux Landlock validation names why chmod has no metadata broker (WSL seccomp listener `EBUSY`) and the real broker tests skip there; reviewer preparation skips a stale literal `read_first` path instead of failing forever; a large single-file candidate gets a bounded diff-aware reviewer packet; Source Graph keeps one durable cross-process writer per repository; `needfix_convert` never adopts an unrelated card for a reused NeedFix id.
+
 ## 0.13.17 — 2026-11-28
 
 ### Fixed

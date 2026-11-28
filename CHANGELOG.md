@@ -4,6 +4,17 @@ All notable changes to AIWorkHub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has
 noted by package/extension version and release tag.
 
+## [0.13.18] - 2026-11-28
+
+### Fixed
+
+- Linux Landlock validation names why chmod has no metadata broker (`not_linux`, `listener_transfer_failed` when WSL init already holds the seccomp listener and the transfer returns `EBUSY`, `probe_exit:<rc>`, `probe_error:<name>`), and the real broker tests skip on such hosts instead of failing (NF-2026-01031).
+- Reviewer preparation skips a literal `read_first` path absent from canonical instead of failing every reviewer of the card forever (`read_first` is add-only); globs, outside-repo paths and symlink components still refuse (NF-2026-01036).
+- An oversized single-file candidate yields a bounded diff-aware reviewer packet instead of `quality_review_packet_too_large` (NF-2026-01007).
+- Source Graph keeps one durable cross-process single-writer owner per repository (NF-2026-01012).
+- `needfix_convert` never adopts an unrelated pre-existing card for a reused NeedFix id (NF-2026-01032).
+- CI: the multicore extraction test pins its worker ceiling, so a 4-core runner stays green.
+
 ## [0.13.17] - 2026-11-28
 
 ### Added
