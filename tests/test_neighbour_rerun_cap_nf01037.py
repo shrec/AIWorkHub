@@ -236,3 +236,13 @@ def test_small_digest_carries_no_nodeids() -> None:
     stdout = "== short test summary info ==\nFAILED tests/t.py::a - x\n== 1 failed in 0.10s =="
     digest = validation_runner._pytest_failure_digest(stdout)
     assert digest is not None and "nodeids" not in digest
+
+
+@pytest.mark.parametrize("param", ["HEAD~1", "--output={target}"])
+def test_parametrize_id_with_brace_or_tilde_still_reruns(param: str) -> None:
+    # Measured on the dashboard replay: two of 181 red ids carried ``~`` / ``{}``
+    # and the whole rerun refused, so the base comparison never ran.
+    nodes = [*_nodes(24), f"{_FILE}::test_overlay[{param}]"]
+    red = _row(nodes)
+    evidence = _run(_Runner([red, red], base=red))
+    assert evidence["base_red"]["nodes"] == nodes

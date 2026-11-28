@@ -158,8 +158,9 @@ _PYTEST_RED_COUNT = re.compile(r"\b(\d+) (failed|errors?)\b")
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
 _OUTPUT_TAIL_CHARS = 3000
 # A failed node id re-run as one argv token: a selected path, optionally ``::name``,
-# with nothing a command line would need to quote.
-_NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py(?:::[A-Za-z0-9_.:\[\]/,+=-]+)?")
+# with nothing a command line would need to quote. ``{}`` and ``~`` stay literal
+# inside a token (no brace list, not word-initial), so ids like ``t[HEAD~1]`` rerun.
+_NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py(?:::[A-Za-z0-9_.:\[\]/,+={}~-]+)?")
 # A neighbour run is its own one-command contract: the card's evidence roles and
 # its toolchain receipt are bound to the card's own validation list.
 _CARD_ONLY_KEYS = ("validation_roles", "work_kind", RECEIPT_CARD_KEY)
