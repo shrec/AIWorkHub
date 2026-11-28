@@ -5519,6 +5519,49 @@ def rebind_superseded_task_link(
     return result
 
 
+def _parse_utc_instant(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp to an aware instant, else ``None``.
+
+    A naive value is read as UTC (``_utcnow_iso`` always writes an offset).
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _card_foreign_to_needfix_life(
+    card: Mapping[str, Any], needfix_id: str, needfix_created_at: Any
+) -> bool:
+    """True when ``card`` provably did not come from this NeedFix's current life.
+
+    NF-2026-01032: after a shared-DB id remap the deterministic
+    ``needfix-{NF-ID}`` id can already belong to an unrelated card accepted
+    long before this NeedFix existed. Such a card is foreign when it was
+    accepted (``accepted_at``) before the NeedFix's ``created_at`` -- a card
+    decided before the defect was even recorded cannot have fixed it -- or
+    when its dedicated NeedFix reference fields name other NeedFixes but not
+    this one. Only that positive evidence refuses: ``created_at`` is never
+    consulted (fixtures and narrow derivation cards do not carry a faithful
+    one), and a card without a parseable ``accepted_at`` is judged on its
+    references alone, exactly as before.
+    """
+    refs = _card_explicit_needfix_refs(card)
+    if refs and needfix_id not in refs:
+        return True
+    needfix_at = _parse_utc_instant(needfix_created_at)
+    accepted_at = _parse_utc_instant(card.get("accepted_at"))
+    return needfix_at is not None and accepted_at is not None and accepted_at < needfix_at
+
+
 def janitor_bookkeeping(
     repo_root: str | Path,
     *,
@@ -5538,7 +5581,12 @@ def janitor_bookkeeping(
     conn = _connect(repo_root)
     try:
         rows = conn.execute(
-            "SELECT id, converted_task_id FROM needfix WHERE status = 'task_created' "
+            "SELECT id, converted_task_id, created_at, ("
+            " SELECT e.event FROM needfix_events e WHERE e.needfix_id = needfix.id"
+            " AND e.event IN ('conversion_claimed', 'existing_task_link_claimed')"
+            " ORDER BY e.seq DESC LIMIT 1"
+            ") AS link_claim_event FROM needfix "
+            "WHERE status = 'task_created' "
             "AND COALESCE(converted_task_id, '') <> '' ORDER BY id"
         ).fetchall()
     finally:
@@ -5553,6 +5601,16 @@ def janitor_bookkeeping(
                 summary["skipped"] += 1
                 continue
         else:
+            if row["link_claim_event"] == "existing_task_link_claimed" and (
+                _card_foreign_to_needfix_life(task, needfix_id, row["created_at"])
+            ):
+                # NF-2026-01032: a link that ADOPTED a pre-existing card accepted
+                # before this NeedFix existed (a reused id) cannot have fixed it,
+                # so that acceptance never retires it. A card convert created for
+                # this NeedFix (``conversion_claimed``) is this life's by
+                # construction: the task store refuses a terminal id at create.
+                summary["skipped"] += 1
+                continue
             status = canonical_status_fn(task)
             accepted_at = str(task.get("accepted_at") or "").strip()
             if status == "finished" or (status == "archived" and accepted_at):
@@ -5713,7 +5771,7 @@ def reconcile_unlinked_needfix(
         # Only the columns this reconcile reads (NF-2026-02112): it runs on
         # every derived read, so whole rows with their bodies are never loaded.
         rows = conn.execute(
-            "SELECT id, status, converted_task_id, reopen_generation "
+            "SELECT id, status, converted_task_id, reopen_generation, created_at "
             f"FROM needfix{clause} ORDER BY created_at ASC"
         ).fetchall()
         records = [dict(r) for r in rows]
@@ -5775,7 +5833,16 @@ def reconcile_unlinked_needfix(
         candidate: str | None = None
         evidence: str | None = None
         deterministic_id = _deterministic_task_id_for(record)
-        if deterministic_id and _safe_get_task(get_task_fn, deterministic_id) is not None:
+        deterministic_card = (
+            _safe_get_task(get_task_fn, deterministic_id) if deterministic_id else None
+        )
+        if deterministic_card is not None and _card_foreign_to_needfix_life(
+            deterministic_card, nfid, record.get("created_at")
+        ):
+            # NF-2026-01032: an unrelated, older card already holds the reused
+            # id; never adopt it -- convert mints the next successor id instead.
+            deterministic_card = None
+        if deterministic_card is not None:
             candidate, evidence = deterministic_id, "deterministic_id"
         else:
             live_refs = sorted(
