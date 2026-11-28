@@ -5757,6 +5757,18 @@ def build_index(repo_root: Path, *, db_path: Path | None = None, incremental: bo
     """Build and atomically publish one independently readable generation."""
 
     repo_root = repo_root.resolve()
+    if db_path is None and _DB_PATH_OVERRIDE.get() is None:
+        # B953: the canonical generation has ONE cross-process writer owner.
+        # Any other process (or a child not acting for the owner) defers to
+        # it instead of building whenever the per-operation lease is free.
+        from . import source_graph_writer
+
+        foreign = source_graph_writer.foreign_owner(repo_root)
+        if foreign is not None:
+            raise SourceGraphBuildInProgressError(
+                "source_graph_writer_owned_by_other_process:"
+                f"pid={foreign.get('pid')}:liveness={foreign.get('liveness')}"
+            )
     with index_write_lease(repo_root) as acquired:
         if not acquired:
             raise SourceGraphBuildInProgressError(

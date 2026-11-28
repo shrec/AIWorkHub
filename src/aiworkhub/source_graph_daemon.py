@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from . import source_graph
+from . import source_graph_writer
 from . import platform_io
 
 DEFAULT_REFRESH_INTERVAL_SECONDS = 300.0
@@ -1006,6 +1007,10 @@ class SourceGraphDaemon:
         self._loop_phase: str = ""
         self._loop_phase_since: str = ""
         self._next_tick_at: str = ""
+        # B953: this daemon's claim on the repository's single cross-process
+        # writer owner (source_graph_writer) and the last claim outcome.
+        self._writer_claimant = f"daemon:{uuid.uuid4().hex}"
+        self._writer_state: dict[str, Any] = {}
 
     def _refresh_job_path(self) -> Path:
         return source_graph.resolve_db_path(self.repo_root).parent / "refresh-job.json"
@@ -1138,56 +1143,237 @@ class SourceGraphDaemon:
         )
         self._finish_refresh_job(job, state=state, error=terminal_error, standby=standby)
 
+    def _claim_writer(self) -> dict[str, Any]:
+        """Claim (or keep) the repository's cross-process writer owner (B953).
+
+        Never raises: a lock backend that cannot answer is reported as
+        ``writer_owner_unavailable`` so the caller fails closed by name.
+        """
+        try:
+            claim = source_graph_writer.claim(self.repo_root, self._writer_claimant)
+        except (OSError, source_graph_writer.WriterOwnerError) as exc:
+            claim = {
+                "owner": False,
+                "reason": f"{source_graph_writer.REASON_UNAVAILABLE}:{exc}"[:300],
+                "holder": {},
+            }
+        state = {
+            "owner": bool(claim.get("owner")),
+            "reason": str(claim.get("reason") or ""),
+            "holder": dict(claim.get("holder") or {}),
+            "took_over_from": claim.get("took_over_from"),
+            "checked_at": _utcnow(),
+        }
+        with self._state_lock:
+            previous = self._writer_state
+            if state["owner"] and state["took_over_from"] is None and previous.get("owner"):
+                state["took_over_from"] = previous.get("took_over_from")
+            self._writer_state = state
+        return state
+
+    def _release_writer(self) -> None:
+        try:
+            released = source_graph_writer.release(self.repo_root, self._writer_claimant)
+        except OSError as exc:
+            self._note_writer_error("release", exc)
+            return
+        if released:
+            with self._state_lock:
+                self._writer_state = {
+                    **self._writer_state,
+                    "owner": False,
+                    "reason": "released",
+                    "released_at": _utcnow(),
+                }
+
+    def _note_writer_error(self, operation: str, exc: BaseException) -> None:
+        with self._state_lock:
+            self._writer_state = {
+                **self._writer_state,
+                "error": f"{operation}:{type(exc).__name__}:{exc}"[:300],
+            }
+
+    def _claim_writer_requests(self) -> list[str]:
+        """As owner, bind every queued cross-process request to this build."""
+        try:
+            return source_graph_writer.claim_requests(self.repo_root)
+        except (OSError, source_graph_writer.WriterOwnerError) as exc:
+            self._note_writer_error("claim_requests", exc)
+            return []
+
+    def _settle_writer_requests(self, request_ids: list[str]) -> None:
+        """Publish this build's outcome to the requests it claimed.
+
+        A build that never produced a terminal outcome (standby behind a
+        legacy lease holder, stopped) hands its requests back to the inbox.
+        """
+        if not request_ids:
+            return
+        with self._state_lock:
+            status = self._status
+            error = self._last_error
+            report = dict(self._last_report or {})
+        outcome: dict[str, Any] = {"status": status, "owner_pid": os.getpid()}
+        if status in {STATUS_READY, STATUS_EMPTY}:
+            state = source_graph_writer.STATE_SUCCEEDED
+            error = ""
+            outcome.update(
+                {
+                    "build_revision": str(report.get("build_revision") or ""),
+                    "finished_at": str(report.get("finished_at") or ""),
+                    "files_seen": int(report.get("files_seen") or 0),
+                }
+            )
+        elif status in {STATUS_DEGRADED, STATUS_CORRUPT}:
+            state = source_graph_writer.STATE_FAILED
+            error = error or f"refresh_terminal_status:{status}"
+        else:
+            state = source_graph_writer.STATE_QUEUED
+        try:
+            source_graph_writer.finish_requests(
+                self.repo_root, request_ids, state=state, error=error, outcome=outcome
+            )
+        except (OSError, source_graph_writer.WriterOwnerError) as exc:
+            self._note_writer_error("finish_requests", exc)
+
+    def _writer_inbox_has_work(self) -> bool:
+        """Route queued cross-process requests into this daemon's job queue.
+
+        Only the writer owner (or a process that takes a dead owner's stale
+        lock over right now) consumes them, through the same
+        ``_reserve_refresh_job`` every local refresh uses.
+        """
+        try:
+            if not source_graph_writer.has_pending_requests(self.repo_root):
+                return False
+        except (OSError, source_graph_writer.WriterOwnerError):
+            return False
+        if not self._claim_writer().get("owner"):
+            return False
+        job, coalesced = self._reserve_refresh_job()
+        if not coalesced:
+            persisted, persist_error = self._persist_refresh_job(job)
+            if not persisted:
+                with self._state_lock:
+                    if self._pending_refresh_job is job:
+                        self._pending_refresh_job = None
+                self._finish_refresh_job(job, state="failed", error=persist_error)
+        return True
+
     def _resolve_standby_refresh(
         self, requested_at: str, *, job_id: str = ""
     ) -> tuple[str, str, dict[str, Any]]:
-        """Resolve a STANDBY refresh truthfully (NF-2026-02081).
+        """Resolve a STANDBY refresh truthfully (NF-2026-02081, B953).
 
-        The request is handed to the lease holder as a durable handoff record,
-        then this waits -- bounded by ``standby_wait_seconds`` -- for a
-        canonical generation whose build finished after ``requested_at``.
-        Whenever the writer lease is free (the holder finished, died, or its
-        record is stale) this caller takes the lease over and builds itself;
-        a never-built repository therefore gets its first generation here.
-        Otherwise the refresh fails as ``standby_holder_did_not_refresh`` with
-        the holder's pid and liveness -- never ``succeeded`` on an older one.
+        The request is queued durably to the repository's writer owner and
+        also published as the legacy handoff record, then this waits --
+        bounded by ``standby_wait_seconds`` -- until the owner reports that
+        exact request done. Whenever this process is or becomes the writer
+        owner (the owner exited, or its stale lock is taken over) it answers
+        the request itself: from a canonical generation a legacy lease holder
+        finished after ``requested_at``, or by building; a never-built
+        repository therefore gets its first generation here. Otherwise the
+        refresh fails as ``standby_holder_did_not_refresh`` with the holder's
+        pid and liveness -- never ``succeeded`` on an older generation.
         """
+        request_id = ""
+        request_error = ""
+        try:
+            request_id = str(
+                source_graph_writer.submit_request(
+                    self.repo_root,
+                    requested_at=requested_at,
+                    job_id=job_id,
+                    origin="standby_refresh",
+                )["request_id"]
+            )
+        except (OSError, source_graph_writer.WriterOwnerError) as exc:
+            request_error = f"{type(exc).__name__}:{exc}"[:300]
         _publish_refresh_handoff(self.repo_root, requested_at, job_id=job_id)
+        try:
+            return self._await_standby_refresh(requested_at, request_id, request_error)
+        finally:
+            if not self.is_running():
+                # Without a live loop nothing would serve the inbox: never
+                # keep the durable ownership past this call.
+                self._release_writer()
+
+    def _await_standby_refresh(
+        self, requested_at: str, request_id: str, request_error: str
+    ) -> tuple[str, str, dict[str, Any]]:
         deadline = time.monotonic() + self.standby_wait_seconds
         attempts = 0
         holder: dict[str, Any] = {}
+        writer = {"requested_at": requested_at, "writer_request_id": request_id}
+        if request_error:
+            writer["writer_request_error"] = request_error
         while True:
-            finished_at = _generation_finished_after(self.repo_root, requested_at)
-            if finished_at:
-                return "succeeded", "", {
-                    "requested_at": requested_at,
-                    "resolved_by": "lease_holder_generation",
-                    "generation_finished_at": finished_at,
-                    "takeover_attempts": attempts,
-                }
-            holder = _standby_lease_holder(self.repo_root)
-            if holder.get("held") is False and self._run_one_build():
-                attempts += 1
-                with self._state_lock:
-                    status = self._status
-                    error = self._last_error
-                if status in {STATUS_READY, STATUS_EMPTY}:
-                    return "succeeded", "", {
-                        "requested_at": requested_at,
-                        "resolved_by": "lease_takeover_build",
-                        "generation_finished_at": _generation_finished_after(
-                            self.repo_root, requested_at
+            if request_id:
+                record = source_graph_writer.read_request(self.repo_root, request_id)
+                state = record.get("state")
+                if state in source_graph_writer.TERMINAL_STATES:
+                    served_by = record.get("claimed_by") or {}
+                    resolution = {
+                        **writer,
+                        "resolved_by": "writer_owner_request",
+                        "served_by_pid": served_by.get("pid"),
+                        "generation_finished_at": str(
+                            (record.get("outcome") or {}).get("finished_at") or ""
                         ),
                         "takeover_attempts": attempts,
                     }
-                if status != STATUS_STANDBY:
-                    state, terminal_error = self._refresh_terminal_state(status, error)
-                    return state, terminal_error, {
+                    if state == source_graph_writer.STATE_SUCCEEDED:
+                        return "succeeded", "", resolution
+                    error = f"writer_owner_request_failed:{record.get('error') or 'unknown'}"
+                    return "failed", error[:500], resolution
+            claim = self._claim_writer()
+            if claim["owner"]:
+                finished_at = _generation_finished_after(self.repo_root, requested_at)
+                if finished_at:
+                    if request_id:
+                        source_graph_writer.withdraw_request(self.repo_root, request_id)
+                    return "succeeded", "", {
                         "requested_at": requested_at,
-                        "resolved_by": "lease_takeover_build_failed",
+                        "resolved_by": "lease_holder_generation",
+                        "generation_finished_at": finished_at,
                         "takeover_attempts": attempts,
                     }
-                # Lost the lease race to another writer: keep waiting on it.
+                holder = _standby_lease_holder(self.repo_root)
+                if holder.get("held") is False and self._run_one_build():
+                    attempts += 1
+                    with self._state_lock:
+                        status = self._status
+                        error = self._last_error
+                    if status in {STATUS_READY, STATUS_EMPTY}:
+                        return "succeeded", "", {
+                            "requested_at": requested_at,
+                            "resolved_by": "lease_takeover_build",
+                            "generation_finished_at": _generation_finished_after(
+                                self.repo_root, requested_at
+                            ),
+                            "takeover_attempts": attempts,
+                        }
+                    if status != STATUS_STANDBY:
+                        state, terminal_error = self._refresh_terminal_state(status, error)
+                        return state, terminal_error, {
+                            "requested_at": requested_at,
+                            "resolved_by": "lease_takeover_build_failed",
+                            "takeover_attempts": attempts,
+                        }
+                    # Lost the lease race to another writer: keep waiting on it.
+            else:
+                owner = claim["holder"]
+                unavailable = claim["reason"].startswith(
+                    source_graph_writer.REASON_UNAVAILABLE
+                )
+                holder = {
+                    "held": None if unavailable else True,
+                    "kind": "writer_owner",
+                    "pid": owner.get("pid"),
+                    "liveness": owner.get("liveness") or "unknown",
+                    "acquired_at": str(owner.get("acquired_at") or ""),
+                    "reason": claim["reason"],
+                }
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -1807,6 +1993,13 @@ class SourceGraphDaemon:
         )
         owner_token = uuid.uuid4().hex
         child_env[BUILD_OWNER_ENV] = owner_token
+        # The build child acts for this process's writer ownership (B953);
+        # its own ``build_index`` owner gate recognises the inherited token.
+        writer_token = source_graph_writer.owner_token(self.repo_root)
+        if writer_token:
+            child_env[source_graph_writer.OWNER_TOKEN_ENV] = writer_token
+        else:
+            child_env.pop(source_graph_writer.OWNER_TOKEN_ENV, None)
         result_path = _build_result_path(self.repo_root, owner_token)
         result_path.parent.mkdir(parents=True, exist_ok=True)
         child_env[BUILD_RESULT_ENV] = str(result_path)
@@ -2059,6 +2252,7 @@ class SourceGraphDaemon:
             return False
         if not self._build_lock.acquire(blocking=False):
             return False
+        claimed_requests: list[str] = []
         try:
             if self._stop_event.is_set():
                 with self._state_lock:
@@ -2079,6 +2273,23 @@ class SourceGraphDaemon:
                     self._status = STATUS_STOPPED
                     self._last_error = "build_start_fenced"
                 return True
+            # B953: only the repository's single cross-process writer owner
+            # builds. Any other process stays a healthy standby reader and
+            # hands its refreshes to the owner's queue instead.
+            writer = self._claim_writer()
+            if not writer["owner"]:
+                with self._state_lock:
+                    if writer["reason"].startswith(source_graph_writer.REASON_UNAVAILABLE):
+                        # An unanswerable lock backend never builds unlocked.
+                        self._status = STATUS_DEGRADED
+                        self._last_error = writer["reason"]
+                    else:
+                        self._status = STATUS_STANDBY
+                        self._last_error = ""
+                    self._last_run_at = _utcnow()
+                return True
+            claimed_requests = self._claim_writer_requests()
+            self._last_build_started_at = _utcnow()
             with self._state_lock:
                 self._status = STATUS_INDEXING
             try:
@@ -2229,6 +2440,9 @@ class SourceGraphDaemon:
                     self._last_run_at = _utcnow()
             return True
         finally:
+            # Cross-process requests this build claimed learn its outcome
+            # before the non-overlap guard opens for the next build (B953).
+            self._settle_writer_requests(claimed_requests)
             self._build_lock.release()
             # Completion is an acquire-ready handoff, not merely a report
             # that parsing stopped.  Wake waiters only after releasing the
@@ -2236,6 +2450,11 @@ class SourceGraphDaemon:
             # requested follow-up build instead of observing a false
             # build_in_progress result and returning the previous generation.
             self._build_completed.set()
+            if not self.is_running():
+                # A build outside a live writer loop (refresh_now on a stopped
+                # daemon) owns only for its own duration: nothing would serve
+                # the queue afterwards.
+                self._release_writer()
 
     def _recovery_gate(self) -> dict[str, Any] | None:
         """Recover a pending journal before any build.
@@ -2347,6 +2566,12 @@ class SourceGraphDaemon:
             if self._refresh_handoff_is_newer():
                 self._refresh_event.set()
                 return
+            # B953: a request another process queued to the writer owner
+            # (or one a dead owner left claimed) is a triggered refresh here
+            # once this process owns -- taking a stale lock over if needed.
+            if self._writer_inbox_has_work():
+                self._refresh_event.set()
+                return
             if slice_timeout >= remaining:
                 return  # the last slice covered the rest of the interval
             remaining = deadline - time.monotonic()
@@ -2456,6 +2681,9 @@ class SourceGraphDaemon:
                 self._record_tick_failure(exc, refresh_job)
                 transient_attempts = 0
                 wait_timeout = self.refresh_interval_seconds
+        # The writer loop is the durable owner's consumer: once it exits the
+        # repository's writer lock is released for the next owner (B953).
+        self._release_writer()
 
     def start(self) -> None:
         """Idempotent: a second call while already running is a no-op.
@@ -2792,6 +3020,9 @@ class SourceGraphDaemon:
                 "refresh_job_id": str(refresh_job.get("job_id") or ""),
                 "refresh_job": refresh_job or None,
                 "refresh_consumer": consumer,
+                # B953: whether this process is the repository's single
+                # cross-process writer owner, or which process is.
+                "writer_owner": dict(self._writer_state),
             }
 
 
