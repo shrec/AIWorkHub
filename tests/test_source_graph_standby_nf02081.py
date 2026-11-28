@@ -582,7 +582,13 @@ def test_idle_lease_holder_honors_standby_handoff_without_waiting_an_interval(
 
         job = result["refresh_job"]
         assert job["state"] == "succeeded", job
-        assert job["standby"]["resolved_by"] == "lease_holder_generation"
+        # B953: the live holder now usually serves the exact request as the
+        # writer owner; a requester that claims ownership first answers from the
+        # holder's generation.  Both are an honored handoff without an interval.
+        assert job["standby"]["resolved_by"] in {
+            "writer_owner_request",
+            "lease_holder_generation",
+        }, job
         assert elapsed < standby_wait, elapsed
         deadline = time.monotonic() + _HANG_GUARD_SECONDS
         while builds["n"] < 1:
