@@ -136,6 +136,9 @@ _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: a Windows symlink or jun
 NEIGHBOUR_FAILURE_PREFIX = "neighbour_tests_failed:"
 NEIGHBOUR_FAILURE_DETAIL_CHARS = 4000
 MAX_REPORTED_FAILURES = 20
+# NF-2026-01037: how many red nodes may still rerun serially and be compared on
+# base; MAX_REPORTED_FAILURES caps only what a refusal reports.
+MAX_RERUN_NODES = 200
 _FIRST_FAILURE_CHARS = 500
 # A selected path becomes one argv token of ``python -m pytest``; anything
 # needing quoting is not a test path this lane runs.
@@ -147,6 +150,10 @@ _COLLECTED_TEST_PATH = re.compile(r"(?:.*/)?(?:test_[^/]*|[^/]*_test)\.py")
 _PYTEST_FAILURE = re.compile(
     r"^(?:\[gw\d+\][ \t]+(?:\[[ \t]*\d+%\][ \t]+)?)?(?:FAILED|ERROR) (\S+)", re.MULTILINE
 )
+# NF-2026-01037: pytest's final ``==== 3 failed, 1 error in 1.20s ====`` totals line,
+# and the failed/error counts inside it.
+_PYTEST_TOTALS_LINE = re.compile(r"^=+ (.*\bin [\d.]+s\b.*?) =+[ \t]*$", re.MULTILINE)
+_PYTEST_RED_COUNT = re.compile(r"\b(\d+) (failed|errors?)\b")
 # CSI sequences (colours, cursor moves) and two-byte ESC sequences.
 _ANSI_ESCAPE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])")
 _OUTPUT_TAIL_CHARS = 3000
@@ -1350,7 +1357,7 @@ def _refusal(
     fallback = "neighbour_validation_failed" if rows else "neighbour_validation_returned_no_rows"
     detail: dict[str, Any] = {
         "tests": list(tests),
-        "failed": failed or list(default_failed),
+        "failed": failed or list(default_failed)[:MAX_REPORTED_FAILURES],
         "first_failure": (first_line or error or fallback)[:_FIRST_FAILURE_CHARS],
     }
     if not failed:
@@ -1363,14 +1370,46 @@ def _refusal(
     return WorkspaceError(NEIGHBOUR_FAILURE_PREFIX + _fit_detail(detail))
 
 
+def _red_totals(rows: Sequence[Mapping[str, Any]]) -> int | None:
+    """The run's failed+errors count from each red row's pytest totals line.
+
+    The digest's ``totals`` is preferred; the stdout tail's final ``== ... in Ns ==``
+    line is the fallback. A red row with no parseable totals line yields ``None``:
+    an unknown count never vouches for a parsed node list.
+    """
+    count = 0
+    for row in rows:
+        digest = row.get("pytest_failure_digest")
+        totals = digest.get("totals") if isinstance(digest, Mapping) else None
+        if not isinstance(totals, str) or not totals.strip():
+            raw = row.get("stdout_tail")
+            lines = _PYTEST_TOTALS_LINE.findall(_strip_ansi(raw)) if isinstance(raw, str) else []
+            totals = lines[-1] if lines else None
+        if not isinstance(totals, str) or not totals.strip():
+            if row.get("returncode") != 0 or row.get("timed_out"):
+                return None
+            continue
+        for number, _kind in _PYTEST_RED_COUNT.findall(totals):
+            count += int(number)
+    return count
+
+
 def _rerun_nodes(
     selection: NeighbourSelection, rows: Sequence[Mapping[str, Any]], rerunnable: bool
 ) -> list[str]:
-    """The failed node ids of a red run worth one serial rerun, or ``[]`` to refuse."""
+    """The failed node ids of a red run worth one serial rerun, or ``[]`` to refuse.
+
+    NF-2026-01037: up to ``MAX_RERUN_NODES`` nodes rerun, independent of the
+    ``MAX_REPORTED_FAILURES`` reporting cap. Above that reporting cap the parsed
+    node count must equal the run's failed+errors totals (a truncated digest or
+    tail refuses). A collection ``ERROR tests/x.py`` row is the file's own node.
+    """
     if not rerunnable or not rows:
         return []
-    nodes, _first = _failed_tests(rows, MAX_REPORTED_FAILURES + 1)
-    if len(nodes) > MAX_REPORTED_FAILURES:
+    nodes, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
+    if len(nodes) > MAX_RERUN_NODES:
+        return []
+    if len(nodes) > MAX_REPORTED_FAILURES and _red_totals(rows) != len(nodes):
         return []
     selected = set(selection.tests)
     if not all(
@@ -1397,7 +1436,7 @@ def run_neighbour_tests(
     evidence-free run raises ``WorkspaceError("neighbour_tests_failed:" + json)``
     naming the selected and failed tests, so the card stays in review.
     NF-2026-02070: a red run whose failed node ids parse (at most
-    ``MAX_REPORTED_FAILURES``) re-runs only those nodes once, serially; an
+    ``MAX_RERUN_NODES``, NF-2026-01037) re-runs only those nodes once, serially; an
     all-green rerun is recorded as ``neighbour_flaky_rerun`` and does not refuse.
     NF-2026-02101: nodes still red after that rerun run once more on
     a full checkout of canonical HEAD as it is now (``base_workspace``, default
@@ -1521,7 +1560,7 @@ def _base_red(
         return None, f"base_unavailable:{type(exc).__name__}:{exc}"
     if not verdict:
         return None, f"base_not_a_test_verdict:{error or 'no_rows'}"
-    failed, _first = _failed_tests(rows, MAX_REPORTED_FAILURES + 1)
+    failed, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
     green = [node for node in nodes if node not in failed] if _red(rows) else list(nodes)
     if green:
         return None, "base_green:" + ",".join(green)

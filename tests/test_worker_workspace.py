@@ -92,13 +92,19 @@ def _host_prefix_lstat_permitted() -> bool:
     run_validations walks the ancestors of the approved pythonpath site, which
     lstats ``sys.prefix``. An AppContainer token cannot, so those cases fail
     with PermissionError regardless of the code under test (NF-2026-01067).
-    Only PermissionError answers "not permitted"; anything else propagates.
+    Only PermissionError answers "not permitted", including the AppContainer
+    sitecustomize's FileNotFoundError chained from one (NF-2026-01037);
+    anything else propagates.
     """
 
     try:
         os.lstat(Path(sys.prefix))
     except PermissionError:
         return False
+    except FileNotFoundError as exc:
+        if isinstance(exc.__cause__, PermissionError):
+            return False
+        raise
     return True
 
 
