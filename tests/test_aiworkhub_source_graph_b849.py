@@ -3545,6 +3545,8 @@ def test_multicore_extraction_bounded_workers_and_ordered_single_writer_merge(
             return [computed[item[2]] for item in items]
 
     monkeypatch.setenv(sg.SOURCE_GRAPH_EXTRACT_WORKERS_ENV, "4")
+    # Pin the core-derived ceiling: a 4-core CI runner caps the override at 3.
+    monkeypatch.setattr(sg, "_source_graph_extract_worker_ceiling", lambda: 4)
     monkeypatch.setattr(sg.concurrent.futures, "ProcessPoolExecutor", _ScrambledCompletionPool)
 
     write_order = []
