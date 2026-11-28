@@ -105,6 +105,7 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "kilo_auth",
     "launch_admission",
     "launch_gates_open",
+    "launch_release_failures",
     "nullcontext",
     "os",
     "preparation_stall_seconds",
@@ -115,6 +116,7 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "recheck_reviewer_target",
     "relaunch_input_paths",
     "reviewer_prewarm_capacity",
+    "reviewer_prewarm_refusal",
     "runtime_adapters",
     "sandbox_argv",
     "spawn_with_stdin_payload",
@@ -144,8 +146,10 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
 LAUNCH_ISOLATED_LOCAL_SEAM_NAMES: tuple[str, ...] = (
     "_appcontainer_supervisor_identity",
     "finalize_superseded_reviewer",
+    "launch_release_failures",
     "recheck_reviewer_target",
     "relaunch_input_paths",
+    "reviewer_prewarm_refusal",
     "spawn_with_stdin_payload",
     "superseded_reviewer_result",
 )
