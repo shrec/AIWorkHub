@@ -23,6 +23,12 @@ _NODEIDS_MAX = 10
 _NODEIDS_CAPPED = 3
 _COMMAND_MAX_BYTES = 512
 _NODEID_MAX_BYTES = 256
+_DIRTY_PATHS_MAX = 20
+_DIRTY_PATH_MAX_BYTES = 256
+DIRTY_AT_SEED_HINT = (
+    "These canonical files held uncommitted owner edits when the workspace was seeded"
+    " and may cause the failure; check them before changing your own code."
+)
 _LOG_MANIFEST_PARTS = (
     ".aiworkhub", "runtime", "process_logs", "processes", "attempt-artifacts",
 )
@@ -117,6 +123,13 @@ def _bound(packet: dict[str, Any], tails: list[str]) -> dict[str, Any]:
     if _packet_bytes(packet) > MAX_PACKET_BYTES:
         for entry in failing:
             entry["failing_nodeids"] = entry["failing_nodeids"][:_NODEIDS_CAPPED]
+    dirty = packet.get("dirty_at_seed")
+    if isinstance(dirty, dict):
+        # The count and the hint survive; only listed paths are dropped.
+        # Dirty paths go before any failing tail is cleared.
+        while dirty["paths"] and _packet_bytes(packet) > MAX_PACKET_BYTES:
+            dirty["paths"].pop()
+            dirty["truncated"] = True
     if _packet_bytes(packet) > MAX_PACKET_BYTES:
         for entry in failing:
             entry["tail"] = ""
@@ -126,6 +139,30 @@ def _bound(packet: dict[str, Any], tails: list[str]) -> dict[str, Any]:
         omitted += 1
         packet["failing_omitted"] = omitted
     return packet
+
+
+def _dirty_at_seed(evidence: dict[str, Any]) -> dict[str, Any] | None:
+    """Bounded ``workspace.dirty_at_seed`` summary, or ``None`` when empty or absent."""
+    workspace = evidence.get("workspace")
+    raw = workspace.get("dirty_at_seed") if isinstance(workspace, dict) else None
+    if not isinstance(raw, list):
+        return None
+    paths = sorted({item for item in raw if isinstance(item, str) and item})
+    if not paths:
+        return None
+    listed: list[str] = []
+    shortened = False
+    for path in paths[:_DIRTY_PATHS_MAX]:
+        bounded = _first_bytes(path, _DIRTY_PATH_MAX_BYTES)
+        shortened = shortened or bounded != path
+        # Two long paths sharing a prefix shorten to one entry, listed once.
+        if bounded not in listed:
+            listed.append(bounded)
+    return {
+        "paths": listed,
+        "count": len(paths),
+        "truncated": len(paths) > _DIRTY_PATHS_MAX or shortened,
+    }
 
 
 def auto_rework_receipt(repo_root: str | Path, task_id: str, request_id: str) -> dict[str, Any] | None:
@@ -226,4 +263,10 @@ def packet_from_evidence(
         packet["auto_rework_state"] = str(auto_rework_receipt.get("state"))[:64]
         needfix_id = auto_rework_receipt.get("needfix_id")
         packet["needfix_id"] = str(needfix_id)[:64] if needfix_id else None
+    # NF-2026-01042: canonical files that held the owner's uncommitted edits
+    # when the workspace was seeded may be what fails; say so.
+    dirty = _dirty_at_seed(evidence)
+    if dirty is not None:
+        packet["dirty_at_seed"] = dirty
+        packet["dirty_at_seed_hint"] = DIRTY_AT_SEED_HINT
     return _bound(packet, tails)
