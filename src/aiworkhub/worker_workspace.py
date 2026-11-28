@@ -9432,6 +9432,7 @@ _PR_SET_PDEATHSIG = 1
 # libseccomp symbol-presence guess.
 _SECCOMP_NOTIFY_MIN_API = 5
 _SECCOMP_NOTIFY_RUNTIME_SUPPORTED: bool | None = None
+_SECCOMP_NOTIFY_RUNTIME_REASON: str | None = None  # NF-2026-01031: why the probe failed
 
 
 def _openat2_beneath(dir_fd: int, relative: str, flags: int) -> int:
@@ -11367,12 +11368,12 @@ def _seccomp_notify_runtime_supported() -> bool:
     and descriptor handoff as the real broker, but run only ``/bin/true`` so
     the probe cannot mutate the repository or weaken confinement.
     """
-    global _SECCOMP_NOTIFY_RUNTIME_SUPPORTED
+    global _SECCOMP_NOTIFY_RUNTIME_SUPPORTED, _SECCOMP_NOTIFY_RUNTIME_REASON
 
     if _SECCOMP_NOTIFY_RUNTIME_SUPPORTED is not None:
         return _SECCOMP_NOTIFY_RUNTIME_SUPPORTED
     if not _platform_io.is_linux():
-        _SECCOMP_NOTIFY_RUNTIME_SUPPORTED = False
+        _SECCOMP_NOTIFY_RUNTIME_SUPPORTED, _SECCOMP_NOTIFY_RUNTIME_REASON = False, "not_linux"
         return False
 
     import socket
@@ -11402,25 +11403,25 @@ def _seccomp_notify_runtime_supported() -> bool:
             stderr=subprocess.DEVNULL,
         )
         child_sock.close()
-        listener_fd, _error = _metadata_broker_handshake_receive(
+        listener_fd, handshake_error = _metadata_broker_handshake_receive(
             parent_sock,
             time.monotonic() + _METADATA_BROKER_HANDSHAKE_SECONDS,
         )
         if listener_fd < 0:
             _kill_validator_group(process.pid)
             process.wait(timeout=5)
-            _SECCOMP_NOTIFY_RUNTIME_SUPPORTED = False
+            _SECCOMP_NOTIFY_RUNTIME_SUPPORTED, _SECCOMP_NOTIFY_RUNTIME_REASON = False, handshake_error or "listener_transfer_failed"
             return False
-        _SECCOMP_NOTIFY_RUNTIME_SUPPORTED = process.wait(timeout=5) == 0
-        return _SECCOMP_NOTIFY_RUNTIME_SUPPORTED
-    except (OSError, subprocess.SubprocessError):
+        _SECCOMP_NOTIFY_RUNTIME_REASON = f"probe_exit:{(probe_rc := process.wait(timeout=5))}"
+        return (_SECCOMP_NOTIFY_RUNTIME_SUPPORTED := probe_rc == 0)
+    except (OSError, subprocess.SubprocessError) as exc:
         if process is not None and process.poll() is None:
             _kill_validator_group(process.pid)
             try:
                 process.wait(timeout=5)
             except subprocess.SubprocessError:
                 pass
-        _SECCOMP_NOTIFY_RUNTIME_SUPPORTED = False
+        _SECCOMP_NOTIFY_RUNTIME_SUPPORTED, _SECCOMP_NOTIFY_RUNTIME_REASON = False, f"probe_error:{type(exc).__name__}"
         return False
     finally:
         parent_sock.close()
@@ -13203,7 +13204,7 @@ def run_validations(
         )
         if batch_short_tmp is not None:
             tmp_env_value = str(batch_short_tmp)
-        from . import toolchain_authority as _ta, validation_runner
+        from . import metadata_broker_status, toolchain_authority as _ta, validation_runner
         version_probes = _ta.ExecutableProbeCache()  # one --version probe per path per run
         for index, command in enumerate(rows):
             if results and results[-1].get("timed_out") is True:  # NF-2026-02096: never
@@ -13557,6 +13558,7 @@ def run_validations(
                 "interpreter_authority": interpreter_authority,
                 "toolchain_authority_receipt": tool_receipt,
             }
+            metadata_broker_status.annotate_landlock_record(base_record, selected_backend)  # NF-2026-01031
             started = time.monotonic()
             broker_read_fd: int | None = None
             broker_write_fd: int | None = None

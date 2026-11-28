@@ -657,6 +657,7 @@ def _commit_validation_worker_package(repo: Path) -> None:
         "sqlite_readonly.py",  # opencode_auth opens its credential store through this sibling
         "runtime_temp.py",
         "validation_skip_audit.py",  # run_validations' env-skip audit (NF-2026-02307)
+        "metadata_broker_status.py",  # run_validations' metadata_broker label (NF-2026-01031)
         "validation_compiler_cache.py",  # run_validations' compiler cache (NF-2026-02097)
         "windows_file_structures.py",
         "toolchain_authority.py",
@@ -7141,6 +7142,13 @@ def test_run_validations_world_writable_venv_python_fails_closed(
 def test_run_validations_nested_git_sparse_checkout_under_scratch_denies_canonical(
     tmp_path: Path,
 ) -> None:
+    from aiworkhub.metadata_broker_status import unbrokered_chmod_reason
+
+    unbrokered = unbrokered_chmod_reason()
+    if unbrokered is not None:
+        # NF-2026-01031: no broker can mediate git's config.lock chmod here, so
+        # the chmod family keeps its EPERM deny list.
+        pytest.skip(f"no metadata broker can mediate chmod: {unbrokered}")
     repo = tmp_path / "fake_repo"
     repo.mkdir()
     secret = repo / "canonical-secret.txt"
@@ -8633,6 +8641,13 @@ def test_run_validations_nested_git_sparse_checkout_noop_metadata_integration(
     run executes no mutating metadata syscall on that inode, and any real
     mutation attempt on a hardlinked inode still fails closed with
     ``metadata_broker_hardlink_forbidden``."""
+    from aiworkhub.metadata_broker_status import unbrokered_chmod_reason
+
+    unbrokered = unbrokered_chmod_reason()
+    if unbrokered is not None:
+        # NF-2026-01031: no broker can mediate git's config.lock chmod here, so
+        # the chmod family keeps its EPERM deny list.
+        pytest.skip(f"no metadata broker can mediate chmod: {unbrokered}")
     repo = tmp_path / "fake_repo"
     repo.mkdir()
     base = tmp_path / "worktrees" / "nf448-nested-git"

@@ -671,6 +671,13 @@ def test_real_landlock_validation_runs_multiprocessing_pool(
 ) -> None:
     if worker_workspace.landlock_abi_version() < 1:
         pytest.skip("host kernel lacks landlock")
+    from aiworkhub.metadata_broker_status import unbrokered_chmod_reason
+
+    unbrokered = unbrokered_chmod_reason()
+    if unbrokered is not None:
+        # NF-2026-01031: no broker can mediate the forkserver listener's chmod
+        # here, so the chmod family keeps its EPERM deny list.
+        pytest.skip(f"no metadata broker can mediate chmod: {unbrokered}")
     if validation_runner.landlock_semlock_dev_shm_root() is None:
         pytest.skip("host has no real /dev/shm directory")
     if validation_runner.probe_multiprocessing_semlock()["supported"] is not True:
