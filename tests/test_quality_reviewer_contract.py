@@ -2256,11 +2256,13 @@ def test_quality_review_read_only_input_paths_are_strict_path_declarations(
     assert worker_workspace.quality_review_read_only_input_paths(
         repo, read_first=["docs/*.md"], immutable_input_paths=[]
     ) == ["docs/contract.md", "docs/path with spaces.md"]
+    assert worker_workspace.quality_review_read_only_input_paths(
+        repo, read_first=["missing.md"], immutable_input_paths=[]
+    ) == []
 
     for invalid in (
         "/absolute",
         "../outside",
-        "missing.md",
     ):
         with pytest.raises(worker_workspace.WorkspaceError):
             worker_workspace.quality_review_read_only_input_paths(
@@ -2332,8 +2334,11 @@ def test_candidate_authority_does_not_excuse_invalid_canonical_declarations(
     (repo / "README.md").write_text("readme\n", encoding="utf-8")
     link = repo / "link.md"
     make_symlink("README.md", link)
+    assert worker_workspace.quality_review_read_only_input_paths(
+        repo, read_first=["missing.md"], candidate_changed_paths=["src/new_feature.py"]
+    ) == []
 
-    for declaration in ("missing.md", "../outside.md", str(outside), "link.md"):
+    for declaration in ("../outside.md", str(outside), "link.md"):
         with pytest.raises(worker_workspace.WorkspaceError):
             worker_workspace.quality_review_read_only_input_paths(
                 repo,

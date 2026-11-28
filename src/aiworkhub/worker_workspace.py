@@ -6095,14 +6095,11 @@ def quality_review_read_only_input_paths(
 
     Narrative immutable inputs are intentionally not accepted here. File
     materialization authority comes from explicit path fields, so prose can
-    never become a filesystem declaration. Exact authenticated candidate paths
-    absent from canonical root are materialized by the sealed candidate overlay.
+    never become a filesystem declaration. A literal path absent from canonical
+    root is skipped (stale read_first, or provided by the candidate overlay).
     """
 
     repo = repo.resolve()
-    candidates = {
-        _relative_repo_path(value) for value in candidate_changed_paths
-    }
     canonical_declarations: list[str] = []
     for declaration in [*(_READ_FIRST_RANGE.sub("", str(v)) for v in read_first), *immutable_input_paths]:
         raw = str(declaration)
@@ -6111,11 +6108,8 @@ def quality_review_read_only_input_paths(
             _require_beneath(repo, declared)
             raw = declared.relative_to(repo).as_posix()
         normalized = _relative_repo_path(raw)
-        canonical_source = repo / normalized
-        if (
-            normalized in candidates
-            and not canonical_source.exists()
-            and not canonical_source.is_symlink()
+        if not any(ch in normalized for ch in "*?[") and not os.path.lexists(
+            _require_beneath(repo, repo / normalized, root_resolved=True)
         ):
             continue
         canonical_declarations.append(raw)
