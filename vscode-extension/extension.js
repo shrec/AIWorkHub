@@ -14875,6 +14875,100 @@ function bindCodingFoundationDashboard(doc) {
   return { elements: elements, apply: apply, open: openFoundationDialog };
 }
 
+// The header status-tiles collapse flag lives in the webview's own state. VS
+// Code allows a single acquireVsCodeApi() per webview and media/app.js makes
+// that call; this inline script runs first, so it acquires the handle once and
+// gives app.js the same handle. app.js's persistState replaces the whole state
+// object, so the shared setState carries the flag app.js does not know about.
+// Returns null where no webview API exists, which keeps the toggle working
+// without persistence.
+function headerInsightsStateStore(scope) {
+  const host = scope || (typeof globalThis !== "undefined" ? globalThis : null);
+  if (!host || typeof host.acquireVsCodeApi !== "function") return null;
+  const api = host.acquireVsCodeApi();
+  const key = "headerInsightsCollapsed";
+  const asObject = function asObject(value) {
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  };
+  const withFlag = function withFlag(next, flag) {
+    const out = Object.assign({}, asObject(next));
+    if (flag) out[key] = true;
+    else delete out[key];
+    return out;
+  };
+  const isCollapsed = function isCollapsed() {
+    return asObject(api.getState())[key] === true;
+  };
+  const shared = Object.freeze({
+    postMessage: function postMessage(message) {
+      return api.postMessage(message);
+    },
+    getState: function getState() {
+      return api.getState();
+    },
+    setState: function setState(next) {
+      return api.setState(withFlag(next, isCollapsed()));
+    },
+  });
+  host.acquireVsCodeApi = function acquireSharedVsCodeApi() {
+    return shared;
+  };
+  return {
+    getCollapsed: isCollapsed,
+    setCollapsed: function setCollapsed(flag) {
+      api.setState(withFlag(api.getState(), flag === true));
+    },
+  };
+}
+
+// Visibility only: the tiles stay in the DOM and keep receiving updates. The
+// inline display style is set too because the grid's own display rule would
+// otherwise override the hidden attribute.
+function applyHeaderInsightsCollapsed(section, button, collapsed) {
+  const isCollapsed = collapsed === true;
+  if (section) {
+    section.hidden = isCollapsed;
+    if (section.style) section.style.display = isCollapsed ? "none" : "";
+  }
+  if (button) {
+    button.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+    button.textContent = isCollapsed ? "Show status" : "Hide status";
+  }
+  return isCollapsed;
+}
+
+function bindHeaderInsightsToggle(doc, store) {
+  const root = doc || (typeof document !== "undefined" ? document : null);
+  if (!root || typeof root.getElementById !== "function") return null;
+  const section = root.getElementById("header-insights");
+  const button = root.getElementById("header-insights-toggle");
+  if (!section || !button || typeof button.addEventListener !== "function") return null;
+  let collapsed = applyHeaderInsightsCollapsed(section, button, store ? store.getCollapsed() : false);
+  const reapply = function reapplyHeaderInsightsCollapsed() {
+    collapsed = applyHeaderInsightsCollapsed(section, button, collapsed);
+    return collapsed;
+  };
+  const toggle = function toggleHeaderInsights() {
+    collapsed = applyHeaderInsightsCollapsed(section, button, !collapsed);
+    if (store) store.setCollapsed(collapsed);
+    return collapsed;
+  };
+  button.addEventListener("click", toggle);
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("message", function onHeaderInsightsSnapshot(event) {
+      const message = event && event.data ? event.data : {};
+      if (message.type === "snapshot" || message.type === "snapshotSummary") reapply();
+    });
+  }
+  return {
+    toggle: toggle,
+    reapply: reapply,
+    isCollapsed: function isHeaderInsightsCollapsed() {
+      return collapsed;
+    },
+  };
+}
+
 function codingFoundationHeaderMarkup() {
   // NF-2026-00675. These start PENDING, not "No sample". The default snapshot
   // is snapshot_mode "summary" and names development_rules, skills and
@@ -14971,6 +15065,10 @@ function codingFoundationDashboardSource() {
     renderCodingFoundationCards.toString(),
     bindCodingFoundationDashboard.toString(),
     "bindCodingFoundationDashboard();",
+    headerInsightsStateStore.toString(),
+    applyHeaderInsightsCollapsed.toString(),
+    bindHeaderInsightsToggle.toString(),
+    "bindHeaderInsightsToggle(document, headerInsightsStateStore());",
   ].join("\n");
 }
 
@@ -15054,10 +15152,11 @@ function getHtmlForWebview(webview, extensionUri) {
         <option value="60000">60s</option>
       </select>
       <button class="primary-button" id="refresh-button" type="button">Refresh</button>
+      <button class="primary-button" id="header-insights-toggle" type="button" aria-controls="header-insights" aria-expanded="true">Hide status</button>
       </div>
     </div>
 
-    <div class="header-insights" aria-label="Repository storage and AI infrastructure status">
+    <div class="header-insights" id="header-insights" aria-label="Repository storage and AI infrastructure status">
       <button class="header-insight-card header-storage" id="header-storage" type="button" title="Open detailed storage metrics">
         <span class="header-storage-label">Storage</span>
         <strong id="header-storage-managed">Calculating</strong>
@@ -16346,6 +16445,9 @@ module.exports = {
     codingFoundationRecipesWindow,
     renderCodingFoundationCards,
     bindCodingFoundationDashboard,
+    headerInsightsStateStore,
+    applyHeaderInsightsCollapsed,
+    bindHeaderInsightsToggle,
     codingFoundationHeaderMarkup,
     codingFoundationDashboardSource,
     getHtmlForWebview,
