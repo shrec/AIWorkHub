@@ -694,10 +694,17 @@ def test_a_resume_record_nested_past_jsons_depth_is_unusable_and_the_cut_still_r
 
     assert code == 0, summary["reason"]
     assert _targets(runner) == (["tests"], ["tests"])
-    unusable = "resume_skipped:record_unreadable:invalid_json"
-    assert summary["test_selection"]["fallback_reason"] == (
-        f"{NORMAL};host_tests_{unusable};wsl_tests_{unusable}"
-    )
+    # Python <= 3.13 overflows the json decoder (invalid_json); 3.14 decodes the
+    # nested list and rejects its shape (record_schema_mismatch). Either way the
+    # record is unusable and the cut runs the full suite.
+    reasons = {
+        f"{NORMAL};host_tests_{why};wsl_tests_{why}"
+        for why in (
+            "resume_skipped:record_unreadable:invalid_json",
+            "resume_skipped:record_schema_mismatch",
+        )
+    }
+    assert summary["test_selection"]["fallback_reason"] in reasons
 
 
 @pytest.mark.parametrize("record_stays", [False, True], ids=["record_removed", "record_stays"])
