@@ -4,6 +4,22 @@ All notable changes to AIWorkHub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has
 noted by package/extension version and release tag.
 
+## [0.13.19] - 2026-11-29
+
+### Added
+
+- Dashboard: a header button next to Refresh collapses and expands the status tiles, and the collapsed Manager Chat "Expand" control stays reachable below 900px.
+
+### Fixed
+
+- Accept retry reuses passing validation rows whose input digest is unchanged and reruns only failed or changed ones (NF-2026-01043).
+- The automatic `validation_environment` replay key includes the canonical base, so a new base earns a new replay (NF-2026-01040).
+- `validation_failed_packet` names the owner's uncommitted canonical files seeded into the worker (`dirty_at_seed`) (NF-2026-01042); accept refuses a `dirty_at_seed` path before running validation, and a seed the owner committed unchanged is promotable (NF-2026-01038).
+- An empty-findings reviewer report with no candidate-bound inspection evidence leaves its lens blind, not verified (NF-2026-01039).
+- Source Graph file mode never answers `not_found` for an existing file added after the index was built (NF-2026-01041).
+- AppContainer grants on shared ancestors survive a concurrent launch's teardown, so git `getcwd` never fails in a parallel validation (NF-2026-01044); git-spawning test fixtures skip where native git cannot start (NF-2026-01046); process-spawning tests keep their cwd under the 258-character lane limit (NF-2026-01051); the vscode_lm bridge diagnostic test writes its node harness under `tmp_path` (NF-2026-01048).
+- Neighbour-test reruns: a red set over the 20-node report cap still reruns and is compared on base, the failure digest carries node ids past its message cap, and a parametrize id with braces or a tilde no longer refuses the whole rerun.
+
 ## [0.13.18] - 2026-11-28
 
 ### Fixed

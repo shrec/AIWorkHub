@@ -177,12 +177,12 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.18
+## What's new in 0.13.19
 
-- Linux: when chmod has no metadata broker (for example WSL, whose init already holds the seccomp listener), Landlock validation names the reason, and the real broker tests skip there instead of failing.
-- Reviewer preparation no longer fails forever on a stale `read_first` path that exists neither in the repository nor in the candidate.
-- A large single-file candidate gets a bounded diff-aware reviewer packet instead of `quality_review_packet_too_large`.
-- Source Graph keeps one durable cross-process writer per repository; `needfix_convert` never adopts an unrelated card for a reused NeedFix id.
+- Dashboard: a header button collapses and expands the status tiles; the collapsed Manager Chat "Expand" control stays reachable on narrow windows.
+- Accept retry reuses passing validation rows whose inputs did not change and reruns only the failed or changed ones; a new canonical base earns a new automatic validation replay.
+- Uncommitted owner files seeded into a worker are named in the failure packet and refused before validation; an empty reviewer report without inspection evidence no longer counts as verified.
+- Source Graph file mode finds files added after the index was built; parallel AppContainer validation no longer loses git `getcwd`.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

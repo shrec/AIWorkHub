@@ -94,12 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.18
+## What's new in 0.13.19
 
-- Linux: when chmod has no metadata broker (for example WSL, whose init already holds the seccomp listener), Landlock validation names the reason, and the real broker tests skip there instead of failing.
-- Reviewer preparation no longer fails forever on a stale `read_first` path that exists neither in the repository nor in the candidate.
-- A large single-file candidate gets a bounded diff-aware reviewer packet instead of `quality_review_packet_too_large`.
-- Source Graph keeps one durable cross-process writer per repository; `needfix_convert` never adopts an unrelated card for a reused NeedFix id.
+- Dashboard: a header button collapses and expands the status tiles; the collapsed Manager Chat "Expand" control stays reachable on narrow windows.
+- Accept retry reuses passing validation rows whose inputs did not change and reruns only the failed or changed ones; a new canonical base earns a new automatic validation replay.
+- Uncommitted owner files seeded into a worker are named in the failure packet and refused before validation; an empty reviewer report without inspection evidence no longer counts as verified.
+- Source Graph file mode finds files added after the index was built; parallel AppContainer validation no longer loses git `getcwd`.
 
 ## Get started
 

@@ -1,5 +1,15 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.19 — 2026-11-29
+
+### Added
+
+- Dashboard: a header button next to Refresh collapses and expands the status tiles; the collapsed Manager Chat "Expand" control stays reachable below 900px.
+
+### Fixed
+
+- Bundles runtime 0.13.19: accept retry reuses unchanged passing validation rows; a new canonical base earns a new automatic validation replay; uncommitted owner files seeded into a worker are named and refused before validation; an empty reviewer report without inspection evidence no longer counts as verified; Source Graph file mode finds files added after indexing; parallel AppContainer validation no longer loses git `getcwd`.
+
 ## 0.13.18 — 2026-11-28
 
 ### Fixed
