@@ -19,6 +19,7 @@ import errno
 import functools
 import multiprocessing.connection
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -659,9 +660,8 @@ def native_git_cwd_blocked_by(stderr: str) -> bool:
     return NATIVE_GIT_CWD_BLOCKED_MARKER in (stderr or "").casefold()
 
 
-@pytest.fixture(scope="session")
-def native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
-    """Run ``git rev-parse --git-dir`` ONCE in a fresh short-named basetemp dir.
+def probe_native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
+    """Run ``git rev-parse --git-dir`` in a fresh short-named basetemp dir.
 
     Blocked only when stderr carries the measured cwd error.  Every other
     outcome -- git missing, a launch error, a timeout, "not a git repository"
@@ -692,10 +692,131 @@ def native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
     return native_git_cwd_blocked_by(result.stderr)
 
 
+_NATIVE_GIT_CWD_BLOCKED_KEY = pytest.StashKey[bool]()
+
+
+def _session_native_git_cwd_blocked(
+    config: pytest.Config, tmp_path_factory: pytest.TempPathFactory | None
+) -> bool:
+    """The probe result, computed at most once per session (config.stash)."""
+
+    cached = config.stash.get(_NATIVE_GIT_CWD_BLOCKED_KEY, None)
+    if cached is not None:
+        return cached
+    if tmp_path_factory is None:
+        # No temp factory to probe in: fail open, never cache an unknown.
+        return False
+    blocked = probe_native_git_cwd_blocked(tmp_path_factory)
+    config.stash[_NATIVE_GIT_CWD_BLOCKED_KEY] = blocked
+    return blocked
+
+
+@pytest.fixture(scope="session")
+def native_git_cwd_blocked(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> bool:
+    """Run ``git rev-parse --git-dir`` ONCE per session; see the probe."""
+
+    return _session_native_git_cwd_blocked(request.config, tmp_path_factory)
+
+
 @pytest.fixture
 def native_git_cwd_or_skip(native_git_cwd_blocked: bool) -> None:
     if native_git_cwd_blocked:
         pytest.skip(NATIVE_GIT_CWD_SKIP_REASON)
+
+
+def _is_git_argv0(cmd: object) -> bool:
+    if isinstance(cmd, (str, bytes, os.PathLike)):
+        first: object = cmd
+    else:
+        try:
+            first = next(iter(cmd))  # type: ignore[call-overload]
+        except (TypeError, StopIteration):
+            return False
+    try:
+        name = os.fsdecode(first)  # type: ignore[arg-type]
+    except TypeError:
+        return False
+    if isinstance(cmd, (str, bytes)):
+        # A command-line string: argv[0] is its first token, not the whole line.
+        try:
+            parts = shlex.split(name, posix=os.name != "nt")
+        except ValueError:
+            return False
+        name = parts[0].strip("\"") if parts else ""
+    base = name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return base in ("git", "git.exe")
+
+
+def _text_of(value: object) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else ""
+
+
+def _is_git_called_process_error(exc: BaseException) -> bool:
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return False
+    if _is_git_argv0(exc.cmd):
+        return True
+    return native_git_cwd_blocked_by(_text_of(exc.stderr)) or native_git_cwd_blocked_by(
+        _text_of(exc.output)
+    )
+
+
+def _git_called_process_error_in_chain(exc: BaseException | None) -> bool:
+    seen: set[int] = set()
+    pending: list[BaseException] = [exc] if exc is not None else []
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if _is_git_called_process_error(current):
+            return True
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return False
+
+
+def is_lane_git_failure(exc: BaseException, blocked: bool) -> bool:
+    """NF-2026-01046: a failure that is the lane's native-git cwd block.
+
+    True only when the probe says blocked AND ``exc`` or any exception in its
+    __cause__/__context__ chain is a CalledProcessError whose argv[0] is git
+    or whose stderr/output carries NATIVE_GIT_CWD_BLOCKED_MARKER.
+    """
+
+    return bool(blocked) and _git_called_process_error_in_chain(exc)
+
+
+# NF-2026-01046: a distinct name, or this would rebind (and silently drop) the
+# symlink-denial makereport wrapper above; ``specname`` keeps the hook.
+@pytest.hookimpl(hookwrapper=True, specname="pytest_runtest_makereport")
+def pytest_lane_git_failure_makereport(item: pytest.Item, call: pytest.CallInfo):
+    outcome = yield
+    report = outcome.get_result()
+    if report.when not in ("setup", "call") or not report.failed:
+        return
+    if call.excinfo is None:
+        return
+    exc = call.excinfo.value
+    # Shape first: a host run with no git CalledProcessError never probes.
+    if not _git_called_process_error_in_chain(exc):
+        return
+    factory = getattr(item.config, "_tmp_path_factory", None)
+    blocked = _session_native_git_cwd_blocked(item.config, factory)
+    if not is_lane_git_failure(exc, blocked):
+        return
+    _path, lineno, _name = item.location
+    report.outcome = "skipped"
+    report.longrepr = (
+        str(item.path),
+        (lineno or 0) + 1,
+        "Skipped: " + NATIVE_GIT_CWD_SKIP_REASON,
+    )
 
 
 def pytest_terminal_summary(terminalreporter, config: pytest.Config) -> None:
