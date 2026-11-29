@@ -7,7 +7,6 @@ import threading
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -48,7 +47,7 @@ def test_atomic_json_skips_redundant_chmod_in_restricted_sandbox(
         assert target.stat().st_mode & 0o777 == 0o600
 
 
-def test_vscode_lm_tool_input_invalid_has_bounded_diagnostics() -> None:
+def test_vscode_lm_tool_input_invalid_has_bounded_diagnostics(tmp_path: Path) -> None:
     source = (
         Path(__file__).resolve().parents[1] / "vscode-extension" / "extension.js"
     ).read_text(encoding="utf-8")
@@ -95,15 +94,16 @@ const result = buildToolInputInvalidDiagnostic(
 );
 process.stdout.write(JSON.stringify(result));
 """
-    with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as stream:
-        stream.write(harness)
-        harness_path = Path(stream.name)
-    try:
-        completed = subprocess.run(
-            [node, str(harness_path)], check=True, capture_output=True, text=True, timeout=10,
-        )
-    finally:
-        harness_path.unlink(missing_ok=True)
+    harness_path = tmp_path / "harness.js"
+    harness_path.write_text(harness, encoding="utf-8")
+    # --preserve-symlinks-main skips node's realpath walk of the main script,
+    # which lstat()s every ancestor up to the drive root; restricted sandboxes
+    # deny that (EPERM on 'D:\') even though the harness file itself is readable.
+    completed = subprocess.run(
+        [node, "--preserve-symlinks-main", str(harness_path)],
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr[-2000:]
     diagnostic = json.loads(completed.stdout)
     assert diagnostic["tool_name"] == "aiworkhub_worker_source_graph_query"
     assert diagnostic["parser_error"] == "schema mismatch"
