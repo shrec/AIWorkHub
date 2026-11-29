@@ -6384,6 +6384,19 @@ def _source_graph_query_with_deadline(
     }
 
 
+def audit_target_sha256(target: str | None) -> str:
+    """Audit digest of a Source Graph ``target`` path, or ``""`` when absent.
+
+    The single normalization (strip, ``\\`` -> ``/``, UTF-8) both the
+    source_graph audit payload and ``reviewer_hub_inspection`` use to bind a
+    measured read to a sealed candidate changed path.
+    """
+
+    if not isinstance(target, str) or not target.strip():
+        return ""
+    return hashlib.sha256(target.strip().replace("\\", "/").encode("utf-8")).hexdigest()
+
+
 def source_graph_query(
     ctx: WorkerToolContext,
     *,
@@ -6459,6 +6472,7 @@ def source_graph_query(
     if bounded_query is None:
         return _violation(ctx, tool, "invalid_query")
     query_sha256 = hashlib.sha256(bounded_query.encode("utf-8")).hexdigest()
+    target_sha256 = audit_target_sha256(target)
     try:
         budget = max(MIN_BUDGET, min(int(budget), MAX_BUDGET))
     except (TypeError, ValueError):
@@ -6643,6 +6657,7 @@ def source_graph_query(
             payload={
                 "mode": mode,
                 "query_sha256": query_sha256,
+                "target_sha256": target_sha256,
                 "workflow_stage": effective_stage,
                 "workflow_stage_source": stage_source,
                 "latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
@@ -7176,6 +7191,7 @@ def source_graph_query(
     audit_payload: dict[str, Any] = {
         "mode": mode,
         "query_sha256": query_sha256,
+        "target_sha256": target_sha256,
         "workflow_stage": effective_stage,
         "workflow_stage_source": stage_source,
         "declared_workflow_stage": workflow_stage,

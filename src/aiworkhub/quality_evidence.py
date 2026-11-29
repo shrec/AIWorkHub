@@ -1475,6 +1475,79 @@ def reviewer_report_could_not_inspect(
     return False
 
 
+#: The report field a reviewer may use to name the candidate files it read, as
+#: ``[{"path": ..., "sha256": ...}]`` rows (NF-2026-01039).
+REVIEWER_INSPECTED_FILES_KEY = "inspected_files"
+#: Bound on the rows :func:`inspected_hashes_match_candidate` will consider.
+MAX_REVIEWER_INSPECTED_FILES = 4096
+
+
+def inspected_hashes_match_candidate(
+    report: Mapping[str, Any], changed_path_hashes: Mapping[str, Any] | None
+) -> bool:
+    """True when the report's ``inspected_files`` are bound to the candidate.
+
+    Every row must name a sealed changed path with a content hash EQUAL to the
+    candidate's ``changed_path_hashes`` entry, and there must be at least one
+    row. A missing, malformed, oversized or mismatching list is no evidence.
+    """
+
+    if not isinstance(changed_path_hashes, Mapping) or not changed_path_hashes:
+        return False
+    rows = report.get(REVIEWER_INSPECTED_FILES_KEY)
+    if not isinstance(rows, list) or not rows or len(rows) > MAX_REVIEWER_INSPECTED_FILES:
+        return False
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return False
+        path = row.get("path")
+        digest = row.get("sha256")
+        if not isinstance(path, str) or not isinstance(digest, str) or not digest:
+            return False
+        expected = changed_path_hashes.get(path)
+        if not isinstance(expected, str) or expected != digest:
+            return False
+    return True
+
+
+def empty_findings_report_unbound(
+    report: Mapping[str, Any],
+    *,
+    candidate_reads_measured: bool = False,
+    changed_path_hashes: Mapping[str, Any] | None = None,
+) -> bool:
+    """An empty-findings report with no candidate-bound inspection evidence.
+
+    NF-2026-01039: a report saying only ``findings: []`` is bound to its target
+    by the receipt, but nothing in it proves the reviewer READ the candidate --
+    the measured case was one byte-identical empty report counted as verified
+    on two different cards. Such a report is blind unless
+    ``candidate_reads_measured`` -- the hub's own authenticated audit ledger
+    measured a successful candidate-overlay read of a sealed CHANGED path
+    (``reviewer_hub_inspection._changed_path_reads_measured``).
+
+    The report's ``inspected_files`` may only corroborate that read: the review
+    packet hands the reviewer the exact ``changed_path_hashes``, so copied
+    hashes prove nothing on their own. When the report does carry
+    ``inspected_files`` they must equal the sealed hashes
+    (:func:`inspected_hashes_match_candidate`); a contradicting list is blind.
+
+    A report with at least one finding (or no ``findings`` list at all) is not
+    judged here: it keeps :func:`reviewer_report_could_not_inspect`. No I/O.
+    """
+
+    if not isinstance(report, Mapping):
+        return False
+    findings = report.get("findings")
+    if not isinstance(findings, list) or findings:
+        return False
+    if candidate_reads_measured is not True:
+        return True
+    if REVIEWER_INSPECTED_FILES_KEY in report:
+        return not inspected_hashes_match_candidate(report, changed_path_hashes)
+    return False
+
+
 def blind_reviewer_lenses(
     reports: Iterable[Any],
     *,

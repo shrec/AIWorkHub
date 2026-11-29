@@ -16,11 +16,24 @@ unverifiable ledger is UNKNOWN, never blind -- the same rule a missing
 model writes in a report can set or clear it, and :func:`stamp_report` strips
 any model-supplied ``reviewer_request_id`` before the hub writes its own.
 
+NF-2026-01039: a sealed report with an EMPTY findings list is the exception to
+"unknown is never blind": it proves nothing was read, so it is blind unless the
+ledger measured a successful candidate-overlay read whose TARGET was one of the
+candidate's CHANGED paths (``payload.target_sha256`` equals
+``worker_ai_tools_mcp.audit_target_sha256(path)``; the query text is never
+matched and a row without ``target_sha256`` counts nothing).  The changed paths
+come only from the sealed
+review packet, and only when its digest -- recomputed from the bytes read --
+equals the receipt's ``packet_sha256``.  A report's ``inspected_files`` may only
+corroborate that read: the packet hands the reviewer those exact hashes, so on
+their own they prove nothing.
+
 Every function here is total: any failure answers "not measured".
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -47,23 +60,9 @@ def overlay_unreachable_from_verification(verification: Mapping[str, Any]) -> bo
 def _from_metadata(metadata: Mapping[str, Any], request_id: str) -> bool:
     """Measure one reviewer request from its sealed request metadata."""
 
-    from . import worker_ai_tools_mcp
-
-    worker_mcp = metadata.get("worker_mcp")
-    if not isinstance(worker_mcp, Mapping):
+    verification = _verification(metadata, request_id)
+    if verification is None:
         return False
-    ledger_path = worker_mcp.get("audit_ledger_path")
-    key_path = worker_mcp.get("audit_hmac_key_path")
-    if not ledger_path or not key_path:
-        return False
-    verification = worker_ai_tools_mcp.verify_audit_ledger(
-        Path(str(ledger_path)),
-        Path(str(key_path)),
-        task_id=str(metadata["task_id"]),
-        runner=str(metadata["runner"]),
-        topic=str(metadata["topic"]),
-        request_id=str(request_id or metadata.get("request_id") or "") or None,
-    )
     return overlay_unreachable_from_verification(verification)
 
 
@@ -79,6 +78,220 @@ def _metadata_path(events: Any) -> Any:
     return None
 
 
+def _event_list(events: Any) -> list[Any]:
+    """Events as a list: one mapping, or ANY iterable of events (once)."""
+
+    if isinstance(events, Mapping):
+        return [events]
+    if events is None or isinstance(events, (str, bytes)):
+        return []
+    try:
+        return list(events)
+    except TypeError:
+        return []
+
+
+def _sealed_receipt(events: Any) -> Mapping[str, Any] | None:
+    """The newest ``quality_review_receipt`` carrying a report, or ``None``."""
+
+    for event in reversed(_event_list(events)):
+        receipt = event.get("quality_review_receipt") if isinstance(event, Mapping) else None
+        if isinstance(receipt, Mapping) and isinstance(receipt.get("report"), Mapping):
+            return receipt
+    return None
+
+
+def _read_metadata(events: Any) -> Mapping[str, Any] | None:
+    """The reviewer request's sealed metadata, bounded; ``None`` when unreadable."""
+
+    from .request_metadata_limits import REQUEST_METADATA_MAX_BYTES
+
+    path = _metadata_path(_event_list(events))
+    if not path:
+        return None
+    target = Path(str(path))
+    if (
+        target.is_symlink()
+        or not target.is_file()
+        or target.stat().st_size > REQUEST_METADATA_MAX_BYTES
+    ):
+        return None
+    metadata = json.loads(target.read_text(encoding="utf-8"))
+    return metadata if isinstance(metadata, Mapping) else None
+
+
+def _verification(metadata: Mapping[str, Any], request_id: str) -> Mapping[str, Any] | None:
+    """``verify_audit_ledger`` over the request's own ledger, or ``None``."""
+
+    from . import worker_ai_tools_mcp
+
+    worker_mcp = metadata.get("worker_mcp")
+    if not isinstance(worker_mcp, Mapping):
+        return None
+    ledger_path = worker_mcp.get("audit_ledger_path")
+    key_path = worker_mcp.get("audit_hmac_key_path")
+    if not ledger_path or not key_path:
+        return None
+    verification = worker_ai_tools_mcp.verify_audit_ledger(
+        Path(str(ledger_path)),
+        Path(str(key_path)),
+        task_id=str(metadata["task_id"]),
+        runner=str(metadata["runner"]),
+        topic=str(metadata["topic"]),
+        request_id=str(request_id or metadata.get("request_id") or "") or None,
+    )
+    return verification if isinstance(verification, Mapping) else None
+
+
+#: Bound on the audit ledger bytes :func:`_changed_path_reads_measured` reads.
+MAX_REVIEWER_AUDIT_LEDGER_BYTES = 64 * 1024 * 1024
+
+
+def _path_sha256(path: str) -> str:
+    from . import worker_ai_tools_mcp as mcp
+
+    return mcp.audit_target_sha256(path)
+
+
+def _changed_path_reads_measured(
+    metadata: Mapping[str, Any] | None,
+    request_id: str,
+    verification: Mapping[str, Any] | None,
+    changed_paths: Iterable[str],
+) -> bool:
+    """The ledger MEASURED a successful candidate read of a CHANGED path.
+
+    Allowlist only: the ``verify_audit_ledger`` result must be ``ok is True``
+    (every line authenticated and well-formed) and must count at least one
+    ``candidate_overlay_read_successes``; any other result counts nothing.
+    A read is bound to the candidate ONLY by the row's ``target_sha256``
+    (``worker_ai_tools_mcp.audit_target_sha256`` of the call's ``target``)
+    equalling the digest of one of the sealed changed paths -- the query text
+    is never matched, so a query that merely spells a path proves nothing, and
+    a row without ``target_sha256`` (older ledgers) counts nothing.  Each
+    row is re-authenticated with the owner's HMAC (``_hmac_entry``) and must
+    meet the owner's candidate-read rule (``CANDIDATE_READ_MODES`` on the
+    candidate overlay or diff authority).
+    """
+
+    from . import worker_ai_tools_mcp as mcp
+
+    if not isinstance(verification, Mapping) or verification.get("ok") is not True:
+        return False
+    try:
+        if int(verification.get("candidate_overlay_read_successes") or 0) <= 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    wanted = {_path_sha256(path) for path in changed_paths if isinstance(path, str) and path}
+    wanted.discard("")
+    if not wanted or not isinstance(metadata, Mapping):
+        return False
+    worker_mcp = metadata.get("worker_mcp")
+    if not isinstance(worker_mcp, Mapping):
+        return False
+    ledger_raw = worker_mcp.get("audit_ledger_path")
+    key_raw = worker_mcp.get("audit_hmac_key_path")
+    if not ledger_raw or not key_raw:
+        return False
+    ledger_path = Path(str(ledger_raw))
+    if (
+        ledger_path.is_symlink()
+        or not ledger_path.is_file()
+        or ledger_path.stat().st_size > MAX_REVIEWER_AUDIT_LEDGER_BYTES
+    ):
+        return False
+    key = Path(str(key_raw)).read_bytes()
+    identity = (
+        str(metadata["task_id"]),
+        str(metadata["runner"]),
+        str(metadata["topic"]),
+    )
+    bound_request = str(request_id or metadata.get("request_id") or "") or None
+    read_authorities = {"candidate_overlay", mcp.SOURCE_GRAPH_DIFF_AUTHORITY_SOURCE}
+    for raw_line in ledger_path.read_bytes().splitlines():
+        try:
+            entry = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(entry, dict) or entry.get("schema_id") != mcp.AUDIT_ENTRY_SCHEMA_ID:
+            continue
+        digest = entry.pop("hmac_sha256", None)
+        if not isinstance(digest, str) or not hmac.compare_digest(
+            mcp._hmac_entry(entry, key), digest
+        ):
+            continue
+        if (
+            (str(entry.get("task_id")), str(entry.get("runner")), str(entry.get("topic")))
+            != identity
+            or (bound_request is not None and str(entry.get("request_id")) != bound_request)
+        ):
+            continue
+        payload = entry.get("payload")
+        if (
+            entry.get("tool") == "source_graph"
+            and entry.get("ok") is True
+            and not entry.get("violation")
+            and isinstance(payload, Mapping)
+            and payload.get("mode") in mcp.CANDIDATE_READ_MODES
+            and entry.get("authority_source") in read_authorities
+            and payload.get("target_sha256") in wanted
+        ):
+            return True
+    return False
+
+
+def _candidate_changed_path_hashes(
+    metadata: Mapping[str, Any] | None, receipt: Mapping[str, Any]
+) -> dict[str, str]:
+    """The sealed candidate ``changed_path_hashes`` from the reviewer's packet.
+
+    Read from ``quality_review.packet_path`` (``candidate.changed_paths`` rows
+    written by ``quality_reviewer.build_review_packet``).  Fail closed: the
+    receipt must carry ``packet_sha256``, the packet must carry its own, and
+    the digest RECOMPUTED from the bytes read (the owner's
+    ``quality_review._verify_packet_digest``, which never trusts the stored
+    field) must equal the receipt's.  Anything else is no evidence.
+    """
+
+    from . import quality_review, worker_ai_tools_mcp
+
+    try:
+        sealed = receipt.get("packet_sha256") if isinstance(receipt, Mapping) else None
+        if not isinstance(sealed, str) or not sealed:
+            return {}
+        binding = metadata.get("quality_review") if isinstance(metadata, Mapping) else None
+        raw = binding.get("packet_path") if isinstance(binding, Mapping) else None
+        if not raw:
+            return {}
+        path = Path(str(raw))
+        if (
+            path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_size > worker_ai_tools_mcp.MAX_QUALITY_REVIEW_PACKET_BYTES
+        ):
+            return {}
+        packet = json.loads(path.read_bytes().decode("utf-8"))
+        if not isinstance(packet, Mapping) or not packet.get("packet_sha256"):
+            return {}
+        recomputed = quality_review._verify_packet_digest(packet)
+        if not hmac.compare_digest(str(recomputed), sealed):
+            return {}
+        candidate = packet.get("candidate")
+        rows = candidate.get("changed_paths") if isinstance(candidate, Mapping) else None
+        hashes: dict[str, str] = {}
+        for row in rows if isinstance(rows, list) else ():
+            if (
+                isinstance(row, Mapping)
+                and isinstance(row.get("path"), str)
+                and isinstance(row.get("sha256"), str)
+            ):
+                hashes[row["path"]] = row["sha256"]
+        return hashes
+    except Exception:  # noqa: BLE001 -- unreadable hashes are no evidence
+        return {}
+
+
 def overlay_unreachable(events: Any, request_id: str = "") -> bool:
     """The ONE measurement every caller uses (accept, accept_preview, reuse).
 
@@ -86,32 +299,69 @@ def overlay_unreachable(events: Any, request_id: str = "") -> bool:
     a zero-argument callable returning either, is also accepted so the caller's
     own lookup runs under the same guard).  The metadata path is resolved from
     it here, once, and the bounded metadata read plus the ledger verification
-    follow.  Total: any failure -- an events lookup that raises, no metadata,
-    an unreadable or oversized file, an unverifiable ledger -- is UNKNOWN,
-    which is never blind.
+    follow.
+
+    Two facts make a reviewer blind here:
+
+    * NF-2026-02308: the ledger measured refused candidate-overlay calls and no
+      successful candidate read.  A missing or unverifiable ledger alone is
+      UNKNOWN for this fact, never blind.
+    * NF-2026-01039: the sealed ``quality_review_receipt`` on the events holds a
+      report with an EMPTY findings list and there is no candidate-bound
+      inspection evidence (:func:`quality_evidence.empty_findings_report_unbound`
+      over :func:`_changed_path_reads_measured` -- a ledger-measured read of a
+      sealed CHANGED path -- with ``inspected_files`` only corroborating it).
+      Absent evidence is not a pass.
+
+    Reports with findings, and requests whose events carry no receipt, keep
+    the first rule only.  An events lookup that raises is UNKNOWN (not blind).
     """
 
     try:
-        from .request_metadata_limits import REQUEST_METADATA_MAX_BYTES
-
         if callable(events):
             events = events()
-        path = _metadata_path(events)
-        if not path:
-            return False
-        target = Path(str(path))
-        if (
-            target.is_symlink()
-            or not target.is_file()
-            or target.stat().st_size > REQUEST_METADATA_MAX_BYTES
-        ):
-            return False
-        metadata = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(metadata, Mapping):
-            return False
-        return _from_metadata(metadata, str(request_id))
+        # Materialised once: a one-shot iterable must feed both lookups below.
+        events = _event_list(events)
     except Exception:  # noqa: BLE001 -- unknown is never blind
         return False
+    try:
+        receipt = _sealed_receipt(events)
+    except Exception:  # noqa: BLE001
+        receipt = None
+    metadata: Mapping[str, Any] | None
+    verification: Mapping[str, Any] | None
+    try:
+        metadata = _read_metadata(events)
+    except Exception:  # noqa: BLE001 -- unreadable metadata is not measured
+        metadata = None
+    try:
+        verification = (
+            _verification(metadata, str(request_id)) if metadata is not None else None
+        )
+    except Exception:  # noqa: BLE001 -- an unverifiable ledger is not measured
+        verification = None
+    if verification is not None and overlay_unreachable_from_verification(verification):
+        return True
+    if receipt is None:
+        return False
+    try:
+        from . import quality_evidence
+
+        changed_path_hashes = _candidate_changed_path_hashes(metadata, receipt)
+        try:
+            reads = _changed_path_reads_measured(
+                metadata, str(request_id), verification, changed_path_hashes.keys()
+            )
+        except Exception:  # noqa: BLE001 -- an unreadable ledger measures nothing
+            reads = False
+        return quality_evidence.empty_findings_report_unbound(
+            receipt["report"],
+            candidate_reads_measured=reads,
+            changed_path_hashes=changed_path_hashes,
+        )
+    except Exception:  # noqa: BLE001 -- an empty report with no evidence
+        findings = receipt["report"].get("findings")
+        return isinstance(findings, list) and not findings
 
 
 def stamp_report(
