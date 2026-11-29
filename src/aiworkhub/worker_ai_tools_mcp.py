@@ -5023,6 +5023,10 @@ def _payload_internal_truncation(payload: Any) -> bool:
         return False
     if bool(payload.get("truncated")) or bool(payload.get("scan_truncated")):
         return True
+    # NF-2026-01059: a bodygrep page that names itself "incomplete" (e.g. an
+    # oversized file was skipped) is payload loss too, matching result_state.
+    if payload.get("result_state") == "incomplete":
+        return True
     return payload.get("next_cursor") not in (None, "")
 
 
@@ -7092,6 +7096,15 @@ def source_graph_query(
         # payload already returns so it can be passed back unchanged as cursor.
         if payload.get("scan_truncated"):
             meta["scan_truncated"] = True
+        # NF-2026-01059: "incomplete" vs "complete" is passed through unchanged,
+        # so a zero hit_count from a capped scan never reads as a negative result.
+        result_state = payload.get("result_state")
+        if isinstance(result_state, str) and result_state:
+            meta["result_state"] = result_state
+        for count_key in ("files_scanned", "files_total"):
+            count_value = payload.get(count_key)
+            if isinstance(count_value, int) and not isinstance(count_value, bool):
+                meta[count_key] = count_value
         scan_cursor = payload.get("next_cursor")
         if isinstance(scan_cursor, str) and scan_cursor:
             meta["next_cursor"] = scan_cursor

@@ -6470,12 +6470,39 @@ def bodygrep_query(
     page["cache_hits"] = cache_hits
     page["oversized_files_skipped"] = oversized_count
     page["oversized_files"] = oversized_names[:8]
-    if not page.get("matches") and page.get("scan_truncated") and page.get("next_cursor"):
-        hint = (
-            f"0 hits in the first {files_scanned} of "
-            f"{_bodygrep_indexed_file_count(repo_root)} indexed files; "
-            "pass next_cursor or a target prefix"
-        )
+    # NF-2026-01059: name whether the scan covered the whole scope. A page whose
+    # scan stopped at a cap (or skipped an oversized file) is "incomplete" -- a
+    # zero hit_count there means "not found YET", never "does not exist".
+    incomplete = bool(
+        page.get("scan_truncated") or page.get("next_cursor") or oversized_count
+    )
+    page["result_state"] = "incomplete" if incomplete else "complete"
+    if not page.get("matches") and incomplete:
+        files_total = _bodygrep_indexed_file_count(repo_root)
+        if not page.get("target"):
+            # Only an unscoped walk is bounded by the indexed file count.
+            page["files_total"] = files_total
+        if page.get("next_cursor"):
+            hint = (
+                f"0 hits in the first {files_scanned} of "
+                f"{files_total} indexed files; "
+                "pass next_cursor or a target prefix"
+            )
+        else:
+            reasons: list[str] = []
+            if page.get("scan_truncated"):
+                reasons.append(
+                    f"scan stopped at the scan cap after {files_scanned} files"
+                )
+            if oversized_count:
+                reasons.append(
+                    f"{oversized_count} oversized file(s) were not searched"
+                )
+            hint = (
+                f"incomplete search: 0 hits in {files_scanned} scanned files; "
+                + "; ".join(reasons)
+                + "; pass a target prefix to narrow the scope"
+            )
         existing = page.get("hint")
         page["hint"] = f"{existing}; {hint}" if existing else hint
     return page
