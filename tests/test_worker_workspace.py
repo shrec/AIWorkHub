@@ -375,7 +375,7 @@ def test_opencode_credential_home_missing_auth_has_stable_classification(
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
+def repo(tmp_path: Path, native_git_cwd_or_skip: None) -> Path:
     root = tmp_path / "parent"
     root.mkdir()
     assert _git(root, "init", "-q").returncode == 0
@@ -4229,6 +4229,7 @@ def _ignored_workspace(
     )
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_validate_required_outputs_finds_gitignored_file_missed_by_changed_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4264,6 +4265,7 @@ def test_validate_required_outputs_finds_gitignored_file_missed_by_changed_paths
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_promotion_includes_validated_required_output_not_in_changed_paths(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4301,6 +4303,7 @@ def test_promotion_includes_validated_required_output_not_in_changed_paths(
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_required_output_symlink_rejected(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4324,6 +4327,7 @@ def test_required_output_symlink_rejected(
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_required_output_unchanged_rejected(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4349,6 +4353,7 @@ def test_required_output_unchanged_rejected(
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_required_output_parent_changed_during_promotion(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -4383,6 +4388,7 @@ def test_required_output_parent_changed_during_promotion(
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_required_output_out_of_scope_rejected(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -5561,6 +5567,7 @@ def test_run_validations_classifies_scratch_chmod_denial_as_environment_blocked(
     assert caught.value.results == []
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_provisioned_scratch_supports_git_init(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -9290,6 +9297,9 @@ def _run_shaping_fixture(tmp_path: Path, addopts: str, *argv: str) -> str:
     workdir = tmp_path / f"run-{abs(hash((addopts, argv)))}"
     workdir.mkdir()
     (workdir / "test_shaping_fixture.py").write_text(_SHAPING_FIXTURE, encoding="utf-8")
+    # Pin rootdir/inifile to the fixture dir so the nested pytest never walks
+    # up to an enclosing repo's pyproject.toml (which changes its output).
+    (workdir / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     completed = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "test_shaping_fixture.py", *argv],
         cwd=workdir,

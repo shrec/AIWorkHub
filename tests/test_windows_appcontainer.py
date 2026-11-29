@@ -60,6 +60,37 @@ requires_host_win32_privileges = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_sandbox_root(monkeypatch, tmp_path_factory):
+    """NF-2026-01044: never let the lane's REAL sandbox root reach a test.
+
+    Since NF-2026-01023 the validation lane runs on the real deep path, so
+    pytest's basetemp -- and every ``tmp_path`` -- sits inside the real
+    ``<repo>\\.aiworkhub\\runtime\\worktrees``.  :func:`wac._sandbox_root_of`
+    then found that root above a bare ``tmp_path`` and a traverse of it took the
+    request-directory list bit.  A test models its own sandbox below
+    ``tmp_path`` (:func:`_sandbox`); any root enclosing the basetemp is the
+    lane's, not the test's, and reads as "no sandbox root" here.  Assertions
+    are unchanged: this only removes the host layout from the inputs.
+    """
+    base = Path(str(tmp_path_factory.getbasetemp()))
+    lane = {
+        os.path.normcase(os.path.normpath(str(candidate)))
+        for candidate in (base, Path(os.path.realpath(str(base))))
+    }
+    real = wac._sandbox_root_of
+
+    def _test_owned_root(path: str) -> str:
+        root = real(path)
+        if root and any(
+            key == root or key.startswith(root.rstrip("\\/") + os.sep) for key in lane
+        ):
+            return ""
+        return root
+
+    monkeypatch.setattr(wac, "_sandbox_root_of", _test_owned_root)
+
+
 class FakeWin32Api:
     """A recording, fail-injectable stand-in for the real Win32 boundary.
 

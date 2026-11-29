@@ -250,6 +250,14 @@ _GRANT_ACCESS_MASKS: dict[str, int] = {
 # non-8.3 instead, NF-2026-01053). FindFirstFileW opens the directory
 # for synchronous I/O, so it needs SYNCHRONIZE as well.
 _LIST_REQUEST_DIRECTORY = 0x00100001  # SYNCHRONIZE | FILE_LIST_DIRECTORY
+# NF-2026-01044 (regression of NF-2026-01023: the lane lost its short Z: alias
+# and runs on the real deep path): inside a request directory every traverse
+# ancestor carries the list bit above, and every modify leaf's inheritable ACE
+# (0x001301BF) already includes FILE_LIST_DIRECTORY, so each directory a lane
+# creates under its HOME/temp inherits list access -- no further grant is
+# needed or made there.  The 8.3-shaped components ABOVE the request directory
+# (``runtime`` under ``.aiworkhub``, and e.g. ``Dev`` under a volume root)
+# are never granted, list or otherwise: the chain stops at the sandbox root.
 
 
 @dataclass(frozen=True)

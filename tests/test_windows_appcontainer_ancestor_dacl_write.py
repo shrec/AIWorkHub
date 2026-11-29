@@ -35,6 +35,8 @@ from aiworkhub.windows_appcontainer import (
     _Win32Failure,
     request_scoped_grants,
 )
+# NF-2026-01044: the one hermetic-sandbox-root fixture (autouse once imported).
+from test_windows_appcontainer import _hermetic_sandbox_root  # noqa: F401
 
 
 # A real, readable SID (S-1-15-2) so the boundary's string_at is safe.

@@ -37,7 +37,7 @@ def _git(repo: Path, *args: str) -> None:
 
 
 @pytest.fixture()
-def workspace(tmp_path: Path, monkeypatch):
+def workspace(tmp_path: Path, monkeypatch, native_git_cwd_or_skip):
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init")

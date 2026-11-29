@@ -639,6 +639,65 @@ def short_tmp(tmp_path_factory: pytest.TempPathFactory):
             pass
 
 
+# NF-2026-01044: inside the AppContainer validation lane native git cannot read
+# its own cwd (measured by the manager on the host): git's mingw getcwd falls
+# back from GetFinalPathNameByHandleW (no mount-manager access in a container)
+# to GetLongPathNameW, which needs the parent of every 8.3-shaped component
+# listable -- including the drive root, which is outside the repository and
+# must never get an ACL.  No grant inside the repo can fix it, so tests that
+# need native git skip there, keyed on this ONE measured probe only.
+NATIVE_GIT_CWD_BLOCKED_MARKER = "current working directory"
+NATIVE_GIT_CWD_SKIP_REASON = (
+    "NF-2026-01044: native git cannot read its cwd inside the AppContainer "
+    "validation lane; host/CI run it"
+)
+
+
+def native_git_cwd_blocked_by(stderr: str) -> bool:
+    """Whether git's stderr names exactly the measured cwd failure."""
+
+    return NATIVE_GIT_CWD_BLOCKED_MARKER in (stderr or "").casefold()
+
+
+@pytest.fixture(scope="session")
+def native_git_cwd_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
+    """Run ``git rev-parse --git-dir`` ONCE in a fresh short-named basetemp dir.
+
+    Blocked only when stderr carries the measured cwd error.  Every other
+    outcome -- git missing, a launch error, a timeout, "not a git repository"
+    -- is NOT blocked: the probe fails open to running the test, so an unknown
+    result never turns into a skip.
+    """
+
+    import shutil
+
+    git = shutil.which("git")
+    if not git:
+        return False
+    cwd = tmp_path_factory.mktemp("gcwd", numbered=True)
+    try:
+        result = subprocess.run(
+            [git, "rev-parse", "--git-dir"],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return native_git_cwd_blocked_by(result.stderr)
+
+
+@pytest.fixture
+def native_git_cwd_or_skip(native_git_cwd_blocked: bool) -> None:
+    if native_git_cwd_blocked:
+        pytest.skip(NATIVE_GIT_CWD_SKIP_REASON)
+
+
 def pytest_terminal_summary(terminalreporter, config: pytest.Config) -> None:
     if _in_xdist_worker(config):
         return

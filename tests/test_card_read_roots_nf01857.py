@@ -15,6 +15,11 @@ from aiworkhub.card_read_roots import read_root_grants, validate_read_roots
 def world(tmp_path, monkeypatch):
     """tmp_path is the repo (so its ancestors never matter); home lives inside it."""
     repo = tmp_path.resolve()
+    if any(part.casefold() in {".git", ".aiworkhub"} for part in repo.parts):
+        pytest.skip(
+            "basetemp lies under .aiworkhub/.git (finalization neighbour tree); "
+            "card_read_roots forbids that component by design, NF-2026-01001"
+        )
     (repo / ".git").mkdir()
     home = repo / "home"
     home.mkdir()

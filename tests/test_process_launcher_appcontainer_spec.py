@@ -2484,6 +2484,7 @@ def test_host_git_fails_closed_past_the_walk_bound(tmp_path, monkeypatch):
     assert started == []
 
 
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_host_git_refuses_while_a_container_can_still_write_the_worktree(
     tmp_path, monkeypatch
 ):
