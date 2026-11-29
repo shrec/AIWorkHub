@@ -569,14 +569,17 @@ def _drive_extension_internals(tmp_path: Path, expression: str):
         + "process.stdout.write(JSON.stringify(main(__testInternals)));\n",
         encoding="utf-8",
     )
+    # --preserve-symlinks(-main) stop node's realpathSync from lstat-ing every
+    # ancestor up to the drive root, which the Windows AppContainer validation
+    # lane cannot read (node:fs EPERM on D:\).
     proc = subprocess.run(
-        [node, str(script)],
+        [node, "--preserve-symlinks", "--preserve-symlinks-main", str(script)],
         capture_output=True,
         text=True,
         timeout=120,
         cwd=str(tmp_path),
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc.returncode == 0, proc.stderr[-4000:]
     return json.loads(proc.stdout)
 
 

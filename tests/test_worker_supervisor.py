@@ -26,6 +26,13 @@ from aiworkhub.worker_workspace import write_json_0600  # noqa: E402
 # generous enough that scheduler load under ``-n 4`` can never trip it.
 _HANG_GUARD_SECONDS = 60
 
+# Caller cwd for every supervisor launch. It must differ from the spec cwd (the
+# supervisor must not depend on its caller's cwd) yet stay readable inside the
+# Windows AppContainer validation lane, which cannot traverse the drive root, so
+# ``cwd="/"`` fails there with WinError 267. The package root is the directory
+# python already imports the supervisor from, so every lane can read it.
+SUPERVISOR_CALLER_CWD = str(Path(worker_supervisor.__file__).resolve().parent)
+
 
 def test_default_live_stream_log_bound_is_four_mib() -> None:
     assert worker_supervisor.DEFAULT_MAX_OUTPUT_BYTES == 4 * 1024 * 1024
@@ -89,7 +96,7 @@ def _run_supervisor(
 ) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         [sys.executable, str(Path(worker_supervisor.__file__)), "--spec", str(spec_path)],
-        cwd="/",
+        cwd=SUPERVISOR_CALLER_CWD,
         **({"stdin": subprocess.DEVNULL} if prompt is None else {"input": prompt}),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -713,7 +720,7 @@ def test_terminal_only_usage_is_posthoc_and_never_claimed_enforced(tmp_path: Pat
     with supervisor_stdout.open("wb") as out, supervisor_stderr.open("wb") as err:
         supervisor = subprocess.Popen(
             [sys.executable, str(Path(worker_supervisor.__file__)), "--spec", str(spec_path)],
-            cwd="/",
+            cwd=SUPERVISOR_CALLER_CWD,
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=err,
@@ -757,7 +764,7 @@ def test_cancel_marker_and_signal_survive_manager_restart_boundary(tmp_path: Pat
     )
     process = subprocess.Popen(
         [sys.executable, str(Path(worker_supervisor.__file__)), "--spec", str(spec_path)],
-        cwd="/",
+        cwd=SUPERVISOR_CALLER_CWD,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -805,7 +812,7 @@ def test_abrupt_supervisor_loss_does_not_orphan_worker(tmp_path: Path) -> None:
     )
     process = subprocess.Popen(
         [sys.executable, str(Path(worker_supervisor.__file__)), "--spec", str(spec_path)],
-        cwd="/",
+        cwd=SUPERVISOR_CALLER_CWD,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
