@@ -1,5 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.20 — 2026-11-30
+
+### Added
+
+- `aiworkhub.claudeAdvisorModel` setting picks the Claude advisor model, and its use is measured.
+- Bundles runtime 0.13.20: KB and AI Memory sync between two machines; a provider-neutral manager mailbox with an OpenCode route.
+
+### Fixed
+
+- Bundles runtime 0.13.20: worker `read_roots` work under Linux Landlock; bodygrep reports an incomplete scan instead of a silent partial result; the accept gate keeps the security lens and the bound reviewer set; `no_change_needed` dispositions are honoured; a constant reviewer report no longer demotes a provider to 0.0; `task_create` refuses a `deny_read` glob beneath an outside or cyclic directory link and names the link.
+
 ## 0.13.19 — 2026-11-29
 
 ### Added
