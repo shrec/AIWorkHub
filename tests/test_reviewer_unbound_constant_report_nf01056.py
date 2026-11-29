@@ -530,3 +530,84 @@ def test_accept_binds_the_candidate_helpers_to_their_owner(monkeypatch) -> None:
         accept._store_other_candidate_report_digests
         is qe.store_other_candidate_report_digests
     )
+
+
+
+
+
+def test_a_content_free_clean_report_is_never_judged_constant() -> None:
+
+    """A clean report is byte-identical by construction; the measured read decides it."""
+
+
+
+    clean = _report()
+
+    digests = qe.other_candidate_report_digests(
+
+        [_sealed_card("OTHER_TASK", "other-request", dict(clean))],
+
+        current_candidates={"THIS_TASK:this-request"},
+
+    )
+
+
+
+    assert digests
+
+    assert qe.reviewer_report_blind_reasons(clean, other_candidate_digests=digests) == ()
+
+    assert qe.blind_reviewer_lenses([clean], other_candidate_digests=digests) == set()
+
+
+
+
+
+def test_store_scan_over_the_provider_cap_keeps_every_provider(monkeypatch, tmp_path) -> None:
+
+    import json
+
+    import sqlite3
+
+
+
+    from aiworkhub import task_store
+
+
+
+    db = tmp_path / "tasks.sqlite"
+
+    report = _report(provider="zz-last", findings=[_finding("c-1", severity=qe.SEVERITY_LOW)])
+
+    with sqlite3.connect(db) as conn:
+
+        conn.execute("CREATE TABLE tasks (topic TEXT, card_json TEXT)")
+
+        conn.execute(
+
+            "INSERT INTO tasks VALUES ('quality_review', ?)",
+
+            (json.dumps(_sealed_card("OTHER_TASK", "other-request", report)),),
+
+        )
+
+    conn.close()
+
+    monkeypatch.setattr(task_store, "_require_ready", lambda repo: (None, db))
+
+    monkeypatch.setattr(task_store, "_connect", lambda path, readonly=True: sqlite3.connect(path))
+
+    providers = [f"p{i:02d}" for i in range(qe.MAX_STORE_DIGEST_PROVIDERS)] + ["zz-last"]
+
+
+
+    digests = qe.store_other_candidate_report_digests(
+
+        None, current_candidates={"THIS_TASK:this-request"}, providers=providers
+
+    )
+
+
+
+    assert "zz-last" in digests
+
