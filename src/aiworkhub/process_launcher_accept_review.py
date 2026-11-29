@@ -57,6 +57,7 @@ __all__ = [
     "accept_in_flight",
     "accept_preview",
     "accept_review",
+    "accept_reviewer_rows",
     "bound_reviewer_request_ids",
     "bound_reviewer_rows",
     "bound_reviewer_task_ids",
@@ -66,9 +67,13 @@ __all__ = [
     "effective_requested_risk_tier",
     "failed_validation_rows",
     "fold_accept_blockers",
+    "replay_overlay_unreachable",
+    "replay_source_lens_packets",
+    "retained_sealed_packet",
     "review_finding_dispositions",
     "reviewer_evidence",
     "sealed_review_packet",
+    "select_accept_reviewer_set",
     "server_derived_risk_tier",
     "supplemental_rounds_completed",
     "validate_manager_correction",
@@ -136,6 +141,10 @@ ACCEPT_BLOCKER_KINDS = (
     # A finalization neighbour run recorded red, named by its failed tests
     # (NF-2026-02436); accept refuses it with the same ``neighbour_tests_failed:``.
     "neighbour_tests_failed",
+    # A selected reviewer whose sealed receipt names another lens, or another
+    # packet than its binding: not evidence for its lens (NF-2026-01055).
+    "quality_reviewer_lens_mismatch",
+    "quality_reviewer_candidate_unbound",
 )
 
 
@@ -256,6 +265,7 @@ def bound_reviewer_rows(
     parent_request_id: str,
     *,
     with_sealed_binding: bool = False,
+    with_sealed_packet: bool = False,
 ) -> list[dict[str, Any]]:
     """One scan over the quality-review children bound to this exact request.
 
@@ -347,6 +357,11 @@ def bound_reviewer_rows(
                 # NF-2026-02293: opt-in, so only a predecessor carry pays for
                 # the packet read; every other caller's rows are unchanged.
                 bound_row["sealed_binding"] = retained_sealed_binding(
+                    binding, terminal_evidence.get("workspace"), receipt
+                )
+            if with_sealed_packet:
+                # NF-2026-01054: opt-in, read only by the replay-source lookup.
+                bound_row["sealed_packet"] = retained_sealed_packet(
                     binding, terminal_evidence.get("workspace"), receipt
                 )
             bound.append(bound_row)
@@ -523,20 +538,18 @@ def reviewer_evidence(
     return sorted(resolved, key=lambda entry: (entry["lens"], entry["task_id"]))
 
 
-def retained_sealed_binding(
+def retained_sealed_packet(
     binding: Any, workspace: Any, receipt: Any
-) -> dict[str, Any]:
-    """The sealed target of one STORED reviewer receipt, or ``{}``.
+) -> dict[str, Any] | None:
+    """The packet one STORED reviewer receipt is sealed to, or ``None``.
 
-    NF-2026-02293: the packet is recovered exactly as the accept loop
-    recovers it (:func:`sealed_review_packet`: inside the reviewer's own home,
-    hashing to its own digest, that digest the receipt's), from the binding
-    and workspace the supervisor wrote on the reviewer's card. A collected
-    home, a missing path or any disagreement is ``{}``, which carries nothing.
+    Recovered exactly as the accept loop recovers it
+    (:func:`sealed_review_packet`: inside the reviewer's own home, hashing to
+    its own digest, that digest the receipt's), from the binding and workspace
+    the supervisor wrote on the reviewer's card. A collected home, a missing
+    path or any disagreement is ``None``.
     """
     from types import SimpleNamespace
-
-    from . import review_orchestrator
 
     home = workspace.get("home") if isinstance(workspace, Mapping) else None
     if (
@@ -545,10 +558,25 @@ def retained_sealed_binding(
         or not isinstance(home, str)
         or not home
     ):
-        return {}
-    packet = sealed_review_packet(
+        return None
+    return sealed_review_packet(
         {"quality_review": binding}, SimpleNamespace(home=home), receipt
     )
+
+
+def retained_sealed_binding(
+    binding: Any, workspace: Any, receipt: Any
+) -> dict[str, Any]:
+    """The sealed target of one STORED reviewer receipt, or ``{}``.
+
+    NF-2026-02293: the packet is :func:`retained_sealed_packet`; no packet,
+    or any disagreement with the receipt, is ``{}``, which carries nothing.
+    """
+    from . import review_orchestrator
+
+    packet = retained_sealed_packet(binding, workspace, receipt)
+    if packet is None:
+        return {}
     return review_orchestrator.sealed_reviewer_binding(receipt, packet)
 
 
@@ -591,6 +619,163 @@ def carried_reviewer_evidence(
             continue
         carried_rows.append({**row, "carried_from_request_id": link_request_id})
     return carried_rows
+
+
+def replay_source_lens_packets(
+    self, card: Any, task_id: str, request_id: str
+) -> dict[str, dict[str, Any]]:
+    """Per lens, the replayed SOURCE request's sealed packet, or nothing.
+
+    NF-2026-01054: a request created by a validation-only replay has no review
+    packet of its own. A lens packet is taken from the source request ONLY when
+
+    * the source is the predecessor the task store links, and
+      :func:`review_orchestrator.identical_bytes_predecessor` admits one of
+      its reviewer receipts (same task, contract, claim epoch and candidate
+      digest -- the one carry rule), and
+    * :func:`quality_reviewer.resolve_replay_lens_packet` verifies the
+      packet's own digest, its lens scope and that its candidate
+      ``{path: sha256}`` equals this request's ``changed_path_hashes``.
+
+    Anything else -- another candidate, an unreadable packet, a collected
+    home, a store failure -- is no packet for that lens (fail closed). The
+    first admitted packet per lens wins, in the store's task-id order.
+    """
+    from . import quality_reviewer, review_orchestrator
+
+    try:
+        link_request_id = review_orchestrator.predecessor_link_request_id(card)
+        if not link_request_id or link_request_id == request_id:
+            return {}
+        terminal = card.get("terminal_review") if isinstance(card, Mapping) else None
+        evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+        current_hashes = (
+            evidence.get("changed_path_hashes") if isinstance(evidence, Mapping) else None
+        )
+        if not isinstance(current_hashes, Mapping) or not current_hashes:
+            return {}
+        packets: dict[str, dict[str, Any]] = {}
+        for row in bound_reviewer_rows(
+            self.repo, task_id, link_request_id, with_sealed_packet=True
+        ):
+            lens = str(row.get("lens") or "")
+            packet = row.get("sealed_packet")
+            if not lens or lens in packets or not isinstance(packet, Mapping):
+                continue
+            binding = review_orchestrator.sealed_reviewer_binding(
+                row.get("receipt"), packet
+            )
+            admitted = review_orchestrator.identical_bytes_predecessor(
+                card, request_id, binding
+            )
+            if admitted.get("request_id") != link_request_id:
+                continue
+            resolved, _reason = quality_reviewer.resolve_replay_lens_packet(
+                lens=lens,
+                source_packet=packet,
+                candidate_path_hashes=current_hashes,
+            )
+            if resolved is not None:
+                packets[lens] = resolved
+        return packets
+    except Exception:  # noqa: BLE001 -- unknown evidence is no packet
+        return {}
+
+
+def replay_overlay_unreachable(
+    events: Any,
+    reviewer_request_id: str,
+    replay_packets: Mapping[str, Mapping[str, Any]] | None,
+) -> bool:
+    """:func:`reviewer_hub_inspection.overlay_unreachable`, replay-aware.
+
+    NF-2026-01054. The hub's answer stands unless ALL of these hold, in which
+    case the same hub measurement is re-taken against the replayed source's
+    changed paths instead of the (absent) own packet:
+
+    * the hub measured this reviewer blind;
+    * the reviewer's own packet yields no changed paths (the replay case --
+      a reviewer that HAS its own packet keeps the hub's answer);
+    * ``replay_packets`` holds an admitted source packet for the lens its
+      sealed receipt names (:func:`replay_source_lens_packets`); and
+    * its ledger verifies and does not show the candidate overlay refused.
+
+    The re-measurement is the hub's own: ``_changed_path_reads_measured`` over
+    the source packet's changed paths, then
+    :func:`quality_evidence.empty_findings_report_unbound`. Nothing a report
+    says can make it sighted, and every failure keeps the reviewer blind.
+    """
+    hub = reviewer_hub_inspection
+    try:
+        materialized = hub._event_list(events() if callable(events) else events)
+    except Exception:  # noqa: BLE001 -- a row already measured blind stays blind
+        return True
+    measured = hub.overlay_unreachable(materialized, reviewer_request_id)
+    if not measured or not replay_packets:
+        return measured
+    from . import quality_reviewer
+
+    try:
+        receipt = hub._sealed_receipt(materialized)
+        metadata = hub._read_metadata(materialized)
+        if receipt is None or metadata is None:
+            return True
+        if hub._candidate_changed_path_hashes(metadata, receipt):
+            return True
+        packet = replay_packets.get(str(receipt["report"].get("lens") or ""))
+        hashes = quality_reviewer.packet_candidate_path_hashes(packet)
+        if not hashes:
+            return True
+        verification = hub._verification(metadata, str(reviewer_request_id))
+        if verification is None or hub.overlay_unreachable_from_verification(
+            verification
+        ):
+            return True
+        reads = hub._changed_path_reads_measured(
+            metadata, str(reviewer_request_id), verification, hashes.keys()
+        )
+        return quality_evidence.empty_findings_report_unbound(
+            receipt["report"],
+            candidate_reads_measured=reads,
+            changed_path_hashes=hashes,
+        )
+    except Exception:  # noqa: BLE001 -- a failed re-measurement stays blind
+        return True
+
+
+def accept_reviewer_rows(
+    self, card: Any, task_id: str, request_id: str
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The reviewer rows, and replay-source packets, accept AND preview fold.
+
+    ONE definition (NF-2026-01054/01055): this request's bound reviewers plus
+    the identical-bytes predecessor's carried ones, with each hub-measured
+    blind row re-measured by :func:`replay_overlay_unreachable` against the
+    admitted replay-source packets. A row that re-measures sighted loses its
+    ``overlay_unreachable`` flag; every other row is returned unchanged.
+    """
+    rows = reviewer_evidence(self, task_id, request_id) + carried_reviewer_evidence(
+        self, card, task_id, request_id
+    )
+    replay_packets = replay_source_lens_packets(self, card, task_id, request_id)
+    if not replay_packets:
+        return rows, replay_packets
+    measured: list[dict[str, Any]] = []
+    for row in rows:
+        reviewer_request_id = str(row.get("request_id") or "")
+        if (
+            row.get("overlay_unreachable") is True
+            and reviewer_request_id
+            and str(row.get("lens") or "") in replay_packets
+            and not replay_overlay_unreachable(
+                lambda rid=reviewer_request_id: self._request_events(rid),
+                reviewer_request_id,
+                replay_packets,
+            )
+        ):
+            row = {key: value for key, value in row.items() if key != "overlay_unreachable"}
+        measured.append(row)
+    return measured, replay_packets
 
 
 def _admitted_reviewer_target(
@@ -1024,32 +1209,109 @@ def record_accept_finding_dispositions(
         }
 
 
-def _selected_reviewer_rows(
-    reviewers: list[dict[str, Any]], reviewer_request_ids: list[str] | None
-) -> tuple[list[dict[str, Any]], list[str], str]:
-    """The reviewer rows one accept acts on, the unresolved ids, and the source.
+def _reviewer_row_refusal(row: Mapping[str, Any]) -> str:
+    """Why one usable reviewer row is not evidence for its bound lens, or ``""``.
 
-    ONE definition, read by :func:`fold_accept_blockers` and by
-    :func:`validate_manager_correction`: a manager correction may only name a
-    finding on a reviewer this accept actually selected, and "selected" has to
-    mean the same thing in both places -- otherwise a correction could lift a
-    blocker the fold never raised, or fail to lift one it did.
+    NF-2026-01055: a reviewer the manager names must still be lens-bound and
+    candidate-bound. Decided only from the server-sealed receipt and the
+    server-written binding on the row; a row that carries neither statement
+    is left to the accept loop, which verifies every id by request id.
+    """
+    if not row.get("usable"):
+        return ""
+    receipt = row.get("receipt")
+    if not isinstance(receipt, Mapping):
+        return ""
+    report = receipt.get("report")
+    report_lens = report.get("lens") if isinstance(report, Mapping) else None
+    bound_lens = str(row.get("lens") or "")
+    if isinstance(report_lens, str) and report_lens and bound_lens and (
+        report_lens != bound_lens
+    ):
+        return "quality_reviewer_lens_mismatch"
+    # Only a receipt that STATES a different packet is unbound here; a receipt
+    # silent on its packet is a statement this fold cannot read, so it is left
+    # to the accept loop (which verifies by request id) rather than refused --
+    # refusing it would replace the blind-lens prediction with a refusal the
+    # accept fold never makes (NF-2026-02308).
+    bound_packet = str(row.get("packet_sha256") or "")
+    receipt_packet = str(receipt.get("packet_sha256") or "")
+    if bound_packet and receipt_packet and receipt_packet != bound_packet:
+        return "quality_reviewer_candidate_unbound"
+    return ""
+
+
+def select_accept_reviewer_set(
+    reviewers: list[dict[str, Any]], reviewer_request_ids: list[str] | None
+) -> dict[str, Any]:
+    """The ONE reviewer set an accept folds (NF-2026-01055).
+
+    ``accept_preview`` and ``accept_review`` both reach this through
+    :func:`fold_accept_blockers`, and the accept verification loop reads the
+    ids it verifies back from that fold, so the set the preview cleared is the
+    set the gate folds. ``reviewer_request_ids`` given (manager-named) wins;
+    ``None`` means every usable server-bound reviewer row. Each selected row is
+    still verified: a row whose sealed receipt names another lens or another
+    packet than its binding is ``refused`` and is no evidence, and the accept
+    loop re-verifies every id against its own sealed receipt.
+
+    Returns ``rows`` (selected, not refused), ``unresolved`` (named ids this
+    scan cannot see), ``refused`` (``{request_id, lens, reason}``), ``source``
+    and ``reviewer_request_ids`` (the exact ids the accept loop verifies).
     """
     selected = (
         None if reviewer_request_ids is None else [str(v) for v in reviewer_request_ids]
     )
     if selected is None:
-        return (
-            [row for row in reviewers if row["usable"]],
-            [],
-            "server_bound_reviewer_children",
-        )
-    known = {row["request_id"]: row for row in reviewers if row["request_id"]}
-    return (
-        [known[request_id] for request_id in selected if request_id in known],
-        [request_id for request_id in selected if request_id not in known],
-        "manager_named",
-    )
+        candidates = [row for row in reviewers if row["usable"]]
+        unresolved: list[str] = []
+        source = "server_bound_reviewer_children"
+    else:
+        known = {row["request_id"]: row for row in reviewers if row["request_id"]}
+        candidates = [known[request_id] for request_id in selected if request_id in known]
+        unresolved = [request_id for request_id in selected if request_id not in known]
+        source = "manager_named"
+    rows: list[dict[str, Any]] = []
+    refused: list[dict[str, str]] = []
+    for row in candidates:
+        reason = _reviewer_row_refusal(row)
+        if reason:
+            refused.append(
+                {
+                    "request_id": str(row.get("request_id") or row.get("task_id") or ""),
+                    "lens": str(row.get("lens") or ""),
+                    "reason": reason,
+                }
+            )
+            continue
+        rows.append(row)
+    return {
+        "rows": rows,
+        "unresolved": unresolved,
+        "refused": refused,
+        "source": source,
+        "reviewer_request_ids": (
+            [row["request_id"] for row in rows if row["usable"]]
+            if selected is None
+            else list(selected)
+        ),
+    }
+
+
+def _selected_reviewer_rows(
+    reviewers: list[dict[str, Any]], reviewer_request_ids: list[str] | None
+) -> tuple[list[dict[str, Any]], list[str], str]:
+    """The reviewer rows one accept acts on, the unresolved ids, and the source.
+
+    A view of :func:`select_accept_reviewer_set`, read by
+    :func:`validate_manager_correction`: a manager correction may only name a
+    finding on a reviewer this accept actually selected, and "selected" has to
+    mean the same thing there as in :func:`fold_accept_blockers` -- otherwise a
+    correction could lift a blocker the fold never raised, or fail to lift one
+    it did.
+    """
+    selection = select_accept_reviewer_set(reviewers, reviewer_request_ids)
+    return selection["rows"], selection["unresolved"], selection["source"]
 
 
 # ---------------------------------------------------------------------------
@@ -2284,12 +2546,12 @@ def fold_accept_blockers(
     required = [
         str(lens) for lens in (risk_profile.get("required_reviewer_lenses") or ())
     ]
-    selected = (
-        None if reviewer_request_ids is None else [str(v) for v in reviewer_request_ids]
-    )
-    chosen, unresolved, source = _selected_reviewer_rows(
-        reviewers, reviewer_request_ids
-    )
+    # NF-2026-01055: ONE selection for the preview, this fold and the accept
+    # verification loop (which reads ``reviewer_request_ids`` back from here).
+    selection = select_accept_reviewer_set(reviewers, reviewer_request_ids)
+    chosen = selection["rows"]
+    unresolved = selection["unresolved"]
+    source = selection["source"]
     blockers: list[dict[str, Any]] = []
     # NF-2026-01845: only a VALIDATED correction whose origin is the
     # validation_failed substatus itself admits that substatus.
@@ -2316,6 +2578,16 @@ def fold_accept_blockers(
                 "quality_reviewer_not_review_ready",
                 reviewer["request_id"] or reviewer["task_id"],
                 lens=reviewer["lens"], state=reviewer["state"],
+            )
+        )
+    # A selected reviewer whose sealed receipt names another lens, or another
+    # packet than its binding, is not evidence for the lens it is bound to.
+    for refused in selection["refused"]:
+        blockers.append(
+            _blocker(
+                str(refused["reason"]),
+                str(refused["request_id"]),
+                lens=str(refused["lens"]),
             )
         )
     # A reviewer this fold cannot see, or one whose packet binding carries no
@@ -2423,11 +2695,7 @@ def fold_accept_blockers(
             )
     return {
         "blockers": blockers,
-        "reviewer_request_ids": (
-            [row["request_id"] for row in chosen if row["usable"]]
-            if selected is None
-            else list(selected)
-        ),
+        "reviewer_request_ids": list(selection["reviewer_request_ids"]),
         "reviewer_request_id_source": source,
         "required_reviewer_lenses": required,
         "lens_census_complete": lens_census_complete,
@@ -3050,9 +3318,12 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             intents = int((snapshot.get("counts") or {}).get("pending") or 0)
     except Exception:  # noqa: BLE001 -- an unreadable snapshot blocks nothing here
         intents = 0
-    preview_reviewers = reviewer_evidence(
-        self, task_id, request_id
-    ) + carried_reviewer_evidence(self, card, task_id, request_id)
+    # NF-2026-01054/01055: the same rows, replay measurement and (in the fold)
+    # reviewer selection ``accept_review`` uses, so a clear preview is the
+    # accept's own answer on its cheap half.
+    preview_reviewers, _replay_packets = accept_reviewer_rows(
+        self, card, task_id, request_id
+    )
     preview_dispositions = bound_finding_dispositions(
         self,
         task_id,
@@ -3383,7 +3654,7 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "manager_skill_tools",
     "module_size_ratchet_blockers",
     "record_accept_finding_dispositions",
-    "reviewer_evidence",
+    "accept_reviewer_rows",
     "sealed_review_packet",
     "server_derived_risk_tier",
     "supplemental_rounds_completed",
@@ -3394,7 +3665,7 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "validation_failed_source_evidence",
     "_admitted_reviewer_target",
     "_reviewer_target_split",
-    "carried_reviewer_evidence",
+    "replay_overlay_unreachable",
     "retained_sealed_binding",
     "_stored_hash_mismatch_refusal",
     "accept_phase",
@@ -4561,9 +4832,11 @@ def accept_review(
             # from one implementation, not two that drift.
             # NF-2026-02293: plus the identical-bytes predecessor's receipted
             # reviewers, so the fold selects them under the one shared rule.
-            reviewers = reviewer_evidence(
-                self, task_id, request_id
-            ) + carried_reviewer_evidence(self, card, task_id, request_id)
+            # NF-2026-01054: and the replay-source packets, measured by the
+            # one function ``accept_preview`` reads them through.
+            reviewers, replay_packets = accept_reviewer_rows(
+                self, card, task_id, request_id
+            )
             # Bound against the SEALED receipts here; the gate below re-binds
             # against the receipts it re-verifies, so a disposition that no
             # longer matches is dropped there and the finding blocks again.
@@ -4877,11 +5150,12 @@ def accept_review(
             # still excludes every reviewer. Either way each id is verified
             # below against its own sealed receipt -- this decides who TYPES the
             # ids, never what is proven about them.
-            reviewer_ids = (
-                list(accept_fold["reviewer_request_ids"])
-                if reviewer_request_ids is None
-                else list(reviewer_request_ids)
-            )
+            #
+            # NF-2026-01055: the ids come from the fold, i.e. from
+            # :func:`select_accept_reviewer_set` -- the one selection
+            # ``accept_preview`` folds too -- so the gate below folds exactly
+            # the reviewer set the preview cleared, never a second choice.
+            reviewer_ids = list(accept_fold["reviewer_request_ids"])
             reviewer_ids_source = accept_fold["reviewer_request_id_source"]
             if len(reviewer_ids) > quality_evidence.MAX_REVIEW_REPORTS:
                 raise WorkspaceError("quality_reviewer_request_overflow")
@@ -4919,9 +5193,11 @@ def accept_review(
                 reviewer_latest = _reviewer_decided_event(reviewer_events)
                 # NF-2026-02308: measured from this reviewer request's own
                 # authenticated MCP audit ledger; accept and accept_preview
-                # read the same fact. Unknown is never blind.
-                reviewer_unreachable = reviewer_hub_inspection.overlay_unreachable(
-                    reviewer_events, reviewer_request_id
+                # read the same fact. Unknown is never blind. NF-2026-01054:
+                # on a validation-only replay the measurement may bind to the
+                # replayed source's packet -- the same rule the preview uses.
+                reviewer_unreachable = replay_overlay_unreachable(
+                    reviewer_events, reviewer_request_id, replay_packets
                 )
                 if reviewer_unreachable:
                     overlay_unreachable_ids.add(reviewer_request_id)
@@ -5090,6 +5366,12 @@ def accept_review(
                 )
                 if reviewer_packet is not None and reviewer_report_lens:
                     sealed_review_packets[reviewer_report_lens] = reviewer_packet
+            # NF-2026-01054: a validation-only replay has no packet of its own;
+            # a lens no verified reviewer brought a packet for reads the replayed
+            # source request's packet, which ``replay_source_lens_packets``
+            # admitted only on equal candidate bytes and a verified digest.
+            for replay_lens, replay_packet in replay_packets.items():
+                sealed_review_packets.setdefault(replay_lens, replay_packet)
             # NF-2026-01170: only dispositions bound to THIS candidate digest and
             # to the reviewer receipts just verified above reach the fold.
             accepted_finding_dispositions = bound_finding_dispositions(

@@ -4532,6 +4532,84 @@ def plan_supplemental_inspection(
     return plan
 
 
+def packet_candidate_path_hashes(packet: Mapping[str, Any] | None) -> dict[str, str]:
+    """``{path: sha256}`` from a packet's ``candidate.changed_paths``, or ``{}``.
+
+    Pure. A row without a string path and digest, or a path named twice, makes
+    the whole answer ``{}``: an ambiguous candidate is no candidate.
+    """
+
+    candidate = packet.get("candidate") if isinstance(packet, Mapping) else None
+    rows = candidate.get("changed_paths") if isinstance(candidate, Mapping) else None
+    if not isinstance(rows, list) or not rows:
+        return {}
+    hashes: dict[str, str] = {}
+    for row in rows:
+        path = row.get("path") if isinstance(row, Mapping) else None
+        digest = row.get("sha256") if isinstance(row, Mapping) else None
+        if (
+            not isinstance(path, str)
+            or not path
+            or not isinstance(digest, str)
+            or not digest
+            or path in hashes
+        ):
+            return {}
+        hashes[path] = digest
+    return hashes
+
+
+def resolve_replay_lens_packet(
+    *,
+    lens: str,
+    source_packet: Mapping[str, Any] | None,
+    candidate_path_hashes: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """The replayed SOURCE request's sealed packet for ``lens``, or a named refusal.
+
+    NF-2026-01054: a validation-only replay has no review packet of its own, so
+    a reviewer of the replay leaves its lens with no packet to measure against.
+    The source request's packet stands in ONLY when every fact below holds;
+    each refusal names the missing fact and returns ``None`` (fail closed):
+
+    * ``lens`` is a reviewer lens (``reviewer_lens_invalid``);
+    * there is a source packet at all (``packet_evidence_missing``);
+    * its body hashes to its own ``packet_sha256`` (``packet_digest_mismatch``);
+    * it was sealed for this lens when it declares a scope
+      (``review_scope_lens_missing``); and
+    * its candidate ``{path: sha256}`` is non-empty and EQUAL to the replay's
+      own ``changed_path_hashes`` (``replay_candidate_digest_mismatch``).
+
+    Pure: no I/O. A resolved packet satisfies nothing by itself -- it only
+    names the changed paths a hub measurement may be bound to, and the packet a
+    supplemental plan may read.
+    """
+
+    if lens not in REVIEWER_LENSES:
+        return None, "reviewer_lens_invalid"
+    if not isinstance(source_packet, Mapping):
+        return None, "packet_evidence_missing"
+    sealed = str(source_packet.get("packet_sha256") or "")
+    body = {
+        key: value for key, value in source_packet.items() if key != "packet_sha256"
+    }
+    if not _SHA256_RE.fullmatch(sealed) or _canonical_digest(body) != sealed:
+        return None, "packet_digest_mismatch"
+    candidate = source_packet.get("candidate")
+    scoped = candidate.get("scoped_audits") if isinstance(candidate, Mapping) else None
+    if isinstance(scoped, Mapping) and lens not in scoped:
+        return None, "review_scope_lens_missing"
+    source_hashes = packet_candidate_path_hashes(source_packet)
+    if (
+        not source_hashes
+        or not isinstance(candidate_path_hashes, Mapping)
+        or not candidate_path_hashes
+        or dict(candidate_path_hashes) != source_hashes
+    ):
+        return None, "replay_candidate_digest_mismatch"
+    return dict(source_packet), ""
+
+
 __all__ = [
     "PACKET_SCHEMA_ID",
     "RECEIPT_SCHEMA_ID",
@@ -4560,7 +4638,9 @@ __all__ = [
     "build_review_prompt",
     "candidate_hunk_inspection_coverage",
     "normalize_packet_findings",
+    "packet_candidate_path_hashes",
     "plan_supplemental_inspection",
+    "resolve_replay_lens_packet",
     "rework_delta_hunks",
     "verify_review_packet_candidate",
     "verify_reviewer_receipt",
