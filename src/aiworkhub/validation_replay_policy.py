@@ -98,7 +98,11 @@ def replay_key(
     terminal: Mapping[str, Any] | None,
     failure_category: str,
 ) -> dict[str, Any]:
-    """The identity one automatic replay is recorded under."""
+    """The identity one automatic replay is recorded under.
+
+    ``base_oid`` (NF-2026-01040) is the canonical base commit the failing
+    validation ran on; empty when the terminal evidence carries none.
+    """
     predecessor = predecessor if isinstance(predecessor, Mapping) else {}
     return {
         "schema_id": KEY_SCHEMA_ID,
@@ -107,17 +111,39 @@ def replay_key(
         "predecessor_request_id": str(predecessor.get("request_id") or "").strip(),
         "candidate_sha256": candidate_digest(predecessor.get("changed_path_hashes")),
         "failure_signature": failure_signature(terminal),
+        "base_oid": base_oid(terminal),
     }
 
 
+def base_oid(terminal: Mapping[str, Any] | None) -> str:
+    """``terminal['evidence']['workspace']['base_oid']`` as a plain string; empty when absent."""
+    terminal = terminal if isinstance(terminal, Mapping) else {}
+    evidence = terminal.get("evidence")
+    workspace = evidence.get("workspace") if isinstance(evidence, Mapping) else None
+    value = workspace.get("base_oid") if isinstance(workspace, Mapping) else None
+    if value is None or isinstance(value, (Mapping, list, tuple, set)):
+        return ""
+    return str(value).strip()[:_MAX_TEXT_CHARS]
+
+
 def same_failure(prior: Any, key: Mapping[str, Any]) -> bool:
-    """True when ``prior`` recorded a replay of this candidate for this failure."""
+    """True when ``prior`` recorded a replay of this candidate for this failure.
+
+    A different non-empty canonical base on both sides is a new failure (the
+    base moved, NF-2026-01040).  When either side lacks a base -- including a
+    key recorded before ``base_oid`` existed -- the comparison is unchanged,
+    so an unknown base never earns an extra replay.
+    """
     if not isinstance(prior, Mapping) or prior.get("schema_id") != KEY_SCHEMA_ID:
         return False
     if any(
         prior.get(field) != key.get(field)
         for field in ("task_id", "failure_category", "failure_signature")
     ):
+        return False
+    prior_base = str(prior.get("base_oid") or "").strip()
+    key_base = str(key.get("base_oid") or "").strip()
+    if prior_base and key_base and prior_base != key_base:
         return False
     return any(
         bool(key.get(field)) and prior.get(field) == key.get(field)
