@@ -31,7 +31,7 @@ _CANDIDATE = ["pkg/feature.py"]
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(
-        ["git", *args], cwd=repo, check=True,
+        ["git", "-c", "safe.directory=*", *args], cwd=repo, check=True,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
 

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
 import re
 import sys
 import uuid
 from collections import Counter
+from contextvars import ContextVar
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock
 from typing import Any, Callable, Iterable, Mapping
@@ -752,6 +755,10 @@ def run_declared_validations(
         )
     except ValueError as exc:
         raise WorkspaceError(str(exc)) from exc
+    # NF-2026-01043: an accept retry narrows THIS run to the commands whose
+    # recorded result is not reusable.  Roles are resolved on the full contract
+    # first, so each executed row keeps exactly the role a full run gives it.
+    commands, roles = _apply_declared_command_subset(commands, list(roles))
 
     # NF-2026-01030: the lane that produced a row travels ON the row, so the
     # manager reads a measurement rather than inferring one.  Empty outside
@@ -1256,6 +1263,409 @@ def run_full_snapshot_validations(
         cleanup_workspace(snapshot.repo, snapshot.path, snapshot.home)
 
 
+# --- NF-2026-01043: digest-keyed reuse of passing accept-time rows ----------
+#
+# A retried accept used to re-execute every declared command although only one
+# had failed.  Each accept-time row is now recorded under a digest of every
+# input that could change its verdict: the exact command string, the candidate
+# changed-path hashes, the canonical base / combined-tree identity and the
+# validation environment.  A later accept for the same task returns a row
+# whose digest matches AND whose recorded result passed, marked ``reused``;
+# everything else -- failed, changed, unknown, unreadable -- is executed.
+ACCEPT_VALIDATION_REUSE_SCHEMA_ID = "aiworkhub.accept_validation_reuse.v1"
+ACCEPT_VALIDATION_REUSE_DIRNAME = "accept_validation_reuse"
+# One small JSON per task.  A record over this bound is never written (and an
+# oversized one is never read), so the next accept falls back to running all.
+ACCEPT_VALIDATION_REUSE_MAX_BYTES = 512 * 1024
+_REUSE_ROW_MARKERS = ("reused", "reused_from_digest")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+# Set only around the accept's own ``run_declared`` call and consumed by the
+# first ``run_declared_validations`` it reaches; ``(index, command)`` pairs
+# into the full declared contract.
+_DECLARED_COMMAND_SUBSET: ContextVar[tuple[tuple[int, str], ...] | None] = ContextVar(
+    "aiworkhub_declared_command_subset", default=None
+)
+
+
+def _apply_declared_command_subset(
+    commands: list[str], roles: list[Any]
+) -> tuple[list[str], list[Any]]:
+    """Narrow one declared run to the accept's pending commands, else run all."""
+
+    subset = _DECLARED_COMMAND_SUBSET.get()
+    if subset is None:
+        return commands, roles
+    _DECLARED_COMMAND_SUBSET.set(None)
+    if (
+        not subset
+        or len(roles) != len(commands)
+        or any(
+            not 0 <= index < len(commands) or commands[index] != command
+            for index, command in subset
+        )
+    ):
+        # A narrowing that does not line up with this contract runs it whole.
+        return commands, roles
+    return (
+        [commands[index] for index, _command in subset],
+        [roles[index] for index, _command in subset],
+    )
+
+
+def _confined_candidate_path(root: Path, relative: str) -> Path | None:
+    """``root / relative`` only for a plain in-workspace path; else ``None``."""
+
+    text = str(relative)
+    windows, posix = PureWindowsPath(text), PurePosixPath(text)
+    if (
+        not text
+        or windows.is_absolute()
+        or posix.is_absolute()
+        or windows.drive
+        or windows.root
+        or ".." in windows.parts
+    ):
+        return None
+    target = root / text
+    if _is_link(target):
+        return None
+    try:
+        if not target.resolve().is_relative_to(root):
+            return None
+    except (OSError, ValueError):
+        return None
+    return target
+
+
+def _accept_reuse_inputs(
+    workspace: WorkerWorkspace,
+    authority: Mapping[str, Any],
+    route_metadata: Mapping[str, Any],
+    candidate: list[str],
+    *,
+    identity: Any,
+    snapshot_base_oid: str,
+    route_resolver: RouteResolver,
+) -> dict[str, Any] | None:
+    """Every non-command input of an accept-time row, or ``None`` when unknown."""
+
+    base = str(snapshot_base_oid or "").strip()
+    if identity is None or not base or not candidate:
+        return None
+    try:
+        root = Path(workspace.path).resolve()
+        candidate_hashes: dict[str, str] = {}
+        for relative in sorted(candidate):
+            target = _confined_candidate_path(root, relative)
+            if target is None:
+                return None  # one unconfined path voids reuse: run everything
+            candidate_hashes[relative] = _file_sha256_or_deleted(target)
+        return {
+            "schema_id": ACCEPT_VALIDATION_REUSE_SCHEMA_ID,
+            "candidate": candidate_hashes,
+            "snapshot_base_oid": base,
+            "tree_identity_sha256": str(identity),
+            "route": route_resolver(route_metadata),
+            "validation_lane": str(route_metadata.get("validation_lane") or ""),
+            "toolchain_receipt": authority.get(_toolchain_authority.RECEIPT_CARD_KEY),
+            "work_kind": authority.get("work_kind"),
+            "validation_roles": authority.get("validation_roles"),
+            "python_executable": sys.executable,
+            "python_version": sys.version,
+        }
+    except Exception:  # noqa: BLE001 -- an unknown input means "run the command"
+        return None
+
+
+def _accept_row_digest(command: str, inputs: Mapping[str, Any]) -> str:
+    blob = json.dumps(
+        {"command": command, "inputs": inputs},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def accept_validation_reuse_record_path(
+    workspace: WorkerWorkspace, route_metadata: Mapping[str, Any]
+) -> tuple[Path, str] | None:
+    """``(path, key)`` of the task's reuse record, or ``None`` when unkeyed."""
+
+    from .repository_state import HUB_DIRNAME
+
+    key = str(route_metadata.get("task_id") or "").strip() or str(
+        getattr(workspace, "request_id", "") or ""
+    ).strip()
+    repo = getattr(workspace, "repo", None)
+    if not key or repo is None:
+        return None
+    name = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return (
+        Path(repo) / HUB_DIRNAME / "runtime" / ACCEPT_VALIDATION_REUSE_DIRNAME
+        / f"{name}.json",
+        key,
+    )
+
+
+def accept_validation_reuse_key_path(route_metadata: Mapping[str, Any]) -> Path | None:
+    """The coordinator's server-private audit HMAC key for this request, if declared.
+
+    The same key ``worker_validation_reuse`` signs with; no key means no reuse.
+    """
+
+    worker = route_metadata.get("worker_mcp")
+    if not isinstance(worker, Mapping):
+        return None
+    raw = str(worker.get("audit_hmac_key_path") or "").strip()
+    return Path(raw) if raw else None
+
+
+def _accept_reuse_location(
+    workspace: WorkerWorkspace, route_metadata: Mapping[str, Any]
+) -> tuple[Path, str, Path] | None:
+    location = accept_validation_reuse_record_path(workspace, route_metadata)
+    key_path = accept_validation_reuse_key_path(route_metadata)
+    if location is None or key_path is None:
+        return None
+    return location[0], location[1], key_path
+
+
+def _accept_row_passed(row: Any) -> bool:
+    return isinstance(row, Mapping) and not validation_runner._is_failing_row(row)
+
+
+def _load_accept_reuse_rows(
+    location: tuple[Path, str, Path] | None,
+) -> dict[str, dict[str, Any]]:
+    """Passing rows by digest; ``{}`` for a missing, unsigned, forged or corrupt record."""
+
+    if location is None:
+        return {}
+    from . import worker_validation_reuse as signed
+
+    path, key, key_path = location
+    secret = signed._read_key(Path(key_path))
+    raw = signed._read_bounded(path, ACCEPT_VALIDATION_REUSE_MAX_BYTES)
+    if secret is None or raw is None:
+        return {}
+    try:
+        envelope = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return {}
+    if not isinstance(envelope, dict):
+        return {}
+    record = envelope.get("record")
+    signature = envelope.get("hmac_sha256")
+    if not isinstance(record, dict) or not isinstance(signature, str):
+        return {}
+    try:
+        expected = hmac.new(secret, signed._canonical(record), hashlib.sha256).hexdigest()
+    except (TypeError, ValueError):
+        return {}
+    if not hmac.compare_digest(expected, signature):
+        return {}
+    if (
+        record.get("schema_id") != ACCEPT_VALIDATION_REUSE_SCHEMA_ID
+        or record.get("key") != key
+        or not isinstance(record.get("rows"), dict)
+    ):
+        return {}
+    rows: dict[str, dict[str, Any]] = {}
+    for digest, row in record["rows"].items():
+        if (
+            not isinstance(digest, str)
+            or not _SHA256_HEX.fullmatch(digest)
+            or not isinstance(row, dict)
+            or not _accept_row_passed(row)
+        ):
+            return {}  # one doubtful entry voids the whole record
+        rows[digest] = row
+    return rows
+
+
+def _is_link(path: Path) -> bool:
+    try:
+        is_junction = getattr(path, "is_junction", None)
+        return path.is_symlink() or bool(is_junction and is_junction())
+    except OSError:
+        return True
+
+
+def _accept_reuse_store_safe(path: Path) -> bool:
+    """Refuse a store path whose record, directory or ``.gitignore`` is a link."""
+
+    directory = path.parent
+    runtime = directory.parent
+    hub = runtime.parent
+    repo = hub.parent
+    if any(
+        _is_link(candidate)
+        for candidate in (hub, runtime, directory, path, directory / ".gitignore")
+    ):
+        return False
+    try:
+        real_repo = Path(os.path.realpath(repo))
+        real_runtime = Path(os.path.realpath(runtime))
+        expected_runtime = real_repo / hub.name / runtime.name
+        if real_runtime != expected_runtime:
+            return False
+        if directory.exists():
+            return Path(os.path.realpath(directory)) == real_runtime / directory.name
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _write_private(path: Path, blob: bytes, *, exclusive: bool) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else os.O_TRUNC)
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(blob)
+
+
+def _store_accept_reuse_rows(
+    location: tuple[Path, str, Path] | None,
+    digests: list[str],
+    rows: list[dict[str, Any]],
+) -> None:
+    """Replace the task's signed record with this run's passing rows (best effort)."""
+
+    if location is None or len(digests) != len(rows):
+        return
+    from . import worker_validation_reuse as signed
+
+    path, key, key_path = location
+    passing = {
+        digest: {k: v for k, v in row.items() if k not in _REUSE_ROW_MARKERS}
+        for digest, row in zip(digests, rows, strict=True)
+        if _accept_row_passed(row)
+    }
+    try:
+        if not _accept_reuse_store_safe(path):
+            return
+        secret = signed._read_key(Path(key_path))
+        if secret is None or not passing:
+            path.unlink(missing_ok=True)
+            return
+        record = {
+            "schema_id": ACCEPT_VALIDATION_REUSE_SCHEMA_ID,
+            "key": key,
+            "rows": passing,
+        }
+        blob = signed._canonical(signed.sign_record(record, secret))
+        if len(blob) > ACCEPT_VALIDATION_REUSE_MAX_BYTES:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not _accept_reuse_store_safe(path):
+            return
+        # Runtime state, never canonical content: keep it out of every
+        # combined-tree delta even in a repository that does not ignore it.
+        ignore = path.parent / ".gitignore"
+        if not ignore.exists():
+            try:
+                _write_private(ignore, b"*\n", exclusive=True)
+            except FileExistsError:
+                pass
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            _write_private(temporary, blob, exclusive=True)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, TypeError, ValueError):
+        return
+
+
+def _merge_accept_rows(
+    commands: list[str],
+    pending: list[int],
+    reused: Mapping[int, dict[str, Any]],
+    executed: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]] | None:
+    """Full-contract rows from reused + executed rows; ``None`` when misaligned."""
+
+    executed_rows = [dict(row) for row in executed]
+    if len(executed_rows) == len(pending):
+        merged: list[dict[str, Any] | None] = [None] * len(commands)
+        for index, row in reused.items():
+            merged[index] = row
+        for index, row in zip(pending, executed_rows, strict=True):
+            if "command" in row and row["command"] != commands[index]:
+                return None
+            merged[index] = row
+        if any(row is None for row in merged):
+            return None
+        return [row for row in merged if row is not None]
+    if len(executed_rows) == len(commands):
+        # The runner ignored the narrowing and ran the whole contract.
+        return executed_rows
+    return None
+
+
+def _run_declared_incrementally(
+    workspace: WorkerWorkspace,
+    authority: Mapping[str, Any],
+    route_metadata: Mapping[str, Any],
+    commands: list[str],
+    inputs: Mapping[str, Any] | None,
+    run_declared: Callable[[], list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Run only the declared commands without a reusable passing row (NF-2026-01043)."""
+
+    del authority  # every authority input is already folded into ``inputs``
+    if inputs is None:
+        return run_declared()
+    digests = [_accept_row_digest(command, inputs) for command in commands]
+    location = _accept_reuse_location(workspace, route_metadata)
+    stored = _load_accept_reuse_rows(location)
+    reused: dict[int, dict[str, Any]] = {}
+    for index, (command, digest) in enumerate(zip(commands, digests, strict=True)):
+        row = stored.get(digest)
+        if row is not None and row.get("command", command) == command:
+            reused[index] = {**row, "reused": True, "reused_from_digest": digest}
+    pending = [index for index in range(len(commands)) if index not in reused]
+    if not pending:
+        return [reused[index] for index in range(len(commands))]
+    token = (
+        _DECLARED_COMMAND_SUBSET.set(tuple((index, commands[index]) for index in pending))
+        if reused
+        else None
+    )
+    narrowed_failure_unaligned = False
+    try:
+        executed = run_declared()
+    except ValidationRunError as exc:
+        merged = _merge_accept_rows(
+            commands, pending, reused, getattr(exc, "results", None) or []
+        )
+        if merged is not None:
+            exc.results = merged
+            if not isinstance(exc, ValidationEnvironmentBlocked):
+                _store_accept_reuse_rows(location, digests, merged)
+            raise
+        if not reused:
+            raise
+        # Unaligned rows from a narrowed failing run prove nothing: run whole.
+        narrowed_failure_unaligned = True
+    finally:
+        if token is not None:
+            _DECLARED_COMMAND_SUBSET.reset(token)
+    if narrowed_failure_unaligned:
+        return run_declared()
+    merged = _merge_accept_rows(commands, pending, reused, executed)
+    if merged is None:
+        # Rows that do not line up with the narrowing prove nothing: run whole.
+        executed = run_declared()
+        merged = _merge_accept_rows(commands, list(range(len(commands))), {}, executed)
+        if merged is None:
+            return [dict(row) for row in executed]
+    _store_accept_reuse_rows(location, digests, merged)
+    return merged
+
+
 def run_union_validations_once(
     workspace: WorkerWorkspace,
     authority: Mapping[str, Any],
@@ -1294,7 +1704,24 @@ def run_union_validations_once(
             **dict(reuse or {}),
             "tree_identity_receipt": _identity_receipt(reused[1]),
         }
-    rows = run_declared()
+    # NF-2026-01043: incremental by default -- a retried accept re-executes only
+    # the rows whose recorded digest is unknown, changed, or failed.
+    rows = _run_declared_incrementally(
+        workspace,
+        authority,
+        route_metadata,
+        commands,
+        _accept_reuse_inputs(
+            workspace,
+            authority,
+            route_metadata,
+            candidate,
+            identity=identity,
+            snapshot_base_oid=snapshot_base_oid,
+            route_resolver=route_resolver,
+        ),
+        run_declared,
+    )
     if identity is None:
         return rows, None
     snapshot = {
