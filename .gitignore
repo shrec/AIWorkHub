@@ -50,6 +50,9 @@ node_modules/
 !.aiworkhub/tasking/tool_recipes.sqlite
 !.aiworkhub/tasking/skills.sqlite
 !.aiworkhub/tasking/needfix.sqlite
+!.aiworkhub/shared/
+.aiworkhub/shared/*
+!.aiworkhub/shared/context/
 !.aiworkhub/quality.json
 !.aiworkhub/eval-artifacts.json
 !.aiworkhub/source-graph-retrieval-eval.json

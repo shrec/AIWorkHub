@@ -11,3 +11,6 @@ docs/AIWORKHUB_TOOL_USE_POLICY.md text eol=lf
 AGENTS.md text eol=lf
 CLAUDE.md text eol=lf
 .github/copilot-instructions.md text eol=lf
+# KB + AI Memory shared journal (src/aiworkhub/context_sync.py): append-only
+# JSON lines, so both machines' lines merge without conflicts.
+.aiworkhub/shared/context/*.jsonl text eol=lf merge=union

@@ -23,6 +23,7 @@ from typing import Any, Callable
 
 from . import core
 from . import context_writes
+from . import context_sync
 from . import context_importer
 from . import context_graph
 from . import feature_settings
@@ -736,6 +737,41 @@ def _repair_memory_fts(repo: Path) -> dict[str, Any]:
     return outcome
 
 
+_SYNC_FEATURE = {"memory": "ai_memory", "kb": "knowledge_base"}
+
+
+def _sync_before_read(repo: Path, kind: str) -> dict[str, Any] | None:
+    """Import the git-merged shared journal before a manager KB/AI-memory read.
+
+    Returns a receipt worth attaching to the read result (rows applied,
+    malformed lines, a failure, or an import the closed write gate deferred),
+    else None.  A failed import never fails the read: the read answers from
+    the local store and names the import failure beside it.
+    """
+    if not feature_settings.enabled(repo, _SYNC_FEATURE[kind]):
+        return None
+    if not core.writes_allowed():
+        pending = context_sync.status(repo, kind)
+        if pending.get("pending"):
+            return {"ok": False, "kind": kind, "error": "write_gate_closed_import_deferred"}
+        return None
+    receipt = context_sync.import_journal(repo, kind)
+    return receipt if context_sync.needs_attention(receipt) else None
+
+
+def _synced_read(
+    kind: str, call: Callable[[worker_tools.WorkerToolContext], dict[str, Any]],
+) -> Callable[[worker_tools.WorkerToolContext], dict[str, Any]]:
+    def read(ctx: worker_tools.WorkerToolContext) -> dict[str, Any]:
+        sync = _sync_before_read(ctx.authority_repo, kind)
+        result = dict(call(ctx))
+        if sync is not None:
+            result["context_sync"] = sync
+        return result
+
+    return read
+
+
 def ai_memory_search(*, query: str, limit: int = 8) -> dict[str, Any]:
     def _search(ctx: worker_tools.WorkerToolContext) -> dict[str, Any]:
         # The worker-facing tool only reads the canonical store.  The manager
@@ -743,7 +779,9 @@ def ai_memory_search(*, query: str, limit: int = 8) -> dict[str, Any]:
         # once, before the query.  A failed repair leaves the search's own
         # ``fts_unavailable`` result in place, with the repair error attached.
         repair = _repair_memory_fts(ctx.authority_repo)
-        result = dict(worker_tools.ai_memory_search(ctx, query=query, limit=limit))
+        result = _synced_read(
+            "memory", lambda inner: worker_tools.ai_memory_search(inner, query=query, limit=limit)
+        )(ctx)
         if not repair.get("ok"):
             result["fts_repair"] = repair
         return result
@@ -752,11 +790,11 @@ def ai_memory_search(*, query: str, limit: int = 8) -> dict[str, Any]:
 
 
 def ai_memory_get(*, key: str) -> dict[str, Any]:
-    return _invoke(lambda ctx: worker_tools.ai_memory_get(ctx, key=key))
+    return _invoke(_synced_read("memory", lambda ctx: worker_tools.ai_memory_get(ctx, key=key)))
 
 
 def ai_memory_related(*, key: str) -> dict[str, Any]:
-    return _invoke(lambda ctx: worker_tools.ai_memory_related(ctx, key=key))
+    return _invoke(_synced_read("memory", lambda ctx: worker_tools.ai_memory_related(ctx, key=key)))
 
 
 MEMORY_REVIEW_SCHEMA_ID = "aiworkhub.memory_review.v1"
@@ -978,15 +1016,15 @@ def memory_review_report(*, limit: int = 20, stale_days: int = 90) -> dict[str, 
 
 
 def kb_search(*, query: str, limit: int = 8) -> dict[str, Any]:
-    return _invoke(lambda ctx: worker_tools.kb_search(ctx, query=query, limit=limit))
+    return _invoke(_synced_read("kb", lambda ctx: worker_tools.kb_search(ctx, query=query, limit=limit)))
 
 
 def kb_get(*, key: str) -> dict[str, Any]:
-    return _invoke(lambda ctx: worker_tools.kb_get(ctx, key=key))
+    return _invoke(_synced_read("kb", lambda ctx: worker_tools.kb_get(ctx, key=key)))
 
 
 def kb_related(*, key: str) -> dict[str, Any]:
-    return _invoke(lambda ctx: worker_tools.kb_related(ctx, key=key))
+    return _invoke(_synced_read("kb", lambda ctx: worker_tools.kb_related(ctx, key=key)))
 
 
 def context_graph_search(*, query: str, limit: int = 12) -> dict[str, Any]:

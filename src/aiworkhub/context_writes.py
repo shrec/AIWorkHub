@@ -761,6 +761,99 @@ def _timestamp_update_extra(columns: frozenset[str], now: str) -> tuple[str, tup
     return "", ()
 
 
+# Row-store primitives shared by the canonical write path below and by the
+# journal import in ``context_sync``.  The caller owns the transaction; each
+# keeps the explicit FTS mirror in step with its row.
+
+
+def _memory_insert_row(
+    con: sqlite3.Connection, *, key: str, value: str, tags: str, scope: str, now: str,
+) -> int:
+    col_extra, ph_extra, val_extra = _timestamp_insert_extra(_legacy_timestamp_columns(con, "memories"), now)
+    cur = con.execute(
+        f"INSERT INTO memories(key,value,tags,scope{col_extra}) VALUES(?,?,?,?{ph_extra})",
+        (key, value, tags, scope) + val_extra,
+    )
+    entity_id = int(cur.lastrowid)
+    con.execute("INSERT INTO memories_fts(rowid,key,value,tags,scope) VALUES(?,?,?,?,?)", (entity_id, key, value, tags, scope))
+    return entity_id
+
+
+def _memory_update_row(
+    con: sqlite3.Connection, entity_id: int, *, key: str, value: str, tags: str, scope: str, now: str,
+) -> None:
+    set_extra, val_extra = _timestamp_update_extra(_legacy_timestamp_columns(con, "memories"), now)
+    con.execute(
+        f"UPDATE memories SET value=?,tags=?,scope=?{set_extra} WHERE id=?",
+        (value, tags, scope) + val_extra + (entity_id,),
+    )
+    con.execute("DELETE FROM memories_fts WHERE rowid=?", (entity_id,))
+    con.execute("INSERT INTO memories_fts(rowid,key,value,tags,scope) VALUES(?,?,?,?,?)", (entity_id, key, value, tags, scope))
+
+
+def _kb_insert_row(
+    con: sqlite3.Connection, *, key: str, title: str, body: str, category: str, tags: str,
+    source_refs: str, now: str,
+) -> int:
+    col_extra, ph_extra, val_extra = _timestamp_insert_extra(_legacy_timestamp_columns(con, "entries"), now)
+    cur = con.execute(
+        f"INSERT INTO entries(key,title,body,category,tags,source_refs{col_extra}) "
+        f"VALUES(?,?,?,?,?,?{ph_extra})",
+        (key, title, body, category, tags, source_refs) + val_extra,
+    )
+    entity_id = int(cur.lastrowid)
+    con.execute("INSERT INTO entries_fts(rowid,key,title,body,category,tags) VALUES(?,?,?,?,?,?)", (entity_id, key, title, body, category, tags))
+    return entity_id
+
+
+def _kb_update_row(
+    con: sqlite3.Connection, entity_id: int, *, key: str, title: str, body: str, category: str,
+    tags: str, source_refs: str, now: str,
+) -> None:
+    set_extra, val_extra = _timestamp_update_extra(_legacy_timestamp_columns(con, "entries"), now)
+    con.execute(
+        f"UPDATE entries SET title=?,body=?,category=?,tags=?,source_refs=?{set_extra} WHERE id=?",
+        (title, body, category, tags, source_refs) + val_extra + (entity_id,),
+    )
+    con.execute("DELETE FROM entries_fts WHERE rowid=?", (entity_id,))
+    con.execute("INSERT INTO entries_fts(rowid,key,title,body,category,tags) VALUES(?,?,?,?,?,?)", (entity_id, key, title, body, category, tags))
+
+
+# Shared-journal sync (see ``context_sync``).  ``context_sync`` imports this
+# module, so it is imported lazily here.
+
+
+def _import_before_write(repo: Path, kind: str) -> dict[str, Any] | None:
+    """Apply the other machine's journal lines first; a receipt only when it matters.
+
+    A failed import never blocks the canonical write: it is reported in the
+    write receipt and retried by the next import.
+    """
+    from . import context_sync
+
+    receipt = context_sync.import_journal(repo, kind)
+    return receipt if context_sync.needs_attention(receipt) else None
+
+
+def _journal_committed(repo: Path, con: sqlite3.Connection, kind: str, keys: list[str]) -> dict[str, Any]:
+    """Append the committed row versions; never undoes or fails the committed write."""
+    try:
+        from . import context_sync
+
+        return context_sync.export_committed(repo, kind, keys, con=con)
+    except Exception as exc:  # the canonical write is already committed: report, never raise
+        return {"ok": False, "error": "journal_append_failed", "detail": f"{type(exc).__name__}:{str(exc)[:200]}"}
+
+
+def _with_sync_receipts(
+    receipt: dict[str, Any], *, journal: dict[str, Any], sync_import: dict[str, Any] | None,
+) -> dict[str, Any]:
+    receipt["journal"] = journal
+    if sync_import is not None:
+        receipt["context_sync"] = sync_import
+    return receipt
+
+
 def memory_write(
     repo: Path, *, actor: dict[str, Any], action: MemoryAction, key: str,
     value: str = "", tags: str = "", scope: str = "project",
@@ -774,6 +867,7 @@ def memory_write(
     tags = _bounded(tags, field="tags", max_bytes=MAX_TAGS_BYTES, required=False)
     scope = _bounded(scope, field="scope", max_bytes=64)
     provenance = _bounded(provenance, field="provenance", max_bytes=MAX_PROVENANCE_BYTES)
+    sync_import = _import_before_write(repo, "memory")
     con = _open(repo, "memory")
     try:
         prior = _begin(con, idempotency_key=idempotency_key)
@@ -786,18 +880,10 @@ def memory_write(
             "WHERE m.key=? ORDER BY m.id DESC LIMIT 1", (key,),
         ).fetchone()
         now = datetime.now(timezone.utc).isoformat()
-        ts_columns = _legacy_timestamp_columns(con, "memories")
-        ins_col_extra, ins_ph_extra, ins_val_extra = _timestamp_insert_extra(ts_columns, now)
-        upd_set_extra, upd_val_extra = _timestamp_update_extra(ts_columns, now)
         if action == "remember":
             if row is not None and row["status"] == "active":
                 raise ContextWriteError("memory_key_exists_use_update")
-            cur = con.execute(
-                f"INSERT INTO memories(key,value,tags,scope{ins_col_extra}) VALUES(?,?,?,?{ins_ph_extra})",
-                (key, value, tags, scope) + ins_val_extra,
-            )
-            entity_id = int(cur.lastrowid)
-            con.execute("INSERT INTO memories_fts(rowid,key,value,tags,scope) VALUES(?,?,?,?,?)", (entity_id, key, value, tags, scope))
+            entity_id = _memory_insert_row(con, key=key, value=value, tags=tags, scope=scope, now=now)
         elif action == "archive":
             if row is None or row["status"] != "active":
                 raise ContextWriteError("memory_active_key_not_found")
@@ -807,29 +893,22 @@ def memory_write(
             if row is None or row["status"] != "active":
                 raise ContextWriteError("memory_active_key_not_found")
             entity_id = int(row["id"])
-            con.execute(
-                f"UPDATE memories SET value=?,tags=?,scope=?{upd_set_extra} WHERE id=?",
-                (value, tags, scope) + upd_val_extra + (entity_id,),
-            )
-            con.execute("DELETE FROM memories_fts WHERE rowid=?", (entity_id,))
-            con.execute("INSERT INTO memories_fts(rowid,key,value,tags,scope) VALUES(?,?,?,?,?)", (entity_id, key, value, tags, scope))
+            _memory_update_row(con, entity_id, key=key, value=value, tags=tags, scope=scope, now=now)
         else:
             if row is None or row["status"] != "active":
                 raise ContextWriteError("memory_active_key_not_found")
             old_id = int(row["id"])
-            cur = con.execute(
-                f"INSERT INTO memories(key,value,tags,scope{ins_col_extra}) VALUES(?,?,?,?{ins_ph_extra})",
-                (key, value, tags, scope) + ins_val_extra,
-            )
-            entity_id = int(cur.lastrowid)
-            con.execute("INSERT INTO memories_fts(rowid,key,value,tags,scope) VALUES(?,?,?,?,?)", (entity_id, key, value, tags, scope))
+            entity_id = _memory_insert_row(con, key=key, value=value, tags=tags, scope=scope, now=now)
             con.execute("INSERT OR REPLACE INTO context_entity_state VALUES('memory',?,'superseded',?,?)", (old_id, entity_id, now))
         con.execute("INSERT OR REPLACE INTO context_entity_state VALUES('memory',?,'active',NULL,?)", (entity_id, now)) if action != "archive" else None
         _record(con, idempotency_key=idempotency_key, component="memory", action=action,
                 entity_key=f"memory:{entity_id}", actor=identity, provenance=provenance,
                 payload={"key": key, "value": value, "tags": tags, "scope": scope})
         con.commit()
-        return {"ok": True, "idempotent": False, "action": action, "key": key, "memory_id": entity_id, "status": "archived" if action == "archive" else "active"}
+        receipt = {"ok": True, "idempotent": False, "action": action, "key": key, "memory_id": entity_id, "status": "archived" if action == "archive" else "active"}
+        return _with_sync_receipts(
+            receipt, journal=_journal_committed(repo, con, "memory", [key]), sync_import=sync_import,
+        )
     except sqlite3.IntegrityError as exc:
         con.rollback()
         raise _integrity_error(exc, component="memory", action=action) from exc
@@ -856,6 +935,7 @@ def kb_write(
     tags = _bounded(tags, field="tags", max_bytes=MAX_TAGS_BYTES, required=False)
     source_refs = _bounded(source_refs, field="source_refs", max_bytes=MAX_PROVENANCE_BYTES, required=False)
     provenance = _bounded(provenance, field="provenance", max_bytes=MAX_PROVENANCE_BYTES)
+    sync_import = _import_before_write(repo, "kb")
     con = _open(repo, "kb")
     try:
         prior = _begin(con, idempotency_key=idempotency_key)
@@ -864,9 +944,7 @@ def kb_write(
             return _idempotent(prior)
         row = con.execute("SELECT id FROM entries WHERE key=?", (key,)).fetchone()
         now = datetime.now(timezone.utc).isoformat()
-        ts_columns = _legacy_timestamp_columns(con, "entries")
-        ins_col_extra, ins_ph_extra, ins_val_extra = _timestamp_insert_extra(ts_columns, now)
-        upd_set_extra, upd_val_extra = _timestamp_update_extra(ts_columns, now)
+        journal_keys = [key]
         if action == "archive":
             if row is None:
                 raise ContextWriteError("kb_key_not_found")
@@ -879,37 +957,34 @@ def kb_write(
             if con.execute("SELECT 1 FROM entries WHERE key=?", (new_key,)).fetchone() is not None:
                 raise ContextWriteError("kb_replacement_key_exists")
             old_id = int(row["id"])
-            cur = con.execute(
-                f"INSERT INTO entries(key,title,body,category,tags,source_refs{ins_col_extra}) "
-                f"VALUES(?,?,?,?,?,?{ins_ph_extra})",
-                (new_key, title, body, category, tags, source_refs) + ins_val_extra,
+            entity_id = _kb_insert_row(
+                con, key=new_key, title=title, body=body, category=category, tags=tags,
+                source_refs=source_refs, now=now,
             )
-            entity_id = int(cur.lastrowid)
-            con.execute("INSERT INTO entries_fts(rowid,key,title,body,category,tags) VALUES(?,?,?,?,?,?)", (entity_id, new_key, title, body, category, tags))
             con.execute("INSERT OR REPLACE INTO context_entity_state VALUES('kb',?,'superseded',?,?)", (old_id, entity_id, now))
             key = new_key
+            journal_keys.append(new_key)
         else:
             if row is None:
-                cur = con.execute(
-                    f"INSERT INTO entries(key,title,body,category,tags,source_refs{ins_col_extra}) "
-                    f"VALUES(?,?,?,?,?,?{ins_ph_extra})",
-                    (key, title, body, category, tags, source_refs) + ins_val_extra,
+                entity_id = _kb_insert_row(
+                    con, key=key, title=title, body=body, category=category, tags=tags,
+                    source_refs=source_refs, now=now,
                 )
-                entity_id = int(cur.lastrowid)
             else:
                 entity_id = int(row["id"])
-                con.execute(
-                    f"UPDATE entries SET title=?,body=?,category=?,tags=?,source_refs=?{upd_set_extra} WHERE id=?",
-                    (title, body, category, tags, source_refs) + upd_val_extra + (entity_id,),
+                _kb_update_row(
+                    con, entity_id, key=key, title=title, body=body, category=category,
+                    tags=tags, source_refs=source_refs, now=now,
                 )
-                con.execute("DELETE FROM entries_fts WHERE rowid=?", (entity_id,))
-            con.execute("INSERT INTO entries_fts(rowid,key,title,body,category,tags) VALUES(?,?,?,?,?,?)", (entity_id, key, title, body, category, tags))
         con.execute("INSERT OR REPLACE INTO context_entity_state VALUES('kb',?,'active',NULL,?)", (entity_id, now)) if action != "archive" else None
         _record(con, idempotency_key=idempotency_key, component="kb", action=action,
                 entity_key=f"kb:{entity_id}", actor=identity, provenance=provenance,
                 payload={"key": key, "title": title, "body": body, "category": category, "tags": tags, "source_refs": source_refs})
         con.commit()
-        return {"ok": True, "idempotent": False, "action": action, "key": key, "entry_id": entity_id, "status": "archived" if action == "archive" else "active"}
+        receipt = {"ok": True, "idempotent": False, "action": action, "key": key, "entry_id": entity_id, "status": "archived" if action == "archive" else "active"}
+        return _with_sync_receipts(
+            receipt, journal=_journal_committed(repo, con, "kb", journal_keys), sync_import=sync_import,
+        )
     except sqlite3.IntegrityError as exc:
         con.rollback()
         raise _integrity_error(exc, component="kb", action=action) from exc
