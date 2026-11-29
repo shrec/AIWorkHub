@@ -154,6 +154,7 @@ from .process_launcher_evidence import (
     harvest_delta_terminal_evidence as _harvest_delta_terminal_evidence,  # NF-2026-02373
     stall_policy_fields as _stall_policy_fields,
     rework_no_delta_refusal as _rework_no_delta_refusal,
+    rework_no_change_needed_outcome as _rework_no_change_needed_outcome,  # NF-2026-01060
     source_graph_orientation_voided as _source_graph_orientation_voided,
 )
 from . import process_launcher_validation as _launcher_validation
@@ -11059,15 +11060,13 @@ class ProcessManager:
                             if rec.get("replay_evidence")
                         ]
                         changed = sorted(set(changed) | validated_required_paths)
-                        # NF-2026-01370: the sealed inherited delta counted as
-                        # a change above is the PREDECESSOR's work; a rework
-                        # that reproduced its exact paths and bytes made none
-                        # of its own. A validation-only replay is unaffected.
+                        # NF-2026-01370/01060: a reproduced predecessor is refused unless justified.
                         rework_refusal = _rework_no_delta_refusal(
                             workspace, metadata, changed,
                             validation_only_replay=validation_only_replay,
                         )
-                        if rework_refusal:
+                        rework_outcome = _rework_no_change_needed_outcome(metadata, rework_refusal)
+                        if rework_refusal and not rework_outcome:
                             raise WorkspaceError(rework_refusal)
                         if not changed:
                             if validation_only_replay_records:
@@ -11218,6 +11217,7 @@ class ProcessManager:
                                 "changed_paths": successful_candidate_paths,
                                 "changed_path_hashes": changed_path_hashes,
                                 "rework_delta": rework_delta,
+                                **({"rework_outcome": rework_outcome} if rework_outcome else {}),
                                 "required_outputs": required_output_records,
                                 "validation_only_replay": validation_only_replay_records,
                                 "validation": validations,

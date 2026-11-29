@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from . import worker_supervisor
 from .process_launcher_acceptance import changed_path_hashes
@@ -367,6 +368,172 @@ def rework_no_delta_refusal(
         f"{REWORK_NO_DELTA}:"
         + reproduced[:MAX_REWORK_NO_DELTA_REASON_PATH_CHARS]
     )
+
+
+# NF-2026-01060. A rework worker that concludes the reject reason needs no code
+# change declares it on one line of its completion report. The declaration is
+# never a pass: it only turns the ``rework_no_delta`` refusal into a reviewable
+# ``review_ready`` outcome, and every gate and reviewer still runs.
+NO_CHANGE_NEEDED_MARKER = "AIWORKHUB_NO_CHANGE_NEEDED:"
+MAX_NO_CHANGE_NEEDED_JUSTIFICATION_CHARS = 2000
+# The completion report is worker-controlled: its read is bounded.
+MAX_COMPLETION_REPORT_BYTES = 16 * 1024 * 1024
+_COMPLETION_REPORT_READ_CHUNK = 1024 * 1024
+REWORK_OUTCOME_SCHEMA_ID = "aiworkhub.rework_outcome.v1"
+REWORK_OUTCOME_NO_CHANGE_NEEDED = "no_change_needed"
+# Launch-metadata keys that name a worker completion report file.
+COMPLETION_REPORT_METADATA_KEYS = ("stdout_path", "result_path")
+# C0, DEL, C1, and the bidi / zero-width format characters that can make a
+# persisted justification render differently from the bytes a reviewer reads.
+_UNSAFE_JUSTIFICATION_CHARS: dict[int, None] = dict.fromkeys([
+    *range(0x00, 0x20),
+    *range(0x7F, 0xA0),
+    0x061C,
+    *range(0x200B, 0x2010),
+    *range(0x202A, 0x202F),
+    *range(0x2060, 0x2065),
+    *range(0x2066, 0x206A),
+    0xFEFF,
+])
+
+
+def sanitise_justification(text: str) -> str:
+    """Delete control and bidi/zero-width format characters, then strip."""
+    return text.translate(_UNSAFE_JUSTIFICATION_CHARS).strip()
+
+
+def no_change_needed_justification(texts: Iterable[str]) -> str | None:
+    """The sanitised justification of the LAST declaration, or ``None``.
+
+    Only the last ``AIWORKHUB_NO_CHANGE_NEEDED:`` line counts, so a later
+    empty or oversized declaration refuses an earlier valid one. Oversized is
+    measured on the declared text before sanitising and is refused, never
+    truncated; a declaration that sanitises to nothing is refused as empty.
+    """
+    declared: str | None = None
+    for text in texts:
+        for line in text.split("\n"):
+            stripped = line.strip()
+            if stripped.startswith(NO_CHANGE_NEEDED_MARKER):
+                declared = stripped[len(NO_CHANGE_NEEDED_MARKER):].strip()
+    if declared is None or len(declared) > MAX_NO_CHANGE_NEEDED_JUSTIFICATION_CHARS:
+        return None
+    return sanitise_justification(declared) or None
+
+
+def _read_completion_report(path: str | os.PathLike[str]) -> bytes | None:
+    """At most the last 16 MiB of one regular report file, else ``None``."""
+    try:
+        before = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    # lstat is only a pre-filter: a FIFO, device or symlink is skipped before
+    # open, but the path can be swapped between this lstat and the open below.
+    if not stat.S_ISREG(before.st_mode):
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        return None
+    try:
+        # The post-open fstat is the guard: it describes the object this fd
+        # actually opened, so a swapped-in FIFO, device or other file (never
+        # blocked on thanks to O_NONBLOCK) is ignored, never read.
+        opened = os.fstat(fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_ino != before.st_ino
+            or opened.st_dev != before.st_dev
+        ):
+            return None
+        if opened.st_size > MAX_COMPLETION_REPORT_BYTES:
+            # The final result is at the end of the stream; keep the tail.
+            os.lseek(fd, opened.st_size - MAX_COMPLETION_REPORT_BYTES, os.SEEK_SET)
+        chunks: list[bytes] = []
+        remaining = MAX_COMPLETION_REPORT_BYTES
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, _COMPLETION_REPORT_READ_CHUNK))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def completion_report_texts(paths: Iterable[str | os.PathLike[str]]) -> list[str]:
+    """The worker's final result texts from its stdout/result report files.
+
+    A JSON-lines provider stream contributes only its final/assistant result
+    events, read through ``process_launcher._research_result_text`` (the one
+    owner of those shapes), so a marker echoed in tool output never counts. A
+    file with no JSON event at all is a plain-text report and counts whole.
+    Unreadable, non-regular, symlinked or swapped files are ignored.
+    """
+    from .process_launcher import _research_result_text
+
+    texts: list[str] = []
+    for path in paths:
+        payload = _read_completion_report(path)
+        if not payload:
+            continue
+        decoded = payload.decode("utf-8", errors="replace")
+        saw_event = False
+        for raw_line in decoded.splitlines():
+            try:
+                event = json.loads(raw_line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            saw_event = True
+            text = _research_result_text(event)
+            if text:
+                texts.append(text)
+        if not saw_event:
+            texts.append(decoded)
+    return texts
+
+
+def rework_no_change_needed_outcome(
+    metadata: Mapping[str, Any], refusal: str
+) -> dict[str, Any]:
+    """The ``rework_outcome`` evidence that answers a ``rework_no_delta`` refusal.
+
+    Empty -- so the refusal stands -- unless ``refusal`` is exactly a
+    ``rework_no_delta`` refusal, the predecessor request is named, and the
+    worker's completion report carries a valid last declaration. Any other
+    refusal is never converted.
+    """
+    if not isinstance(refusal, str) or not refusal.startswith(REWORK_NO_DELTA + ":"):
+        return {}
+    predecessor = metadata.get("rework_predecessor")
+    request_id = predecessor.get("request_id") if isinstance(predecessor, dict) else None
+    if not isinstance(request_id, str) or not request_id.strip():
+        return {}
+    paths = [
+        value
+        for key in COMPLETION_REPORT_METADATA_KEYS
+        if isinstance(value := metadata.get(key), str) and value
+    ]
+    justification = no_change_needed_justification(completion_report_texts(paths))
+    if justification is None:
+        return {}
+    return {
+        "schema_id": REWORK_OUTCOME_SCHEMA_ID,
+        "outcome": REWORK_OUTCOME_NO_CHANGE_NEEDED,
+        "justification": justification,
+        "predecessor_request_id": request_id.strip(),
+    }
 
 
 # NF-2026-01370 (b). The typed marker that says WHY source_graph is reported
