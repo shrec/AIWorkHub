@@ -104,6 +104,79 @@ flowchart LR
 - **Context that persists.** Session Manager, AI Memory and KB are
   repository-scoped and available to managers and workers.
 
+## Everything AIWorkHub does today
+
+### Manager & task loop
+- ✅ **Task cards** — bounded cards with objective, acceptance criteria, dependencies, allowed writes and validation.
+- ✅ **Task DAG** — a card runs only after the cards it depends on are finished.
+- ✅ **Isolated worktrees** — each worker runs in its own worktree under `.aiworkhub/runtime/`, never in your checkout.
+- ✅ **Rework from retained work** — a returned card resumes from its hash-pinned predecessor workspace with bounded feedback.
+- ✅ **Concurrency cap** — several workers run at once; `AIWORKHUB_MAX_PROCESSES` caps how many.
+
+### Workers & routing
+- ✅ **Claude Code and Codex CLI workers** — logged-in Claude Code and Codex CLIs run cards as shell-free, cancellable processes.
+- ✅ **VS Code Language Model bridge** — Copilot-hosted and other models authorized in VS Code work credential-free, also over Remote-SSH.
+- ✅ **OpenCode workers** — OpenCode runs cards with only the AIWorkHub worker MCP tools permitted.
+- ✅ **DeepSeek and GLM routes** — dedicated adapters route cards to DeepSeek and GLM models.
+- ✅ **Cost-aware routing** — cards go to models by cost and observed outcome; premium models get hard judgment and review.
+- ✅ **Claude advisor setting** — `aiworkhub.claudeAdvisorModel` (off, opus, sonnet) lets Claude workers consult a stronger model mid-task.
+
+### Review & acceptance
+- ✅ **Gates first** — mechanical quality gates and the card's declared tests run before any reviewer reads the change.
+- ✅ **Reviewer lenses** — independent correctness, security and code-quality reviewers feed one decision packet.
+- ✅ **No blind passes** — a reviewer report without inspection evidence leaves its lens blind, never verified.
+- ✅ **Auto-accept lane** — clean low/medium-risk candidates with green gates and zero findings are accepted automatically.
+- ✅ **Manager correction** — the manager can land a small exact fix while accepting; a receipt mismatch restores the tree.
+- ✅ **Reject with findings** — a candidate goes back to its worker with concrete code-level findings and exact residual work.
+- ✅ **Incremental validation reuse** — an accept retry reruns only failed or changed validation rows, keyed by input digest.
+- ✅ **Neighbour-test reruns** — tests near the change run at finalization; a red result is compared against the base.
+
+### Sandbox & security
+- ✅ **Windows AppContainer** — Windows workers run inside an AppContainer sandbox with explicit write scopes.
+- ✅ **Linux Landlock** — Linux workers run under a Landlock sandbox with explicit write scopes.
+- ✅ **read_roots and deny_read** — `read_roots` turns the sandbox into a read allow-list; `deny_read` globs hide matching files.
+- ✅ **Write scopes** — a worker may change only its card's `allowed_writes`; other paths are refused.
+- ✅ **Gated mutations** — writes and launches stay off until `AIWORKHUB_ALLOW_WRITES=1` / `AIWORKHUB_ALLOW_LAUNCH=1`.
+
+### Source Graph & semantic edit
+- ✅ **Source Graph index** — a repository-local, incrementally refreshed code index, including Dart and plain-text config files.
+- ✅ **38 query modes** — bounded focus, slice, context, calls, trace and more, plus exact `file`, `function`, `class`, `body`, `deps`.
+- ✅ **bodygrep** — exact literal search over indexed file bodies, with line numbers.
+- ✅ **Change-aware modes** — `diff`, `impact` and `testmap` relate a change to the symbols and tests it touches.
+- ✅ **Semantic edit** — workers replace one hash-verified line range at a time instead of rewriting whole files.
+
+### Context
+- ✅ **Session Manager, AI Memory and KB** — repository-scoped current state, durable lessons and project docs for every seat.
+- ✅ **Write intents** — workers propose context changes; a verified manager accepts or rejects each one.
+- ✅ **Manager Context Graph** — opt-in search over prior manager conversations, with range and related lookups.
+- ✅ **Two-machine sync** — KB and AI Memory journals merge between machines and converge on identical rows, deletes included.
+
+### NeedFix & roadmap ledgers
+- ✅ **NeedFix ledger** — bugs, ideas and risks are tracked as NeedFix records until a verified fix resolves them.
+- ✅ **Roadmap registry** — manager-approved outcomes, milestones and dependencies with an append-only event history.
+- ✅ **Wave mini-roadmaps** — open a wave per milestone, attach goals and tasks, and read its completion verdict.
+
+### Callbacks & manager mailbox
+- ✅ **Durable callbacks** — a deduplicated outbox wakes the verified manager when a worker reaches review.
+- ✅ **Claude Code wake-up** — `aiworkhub_claude_callback_wait` / `_ack` long-poll; `manager_callback_watch --follow` streams callbacks.
+- ✅ **Manager mailbox** — an inbox-only manager, such as a Codex sidebar chat, reads its callbacks from a manager inbox.
+- ✅ **WorkHub Mail** — hubs exchange reports and threaded receipts, with an opt-in LAN transport and pairing.
+
+### VS Code dashboard
+- ✅ **Dashboard** — Activity Bar launcher and editor-tab dashboard over the repository's own MCP stdio session; no HTTP port.
+- ✅ **Initialize and Preflight** — one idempotent action creates `.aiworkhub/`; Preflight shows which model routes are ready.
+- ✅ **Built-in Manager chat** — a dashboard Manager seat that is woken automatically when a worker finishes.
+- ✅ **Review, NeedFix and Roadmap views** — inspect evidence, see NeedFix by work state and dependencies in a read-only Roadmap.
+
+### Release tooling
+- ✅ **release_cut.py** — version, changelog and README checks, host suite, VSIX, commit, receipt and tag in one ordered run.
+- ✅ **WSL suite** — on Windows, the cut also runs the tests in WSL on a git archive of HEAD.
+- ✅ **Resumable cuts** — a rerun resumes from the failed test nodes plus what changed since.
+
+### MCP server
+- ✅ **stdio MCP server** — stdio only, with separate manager and worker tool surfaces and no cloud account.
+- ✅ **uvx and Docker** — run it with `uvx aiworkhub` or from the Docker image, with writes and launches off by default.
+
 ## Install and quick start
 
 ### VS Code
