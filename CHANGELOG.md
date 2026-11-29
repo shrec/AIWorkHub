@@ -4,6 +4,25 @@ All notable changes to AIWorkHub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has
 noted by package/extension version and release tag.
 
+## [0.13.20] - 2026-11-30
+
+### Added
+
+- Settings: `aiworkhub.claudeAdvisorModel` turns the Claude Code advisor on or off for Claude workers, and every attempt records its advisor status so the advisor's effect is measured separately.
+- Two-machine KB and AI Memory sync through a git union-merged journal.
+- Provider-neutral manager mailbox with a start-ticks-verified OpenCode route.
+- README: an "Everything AIWorkHub does today" section with one line per shipped feature.
+- Refreshed hero, architecture, Source Graph, ecosystem and social-preview images that show the system as it is today.
+
+### Fixed
+
+- The read_roots Landlock allow-list keeps the worker's read access to its own toolchain and repo.
+- bodygrep reports a truncated or unsearched scan as incomplete, never as a clean zero.
+- The accept gate keeps the replay's security lens and verifies the exact bound reviewer set (NF-2026-01054, NF-2026-01055).
+- A justified rework that needs no code change ends review_ready with a `no_change_needed` outcome instead of `rework_no_delta` (NF-2026-01060).
+- An unbound or cross-candidate constant reviewer report never clears a lens, and a reviewer provider with 0.0 acceptance is demoted (NF-2026-01056).
+- `task_create` refuses a deny_read glob beneath an outside or cyclic directory link, with a hint naming the link (NF-2026-01062).
+
 ## [0.13.19] - 2026-11-29
 
 ### Added

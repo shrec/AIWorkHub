@@ -250,12 +250,12 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.19
+## What's new in 0.13.20
 
-- Dashboard: a header button collapses and expands the status tiles; the collapsed Manager Chat "Expand" control stays reachable on narrow windows.
-- Accept retry reuses passing validation rows whose inputs did not change and reruns only the failed or changed ones; a new canonical base earns a new automatic validation replay.
-- Uncommitted owner files seeded into a worker are named in the failure packet and refused before validation; an empty reviewer report without inspection evidence no longer counts as verified.
-- Source Graph file mode finds files added after the index was built; parallel AppContainer validation no longer loses git `getcwd`.
+- Settings: `aiworkhub.claudeAdvisorModel` turns the Claude Code advisor on or off for Claude workers, and each attempt records whether the advisor ran.
+- Two machines share one KB and AI Memory through a git union-merged journal; a provider-neutral manager mailbox adds an OpenCode route.
+- Review is stricter: the security lens survives a replay, a constant or unbound reviewer report never clears a lens, and a justified no-change rework ends as `no_change_needed`.
+- `task_create` refuses a deny_read glob beneath an outside or cyclic directory link and names the link; bodygrep reports a truncated scan as incomplete.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
