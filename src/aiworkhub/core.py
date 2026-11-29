@@ -32,7 +32,7 @@ from . import (
 )
 from . import accept_failure_cause
 from . import base_drift_proof as base_drift_proof_module
-from . import manager_console_identity, manager_reroute_identity, manager_route_probe
+from . import manager_console_identity, manager_mailbox, manager_reroute_identity, manager_route_probe
 from . import platform_io, repo_git_exclude, repository_state
 from . import runtime_generation
 from . import shared_router
@@ -835,8 +835,8 @@ def _manager_chat_seat_identity() -> dict[str, str] | None:
 def _live_manager_identity() -> dict[str, str] | None:
     """This process's own route, seat first (NF-2026-01383); the panel's console last (NF-2026-02393)."""
     return (_manager_chat_seat_identity() or _claude_manager_identity() or _codex_manager_identity()
-            or manager_reroute_identity.vscode_lm_manager_identity()  # NF-2026-00802
-            or manager_console_identity.verified_identity())
+            or manager_mailbox.opencode_manager_identity() or manager_reroute_identity.vscode_lm_manager_identity()
+            or manager_console_identity.verified_identity())  # opencode after codex: never shadows it (NF-2026-00240)
 
 
 def _manager_chat_route(chat: Mapping[str, str], previous: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -852,7 +852,7 @@ def stamped_manager_identity() -> dict[str, Any]:
     ``manager_bootstrap``'s rule, an open seat unless a verified Claude route owns this chat."""
     identity = _live_manager_identity() or {}
     chat = _active_manager_chat_record()
-    if chat and identity and str(identity.get("provider") or "") != "claude":
+    if chat and identity and str(identity.get("provider") or "") not in manager_mailbox.MAILBOX_PROVIDERS:
         return _manager_chat_route(chat, identity)
     return dict(identity)
 
@@ -3092,12 +3092,12 @@ def _bootstrap_dispatcher(identity: Mapping[str, str] | None, provider: str) -> 
     exactly like the Claude inbox does.  RM-2026-00082: the old "extension owns
     Codex dispatch" skip left every non-Claude route without an inbox."""
     session_id = str((identity or {}).get("session_id") or "").strip()
-    if not identity or provider not in ("claude", "codex", "manager_chat") or (
+    if not identity or provider not in ("claude", "codex", "manager_chat", manager_mailbox.OPENCODE_PROVIDER) or (
         provider == "manager_chat" and not _MANAGER_CHAT_SESSION_RE.fullmatch(session_id)
     ):
         return {"ensured": False, "status": "not_applicable", "reason": "manager_route_unverified"}
-    try:
-        if provider != "manager_chat":
+    try:  # NF-2026-00240: an OpenCode route rebinds and seeds its own mailbox lane like the seat does
+        if provider not in ("manager_chat", manager_mailbox.OPENCODE_PROVIDER):
             result = dispatcher_ensure_started()
         else:
             conn = _canonical_connect()
@@ -3494,7 +3494,7 @@ def manager_bootstrap(
             "contract prose; it is unchanged while contract_sha256 is unchanged."
         )
     chat = _active_manager_chat_record()
-    if chat and str((identity or {}).get("provider") or "") == "claude":
+    if chat and str((identity or {}).get("provider") or "") in manager_mailbox.MAILBOX_PROVIDERS:
         # NF-2026-00972: a verified Claude route keeps its own callback lane
         # (claude_callback_wait accepts exactly this session). Reporting the
         # Manager Chat seat instead told this chat its wakes go elsewhere.
@@ -3539,9 +3539,9 @@ def manager_bootstrap(
         reply["callback_adoption"] = _adopt_callbacks_on_bootstrap(reply["manager_route"])
         # NF-2026-01921: the host re-defers MCP tool schemas after every compaction.
         reply["toolsearch_select"] = "select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES)
-        reply["toolsearch_hint"] = (
-            "After a context compaction, run this ToolSearch select first to reload the manager tool schemas."
-        )
+        reply["toolsearch_hint"] = ("After a context compaction, run this ToolSearch select first to reload "
+                                    "the manager tool schemas.")
+        reply["mailbox"] = manager_mailbox.mailbox_block(reply["manager_route"], root)  # NF-2026-00240
         reply["host_local_git_exclude"] = repo_git_exclude.bootstrap_receipt(root)  # NF-2026-01013
     return reply
 
@@ -12583,7 +12583,7 @@ def dispatcher_health() -> dict[str, Any]:
         "recoverable": bool(problems),
         "problems": problems,
         "manager_context": _passive_codex_manager_context(root, target),
-        **backlog,
+        **backlog, **manager_mailbox.subscription_health(root, claude_identity),  # NF-2026-00805
         # The remediation names Claude tools, so only a Claude-selected manager inbox gets it.
         **({"remediation": callback_store.MANAGER_INBOX_REMEDIATION}
            if "manager_inbox_no_live_delivery" in problems and target.get("selected_provider") == "claude" else {}),

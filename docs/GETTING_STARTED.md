@@ -262,9 +262,10 @@ transport/lease/batching contract):
 - **Built-in Manager (dashboard Manager chat)**: automatic for every backend,
   Codex models included. Readiness check: bootstrap inside the seat reports
   `provider=manager_chat`, `route_state=ready` and `callback_supported=true`.
-- **Claude Code chat**: automatic through `aiworkhub_claude_callback_wait` /
-  `aiworkhub_claude_callback_ack` plus a background watcher. Once per session,
-  after bootstrap, start
+- **Claude Code chat**: automatic through the manager mailbox loop below
+  (`aiworkhub_claude_callback_wait` / `aiworkhub_claude_callback_ack` remain
+  aliases of the provider-neutral tools). Once per session, after bootstrap,
+  start the watcher bootstrap returns as `mailbox.watch_argv`, i.e.
   `python -m aiworkhub.manager_callback_watch --repo <repo> --provider claude --origin-thread-id <manager session id>`
   in the background; when it exits, call `aiworkhub_claude_callback_wait`,
   immediately `aiworkhub_claude_callback_ack`, then restart the watcher
@@ -274,6 +275,23 @@ transport/lease/batching contract):
   expected state when Codex does not pass its thread id to the MCP server. The
   chat polls `aiworkhub_task_review_queue` or `aiworkhub_completion_inbox`; use
   the built-in Manager when you want callbacks to drive the loop.
+- **OpenCode chat**: the same mailbox loop once its route is verified (see
+  [Callback delivery](CALLBACKS.md#opencode-manager-route)); bootstrap then
+  reports `provider=opencode` and a `mailbox` block for that session.
+
+The manager mailbox loop (Claude Code and OpenCode) is one bootstrap and one
+repeated call:
+
+1. `aiworkhub_manager_bootstrap` returns `mailbox` for the verified route:
+   `delivery_mode`, the exact watcher `watch_argv` (plus `watch_env`) for this
+   repository, provider and session, and the `wait_tool` / `ack_tool` names.
+2. Start `watch_argv` in the background, unchanged. While it runs,
+   `aiworkhub_dispatcher_health` reports `mailbox_subscription=subscribed`;
+   once it exits it reports `passive_mailbox`.
+3. When the watcher exits, call `aiworkhub_manager_callback_wait` with the
+   previous reply's `batch_id` / `lease_id` as `ack_batch_id` /
+   `ack_lease_id` (empty the first time), handle the batch, and start the
+   watcher again.
 
 ## 10. Operations and troubleshooting
 

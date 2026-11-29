@@ -28,10 +28,13 @@ Which manager chat is woken automatically depends on the client:
   `callback_supported=true`. Its wake consumer claims each callback batch and
   runs it as a manager turn, so reviews continue without an owner prompt. Use
   it to run Codex models with automatic callbacks, including on Windows.
-- **Claude Code chat:** the chat waits on `aiworkhub_claude_callback_wait` and
-  acknowledges with `aiworkhub_claude_callback_ack` (a two-phase MCP
-  long-poll). Once per session, after bootstrap, start the watcher in the
-  background:
+- **Claude Code chat:** runs the manager mailbox loop below. The
+  provider-neutral `aiworkhub_manager_callback_wait` /
+  `aiworkhub_manager_callback_ack` and their Claude-named aliases
+  `aiworkhub_claude_callback_wait` / `aiworkhub_claude_callback_ack` (a
+  two-phase MCP long-poll) return the same batch, lease and ack results on a
+  Claude route. Once per session, after bootstrap, start the watcher in the
+  background (bootstrap returns it as `mailbox.watch_argv`):
   `python -m aiworkhub.manager_callback_watch --repo <repo> --provider claude --origin-thread-id <manager session id>`.
   It exits when a callback is pending (without claiming it), which re-invokes
   the model. The loop is wake -> `aiworkhub_claude_callback_wait` -> immediate
@@ -43,12 +46,68 @@ Which manager chat is woken automatically depends on the client:
   callback-wait tool, so the sidebar chat receives no push. It can still manage
   the repository; it polls `aiworkhub_task_review_queue` or
   `aiworkhub_completion_inbox` itself.
+- **OpenCode chat:** the same mailbox loop, on the `opencode` lane, once its
+  route is verified (see [OpenCode manager route](#opencode-manager-route)).
 - **Other MCP clients:** the repository review inbox remains authoritative even
   when a client has no push-wake API.
 
 Dashboard route status is evidence, not optimism: `available`, `pending` and
 `degraded` describe the live manager tuple, transport, backlog, retry state and
 last delivery.
+
+## Manager mailbox loop
+
+A direct-chat manager (Claude Code or OpenCode) never assembles the watch
+command by hand. The loop is:
+
+1. **Bootstrap.** `aiworkhub_manager_bootstrap` returns a `mailbox` block for
+   the verified route: `delivery_mode`, `watch_argv` (the exact watcher argv
+   for this repository, provider and origin session) with `watch_env`, and the
+   `wait_tool` / `ack_tool` names (`aiworkhub_manager_callback_wait` /
+   `aiworkhub_manager_callback_ack`). A route that is not a mailbox route
+   (Codex, Manager Chat, unverified) gets `available=false` with a `reason`.
+2. **Start the returned watcher.** Run `watch_argv` in the background,
+   unchanged, with `watch_env`. It only peeks, never claims.
+3. **On wake, wait with the previous ack ids.** When the watcher exits, call
+   `aiworkhub_manager_callback_wait` passing the previous `callback_ready`
+   reply's `batch_id` / `lease_id` as `ack_batch_id` / `ack_lease_id` (empty
+   on the first call). The acknowledgement and the next claim happen in one
+   identity-checked transaction, so the loop is a single repeated call; then
+   start the watcher again. `aiworkhub_manager_callback_ack` remains the
+   explicit fallback.
+
+The provider is always resolved from the verified route, never from an
+argument or an environment toggle. Lease/ack two-phase semantics and
+idempotence are unchanged: an unacknowledged lease is reclaimed and
+redelivered, and a second acknowledgement of the same batch is rejected
+without side effects.
+
+**Honest wake subscription.** While it runs, the watcher keeps a heartbeat
+lease naming its provider and origin session. `aiworkhub_dispatcher_health`
+reports `mailbox_subscription=subscribed` only while a live lease exists for
+the verified route, and `passive_mailbox` (with `mailbox_subscription_reason`)
+otherwise -- including after the watcher exits. A stale, foreign-provider or
+unreadable lease is never read as subscribed.
+
+## OpenCode manager route
+
+OpenCode is a mailbox-only manager: its callbacks use the `opencode` lane of
+the callback store. The route is fail-closed and bound to the exact repository
+and OpenCode session, like the Claude and Codex identities. The OpenCode
+session owner (its AIWorkHub plugin) publishes
+`.aiworkhub/runtime/manager_routes/opencode/<pid>.json` with `provider`,
+`pid`, `session_id` (`ses_...`), `repo_id`, `repo_root` and `start_ticks` (the
+owner pid's process start ticks). The MCP server
+accepts it only when exactly one well-formed descriptor names this repository
+(`repo_id` and resolved `repo_root`), the file name is its `pid`, that pid is
+a same-user ancestor of the MCP server whose current start ticks equal the
+recorded `start_ticks`, and no Claude Code ancestry is present. A verified
+Codex route always outranks an OpenCode descriptor.
+Anything else -- a descriptor for another repository, a pid that is not an
+ancestor, a missing or mismatched `start_ticks` (a stale descriptor whose pid
+was reused), two candidate descriptors, a bare environment variable -- is an
+unverified claim and is refused; `aiworkhub_manager_callback_wait` then names
+the refusing step in `opencode_route_probe`.
 
 ## Codex sidebar route states
 

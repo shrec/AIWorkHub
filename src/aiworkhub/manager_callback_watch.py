@@ -7,12 +7,13 @@ same batch afterwards.  Each poll reads through a short-lived read-only
 connection and never takes the task_queue write lease, so other writers are
 never blocked by a long-running watch.
 
-While it runs it keeps a heartbeat, ``{pid, updated_at, poll_interval}``, at
+While it runs it keeps a heartbeat, ``{pid, updated_at, poll_interval, provider}``, at
 ``tool_guard_hook.manager_watch_heartbeat_path`` -- rewritten by atomic replace
 at start and on every poll, removed on every exit -- so the manager's Stop
 hook can tell a live watcher from none (NF-2026-02110). The heartbeat is the
 watcher's only write and is best-effort: failing to write it never ends the
-watch.
+watch. It is also the route's watcher lease: health reports the route
+``subscribed`` only while it is live for that provider (NF-2026-00805).
 
 With ``--follow`` (NF-2026-01020) the watcher does not exit on a pending batch:
 it emits one ``callback_pending`` JSON line per batch identity (the peek's
@@ -52,14 +53,19 @@ def _emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
-def _write_heartbeat(path: Path | None, poll_interval: float) -> None:
-    """Replace the heartbeat in one step; a reader never sees half a file."""
+def _write_heartbeat(path: Path | None, poll_interval: float, provider: str = "") -> None:
+    """Replace the heartbeat in one step; a reader never sees half a file.
+
+    ``provider`` makes the heartbeat this route's watcher lease
+    (NF-2026-00805): ``manager_mailbox`` reports a route ``subscribed`` only
+    while a live heartbeat names that route's provider."""
 
     if path is None:
         return
     record = {
         "pid": os.getpid(),
         "poll_interval": poll_interval,
+        "provider": provider,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     scratch = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -128,7 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         db_path = callback_store.resolve_db_path(args.repo)
         while True:
-            _write_heartbeat(heartbeat, poll_interval)
+            _write_heartbeat(heartbeat, poll_interval, args.provider)
             now = time.monotonic()
             include_seed = last_seed_at is None or (now - last_seed_at) >= SEED_PEEK_INTERVAL_SECONDS
             conn = connect_readonly(db_path)

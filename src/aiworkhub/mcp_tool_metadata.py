@@ -549,6 +549,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_source_graph_health": _MANAGER_DASHBOARD,
     "aiworkhub_source_graph_refresh_now": _MANAGER,
     "aiworkhub_source_graph_stop": _MANAGER_DASHBOARD,
+    "aiworkhub_manager_callback_wait": _MANAGER,
+    "aiworkhub_manager_callback_ack": _MANAGER,
     "aiworkhub_claude_callback_wait": _MANAGER,
     "aiworkhub_claude_callback_ack": _MANAGER,
     "aiworkhub_quality_profile": _MANAGER_CALLABLE,
@@ -652,7 +654,10 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # first unlist or fold another. tests/test_mcp_surface_contract_nf01979.py pins
 # listed <= ceiling and ceiling == the measured count.
 # NF-2026-00964: 118 -> 116, the needfix_count and codex_handoff_markdown facet aliases left.
-MANAGER_LISTED_CEILING = 116
+# NF-2026-00240: 116 -> 118, aiworkhub_manager_callback_wait/_ack are listed for every
+# mailbox manager (OpenCode lists only tools/list); the Claude-named aliases stay listed
+# because the bootstrap contract, Stop guard and remediation still name them.
+MANAGER_LISTED_CEILING = 118
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.

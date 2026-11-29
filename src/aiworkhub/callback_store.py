@@ -48,9 +48,17 @@ CALLBACK_ELIGIBLE_TRANSITIONS: frozenset[str] = task_fsm.TERMINAL_CALLBACK_CLASS
 # destination, not a replacement, until that mux is removed.
 MANAGER_CHAT_PROVIDER = "manager_chat"
 _CALLBACK_PROVIDERS = MANAGER_PROVIDERS | {""}
+# NF-2026-00240: OpenCode manages through the callback mailbox only
+# (manager_mailbox verifies its route). route_identity's registry, which the
+# coordinator route key validates, does not carry it, so the store extends that
+# one registry here instead of restating it. Every callback-row provider check
+# (enqueue, seed, peek, lanes, adoption) reads these two sets.
+OPENCODE_PROVIDER = "opencode"
+CALLBACK_MANAGER_PROVIDERS: frozenset[str] = MANAGER_PROVIDERS | {OPENCODE_PROVIDER}
+_CALLBACK_ROW_PROVIDERS = CALLBACK_MANAGER_PROVIDERS | {""}
 # The providers that own their own outbox lane. Manager Chat mirrors them, so
 # it is never a source to mirror from or to adopt away (NF-2026-00843).
-_LANE_PROVIDERS: tuple[str, ...] = tuple(sorted(MANAGER_PROVIDERS - {MANAGER_CHAT_PROVIDER}))
+_LANE_PROVIDERS: tuple[str, ...] = tuple(sorted(CALLBACK_MANAGER_PROVIDERS - {MANAGER_CHAT_PROVIDER}))
 _LANE_PROVIDER_PLACEHOLDERS = ", ".join("?" for _ in _LANE_PROVIDERS)
 _MANAGER_CHAT_SESSION_RE = re.compile(r"^mls-[0-9a-f]{32}$", re.I)
 
@@ -910,7 +918,7 @@ def enqueue_callback(
         return False
     validated_thread = str(origin_thread_id or "").strip()
     validated_provider = str(provider or "").strip().lower()
-    if validated_provider not in _CALLBACK_PROVIDERS and not _MANAGER_CHAT_SESSION_RE.fullmatch(validated_thread):
+    if validated_provider not in _CALLBACK_ROW_PROVIDERS and not _MANAGER_CHAT_SESSION_RE.fullmatch(validated_thread):
         return False
     if not validated_thread:
         return False
@@ -920,7 +928,7 @@ def enqueue_callback(
     validated_provider, validated_thread = manager_chat_callback_route(
         conn, str(task_id or ""), validated_provider, validated_thread
     )
-    if validated_provider not in _CALLBACK_PROVIDERS:
+    if validated_provider not in _CALLBACK_ROW_PROVIDERS:
         return False
     _ensure_callback_outbox_table(conn)
     # Validate the outbox schema before enqueue; a malformed row is
@@ -2932,7 +2940,7 @@ def seed_missing_review_callbacks(
     _ensure_callback_outbox_table(conn)
     provider = str(provider or "").strip().lower()
     route_origin = str(origin_thread_id or "").strip()
-    if provider not in MANAGER_PROVIDERS:
+    if provider not in CALLBACK_MANAGER_PROVIDERS:
         return 0
     live_cache: dict[str, bool] = {}
     if route_origin:
@@ -2975,7 +2983,7 @@ def _peek_seed_eligible_members(
 
     Read-only (NF-2026-01903): the same ``_seed_review_decision`` the seed
     loop uses, evaluated without creating, migrating or stamping anything."""
-    if provider not in MANAGER_PROVIDERS:
+    if provider not in CALLBACK_MANAGER_PROVIDERS:
         return []
     live_cache: dict[str, bool] = {}
     members: list[dict[str, str]] = []

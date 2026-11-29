@@ -8717,11 +8717,46 @@ def aiworkhub_source_graph_stop() -> dict[str, Any]:
 
 
 @mcp.tool()
+def aiworkhub_manager_callback_wait(
+    timeout_seconds: int = 240, ack_batch_id: str = "", ack_lease_id: str = ""
+) -> dict[str, Any]:
+    """BLOCKING READ/CLAIM: wait for a callback for this process's verified
+    manager mailbox route (a Claude Code or OpenCode session; the provider is
+    resolved from the verified route, never from an argument).  The loop is
+    this one repeated call: pass the previous reply's ``batch_id``/``lease_id``
+    as ``ack_batch_id``/``ack_lease_id``, or call ``aiworkhub_manager_callback_ack``;
+    an unacknowledged lease is retried, never lost.  Use it after the watcher
+    from ``aiworkhub_manager_bootstrap``'s ``mailbox.watch_argv`` exits.
+
+    Args:
+        timeout_seconds: Seconds to wait for a callback; default 240, clamped to a server maximum (at least 1) that the reply reports.
+        ack_batch_id: batch_id from the previous callback_ready reply, acknowledged while the next batch is claimed; leave empty on the first wait.
+        ack_lease_id: lease_id from that same callback_ready reply; pass it together with ack_batch_id.
+    """
+
+    return core.manager_mailbox.manager_callback_wait(timeout_seconds, ack_batch_id, ack_lease_id)
+
+
+@mcp.tool()
+def aiworkhub_manager_callback_ack(batch_id: str, lease_id: str) -> dict[str, Any]:
+    """WRITE: acknowledge one exact callback batch returned to this same
+    verified manager mailbox route by ``aiworkhub_manager_callback_wait``.
+
+    Args:
+        batch_id: batch_id of the callback_ready reply being acknowledged.
+        lease_id: lease_id from that same callback_ready reply.
+    """
+
+    return core.manager_mailbox.manager_callback_ack(batch_id, lease_id)
+
+
+@mcp.tool()
 def aiworkhub_claude_callback_wait(
     timeout_seconds: int = 240, ack_batch_id: str = "", ack_lease_id: str = ""
 ) -> dict[str, Any]:
     """BLOCKING READ/CLAIM: wait for a callback for this verified Claude
-    Code manager session.  Acknowledge the previous batch by passing its
+    Code manager session.  Alias of ``aiworkhub_manager_callback_wait`` on a
+    Claude route.  Acknowledge the previous batch by passing its
     ``batch_id``/``lease_id`` as ``ack_batch_id``/``ack_lease_id`` here, or
     call ``aiworkhub_claude_callback_ack``; an unacknowledged lease is
     retried, never lost.
@@ -8738,7 +8773,7 @@ def aiworkhub_claude_callback_wait(
 @mcp.tool()
 def aiworkhub_claude_callback_ack(batch_id: str, lease_id: str) -> dict[str, Any]:
     """WRITE: acknowledge one exact callback batch returned to this same
-    verified Claude manager session.
+    verified Claude manager session.  Alias of ``aiworkhub_manager_callback_ack``.
 
     Args:
         batch_id: batch_id of the callback_ready reply being acknowledged.

@@ -674,6 +674,12 @@ def _attach_review_digests(members: list[dict[str, Any]]) -> None:
             entry["manager_ready"] = False
 
 
+# NF-2026-00240: the (wait, ack) tool names a mailbox entry point publishes in
+# its replies. The Claude-named tools are aliases of the provider-neutral ones.
+CLAUDE_CALLBACK_TOOLS = ("aiworkhub_claude_callback_wait", "aiworkhub_claude_callback_ack")
+MANAGER_CALLBACK_TOOLS = ("aiworkhub_manager_callback_wait", "aiworkhub_manager_callback_ack")
+
+
 def claude_callback_wait(
     timeout_seconds: int = 240,
     ack_batch_id: str = "",
@@ -706,6 +712,9 @@ def claude_callback_wait(
     NF-2026-02255: ``review_waiting`` lists only this session's own-origin
     items unless ``include_other_origin`` is true; other-origin items are
     always reported as ``other_origin_count``.
+
+    NF-2026-00240: the body is :func:`route_callback_wait`, shared with the
+    provider-neutral ``manager_mailbox.manager_callback_wait``.
     """
     from . import core  # lazy: core re-exports this module
     from . import callback_watch  # local import: cycle-safe
@@ -717,11 +726,40 @@ def claude_callback_wait(
         if watch_request_ids and refusal["reason"] in callback_watch.WATCHABLE_LANE_OWNERS:
             return callback_watch.read_only_watch(refusal, watch_request_ids, timeout_seconds)
         return {"ok": False, **refusal}
+    return route_callback_wait(
+        identity, "claude", timeout_seconds, ack_batch_id, ack_lease_id,
+        watch_request_ids, include_other_origin, tools=CLAUDE_CALLBACK_TOOLS,
+    )
+
+
+def route_callback_wait(
+    identity: Mapping[str, str],
+    provider: str,
+    timeout_seconds: int = 240,
+    ack_batch_id: str = "",
+    ack_lease_id: str = "",
+    watch_request_ids: Sequence[str] | None = None,
+    include_other_origin: bool = False,
+    *,
+    tools: tuple[str, str] = MANAGER_CALLBACK_TOOLS,
+) -> dict[str, Any]:
+    """The one callback wait for one already-verified mailbox route.
+
+    ``identity`` is the verified route (its ``session_id`` is the origin) and
+    ``provider`` the lane it owns; the caller resolved both from the route,
+    never from a parameter.  Lease/ack two-phase semantics and idempotence are
+    exactly ``claude_callback_wait``'s; ``tools`` only names the wait/ack tools
+    the ``ack_hint`` points at.
+    """
+    from . import core  # lazy: core re-exports this module
+    from . import callback_watch  # local import: cycle-safe
+
     timeout, timing = callback_watch.callback_wait_timing(timeout_seconds)
     watch = callback_watch.normalize_watch_ids(watch_request_ids)
     ack_pending = bool(str(ack_batch_id or "").strip() or str(ack_lease_id or "").strip())
     ack_result: dict[str, Any] | None = None
     session_id = identity["session_id"]
+    wait_tool, ack_tool = tools
 
     def _watch_rows() -> list[dict[str, Any]]:
         try:
@@ -732,7 +770,7 @@ def claude_callback_wait(
     watch_baseline = _watch_signature(_watch_rows(), watch) if watch else {}
     blocked_baseline = {
         (entry["task_id"], entry["observed_at"])
-        for entry in _callback_launch_blocked("claude")["launch_blocked"]
+        for entry in _callback_launch_blocked(provider)["launch_blocked"]
     }
     next_watch_poll = time.monotonic() + core.CALLBACK_WAIT_WATCH_POLL_SECONDS
     deadline = time.monotonic() + timeout
@@ -742,7 +780,7 @@ def claude_callback_wait(
         try:
             core.callback_store.seed_missing_review_callbacks(
                 conn,
-                provider="claude",
+                provider=provider,
                 origin_thread_id=session_id,
             )
             # Claim at route level, not just provider level: pass this verified
@@ -755,7 +793,7 @@ def claude_callback_wait(
                     conn,
                     ack_batch_id=str(ack_batch_id or ""),
                     ack_lease_id=ack_lease_id,
-                    provider="claude",
+                    provider=provider,
                     origin_thread_id=session_id,
                     lease_seconds=max(120, timeout + 30),
                 )
@@ -764,7 +802,7 @@ def claude_callback_wait(
                 batch = core.callback_store.claim_pending_callback_batch(
                     conn,
                     lease_seconds=max(120, timeout + 30),
-                    provider="claude",
+                    provider=provider,
                     origin_thread_id=session_id,
                 )
         finally:
@@ -776,7 +814,7 @@ def claude_callback_wait(
                     core.callback_store.defer_batch_busy(
                         conn,
                         str(batch["batch_id"]),
-                        "callback_belongs_to_different_claude_session",
+                        f"callback_belongs_to_different_{provider}_session",
                         str(batch["lease_id"]),
                         delay_seconds=30.0,
                     )
@@ -808,7 +846,7 @@ def claude_callback_wait(
                             conn,
                             str(batch["batch_id"]),
                             str(batch["lease_id"]),
-                            provider="claude",
+                            provider=provider,
                             origin_thread_id=session_id,
                         )
                     finally:
@@ -822,7 +860,7 @@ def claude_callback_wait(
                     return {
                         "ok": True,
                         "status": "callback_ready",
-                        "provider": "claude",
+                        "provider": provider,
                         "batch_id": batch["batch_id"],
                         "lease_id": batch["lease_id"],
                         "origin_thread_id": batch["origin_thread_id"],
@@ -830,7 +868,7 @@ def claude_callback_wait(
                         "ack": ack_result,
                         "ack_hint": (
                             "pass batch_id/lease_id as ack_batch_id/ack_lease_id on the next "
-                            "aiworkhub_claude_callback_wait, or call aiworkhub_claude_callback_ack"
+                            f"{wait_tool}, or call {ack_tool}"
                         ),
                         **({"skipped_stale": list(skipped_stale)} if skipped_stale else {}),
                         **timing,
@@ -867,18 +905,18 @@ def claude_callback_wait(
                     return {
                         "ok": True,
                         "status": "watch_changed",
-                        "provider": "claude",
+                        "provider": provider,
                         "changes": changes,
                         "ack": ack_result,
                         "liveness": core._claude_session_liveness_snapshot(identity, watch),
-                        **_callback_launch_blocked("claude"),
+                        **_callback_launch_blocked(provider),
                         **core._callback_review_waiting(
-                            "claude", session_id, include_other_origin=include_other_origin
+                            provider, session_id, include_other_origin=include_other_origin
                         ),
                         **({"skipped_stale": list(skipped_stale)} if skipped_stale else {}),
                         **timing,
                     }
-            blocked_now = _callback_launch_blocked("claude")
+            blocked_now = _callback_launch_blocked(provider)
             new_blocked = [
                 entry
                 for entry in blocked_now["launch_blocked"]
@@ -888,13 +926,13 @@ def claude_callback_wait(
                 return {
                     "ok": True,
                     "status": "launch_blocked",
-                    "provider": "claude",
+                    "provider": provider,
                     "new_launch_blocked": new_blocked,
                     "ack": ack_result,
                     "liveness": core._claude_session_liveness_snapshot(identity, watch),
                     **blocked_now,
                     **core._callback_review_waiting(
-                        "claude", session_id, include_other_origin=include_other_origin
+                        provider, session_id, include_other_origin=include_other_origin
                     ),
                     **({"skipped_stale": list(skipped_stale)} if skipped_stale else {}),
                     **timing,
@@ -904,13 +942,13 @@ def claude_callback_wait(
             return {
                 "ok": True,
                 "status": "timeout_no_callback",
-                "provider": "claude",
+                "provider": provider,
                 "waited_seconds": timeout,
                 "ack": ack_result,
                 "liveness": core._claude_session_liveness_snapshot(identity, watch),
-                **_callback_launch_blocked("claude"),
+                **_callback_launch_blocked(provider),
                 **core._callback_review_waiting(
-                    "claude", session_id, include_other_origin=include_other_origin
+                    provider, session_id, include_other_origin=include_other_origin
                 ),
                 **({"skipped_stale": list(skipped_stale)} if skipped_stale else {}),
                 **timing,
@@ -928,13 +966,21 @@ def claude_callback_ack(batch_id: str, lease_id: str) -> dict[str, Any]:
     identity = core._claude_manager_identity()
     if identity is None:
         return {"ok": False, **core._claude_lane_refusal()}
+    return route_callback_ack(identity, "claude", batch_id, lease_id)
+
+
+def route_callback_ack(
+    identity: Mapping[str, str], provider: str, batch_id: str, lease_id: str,
+) -> dict[str, Any]:
+    """Acknowledge one batch on one already-verified mailbox route (NF-2026-00240)."""
+    from . import core  # lazy: core re-exports this module
     conn = core._canonical_connect()
     try:
         acknowledged = core.callback_store.acknowledge_callback_batch(
             conn,
             batch_id,
             lease_id,
-            provider="claude",
+            provider=provider,
             origin_thread_id=identity["session_id"],
         )
     finally:
@@ -942,6 +988,6 @@ def claude_callback_ack(batch_id: str, lease_id: str) -> dict[str, Any]:
     return {
         "ok": acknowledged,
         "status": "delivered" if acknowledged else "ack_rejected",
-        "provider": "claude",
+        "provider": provider,
         "batch_id": batch_id,
     }
