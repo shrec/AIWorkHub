@@ -459,6 +459,41 @@ def reviewer_blind_card_reason(card: Any) -> str:
     return BLIND_CARD_SKIP_REASON if tokens & _BLIND_CARD_MARKERS else ""
 
 
+#: NF-2026-01056: a reviewer route whose MEASURED acceptance is 0.0 over at
+#: least this many samples is demoted while another eligible reviewer exists.
+ZERO_ACCEPTANCE_MIN_SAMPLES = 5
+ZERO_ACCEPTANCE_DEMOTION_REASON = "reviewer_demoted:measured_zero_acceptance"
+
+
+def _zero_acceptance_demotion(candidate: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The demotion record for a ranked candidate with 0.0 measured acceptance.
+
+    Reads the workforce outcome evidence the ranker attached
+    (``score_components.outcome_evidence``). Absent, non-numeric or
+    under-sampled evidence is unknown and never demotes.
+    """
+
+    components = candidate.get("score_components")
+    evidence = components.get("outcome_evidence") if isinstance(components, Mapping) else None
+    if not isinstance(evidence, Mapping):
+        return None
+    rate = evidence.get("accepted_rate")
+    samples = evidence.get("sample_count")
+    if (
+        isinstance(rate, bool) or not isinstance(rate, (int, float))
+        or isinstance(samples, bool) or not isinstance(samples, int)
+    ):
+        return None
+    if rate != 0.0 or samples < ZERO_ACCEPTANCE_MIN_SAMPLES:
+        return None
+    return {
+        "reason": ZERO_ACCEPTANCE_DEMOTION_REASON,
+        "accepted_rate": 0.0,
+        "sample_count": samples,
+        "accepted_rate_source": str(evidence.get("accepted_rate_source") or "")[:200],
+    }
+
+
 def select_reviewer_route(
     repo: Path,
     reviewer_task_id: str,
@@ -502,6 +537,8 @@ def select_reviewer_route(
     if isinstance(contract, Mapping):
         primary.append(contract)
     ranker_excluded: list[tuple[Mapping[str, Any], tuple[str, ...]]] = []
+    # NF-2026-01056: measured-zero-acceptance evidence per (adapter, model).
+    zero_acceptance: dict[tuple[str, str], dict[str, Any]] = {}
     for candidate in ranked.get("candidates") or []:
         if not isinstance(candidate, Mapping):
             continue
@@ -510,12 +547,43 @@ def select_reviewer_route(
             "adapter_id": candidate.get("adapter_id"),
             "model": candidate.get("model"),
         }
+        demotion = _zero_acceptance_demotion(candidate)
+        if demotion is not None:
+            zero_acceptance.setdefault(
+                (str(entry["adapter_id"] or ""), str(entry["model"] or "")), demotion
+            )
         if candidate.get("excluded") is True:
             ranker_excluded.append((entry, _ranker_exclusion_reasons(candidate)))
         else:
             primary.append(entry)
     seen: set[tuple[str, str, str]] = set()
     skipped: list[dict[str, str]] = []
+    # Routes demoted for measured zero acceptance, in rank order: the selection
+    # evidence of every returned route, and the last resort when nothing else
+    # is eligible.
+    demoted_zero: list[dict[str, Any]] = []
+    # Ranker exclusion reasons of a zero-acceptance route demoted in the soft
+    # fallback pass, so its last-resort selection keeps that context.
+    zero_exclusions: dict[tuple[str, str, str], tuple[str, ...]] = {}
+
+    def _demote_zero_acceptance(
+        route: Mapping[str, str], *, ranker_exclusion: Iterable[str] = ()
+    ) -> bool:
+        demotion = zero_acceptance.get((route["adapter_id"], route["model"]))
+        if demotion is None:
+            return False
+        _record_skip(route, demotion["reason"])
+        if len(demoted_zero) < _REVIEW_ROUTE_SKIP_LIMIT:
+            demoted_zero.append({**route, **demotion})
+            reasons = tuple(str(reason) for reason in ranker_exclusion)
+            if reasons:
+                zero_exclusions.setdefault(_review_route_identity(route), reasons)
+        return True
+
+    def _selected(route: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not demoted_zero:
+            return route
+        return {**route, "route_demotions": [dict(row) for row in demoted_zero]}
 
     def _record_skip(route: Mapping[str, str], why: str) -> None:
         if len(skipped) < _REVIEW_ROUTE_SKIP_LIMIT:
@@ -570,12 +638,14 @@ def select_reviewer_route(
         if refusal:
             _refuse(route, refusal)
             continue
+        if _demote_zero_acceptance(route):
+            continue
         if not started or _review_route_identity(route) in started:
-            return route
+            return _selected(route)
         if first_launchable is None:
             first_launchable = route
     if first_launchable is not None:
-        return first_launchable
+        return _selected(first_launchable)
     # Every ranked route is refused. A route that has STARTED on this host is
     # better evidence than a never-started one the ranker set aside, so it is
     # tried first -- through the same hard filters, and never past a ranker
@@ -596,7 +666,9 @@ def select_reviewer_route(
         if refusal:
             _refuse(route, refusal)
             continue
-        return {**route, "route_fallback": {"reason": "started_route_fallback"}}
+        if _demote_zero_acceptance(route):
+            continue
+        return _selected({**route, "route_fallback": {"reason": "started_route_fallback"}})
     # Fallback pass: the ranker preferred nothing, so a launchable route it
     # excluded only for a soft reason beats parking every reviewer lens.
     for candidate, reasons in ranker_excluded:
@@ -610,13 +682,37 @@ def select_reviewer_route(
         if refusal:
             _refuse(route, refusal)
             continue
-        return {
+        if _demote_zero_acceptance(route, ranker_exclusion=reasons):
+            continue
+        return _selected({
             **route,
             "route_fallback": {
                 "reason": "ranked_routes_exhausted",
                 "ranker_exclusion": list(reasons),
             },
-        }
+        })
+    # NF-2026-01056: a launchable route demoted ONLY for measured zero
+    # acceptance is the last resort when no other reviewer is eligible. The
+    # same started-route preference as the passes above applies, and a route
+    # the ranker had set aside keeps its exclusion reasons on the record.
+    if demoted_zero:
+        last = next(
+            (
+                row for row in demoted_zero
+                if started and _review_route_identity(row) in started
+            ),
+            demoted_zero[0],
+        )
+        last_fallback: dict[str, Any] = {"reason": "zero_acceptance_last_resort"}
+        exclusion = zero_exclusions.get(_review_route_identity(last))
+        if exclusion:
+            last_fallback["ranker_exclusion"] = list(exclusion)
+        return _selected({
+            "runner": last["runner"],
+            "adapter_id": last["adapter_id"],
+            "model": last["model"],
+            "route_fallback": last_fallback,
+        })
     if demoted:
         return {
             **demoted[0],
@@ -4861,6 +4957,13 @@ class ReviewOrchestrator:
         fallback = selected.get("route_fallback")
         if isinstance(fallback, Mapping):
             route["route_fallback"] = dict(fallback)
+        # NF-2026-01056: why a measured-zero-acceptance reviewer was passed over.
+        demotions = selected.get("route_demotions")
+        if isinstance(demotions, list) and demotions:
+            route["route_demotions"] = [
+                dict(row) for row in demotions[:_REVIEW_ROUTE_SKIP_LIMIT]
+                if isinstance(row, Mapping)
+            ]
         return route
 
     def _started_routes(self) -> tuple[tuple[str, str, str], ...]:

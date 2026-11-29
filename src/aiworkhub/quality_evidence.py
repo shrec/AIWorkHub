@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import math
@@ -1548,38 +1549,344 @@ def empty_findings_report_unbound(
     return False
 
 
-def blind_reviewer_lenses(
+#: Blind-report reason codes (NF-2026-01056). ``reviewer_could_not_inspect`` is
+#: the pre-existing affirmative signal of :func:`reviewer_report_could_not_inspect`.
+REVIEWER_BLIND_COULD_NOT_INSPECT = "reviewer_could_not_inspect"
+#: The report's ``inspected_files`` are absent or do not equal the candidate's
+#: ``changed_path_hashes`` (:func:`inspected_hashes_match_candidate`).
+REVIEWER_BLIND_UNBOUND_TO_CANDIDATE = "reviewer_report_unbound_to_candidate"
+#: The report's canonical body digest equals one the same reviewer provider
+#: sealed for a DIFFERENT candidate.
+REVIEWER_BLIND_CONSTANT_ACROSS_CANDIDATES = "reviewer_report_constant_across_candidates"
+#: Report keys the HUB stamps or measures, never part of the reviewer's body.
+_REVIEWER_REPORT_UNSIGNED_KEYS = frozenset({"reviewer_request_id", "replay", "usage"})
+#: Bound on the per-provider digests :func:`reviewer_report_blind_reasons` reads.
+MAX_PRIOR_REVIEWER_REPORT_DIGESTS = 4096
+
+
+def reviewer_report_body_digest(report: Any) -> str:
+    """sha256 of the reviewer-written body of ``report`` in canonical JSON.
+
+    Hub stamps and telemetry (``reviewer_request_id``, ``replay``, ``usage``)
+    are excluded so two runs that returned the same bytes digest identically.
+    A non-mapping or non-JSON report has no digest (``""``): unknown, so it can
+    never be matched as constant -- it is judged by every other rule instead.
+    """
+
+    if not isinstance(report, Mapping):
+        return ""
+    body = {
+        key: value
+        for key, value in report.items()
+        if isinstance(key, str) and key not in _REVIEWER_REPORT_UNSIGNED_KEYS
+    }
+    try:
+        encoded = json.dumps(
+            body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return ""
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _report_provider(report: Mapping[str, Any]) -> str:
+    provider = report.get("provider")
+    return provider.strip()[:200] if isinstance(provider, str) else ""
+
+
+def receipt_candidate_key(receipt: Any) -> str:
+    """``task_id:request_id`` of the candidate a reviewer receipt was sealed for.
+
+    ``""`` when the receipt's target is unreadable: no key, never a match.
+    """
+
+    target = receipt.get("target") if isinstance(receipt, Mapping) else None
+    if not isinstance(target, Mapping):
+        return ""
+    task_id = str(target.get("task_id") or "")
+    request_id = str(target.get("request_id") or "")
+    if not task_id or not request_id:
+        return ""
+    return f"{task_id}:{request_id}"
+
+
+def sealed_reviewer_report(card: Any) -> tuple[str, Mapping[str, Any]] | None:
+    """``(candidate_key, report)`` from a reviewer card's sealed receipt, or None.
+
+    The candidate key is the receipt target's ``task_id:request_id`` -- the
+    exact candidate the hub sealed that report against. Anything unreadable is
+    None (no evidence), never a match.
+    """
+
+    if not isinstance(card, Mapping):
+        return None
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    receipt = (
+        evidence.get("quality_review_receipt") if isinstance(evidence, Mapping) else None
+    )
+    if not isinstance(receipt, Mapping):
+        return None
+    report = receipt.get("report")
+    candidate_key = receipt_candidate_key(receipt)
+    if not isinstance(report, Mapping) or not candidate_key:
+        return None
+    return candidate_key, report
+
+
+#: Card / terminal-review timestamps that order sealed reviewer reports.
+_SEALED_REPORT_TIME_KEYS = ("updated_at", "reviewed_at", "claimed_at", "created_at")
+
+
+def _timestamp_seconds(raw: Any) -> float | None:
+    from datetime import datetime, timezone
+
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp()
+
+
+def sealed_report_time(card: Any) -> float | None:
+    """Newest recorded timestamp of a sealed reviewer card, or None if unreadable."""
+
+    if not isinstance(card, Mapping):
+        return None
+    terminal = card.get("terminal_review")
+    newest: float | None = None
+    for source in (card, terminal if isinstance(terminal, Mapping) else {}):
+        for key in _SEALED_REPORT_TIME_KEYS:
+            value = _timestamp_seconds(source.get(key))
+            if value is not None and (newest is None or value > newest):
+                newest = value
+    return newest
+
+
+def other_candidate_report_digests(
+    sealed: Iterable[Any], *, current_candidates: Iterable[str]
+) -> dict[str, frozenset[str]]:
+    """provider -> body digests that provider sealed for OTHER candidates.
+
+    ``sealed`` is reviewer cards from the task store, ``(candidate_key,
+    report)`` pairs (:func:`sealed_reviewer_report`) or ``(candidate_key,
+    report, sealed_time)`` triples. ``current_candidates`` are the keys that
+    name THIS candidate -- the target and any identical-bytes predecessor whose
+    reports are carried -- so a carried report is never compared against
+    itself. Bounded by :data:`MAX_PRIOR_REVIEWER_REPORT_DIGESTS` per provider,
+    keeping the MOST RECENT digests: rows are ordered newest first by sealed
+    time (:func:`sealed_report_time`; an unreadable time sorts last) before the
+    cap, so a flood of old reports can never push a fresh constant one out.
+    No I/O.
+    """
+
+    current = frozenset(str(key) for key in current_candidates if key)
+    rows: list[tuple[float, int, str, str]] = []
+    for index, item in enumerate(sealed):
+        if isinstance(item, tuple):
+            if len(item) not in (2, 3):
+                continue
+            candidate_key, report = item[0], item[1]
+            sealed_time = _timestamp_seconds(item[2]) if len(item) == 3 else None
+        else:
+            pair = sealed_reviewer_report(item)
+            if pair is None:
+                continue
+            candidate_key, report = pair
+            sealed_time = sealed_report_time(item)
+        if not isinstance(report, Mapping) or not candidate_key or candidate_key in current:
+            continue
+        provider = _report_provider(report)
+        digest = reviewer_report_body_digest(report)
+        if not provider or not digest:
+            continue
+        order = -sealed_time if sealed_time is not None else float("inf")
+        rows.append((order, index, provider, digest))
+    rows.sort(key=lambda row: (row[0], row[1]))
+    digests: dict[str, set[str]] = {}
+    for _order, _index, provider, digest in rows:
+        bucket = digests.setdefault(provider, set())
+        if len(bucket) < MAX_PRIOR_REVIEWER_REPORT_DIGESTS:
+            bucket.add(digest)
+    return {provider: frozenset(values) for provider, values in digests.items()}
+
+
+#: Bound on the distinct reviewer providers one store scan filters for.
+MAX_STORE_DIGEST_PROVIDERS = 32
+
+
+def store_other_candidate_report_digests(
+    repo: Any,
+    *,
+    current_candidates: Iterable[str],
+    providers: Iterable[str],
+) -> dict[str, frozenset[str]]:
+    """:func:`other_candidate_report_digests` over the task store's sealed reviewer cards.
+
+    Reads only ``quality_review`` cards whose reports name one of
+    ``providers`` (the providers of the reports being judged). Read-only, and
+    fail closed toward the caller's contract: any store failure returns ``{}``
+    -- an explicit empty mapping, never None -- and the returned value only
+    ever ADDS a blind reason.
+    """
+
+    wanted = frozenset(
+        provider
+        for provider in (str(value or "").strip()[:200] for value in providers)
+        if provider
+    )
+    if not wanted:
+        return {}
+    literals = sorted(wanted)
+    from . import task_store
+
+    try:
+        _readiness, db_path = task_store._require_ready(repo)
+        conn = task_store._connect(db_path, readonly=True)
+    except Exception:  # noqa: BLE001 -- an unreadable store contributes no digests
+        return {}
+    sql = "SELECT card_json FROM tasks WHERE topic='quality_review'"
+    params: tuple[str, ...] = ()
+    # Over the provider cap the prefilter would drop providers, so scan all.
+    if len(literals) <= MAX_STORE_DIGEST_PROVIDERS and all(
+        ch.isascii() and (ch.isalnum() or ch in "_.:-")
+        for literal in literals
+        for ch in literal
+    ):
+        # A card whose raw text lacks every wanted provider literal cannot
+        # carry a report from one of them, so SQL drops it.
+        sql += " AND (" + " OR ".join("instr(card_json, ?) > 0" for _ in literals) + ")"
+        params = tuple(literals)
+    sealed: list[tuple[str, Mapping[str, Any], float | None]] = []
+    try:
+        cursor = conn.execute(sql, params)
+        while True:
+            row = cursor.fetchone()
+            if row is None:
+                break
+            try:
+                card = json.loads(row[0] or "{}")
+            except (TypeError, ValueError):
+                continue
+            pair = sealed_reviewer_report(card)
+            if pair is None or _report_provider(pair[1]) not in wanted:
+                continue
+            sealed.append((pair[0], pair[1], sealed_report_time(card)))
+    except Exception:  # noqa: BLE001 -- a failed read contributes no digests
+        return {}
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return other_candidate_report_digests(sealed, current_candidates=current_candidates)
+
+
+#: Reviewer-written report content besides ``findings`` that asserts the
+#: candidate was read and therefore needs candidate-bound ``inspected_files``.
+_REVIEWER_REPORT_CONTENT_KEYS = ("observations",)
+
+
+def reviewer_report_unbound_to_candidate(
+    report: Any, changed_path_hashes: Mapping[str, Any] | None
+) -> bool:
+    """NF-2026-01056: ``report`` is not bound to the candidate's sealed bytes.
+
+    * A report that carries ``inspected_files`` must equal the candidate's
+      ``changed_path_hashes`` (:func:`inspected_hashes_match_candidate`); a
+      contradicting list is unbound whatever else the report says.
+    * A report that carries findings or observations, or no ``findings`` list
+      at all, and no ``inspected_files`` is unbound: absent evidence is not a
+      pass, and asserting content does not prove the candidate was read.
+    * A report with an EMPTY findings list, no observations and no
+      ``inspected_files`` is not judged here: the hub's measured candidate read
+      decides it (:func:`empty_findings_report_unbound`, surfaced to the gate
+      as ``overlay_unreachable_reviewers``), so that rule stays single-sourced.
+
+    A non-mapping report is unbound. No I/O.
+    """
+
+    if not isinstance(report, Mapping):
+        return True
+    if REVIEWER_INSPECTED_FILES_KEY in report:
+        return not inspected_hashes_match_candidate(report, changed_path_hashes)
+    findings = report.get("findings")
+    if not isinstance(findings, list) or findings:
+        return True
+    return any(report.get(key) for key in _REVIEWER_REPORT_CONTENT_KEYS)
+
+
+def reviewer_report_blind_reasons(
+    report: Mapping[str, Any],
+    *,
+    disposed_finding_ids: frozenset[str] = frozenset(),
+    overlay_unreachable_reviewers: frozenset[str] = frozenset(),
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+) -> tuple[str, ...]:
+    """Every reason ``report`` cannot be the report that clears its lens.
+
+    * :data:`REVIEWER_BLIND_COULD_NOT_INSPECT` --
+      :func:`reviewer_report_could_not_inspect`.
+    * :data:`REVIEWER_BLIND_UNBOUND_TO_CANDIDATE` (NF-2026-01056) -- when the
+      caller supplies the candidate's ``changed_path_hashes``,
+      :func:`reviewer_report_unbound_to_candidate`: a report carrying findings
+      or observations without matching ``inspected_files``, or with any
+      contradicting list, is blind. Its findings still count as findings in
+      the fold; it just cannot clear the lens.
+    * :data:`REVIEWER_BLIND_CONSTANT_ACROSS_CANDIDATES` (NF-2026-01056) -- the
+      report's body digest equals one the same provider sealed for a different
+      candidate (:func:`other_candidate_report_digests`).
+
+    ``None`` for either new input keeps exactly the pre-NF-2026-01056 rule.
+    An empty tuple means the report is sighted. No I/O.
+    """
+
+    reasons: list[str] = []
+    if reviewer_report_could_not_inspect(
+        report,
+        disposed_finding_ids=disposed_finding_ids,
+        overlay_unreachable_reviewers=overlay_unreachable_reviewers,
+    ):
+        reasons.append(REVIEWER_BLIND_COULD_NOT_INSPECT)
+    if candidate_changed_path_hashes is not None and reviewer_report_unbound_to_candidate(
+        report, candidate_changed_path_hashes
+    ):
+        reasons.append(REVIEWER_BLIND_UNBOUND_TO_CANDIDATE)
+    # A content-free clean report (empty findings, no observations, no
+    # inspected_files) is byte-identical by construction; the hub's measured
+    # candidate read decides it, so the constant rule never judges it.
+    content_free = (
+        isinstance(report, Mapping)
+        and REVIEWER_INSPECTED_FILES_KEY not in report
+        and report.get("findings") == []
+        and not any(report.get(key) for key in _REVIEWER_REPORT_CONTENT_KEYS)
+    )
+    if other_candidate_digests and not content_free:
+        provider = _report_provider(report)
+        prior = other_candidate_digests.get(provider) if provider else None
+        digest = reviewer_report_body_digest(report)
+        if prior and digest and digest in frozenset(prior):
+            reasons.append(REVIEWER_BLIND_CONSTANT_ACROSS_CANDIDATES)
+    return tuple(reasons)
+
+
+def blind_reviewer_lens_reasons(
     reports: Iterable[Any],
     *,
     dismissed_by_finding: Mapping[str, str] | None = None,
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
-) -> set[str]:
-    """The judgment lenses NOTHING inspected, from raw reviewer reports.
-
-    A LENS is blind when every report for it is blind and none is sighted: one
-    sighted read of the same packet answers a blind one, which is what lets a
-    supplemental round -- or a fresh reviewer -- clear the lens at all.
-
-    This is the ONE rule behind ``reviewer_could_not_inspect``, and it exists as
-    a function so that the three places that must agree about it cannot drift:
-    :func:`fold_quality_verdict` refuses acceptance with it, ``accept_preview``
-    predicts that refusal with it, and
-    :func:`review_orchestrator.existing_lens_reviewer` refuses to REUSE a
-    reviewer it names (NF-2026-01158, via
-    :func:`reviewer_card_lens_verdict_is_blind`).
-
-    ``dismissed_by_finding`` (:func:`dismissed_finding_receipts` over
-    dispositions the caller already bound to this candidate and reviewer
-    receipt) lets a correctness/security ``process_limit`` finding that a
-    manager dismissed stop counting toward blindness (NF-2026-01762). The
-    lifting condition is :func:`dismissal_lifts_finding`, so the id must be
-    unique across every report given and the severity non-blocking. A report
-    with any ``process_limit`` finding left undisposed stays blind, and with
-    no dispositions this is exactly the rule it was before they existed.
-
-    Performs no I/O and trusts no model-supplied pass/fail field. Every
-    disposition-free return value only ever ADDS a refusal.
-    """
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """:func:`blind_reviewer_lenses`, with each blind lens's sorted reasons."""
 
     materialized = [
         report
@@ -1597,7 +1904,7 @@ def blind_reviewer_lenses(
                 if isinstance(finding, Mapping) and isinstance(finding.get("id"), str):
                     counted = f"reviewer:{report['lens']}:{finding['id'][:200]}"
                     finding_id_counts[counted] = finding_id_counts.get(counted, 0) + 1
-    blind: set[str] = set()
+    blind: dict[str, set[str]] = {}
     sighted: set[str] = set()
     for report in materialized:
         lens = report["lens"]
@@ -1624,16 +1931,76 @@ def blind_reviewer_lenses(
                     dismissed_by_finding=dismissed,
                 )
             )
-        (
-            blind
-            if reviewer_report_could_not_inspect(
-                report,
-                disposed_finding_ids=disposed,
-                overlay_unreachable_reviewers=overlay_unreachable_reviewers,
-            )
-            else sighted
-        ).add(lens)
-    return blind - sighted
+        reasons = reviewer_report_blind_reasons(
+            report,
+            disposed_finding_ids=disposed,
+            overlay_unreachable_reviewers=overlay_unreachable_reviewers,
+            candidate_changed_path_hashes=candidate_changed_path_hashes,
+            other_candidate_digests=other_candidate_digests,
+        )
+        if reasons:
+            blind.setdefault(lens, set()).update(reasons)
+        else:
+            sighted.add(lens)
+    return {
+        lens: tuple(sorted(reasons))
+        for lens, reasons in blind.items()
+        if lens not in sighted
+    }
+
+
+def blind_reviewer_lenses(
+    reports: Iterable[Any],
+    *,
+    dismissed_by_finding: Mapping[str, str] | None = None,
+    overlay_unreachable_reviewers: frozenset[str] = frozenset(),
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+) -> set[str]:
+    """The judgment lenses NOTHING inspected, from raw reviewer reports.
+
+    A LENS is blind when every report for it is blind and none is sighted: one
+    sighted read of the same packet answers a blind one, which is what lets a
+    supplemental round -- or a fresh reviewer -- clear the lens at all.
+
+    This is the ONE rule behind ``reviewer_could_not_inspect``, and it exists as
+    a function so that the three places that must agree about it cannot drift:
+    :func:`fold_quality_verdict` refuses acceptance with it, ``accept_preview``
+    predicts that refusal with it, and
+    :func:`review_orchestrator.existing_lens_reviewer` refuses to REUSE a
+    reviewer it names (NF-2026-01158, via
+    :func:`reviewer_card_lens_verdict_is_blind`).
+
+    ``dismissed_by_finding`` (:func:`dismissed_finding_receipts` over
+    dispositions the caller already bound to this candidate and reviewer
+    receipt) lets a correctness/security ``process_limit`` finding that a
+    manager dismissed stop counting toward blindness (NF-2026-01762). The
+    lifting condition is :func:`dismissal_lifts_finding`, so the id must be
+    unique across every report given and the severity non-blocking. A report
+    with any ``process_limit`` finding left undisposed stays blind, and with
+    no dispositions this is exactly the rule it was before they existed.
+
+    NF-2026-01056: ``candidate_changed_path_hashes`` binds every report to the
+    candidate (:func:`reviewer_report_unbound_to_candidate`: findings or
+    observations without matching ``inspected_files``, or a contradicting list,
+    is blind), and ``other_candidate_digests`` (:func:`other_candidate_report_digests`)
+    blinds a report byte-identical to one the same provider sealed for another
+    candidate. Per-report reasons are :func:`reviewer_report_blind_reasons`;
+    :func:`blind_reviewer_lens_reasons` is this set with its reasons.
+
+    Performs no I/O and trusts no model-supplied pass/fail field. Every
+    disposition-free return value only ever ADDS a refusal.
+    """
+
+    return set(
+        blind_reviewer_lens_reasons(
+            reports,
+            dismissed_by_finding=dismissed_by_finding,
+            overlay_unreachable_reviewers=overlay_unreachable_reviewers,
+            candidate_changed_path_hashes=candidate_changed_path_hashes,
+            other_candidate_digests=other_candidate_digests,
+        )
+    )
 
 
 def reviewer_card_lens_verdict_is_blind(card: Any, lens: str) -> bool:
@@ -1786,6 +2153,8 @@ def fold_quality_verdict(
     finding_dispositions: Iterable[Mapping[str, Any]] | None = None,
     corrected_finding_ids: Iterable[str] = (),
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
 ) -> dict[str, Any]:
     """Purely fold mechanical and reviewer evidence into one final verdict.
 
@@ -1918,11 +2287,14 @@ def fold_quality_verdict(
     # and reviewer REUSE is refused with it too (NF-2026-01158), so the preview,
     # the acceptance and the decision to buy a fresh reviewer cannot disagree
     # about which lens nothing inspected.
-    blind_lenses: set[str] = blind_reviewer_lenses(
+    blind_lens_reasons = blind_reviewer_lens_reasons(
         raw_reports,
         dismissed_by_finding=dismissed_by_finding,
         overlay_unreachable_reviewers=overlay_unreachable_reviewers,
+        candidate_changed_path_hashes=candidate_changed_path_hashes,
+        other_candidate_digests=other_candidate_digests,
     )
+    blind_lenses: set[str] = set(blind_lens_reasons)
 
     reports_by_lens: dict[str, list[dict[str, Any]]] = {}
     refine_required = False
@@ -2022,6 +2394,12 @@ def fold_quality_verdict(
         for lens in sorted(blind_lenses):
             lens_rows[lens]["status"] = STATUS_REVIEWER_COULD_NOT_INSPECT
             blockers.append(f"reviewer_could_not_inspect:{lens}")
+    # NF-2026-01056: name WHY a lens stays blind when it is a binding reason,
+    # not only the reviewer's own could-not-inspect signal. Recorded only; the
+    # blocker above (and every finding's own blocker) is unchanged.
+    for lens, reasons in blind_lens_reasons.items():
+        if set(reasons) - {REVIEWER_BLIND_COULD_NOT_INSPECT}:
+            lens_rows[lens]["blind_reasons"] = list(reasons)
 
     # THE PLAN IS NOT A PARDON.
     #
@@ -3863,6 +4241,8 @@ def run_completion_quality_gate(
     corrected_finding_ids: Iterable[str] = (),
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
     baseline_root: Path | str | None = None,
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
 ) -> dict[str, Any]:
     """Execute the mandatory review-quality floor for one task delta.
 
@@ -3975,6 +4355,10 @@ def run_completion_quality_gate(
             finding_dispositions=finding_dispositions,
             corrected_finding_ids=corrected_finding_ids,
             overlay_unreachable_reviewers=overlay_unreachable_reviewers,
+            # NF-2026-01056: the candidate binding and the constant-report
+            # digests reach the one blind-lens rule (blind_reviewer_lenses).
+            candidate_changed_path_hashes=candidate_changed_path_hashes,
+            other_candidate_digests=other_candidate_digests,
         )
     except MalformedConfigError as exc:
         risk_profile = {}

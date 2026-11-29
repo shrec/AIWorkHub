@@ -32,6 +32,13 @@ from . import accept_failure_cause
 from . import manager_skill_tools
 from . import quality_evidence
 from . import reviewer_hub_inspection
+# NF-2026-01056: the candidate-binding helpers are bound to their owner module
+# directly, so a caller that substitutes ``quality_evidence`` (the gate under
+# test) never loses the binding inputs the real gate is handed.
+from .quality_evidence import (
+    receipt_candidate_key as _receipt_candidate_key,
+    store_other_candidate_report_digests as _store_other_candidate_report_digests,
+)
 from .platform_io import lock_fd, process_is_alive, unlock_fd
 from .process_identity import (
     PidIdentityVerdict,
@@ -3627,6 +3634,8 @@ def accept_phase(name: str) -> Iterator[None]:
 ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "accept_failure_cause",
     "reviewer_hub_inspection",
+    "_receipt_candidate_key",
+    "_store_other_candidate_report_digests",
     "accept_gate_blockers",
     "_accept_in_flight_marker",
     "_canonical_delta_hashes",
@@ -5073,6 +5082,11 @@ def accept_review(
                             combined_tree_scope=True,
                             policy_root=self.repo if inherited_policy else None,
                             baseline_root=self.repo,
+                            # NF-2026-01056: the same candidate binding; this
+                            # sub-gate folds no reviewer report, so there is no
+                            # provider to read constant-report digests for.
+                            candidate_changed_path_hashes=dict(stored_hashes) or None,
+                            other_candidate_digests={},
                         )
                     if not union_quality.get("passed"):
                         union_blockers = union_quality.get("blocking_checks") or []
@@ -5174,6 +5188,10 @@ def accept_review(
             # The digest of each reviewer receipt verified in THIS accept, the
             # only value a stored finding disposition may be bound to.
             verified_receipt_sha256: dict[str, str] = {}
+            # NF-2026-01056: the candidate keys the verified receipts were sealed
+            # for (this request, or an admitted identical-bytes predecessor), so
+            # a carried report is never compared against itself.
+            verified_candidate_keys: set[str] = set()
             overlay_unreachable_ids: set[str] = set()
             # NF-2026-02293: the request the task store's predecessor link names
             # -- a pre-filter only. A reviewer bound to it is admitted solely by
@@ -5354,6 +5372,7 @@ def accept_review(
                     )
                 )
                 verified_receipt_sha256[reviewer_request_id] = _receipt_sha256(receipt)
+                verified_candidate_keys.add(_receipt_candidate_key(receipt))
                 verified_reviewer_tasks.append(
                     (
                         str(reviewer_metadata.get("task_id") or ""),
@@ -5438,6 +5457,24 @@ def accept_review(
                         }
                         if overlay_unreachable_ids
                         else {}
+                    ),
+                    # NF-2026-01056: every report must be bound to THIS
+                    # candidate's sealed bytes, and one byte-identical to a
+                    # report its provider sealed for ANOTHER candidate is blind.
+                    # A store read failure yields {} (never None).
+                    candidate_changed_path_hashes=dict(stored_hashes) or None,
+                    other_candidate_digests=(
+                        _store_other_candidate_report_digests(
+                            self.repo,
+                            current_candidates={
+                                f"{task_id}:{request_id}", *verified_candidate_keys
+                            },
+                            providers=[
+                                str(report.get("provider") or "")
+                                for report in verified_reviewer_reports
+                                if isinstance(report, Mapping)
+                            ],
+                        )
                     ),
                 )
             quality_gate["combined_tree"] = combined_tree
