@@ -4631,7 +4631,7 @@ def create_task(
         from .host_validation_stage import card_host_fields  # NF-2026-02240, opt-in
         host_fields = card_host_fields(host_commands, host_sweep)
     except ValueError as exc:
-        return _lifecycle_error(str(exc), 2)
+        return {**_lifecycle_error(str(exc), 2), **getattr(exc, "fields", {})}
     if read_only:
         if writes2:
             return _lifecycle_error("read_only_allowed_writes_forbidden", 2)

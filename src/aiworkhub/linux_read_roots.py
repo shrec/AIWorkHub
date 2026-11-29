@@ -257,8 +257,14 @@ class SandboxVisibilityError(ValueError):
 
     def __init__(self, code: str, detail: object = "") -> None:
         self.code = code
+        self.hint = ""  # optional actionable advice; never part of ``str()``
         text = str(detail)[:_ECHO_CHARS]
         super().__init__(f"{code}:{text}" if text else code)
+
+    @property
+    def fields(self) -> dict[str, str]:
+        """Extra structured refusal fields merged into a lifecycle error."""
+        return {"deny_read_hint": self.hint} if self.hint else {}
 
 
 def _invalid(reason: str, detail: object) -> SandboxVisibilityError:
@@ -314,12 +320,42 @@ def validate_deny_read(raw: Any) -> list[str]:
 def validate_read_surface(
     read_roots: Any, deny_read: Any, repo_root: str | os.PathLike[str]
 ) -> tuple[list[str], list[str]]:
-    """Create-time validation of both card read fields (core's one call site)."""
+    """Create-time validation of both card read fields (core's one call site).
+
+    A non-empty ``deny_read`` also runs the launch's own bounded scan
+    (:func:`scan_deny_read`, fail closed: ``granted=None``) read-only over the
+    canonical working tree (NF-2026-01062), so a glob the launch would refuse
+    -- beneath a directory link resolving outside or into a cycle, or past a
+    scan cap -- is refused here with the identical code.  A link refusal also
+    carries ``hint`` naming the link.  The launch scan stays the authority.
+    """
     from .card_read_roots import validate_read_roots
 
-    return validate_read_roots(read_roots, repo_root=repo_root), validate_deny_read(
-        deny_read
-    )
+    roots = validate_read_roots(read_roots, repo_root=repo_root)
+    globs = validate_deny_read(deny_read)
+    if globs:
+        try:
+            scan_deny_read([repo_root], globs)
+        except SandboxVisibilityError as exc:
+            if exc.code in _LINK_HINTS:
+                link = str(exc).partition(":")[2]
+                exc.hint = _LINK_HINTS[exc.code].format(link=link)
+            raise
+    return roots, globs
+
+
+# Create-time hints for the two link refusals; ``{link}`` is the repo-relative link.
+_LINK_HINTS: dict[str, str] = {
+    "deny_read_unenforceable_link": (
+        "directory link '{link}' resolves outside the working tree, so a file "
+        "reached through it cannot be denied; narrow deny_read so no glob can "
+        "match beneath '{link}', or replace the link with a real directory"
+    ),
+    "deny_read_cycle_link": (
+        "directory link '{link}' points back to one of its own ancestors; "
+        "narrow deny_read so no glob can match beneath '{link}', or remove the link"
+    ),
+}
 
 
 def read_surface_fields(
