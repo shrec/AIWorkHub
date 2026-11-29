@@ -35,6 +35,34 @@ def test_assertion_error_is_not_lane_failure() -> None:
     assert is_lane_git_failure(AssertionError("nope"), True) is False
 
 
+_COMPLETED_GIT_CWD_ASSERT = (
+    "assert 128 == 0\n +  where 128 = CompletedProcess(args=['git', 'init', '-q'], "
+    "returncode=128, stdout='', stderr='fatal: unable to get current working "
+    "directory: Permission denied\\n').returncode"
+)
+
+
+def test_completed_process_cwd_assertion_blocked_is_lane_failure() -> None:
+    assert is_lane_git_failure(AssertionError(_COMPLETED_GIT_CWD_ASSERT), True) is True
+
+
+def test_completed_process_cwd_assertion_not_blocked_is_not_lane_failure() -> None:
+    assert is_lane_git_failure(AssertionError(_COMPLETED_GIT_CWD_ASSERT), False) is False
+
+
+def test_completed_process_assertion_without_marker_is_not_lane_failure() -> None:
+    exc = AssertionError(
+        "assert 1 == 0\n +  where 1 = CompletedProcess(args=['git', 'status'], "
+        "returncode=1, stdout='', stderr='fatal: not a git repository').returncode"
+    )
+    assert is_lane_git_failure(exc, True) is False
+
+
+def test_marker_assertion_without_completed_process_is_not_lane_failure() -> None:
+    exc = AssertionError(f"unable to get {NATIVE_GIT_CWD_BLOCKED_MARKER}: Permission denied")
+    assert is_lane_git_failure(exc, True) is False
+
+
 def test_git_error_wrapped_as_cause_is_lane_failure() -> None:
     try:
         try:

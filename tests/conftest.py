@@ -756,6 +756,10 @@ def _text_of(value: object) -> str:
 
 
 def _is_git_called_process_error(exc: BaseException) -> bool:
+    if isinstance(exc, AssertionError):
+        # `assert _git(...).returncode == 0`: pytest renders the CompletedProcess.
+        text = str(exc)
+        return "CompletedProcess(" in text and native_git_cwd_blocked_by(text)
     if not isinstance(exc, subprocess.CalledProcessError):
         return False
     if _is_git_argv0(exc.cmd):
@@ -786,7 +790,8 @@ def is_lane_git_failure(exc: BaseException, blocked: bool) -> bool:
 
     True only when the probe says blocked AND ``exc`` or any exception in its
     __cause__/__context__ chain is a CalledProcessError whose argv[0] is git
-    or whose stderr/output carries NATIVE_GIT_CWD_BLOCKED_MARKER.
+    or whose stderr/output carries NATIVE_GIT_CWD_BLOCKED_MARKER, or an
+    AssertionError rendering a CompletedProcess that carries that marker.
     """
 
     return bool(blocked) and _git_called_process_error_in_chain(exc)
