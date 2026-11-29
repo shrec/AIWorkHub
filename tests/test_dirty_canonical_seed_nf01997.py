@@ -51,7 +51,7 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 @pytest.fixture
-def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native_git_cwd_or_skip: None) -> Path:
     root = tmp_path / "parent"
     root.mkdir()
     for args in (

@@ -1895,6 +1895,37 @@ def _finalizer_validation_reuse(
     return {"full_validation_snapshot": snapshot, "validations": rows}
 
 
+def _dirty_at_seed_refusal(
+    workspace: _WorkerWorkspaceT, changed: Any
+) -> dict[str, Any] | None:
+    """The promote-time dirty-at-seed refusal, decided before validation.
+
+    NF-2026-01038: runs the single owner ``refuse_dirty_at_seed`` on the
+    candidate's changed paths and maps its ``WorkspaceError`` to the same
+    ``promotion_conflict_reply`` the promote-time refusal returns.  ``None``
+    means no changed path is refused.
+    """
+    from .dirty_canonical_seed import DIRTY_AT_SEED_CODE, refuse_dirty_at_seed
+    from .promotion_conflict_detail import promotion_conflict_reply
+    from .worker_workspace import WorkspaceError
+
+    # The seed-time record is a tuple of paths (``WorkerWorkspace``); a
+    # workspace without one recorded nothing dirty, exactly as promote reads it.
+    if not isinstance(getattr(workspace, "dirty_at_seed", ()), (tuple, list)):
+        return None
+    try:
+        refuse_dirty_at_seed(workspace, sorted(set(changed)))
+    except WorkspaceError as exc:
+        reason = str(exc)
+        if not reason.startswith(DIRTY_AT_SEED_CODE):
+            raise
+        reply = promotion_conflict_reply(reason)
+        if reply is None:
+            return {"error": reason[:500], "error_class": "promotion_conflict"}
+        return dict(reply)
+    return None
+
+
 def _union_validations_once(
     workspace: _WorkerWorkspaceT,
     card: Mapping[str, Any],
@@ -3330,6 +3361,7 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_canonical_delta_hashes",
     "_canonical_drift_paths",
     "_canonical_head_oid",
+    "_dirty_at_seed_refusal",
     "_finalizer_validation_reuse",
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
     "_reply_with_correction_restored",
@@ -4420,6 +4452,19 @@ def accept_review(
             changed = sorted(set(changed) | validated_required_paths)
             if not changed:
                 raise WorkspaceError("no_effect")
+            # NF-2026-01038: a candidate path that was dirty in canonical at
+            # seed is refused HERE, before any declared validation runs, with
+            # the exact promotion_canonical_dirty_at_seed error and conflict
+            # reply promote's preflight produces; that call stays the last guard.
+            dirty_conflict = _dirty_at_seed_refusal(workspace, changed)
+            if dirty_conflict is not None:
+                return {
+                    "ok": False,
+                    **dirty_conflict,
+                    "request_id": request_id,
+                    "task_id": task_id,
+                    "promoted_paths": [],
+                }
             worker_mcp_gate = evidence.get("worker_mcp_gate")
             if (
                 isinstance(worker_mcp_gate, dict)

@@ -186,16 +186,54 @@ def dirty_seeded_paths(
     return tuple(sorted(listed))
 
 
-def refuse_dirty_at_seed(workspace: Any, paths: Iterable[str]) -> None:
+def _committed_unchanged(
+    repo: Path, relative: str, run: Callable[..., Any]
+) -> bool:
+    """The owner has since committed exactly the seeded bytes (NF-2026-01038).
+
+    The caller has already established that the current canonical bytes equal
+    the seeded bytes; this reads the ``HEAD`` blob of ``relative`` with one
+    bounded ``git cat-file`` and compares it with the current canonical bytes
+    modulo CRLF (as :func:`_line_ending_only`).  Any probe failure, a missing
+    blob, a non-regular canonical file or a mismatch returns ``False`` so the
+    refusal stands: an unknown state never reads as committed.
+    """
+    from .worker_workspace import GitCommandTimeout
+
+    canonical = repo / relative
+    try:
+        if canonical.is_symlink() or not canonical.is_file():
+            return False
+        result = run(
+            ["git", "--no-optional-locks", "cat-file", "blob", f"HEAD:{relative}"],
+            cwd=repo,
+            phase="promotion_dirty_at_seed_probe",
+            text=False,
+        )
+        if result.returncode != 0 or not isinstance(result.stdout, bytes):
+            return False
+        return _normalised(canonical.read_bytes()) == _normalised(result.stdout)
+    except (GitCommandTimeout, OSError, ValueError):
+        return False
+
+
+def refuse_dirty_at_seed(
+    workspace: Any, paths: Iterable[str], run: Callable[..., Any] | None = None
+) -> None:
     """Refuse promotion of a candidate path that was dirty in canonical at seed.
 
-    Raised from ``promote``'s preflight, before any canonical write.  A path
-    whose canonical bytes already equal the candidate bytes needs no write and
-    is not refused.  The tail names the expected (seeded canonical), observed
+    Raised from ``promote``'s preflight, before any canonical write, and from
+    the accept flow before any declared validation runs (NF-2026-01038).  A
+    path whose canonical bytes already equal the candidate bytes needs no
+    write and is not refused.  Neither is a path whose current canonical bytes
+    still equal the seeded bytes when the owner has since committed exactly
+    those bytes to ``HEAD``: the candidate no longer carries an uncommitted
+    owner hunk.  The tail names the expected (seeded canonical), observed
     (current canonical) and candidate hashes (NF-2026-01960).
     """
     from .promotion_conflict_detail import conflict_detail
     from .worker_workspace import WorkspaceError, _hash_path
+    from .worker_workspace import _run as _default_run
 
     dirty = set(getattr(workspace, "dirty_at_seed", ()) or ())
     for relative in sorted(set(paths) & dirty):
@@ -203,7 +241,16 @@ def refuse_dirty_at_seed(workspace: Any, paths: Iterable[str]) -> None:
         candidate = _hash_path(workspace.path / relative)
         if current == candidate:
             continue
+        seeded = workspace.parent_baseline.get(relative)
+        if (
+            seeded is not None
+            and current == seeded
+            and _committed_unchanged(
+                Path(workspace.repo), relative, run or _default_run
+            )
+        ):
+            continue
         raise WorkspaceError(
             f"{DIRTY_AT_SEED_CODE}:{relative}"
-            + conflict_detail(workspace.parent_baseline.get(relative), current, candidate)
+            + conflict_detail(seeded, current, candidate)
         )
