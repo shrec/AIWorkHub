@@ -7246,7 +7246,10 @@ def file_query(
                 if folded is not None:
                     base = folded
                     base_payload = context(conn, base)
-            if base_payload.get("found"):
+            # NF-2026-01041: an unindexed base (a file added after the build)
+            # still owns the window; leaving ":START-END" on the path made the
+            # miss check probe a nonexistent path and answer not_found.
+            if base_payload.get("found") or not (repo_root / file_path).is_file():
                 start = int(suffix.group(2))
                 end = int(suffix.group(3) or suffix.group(2))
                 if start < 1 or end < start:
