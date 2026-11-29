@@ -21,6 +21,8 @@ import pytest
 
 from aiworkhub import quality_evidence
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 PACKAGE = "nf02294_pkg"
 CONFIG = ".aiworkhub/quality.json"
 CHECK_ID = "sees-filled-inputs"

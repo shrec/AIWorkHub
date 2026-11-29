@@ -21,6 +21,8 @@ import pytest
 from aiworkhub import source_graph as sg
 from aiworkhub.repository_state import bootstrap_repository
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 
 # ---------------------------------------------------------------------------
 # helpers

@@ -13,6 +13,8 @@ from aiworkhub import source_graph as sg
 from aiworkhub.repository_state import bootstrap_repository
 from aiworkhub.source_graph import SourceGraphError, iter_source_files, load_ignore_policy
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)

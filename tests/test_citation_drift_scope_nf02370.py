@@ -17,6 +17,8 @@ import pytest
 
 from aiworkhub import completion_inbox, quality_evidence
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 OLD_LINES = [f"line_{n} = {n}" for n in range(1, 21)]
 NEW_LINES = ["new_a", "new_b", "new_c", *OLD_LINES]
 DOCS = {"docs/in.md": "See src/m.py:10 here.\n", "notes/out.md": "Also src/m.py:10.\n"}

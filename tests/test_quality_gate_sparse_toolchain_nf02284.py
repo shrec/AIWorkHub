@@ -24,6 +24,8 @@ import pytest
 
 from aiworkhub import quality_evidence
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 PACKAGE = "nf02284_toolchain"
 MODULE = f"{PACKAGE}.invariants"
 CANONICAL_ONLY_CHECK = "canonical-only-check"

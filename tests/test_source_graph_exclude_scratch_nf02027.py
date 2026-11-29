@@ -23,6 +23,9 @@ sys.path.insert(0, str(_SRC))
 
 from aiworkhub import source_graph as sg  # noqa: E402
 from aiworkhub.repository_state import bootstrap_repository  # noqa: E402
+from conftest import NATIVE_GIT_CWD_SKIP_REASON  # noqa: E402
+
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FN = "scratch_probe_fn"
@@ -52,9 +55,13 @@ def _write(path: Path, text: str) -> None:
 
 
 @pytest.fixture(scope="module")
-def repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+def repo(tmp_path_factory: pytest.TempPathFactory, native_git_cwd_blocked: bool) -> Path:
     """A git repo with this repository's Source Graph policy and one overlay."""
 
+    # Module scope cannot request the function-scoped native_git_cwd_or_skip,
+    # and runs before it, so it consults the same session probe directly.
+    if native_git_cwd_blocked:
+        pytest.skip(NATIVE_GIT_CWD_SKIP_REASON)
     root = (tmp_path_factory.mktemp("nf02027") / "repo").resolve()
     root.mkdir()
     assert _git(root, "init", "-q").returncode == 0

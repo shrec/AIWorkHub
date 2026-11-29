@@ -29,6 +29,8 @@ from aiworkhub import worker_ai_tools_mcp as worker_tools
 from source_graph_content_helpers import content_payload, content_text
 from test_worker_ai_tools_mcp import _ctx
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 HEADER = "Server/Game/Player.h"
 SOURCE = "Server/Game/Player.cpp"
 PROJECT = "Server/Game/Game.vcxproj"

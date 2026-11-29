@@ -11,6 +11,8 @@ import pytest
 from aiworkhub import manager_ai_tools, project_context, source_graph, source_graph_diff
 from aiworkhub import worker_ai_tools_mcp as w
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 REQUEST_ID = "req_rm71_0001"
 FOREIGN_REQUEST_ID = "req_rm71_0002"
 

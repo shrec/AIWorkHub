@@ -24,6 +24,8 @@ from aiworkhub import card_contract_advice
 from aiworkhub import source_graph as sg
 from aiworkhub import test_impact_select as tis
 
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
+
 MOD = "src/pkg/mod.py"
 TEST_MOD = "tests/test_mod.py"
 TEST_OTHER = "tests/test_other.py"

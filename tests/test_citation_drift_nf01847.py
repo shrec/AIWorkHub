@@ -3,7 +3,11 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from aiworkhub import completion_inbox, quality_evidence
+
+pytestmark = pytest.mark.usefixtures("native_git_cwd_or_skip")
 
 OLD_LINES = [f"line_{n} = {n}" for n in range(1, 21)]
 
