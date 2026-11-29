@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="title desc">
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="500" viewBox="0 0 1600 500" role="img" aria-labelledby="title desc">
   <title id="title">AIWorkHub</title>
-  <desc id="desc">Repository-native control plane for AI software development</desc>
+  <desc id="desc">An AI manager that runs Claude Code, Codex and Copilot as its workers: manager chat, task cards, workforce routing, sandboxed workers, incremental gates and reviewer lenses, then promotion with a durable callback back to the manager.</desc>
   <defs>
     <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0" stop-color="#07111f"/>
@@ -15,22 +16,64 @@
       <feGaussianBlur stdDeviation="12" result="blur"/>
       <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
     </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#7dd3fc"/>
+    </marker>
   </defs>
-  <rect width="1200" height="360" rx="28" fill="url(#background)"/>
-  <circle cx="1030" cy="62" r="190" fill="#0ea5e9" opacity="0.06"/>
-  <circle cx="1110" cy="320" r="220" fill="#14b8a6" opacity="0.06"/>
-  <g transform="translate(92 52) scale(.86)" fill="none" stroke="url(#brand)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
+  <rect width="1600" height="500" rx="28" fill="url(#background)"/>
+  <circle cx="1380" cy="70" r="240" fill="#0ea5e9" opacity="0.06"/>
+  <circle cx="1500" cy="460" r="260" fill="#2dd4bf" opacity="0.05"/>
+  <g transform="translate(72 52) scale(.86)" fill="none" stroke="url(#brand)" stroke-width="16" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
     <path d="M128 34 73 69v44m55-79 55 35v44"/>
     <path d="m73 113-31 19v65l54 32 49-28m38-88 31 19v65l-54 32-53-31"/>
     <path d="M128 92v59m0 0-32-19-24 14v34l28 16m28-45 32-19 25 14v34l-25 16-32-19"/>
   </g>
-  <g transform="translate(92 52) scale(.86)" fill="#67e8f9">
+  <g transform="translate(72 52) scale(.86)" fill="#67e8f9">
     <circle cx="128" cy="34" r="12"/><circle cx="73" cy="113" r="12"/>
     <circle cx="183" cy="113" r="12"/><circle cx="42" cy="197" r="12"/>
     <circle cx="214" cy="197" r="12"/>
   </g>
-  <text x="365" y="145" fill="#f8fafc" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="72" font-weight="750" letter-spacing="-2">AIWorkHub</text>
-  <text x="370" y="202" fill="#a5f3fc" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="25" font-weight="600" letter-spacing="2">AI MANAGER FOR CODING AGENTS</text>
-  <text x="370" y="254" fill="#cbd5e1" font-family="Inter,Segoe UI,Arial,sans-serif" font-size="24">Plan. Delegate. Review. Land.</text>
-  <rect x="370" y="284" width="430" height="4" rx="2" fill="url(#brand)"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Inter, Roboto, 'Helvetica Neue', Arial, sans-serif">
+    <text x="310" y="142" fill="#f8fafc" font-size="78" font-weight="700" letter-spacing="-2">AIWorkHub</text>
+    <text x="312" y="196" fill="#a5f3fc" font-size="28" font-weight="600">An AI manager that runs Claude Code, Codex and Copilot as its workers.</text>
+    <text x="312" y="236" fill="#cbd5e1" font-size="18">Repository-local control plane: task cards, sandboxed workers, incremental gates, independent review, durable callbacks.</text>
+    <rect x="312" y="258" width="420" height="4" rx="2" fill="url(#brand)"/>
+
+    <g fill="#0f1f35" stroke-width="1.6">
+      <rect x="80" y="304" width="205" height="86" rx="14" stroke="#38bdf8"/>
+      <rect x="327" y="304" width="205" height="86" rx="14" stroke="#1687e8"/>
+      <rect x="574" y="304" width="205" height="86" rx="14" stroke="#0ea5e9"/>
+      <rect x="821" y="304" width="205" height="86" rx="14" stroke="#2dd4bf"/>
+      <rect x="1068" y="304" width="205" height="86" rx="14" stroke="#38bdf8"/>
+      <rect x="1315" y="304" width="205" height="86" rx="14" stroke="#2dd4bf"/>
+    </g>
+    <g fill="none" stroke="#7dd3fc" stroke-width="2" marker-end="url(#arrow)">
+      <path d="M291 347H321"/>
+      <path d="M538 347H568"/>
+      <path d="M785 347H815"/>
+      <path d="M1032 347H1062"/>
+      <path d="M1279 347H1309"/>
+    </g>
+    <g font-size="18" font-weight="700" fill="#f1f5f9">
+      <text x="98" y="338">Manager chat</text>
+      <text x="345" y="338">Task cards</text>
+      <text x="592" y="338">Workforce routing</text>
+      <text x="839" y="338">Sandboxed worker</text>
+      <text x="1086" y="338">Gates + review</text>
+      <text x="1333" y="338">Promotion</text>
+    </g>
+    <g font-size="14" fill="#94a3b8">
+      <text x="98" y="366">Claude · Codex · OpenCode</text>
+      <text x="345" y="366">Task MCP · Plan-DAG</text>
+      <text x="592" y="366">by cost and outcome</text>
+      <text x="839" y="366">AppContainer · Landlock</text>
+      <text x="1086" y="366">incremental · lenses</text>
+      <text x="1333" y="366">into the canonical tree</text>
+    </g>
+
+    <path d="M1417 392V420H182V398" fill="none" stroke="#2dd4bf" stroke-width="1.8" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
+    <rect x="560" y="408" width="480" height="24" rx="12" fill="#0b1d31"/>
+    <text x="800" y="425" text-anchor="middle" fill="#5eead4" font-size="14" font-weight="600">durable callback + manager mailbox close the loop</text>
+    <text x="800" y="470" text-anchor="middle" fill="#94a3b8" font-size="15">Context: Source Graph · semantic edit · Session Manager · AI Memory · KB · Manager Context Graph</text>
+  </g>
 </svg>
