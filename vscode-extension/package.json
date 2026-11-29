@@ -118,6 +118,22 @@
           "scope": "window",
           "description": "Expose the models already authorized in this VS Code window to repository workers, including Remote-SSH workspaces. Discovery is automatic and credential-free; model consent is requested only when a queued task first invokes that exact model."
         },
+        "aiworkhub.claudeAdvisorModel": {
+          "type": "string",
+          "default": "off",
+          "enum": [
+            "off",
+            "opus",
+            "sonnet"
+          ],
+          "enumDescriptions": [
+            "No advisor: Claude workers run alone and their Claude Code advisor tool stays disabled.",
+            "Claude workers may consult Opus mid-task as their advisor.",
+            "Claude workers may consult Sonnet mid-task as their advisor."
+          ],
+          "scope": "window",
+          "description": "Claude Code advisor for Claude workers launched through the claude_cli adapter: a stronger model the worker consults mid-task. Every consultation costs extra advisor tokens on top of the worker's own usage. The advisor is skipped, and the reason recorded, when it would be weaker than the worker's model or the worker model is unknown. Applies from the next worker launch; no reload needed."
+        },
         "aiworkhub.debugTracing": {
           "type": "boolean",
           "default": true,

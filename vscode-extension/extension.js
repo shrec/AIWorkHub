@@ -10593,6 +10593,46 @@ function aiworkhubFeatureEnabled(key) {
   return vscode.workspace.getConfiguration(EXT_ID).get(key, false) === true;
 }
 
+const CLAUDE_ADVISOR_SETTING_SCHEMA_ID = "aiworkhub.claude_advisor_setting.v1";
+const CLAUDE_ADVISOR_MODELS = Object.freeze(["off", "opus", "sonnet"]);
+
+/** The owner's Claude Code advisor choice for claude_cli workers; any value
+ * outside the declared enum is "off" (fail closed). */
+function claudeAdvisorModelSetting() {
+  const value = vscode.workspace.getConfiguration(EXT_ID).get("claudeAdvisorModel", "off");
+  return CLAUDE_ADVISOR_MODELS.includes(value) ? value : "off";
+}
+
+/** Publish the advisor choice to the bound repository's host-local
+ * .aiworkhub/config/claude_advisor.json (git-ignored by .aiworkhub/config/*).
+ * Each claude_cli worker launch re-reads it from the canonical repository
+ * root, so a change needs no MCP restart and no window reload. B850: an
+ * uninitialized repository is never written -- this is not a bootstrap. */
+function publishClaudeAdvisorSetting(repoIdentity) {
+  const root = repoIdentity && repoIdentity.root;
+  if (!root || !REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)) return false;
+  const model = claudeAdvisorModelSetting();
+  try {
+    atomicWriteJson(path.join(root, ".aiworkhub", "config", "claude_advisor.json"), {
+      schema_id: CLAUDE_ADVISOR_SETTING_SCHEMA_ID,
+      model,
+    });
+    debugTrace("claude_advisor.published", { model });
+    return true;
+  } catch (err) {
+    // Never the raw fs error: its message names absolute paths. Only a literal
+    // code (EACCES, EISDIR, ...) or "write_failed" is logged.
+    const code = err && typeof err.code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(err.code)
+      ? err.code
+      : "write_failed";
+    debugTrace("claude_advisor.publish_failed", { code });
+    if (outputChannel) {
+      outputChannel.appendLine(`[claude-advisor] could not publish the advisor setting (${code})`);
+    }
+    return false;
+  }
+}
+
 /** Reset a chatgpt.cliExecutable that still names an AIWorkHub App Server mux
  * launcher -- the bare command, its .cmd/.exe form, or another host's legacy
  * globalStorage path -- so Codex runs natively. The opt-in that wrote it is
@@ -12959,6 +12999,9 @@ async function pushInitializeStorage(view) {
     const refreshedRepo = getActiveRepositoryRoot(extensionContext);
     activeRepoLabel = repositoryLabel(vscode.workspace.workspaceFolders || [], refreshedRepo.uriStr);
     activeRepoIdentity = { ...refreshedRepo, label: activeRepoLabel };
+    // The repository now has its real repo_id: publish the advisor choice so a
+    // freshly initialized repository's next claude_cli worker sees it, no reload.
+    publishClaudeAdvisorSetting(activeRepoIdentity);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
     if (vscodeLmBridgeHost) {
       await vscodeLmBridgeHost.start(activeRepoIdentity);
@@ -16164,6 +16207,7 @@ async function selectRepositoryCommand() {
   const selectedRepo = getActiveRepositoryRoot(ctx);
   activeRepoIdentity = { ...selectedRepo, label: activeRepoLabel };
   bindSystemLogRepository(selectedRepo.root);
+  publishClaudeAdvisorSetting(activeRepoIdentity);
   if (vscodeLmBridgeHost) {
     await vscodeLmBridgeHost.start(activeRepoIdentity);
   }
@@ -16208,6 +16252,11 @@ async function activate(context) {
   if (vscodeLmBridgeHost) context.subscriptions.push(vscodeLmBridgeHost);
   if (typeof vscode.workspace.onDidChangeConfiguration === "function") {
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(async (event) => {
+      if (event.affectsConfiguration(`${EXT_ID}.claudeAdvisorModel`)) {
+        // The next claude_cli worker launch re-reads the published file, so
+        // neither an MCP restart nor a window reload is needed.
+        publishClaudeAdvisorSetting(activeRepoIdentity);
+      }
       if (!event.affectsConfiguration(`${EXT_ID}.enableVscodeLmBridge`)) return;
       const enabled = aiworkhubFeatureEnabled("enableVscodeLmBridge");
       debugTrace("vscode_lm_bridge.configuration", { enabled });
@@ -16243,6 +16292,7 @@ async function activate(context) {
     activeRepoIdentity = { ...repo, label: activeRepoLabel };
     bindSystemLogRepository(repo.root);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
+    publishClaudeAdvisorSetting(activeRepoIdentity);
     debugTrace("activation.repository_bind.end", { repo_id: repo.repoId });
   } catch (err) {
     debugTrace("activation.repository_bind.error", debugErrorFields(err));
@@ -16418,6 +16468,7 @@ module.exports = {
   activate,
   deactivate,
   __testInternals: {
+    claudeAdvisorModelSetting, publishClaudeAdvisorSetting,
     createVscodeLmActivityJournal, vscodeLmThinkingPartText, collectVscodeLmResponseText,
     vscodeLmRequiredCreateError, vscodeLmStagedOutputsReady,
     vscodeLmIsDataOnlyTurn, vscodeLmForcedStageRegrounds, vscodeLmRecoveryCallReground,

@@ -6,6 +6,8 @@ a process environment mapping (the OpenCode worker config's ``environment`` is
 inert config data for its own MCP server), and it starts a child process only
 inside the bounded release probe :func:`probe_release`, which is version
 detection -- not a task launch -- and drains its streams deterministically.
+The one environment exception is :func:`claude_advisor_worker_env`, which
+derives only Claude Code's one-key advisor kill switch from a plan.
 """
 
 from __future__ import annotations
@@ -769,6 +771,10 @@ class RuntimeAdapterPlan:
     reasoning_decision: reasoning_policy.ReasoningDecision | None = None
     context_capacity: int | None = None
     stdin_text: str | None = None
+    # Claude Code advisor outcome of a claude_cli worker plan:
+    # ``advisor_off``, ``advisor_applied:<alias>`` or
+    # ``advisor_skipped:<reason>``; None for every other plan.
+    advisor_status: str | None = None
 
     @property
     def reason(self) -> str:
@@ -2656,6 +2662,7 @@ def build_runtime_command(
     read_only: bool = False,
     reasoning_decision: reasoning_policy.ReasoningDecision | None = None,
     context_capacity: int | None = None,
+    canonical_repo: PathValue | None = None,
     _manager_host: bool = False,
 ) -> RuntimeAdapterPlan:
     """Build a validated argv/cwd plan for one supported adapter.
@@ -2666,7 +2673,10 @@ def build_runtime_command(
     ``reasoning_decision`` contributes verified effort-control argv tokens only
     when its status is APPLIED; ``context_capacity`` records a verified
     provider/model context window on the plan but never pads the prompt toward
-    it.
+    it.  ``canonical_repo`` is the verified canonical repository root the
+    coordinator already holds: a claude_cli worker plan reads the owner's
+    advisor setting only from there -- never from ``repo`` (the worker
+    worktree) -- and without it the advisor is off.
     """
 
     if not isinstance(adapter_id, str) or adapter_id not in SUPPORTED_ADAPTERS:
@@ -2765,6 +2775,7 @@ def build_runtime_command(
             effort_tokens = _effort_flag_tokens(adapter_id, route_effort.applied_key)
 
     stdin_text: str | None = None
+    advisor_status: str | None = None
     if adapter_id == "claude_cli":
         # A non-manager Windows launch reaching here runs in the AppContainer
         # (refused above otherwise), where Git Bash cannot start: hand it the
@@ -2812,6 +2823,16 @@ def build_runtime_command(
             argv.insert(argv.index("--permission-mode"), "--include-partial-messages")
         if model is not None:
             argv.extend(("--model", _claude_cli_model_id(model)))
+        if not _manager_host:
+            # ``cwd`` is the worker worktree and is never consulted: the
+            # owner's advisor setting comes only from the canonical root the
+            # coordinator passed, and the decision -- applied, off or skipped
+            # with a reason -- is recorded on the plan.
+            advisor, advisor_status = claude_advisor_decision(
+                read_claude_advisor_setting(canonical_repo), model
+            )
+            if advisor is not None:
+                argv.extend(("--advisor", advisor))
         argv.extend(effort_tokens)
         stdin_text = prompt
     elif adapter_id == "codex_cli":
@@ -2935,6 +2956,7 @@ def build_runtime_command(
         reasoning_decision=reasoning_decision,
         context_capacity=context_capacity,
         stdin_text=stdin_text,
+        advisor_status=advisor_status,
     )
 
 
@@ -3049,6 +3071,7 @@ def inject_worker_mcp_config(
         reasoning_decision=plan.reasoning_decision,
         context_capacity=plan.context_capacity,
         stdin_text=plan.stdin_text,
+        advisor_status=plan.advisor_status,
     )
 
 
@@ -3065,6 +3088,7 @@ def build_adapter_command(
     read_only: bool = False,
     reasoning_decision: reasoning_policy.ReasoningDecision | None = None,
     context_capacity: int | None = None,
+    canonical_repo: PathValue | None = None,
 ) -> RuntimeAdapterPlan:
     """Compatibility name for callers that describe commands by adapter."""
 
@@ -3080,6 +3104,7 @@ def build_adapter_command(
         read_only=read_only,
         reasoning_decision=reasoning_decision,
         context_capacity=context_capacity,
+        canonical_repo=canonical_repo,
     )
 
 
@@ -3627,6 +3652,136 @@ def _claude_cli_model_id(model: str | None) -> str:
     """
 
     return _canonical_model_id(model)
+
+
+# Claude Code advisor: a stronger model a claude_cli worker may consult
+# mid-task through ``--advisor <alias>``.  The owner picks it with the VS Code
+# setting ``aiworkhub.claudeAdvisorModel``; the extension writes the choice to
+# the CANONICAL repository's host-local (git-ignored)
+# ``.aiworkhub/config/claude_advisor.json`` and every worker launch re-reads
+# it, so a change needs neither an MCP restart nor a window reload.
+CLAUDE_ADVISOR_SETTING_SCHEMA_ID = "aiworkhub.claude_advisor_setting.v1"
+CLAUDE_ADVISOR_SETTING_PATH: tuple[str, ...] = (".aiworkhub", "config", "claude_advisor.json")
+CLAUDE_ADVISOR_SETTING_MAX_BYTES = 4096
+CLAUDE_ADVISOR_CHOICES: tuple[str, ...] = ("off", "opus", "sonnet")
+CLAUDE_ADVISOR_APPLIED_PREFIX = "advisor_applied:"
+CLAUDE_ADVISOR_SKIPPED_PREFIX = "advisor_skipped:"
+# Claude Code's advisor kill switch.  ``claude_advisor_worker_env`` keeps it at
+# "1" in a claude_cli worker launch env unless the worker's plan applied an
+# advisor, so an owner-level ``advisorModel`` (``~/.claude/settings.json`` or a
+# project settings file) never reaches a worker its plan gave no advisor.
+CLAUDE_ADVISOR_DISABLE_ENV = "CLAUDE_CODE_DISABLE_ADVISOR_TOOL"
+# The API accepts an advisor only when it is at least as capable as the
+# executor.  Rank by the family token of the canonical ``claude-<family>-*`` id.
+_CLAUDE_FAMILY_RANK: Mapping[str, int] = MappingProxyType(
+    {"haiku": 1, "sonnet": 2, "opus": 3, "fable": 4, "mythos": 4}
+)
+_CLAUDE_FAMILY_RE = re.compile(r"^claude-([a-z]+)-")
+
+
+def read_claude_advisor_setting(canonical_repo: PathValue | None) -> str:
+    """Return the owner's advisor choice: ``off``, ``opus`` or ``sonnet``.
+
+    ``canonical_repo`` is the verified canonical repository root the
+    coordinator already holds, and the file is read from that root only --
+    never from a worker worktree or its cwd, and never from a root derived
+    from git metadata (a ``.git`` file, gitdir or commondir) a worker can
+    write.  No root, or a missing, unreadable, oversized or malformed file,
+    is ``off``.
+    """
+
+    if canonical_repo is None:
+        return "off"
+    try:
+        setting_path = Path(canonical_repo).joinpath(*CLAUDE_ADVISOR_SETTING_PATH)
+        with setting_path.open("rb") as handle:
+            raw = handle.read(CLAUDE_ADVISOR_SETTING_MAX_BYTES + 1)
+        if len(raw) > CLAUDE_ADVISOR_SETTING_MAX_BYTES:
+            return "off"
+        payload = json.loads(raw.decode("utf-8"))
+    except (OSError, RecursionError, TypeError, ValueError):
+        return "off"
+    if not isinstance(payload, dict) or payload.get("schema_id") != CLAUDE_ADVISOR_SETTING_SCHEMA_ID:
+        return "off"
+    model = payload.get("model")
+    return model if isinstance(model, str) and model in CLAUDE_ADVISOR_CHOICES else "off"
+
+
+def claude_advisor_decision(setting: str, model: str | None) -> tuple[str | None, str]:
+    """Pure advisor decision for one claude_cli worker: ``(alias, status)``.
+
+    ``alias`` is the ``--advisor`` value, or None.  ``status`` is
+    ``advisor_off``, ``advisor_applied:<alias>`` or
+    ``advisor_skipped:<reason>``: an unknown executor model fails closed
+    (``executor_model_unknown``) and an advisor ranked below the executor is
+    refused (``advisor_weaker_than_executor``) -- recorded, never dropped.
+    """
+
+    if setting == "off" or setting not in CLAUDE_ADVISOR_CHOICES:
+        return None, "advisor_off"
+    family = _CLAUDE_FAMILY_RE.match(_canonical_model_id(model))
+    executor_rank = _CLAUDE_FAMILY_RANK.get(family.group(1)) if family else None
+    if executor_rank is None:
+        return None, CLAUDE_ADVISOR_SKIPPED_PREFIX + "executor_model_unknown"
+    if _CLAUDE_FAMILY_RANK[setting] < executor_rank:
+        return None, CLAUDE_ADVISOR_SKIPPED_PREFIX + "advisor_weaker_than_executor"
+    return setting, CLAUDE_ADVISOR_APPLIED_PREFIX + setting
+
+
+def _claude_advisor_argv_alias(argv: object) -> str | None:
+    """The alias of the one ``--advisor <alias>`` pair ``argv`` carries, else None."""
+
+    tokens = list(argv) if isinstance(argv, (list, tuple)) else []
+    if tokens.count("--advisor") != 1:
+        return None
+    index = tokens.index("--advisor") + 1
+    alias = tokens[index] if index < len(tokens) else None
+    return alias if alias != "off" and alias in CLAUDE_ADVISOR_CHOICES else None
+
+
+@dataclass(frozen=True, slots=True)
+class ClaudeAdvisorReplay:
+    """The advisor evidence of a recorded claude_cli argv a relaunch replays.
+
+    The auth-retry relaunch holds no plan object, only the argv that runs
+    again, so that argv is its whole evidence: ``advisor_status`` is
+    ``advisor_applied:<alias>`` only when it carries one ``--advisor <alias>``.
+    """
+
+    advisor_status: str | None
+    argv: tuple[str, ...]
+
+
+def claude_advisor_replay(argv: Sequence[str]) -> ClaudeAdvisorReplay:
+    """The :class:`ClaudeAdvisorReplay` of replaying ``argv`` verbatim."""
+
+    tokens = tuple(argv)
+    alias = _claude_advisor_argv_alias(tokens)
+    status = None if alias is None else CLAUDE_ADVISOR_APPLIED_PREFIX + alias
+    return ClaudeAdvisorReplay(advisor_status=status, argv=tokens)
+
+
+def claude_advisor_worker_env(adapter_id: str, plan: object = None) -> dict[str, str]:
+    """Claude Code's advisor kill switch for one worker launch env, from its plan.
+
+    ``plan`` is the worker's own :class:`RuntimeAdapterPlan` -- whose
+    ``build_runtime_command`` decision is the single source -- or the
+    :class:`ClaudeAdvisorReplay` of the argv a relaunch replays.  A claude_cli
+    env carries ``CLAUDE_CODE_DISABLE_ADVISOR_TOOL=1`` unless that decision is
+    ``advisor_applied:<alias>`` AND the plan's argv actually carries
+    ``--advisor <alias>``: an off or skipped decision, no plan, or evidence
+    that disagrees keeps the switch.  The setting file is never read here, so
+    the env can never disagree with the argv that runs.  Any other adapter
+    gets nothing.
+    """
+
+    if adapter_id != "claude_cli":
+        return {}
+    alias = _claude_advisor_argv_alias(getattr(plan, "argv", None))
+    status = getattr(plan, "advisor_status", None)
+    if alias is not None and status == CLAUDE_ADVISOR_APPLIED_PREFIX + alias:
+        return {}
+    return {CLAUDE_ADVISOR_DISABLE_ENV: "1"}
 
 
 # Claude CLI's documented ``--effort`` ladder.  The pinned Opus and Sonnet 5.5

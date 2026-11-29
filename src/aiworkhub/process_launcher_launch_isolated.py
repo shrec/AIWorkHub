@@ -1116,6 +1116,9 @@ def launch_isolated(
                 isolated_task_queue_db=True,
                 provider_env=provider_env,
                 sandbox_backend=sandbox_backend,
+                # The advisor kill switch follows this plan's one decision: it
+                # is lifted only when this plan's argv carries ``--advisor``.
+                advisor_plan=plan,
             )
             if (
                 adapter_id == "codex_cli"

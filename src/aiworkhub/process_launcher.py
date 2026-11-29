@@ -658,6 +658,7 @@ def worker_launch_env(
     isolated_task_queue_db: bool = False,
     provider_env: dict[str, str] | None = None,
     sandbox_backend: str | None = None,
+    advisor_plan: Any = None,
 ) -> dict[str, str]:
     """Build the sanitized worker environment with request-local temp paths."""
     env = sanitized_env(
@@ -665,7 +666,7 @@ def worker_launch_env(
         home=home,
         isolated_task_queue_db=isolated_task_queue_db,
         provider_env=provider_env,
-    )
+    ) | runtime_adapters.claude_advisor_worker_env(adapter_id, advisor_plan)  # advisor kill switch
     temp_env = worker_temp_environment(repo, request_id)
     if sandbox_backend == "windows_appcontainer" and home is not None:
         # AppContainer request paths must share the user-local workspace
@@ -5453,9 +5454,7 @@ class ProcessManager:
                 kwargs["executable_overrides"] = overrides
         if self._adapter_builder is not None:
             return self._adapter_builder(**kwargs)
-        from .runtime_adapters import build_adapter_command
-
-        return build_adapter_command(**kwargs)
+        return runtime_adapters.build_adapter_command(**kwargs, canonical_repo=self.repo)
 
     def _resolve_provider_env(
         self, adapter_id: str, model: str | None
@@ -8247,7 +8246,7 @@ class ProcessManager:
                     adapter_id,
                     repo=self.repo,
                     request_id=request_id,
-                    provider_env=provider_env,
+                    provider_env=provider_env, advisor_plan=plan,
                 )
                 child_env["AIWORKHUB_REPO"] = str(self.repo)
                 with stdout_path.open("ab", buffering=0) as stdout_fh, stderr_path.open(
@@ -9567,6 +9566,7 @@ class ProcessManager:
                 ),
                 isolated_task_queue_db=True,
                 sandbox_backend=sandbox_backend,
+                advisor_plan=runtime_adapters.claude_advisor_replay(worker_argv),
             )
             if sandbox_backend == "windows_appcontainer":
                 windows_appcontainer.supervisor_appdata_env(launch_env)

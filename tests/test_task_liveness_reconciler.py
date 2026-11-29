@@ -195,7 +195,7 @@ def test_heartbeat_refreshes_during_silent_child_and_tracks_output_activity(tmp_
     )
     spec = {
         "argv": [sys.executable, "-c", script],
-        "cwd": "/",
+        "cwd": str(_SRC / "aiworkhub"),
         "timeout_seconds": child_timeout,
         "status_path": str(status_path),
         "cancel_path": str(cancel_path),
