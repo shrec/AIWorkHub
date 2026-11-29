@@ -1221,6 +1221,39 @@ def _outermost(paths: Iterable[str]) -> list[str]:
     return sorted(kept)
 
 
+def _worker_config_grants(repo: str, deny_read: Sequence[str]) -> list[str]:
+    """NF-2026-01057: the canonical ``.aiworkhub/config`` files the worker MCP reads.
+
+    Under the allow-list the worker-side MCP still reads the repository's
+    feature switches (``feature_settings.SETTINGS_RELATIVE_PATH``, which gates
+    every Source Graph, Session, Memory and KB call) and the Source Graph
+    policy (``source_graph.IGNORE_CONFIG_RELATIVE_PATH``).  Each existing
+    regular file is granted on its own (a file root gets ``READ_FILE`` only),
+    never the ``.aiworkhub`` tree and never the repository.  A path with a
+    symlink anywhere below the repository is not granted (both readers refuse a
+    link, and its target could lie anywhere), and a file whose repo-relative
+    path, or a parent directory of it, matches a ``deny_read`` glob is left
+    out, so ``deny_read`` keeps precedence.  The rule binds the file present at
+    launch.
+    """
+    from .feature_settings import SETTINGS_RELATIVE_PATH
+    from .source_graph import IGNORE_CONFIG_RELATIVE_PATH
+
+    patterns = [glob_regex(glob) for glob in validate_deny_read(list(deny_read))]
+    real_repo = os.path.realpath(repo)
+    grants: list[str] = []
+    for relative in (SETTINGS_RELATIVE_PATH, IGNORE_CONFIG_RELATIVE_PATH):
+        path = os.path.join(real_repo, *relative.parts)
+        if os.path.realpath(path) != path or not os.path.isfile(path):
+            continue
+        parts = relative.as_posix().split("/")
+        prefixes = ["/".join(parts[: index + 1]) for index in range(len(parts))]
+        if any(pattern.fullmatch(prefix) for pattern in patterns for prefix in prefixes):
+            continue
+        grants.append(path)
+    return grants
+
+
 def read_allow_set(
     *,
     worktree: str | os.PathLike[str],
@@ -1229,6 +1262,7 @@ def read_allow_set(
     worker_argv: Sequence[str],
     backend: str = "landlock",
     launch_path: str | None = None,
+    deny_read: Sequence[str] = (),
 ) -> tuple[list[str], list[str]]:
     """``(allow roots, dropped roots)`` of the NF-2026-01004 read allow-list.
 
@@ -1238,12 +1272,15 @@ def read_allow_set(
     (system, toolchain, the request roots the ``--landlock-exec`` argv names,
     the git read surface) passes the anchor drop against the account home, the
     repository and the worktree.  ``launch_path`` is the launch env's ``PATH``
-    a PATH-relative adapter resolves against.
+    a PATH-relative adapter resolves against.  Landlock also grants the
+    worker-read config files of :func:`_worker_config_grants` file by file,
+    minus any ``deny_read`` matches (NF-2026-01057).
     """
     real_worktree = os.path.realpath(os.fspath(worktree))
+    real_repo = os.path.realpath(os.fspath(repo))
     anchors = [
         anchor
-        for anchor in (_account_home(), os.path.realpath(os.fspath(repo)), real_worktree)
+        for anchor in (_account_home(), real_repo, real_worktree)
         if anchor
     ]
     explicit = [real_worktree, *(os.path.realpath(root) for root in read_roots)]
@@ -1261,6 +1298,7 @@ def read_allow_set(
             *_toolchain_roots(adapter_argv, path=launch_path),
             *request,
             *_git_read_roots(real_worktree),
+            *_worker_config_grants(real_repo, deny_read),
         ],
         anchors,
     )
@@ -1486,6 +1524,7 @@ def prepare_launch_visibility(
                 read_roots=read_roots,
                 worker_argv=worker_argv,
                 launch_path=launch_path,
+                deny_read=deny_read,
             )
             denied, unreachable = scan_deny_read(
                 [worktree, *read_roots], deny_read, granted=allow

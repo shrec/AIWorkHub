@@ -92,9 +92,15 @@ def load(repo_root: Path | str) -> dict[str, Any]:
         raise FeatureSettingsError("feature_settings_must_be_regular_file")
     if info.st_size > MAX_SETTINGS_BYTES:
         raise FeatureSettingsError("feature_settings_too_large")
+    # NF-2026-01057: a read the OS refuses (EACCES under a sandbox read
+    # allow-list, EIO, ...) is unreadable state, never malformed JSON.
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise FeatureSettingsError(f"feature_settings_unreadable:{type(exc).__name__}") from exc
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise FeatureSettingsError(f"feature_settings_invalid_json:{type(exc).__name__}") from exc
     features, revision, updated_at = _validate(value)
     return _public_payload(
