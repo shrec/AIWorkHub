@@ -56,6 +56,51 @@ _STATUS_TOKEN = re.compile(r"http_status=([0-9]{3})")
 _LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _ATTEMPT_MARKER = b'"reasoning_context_attempt"'
 _REVIEW_READY_MARKER = b'"finalization_duration_ms"'
+# The isolated launch's running event records its plan's advisor decision under this key.
+_ADVISOR_MARKER = b'"advisor_status"'
+ADVISOR_SCHEMA_ID = "aiworkhub.advisor_outcome_partition.v1"
+# What the launch records for a route that makes no advisor decision.
+ADVISOR_STATUS_NOT_APPLICABLE = "not_applicable"
+# ``claude_advisor_decision``'s status for an owner setting of off (pinned by a test).
+_ADVISOR_STATUS_OFF = "advisor_off"
+ADVISOR_PARTITION_UNKNOWN = "unknown"
+# Attempts of one task that recorded different partitions (cost ledger only).
+ADVISOR_PARTITION_MIXED = "mixed"
+ADVISOR_PARTITIONS: tuple[str, ...] = (
+    "off", "opus", "sonnet", "skipped", ADVISOR_STATUS_NOT_APPLICABLE, ADVISOR_PARTITION_UNKNOWN,
+)
+ADVISOR_CLAIM_BOUNDARY = (
+    "Observational association by the advisor decision each attempt recorded at launch. "
+    "An attempt launched before the decision was recorded is 'unknown', never 'off'. "
+    "No causal quality claim follows."
+)
+
+
+def advisor_partition(status: Any) -> str:
+    """The partition of one recorded advisor status; anything unrecorded is ``unknown``.
+
+    ``advisor_applied:<alias>`` is its alias, ``advisor_off`` is ``off``, any
+    ``advisor_skipped:<reason>`` is ``skipped`` and the launch's own
+    ``not_applicable`` stays itself.  A missing, empty or unrecognised value -- every
+    attempt launched before the decision was persisted -- is ``unknown``, never ``off``.
+    """
+
+    if not isinstance(status, str):
+        return ADVISOR_PARTITION_UNKNOWN
+    if status == _ADVISOR_STATUS_OFF:
+        return "off"
+    if status == ADVISOR_STATUS_NOT_APPLICABLE:
+        return ADVISOR_STATUS_NOT_APPLICABLE
+    skipped = runtime_adapters.CLAUDE_ADVISOR_SKIPPED_PREFIX
+    if status.startswith(skipped) and len(status) > len(skipped):
+        return "skipped"
+    applied = runtime_adapters.CLAUDE_ADVISOR_APPLIED_PREFIX
+    alias = status[len(applied):] if status.startswith(applied) else ""
+    # Only an alias the decision can apply (never ``off``) names its own partition.
+    if alias != "off" and alias in runtime_adapters.CLAUDE_ADVISOR_CHOICES:
+        if alias in ADVISOR_PARTITIONS:
+            return alias
+    return ADVISOR_PARTITION_UNKNOWN
 _ROW_FIELDS = (
     "request_id", "task_id", "adapter_id", "model", "timestamp", "failure_kind", "diagnostic",
 )
@@ -119,6 +164,9 @@ class AttemptEvidence:
     truncation_causes: tuple[str, ...] = ()
     # Finalization timings of ``review_ready`` rows, read in the same pass as ``rows``.
     review_ready_rows: tuple[Mapping[str, Any], ...] = ()
+    # ``{request_id, advisor_status}`` of every event that recorded one, read in the same pass.
+    advisor_rows: tuple[Mapping[str, Any], ...] = ()
+    advisor_rows_truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -750,6 +798,76 @@ def auto_accepted_count(
     )
 
 
+def _advisor_index(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+    """Each request's advisor partition; requests whose records disagree are ``unknown``."""
+
+    seen: dict[str, set[str]] = {}
+    for row in rows:
+        request_id = row.get("request_id")
+        if isinstance(request_id, str) and request_id:
+            seen.setdefault(request_id, set()).add(advisor_partition(row.get("advisor_status")))
+    return {
+        request_id: next(iter(found)) if len(found) == 1 else ADVISOR_PARTITION_UNKNOWN
+        for request_id, found in seen.items()
+    }
+
+
+def _advisor_outcomes(
+    accepted: Mapping[str, _Acceptance],
+    attempts: AttemptEvidence,
+    *,
+    population_cut: bool,
+) -> dict[str, Any]:
+    """Accepted outcomes split by the advisor decision of each task's accepted attempt.
+
+    The denominator is the verified-accepted, whole-history population the first-pass and
+    review-round metrics use. An accepted attempt with no recorded decision is ``unknown``;
+    cost is the accepted attempt's observed cost, so an unobserved one makes the cost per
+    accepted outcome UNKNOWN, never zero.
+    """
+
+    statuses = _advisor_index(attempts.advisor_rows)
+    indexed, _superseded = _index_attempts(attempts.rows)
+    truncated = population_cut or attempts.truncated or attempts.advisor_rows_truncated
+    grouped: dict[str, list[tuple[_Acceptance, float | None]]] = {
+        partition: [] for partition in ADVISOR_PARTITIONS
+    }
+    for acceptance in accepted.values():
+        partition = statuses.get(acceptance.request_id, ADVISOR_PARTITION_UNKNOWN)
+        row = indexed.get(acceptance.request_id)
+        grouped[partition].append((acceptance, _observed_cost(row.get("usage")) if row else None))
+    partitions: dict[str, Any] = {}
+    for partition, members in grouped.items():
+        count = len(members)
+        cost = _observed_metric([value for _, value in members], truncated, 6)
+        if count == 0:
+            state, per_accepted = "UNMEASURED", None
+        elif cost["unknown"]:
+            state, per_accepted = "UNKNOWN", None
+        else:
+            state, per_accepted = "MEASURED", round(cost["numerator"] / count, 6)
+        partitions[partition] = {
+            "accepted": count,
+            "reject_or_rework": _metric(
+                sum(not task.first_pass for task, _ in members), count, count, count, truncated
+            ),
+            "review_rounds_per_accepted_task": _metric(
+                sum(task.rejections + 1 for task, _ in members), count, count, count, truncated
+            ),
+            "accepted_attempt_cost_usd": cost,
+            "cost_per_accepted_outcome_usd": per_accepted,
+            "cost_state": state,
+        }
+    return {
+        "schema_id": ADVISOR_SCHEMA_ID,
+        "claim_boundary": ADVISOR_CLAIM_BOUNDARY,
+        "denominator": len(accepted),
+        "evidence": "read" if attempts.available else "UNKNOWN",
+        "truncated": truncated,
+        "partitions": partitions,
+    }
+
+
 def aggregate(
     task_events: Sequence[Mapping[str, Any]],
     needfix_rows: Sequence[Mapping[str, Any]],
@@ -892,6 +1010,13 @@ def aggregate(
             "denominator": accepted_tasks,
             "event": EVENT_AUTO_ACCEPTED,
         },
+        # The same verified-accepted, whole-history denominator, split by the advisor
+        # decision the accepted attempt recorded at launch.
+        "by_advisor_status": _advisor_outcomes(
+            accepted,
+            attempts if attempts is not None else AttemptEvidence(),
+            population_cut=events_truncated,
+        ),
         "escaped_defect_attribution": {
             "numerator": attributed,
             "denominator": attributable,
@@ -1032,6 +1157,7 @@ def _collect_ledger_row(
     line: bytes,
     rows: list[dict[str, Any]] | None,
     review_ready: list[dict[str, Any]] | None,
+    advisor: list[dict[str, Any]] | None = None,
 ) -> None:
     """Parse one marked line once; a ``None`` target means its marker was not on the line."""
 
@@ -1047,6 +1173,12 @@ def _collect_ledger_row(
         rows.append(_project_attempt_row(row))
     if review_ready is not None and row.get("state") == "review_ready":
         review_ready.append(_project_review_ready_row(row))
+    if advisor is not None and "advisor_status" in row:
+        status = row["advisor_status"]
+        advisor.append({
+            "request_id": row["request_id"],
+            "advisor_status": status if isinstance(status, str) else None,
+        })
 
 
 class _RangeScan(NamedTuple):
@@ -1057,6 +1189,7 @@ class _RangeScan(NamedTuple):
     committed: int
     committed_oversized: int
     review_ready: list[dict[str, Any]]
+    advisor: list[dict[str, Any]]
 
 
 def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -> _RangeScan:
@@ -1073,6 +1206,7 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
     consumed = committed = start
     oversized = committed_oversized = 0
     review_ready: list[dict[str, Any]] = []
+    advisor: list[dict[str, Any]] = []
     discarded_tail = False
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "rb") as handle:
@@ -1101,13 +1235,18 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
                 committed = consumed
                 attempt = _ATTEMPT_MARKER in line
                 ready = _REVIEW_READY_MARKER in line
-                if attempt or ready:
+                advised = _ADVISOR_MARKER in line
+                if attempt or ready or advised:
                     _collect_ledger_row(
-                        line, rows if attempt else None, review_ready if ready else None
+                        line,
+                        rows if attempt else None,
+                        review_ready if ready else None,
+                        advisor if advised else None,
                     )
         grew = bool(handle.read(1))
     return _RangeScan(
-        consumed, oversized, discarded_tail, grew, committed, committed_oversized, review_ready
+        consumed, oversized, discarded_tail, grew, committed, committed_oversized, review_ready,
+        advisor,
     )
 
 
@@ -1130,12 +1269,16 @@ def _valid_cache_entry(entry: Any) -> bool:
             return False
     rows = entry.get("rows")
     ready = entry.get("review_ready")
+    # An entry written before advisor rows were collected lacks them: it is rescanned, never
+    # served as a segment that recorded no advisor decision.
+    advisor = entry.get("advisor")
     return (
         entry["committed"] <= entry["size"]
         and entry["committed_oversized"] <= entry["oversized"]
         and isinstance(rows, list)
         and isinstance(ready, list)
-        and all(isinstance(row, dict) for row in (*rows, *ready))
+        and isinstance(advisor, list)
+        and all(isinstance(row, dict) for row in (*rows, *ready, *advisor))
     )
 
 
@@ -1203,6 +1346,8 @@ def read_attempt_evidence(
     entries: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     review_ready: list[dict[str, Any]] = []
+    advisor: list[dict[str, Any]] = []
+    advisor_cut = False
     scanned = bytes_scanned = oversized = 0
     causes: set[str] = set()
     for index in range(len(segments) - 1, -1, -1):
@@ -1214,6 +1359,7 @@ def read_attempt_evidence(
             size = info.st_size
             segment_rows: list[dict[str, Any]]
             segment_ready: list[dict[str, Any]]
+            segment_advisor: list[dict[str, Any]]
             if (
                 _cache_identity(entry, info)
                 and entry["size"] == size
@@ -1221,6 +1367,7 @@ def read_attempt_evidence(
             ):
                 segment_rows, skipped = list(entry["rows"]), entry["oversized"]
                 segment_ready = list(entry["review_ready"])
+                segment_advisor = list(entry["advisor"])
                 changed = entry["discarded_tail"]
                 entries[key] = entry
             else:
@@ -1239,6 +1386,7 @@ def read_attempt_evidence(
                 segment_rows = list(resume["rows"]) if resume else []
                 scan = _scan_range(segment, start, size, segment_rows)
                 segment_ready = [*(resume["review_ready"] if resume else ()), *scan.review_ready]
+                segment_advisor = [*(resume["advisor"] if resume else ()), *scan.advisor]
                 consumed = scan.end - start
                 skipped = (resume["committed_oversized"] if resume else 0) + scan.oversized
                 changed = scan.discarded_tail or scan.end != size or scan.grew
@@ -1253,6 +1401,7 @@ def read_attempt_evidence(
                         ),
                         "oversized": skipped, "discarded_tail": scan.discarded_tail,
                         "rows": segment_rows, "review_ready": segment_ready,
+                        "advisor": segment_advisor,
                     }
         except OSError:
             # Older segments are still read, so the skipped rows may be any request's newest.
@@ -1260,6 +1409,14 @@ def read_attempt_evidence(
             continue
         rows.extend(segment_rows)
         review_ready.extend(segment_ready)
+        # Advisor rows are bounded on their own: past the bound older segments' decisions are
+        # dropped and reported, and the attempt receipts are read exactly as before.
+        if not advisor_cut:
+            # Rows inside a segment are oldest-first: a cut keeps the segment's newest rows.
+            room = MAX_LEDGER_ROWS - len(advisor)
+            if len(segment_advisor) > room:
+                advisor_cut = True
+            advisor.extend(segment_advisor[max(0, len(segment_advisor) - room):])
         scanned += 1
         oversized += skipped
         if changed:
@@ -1290,6 +1447,8 @@ def read_attempt_evidence(
         oversized_rows=oversized,
         truncation_causes=tuple(sorted(causes)),
         review_ready_rows=tuple(review_ready),
+        advisor_rows=tuple(advisor),
+        advisor_rows_truncated=advisor_cut,
     )
 
 

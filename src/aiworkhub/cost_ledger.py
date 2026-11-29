@@ -203,6 +203,8 @@ _PROCESS_EVENT_READ_FIELDS = (
     "usage_observed", "cache_metrics_observed", "cost_observed",
     "role", "topic", "status", "state", "terminal_substatus",
     "started_at", "finished_at",
+    # The launch's advisor decision, read into each canonical row.
+    "advisor_status",
 )
 # A line lacking the task_id key and every request-identity spelling can never
 # enter the index, so it is skipped before json.loads. The writer emits
@@ -729,6 +731,13 @@ def _canonical_rows_from_entries(
             "source_detail": str(entry.get("source") or ""),
             "note": note,
             "attempt_id": _request_identity(entry),
+            # The advisor decision this attempt's launch recorded on its process
+            # event; None for an attempt launched before it was recorded.
+            "advisor_status": (
+                event["advisor_status"]
+                if event is not None and isinstance(event.get("advisor_status"), str)
+                else None
+            ),
             # Why this attempt ended: the terminal substatus when the ledger
             # recorded one, else its final state. A retry's cause reads this
             # from the PREVIOUS attempt row.
@@ -990,16 +999,10 @@ def cost_per_accepted_outcome_view(
         if task_id and str(row.get("role") or "worker") == "worker":
             usage_by_task[task_id].append(row)
 
-    buckets: dict[tuple[str, str, str, str], dict[str, Any]] = defaultdict(lambda: {
-        "matched_decided_tasks": 0,
-        "accepted_outcomes": 0,
-        "rejected_outcomes": 0,
-        "attempt_records": 0,
-        "cost_known_attempts": 0,
-        "cost_unknown_attempts": 0,
-        "total_cost_usd": 0.0,
-        "total_tokens": 0,
-    })
+    buckets: dict[tuple[str, str, str, str], dict[str, Any]] = defaultdict(_matched_bucket)
+    advisor_buckets: dict[str, dict[str, Any]] = defaultdict(
+        lambda: {**_matched_bucket(), "reworked_tasks": 0}
+    )
     unmatched_decisions = 0
     unknown_model_tasks = 0
     mixed_model_tasks = 0
@@ -1027,56 +1030,18 @@ def cost_per_accepted_outcome_view(
         route = next(iter(route_ids))
         family = _task_family(card_by_task.get(task_id) or {})
         risk = _task_risk(card_by_task.get(task_id) or {})
-        bucket = buckets[(model, route, family, risk)]
-        bucket["matched_decided_tasks"] += 1
-        bucket[f"{decision}_outcomes"] += 1
-        bucket["attempt_records"] += len(rows)
-        for row in rows:
-            bucket["total_tokens"] += int(row.get("total_tokens") or 0)
-            if row.get("cost_known") is True:
-                bucket["cost_known_attempts"] += 1
-                bucket["total_cost_usd"] = round(
-                    float(bucket["total_cost_usd"])
-                    + float(row.get("cost_usd") or 0.0),
-                    6,
-                )
-            else:
-                bucket["cost_unknown_attempts"] += 1
+        _accumulate_matched_task(buckets[(model, route, family, risk)], decision, rows)
+        # The same matched task, partitioned by the advisor decisions its attempts recorded.
+        advisor_bucket = advisor_buckets[_task_advisor_partition(rows)]
+        _accumulate_matched_task(advisor_bucket, decision, rows)
+        advisor_bucket["reworked_tasks"] += int(len(rows) > 1)
 
     route_tree: dict[str, dict[str, dict[str, dict[str, Any]]]] = defaultdict(
         lambda: defaultdict(lambda: defaultdict(dict))
     )
     for (model, route, family, risk), raw in sorted(buckets.items()):
-        row = dict(raw)
-        attempts = int(row["attempt_records"])
-        accepted = int(row["accepted_outcomes"])
-        unknown_cost = int(row["cost_unknown_attempts"])
-        if unknown_cost:
-            state = "UNKNOWN"
-            reason = "one_or_more_matched_attempt_costs_unknown"
-            cost_per_accepted: float | None = None
-        elif accepted == 0:
-            state = "UNMEASURED"
-            reason = "no_accepted_outcome_in_matched_population"
-            cost_per_accepted = None
-        else:
-            state = "MEASURED"
-            reason = "complete_matched_cost_and_acceptance_population"
-            cost_per_accepted = round(
-                float(row["total_cost_usd"]) / accepted, 6
-            )
+        row = _with_accepted_cost_state(raw)
         row.update({
-            "state": state,
-            "reason": reason,
-            "cost_coverage": (
-                round(int(row["cost_known_attempts"]) / attempts, 6)
-                if attempts else None
-            ),
-            "acceptance_rate": (
-                round(accepted / int(row["matched_decided_tasks"]), 6)
-                if row["matched_decided_tasks"] else None
-            ),
-            "cost_per_accepted_outcome_usd": cost_per_accepted,
             "risk_partition": risk,
             "risk_evidence": (
                 "explicit_task_card"
@@ -1101,6 +1066,7 @@ def cost_per_accepted_outcome_view(
             }
             for model, model_routes in sorted(route_tree.items())
         },
+        "by_advisor_status": _advisor_partition_view(advisor_buckets),
         "unmatched_decisions": unmatched_decisions,
         "unknown_model_tasks": unknown_model_tasks,
         "mixed_model_tasks": mixed_model_tasks,
@@ -1109,6 +1075,128 @@ def cost_per_accepted_outcome_view(
             "Shadow or canary activation requires matched uncapped parity "
             "evidence partitioned by task family and risk."
         ),
+    }
+
+
+def _matched_bucket() -> dict[str, Any]:
+    return {
+        "matched_decided_tasks": 0,
+        "accepted_outcomes": 0,
+        "rejected_outcomes": 0,
+        "attempt_records": 0,
+        "cost_known_attempts": 0,
+        "cost_unknown_attempts": 0,
+        "total_cost_usd": 0.0,
+        "total_tokens": 0,
+    }
+
+
+def _accumulate_matched_task(
+    bucket: dict[str, Any], decision: str, rows: list[dict[str, Any]]
+) -> None:
+    """Add one matched decided task and every worker attempt of it to ``bucket``."""
+
+    bucket["matched_decided_tasks"] += 1
+    bucket[f"{decision}_outcomes"] += 1
+    bucket["attempt_records"] += len(rows)
+    for row in rows:
+        bucket["total_tokens"] += int(row.get("total_tokens") or 0)
+        if row.get("cost_known") is True:
+            bucket["cost_known_attempts"] += 1
+            bucket["total_cost_usd"] = round(
+                float(bucket["total_cost_usd"])
+                + float(row.get("cost_usd") or 0.0),
+                6,
+            )
+        else:
+            bucket["cost_unknown_attempts"] += 1
+
+
+def _with_accepted_cost_state(raw: dict[str, Any]) -> dict[str, Any]:
+    """A copy of one matched bucket with its fail-closed cost per accepted outcome."""
+
+    row = dict(raw)
+    attempts = int(row["attempt_records"])
+    accepted = int(row["accepted_outcomes"])
+    unknown_cost = int(row["cost_unknown_attempts"])
+    if unknown_cost:
+        state = "UNKNOWN"
+        reason = "one_or_more_matched_attempt_costs_unknown"
+        cost_per_accepted: float | None = None
+    elif accepted == 0:
+        state = "UNMEASURED"
+        reason = "no_accepted_outcome_in_matched_population"
+        cost_per_accepted = None
+    else:
+        state = "MEASURED"
+        reason = "complete_matched_cost_and_acceptance_population"
+        cost_per_accepted = round(
+            float(row["total_cost_usd"]) / accepted, 6
+        )
+    row.update({
+        "state": state,
+        "reason": reason,
+        "cost_coverage": (
+            round(int(row["cost_known_attempts"]) / attempts, 6)
+            if attempts else None
+        ),
+        "acceptance_rate": (
+            round(accepted / int(row["matched_decided_tasks"]), 6)
+            if row["matched_decided_tasks"] else None
+        ),
+        "cost_per_accepted_outcome_usd": cost_per_accepted,
+    })
+    return row
+
+
+def _task_advisor_partition(rows: list[dict[str, Any]]) -> str:
+    """The advisor partition every worker attempt of one task recorded, else ``mixed``."""
+
+    from aiworkhub import sdlc_outcome_metrics
+
+    found = {
+        sdlc_outcome_metrics.advisor_partition(row.get("advisor_status"))
+        for row in rows
+    }
+    if len(found) == 1:
+        return next(iter(found))
+    return sdlc_outcome_metrics.ADVISOR_PARTITION_MIXED
+
+
+def _advisor_partition_view(
+    advisor_buckets: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Every advisor partition over the matched population, empty ones included."""
+
+    from aiworkhub import sdlc_outcome_metrics
+
+    names = (
+        *sdlc_outcome_metrics.ADVISOR_PARTITIONS,
+        sdlc_outcome_metrics.ADVISOR_PARTITION_MIXED,
+    )
+    partitions: dict[str, Any] = {}
+    for name in names:
+        row = _with_accepted_cost_state(
+            advisor_buckets.get(name) or {**_matched_bucket(), "reworked_tasks": 0}
+        )
+        matched = int(row["matched_decided_tasks"])
+        row.update({
+            "rejection_rate": (
+                round(int(row["rejected_outcomes"]) / matched, 6) if matched else None
+            ),
+            "rework_rate": (
+                round(int(row["reworked_tasks"]) / matched, 6) if matched else None
+            ),
+        })
+        partitions[name] = row
+    return {
+        "schema_id": sdlc_outcome_metrics.ADVISOR_SCHEMA_ID,
+        "attribution": "all_worker_attempt_costs_of_each_matched_task",
+        "denominator": sum(
+            int(row["matched_decided_tasks"]) for row in partitions.values()
+        ),
+        "partitions": partitions,
+        "claim_boundary": sdlc_outcome_metrics.ADVISOR_CLAIM_BOUNDARY,
     }
 
 

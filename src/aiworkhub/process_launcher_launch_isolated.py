@@ -1282,6 +1282,11 @@ def launch_isolated(
                     else "terminal_events"
                 ),
                 "reasoning_effort": effort_receipt,
+                # The advisor decision of the plan whose argv runs:
+                # ``advisor_applied:<alias>``, ``advisor_off`` or
+                # ``advisor_skipped:<reason>``.  A route that makes no advisor
+                # decision records ``not_applicable`` -- never a guessed off.
+                "advisor_status": getattr(plan, "advisor_status", None) or "not_applicable",
                 **_legacy_timeout_fields(timeout_seconds),
                 "token_budget": (
                     dict(token_budget_value)
@@ -1616,6 +1621,7 @@ def launch_isolated(
                 "adapter_id": adapter_id,
                 "model": model,
                 "reasoning_effort": metadata.get("reasoning_effort"),
+                "advisor_status": metadata.get("advisor_status"),
                 "state": "running",
                 "pid": process.pid,
                 "pid_start_ticks": start_ticks,

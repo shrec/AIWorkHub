@@ -21,6 +21,12 @@ MAX_WALK_ITEMS = 256
 MAX_USAGE_SAMPLES = 64
 MAX_TOOL_RESULT_NAMES = 64
 MAX_INIT_PLUGIN_NAMES = 32
+# ``advisor_tokens_state``: ``observed`` only when a usage object itemized its
+# sub-inferences (Anthropic's ``usage.iterations``, where the advisor's own
+# entries are typed ``advisor_message``); otherwise ``unknown``.
+ADVISOR_TOKENS_OBSERVED = "observed"
+ADVISOR_TOKENS_UNKNOWN = "unknown"
+ADVISOR_ITERATION_TYPE = "advisor_message"
 
 
 def _as_int(value: Any) -> int:
@@ -183,6 +189,12 @@ def _empty_summary() -> dict[str, Any]:
         "usage_samples_deduped": 0,
         "tool_result_bytes_by_tool": {},
         "init_summary": {},
+        # The Claude advisor's own sub-inference tokens, separate from the
+        # executor's.  Only a usage object that itemizes its ``iterations``
+        # distinguishes them; without one they are UNKNOWN (None), never 0.
+        "advisor_tokens_state": ADVISOR_TOKENS_UNKNOWN,
+        "advisor_input_tokens": None,
+        "advisor_output_tokens": None,
     }
 
 
@@ -401,6 +413,27 @@ def read_provider_usage(
             result["cache_metrics_observed"] or cache_observed
         )
         combine = int.__add__ if opencode_tokens else max
+        iterations = usage.get("iterations")
+        if isinstance(iterations, list):
+            # The stream itemizes this usage's sub-inferences, so the
+            # advisor's share is distinguishable (zero when none is typed
+            # ``advisor_message``).  Snapshots combine like every other
+            # token field: never summed across repeated stream snapshots.
+            advisor_input = advisor_output = 0
+            for iteration in iterations[:MAX_WALK_ITEMS]:
+                if (
+                    isinstance(iteration, dict)
+                    and iteration.get("type") == ADVISOR_ITERATION_TYPE
+                ):
+                    advisor_input += _as_int(iteration.get("input_tokens"))
+                    advisor_output += _as_int(iteration.get("output_tokens"))
+            result["advisor_tokens_state"] = ADVISOR_TOKENS_OBSERVED
+            result["advisor_input_tokens"] = combine(
+                int(result["advisor_input_tokens"] or 0), advisor_input
+            )
+            result["advisor_output_tokens"] = combine(
+                int(result["advisor_output_tokens"] or 0), advisor_output
+            )
         if "total" in usage and usage.get("total") is not None:
             result["total_tokens_observed"] = True
             result["total_tokens"] = combine(
@@ -626,4 +659,11 @@ def live_total_tokens(summary: dict[str, Any], adapter_id: str) -> int | None:
     return cumulative_total_tokens(summary, adapter_id)
 
 
-__all__ = ["cumulative_total_tokens", "live_total_tokens", "read_provider_usage"]
+__all__ = [
+    "ADVISOR_ITERATION_TYPE",
+    "ADVISOR_TOKENS_OBSERVED",
+    "ADVISOR_TOKENS_UNKNOWN",
+    "cumulative_total_tokens",
+    "live_total_tokens",
+    "read_provider_usage",
+]
