@@ -232,7 +232,7 @@ try {
   configured = "opus";
   for (const [label, text] of [
     ["truncated JSON", '{"schema_id": "aiworkhub.claude_advisor_setting.v1", "model": "op'],
-    ["byte-order mark", `﻿${JSON.stringify(expected("opus"))}`],
+    ["byte-order mark", `\uFEFF${JSON.stringify(expected("opus"))}`],
     ["foreign schema", JSON.stringify({ schema_id: "aiworkhub.other.v1", model: "opus" })],
     ["model outside the enum", JSON.stringify(expected("haiku"))],
     ["non-string model", JSON.stringify(expected(["opus"]))],
