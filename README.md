@@ -79,6 +79,20 @@ flowchart LR
 6. **NeedFix ledger.** Findings are tracked as NeedFix records until a verified
    fix resolves them.
 
+### Architecture at a glance
+
+<div align="center">
+  <img src="docs/assets/aiworkhub-block-diagram.png" alt="AIWorkHub system architecture block diagram" width="100%">
+  <br>
+  <em>The complete AIWorkHub control plane, execution, evidence and improvement loop.</em>
+</div>
+
+<div align="center">
+  <img src="docs/assets/aiworkhub-source-graph-architecture.png" alt="AIWorkHub Source Graph architecture" width="100%">
+  <br>
+  <em>Incremental Source Graph refresh, index, query, semantic-edit and review-overlay paths.</em>
+</div>
+
 ## Key features
 
 - **Multi-provider workforce routing.** Cards are routed to models by cost and
