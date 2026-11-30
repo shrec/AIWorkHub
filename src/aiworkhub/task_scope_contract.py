@@ -198,9 +198,60 @@ def nested_repository_refusal(repo: Path, card: Mapping[str, Any]) -> dict[str, 
     return result
 
 
+VALIDATION_HEAD_PLACEHOLDER_REASON = "validation_head_placeholder_unresolved"
+# A ``{name}`` placeholder at the very start of a command head. Card validation
+# never expands placeholders (only quality gates expand ``{python}``), so such a
+# head reaches launch preflight verbatim and fails as ``executable:{python}``.
+_PLACEHOLDER_HEAD_RE = re.compile(r"^\{[^{}\s]*\}")
+
+
+def validation_placeholder_head(card: Mapping[str, Any]) -> tuple[int, str] | None:
+    """First ``(row_index, head)`` whose validation command starts with a ``{...}`` placeholder."""
+    rows = card.get("validation") or []
+    if not isinstance(rows, list):
+        return None
+    for index, row in enumerate(rows):
+        tokens = row.split() if isinstance(row, str) else []
+        if tokens and _PLACEHOLDER_HEAD_RE.match(tokens[0]):
+            return index, tokens[0][:240]
+    return None
+
+
+def _placeholder_head_hint(head: str) -> str:
+    return (
+        f"validation row starts with the placeholder `{head}`, which card validation never "
+        "expands; write the concrete executable instead, e.g. `python -m pytest ...` "
+        "rather than `{python} -m pytest ...`"
+    )
+
+
+def validation_head_placeholder_refusal(card: Mapping[str, Any]) -> dict[str, Any] | None:
+    """``validation_head_placeholder_unresolved:<head>`` lifecycle error, or None."""
+    from . import core
+
+    found = validation_placeholder_head(card)
+    if found is None:
+        return None
+    index, head = found
+    result = core._lifecycle_error(f"{VALIDATION_HEAD_PLACEHOLDER_REASON}:{head}", 2)
+    result.update(
+        reason=VALIDATION_HEAD_PLACEHOLDER_REASON,
+        field="validation",
+        validation_index=index,
+        head=head,
+        hint=_placeholder_head_hint(head),
+    )
+    return result
+
+
 def creation_scope_refusal(repo: Path, card: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The first create-time scope refusal: forbidden contradictions, then nested repos."""
-    return path_contract_refusal(card) or nested_repository_refusal(repo, card)
+    """The first create-time scope refusal: forbidden contradictions, unresolved
+    validation head placeholders, then nested repos."""
+    return (
+        path_contract_refusal(card)
+        or validation_head_placeholder_refusal(card)
+        or nested_repository_refusal(repo, card)
+    )
 
 
 def creation_scope_reason(repo: Path, card: Mapping[str, Any]) -> str | None:
@@ -208,6 +259,9 @@ def creation_scope_reason(repo: Path, card: Mapping[str, Any]) -> str | None:
     rows = task_card_path_conflicts(card)
     if rows:
         return "contradictory_task_path_contract:" + ";".join(conflict_label(r) for r in rows[:4])
+    placeholder = validation_placeholder_head(card)
+    if placeholder is not None:
+        return f"{VALIDATION_HEAD_PLACEHOLDER_REASON}:{placeholder[1]}"
     found = nested_repository_conflict(repo, card)
     if found is not None:
         return f"task_path_in_nested_repository:{found[0]}:{found[1][:240]}"
