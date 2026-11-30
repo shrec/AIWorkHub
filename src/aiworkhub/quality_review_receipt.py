@@ -27,6 +27,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from . import quality_evidence
 from . import quality_review
 from . import quality_review_ingest
 from . import quality_reviewer
@@ -52,6 +53,11 @@ _QUALITY_REVIEW_TARGET_KEYS = frozenset({"request_id", "task_id", "claim_epoch"}
 _QUALITY_REVIEW_REVIEWER_KEYS = frozenset({"request_id", "task_id", "provider"})
 _QUALITY_REVIEW_REPORT_KEYS = frozenset(
     {"lens", "provider", "read_only", "can_mutate_repo", "findings"}
+)
+# Present only when the reviewer supplied it (NF-2026-01061); the fold's
+# quality_evidence.inspected_hashes_match_candidate decides its rows.
+_QUALITY_REVIEW_REPORT_OPTIONAL_KEYS = frozenset(
+    {quality_evidence.REVIEWER_INSPECTED_FILES_KEY}
 )
 _QUALITY_REVIEW_AUTHORITY_KEYS = frozenset(
     {"process_identity_verified", "audit_verified", "terminal_state"}
@@ -122,7 +128,11 @@ def _enforce_quality_review_receipt_schema(
         raise WorkspaceError("quality_review_target_keys_invalid")
     if set(reviewer) != _QUALITY_REVIEW_REVIEWER_KEYS:
         raise WorkspaceError("quality_review_reviewer_keys_invalid")
-    if set(report) != _QUALITY_REVIEW_REPORT_KEYS:
+    if not (
+        _QUALITY_REVIEW_REPORT_KEYS
+        <= set(report)
+        <= _QUALITY_REVIEW_REPORT_KEYS | _QUALITY_REVIEW_REPORT_OPTIONAL_KEYS
+    ):
         raise WorkspaceError("quality_review_report_keys_invalid")
     if set(authority) != _QUALITY_REVIEW_AUTHORITY_KEYS:
         raise WorkspaceError("quality_review_authority_keys_invalid")
