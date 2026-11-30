@@ -98,6 +98,20 @@
         "vscode-extension/package.json",
         "scripts/release_metadata.py",
         ".github/workflows/release.yml"
+      ],
+      "inputs": [
+        "CHANGELOG.md",
+        "README.md",
+        "server.json",
+        "pyproject.toml",
+        "src/aiworkhub/__init__.py",
+        "src/aiworkhub/_version.py",
+        "vscode-extension/package.json",
+        "vscode-extension/package-lock.json",
+        "vscode-extension/extension.js",
+        "vscode-extension/README.md",
+        "vscode-extension/CHANGELOG.md",
+        "scripts/release_metadata.py"
       ]
     }
   ]

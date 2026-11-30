@@ -4243,7 +4243,9 @@ def _declared_workspace_seed_closure(
         )
     from .worker_workspace_native_seed import native_build_support  # NF-2026-02079
     native_seeded = set(native_build_support(source_root, validation_rows)) - set(live_seeded)
-    support_seeded = tuple(sorted(set(support_seeded) | set(npm_support_seeded) | native_seeded))
+    from .worker_workspace_gate_seed import quality_gate_input_support  # NF-2026-01045: triggered gate inputs
+    gate_seeded = quality_gate_input_support(source_root, (*allowed, *live_seeded)) - set(live_seeded)
+    support_seeded = tuple(sorted(set(support_seeded) | set(npm_support_seeded) | native_seeded | gate_seeded))
     seeded = sorted(set(live_seeded) | set(support_seeded))
     ignore_candidates = {".gitignore"}
     for relative in seeded:
