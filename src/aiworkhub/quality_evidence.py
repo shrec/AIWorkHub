@@ -4658,6 +4658,7 @@ def run_review_ready_quality_gate(
     destructive_rows: list[dict[str, Any]] = []
     destructive_checks: list[EvidenceCheck] = []
     citation_drift_rows: list[dict[str, Any]] = []
+    citation_frozen_docs: list[dict[str, Any]] = []
     if canonical_repo is not None and affected:
         try:
             destructive_checks = list(
@@ -4670,10 +4671,14 @@ def run_review_ready_quality_gate(
         destructive_rows = [check.to_dict() for check in destructive_checks]
         try:
             citation_drift_rows = run_citation_drift_checks(
-                Path(canonical_repo), Path(candidate_root), changed_paths=affected
+                Path(canonical_repo),
+                Path(candidate_root),
+                changed_paths=affected,
+                frozen_docs=citation_frozen_docs,
             )
         except Exception:  # noqa: BLE001 -- advisory signal, never a gate failure
             citation_drift_rows = []
+            citation_frozen_docs = []
     observation = review_ready_risk_observation(
         card,
         affected,
@@ -4718,6 +4723,8 @@ def run_review_ready_quality_gate(
     )
     gate["review_ready_citation_drift"] = in_scope_rows
     gate["review_ready_citation_drift_outside_scope"] = outside_scope_rows
+    # NF-2026-01058: docs skipped by ``citations-frozen`` are named, never drift.
+    gate["review_ready_citation_drift_frozen"] = citation_frozen_docs
     return gate
 
 
@@ -4823,6 +4830,11 @@ CITATION_DRIFT_GIT_TIMEOUT_SECONDS = 15
 CITATION_DRIFT_STATUS_MOVED = "moved"
 CITATION_DRIFT_STATUS_TARGET_CHANGED = "target_changed"
 CITATION_DRIFT_STATUS_SYMBOL_MISSING = "symbol_missing"
+# Not a drift status: names a doc skipped by its ``citations-frozen`` marker,
+# reported only through ``run_citation_drift_checks(frozen_docs=...)``.
+CITATION_DRIFT_STATUS_FROZEN = "frozen"
+CITATION_DRIFT_MAX_FROZEN_REASON_CHARS = 200
+_CITATION_FROZEN_RE = re.compile(r"<!--\s*citations-frozen:[ \t]*([^\r\n]*?)[ \t]*-->")
 
 
 def _citation_line_map(before: str, after: str) -> dict[int, int]:
@@ -4837,6 +4849,81 @@ def _citation_line_map(before: str, after: str) -> dict[int, int]:
             for offset in range(i2 - i1):
                 mapping[i1 + offset + 1] = j1 + offset + 1
     return mapping
+
+
+# (base lines, candidate text -> its 1-based line numbers, diff-aligned map)
+_CitationResolver = tuple[list[str], dict[str, list[int]], dict[int, int]]
+
+
+def _citation_content_resolver(before: str, after: str) -> _CitationResolver:
+    """Index one changed file pair for content-anchored resolution (NF-2026-01058)."""
+    index: dict[str, list[int]] = {}
+    for number, text in enumerate(after.replace("\r\n", "\n").split("\n"), start=1):
+        index.setdefault(text, []).append(number)
+    return (
+        before.replace("\r\n", "\n").split("\n"),
+        index,
+        _citation_line_map(before, after),
+    )
+
+
+def _resolve_cited_line(old_line: int, resolver: _CitationResolver) -> int | None:
+    """The candidate line holding base line ``old_line``'s TEXT, or None when gone.
+
+    Never a fixed offset. The occurrence the diff aligned with ``old_line`` wins
+    -- it is that very line. An occurrence the diff aligned with a different
+    base line is that other line, never ours (a deleted duplicate is gone, not
+    moved onto its twin); among the rest the one nearest the old position wins
+    (the lower line on an exact tie), so the result is deterministic.
+    """
+    before_lines, index, aligned = resolver
+    if old_line < 1 or old_line > len(before_lines):
+        return None
+    hits = index.get(before_lines[old_line - 1])
+    if not hits:
+        return None
+    paired = aligned.get(old_line)
+    if paired is not None:
+        return paired
+    claimed = set(aligned.values())  # ponytail: O(lines) per citation; precompute in the resolver if docs grow
+    hits = [number for number in hits if number not in claimed]
+    if not hits:
+        return None
+    return min(hits, key=lambda number: (abs(number - old_line), number))
+
+
+def _citations_frozen_reason(text: str) -> str | None:
+    """The reason of the first ``<!-- citations-frozen: <reason> -->`` marker.
+
+    A marker with an empty reason does not freeze the doc: an unexplained
+    opt-out is not one.
+    """
+    for match in _CITATION_FROZEN_RE.finditer(text):
+        reason = match.group(1).strip()
+        if reason:
+            return reason[:CITATION_DRIFT_MAX_FROZEN_REASON_CHARS]
+    return None
+
+
+def _unchanged_doc_lines(
+    baseline: Path, doc: str, text: str, changed: set[str]
+) -> set[int] | None:
+    """Candidate line numbers of ``doc`` that are unchanged from base.
+
+    ``None`` means every line is judged: the doc is identical, or its base
+    copy is absent while the candidate did not touch it (a sparse or partial
+    baseline), or unreadable (fail toward reporting). An empty set means the
+    candidate added the doc, so every citation in it is the author's claim.
+    """
+    base_path = baseline / doc
+    base_text = _read_bounded_text(base_path)
+    if base_text is None:
+        if doc in changed and not os.path.lexists(base_path):
+            return set()
+        return None
+    if base_text == text:
+        return None
+    return set(_citation_line_map(base_text, text).values())
 
 
 def _read_bounded_text(path: Path) -> str | None:
@@ -4930,6 +5017,7 @@ def run_citation_drift_checks(
     candidate_root: Path | str,
     *,
     changed_paths: Iterable[str],
+    frozen_docs: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Report Markdown ``path:line`` and ``path::Qual.name`` citations a candidate edit left stale.
 
@@ -4939,11 +5027,19 @@ def run_citation_drift_checks(
     carry ``suggested_citation`` (the non-rotting ``path::qualname`` form).
     A symbol citation only produces a row when the symbol vanished
     (``symbol_missing``) or a given line left its span (``moved``).
+
+    NF-2026-01058: only doc lines byte-identical between base and candidate
+    are judged (a line the candidate added or rewrote is its current claim,
+    and a doc the candidate added is skipped whole); a cited line is resolved
+    by its base TEXT in the candidate (:func:`_resolve_cited_line`), never by
+    an offset; a doc carrying ``<!-- citations-frozen: <reason> -->`` yields
+    no rows and, when ``frozen_docs`` is given, is appended there as
+    ``{"doc", "reason", "status": "frozen"}`` (bounded by the row cap).
     """
     baseline = Path(baseline_root)
     candidate = Path(candidate_root)
     changed = sorted({str(path).replace("\\", "/") for path in changed_paths})
-    line_maps: dict[str, dict[int, int]] = {}
+    resolvers: dict[str, _CitationResolver] = {}
     py_spans: dict[str, tuple[Any, Any]] = {}
     for relative in changed[:MAX_AFFECTED_PATHS]:
         if not relative or relative.lower().endswith(".md"):
@@ -4952,10 +5048,10 @@ def run_citation_drift_checks(
         after = _read_bounded_text(candidate / relative)
         if before is None or after is None:
             continue
-        line_maps[relative] = _citation_line_map(before, after)
+        resolvers[relative] = _citation_content_resolver(before, after)
         if relative.lower().endswith(".py"):
             py_spans[relative] = (_python_symbol_spans(before), _python_symbol_spans(after))
-    if not line_maps:
+    if not resolvers:
         return []
     try:
         listing = subprocess.run(
@@ -4978,7 +5074,7 @@ def run_citation_drift_checks(
         relative: re.compile(
             r"(?<![\w./\\-])" + re.escape(relative) + r":(\d+)(?:-(\d+))?(?!\d)"
         )
-        for relative in line_maps
+        for relative in resolvers
     }
     symbol_patterns = {
         relative: re.compile(
@@ -4992,25 +5088,44 @@ def run_citation_drift_checks(
         if before_spans is not None and after_spans is not None
     }
     rows: list[dict[str, Any]] = []
+    changed_set = set(changed)
     for doc in docs:
         text = _read_bounded_text(candidate / doc)
         if text is None:
             continue
-        active = [relative for relative in line_maps if relative in text]
+        active = [relative for relative in resolvers if relative in text]
         if not active:
             continue
+        frozen_reason = _citations_frozen_reason(text)
+        if frozen_reason is not None:
+            if frozen_docs is not None and len(frozen_docs) < CITATION_DRIFT_MAX_ROWS:
+                frozen_docs.append(
+                    {
+                        "doc": doc,
+                        "reason": frozen_reason,
+                        "status": CITATION_DRIFT_STATUS_FROZEN,
+                    }
+                )
+            continue
+        unchanged = _unchanged_doc_lines(baseline, doc, text, changed_set)
+        if unchanged is not None and not unchanged:
+            continue
         for doc_line, line in enumerate(text.split("\n"), start=1):
+            if unchanged is not None and doc_line not in unchanged:
+                continue
             for relative in active:
-                mapping = line_maps[relative]
+                resolver = resolvers[relative]
                 is_python = relative in py_spans
                 old_spans = py_spans[relative][0] if is_python else None
                 for match in patterns[relative].finditer(line):
                     old_start = int(match.group(1))
                     old_end = int(match.group(2)) if match.group(2) else None
-                    new_start = mapping.get(old_start)
-                    new_end = mapping.get(old_end) if old_end is not None else None
                     if old_start < 1:
                         continue
+                    new_start = _resolve_cited_line(old_start, resolver)
+                    new_end = (
+                        _resolve_cited_line(old_end, resolver) if old_end is not None else None
+                    )
                     row: dict[str, Any] = {
                         "doc": doc,
                         "doc_line": doc_line,
@@ -5030,7 +5145,12 @@ def run_citation_drift_checks(
                         row["suggested_citation"] = (
                             f"{relative}::{enclosing}" if enclosing else None
                         )
-                    if new_start is not None and (old_end is None or new_end is not None):
+                    # A range whose ends now resolve out of order no longer
+                    # names one span: it is target_changed, never "moved".
+                    resolved = new_start is not None and (
+                        old_end is None or (new_end is not None and new_end >= new_start)
+                    )
+                    if resolved:
                         if new_start == old_start and (old_end is None or new_end == old_end):
                             continue
                         row["status"] = CITATION_DRIFT_STATUS_MOVED
