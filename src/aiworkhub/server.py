@@ -5083,11 +5083,13 @@ def aiworkhub_task_health() -> dict[str, Any]:
 
 @mcp.tool()
 def aiworkhub_task_review_queue() -> dict[str, Any]:
-    """List tasks waiting for Codex review.
+    """Deprecated alias (NF-2026-00977, remove in 0.14.0): list tasks waiting for Codex review.
 
-    Use this for the bare list of review-queue cards; use aiworkhub_review_packet
-    for one candidate's full review evidence or aiworkhub_completion_inbox for the
-    queue together with failures and stale work."""
+    The review-queue question is owned by aiworkhub_completion_inbox, whose
+    review_queue facet lists the same cards beside failures and stale work; use
+    aiworkhub_review_packet for one candidate's full review evidence. This name
+    stays callable by exact name, unlisted on the manager profile, and its reply
+    is unchanged."""
 
     return core.review_queue()
 
@@ -6335,29 +6337,14 @@ def aiworkhub_task_audit_log_read(max_entries: int = 100) -> dict[str, Any]:
     return core.read_audit_log(max_entries=max_entries)
 
 
-@mcp.tool()
-def aiworkhub_task_review_summarize(
-    task_ids: list[str] | None = None,
-    batch_label: str | None = None,
+def _review_checklist_reply(
+    task_ids: list[str] | None, batch_label: str | None
 ) -> dict[str, Any]:
-    """READ-ONLY: Inspect review queue, group tasks by topic/runner, return Codex review checklist.
+    """The topic/runner-grouped review checklist reply (NF-2026-00977: one body).
 
-    Use this for a topic/runner-grouped review checklist; use
-    aiworkhub_task_codex_handoff for per-task risks and finalize commands.
-
-    Calls the B110 review_summarizer core (read-only contract).
-    Returns grouped tasks, validation commands, allowed_writes counts,
-    and a Codex-ready review checklist shape.
-
-    FROZEN INPUT SCHEMA — no write-gate toggle, no mutation parameters.
-    Never calls taskctl done/review/start/auto-pickup/add-card.
-    Never mutates queue or audit state.
-    Never launches agents or model processes.
-    Writes remain default-off regardless of input values.
-
-    Args:
-        task_ids: Only keep these task ids in codex_review_checklist; omit to keep every task waiting in the review queue.
-        batch_label: Free-text label echoed back as batch_label in the reply; it does not filter anything.
+    aiworkhub_review_packet(view="checklist") and its deprecated alias
+    aiworkhub_task_review_summarize both return exactly this reply, so the
+    alias stays byte-identical to its pre-fold reply, ``server_tool`` included.
     """
 
     result = review_summarizer.summarize_review_queue()
@@ -6374,6 +6361,33 @@ def aiworkhub_task_review_summarize(
     result["server_tool"] = "aiworkhub_task_review_summarize"
     result["contract"] = "B111_v1_readonly_server_wiring"
     return result
+
+
+@mcp.tool()
+def aiworkhub_task_review_summarize(
+    task_ids: list[str] | None = None,
+    batch_label: str | None = None,
+) -> dict[str, Any]:
+    """READ-ONLY: Deprecated alias of aiworkhub_review_packet(view=checklist); call that instead.
+
+    Folded by NF-2026-00977 and removed in 0.14.0: aiworkhub_review_packet now
+    owns the review question, and view=checklist returns this reply unchanged
+    (grouped tasks, validation commands, allowed_writes counts and the
+    Codex-ready review checklist). Callable by exact name, unlisted on the
+    manager profile.
+
+    FROZEN INPUT SCHEMA — no write-gate toggle, no mutation parameters.
+    Never calls taskctl done/review/start/auto-pickup/add-card.
+    Never mutates queue or audit state.
+    Never launches agents or model processes.
+    Writes remain default-off regardless of input values.
+
+    Args:
+        task_ids: Only keep these task ids in codex_review_checklist; omit to keep every task waiting in the review queue.
+        batch_label: Free-text label echoed back as batch_label in the reply; it does not filter anything.
+    """
+
+    return _review_checklist_reply(task_ids, batch_label)
 
 
 _CODEX_HANDOFF_FORMATS = ("json", "markdown")
@@ -7298,8 +7312,11 @@ def aiworkhub_completion_inbox(
 ) -> dict[str, Any]:
     """READ-ONLY: combined completion-inbox facts for Codex orchestration.
 
+    Use this for the review queue together with failures and stale work; use
+    aiworkhub_review_packet for one candidate's full review evidence.
+
     Returns five facets in one call: ``review_queue`` (tasks awaiting Codex
-    review, as ``aiworkhub_task_review_queue`` lists them),
+    review; this tool owns the review-queue question, NF-2026-00977),
     ``operational_failures`` (legacy finalizer failures eligible for
     retained retry), ``stale_processing`` (claimed tasks with no recent
     artifact/validation activity, default threshold 24h), ``runner_mismatch_warnings``
@@ -7555,12 +7572,21 @@ def _review_packet_batch(request_ids: list[Any], max_bytes: int) -> dict[str, An
     }
 
 
+# NF-2026-00977: review_packet owns the review question; view=checklist is the
+# queue-wide checklist the folded aiworkhub_task_review_summarize alias returns.
+_REVIEW_VIEWS = ("packet", "checklist")
+ReviewView = Literal["packet", "checklist"]
+
+
 @mcp.tool()
 def aiworkhub_review_packet(
     request_id: str = "",
     task_id: str = "",
     max_bytes: int = 90_000,
     request_ids: list[str] | None = None,
+    view: ReviewView = "packet",
+    task_ids: list[str] | None = None,
+    batch_label: str | None = None,
 ) -> dict[str, Any]:
     """READ-ONLY: ONE bounded review packet for a ``review_ready`` candidate.
 
@@ -7592,13 +7618,46 @@ def aiworkhub_review_packet(
     never picks a disposition or a verdict and is never dropped before an
     evidence section.
 
+    ``view="checklist"`` (NF-2026-00977) answers the queue-wide review
+    question instead: the review queue grouped by topic/runner with validation
+    commands, allowed_writes counts and a Codex-ready review checklist, optionally
+    narrowed by task_ids. It takes task_ids/batch_label, never a request id.
+
     Args:
         request_id: Id of the review_ready worker request to build the packet for; leave empty when request_ids is given, or pass task_id alone to use that card's current review request (the reply's request_id_source says which).
         task_id: Id of the task card that request belongs to; omit to resolve it from the request's status (the reply's task_id_source says which). Not accepted with request_ids.
         max_bytes: Byte bound for the packet, default 90000; lowest-priority sections are dropped until it fits and listed under truncation.dropped_sections. With request_ids it is split evenly across the packets.
         request_ids: Up to 8 review_ready request ids to read in one call instead of request_id; returns {packets, per_packet_max_bytes}, each packet built exactly like a single call with the split budget, and a member that fails carries its own error without failing the batch.
+        view: packet (default) for one candidate's bounded review packet, or checklist for the whole review queue grouped by topic/runner with its review checklist; any other value is refused.
+        task_ids: checklist view only: keep only these task ids in codex_review_checklist; omit to keep every task waiting in the review queue.
+        batch_label: checklist view only: free-text label echoed back as batch_label in the reply; it does not filter anything.
     """
 
+    if view not in _REVIEW_VIEWS:
+        return {
+            "schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID,
+            "ok": False,
+            "readonly": True,
+            "error": "unknown_view",
+            "view": str(view)[:32],
+            "accepted": list(_REVIEW_VIEWS),
+        }
+    if view == "checklist":
+        if request_id or task_id or request_ids:
+            return {
+                "schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID,
+                "ok": False,
+                "readonly": True,
+                "error": "checklist_view_takes_task_ids_not_request_ids",
+            }
+        return _review_checklist_reply(task_ids, batch_label)
+    if task_ids or batch_label:
+        return {
+            "schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID,
+            "ok": False,
+            "readonly": True,
+            "error": "task_ids_and_batch_label_need_view_checklist",
+        }
     # NF-2026-02426: MCP clients send [] for an omitted optional array; treat it as absent.
     if request_ids == [] and (request_id or task_id):
         request_ids = None

@@ -57,7 +57,14 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 255
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
 # NF-2026-00964: 118 -> 116, the needfix_count and aiworkhub_task_codex_handoff_markdown facet aliases left.
-_LISTED_COUNTS = {"manager": mcp_tool_metadata.MANAGER_LISTED_CEILING, "worker": 19, "dashboard": 67}
+# NF-2026-00240: 116 -> 118, aiworkhub_manager_callback_wait/_ack listed.
+# NF-2026-00977: 118 -> 116, measured from the profile table: aiworkhub_task_review_summarize and
+# aiworkhub_task_review_queue folded (manager-callable, unlisted). Per-tool 30-day call counts were
+# unmeasured (ledger unreadable from the worker sandbox), so no zero-call tool was unlisted; worker and
+# dashboard are unchanged. Pinned as a literal so the table and MANAGER_LISTED_CEILING cannot drift together.
+_LISTED_COUNTS = {"manager": 116, "worker": 19, "dashboard": 67}
+# NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
+_NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")
 # NF-2026-02139: callable by exact name on manager, absent from its tools/list. The extension (dashboard
 # surface) calls the loop/vscode_lm rows; managers finalize with accept_review/reject_review, not mark_*.
 _NF02139_DASHBOARD_LISTED = (
@@ -189,7 +196,7 @@ _RUNS = {
         "args": {
             "probes": [_HIDDEN_PROBE, _NEVER_EXISTED, _WORKER_ONLY, *_RENAME_PROBES],
             "callable_only": _CALLABLE_ONLY,
-            "arg_probes": list(_NF02139_MANAGER_CALLABLE),
+            "arg_probes": [*_NF02139_MANAGER_CALLABLE, *_NF00977_FOLDED],
         },
     },
     "unknown": {"surface": "Bogus-Profile", "writes": True},
@@ -708,3 +715,21 @@ def test_prefix_renamed_tools_are_listed_under_the_new_name_and_alias_the_old_on
         replies[name] = json.loads(result["content"][0]["text"])
     assert replies["aiworkhub_needfix_show"] == refusal
     assert replies["needfix_show"] == {**refusal, mcp_tool_metadata.MCP_ALIAS_REPLY_KEY: stamp}
+
+
+def test_nf00977_folded_tools_are_manager_callable_but_unlisted_and_owners_stay_listed(runs: dict) -> None:
+    manager, everything = runs["manager"], runs["all"]
+    assert set(_NF00977_FOLDED) == set(mcp_tool_metadata.MCP_FOLDED_TOOL_ALIASES)
+    for name in _NF00977_FOLDED:
+        assert dict(mcp_tool_metadata.MCP_TOOL_PROFILES[name]) == {"manager": "callable"}, name
+        assert name in manager["registered"] and name not in manager["listed"], name
+        assert name in everything["listed"], name
+        # Dispatched by exact name: the call reaches the tool's argument check, not the unknown-tool refusal.
+        assert _error(manager["arg_probes"][name])["message"].startswith(_ARG_PROBE_ERROR_PREFIX), name
+        owner = mcp_tool_metadata.MCP_FOLDED_TOOL_ALIASES[name]["canonical"]
+        assert owner in manager["listed"], (name, owner)
+    # Every fold candidate kept listed carries a recorded reason and is still listed.
+    for kept in ("aiworkhub_agent_task_status", "aiworkhub_task_codex_handoff",
+                 "aiworkhub_task_show", "aiworkhub_completion_inbox"):
+        assert mcp_tool_metadata.MCP_FOLD_KEPT_REASONS[kept], kept
+        assert kept in manager["listed"], kept

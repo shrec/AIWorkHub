@@ -38,6 +38,7 @@ __all__ = [
     "canonical_tool_name",
     "MCP_DEPRECATED_FACET_ALIASES",
     "MCP_FOLD_KEPT_REASONS",
+    "MCP_FOLDED_TOOL_ALIASES",
     "DEPRECATED_ALIAS_REPLY_KEY",
     "deprecated_alias_reply",
     "alias_description",
@@ -441,7 +442,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_task_template_show": _MANAGER,
     "aiworkhub_task_plan_snapshot": _MANAGER,
     "aiworkhub_task_health": _MANAGER,
-    "aiworkhub_task_review_queue": _MANAGER,
+    # NF-2026-00977: folded into aiworkhub_completion_inbox; see MCP_FOLDED_TOOL_ALIASES.
+    "aiworkhub_task_review_queue": _MANAGER_CALLABLE,
     "aiworkhub_task_list": _MANAGER,
     "aiworkhub_task_show": _MANAGER,
     "aiworkhub_task_pending_for_runner": _MANAGER_CALLABLE,
@@ -463,7 +465,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_task_usage_report": _MANAGER,
     "aiworkhub_task_export_jsonl": _MANAGER_CALLABLE,
     "aiworkhub_task_audit_log_read": _MANAGER_CALLABLE,
-    "aiworkhub_task_review_summarize": _MANAGER,
+    # NF-2026-00977: folded into aiworkhub_review_packet(view=checklist).
+    "aiworkhub_task_review_summarize": _MANAGER_CALLABLE,
     "aiworkhub_task_codex_handoff": _MANAGER,
     "aiworkhub_task_codex_handoff_markdown": _MANAGER_CALLABLE,
     "aiworkhub_supervisor_loop_status": _MANAGER,
@@ -657,7 +660,22 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # NF-2026-00240: 116 -> 118, aiworkhub_manager_callback_wait/_ack are listed for every
 # mailbox manager (OpenCode lists only tools/list); the Claude-named aliases stay listed
 # because the bootstrap contract, Stop guard and remediation still name them.
-MANAGER_LISTED_CEILING = 118
+# NF-2026-00977: 118 -> 116, measured from this table (listed manager rows before
+# and after): aiworkhub_task_review_summarize folded into aiworkhub_review_packet
+# (view=checklist) and aiworkhub_task_review_queue into aiworkhub_completion_inbox;
+# both stay callable by exact name (MCP_FOLDED_TOOL_ALIASES).
+# Per-tool 30-day call counts: UNMEASURED for every tool, so no tool was unlisted
+# as "zero calls". The worker sandbox that ran the card is denied
+# <repo>/.aiworkhub/runtime (the MCP audit ledger at
+# .aiworkhub/runtime/process_logs/audit.jsonl and the per-task worker HMAC
+# ledgers), and that repo ledger records write-gate actions only, so a tool absent
+# from it is unmeasured (null), never zero (scripts/mcp_tool_inventory.py).
+# Table: all 116 listed manager tools -> calls_30d = null (ledger unreadable).
+# The <= 70 target is not met: the 46 tools above it stay listed because no
+# measured zero-call evidence exists to unlist them (fail closed); a follow-up
+# card that can read the ledger re-measures and lowers this ceiling. The fold
+# candidates that stay listed carry their reason in MCP_FOLD_KEPT_REASONS.
+MANAGER_LISTED_CEILING = 116
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.
@@ -757,13 +775,56 @@ MCP_DEPRECATED_FACET_ALIASES: Mapping[str, Mapping[str, Any]] = MappingProxyType
     }),
 })
 
-# Fold candidates NF-2026-02270 examined and kept, with the measured reason.
+# NF-2026-00977: read-only tools folded so each question has one listed owner. Each
+# record has the MCP_ALIAS_RECORD_KEYS shape (``canonical`` is the tool that now
+# owns the question). Kept apart from MCP_TOOL_ALIASES on purpose: these old names
+# are not served by deprecated_alias_delegate. Each keeps its own registered
+# function and frozen input schema (tests/mcp_stdio_client_smoke.py pins both) and
+# returns its pre-fold reply byte for byte, with no deprecation stamp, so
+# ``bound_kwargs`` records the canonical call that answers the same question and is
+# never merged into a call. aiworkhub_completion_inbox's review_queue facet lists
+# the same review-state cards in its own shape, so that alias is not delegate-safe.
+MCP_FOLDED_TOOL_ALIASES: Mapping[str, Mapping[str, Any]] = MappingProxyType({
+    "aiworkhub_task_review_summarize": _alias_record(
+        "aiworkhub_review_packet",
+        since="0.13.22",
+        remove_in="0.14.0",
+        bound_kwargs={"view": "checklist"},
+    ),
+    "aiworkhub_task_review_queue": _alias_record(
+        "aiworkhub_completion_inbox", since="0.13.22", remove_in="0.14.0"
+    ),
+})
+
+# Fold candidates NF-2026-02270 and NF-2026-00977 examined and kept, with the reason.
 MCP_FOLD_KEPT_REASONS: Mapping[str, str] = MappingProxyType({
     "aiworkhub_dashboard_snapshot": (
         "not a duplicate: it is the only reader that joins storage health, queue counts, "
         "callback delivery, manager identity and repository routing in one call, and the "
         "VS Code webview reads its full=true shape; aiworkhub_task_plan_snapshot, "
         "aiworkhub_task_health and aiworkhub_roadmap_snapshot each return one of those parts only"
+    ),
+    "aiworkhub_agent_task_status": (
+        "NF-2026-00977 fold into aiworkhub_task_show blocked: it is a "
+        "tool_guard_hook.MANAGER_TOOLSEARCH_SELECT_NAMES name, which must stay listed, and "
+        "aiworkhub_task_show's input schema is frozen in tests/mcp_stdio_client_smoke.py, so "
+        "a per-request view cannot be added there without re-freezing that pin"
+    ),
+    "aiworkhub_task_codex_handoff": (
+        "NF-2026-00977 fold into aiworkhub_task_show blocked: it is the surviving tool of the "
+        "aiworkhub_task_codex_handoff_markdown facet alias, which "
+        "tests/test_mcp_tool_surface_fold_nf02270.py pins as manager-listed, and both its and "
+        "aiworkhub_task_show's input schemas are frozen in tests/mcp_stdio_client_smoke.py"
+    ),
+    "aiworkhub_task_show": (
+        "NF-2026-00977 card-view survivor; gained no view parameter because its input schema is "
+        "frozen in tests/mcp_stdio_client_smoke.py, so the per-request and handoff views it would "
+        "absorb stay on aiworkhub_agent_task_status and aiworkhub_task_codex_handoff"
+    ),
+    "aiworkhub_completion_inbox": (
+        "NF-2026-00977 queue survivor; its input schema is frozen in "
+        "tests/mcp_stdio_client_smoke.py, so it gained no view parameter: its review_queue facet "
+        "owns the review-queue question and the folded alias keeps the old reply shape"
     ),
 })
 

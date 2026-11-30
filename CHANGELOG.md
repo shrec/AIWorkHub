@@ -4,6 +4,17 @@ All notable changes to AIWorkHub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has
 noted by package/extension version and release tag.
 
+## [Unreleased]
+
+### Changed
+
+- Manager MCP surface (NF-2026-00977): listed manager tools 118 -> 116 (`MANAGER_LISTED_CEILING` = 116). `aiworkhub_review_packet` owns the review question: `view="checklist"` (with `task_ids`/`batch_label`) returns the grouped review checklist, and `aiworkhub_task_review_summarize` is now a deprecated alias of it. `aiworkhub_completion_inbox` owns the review-queue question, and `aiworkhub_task_review_queue` is now a deprecated alias of it. Both old names stay callable by exact name until 0.14.0 (`MCP_FOLDED_TOOL_ALIASES`) and return byte-identical replies; parity tests are in `tests/test_mcp_tool_fold_alias_parity_nf00977.py`.
+- Kept listed, with reasons in `MCP_FOLD_KEPT_REASONS`:
+  - `aiworkhub_agent_task_status` is a ToolSearch select name.
+  - `aiworkhub_task_codex_handoff` is pinned as the surviving tool of the markdown facet alias.
+  - `aiworkhub_task_show` and `aiworkhub_completion_inbox` gained no view parameter because their input schemas are frozen in `tests/mcp_stdio_client_smoke.py`.
+- Measured per-tool 30-day call table: every listed manager tool is `calls_30d = null` (unmeasured). The worker sandbox cannot read `.aiworkhub/runtime`, and the repository audit ledger records write-gate actions only, so no tool was unlisted as zero-call. The <= 70 target is not met: the 46 tools above it stay listed until a card that can read the ledger re-measures them.
+
 ## [0.13.21] - 2026-11-30
 
 ### Added
