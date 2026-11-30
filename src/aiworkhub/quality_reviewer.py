@@ -282,9 +282,11 @@ INLINE_PACKET_INSPECTION_INSTRUCTION = (
     "a submission with no such read is refused with status inspection_required "
     "and nothing is sealed. Every finding and observation must be backed by "
     "inspected_files rows [{\"path\": ..., \"sha256\": ...}] copied from "
-    "candidate.changed_paths for the files you actually read, passed as the "
+    "candidate.changed_paths -- one row for EVERY path in "
+    "candidate.changed_paths, each of which you must inspect -- passed as the "
     "submit tool's inspected_files argument; a report with findings and no "
-    "matching inspected_files cannot clear its lens.\n"
+    "matching inspected_files cannot clear its lens, and neither can one whose "
+    "inspected_files leave out any candidate path.\n"
 )
 # NF-2026-01093: the review surface of EVERY round is exactly what the worker
 # wrote -- its changed hunks -- never the files they sit in.  Measured:
@@ -307,6 +309,22 @@ HUNK_REVIEW_SURFACE_INSTRUCTION = (
     " To read an omitted hunk, call source_graph_query with mode='file', "
     "target='<path>' and query='<start>-<end>' from the packet's hunk header; "
     "the result returns exactly those lines.\n"
+)
+# NF-2026-01068: a report whose inspected_files name only PART of the candidate
+# is blind at the accept fold (quality_evidence.reviewer_report_missing_paths),
+# so an auto-launched reviewer must inspect -- and list -- every candidate path.
+# A candidate it cannot cover within its read budget is never half-read: the
+# reviewer names the uncovered paths and the lens is re-read by another reviewer.
+INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION = (
+    "INSPECT EVERY CANDIDATE PATH. Review the changed hunks of every path in "
+    "candidate.changed_paths -- not a sample -- and pass the submit tool's "
+    "inspected_files argument with one row {\"path\": ..., \"sha256\": ...} for "
+    "EACH of those paths, copied exactly from candidate.changed_paths. A report "
+    "whose inspected_files leave out any candidate path cannot clear its lens "
+    "and is shown as could_not_inspect. If your read budget cannot cover every "
+    "path, do not submit a partial inspected_files list as a verdict: file one "
+    "process_limit finding naming the paths you could not inspect, so the "
+    "candidate is split across reviewers instead of being left partially read.\n"
 )
 # A rework round whose predecessor's sealed delta authenticated carries the
 # predecessor->candidate diff in candidate.delta, so what the predecessor round
@@ -1816,6 +1834,7 @@ def build_review_prompt(
         "Do not write, edit, format, or delete repository files.\n"
         f"{amendment_instruction}"
         f"{HUNK_REVIEW_SURFACE_INSTRUCTION}"
+        f"{INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION}"
         f"{rework_instruction}"
         f"{scope_instruction}"
         f"{overlay_instruction}"

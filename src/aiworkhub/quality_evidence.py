@@ -1481,6 +1481,10 @@ def reviewer_report_could_not_inspect(
 REVIEWER_INSPECTED_FILES_KEY = "inspected_files"
 #: Bound on the rows :func:`inspected_hashes_match_candidate` will consider.
 MAX_REVIEWER_INSPECTED_FILES = 4096
+#: NF-2026-01068: the lens/reviewer STATE every surface (accept preview, accept,
+#: review packet, reviewer automation) shows for a reviewer whose own sealed
+#: report is blind by :func:`blind_reviewer_lenses` -- never accepted/usable.
+REVIEWER_LENS_STATE_COULD_NOT_INSPECT = "could_not_inspect"
 
 
 def inspected_hashes_match_candidate(
@@ -1816,11 +1820,93 @@ def reviewer_report_unbound_to_candidate(
     if not isinstance(report, Mapping):
         return True
     if REVIEWER_INSPECTED_FILES_KEY in report:
-        return not inspected_hashes_match_candidate(report, changed_path_hashes)
+        # NF-2026-01068: a list that names only PART of the candidate is not
+        # the candidate's list -- the paths it leaves out were never read.
+        return not inspected_hashes_match_candidate(
+            report, changed_path_hashes
+        ) or bool(reviewer_report_missing_paths(report, changed_path_hashes))
     findings = report.get("findings")
     if not isinstance(findings, list) or findings:
         return True
     return any(report.get(key) for key in _REVIEWER_REPORT_CONTENT_KEYS)
+
+
+def _inspected_candidate_paths(
+    report: Any, changed_path_hashes: Mapping[str, Any]
+) -> set[str]:
+    """The candidate paths ``report``'s ``inspected_files`` bind with an equal hash."""
+
+    rows = report.get(REVIEWER_INSPECTED_FILES_KEY) if isinstance(report, Mapping) else None
+    if not isinstance(rows, list) or len(rows) > MAX_REVIEWER_INSPECTED_FILES:
+        return set()
+    covered: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        path = row.get("path")
+        digest = row.get("sha256")
+        expected = changed_path_hashes.get(path) if isinstance(path, str) else None
+        if isinstance(expected, str) and isinstance(digest, str) and digest == expected:
+            covered.add(path)
+    return covered
+
+
+def reviewer_report_missing_paths(
+    report: Any, changed_path_hashes: Mapping[str, Any] | None
+) -> tuple[str, ...]:
+    """NF-2026-01068: the sealed candidate paths ``report`` never bound, sorted.
+
+    A path counts as inspected only when an ``inspected_files`` row names it
+    with the candidate's own hash. With no candidate hashes there is nothing to
+    measure against, so nothing is named (the binding rule is then not applied
+    at all). No I/O.
+    """
+
+    if not isinstance(changed_path_hashes, Mapping) or not changed_path_hashes:
+        return ()
+    covered = _inspected_candidate_paths(report, changed_path_hashes)
+    return tuple(sorted(str(path) for path in changed_path_hashes if path not in covered))
+
+
+def blind_lens_missing_paths(
+    reports: Iterable[Any],
+    candidate_changed_path_hashes: Mapping[str, Any] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Per judgment lens, the candidate paths NO report of that lens bound.
+
+    The companion of :func:`blind_reviewer_lens_reasons` every surface names a
+    blind lens's ``missing_paths`` with, so the packet, the accept preview, the
+    accept and the reviewer automation list the same paths. Lenses whose
+    reports together cover the candidate are absent. No I/O.
+    """
+
+    if (
+        not isinstance(candidate_changed_path_hashes, Mapping)
+        or not candidate_changed_path_hashes
+    ):
+        return {}
+    covered: dict[str, set[str]] = {}
+    for report in reports:
+        if not isinstance(report, Mapping):
+            continue
+        lens = report.get("lens")
+        if not isinstance(lens, str) or lens not in JUDGMENT_LENSES:
+            continue
+        covered.setdefault(lens, set()).update(
+            _inspected_candidate_paths(report, candidate_changed_path_hashes)
+        )
+    missing: dict[str, tuple[str, ...]] = {}
+    for lens, paths in covered.items():
+        left = tuple(
+            sorted(
+                str(path)
+                for path in candidate_changed_path_hashes
+                if path not in paths
+            )
+        )
+        if left:
+            missing[lens] = left
+    return missing
 
 
 def reviewer_report_blind_reasons(
@@ -2400,6 +2486,11 @@ def fold_quality_verdict(
     for lens, reasons in blind_lens_reasons.items():
         if set(reasons) - {REVIEWER_BLIND_COULD_NOT_INSPECT}:
             lens_rows[lens]["blind_reasons"] = list(reasons)
+    # NF-2026-01068: and WHICH candidate paths nothing of that lens read.
+    blind_missing = blind_lens_missing_paths(raw_reports, candidate_changed_path_hashes)
+    for lens in blind_lenses:
+        if blind_missing.get(lens):
+            lens_rows[lens]["missing_paths"] = list(blind_missing[lens])
 
     # THE PLAN IS NOT A PARDON.
     #

@@ -36,6 +36,8 @@ from . import reviewer_hub_inspection
 # directly, so a caller that substitutes ``quality_evidence`` (the gate under
 # test) never loses the binding inputs the real gate is handed.
 from .quality_evidence import (
+    REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
+    blind_lens_missing_paths as _blind_lens_missing_paths,
     receipt_candidate_key as _receipt_candidate_key,
     store_other_candidate_report_digests as _store_other_candidate_report_digests,
 )
@@ -2241,11 +2243,39 @@ def _blind_reviewer_lenses(
     sealed by the server: nothing here re-verifies anything, and no report a
     model, worker or manager supplied can reach this function.
     """
+    return set(
+        blind_reviewer_lens_missing_paths(
+            reviewers,
+            finding_dispositions,
+            candidate_changed_path_hashes,
+            other_candidate_digests,
+        )
+    )
+
+
+def blind_reviewer_lens_missing_paths(
+    reviewers: list[dict[str, Any]],
+    finding_dispositions: list[Mapping[str, Any]] | None = None,
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    """Each blind lens -> the candidate paths no report of it bound (NF-2026-01068).
+
+    The keys are exactly :func:`_blind_reviewer_lenses` (the fold's own
+    ``quality_evidence.blind_reviewer_lenses``); the values come from
+    ``quality_evidence.blind_lens_missing_paths`` and are empty for a lens
+    blind for another reason (process_limit only, constant report).
+    """
     # NF-2026-02308: the hub-measured set, stamped onto the reports by id, so the
     # preview predicts the fold's refusal for a reviewer that never read the
     # candidate exactly where the fold makes it.
     reports, unreachable = reviewer_hub_inspection.blind_inputs(reviewers)
-    return quality_evidence.blind_reviewer_lenses(
+    hashes = (
+        dict(candidate_changed_path_hashes) or None
+        if isinstance(candidate_changed_path_hashes, Mapping)
+        else None
+    )
+    blind = quality_evidence.blind_reviewer_lenses(
         reports,
         dismissed_by_finding=quality_evidence.dismissed_finding_receipts(
             finding_dispositions
@@ -2254,11 +2284,7 @@ def _blind_reviewer_lenses(
         # NF-2026-01061: the candidate binding the fold applies (NF-2026-01056),
         # so a report with findings and no matching ``inspected_files`` is
         # predicted blind here exactly where ``fold_quality_verdict`` blinds it.
-        candidate_changed_path_hashes=(
-            dict(candidate_changed_path_hashes) or None
-            if isinstance(candidate_changed_path_hashes, Mapping)
-            else None
-        ),
+        candidate_changed_path_hashes=hashes,
         # ...and the cross-candidate digest rule beside it: a report
         # byte-identical to one its provider sealed for ANOTHER candidate is
         # blind in the fold, so the preview must say so too.
@@ -2268,6 +2294,8 @@ def _blind_reviewer_lenses(
             else None
         ),
     )
+    missing = _blind_lens_missing_paths(reports, hashes)
+    return {lens: list(missing.get(lens, ())) for lens in sorted(blind)}
 
 
 # ---------------------------------------------------------------------------
@@ -2695,6 +2723,12 @@ def fold_accept_blockers(
     # report for any judgment lens, and predicting less would be the same
     # disagreement in the other direction.
     if required:
+        blind_paths = blind_reviewer_lens_missing_paths(
+            evidence_rows,
+            finding_dispositions,
+            candidate_changed_path_hashes,
+            other_candidate_digests,
+        )
         for lens in sorted(
             _blind_reviewer_lenses(
                 evidence_rows,
@@ -2703,7 +2737,37 @@ def fold_accept_blockers(
                 other_candidate_digests=other_candidate_digests,
             )
         ):
-            blockers.append(_blocker("reviewer_could_not_inspect", lens, lens=lens))
+            # NF-2026-01068: the blocker names the candidate paths nothing of
+            # this lens read, so the manager knows what a fresh reviewer owes.
+            blockers.append(
+                _blocker(
+                    "reviewer_could_not_inspect",
+                    lens,
+                    lens=lens,
+                    **(
+                        {"missing_paths": list(blind_paths[lens])}
+                        if blind_paths.get(lens)
+                        else {}
+                    ),
+                )
+            )
+    # NF-2026-01068: a reviewer row whose OWN sealed report is blind is never
+    # shown as a usable verdict: the packet's lens state says could_not_inspect
+    # and names the paths it left unread, by the fold's own classifier.
+    blind_row_paths: dict[int, list[str]] = {}
+    for row in reviewers:
+        if not row.get("usable") or not isinstance(row.get("receipt"), Mapping):
+            continue
+        row_blind = blind_reviewer_lens_missing_paths(
+            [row],
+            finding_dispositions,
+            candidate_changed_path_hashes,
+            other_candidate_digests,
+        )
+        if row_blind:
+            blind_row_paths[id(row)] = sorted(
+                {path for paths in row_blind.values() for path in paths}
+            )
     # NF-2026-01742: the manager's ``confirm_high_risk`` and an owner approval
     # are different facts; the one shared predicate decides which clears this.
     if risk_profile.get(
@@ -2736,14 +2800,23 @@ def fold_accept_blockers(
                     "lens": row["lens"],
                     "task_id": row["task_id"],
                     "request_id": row["request_id"],
-                    "state": row["state"],
-                    "usable": row["usable"],
+                    "state": (
+                        REVIEWER_LENS_STATE_COULD_NOT_INSPECT
+                        if id(row) in blind_row_paths
+                        else row["state"]
+                    ),
+                    "usable": bool(row["usable"]) and id(row) not in blind_row_paths,
                     "running": bool(row.get("running")),
                     "required": row["lens"] in required,
                     "selected": any(
                         chosen_row is row for chosen_row in chosen
                     ),
                     "has_verified_report": isinstance(row.get("receipt"), Mapping),
+                    **(
+                        {"missing_paths": blind_row_paths[id(row)]}
+                        if id(row) in blind_row_paths
+                        else {}
+                    ),
                 }
                 for row in reviewers
             ),
@@ -2757,6 +2830,50 @@ def fold_accept_blockers(
             else {}
         ),
     }
+
+
+def accept_reviewer_verdict(
+    self: Any,
+    *,
+    task_id: str,
+    request_id: str,
+    reviewers: list[dict[str, Any]],
+    reviewer_request_ids: list[str] | None,
+    **fold_kwargs: Any,
+) -> dict[str, Any]:
+    """THE reviewer verdict ``accept_preview`` and ``accept_review`` both return.
+
+    NF-2026-01068: one function, so the preview and the accept fold exactly
+    the reviewer set the manager named (:func:`select_accept_reviewer_set`)
+    with exactly the same inputs -- including the cross-candidate digests
+    (NF-2026-01061), read here once from the selected usable receipts. A
+    reviewer the manager did not name is never folded when ids are named, so
+    an unnamed blind auto reviewer cannot refuse an accept the named verified
+    reviewers clear. The store read never raises (``{}`` on failure).
+    """
+    selected_receipts = [
+        row["receipt"]
+        for row in select_accept_reviewer_set(reviewers, reviewer_request_ids)["rows"]
+        if row.get("usable") and isinstance(row.get("receipt"), Mapping)
+    ]
+    other_candidate_digests = _store_other_candidate_report_digests(
+        getattr(self, "repo", None),
+        current_candidates={
+            f"{task_id}:{request_id}",
+            *(_receipt_candidate_key(receipt) for receipt in selected_receipts),
+        },
+        providers=[
+            str(receipt["report"].get("provider") or "")
+            for receipt in selected_receipts
+            if isinstance(receipt.get("report"), Mapping)
+        ],
+    )
+    return fold_accept_blockers(
+        reviewers=reviewers,
+        reviewer_request_ids=reviewer_request_ids,
+        other_candidate_digests=other_candidate_digests,
+        **fold_kwargs,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3369,31 +3486,13 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         )
     except Exception:  # noqa: BLE001 -- a preview never raises at a manager
         owner_approval_required = True
-    # NF-2026-01061: the cross-candidate digests accept_review hands
-    # fold_quality_verdict, from the SAME store read over the same inputs: this
-    # candidate's key plus every usable selected receipt's candidate key, and
-    # the providers of those reports. The store read never raises ({} on
-    # failure, exactly as at accept).
-    preview_receipts = [
-        row["receipt"]
-        for row in select_accept_reviewer_set(
-            preview_reviewers, overrides.get("reviewer_request_ids")
-        )["rows"]
-        if row.get("usable") and isinstance(row.get("receipt"), Mapping)
-    ]
-    preview_other_digests = _store_other_candidate_report_digests(
-        self.repo,
-        current_candidates={
-            f"{task_id}:{request_id}",
-            *(_receipt_candidate_key(receipt) for receipt in preview_receipts),
-        },
-        providers=[
-            str(receipt["report"].get("provider") or "")
-            for receipt in preview_receipts
-            if isinstance(receipt.get("report"), Mapping)
-        ],
-    )
-    fold = fold_accept_blockers(
+    # NF-2026-01068: THE reviewer verdict accept_review computes too, from the
+    # same function over exactly the reviewer_request_ids the manager named
+    # (including the NF-2026-01061 cross-candidate digest read).
+    fold = accept_reviewer_verdict(
+        self,
+        task_id=task_id,
+        request_id=request_id,
         reviewers=preview_reviewers,
         reviewer_request_ids=overrides.get("reviewer_request_ids"),
         risk_profile=risk_profile,
@@ -3410,7 +3509,6 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             if isinstance(evidence.get("changed_path_hashes"), Mapping)
             else None
         ),
-        other_candidate_digests=preview_other_digests,
         **(
             {"finding_dispositions": preview_dispositions}
             if preview_dispositions
@@ -3713,7 +3811,7 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "contextlib",
     "create_supplemental_inspection_rounds",
     "effective_requested_risk_tier",
-    "fold_accept_blockers",
+    "accept_reviewer_verdict",
     "_latest_request_identity_event",
     "_reviewer_decided_event",
     "manager_skill_tools",
@@ -4954,7 +5052,11 @@ def accept_review(
                 for relative in correction_record.get("paths_outside_candidate") or ():
                     if relative not in changed:
                         changed.append(relative)
-            accept_fold = fold_accept_blockers(
+            # NF-2026-01068: the SAME verdict function accept_preview returns.
+            accept_fold = accept_reviewer_verdict(
+                self,
+                task_id=task_id,
+                request_id=request_id,
                 reviewers=reviewers,
                 reviewer_request_ids=reviewer_request_ids,
                 risk_profile=risk_profile,

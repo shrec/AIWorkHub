@@ -12,7 +12,7 @@ from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import (
     auto_accept_lane,
@@ -1033,6 +1033,98 @@ def reviewer_route_could_not_inspect(failure_reason: Any) -> bool:
     """Whether a retired attempt's persisted reason says its reviewer could not inspect."""
     tokens = [token.strip() for token in str(failure_reason or "").split(":")]
     return quality_evidence.STATUS_REVIEWER_COULD_NOT_INSPECT in tokens
+
+
+def blind_accept_receipt_fields(
+    report: Any, lens: str, target_changed_path_hashes: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """NF-2026-01068: the accept-receipt fields of a blind reviewer report, or None.
+
+    Blindness is ``quality_evidence.blind_reviewer_lens_reasons`` -- the accept
+    fold's own rule -- bound to the target's sealed ``changed_path_hashes``, so
+    a report whose ``inspected_files`` cover only part of the candidate is
+    blind here exactly where acceptance refuses it. ``None`` means sighted;
+    with no readable target hashes the binding rule is not applied, exactly
+    as ``blind_reviewer_lenses`` behaves without them.
+    """
+
+    hashes = (
+        target_changed_path_hashes
+        if isinstance(target_changed_path_hashes, Mapping) and target_changed_path_hashes
+        else None
+    )
+    reasons = quality_evidence.blind_reviewer_lens_reasons(
+        (report,), candidate_changed_path_hashes=hashes
+    )
+    if lens not in reasons:
+        return None
+    return {
+        "could_not_inspect": True,
+        "blind_reasons": list(reasons[lens]),
+        "missing_paths": list(
+            quality_evidence.blind_lens_missing_paths((report,), hashes).get(lens, ())
+        ),
+    }
+
+
+def accept_receipt_could_not_inspect(receipt: Any) -> bool:
+    """Whether a lens's accept receipt recorded a blind (never accepted) reviewer."""
+    return isinstance(receipt, Mapping) and receipt.get("could_not_inspect") is True
+
+
+def manager_ready_reviews(
+    lenses: Sequence[str], accept_receipts: Mapping[str, Mapping[str, Any]]
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """The reviews manager_ready PINS, and the blind lenses it only NAMES.
+
+    NF-2026-01068: a lens whose accept receipt is could-not-inspect is never
+    pinned -- its reviewer was not accepted and is no verdict -- and is listed
+    with its reviewer and the candidate paths it left unread instead. Every
+    pinned review still needs the full sealed binding, or this refuses with
+    ``manager_ready_review_binding_missing`` exactly as before.
+    """
+
+    reviews: list[dict[str, str]] = []
+    could_not_inspect: list[dict[str, Any]] = []
+    for lens in lenses:
+        accepted = accept_receipts.get(lens) or {}
+        reviewer_request_id = str(accepted.get("reviewer_request_id") or "")
+        if accept_receipt_could_not_inspect(accepted):
+            could_not_inspect.append(
+                {
+                    "lens": lens,
+                    "state": quality_evidence.REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
+                    "reviewer_request_id": reviewer_request_id,
+                    "missing_paths": [
+                        str(path) for path in (accepted.get("missing_paths") or ())
+                    ],
+                }
+            )
+            continue
+        report_sha256 = str(accepted.get("review_report_sha256") or "")
+        receipt_sha256 = str(accepted.get("quality_review_receipt_sha256") or "")
+        reviewer_task_id = str(accepted.get("reviewer_task_id") or "")
+        submission_id = str(accepted.get("submission_id") or "")
+        if (
+            not reviewer_request_id
+            or not reviewer_task_id
+            or not re.fullmatch(r"[0-9a-f]{64}", report_sha256)
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt_sha256)
+            or not re.fullmatch(r"[0-9a-f]{64}", submission_id)
+        ):
+            raise RuntimeError("manager_ready_review_binding_missing")
+        reviews.append(
+            {
+                "lens": lens,
+                "reviewer_task_id": reviewer_task_id,
+                "reviewer_request_id": reviewer_request_id,
+                "reviewer_provider": str(accepted.get("reviewer_provider") or ""),
+                "report_sha256": report_sha256,
+                "quality_review_receipt_sha256": receipt_sha256,
+                "submission_id": submission_id,
+            }
+        )
+    return reviews, could_not_inspect
 
 
 def reviewer_route_adapter_credential(failure_reason: Any) -> bool:
@@ -6080,13 +6172,22 @@ class ReviewOrchestrator:
             receipt = self._review_receipt(
                 action, status, reviewer_request, reviewer_task
             )
+            # NF-2026-01068: blindness is judged against THIS target's sealed
+            # changed_path_hashes, so a report whose inspected_files cover only
+            # part of the candidate is blind here exactly as at the accept fold.
+            blind_fields = blind_accept_receipt_fields(
+                receipt["report"],
+                action.lens,
+                self._target_sealed_hashes(
+                    target_task, str(identity.get("candidate_sha256") or "")
+                ),
+            )
             if (
                 # Counted over the whole lens, so a hedge race winner at index 1
                 # never buys a third route (NF-2026-00823).
                 len(self._route_attempts(action.chain_id, action.lens))
                 < _MAX_ROUTE_ATTEMPTS
-                and action.lens
-                in quality_evidence.blind_reviewer_lenses((receipt["report"],))
+                and blind_fields is not None
                 and self._attempt_route_binding_matches(status, attempt)
                 and self._successor_route_selectable(action, attempt)
             ):
@@ -6098,9 +6199,9 @@ class ReviewOrchestrator:
                 # route off that adapter is selectable, the attempt is retired
                 # as exactly that, so the successor planned from it leaves the
                 # whole adapter for a route that can read them. Otherwise the
-                # blind report is accepted as before and the fold names the
-                # lens: a retirement nothing can succeed would only lose the
-                # report and park the lens on review_route_unavailable.
+                # blind report is recorded below and the fold names the lens: a
+                # retirement nothing can succeed would only lose the report and
+                # park the lens on review_route_unavailable.
                 if not self._retire_route_attempt(
                     action, attempt, _COULD_NOT_INSPECT_RETIREMENT
                 ):
@@ -6117,6 +6218,41 @@ class ReviewOrchestrator:
             )
             report_sha256 = canonical_digest(receipt["report"])
             quality_receipt_sha256 = canonical_digest(receipt)
+            if blind_fields is not None and (
+                quality_evidence.REVIEWER_BLIND_UNBOUND_TO_CANDIDATE
+                in blind_fields["blind_reasons"]
+            ):
+                # NF-2026-01068: a report blind because its inspected_files are
+                # not the candidate's (missing or partial) never auto-accepts
+                # (and so never archives) its reviewer card, and manager_ready
+                # never pins it. The receipt records the report and the unread
+                # paths, so the chain completes and the manager is told what is
+                # owed. A process_limit-only report at the ceiling keeps the
+                # NF-2026-01620 behaviour below: it is accepted and the fold
+                # names the lens reviewer_could_not_inspect.
+                return self._receipt(
+                    action,
+                    reviewer_task_id=reviewer_task,
+                    reviewer_request_id=reviewer_request,
+                    reviewer_route={
+                        "runner": str(attempt["runner"]),
+                        "adapter_id": str(attempt["adapter_id"]),
+                        "model": str(attempt["model"]),
+                    },
+                    route_attempt_index=int(attempt["attempt_index"]),
+                    reviewer_provider=str(status.get("adapter_id") or ""),
+                    review_report_sha256=report_sha256,
+                    quality_review_receipt_sha256=quality_receipt_sha256,
+                    submission_id=str(receipt.get("submission_id") or ""),
+                    actionable_findings=actionable_findings,
+                    **blind_fields,
+                    result={
+                        "ok": True,
+                        "state": quality_evidence.REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
+                        "task_id": reviewer_task,
+                        "request_id": reviewer_request,
+                    },
+                )
             result = self.manager.accept_review(reviewer_request, reviewer_task)
             self._require_ok(result, "reviewer_accept_failed")
             return self._receipt(
@@ -6151,6 +6287,21 @@ class ReviewOrchestrator:
                         (launch.get("replay") or {}).get("source_chain_id") or 0
                     ),
                     result={"ok": True, "state": "replayed", "task_id": target_task},
+                )
+            if accept_receipt_could_not_inspect(accepted):
+                # NF-2026-01068: the reviewer card was never accepted, so it is
+                # not archived as "automatic review accepted" either; it stays
+                # for the manager, who sees the lens as could_not_inspect.
+                return self._receipt(
+                    action,
+                    reviewer_task_id=str(accepted.get("reviewer_task_id") or ""),
+                    reviewer_request_id=str(accepted.get("reviewer_request_id") or ""),
+                    could_not_inspect=True,
+                    result={
+                        "ok": True,
+                        "state": quality_evidence.REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
+                        "task_id": str(accepted.get("reviewer_task_id") or ""),
+                    },
                 )
             accepted_reviewer_task = str(
                 accepted.get("reviewer_task_id") or reviewer_task
@@ -6188,6 +6339,9 @@ class ReviewOrchestrator:
             ids: list[str] = []
             for lens in required_lenses(self.db_path, action.chain_id):
                 receipt = self._lens_receipt(prior, lens, "accept")
+                # NF-2026-01068: a blind reviewer is never named as evidence.
+                if accept_receipt_could_not_inspect(receipt):
+                    continue
                 reviewer_request_id = str(receipt.get("reviewer_request_id") or "")
                 if reviewer_request_id:
                     ids.append(reviewer_request_id)
@@ -6195,39 +6349,10 @@ class ReviewOrchestrator:
 
         if action.action_type in {"manager_ready", "target_accept"}:
             lenses = required_lenses(self.db_path, action.chain_id)
-            reviews: list[dict[str, str]] = []
-            for lens in lenses:
-                accepted = self._lens_receipt(prior, lens, "accept")
-                report_sha256 = str(accepted.get("review_report_sha256") or "")
-                receipt_sha256 = str(
-                    accepted.get("quality_review_receipt_sha256") or ""
-                )
-                reviewer_request_id = str(
-                    accepted.get("reviewer_request_id") or ""
-                )
-                reviewer_task_id = str(accepted.get("reviewer_task_id") or "")
-                submission_id = str(accepted.get("submission_id") or "")
-                if (
-                    not reviewer_request_id
-                    or not reviewer_task_id
-                    or not re.fullmatch(r"[0-9a-f]{64}", report_sha256)
-                    or not re.fullmatch(r"[0-9a-f]{64}", receipt_sha256)
-                    or not re.fullmatch(r"[0-9a-f]{64}", submission_id)
-                ):
-                    raise RuntimeError("manager_ready_review_binding_missing")
-                reviews.append(
-                    {
-                        "lens": lens,
-                        "reviewer_task_id": reviewer_task_id,
-                        "reviewer_request_id": reviewer_request_id,
-                        "reviewer_provider": str(
-                            accepted.get("reviewer_provider") or ""
-                        ),
-                        "report_sha256": report_sha256,
-                        "quality_review_receipt_sha256": receipt_sha256,
-                        "submission_id": submission_id,
-                    }
-                )
+            reviews, could_not_inspect = manager_ready_reviews(
+                lenses,
+                {lens: self._lens_receipt(prior, lens, "accept") for lens in lenses},
+            )
             aggregate = {
                 "schema_id": review_lifecycle.MANAGER_READY_SCHEMA_ID,
                 "chain_id": action.chain_id,
@@ -6241,6 +6366,9 @@ class ReviewOrchestrator:
                 "candidate_sha256": str(identity["candidate_sha256"]),
                 "lenses": list(lenses),
                 "reviews": reviews,
+                # NF-2026-01068: lenses whose only report is blind, named with
+                # the candidate paths it left unread -- shown, never pinned.
+                **({"could_not_inspect": could_not_inspect} if could_not_inspect else {}),
             }
             return self._receipt(
                 action,
@@ -6886,6 +7014,30 @@ class ReviewOrchestrator:
                     break
                 offset += len(page)
         return linked
+
+    def _target_sealed_hashes(
+        self, target_task_id: str, candidate_sha256: str
+    ) -> Mapping[str, Any] | None:
+        """NF-2026-01068: the target's sealed ``changed_path_hashes``, or None.
+
+        Read from the target card and admitted only when their canonical digest
+        IS this chain's ``candidate_sha256``, so a blind report is judged
+        against exactly the bytes it was launched for. Unreadable or unbound
+        hashes return None, which leaves the pre-binding blind rule in force.
+        """
+        if not target_task_id or not candidate_sha256:
+            return None
+        try:
+            status = task_engine.show_task(self.manager.repo, target_task_id)
+            if status.get("returncode") != 0:
+                return None
+            card = json.loads(str(status.get("stdout") or ""))
+        except Exception:  # noqa: BLE001 -- unreadable is "no binding", never sighted
+            return None
+        hashes = _sealed_hashes(card)
+        if hashes is None or candidate_digest(hashes) != candidate_sha256:
+            return None
+        return hashes
 
     def _receipt(self, action: review_lifecycle.ReviewAction, **payload: Any) -> dict[str, Any]:
         result = payload.pop("result", {})
