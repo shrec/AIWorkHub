@@ -52,7 +52,8 @@ def _create_host_local_files(root: Path) -> None:
 
 def test_block_lists_every_host_local_path():
     assert HOST_LOCAL_PATTERNS == (
-        "/.aiworkhub/",
+        "/.aiworkhub/*",
+        "!/.aiworkhub/shared/",
         "/.scratch/",
         "/.mcp.json",
         "/.vscode/mcp.json",
@@ -60,6 +61,51 @@ def test_block_lists_every_host_local_path():
         "/CLAUDE.md",
         "/.github/copilot-instructions.md",
     )
+
+
+def _check_ignore(root: Path, rel: str) -> int:
+    assert GIT is not None
+    return subprocess.run(
+        [GIT, "check-ignore", "-q", rel],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    ).returncode
+
+
+@needs_git
+def test_shared_sync_journal_stays_committable_and_old_block_upgrades(tmp_path):
+    root = tmp_path / "hosted"
+    root.mkdir()
+    _git(root, "init", "-q")
+    for rel in (".aiworkhub/shared/context/memory.jsonl", ".aiworkhub/runtime/x.db"):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x\n", encoding="utf-8")
+
+    receipt = ensure_host_local_excludes(root)
+    assert receipt["state"] == "written", receipt
+    assert _check_ignore(root, ".aiworkhub/shared/context/memory.jsonl") == 1
+    assert _check_ignore(root, ".aiworkhub/runtime/x.db") == 0
+
+    exclude = Path(receipt["exclude_path"])
+    old_patterns = ("/.aiworkhub/", *HOST_LOCAL_PATTERNS[2:])
+    exclude.write_text(
+        "*.log\n" + "\n".join((BLOCK_BEGIN, *old_patterns, BLOCK_END)) + "\n",
+        encoding="utf-8",
+    )
+    assert _check_ignore(root, ".aiworkhub/shared/context/memory.jsonl") == 0
+
+    upgraded = ensure_host_local_excludes(root)
+    assert upgraded["state"] == "updated", upgraded
+    lines = exclude.read_text(encoding="utf-8").splitlines()
+    assert "/.aiworkhub/" not in lines
+    assert lines[0] == "*.log"
+    assert lines[lines.index(BLOCK_BEGIN) + 1 : lines.index(BLOCK_END)] == list(HOST_LOCAL_PATTERNS)
+    assert _check_ignore(root, ".aiworkhub/shared/context/memory.jsonl") == 1
+    assert _check_ignore(root, ".aiworkhub/runtime/x.db") == 0
 
 
 @needs_git

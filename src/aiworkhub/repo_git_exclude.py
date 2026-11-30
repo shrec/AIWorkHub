@@ -26,7 +26,10 @@ BLOCK_BEGIN = "# >>> aiworkhub host-local (managed)"
 BLOCK_END = "# <<< aiworkhub"
 
 HOST_LOCAL_PATTERNS: tuple[str, ...] = (
-    "/.aiworkhub/",
+    # A glob, not a directory pattern: git cannot re-include a child of an
+    # excluded directory, and .aiworkhub/shared/ holds the committed sync journal.
+    "/.aiworkhub/*",
+    "!/.aiworkhub/shared/",
     "/.scratch/",
     "/.mcp.json",
     "/.vscode/mcp.json",
