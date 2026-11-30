@@ -132,7 +132,7 @@
             "Claude workers may consult Sonnet mid-task as their advisor."
           ],
           "scope": "window",
-          "description": "Claude Code advisor for Claude workers launched through the claude_cli adapter: a stronger model the worker consults mid-task. Every consultation costs extra advisor tokens on top of the worker's own usage. The advisor is skipped, and the reason recorded, when it would be weaker than the worker's model or the worker model is unknown. Applies from the next worker launch; no reload needed."
+          "description": "Default Claude Code advisor for a project that has no advisor choice yet. The advisor is a per-project choice: each repository keeps its own in its host-local, git-ignored .aiworkhub/config/claude_advisor.json, which the dashboard's Claude advisor select reads and writes. This setting only seeds a repository that has no such file yet and never overwrites an existing one, so changing it does not change any project that already has a choice. The advisor is a stronger model that Claude workers launched through the claude_cli adapter consult mid-task. Every consultation costs extra advisor tokens on top of the worker's own usage. The advisor is skipped, and the reason recorded, when it would be weaker than the worker's model or the worker model is unknown. Applies from the next worker launch; no reload needed."
         },
         "aiworkhub.debugTracing": {
           "type": "boolean",

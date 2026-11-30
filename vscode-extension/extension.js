@@ -10597,41 +10597,118 @@ function aiworkhubFeatureEnabled(key) {
 const CLAUDE_ADVISOR_SETTING_SCHEMA_ID = "aiworkhub.claude_advisor_setting.v1";
 const CLAUDE_ADVISOR_MODELS = Object.freeze(["off", "opus", "sonnet"]);
 
-/** The owner's Claude Code advisor choice for claude_cli workers; any value
- * outside the declared enum is "off" (fail closed). */
+/** The VS Code setting aiworkhub.claudeAdvisorModel. It is user-global, so it
+ * only SEEDS a bound repository that has no claude_advisor.json yet
+ * (NF-2026-01075); any value outside the declared enum is "off" (fail closed). */
 function claudeAdvisorModelSetting() {
   const value = vscode.workspace.getConfiguration(EXT_ID).get("claudeAdvisorModel", "off");
   return CLAUDE_ADVISOR_MODELS.includes(value) ? value : "off";
 }
 
-/** Publish the advisor choice to the bound repository's host-local
- * .aiworkhub/config/claude_advisor.json (git-ignored by .aiworkhub/config/*).
- * Each claude_cli worker launch re-reads it from the canonical repository
- * root, so a change needs no MCP restart and no window reload. B850: an
- * uninitialized repository is never written -- this is not a bootstrap. */
-function publishClaudeAdvisorSetting(repoIdentity) {
+// Mirrors runtime_adapters.CLAUDE_ADVISOR_SETTING_MAX_BYTES: a larger file is "off".
+const CLAUDE_ADVISOR_SETTING_MAX_BYTES = 4096;
+
+/** The bound repository's host-local .aiworkhub/config/claude_advisor.json
+ * (git-ignored by .aiworkhub/config/*): the per-project advisor choice every
+ * claude_cli worker launch re-reads from the canonical repository root, so a
+ * change needs no MCP restart and no window reload. null when nothing is
+ * bound or the repository is uninitialized -- B850: such a repository is never
+ * written, this is not a bootstrap. */
+function claudeAdvisorSettingFile(repoIdentity) {
   const root = repoIdentity && repoIdentity.root;
-  if (!root || !REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)) return false;
-  const model = claudeAdvisorModelSetting();
+  if (!root || !REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)) return null;
+  return path.join(root, ".aiworkhub", "config", "claude_advisor.json");
+}
+
+/** One bounded read of a claude_advisor.json, judged like
+ * runtime_adapters.read_claude_advisor_setting. Only a missing file (ENOENT)
+ * is absent; an unreadable, oversized or malformed file exists and reads
+ * "off" (fail closed), so a seed never replaces it. */
+function readClaudeAdvisorSettingFile(file) {
+  const buffer = Buffer.alloc(CLAUDE_ADVISOR_SETTING_MAX_BYTES + 1);
+  let length = 0;
+  let descriptor;
   try {
-    atomicWriteJson(path.join(root, ".aiworkhub", "config", "claude_advisor.json"), {
-      schema_id: CLAUDE_ADVISOR_SETTING_SCHEMA_ID,
-      model,
-    });
-    debugTrace("claude_advisor.published", { model });
-    return true;
+    descriptor = fs.openSync(file, "r");
+    let count;
+    do {
+      count = fs.readSync(descriptor, buffer, length, buffer.length - length, length);
+      length += count;
+    } while (count > 0 && length < buffer.length);
   } catch (err) {
-    // Never the raw fs error: its message names absolute paths. Only a literal
-    // code (EACCES, EISDIR, ...) or "write_failed" is logged.
+    return { exists: !(err && err.code === "ENOENT"), model: "off" };
+  } finally {
+    if (descriptor !== undefined) {
+      try {
+        fs.closeSync(descriptor);
+      } catch (_err) {
+        // The bytes already read decide the result.
+      }
+    }
+  }
+  if (length > CLAUDE_ADVISOR_SETTING_MAX_BYTES) return { exists: true, model: "off" };
+  let payload;
+  try {
+    payload = JSON.parse(buffer.toString("utf8", 0, length));
+  } catch (_err) {
+    return { exists: true, model: "off" };
+  }
+  const model = payload && typeof payload === "object" && !Array.isArray(payload)
+    && payload.schema_id === CLAUDE_ADVISOR_SETTING_SCHEMA_ID
+    ? payload.model
+    : "off";
+  return { exists: true, model: CLAUDE_ADVISOR_MODELS.includes(model) ? model : "off" };
+}
+
+/** The bound repository's advisor choice exactly as its next claude_cli worker
+ * reads it; nothing bound, an uninitialized repository or a missing file is "off". */
+function claudeAdvisorRepositoryModel(repoIdentity) {
+  const file = claudeAdvisorSettingFile(repoIdentity);
+  return file ? readClaudeAdvisorSettingFile(file).model : "off";
+}
+
+/** The one writer of a claude_advisor.json, through atomicWriteJson. Returns
+ * null once written, else a literal error code (EACCES, EISDIR, ...) or
+ * "write_failed" -- never the raw fs error: its message names absolute paths,
+ * which must reach neither the trace nor the output channel. */
+function writeClaudeAdvisorSettingFile(file, model) {
+  try {
+    atomicWriteJson(file, { schema_id: CLAUDE_ADVISOR_SETTING_SCHEMA_ID, model });
+    debugTrace("claude_advisor.written", { model });
+    return null;
+  } catch (err) {
     const code = err && typeof err.code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(err.code)
       ? err.code
       : "write_failed";
-    debugTrace("claude_advisor.publish_failed", { code });
+    debugTrace("claude_advisor.write_failed", { code });
     if (outputChannel) {
-      outputChannel.appendLine(`[claude-advisor] could not publish the advisor setting (${code})`);
+      outputChannel.appendLine(`[claude-advisor] could not write the repository's advisor setting (${code})`);
     }
-    return false;
+    return code;
   }
+}
+
+/** Seed the bound repository's claude_advisor.json with the VS Code setting,
+ * and only while that repository has no file yet. Activation, a repository
+ * switch, the dashboard initialize rebind and a configuration change in ANY
+ * window all land here, and none of them overwrites an existing file: the
+ * user-global setting once rewrote every open project's choice
+ * (NF-2026-01075). The absence check and the write run synchronously in this
+ * extension host. Returns "seeded", "kept" (a file exists), "uninitialized"
+ * (nothing bound, or B850) or "failed". */
+function seedClaudeAdvisorSetting(repoIdentity) {
+  const file = claudeAdvisorSettingFile(repoIdentity);
+  if (!file) return "uninitialized";
+  if (readClaudeAdvisorSettingFile(file).exists) return "kept";
+  return writeClaudeAdvisorSettingFile(file, claudeAdvisorModelSetting()) === null ? "seeded" : "failed";
+}
+
+/** onDidChangeConfiguration -> aiworkhub.claudeAdvisorModel. VS Code delivers
+ * a user-setting change to EVERY window, so this only seeds the window's bound
+ * repository when it has no claude_advisor.json yet -- never a republish. */
+function claudeAdvisorConfigurationChanged(event) {
+  if (!event.affectsConfiguration(`${EXT_ID}.claudeAdvisorModel`)) return "unaffected";
+  return seedClaudeAdvisorSetting(activeRepoIdentity);
 }
 
 /** Reset a chatgpt.cliExecutable that still names an AIWorkHub App Server mux
@@ -12366,9 +12443,14 @@ async function pushSettings(view) {
     }
     const payload = await client.callTool(DASHBOARD_TOOLS.settings, {});
     if (view.stillBoundTo(client)) {
-      // The advisor choice lives in VS Code config, not the Python MCP tool.
+      // The advisor choice is the bound repository's own claude_advisor.json
+      // (NF-2026-01075), read after the client above bound this window's
+      // repository -- never the user-global VS Code setting.
       const withAdvisor = payload && typeof payload === "object" && !Array.isArray(payload)
-        ? { ...payload, claude_advisor: { model: claudeAdvisorModelSetting(), options: [...CLAUDE_ADVISOR_MODELS] } }
+        ? {
+          ...payload,
+          claude_advisor: { model: claudeAdvisorRepositoryModel(activeRepoIdentity), options: [...CLAUDE_ADVISOR_MODELS] },
+        }
         : payload;
       view.postMessage({ type: OUTBOUND_TYPES.settings, payload: sanitizeWebviewPayload(withAdvisor) });
     }
@@ -12377,24 +12459,27 @@ async function pushSettings(view) {
   }
 }
 
-/** Dashboard Settings → aiworkhub.claudeAdvisorModel. The VS Code setting is
- * the single source of truth: the onDidChangeConfiguration listener republishes
- * .aiworkhub/config/claude_advisor.json, so this path never writes that file.
+/** Dashboard Settings → the bound repository's claude_advisor.json, the
+ * per-project advisor choice (NF-2026-01075). It never calls
+ * configuration.update: the user-global VS Code setting turned the advisor on
+ * in every open project, and .vscode/settings.json is committed to a public
+ * repository. Same B850 guard and atomicWriteJson writer as the seed: nothing
+ * bound, or an uninitialized repository, is refused, never bootstrapped.
  * `options` is forwarded to pushSettings (options.client binds a test client). */
 async function updateClaudeAdvisorModel(view, model, options = {}) {
   if (typeof model !== "string" || !CLAUDE_ADVISOR_MODELS.includes(model)) {
     view.postMessage({ type: OUTBOUND_TYPES.error, message: "invalid_claude_advisor_update" });
     return;
   }
-  try {
-    await vscode.workspace.getConfiguration(EXT_ID)
-      .update("claudeAdvisorModel", model, vscode.ConfigurationTarget.Global);
+  const file = claudeAdvisorSettingFile(activeRepoIdentity);
+  const failure = file ? writeClaudeAdvisorSettingFile(file, model) : "repository_uninitialized";
+  if (failure !== null) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `claude_advisor_update_failed: ${failure}` });
     await pushSettings(view, options);
-    view.postMessage({ type: OUTBOUND_TYPES.notification, message: `Claude advisor set to ${model}` });
-  } catch (err) {
-    view.postMessage({ type: OUTBOUND_TYPES.error, message: sanitizeErrorMessage(err) });
-    await pushSettings(view, options);
+    return;
   }
+  await pushSettings(view, options);
+  view.postMessage({ type: OUTBOUND_TYPES.notification, message: `Claude advisor set to ${model} for this repository` });
 }
 
 async function updateFeatureSetting(view, feature, enabled, expectedRevision) {
@@ -13024,9 +13109,10 @@ async function pushInitializeStorage(view) {
     const refreshedRepo = getActiveRepositoryRoot(extensionContext);
     activeRepoLabel = repositoryLabel(vscode.workspace.workspaceFolders || [], refreshedRepo.uriStr);
     activeRepoIdentity = { ...refreshedRepo, label: activeRepoLabel };
-    // The repository now has its real repo_id: publish the advisor choice so a
-    // freshly initialized repository's next claude_cli worker sees it, no reload.
-    publishClaudeAdvisorSetting(activeRepoIdentity);
+    // The repository now has its real repo_id: seed its advisor choice from
+    // the VS Code setting unless it already has its own, so a freshly
+    // initialized repository's next claude_cli worker sees it, no reload.
+    seedClaudeAdvisorSetting(activeRepoIdentity);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
     if (vscodeLmBridgeHost) {
       await vscodeLmBridgeHost.start(activeRepoIdentity);
@@ -16235,7 +16321,7 @@ async function selectRepositoryCommand() {
   const selectedRepo = getActiveRepositoryRoot(ctx);
   activeRepoIdentity = { ...selectedRepo, label: activeRepoLabel };
   bindSystemLogRepository(selectedRepo.root);
-  publishClaudeAdvisorSetting(activeRepoIdentity);
+  seedClaudeAdvisorSetting(activeRepoIdentity);
   if (vscodeLmBridgeHost) {
     await vscodeLmBridgeHost.start(activeRepoIdentity);
   }
@@ -16280,11 +16366,9 @@ async function activate(context) {
   if (vscodeLmBridgeHost) context.subscriptions.push(vscodeLmBridgeHost);
   if (typeof vscode.workspace.onDidChangeConfiguration === "function") {
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(async (event) => {
-      if (event.affectsConfiguration(`${EXT_ID}.claudeAdvisorModel`)) {
-        // The next claude_cli worker launch re-reads the published file, so
-        // neither an MCP restart nor a window reload is needed.
-        publishClaudeAdvisorSetting(activeRepoIdentity);
-      }
+      // A user-global setting change reaches every window: it only seeds a
+      // bound repository with no claude_advisor.json yet (NF-2026-01075).
+      claudeAdvisorConfigurationChanged(event);
       if (!event.affectsConfiguration(`${EXT_ID}.enableVscodeLmBridge`)) return;
       const enabled = aiworkhubFeatureEnabled("enableVscodeLmBridge");
       debugTrace("vscode_lm_bridge.configuration", { enabled });
@@ -16320,7 +16404,7 @@ async function activate(context) {
     activeRepoIdentity = { ...repo, label: activeRepoLabel };
     bindSystemLogRepository(repo.root);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
-    publishClaudeAdvisorSetting(activeRepoIdentity);
+    seedClaudeAdvisorSetting(activeRepoIdentity);
     debugTrace("activation.repository_bind.end", { repo_id: repo.repoId });
   } catch (err) {
     debugTrace("activation.repository_bind.error", debugErrorFields(err));
@@ -16496,7 +16580,14 @@ module.exports = {
   activate,
   deactivate,
   __testInternals: {
-    claudeAdvisorModelSetting, publishClaudeAdvisorSetting, updateClaudeAdvisorModel,
+    claudeAdvisorModelSetting, claudeAdvisorSettingFile, readClaudeAdvisorSettingFile,
+    claudeAdvisorRepositoryModel, seedClaudeAdvisorSetting, claudeAdvisorConfigurationChanged,
+    updateClaudeAdvisorModel,
+    // NF-2026-01075: each simulated window binds its own repository.
+    bindActiveRepoIdentityForTest: (identity) => {
+      activeRepoIdentity = identity || null;
+      return activeRepoIdentity;
+    },
     createVscodeLmActivityJournal, vscodeLmThinkingPartText, collectVscodeLmResponseText,
     vscodeLmRequiredCreateError, vscodeLmStagedOutputsReady,
     vscodeLmIsDataOnlyTurn, vscodeLmForcedStageRegrounds, vscodeLmRecoveryCallReground,

@@ -6197,8 +6197,9 @@ function renderSettings(payload, options = {}) {
     row.append(copy, control);
     sections[key === "source_graph" ? "source-graph" : "features"].append(row);
   }
-  // The VS Code setting aiworkhub.claudeAdvisorModel stays the single source
-  // of truth; extension.js attaches it to this payload and owns the update.
+  // The advisor is a per-project choice: extension.js attaches the bound
+  // repository's own .aiworkhub/config/claude_advisor.json value to this
+  // payload and writes only that file on an update (NF-2026-01075).
   const advisor = payload.claude_advisor;
   if (advisor && Array.isArray(advisor.options) && advisor.options.length) {
     const row = document.createElement("label");
@@ -6207,7 +6208,7 @@ function renderSettings(payload, options = {}) {
     copy.className = "settings-copy";
     copy.append(
       createElement("strong", "", "Claude advisor"),
-      createElement("small", "", "Claude Code advisor for claude_cli workers; skipped when weaker than the worker model."),
+      createElement("small", "", "Claude Code advisor for this repository's claude_cli workers; skipped when weaker than the worker model."),
     );
     const select = document.createElement("select");
     select.dataset.claudeAdvisor = "true";
