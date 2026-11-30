@@ -264,12 +264,11 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.20
+## What's new in 0.13.21
 
-- Settings: `aiworkhub.claudeAdvisorModel` turns the Claude Code advisor on or off for Claude workers, and each attempt records whether the advisor ran.
-- Two machines share one KB and AI Memory through a git union-merged journal; a provider-neutral manager mailbox adds an OpenCode route.
-- Review is stricter: the security lens survives a replay, a constant or unbound reviewer report never clears a lens, and a justified no-change rework ends as `no_change_needed`.
-- `task_create` refuses a deny_read glob beneath an outside or cyclic directory link and names the link; bodygrep reports a truncated scan as incomplete.
+- Dashboard Settings: a Claude advisor control picks the advisor model, or turns it off, from the WorkHub panel.
+- The callback dispatcher survives a legacy `callback_outbox` UNIQUE collision; its reconcile error reaches health with host paths redacted.
+- A reviewer verdict is refused unless the reviewer read a changed path through Source Graph.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

@@ -4,6 +4,18 @@ All notable changes to AIWorkHub are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); this project has
 noted by package/extension version and release tag.
 
+## [0.13.21] - 2026-11-30
+
+### Added
+
+- Dashboard Settings: a Claude advisor control picks the advisor model, or turns it off, from the WorkHub panel.
+- README: the root README shows the architecture and Source Graph diagrams; the Marketplace hero is re-rendered from the refreshed SVG.
+
+### Fixed
+
+- The callback dispatcher survives a legacy `callback_outbox` UNIQUE collision: the route rebind is UNIQUE-safe, `ensure_started` keeps running, and the reconcile error reaches health with host paths redacted (NF-2026-01064).
+- A reviewer verdict is refused without a Source Graph read of a changed path; blind lenses receive the changed-path hashes, and the reviewer receipt schema admits the optional `report.inspected_files` key.
+
 ## [0.13.20] - 2026-11-30
 
 ### Added

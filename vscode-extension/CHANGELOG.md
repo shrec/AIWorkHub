@@ -1,5 +1,15 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.21 — 2026-11-30
+
+### Added
+
+- Dashboard Settings: a Claude advisor control picks the advisor model, or turns it off, from the WorkHub panel.
+
+### Fixed
+
+- Bundles runtime 0.13.21: the callback dispatcher survives a legacy `callback_outbox` UNIQUE collision and reports the reconcile error with host paths redacted; a reviewer verdict needs a Source Graph read of a changed path.
+
 ## 0.13.20 — 2026-11-30
 
 ### Added
