@@ -6197,6 +6197,32 @@ function renderSettings(payload, options = {}) {
     row.append(copy, control);
     sections[key === "source_graph" ? "source-graph" : "features"].append(row);
   }
+  // The VS Code setting aiworkhub.claudeAdvisorModel stays the single source
+  // of truth; extension.js attaches it to this payload and owns the update.
+  const advisor = payload.claude_advisor;
+  if (advisor && Array.isArray(advisor.options) && advisor.options.length) {
+    const row = document.createElement("label");
+    row.className = "settings-row";
+    const copy = document.createElement("span");
+    copy.className = "settings-copy";
+    copy.append(
+      createElement("strong", "", "Claude advisor"),
+      createElement("small", "", "Claude Code advisor for claude_cli workers; skipped when weaker than the worker model."),
+    );
+    const select = document.createElement("select");
+    select.dataset.claudeAdvisor = "true";
+    select.setAttribute("aria-label", "Claude advisor model");
+    for (const option of advisor.options) {
+      const value = String(option);
+      const item = document.createElement("option");
+      item.value = value;
+      item.textContent = value;
+      select.appendChild(item);
+    }
+    select.value = String(advisor.model || "off");
+    row.append(copy, select);
+    sections.features.append(row);
+  }
   const modelPolicy = payload.model_policy && payload.model_policy.ok === true
     ? payload.model_policy
     : null;
@@ -9674,6 +9700,11 @@ elements.settingsList.addEventListener("change", (event) => {
       enabled: Boolean(languageInput.checked),
       expectedRevision: Number(languageInput.dataset.sourceGraphRevision || 0),
     });
+    return;
+  }
+  const advisorSelect = event.target.closest("[data-claude-advisor]");
+  if (advisorSelect) {
+    vscode.postMessage({ type: "updateClaudeAdvisorModel", model: String(advisorSelect.value || "") });
     return;
   }
   const input = event.target.closest("[data-feature-setting]");

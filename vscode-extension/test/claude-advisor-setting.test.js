@@ -183,4 +183,87 @@ try {
   fs.rmSync(sandbox, { recursive: true, force: true });
 }
 
-console.log("AIWorkHub claude advisor setting checks passed");
+// ── 4. Dashboard Settings: the Features tab select posts updateClaudeAdvisorModel,
+//      extension.js validates it and updates the VS Code setting at Global scope. ──
+const app = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
+assert.ok(app.includes('type: "updateClaudeAdvisorModel"'), "app.js must post updateClaudeAdvisorModel");
+assert.ok(app.includes("payload.claude_advisor"), "app.js must render from the payload's claude_advisor");
+assert.ok(app.includes('createElement("strong", "", "Claude advisor")'), "the select row must be labelled Claude advisor");
+assert.ok(ext.includes('  "updateClaudeAdvisorModel",\n'), "the inbound type must be registered");
+assert.ok(ext.includes('case "updateClaudeAdvisorModel":'), "the message switch must route the update");
+const updaterStart = ext.indexOf("async function updateClaudeAdvisorModel(view, model");
+assert.ok(updaterStart >= 0, "updateClaudeAdvisorModel() not found");
+const updaterBody = ext.slice(updaterStart, ext.indexOf("\n}\n", updaterStart));
+assert.ok(!updaterBody.includes("atomicWriteJson"), "the dashboard path must not write claude_advisor.json");
+assert.ok(!updaterBody.includes("publishClaudeAdvisorSetting"), "the config listener owns the republish");
+
+const { updateClaudeAdvisorModel, pushSettings } = internals;
+assert.strictEqual(typeof updateClaudeAdvisorModel, "function");
+assert.strictEqual(typeof pushSettings, "function");
+
+(async () => {
+  const GLOBAL = 1;
+  vscodeStub.ConfigurationTarget = { Global: GLOBAL, Workspace: 2, WorkspaceFolder: 3 };
+  const updates = [];
+  vscodeStub.workspace = {
+    getConfiguration(section) {
+      assert.strictEqual(section, "aiworkhub");
+      return {
+        get: (key, fallback) => (key === "claudeAdvisorModel" ? configured : fallback),
+        update: async (key, value, target) => {
+          updates.push([key, value, target]);
+          if (key === "claudeAdvisorModel") configured = value;
+        },
+      };
+    },
+  };
+  const makeView = () => {
+    const posted = [];
+    return {
+      posted,
+      snapshotInFlight: null,
+      bindClient() {},
+      stillBoundTo: () => true,
+      postMessage: (message) => posted.push(message),
+    };
+  };
+  const client = { callTool: async () => ({ ok: true, revision: 3, features: { context_graph: true } }) };
+
+  // pushSettings attaches {model, options} from the VS Code setting.
+  configured = "sonnet";
+  let view = makeView();
+  await pushSettings(view, { client });
+  const settingsMessage = view.posted.find((message) => message.payload && message.payload.features);
+  assert.ok(settingsMessage, "pushSettings must post the settings payload");
+  assert.deepStrictEqual(settingsMessage.payload.claude_advisor, { model: "sonnet", options: ["off", "opus", "sonnet"] });
+  assert.strictEqual(settingsMessage.payload.revision, 3);
+
+  // A valid choice updates the setting at Global scope and republishes settings.
+  configured = "off";
+  view = makeView();
+  await updateClaudeAdvisorModel(view, "opus", { client });
+  assert.deepStrictEqual(updates, [["claudeAdvisorModel", "opus", GLOBAL]]);
+  const refreshed = view.posted.find((message) => message.payload && message.payload.claude_advisor);
+  assert.ok(refreshed, "a valid update must republish settings");
+  assert.strictEqual(refreshed.payload.claude_advisor.model, "opus");
+  assert.ok(!view.posted.some((message) => message.message === "invalid_claude_advisor_update"));
+
+  // Anything outside the enum is refused before the configuration is touched.
+  for (const invalid of ["haiku", "", "OPUS", null, undefined, 1, ["opus"]]) {
+    updates.length = 0;
+    view = makeView();
+    await updateClaudeAdvisorModel(view, invalid, { client });
+    assert.deepStrictEqual(updates, [], `invalid ${String(invalid)} must not update the setting`);
+    assert.deepStrictEqual(
+      view.posted.map((message) => message.message),
+      ["invalid_claude_advisor_update"],
+      `invalid ${String(invalid)} must post invalid_claude_advisor_update only`,
+    );
+  }
+  assert.strictEqual(configured, "opus", "a rejected update leaves the setting unchanged");
+
+  console.log("AIWorkHub claude advisor setting checks passed");
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

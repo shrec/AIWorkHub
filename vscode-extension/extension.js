@@ -384,6 +384,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "needfixConvertCommit",
   "requestSettings",
   "updateFeatureSetting",
+  "updateClaudeAdvisorModel",
   "updateModelSetting",
   "updateSourceGraphLanguage",
   "requestStorageCleanup",
@@ -12365,10 +12366,34 @@ async function pushSettings(view) {
     }
     const payload = await client.callTool(DASHBOARD_TOOLS.settings, {});
     if (view.stillBoundTo(client)) {
-      view.postMessage({ type: OUTBOUND_TYPES.settings, payload: sanitizeWebviewPayload(payload) });
+      // The advisor choice lives in VS Code config, not the Python MCP tool.
+      const withAdvisor = payload && typeof payload === "object" && !Array.isArray(payload)
+        ? { ...payload, claude_advisor: { model: claudeAdvisorModelSetting(), options: [...CLAUDE_ADVISOR_MODELS] } }
+        : payload;
+      view.postMessage({ type: OUTBOUND_TYPES.settings, payload: sanitizeWebviewPayload(withAdvisor) });
     }
   } catch (err) {
     view.postMessage({ type: OUTBOUND_TYPES.error, message: sanitizeErrorMessage(err) });
+  }
+}
+
+/** Dashboard Settings → aiworkhub.claudeAdvisorModel. The VS Code setting is
+ * the single source of truth: the onDidChangeConfiguration listener republishes
+ * .aiworkhub/config/claude_advisor.json, so this path never writes that file.
+ * `options` is forwarded to pushSettings (options.client binds a test client). */
+async function updateClaudeAdvisorModel(view, model, options = {}) {
+  if (typeof model !== "string" || !CLAUDE_ADVISOR_MODELS.includes(model)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: "invalid_claude_advisor_update" });
+    return;
+  }
+  try {
+    await vscode.workspace.getConfiguration(EXT_ID)
+      .update("claudeAdvisorModel", model, vscode.ConfigurationTarget.Global);
+    await pushSettings(view, options);
+    view.postMessage({ type: OUTBOUND_TYPES.notification, message: `Claude advisor set to ${model}` });
+  } catch (err) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: sanitizeErrorMessage(err) });
+    await pushSettings(view, options);
   }
 }
 
@@ -13328,6 +13353,9 @@ function handleInboundMessage(view, message) {
     }
     case "requestSettings":
       pushSettings(view);
+      break;
+    case "updateClaudeAdvisorModel":
+      updateClaudeAdvisorModel(view, message.model);
       break;
     case "updateFeatureSetting":
       updateFeatureSetting(
@@ -16468,7 +16496,7 @@ module.exports = {
   activate,
   deactivate,
   __testInternals: {
-    claudeAdvisorModelSetting, publishClaudeAdvisorSetting,
+    claudeAdvisorModelSetting, publishClaudeAdvisorSetting, updateClaudeAdvisorModel,
     createVscodeLmActivityJournal, vscodeLmThinkingPartText, collectVscodeLmResponseText,
     vscodeLmRequiredCreateError, vscodeLmStagedOutputsReady,
     vscodeLmIsDataOnlyTurn, vscodeLmForcedStageRegrounds, vscodeLmRecoveryCallReground,
