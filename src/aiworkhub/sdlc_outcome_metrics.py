@@ -109,6 +109,7 @@ _ROW_MAPPINGS = (
     ("provider_error", ("owner", "sealed", "http_status")),
     ("terminal_reason", ("code",)),
 )
+_USAGE_ROW_FIELDS: tuple[str, ...] = dict(_ROW_MAPPINGS)["usage"]
 # These cuts stop before whole segments older than every scanned one, so they cannot hide a
 # newer row of a request the scan joined; every other scan cause can.
 _OLDER_SEGMENT_CUTS = frozenset({"byte_bound", "row_bound"})
@@ -542,9 +543,9 @@ def _card_evidence(
 
 
 def _index_attempts(
-    rows: Sequence[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]], stamp: str = "timestamp",
 ) -> tuple[dict[str, Mapping[str, Any]], int]:
-    """Newest row per request id, and how many rows a newer one superseded."""
+    """Newest row per request id by ``stamp``, and how many rows a newer one superseded."""
 
     newest: dict[str, Mapping[str, Any]] = {}
     seen = 0
@@ -554,9 +555,27 @@ def _index_attempts(
             continue
         seen += 1
         held = newest.get(request_id)
-        if held is None or str(row.get("timestamp") or "") >= str(held.get("timestamp") or ""):
+        if held is None or str(row.get(stamp) or "") >= str(held.get(stamp) or ""):
             newest[request_id] = row
     return newest, seen - len(newest)
+
+
+def _accepted_attempt_usage(attempts: AttemptEvidence) -> dict[str, Any]:
+    """Usage per request id: the newest receipt row's, else the newest ``review_ready`` row's.
+
+    Only VS Code LM launches write a ``reasoning_context_attempt`` receipt; every other
+    route's observed usage lives on its terminal ``review_ready`` event (the same line a
+    receipt is on when there is one). A request with neither stays absent, so its cost is
+    UNKNOWN, never zero.
+    """
+
+    ready, _ = _index_attempts(attempts.review_ready_rows, "finished_at")
+    usage: dict[str, Any] = {key: row.get("usage") for key, row in ready.items()}
+    receipts, _ = _index_attempts(attempts.rows)
+    for request_id, row in receipts.items():
+        if isinstance(row.get("usage"), Mapping) or request_id not in usage:
+            usage[request_id] = row.get("usage")
+    return usage
 
 
 def _severity_by_identity(
@@ -827,15 +846,14 @@ def _advisor_outcomes(
     """
 
     statuses = _advisor_index(attempts.advisor_rows)
-    indexed, _superseded = _index_attempts(attempts.rows)
+    usage = _accepted_attempt_usage(attempts)
     truncated = population_cut or attempts.truncated or attempts.advisor_rows_truncated
     grouped: dict[str, list[tuple[_Acceptance, float | None]]] = {
         partition: [] for partition in ADVISOR_PARTITIONS
     }
     for acceptance in accepted.values():
         partition = statuses.get(acceptance.request_id, ADVISOR_PARTITION_UNKNOWN)
-        row = indexed.get(acceptance.request_id)
-        grouped[partition].append((acceptance, _observed_cost(row.get("usage")) if row else None))
+        grouped[partition].append((acceptance, _observed_cost(usage.get(acceptance.request_id))))
     partitions: dict[str, Any] = {}
     for partition, members in grouped.items():
         count = len(members)
@@ -1150,6 +1168,10 @@ def _project_review_ready_row(row: Mapping[str, Any]) -> dict[str, Any]:
     slot_wait = _declared_slot_wait_seconds(row.get("validation"))
     if slot_wait is not None:
         projected["declared_slot_wait_seconds"] = slot_wait
+    # The terminal event's usage: the only observed cost of a route without a VS Code LM receipt.
+    usage = row.get("usage")
+    if isinstance(usage, Mapping):
+        projected["usage"] = {key: usage.get(key) for key in _USAGE_ROW_FIELDS}
     return projected
 
 
@@ -1250,7 +1272,8 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
     )
 
 
-_SEGMENT_CACHE_VERSION = 3
+# 4: review_ready rows carry the terminal event's usage, so an older cache is rescanned.
+_SEGMENT_CACHE_VERSION = 4
 _SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _SEGMENT_CACHE_INT_FIELDS = ("size", "mtime_ns", "ino", "row_limit", "committed",
                              "committed_oversized", "oversized")

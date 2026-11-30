@@ -444,3 +444,57 @@ def test_cost_ledger_reads_the_advisor_status_from_the_running_event() -> None:
     # A later lifecycle event carries no decision, so the launch's own one survives the merge.
     assert merged["advisor_status"] == "advisor_applied:sonnet"
     assert merged["state"] == "exited"
+
+
+def test_accepted_cost_joins_the_terminal_review_ready_usage_without_a_receipt(
+    tmp_path: Path,
+) -> None:
+    """A Claude attempt has no VS Code LM receipt; its cost is on its review_ready event."""
+
+    logs = tmp_path / "runtime" / "process_logs"
+    logs.mkdir(parents=True)
+    ledger = logs / "process_events.jsonl"
+
+    def terminal(request_id: str, task_id: str, usage: dict[str, Any]) -> dict[str, Any]:
+        # The isolated finalization's terminal event, as aiworkhub_agent_task_status surfaces it.
+        return {
+            "request_id": request_id, "task_id": task_id, "state": "review_ready",
+            "finished_at": "2026-11-30T00:00:00Z", "finalization_duration_ms": 1200.0,
+            "usage": usage,
+        }
+
+    observed = {
+        "cost_observed": True, "cost_usd": 0.530152, "usage_observed": True,
+        "total_tokens_observed": True, "total_tokens": 4321,
+    }
+    lines = [
+        {"request_id": "R-OFF1", "task_id": "OFF1", "state": "running",
+         "advisor_status": "advisor_off"},
+        {"request_id": "R-SON1", "task_id": "SON1", "state": "running",
+         "advisor_status": "advisor_applied:sonnet"},
+        terminal("R-OFF1", "OFF1", observed),
+        # Usage present but the price was never observed: UNKNOWN, never a zero cost.
+        terminal("R-SON1", "SON1", {"cost_observed": False, "cost_usd": 0.0}),
+    ]
+    ledger.write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+
+    evidence = sdlc_outcome_metrics.read_attempt_evidence(ledger)
+
+    assert evidence.rows == ()  # no reasoning_context_attempt receipt on any line
+    [ready] = [row for row in evidence.review_ready_rows if row["request_id"] == "R-OFF1"]
+    assert ready["usage"]["cost_usd"] == 0.530152 and ready["usage"]["cost_observed"] is True
+    partitions = _sdlc_aggregate(evidence)["by_advisor_status"]["partitions"]
+
+    off = partitions["off"]
+    assert off["accepted"] == 1
+    assert off["accepted_attempt_cost_usd"]["numerator"] == 0.530152
+    assert off["accepted_attempt_cost_usd"]["unknown"] == 0
+    assert (off["cost_state"], off["cost_per_accepted_outcome_usd"]) == ("MEASURED", 0.530152)
+    sonnet = partitions["sonnet"]
+    assert sonnet["accepted"] == 1
+    assert sonnet["accepted_attempt_cost_usd"]["unknown"] == 1
+    assert (sonnet["cost_state"], sonnet["cost_per_accepted_outcome_usd"]) == ("UNKNOWN", None)
+    # Accepted requests with no terminal row at all stay UNKNOWN too.
+    unknown = partitions["unknown"]
+    assert unknown["accepted_attempt_cost_usd"]["unknown"] == unknown["accepted"] == 6
+    assert unknown["cost_state"] == "UNKNOWN"
