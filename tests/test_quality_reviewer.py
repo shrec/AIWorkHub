@@ -368,8 +368,13 @@ class TestBuildReviewPrompt:
             "signature, return value, raised exception, persisted format or other contract",
             "candidate.caller_context and the scoped audit, not by opening files",
             "Do not read whole files and do not search the repository",
-            "Open the workspace only for hunks the packet marks omitted "
-            "(diff_complete false), and only those line ranges",
+            # NF-2026-01061: one changed-path read is required before submit
+            # even when every hunk is complete; only BEYOND it is the
+            # workspace limited to omitted hunks.
+            "make at least one candidate read of a changed path",
+            "required even when every hunk is complete (diff_complete true)",
+            "Beyond that one read, open the workspace only for hunks the packet "
+            "marks omitted (diff_complete false), and only those line ranges",
         ):
             assert stated in surface
         assert (

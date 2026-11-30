@@ -277,19 +277,85 @@ def _candidate_changed_path_hashes(
         recomputed = quality_review._verify_packet_digest(packet)
         if not hmac.compare_digest(str(recomputed), sealed):
             return {}
-        candidate = packet.get("candidate")
-        rows = candidate.get("changed_paths") if isinstance(candidate, Mapping) else None
-        hashes: dict[str, str] = {}
-        for row in rows if isinstance(rows, list) else ():
-            if (
-                isinstance(row, Mapping)
-                and isinstance(row.get("path"), str)
-                and isinstance(row.get("sha256"), str)
-            ):
-                hashes[row["path"]] = row["sha256"]
-        return hashes
+        return packet_changed_path_hashes(packet)
     except Exception:  # noqa: BLE001 -- unreadable hashes are no evidence
         return {}
+
+
+def packet_changed_path_hashes(packet: Any) -> dict[str, str]:
+    """``{path: sha256}`` from a review packet's ``candidate.changed_paths`` rows.
+
+    The one reader of those rows: :func:`_candidate_changed_path_hashes` (the
+    fold, over a digest-verified sealed packet) and the submit-time check in
+    ``worker_ai_tools_mcp.quality_review_submit`` (over the packet whose digest
+    it has just verified) both use it.  Malformed rows are skipped; a packet
+    without the section has no changed paths.
+    """
+
+    candidate = packet.get("candidate") if isinstance(packet, Mapping) else None
+    rows = candidate.get("changed_paths") if isinstance(candidate, Mapping) else None
+    hashes: dict[str, str] = {}
+    for row in rows if isinstance(rows, list) else ():
+        if (
+            isinstance(row, Mapping)
+            and isinstance(row.get("path"), str)
+            and isinstance(row.get("sha256"), str)
+        ):
+            hashes[row["path"]] = row["sha256"]
+    return hashes
+
+
+def request_changed_path_read_measured(
+    *,
+    audit_ledger_path: Path | None,
+    audit_hmac_key_path: Path | None,
+    task_id: str,
+    runner: str,
+    topic: str,
+    request_id: str,
+    changed_paths: Iterable[str],
+) -> bool | None:
+    """NF-2026-01061: :func:`_changed_path_reads_measured` for a live request.
+
+    The reviewer's submit tool knows its own ledger, key and identity rather
+    than a sealed metadata file, so this builds exactly the metadata shape
+    :func:`_verification` and :func:`_changed_path_reads_measured` read and
+    calls them -- the same rule, the same ledger reader, no second parser.
+
+    ``None`` means the ledger could not be verified (absent, unreadable,
+    tampered): that is the caller's persistence fault to report, not a
+    measurement.  Otherwise the answer is whether a successful candidate read
+    of one of ``changed_paths`` was measured.
+    """
+
+    if audit_ledger_path is None or audit_hmac_key_path is None:
+        return None
+    metadata: dict[str, Any] = {
+        "task_id": str(task_id),
+        "runner": str(runner),
+        "topic": str(topic),
+        "request_id": str(request_id),
+        "worker_mcp": {
+            "audit_ledger_path": str(audit_ledger_path),
+            "audit_hmac_key_path": str(audit_hmac_key_path),
+        },
+    }
+    try:
+        verification = _verification(metadata, str(request_id))
+    except Exception:  # noqa: BLE001 -- an unverifiable ledger is not measured
+        return None
+    if (
+        not isinstance(verification, Mapping)
+        or verification.get("ok") is not True
+        or int(verification.get("entries_tampered") or 0) != 0
+    ):
+        return None
+    try:
+        return _changed_path_reads_measured(
+            metadata, str(request_id), verification, changed_paths
+        )
+    except Exception:  # noqa: BLE001 -- a read that cannot be measured counts nothing
+        return False
 
 
 def overlay_unreachable(events: Any, request_id: str = "") -> bool:

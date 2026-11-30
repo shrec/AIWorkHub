@@ -2223,6 +2223,8 @@ def _union_validations_once(
 def _blind_reviewer_lenses(
     reviewers: list[dict[str, Any]],
     finding_dispositions: list[Mapping[str, Any]] | None = None,
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Any] | None = None,
 ) -> set[str]:
     """Lenses whose ALREADY-SEALED reports show that nothing inspected them.
 
@@ -2249,6 +2251,22 @@ def _blind_reviewer_lenses(
             finding_dispositions
         ),
         **({"overlay_unreachable_reviewers": unreachable} if unreachable else {}),
+        # NF-2026-01061: the candidate binding the fold applies (NF-2026-01056),
+        # so a report with findings and no matching ``inspected_files`` is
+        # predicted blind here exactly where ``fold_quality_verdict`` blinds it.
+        candidate_changed_path_hashes=(
+            dict(candidate_changed_path_hashes) or None
+            if isinstance(candidate_changed_path_hashes, Mapping)
+            else None
+        ),
+        # ...and the cross-candidate digest rule beside it: a report
+        # byte-identical to one its provider sealed for ANOTHER candidate is
+        # blind in the fold, so the preview must say so too.
+        other_candidate_digests=(
+            other_candidate_digests
+            if isinstance(other_candidate_digests, Mapping)
+            else None
+        ),
     )
 
 
@@ -2526,6 +2544,8 @@ def fold_accept_blockers(
     finding_dispositions: list[Mapping[str, Any]] | None = None,
     manager_correction: Mapping[str, Any] | None = None,
     queued_reviewer_actions: Mapping[str, str] | None = None,
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Every acceptance blocker decidable from persisted evidence alone.
 
@@ -2677,7 +2697,10 @@ def fold_accept_blockers(
     if required:
         for lens in sorted(
             _blind_reviewer_lenses(
-                evidence_rows, finding_dispositions=finding_dispositions
+                evidence_rows,
+                finding_dispositions=finding_dispositions,
+                candidate_changed_path_hashes=candidate_changed_path_hashes,
+                other_candidate_digests=other_candidate_digests,
             )
         ):
             blockers.append(_blocker("reviewer_could_not_inspect", lens, lens=lens))
@@ -3346,6 +3369,30 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         )
     except Exception:  # noqa: BLE001 -- a preview never raises at a manager
         owner_approval_required = True
+    # NF-2026-01061: the cross-candidate digests accept_review hands
+    # fold_quality_verdict, from the SAME store read over the same inputs: this
+    # candidate's key plus every usable selected receipt's candidate key, and
+    # the providers of those reports. The store read never raises ({} on
+    # failure, exactly as at accept).
+    preview_receipts = [
+        row["receipt"]
+        for row in select_accept_reviewer_set(
+            preview_reviewers, overrides.get("reviewer_request_ids")
+        )["rows"]
+        if row.get("usable") and isinstance(row.get("receipt"), Mapping)
+    ]
+    preview_other_digests = _store_other_candidate_report_digests(
+        self.repo,
+        current_candidates={
+            f"{task_id}:{request_id}",
+            *(_receipt_candidate_key(receipt) for receipt in preview_receipts),
+        },
+        providers=[
+            str(receipt["report"].get("provider") or "")
+            for receipt in preview_receipts
+            if isinstance(receipt.get("report"), Mapping)
+        ],
+    )
     fold = fold_accept_blockers(
         reviewers=preview_reviewers,
         reviewer_request_ids=overrides.get("reviewer_request_ids"),
@@ -3355,6 +3402,15 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         confirm_high_risk=bool(overrides.get("confirm_high_risk")),
         repository_requires_explicit_human_approval=owner_approval_required,
         queued_reviewer_actions=queued_reviewer_actions(self, request_id),
+        # NF-2026-01061: the same candidate binding accept_review hands
+        # fold_quality_verdict (``evidence.changed_path_hashes``), so the
+        # preview predicts reviewer_could_not_inspect exactly where it is raised.
+        candidate_changed_path_hashes=(
+            evidence.get("changed_path_hashes")
+            if isinstance(evidence.get("changed_path_hashes"), Mapping)
+            else None
+        ),
+        other_candidate_digests=preview_other_digests,
         **(
             {"finding_dispositions": preview_dispositions}
             if preview_dispositions
@@ -4906,6 +4962,8 @@ def accept_review(
                 confirm_high_risk=confirm_high_risk,
                 explicit_human_approval=owner_human_approval,
                 repository_requires_explicit_human_approval=owner_approval_required,
+                # NF-2026-01061: the binding fold_quality_verdict gets below.
+                candidate_changed_path_hashes=dict(stored_hashes) or None,
                 **(
                     {"finding_dispositions": sealed_finding_dispositions}
                     if sealed_finding_dispositions

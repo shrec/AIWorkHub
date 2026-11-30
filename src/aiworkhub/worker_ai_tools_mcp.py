@@ -8347,12 +8347,158 @@ def _normalize_dropping_unbound_overbuild(
             del positions[position]
 
 
+# NF-2026-01061: measured 2026-11-30, two correctness reviewers given their
+# packet inline submitted in three turns without one Source Graph call; both
+# reports were blind at the accept fold after the supplemental round was spent.
+# ``quality_review_submit`` refuses such a report while the reviewer can still
+# read.  The bound keeps the refusal from becoming a loop: once it is spent the
+# report seals as before and the fold's blind rules (unchanged) decide it.
+QUALITY_REVIEW_SUBMIT_MAX_INSPECTION_REFUSALS = 2
+_QUALITY_REVIEW_INSPECTION_REFUSALS: dict[tuple[str, str, str, str], int] = {}
+#: Changed paths named in one ``inspection_required`` refusal.
+QUALITY_REVIEW_INSPECTION_PATHS_SHOWN = 16
+
+
+def _inspected_file_rows(
+    packet: Mapping[str, Any], inspected_files: Any
+) -> tuple[list[dict[str, str]], str]:
+    """Canonical ``inspected_files`` rows for the receipt, or a refusal reason.
+
+    ``None`` or ``[]`` is no rows (the report is then judged exactly as before).
+    Otherwise every row must be ``{"path", "sha256"}`` naming a changed path of
+    this packet with its exact sealed hash
+    (:func:`reviewer_hub_inspection.packet_changed_path_hashes`) -- the rule
+    :func:`quality_evidence.inspected_hashes_match_candidate` applies at the
+    fold -- and the list is bounded by ``MAX_REVIEWER_INSPECTED_FILES``.
+    """
+
+    from . import quality_evidence, reviewer_hub_inspection
+
+    if inspected_files is None:
+        return [], ""
+    if not isinstance(inspected_files, list):
+        return [], "quality_review_inspected_files_not_a_list"
+    if len(inspected_files) > quality_evidence.MAX_REVIEWER_INSPECTED_FILES:
+        return [], "quality_review_inspected_files_too_many"
+    sealed = reviewer_hub_inspection.packet_changed_path_hashes(packet)
+    rows: dict[str, str] = {}
+    for index, row in enumerate(inspected_files):
+        if not isinstance(row, Mapping) or set(row) != {"path", "sha256"}:
+            return [], f"quality_review_inspected_files_{index}_shape_invalid"
+        path, digest = row.get("path"), row.get("sha256")
+        if not isinstance(path, str) or not isinstance(digest, str):
+            return [], f"quality_review_inspected_files_{index}_shape_invalid"
+        if path not in sealed:
+            return [], f"quality_review_inspected_files_{index}_not_a_changed_path"
+        if sealed[path] != digest:
+            return [], f"quality_review_inspected_files_{index}_sha256_mismatch"
+        rows[path] = digest
+    return [{"path": path, "sha256": rows[path]} for path in sorted(rows)], ""
+
+
+def _candidate_inspection_refusal(
+    ctx: WorkerToolContext,
+    tool: str,
+    *,
+    packet: Mapping[str, Any],
+    findings: list[Any],
+) -> dict[str, Any] | None:
+    """The ``inspection_required`` refusal for an uninspected report, or ``None``.
+
+    Refused only when ALL of these hold, so it never refuses a report the
+    reviewer had no way to make acceptable:
+
+    * the model is submitting, not the supervisor's stdout ingest (only the
+      model can act on the refusal);
+    * not every finding is ``disposition=process_limit`` (an honest
+      could-not-inspect report is always accepted);
+    * the packet names changed paths and the candidate overlay is servable to
+      this reviewer (:func:`_candidate_source_graph_binding`); an unservable
+      overlay is NF-2026-02308's measured blindness, decided at the fold;
+    * the reviewer's ledger verifies and records no successful candidate read
+      of a changed path --
+      :func:`reviewer_hub_inspection.request_changed_path_read_measured`, the
+      fold's own rule.  An unverifiable ledger is left to the durability
+      checks that follow, which refuse to seal on it.
+
+    Nothing is appended to the ledger: a recorded rejected intent would turn
+    the corrected empty report into ``quality_review_empty_after_rejected_intent``.
+    """
+
+    from . import quality_evidence, reviewer_hub_inspection
+
+    if ctx._supervisor_owned:
+        return None
+    if findings and all(
+        isinstance(finding, Mapping)
+        and finding.get("disposition")
+        == quality_evidence.FINDING_DISPOSITION_PROCESS_LIMIT
+        for finding in findings
+    ):
+        return None
+    changed_paths = sorted(reviewer_hub_inspection.packet_changed_path_hashes(packet))
+    if not changed_paths:
+        return None
+    try:
+        if _candidate_source_graph_binding(ctx) is None:
+            return None
+    except Exception:  # noqa: BLE001 -- an unservable overlay is measured at the fold
+        return None
+    measured = reviewer_hub_inspection.request_changed_path_read_measured(
+        audit_ledger_path=ctx.audit_ledger_path,
+        audit_hmac_key_path=ctx.audit_hmac_key_path,
+        task_id=ctx.task_id,
+        runner=ctx.runner,
+        topic=ctx.topic,
+        request_id=ctx.request_id,
+        changed_paths=changed_paths,
+    )
+    if measured is not False:
+        return None
+    key = _quality_review_attempt_key(ctx, tool)
+    with _QUALITY_REVIEW_ATTEMPT_LOCK:
+        refused = _QUALITY_REVIEW_INSPECTION_REFUSALS.get(key, 0)
+        if refused >= QUALITY_REVIEW_SUBMIT_MAX_INSPECTION_REFUSALS:
+            return None
+        _QUALITY_REVIEW_INSPECTION_REFUSALS[key] = refused + 1
+    shown = changed_paths[:QUALITY_REVIEW_INSPECTION_PATHS_SHOWN]
+    return {
+        "ok": False,
+        "tool": tool,
+        "status": "inspection_required",
+        "reason": "quality_review_inspection_required",
+        "retryable": True,
+        "terminal": False,
+        "sealed": False,
+        "changed_paths": shown,
+        "changed_path_count": len(changed_paths),
+        "inspection_refusals_remaining": (
+            QUALITY_REVIEW_SUBMIT_MAX_INSPECTION_REFUSALS - refused - 1
+        ),
+        "accepted_read_modes": sorted(CANDIDATE_READ_MODES),
+        "next_call": {
+            "tool": "aiworkhub_worker_source_graph_query",
+            "mode": "diff",
+            "target": shown[0],
+            "query": shown[0],
+        },
+        "instruction": (
+            "Nothing was sealed. The packet is not inspection evidence: read the "
+            "candidate first. Call aiworkhub_worker_source_graph_query with "
+            "mode='diff' (or 'body'/'file') and target set to one of "
+            "changed_paths exactly, then submit again. A report whose findings "
+            "are all disposition=process_limit is accepted without a read."
+        ),
+    }
+
+
 def quality_review_submit(
     ctx: WorkerToolContext,
     *,
     packet_sha256: str,
     lens: str,
     findings: list[quality_reviewer.QualityReviewFinding | str],
+    inspected_files: list[Any] | None = None,
 ) -> dict[str, Any]:
     """Submit findings for the exact coordinator-bound review packet.
 
@@ -8527,6 +8673,24 @@ def quality_review_submit(
                 raw_findings=list(findings),
             ),
         )
+    # NF-2026-01061: the report-level candidate binding the fold reads
+    # (quality_evidence.reviewer_report_unbound_to_candidate).  Rows must name a
+    # sealed changed path with its exact packet hash, so a contradicting list
+    # is refused here, while the reviewer can still correct it.
+    inspected_rows, inspected_reason = _inspected_file_rows(packet, inspected_files)
+    if inspected_reason:
+        return _charge_failed_submit_attempt(
+            ctx,
+            tool,
+            _record_rejected_finding_intent(
+                ctx,
+                tool,
+                inspected_reason,
+                packet_sha256=packet_sha256,
+                lens=lens,
+                raw_findings=list(findings),
+            ),
+        )
     receipt = {
         "schema_id": quality_reviewer.RECEIPT_SCHEMA_ID,
         "packet_sha256": packet_sha256,
@@ -8544,6 +8708,12 @@ def quality_review_submit(
             # report. The coordinator inserts the adapter/provider observed
             # in its own process registry during receipt verification.
             "provider": "",
+            # Absent unless supplied, so every other receipt is byte-identical.
+            **(
+                {quality_evidence.REVIEWER_INSPECTED_FILES_KEY: inspected_rows}
+                if inspected_rows
+                else {}
+            ),
         },
     }
     receipt_bytes = json.dumps(
@@ -8594,6 +8764,15 @@ def quality_review_submit(
                     raw_findings=[],
                 ),
             )
+
+    # NF-2026-01061: an inline packet is not inspection.  Before anything is
+    # sealed, this reviewer's own ledger must show a candidate read of a
+    # CHANGED path, measured by the fold's own rule.
+    inspection_refusal = _candidate_inspection_refusal(
+        ctx, tool, packet=packet, findings=normalized_findings
+    )
+    if inspection_refusal is not None:
+        return inspection_refusal
 
     def durable_ack(*, deduplicated: bool, retry_count: int) -> dict[str, Any]:
         ack = {
@@ -11316,6 +11495,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         packet_sha256: str,
         lens: str,
         findings: list[quality_reviewer.QualityReviewFinding],
+        inspected_files: list[dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Submit findings for the exact bound anti-anchored packet."""
         return quality_review_submit(
@@ -11323,6 +11503,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
             packet_sha256=packet_sha256,
             lens=lens,
             findings=findings,
+            inspected_files=inspected_files,
         )
 
     _quality_review_submit.__doc__ = quality_reviewer.QUALITY_REVIEW_SUBMIT_TOOL_DESCRIPTION

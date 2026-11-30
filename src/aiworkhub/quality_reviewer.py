@@ -269,6 +269,23 @@ PARALLEL_TOOL_CALLS_INSTRUCTION = (
     "lookups) together as parallel tool calls in ONE message, never one call "
     "per turn."
 )
+# NF-2026-01061: measured 2026-11-30, two reviewers handed the packet inline
+# submitted in three turns without one Source Graph call and both reports were
+# blind at the accept fold.  The inline transport alone carries this line;
+# ``worker_ai_tools_mcp.quality_review_submit`` enforces the read it asks for.
+INLINE_PACKET_INSPECTION_INSTRUCTION = (
+    "INSPECTION IS REQUIRED. The inline QUALITY_REVIEW_PACKET below is context, "
+    "not inspection evidence: having it in your prompt proves nothing was read. "
+    "When aiworkhub_worker_source_graph_query is available, make at least one "
+    "candidate read of a changed path BEFORE you submit -- mode 'diff', 'body' "
+    "or 'file' with target set to that exact path from candidate.changed_paths; "
+    "a submission with no such read is refused with status inspection_required "
+    "and nothing is sealed. Every finding and observation must be backed by "
+    "inspected_files rows [{\"path\": ..., \"sha256\": ...}] copied from "
+    "candidate.changed_paths for the files you actually read, passed as the "
+    "submit tool's inspected_files argument; a report with findings and no "
+    "matching inspected_files cannot clear its lens.\n"
+)
 # NF-2026-01093: the review surface of EVERY round is exactly what the worker
 # wrote -- its changed hunks -- never the files they sit in.  Measured:
 # correctness reviews took 13-20 minutes on small diffs and one timed out at
@@ -281,8 +298,12 @@ HUNK_REVIEW_SURFACE_INSTRUCTION = (
     "signature, return value, raised exception, persisted format or other "
     "contract; judge it from candidate.caller_context and the scoped audit, "
     "not by opening files. Do not read whole files and do not search the "
-    "repository. Open the workspace only for hunks the packet marks omitted "
-    "(diff_complete false), and only those line ranges."
+    "repository. Before you submit, make at least one candidate read of a "
+    "changed path (source_graph_query mode 'diff', 'body' or 'file' with "
+    "target set to that exact path) -- required even when every hunk is "
+    "complete (diff_complete true), because a packet in your prompt is not a "
+    "read. Beyond that one read, open the workspace only for hunks the packet "
+    "marks omitted (diff_complete false), and only those line ranges."
     " To read an omitted hunk, call source_graph_query with mode='file', "
     "target='<path>' and query='<start>-<end>' from the packet's hunk header; "
     "the result returns exactly those lines.\n"
@@ -1754,7 +1775,9 @@ def build_review_prompt(
         "authoritative evidence for this review -- its sha256 is the "
         "packet_sha256 above. Do not supply a path or identity to that tool.\n"
         if use_file_transport
-        else f"QUALITY_REVIEW_PACKET: {encoded}\n"
+        # NF-2026-01061: an inline packet reads as "already seen"; say plainly
+        # that it is not inspection, on its own line before the packet marker.
+        else f"{INLINE_PACKET_INSPECTION_INSTRUCTION}QUALITY_REVIEW_PACKET: {encoded}\n"
     )
     # Imported here, not at module scope: ``quality_review_ingest`` reads this
     # module's own ingress allowlist, so the dependency is deliberately one
@@ -1787,7 +1810,8 @@ def build_review_prompt(
         f"{SECURITY_LENS_CHECKLIST if lens == 'security' else ''}"
         "Judge the candidate from the deterministic packet below; the exact "
         "candidate workspace is there only for what the packet marks "
-        "incomplete, not to re-read what the packet already carries. "
+        "incomplete (plus the one changed-path read required before submit), "
+        "not to re-read what the packet already carries. "
         "You are intentionally not given the worker's rationale, self-verdict, or final answer. "
         "Do not write, edit, format, or delete repository files.\n"
         f"{amendment_instruction}"
