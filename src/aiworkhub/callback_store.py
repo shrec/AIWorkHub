@@ -21,8 +21,10 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1981,7 +1983,7 @@ def rebind_pending_callbacks(
     conn.execute("BEGIN IMMEDIATE")
     try:
         candidates = conn.execute(
-            "SELECT outbox_id, batch_id, task_id, transition, episode_id "
+            "SELECT outbox_id, batch_id, task_id, transition, episode_id, request_id "
             "FROM callback_outbox "
             "WHERE provider=? AND state='pending' AND origin_thread_id<>?",
             (provider, origin_thread_id),
@@ -2020,22 +2022,73 @@ def rebind_pending_callbacks(
                 "lease_expires_at='', updated_at=? WHERE batch_id=? AND state='pending'",
                 (now, batch_id),
             )
-        if rows:
-            conn.execute(
-                "UPDATE callback_outbox SET origin_thread_id=?, batch_id='', "
-                "lease_id='', lease_expires_at='', last_error='', updated_at=? "
-                "WHERE provider=? AND state='pending' AND origin_thread_id<>?",
-                (origin_thread_id, now, provider, origin_thread_id),
-            )
+        # NF-2026-01064: move one row at a time. A legacy database may still
+        # carry the table-level UNIQUE(task_id, transition, origin_thread_id,
+        # episode_id, request_id); one bulk UPDATE then aborted the whole
+        # rebind (and the dispatcher start behind it) as soon as a single
+        # candidate collided with a row the target route already holds.
+        moved = 0
+        for row in rows:
+            if _route_holds_live_twin(conn, provider, origin_thread_id, row):
+                _supersede_as_route_duplicate(conn, row, now)
+                continue
+            try:
+                cursor = conn.execute(
+                    "UPDATE callback_outbox SET origin_thread_id=?, batch_id='', "
+                    "lease_id='', lease_expires_at='', last_error='', updated_at=? "
+                    "WHERE outbox_id=? AND state='pending'",
+                    (origin_thread_id, now, row["outbox_id"]),
+                )
+            except sqlite3.IntegrityError:
+                # Only the legacy UNIQUE can refuse this move (e.g. a
+                # superseded twin already on the route): the statement alone
+                # is aborted, the transaction stays open.
+                _supersede_as_route_duplicate(conn, row, now)
+                continue
+            moved += max(int(cursor.rowcount or 0), 0)
         _supersede_route_duplicates(conn, provider, origin_thread_id, now)
         conn.commit()
-        return len(rows)
+        return moved
     except Exception:
         conn.rollback()
         raise
 
 
 ROUTE_DUPLICATE_REASON = "duplicate_of_live_callback_on_route"
+
+
+def _route_holds_live_twin(
+    conn: sqlite3.Connection, provider: str, origin_thread_id: str, row: sqlite3.Row,
+) -> bool:
+    """Does the target route already hold a live row with ``row``'s identity?
+
+    Identity is (task_id, transition, episode_id, request_id) -- the legacy
+    UNIQUE minus the origin being rewritten. A superseded twin is not live, so
+    on a fresh schema the candidate still moves; on a legacy schema the UNIQUE
+    refuses that move and the caller supersedes on IntegrityError instead.
+    """
+    return conn.execute(
+        "SELECT 1 FROM callback_outbox WHERE provider=? AND origin_thread_id=? "
+        "AND task_id=? AND transition=? AND episode_id=? AND request_id=? "
+        "AND state IN ('pending','inflight','delivered') AND outbox_id<>? LIMIT 1",
+        (
+            provider, origin_thread_id, row["task_id"], row["transition"],
+            row["episode_id"], row["request_id"], row["outbox_id"],
+        ),
+    ).fetchone() is not None
+
+
+def _supersede_as_route_duplicate(conn: sqlite3.Connection, row: sqlite3.Row, now: str) -> None:
+    """Supersede one pending row as a duplicate of a callback its route holds."""
+    conn.execute(
+        "UPDATE callback_outbox SET state='superseded', last_error=?, updated_at=? "
+        "WHERE outbox_id=? AND state='pending'",
+        (ROUTE_DUPLICATE_REASON, now, row["outbox_id"]),
+    )
+    append_event(
+        conn, row["task_id"], "callback_superseded", "",
+        {"transition": row["transition"], "reason": ROUTE_DUPLICATE_REASON},
+    )
 
 
 def _supersede_route_duplicates(
@@ -2060,15 +2113,7 @@ def _supersede_route_duplicates(
     ).fetchall()
     batches: set[str] = set()
     for row in dupes:
-        conn.execute(
-            "UPDATE callback_outbox SET state='superseded', last_error=?, updated_at=? "
-            "WHERE outbox_id=? AND state='pending'",
-            (ROUTE_DUPLICATE_REASON, now, row["outbox_id"]),
-        )
-        append_event(
-            conn, row["task_id"], "callback_superseded", "",
-            {"transition": row["transition"], "reason": ROUTE_DUPLICATE_REASON},
-        )
+        _supersede_as_route_duplicate(conn, row, now)
         if row["batch_id"]:
             batches.add(str(row["batch_id"]))
     _supersede_emptied_batches(conn, batches, now)
@@ -3354,6 +3399,81 @@ def callback_outbox_stats(conn: sqlite3.Connection) -> dict:
         "last_dead_letter_at": last_dead_letter["updated_at"] if last_dead_letter else "",
         "last_dead_letter_error": (last_dead_letter["last_error"] or "")[:300] if last_dead_letter else "",
         "batches": callback_batch_stats(conn),
+    }
+
+
+# NF-2026-01064: last callback reconcile (rebind/seed) failure per repo root,
+# written by core.dispatcher_ensure_started and read by core.dispatcher_health
+# so the two can never disagree. Bounded: one entry per repository this
+# process ensured; a clean reconcile clears it.
+_CALLBACK_RECONCILE_ERRORS: dict[str, str] = {}
+_CALLBACK_RECONCILE_ERRORS_LOCK = threading.Lock()
+_CALLBACK_RECONCILE_MESSAGE_MAX = 160
+_RECONCILE_ABSOLUTE_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|(?<![\w.])[\\/])[^'\"]*")
+
+
+def callback_reconcile_error_text(exc: BaseException) -> str:
+    """``<ExceptionType>:<short message>`` with absolute paths redacted."""
+    message = " ".join(str(exc).split())
+    message = _RECONCILE_ABSOLUTE_PATH_RE.sub("<path>", message)[:_CALLBACK_RECONCILE_MESSAGE_MAX]
+    return f"{type(exc).__name__}:{message}"
+
+
+def callback_reconcile_problem(reconcile_error: str) -> str:
+    return f"callback_reconcile_failed:{reconcile_error.split(':', 1)[0]}"
+
+
+def record_callback_reconcile_error(root: Path, reconcile_error: str) -> None:
+    with _CALLBACK_RECONCILE_ERRORS_LOCK:
+        if reconcile_error:
+            _CALLBACK_RECONCILE_ERRORS[str(root)] = reconcile_error
+        else:
+            _CALLBACK_RECONCILE_ERRORS.pop(str(root), None)
+
+
+def last_callback_reconcile_error(root: Path) -> str:
+    with _CALLBACK_RECONCILE_ERRORS_LOCK:
+        return _CALLBACK_RECONCILE_ERRORS.get(str(root), "")
+
+
+def reconcile_dispatcher_callbacks(
+    connect: Callable[[], sqlite3.Connection],
+    root: Path,
+    *,
+    provider: str,
+    origin_thread_id: str,
+) -> tuple[int, int, str]:
+    """Rebind and seed pending callbacks; return ``(rebound, seeded, reconcile_error)``.
+
+    A ``sqlite3.Error`` is reported as ``reconcile_error`` and recorded for
+    ``dispatcher_health`` instead of raised, so the caller still starts its
+    dispatcher (NF-2026-01064).
+    """
+    rebound = seeded = 0
+    reconcile_error = ""
+    try:
+        conn = connect()
+        try:
+            if origin_thread_id:
+                rebound = rebind_pending_callbacks(conn, provider=provider, origin_thread_id=origin_thread_id)
+            seeded = seed_missing_review_callbacks(
+                conn, provider=provider, origin_thread_id=origin_thread_id or None
+            )
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        reconcile_error = callback_reconcile_error_text(exc)
+    record_callback_reconcile_error(root, reconcile_error)
+    return rebound, seeded, reconcile_error
+
+
+def callback_reconcile_report(health: dict[str, Any], reconcile_error: str) -> dict[str, Any]:
+    """Ensure-result fields naming a failed reconcile; empty when it succeeded."""
+    if not reconcile_error:
+        return {}
+    return {
+        "reconcile_error": reconcile_error,
+        "problems": [*(health.get("problems") or []), callback_reconcile_problem(reconcile_error)],
     }
 
 

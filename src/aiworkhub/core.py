@@ -12326,8 +12326,6 @@ def dispatcher_ensure_started() -> dict[str, Any]:
             candidate_thread = str(route.get("thread_id") or route.get("session_id") or "").strip()
             if _valid_origin_thread_id(candidate_thread):
                 route_origin_thread_id = candidate_thread
-    rebound_count = 0
-    seeded_review_callback_count = 0
     # Reconcile the durable review queue on every idempotent ensure, even
     # when the currently-observed manager route is temporarily unavailable.
     # Normal transitions enqueue immediately, but a child/reload race can
@@ -12336,21 +12334,11 @@ def dispatcher_ensure_started() -> dict[str, Any]:
     # seed_missing_review_callbacks() can safely reuse.  Waiting for a fresh
     # route here was the reason those rows only woke the manager after a
     # later Reload Window.
-    conn = _canonical_connect()
-    try:
-        if route_origin_thread_id:
-            rebound_count = callback_store.rebind_pending_callbacks(
-                conn,
-                provider=provider,
-                origin_thread_id=route_origin_thread_id,
-            )
-        seeded_review_callback_count = callback_store.seed_missing_review_callbacks(
-            conn,
-            provider=provider,
-            origin_thread_id=route_origin_thread_id or None,
-        )
-    finally:
-        conn.close()
+    # NF-2026-01064: a reconcile failure (e.g. a legacy UNIQUE collision) never keeps the
+    # dispatcher down; it is reported and recorded per repo for dispatcher_health.
+    rebound_count, seeded_review_callback_count, reconcile_error = callback_store.reconcile_dispatcher_callbacks(
+        _canonical_connect, root, provider=provider, origin_thread_id=route_origin_thread_id
+    )
     dispatcher = bridge.ensure_dispatcher(
         root,
         provider,
@@ -12360,6 +12348,7 @@ def dispatcher_ensure_started() -> dict[str, Any]:
     )
     health = dispatcher.health()
     running = bool(health.get("dispatcher_running"))
+    reconcile_report = callback_store.callback_reconcile_report(health, reconcile_error)
     return {
         **health,
         "ok": running,
@@ -12371,6 +12360,7 @@ def dispatcher_ensure_started() -> dict[str, Any]:
         "manager_route": claude_identity or {},
         "rebound_callback_count": rebound_count,
         "seeded_review_callback_count": seeded_review_callback_count,
+        **reconcile_report,
     }
 
 
@@ -12519,6 +12509,12 @@ def dispatcher_health() -> dict[str, Any]:
     registered = bool(health.get("registered"))
     dispatcher_repo_id = str(health.get("repo_id") or "")
     problems: list[str] = []
+    # NF-2026-01064: the same record dispatcher_ensure_started wrote, so
+    # ensure and health can never disagree about a failed reconcile.
+    reconcile_error = (
+        callback_store.last_callback_reconcile_error(root)
+        if dispatch_expected and not manager_inbox else ""
+    )
     if dispatch_expected and not manager_inbox:
         if not registered:
             problems.append("dispatcher_unregistered")
@@ -12533,6 +12529,8 @@ def dispatcher_health() -> dict[str, Any]:
         start_error = str(health.get("last_start_error") or "")
         if start_error:
             problems.append(f"start_error:{start_error}")
+        if reconcile_error:
+            problems.append(callback_store.callback_reconcile_problem(reconcile_error))
     backlog: dict[str, Any] = {}
     if manager_inbox:
         # NF-2026-01962: polling (callback_wait) is a supported delivery mode.
@@ -12580,6 +12578,7 @@ def dispatcher_health() -> dict[str, Any]:
         "dispatcher_repo_id": dispatcher_repo_id,
         "selected_provider": target["selected_provider"],
         "dispatch_expected": dispatch_expected,
+        **({"reconcile_error": reconcile_error} if reconcile_error else {}),
         "recoverable": bool(problems),
         "problems": problems,
         "manager_context": _passive_codex_manager_context(root, target),
