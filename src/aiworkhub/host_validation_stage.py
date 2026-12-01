@@ -603,7 +603,7 @@ def validation_command(
     holding that command's fresh pytest basetemp, and the lane's
     ``sanitized_env("validation")``.
     """
-    from . import runtime_temp, worker_workspace as ww
+    from . import platform_io, runtime_temp, worker_workspace as ww
 
     tree = Path(workspace.path)
     tokens, _interpreter = ww._normalize_validation_interpreter_argv(workspace, list(argv))
@@ -648,6 +648,17 @@ def validation_command(
     env["PYTHONSAFEPATH"] = "1"
     for key in ("TEMP", "TMP", "TMPDIR"):
         env[key] = str(row_temp)
+    # NF-2026-01084: an AppContainer child needs LOCALAPPDATA (win_error 203
+    # otherwise); give it stage-owned dirs under the command HOME, never the
+    # host user's real profile.
+    if platform_io.is_windows():
+        for key, parts in (
+            ("LOCALAPPDATA", ("AppData", "Local")),
+            ("APPDATA", ("AppData", "Roaming")),
+        ):
+            directory = Path(home).joinpath(*parts)
+            directory.mkdir(parents=True, exist_ok=True)
+            env[key] = str(directory)
     return tokens, env
 
 
