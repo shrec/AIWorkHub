@@ -58,7 +58,11 @@ def test_width_is_cores_minus_headroom_capped_by_files(
     tests = _files(files)
     assert neighbours.neighbour_width(tests) == width
     command = neighbours.neighbour_command(tests)
-    assert command == f"python -m pytest -n {width} -rfE " + " ".join(tests) + " -q"
+    assert command == (
+        f"python -m pytest -n {width} -rfE --rootdir=. --config-file=pyproject.toml "
+        + " ".join(tests)
+        + " -q"
+    )
     assert command.count(" -n ") == 1
 
 
@@ -79,7 +83,10 @@ def test_cores_are_sampled_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None
 def test_serial_keeps_n_zero_and_no_second_width(monkeypatch: pytest.MonkeyPatch) -> None:
     _cores(monkeypatch, 16)
     command = neighbours.neighbour_command(list(_TESTS), serial=True)
-    assert command == "python -m pytest -n 0 -rfE tests/test_b.py tests/test_a.py -q"
+    assert command == (
+        "python -m pytest -n 0 -rfE --rootdir=. --config-file=pyproject.toml"
+        " tests/test_b.py tests/test_a.py -q"
+    )
     assert command.count("-n ") == 1
 
 
@@ -150,13 +157,19 @@ def test_green_finalization_records_neighbour_evidence_in_the_snapshot(
     tmp_path: Path, select: _Select
 ) -> None:
     fake = _Snapshot(tmp_path, declared=_GREEN, neighbour=_GREEN)
+    # NF-2026-01001: the pin names the snapshot tree's own config file.
+    fake.snapshot.path.mkdir()
+    (fake.snapshot.path / "pyproject.toml").write_text("", encoding="utf-8")
     rows, record = fake.call()
     assert rows[0]["command"] == _DECLARED
     assert record["validations_all_passed"] is True
     evidence = record["neighbour_tests"]
     assert evidence["passed"] is True
     assert evidence["selected"] == list(_TESTS)
-    assert evidence["command"] == "python -m pytest -n 2 -rfE tests/test_b.py tests/test_a.py -q"
+    assert evidence["command"] == (
+        "python -m pytest -n 2 -rfE --rootdir=. --config-file=pyproject.toml"
+        " tests/test_b.py tests/test_a.py -q"
+    )
     assert isinstance(evidence["duration_seconds"], float)
     assert "neighbour_flaky_rerun" not in evidence
     # Selected against the canonical repo, run once in the same snapshot, same runner.

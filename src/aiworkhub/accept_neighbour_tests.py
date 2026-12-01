@@ -161,6 +161,22 @@ _OUTPUT_TAIL_CHARS = 3000
 # with nothing a command line would need to quote. ``{}`` and ``~`` stay literal
 # inside a token (no brace list, not word-initial), so ids like ``t[HEAD~1]`` rerun.
 _NODE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py(?:::[A-Za-z0-9_.:\[\]/,+={}~-]+)?")
+# NF-2026-01001: a neighbour run executes in an isolated tree nested under the
+# owner's checkout (.aiworkhub/runtime/worktrees/...). Without an explicit config
+# pytest walks up from the tree and may adopt the ENCLOSING checkout's pyproject,
+# rootdir and conftest. Both pins are relative to the run's cwd -- the tree -- so
+# the candidate, rerun and base commands stay byte-identical (digest reuse unchanged).
+NEIGHBOUR_CONFIG_ARGS = "--rootdir=. --config-file=pyproject.toml"
+# pytest's own config lookup order; the first one present in the tree is pinned.
+_PYTEST_CONFIG_FILES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
+# A refusal naming one of these, or a rootdir/configfile outside the tree, is an
+# environment suspect: still blocking (unknown never excuses), but not blamed on
+# the candidate without saying so.
+ENVIRONMENT_MARKERS = ("forbidden_component",)
+_PYTEST_CONFIG_PATH = re.compile(r"\b(rootdir|configfile|inifile):[ \t]*([^,\r\n]+)")
+# A node id a refusal may report: a ``.py`` file, optionally ``::<name>`` with any
+# non-space characters (``_NODE_ID`` is the narrower argv-safe rerun form).
+_REPORTED_NODE = re.compile(r"(?:[A-Za-z]:)?[^\s:]+\.py(?:::\S+)?")
 # A neighbour run is its own one-command contract: the card's evidence roles and
 # its toolchain receipt are bound to the card's own validation list.
 _CARD_ONLY_KEYS = ("validation_roles", "work_kind", RECEIPT_CARD_KEY)
@@ -1159,15 +1175,40 @@ def neighbour_width(tests: Sequence[str]) -> int:
     return max(1, min(len(files), cores - headroom, bounded_xdist_workers()))
 
 
-def neighbour_command(tests: Sequence[str], *, serial: bool = False) -> str:
+def _neighbour_config_args(tree: str | os.PathLike[str] | None) -> str:
+    """The rootdir/config pin for a run in ``tree`` (NF-2026-01001).
+
+    ``None`` keeps ``NEIGHBOUR_CONFIG_ARGS``. Otherwise the first config file
+    present in ``tree`` in pytest's own lookup order is pinned, relative to the
+    tree; a tree with none pins only ``--rootdir=.``, never a missing file.
+    """
+    if tree is None:
+        return NEIGHBOUR_CONFIG_ARGS
+    root = Path(tree)
+    for name in _PYTEST_CONFIG_FILES:
+        if (root / name).is_file():
+            return f"--rootdir=. --config-file={name}"
+    return "--rootdir=."
+
+
+def neighbour_command(
+    tests: Sequence[str], *, serial: bool = False, tree: str | os.PathLike[str] | None = None
+) -> str:
     """One ``python -m pytest`` over ``tests`` with an explicit ``-n`` width.
 
     The width is always stated, so the repository's ``-n auto`` addopts never
     decides it; ``serial`` is ``-n 0``. ``-rfE`` keeps the FAILED/ERROR summary
     lines even when a consumer ``addopts`` sets a narrower ``-r`` (NF-2026-02435).
+    The config pin (:func:`_neighbour_config_args`) ties rootdir and config to
+    ``tree``, the tree the command runs in, never an enclosing checkout's
+    (NF-2026-01001); candidate, rerun and base pass the same ``tree``.
     """
     width = 0 if serial else neighbour_width(tests)
-    return f"python -m pytest -n {width} -rfE " + " ".join(tests) + " -q"
+    return (
+        f"python -m pytest -n {width} -rfE {_neighbour_config_args(tree)} "
+        + " ".join(tests)
+        + " -q"
+    )
 
 
 def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]:
@@ -1317,6 +1358,86 @@ def _output_tail(rows: Sequence[Mapping[str, Any]]) -> str:
     return ""
 
 
+# Lexically absolute: POSIX ``/x``, Windows ``C:\x`` / ``C:/x``, or a UNC ``\\x``.
+_ABSOLUTE_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
+
+
+def _tree_root(workspace: Any) -> str | None:
+    """The tree a neighbour run executes in, or ``None`` when ``workspace`` names none."""
+    path = getattr(workspace, "path", None)
+    return os.fspath(path) if isinstance(path, (str, os.PathLike)) and str(path) else None
+
+
+def _outside_tree(value: str, tree: str | None) -> bool:
+    """Whether pytest's reported ``value`` path is absolute and not within ``tree``.
+
+    Lexical and case-folded on both separators; an unknown tree judges nothing.
+    """
+    raw = value.strip().strip("'\"")
+    if not tree or not _ABSOLUTE_PATH.match(raw):
+        return False
+
+    def key(text: str) -> str:
+        return text.replace("\\", "/").rstrip("/").casefold()
+
+    path, root = key(raw), key(tree)
+    return path != root and not path.startswith(root + "/")
+
+
+def _environment_cause(text: str, tree: str | None) -> str:
+    """The first environment cause ``text`` names, or ``""``."""
+    for marker in ENVIRONMENT_MARKERS:
+        if marker in text:
+            return marker
+    for match in _PYTEST_CONFIG_PATH.finditer(text):
+        if _outside_tree(match.group(2), tree):
+            return f"{match.group(1)}_outside_tree:{match.group(2).strip()}"
+    return ""
+
+
+def _environment_suspects(
+    rows: Sequence[Mapping[str, Any]], tree: str | None
+) -> tuple[set[str], str, str, str]:
+    """``(nodes, cause, output tail, scope)`` of the red rows naming an environment cause.
+
+    NF-2026-01001: a node is suspect when its own summary line names a cause; when
+    no node line does, every red node of that row is. ``cause`` and the tail are
+    the first such row's; ``("", "")`` means no red row named one. ``scope`` is
+    ``"node"`` when node lines named the cause, ``"row"`` when any row fell back
+    to all of its red nodes, ``""`` when nothing is suspect.
+    """
+    nodes: set[str] = set()
+    cause = tail = scope = ""
+    for row in rows:
+        if row.get("returncode") == 0 and not row.get("timed_out"):
+            continue
+        texts = [
+            _strip_ansi(text)
+            for text in (row.get("stdout_tail"), row.get("stderr_tail"))
+            if isinstance(text, str) and text
+        ]
+        lines = list(_digest_entries(row)[0])
+        for text in texts:
+            lines += [
+                (match.group(1), text[match.start() :].split("\n", 1)[0])
+                for match in _PYTEST_FAILURE.finditer(text)
+            ]
+        whole = "\n".join([*texts, *(line for _node, line in lines)])
+        row_cause = _environment_cause(whole, tree)
+        if not row_cause:
+            continue
+        named = {node for node, line in lines if _environment_cause(line, tree)}
+        if named:
+            nodes |= named
+            scope = scope or "node"
+        else:
+            nodes |= {node for node, _line in lines}
+            scope = "row"
+        if not cause:
+            cause, tail = row_cause, whole[-_OUTPUT_TAIL_CHARS:]
+    return nodes, cause, tail, scope
+
+
 def _fit_detail(detail: dict[str, Any]) -> str:
     """``detail`` as JSON within ``NEIGHBOUR_FAILURE_DETAIL_CHARS``, trimming the
     output tail first and then the test list, never the JSON structure."""
@@ -1342,8 +1463,18 @@ def _fit_detail(detail: dict[str, Any]) -> str:
         text = json.dumps(detail)
     # Long node ids in ``failed`` or a JSON-escaped (non-ASCII) base_red_refused /
     # first_failure can still overflow: keep the first failure name, halve the texts.
-    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and len(detail["failed"]) > 1:
-        detail["failed"] = detail["failed"][:-1]
+    def _trimmable() -> bool:
+        return len(detail["failed"]) > 1 or len(detail.get("environment_suspect_nodes") or ()) > 1
+
+    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and _trimmable():
+        if len(detail["failed"]) > 1:
+            detail["failed"] = detail["failed"][:-1]
+        # NF-2026-01001: the omitted count follows the trimmed list; the suspect list
+        # is trimmed on its own, never emptied, so environment_suspect keeps a node.
+        if "failed_count" in detail:
+            detail["failed_omitted"] = max(0, detail["failed_count"] - len(detail["failed"]))
+        if len(detail.get("environment_suspect_nodes") or ()) > 1:
+            detail["environment_suspect_nodes"] = detail["environment_suspect_nodes"][:-1]
         text = json.dumps(detail)
     for key in ("base_red_refused", "first_failure"):
         value = detail.get(key)
@@ -1361,15 +1492,43 @@ def _refusal(
     error: str,
     default_failed: Sequence[str] = (),
     base_red_refused: str = "",
+    *,
+    tree: str | None = None,
 ) -> WorkspaceError:
-    failed, first_line = _failed_tests(rows)
+    """The ``neighbour_tests_failed:`` refusal naming every red node it can.
+
+    NF-2026-01001: ``failed`` holds only real pytest node ids, at most
+    ``MAX_REPORTED_FAILURES``; ``failed_count`` is the run's red count and
+    ``failed_omitted`` how many of those ``failed`` does not list. A red row whose
+    output names an environment cause (``ENVIRONMENT_MARKERS``, or a pytest
+    rootdir/configfile outside ``tree``) adds ``environment_suspect`` with the
+    cause, its nodes and the output tail -- the refusal still stands.
+    """
+    parsed, first_line = _failed_tests(rows, MAX_RERUN_NODES + 1)
+    real = [node for node in parsed if _REPORTED_NODE.fullmatch(node)]
+    failed = real[:MAX_REPORTED_FAILURES] or [
+        node for node in default_failed if _REPORTED_NODE.fullmatch(node)
+    ][:MAX_REPORTED_FAILURES]
+    failed_count = max(len(parsed) or len(default_failed), _red_totals(rows) or 0)
     fallback = "neighbour_validation_failed" if rows else "neighbour_validation_returned_no_rows"
     detail: dict[str, Any] = {
         "tests": list(tests),
-        "failed": failed or list(default_failed)[:MAX_REPORTED_FAILURES],
+        "failed": failed,
+        "failed_count": failed_count,
+        "failed_omitted": max(0, failed_count - len(failed)),
         "first_failure": (first_line or error or fallback)[:_FIRST_FAILURE_CHARS],
     }
-    if not failed:
+    suspects, cause, suspect_tail, scope = _environment_suspects(rows, tree)
+    if cause:
+        detail["environment_suspect"] = True
+        detail["environment_cause"] = cause[:_FIRST_FAILURE_CHARS]
+        # Not intersected with the capped ``failed``: a suspect beyond it still shows.
+        detail["environment_suspect_nodes"] = sorted(
+            node for node in suspects if _REPORTED_NODE.fullmatch(node)
+        )[:MAX_REPORTED_FAILURES]
+        detail["environment_suspect_scope"] = scope
+        detail["output_tail"] = suspect_tail
+    elif not real:
         tail = _output_tail(rows)
         if tail:
             detail["output_tail"] = tail
@@ -1456,7 +1615,9 @@ def run_neighbour_tests(
     evidence = selection.evidence()
     if not selection.tests:
         return evidence
-    command = neighbour_command(selection.tests)
+    # NF-2026-01001: candidate, rerun and base all pin the candidate tree's config.
+    tree = _tree_root(workspace)
+    command = neighbour_command(selection.tests, tree=tree)
     evidence["command"] = command
     started = clock()
     rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
@@ -1473,8 +1634,8 @@ def run_neighbour_tests(
         return evidence
     nodes = _rerun_nodes(selection, rows, rerunnable and _red(rows))
     if not nodes:
-        raise _refusal(selection.tests, rows, error)
-    rerun_command = neighbour_command(nodes, serial=True)
+        raise _refusal(selection.tests, rows, error, tree=tree)
+    rerun_command = neighbour_command(nodes, serial=True, tree=tree)
     started = clock()
     rerun_rows, rerun_error, rerun_verdict = _attempt(
         run, workspace, card, rerun_command, route_metadata
@@ -1497,7 +1658,7 @@ def run_neighbour_tests(
     if not base_red:
         raise _refusal(
             selection.tests, rerun_rows, rerun_error, default_failed=nodes,
-            base_red_refused=refused,
+            base_red_refused=refused, tree=_tree_root(workspace),
         )
     evidence["neighbour_rerun"] = rerun
     evidence["base_red"] = base_red
@@ -1558,7 +1719,8 @@ def _base_red(
     ``(None, reason)``, and the reason names which of those it was so the
     refusal states its cause instead of swallowing it.
     """
-    command = neighbour_command(nodes, serial=True)
+    # The candidate tree's pin, so the base command is byte-identical to the rerun's.
+    command = neighbour_command(nodes, serial=True, tree=_tree_root(workspace))
     try:
         with base_workspace(workspace, card) as base:
             # Timed once the base exists: an unbuildable base reads no clock.
@@ -1701,7 +1863,8 @@ def run_finalization_neighbours(
         refused = selection.evidence()
         reason = f"{VALIDATION_RELAY_MISSING}:{missing}"
         refused.update(
-            command=neighbour_command(selection.tests), duration_seconds=0.0,
+            command=neighbour_command(selection.tests, tree=_tree_root(workspace)),
+            duration_seconds=0.0,
             passed=False, error=reason, failed=[], first_failure=reason,
             failure_kind=FAILURE_KIND_UNRUNNABLE, cause=VALIDATION_RELAY_MISSING,
             exit_code=None, output_tail="",
@@ -1731,7 +1894,7 @@ def run_finalization_neighbours(
         )
     except Exception as exc:  # recorded, never raised here: the caller routes it
         failed = selection.evidence()
-        failed["command"] = neighbour_command(selection.tests)
+        failed["command"] = neighbour_command(selection.tests, tree=_tree_root(workspace))
         failed["duration_seconds"] = round(max(0.0, clock() - started), 3)
         failed["passed"] = False
         failed["error"] = (str(exc) or type(exc).__name__)[:NEIGHBOUR_FAILURE_DETAIL_CHARS]

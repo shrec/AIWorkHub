@@ -87,7 +87,8 @@ def test_unrunnable_record_keeps_output_tail_exit_code_and_command(tmp_path: Pat
     assert record["passed"] is False
     assert record["failure_kind"] == neighbours.FAILURE_KIND_UNRUNNABLE
     assert record["exit_code"] == 4
-    assert record["command"] == neighbours.neighbour_command(_TESTS)
+    # NF-2026-01001: the command pins the snapshot tree's own config.
+    assert record["command"] == neighbours.neighbour_command(_TESTS, tree=tmp_path / "snap")
     tail = record["output_tail"]
     assert tail.endswith(_CAUSE)
     assert _HEAD not in tail
@@ -95,7 +96,7 @@ def test_unrunnable_record_keeps_output_tail_exit_code_and_command(tmp_path: Pat
 
     detail = _refusal_detail(record)
     assert detail["exit_code"] == 4
-    assert detail["command"] == neighbours.neighbour_command(_TESTS)
+    assert detail["command"] == record["command"]
     assert detail["output_tail"].endswith(_CAUSE)
     assert detail["failure_kind"] == neighbours.FAILURE_KIND_UNRUNNABLE
 
@@ -130,7 +131,7 @@ def test_candidate_without_relay_module_is_refused_by_name(tmp_path: Path) -> No
     assert record["error"] == (
         "validation_relay_missing_in_candidate:src/aiworkhub/windows_private_session.py"
     )
-    assert record["command"] == neighbours.neighbour_command(_TESTS)
+    assert record["command"] == neighbours.neighbour_command(_TESTS, tree=tmp_path / "snap")
     detail = _refusal_detail(record)
     assert detail["cause"] == "validation_relay_missing_in_candidate"
     assert "validation_relay_missing_in_candidate" in detail["first_failure"]

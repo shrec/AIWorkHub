@@ -324,7 +324,11 @@ _SELECTION = neighbours.NeighbourSelection(
     production_paths=(ENGINE,), related_count=2,
 )
 # NF-2026-02069: the width is explicit; 16 cores leave 12, so two files run -n 2.
-_COMMAND = "python -m pytest -n 2 -rfE tests/test_b.py tests/test_a.py -q"
+# NF-2026-01001: rootdir and config are pinned to the tree the command runs in.
+_COMMAND = (
+    "python -m pytest -n 2 -rfE --rootdir=. --config-file=pyproject.toml "
+    "tests/test_b.py tests/test_a.py -q"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -402,6 +406,9 @@ def test_failing_neighbour_refuses_naming_the_failed_test() -> None:
     assert detail == {
         "tests": ["tests/test_b.py", "tests/test_a.py"],
         "failed": ["tests/test_a.py::test_contract", "tests/test_b.py"],
+        # NF-2026-01001: the count of red nodes and how many were not listed.
+        "failed_count": 2,
+        "failed_omitted": 0,
         "first_failure": "FAILED tests/test_a.py::test_contract - AssertionError: drift",
         # NF-2026-02101: the still-red nodes were tried on canonical HEAD; a
         # workspace without a repository HEAD cannot excuse them, and says so.
