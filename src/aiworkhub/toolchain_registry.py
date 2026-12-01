@@ -294,6 +294,27 @@ def toolchain_for_launch(executable: str) -> Toolchain | None:
     return None
 
 
+# NF-2026-01090: the POSIX PATH the validation lane runs commands with
+# (``worker_workspace.sanitized_env``). A bare system tool is resolved on THIS
+# path first, so the executable that is resolved is the one the lane would find.
+VALIDATION_POSIX_PATH = "/usr/local/bin:/usr/bin:/bin"
+# Names resolved on the ambient PATH first (version-manager installs such as nvm).
+AMBIENT_FIRST_EXECUTABLES = frozenset({"node", "npm", "npx"})
+
+
+def _discover_unregistered_executable(name: str) -> str | None:
+    """Where a bare approved system tool (no registered toolchain) lives.
+
+    POSIX: the validation lane's PATH first, the ambient ``PATH`` only when it
+    is not found there, so ``cmake`` is ``/usr/bin/cmake`` even when the hub's
+    PATH lists ``~/.local/bin`` first. Node-family names and Windows keep the
+    ambient-first lookup.
+    """
+    if platform_io.is_windows() or name in AMBIENT_FIRST_EXECUTABLES:
+        return shutil.which(name)
+    return shutil.which(name, path=VALIDATION_POSIX_PATH) or shutil.which(name)
+
+
 def _resolve_trusted_system_validation_executable(
     name: str, repo: Path | None = None
 ) -> Path:
@@ -302,7 +323,7 @@ def _resolve_trusted_system_validation_executable(
     if toolchain is None and name not in SYSTEM_VALIDATION_EXECUTABLES:
         raise _refusal(f"validation_executable_not_approved:{name}")
     if toolchain is None:
-        discovered = shutil.which(name)
+        discovered = _discover_unregistered_executable(name)
     else:
         search = os.pathsep.join([*toolchain.path_prepend, os.environ.get("PATH", "")])
         discovered = shutil.which(name, path=search)

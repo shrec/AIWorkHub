@@ -985,7 +985,14 @@ def test_the_stage_wires_its_scratch_into_each_tree_runner_and_removes_it(tmp_pa
     from aiworkhub import workspace_prepare
 
     seen: list = []
-    monkeypatch.setattr(hvs, "host_runner", lambda _tree, root: seen.append(root) or _Runner())
+    runners: list = []  # NF-2026-01090: the stage binds the stage dir's logs onto each runner
+
+    def fake_host_runner(tree, root):
+        seen.append(root)
+        runners.append(hvs.HostRunner(tree, root))
+        return runners[-1]
+
+    monkeypatch.setattr(hvs, "host_runner", fake_host_runner)
     tree = SimpleNamespace(repo=tmp_path, path=tmp_path / "cand", home=tmp_path / "home")
     rec = {"workspace_prepare": {"status": "not_configured"}}  # NF-2026-02410
     monkeypatch.setattr(ww, "create_combined_validation_workspace", lambda *_a, **_kw: (tree, rec))
@@ -997,6 +1004,7 @@ def test_the_stage_wires_its_scratch_into_each_tree_runner_and_removes_it(tmp_pa
     )
     ops.build_candidate()
     assert seen == [scratch]
+    assert [bound.log_dir for bound in runners] == [directory / hvs.LOG_DIR]
 
     candidate_root, _cand, _bases, runner, fake_ops, db = _setup(tmp_path)
     leftover = scratch / "home" / "left.txt"

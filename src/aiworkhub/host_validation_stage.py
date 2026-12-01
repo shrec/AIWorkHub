@@ -85,6 +85,9 @@ MARKER_WRITE_GRACE_SECONDS = 60.0
 RESULT_FILE = "result.json"
 TREE_FILE = "tree.json"
 RUNNING_FILE = "running.lock"
+# NF-2026-01090: per-command bounded stdout/stderr, ``<stage dir>/logs/<n>.stdout|.stderr``.
+LOG_DIR = "logs"
+MAX_LOG_SLOTS = 4096
 # OS advisory lock serializing every judge-and-remove of RUNNING_FILE.
 MARKER_LOCK_FILE = "running.guard"
 # Guard only: no per-command scratch lives in the candidate tree any more.
@@ -502,22 +505,66 @@ def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _env_path(env: Mapping[str, str] | None) -> str | None:
+    """The PATH value a command ran with (case-insensitive key; ambient when ``env`` is None)."""
+    source: Mapping[str, str] = os.environ if env is None else env
+    for key, value in source.items():
+        if key.upper() == "PATH":
+            return str(value)
+    return None
+
+
+def _persist_logs(log_dir: Path, stdout: str, stderr: str) -> dict[str, str]:
+    """Write one command's bounded output to the first unused ``<n>.stdout`` / ``<n>.stderr``.
+
+    NF-2026-01090: the exclusive create of ``<n>.stdout`` is the atomic claim,
+    so concurrent sweep shards never share a slot. A failure here never
+    changes the row's verdict; it is returned as ``log_error``.
+    """
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        for index in range(MAX_LOG_SLOTS):
+            out_path = log_dir / f"{index}.stdout"
+            try:
+                with open(out_path, "xb") as handle:
+                    handle.write(stdout.encode("utf-8"))
+            except FileExistsError:
+                continue
+            err_path = log_dir / f"{index}.stderr"
+            with open(err_path, "wb") as handle:
+                handle.write(stderr.encode("utf-8"))
+            return {"stdout_log": str(out_path), "stderr_log": str(err_path)}
+        return {"log_error": "host_stage_log_slots_exhausted"}
+    except OSError as exc:
+        return {"log_error": f"{type(exc).__name__}:{exc}"[:200]}
+
+
 def run_argv(
     argv: Sequence[str],
     cwd: Path,
     *,
     env: Mapping[str, str] | None = None,
     timeout_seconds: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    log_dir: Path | None = None,
 ) -> Row:
     """Run one argv headless in its own process group; output kept as bounded tails.
 
     The process is owned by a ``with`` block and its whole tree is terminated
-    on timeout or interruption; ``env`` is the lane-built environment.
+    on timeout or interruption; ``env`` is the lane-built environment. With
+    ``log_dir`` the bounded stdout/stderr are also persisted there (outside
+    the candidate tree) and the row carries the paths; the row always names
+    the ``executable`` (``argv[0]``) and the ``env_path`` it ran with.
     """
     from . import platform_io
 
     started = time.monotonic()
-    row: Row = {"argv": list(argv), "cwd": str(cwd), "timeout_seconds": timeout_seconds}
+    row: Row = {
+        "argv": list(argv),
+        "cwd": str(cwd),
+        "timeout_seconds": timeout_seconds,
+        "executable": str(argv[0]) if argv else "",
+        "env_path": _env_path(env),
+    }
     with tempfile.TemporaryDirectory(prefix="aiwh-host-stage-") as scratch:
         out_path, err_path = Path(scratch) / "stdout", Path(scratch) / "stderr"
         timed_out = False
@@ -560,6 +607,8 @@ def run_argv(
         failed_tests=failed_tests,
         duration_seconds=round(time.monotonic() - started, 3),
     )
+    if log_dir is not None:
+        row.update(_persist_logs(log_dir, stdout_tail, stderr_tail))
     return row
 
 
@@ -662,15 +711,22 @@ def validation_command(
     return tokens, env
 
 
-def host_runner(workspace: Any, scratch_root: Path) -> Runner:
+class HostRunner:
     """The runner of one tree: lane-built argv/env, then :func:`run_argv`.
 
-    ``scratch_root`` is the stage's own scratch, outside the candidate tree.
+    ``log_dir`` (the stage dir's ``logs``) is bound by the stage after
+    construction, so :func:`host_runner` keeps its ``(workspace, scratch_root)``
+    call shape; while it is ``None`` no per-command log is persisted.
     """
 
-    def run(argv: Sequence[str], cwd: Path) -> Row:
+    def __init__(self, workspace: Any, scratch_root: Path) -> None:
+        self.workspace = workspace
+        self.scratch_root = scratch_root
+        self.log_dir: Path | None = None
+
+    def __call__(self, argv: Sequence[str], cwd: Path) -> Row:
         try:
-            built, env = validation_command(workspace, argv, scratch_root)
+            built, env = validation_command(self.workspace, argv, self.scratch_root)
         except Exception as exc:  # noqa: BLE001 -- a failed row naming the cause, never a pass
             return {
                 "argv": list(argv),
@@ -678,11 +734,14 @@ def host_runner(workspace: Any, scratch_root: Path) -> Runner:
                 "timed_out": False,
                 "argv_error": f"{type(exc).__name__}:{exc}"[:300],
             }
-        row = run_argv(built, cwd, env=env)
+        row = run_argv(built, cwd, env=env, log_dir=self.log_dir)
         row["declared_argv"] = list(argv)
         return row
 
-    return run
+
+def host_runner(workspace: Any, scratch_root: Path) -> Runner:
+    """The runner of one tree; ``scratch_root`` is the stage's own scratch, outside the candidate tree."""
+    return HostRunner(workspace, scratch_root)
 
 
 def _handle_runner(tree: TreeHandle) -> Runner:
@@ -740,17 +799,70 @@ def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[s
 
 _SUMMARY_KEYS = (
     "argv", "declared_argv", "returncode", "timed_out", "duration_seconds", "spawn_error",
-    "argv_error", "failed_tests",
+    "argv_error", "failed_tests", "executable", "env_path", "stdout_log", "stderr_log",
+    "log_error",
 )
 
 
+def _section_tail(value: object) -> str:
+    return str(value or "")[-SECTION_TAIL_CHARS:]
+
+
 def _row_summary(row: Mapping[str, Any], **extra: Any) -> dict[str, Any]:
+    """One row as stored and shown; ``output_tail`` stays, the streams are also kept apart.
+
+    NF-2026-01090: ``stdout_tail`` / ``stderr_tail`` each keep their own last
+    :data:`SECTION_TAIL_CHARS`, so a long stdout never pushes out the stderr
+    that names the failure; ``executable`` / ``env_path`` / the log paths
+    label what ran and where its full bounded output is.
+    """
     summary = {key: row.get(key) for key in _SUMMARY_KEYS if key in row}
     summary["output_tail"] = (
         str(row.get("stdout_tail") or "") + str(row.get("stderr_tail") or "")
     )[-SECTION_TAIL_CHARS:]
+    summary["stdout_tail"] = _section_tail(row.get("stdout_tail"))
+    summary["stderr_tail"] = _section_tail(row.get("stderr_tail"))
     summary.update(extra)
     return summary
+
+
+_PROCESS_RECORD_KEYS = (
+    "argv", "argv0", "argc", "declared_argv", "returncode", "status", "timed_out", "executable",
+    "env_path", "stdout_log", "stderr_log",
+)
+_PROCESS_TAIL_KEYS = ("stdout_tail", "stderr_tail", "output_tail")
+
+
+def failing_step_record(step: str, exc: BaseException) -> dict[str, Any]:
+    """The failing-step record kept in ``result.json`` when a stage step raised.
+
+    NF-2026-01090: step name, the stable error code (the text before the first
+    ``:``) and the full bounded message; when the raise carries the receipt of
+    a process it ran (``receipt`` / ``row`` on the exception or its cause
+    chain, e.g. ``workspace_prepare``), that process's argv/returncode/tails.
+    """
+    message = f"{type(exc).__name__}:{exc}"[:500]
+    record: dict[str, Any] = {
+        "step": step,
+        "error_code": (str(exc).split(":", 1)[0] or type(exc).__name__)[:200],
+        "error": message,
+    }
+    seen: set[int] = set()
+    link: BaseException | None = exc
+    while link is not None and id(link) not in seen and len(seen) < 8:
+        seen.add(id(link))
+        for attribute in ("receipt", "row"):
+            process = getattr(link, attribute, None)
+            if isinstance(process, Mapping):
+                for key in _PROCESS_RECORD_KEYS:
+                    if key in process:
+                        record[key] = process[key]
+                for key in _PROCESS_TAIL_KEYS:
+                    if key in process:
+                        record[key] = _section_tail(process[key])
+                return record
+        link = link.__cause__ or link.__context__
+    return record
 
 
 def _run_parallel(jobs: list[tuple[list[str], Path]], runner: Runner, workers: int) -> list[Row]:
@@ -1405,6 +1517,7 @@ def _run_host_stage_claimed(
         "state": "error",
         "started_at": _now(),
     }
+    step = "resource_wait"
     try:
         with hub_resource_queue.held(
             db_path,
@@ -1414,14 +1527,17 @@ def _run_host_stage_claimed(
             **dict(resource_kwargs or {}),
         ) as lease:
             result["resource"] = lease.as_record()
+            step = "previous_tree_discard"
             result["previous_tree"] = _discard_previous_tree(directory, request_id, tree_ops)
             _write_tree_state(directory, request_id, "building", None)
+            step = "tree_build"
             try:
                 tree = tree_ops.build_candidate()
             except BaseException:
                 _write_tree_state(directory, request_id, "failed", None)
                 raise
             try:
+                step = "host_commands"
                 tree_runner = runner or _handle_runner(tree)
                 _write_tree_state(directory, request_id, "running", tree)
                 result["tree"] = {"path": str(tree.path), "record": tree.record}
@@ -1457,6 +1573,7 @@ def _run_host_stage_claimed(
                 }
                 sweep = None
                 if spec.sweep_tests and commands_ok:
+                    step = "sweep"
                     sweep = run_sweep(
                         tree.path,
                         spec.sweep_tests,
@@ -1481,6 +1598,7 @@ def _run_host_stage_claimed(
     except Exception as exc:  # noqa: BLE001 -- recorded as a named error, never a pass
         result["state"] = "error"
         result["error"] = f"{type(exc).__name__}:{exc}"[:500]
+        result["failed_step"] = failing_step_record(step, exc)
     result["finished_at"] = _now()
     # The per-command scratch and fallback HOME live in the repository's neutral
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
@@ -1509,12 +1627,15 @@ def workspace_tree_ops(
         record["workspace"] = {
             key: str(getattr(tree, key)) for key in ("repo", "path", "home")
         }
+        runner = host_runner(tree, neutral_scratch_root(workspace.repo, state_dir.name))
+        if isinstance(runner, HostRunner):
+            runner.log_dir = state_dir / LOG_DIR
         return TreeHandle(
             path=Path(tree.path),
             record=record,
             changed=lambda: list(ww.changed_paths(tree)),
             cleanup=lambda: ww.cleanup_workspace(tree.repo, tree.path, tree.home),
-            runner=host_runner(tree, neutral_scratch_root(workspace.repo, state_dir.name)),
+            runner=runner,
         )
 
     def discard(state: Mapping[str, Any]) -> str | None:
@@ -1707,6 +1828,7 @@ def review_packet_section(
         "state": str(result.get("state") or "unknown"),
         "error": result.get("error") or result.get("detail") or result.get("reason"),
         "resource": result.get("resource"),
+        "failed_step": result.get("failed_step"),
         "host_commands": list(result.get("host_commands") or []),
         "generated": result.get("generated"),
         "sweep": (
