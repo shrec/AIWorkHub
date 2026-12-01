@@ -742,6 +742,8 @@ def _commit_validation_worker_package(repo: Path) -> None:
         # NF-2026-02350: from_metadata's tree_baseline stand-in decoder and its size bound.
         "tree_baseline_projection.py",
         "request_metadata_limits.py",
+        # ...and its quality-gate check input seed (NF-2026-01045).
+        "worker_workspace_gate_seed.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)
     # write_bytes, not write_text: several tests compare a raw on-disk byte
