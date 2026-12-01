@@ -36,8 +36,11 @@ from . import reviewer_hub_inspection
 # directly, so a caller that substitutes ``quality_evidence`` (the gate under
 # test) never loses the binding inputs the real gate is handed.
 from .quality_evidence import (
+    REVIEWER_BLIND_CONSTANT_ACROSS_CANDIDATES,
+    REVIEWER_BLIND_UNBOUND_TO_CANDIDATE,
     REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
     blind_lens_missing_paths as _blind_lens_missing_paths,
+    dismissed_finding_receipts as _dismissed_finding_receipts,
     receipt_candidate_key as _receipt_candidate_key,
     store_other_candidate_report_digests as _store_other_candidate_report_digests,
 )
@@ -2298,6 +2301,100 @@ def blind_reviewer_lens_missing_paths(
     return {lens: list(missing.get(lens, ())) for lens in sorted(blind)}
 
 
+def sealed_reviewer_binding_hashes(
+    stored_hashes: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """NF-2026-01065: THE candidate hashes every reviewer report is bound to.
+
+    The sealed candidate's own ``changed_path_hashes`` -- the bytes the
+    reviewers were handed and inspected -- copied once, before a manager
+    correction writes a byte, and handed to every reviewer fold of one accept
+    (the accept fold, the combined-tree sub-gate and the authoritative gate).
+
+    A correction never enters this binding: its ``corrected_path_hashes`` are
+    proven by ``verify_manager_correction_candidate`` and the declared
+    validation, exactly as before. Binding a report to bytes it could not have
+    read would turn every sighted reviewer of the sealed candidate blind, and a
+    report that did not inspect the sealed candidate stays unbound here exactly
+    as it always was. ``None`` (no binding) for an empty or non-mapping input.
+    """
+    if not isinstance(stored_hashes, Mapping) or not stored_hashes:
+        return None
+    return dict(stored_hashes)
+
+
+#: NF-2026-01065: blind reasons a SEALED report shows against the SEALED
+#: candidate by itself. Nothing the accept tree computes can change them, so a
+#: lens blind only for these is refused before any tree or test is paid for.
+SEALED_BINDING_BLIND_REASONS = frozenset(
+    {REVIEWER_BLIND_UNBOUND_TO_CANDIDATE, REVIEWER_BLIND_CONSTANT_ACROSS_CANDIDATES}
+)
+
+
+def sealed_binding_blind_lenses(
+    classifier_owner: Any,
+    reviewers: list[dict[str, Any]],
+    reviewer_request_ids: list[str] | None,
+    finding_dispositions: list[Mapping[str, Any]] | None = None,
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Lenses the reviewer gate WILL refuse for a sealed-binding reason only.
+
+    NF-2026-01065: decided from the selected, usable reviewers' sealed reports
+    (:func:`select_accept_reviewer_set`, the set every fold reads) against
+    :func:`sealed_reviewer_binding_hashes`, with ``blind_reviewer_lens_reasons``
+    of ``classifier_owner`` -- the ``quality_evidence`` module the accept's own
+    gate runs with, so this predicts that gate's refusal and never a second
+    rule. A lens with any reason outside :data:`SEALED_BINDING_BLIND_REASONS`
+    (a ``process_limit`` report, a hub-measured unread report) is left to the
+    gate, whose supplemental round may still answer it. An owner without the
+    classifier, or no sealed hashes, decides nothing here; the full gate still
+    runs later, so this can only refuse EARLIER, never accept.
+    """
+    reasons_of = getattr(classifier_owner, "blind_reviewer_lens_reasons", None)
+    hashes = sealed_reviewer_binding_hashes(candidate_changed_path_hashes)
+    if not callable(reasons_of) or hashes is None:
+        return []
+    rows = [
+        row
+        for row in select_accept_reviewer_set(reviewers, reviewer_request_ids)["rows"]
+        if row.get("usable")
+    ]
+    reports, unreachable = reviewer_hub_inspection.blind_inputs(rows)
+    reasons = reasons_of(
+        reports,
+        dismissed_by_finding=_dismissed_finding_receipts(finding_dispositions),
+        overlay_unreachable_reviewers=unreachable,
+        candidate_changed_path_hashes=hashes,
+    )
+    return sorted(
+        str(lens)
+        for lens, why in reasons.items()
+        if why and set(why) <= SEALED_BINDING_BLIND_REASONS
+    )
+
+
+def accepted_reviewer_sealed_inputs(
+    accepted_evidence: Mapping[str, Any] | None,
+    receipt: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str]:
+    """The sealed packet and candidate key of one ACCEPTED reviewer's receipt.
+
+    NF-2026-01065: an accepted reviewer's card still names the packet it was
+    sealed against (``quality_review.packet_path`` under its retained home);
+    :func:`retained_sealed_packet` recovers it only when it hashes to the
+    verified receipt's ``packet_sha256``, else ``None``. The candidate key is
+    the receipt's own sealed target (:func:`_receipt_candidate_key`), the key
+    ``accept_reviewer_verdict`` already excludes from the constant-report
+    comparison -- so accept and preview compare the same reports.
+    """
+    evidence = accepted_evidence if isinstance(accepted_evidence, Mapping) else {}
+    packet = retained_sealed_packet(
+        evidence.get("quality_review"), evidence.get("workspace"), receipt
+    )
+    return packet, _receipt_candidate_key(receipt)
+
+
 # ---------------------------------------------------------------------------
 # Supplemental inspection, on the production accept path.
 #
@@ -3832,6 +3929,9 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "retained_sealed_binding",
     "_stored_hash_mismatch_refusal",
     "accept_phase",
+    "sealed_reviewer_binding_hashes",
+    "sealed_binding_blind_lenses",
+    "accepted_reviewer_sealed_inputs",
 )
 
 ACCEPT_REVIEW_SEAM_NAMES: tuple[str, ...] = (
@@ -5018,6 +5118,10 @@ def accept_review(
             correction_record: dict[str, Any] | None = None
             corrected_texts: dict[str, str] = {}
             accepted_path_hashes: dict[str, str | None] = stored_hashes
+            # NF-2026-01065: the reviewer binding is the SEALED candidate, taken
+            # before any correction exists; ``accepted_path_hashes`` alone moves
+            # to the corrected digests below.
+            reviewer_binding_hashes = sealed_reviewer_binding_hashes(stored_hashes)
             if manager_correction is not None:
                 correction_record, corrected_texts, correction_reason = (
                     validate_manager_correction(
@@ -5065,7 +5169,7 @@ def accept_review(
                 explicit_human_approval=owner_human_approval,
                 repository_requires_explicit_human_approval=owner_approval_required,
                 # NF-2026-01061: the binding fold_quality_verdict gets below.
-                candidate_changed_path_hashes=dict(stored_hashes) or None,
+                candidate_changed_path_hashes=reviewer_binding_hashes,
                 **(
                     {"finding_dispositions": sealed_finding_dispositions}
                     if sealed_finding_dispositions
@@ -5084,10 +5188,24 @@ def accept_review(
             # the quality-gate path below that launches the one bounded
             # supplemental round -- ``fold_quality_verdict`` refuses it there
             # with the same classifier, so preview and accept still agree.
+            # NF-2026-01065: except a lens blind ONLY for a sealed-binding
+            # reason -- the sealed report against the sealed candidate already
+            # decides it, so it is refused HERE with the preview's own blocker,
+            # before the corrected bytes, the combined tree or a neighbour test.
+            sealed_blind = set(
+                sealed_binding_blind_lenses(
+                    quality_evidence,
+                    reviewers,
+                    reviewer_request_ids,
+                    sealed_finding_dispositions,
+                    reviewer_binding_hashes,
+                )
+            )
             early_blockers = [
                 blocker
                 for blocker in accept_fold["blockers"]
                 if blocker["kind"] != "reviewer_could_not_inspect"
+                or blocker.get("lens") in sealed_blind
             ]
             early_blockers.extend(
                 module_size_ratchet_blockers(
@@ -5245,7 +5363,7 @@ def accept_review(
                             # NF-2026-01056: the same candidate binding; this
                             # sub-gate folds no reviewer report, so there is no
                             # provider to read constant-report digests for.
-                            candidate_changed_path_hashes=dict(stored_hashes) or None,
+                            candidate_changed_path_hashes=reviewer_binding_hashes,
                             other_candidate_digests={},
                         )
                     if not union_quality.get("passed"):
@@ -5442,6 +5560,20 @@ def accept_review(
                     verified_reviewer_tasks.append(
                         (reviewer_task_id, None, True)
                     )
+                    # NF-2026-01065: an accepted reviewer keeps the packet it
+                    # was sealed against (when its retained home still proves
+                    # it) and its receipt's own candidate key, exactly as the
+                    # review_ready branch below and the preview fold do -- so
+                    # the gate neither compares its report against itself nor
+                    # reports ``packet_evidence_missing`` for a packet it has.
+                    accepted_packet, accepted_key = accepted_reviewer_sealed_inputs(
+                        accepted_evidence, receipt
+                    )
+                    if accepted_key:
+                        verified_candidate_keys.add(accepted_key)
+                    accepted_lens = str((receipt.get("report") or {}).get("lens") or "")
+                    if accepted_packet is not None and accepted_lens:
+                        sealed_review_packets.setdefault(accepted_lens, accepted_packet)
                     continue
                 if reviewer_state != "review_ready":
                     raise WorkspaceError(
@@ -5622,7 +5754,9 @@ def accept_review(
                     # candidate's sealed bytes, and one byte-identical to a
                     # report its provider sealed for ANOTHER candidate is blind.
                     # A store read failure yields {} (never None).
-                    candidate_changed_path_hashes=dict(stored_hashes) or None,
+                    # NF-2026-01065: the SEALED pre-correction hashes, never the
+                    # corrected bytes now on the accept tree.
+                    candidate_changed_path_hashes=reviewer_binding_hashes,
                     other_candidate_digests=(
                         _store_other_candidate_report_digests(
                             self.repo,
@@ -5725,6 +5859,23 @@ def accept_review(
                 # sealed packet, that round is launched HERE, not left as an
                 # instruction for someone to carry out. The implementation
                 # worker is untouched -- its bytes are not what failed.
+                #
+                # NF-2026-01065: the corrected bytes leave the accept tree FIRST.
+                # A round launched while they were still on it was sealed to a
+                # correction nobody accepted, so its report could never bind
+                # the sealed candidate and its lens stayed blind on the next
+                # accept. Restored once here, the refusal below is the one the
+                # ``WorkspaceError`` handler would have produced.
+                restore_suffix = ""
+                if correction_originals:
+                    failed_restores = _restore_correction_originals(
+                        workspace, correction_originals
+                    )
+                    if failed_restores:
+                        restore_suffix = (
+                            ":correction_restore_failed:"
+                            + ",".join(failed_restores)[:200]
+                        )
                 supplemental = create_supplemental_inspection_rounds(
                     self,
                     request_id=request_id,
@@ -5733,25 +5884,28 @@ def accept_review(
                     quality_gate=quality_gate,
                 )
                 if supplemental:
-                    error_message = (
-                        "revalidation_failed:quality_gate_failed:"
-                        + str(reason)[:400]
-                    )
-                    if correction_originals:
-                        failed_restores = _restore_correction_originals(
-                            workspace, correction_originals
-                        )
-                        if failed_restores:
-                            error_message += (
-                                ":correction_restore_failed:"
-                                + ",".join(failed_restores)[:200]
-                            )
                     return {
                         "ok": False,
-                        "error": error_message,
+                        "error": (
+                            "revalidation_failed:quality_gate_failed:"
+                            + str(reason)[:400]
+                            + restore_suffix
+                        ),
                         "request_id": request_id,
                         "task_id": task_id,
                         "supplemental_inspection": supplemental,
+                    }
+                if correction_originals:
+                    return {
+                        "ok": False,
+                        "error": (
+                            "revalidation_failed:quality_gate_failed:"
+                            + str(reason)[:400]
+                            + restore_suffix
+                        ),
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        accept_failure_cause.PRIVATE_RESULTS_KEY: None,
                     }
                 raise WorkspaceError("quality_gate_failed:" + str(reason)[:400])
             quality_gate["destructive_diff_checks"] = destructive_rows
