@@ -38,11 +38,14 @@ import os
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
+
+from . import host_validation_stage
 
 ACTOR = "auto_accept_lane"
 CONFIG_REL = (".aiworkhub", "config", "auto_accept.json")
@@ -121,6 +124,12 @@ OWNER_DEAD = "dead"
 OWNER_UNKNOWN = "unknown"
 # The accept itself measured ~3 min; an unknown owner's claim older than this 10x headroom is stale.
 ATTEMPT_STALE_SECONDS = 1800
+# ``accept_step`` refuses the FIRST accept with ``host_validation_pending`` while it starts the
+# background host validation; run_attempt waits that out. The wait stays below
+# ATTEMPT_STALE_SECONDS so the running row is never reclaimed as interrupted mid-wait.
+HOST_PENDING_WAIT_SECONDS = 1500
+HOST_PENDING_POLL_SECONDS = 15
+REASON_HOST_PENDING_TIMEOUT = "host_validation_pending_timeout"
 
 # The manager wake an auto-accepted chain enqueues: the one the manager already consumes.
 CALLBACK_TRANSITION = "review_ready"
@@ -443,6 +452,16 @@ def _disposition_facts(value: Any) -> dict[str, Any]:
     }
 
 
+def _host_pending(accepted: Any) -> bool:
+    """True for the transient refusal ``accept_step`` answers while host validation starts."""
+
+    return (
+        isinstance(accepted, Mapping)
+        and accepted.get("ok") is not True
+        and str(accepted.get("error") or "") == host_validation_stage.PENDING_REFUSAL
+    )
+
+
 def run_attempt(
     manager: Any,
     *,
@@ -451,8 +470,16 @@ def run_attempt(
     request_id: str,
     packet_fn: Callable[..., Any] = build_review_packet,
     accept_fn: Callable[..., Any] = run_accept,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Decide eligibility, then accept. Returns the outcome; never raises."""
+    """Decide eligibility, then accept. Returns the outcome; never raises.
+
+    The first accept answers ``host_validation_pending`` while the background host
+    validation starts; that refusal is transient, so the accept is retried every
+    ``HOST_PENDING_POLL_SECONDS`` until a non-pending answer or the
+    ``HOST_PENDING_WAIT_SECONDS`` deadline (``..._pending_timeout``).
+    """
     outcome: dict[str, Any] = {
         "schema_id": OUTCOME_SCHEMA_ID,
         "actor": ACTOR,
@@ -470,6 +497,19 @@ def run_attempt(
         if not eligible:
             return {**outcome, "state": STATE_REFUSED, "reasons": reasons}
         accepted = accept_fn(manager, repo=repo, task_id=task_id, request_id=request_id)
+        if _host_pending(accepted):
+            deadline = clock_fn() + HOST_PENDING_WAIT_SECONDS
+            while _host_pending(accepted):
+                if clock_fn() >= deadline:
+                    return {
+                        **outcome,
+                        "state": STATE_FAILED,
+                        "reasons": [f"{REASON_ACCEPT_REFUSED}:{REASON_HOST_PENDING_TIMEOUT}"],
+                    }
+                sleep_fn(HOST_PENDING_POLL_SECONDS)
+                accepted = accept_fn(
+                    manager, repo=repo, task_id=task_id, request_id=request_id
+                )
     except Exception as exc:  # noqa: BLE001 -- every failure returns to the manager
         return {
             **outcome,

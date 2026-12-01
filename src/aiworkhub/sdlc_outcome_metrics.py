@@ -1026,6 +1026,11 @@ def aggregate(
         "auto_accepted": {
             "numerator": auto_accepted_count(per_task, tuple(accepted)),
             "denominator": accepted_tasks,
+            # QUALITY_REVIEW_* reviewer cards are never handled by the lane, so the
+            # rate the lane can actually reach is measured without them.
+            "lane_denominator": sum(
+                1 for task_id in accepted if not str(task_id).startswith("QUALITY_REVIEW_")
+            ),
             "event": EVENT_AUTO_ACCEPTED,
         },
         # The same verified-accepted, whole-history denominator, split by the advisor

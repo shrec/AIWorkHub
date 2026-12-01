@@ -564,6 +564,7 @@ def test_sdlc_metrics_count_auto_accepted_tasks() -> None:
     assert result["auto_accepted"] == {
         "numerator": 0,
         "denominator": 0,
+        "lane_denominator": 0,
         "event": auto_accept_lane.EVENT_AUTO_ACCEPTED,
     }
 
