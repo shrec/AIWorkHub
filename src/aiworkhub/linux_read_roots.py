@@ -1304,6 +1304,121 @@ def _worker_config_grants(repo: str, deny_read: Sequence[str]) -> list[str]:
     return grants
 
 
+# NF-2026-01093: the storage-registry database ids the worker MCP opens
+# read-only (Source Graph + universal, session + transcript, AI Memory, KB).
+# ``task_queue`` is deliberately absent: the worker never reads it.
+WORKER_READ_AUTHORITY_DB_IDS: tuple[str, ...] = (
+    "source_graph",
+    "universal",
+    "session",
+    "transcript",
+    "memory",
+    "kb",
+)
+_SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("", "-wal", "-shm")
+
+
+def _worker_authority_db_grants(repo: str, deny_read: Sequence[str]) -> list[str]:
+    """NF-2026-01093: the directories of the registry databases the worker MCP reads.
+
+    The worker MCP opens each :data:`WORKER_READ_AUTHORITY_DB_IDS` database,
+    resolved through ``storage_registry`` exactly as the MCP does, with
+    ``sqlite3.connect(<uri>?mode=ro)``.  Under Landlock ``stat`` still succeeds
+    but ``open`` is denied (``unable to open database file``), and a WAL-mode
+    database also needs its ``-wal``/``-shm`` siblings, which the hub creates
+    and removes at runtime, so a per-file grant of what exists at launch is not
+    enough.  Each database's parent directory is therefore granted (read-only:
+    the allow-list layer only ever grants ``READ_FILE | READ_DIR``).
+
+    Fails closed: an unloadable registry, an unknown id or an unresolvable
+    path grants nothing.  A directory that is missing, symlinked anywhere below
+    the repository, outside ``<repo>/.aiworkhub``, or ``.aiworkhub`` itself is
+    never granted, and neither is one where ``deny_read`` matches the
+    directory, a parent of it, the database or its ``-wal``/``-shm`` sibling
+    (``deny_read`` keeps precedence).
+
+    Landlock cannot carve a deny inside an allowed directory, so a directory
+    is also refused when ``deny_read`` matches any current entry of it, the
+    ``-wal``/``-shm`` sibling of any registry database living in it, or when
+    a ``deny_read`` glob is aimed inside it (its text starts with
+    ``<rel_dir>/``, covering files created after launch).  An unlistable
+    directory is refused too.
+    """
+    from .repository_state import HUB_DIRNAME, RepositoryStateError
+    from .storage_registry import (
+        StorageRegistryError,
+        load_storage_registry,
+        resolve_database_path,
+    )
+
+    real_repo = os.path.realpath(repo)
+    try:
+        registry = load_storage_registry(real_repo)
+    except (RepositoryStateError, StorageRegistryError, OSError, ValueError):
+        return []
+    globs = list(validate_deny_read(list(deny_read)))
+    patterns = [glob_regex(glob) for glob in globs]
+    hub = os.path.join(real_repo, HUB_DIRNAME)
+
+    def _rel(path: str) -> str:
+        return Path(os.path.relpath(path, real_repo)).as_posix()
+
+    registry_dbs_by_dir: dict[str, list[str]] = {}
+    for any_id in registry.databases:
+        try:
+            any_path = os.path.abspath(os.fspath(resolve_database_path(registry, any_id)))
+        except (StorageRegistryError, RepositoryStateError, OSError, ValueError):
+            continue
+        registry_dbs_by_dir.setdefault(os.path.dirname(any_path), []).append(any_path)
+
+    directory_ok: dict[str, bool] = {}
+
+    def _directory_survives_deny(directory: str) -> bool:
+        if directory in directory_ok:
+            return directory_ok[directory]
+        rel_dir = _rel(directory)
+        items: list[str] = []
+        try:
+            with os.scandir(directory) as entries:
+                items.extend(f"{rel_dir}/{entry.name}" for entry in entries)
+        except OSError:
+            directory_ok[directory] = False
+            return False
+        for sibling_db in registry_dbs_by_dir.get(directory, []):
+            rel_db = _rel(sibling_db)
+            items.extend(rel_db + suffix for suffix in _SQLITE_SIDECAR_SUFFIXES)
+        ok = not any(glob.startswith(rel_dir + "/") for glob in globs) and not any(
+            pattern.fullmatch(item) for pattern in patterns for item in items
+        )
+        directory_ok[directory] = ok
+        return ok
+
+    grants: list[str] = []
+    for db_id in WORKER_READ_AUTHORITY_DB_IDS:
+        if db_id not in registry.databases:
+            continue
+        try:
+            db_path = os.path.abspath(os.fspath(resolve_database_path(registry, db_id)))
+        except (StorageRegistryError, RepositoryStateError, OSError, ValueError):
+            continue
+        directory = os.path.dirname(db_path)
+        if os.path.realpath(directory) != directory or not os.path.isdir(directory):
+            continue
+        if os.path.normcase(directory) == os.path.normcase(hub) or not _within(directory, hub):
+            continue
+        if os.path.lexists(db_path) and os.path.realpath(db_path) != db_path:
+            continue
+        parts = _rel(db_path).split("/")
+        candidates = ["/".join(parts[: index + 1]) for index in range(len(parts) - 1)]
+        candidates.extend("/".join(parts) + suffix for suffix in _SQLITE_SIDECAR_SUFFIXES)
+        if any(pattern.fullmatch(item) for pattern in patterns for item in candidates):
+            continue
+        if not _directory_survives_deny(directory):
+            continue
+        grants.append(directory)
+    return sorted(dict.fromkeys(grants))
+
+
 def read_allow_set(
     *,
     worktree: str | os.PathLike[str],
@@ -1324,7 +1439,9 @@ def read_allow_set(
     repository and the worktree.  ``launch_path`` is the launch env's ``PATH``
     a PATH-relative adapter resolves against.  Landlock also grants the
     worker-read config files of :func:`_worker_config_grants` file by file,
-    minus any ``deny_read`` matches (NF-2026-01057).
+    minus any ``deny_read`` matches (NF-2026-01057), and the directories of the
+    worker-read registry databases of :func:`_worker_authority_db_grants`
+    (NF-2026-01093); bubblewrap gets neither.
     """
     real_worktree = os.path.realpath(os.fspath(worktree))
     real_repo = os.path.realpath(os.fspath(repo))
@@ -1349,6 +1466,7 @@ def read_allow_set(
             *request,
             *_git_read_roots(real_worktree),
             *_worker_config_grants(real_repo, deny_read),
+            *_worker_authority_db_grants(real_repo, deny_read),
         ],
         anchors,
     )
