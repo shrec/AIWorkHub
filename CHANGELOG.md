@@ -6,6 +6,26 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.23] - 2026-12-01
+
+### Fixed
+
+- A clean reviewer's sighted verdict is sealed in the process ledger before the review chain archives it, so the target accept no longer reports `reviewer_could_not_inspect` for a reviewer that did read the candidate (NF-2026-01086).
+- The host validation stage gives each command a stage-owned `LOCALAPPDATA`/`APPDATA` under its home, so an AppContainer launch inside a host-stage test no longer fails with `ERROR_ENVVAR_NOT_FOUND` (NF-2026-01084).
+- `worker_supervisor.py` run as a direct script imports its sibling modules under `PYTHONSAFEPATH=1` (NF-2026-00992).
+- Finalize no longer requires an immutable input that the card never declared and the seed never materialized (NF-2026-01076).
+- A reviewer report whose `inspected_files` leaves changed paths out is refused (NF-2026-01078).
+- A failing host validation stage step describes itself: each command keeps bounded `stdout`/`stderr` logs in the stage dir, and its row names the executable and `PATH`. On POSIX, unregistered system tools such as `cmake` resolve on the validation-lane `PATH` before an ambient pip shim (NF-2026-01090).
+- The route failure circuit counts dead starts on every editor-bridge route (`vscode_lm`, `glm_vscode_lm`, `deepseek_vscode_lm`), so a reviewer route that dies at start is rested instead of picked again (NF-2026-01091).
+- The Landlock read allow-list for `read_roots` cards includes `.aiworkhub/project.json`, so worker Source Graph no longer fails with `manifest_unreadable` (NF-2026-01089).
+- A rework relaunched after `validation_failed` carries the manager's feedback as a bounded section of its reason (NF-2026-00999).
+- The auto-accept lane no longer fails a clean candidate while host validation is still pending (NF-2026-00984).
+- The JS syntax guard runs inside the AppContainer sandbox and never fails open (NF-2026-01088).
+- A provider-limit launch refusal queues the card instead of blocking it.
+- Neighbour tests pin the isolated tree's pytest config and name every red test.
+- A manager correction at accept keeps the reviewer bound to the sealed candidate.
+- `semantic_edit` create fills an existing zero-byte required-output placeholder.
+
 ## [0.13.22] - 2026-12-01
 
 ### Fixed

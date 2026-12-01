@@ -1,5 +1,11 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.23 — 2026-12-01
+
+### Fixed
+
+- Bundles runtime 0.13.23: host validation failures show per-command logs, executable and `PATH`; dead editor-bridge reviewer routes trip the route circuit; worker Source Graph works on `read_roots` cards; a clean reviewer is no longer reported blind after the review chain archives it.
+
 ## 0.13.22 — 2026-12-01
 
 ### Fixed

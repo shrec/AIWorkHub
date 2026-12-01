@@ -264,11 +264,11 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.22
+## What's new in 0.13.23
 
-- The host validation stage keeps its scratch under a short in-repo root, so Windows path limits no longer fail correct candidates.
-- Task creation refuses a validation row that starts with `{python}`, which card validation never expands.
-- The Claude advisor setting is per project: the dashboard writes only the bound repository's setting.
+- A failing host validation step now shows its own output: per-command `stdout`/`stderr` logs plus the executable and `PATH`. On Linux, `cmake` and other system tools resolve before pip shims.
+- Editor-bridge reviewer routes (glm/deepseek over `vscode_lm`) that die at start trip the route circuit and are no longer picked again.
+- Worker Source Graph works on `read_roots` cards: the sandbox allow-list now includes `.aiworkhub/project.json`.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
