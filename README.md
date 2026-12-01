@@ -264,11 +264,11 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.21
+## What's new in 0.13.22
 
-- Dashboard Settings: a Claude advisor control picks the advisor model, or turns it off, from the WorkHub panel.
-- The callback dispatcher survives a legacy `callback_outbox` UNIQUE collision; its reconcile error reaches health with host paths redacted.
-- A reviewer verdict is refused unless the reviewer read a changed path through Source Graph.
+- The host validation stage keeps its scratch under a short in-repo root, so Windows path limits no longer fail correct candidates.
+- Task creation refuses a validation row that starts with `{python}`, which card validation never expands.
+- The Claude advisor setting is per project: the dashboard writes only the bound repository's setting.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

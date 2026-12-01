@@ -1,5 +1,11 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.22 — 2026-12-01
+
+### Fixed
+
+- Bundles runtime 0.13.22: the host validation stage keeps its scratch under a short in-repo root so Windows path limits no longer fail correct candidates; task creation refuses a `{python}` validation head; the Claude advisor setting is per project.
+
 ## 0.13.21 — 2026-11-30
 
 ### Added

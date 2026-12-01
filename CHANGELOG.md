@@ -6,6 +6,18 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.22] - 2026-12-01
+
+### Fixed
+
+- The host validation stage keeps its scratch under a short in-repo root, so a nested helper's working directory stays under the Windows path limit and correct candidates are no longer failed by the host stage (NF-2026-01081).
+- Task creation refuses a validation row that starts with `{python}`: card validation never expands that placeholder, so such a card used to fail only at launch (NF-2026-01080).
+- The Claude advisor setting is per project: the dashboard writes only the bound repository's setting.
+- Advisor cost partition: the accepted-attempt cost is joined per card instead of reported UNKNOWN.
+- A sparse worker worktree seeds every file a triggered quality-gate check reads.
+- `citation_drift` checks only documentation lines the candidate left unchanged and maps cited lines through the diff.
+- A blind reviewer lens that could not inspect the candidate is reported as `could_not_inspect`.
+
 ### Changed
 
 - Manager MCP surface (NF-2026-00977): listed manager tools 118 -> 116 (`MANAGER_LISTED_CEILING` = 116). `aiworkhub_review_packet` owns the review question: `view="checklist"` (with `task_ids`/`batch_label`) returns the grouped review checklist, and `aiworkhub_task_review_summarize` is now a deprecated alias of it. `aiworkhub_completion_inbox` owns the review-queue question, and `aiworkhub_task_review_queue` is now a deprecated alias of it. Both old names stay callable by exact name until 0.14.0 (`MCP_FOLDED_TOOL_ALIASES`) and return byte-identical replies; parity tests are in `tests/test_mcp_tool_fold_alias_parity_nf00977.py`.
