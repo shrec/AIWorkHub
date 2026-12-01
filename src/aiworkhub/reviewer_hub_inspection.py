@@ -381,6 +381,11 @@ def overlay_unreachable(events: Any, request_id: str = "") -> bool:
 
     Reports with findings, and requests whose events carry no receipt, keep
     the first rule only.  An events lookup that raises is UNKNOWN (not blind).
+
+    NF-2026-01086: once the reviewer's metadata is gone (archived after its own
+    auto-accept), the verdict sealed by :func:`record_inspection_seal` while the
+    metadata still existed stands, bound to this request and its submission.
+    Without that seal, or with metadata present, the measurement above runs.
     """
 
     try:
@@ -390,6 +395,23 @@ def overlay_unreachable(events: Any, request_id: str = "") -> bool:
         events = _event_list(events)
     except Exception:  # noqa: BLE001 -- unknown is never blind
         return False
+    return _measure(events, str(request_id), consult_seal=True)[0]
+
+
+#: Event key carrying a :func:`inspection_seal` verdict on a reviewer's events.
+INSPECTION_SEAL_KEY = "reviewer_inspection_seal"
+
+
+def _measure(events: list[Any], request_id: str, *, consult_seal: bool) -> tuple[bool, bool]:
+    """``(blind, candidate_reads_measured)`` for one reviewer request.
+
+    The measured rules of :func:`overlay_unreachable`, unchanged.  With
+    ``consult_seal`` a reviewer whose metadata is unreadable takes its sealed
+    verdict when one is bound to this request and receipt; otherwise (and always
+    with ``consult_seal`` False, as when sealing) the rules run on what is
+    readable, and no metadata means no measured reads.
+    """
+
     try:
         receipt = _sealed_receipt(events)
     except Exception:  # noqa: BLE001
@@ -400,34 +422,120 @@ def overlay_unreachable(events: Any, request_id: str = "") -> bool:
         metadata = _read_metadata(events)
     except Exception:  # noqa: BLE001 -- unreadable metadata is not measured
         metadata = None
+    if metadata is None and consult_seal and receipt is not None:
+        sealed = _sealed_verdict(events, request_id, receipt)
+        if sealed is not None:
+            return sealed
     try:
         verification = (
-            _verification(metadata, str(request_id)) if metadata is not None else None
+            _verification(metadata, request_id) if metadata is not None else None
         )
     except Exception:  # noqa: BLE001 -- an unverifiable ledger is not measured
         verification = None
     if verification is not None and overlay_unreachable_from_verification(verification):
-        return True
+        return True, False
     if receipt is None:
-        return False
+        return False, False
     try:
         from . import quality_evidence
 
         changed_path_hashes = _candidate_changed_path_hashes(metadata, receipt)
         try:
             reads = _changed_path_reads_measured(
-                metadata, str(request_id), verification, changed_path_hashes.keys()
+                metadata, request_id, verification, changed_path_hashes.keys()
             )
         except Exception:  # noqa: BLE001 -- an unreadable ledger measures nothing
             reads = False
-        return quality_evidence.empty_findings_report_unbound(
+        blind = quality_evidence.empty_findings_report_unbound(
             receipt["report"],
             candidate_reads_measured=reads,
             changed_path_hashes=changed_path_hashes,
         )
+        return blind, reads
     except Exception:  # noqa: BLE001 -- an empty report with no evidence
         findings = receipt["report"].get("findings")
-        return isinstance(findings, list) and not findings
+        return (isinstance(findings, list) and not findings), False
+
+
+def _sealed_verdict(events: list[Any], request_id: str, receipt: Mapping[str, Any]) -> tuple[bool, bool] | None:
+    """The newest seal bound to THIS request and THIS receipt's submission, or ``None``.
+
+    A seal for another request, another submission, or a malformed verdict is
+    no seal: the caller then measures as before, which for archived metadata is
+    blind.
+    """
+
+    submission_id = str(receipt.get("submission_id") or "")
+    if not request_id or not submission_id:
+        return None
+    for event in reversed(_event_list(events)):
+        seal = event.get(INSPECTION_SEAL_KEY) if isinstance(event, Mapping) else None
+        if not isinstance(seal, Mapping):
+            continue
+        if (
+            str(seal.get("request_id") or "") != request_id
+            or str(seal.get("submission_id") or "") != submission_id
+        ):
+            continue
+        blind = seal.get("blind")
+        reads = seal.get("candidate_reads_measured")
+        if isinstance(blind, bool) and isinstance(reads, bool):
+            return blind, reads
+        return None
+    return None
+
+
+def inspection_seal(events: Any, request_id: str) -> dict[str, Any] | None:
+    """The sighted/blind verdict measured NOW for one reviewer, bound to its submission.
+
+    ``None`` when the events carry no sealed receipt or no request id: there is
+    then no submission to bind the verdict to.
+    """
+
+    rid = str(request_id or "")
+    events = _event_list(events)
+    receipt = _sealed_receipt(events)
+    submission_id = str(receipt.get("submission_id") or "") if receipt is not None else ""
+    if not rid or not submission_id:
+        return None
+    blind, reads = _measure(events, rid, consult_seal=False)
+    return {
+        "request_id": rid,
+        "submission_id": submission_id,
+        "blind": blind,
+        "candidate_reads_measured": reads,
+    }
+
+
+def record_inspection_seal(manager: Any, request_id: str, task_id: str) -> None:
+    """Append this reviewer's measured verdict to the process ledger, best-effort.
+
+    Called by the review chain while the reviewer's metadata and audit ledger
+    still exist, just before the reviewer is accepted (and so archived).  If the
+    write fails or is fenced, no seal exists and the archived reviewer stays
+    blind, exactly as before.  Live reviewers are never sealed away from their
+    own metadata: :func:`overlay_unreachable` consults a seal only when the
+    metadata is unreadable.
+    """
+
+    append = getattr(manager, "_append_event", None)
+    read = getattr(manager, "_request_events", None)
+    if not callable(append) or not callable(read):
+        return
+    try:
+        seal = inspection_seal(read(request_id), request_id)
+        if seal is None:
+            return
+        append(
+            {
+                "event_type": "reviewer_inspection_sealed",
+                "request_id": seal["request_id"],
+                "task_id": str(task_id or ""),
+                INSPECTION_SEAL_KEY: seal,
+            }
+        )
+    except Exception:  # noqa: BLE001 -- no seal means blind, as before
+        return
 
 
 def stamp_report(

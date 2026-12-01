@@ -6253,6 +6253,9 @@ class ReviewOrchestrator:
                         "request_id": reviewer_request,
                     },
                 )
+            reviewer_hub_inspection.record_inspection_seal(
+                self.manager, reviewer_request, reviewer_task
+            )
             result = self.manager.accept_review(reviewer_request, reviewer_task)
             self._require_ok(result, "reviewer_accept_failed")
             return self._receipt(
