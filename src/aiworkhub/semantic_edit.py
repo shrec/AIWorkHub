@@ -18,11 +18,11 @@ separately.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import re
 import shutil
 import subprocess
-import tempfile
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -848,63 +848,124 @@ def syntax_regression(path: str, before: str, after: str) -> str:
                 " range it keeps; omitted lines are deleted"
             )
         return ""
-    if suffix in (".js", ".cjs", ".mjs"):
+    if suffix in _JS_INPUT_TYPES:
         node = shutil.which("node")
         if not node:
             return ""
-        try:
-            with tempfile.TemporaryDirectory(prefix="aiworkhub-syntax-") as tmp:
-                before_file = Path(tmp) / f"before{suffix}"
-                after_file = Path(tmp) / f"after{suffix}"
-                before_file.write_text(before, encoding="utf-8")
-                after_file.write_text(after, encoding="utf-8")
-                before_proc = subprocess.run(
-                    [node, "--check", str(before_file)],
-                    capture_output=True,
-                    timeout=10,
-                    shell=False,
-                )
-                if before_proc.returncode != 0:
-                    return ""
-                after_proc = subprocess.run(
-                    [node, "--check", str(after_file)],
-                    capture_output=True,
-                    timeout=10,
-                    shell=False,
-                )
-                if after_proc.returncode == 0:
-                    return ""
-                stderr = after_proc.stderr
-                if isinstance(stderr, bytes):
-                    stderr_text = stderr.decode("utf-8", errors="replace")
-                else:
-                    stderr_text = str(stderr)
-                lineno = 0
-                marker = str(after_file)
-                idx = stderr_text.find(marker)
-                haystack = stderr_text[idx + len(marker):] if idx >= 0 else ""
-                match = re.search(r":(\d+)", haystack)
-                if match:
-                    try:
-                        lineno = int(match.group(1))
-                    except ValueError:
-                        lineno = 0
-                first_line = ""
-                for line in _split_lines(stderr_text):
-                    if line.strip():
-                        first_line = line.strip()
-                        break
-                if marker in first_line:
-                    first_line = first_line.replace(marker, "").strip()
-                    first_line = first_line.lstrip(": ").strip()
-                msg = first_line[:200].replace("\r", " ")
-                if not msg:
-                    msg = "node --check failed"
-                return (
-                    f"semantic_edit_syntax_regression:{path}:{lineno}:{msg}"
-                    " -- a replacement must re-emit every line of the prepared"
-                    " range it keeps; omitted lines are deleted"
-                )
-        except (subprocess.TimeoutExpired, OSError):
+        # Find the module mode the baseline parses in.  A node that cannot run
+        # keeps edits unblocked (``js_syntax_check_available`` exposes that
+        # state); only a genuine baseline SyntaxError means "nothing to guard".
+        modes = _JS_INPUT_TYPES[suffix]
+        baseline_mode = ""
+        for mode in modes:
+            status, _stderr = _node_syntax_check(node, before, mode)
+            if status == _NODE_CHECK_UNAVAILABLE:
+                return ""
+            if status == _NODE_CHECK_OK:
+                baseline_mode = mode
+                break
+        if not baseline_mode:
             return ""
+        after_modes = (baseline_mode,) + tuple(m for m in modes if m != baseline_mode)
+        stderr_text = ""
+        for index, mode in enumerate(after_modes):
+            status, mode_stderr = _node_syntax_check(node, after, mode)
+            if status != _NODE_CHECK_SYNTAX:
+                return ""
+            if index == 0:
+                stderr_text = mode_stderr
+        lineno = 0
+        idx = stderr_text.find(_NODE_STDIN_MARKER)
+        haystack = stderr_text[idx + len(_NODE_STDIN_MARKER):] if idx >= 0 else ""
+        match = re.search(r":(\d+)", haystack)
+        if match:
+            try:
+                lineno = int(match.group(1))
+            except ValueError:
+                lineno = 0
+        first_line = ""
+        syntax_line = ""
+        for line in _split_lines(stderr_text):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if not first_line:
+                first_line = stripped
+            if "SyntaxError" in stripped:
+                syntax_line = stripped
+                break
+        if _NODE_STDIN_MARKER in first_line:
+            first_line = first_line.replace(_NODE_STDIN_MARKER, "").strip()
+            first_line = first_line.lstrip(": ").strip()
+        msg = (syntax_line or first_line)[:200].replace("\r", " ")
+        if not msg:
+            msg = "node --check failed"
+        return (
+            f"semantic_edit_syntax_regression:{path}:{lineno}:{msg}"
+            " -- a replacement must re-emit every line of the prepared"
+            " range it keeps; omitted lines are deleted"
+        )
     return ""
+
+
+# Module modes ``node --check --input-type=<mode> -`` tries per suffix.  A
+# ``.js`` file may be CommonJS or ESM, so it parses under either.
+_JS_INPUT_TYPES: dict[str, tuple[str, ...]] = {
+    ".js": ("commonjs", "module"),
+    ".cjs": ("commonjs",),
+    ".mjs": ("module",),
+}
+_NODE_CHECK_TIMEOUT_SECONDS = 10
+_NODE_STDIN_MARKER = "[stdin]"
+_NODE_CHECK_OK = "ok"
+_NODE_CHECK_SYNTAX = "syntax"
+_NODE_CHECK_UNAVAILABLE = "unavailable"
+
+
+def _node_syntax_check(node: str, source: str, input_type: str) -> tuple[str, str]:
+    """Syntax-check ``source`` with ``node --check`` reading it from stdin.
+
+    Nothing is written to disk: the windows_appcontainer sandbox cannot read
+    the system temp dir, so a temp-file check made node fail and the guard
+    pass every edit.  Returns ``(status, stderr_text)`` where status is
+    ``"ok"``, ``"syntax"`` (node reported a real SyntaxError) or
+    ``"unavailable"`` (OSError, timeout, or a non-zero exit without a
+    SyntaxError: node could not run, which is not a verdict on ``source``).
+    """
+    argv = [node, "--check", f"--input-type={input_type}", "-"]
+    try:
+        proc = subprocess.run(
+            argv,
+            input=source.encode("utf-8", errors="replace"),
+            capture_output=True,
+            timeout=_NODE_CHECK_TIMEOUT_SECONDS,
+            shell=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return _NODE_CHECK_UNAVAILABLE, ""
+    stderr = proc.stderr
+    if isinstance(stderr, bytes):
+        stderr_text = stderr.decode("utf-8", errors="replace")
+    else:
+        stderr_text = str(stderr or "")
+    if proc.returncode == 0:
+        return _NODE_CHECK_OK, stderr_text
+    if "SyntaxError" in stderr_text:
+        return _NODE_CHECK_SYNTAX, stderr_text
+    return _NODE_CHECK_UNAVAILABLE, stderr_text
+
+
+@functools.lru_cache(maxsize=1)
+def js_syntax_check_available() -> bool:
+    """Whether the JS branch of ``syntax_regression`` can actually run here.
+
+    Probes the same stdin checker once on a trivially valid source.  False
+    means JS edits are not syntax-guarded in this environment (no node, or a
+    node that cannot run), so callers and tests can tell that state apart
+    from "no regression".
+    """
+    node = shutil.which("node")
+    if not node:
+        return False
+    status, _stderr = _node_syntax_check(node, "const ok = 1;\n", "commonjs")
+    return status == _NODE_CHECK_OK
