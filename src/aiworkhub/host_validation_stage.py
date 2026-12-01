@@ -89,10 +89,23 @@ RUNNING_FILE = "running.lock"
 MARKER_LOCK_FILE = "running.guard"
 # Guard only: no per-command scratch lives in the candidate tree any more.
 HOST_SCRATCH_DIR = ".aiwh-host-stage"
-# Per-command pytest basetemp and fallback HOME: the repository's neutral temp
-# area, ``<repo>/.aiworkhub/temp/host_stage/<request_id>`` (``neutral_scratch_root``),
-# never inside the candidate tree or ``.aiworkhub/runtime``.
-HOST_STAGE_SCRATCH = "host_stage"
+# Per-command TEMP/TMP/TMPDIR, pytest basetemp and fallback HOME: the
+# repository's neutral temp area, ``<repo>/.aiworkhub/temp/<request key>``
+# (``neutral_scratch_root``), never inside the candidate tree or
+# ``.aiworkhub/runtime``. NF-2026-01081: the request key is
+# ``SCRATCH_KEY_CHARS`` lowercase base32 characters of the request id's
+# sha256 and each command's TEMP is a 1-2 character leaf under it, so the
+# TEMP is ``<repo>`` + 24 characters and a nested AppContainer helper temp
+# plus pytest's tmp_path and the private LSP cwd stay under the 258-character
+# Windows cwd limit (WinError 267).
+SCRATCH_KEY_CHARS = 5
+# Per-command leaves are base36 names, first unused wins: 36 single
+# characters, then two characters; more than this in one request is refused.
+MAX_SCRATCH_LEAVES = 36 + 36 * 36
+_LEAF_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
+# Pre-NF-2026-01081 layout ``<repo>/.aiworkhub/temp/host_stage/<request_id>``;
+# a stage still removes it for its own request id on the way out.
+LEGACY_HOST_STAGE_SCRATCH = "host_stage"
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _DRIVE = re.compile(r"^[A-Za-z]:")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -550,6 +563,31 @@ def run_argv(
     return row
 
 
+def _scratch_leaf_name(index: int) -> str:
+    """The ``index``-th per-command leaf: ``0``..``z``, then ``00``..``zz``."""
+    if index < len(_LEAF_ALPHABET):
+        return _LEAF_ALPHABET[index]
+    return _base36(index - len(_LEAF_ALPHABET), 2)
+
+
+def _claim_scratch_leaf(scratch_root: Path) -> Path:
+    """Create and return the first unused per-command leaf under ``scratch_root``.
+
+    ``mkdir`` without ``exist_ok`` is the atomic claim, so concurrent sweep
+    shards never share a leaf; a stale leaf an earlier run left is skipped.
+    More than :data:`MAX_SCRATCH_LEAVES` leaves is refused by name.
+    """
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    for index in range(MAX_SCRATCH_LEAVES):
+        leaf = scratch_root / _scratch_leaf_name(index)
+        try:
+            leaf.mkdir()
+        except FileExistsError:
+            continue
+        return leaf
+    raise HostStageError("host_stage_scratch_leaves_exhausted")
+
+
 def validation_command(
     workspace: Any, argv: Sequence[str], scratch_root: Path
 ) -> tuple[list[str], dict[str, str]]:
@@ -560,8 +598,10 @@ def validation_command(
     else the canonical repository), the console-script ``pytest`` spelling,
     the trusted pytest runtime root plus the candidate ``src`` and the tree
     itself on ``PYTHONPATH`` (absolute, rooted in ``workspace.path``), the
-    trusted-executable resolver that injects ``-P``, a fresh pytest basetemp
-    under ``scratch_root`` (the stage's scratch, outside the tree), and the lane's ``sanitized_env("validation")``.
+    trusted-executable resolver that injects ``-P``, a short per-command
+    TEMP leaf under ``scratch_root`` (the stage's scratch, outside the tree)
+    holding that command's fresh pytest basetemp, and the lane's
+    ``sanitized_env("validation")``.
     """
     from . import runtime_temp, worker_workspace as ww
 
@@ -571,15 +611,14 @@ def validation_command(
     components: tuple[str, ...] = ()
     # NF-2026-01006: every row gets its own short leaf under the stage's
     # neutral scratch; its TEMP/TMP/TMPDIR and pytest basetemp live there,
-    # never under the (long) union2 request HOME.
-    scratch = scratch_root / uuid.uuid4().hex[:8]
-    scratch.mkdir(parents=True)
-    row_temp = scratch / "t"
-    row_temp.mkdir()
+    # never under the (long) union2 request HOME. NF-2026-01081: the leaf
+    # itself is the TEMP (``<repo>`` + 24 characters) and the basetemp is its
+    # ``b`` child, so a nested helper cwd stays under the Windows limit.
+    row_temp = _claim_scratch_leaf(scratch_root)
     if is_pytest:
         components = (str(ww.resolve_trusted_pytest_runtime_root()),)
         tokens = runtime_temp.pytest_basetemp_argv(
-            ww._normalize_pytest_validation_argv(tokens), scratch
+            ww._normalize_pytest_validation_argv(tokens), row_temp
         )
     if ww._is_python_validation_command(tokens):
         components = ww._candidate_pythonpath_components(workspace, components)
@@ -1068,21 +1107,49 @@ def _now() -> str:
 
 
 def stage_dir(repo_root: str | os.PathLike[str], request_id: str) -> Path:
+    return (
+        Path(repo_root) / ".aiworkhub" / "runtime" / "host_stage"
+        / _validated_request_id(request_id)
+    )
+
+
+def _validated_request_id(request_id: str) -> str:
     if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
         raise HostStageError("host_stage_request_id_invalid")
-    return Path(repo_root) / ".aiworkhub" / "runtime" / "host_stage" / request_id
+    return request_id
+
+
+def _base36(value: int, width: int) -> str:
+    """``value`` as exactly ``width`` base36 digits (low digits; lowercase)."""
+    digits = []
+    for _ in range(width):
+        value, digit = divmod(value, len(_LEAF_ALPHABET))
+        digits.append(_LEAF_ALPHABET[digit])
+    return "".join(reversed(digits))
 
 
 def neutral_scratch_root(repo_root: str | os.PathLike[str], request_id: str) -> Path:
-    """The stage's per-command scratch: ``<repo>/.aiworkhub/temp/host_stage/<request_id>``.
+    """The stage's per-command scratch: ``<repo>/.aiworkhub/temp/<request key>``.
 
-    The repository's neutral temp area, never under ``.aiworkhub/runtime`` and
+    The request key is ``SCRATCH_KEY_CHARS`` base36 characters of the request
+    id's sha256: deterministic per request id, fixed length whatever the id
+    looks like, and short enough that a command's TEMP leaf leaves room for a
+    nested helper cwd under the Windows limit (NF-2026-01081). The
+    repository's neutral temp area, never under ``.aiworkhub/runtime`` and
     never inside a candidate tree, so a test's own AIWORKHUB_WORKTREE_ROOT is
     not a foreign worktree root (NF-2026-02394). Removed by the stage.
     """
-    if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
-        raise HostStageError("host_stage_request_id_invalid")
-    return Path(repo_root) / ".aiworkhub" / "temp" / HOST_STAGE_SCRATCH / request_id
+    digest = hashlib.sha256(_validated_request_id(request_id).encode("utf-8")).digest()
+    key = _base36(int.from_bytes(digest, "big"), SCRATCH_KEY_CHARS)
+    return Path(repo_root) / ".aiworkhub" / "temp" / key
+
+
+def legacy_scratch_root(repo_root: str | os.PathLike[str], request_id: str) -> Path:
+    """The pre-NF-2026-01081 scratch ``<repo>/.aiworkhub/temp/host_stage/<request_id>``."""
+    return (
+        Path(repo_root) / ".aiworkhub" / "temp" / LEGACY_HOST_STAGE_SCRATCH
+        / _validated_request_id(request_id)
+    )
 
 
 def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -1282,6 +1349,7 @@ def run_host_stage(
         return _run_host_stage_claimed(
             directory=directory,
             scratch_root=neutral_scratch_root(repo_root, request_id),
+            legacy_scratch=legacy_scratch_root(repo_root, request_id),
             request_id=request_id,
             task_id=task_id,
             spec=spec,
@@ -1304,6 +1372,7 @@ def _run_host_stage_claimed(
     *,
     directory: Path,
     scratch_root: Path,
+    legacy_scratch: Path | None = None,
     request_id: str,
     task_id: str,
     spec: HostStageSpec,
@@ -1404,8 +1473,11 @@ def _run_host_stage_claimed(
     result["finished_at"] = _now()
     # The per-command scratch and fallback HOME live in the repository's neutral
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
-    # runtime; the stage owns their removal.
+    # runtime; the stage owns their removal, and that of the pre-NF-2026-01081
+    # layout for this same request id (``legacy_scratch_root``).
     shutil.rmtree(scratch_root, ignore_errors=True)
+    if legacy_scratch is not None:
+        shutil.rmtree(legacy_scratch, ignore_errors=True)
     _write_json(directory / RESULT_FILE, result)
     return result
 

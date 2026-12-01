@@ -553,6 +553,9 @@ def test_a_pytest_host_command_runs_with_the_lane_interpreter_safe_path_and_tree
     monkeypatch.setenv("PYTEST_ADDOPTS", "--definitely-not-an-option")
     tree = tmp_path / "tree"
     (tree / "tests").mkdir(parents=True)
+    # Hermetic rootdir: pytest stops here and never stats an ancestor config
+    # (inside the AppContainer the repo's pyproject.toml is access-denied).
+    (tree / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tree / "probe_nf02240.py").write_text("WHERE = __file__\n", encoding="utf-8")
     (tree / "tests" / "test_probe.py").write_text(
         "import os\n"
@@ -977,7 +980,7 @@ def test_pytest_scratch_and_fallback_home_stay_outside_the_candidate_tree(tmp_pa
 def test_the_stage_wires_its_scratch_into_each_tree_runner_and_removes_it(tmp_path, monkeypatch):
     # NF-2026-02381: workspace_tree_ops hands each tree runner the stage's
     # scratch, and a finished stage removes that scratch. NF-2026-02394: the
-    # scratch is the neutral <repo>/.aiworkhub/temp/host_stage/<request_id>.
+    # scratch is the neutral <repo>/.aiworkhub/temp/<request key> (NF-2026-01081).
     from aiworkhub import worker_workspace as ww
     from aiworkhub import workspace_prepare
 

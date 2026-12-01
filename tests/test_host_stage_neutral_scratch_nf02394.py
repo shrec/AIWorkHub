@@ -1,8 +1,8 @@
 """NF-2026-02394: the host stage's per-command scratch lives in the neutral temp area.
 
 Fakes only: no provider and no real host stage runs on the canonical repository.
-The scratch is ``<repo>/.aiworkhub/temp/host_stage/<request_id>``, so a test that
-sets its own AIWORKHUB_WORKTREE_ROOT under its basetemp is not a foreign root.
+The scratch is ``<repo>/.aiworkhub/temp/<request key>`` (NF-2026-01081), so a test
+that sets its own AIWORKHUB_WORKTREE_ROOT under its basetemp is not a foreign root.
 """
 
 from __future__ import annotations
@@ -54,7 +54,10 @@ def test_host_runner_receives_scratch_under_neutral_temp_area(tmp_path, monkeypa
     )
     ops.build_candidate()
 
-    expected = repo / ".aiworkhub" / "temp" / "host_stage" / REQUEST
+    # NF-2026-01081: <repo>/.aiworkhub/temp/<short request key>.
+    expected = hvs.neutral_scratch_root(repo, REQUEST)
+    assert expected.parent == repo / ".aiworkhub" / "temp"
+    assert len(expected.name) == hvs.SCRATCH_KEY_CHARS
     assert seen == [expected]
     assert expected.is_relative_to(repo / ".aiworkhub" / "temp")
     assert not expected.is_relative_to(repo / ".aiworkhub" / "runtime")
@@ -86,7 +89,11 @@ def test_finished_stage_leaves_no_scratch_behind(tmp_path):
     cand = tmp_path / "cand"
     cand.mkdir()
     scratch = hvs.neutral_scratch_root(repo, REQUEST)
+    # NF-2026-01081: a pre-existing old-layout scratch for this request is
+    # removed by the stage too.
     request_dir = repo / ".aiworkhub" / "temp" / "host_stage" / REQUEST
+    assert hvs.legacy_scratch_root(repo, REQUEST) == request_dir
+    (request_dir / "12345678" / "t").mkdir(parents=True)
 
     def fake_runner(argv, _cwd):
         leftover = scratch / "home" / "left.txt"
@@ -123,7 +130,7 @@ def test_finished_stage_leaves_no_scratch_behind(tmp_path):
     assert result["state"] == "passed", result
     assert not scratch.exists()
     assert not request_dir.exists()
-    assert not (repo / ".aiworkhub" / "runtime" / "host_stage" / REQUEST / hvs.HOST_STAGE_SCRATCH).exists()
+    assert not (repo / ".aiworkhub" / "runtime" / "host_stage" / REQUEST / hvs.LEGACY_HOST_STAGE_SCRATCH).exists()
 
 
 @pytest.mark.parametrize("bad", ["", "../escape", "a/b"])

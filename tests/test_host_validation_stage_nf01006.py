@@ -43,8 +43,8 @@ def test_row_temp_and_basetemp_live_under_short_neutral_scratch_not_union2_home(
     assert temp.is_dir()
     assert root in temp.parents
     assert home.resolve() not in temp.parents
-    # A short per-row leaf: <scratch_root>/<8 hex>/t.
-    assert len(str(temp)) - len(str(root)) <= len("/12345678/t")
+    # A short per-row leaf: <scratch_root>/<1-2 base36> (NF-2026-01081).
+    assert len(str(temp)) - len(str(root)) <= len("/zz")
     # The request HOME itself is unchanged.
     assert Path(env["HOME"]) == home.resolve()
 
