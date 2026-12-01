@@ -119,7 +119,10 @@ def test_one_function_selects_for_preview_fold_correction_and_accept(
     accept_source = inspect.getsource(par.accept_review)
     assert 'reviewer_ids = list(accept_fold["reviewer_request_ids"])' in accept_source
     assert "else list(reviewer_request_ids)" not in accept_source
-    assert "fold_accept_blockers(" in inspect.getsource(par.accept_preview)
+    # NF-2026-01068: both preview and accept fold through the ONE verdict
+    # helper, and that helper is what calls the fold.
+    assert "accept_reviewer_verdict(" in inspect.getsource(par.accept_preview)
+    assert "fold_accept_blockers(" in inspect.getsource(par.accept_reviewer_verdict)
 
 
 def test_a_preview_clear_selection_is_accept_clear() -> None:

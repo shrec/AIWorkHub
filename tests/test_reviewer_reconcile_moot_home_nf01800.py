@@ -311,6 +311,15 @@ def _stuck_manager(
             "receipt": card_receipt,
         }],
     )
+    # This scenario is a SIGHTED reviewer stuck in reconcile_pending; the
+    # fixture has no audit ledger, so pin the NF-2026-01039/02308 hub
+    # measurement to "read the candidate" rather than let an empty-findings
+    # report with no evidence classify it could_not_inspect (NF-2026-01068).
+    monkeypatch.setattr(
+        process_launcher_accept_review.reviewer_hub_inspection,
+        "overlay_unreachable",
+        lambda *_args, **_kwargs: False,
+    )
     return manager
 
 
