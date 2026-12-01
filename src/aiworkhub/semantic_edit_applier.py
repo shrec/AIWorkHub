@@ -232,13 +232,27 @@ def _write_in_place(file_path: Path, payload: bytes, original: bytes, mode: int)
         os.close(fd)
 
 
+def _is_empty_placeholder(candidate: Path) -> bool:
+    """True for a regular, non-symlink file of exactly 0 bytes (lstat, no follow)."""
+
+    try:
+        info = os.lstat(candidate)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == 0
+
+
 def create_target(root: Path, path: str, *, allowed_writes: Iterable[str]) -> str:
     """Check that ``path`` may be created and return it normalized.
 
     A create gets the containment an edit gets -- a repo-relative path with no
     ``..`` or drive (:func:`semantic_edit.normalize_relative_path`), covered by
     ``allowed_writes``, under no symlink or junction -- plus the one check an
-    edit never needs: nothing exists at the path yet.  Creates nothing; raises
+    edit never needs: nothing exists at the path yet.  The single exception is
+    a zero-byte placeholder (a required output pre-created empty): a regular,
+    non-symlink file of exactly 0 bytes is accepted.  A non-empty file, a
+    directory or anything else is refused with
+    ``semantic_edit_create_target_exists``.  Creates nothing; raises
     ``SemanticEditError`` with a stable reason.
     """
 
@@ -252,7 +266,7 @@ def create_target(root: Path, path: str, *, allowed_writes: Iterable[str]) -> st
         # The same lstat-first refusal resolve_existing_file applies (NF-2026-01077).
         if cursor.is_symlink() or cursor.is_junction():
             raise semantic_edit.SemanticEditError(f"semantic_edit_symlink_forbidden:{relative}")
-    if os.path.lexists(cursor):
+    if os.path.lexists(cursor) and not _is_empty_placeholder(cursor):
         raise semantic_edit.SemanticEditError(f"semantic_edit_create_target_exists:{relative}")
     parent = cursor.parent
     while parent != root and not os.path.lexists(parent):
@@ -271,15 +285,22 @@ def create_new_file(
     *,
     allowed_writes: Iterable[str],
 ) -> tuple[str, dict[str, Any]]:
-    """Create ``path`` holding exactly ``content`` and never overwrite anything.
+    """Create ``path`` holding exactly ``content`` and never overwrite content.
 
     :func:`create_target` runs first, then the directories down to the file
-    are held (:func:`semantic_edit.held_path`, missing ones made) while the
+    are held (:func:`semantic_edit.held_path`, missing ones made).  An absent
     file is opened ``O_EXCL``: a path that appeared after the check is refused
     with the same ``semantic_edit_create_target_exists`` reason instead of
-    being replaced.  The bytes written are ``content`` encoded as UTF-8, with
-    no newline translation.  Returns ``(content, metrics)`` shaped like
-    :func:`replace_prepared_range`'s, with ``created`` set.
+    being replaced.  An existing zero-byte placeholder is opened
+    ``O_WRONLY|O_NOFOLLOW`` without ``O_CREAT`` and re-checked under the open
+    descriptor (``os.fstat``) to still be a regular empty file; if bytes
+    appeared in the meantime it is refused with
+    ``semantic_edit_create_target_exists`` and left untouched.  A failed write
+    unlinks a file this call created, but only truncates a placeholder back to
+    0 bytes so it stays a placeholder.  The bytes written are ``content``
+    encoded as UTF-8, with no newline translation.  Returns
+    ``(content, metrics)`` shaped like :func:`replace_prepared_range`'s, with
+    ``created`` set.
     """
 
     relative = create_target(root, path, allowed_writes=allowed_writes)
@@ -291,30 +312,51 @@ def create_new_file(
     regression = semantic_edit.syntax_regression(relative, "", content)
     if regression:
         raise semantic_edit.SemanticEditError(regression)
-    flags = (
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    )
+    binary = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    exists_reason = f"semantic_edit_create_target_exists:{relative}"
     with semantic_edit.held_path(
         root, relative, include_file=False, create_directories=True
     ) as file_path:
+        placeholder = os.path.lexists(file_path)
         try:
-            fd = os.open(file_path, flags, 0o666)
+            if placeholder:
+                fd = os.open(file_path, os.O_WRONLY | binary)
+            else:
+                fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o666)
         except FileExistsError as exc:
-            raise semantic_edit.SemanticEditError(
-                f"semantic_edit_create_target_exists:{relative}"
-            ) from exc
+            raise semantic_edit.SemanticEditError(exists_reason) from exc
+        except FileNotFoundError as exc:
+            if not placeholder:
+                raise
+            raise semantic_edit.SemanticEditError(exists_reason) from exc
         try:
             with os.fdopen(fd, "wb") as handle:
+                if placeholder:
+                    info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+                        # Bytes appeared after create_target: not ours to overwrite.
+                        placeholder = False
+                        raise semantic_edit.SemanticEditError(exists_reason)
+                    placeholder = True
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
+        except semantic_edit.SemanticEditError:
+            raise
         except BaseException:
-            # A file this call created and could not fill is not left behind.
-            try:
-                os.unlink(file_path)
-            except OSError:
-                pass
+            if placeholder:
+                # A placeholder stays a placeholder: truncate, never unlink.
+                try:
+                    with open(file_path, "r+b") as again:
+                        again.truncate(0)
+                except OSError:
+                    pass
+            else:
+                # A file this call created and could not fill is not left behind.
+                try:
+                    os.unlink(file_path)
+                except OSError:
+                    pass
             raise
     return content, {
         "created": True,

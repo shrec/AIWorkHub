@@ -424,3 +424,104 @@ def test_create_is_an_option_on_the_existing_prepare_tool(tmp_path):
     assert prepare["properties"]["create"]["type"] == "boolean"
     assert "create" not in prepare.get("required", [])
     assert "create" not in listed[_APPLY]["inputSchema"]["properties"]
+
+
+# -- NF-2026-01085: a zero-byte placeholder is filled, nothing else ------------
+
+
+def test_worker_create_fills_an_existing_zero_byte_placeholder(tmp_path):
+    root = _repo(tmp_path)
+    (root / "notes").mkdir()
+    (root / "notes" / "new.txt").write_bytes(b"")
+    worker = _Worker(root, tmp_path)
+    content = _CONTENT.decode("utf-8")
+
+    prepared = worker.call(_PREPARE, file_path="notes/new.txt", start_line=0, end_line=0,
+                           create=True)
+    assert prepared["ok"] is True, prepared
+    applied = worker.call(_APPLY, target_id=prepared["target_id"], new=content,
+                          idempotency_key="placeholder-1")
+
+    assert applied["ok"] is True, applied
+    assert (root / "notes" / "new.txt").read_bytes() == _CONTENT
+
+
+def test_create_new_file_fills_a_placeholder_byte_exact(tmp_path):
+    root = _repo(tmp_path)
+    (root / "src" / "empty.py").write_bytes(b"")
+
+    _, metrics = semantic_edit_applier.create_new_file(
+        root, "src/empty.py", "x = 1\n", allowed_writes=["src/*.py"]
+    )
+
+    assert (root / "src" / "empty.py").read_bytes() == b"x = 1\n"
+    assert metrics["created"] is True
+
+
+def test_a_non_empty_file_or_a_directory_is_still_refused(tmp_path):
+    root = _repo(tmp_path)
+    (root / "src" / "adir.py").mkdir()
+    worker = _Worker(root, tmp_path)
+
+    for path in ("src/existing.py", "src/adir.py"):
+        refused = worker.call(_PREPARE, file_path=path, start_line=0, end_line=0, create=True)
+        assert (refused["ok"], refused["reason"]) == (
+            False, f"semantic_edit_create_target_exists:{path}"
+        )
+    assert (root / "src" / "existing.py").read_bytes() == b"one\ntwo\n"
+
+
+def test_a_symlink_to_an_empty_file_is_still_refused(tmp_path):
+    root = _repo(tmp_path)
+    real = tmp_path / "empty_real.py"
+    real.write_bytes(b"")
+    try:
+        (root / "src" / "link.py").symlink_to(real)
+    except OSError:
+        pytest.skip("file symlinks are unavailable here")
+
+    with pytest.raises(semantic_edit.SemanticEditError, match="semantic_edit_symlink_forbidden"):
+        semantic_edit_applier.create_target(root, "src/link.py", allowed_writes=["src/*.py"])
+    assert real.read_bytes() == b""
+
+
+def test_a_placeholder_that_gains_bytes_after_the_check_is_not_overwritten(
+    tmp_path, monkeypatch
+):
+    root = _repo(tmp_path)
+    target = root / "src" / "race.py"
+    target.write_bytes(b"")
+    real_create_target = semantic_edit_applier.create_target
+
+    def racing_create_target(*args, **kwargs):
+        relative = real_create_target(*args, **kwargs)
+        target.write_bytes(b"theirs = 1\n")
+        return relative
+
+    monkeypatch.setattr(semantic_edit_applier, "create_target", racing_create_target)
+
+    with pytest.raises(
+        semantic_edit.SemanticEditError, match="semantic_edit_create_target_exists:src/race.py"
+    ):
+        semantic_edit_applier.create_new_file(
+            root, "src/race.py", "mine = 1\n", allowed_writes=["src/*.py"]
+        )
+    assert target.read_bytes() == b"theirs = 1\n"
+
+
+def test_a_failed_placeholder_write_truncates_instead_of_unlinking(tmp_path, monkeypatch):
+    root = _repo(tmp_path)
+    target = root / "src" / "fail.py"
+    target.write_bytes(b"")
+
+    def broken_fsync(_fd):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(semantic_edit_applier.os, "fsync", broken_fsync)
+
+    with pytest.raises(OSError, match="disk full"):
+        semantic_edit_applier.create_new_file(
+            root, "src/fail.py", "x = 1\n", allowed_writes=["src/*.py"]
+        )
+    assert target.is_file()
+    assert target.read_bytes() == b""
