@@ -1416,12 +1416,13 @@ def _input_missing_error(field: str, index: int, relative: str) -> WorkspaceErro
 
 
 def _exact_required_card_inputs(
-    repo: Path, card: Mapping[str, Any], allowed: tuple[str, ...]
-) -> tuple[str, ...]:
+    repo: Path, card: Mapping[str, Any], allowed: tuple[str, ...], *,
+    materialized: frozenset[str] | None = None) -> tuple[str, ...]:
     """Validate and return existing exact immutable/read-first card inputs.
 
     Outputs are deliberately not included: an allowed path is a capability, not
     a promise that production or test output already exists.
+    ``materialized`` (NF-2026-01076): skip a missing path the seed closure never produced.
     """
     rows: set[str] = set()
     exempt = set(allowed) | {
@@ -1439,6 +1440,8 @@ def _exact_required_card_inputs(
             _require_beneath(repo, candidate)
             if candidate.is_symlink() or not candidate.is_file():
                 if field == "immutable_inputs" and relative in derived:
+                    continue
+                if materialized is not None and relative not in materialized:
                     continue
                 raise _input_missing_error(field, index, relative)
             rows.add(relative)
@@ -5252,11 +5255,11 @@ def create_workspace(
             dirty_at_seed = dirty_seeded_paths(path, restat_candidates, _run)
             from .worker_workspace_ignore_seed import hide_live_gitignore_seeds
             hide_live_gitignore_seeds(path, restat_candidates, _run)
-        # Re-run the same exact-input checks against the sparse worktree after
-        # materialization.  This closes races in the canonical copy window and
-        # preserves field/index/path evidence if an input was not actually
-        # present for the provider despite being present during preflight.
-        _exact_required_card_inputs(path, card, allowed)
+        # Recheck exact inputs in the sparse worktree after materialization (copy-window
+        # races).  NF-2026-01076: demand only what this seed closure materialized; the
+        # preflight above already failed closed on a declared input missing at the source.
+        _exact_required_card_inputs(
+            path, card, allowed, materialized=frozenset((*live_seeded, *support_seeded, *seeded)))
         _validation_file_operands(path, card, allowed)
         # Landlock can grant file-specific write rights without exposing the
         # worktree's .git pointer. Precreating exact new outputs makes those
