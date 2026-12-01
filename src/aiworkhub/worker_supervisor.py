@@ -17,6 +17,13 @@ import time
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, cast
 
+# NF-2026-00992: PYTHONSAFEPATH drops the script directory from sys.path, so the
+# direct-script fallback imports below need the trusted install dir (not cwd).
+if not __package__:
+    _script_dir = str(Path(__file__).resolve().parent)
+    if _script_dir not in sys.path:
+        sys.path.insert(0, _script_dir)
+
 try:
     from . import appcontainer_loopback_relay, windows_appcontainer
     from .windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
