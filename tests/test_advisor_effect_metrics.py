@@ -498,3 +498,274 @@ def test_accepted_cost_joins_the_terminal_review_ready_usage_without_a_receipt(
     unknown = partitions["unknown"]
     assert unknown["accepted_attempt_cost_usd"]["unknown"] == unknown["accepted"] == 6
     assert unknown["cost_state"] == "UNKNOWN"
+
+
+# ---------------------------------------------------------------------------
+# 4. NF-2026-01095: per-attempt advisor calls, advisor cost share, reviewer findings.
+# ---------------------------------------------------------------------------
+
+
+def _advisor_block(block_id: str) -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "message": {
+            "id": f"msg-{block_id}", "model": "claude-sonnet-5-5",
+            "content": [
+                {"type": "server_tool_use", "id": block_id, "name": "advisor", "input": {}},
+                {"type": "advisor_tool_result", "tool_use_id": block_id, "content": "plan"},
+            ],
+        },
+    }
+
+
+def _result(model_usage: dict[str, Any] | None) -> dict[str, Any]:
+    event: dict[str, Any] = {
+        "type": "result", "subtype": "success", "total_cost_usd": 0.35,
+        # The CLI's own server_tool_use counter never counts advisor calls.
+        "usage": {"input_tokens": 100, "output_tokens": 40,
+                  "server_tool_use": {"web_search_requests": 0}},
+    }
+    if model_usage is not None:
+        event["modelUsage"] = model_usage
+    return event
+
+
+_MODEL_USAGE = {
+    "claude-sonnet-5-5": {"inputTokens": 100, "outputTokens": 40, "costUSD": 0.1},
+    "claude-opus-5-5": {"inputTokens": 2000, "outputTokens": 400, "costUSD": 0.25},
+}
+
+
+def test_two_advisor_server_tool_uses_count_two_calls_and_split_the_opus_cost(
+    tmp_path: Path,
+) -> None:
+    events = [
+        _INIT, _advisor_block("srvtoolu_1"), _ASSISTANT,
+        _advisor_block("srvtoolu_2"),
+        _advisor_block("srvtoolu_2"),  # the same block re-emitted counts once
+        _result(_MODEL_USAGE),
+    ]
+    summary = provider_usage.read_provider_usage(_write_stream(tmp_path / "s.jsonl", events))
+
+    assert summary["advisor_call_count"] == 2
+    assert summary["advisor_model"] == "claude-opus-5-5"
+    assert summary["advisor_cost_usd"] == pytest.approx(0.25)
+    # The attempt's total cost is unchanged; the advisor share is a split of it.
+    assert summary["cost_usd"] == pytest.approx(0.35)
+
+
+def test_advisor_cost_share_is_unknown_when_the_model_entry_is_ambiguous(
+    tmp_path: Path,
+) -> None:
+    ambiguous = {**_MODEL_USAGE, "claude-haiku-5-5": {"costUSD": 0.01}}
+    path = _write_stream(
+        tmp_path / "s.jsonl", [_INIT, _advisor_block("srvtoolu_1"), _result(ambiguous)]
+    )
+    summary = provider_usage.read_provider_usage(path)
+    assert summary["advisor_call_count"] == 1
+    assert summary["advisor_cost_usd"] is None
+    # The applied alias singles the advisor's entry out.
+    hinted = provider_usage.read_provider_usage(path, advisor_model="opus")
+    assert hinted["advisor_cost_usd"] == pytest.approx(0.25)
+    # Advisor calls with no modelUsage at all: the share stays UNKNOWN, never 0.
+    bare = provider_usage.read_provider_usage(
+        _write_stream(tmp_path / "b.jsonl", [_INIT, _advisor_block("x"), _result(None)])
+    )
+    assert (bare["advisor_call_count"], bare["advisor_cost_usd"]) == (1, None)
+
+
+def test_an_advisor_applied_stream_without_calls_is_an_observed_zero(tmp_path: Path) -> None:
+    summary = provider_usage.read_provider_usage(_write_stream(
+        tmp_path / "s.jsonl",
+        [_INIT, _ASSISTANT, _result({"claude-sonnet-5-5": {"costUSD": 0.1}})],
+    ))
+    assert summary["advisor_call_count"] == 0
+    assert summary["advisor_cost_usd"] == 0.0
+
+
+def test_zero_advisor_calls_never_attribute_a_background_model_cost(tmp_path: Path) -> None:
+    # The CLI routinely lists a background Haiku next to the executor; with no
+    # advisor call its cost must not be reported as the advisor's share.
+    usage = {
+        "claude-sonnet-5-5": {"costUSD": 0.1},
+        "claude-haiku-5-5": {"inputTokens": 50, "outputTokens": 5, "costUSD": 0.01},
+    }
+    summary = provider_usage.read_provider_usage(
+        _write_stream(tmp_path / "s.jsonl", [_INIT, _ASSISTANT, _result(usage)])
+    )
+    assert summary["advisor_call_count"] == 0
+    assert summary["advisor_cost_usd"] == 0.0
+    assert summary["advisor_model"] == ""
+
+
+def test_one_advisor_call_without_hint_takes_the_lone_opus_share(tmp_path: Path) -> None:
+    summary = provider_usage.read_provider_usage(
+        _write_stream(
+            tmp_path / "s.jsonl", [_INIT, _advisor_block("srvtoolu_1"), _result(_MODEL_USAGE)]
+        )
+    )
+    assert summary["advisor_call_count"] == 1
+    assert summary["advisor_model"] == "claude-opus-5-5"
+    assert summary["advisor_cost_usd"] == pytest.approx(0.25)
+
+
+def test_review_findings_count_ignores_a_non_list_findings_value() -> None:
+    reports = [{"findings": 5}, {"findings": [{"id": "a"}, {"id": "b"}]}, {"findings": None}]
+    card: dict[str, Any] = {"reviewer_reports": reports}
+    for key in reversed(sdlc_outcome_metrics._REVIEWER_REPORTS_PATH):
+        card = {key: card}
+    assert sdlc_outcome_metrics.review_findings_count(card) == 2
+    only_bad: dict[str, Any] = {"reviewer_reports": [{"findings": 5}]}
+    for key in reversed(sdlc_outcome_metrics._REVIEWER_REPORTS_PATH):
+        only_bad = {key: only_bad}
+    assert sdlc_outcome_metrics.review_findings_count(only_bad) == 0
+
+
+@pytest.mark.parametrize("stream", ["no_terminal_result", "garbage", "missing_file"])
+def test_an_unparseable_stream_records_null_advisor_calls(tmp_path: Path, stream: str) -> None:
+    path = tmp_path / "s.jsonl"
+    if stream == "no_terminal_result":
+        _write_stream(path, [_INIT, _advisor_block("srvtoolu_1")])
+    elif stream == "garbage":
+        path.write_text("not json at all\n{broken", encoding="utf-8")
+    summary = provider_usage.read_provider_usage(path)
+    assert summary["advisor_call_count"] is None
+    assert summary["advisor_cost_usd"] is None
+
+
+def test_cost_ledger_carries_the_advisor_calls_next_to_the_advisor_status() -> None:
+    running = {"task_id": "T", "request_id": "R", "state": "running",
+               "advisor_status": "advisor_applied:opus"}
+    exited = {
+        "task_id": "T", "request_id": "R", "state": "review_ready",
+        "usage": {"cost_observed": True, "cost_usd": 0.35,
+                  "advisor_call_count": 2, "advisor_cost_usd": 0.25, "usage_samples": [1]},
+    }
+    projected = [cost_ledger._project_process_event(event) for event in (running, exited)]
+    assert projected[1]["usage"]["advisor_call_count"] == 2
+    assert "usage_samples" not in projected[1]["usage"]
+    merged = cost_ledger._merge_process_events(*projected)
+    matched = {**merged, **merged["usage"]}  # as _matching_process_event joins them
+    assert matched["advisor_status"] == "advisor_applied:opus"
+    assert provider_usage.observed_advisor_call_count(matched) == 2
+    assert provider_usage.observed_advisor_cost_usd(matched) == 0.25
+    # A legacy event without the fields, or a malformed value, is UNKNOWN -- never 0.
+    for legacy in ({}, {"advisor_call_count": True}, {"advisor_call_count": -1},
+                   {"advisor_cost_usd": "0.2"}, None):
+        assert provider_usage.observed_advisor_call_count(legacy) is None
+        assert provider_usage.observed_advisor_cost_usd(legacy) is None
+
+
+def _reviewed_card(findings: int | None) -> dict[str, Any]:
+    card: dict[str, Any] = {"project_context": {"task_type": "code"}}
+    if findings is not None:
+        card["terminal_review"] = {"evidence": {"quality_gate": {"quality_verdict": {
+            "reviewer_reports": [
+                {"lens": "correctness", "findings": [{"id": n} for n in range(findings)]},
+                {"lens": "security", "findings": []},
+            ],
+        }}}}
+    return card
+
+
+def _ready(task_id: str, calls: int | None, advisor_cost: float | None) -> dict[str, Any]:
+    usage: dict[str, Any] = {"cost_observed": True, "cost_usd": 0.5}
+    if calls is not None:
+        usage["advisor_call_count"] = calls
+    if advisor_cost is not None:
+        usage["advisor_cost_usd"] = advisor_cost
+    return {"request_id": f"R-{task_id}", "task_id": task_id,
+            "finished_at": "2026-12-02T00:00:00Z", "usage": usage}
+
+
+def test_partition_aggregates_advisor_calls_and_reviewer_findings() -> None:
+    events, order, advisor_rows = _sdlc_fixture()
+    attempts = sdlc_outcome_metrics.AttemptEvidence(
+        available=True,
+        advisor_rows=tuple(advisor_rows),
+        review_ready_rows=(
+            _ready("OPUS1", 2, 0.25), _ready("OPUS2", 1, 0.1),
+            _ready("OFF1", 0, 0.0), _ready("SKIP1", 0, 0.0),
+            _ready("SON1", None, None),  # a legacy terminal event: calls unrecorded
+        ),
+    )
+    cards = {
+        "OPUS1": _reviewed_card(2), "OPUS2": _reviewed_card(1),
+        "OFF1": _reviewed_card(3), "SKIP1": _reviewed_card(0),
+        "SON1": _reviewed_card(None),  # never reviewed: findings unknown, not 0
+    }
+    result = sdlc_outcome_metrics.aggregate(
+        events, [], repository_id=_REPO,
+        cohort=sdlc_outcome_metrics.DecidedTaskCohort(order, frozenset(order)),
+        attempts=attempts, task_cards=cards,
+    )
+    section = result["by_advisor_status"]
+    assert section["schema_id"] == "aiworkhub.advisor_outcome_partition.v1"
+    partitions = section["partitions"]
+
+    opus = partitions["opus"]
+    assert opus["advisor_calls_total"]["numerator"] == 3
+    assert opus["advisor_calls_total"]["unknown"] == 0
+    assert opus["advisor_calls_per_attempt"] == 1.5
+    assert opus["advisor_cost_usd"]["numerator"] == 0.35
+    assert opus["reviewer_findings_total"]["numerator"] == 3
+    assert opus["reviewer_findings_per_accepted_task"] == 1.5
+
+    off = partitions["off"]
+    assert (off["advisor_calls_total"]["numerator"], off["advisor_calls_per_attempt"]) == (0, 0.0)
+    assert off["reviewer_findings_per_accepted_task"] == 3.0
+    skipped = partitions["skipped"]
+    assert (skipped["advisor_calls_per_attempt"], skipped["advisor_cost_usd"]["numerator"]) == (
+        0.0, 0.0,
+    )
+    assert skipped["reviewer_findings_per_accepted_task"] == 0.0
+
+    # Unrecorded calls or findings are UNKNOWN (None), never a faked 0.
+    sonnet = partitions["sonnet"]
+    assert sonnet["advisor_calls_total"]["numerator"] is None
+    assert sonnet["advisor_calls_total"]["unknown"] == 1
+    assert sonnet["advisor_calls_per_attempt"] is None
+    assert sonnet["reviewer_findings_per_accepted_task"] is None
+    unknown = partitions["unknown"]
+    assert unknown["advisor_calls_per_attempt"] is None
+    assert unknown["reviewer_findings_total"]["unknown"] == unknown["accepted"] == 2
+    # No acceptance in the fixture carries timestamps: wall clock is UNKNOWN too.
+    assert "wall_clock_seconds_per_accepted_task" not in opus
+    empty = sdlc_outcome_metrics._advisor_outcomes({}, attempts, population_cut=False)
+    assert empty["partitions"]["opus"]["advisor_calls_per_attempt"] is None
+
+
+def test_review_ready_usage_keeps_the_advisor_fields_through_the_ledger_read(
+    tmp_path: Path,
+) -> None:
+    logs = tmp_path / "runtime" / "process_logs"
+    logs.mkdir(parents=True)
+    ledger = logs / "process_events.jsonl"
+    line = {**_ready("OPUS1", 2, 0.25), "state": "review_ready",
+            "finalization_duration_ms": 10.0}
+    ledger.write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+    evidence = sdlc_outcome_metrics.read_attempt_evidence(ledger)
+
+    [ready] = evidence.review_ready_rows
+    assert ready["usage"]["advisor_call_count"] == 2
+    assert ready["usage"]["advisor_cost_usd"] == 0.25
+    # A cache written before the fields were projected is never served.
+    assert sdlc_outcome_metrics._SEGMENT_CACHE_VERSION >= 5
+
+
+def test_read_task_cards_extracts_the_reviewer_reports() -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE tasks (task_id TEXT, card_json TEXT)")
+    reviewed = {**_reviewed_card(2), "topic": "t", "risk_tier": "low"}
+    conn.executemany("INSERT INTO tasks VALUES (?, ?)", [
+        ("A", json.dumps(reviewed)),
+        ("B", json.dumps({"topic": "t", "risk_tier": "low"})),
+    ])
+    evidence = sdlc_outcome_metrics.read_task_cards(conn, ["A", "B"])
+    assert evidence.available is True
+    assert sdlc_outcome_metrics._reviewer_findings(evidence, "A") == 2
+    assert sdlc_outcome_metrics._reviewer_findings(evidence, "B") is None
+    assert sdlc_outcome_metrics._reviewer_findings(evidence, "MISSING") is None

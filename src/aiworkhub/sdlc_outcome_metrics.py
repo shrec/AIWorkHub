@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import needfix_store, process_event_ledger, runtime_adapters, task_store, vscode_lm_worker
-from . import sdlc_phase_timeline
+from . import provider_usage, sdlc_phase_timeline
 from .auto_accept_lane import EVENT_AUTO_ACCEPTED
 from .sqlite_readonly import connect_readonly
 
@@ -105,7 +105,10 @@ _ROW_FIELDS = (
     "request_id", "task_id", "adapter_id", "model", "timestamp", "failure_kind", "diagnostic",
 )
 _ROW_MAPPINGS = (
-    ("usage", ("role", "cost_observed", "cost_usd", "total_tokens_observed", "total_tokens")),
+    ("usage", (
+        "role", "cost_observed", "cost_usd", "total_tokens_observed", "total_tokens",
+        "advisor_call_count", "advisor_cost_usd",
+    )),
     ("provider_error", ("owner", "sealed", "http_status")),
     ("terminal_reason", ("code",)),
 )
@@ -114,10 +117,13 @@ _USAGE_ROW_FIELDS: tuple[str, ...] = dict(_ROW_MAPPINGS)["usage"]
 # newer row of a request the scan joined; every other scan cause can.
 _OLDER_SEGMENT_CUTS = frozenset({"byte_bound", "row_bound"})
 _CARD_CHUNK = 500
+# Where a card records its reviewers' reports (read by ``server._review_findings_count``).
+_REVIEWER_REPORTS_PATH = ("terminal_review", "evidence", "quality_gate", "quality_verdict")
 # A malformed card extracts NULL rather than raising, so it is typed apart from a store error.
 _CARD_SQL = (
     "SELECT task_id, CASE WHEN json_valid(card_json) THEN json_extract(card_json, '$.topic', "
-    "'$.risk_tier', '$.project_context.task_type', '$.rework_predecessor') END "
+    "'$.risk_tier', '$.project_context.task_type', '$.rework_predecessor', "
+    "'$." + ".".join(_REVIEWER_REPORTS_PATH) + ".reviewer_reports') END "
     "FROM tasks WHERE task_id IN ({})"
 )
 
@@ -831,50 +837,111 @@ def _advisor_index(rows: Sequence[Mapping[str, Any]]) -> dict[str, str]:
     }
 
 
+def review_findings_count(card: Any) -> int | None:
+    """Reviewer findings a card records under ``_REVIEWER_REPORTS_PATH``; None when it has none.
+
+    Same contract as ``server._review_findings_count`` (which should delegate here): a card
+    with no reviewer reports is unmeasured, never a clean review of 0 findings.
+    """
+
+    node: Any = card
+    for key in _REVIEWER_REPORTS_PATH:
+        if not isinstance(node, Mapping):
+            return None
+        node = node.get(key)
+    reports = node.get("reviewer_reports") if isinstance(node, Mapping) else None
+    if not isinstance(reports, list):
+        return None
+    return sum(
+        len(findings)
+        for report in reports
+        if isinstance(report, Mapping) and isinstance(findings := report.get("findings"), list)
+    )
+
+
+def _reviewer_findings(cards: TaskCardEvidence, task_id: str) -> int | None:
+    """Reviewer findings the task's card records; None when its reviews were never read."""
+
+    card = cards.cards.get(task_id) if cards.available else None
+    return None if card is None else review_findings_count(card)
+
+
+def _per_accepted(metric: Mapping[str, Any], count: int, digits: int) -> float | None:
+    """``numerator / count`` only when every member was observed; otherwise UNKNOWN."""
+
+    if count == 0 or metric["unknown"] or metric["numerator"] is None:
+        return None
+    return round(metric["numerator"] / count, digits)
+
+
 def _advisor_outcomes(
     accepted: Mapping[str, _Acceptance],
     attempts: AttemptEvidence,
     *,
     population_cut: bool,
+    cards: TaskCardEvidence | None = None,
 ) -> dict[str, Any]:
     """Accepted outcomes split by the advisor decision of each task's accepted attempt.
 
     The denominator is the verified-accepted, whole-history population the first-pass and
     review-round metrics use. An accepted attempt with no recorded decision is ``unknown``;
     cost is the accepted attempt's observed cost, so an unobserved one makes the cost per
-    accepted outcome UNKNOWN, never zero.
+    accepted outcome UNKNOWN, never zero. Advisor calls and cost share come from the same
+    accepted attempt's usage and reviewer findings from the task's card; each per-task
+    rate is UNKNOWN (None) as soon as one member's value was not recorded.
     """
 
     statuses = _advisor_index(attempts.advisor_rows)
     usage = _accepted_attempt_usage(attempts)
+    card_evidence = cards if cards is not None else TaskCardEvidence(failure="not_supplied")
     truncated = population_cut or attempts.truncated or attempts.advisor_rows_truncated
-    grouped: dict[str, list[tuple[_Acceptance, float | None]]] = {
+    grouped: dict[str, list[tuple[str, _Acceptance]]] = {
         partition: [] for partition in ADVISOR_PARTITIONS
     }
-    for acceptance in accepted.values():
+    for task_id, acceptance in accepted.items():
         partition = statuses.get(acceptance.request_id, ADVISOR_PARTITION_UNKNOWN)
-        grouped[partition].append((acceptance, _observed_cost(usage.get(acceptance.request_id))))
+        grouped[partition].append((task_id, acceptance))
     partitions: dict[str, Any] = {}
     for partition, members in grouped.items():
         count = len(members)
-        cost = _observed_metric([value for _, value in members], truncated, 6)
+        attempt_usage = [usage.get(task.request_id) for _, task in members]
+        cost = _observed_metric([_observed_cost(item) for item in attempt_usage], truncated, 6)
         if count == 0:
             state, per_accepted = "UNMEASURED", None
         elif cost["unknown"]:
             state, per_accepted = "UNKNOWN", None
         else:
             state, per_accepted = "MEASURED", round(cost["numerator"] / count, 6)
+        calls = _observed_metric(
+            [provider_usage.observed_advisor_call_count(item) for item in attempt_usage],
+            truncated,
+        )
+        findings = _observed_metric(
+            [_reviewer_findings(card_evidence, task_id) for task_id, _ in members], truncated
+        )
+        # Wall clock is deliberately absent: it needs event created_at, which only the
+        # store read carries, so the store and pure aggregate would disagree on it.
         partitions[partition] = {
             "accepted": count,
             "reject_or_rework": _metric(
-                sum(not task.first_pass for task, _ in members), count, count, count, truncated
+                sum(not task.first_pass for _, task in members), count, count, count, truncated
             ),
             "review_rounds_per_accepted_task": _metric(
-                sum(task.rejections + 1 for task, _ in members), count, count, count, truncated
+                sum(task.rejections + 1 for _, task in members), count, count, count, truncated
             ),
             "accepted_attempt_cost_usd": cost,
             "cost_per_accepted_outcome_usd": per_accepted,
             "cost_state": state,
+            # NF-2026-01095: what the advisor actually did on the accepted attempt.
+            "advisor_calls_total": calls,
+            "advisor_calls_per_attempt": _per_accepted(calls, count, 6),
+            "advisor_cost_usd": _observed_metric(
+                [provider_usage.observed_advisor_cost_usd(item) for item in attempt_usage],
+                truncated,
+                6,
+            ),
+            "reviewer_findings_total": findings,
+            "reviewer_findings_per_accepted_task": _per_accepted(findings, count, 6),
         }
     return {
         "schema_id": ADVISOR_SCHEMA_ID,
@@ -1039,6 +1106,7 @@ def aggregate(
             accepted,
             attempts if attempts is not None else AttemptEvidence(),
             population_cut=events_truncated,
+            cards=card_evidence,
         ),
         "escaped_defect_attribution": {
             "numerator": attributed,
@@ -1107,14 +1175,21 @@ def read_task_cards(conn: sqlite3.Connection, task_ids: Sequence[str]) -> TaskCa
                 _CARD_SQL.format(",".join("?" * len(chunk))), chunk
             ):
                 decoded = json.loads(fields) if isinstance(fields, str) else None
-                if not isinstance(decoded, list) or len(decoded) != 4:
+                if not isinstance(decoded, list) or len(decoded) != 5:
                     return TaskCardEvidence(failure="card_malformed")
-                topic, risk_tier, task_type, predecessor = decoded
-                cards[task_id] = {
+                topic, risk_tier, task_type, predecessor, reports = decoded
+                card: dict[str, Any] = {
                     "topic": topic,
                     "risk_tier": risk_tier,
                     "project_context": {"task_type": task_type},
                 }
+                if reports is not None:
+                    # Re-nested at the card's own path so the one findings counter reads it.
+                    node = card
+                    for key in _REVIEWER_REPORTS_PATH:
+                        node = node.setdefault(key, {})
+                    node["reviewer_reports"] = reports
+                cards[task_id] = card
                 if predecessor:
                     successors.add(task_id)
     except sqlite3.Error:
@@ -1278,7 +1353,8 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
 
 
 # 4: review_ready rows carry the terminal event's usage, so an older cache is rescanned.
-_SEGMENT_CACHE_VERSION = 4
+# 5: that usage keeps the advisor call count and cost share.
+_SEGMENT_CACHE_VERSION = 5
 _SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _SEGMENT_CACHE_INT_FIELDS = ("size", "mtime_ns", "ino", "row_limit", "committed",
                              "committed_oversized", "oversized")

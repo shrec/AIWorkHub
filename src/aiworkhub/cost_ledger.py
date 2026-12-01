@@ -16,6 +16,7 @@ from aiworkhub import (
     claude_code_usage,
     core,
     launch_queue_persist,
+    provider_usage,
     task_store,
     terminal_failure_classification,
 )
@@ -203,8 +204,9 @@ _PROCESS_EVENT_READ_FIELDS = (
     "usage_observed", "cache_metrics_observed", "cost_observed",
     "role", "topic", "status", "state", "terminal_substatus",
     "started_at", "finished_at",
-    # The launch's advisor decision, read into each canonical row.
-    "advisor_status",
+    # The launch's advisor decision, read into each canonical row, and the
+    # attempt's advisor call count / cost share from its terminal usage.
+    "advisor_status", "advisor_call_count", "advisor_cost_usd",
 )
 # A line lacking the task_id key and every request-identity spelling can never
 # enter the index, so it is skipped before json.loads. The writer emits
@@ -738,6 +740,10 @@ def _canonical_rows_from_entries(
                 if event is not None and isinstance(event.get("advisor_status"), str)
                 else None
             ),
+            # Next to it, how often this attempt called the advisor and the
+            # advisor model's cost share; None (UNKNOWN) when unrecorded, never 0.
+            "advisor_call_count": provider_usage.observed_advisor_call_count(event),
+            "advisor_cost_usd": provider_usage.observed_advisor_cost_usd(event),
             # Why this attempt ended: the terminal substatus when the ledger
             # recorded one, else its final state. A retry's cause reads this
             # from the PREVIOUS attempt row.

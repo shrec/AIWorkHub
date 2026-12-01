@@ -27,6 +27,10 @@ MAX_INIT_PLUGIN_NAMES = 32
 ADVISOR_TOKENS_OBSERVED = "observed"
 ADVISOR_TOKENS_UNKNOWN = "unknown"
 ADVISOR_ITERATION_TYPE = "advisor_message"
+# Each advisor call appears in an assistant message as this block; the CLI's
+# ``result.usage.server_tool_use`` does not count it (measured 2026-12-02).
+ADVISOR_SERVER_TOOL_TYPE = "server_tool_use"
+ADVISOR_SERVER_TOOL_NAME = "advisor"
 
 
 def _as_int(value: Any) -> int:
@@ -195,6 +199,14 @@ def _empty_summary() -> dict[str, Any]:
         "advisor_tokens_state": ADVISOR_TOKENS_UNKNOWN,
         "advisor_input_tokens": None,
         "advisor_output_tokens": None,
+        # How many times the worker called the advisor (``server_tool_use``
+        # blocks named ``advisor``) and the advisor model's own cost share from
+        # the terminal ``result.modelUsage``.  Both stay None (UNKNOWN) unless a
+        # terminal Claude ``result`` event was parsed; ``advisor_cost_usd`` is
+        # also None when the advisor's ``modelUsage`` entry cannot be singled out.
+        "advisor_call_count": None,
+        "advisor_cost_usd": None,
+        "advisor_model": "",
     }
 
 
@@ -264,17 +276,96 @@ def _attribute_tool_results(
             entry["bytes"] += _tool_result_bytes(item.get("content"))
 
 
+def _collect_advisor_calls(event: dict[str, Any], calls: dict[str, int]) -> None:
+    """Record each advisor ``server_tool_use`` block of one assistant message.
+
+    Keyed by block id so a block a stream repeats counts once; an id-less block
+    counts under its position-free fallback key every time it appears.
+    """
+
+    if event.get("type") != "assistant":
+        return
+    message = event.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(content, list):
+        return
+    for item in content[:MAX_WALK_ITEMS]:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == ADVISOR_SERVER_TOOL_TYPE
+            and item.get("name") == ADVISOR_SERVER_TOOL_NAME
+        ):
+            block_id = item.get("id")
+            if isinstance(block_id, str) and block_id:
+                calls[block_id[:128]] = 1
+            else:
+                calls[""] = calls.get("", 0) + 1
+
+
+def _advisor_model_cost(
+    model_usage: Any, executor_model: str, advisor_hint: str
+) -> tuple[str, float] | None:
+    """The single non-executor ``modelUsage`` entry with an observed cost, or None.
+
+    ``advisor_hint`` (an alias such as ``opus``) narrows the candidates when given.
+    Zero or several candidates -- or an unknown executor model -- cannot be
+    attributed to the advisor, so the share stays UNKNOWN rather than guessed.
+    """
+
+    if not isinstance(model_usage, dict) or not executor_model:
+        return None
+    hint = advisor_hint.strip().lower()
+    candidates = [
+        (name, entry)
+        for name, entry in list(model_usage.items())[:MAX_WALK_ITEMS]
+        if isinstance(name, str)
+        and name != executor_model
+        and isinstance(entry, dict)
+        and (not hint or hint in name.lower())
+    ]
+    if len(candidates) != 1:
+        return None
+    name, entry = candidates[0]
+    cost = entry.get("costUSD")
+    if isinstance(cost, bool) or not isinstance(cost, (int, float)):
+        return None
+    value = float(cost)
+    if value != value or value < 0 or value == float("inf"):
+        return None
+    return name[:256], value
+
+
+def observed_advisor_call_count(usage: Any) -> int | None:
+    """A recorded ``advisor_call_count``; anything else (absent, legacy, malformed) is None."""
+
+    value = usage.get("advisor_call_count") if isinstance(usage, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def observed_advisor_cost_usd(usage: Any) -> float | None:
+    """A recorded ``advisor_cost_usd``; anything else is None (UNKNOWN), never 0."""
+
+    value = usage.get("advisor_cost_usd") if isinstance(usage, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if number >= 0 and number != float("inf") else None
+
+
 def read_provider_usage(
     path: Path,
     *,
     max_bytes: int = DEFAULT_MAX_BYTES,
     include_samples: bool = True,
+    advisor_model: str = "",
 ) -> dict[str, Any]:
     """Read one bounded provider output and normalize structured usage.
 
     Samples preserve provider-reported snapshots in arrival order.  They are
     evidence, not assumed deltas: callers that enforce a live cap use the
     maxima/cumulative summary and never sum repeated stream snapshots.
+    ``advisor_model`` (the applied advisor alias, when the caller knows it)
+    narrows which ``modelUsage`` entry is the advisor's cost share.
     """
 
     result = _empty_summary()
@@ -307,6 +398,9 @@ def read_provider_usage(
     last_sample_key: tuple[int, ...] | None = None
     tool_names: dict[str, str] = {}
     tool_result_stats: dict[str, dict[str, int]] = {}
+    advisor_calls: dict[str, int] = {}
+    executor_model = ""
+    terminal_result: dict[str, Any] | None = None
 
     def consume_usage(
         usage: dict[str, Any],
@@ -585,7 +679,15 @@ def read_provider_usage(
             init_summary = _claude_init_summary(candidate)
             if init_summary:
                 result["init_summary"] = init_summary
+                executor_model = _model_identity(candidate.get("model")) or executor_model
             _attribute_tool_results(candidate, tool_names, tool_result_stats)
+            _collect_advisor_calls(candidate, advisor_calls)
+            if not executor_model and candidate.get("type") == "assistant":
+                message = candidate.get("message")
+                if isinstance(message, dict):
+                    executor_model = _model_identity(message.get("model"))
+            if candidate.get("type") == "result":
+                terminal_result = candidate
             walk(
                 candidate,
                 root=candidate,
@@ -606,6 +708,23 @@ def read_provider_usage(
         result["cost_usd"] = additive_cost_usd if additive_cost_seen else 0.0
         if snapshot_cost_usd is not None:
             result["cost_usd"] = float(result["cost_usd"]) + snapshot_cost_usd
+    if terminal_result is not None:
+        # Only a stream parsed to its terminal result proves no call was missed.
+        call_count = sum(advisor_calls.values())
+        result["advisor_call_count"] = call_count
+        if call_count == 0:
+            # No call was made, so the advisor cost nothing: an observed zero.
+            # A lone non-executor modelUsage entry (e.g. a background Haiku)
+            # must never be attributed to an advisor that was not called.
+            result["advisor_model"] = ""
+            result["advisor_cost_usd"] = 0.0
+        else:
+            share = _advisor_model_cost(
+                terminal_result.get("modelUsage"), executor_model, advisor_model
+            )
+            if share is not None:
+                result["advisor_model"], result["advisor_cost_usd"] = share
+            # Otherwise advisor_cost_usd stays None: calls made, share UNKNOWN.
     result["usage_sample_count"] = sample_count
     result["usage_samples"] = samples
     result["usage_samples_deduped"] = samples_deduped

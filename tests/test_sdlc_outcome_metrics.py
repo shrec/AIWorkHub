@@ -1627,7 +1627,9 @@ def test_read_attempt_evidence_is_bounded_read_only_and_projects_rows(tmp_path, 
     assert "project_context" not in projected and "validation" not in projected
     assert projected["reasoning_context_attempt"] == heavy["reasoning_context_attempt"]
     assert set(projected["usage"]) <= {
-        "role", "cost_observed", "cost_usd", "total_tokens_observed", "total_tokens"
+        "role", "cost_observed", "cost_usd", "total_tokens_observed", "total_tokens",
+        # NF-2026-01095: the accepted attempt's advisor calls and advisor cost share.
+        "advisor_call_count", "advisor_cost_usd",
     }
 
     newest_only = sdlc_outcome_metrics.read_attempt_evidence(ledger, byte_bound=ledger.stat().st_size)
