@@ -26,8 +26,16 @@ from aiworkhub.linux_kernel_abi import (
     LANDLOCK_ACCESS_FS_READ_DIR,
     LANDLOCK_ACCESS_FS_READ_FILE,
 )
-from aiworkhub.repository_state import HUB_DIRNAME, bootstrap_repository
-from aiworkhub.storage_registry import CANONICAL_DATABASES
+from aiworkhub.repository_state import (
+    HUB_DIRNAME,
+    RepositoryStateError,
+    bootstrap_repository,
+)
+from aiworkhub.storage_registry import (
+    CANONICAL_DATABASES,
+    StorageRegistryError,
+    load_storage_registry,
+)
 
 READ_FILE = LANDLOCK_ACCESS_FS_READ_FILE
 READ_DIR = LANDLOCK_ACCESS_FS_READ_DIR
@@ -178,7 +186,12 @@ def test_symlinked_db_directory_is_never_granted(tmp_path, account_home):
     allow = _allow(lay)
     assert _real(outside) not in allow
     assert str(kb_dir) not in allow
-    assert _real(_db(lay, "memory").parent) in allow
+    # NF-2026-01098: storage_registry._ensure_relative_safe refuses a symlinked
+    # component on every OS, so the registry is unloadable and every grant fails closed.
+    with pytest.raises((RepositoryStateError, StorageRegistryError)):
+        load_storage_registry(os.path.realpath(lay.repo))
+    for db_id in _WORKER_IDS:
+        assert _real(_db(lay, db_id).parent) not in allow, db_id
 
 
 def test_bubblewrap_branch_gets_no_db_directory(tmp_path, account_home):

@@ -3770,6 +3770,11 @@ def _unindexed_raw_window(
             # The head window IS the whole file: answer its exact bytes.
             preview_text = text
             preview_size = len(data)
+        if not preview_truncated:
+            # NF-2026-01098: a head that needs no paging keeps the pre-window
+            # shape (NF-2026-01825): no requested range, no window metadata.
+            window_fields.pop("source_preview_line_start", None)
+            window_fields.pop("source_preview_line_end", None)
         next_window = _source_graph_mod.next_file_window_fields(
             display_path,
             {"source_preview": preview_text, "source_preview_truncated": preview_truncated},
@@ -3814,6 +3819,48 @@ def _declared_input_file_payload(
 
     payload, _reason = _unindexed_raw_window(ctx.repo, relative_path, relative_path, line_range)
     return payload
+
+
+def _raw_window_request(
+    root: Path,
+    relative: str,
+    display_path: str,
+    query: str,
+    target: str | None,
+) -> tuple[str, str, tuple[int, int] | None]:
+    """The ``(relative, display_path, line_range)`` one raw-window read serves.
+
+    NF-2026-01098: the raw window accepts the line-range spellings indexed
+    file mode accepts (``source_graph.file_query``): a bare ``START-END``
+    query, ``<target>:START-END`` (or ``:N``) as the query, and a target that
+    itself carries ``:START-END``.  The suffix is split off the path only when
+    the suffixed spelling is not itself a file under ``root`` (NF-2026-01041),
+    and only a suffix on the very path being read selects the window.
+    """
+
+    from . import source_graph as _source_graph_mod
+
+    def _split(spelling: str) -> tuple[str, tuple[int, int] | None]:
+        normalized = spelling.strip().replace("\\", "/")
+        base = _normalize_source_graph_target(normalized)
+        if base == normalized:
+            return normalized, None
+        start, _sep, end = normalized.rpartition(":")[2].partition("-")
+        return base, _source_graph_mod.parse_file_line_range(f"{start}-{end or start}")
+
+    line_range = _source_graph_mod.parse_file_line_range(query)
+    relative_base, relative_range = _split(relative)
+    if relative_range is not None and not (root / relative).is_file():
+        relative, display_path = relative_base, _split(display_path)[0]
+        line_range = line_range or relative_range
+    display_base = _split(display_path)[0]
+    for spelling in (query, target or ""):
+        if line_range is not None:
+            break
+        base, spelled_range = _split(spelling)
+        if spelled_range is not None and base == display_base:
+            line_range = spelled_range
+    return relative, display_path, line_range
 
 
 def _card_read_roots(ctx: WorkerToolContext) -> tuple[Path, ...]:
@@ -6965,6 +7012,7 @@ def source_graph_query(
     # NF-2026-01092: set once the raw-window fallback ran (served or refused);
     # its bytes are read live from disk, so the reply is never cached.
     raw_window_attempted = False
+    raw_window_served = False
     if (
         mode == "file"
         and scope is not None
@@ -6982,12 +7030,17 @@ def source_graph_query(
     ):
         raw_window_attempted = True
         raw_root, raw_relative = read_root_file or (ctx.repo, scope)
+        raw_relative, raw_display, raw_range = _raw_window_request(
+            raw_root, raw_relative, scope, bounded_query, target,
+        )
         exact_payload, raw_window_refusal = _unindexed_raw_window(
-            raw_root, raw_relative, scope,
-            _source_graph_mod.parse_file_line_range(bounded_query),
+            raw_root, raw_relative, raw_display, raw_range,
         )
         if exact_payload is not None:
             payload = exact_payload
+            # Only a window whose ``:START-END`` suffix was split off the
+            # scope bypasses the prefix filter (it would drop the bare path).
+            raw_window_served = raw_display != scope
         elif raw_window_refusal and raw_window_refusal != "not_found" and isinstance(payload, dict):
             payload["raw_window_refused"] = raw_window_refusal
     # The engine result before any wrapper scope filter: the zero-hit cascade
@@ -7013,9 +7066,13 @@ def source_graph_query(
                 return refusal
         if isinstance(payload, dict):
             payload.setdefault("scope", "target_selector")
-    elif scope is not None and (is_analytic_mode or read_root_file is not None):
+    elif scope is not None and (
+        is_analytic_mode or read_root_file is not None or raw_window_served
+    ):
         # A read-root raw window (NF-2026-01092) is already exactly the
         # confined target; it is not a repository-relative prefix to filter.
+        # Neither is a served worktree raw window whose target carried a
+        # ``:START-END`` suffix the read split off (NF-2026-01098).
         # ``analytics_query`` already applied ``target``/``cursor`` as the
         # sole in-engine authority (scoping, pagination, coverage truth).
         # Re-running the generic path-prefix filter here would be a second,

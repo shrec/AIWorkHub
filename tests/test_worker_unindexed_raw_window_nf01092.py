@@ -137,6 +137,38 @@ def test_unindexed_worktree_file_serves_exact_start_end_window(tmp_path: Path) -
     assert row["source_preview_line_end"] == expected["source_preview_line_end"]
 
 
+@pytest.mark.parametrize(
+    ("target", "query"),
+    [
+        # NF-2026-01098: the path:START-END query spelling file mode accepts.
+        ("cmake/deps.cmake", "cmake/deps.cmake:450-452"),
+        # A target carrying the window, outside source_graph_targets, so the
+        # scope itself keeps the suffix and must be split before the read.
+        ("cmake/deps.cmake:450-452", "cmake/deps.cmake:450-452"),
+        ("cmake/deps.cmake:450-452", "cmake/deps.cmake"),
+    ],
+)
+def test_unindexed_worktree_file_serves_path_suffixed_window(
+    tmp_path: Path, target: str, query: str,
+) -> None:
+    ctx = _ctx(tmp_path)
+    data = _lines(600)
+    (ctx.repo / "cmake").mkdir()
+    (ctx.repo / "cmake" / "deps.cmake").write_bytes(data)
+
+    reply = _file(ctx, target, query)
+    assert reply["retrieval_reason"] == _RAW
+    row = _row(reply)
+    expected = source_graph.ranged_text_preview(data.decode(), (450, 452))
+    assert row["file_path"] == "cmake/deps.cmake"
+    assert row["preview"] == expected["source_preview"]
+    assert "set(LINE_450 450)\n" in row["preview"]
+    assert "set(LINE_1 1)\n" not in row["preview"]
+    assert row["source_preview_line_start"] == expected["source_preview_line_start"]
+    assert row["source_preview_line_end"] == expected["source_preview_line_end"]
+    assert "source_preview_next_window" not in row
+
+
 def test_small_unindexed_file_is_served_whole(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
     data = b'{"key": "value_nf01092"}'
@@ -145,6 +177,9 @@ def test_small_unindexed_file_is_served_whole(tmp_path: Path) -> None:
     assert row["preview"] == data.decode()
     assert row["preview_truncated"] is False
     assert "source_preview_next_window" not in row
+    # NF-2026-01098: a whole file that fits the head carries no window metadata.
+    assert "source_preview_line_start" not in row
+    assert "source_preview_line_end" not in row
 
 
 def test_read_root_file_is_served(tmp_path: Path) -> None:
