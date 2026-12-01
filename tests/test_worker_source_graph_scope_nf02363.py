@@ -487,7 +487,9 @@ def test_authority_context_reads_tracked_dot_files_but_not_outside_repo(
         assert w._source_graph_read_refusal(worker, path) == "private_repository_path"
         served = w.source_graph_query(manager, mode="file", query=path, target=path)
         assert served["ok"] is True, served
-        assert served["hit_count"] >= 1
+        # An unindexed dot file (.gitignore) is answered by the raw-window
+        # fallback (NF-2026-01092), counted as a fallback hit, not a live hit.
+        assert served["hit_count"] + served.get("fallback_hit_count", 0) >= 1, served
         refused = w.source_graph_query(worker, mode="file", query=path, target=path)
         assert refused["ok"] is False
         assert refused["excluded_reason"] == "private_repository_path"

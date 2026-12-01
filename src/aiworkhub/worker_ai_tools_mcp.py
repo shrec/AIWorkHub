@@ -353,6 +353,12 @@ SOURCE_GRAPH_CONTINUATION_MAX_ENTRIES = 256
 SOURCE_GRAPH_CONTINUATION_MAX_BYTES = 8 * 1024 * 1024
 MAX_DECLARED_INPUT_PREVIEW_BYTES = 12 * 1024
 MAX_DECLARED_INPUT_HASH_BYTES = 8 * 1024 * 1024
+# NF-2026-01092: file mode on an exact target Source Graph cannot serve
+# (not_found / not_yet_indexed / excluded_by_policy / outside the index but in a
+# card read root) answers a bounded raw text window of that file.  A file above
+# this many bytes is refused (``file_too_large``), never partially hashed.
+UNINDEXED_RAW_WINDOW_REASON = "fallback:unindexed_raw_window"
+MAX_UNINDEXED_RAW_WINDOW_FILE_BYTES = MAX_DECLARED_INPUT_HASH_BYTES
 MAX_QUALITY_REVIEW_PACKET_BYTES = 256 * 1024
 # NF-2026-01029: a whole packet came back as one result, the host said it
 # exceeded its inline limit and spilled it to a file, and because the evidence
@@ -3671,104 +3677,209 @@ def _enforce_selector_allowlist(
     return None, scoped
 
 
-def _declared_input_file_payload(
-    ctx: WorkerToolContext,
-    relative_path: str,
-    line_range: tuple[int, int] | None = None,
-) -> dict[str, Any] | None:
-    """Return a bounded exact-file receipt from the isolated worker tree.
+def _confined_regular_file(root: Path, relative: str) -> tuple[Path | None, str]:
+    """Resolve ``relative`` beneath ``root`` or name why it cannot be served.
 
-    Source Graph deliberately indexes structure, so a declared JSON/JSONL/XML
-    input can be a valid task authority while producing no semantic entity.
-    This fallback is intentionally narrower than arbitrary file access: the
-    caller has already passed the READ gate (``_source_graph_read_refusal``),
-    the path must equal the ``file`` query, stay beneath the immutable worker
-    root, and contain no symlink component.  It never performs discovery or
-    globbing.
+    Returns ``(path, "")`` for a regular file whose every component below
+    ``root`` is a real (non-symlink, non-junction) entry and whose resolved real
+    path stays strictly inside ``root``.  Otherwise ``(None, reason)`` with a
+    stable reason: ``path_escape`` (absolute, ``..``, NUL, a link component or
+    a resolved path outside ``root``), ``not_found`` or ``unreadable``.
     """
 
-    from . import source_graph as _source_graph_mod
-
-    if not relative_path or "\x00" in relative_path:
-        return None
-    raw = Path(relative_path)
-    if raw.is_absolute() or ".." in raw.parts:
-        return None
-    root = ctx.repo.resolve()
-    candidate = root / raw
-    current = root
+    if not relative or "\x00" in relative:
+        return None, "path_escape"
+    raw = PurePosixPath(relative.replace("\\", "/"))
+    if raw.is_absolute() or ".." in raw.parts or re.match(r"[A-Za-z]:", relative):
+        return None, "path_escape"
+    try:
+        real_root = root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None, "unreadable"
+    current = real_root
     try:
         for part in raw.parts:
             if part in {"", "."}:
                 continue
             current = current / part
-            if current.is_symlink():
-                return None
-        resolved = candidate.resolve(strict=True)
+            if not current.exists() and not current.is_symlink():
+                return None, "not_found"
+            if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+                return None, "path_escape"
+        resolved = current.resolve(strict=True)
+    except FileNotFoundError:
+        return None, "not_found"
     except (OSError, RuntimeError):
-        return None
-    if resolved == root or root not in resolved.parents or not resolved.is_file():
-        return None
+        return None, "unreadable"
+    if resolved == real_root or real_root not in resolved.parents:
+        return None, "path_escape"
+    if not resolved.is_file():
+        return None, "not_found"
+    return resolved, ""
 
+
+def _unindexed_raw_window(
+    root: Path,
+    relative: str,
+    display_path: str,
+    line_range: tuple[int, int] | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Serve a bounded raw text window of one file Source Graph cannot serve.
+
+    The single raw-read path of worker file mode (NF-2026-01092): the caller
+    has already decided WHICH root may be read (the card worktree or a declared
+    read root) and applied the READ gate / ``deny_read``.  This confines the
+    real path to ``root`` (:func:`_confined_regular_file`), refuses binary
+    content (a NUL byte, ``binary_content``) and files above
+    ``MAX_UNINDEXED_RAW_WINDOW_FILE_BYTES`` (``file_too_large``), and slices the
+    text with ``source_graph.ranged_text_preview`` -- the requested START-END
+    or the default head window -- naming the continuation through
+    ``source_graph.next_file_window_fields``.  Returns ``(payload, "")`` or
+    ``(None, reason)``; it never performs discovery or globbing.
+    """
+
+    from . import source_graph as _source_graph_mod
+
+    resolved, reason = _confined_regular_file(root, relative)
+    if resolved is None:
+        return None, reason
     try:
         size = resolved.stat().st_size
-        preview = bytearray()
-        window_source = bytearray()
-        digest = hashlib.sha256()
-        hashed_bytes = 0
+        if size > MAX_UNINDEXED_RAW_WINDOW_FILE_BYTES:
+            return None, "file_too_large"
         with resolved.open("rb") as handle:
-            while True:
-                chunk = handle.read(64 * 1024)
-                if not chunk:
-                    break
-                if len(preview) < MAX_DECLARED_INPUT_PREVIEW_BYTES:
-                    remaining = MAX_DECLARED_INPUT_PREVIEW_BYTES - len(preview)
-                    preview.extend(chunk[:remaining])
-                if hashed_bytes + len(chunk) <= MAX_DECLARED_INPUT_HASH_BYTES:
-                    digest.update(chunk)
-                    hashed_bytes += len(chunk)
-                    if line_range is not None:
-                        window_source.extend(chunk)
-                else:
-                    hashed_bytes = MAX_DECLARED_INPUT_HASH_BYTES + 1
-                    break
+            data = handle.read(MAX_UNINDEXED_RAW_WINDOW_FILE_BYTES + 1)
     except OSError:
-        return None
-
-    hash_complete = hashed_bytes <= MAX_DECLARED_INPUT_HASH_BYTES and hashed_bytes == size
-    window_fields: dict[str, Any] = {}
-    if line_range is not None:
-        window_fields = _source_graph_mod.ranged_text_preview(
-            bytes(window_source).decode("utf-8", errors="replace"), line_range,
+        return None, "unreadable"
+    if len(data) > MAX_UNINDEXED_RAW_WINDOW_FILE_BYTES:
+        return None, "file_too_large"
+    if b"\x00" in data:
+        return None, "binary_content"
+    text = data.decode("utf-8", errors="replace")
+    requested = line_range or (1, _source_graph_mod.FILE_NEXT_WINDOW_LINES)
+    window_fields = _source_graph_mod.ranged_text_preview(text, requested)
+    preview_text = str(window_fields.pop("source_preview"))
+    preview_size = int(window_fields.pop("source_preview_bytes"))
+    preview_truncated = bool(window_fields.pop("source_preview_truncated"))
+    next_window: dict[str, Any] = {}
+    if line_range is None:
+        total = int(window_fields.get("source_preview_total_lines") or 0)
+        served_end = int(window_fields.get("source_preview_line_end") or 0)
+        preview_truncated = served_end < total
+        if not preview_truncated and preview_text:
+            # The head window IS the whole file: answer its exact bytes.
+            preview_text = text
+            preview_size = len(data)
+        next_window = _source_graph_mod.next_file_window_fields(
+            display_path,
+            {"source_preview": preview_text, "source_preview_truncated": preview_truncated},
         )
-        preview_text = str(window_fields.pop("source_preview"))
-        preview_size = int(window_fields.pop("source_preview_bytes"))
-        preview_truncated = bool(window_fields.pop("source_preview_truncated"))
-    else:
-        preview_text = bytes(preview).decode("utf-8", errors="replace")
-        preview_size = len(preview)
-        preview_truncated = size > len(preview)
+    match = {
+        "file_path": display_path,
+        "kind": "declared_input_file",
+        "size": size,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "hash_complete": True,
+        "preview": preview_text,
+        "preview_bytes": preview_size,
+        "preview_truncated": preview_truncated,
+        **window_fields,
+        **next_window,
+        "authority": "worker_workspace_declared_input",
+        "fallback_reason": "declared_input_unindexed",
+        "retrieval_reason": UNINDEXED_RAW_WINDOW_REASON,
+    }
     return {
         "mode": "file",
-        "query": relative_path,
+        "query": display_path,
         "budget": 1,
-        "matches": [{
-            "file_path": relative_path,
-            "kind": "declared_input_file",
-            "size": size,
-            "sha256": digest.hexdigest() if hash_complete else None,
-            "hash_complete": hash_complete,
-            "preview": preview_text,
-            "preview_bytes": preview_size,
-            "preview_truncated": preview_truncated,
-            **window_fields,
-            "authority": "worker_workspace_declared_input",
-            "fallback_reason": "declared_input_unindexed",
-        }],
-        "candidate_files": [relative_path],
+        "matches": [match],
+        "candidate_files": [display_path],
         "fallback_reason": "declared_input_unindexed",
+        "retrieval_reason": UNINDEXED_RAW_WINDOW_REASON,
         "truncated": preview_truncated,
-    }
+    }, ""
+
+
+def _declared_input_file_payload(
+    ctx: WorkerToolContext,
+    relative_path: str,
+    line_range: tuple[int, int] | None = None,
+) -> dict[str, Any] | None:
+    """The worktree raw window for ``relative_path``, or ``None`` when refused.
+
+    Kept for callers that only need the payload; the refusal reason is
+    available from :func:`_unindexed_raw_window`.
+    """
+
+    payload, _reason = _unindexed_raw_window(ctx.repo, relative_path, relative_path, line_range)
+    return payload
+
+
+def _card_read_roots(ctx: WorkerToolContext) -> tuple[Path, ...]:
+    """The card's declared absolute ``read_roots`` from the sealed packet.
+
+    ``()`` when no packet is bound or it is unreadable: an undeclared or
+    unknown root grants nothing (fail closed).
+    """
+
+    if ctx.contract_packet_path is None:
+        return ()
+    try:
+        packet = _contract_packet(ctx)
+    except WorkerToolError:
+        return ()
+    sources: list[Mapping[str, Any]] = [packet]
+    card = packet.get("card")
+    if isinstance(card, Mapping):
+        sources.append(card)
+    roots: list[Path] = []
+    for source in sources:
+        value = source.get("read_roots")
+        for item in value if isinstance(value, list) else ():
+            if not isinstance(item, str) or not item.strip() or "\x00" in item:
+                continue
+            root = Path(item.strip())
+            if root.is_absolute() and root not in roots:
+                roots.append(root)
+    return tuple(roots)
+
+
+def _read_root_file_target(
+    ctx: WorkerToolContext, target: str,
+) -> tuple[tuple[Path, str] | None, str]:
+    """Map an absolute file-mode ``target`` into a declared card read root.
+
+    Returns ``((root, relative), "")`` when ``target`` lies lexically beneath a
+    declared read root and its root-relative path passes ``deny_read``;
+    ``(None, reason)`` when it lies beneath one but is refused
+    (``path_escape`` / ``card_deny_read:<glob>``); ``(None, "")`` when no
+    declared read root contains it.  Real-path confinement is re-checked when
+    the window is read (:func:`_confined_regular_file`).
+    """
+
+    if not target or "\x00" in target:
+        return None, ""
+    candidate = Path(target)
+    if not candidate.is_absolute():
+        return None, ""
+    for root in _card_read_roots(ctx):
+        try:
+            relative = candidate.relative_to(root)
+        except ValueError:
+            try:
+                relative = candidate.relative_to(root.resolve())
+                root = root.resolve()
+            except (ValueError, OSError, RuntimeError):
+                continue
+        relative_text = relative.as_posix()
+        if ".." in relative.parts or relative_text in {"", "."}:
+            return None, "path_escape"
+        refusal = _source_graph_read_refusal(ctx, relative_text)
+        if refusal is not None:
+            return None, refusal
+        return (root, relative_text), ""
+    return None, ""
 
 
 _REWORK_OVERLAY_EXTRACT_OK = frozenset({"ok", "file_evidence_only"})
@@ -6528,6 +6639,9 @@ def source_graph_query(
         cursor = bounded_cursor
 
     scope: str | None = None
+    # NF-2026-01092: an absolute file-mode target inside a declared card read
+    # root (outside the index by construction) is served as a raw window.
+    read_root_file: tuple[Path, str] | None = None
     if target is not None:
         bounded_target = _bounded_query(target, max_bytes=256)
         if bounded_target is None:
@@ -6542,6 +6656,16 @@ def source_graph_query(
         # Both sides are normalized (backslash -> '/', trailing :START-END or
         # :LINE suffix stripped) so target=src/x.py:10-20 maps to src/x.py.
         excluded_reason = _source_graph_read_refusal(ctx, normalized_target)
+        if (
+            excluded_reason == "path_outside_repo"
+            and mode == "file"
+            and not ctx.repository_read_authority
+        ):
+            read_root_file, read_root_refusal = _read_root_file_target(ctx, normalized_target)
+            if read_root_file is not None:
+                excluded_reason = None
+            elif read_root_refusal:
+                excluded_reason = read_root_refusal
         if excluded_reason is not None:
             return _violation(
                 ctx, tool, "target_not_allowed",
@@ -6554,7 +6678,11 @@ def source_graph_query(
                     "target for the unscoped query."
                 ),
             )
-        scope = normalized_allowed.get(normalized_target, bounded_target)
+        scope = (
+            normalized_target
+            if read_root_file is not None
+            else normalized_allowed.get(normalized_target, bounded_target)
+        )
 
     if continuation_cursor is not None:
         bounded_continuation = _bounded_query(continuation_cursor, max_bytes=1024)
@@ -6721,6 +6849,14 @@ def source_graph_query(
                 )
             elif mode == "context":
                 payload = _source_graph_mod.context_query(query_repo, bounded_query, budget)
+            elif mode == "file" and read_root_file is not None:
+                # A declared read root lies outside the repository the index
+                # covers: the canonical answer is a miss by construction.
+                payload = {
+                    "mode": "file", "query": bounded_query, "budget": budget,
+                    "matches": [], "candidate_files": [],
+                    "found": False, "reason": "not_found",
+                }
             elif mode == "file":
                 # ``file`` is the one mode whose target can itself be the
                 # exact authority being requested.  Prefer that scoped path
@@ -6814,20 +6950,27 @@ def source_graph_query(
                 )
     except _source_graph_mod.SourceGraphError as exc:
         return _violation(ctx, tool, str(exc)[:160])
-    payload, overlay_applied = _apply_rework_overlay_query(
-        ctx,
-        mode,
-        bounded_query,
-        scope,
-        budget,
-        canonical_payload=payload,
-        view=overlay_view,
-    )
+    if read_root_file is None:
+        payload, overlay_applied = _apply_rework_overlay_query(
+            ctx,
+            mode,
+            bounded_query,
+            scope,
+            budget,
+            canonical_payload=payload,
+            view=overlay_view,
+        )
+    else:
+        overlay_applied = False
+    # NF-2026-01092: set once the raw-window fallback ran (served or refused);
+    # its bytes are read live from disk, so the reply is never cached.
+    raw_window_attempted = False
     if (
         mode == "file"
         and scope is not None
         and (
-            _json_hit_count(payload) == 0
+            read_root_file is not None
+            or _json_hit_count(payload) == 0
             # A live file the AST cannot index (JSON, a mid-edit parse) is
             # digest-bound in the view; its exact worktree bytes are the read.
             or (
@@ -6837,11 +6980,16 @@ def source_graph_query(
             )
         )
     ):
-        exact_payload = _declared_input_file_payload(
-            ctx, scope, _source_graph_mod.parse_file_line_range(bounded_query),
+        raw_window_attempted = True
+        raw_root, raw_relative = read_root_file or (ctx.repo, scope)
+        exact_payload, raw_window_refusal = _unindexed_raw_window(
+            raw_root, raw_relative, scope,
+            _source_graph_mod.parse_file_line_range(bounded_query),
         )
         if exact_payload is not None:
             payload = exact_payload
+        elif raw_window_refusal and raw_window_refusal != "not_found" and isinstance(payload, dict):
+            payload["raw_window_refused"] = raw_window_refusal
     # The engine result before any wrapper scope filter: the zero-hit cascade
     # and the truthful ``retrieval_reason`` both read it.
     unscoped_payload = payload
@@ -6865,7 +7013,9 @@ def source_graph_query(
                 return refusal
         if isinstance(payload, dict):
             payload.setdefault("scope", "target_selector")
-    elif scope is not None and is_analytic_mode:
+    elif scope is not None and (is_analytic_mode or read_root_file is not None):
+        # A read-root raw window (NF-2026-01092) is already exactly the
+        # confined target; it is not a repository-relative prefix to filter.
         # ``analytics_query`` already applied ``target``/``cursor`` as the
         # sole in-engine authority (scoping, pagination, coverage truth).
         # Re-running the generic path-prefix filter here would be a second,
@@ -6942,6 +7092,7 @@ def source_graph_query(
     if (
         mode in SOURCE_GRAPH_FALLBACK_MODES
         and not overlay_applied
+        and read_root_file is None
         and isinstance(payload, dict)
         and _json_hit_count(payload) == 0
         # A resumed bodygrep page must keep its scan cursor. Replacing a
@@ -6979,14 +7130,19 @@ def source_graph_query(
     # Stale per-file freshness is answered from an inline re-extraction of
     # that file rather than handed back as stale line numbers (source_graph-8).
     refreshed_files: list[str] = []
-    if isinstance(payload, dict) and payload and not overlay_applied:
+    if (
+        isinstance(payload, dict) and payload and not overlay_applied
+        and read_root_file is None
+    ):
         _source_graph_phase("inline_refresh")
         refreshed_files = _inline_refresh_stale_rows(_source_graph_mod, query_repo, payload)
 
     # One READ-gate pass over the final payload, every mode alike: unscoped
     # body/bodygrep/focus/file rows, fallback rows and slice neighborhoods from
     # an excluded path (deny_read, private state, outside the repo) never leave.
-    if isinstance(payload, dict) and payload:
+    # A read-root raw window already passed the same predicate root-relative
+    # (``_read_root_file_target``); its absolute path would read as outside.
+    if isinstance(payload, dict) and payload and read_root_file is None:
         payload, read_gate_filtered = _apply_source_graph_read_gate(ctx, payload)
         if read_gate_filtered:
             payload["read_gate_filtered"] = read_gate_filtered
@@ -7054,6 +7210,15 @@ def source_graph_query(
     if fallback_step:
         meta["retrieval_reason"] = f"{SOURCE_GRAPH_FALLBACK_REASON_PREFIX}{fallback_step}"
         meta["fallback_hit_count"] = fallback_hit_count
+    elif (
+        isinstance(payload, dict)
+        and payload.get("retrieval_reason") == UNINDEXED_RAW_WINDOW_REASON
+    ):
+        # A raw window is a server-side fallback: hit_count stays 0 (it never
+        # satisfies the live Source Graph gate) and the row is counted here.
+        meta["retrieval_reason"] = UNINDEXED_RAW_WINDOW_REASON
+        matches = payload.get("matches")
+        meta["fallback_hit_count"] = len(matches) if isinstance(matches, list) else 0
     elif isinstance(payload, dict) and isinstance(payload.get("retrieval_reason"), str):
         meta["retrieval_reason"] = payload["retrieval_reason"]
     if isinstance(payload, dict) and isinstance(payload.get("freshness"), str):
@@ -7127,7 +7292,9 @@ def source_graph_query(
         "packet_sha256": packet_sha256,
     }
 
-    cacheable = generation_is_definite
+    # A raw window (or its refusal) reflects live disk bytes the index
+    # generation cannot see, so it is never replayed from the cache.
+    cacheable = generation_is_definite and not raw_window_attempted
     bytes_returned = len(canonical_bytes)
     result = {
         **meta,
