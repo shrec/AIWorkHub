@@ -2344,6 +2344,10 @@ def verify_audit_ledger(
         "provider_call_ids": [],
         "provenance_counts": {},
         "provider_call_id_by_tool": {},
+        # NF-2026-01078: refused clean reports whose only fault was a partial
+        # inspected_files list (no finding intent; see
+        # _prior_rejected_finding_intent).
+        "clean_inspected_files_missing_count_by_tool": {},
         "reason": "",
     }
     try:
@@ -2439,6 +2443,11 @@ def verify_audit_ledger(
         # was: a receipt that landed with ok=true is never one.
         if not entry.get("ok"):
             failed_call_count[tool] = failed_call_count.get(tool, 0) + 1
+            if str(entry.get("violation") or "").startswith(
+                QUALITY_REVIEW_INSPECTED_FILES_MISSING_CLEAN_TOKEN + "|"
+            ):
+                clean_partial = result["clean_inspected_files_missing_count_by_tool"]
+                clean_partial[tool] = int(clean_partial.get(tool) or 0) + 1
         if provider_call_id:
             if len(result["provider_call_ids"]) < 128:
                 result["provider_call_ids"].append(provider_call_id)
@@ -8161,11 +8170,18 @@ def _prior_rejected_finding_intent(
     if ledger_fault:
         return False, ledger_fault
     calls = verification.get("call_count_by_tool") or {}
-    rejected = (
-        isinstance(calls, dict)
-        and int(calls.get(tool) or 0) > 0
-        and not verification.get("verified_payloads")
-    )
+    # NF-2026-01078: a clean report refused only for a partial inspected_files
+    # list carried no finding intent; counting it would refuse the corrected
+    # clean resubmit forever.
+    clean_partial = verification.get(
+        "clean_inspected_files_missing_count_by_tool"
+    ) or {}
+    counted = 0
+    if isinstance(calls, dict):
+        counted = int(calls.get(tool) or 0)
+        if isinstance(clean_partial, dict):
+            counted -= int(clean_partial.get(tool) or 0)
+    rejected = counted > 0 and not verification.get("verified_payloads")
     return rejected, ""
 
 
@@ -8181,6 +8197,13 @@ def _prior_rejected_finding_intent(
 # ended; an unbounded correction loop would burn the same tokens a different
 # way.
 QUALITY_REVIEW_SUBMIT_MAX_ATTEMPTS = 2
+# NF-2026-01078: refusal reason for a non-empty inspected_files list that leaves
+# sealed changed paths out (followed by the sorted, comma-joined missing paths),
+# and the bounded ledger token recording that refusal of a CLEAN report.
+QUALITY_REVIEW_INSPECTED_FILES_MISSING_PREFIX = "quality_review_inspected_files_missing:"
+QUALITY_REVIEW_INSPECTED_FILES_MISSING_CLEAN_TOKEN = (
+    "quality_review_inspected_files_missing_clean_report"
+)
 
 # A normalized reviewer receipt may exceed MAX_TOOL_OUTPUT_BYTES (many findings);
 # only the quality_review_submit append gets this larger bound.
@@ -8393,6 +8416,13 @@ def _inspected_file_rows(
         if sealed[path] != digest:
             return [], f"quality_review_inspected_files_{index}_sha256_mismatch"
         rows[path] = digest
+    # NF-2026-01078: a non-empty list is a claim to have inspected the
+    # candidate; a subset of its changed paths is refused at submit, naming
+    # what is missing, so the still-running reviewer can complete it instead
+    # of the fold later calling the whole lens blind.
+    missing = sorted(set(sealed) - set(rows)) if rows else []
+    if missing:
+        return [], QUALITY_REVIEW_INSPECTED_FILES_MISSING_PREFIX + ",".join(missing)
     return [{"path": path, "sha256": rows[path]} for path in sorted(rows)], ""
 
 
@@ -8679,18 +8709,28 @@ def quality_review_submit(
     # is refused here, while the reviewer can still correct it.
     inspected_rows, inspected_reason = _inspected_file_rows(packet, inspected_files)
     if inspected_reason:
-        return _charge_failed_submit_attempt(
+        # NF-2026-01078: a partial list names the missing paths to the reviewer
+        # (the full reason), but the ledger row carries a fixed bounded token:
+        # the violation column is truncated, and a refused CLEAN report must be
+        # recognisable so its corrected clean resubmit is not read as an empty
+        # report after a rejected finding intent.
+        ledger_reason = inspected_reason
+        if inspected_reason.startswith(QUALITY_REVIEW_INSPECTED_FILES_MISSING_PREFIX):
+            ledger_reason = (
+                QUALITY_REVIEW_INSPECTED_FILES_MISSING_CLEAN_TOKEN
+                if not normalized_findings
+                else QUALITY_REVIEW_INSPECTED_FILES_MISSING_PREFIX.rstrip(":")
+            )
+        recorded = _record_rejected_finding_intent(
             ctx,
             tool,
-            _record_rejected_finding_intent(
-                ctx,
-                tool,
-                inspected_reason,
-                packet_sha256=packet_sha256,
-                lens=lens,
-                raw_findings=list(findings),
-            ),
+            ledger_reason,
+            packet_sha256=packet_sha256,
+            lens=lens,
+            raw_findings=list(findings),
         )
+        recorded["reason"] = inspected_reason
+        return _charge_failed_submit_attempt(ctx, tool, recorded)
     receipt = {
         "schema_id": quality_reviewer.RECEIPT_SCHEMA_ID,
         "packet_sha256": packet_sha256,
