@@ -69,6 +69,7 @@ MAX_AUTO_RETURNS = 3
 # reason instead of cutting it.
 REASON_MAX_BYTES = 4000
 _TAIL_MAX_BYTES = 2048
+_MANAGER_FEEDBACK_MAX_BYTES = 1200
 _HEADER = "validation_auto_rework signature={signature} auto_return={count}"
 _HEADER_RE = re.compile(r"^validation_auto_rework signature=([0-9a-f]{64}) auto_return=(\d+)")
 
@@ -162,16 +163,39 @@ def auto_return_signatures(reject_events: list[Mapping[str, Any]]) -> list[str]:
     return found
 
 
-def build_reason(packet: Mapping[str, Any], signature: str, auto_return: int) -> str:
-    """The rework instruction: failing command, exit code and failure tail."""
+def _manager_feedback(reject_events: list[Mapping[str, Any]]) -> str:
+    """The latest manager-authored reject reason: the newest row that is not an auto-return."""
+    for event in reversed(reject_events):
+        if not isinstance(event, Mapping):
+            continue
+        reason = str(event.get("reason") or "").strip()
+        if reason and not _HEADER_RE.match(reason):
+            return reason
+    return ""
+
+
+_FEEDBACK_LABEL = "manager feedback from the last reject (still applies):"
+_FEEDBACK_MIN_BYTES = 64
+
+
+def reason_with_feedback(
+    packet: Mapping[str, Any], signature: str, auto_return: int, manager_feedback: str = ""
+) -> tuple[str, bool]:
+    """The rework instruction and whether the manager feedback section made it in.
+
+    The failing-command entries are built first and keep their full budget; the
+    manager feedback (head kept: reasons lead with the instruction) only gets the
+    bytes still free under REASON_MAX_BYTES, and is omitted below a useful size.
+    """
     failing = [entry for entry in packet.get("failing") or [] if isinstance(entry, Mapping)]
-    lines = [
+    intro = [
         _HEADER.format(signature=signature, count=auto_return),
         f"reason_code={REASON_CODE} actor={ACTOR}",
         "The card's declared validation failed on this candidate. It was returned "
         "automatically for rework on the same adapter and model; no manager decision "
         "was made. Fix the cause below; do not weaken or change the declared validation.",
     ]
+    lines: list[str] = []
     tail_budget = max(256, _TAIL_MAX_BYTES // max(1, len(failing)))
     for entry in failing:
         nodeids = ", ".join(str(n) for n in entry.get("failing_nodeids") or [])
@@ -193,7 +217,25 @@ def build_reason(packet: Mapping[str, Any], signature: str, auto_return: int) ->
     log_ref = packet.get("log_ref")
     if isinstance(log_ref, Mapping) and log_ref.get("path"):
         lines.append(f"full log: {log_ref.get('path')}")
-    return validation_failed_packet._first_bytes("\n".join(lines), REASON_MAX_BYTES)
+    feedback = str(manager_feedback or "").strip()
+    carried = False
+    if feedback:
+        used = len("\n".join(intro + lines).encode("utf-8"))
+        budget = min(
+            _MANAGER_FEEDBACK_MAX_BYTES, REASON_MAX_BYTES - used - len(_FEEDBACK_LABEL.encode("utf-8")) - 2
+        )
+        if budget >= _FEEDBACK_MIN_BYTES:
+            intro = intro + [_FEEDBACK_LABEL, validation_failed_packet._first_bytes(feedback, budget)]
+            carried = True
+    reason = validation_failed_packet._first_bytes("\n".join(intro + lines), REASON_MAX_BYTES)
+    return reason, carried
+
+
+def build_reason(
+    packet: Mapping[str, Any], signature: str, auto_return: int, manager_feedback: str = ""
+) -> str:
+    """The rework instruction: manager feedback, failing command, exit code and failure tail."""
+    return reason_with_feedback(packet, signature, auto_return, manager_feedback)[0]
 
 
 # NF-2026-02306: a size-ratchet / line-cap failure needs scope the card lacks; hold for the manager.
@@ -271,6 +313,9 @@ def _decide(
     model = str(metadata.get("model") or "").strip()
     if not adapter_id or not model:
         return _manager_record("launch_identity_missing", prior, signature)
+    reason, carried = reason_with_feedback(
+        packet, signature, prior + 1, manager_feedback=_manager_feedback(reject_events)
+    )
     return {
         "schema_id": SCHEMA_ID,
         "decision": DECISION_AUTO_RETURN,
@@ -279,7 +324,8 @@ def _decide(
         "signature": signature,
         "adapter_id": adapter_id,
         "model": model,
-        "reason": build_reason(packet, signature, prior + 1),
+        "manager_feedback_carried": carried,
+        "reason": reason,
     }
 
 
