@@ -517,7 +517,13 @@ class _LaunchEnvReached(BaseException):
 
 
 def _isolated_launch_env(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, setting: str, executor: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    setting: str,
+    executor: str | None,
+    route_model: str | None = None,
+    card_model: str | None = None,
 ) -> tuple[object, dict[str, str], Path]:
     """Run the real ``ProcessManager._launch_isolated`` -- the production
     claude_cli worker launch -- up to its ``worker_launch_env`` call.
@@ -546,6 +552,24 @@ def _isolated_launch_env(
         "status": "pending",
         "allowed_writes": ["out/result.json"],
     }
+    if card_model is not None:
+        card["model"] = card_model
+    # The route default is the only pinned model unless a test supplies one:
+    # the repo's live catalog never decides this launch.
+    from aiworkhub import workforce_catalog
+
+    monkeypatch.setattr(workforce_catalog, "catalog_launch_identities", lambda _repo: {})
+    if route_model is not None:
+        monkeypatch.setitem(
+            process_launcher._CANONICAL_WORKFORCE,
+            ("claude_worker_advisor", "claude_cli"),
+            {
+                "model": route_model,
+                "enabled": True,
+                "available": True,
+                "risk_tiers": frozenset({"low", "medium", "high", "critical"}),
+            },
+        )
     manager = process_launcher.ProcessManager(
         repo=canonical,
         process_log_path=tmp_path / "events.jsonl",
@@ -686,3 +710,127 @@ def test_the_auth_retry_relaunch_takes_the_advisor_its_replayed_argv_carries(
         replay = runtime_adapters.claude_advisor_replay(argv)
         assert replay.advisor_status is None, argv
         assert _worker_env(canonical, replay)[DISABLE_ENV] == "1", argv
+
+
+# NF-2026-01094: a claude_cli worker launched with no model resolves its
+# executor model (launch -> card -> route default) before the advisor decision.
+
+
+def _flag_value(argv: list[str], flag: str) -> str | None:
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def test_no_explicit_model_takes_the_route_default_and_applies_the_advisor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan, env, _config = _isolated_launch_env(
+        tmp_path, monkeypatch, setting="opus", executor=None, route_model="claude-sonnet-5-5"
+    )
+    assert isinstance(plan, runtime_adapters.RuntimeAdapterPlan)
+    assert _flag_value(plan.argv, "--model") == runtime_adapters._claude_cli_model_id(
+        "claude-sonnet-5-5"
+    )
+    assert _flag_value(plan.argv, "--advisor") == "opus"
+    assert plan.argv.count("--advisor") == 1
+    assert plan.advisor_status == "advisor_applied:opus"
+    assert DISABLE_ENV not in env
+
+
+def test_a_card_model_resolves_when_the_launch_passes_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan, _env, _config = _isolated_launch_env(
+        tmp_path,
+        monkeypatch,
+        setting="opus",
+        executor=None,
+        card_model="claude-haiku-5-5",
+        route_model="claude-sonnet-5-5",
+    )
+    assert isinstance(plan, runtime_adapters.RuntimeAdapterPlan)
+    assert _flag_value(plan.argv, "--model") == runtime_adapters._claude_cli_model_id(
+        "claude-haiku-5-5"
+    )
+    assert plan.advisor_status == "advisor_applied:opus"
+
+
+def test_an_explicit_model_wins_over_the_card_and_the_route_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan, _env, _config = _isolated_launch_env(
+        tmp_path,
+        monkeypatch,
+        setting="opus",
+        executor="claude-haiku-5-5",
+        card_model="claude-opus-5-5",
+        route_model="claude-sonnet-5-5",
+    )
+    assert isinstance(plan, runtime_adapters.RuntimeAdapterPlan)
+    assert plan.argv.count("--model") == 1
+    assert _flag_value(plan.argv, "--model") == runtime_adapters._claude_cli_model_id(
+        "claude-haiku-5-5"
+    )
+    assert _flag_value(plan.argv, "--advisor") == "opus"
+    assert plan.advisor_status == "advisor_applied:opus"
+
+
+def test_nothing_resolvable_keeps_the_fail_closed_unknown_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan, env, _config = _isolated_launch_env(
+        tmp_path, monkeypatch, setting="opus", executor=None
+    )
+    assert isinstance(plan, runtime_adapters.RuntimeAdapterPlan)
+    assert "--model" not in plan.argv
+    assert "--advisor" not in plan.argv
+    assert plan.advisor_status == "advisor_skipped:executor_model_unknown"
+    assert env[DISABLE_ENV] == "1"
+
+
+@pytest.mark.parametrize(
+    ("setting", "flag", "status"),
+    [
+        pytest.param("opus", "opus", "advisor_applied:opus", id="opus-equal-applies"),
+        pytest.param(
+            "sonnet", None, "advisor_skipped:advisor_weaker_than_executor", id="sonnet-weaker"
+        ),
+    ],
+)
+def test_an_opus_route_default_keeps_the_rank_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    setting: str,
+    flag: str | None,
+    status: str,
+) -> None:
+    plan, _env, _config = _isolated_launch_env(
+        tmp_path, monkeypatch, setting=setting, executor=None, route_model="claude-opus-5-5"
+    )
+    assert isinstance(plan, runtime_adapters.RuntimeAdapterPlan)
+    assert _flag_value(plan.argv, "--model") == runtime_adapters._claude_cli_model_id(
+        "claude-opus-5-5"
+    )
+    assert _flag_value(plan.argv, "--advisor") == flag
+    assert plan.advisor_status == status
+
+
+@pytest.mark.parametrize(
+    ("explicit", "card_model", "route_default", "expected"),
+    [
+        ("claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5", ("claude-haiku-5-5", "launch")),
+        (None, " claude-opus-5-5 ", "claude-sonnet-5-5", ("claude-opus-5-5", "card")),
+        ("", None, "claude-sonnet-5-5", ("claude-sonnet-5-5", "route_default")),
+        (None, ["opus"], None, (None, "unresolved")),
+        (None, "bad\x00model", "  ", (None, "unresolved")),
+        (None, None, None, (None, "unresolved")),
+    ],
+)
+def test_executor_model_precedence_is_launch_then_card_then_route_default(
+    explicit: object, card_model: object, route_default: object, expected: tuple[str | None, str]
+) -> None:
+    assert (
+        runtime_adapters.resolve_claude_executor_model(
+            explicit, card_model=card_model, route_default=route_default
+        )
+        == expected
+    )

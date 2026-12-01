@@ -3728,6 +3728,33 @@ def claude_advisor_decision(setting: str, model: str | None) -> tuple[str | None
     return setting, CLAUDE_ADVISOR_APPLIED_PREFIX + setting
 
 
+# Where a claude_cli worker's executor model came from (NF-2026-01094), in
+# precedence order; ``unresolved`` means nothing was pinned and the CLI's own
+# account default would run -- a model the hub never guesses.
+CLAUDE_EXECUTOR_MODEL_SOURCES: tuple[str, ...] = ("launch", "card", "route_default")
+CLAUDE_EXECUTOR_MODEL_UNRESOLVED = "unresolved"
+
+
+def resolve_claude_executor_model(
+    explicit: object, *, card_model: object = None, route_default: object = None
+) -> tuple[str | None, str]:
+    """Pure executor-model precedence for one claude_cli worker: ``(model, source)``.
+
+    The explicit launch ``model`` wins, then a model the card records, then
+    the workforce route/catalog default pinned for the claude_cli adapter.
+    Only a nonempty, NUL-free string counts.  When none resolves the result
+    is ``(None, "unresolved")``: no ``--model`` is emitted and the advisor
+    decision keeps failing closed with ``executor_model_unknown``.
+    """
+
+    for source, candidate in zip(
+        CLAUDE_EXECUTOR_MODEL_SOURCES, (explicit, card_model, route_default)
+    ):
+        if isinstance(candidate, str) and candidate.strip() and "\x00" not in candidate:
+            return candidate.strip(), source
+    return None, CLAUDE_EXECUTOR_MODEL_UNRESOLVED
+
+
 def _claude_advisor_argv_alias(argv: object) -> str | None:
     """The alias of the one ``--advisor <alias>`` pair ``argv`` carries, else None."""
 

@@ -518,6 +518,61 @@ def launch_isolated(
             risk_tier=card.get("risk_tier"),
             repo=self.repo,
         )
+        executor_model_source: str | None = None
+        if adapter_id == "claude_cli":
+            # NF-2026-01094: pin the executor model before the advisor
+            # decision -- launch model, then the card's, then the workforce
+            # route/catalog default for this runner on claude_cli.  Nothing
+            # resolvable keeps model None (never the CLI's account default),
+            # so the advisor still fails closed as executor_model_unknown.
+            from . import process_launcher as _launcher_module
+
+            _route = _launcher_module._CANONICAL_WORKFORCE.get((runner, adapter_id))
+            route_default: object = (
+                _route["model"]
+                if _route is not None and _route.get("enabled") and _route.get("available")
+                else None
+            )
+            if route_default is None:
+                try:
+                    from . import workforce_catalog
+
+                    _identity = workforce_catalog.catalog_launch_identities(
+                        self.repo
+                    ).get(runner)
+                except Exception:  # noqa: BLE001 - an unreadable catalog pins no model
+                    _identity = None
+                if isinstance(_identity, Mapping):
+                    route_default = _identity.get("model")
+            model, executor_model_source = (
+                runtime_adapters.resolve_claude_executor_model(
+                    model, card_model=card.get("model"), route_default=route_default
+                )
+            )
+            if executor_model_source == "card":
+                # A card pin faces the same identity check as a launch pin.
+                model = validate_workforce_identity(
+                    runner,
+                    adapter_id,
+                    model,
+                    risk_tier=card.get("risk_tier"),
+                    repo=self.repo,
+                )
+            elif executor_model_source == "route_default":
+                try:
+                    model = validate_workforce_identity(
+                        runner,
+                        adapter_id,
+                        model,
+                        risk_tier=card.get("risk_tier"),
+                        repo=self.repo,
+                    )
+                except LaunchRejected as exc:
+                    # A refused default is not pinned: run as before, unknown.
+                    model = None
+                    executor_model_source = (
+                        "route_default_refused:" + str(exc)[:120]
+                    )
         memory_admission = (
             self._await_reviewer_admission(_memory_launch_admission)
             if reserved_request_id is not None
@@ -1282,6 +1337,10 @@ def launch_isolated(
                     else "terminal_events"
                 ),
                 "reasoning_effort": effort_receipt,
+                # NF-2026-01094: where the claude_cli executor ``model`` came
+                # from (launch, card, route_default, unresolved, or a refused
+                # default); None for every other adapter.
+                "executor_model_source": executor_model_source,
                 # The advisor decision of the plan whose argv runs:
                 # ``advisor_applied:<alias>``, ``advisor_off`` or
                 # ``advisor_skipped:<reason>``.  A route that makes no advisor
