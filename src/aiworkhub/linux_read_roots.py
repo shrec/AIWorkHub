@@ -1271,14 +1271,28 @@ def _worker_config_grants(repo: str, deny_read: Sequence[str]) -> list[str]:
     path, or a parent directory of it, matches a ``deny_read`` glob is left
     out, so ``deny_read`` keeps precedence.  The rule binds the file present at
     launch.
+
+    NF-2026-01089: the worker MCP's Source Graph authority resolution also reads
+    the project manifest (``repository_state.PROJECT_MANIFEST_REL``, through
+    ``inspect_repository``) and the storage registry
+    (``storage_registry.STORAGE_REGISTRY_REL``, through
+    ``load_storage_registry``); without a grant the manifest read fails as
+    ``manifest_unreadable``.  Both follow the same file-granular rule.
     """
     from .feature_settings import SETTINGS_RELATIVE_PATH
+    from .repository_state import PROJECT_MANIFEST_REL
     from .source_graph import IGNORE_CONFIG_RELATIVE_PATH
+    from .storage_registry import STORAGE_REGISTRY_REL
 
     patterns = [glob_regex(glob) for glob in validate_deny_read(list(deny_read))]
     real_repo = os.path.realpath(repo)
     grants: list[str] = []
-    for relative in (SETTINGS_RELATIVE_PATH, IGNORE_CONFIG_RELATIVE_PATH):
+    for relative in (
+        SETTINGS_RELATIVE_PATH,
+        IGNORE_CONFIG_RELATIVE_PATH,
+        PROJECT_MANIFEST_REL,
+        STORAGE_REGISTRY_REL,
+    ):
         path = os.path.join(real_repo, *relative.parts)
         if os.path.realpath(path) != path or not os.path.isfile(path):
             continue
