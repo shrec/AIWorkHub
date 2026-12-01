@@ -783,6 +783,48 @@ def _sealed_reset_epoch(process: Mapping[str, Any]) -> float | None:
     return parsed.timestamp()
 
 
+_PROCESS_TOKEN_FIELDS = (
+    "total_tokens", "input_tokens", "output_tokens", "visible_output_tokens",
+    "reasoning_output_tokens", "usage_total_tokens", "usage_input_tokens",
+    "usage_output_tokens",
+)
+_PROCESS_TAIL_FIELDS = ("output_tail", "stdout_tail", "stderr_tail", "tail")
+_PROCESS_EXIT_FIELDS = ("exit_code", "returncode")
+
+
+def _process_shows_model_ran(process: Mapping[str, Any]) -> bool:
+    """Whether a present field proves the process reached a model.
+
+    Only evidence that IS present vetoes: the canonical terminal rows that feed
+    ``route_circuit_for`` carry no token, tail or exit fields at all, and an
+    absent field must not hide a dead start (``fail_closed_default``).
+    """
+
+    sources: list[Mapping[str, Any]] = [process]
+    usage = process.get("usage")
+    if isinstance(usage, Mapping):
+        sources.append(usage)
+    for source in sources:
+        for field in _PROCESS_TOKEN_FIELDS:
+            try:
+                if int(source.get(field) or 0) > 0:
+                    return True
+            except (TypeError, ValueError):
+                continue
+    if any(str(process.get(field) or "").strip() for field in _PROCESS_TAIL_FIELDS):
+        return True
+    for field in _PROCESS_EXIT_FIELDS:
+        value = process.get(field)
+        if isinstance(value, int) and not isinstance(value, bool) and value == 0:
+            return True
+    # A row that already names its cause -- a structured (even unsealed)
+    # ``provider_error`` or a classified ``failure_kind`` -- is not an
+    # unexplained dead start; it keeps today's classification.
+    if process.get("provider_error") or str(process.get("failure_kind") or "").strip():
+        return True
+    return False
+
+
 def _route_failure_kind(process: Mapping[str, Any]) -> str:
     sealed = _sealed_provider_error(process)
     if sealed is not None:
@@ -806,11 +848,18 @@ def _route_failure_kind(process: Mapping[str, Any]) -> str:
         marker in error for marker in _ROUTE_TRANSIENT_MARKERS
     ):
         return "transient"
-    if (
-        state == "worker_failed"
-        and error
-        and str(process.get("adapter_id") or "").strip() == "vscode_lm"
+    # NF-2026-01091: the editor bridge is a route FAMILY (vscode_lm, glm_vscode_lm,
+    # deepseek_vscode_lm), taken from runtime_adapters' own mapping, so every
+    # adapter over that bridge gets the credential/behaviour branch below.
+    if state == "worker_failed" and (
+        runtime_adapters.route_family(str(process.get("adapter_id") or "").strip())
+        == runtime_adapters.ROUTE_FAMILY_EDITOR_VSCODE_LM
     ):
+        if not error:
+            # A dead start (nonzero exit, no provider tokens, nothing printed)
+            # ran no model.  It is counted as transient so repeated dead starts
+            # open the circuit; any field that shows the model ran vetoes it.
+            return "" if _process_shows_model_ran(process) else "transient"
         # Lazy: terminal_failure_classification is a heavy module.
         from .terminal_failure_classification import (
             _VSCODE_LM_BEHAVIOUR_CODES,
