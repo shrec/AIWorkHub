@@ -6,6 +6,15 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.24] - 2026-12-02
+
+### Fixed
+
+- Worker Source Graph `file` mode serves a confined, bounded raw window (200-line head, 48 KiB cap, `next_file_window` paging) for files the graph does not index and for absolute paths under a card's `read_roots`, so an OpenCode worker, whose native read tool is denied, can read them. The window honours `deny_read`, refuses path escape, symlink/junction components, binary and oversized files, and counts as a fallback hit, never a live graph hit (NF-2026-01092).
+- `read_roots` cards: the Landlock sandbox grants read access to the directories of the worker-read authority SQLite databases, so worker Source Graph no longer fails with `authority_source_graph_db_unreadable` (NF-2026-01093).
+- Claude advisor: the hub resolves the executor model (launch, then card, then the `claude_cli` route default from the workforce catalog) and records `executor_model_source` in the launch event, so the advisor setting applies to the model that actually runs (NF-2026-01094).
+- Advisor metrics: each run records `advisor_call_count`, `advisor_cost_usd` and `advisor_model` from the provider usage (calls deduplicated by block id, cost taken from the advisor's own `modelUsage` entry, zero when no call was made), and outcome metrics count reviewer findings per run (NF-2026-01095).
+
 ## [0.13.23] - 2026-12-01
 
 ### Fixed

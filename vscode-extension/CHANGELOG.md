@@ -1,5 +1,13 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.24 — 2026-12-02
+
+### Fixed
+
+- Bundles runtime 0.13.24: worker Source Graph `file` mode serves a confined, bounded raw window for unindexed files and `read_roots` paths, so OpenCode workers (no native read tool) can read the files their card names.
+- `read_roots` cards no longer fail with `authority_source_graph_db_unreadable`: the sandbox grants read access to the worker-read authority databases.
+- The Claude advisor applies to the resolved executor model, and each run records `advisor_call_count`, `advisor_cost_usd` and `executor_model_source`.
+
 ## 0.13.23 — 2026-12-01
 
 ### Fixed

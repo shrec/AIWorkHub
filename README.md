@@ -264,11 +264,11 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.23
+## What's new in 0.13.24
 
-- A failing host validation step now shows its own output: per-command `stdout`/`stderr` logs plus the executable and `PATH`. On Linux, `cmake` and other system tools resolve before pip shims.
-- Editor-bridge reviewer routes (glm/deepseek over `vscode_lm`) that die at start trip the route circuit and are no longer picked again.
-- Worker Source Graph works on `read_roots` cards: the sandbox allow-list now includes `.aiworkhub/project.json`.
+- OpenCode workers can read again: worker Source Graph `file` mode serves a confined, bounded raw window for files the graph does not index and for paths under a card's `read_roots`, honouring `deny_read`.
+- `read_roots` cards no longer fail with `authority_source_graph_db_unreadable`: the sandbox grants read access to the worker-read authority databases.
+- The Claude advisor applies to the resolved executor model, and each run now measures `advisor_call_count`, `advisor_cost_usd` and `executor_model_source`, so an executor+advisor pair can be compared against a single-model baseline.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
