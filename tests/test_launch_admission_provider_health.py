@@ -22,6 +22,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from aiworkhub import (  # noqa: E402
+    launch_admission,
     process_launcher,
     runtime_adapters,
     runtime_executable_registry,
@@ -187,6 +188,23 @@ def make_rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
+def deferrals(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Record ``defer_card`` stamps; the rig has no task store to stamp."""
+    calls: list[dict[str, Any]] = []
+
+    def defer_card(
+        _repo: Any, task_id: str, runner: str, reason: str, *, request_id: str = ""
+    ) -> tuple[bool, str]:
+        calls.append(
+            {"task_id": task_id, "runner": runner, "reason": reason, "request_id": request_id}
+        )
+        return True, "pending"
+
+    monkeypatch.setattr(launch_admission, "defer_card", defer_card)
+    return calls
+
+
+@pytest.fixture
 def bridge_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "bridge"
     monkeypatch.setenv(vscode_lm_bridge.BRIDGE_ROOT_ENV, str(root))
@@ -227,18 +245,39 @@ def _publish_host(
 # --- per-provider launch limit -------------------------------------------------------
 
 
-def test_second_opencode_go_launch_is_refused_while_one_is_active(make_rig) -> None:
+def test_second_opencode_go_launch_is_queued_while_one_is_active(make_rig, deferrals) -> None:
+    """NF-2026-00997 owner report: blocked before the fix, admission_queued after."""
     rig = make_rig(_OPENCODE_RUNNER)
     rig.seed_active(_OPENCODE_MODEL)
 
     result = rig.launch("opencode_cli", "opencode-go/glm-5")
 
-    assert result["ok"] is False
+    assert result["state"] == "admission_queued"
     assert result["blocked_reason"] == _LIMIT_REASON
+    assert result["retryable"] is True
+    assert result["retry_after_seconds"] == launch_admission.DEFERRED_RETRY_AFTER_SECONDS
+    assert result["admission_reason"] == _LIMIT_REASON
     assert rig.spawns == []
     assert rig.manager._live == {}
-    assert rig.states(result["request_id"]) == ["blocked"]
+    assert rig.states(result["request_id"]) == ["admission_queued"]
+    assert [(call["task_id"], call["runner"], call["reason"]) for call in deferrals] == [
+        (_TASK_ID, _OPENCODE_RUNNER, _LIMIT_REASON)
+    ]
+    assert deferrals[0]["request_id"] == result["request_id"]
     rig.assert_card_unclaimed()
+
+
+def test_provider_limit_refusal_is_an_admission_refusal_waiting_on_provider_slot() -> None:
+    assert launch_admission.PROVIDER_LIMIT_REFUSAL_PREFIX == "provider_launch_limit_reached:"
+    assert launch_admission.is_admission_refusal(_LIMIT_REASON) is True
+    assert launch_admission.waits_for(_LIMIT_REASON) == {
+        "resource": "provider_slot",
+        "reason": _LIMIT_REASON,
+    }
+    assert launch_admission.admission_reason(_LIMIT_REASON) == _LIMIT_REASON
+    for unrelated in (_STALE_REASON, "duplicate_live_task:abc", "provider_launch_limit", ""):
+        assert launch_admission.is_admission_refusal(unrelated) is False
+        assert launch_admission.waits_for(unrelated)["resource"] == "unknown"
 
 
 def test_reservation_is_refused_before_the_claiming_body_runs(make_rig) -> None:
@@ -367,7 +406,7 @@ def _cancel_requested(rig: _Rig, request_id: str = "other-provider-run") -> None
     })
 
 
-def test_cancel_requested_run_keeps_its_provider_slot(make_rig) -> None:
+def test_cancel_requested_run_keeps_its_provider_slot(make_rig, deferrals) -> None:
     rig = make_rig(_OPENCODE_RUNNER)
     rig.seed_active(_OPENCODE_MODEL)
     _cancel_requested(rig)
@@ -391,8 +430,11 @@ def test_cancel_requested_run_keeps_its_provider_slot(make_rig) -> None:
     )
     assert reservation == {"ok": False, "error": _LIMIT_REASON}
     result = rig.launch("opencode_cli", "opencode-go/glm-5")
+    # NF-2026-00997: the busy provider slot queues the card; it is not blocked.
+    assert result["state"] == "admission_queued"
     assert result["blocked_reason"] == _LIMIT_REASON
     assert rig.spawns == []
+    assert [call["task_id"] for call in deferrals] == [_TASK_ID]
 
 
 def test_cancel_requested_validation_replay_still_takes_no_slot(make_rig) -> None:

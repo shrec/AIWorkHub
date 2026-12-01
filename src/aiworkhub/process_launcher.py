@@ -8329,13 +8329,13 @@ class ProcessManager:
                 "shell": False,
             }
         except (LaunchRejected, project_context.ProjectContextError, OSError, ValueError) as exc:
-            # NF430: the direct path owns no isolated worktree, so cleanup_workspace
-            # never runs for it -- dispose any worker temp authority provisioned
-            # for this request before returning the blocked result so a failed
-            # direct launch leaves no orphaned ``.aiworkhub/temp/worker`` root.
+            # NF430: dispose the direct path's worker temp (no isolated worktree).
+            # NF-2026-00997: a capacity refusal queues the card; it is not blocked.
             if request_id is not None:
                 dispose_worker_temp(self.repo, request_id)
-            return self._blocked(
+            return self._admission_deferral(
+                task_id, runner, topic, adapter_id, str(exc), request_id
+            ) or self._blocked(
                 task_id, runner, topic, adapter_id, str(exc), request_id=request_id,
                 diagnostic=getattr(exc, "diagnostic", None) or None,
             )

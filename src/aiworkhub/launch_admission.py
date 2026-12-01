@@ -30,6 +30,9 @@ DEFERRED_RETRY_AFTER_SECONDS = 30
 
 MEMORY_REFUSAL_PREFIX = "memory_launch_capacity_denied:"
 CONCURRENCY_REFUSAL = "concurrency_limit_reached"
+# ProcessManager._provider_launch_refusal: "<prefix><provider key>:<limit>".  The
+# slot frees when a run of that provider ends, so the card waits, not blocks.
+PROVIDER_LIMIT_REFUSAL_PREFIX = "provider_launch_limit_reached:"
 EXPIRED_REASON = "admission_wait_expired"
 OUTRANKED_REASON = "admission_outranked_by_queued_reviewer"
 
@@ -122,7 +125,11 @@ def await_memory_admission(
 
 
 def is_admission_refusal(reason: str) -> bool:
-    return reason == CONCURRENCY_REFUSAL or reason.startswith(MEMORY_REFUSAL_PREFIX)
+    return (
+        reason == CONCURRENCY_REFUSAL
+        or reason.startswith(MEMORY_REFUSAL_PREFIX)
+        or reason.startswith(PROVIDER_LIMIT_REFUSAL_PREFIX)
+    )
 
 
 def admission_reason(reason: str) -> str:
@@ -180,6 +187,8 @@ def waits_for(reason: str) -> dict[str, str]:
     """The admission resource a capacity refusal ``reason`` waits on; ``unknown`` otherwise."""
     if reason == CONCURRENCY_REFUSAL:
         resource = "concurrency_slot"
+    elif reason.startswith(PROVIDER_LIMIT_REFUSAL_PREFIX):
+        resource = "provider_slot"
     elif reason.startswith(MEMORY_REFUSAL_PREFIX):
         resource = "host_memory"
     else:
