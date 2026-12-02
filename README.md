@@ -264,11 +264,11 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.24
+## What's new in 0.13.25
 
-- OpenCode workers can read again: worker Source Graph `file` mode serves a confined, bounded raw window for files the graph does not index and for paths under a card's `read_roots`, honouring `deny_read`.
-- `read_roots` cards no longer fail with `authority_source_graph_db_unreadable`: the sandbox grants read access to the worker-read authority databases.
-- The Claude advisor applies to the resolved executor model, and each run now measures `advisor_call_count`, `advisor_cost_usd` and `executor_model_source`, so an executor+advisor pair can be compared against a single-model baseline.
+- Reviews no longer stall: a clean reviewer is never reported blind, reviewer callbacks name the card they review, and the review packet always lists the changed paths.
+- Parallel cards with overlapping `allowed_writes` launch; overlap is an advisory merge risk and the accept-time merge stays the gate.
+- Windows validation is sturdier: PowerShell 5.1 runs in FullLanguage inside the AppContainer validation lane, `bash`/`sh`/`wsl` heads are refused up front with a named reason, and a stale host-stage failure is re-run after the stage is fixed.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

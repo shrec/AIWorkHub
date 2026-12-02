@@ -6,6 +6,23 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.25] - 2026-12-02
+
+### Fixed
+
+- A clean reviewer's verdict is sealed from the card's receipt before accept, so the target accept no longer reports `could_not_inspect` for a reviewer that read the candidate.
+- The quality reviewer reads, and the destructive-diff check measures, extensionless shebang scripts like any other changed file (NF-2026-01100, NF-2026-01125).
+- The review packet never drops `diff.changed_paths` while `changed_path_count > 0`, and a reviewer launch refuses a packet whose changed paths are empty (NF-2026-01101).
+- Reviewer callbacks name their target card, and the callback watch no longer wakes for a card that is already decided (NF-2026-01112).
+- `manager_correction`: the patch applier matches context CRLF/LF-insensitively, and the receipt accepts empty `finding_ids` when the correction carries `manager_measured` (NF-2026-01116, NF-2026-01103).
+- Overlapping `allowed_writes` between worktree cards is an advisory `merge_risk`; the launch collision guard no longer refuses it, and the accept-time three-way merge stays the gate (NF-2026-01126).
+- `host_commands` refuses a shell operator token at card create, and a `continue_capped` successor keeps `host_commands` and `host_sweep` (NF-2026-01123, NF-2026-01118).
+- `forbidden` restricts writes only; tracked dot-paths such as `.github/**` are readable, and only real private state and credential files stay private (NF-2026-01119, NF-2026-01120).
+- Supersede without a replacement refuses while live cards still depend on the superseded card (NF-2026-01121).
+- The AppContainer validation-lane child gets the real user profile as `USERPROFILE`, so Windows PowerShell 5.1 runs in FullLanguage instead of ConstrainedLanguage (NF-2026-01128).
+- Windows sandbox validation refuses `bash`/`sh`/`wsl` command heads before spawn with a named reason, and card create warns about them (NF-2026-01079).
+- A host-stage result is keyed on the stage implementation digest (runtime version plus stage source), so a failed result written by an older implementation is renamed aside and re-run instead of replaying forever (NF-2026-01087).
+
 ## [0.13.24] - 2026-12-02
 
 ### Fixed

@@ -1,5 +1,14 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.25 — 2026-12-02
+
+### Fixed
+
+- Bundles runtime 0.13.25: clean reviewers are no longer reported blind, reviewer callbacks name their target card, and the review packet always lists the changed paths.
+- Overlapping `allowed_writes` between worktree cards is advisory; the launch collision guard no longer refuses it.
+- Windows validation: PowerShell 5.1 runs in FullLanguage in the AppContainer validation lane, `bash`/`sh`/`wsl` command heads are refused before spawn, and a host-stage failure written by an older implementation is re-run.
+- `manager_correction` patches apply across CRLF/LF, extensionless shebang scripts are reviewed and measured, and tracked dot-paths such as `.github/**` are readable.
+
 ## 0.13.24 — 2026-12-02
 
 ### Fixed
