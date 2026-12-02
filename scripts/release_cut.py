@@ -56,10 +56,13 @@ The cut:
                   and only a node that
                   fails again stops the cut. It runs the test-impact selection
                   (aiworkhub.test_impact_select) from the last v* tag on HEAD's
-                  first parent to the working tree, plus the invariant tests
-                  and every changed test file, when the recorded map records
-                  every changed path as it is now or was at that tag, the
-                  release documents and the bump's rewrites excepted; a path
+                  first parent to the working tree, its diff less each file
+                  only the bump rewrote and each release document only its
+                  release text changed, whose text RELEASE_TEXT_TESTS assert
+                  instead, plus the invariant tests and every changed test
+                  file, when the recorded map records every changed path as it
+                  is now or was at that tag, the release documents and the
+                  bump's rewrites excepted; a path
                   the map does not record adds the test modules under tests/
                   that name it, by a path literal, an import or a fixture
                   module that loads it (referencing_tests, _impact_targets);
@@ -310,6 +313,18 @@ LANE_IMPACT_MAP = "impact_map"
 LANE_FULL_SUITE = "full_suite"
 # The token in the CHANGELOG [VERSION] notes that makes a release run everything.
 FULL_SUITE_MARKER = "full_suite_required"
+# NF-2026-01132: the 0.13.24 and 0.13.25 cuts ran the whole suite, their selections too wide
+# for one argv (1251 of 1251 and 1266 of 1266 test files), though besides a few test files
+# their windows changed only the release documents and the files the bump rewrote. What only
+# the release changed now stays out of the diff the selector reads (_impact_targets), and
+# these test modules run in its place where they exist: they assert the live projections'
+# version, the extension's EXPECTED_MCP_PACKAGE_VERSION literal among them, and the CHANGELOG
+# notes of the canonical version, which metadata_check proved already. Whole files, never node
+# ids: a node id that no longer exists makes an xdist run collect nothing and stop the cut.
+RELEASE_TEXT_TESTS: tuple[str, ...] = (
+    "tests/test_aiworkhub_vscode_repo_binding_lifecycle_b865.py",
+    "tests/test_release_metadata.py",
+)
 # NF-2026-02314: the pytest plugin that records the map the impact_map lane reads. It
 # writes the map only from a session that ran the whole configured suite, so only the
 # whole-suite host run loads it (_host_test_argv): the release commit's run leaves the
@@ -2351,10 +2366,16 @@ class ReleaseCut:
         the working tree or as ``base`` holds it. Two kinds of changed path need less:
 
         * a release document holds no code, so its map state is not asked; the selector
-          still picks the tests that read it;
+          still picks the tests that read it, unless its release text is its only change;
         * a file the version bump rewrites may be unmapped, or recorded as HEAD holds it,
           or recorded as anything when the bump is its only change since ``base`` (HEAD
           holds ``base``'s bytes; the worktree step found it clean before the bump).
+
+        What only the release changed stays out of the diff the selector reads
+        (NF-2026-01132): each file the bump is the only change of, and each release
+        document whose text differs from ``base``'s in release text alone
+        (``_release_text_only``). Each still counts as changed, and the RELEASE_TEXT_TESTS
+        that exist run in its place; a release file with any other change stays in the diff.
 
         A changed path the map does not record otherwise has no edges, so the test modules
         that name it stand in for them (NF-2026-00976, ``referencing_tests``).
@@ -2376,11 +2397,14 @@ class ReleaseCut:
         at_base = self._blob_digests(impact, base, generated)
         bump_only = {path for path, digest in at_head.items() if at_base.get(path) == digest}
         # The version literal is module-level code and tests/conftest.py imports aiworkhub,
-        # so the selector would answer the bump alone with every test file. When the bump
-        # is that file's only change, it stays out of the diff the selector reads; the
-        # projections stay in, and with them the tests that read the version from those.
-        version_file = release_metadata.CANONICAL_VERSION_FILE
-        diff_paths = (".", f":(exclude){version_file}") if version_file in bump_only else ()
+        # so the selector would answer the bump alone with every test file; with the release
+        # documents and the other files the bump rewrites in its diff, the 0.13.24 and
+        # 0.13.25 selections were every test file as well (NF-2026-01132). What only the
+        # release changed stays out of the diff the selector reads: each file the bump is the
+        # only change of, and each release document whose only change is its release text.
+        # Any other change to one of them keeps it in, and the selector reads it as before.
+        held_out = sorted({*bump_only, *self._release_text_only(impact, base)})
+        diff_paths = (".", *(f":(exclude){path}" for path in held_out)) if held_out else ()
         if self.host.impact_selector is not None:
             result = self.host.impact_selector(self.root, base)
         else:
@@ -2391,8 +2415,8 @@ class ReleaseCut:
         digests = payload.get("digests") if payload is not None else None
         if not isinstance(digests, Mapping):
             return (), f"impact_map_unavailable:{problem or 'map_schema_mismatch'}"
-        # The bump changed each of its files, also the one left out of the selector's diff.
-        changed = sorted({*result.changed_paths, *bump_only})
+        # Each file left out of the selector's diff changed all the same.
+        changed = sorted({*result.changed_paths, *held_out})
         # A changed test file runs whole whatever the map records of it and a release
         # document holds no code, so only the other changed paths need the map's edges.
         states = {
@@ -2436,12 +2460,47 @@ class ReleaseCut:
         for path in changed:
             if impact.is_test_module(path) and (self.root / path).is_file():
                 entries.setdefault(path, ("changed_test",))
+        if held_out:
+            # In place of what the selector's diff left out: the tests asserting its text.
+            for test in RELEASE_TEXT_TESTS:
+                if (self.root / test).is_file():
+                    entries.setdefault(test, ("release_text",))
         tests, problem = neighbours._impact_tests(self.root, entries, ())
         if problem or not unmapped:
             return tests, problem
         # Narrowed, but not by the map alone: the reason string names the widening.
         more = f"+{len(unmapped) - 1}" if len(unmapped) > 1 else ""
         return tests, f"impact_map_unmapped_referenced:{unmapped[0]}{more}:{len(referencing)}"
+
+    def _release_text_only(self, impact: ModuleType, base: str) -> set[str]:
+        """The release documents whose only change since ``base`` is their release text.
+
+        One whose working-tree text differs from its blob at ``base`` while the two are
+        equal without what a release of this version writes there
+        (release_metadata.without_release_text). A document added since ``base``, an
+        unreadable rev or file and bytes that are not UTF-8 are none: the selector reads
+        those as before.
+        """
+
+        documents = release_metadata.RELEASE_DOCUMENTS
+        try:
+            blobs = impact.read_blobs(self.root, base, documents)
+        except Exception:  # an unreadable rev relaxes nothing: the selector reads them all
+            return set()
+        strip = release_metadata.without_release_text
+        only: set[str] = set()
+        for path in documents:
+            old = blobs.get(path)
+            try:
+                new = (self.root / path).read_bytes()
+                if old is None or impact.content_digest(old) == impact.content_digest(new):
+                    continue  # added since base, or unchanged: not release text alone
+                before, after = (data.decode("utf-8") for data in (old, new))
+            except (OSError, UnicodeDecodeError):
+                continue
+            if strip(path, before, self.version) == strip(path, after, self.version):
+                only.add(path)
+        return only
 
     def _blob_digests(self, impact: ModuleType, rev: str, paths: Sequence[str]) -> dict[str, str]:
         """The map's digest of each path's blob at ``rev``; a path without a blob has none."""

@@ -66,12 +66,16 @@ def tag_version(tag: str) -> str:
     return tag[1:] if tag.startswith("v") else tag
 
 
+# The heading CHANGELOG.md opens one release's notes with (changelog_section).
+CHANGELOG_HEADING = "## [{version}]"
+
+
 def changelog_section(root: Path, tag: str) -> str:
     """Return the CHANGELOG.md text under the tag's own ``## [version]`` heading, or raise."""
     version = tag_version(tag)
     if VALID_VERSION.fullmatch(version) is None:
         raise ValueError(f"release tag is not release-safe: {tag!r}")
-    heading = f"## [{version}]"
+    heading = CHANGELOG_HEADING.format(version=version)
     lines = (root / "CHANGELOG.md").read_text(encoding="utf-8").split("\n")
     start = next((index for index, line in enumerate(lines) if line.startswith(heading)), None)
     if start is None:
@@ -151,6 +155,33 @@ def narrative_mismatches(root: Path, version: str) -> dict[str, str]:
             if gap is not None:
                 missing[relative] = gap
     return missing
+
+
+def without_release_text(relative: str, text: str, version: str) -> str:
+    """Release document ``relative``'s ``text`` less the release text a cut of ``version`` writes.
+
+    The release text is each section, from its ``## `` heading to the next one, that the
+    release writes: CHANGELOG.md's CHANGELOG_HEADING section and the extension CHANGELOG's
+    NARRATIVE_PROJECTIONS section for ``version``, and a README's one ``## What's new in``
+    section, whatever release it names, as each release replaces the one before it. Two
+    texts of one document that are equal after this differ in release text alone, which is
+    how release_cut keeps such a document out of the test-impact selector's diff. Lines
+    compare with LF endings; a path that is not one of RELEASE_DOCUMENTS is a KeyError.
+    """
+
+    templates = {"CHANGELOG.md": CHANGELOG_HEADING, **dict(NARRATIVE_PROJECTIONS)}
+    heading = templates[relative].format(version=version)
+    whats_new = relative in SINGLE_WHATS_NEW_READMES
+    kept: list[str] = []
+    released = False
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line.startswith("## ") and whats_new:
+            released = WHATS_NEW_HEADING.match(line) is not None
+        elif line.startswith("## "):
+            released = line.startswith(heading)
+        if not released:
+            kept.append(line)
+    return "\n".join(kept)
 
 
 CANONICAL_VERSION_FILE = "src/aiworkhub/_version.py"
