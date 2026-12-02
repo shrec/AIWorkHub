@@ -22,7 +22,7 @@ from typing import Any, cast
 
 import pytest
 
-from aiworkhub import build_lane, toolchain_authority, worker_workspace
+from aiworkhub import build_lane, toolchain_authority, toolchain_registry, worker_workspace
 
 POSIX_ONLY = pytest.mark.skipif(
     os.name == "nt",
@@ -391,6 +391,17 @@ def _unsandboxed_lane(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     )
 
 
+def _empty_lane_discovery_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Point the NF-2026-01090 lane-first lookup at an empty directory.
+
+    A bare tool is resolved on ``VALIDATION_POSIX_PATH`` before the ambient
+    PATH, so a host ``/usr/bin/cmake`` would otherwise shadow the test's shim.
+    """
+    empty = tmp_path / "empty-lane-path"
+    empty.mkdir()
+    monkeypatch.setattr(toolchain_registry, "VALIDATION_POSIX_PATH", str(empty))
+
+
 def _user_site(base_python: str, user_base: Path) -> Path:
     probe = subprocess.run(
         [base_python, "-c", "import site; print(int(site.ENABLE_USER_SITE is not False));"
@@ -433,6 +444,7 @@ def test_pip_user_shim_runs_through_validation_lane(
         )
     monkeypatch.setenv("PYTHONUSERBASE", str(user_base))
     monkeypatch.setenv("PATH", os.pathsep.join((str(shim.parent), "/usr/bin", "/bin")))
+    _empty_lane_discovery_path(monkeypatch, tmp_path)
     _unsandboxed_lane(monkeypatch, tmp_path)
 
     rows = worker_workspace.run_validations(
@@ -458,6 +470,7 @@ def test_broken_rewrite_is_kept_and_probed_once_through_validation_lane(
     broken = _script(tmp_path / "host-bin", "cmake", exit_code=7)
     _script(tmp_path / "lane-bin", "cmake", exit_code=0, stdout="lane-cmake")
     monkeypatch.setenv("PATH", os.pathsep.join((str(broken.parent), "/usr/bin", "/bin")))
+    _empty_lane_discovery_path(monkeypatch, tmp_path)
     real_sanitized_env = worker_workspace.sanitized_env
 
     def lane_env(*args: Any, **kwargs: Any) -> dict[str, str]:

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import aiworkhub.platform_io as platform_io
 import aiworkhub.repository_state as repository_state
 import aiworkhub.toolchain_registry as registry
 import aiworkhub.windows_appcontainer as windows_appcontainer
@@ -67,7 +68,9 @@ def test_missing_registry_is_empty_and_builtin_resolution_is_unchanged(env, monk
     calls: list = []
     monkeypatch.setattr(registry.shutil, "which", _fake_which(git, calls))
     assert registry._resolve_trusted_system_validation_executable("git") == git.resolve()
-    assert calls == [("git", None)]
+    # NF-2026-01090: POSIX looks on the validation lane PATH first.
+    lane_path = None if platform_io.is_windows() else registry.VALIDATION_POSIX_PATH
+    assert calls == [("git", lane_path)]
     # g++ is a built-in since NF-2026-02164; a versioned driver stays registry-only.
     with pytest.raises(WorkspaceError, match=r"validation_executable_not_approved:clang\+\+-20"):
         registry._resolve_trusted_system_validation_executable("clang++-20")

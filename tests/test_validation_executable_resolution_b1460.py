@@ -711,7 +711,9 @@ def test_git_uses_the_trusted_system_tool_authority(
     system_git.parent.mkdir(parents=True)
     system_git.write_text("#!/bin/sh\n", encoding="utf-8")
     system_git.chmod(0o755)
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: str(system_git))
+    monkeypatch.setattr(
+        worker_workspace.shutil, "which", lambda name, path=None: str(system_git)
+    )
 
     normalized, roots = (
         worker_workspace._normalize_trusted_validation_executable_argv_with_roots(
@@ -733,7 +735,7 @@ def test_node_uses_system_authority_and_publishes_nvm_runtime_root(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_node) if name == "node" else None,
+        lambda name, path=None: str(system_node) if name == "node" else None,
     )
 
     normalized, roots = (
@@ -757,7 +759,7 @@ def test_npm_family_uses_system_authority_and_publishes_nvm_runtime_root(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_tool) if name == tool else None,
+        lambda name, path=None: str(system_tool) if name == tool else None,
     )
 
     normalized, roots = (
@@ -784,7 +786,7 @@ def test_distro_npm_does_not_publish_a_widened_sandbox_root(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(distro_npm) if name == "npm" else None,
+        lambda name, path=None: str(distro_npm) if name == "npm" else None,
     )
 
     normalized, roots = (
@@ -855,7 +857,7 @@ def test_npm_capability_preflight_prefix_card_becomes_launch_capable(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_npm) if name == "npm" else None,
+        lambda name, path=None: str(system_npm) if name == "npm" else None,
     )
     monkeypatch.setattr(
         worker_workspace,
@@ -875,7 +877,7 @@ def test_npm_capability_preflight_prefix_card_becomes_launch_capable(
 def test_npm_capability_preflight_reports_exact_failure_when_untrusted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: None)
+    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name, path=None: None)
     monkeypatch.setattr(
         worker_workspace,
         "_declared_workspace_seed_closure",
@@ -903,7 +905,7 @@ def test_npm_family_nvm_root_rejects_foreign_owner_and_world_writable(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_npx) if name == "npx" else None,
+        lambda name, path=None: str(system_npx) if name == "npx" else None,
     )
     monkeypatch.setattr(
         worker_workspace, "stat_owned_by_current_user", lambda _info: False
@@ -937,7 +939,9 @@ def test_npm_system_tool_authority_rejects_repository_owned_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo_npm = _executable(tmp_path / "bin" / "npm")
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: str(repo_npm))
+    monkeypatch.setattr(
+        worker_workspace.shutil, "which", lambda name, path=None: str(repo_npm)
+    )
 
     with pytest.raises(
         worker_workspace.WorkspaceError,
@@ -955,7 +959,7 @@ def test_node_capability_preflight_uses_the_same_system_authority(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_node) if name == "node" else None,
+        lambda name, path=None: str(system_node) if name == "node" else None,
     )
     monkeypatch.setattr(
         worker_workspace,
@@ -983,7 +987,7 @@ def test_cmake_family_uses_the_trusted_system_tool_authority(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_tool) if name == tool else None,
+        lambda name, path=None: str(system_tool) if name == tool else None,
     )
     monkeypatch.setattr(
         worker_workspace,
@@ -1050,7 +1054,7 @@ def test_language_toolchain_head_outside_repo_is_trusted(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: str(system_tool) if name == tool else None,
+        lambda name, path=None: str(system_tool) if name == tool else None,
     )
 
     normalized, roots = (
@@ -1073,7 +1077,9 @@ def test_language_toolchain_head_inside_repo_or_worktree_is_refused(
 ) -> None:
     repo = tmp_path / "repo"
     repo_tool = _executable(repo / owned_dir / tool)
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: str(repo_tool))
+    monkeypatch.setattr(
+        worker_workspace.shutil, "which", lambda name, path=None: str(repo_tool)
+    )
 
     with pytest.raises(
         worker_workspace.WorkspaceError,
@@ -1090,7 +1096,7 @@ def test_unlisted_bare_head_is_still_not_resolved(
     monkeypatch.setattr(
         worker_workspace.shutil,
         "which",
-        lambda name: pytest.fail(f"unexpected which({name})"),
+        lambda name, path=None: pytest.fail(f"unexpected which({name})"),
     )
     assert worker_workspace._normalize_trusted_validation_executable_argv_with_roots(
         ["cpack", "-G", "ZIP"], tmp_path
@@ -1104,7 +1110,7 @@ def test_unlisted_bare_head_is_still_not_resolved(
 def test_cmake_capability_preflight_refuses_when_unresolvable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: None)
+    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name, path=None: None)
     monkeypatch.setattr(
         worker_workspace,
         "_declared_workspace_seed_closure",
@@ -1123,7 +1129,9 @@ def test_cmake_system_tool_authority_rejects_repository_owned_binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo_cmake = _executable(tmp_path / "tools" / "cmake")
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: str(repo_cmake))
+    monkeypatch.setattr(
+        worker_workspace.shutil, "which", lambda name, path=None: str(repo_cmake)
+    )
 
     with pytest.raises(
         worker_workspace.WorkspaceError,
@@ -1160,7 +1168,9 @@ def test_git_system_tool_authority_rejects_repository_owned_binary(
     repo_git.parent.mkdir()
     repo_git.write_text("#!/bin/sh\n", encoding="utf-8")
     repo_git.chmod(0o755)
-    monkeypatch.setattr(worker_workspace.shutil, "which", lambda name: str(repo_git))
+    monkeypatch.setattr(
+        worker_workspace.shutil, "which", lambda name, path=None: str(repo_git)
+    )
 
     with pytest.raises(
         worker_workspace.WorkspaceError,
