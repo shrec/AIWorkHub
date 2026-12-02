@@ -1567,6 +1567,8 @@ def test_dirty_paths_reads_porcelain_z_with_both_sides_of_a_rename() -> None:
         release_cut.dirty_paths("garbage\0")
 
 
+# Real git, which cannot read its cwd in the AppContainer validation lane (NF-2026-01044).
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_the_real_runner_keeps_the_nul_separators_of_git_status_z(tmp_path: Path) -> None:
     if shutil.which("git") is None:
         pytest.skip("git is not on PATH")
@@ -2246,6 +2248,8 @@ def test_an_unchanged_stale_release_document_is_still_a_stale_dependency(
     _full_suite_with(summary, runner, f"impact_map_stale_dependency:{document}")
 
 
+# Real git, which cannot read its cwd in the AppContainer validation lane (NF-2026-01044).
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 def test_a_real_release_diff_narrows_past_the_bump_and_the_release_documents(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2392,6 +2396,8 @@ def _cut_in(root: Path, runner: Any, env: dict[str, str]) -> Any:
     return release_cut.ReleaseCut(release_cut.Options(VERSION), host)
 
 
+# Real git, which cannot read its cwd in the AppContainer validation lane (NF-2026-01044).
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
 @pytest.mark.parametrize("nearer", NOT_RELEASES)
 def test_the_last_release_tag_is_the_nearest_semver_tag_behind_a_nearer_other_tag(
     tmp_path: Path, nearer: str
