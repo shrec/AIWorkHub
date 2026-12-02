@@ -725,6 +725,13 @@ def validation_command_head_warnings(command: Any) -> list[str]:
     unapproved = _unapproved_bare_head_warning(argv)
     if unapproved:
         warnings.append(unapproved)
+    if head:
+        # NF-2026-01079: the launch refuses this head in the Windows sandbox.
+        from .windows_appcontainer import sandbox_unavailable_shell_head
+
+        shell_head = sandbox_unavailable_shell_head(argv[argv.index(head):])
+        if shell_head is not None:
+            warnings.append(f"windows_sandbox_shell_unavailable:{shell_head}")
     return warnings
 
 

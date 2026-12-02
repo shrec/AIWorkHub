@@ -68,6 +68,7 @@ __all__ = [
     "launch_appcontainer",
     "platform_supported",
     "probe",
+    "sandbox_unavailable_shell_head",
     "snapshot_filesystem_acl",
 ]
 
@@ -100,6 +101,9 @@ class AppContainerReason(str, enum.Enum):
     PROCESS_LAUNCH_FAILED = "process_launch_failed"
     LAUNCH_FAILED = "launch_failed"
     FILESYSTEM_GRANT_FAILED = "filesystem_grant_failed"
+    # NF-2026-01079: bash/sh/wsl head in the validation lane (see
+    # sandbox_unavailable_shell_head); refused before anything is spawned.
+    SANDBOX_SHELL_UNAVAILABLE = "sandbox_shell_unavailable"
 
 
 # Maps a low-level Win32 operation name to its structured reason.  The
@@ -1830,6 +1834,35 @@ def appcontainer_shell_environment(
     return rewritten if changed else environment
 
 
+# NF-2026-01079: shells that cannot run inside the validation-lane container.
+SANDBOX_UNAVAILABLE_SHELL_NAMES = frozenset(
+    {"bash", "bash.exe", "sh", "sh.exe", "wsl", "wsl.exe"}
+)
+SANDBOX_SHELL_HINT = "use git, python or pwsh; bash/sh/wsl cannot run in the Windows sandbox"
+
+
+def sandbox_unavailable_shell_head(argv: Sequence[str]) -> str | None:
+    """The bash/sh/wsl command head of ``argv``, else ``None``.
+
+    NF-2026-01079: the validation lane keeps the host PATH, so ``bash``
+    resolves to the WSL launcher (System32\\bash.exe, which cannot reach WSL
+    from a container) or to Git Bash (0xC0000142, NF-2026-01043); either way
+    the command can never succeed there.  The heads are the ones
+    :func:`toolchain_grants.command_heads` sees -- ``argv[0]`` plus what a
+    ``cmd /c`` or ``python -c`` trampoline runs -- matched by basename,
+    case-insensitively, with or without ``.exe``.  Pure: no filesystem access.
+    """
+    try:
+        from .toolchain_grants import command_heads
+    except ImportError:  # direct-script entrypoint
+        from toolchain_grants import command_heads  # type: ignore[no-redef]
+
+    for head in command_heads([str(arg) for arg in argv]):
+        if PureWindowsPath(head).name.casefold() in SANDBOX_UNAVAILABLE_SHELL_NAMES:
+            return head
+    return None
+
+
 
 def derive_container_identity(
     repo_id: str, worker_kind: str
@@ -2293,6 +2326,18 @@ def _launch_prepared_appcontainer(
     """Launch body for :func:`launch_appcontainer` after helper-temp binding."""
 
     _validate_request(request)
+    # NF-2026-01079: the validation lane keeps the host PATH, where bash/sh/wsl
+    # cannot start in the container; refuse by name before anything is spawned.
+    if not request.agent_shell:
+        shell_head = sandbox_unavailable_shell_head(request.argv)
+        if shell_head is not None:
+            raise AppContainerError(
+                AppContainerReason.SANDBOX_SHELL_UNAVAILABLE,
+                detail=(
+                    f"validation command head {shell_head!r} cannot run in the "
+                    f"Windows AppContainer sandbox: {SANDBOX_SHELL_HINT}"
+                ),
+            )
     # NF-2026-02249: a flutter/dart command head's SDK root, read/execute.
     request, toolchain_grants = _with_toolchain_grants(request)
     # Every AppContainer launch -- worker supervisor, validation lane, anything
