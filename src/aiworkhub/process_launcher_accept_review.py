@@ -1586,8 +1586,12 @@ def corrected_candidate_texts(patch: str, read_text: Any) -> dict[str, str]:
     the candidate raises and NOTHING is written anywhere -- this function
     returns the corrected text and never touches the filesystem itself.
 
-    Lines are compared with ``\\n`` as the only terminator, which is what the
-    reader enforces for the preimage; a ``\\ No newline at end of file`` marker
+    Lines are split on ``\\n``; context and deleted lines match the preimage
+    ignoring exactly one trailing ``\\r`` on either side, so a CRLF file takes
+    an LF patch and vice versa (NF-2026-01116). The result keeps the file's own
+    line-ending style: unchanged lines are re-emitted byte-for-byte and added
+    lines take ``\\r\\n`` when the preimage uses it. Any other difference still
+    refuses ``patch_context_mismatch``. A ``\\ No newline at end of file`` marker
     refuses by name rather than being guessed at.
     """
     if not isinstance(patch, str) or not patch.strip():
@@ -1616,7 +1620,11 @@ def corrected_candidate_texts(patch: str, read_text: Any) -> dict[str, str]:
         if len(corrected) >= MAX_MANAGER_CORRECTION_FILES:
             raise ManagerCorrectionError("patch_too_many_files")
         index += 2
-        source = read_text(new_path).split("\n")
+        preimage = read_text(new_path)
+        # Splitting on "\n" keeps a CRLF file's "\r" on each line, so the
+        # unchanged lines are re-emitted byte-for-byte below.
+        crlf = "\r\n" in preimage
+        source = preimage.split("\n")
         trailing_newline = bool(source) and source[-1] == ""
         if trailing_newline:
             source = source[:-1]
@@ -1659,17 +1667,24 @@ def corrected_candidate_texts(patch: str, read_text: Any) -> dict[str, str]:
                 text = body[1:] if body else ""
                 if kind == "+":
                     taken_new += 1
-                    out.append(text)
+                    # An added line takes the FILE's line-ending style, not
+                    # the patch's: a CRLF file stays CRLF throughout.
+                    out.append(text.removesuffix("\r") + ("\r" if crlf else ""))
                     continue
                 if kind not in (" ", "-"):
                     raise ManagerCorrectionError("patch_unparsable")
-                if taken_old >= old_count or source[cursor] != text:
+                # Exactly one trailing "\r" is the only tolerated difference;
+                # anything wider (whitespace, content) is still a mismatch.
+                if taken_old >= old_count or (
+                    source[cursor].removesuffix("\r") != text.removesuffix("\r")
+                ):
                     raise ManagerCorrectionError("patch_context_mismatch")
+                original = source[cursor]
                 taken_old += 1
                 cursor += 1
                 if kind == " ":
                     taken_new += 1
-                    out.append(text)
+                    out.append(original)
         if not saw_hunk:
             raise ManagerCorrectionError("patch_no_hunks")
         out.extend(source[cursor:])
