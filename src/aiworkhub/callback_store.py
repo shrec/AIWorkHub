@@ -1550,6 +1550,62 @@ def _pick_claim_target(
     return "", thread_id, [candidate["outbox_id"] for candidate in candidates]
 
 
+# NF-2026-01112: the only transitions a callback watch may treat as stale once
+# the manager has decided the card.  Every failure/blocked transition is
+# outside this set and therefore always wakes the watch.
+DECIDED_SKIPPABLE_TRANSITIONS = frozenset({"review_ready", "worker_done"})
+# Raw ``tasks.status`` values meaning the manager already decided the card
+# (accepted cards are stored as ``finished``); a non-empty ``archived_at`` is
+# the other decided signal.  ``worker_status`` done is NOT a decision: it only
+# says the worker finished, and the manager may still be reviewing the card.
+DECIDED_TASK_STATUSES = frozenset({"done", "finished", "archived"})
+
+
+def _outbox_member_decided(conn: sqlite3.Connection, member: sqlite3.Row) -> bool:
+    """True only when ``member`` is a review_ready/worker_done callback of a
+    task whose raw ``status`` is done/finished/archived or whose
+    ``archived_at`` is set (NF-2026-01112).  ``worker_status`` never counts.
+    A missing tasks table or task row is unknown, and unknown is never stale,
+    so the member still wakes the watch.  Read-only."""
+    if str(member["transition"] or "").strip().lower() not in DECIDED_SKIPPABLE_TRANSITIONS:
+        return False
+    if not _table_exists(conn, "tasks"):
+        return False
+    row = conn.execute(
+        "SELECT status, archived_at FROM tasks WHERE task_id=?",
+        (member["task_id"],),
+    ).fetchone()
+    if row is None:
+        return False
+    return (
+        str(row[0] or "").strip().lower() in DECIDED_TASK_STATUSES
+        or bool(str(row[1] or "").strip())
+    )
+
+
+def peek_batch_decided(conn: sqlite3.Connection, batch: dict | None) -> bool:
+    """True only when a ``peek_claimable_callback`` reply is an outbox batch
+    whose every member is ``_outbox_member_decided`` (NF-2026-01112).
+
+    ``manager_callback_watch`` peeks first without ``skip_decided`` and uses
+    this to decide whether to re-peek with ``skip_decided=True``.  A seed
+    reply, an empty or malformed batch, and any member whose transition is not
+    review_ready/worker_done are never decided, so they still wake the watch.
+    The transition is checked before any read.  Read-only."""
+    if not isinstance(batch, dict) or batch.get("seed_pending"):
+        return False
+    members = batch.get("members")
+    if not isinstance(members, list) or not members:
+        return False
+    for member in members:
+        if not isinstance(member, dict):
+            return False
+        row = {"task_id": member.get("task_id"), "transition": member.get("state")}
+        if not _outbox_member_decided(conn, row):  # type: ignore[arg-type]
+            return False
+    return True
+
+
 def peek_claimable_callback(
     conn: sqlite3.Connection,
     *,
@@ -1557,6 +1613,7 @@ def peek_claimable_callback(
     origin_thread_id: str,
     max_members: int = DEFAULT_CALLBACK_BATCH_MAX_MEMBERS,
     include_seed: bool = True,
+    skip_decided: bool = False,
 ) -> dict | None:
     """Return the batch ``claim_pending_callback_batch`` would claim right now
     for this exact route, without writing anything (no lease, ack or UPDATE).
@@ -1574,7 +1631,14 @@ def peek_claimable_callback(
     the claim's seed reconciliation would wake on this route is reported too
     (``batch_id`` '' and ``seed_pending`` True), through the same
     ``_seed_review_decision`` predicate. The seeding itself still happens only
-    inside the claim; this path stays read-only (NF-2026-01903)."""
+    inside the claim; this path stays read-only (NF-2026-01903).
+
+    NF-2026-01112: ``skip_decided`` (passed only by
+    ``manager_callback_watch``) also passes over a target whose every
+    deliverable member is ``_outbox_member_decided`` -- a review_ready /
+    worker_done callback of a card already done or archived -- and keeps
+    looking, so an actionable batch queued behind it still wakes the watch.
+    Nothing is dropped: the skipped batch stays queued for callback_wait."""
     provider = str(provider or "").strip().lower()
     origin_thread_id = str(origin_thread_id or "").strip()
     if not provider or not origin_thread_id:
@@ -1633,10 +1697,14 @@ def peek_claimable_callback(
             # is nothing to exclude, so stop and let the next poll re-read.
             return None
         rows = [row for row in rows if _outbox_member_deliverable(conn, row)]
-        if rows:
+        if rows and not (
+            skip_decided and all(_outbox_member_decided(conn, row) for row in rows)
+        ):
             break
         # The claim would supersede this whole target and move on; so does
-        # peek.  Each pass excludes at least one row or batch, so it ends.
+        # peek.  A watch (skip_decided) also moves past an already-decided
+        # target, read-only: the claim still delivers it.  Each pass excludes
+        # at least one row or batch, so it ends.
         if batch_id:
             skipped_batch_ids.add(batch_id)
         else:

@@ -403,6 +403,32 @@ def _review_waiting_target_finished(conn: sqlite3.Connection, card: Mapping[str,
     )
 
 
+def _reviewer_target_fields(conn: sqlite3.Connection, task_id: str) -> dict[str, Any]:
+    """NF-2026-01112: name the card a quality reviewer callback reviews.
+
+    A non-reviewer task gets ``{}`` -- its callback item is unchanged.  A
+    ``QUALITY_REVIEW_*`` task gets ``target_task_id``/``target_request_id``
+    from its own recorded binding (``quality_review.reviewer_card_binding``,
+    the single owner).  An unreadable card or a binding without a target task
+    yields ``None`` for both -- never a guess.  Read-only; never raises."""
+    if not task_id.startswith(_QUALITY_REVIEW_TASK_PREFIX):
+        return {}
+    from .quality_review import reviewer_card_binding  # lazy: keep import light
+
+    unknown: dict[str, Any] = {"target_task_id": None, "target_request_id": None}
+    try:
+        row = conn.execute("SELECT card_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        card = json.loads(row[0] or "{}") if row is not None else None
+    except (sqlite3.Error, TypeError, ValueError):
+        return unknown
+    binding = reviewer_card_binding(card if isinstance(card, dict) else None)
+    target_task_id = str(binding.get("target_task_id") or "").strip()
+    if not target_task_id:
+        return unknown
+    target_request_id = str(binding.get("target_request_id") or "").strip()
+    return {"target_task_id": target_task_id, "target_request_id": target_request_id or None}
+
+
 def _callback_review_waiting(
     provider: str, session_id: str, *, include_other_origin: bool = False,
 ) -> dict[str, Any]:
@@ -831,6 +857,8 @@ def route_callback_wait(
                             "event_id": str(member.get("event_id") or ""),
                             "request_id": str(member.get("request_id") or ""),
                         }
+                        # NF-2026-01112: a quality reviewer's item names its target.
+                        entry.update(_reviewer_target_fields(conn, entry["task_id"]))
                         stale_reason = core._callback_member_stale_reason(conn, member)
                         if stale_reason:
                             entry["actionable"] = False

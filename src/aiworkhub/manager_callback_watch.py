@@ -140,12 +140,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             conn = connect_readonly(db_path)
             try:
                 conn.row_factory = sqlite3.Row
+                # NF-2026-01112: never wake on a review_ready/worker_done batch
+                # of a card the manager already decided (done/archived); it
+                # stays queued for callback_wait, untouched.  The plain peek
+                # runs first; only a decided batch triggers a skip_decided
+                # re-peek for the next actionable one.
                 batch = callback_store.peek_claimable_callback(
                     conn,
                     provider=args.provider,
                     origin_thread_id=args.origin_thread_id,
                     include_seed=include_seed,
                 )
+                if callback_store.peek_batch_decided(conn, batch):
+                    batch = callback_store.peek_claimable_callback(
+                        conn,
+                        provider=args.provider,
+                        origin_thread_id=args.origin_thread_id,
+                        include_seed=include_seed,
+                        skip_decided=True,
+                    )
             finally:
                 conn.close()
             if include_seed:
