@@ -26,8 +26,10 @@ Accept never blocks on the stage: without a final result it starts the stage
 on a background thread under an exclusive running marker and refuses with
 ``host_validation_pending``. The result is one JSON file per request; ``error``
 (transient) is re-run by the next accept, ``failed`` is final for the stage
-implementation that wrote it (``implementation_digest``; a result stamped by
-another implementation is renamed aside and re-run). The review
+implementation that wrote it (``implementation_digest``) on the canonical base
+it ran against (``canonical_base_digest`` of the selected test inputs,
+NF-2026-01129); a result stamped by another implementation or computed on
+another base is renamed aside and re-run. The review
 packet shows it as its own section, accept refuses anything but ``passed``,
 and the ready tree stays for ``aiworkhub_manager_candidate_tree``.
 """
@@ -91,6 +93,19 @@ MARKER_WRITE_GRACE_SECONDS = 60.0
 RESULT_FILE = "result.json"
 # NF-2026-01087: result.json is stamped with the stage implementation digest.
 DIGEST_FIELD = "implementation_digest"
+# NF-2026-01129: result.json is also stamped with the canonical base the stage
+# ran against, so a result computed on another base counts as absent and the
+# stage re-runs. Input choice (narrowest correct one available at stamp time):
+# a digest of the selected test inputs' canonical bytes -- sweep tests,
+# env-skip route paths, host-command argv tokens naming an existing canonical
+# file, and the conftest.py chain above each -- read from the canonical
+# working tree the combined candidate tree is built from. Not the canonical
+# HEAD oid: an unrelated canonical commit must not force a re-run, while a
+# canonical fix of a selected (neighbour) test must.
+BASE_DIGEST_FIELD = "canonical_base_digest"
+BASE_DIGEST_SCHEMA = b"aiworkhub.host_stage_canonical_base.v1"
+MAX_BASE_INPUT_FILES = 20000
+_BASE_WALK_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
 TREE_FILE = "tree.json"
 RUNNING_FILE = "running.lock"
 # NF-2026-01090: per-command bounded stdout/stderr, ``<stage dir>/logs/<n>.stdout|.stderr``.
@@ -1347,15 +1362,142 @@ def implementation_digest() -> str:
     return digest.hexdigest()
 
 
-def _result_is_final(result: Mapping[str, Any] | None) -> bool:
+class _BaseInputsOverflow(Exception):
+    """The selected test inputs exceed ``MAX_BASE_INPUT_FILES`` files."""
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _base_input_entries(root: Path, spec: HostStageSpec) -> dict[str, str]:
+    """``{relative posix path: token}`` for every selected test input under ``root``.
+
+    Tokens: ``file:<sha256>``, ``dir`` (its files are entries of their own),
+    ``absent``, ``other`` (neither file nor directory) and ``unresolved`` (no
+    contained relative path, e.g. the root itself). A host-command token counts
+    only while it names an existing canonical file, so ``git``/``pytest``/``.``
+    never widen the selection. Raises ``OSError`` when a present input cannot
+    be read and ``_BaseInputsOverflow`` past ``MAX_BASE_INPUT_FILES`` files.
+    """
+    entries: dict[str, str] = {}
+    files = 0
+
+    def resolve(relative: str) -> Path | None:
+        try:
+            return _contained(root, relative)
+        except HostStageError:
+            return None
+
+    def add_file(relative: str, path: Path) -> None:
+        nonlocal files
+        if relative in entries:
+            return
+        files += 1
+        if files > MAX_BASE_INPUT_FILES:
+            raise _BaseInputsOverflow(relative)
+        # The stage's one file hasher: a symlink is a marker, a vanished file None.
+        entries[relative] = f"file:{_hash_path(path) or 'absent'}"
+
+    def add(relative: str) -> None:
+        if relative in entries:
+            return
+        path = resolve(relative)
+        if path is None:
+            entries[relative] = "unresolved"
+        elif path.is_file():
+            add_file(relative, path)
+        elif path.is_dir():
+            entries[relative] = "dir"
+            for current, dirs, names in os.walk(path, onerror=_raise_walk_error):
+                dirs[:] = sorted(
+                    name for name in dirs if name not in _BASE_WALK_SKIP_DIRS and not name.startswith(".")
+                )
+                for name in sorted(names):
+                    full = Path(current) / name
+                    add_file(full.relative_to(root).as_posix(), full)
+        elif path.is_symlink() or path.exists():
+            entries[relative] = "other"
+        else:
+            entries[relative] = "absent"
+
+    def normalized(raw: str) -> str:
+        return posixpath.normpath(_test_path(raw))
+
+    selected = [normalized(test) for test in spec.sweep_tests]
+    selected += [normalized(path) for _argv, paths in spec.env_skip_paths for path in paths]
+    for argv in spec.commands:
+        for token in argv:
+            if _node_id_lexically_valid(token):
+                path = resolve(normalized(token))
+                if path is not None and path.is_file():
+                    selected.append(normalized(token))
+    for relative in selected:
+        add(relative)
+    # The conftest.py chain above each selected input is part of its test inputs.
+    for relative, token in list(entries.items()):
+        if token == "unresolved":
+            continue
+        parts = PurePosixPath(relative).parts
+        for depth in range(len(parts)):
+            conftest = "/".join((*parts[:depth], "conftest.py"))
+            path = resolve(conftest)
+            if conftest not in entries and path is not None and path.is_file():
+                add_file(conftest, path)
+    return entries
+
+
+def canonical_base_digest(repo_root: str | os.PathLike[str], spec: HostStageSpec | None) -> str:
+    """sha256 over the canonical bytes of the stage's selected test inputs (NF-2026-01129).
+
+    Read from ``repo_root``, the canonical working tree the combined candidate
+    tree is built from, on both sides: the stage computes it before building
+    its tree and stamps it, accept recomputes it, so a result computed on
+    another base is absent. A missing input is a stable ``absent`` entry and an
+    empty selection a constant digest; ``""`` (matches nothing, so the stage
+    reruns -- fails closed) when there is no spec, an input cannot be read, or
+    the selection exceeds ``MAX_BASE_INPUT_FILES`` files.
+    """
+    if spec is None:
+        return ""
+    try:
+        entries = _base_input_entries(Path(repo_root), spec)
+    except (OSError, _BaseInputsOverflow):
+        return ""
+    digest = hashlib.sha256(BASE_DIGEST_SCHEMA)
+    for relative in sorted(entries):
+        digest.update(b"\0" + relative.encode("utf-8", "surrogateescape"))
+        digest.update(b"\0" + entries[relative].encode("ascii"))
+    return digest.hexdigest()
+
+
+def card_canonical_base_digest(repo_root: str | os.PathLike[str], card: object) -> str:
+    """``canonical_base_digest`` of the card's own host spec; ``""`` when it has none."""
+    try:
+        spec = parse_host_spec(card)
+    except HostStageError:
+        return ""
+    return canonical_base_digest(repo_root, spec)
+
+
+def _result_is_final(result: Mapping[str, Any] | None, base_digest: str) -> bool:
     """A persisted result accept may judge: present, not a transient ``error``,
-    and stamped by this very stage implementation. A failure stamped by the
-    current implementation stays final (no rerun loop)."""
+    stamped by this very stage implementation and computed on the canonical
+    base ``base_digest`` (NF-2026-01129). A failure stamped with both current
+    digests stays final (no rerun loop); a missing/old-format stamp is absent."""
     if result is None or result.get("state") == "error":
         return False
     current = implementation_digest()
     stamped = result.get(DIGEST_FIELD)
-    return bool(current) and isinstance(stamped, str) and stamped == current
+    stamped_base = result.get(BASE_DIGEST_FIELD)
+    return (
+        bool(current)
+        and isinstance(stamped, str)
+        and stamped == current
+        and bool(base_digest)
+        and isinstance(stamped_base, str)
+        and stamped_base == base_digest
+    )
 
 
 def _archive_superseded_result(directory: Path) -> Path | None:
@@ -1547,6 +1689,7 @@ def run_host_stage(
             cpu_capacity=cpu_capacity,
             resource_wait_seconds=resource_wait_seconds,
             resource_kwargs=resource_kwargs,
+            base_root=Path(repo_root),
         )
     finally:
         release_running(directory, token)
@@ -1570,6 +1713,7 @@ def _run_host_stage_claimed(
     cpu_capacity: int | None,
     resource_wait_seconds: float,
     resource_kwargs: Mapping[str, Any] | None,
+    base_root: Path | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema_id": RESULT_SCHEMA_ID,
@@ -1578,6 +1722,7 @@ def _run_host_stage_claimed(
         "state": "error",
         "started_at": _now(),
     }
+    base_digest = ""
     step = "resource_wait"
     try:
         with hub_resource_queue.held(
@@ -1591,6 +1736,11 @@ def _run_host_stage_claimed(
             step = "previous_tree_discard"
             result["previous_tree"] = _discard_previous_tree(directory, request_id, tree_ops)
             _write_tree_state(directory, request_id, "building", None)
+            # NF-2026-01129: the canonical base is read BEFORE the tree is built
+            # from it: a canonical change landing mid-run then mismatches on the
+            # next accept (rerun) instead of being stamped onto an older tree.
+            step = "canonical_base_digest"
+            base_digest = canonical_base_digest(base_root, spec) if base_root is not None else ""
             step = "tree_build"
             try:
                 tree = tree_ops.build_candidate()
@@ -1662,6 +1812,7 @@ def _run_host_stage_claimed(
         result["failed_step"] = failing_step_record(step, exc)
     result["finished_at"] = _now()
     result[DIGEST_FIELD] = implementation_digest()
+    result[BASE_DIGEST_FIELD] = base_digest
     # The per-command scratch and fallback HOME live in the repository's neutral
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
     # runtime; the stage owns their removal, and that of the pre-NF-2026-01081
@@ -1799,8 +1950,9 @@ def accept_step(
 ) -> str:
     """``""`` when acceptance may continue, otherwise a stable refusal; never blocks.
 
-    Without a final result (none yet, a transient ``error``, or one stamped by
-    another stage implementation -- NF-2026-01087) the stage is
+    Without a final result (none yet, a transient ``error``, one stamped by
+    another stage implementation -- NF-2026-01087 -- or one computed on another
+    canonical base of the selected test inputs -- NF-2026-01129) the stage is
     started in the background under an exclusive running marker and accept
     refuses with ``host_validation_pending``; while that marker is live every
     accept refuses the same way and starts nothing. A later accept reads the
@@ -1812,7 +1964,10 @@ def accept_step(
     if not card_requests_host_stage(card):
         return ""
     result = read_result(repo_root, request_id)
-    if _result_is_final(result):
+    # Same card, same spec, same canonical tree as the stage reads: a match means
+    # the persisted result was computed on today's canonical base.
+    base_digest = card_canonical_base_digest(repo_root, card)
+    if _result_is_final(result, base_digest):
         return accept_gate(repo_root, card, request_id)
     try:
         spec = parse_host_spec(card)
@@ -1841,7 +1996,7 @@ def accept_step(
             return PENDING_REFUSAL
         try:
             # A stage that finished between the read above and the claim is final.
-            if _result_is_final(read_result(repo_root, request_id)):
+            if _result_is_final(read_result(repo_root, request_id), base_digest):
                 release_running(directory, token)
                 return accept_gate(repo_root, card, request_id)
             _archive_superseded_result(directory)

@@ -632,7 +632,12 @@ def test_a_transient_error_is_rerun_but_a_failure_is_final(tmp_path, staged_acce
     directory = hvs.stage_dir(tmp_path, REQUEST)
     directory.mkdir(parents=True)
     result = directory / hvs.RESULT_FILE
-    stamped = {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: hvs.implementation_digest()}
+    stamped = {
+        "request_id": REQUEST,
+        "state": "failed",
+        hvs.DIGEST_FIELD: hvs.implementation_digest(),
+        hvs.BASE_DIGEST_FIELD: hvs.card_canonical_base_digest(tmp_path, CARD),
+    }
     result.write_text(json.dumps(stamped), encoding="utf-8")
     assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == "host_validation_stage_failed"
     assert stage.calls == []
@@ -1148,6 +1153,14 @@ def _stage_result_file(tmp_path: Path, payload: dict | str) -> tuple[Path, Path,
     return directory, result, raw
 
 
+def _current_stamp(tmp_path: Path) -> dict:
+    """Both stamps a current CARD result carries (NF-2026-01087 + NF-2026-01129)."""
+    return {
+        hvs.DIGEST_FIELD: hvs.implementation_digest(),
+        hvs.BASE_DIGEST_FIELD: hvs.card_canonical_base_digest(tmp_path, CARD),
+    }
+
+
 def _superseded(directory: Path) -> list[Path]:
     return sorted(directory.glob("result.superseded.*.json"))
 
@@ -1233,7 +1246,7 @@ def test_digest_rerun_through_accept_step_carries_the_current_digest(tmp_path, m
 def test_a_result_with_the_current_digest_is_reused_unchanged(tmp_path, staged_accept, state, expected):
     stage, workspace = staged_accept
     directory, result, raw = _stage_result_file(
-        tmp_path, {"request_id": REQUEST, "state": state, hvs.DIGEST_FIELD: hvs.implementation_digest()}
+        tmp_path, {"request_id": REQUEST, "state": state, **_current_stamp(tmp_path)}
     )
     for _ in range(2):  # no rerun loop on a matching-digest failure
         assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == expected
@@ -1246,7 +1259,7 @@ def test_a_transient_error_with_the_current_digest_is_still_rerun_digest_keyed(t
     stage, workspace = staged_accept
     directory, _result, raw = _stage_result_file(
         tmp_path,
-        {"request_id": REQUEST, "state": "error", hvs.DIGEST_FIELD: hvs.implementation_digest()},
+        {"request_id": REQUEST, "state": "error", **_current_stamp(tmp_path)},
     )
     assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == hvs.PENDING_REFUSAL
     assert _poll(lambda: len(stage.calls) == 1)
@@ -1267,8 +1280,10 @@ def test_an_unreadable_result_has_no_digest_so_it_is_rerun_and_kept(tmp_path, st
 def test_an_unreadable_implementation_digest_fails_closed_to_a_rerun(tmp_path, staged_accept, monkeypatch):
     stage, workspace = staged_accept
     stamped = hvs.implementation_digest()
+    base = hvs.card_canonical_base_digest(tmp_path, CARD)
     directory, _result, raw = _stage_result_file(
-        tmp_path, {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: stamped}
+        tmp_path,
+        {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: stamped, hvs.BASE_DIGEST_FIELD: base},
     )
     # The stage module cannot be read back: the digest is "" and matches nothing,
     # not even a result stamped "" (an unknown implementation is never final).

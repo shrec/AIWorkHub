@@ -7,32 +7,38 @@ import pytest
 from aiworkhub import host_validation_stage as hvs
 
 
+# NF-2026-01129: a final result also carries the canonical base digest it ran on.
+BASE = "b" * 64
+
+
+def _stamped(state: str) -> dict:
+    return {"state": state, hvs.DIGEST_FIELD: hvs.implementation_digest(), hvs.BASE_DIGEST_FIELD: BASE}
+
+
 @pytest.mark.parametrize("stamp", ["0" * 64, "", None, 7])
 def test_a_failed_result_stamped_by_another_implementation_is_not_final(stamp):
-    assert hvs._result_is_final({"state": "failed", hvs.DIGEST_FIELD: stamp}) is False
+    result = {**_stamped("failed"), hvs.DIGEST_FIELD: stamp}
+    assert hvs._result_is_final(result, BASE) is False
 
 
 def test_a_failed_result_without_a_stamp_is_not_final():
-    assert hvs._result_is_final({"state": "failed"}) is False
+    assert hvs._result_is_final({"state": "failed"}, BASE) is False
 
 
 def test_a_failed_result_stamped_by_this_implementation_is_final():
-    stamped = {"state": "failed", hvs.DIGEST_FIELD: hvs.implementation_digest()}
-    assert hvs._result_is_final(stamped) is True
+    assert hvs._result_is_final(_stamped("failed"), BASE) is True
 
 
 def test_a_passed_result_stamped_by_this_implementation_is_final():
-    stamped = {"state": "passed", hvs.DIGEST_FIELD: hvs.implementation_digest()}
-    assert hvs._result_is_final(stamped) is True
+    assert hvs._result_is_final(_stamped("passed"), BASE) is True
 
 
 def test_a_transient_error_is_never_final():
-    stamped = {"state": "error", hvs.DIGEST_FIELD: hvs.implementation_digest()}
-    assert hvs._result_is_final(stamped) is False
+    assert hvs._result_is_final(_stamped("error"), BASE) is False
 
 
 def test_an_absent_result_is_not_final():
-    assert hvs._result_is_final(None) is False
+    assert hvs._result_is_final(None, BASE) is False
 
 
 def test_the_implementation_digest_is_a_stable_sha256_hex():
