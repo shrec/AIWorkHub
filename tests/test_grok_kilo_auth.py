@@ -378,3 +378,31 @@ def test_auth_status_names_missing_xai_without_leaking_source(tmp_path):
         "grok_kilo_auth_unavailable:source has no xai provider record"
     )
     assert str(source) not in json.dumps(status, sort_keys=True)
+
+
+def test_auth_status_reports_unreadable_source_as_unavailable(tmp_path, monkeypatch):
+    # Python 3.12 Path.is_symlink re-raises an access-denied lstat
+    # (WinError 5 / EACCES) as PermissionError; it must block, never raise.
+    data_home = tmp_path / "data"
+    source = data_home / "kilo" / "auth.json"
+    source.parent.mkdir(parents=True)
+    source.write_text(json.dumps({"xai": _xai_record()}), encoding="utf-8")
+    real_is_symlink = Path.is_symlink
+
+    def denied_is_symlink(self):
+        if self == source:
+            raise PermissionError(13, "Access is denied", str(self))
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", denied_is_symlink)
+
+    status = auth_status(home=tmp_path, xdg_data_home=data_home)
+
+    assert status["launchable"] is False
+    assert status["authenticated"] is False
+    assert status["blocker_reason"] == (
+        "grok_kilo_auth_unavailable:source cannot be inspected"
+    )
+    serialized = json.dumps(status, sort_keys=True)
+    assert str(source) not in serialized
+    assert XAI_ACCESS_TOKEN not in serialized

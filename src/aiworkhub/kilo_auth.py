@@ -112,7 +112,11 @@ def _read_source_bytes(source: Path) -> bytes:
     """Read the bounded source file once, without following symlinks."""
     if not source.is_absolute():
         raise KiloAuthSourceError("source must be an absolute path", source)
-    if source.is_symlink():
+    try:
+        is_symlink = source.is_symlink()
+    except OSError:
+        raise KiloAuthSourceError("source cannot be inspected", source) from None
+    if is_symlink:
         raise KiloAuthSourceError("source must not be a symlink", source)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
