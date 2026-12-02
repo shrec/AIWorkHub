@@ -632,7 +632,8 @@ def test_a_transient_error_is_rerun_but_a_failure_is_final(tmp_path, staged_acce
     directory = hvs.stage_dir(tmp_path, REQUEST)
     directory.mkdir(parents=True)
     result = directory / hvs.RESULT_FILE
-    result.write_text(json.dumps({"request_id": REQUEST, "state": "failed"}), encoding="utf-8")
+    stamped = {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: hvs.implementation_digest()}
+    result.write_text(json.dumps(stamped), encoding="utf-8")
     assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == "host_validation_stage_failed"
     assert stage.calls == []
     result.write_text(
@@ -1132,3 +1133,184 @@ def test_discard_refuses_a_tree_record_outside_the_worktrees_root(tmp_path, monk
         refused = hvs._discard_previous_tree(directory, REQUEST, ops)
         assert refused["discarded"] is False and refused["reason"] == hvs.DISCARD_REFUSED
     assert len(cleaned) == 1 and root.is_dir()
+
+
+# --------------- NF-2026-01087: a result is keyed on the stage implementation digest
+
+
+def _stage_result_file(tmp_path: Path, payload: dict | str) -> tuple[Path, Path, bytes]:
+    """Persist ``payload`` as this request's result.json; (directory, file, bytes)."""
+    directory = hvs.stage_dir(tmp_path, REQUEST)
+    directory.mkdir(parents=True, exist_ok=True)
+    result = directory / hvs.RESULT_FILE
+    raw = (payload if isinstance(payload, str) else json.dumps(payload)).encode("utf-8")
+    result.write_bytes(raw)
+    return directory, result, raw
+
+
+def _superseded(directory: Path) -> list[Path]:
+    return sorted(directory.glob("result.superseded.*.json"))
+
+
+def test_implementation_digest_is_sha256_of_version_and_the_stage_module_bytes(monkeypatch):
+    from aiworkhub import _version
+
+    expected = hashlib.sha256(
+        str(_version.__version__).encode("utf-8") + b"\0" + Path(hvs.__file__).read_bytes()
+    ).hexdigest()
+    assert hvs.DIGEST_FIELD == "implementation_digest"
+    assert hvs.implementation_digest() == expected
+    # A different runtime version is a different implementation.
+    monkeypatch.setattr(_version, "__version__", str(_version.__version__) + ".other")
+    assert hvs.implementation_digest() not in ("", expected)
+
+
+@pytest.mark.parametrize("state", ["failed", "passed"])
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({hvs.DIGEST_FIELD: "0" * 64}, id="old"),
+        pytest.param({hvs.DIGEST_FIELD: ""}, id="empty"),
+        pytest.param({hvs.DIGEST_FIELD: 12345}, id="non-string"),
+        pytest.param({hvs.DIGEST_FIELD: None}, id="null"),
+    ],
+)
+def test_a_result_with_a_stale_digest_is_rerun_and_the_old_one_preserved(
+    tmp_path, staged_accept, stamp, state
+):
+    stage, workspace = staged_accept
+    directory, result, raw = _stage_result_file(
+        tmp_path, {"request_id": REQUEST, "state": state, **stamp}
+    )
+    refusal = hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE)
+    assert refusal == hvs.PENDING_REFUSAL  # never judged on the stale result, even a pass
+    assert _poll(lambda: len(stage.calls) == 1)
+    assert not result.exists()
+    (kept,) = _superseded(directory)
+    assert kept.read_bytes() == raw
+
+
+def test_digest_rerun_through_accept_step_carries_the_current_digest(tmp_path, monkeypatch):
+    candidate_root, _tree, _bases, runner, ops, db = _setup(tmp_path)
+    real_stage = hvs.run_host_stage
+
+    def stage(**kwargs):
+        kwargs.update(
+            tree_ops=ops,
+            runner=runner,
+            python="python",
+            db_path=db,
+            candidate_root=candidate_root,
+            allowed_writes=ALLOWED,
+            cpu_capacity=8,
+            resource_kwargs={"is_alive": _alive, "poll_seconds": 0.01},
+        )
+        return real_stage(**kwargs)
+
+    monkeypatch.setattr(hvs, "run_host_stage", stage)
+    monkeypatch.setattr(hvs, "workspace_tree_ops", lambda *_a, **_kw: ops)
+    monkeypatch.setattr(hvs.hub_resource_queue, "default_db_path", lambda _root: db)
+    workspace = _workspace(tmp_path, candidate_root)
+    stale = {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: "0" * 64, "detail": "old"}
+    directory, result, raw = _stage_result_file(tmp_path, stale)
+
+    assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == hvs.PENDING_REFUSAL
+    marker = directory / hvs.RUNNING_FILE
+    assert _poll(lambda: result.exists() and not marker.exists())
+    fresh = hvs.read_result(tmp_path, REQUEST)
+    assert fresh["state"] == "passed", fresh
+    assert fresh[hvs.DIGEST_FIELD] == hvs.implementation_digest() != ""
+    (kept,) = _superseded(directory)
+    assert kept.read_bytes() == raw
+    # The fresh result now carries the current digest, so it is reused as-is.
+    calls = len(runner.calls)
+    assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == ""
+    assert len(runner.calls) == calls and _superseded(directory) == [kept]
+
+
+@pytest.mark.parametrize(("state", "expected"), [("failed", "host_validation_stage_failed"), ("passed", "")])
+def test_a_result_with_the_current_digest_is_reused_unchanged(tmp_path, staged_accept, state, expected):
+    stage, workspace = staged_accept
+    directory, result, raw = _stage_result_file(
+        tmp_path, {"request_id": REQUEST, "state": state, hvs.DIGEST_FIELD: hvs.implementation_digest()}
+    )
+    for _ in range(2):  # no rerun loop on a matching-digest failure
+        assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == expected
+    assert stage.calls == []
+    assert result.read_bytes() == raw and _superseded(directory) == []
+    assert not (directory / hvs.RUNNING_FILE).exists()
+
+
+def test_a_transient_error_with_the_current_digest_is_still_rerun_digest_keyed(tmp_path, staged_accept):
+    stage, workspace = staged_accept
+    directory, _result, raw = _stage_result_file(
+        tmp_path,
+        {"request_id": REQUEST, "state": "error", hvs.DIGEST_FIELD: hvs.implementation_digest()},
+    )
+    assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == hvs.PENDING_REFUSAL
+    assert _poll(lambda: len(stage.calls) == 1)
+    (kept,) = _superseded(directory)
+    assert kept.read_bytes() == raw
+
+
+def test_an_unreadable_result_has_no_digest_so_it_is_rerun_and_kept(tmp_path, staged_accept):
+    stage, workspace = staged_accept
+    directory, _result, raw = _stage_result_file(tmp_path, "{not json")
+    assert hvs.read_result(tmp_path, REQUEST)["state"] == "unreadable"
+    assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == hvs.PENDING_REFUSAL
+    assert _poll(lambda: len(stage.calls) == 1)
+    (kept,) = _superseded(directory)
+    assert kept.read_bytes() == raw
+
+
+def test_an_unreadable_implementation_digest_fails_closed_to_a_rerun(tmp_path, staged_accept, monkeypatch):
+    stage, workspace = staged_accept
+    stamped = hvs.implementation_digest()
+    directory, _result, raw = _stage_result_file(
+        tmp_path, {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: stamped}
+    )
+    # The stage module cannot be read back: the digest is "" and matches nothing,
+    # not even a result stamped "" (an unknown implementation is never final).
+    monkeypatch.setattr(hvs, "__file__", str(tmp_path / "no_such_stage_module.py"))
+    assert hvs.implementation_digest() == ""
+    assert hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE) == hvs.PENDING_REFUSAL
+    assert _poll(lambda: len(stage.calls) == 1)
+    (kept,) = _superseded(directory)
+    assert kept.read_bytes() == raw
+
+
+def test_digest_superseded_names_never_collide_and_never_delete(tmp_path, monkeypatch):
+    directory = hvs.stage_dir(tmp_path, REQUEST)
+    directory.mkdir(parents=True)
+    assert hvs._archive_superseded_result(directory) is None  # nothing to archive
+    first_id, second_id = SimpleNamespace(hex="a" * 32), SimpleNamespace(hex="b" * 32)
+    ids = iter([first_id, first_id, second_id])  # the second archive meets a taken name
+    monkeypatch.setattr(hvs.uuid, "uuid4", lambda: next(ids))
+    kept: list[Path] = []
+    for body in (b"one", b"two"):
+        (directory / hvs.RESULT_FILE).write_bytes(body)
+        target = hvs._archive_superseded_result(directory)
+        assert target is not None and not (directory / hvs.RESULT_FILE).exists()
+        kept.append(target)
+    assert kept[0] != kept[1]
+    assert [path.read_bytes() for path in kept] == [b"one", b"two"]
+    assert _superseded(directory) == sorted(kept)
+
+
+def test_a_live_running_stage_is_undisturbed_by_a_stale_digest(tmp_path, staged_accept):
+    stage, workspace = staged_accept
+    directory, result, raw = _stage_result_file(
+        tmp_path, {"request_id": REQUEST, "state": "failed", hvs.DIGEST_FIELD: "0" * 64}
+    )
+    token = hvs.claim_running(directory)
+    assert token is not None
+    try:
+        for _ in range(2):
+            refusal = hvs.accept_step(tmp_path, CARD, REQUEST, TASK, workspace, EVIDENCE)
+            assert refusal == hvs.PENDING_REFUSAL
+        assert stage.calls == []  # nothing started beside the live run
+        assert result.read_bytes() == raw and _superseded(directory) == []  # nothing archived
+        assert hvs.owns_running(directory, token)
+    finally:
+        hvs.release_running(directory, token)

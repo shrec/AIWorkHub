@@ -25,7 +25,9 @@ builds (``validation_command``): the same interpreter resolution, ``-P``,
 Accept never blocks on the stage: without a final result it starts the stage
 on a background thread under an exclusive running marker and refuses with
 ``host_validation_pending``. The result is one JSON file per request; ``error``
-(transient) is re-run by the next accept, ``failed`` is final. The review
+(transient) is re-run by the next accept, ``failed`` is final for the stage
+implementation that wrote it (``implementation_digest``; a result stamped by
+another implementation is renamed aside and re-run). The review
 packet shows it as its own section, accept refuses anything but ``passed``,
 and the ready tree stays for ``aiworkhub_manager_candidate_tree``.
 """
@@ -87,6 +89,8 @@ MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
 MAX_REPORTED_PATHS = 200
 MARKER_WRITE_GRACE_SECONDS = 60.0
 RESULT_FILE = "result.json"
+# NF-2026-01087: result.json is stamped with the stage implementation digest.
+DIGEST_FIELD = "implementation_digest"
 TREE_FILE = "tree.json"
 RUNNING_FILE = "running.lock"
 # NF-2026-01090: per-command bounded stdout/stderr, ``<stage dir>/logs/<n>.stdout|.stderr``.
@@ -1324,6 +1328,49 @@ def read_result(repo_root: str | os.PathLike[str], request_id: str) -> dict[str,
     return _read_json(directory / RESULT_FILE)
 
 
+def implementation_digest() -> str:
+    """sha256 over the runtime version and this module's own bytes (NF-2026-01087).
+
+    ``""`` when either cannot be read: an unreadable implementation never
+    matches a stamped result, so the stage reruns (fails closed).
+    """
+    try:
+        from ._version import __version__
+
+        source = Path(__file__).read_bytes()
+    except (ImportError, OSError):
+        return ""
+    digest = hashlib.sha256()
+    digest.update(str(__version__).encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(source)
+    return digest.hexdigest()
+
+
+def _result_is_final(result: Mapping[str, Any] | None) -> bool:
+    """A persisted result accept may judge: present, not a transient ``error``,
+    and stamped by this very stage implementation. A failure stamped by the
+    current implementation stays final (no rerun loop)."""
+    if result is None or result.get("state") == "error":
+        return False
+    current = implementation_digest()
+    stamped = result.get(DIGEST_FIELD)
+    return bool(current) and isinstance(stamped, str) and stamped == current
+
+
+def _archive_superseded_result(directory: Path) -> Path | None:
+    """Rename a stale ``result.json`` beside the new one for evidence; never deletes."""
+    result = directory / RESULT_FILE
+    if not result.exists():
+        return None
+    while True:
+        target = directory / f"result.superseded.{uuid.uuid4().hex[:12]}.json"
+        if not target.exists():
+            break
+    os.replace(result, target)
+    return target
+
+
 def _write_tree_state(directory: Path, request_id: str, state: str, tree: TreeHandle | None) -> None:
     _write_json(
         directory / TREE_FILE,
@@ -1614,6 +1661,7 @@ def _run_host_stage_claimed(
         result["error"] = f"{type(exc).__name__}:{exc}"[:500]
         result["failed_step"] = failing_step_record(step, exc)
     result["finished_at"] = _now()
+    result[DIGEST_FIELD] = implementation_digest()
     # The per-command scratch and fallback HOME live in the repository's neutral
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
     # runtime; the stage owns their removal, and that of the pre-NF-2026-01081
@@ -1751,18 +1799,20 @@ def accept_step(
 ) -> str:
     """``""`` when acceptance may continue, otherwise a stable refusal; never blocks.
 
-    Without a final result (none yet, or a transient ``error``) the stage is
+    Without a final result (none yet, a transient ``error``, or one stamped by
+    another stage implementation -- NF-2026-01087) the stage is
     started in the background under an exclusive running marker and accept
     refuses with ``host_validation_pending``; while that marker is live every
     accept refuses the same way and starts nothing. A later accept reads the
-    persisted result: only ``passed`` lets acceptance continue.
+    persisted result: only ``passed`` lets acceptance continue. A superseded
+    result is renamed beside the new one, never deleted.
     """
     # NF-2026-02371: a canonical-authored env-skip row routes its command here.
     card = card_with_env_skip_host_commands(card, _evidence_validation_rows(evidence))
     if not card_requests_host_stage(card):
         return ""
     result = read_result(repo_root, request_id)
-    if result is not None and result.get("state") != "error":
+    if _result_is_final(result):
         return accept_gate(repo_root, card, request_id)
     try:
         spec = parse_host_spec(card)
@@ -1789,6 +1839,15 @@ def accept_step(
         token = claim_running(directory)
         if token is None:
             return PENDING_REFUSAL
+        try:
+            # A stage that finished between the read above and the claim is final.
+            if _result_is_final(read_result(repo_root, request_id)):
+                release_running(directory, token)
+                return accept_gate(repo_root, card, request_id)
+            _archive_superseded_result(directory)
+        except BaseException:
+            release_running(directory, token)
+            raise
         _start_background(directory, request_id, token, stage_kwargs)
     except Exception as exc:  # noqa: BLE001 -- a named refusal, never an escaping raise
         return f"{ERROR_REFUSAL}:{type(exc).__name__}:{exc}"[:200]
