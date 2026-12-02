@@ -3489,9 +3489,11 @@ def _source_graph_read_refusal(ctx: WorkerToolContext, path: str) -> str | None:
 
     READ authority is every repository file the index/overlay can serve
     (NF-2026-02363) except: a path outside the repository, private repository
-    state (``worker_workspace._is_private_repository_path`` -- ``.git/**``,
-    ``.aiworkhub/**`` and every dot-prefixed component, the same predicate that
-    keeps those bytes out of the worktree) and the card's ``deny_read`` /
+    state (``private_repository_paths.is_private_read_path`` -- ``.git/**``,
+    ``.aiworkhub/**``, ``.scratch/**``, ``.env``/``.env.*``, ``.venv``-style
+    interpreter dirs and known credential files; tracked project dot-paths
+    such as ``.github/**`` and ``.gitignore`` stay readable, NF-2026-01120)
+    and the card's ``deny_read`` /
     ``forbidden`` globs.  ``source_graph_targets`` is the focus list, not this
     gate; writes stay bounded by ``allowed_writes`` in the semantic editor.
     A context with ``repository_read_authority`` (manager seat, self-check) is
@@ -3500,7 +3502,7 @@ def _source_graph_read_refusal(ctx: WorkerToolContext, path: str) -> str | None:
 
     from . import linux_read_roots
     from . import platform_io
-    from . import worker_workspace
+    from . import private_repository_paths
 
     # The outside-repo test runs on the RAW normalized text: stripping the
     # leading "/" first would turn "/etc/passwd" or "//srv/share" (UNC) into
@@ -3532,7 +3534,7 @@ def _source_graph_read_refusal(ctx: WorkerToolContext, path: str) -> str | None:
             return "path_short_name_alias"
         compared = "/".join(parts).casefold()
     pure = PurePosixPath(compared)
-    if worker_workspace._is_private_repository_path(compared):
+    if private_repository_paths.is_private_read_path(compared):
         return "private_repository_path"
     denials = _card_read_denials(ctx)
     if denials is None:
@@ -4329,7 +4331,7 @@ def _observe_live_worktree_files(
     tell a deleted file from one never materialized.
     """
 
-    from . import worker_workspace
+    from . import private_repository_paths
 
     root = ctx.repo.resolve()
     candidates: dict[str, Path] = {}
@@ -4357,7 +4359,7 @@ def _observe_live_worktree_files(
         pure = PurePosixPath(pattern)
         if (
             not pattern or pure.is_absolute() or ".." in pure.parts
-            or worker_workspace._is_private_repository_path(pattern)
+            or private_repository_paths.is_private_read_path(pattern)
         ):
             continue
         try:
@@ -4378,7 +4380,7 @@ def _observe_live_worktree_files(
                     continue
                 if (
                     relative in exclude or relative in candidates
-                    or worker_workspace._is_private_repository_path(relative)
+                    or private_repository_paths.is_private_read_path(relative)
                     or match.is_symlink() or not match.is_file()
                 ):
                     continue

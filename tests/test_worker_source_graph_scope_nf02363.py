@@ -10,8 +10,10 @@ was not one of the <=12 declared targets.  These tests pin the replacement:
   visible on the very next query, and overflow is named, never dropped;
 * with a rework packet the live delta is layered on top of the packet;
 * READ authority is every repository path except paths outside the repo,
-  private repository state (``.git``/``.aiworkhub``/dot-paths) and the card's
-  deny_read globs -- each refusal names its reason; writes are untouched.
+  private repository state (``.git``/``.aiworkhub``/``.env``/... -- tracked
+  project dot-paths such as ``.github/**`` stay readable, NF-2026-01120) and
+  the card's deny_read globs -- each refusal names its reason; writes are
+  untouched.
 """
 
 from __future__ import annotations
@@ -482,14 +484,21 @@ def test_authority_context_reads_tracked_dot_files_but_not_outside_repo(
     worker = _ctx(tmp_path, targets=(), repos=_dot_repos(tmp_path))
     manager = dataclasses.replace(worker, repository_read_authority=True)
 
+    # NF-2026-01120: tracked project dot-paths are source, readable by both.
     for path in (_DOT_NOTES, _DOT_IGNORE):
+        for ctx in (manager, worker):
+            assert w._source_graph_read_refusal(ctx, path) is None
+            served = w.source_graph_query(ctx, mode="file", query=path, target=path)
+            assert served["ok"] is True, served
+            # An unindexed dot file (.gitignore) is answered by the raw-window
+            # fallback (NF-2026-01092), counted as a fallback hit, not a live hit.
+            assert served["hit_count"] + served.get("fallback_hit_count", 0) >= 1, served
+            w._source_graph_cache_clear()
+
+    # Genuinely private state still separates the manager seat from a worker.
+    for path in (".git/config", ".env", ".aiworkhub/project.json"):
         assert w._source_graph_read_refusal(manager, path) is None
         assert w._source_graph_read_refusal(worker, path) == "private_repository_path"
-        served = w.source_graph_query(manager, mode="file", query=path, target=path)
-        assert served["ok"] is True, served
-        # An unindexed dot file (.gitignore) is answered by the raw-window
-        # fallback (NF-2026-01092), counted as a fallback hit, not a live hit.
-        assert served["hit_count"] + served.get("fallback_hit_count", 0) >= 1, served
         refused = w.source_graph_query(worker, mode="file", query=path, target=path)
         assert refused["ok"] is False
         assert refused["excluded_reason"] == "private_repository_path"
@@ -499,8 +508,10 @@ def test_authority_context_reads_tracked_dot_files_but_not_outside_repo(
     assert _DOT_NOTES in _paths(focus) or _DOT_NOTES in focus.get("candidate_files", [])
     w._source_graph_cache_clear()
     worker_focus = _query(worker, "focus", _DOT_NOTES)
-    assert _DOT_NOTES not in _paths(worker_focus)
-    assert _DOT_NOTES not in worker_focus.get("candidate_files", [])
+    assert (
+        _DOT_NOTES in _paths(worker_focus)
+        or _DOT_NOTES in worker_focus.get("candidate_files", [])
+    )
 
     for outside in ("../outside.py", "/etc/passwd", "C:/x.py"):
         assert w._source_graph_read_refusal(manager, outside) == "path_outside_repo"
