@@ -8233,6 +8233,7 @@ def aiworkhub_agent_accept_preview(
     reviewer_request_ids: list[str] | None = None,
     confirm_high_risk: bool = False,
     confirm_destructive_change: bool = False,
+    manager_correction: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """READ-ONLY: what would block aiworkhub_agent_accept_review right now, before any work.
 
@@ -8259,6 +8260,7 @@ def aiworkhub_agent_accept_preview(
         reviewer_request_ids: Reviewer request ids to verify; omit to use every verified reviewer bound to this request and task, and pass [] to exclude all reviewers.
         confirm_high_risk: Set true to give the explicit human approval that high or critical risk tiers require; default false.
         confirm_destructive_change: Set true to accept a candidate whose diff failed a destructive-change check; otherwise accept is refused with destructive_diff_requires_manager_confirmation. Default false.
+        manager_correction: The same correction object aiworkhub_agent_accept_review takes; validated read-only and reported under manager_correction (ok, error naming accept's exact refusal); omit for an unchanged preview.
     """
 
     resolved, source, refusal = _request_id_for_tool(
@@ -8274,6 +8276,7 @@ def aiworkhub_agent_accept_preview(
         reviewer_request_ids=reviewer_request_ids,
         confirm_high_risk=confirm_high_risk,
         confirm_destructive_change=confirm_destructive_change,
+        manager_correction=manager_correction,
     )
     return _with_request_id_source(result, resolved, source)
 

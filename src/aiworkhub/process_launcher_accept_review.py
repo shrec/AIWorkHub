@@ -79,6 +79,8 @@ __all__ = [
     "effective_requested_risk_tier",
     "failed_validation_rows",
     "fold_accept_blockers",
+    "manager_correction_refusal_error",
+    "preview_manager_correction",
     "replay_overlay_unreachable",
     "replay_source_lens_packets",
     "retained_sealed_packet",
@@ -157,6 +159,9 @@ ACCEPT_BLOCKER_KINDS = (
     # packet than its binding: not evidence for its lens (NF-2026-01055).
     "quality_reviewer_lens_mismatch",
     "quality_reviewer_candidate_unbound",
+    # The optional manager_correction the preview was handed is one accept_review
+    # would refuse; ``error`` is accept's exact string (NF-2026-01106).
+    "manager_correction_invalid",
 )
 
 
@@ -2008,6 +2013,95 @@ def validate_manager_correction(
     return record, corrected_texts, ""
 
 
+def manager_correction_refusal_error(reason: str) -> str:
+    """THE error ``accept_review`` refuses an invalid manager correction with.
+
+    One definition, so ``accept_preview`` names exactly the error the accept
+    would raise (NF-2026-01106): a ``VALIDATION_ROW_NOT_FAILED_ERROR`` reason
+    passes through, every other one is ``manager_correction_invalid:<reason>``.
+    """
+    return (
+        reason
+        if reason.startswith(VALIDATION_ROW_NOT_FAILED_ERROR)
+        else f"manager_correction_invalid:{reason}"
+    )[:500]
+
+
+# The validated record's fields a preview reports; never the corrected texts.
+_PREVIEW_CORRECTION_FIELDS = (
+    "patch_sha256",
+    "finding_ids",
+    "paths",
+    "candidate_path_hashes",
+    "corrected_path_hashes",
+    "correction_origin",
+    "manager_measured_sha256",
+    "allowed_writes_amendment",
+    "paths_outside_candidate",
+    "actor",
+)
+
+
+def preview_manager_correction(
+    self: Any,
+    correction: Any,
+    *,
+    card: Mapping[str, Any],
+    request_id: str,
+    evidence: Mapping[str, Any],
+    changed: list[str],
+    reviewers: list[dict[str, Any]],
+    reviewer_request_ids: list[str] | None,
+    finding_dispositions: list[Mapping[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Read-only: the verdict ``accept_review`` reaches on ``correction``.
+
+    NF-2026-01106: the same :func:`validate_manager_correction` over the same
+    sealed workspace, reviewers and bound dispositions, so an out-of-scope
+    path, a stale hunk or an unconfirmed finding is named before a full accept
+    is paid for. Returns ``(report, record)``; ``record`` is the validated
+    correction for the preview fold, ``None`` when refused. Nothing is written
+    and the corrected texts are never returned. Never raises.
+    """
+    from . import process_launcher as _pl
+
+    def _refused(error: str, reason: str) -> tuple[dict[str, Any], None]:
+        return {"ok": False, "error": error[:500], "reason": reason[:200]}, None
+
+    workspace_meta = evidence.get("workspace")
+    if not isinstance(workspace_meta, dict):
+        return _refused("evidence_workspace_missing", "evidence_workspace_missing")
+    try:
+        workspace = _pl.WorkerWorkspace.from_metadata(workspace_meta)
+    except (KeyError, TypeError, ValueError) as exc:
+        return _refused(f"evidence_workspace_invalid:{exc}", "evidence_workspace_invalid")
+    if workspace.repo != self.repo or workspace.request_id != request_id:
+        return _refused("workspace_identity_mismatch", "workspace_identity_mismatch")
+    try:
+        record, _corrected_texts, reason = validate_manager_correction(
+            self,
+            correction,
+            card=card,
+            workspace=workspace,
+            changed=list(changed),
+            reviewers=reviewers,
+            reviewer_request_ids=reviewer_request_ids,
+            finding_dispositions=finding_dispositions,
+            core=_pl.core,
+            path_cls=_pl.Path,
+        )
+    except Exception as exc:  # noqa: BLE001 -- a preview never raises at a manager
+        unevaluated = f"manager_correction_unevaluated:{type(exc).__name__}"
+        return _refused(unevaluated, unevaluated)
+    if record is None:
+        return _refused(manager_correction_refusal_error(reason), reason)
+    report = {"ok": True, "error": "", "reason": ""}
+    report.update(
+        {key: record[key] for key in _PREVIEW_CORRECTION_FIELDS if key in record}
+    )
+    return report, record
+
+
 def _restore_correction_originals(
     workspace: _WorkerWorkspaceT, originals: Mapping[str, bytes]
 ) -> list[str]:
@@ -3590,6 +3684,23 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         candidate_sha256=_target_candidate_sha256(card),
         receipt_sha256_by_reviewer=_sealed_receipt_sha256(preview_reviewers),
     )
+    # NF-2026-01106: an optional manager_correction is decided by the same
+    # validate_manager_correction accept_review runs, read-only, so an invalid
+    # one is named here instead of after a full accept.
+    correction_report: dict[str, Any] | None = None
+    correction_record: dict[str, Any] | None = None
+    if overrides.get("manager_correction") is not None:
+        correction_report, correction_record = preview_manager_correction(
+            self,
+            overrides["manager_correction"],
+            card=card,
+            request_id=request_id,
+            evidence=evidence,
+            changed=changed,
+            reviewers=preview_reviewers,
+            reviewer_request_ids=overrides.get("reviewer_request_ids"),
+            finding_dispositions=preview_dispositions,
+        )
     # The CANONICAL repository's policy, as accept_review reads it; a repo the
     # preview cannot read fails closed to requiring the owner.
     try:
@@ -3626,6 +3737,12 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             if preview_dispositions
             else {}
         ),
+        # Only a VALIDATED correction reaches the fold, as in accept_review.
+        **(
+            {"manager_correction": correction_record}
+            if correction_record is not None
+            else {}
+        ),
     )
     # accept_review refuses a missing or invalid workspace on its own, so a
     # preview that cannot resolve one has no candidate bytes to measure.
@@ -3652,6 +3769,11 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             ",".join(red_neighbours["failed"]) or red_neighbours["first_failure"],
             finalization_neighbour_tests=red_neighbours,
         ))
+    if correction_report is not None and not correction_report["ok"]:
+        preview_blockers.append({
+            **_blocker("manager_correction_invalid", correction_report["reason"]),
+            "error": correction_report["error"],
+        })
     return {
         **result,
         "evaluated": True,
@@ -3676,6 +3798,13 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         "blockers": preview_blockers,
         # NF-2026-02080: advisory only -- warnings here never join ``blockers``.
         "base_ci": _base_ci_advisory(self.repo),
+        # NF-2026-01106: present only when a correction was handed in, so a
+        # preview without one is unchanged.
+        **(
+            {"manager_correction": correction_report}
+            if correction_report is not None
+            else {}
+        ),
     }
 
 
@@ -3936,7 +4065,6 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "validate_manager_correction",
     "VALIDATION_ROW_ID_PREFIX",
     "MANAGER_EVIDENCE_ID_PREFIX",
-    "VALIDATION_ROW_NOT_FAILED_ERROR",
     "validation_failed_source_evidence",
     "_admitted_reviewer_target",
     "_reviewer_target_split",
@@ -3947,6 +4075,7 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "sealed_reviewer_binding_hashes",
     "sealed_binding_blind_lenses",
     "accepted_reviewer_sealed_inputs",
+    "manager_correction_refusal_error",
 )
 
 ACCEPT_REVIEW_SEAM_NAMES: tuple[str, ...] = (
@@ -5155,13 +5284,7 @@ def accept_review(
                 if correction_record is None:
                     return {
                         "ok": False,
-                        "error": (
-                            correction_reason
-                            if correction_reason.startswith(
-                                VALIDATION_ROW_NOT_FAILED_ERROR
-                            )
-                            else f"manager_correction_invalid:{correction_reason}"
-                        )[:500],
+                        "error": manager_correction_refusal_error(correction_reason),
                         "request_id": request_id,
                         "task_id": task_id,
                         "promoted_paths": [],
