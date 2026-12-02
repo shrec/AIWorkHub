@@ -68,9 +68,11 @@ HANG_OPTIONS = (
     "faulthandler_exit_on_timeout=true",
 )
 # A leaked writer's run starts two interpreters before it goes quiet, as "hang" does, then
-# stays silent for several budgets: a run the guard did not end takes that long to end.
+# stays silent for many budgets while its writer churns on past that window: a run the guard
+# did not end ends by itself, with no "stalled" detail, and only after this long. The wide
+# margin keeps a loaded host's start-up from ever looking like a guard that did not fire.
 LEAK_BUDGET_SECONDS = HANG_BUDGET_SECONDS
-LEAK_QUIET_SECONDS = 20.0
+LEAK_QUIET_SECONDS = 120.0
 # The budget the one-look-at-a-time tests run _watch under, and the most looks one gets.
 WATCH_BUDGET_SECONDS = 0.5
 WATCH_MAX_LOOKS = 50
@@ -141,6 +143,7 @@ with open(sys.argv[1], "ab", buffering=0) as beat:
 # directory's own mtime keeps changing, then beats; every directory it makes lies inside
 # the test's own. Bounded like the worker.
 _LEAKED_WRITER = """\
+import os
 import sys
 import time
 from pathlib import Path
@@ -150,7 +153,8 @@ store = test_dir / "repo_b" / ".aiworkhub" / "source_graph"
 store.mkdir(parents=True, exist_ok=True)
 journal = test_dir / "source_graph.sqlite-journal"
 with open(sys.argv[2], "ab", buffering=0) as beat:
-    deadline = time.monotonic() + 60
+    # Outlive the fake's quiet window, so only the guard can end the run while it churns.
+    deadline = time.monotonic() + float(os.environ["FAKE_PYTEST_QUIET_SECONDS"]) + 10
     while time.monotonic() < deadline:
         try:
             with open(store / "source_graph.sqlite", "ab") as database:
@@ -616,15 +620,19 @@ def test_a_writer_a_finished_test_leaked_does_not_hold_the_suite_run_open(
     finally:
         survivor = _surviving_worker(work)
 
-    assert time.monotonic() - started < LEAK_QUIET_SECONDS
-    assert result.status == "failed"
+    elapsed = time.monotonic() - started
+    # Only the guard writes this detail; a fake that ended by itself reports its own exit.
     match = re.fullmatch(
-        r"pytest exited -1: stalled \d+ s \(no new output, no new test directory\), process "
-        r"tree ended; last touched: (?P<touched>.+) "
+        r"pytest exited -1: stalled (?P<seconds>\d+) s \(no new output, no new test directory\), "
+        r"process tree ended; last touched: (?P<touched>.+) "
         rf"\(log \.scratch/release/{re.escape(VERSION)}/host_tests\.log\)",
         result.detail,
     )
     assert match, result.detail
+    assert result.status == "failed"
+    # The guard ended it a budget after the last new output, far inside the fake's quiet window.
+    assert int(LEAK_BUDGET_SECONDS) <= int(match["seconds"]) < LEAK_QUIET_SECONDS, result.detail
+    assert elapsed < LEAK_QUIET_SECONDS, (elapsed, result.detail)
     assert match["touched"].startswith(test_dir)
     log = (cut.scratch / "host_tests.log").read_text(encoding="utf-8")
     assert log.startswith("collecting\nready\n"), log
