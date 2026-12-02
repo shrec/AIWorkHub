@@ -115,8 +115,8 @@ def test_dart_repo_defaults_to_full_and_explicit_checkout_wins(tmp_path):
     card = _card("lib/main.dart", forbidden=["secrets/key.json"])
     policy = worker_materialize.checkout_policy(card, tmp_path)
     assert policy.checkout == "full"
-    assert policy.forbidden == ("secrets/key.json",)
-    assert policy.sparse_patterns(["/lib/main.dart"]) == ["/*", "!/secrets/key.json"]
+    # NF-2026-01119: forbidden restricts writes only; the path stays in the tree.
+    assert policy.sparse_patterns(["/lib/main.dart"]) == ["/*"]
     assert worker_materialize.checkout_policy({**card, "checkout": "sparse"}, tmp_path) == (
         CheckoutPolicy()
     )

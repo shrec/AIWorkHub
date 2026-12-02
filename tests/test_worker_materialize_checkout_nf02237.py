@@ -2,9 +2,9 @@
 
 Worker, validation and reviewer-reproduction trees share one rule
 (``aiworkhub.worker_materialize``): extra committed files may be present on
-disk, writes stay limited to ``allowed_writes``, forbidden paths are never
-materialized, and a card using neither option keeps the exact legacy sparse
-pattern list.
+disk, writes stay limited to ``allowed_writes``, forbidden paths stay present
+(they restrict writes only, NF-2026-01119), and a card using neither option
+keeps the exact legacy sparse pattern list.
 """
 
 from __future__ import annotations
@@ -270,15 +270,13 @@ def test_legacy_full_tree_expansion_is_exactly_sparse_checkout_disable(tmp_path)
     ]
 
 
-def test_opted_in_patterns_put_forbidden_negatives_last():
-    policy = CheckoutPolicy(("configs/**",), "sparse", ("configs/secret.json",))
-    assert policy.sparse_patterns(["/src/app.py"]) == [
-        "/configs/**",
-        "/src/app.py",
-        "!/configs/secret.json",
-    ]
-    full = CheckoutPolicy((), "full", ("data",))
-    assert full.sparse_patterns(["/src/app.py"]) == ["/*", "!/data"]
+def test_opted_in_patterns_carry_no_forbidden_negatives(tmp_path):
+    policy = CheckoutPolicy(("configs/**",), "sparse")
+    assert policy.sparse_patterns(["/src/app.py"]) == ["/configs/**", "/src/app.py"]
+    full = CheckoutPolicy((), "full")
+    assert full.sparse_patterns(["/src/app.py"]) == ["/*"]
+    card = _card(checkout="full", forbidden=["data", "src/**"])
+    assert worker_materialize.checkout_policy(card, tmp_path) == full
 
 
 # --- real worker worktrees --------------------------------------------------
@@ -311,14 +309,13 @@ def test_materialize_glob_puts_configs_on_disk_but_writes_stay_scoped(tmp_path, 
         worker_workspace.enforce_scope(workspace)
 
 
-def test_forbidden_is_absent_even_when_a_materialize_glob_covers_it(tmp_path, workspaces):
+def test_forbidden_is_present_when_a_materialize_glob_covers_it(tmp_path, workspaces):
     repo = _repo(tmp_path)
     card = _card(materialize=["configs/**"], forbidden=["configs/secret.json"])
     workspace = _create(repo, "req-nf02237-forb", card, workspaces)
     assert _present(workspace.path, "configs/a.json")
-    assert not _present(workspace.path, "configs/secret.json")
-    assert _sparse_file(workspace.path)[-1] == "!/configs/secret.json"
-    # The excluded file is skip-worktree, never reported as a deletion.
+    assert _present(workspace.path, "configs/secret.json")
+    assert not any(line.startswith("!") for line in _sparse_file(workspace.path))
     assert worker_workspace.changed_paths(workspace) == []
 
 
@@ -335,33 +332,26 @@ def test_checkout_full_materializes_everything_and_scope_still_rejects(tmp_path,
         worker_workspace.enforce_scope(workspace)
 
 
-def test_checkout_full_removes_forbidden_paths(tmp_path, workspaces):
+def test_checkout_full_keeps_forbidden_paths(tmp_path, workspaces):
+    # NF-2026-01119 reverses the NF-2026-02237 removal: forbidden is write-only.
     repo = _repo(tmp_path)
     card = _card(checkout="full", forbidden=["configs/secret.json", "data/", "never mind prose"])
     workspace = _create(repo, "req-nf02237-fullf", card, workspaces)
-    assert _present(workspace.path, "configs/a.json")
-    assert _present(workspace.path, "README.md")
-    assert not _present(workspace.path, "configs/secret.json")
-    assert not _present(workspace.path, "data/model.bin")
+    for relative in FILES:
+        assert _present(workspace.path, relative), relative
     assert worker_workspace.changed_paths(workspace) == []
 
 
-def test_forbidden_removal_failure_fails_closed(tmp_path):
+def test_remove_forbidden_is_inert(tmp_path):
     (tmp_path / "configs").mkdir()
     (tmp_path / "configs" / "secret.json").write_text("x", encoding="utf-8")
-    policy = CheckoutPolicy(("configs/**",), "sparse", ("configs/secret.json",))
+    policy = CheckoutPolicy(("configs/**",), "sparse")
 
-    def refuse(self, *args, **kwargs):
-        raise PermissionError("denied")
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("failure must never be built")
 
-    original = Path.unlink
-    Path.unlink = refuse  # type: ignore[method-assign]
-    try:
-        with pytest.raises(RuntimeError, match="forbidden_removal_failed:configs/secret.json"):
-            policy.remove_forbidden(tmp_path, failure=RuntimeError)
-    finally:
-        Path.unlink = original  # type: ignore[method-assign]
-    assert policy.remove_forbidden(tmp_path, failure=RuntimeError) == ["configs/secret.json"]
+    assert policy.remove_forbidden(tmp_path, failure=refuse) == []
+    assert (tmp_path / "configs" / "secret.json").read_text(encoding="utf-8") == "x"
 
 
 def test_repo_default_materialize_from_project_config(tmp_path, workspaces):
@@ -395,7 +385,7 @@ def test_invalid_card_field_refuses_workspace_creation(tmp_path):
 # --- validation and reproduction trees --------------------------------------
 
 
-def test_validation_tree_honours_forbidden_rule(tmp_path, workspaces):
+def test_validation_tree_keeps_forbidden_paths(tmp_path, workspaces):
     repo = _repo(tmp_path)
     card = _card(materialize=["configs/a.json"], forbidden=["configs/secret.json"])
     source = _create(repo, "req-nf02237-src", card, workspaces)
@@ -406,11 +396,11 @@ def test_validation_tree_honours_forbidden_rule(tmp_path, workspaces):
     workspaces.append(combined)
     assert _present(combined.path, "data/model.bin")
     assert _present(combined.path, "configs/b.json")
-    assert not _present(combined.path, "configs/secret.json")
+    assert _present(combined.path, "configs/secret.json")
     assert (combined.path / "src/app.py").read_text(encoding="utf-8") == "VALUE = 3\n"
 
 
-def test_neighbour_base_tree_honours_forbidden_rule(tmp_path, monkeypatch):
+def test_neighbour_base_tree_keeps_forbidden_paths(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
     card = _card(checkout="full", forbidden=["configs/secret.json"])
     holder = SimpleNamespace(repo=repo, allowed_writes=("src/app.py",))
@@ -428,7 +418,8 @@ def test_neighbour_base_tree_honours_forbidden_rule(tmp_path, monkeypatch):
     with accept_neighbour_tests.base_commit_workspace(holder, card) as base:
         assert _present(base.path, "data/model.bin")
         assert _present(base.path, "configs/a.json")
-        assert not _present(base.path, "configs/secret.json")
+        # NF-2026-01119: forbidden restricts writes only; it never prunes the tree.
+        assert _present(base.path, "configs/secret.json")
     assert pinned and pinned[0] == _git(repo, "rev-parse", "HEAD").strip()
 
 

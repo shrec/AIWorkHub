@@ -13,9 +13,9 @@ widen what is present on disk -- never what it may write:
 
 Writes stay limited by ``allowed_writes``: materialized files are tracked
 paths outside it, so the existing scope gate still rejects a change to them.
-The card's ``forbidden`` paths are never materialized once either option is in
-effect: they are emitted as negative sparse patterns after the positive ones,
-and every tree is checked (and cleaned) for them afterwards, failing closed.
+The card's ``forbidden`` paths never shape any tree (NF-2026-01119): they only
+mean "the worker may not write here", which that same scope gate enforces.
+Read exclusion is ``deny_read``'s job, not this module's.
 
 A card that uses neither option, in a repo without a default list, produces
 exactly the sparse pattern list it produced before this module existed.  This
@@ -25,12 +25,10 @@ and the reviewer reproduction tree.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
-import shutil
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,7 +42,6 @@ DEFAULT_CHECKOUT = "sparse"
 PROJECT_CONFIG_RELATIVE = (".aiworkhub", "config", "project.json")
 PROJECT_CONFIG_KEY = "worker_materialize"
 MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
-MAX_FORBIDDEN_REMOVALS = 10000
 EMPTY_SPARSE_PATTERN = "/__AIWORKHUB_EMPTY_SPARSE_WORKTREE__"
 _DETAIL_CHARS = 240
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -187,165 +184,64 @@ def repo_default_checkout(repo: str | os.PathLike[str]) -> str:
     return "full" if dart else DEFAULT_CHECKOUT
 
 
-def _forbidden_paths(raw: Any) -> tuple[str, ...]:
-    """Path-like ``forbidden`` entries under the shared card path grammar."""
-    if not raw:
-        return ()
-    from .core import _task_contract_path  # the one owner of the grammar
-
-    paths: list[str] = []
-    for item in raw if isinstance(raw, (list, tuple)) else [raw]:
-        value = _task_contract_path(item).rstrip("/")
-        if not value:
-            continue  # prose constraint, not a path
-        parts = value.split("/")
-        if parts[0].casefold() == ".git":
-            continue  # Git never checks out its own metadata
-        if ".." in parts or any(ch in value for ch in ("\n", "\r")):
-            raise CardCheckoutError("forbidden", "unexpressible_path", value)
-        paths.append(value)
-    return tuple(dict.fromkeys(paths))
-
-
-def _matches(relative: str, pattern: str) -> bool:
-    if fnmatch.fnmatchcase(relative, pattern):
-        return True
-    parts = relative.split("/")
-    return any(
-        fnmatch.fnmatchcase("/".join(parts[:index]), pattern)
-        for index in range(1, len(parts))
-    )
-
-
 @dataclass(frozen=True)
 class CheckoutPolicy:
-    """The resolved materialize/checkout/forbidden rule for one card."""
+    """The resolved materialize/checkout rule for one card.
+
+    ``forbidden`` is deliberately not part of it: it restricts writes only
+    (NF-2026-01119) and never shapes the worker or validation tree.
+    """
 
     materialize: tuple[str, ...] = ()
     checkout: str = DEFAULT_CHECKOUT
-    forbidden: tuple[str, ...] = ()
 
     @property
     def opted_in(self) -> bool:
         return bool(self.materialize) or self.checkout == "full"
 
-    def negative_patterns(self) -> list[str]:
-        return [f"!/{path}" for path in self.forbidden] if self.opted_in else []
-
     def sparse_patterns(self, base: Sequence[str]) -> list[str]:
         """The sparse-checkout pattern list for ``base`` exact/allowed patterns.
 
         Not opted in: ``base`` unchanged (or the empty sentinel) -- the
-        byte-identical pre-NF-2026-02237 list.  Opted in: positives first,
-        then one negative per forbidden path, so the forbidden ones win.
+        byte-identical pre-NF-2026-02237 list.  Opted in: ``/*`` for a full
+        checkout, else ``base`` plus the materialize globs.  No negatives.
         """
         if not self.opted_in:
             return list(base) or [EMPTY_SPARSE_PATTERN]
         if self.checkout == "full":
-            positives = ["/*"]
-        else:
-            positives = sorted(set(base) | {f"/{glob}" for glob in self.materialize})
-        return (positives or [EMPTY_SPARSE_PATTERN]) + self.negative_patterns()
-
-    def drop_forbidden(
-        self, closure: tuple[list[str], tuple[str, ...], list[str]]
-    ) -> tuple[list[str], tuple[str, ...], list[str]]:
-        """A seed closure without forbidden paths (unchanged when not opted in)."""
-        if not (self.opted_in and self.forbidden):
-            return closure
-        live, support, seeded = closure
-
-        def keep(relative: str) -> bool:
-            return not any(_matches(relative, pattern) for pattern in self.forbidden)
-
-        return (
-            [p for p in live if keep(p)],
-            tuple(p for p in support if keep(p)),
-            [p for p in seeded if keep(p)],
-        )
+            return ["/*"]
+        positives = sorted(set(base) | {f"/{glob}" for glob in self.materialize})
+        return positives or [EMPTY_SPARSE_PATTERN]
 
     def remove_forbidden(self, path: Path, *, failure: Failure) -> list[str]:
-        """Delete any forbidden path still present under ``path``; fail closed."""
-        if not (self.opted_in and self.forbidden):
-            return []
-        root = Path(os.path.realpath(path))
-        removed: list[str] = []
-        for pattern in self.forbidden:
-            try:
-                # Materialized before any deletion: a lazy glob must not walk a tree it is removing.
-                candidates: Iterable[Path] = (
-                    list(path.glob(pattern))
-                    if any(ch in pattern for ch in "*?[")
-                    else [path / pattern]
-                )
-            except (OSError, ValueError) as exc:
-                raise failure(
-                    f"forbidden_glob_failed:{pattern[:_DETAIL_CHARS]}:{type(exc).__name__}"
-                ) from exc
-            for candidate in candidates:
-                if not os.path.lexists(candidate):
-                    continue
-                relative = candidate.relative_to(path).as_posix()
-                # Windows folds case and trailing dots/spaces: ".GIT" and ".git." name ".git".
-                if relative.split("/")[0].lower().rstrip(". ") == ".git":
-                    continue
-                if len(removed) >= MAX_FORBIDDEN_REMOVALS:
-                    raise failure(f"forbidden_removal_limit:{MAX_FORBIDDEN_REMOVALS}")
-                parent = Path(os.path.realpath(candidate.parent))
-                if parent != root and root not in parent.parents:
-                    raise failure(f"forbidden_removal_escapes_tree:{relative}")
-                try:
-                    if candidate.is_dir() and not candidate.is_symlink():
-                        shutil.rmtree(candidate)
-                    else:
-                        candidate.unlink()
-                except OSError as exc:
-                    raise failure(
-                        f"forbidden_removal_failed:{relative}:{type(exc).__name__}"
-                    ) from exc
-                if os.path.lexists(candidate):
-                    raise failure(f"forbidden_removal_incomplete:{relative}")
-                removed.append(relative)
-        return removed
+        """Remove nothing: ``forbidden`` only restricts writes (NF-2026-01119).
+
+        Kept, inert, for its remaining caller (the snapshot candidate tree).
+        Writes under a forbidden path are refused by the write-scope check and
+        read exclusion is ``deny_read``'s job, so no tree is ever pruned here.
+        """
+        del path, failure
+        return []
 
     def expand_full_tree(
         self, path: Path, *, run: RunGit, timeout: float, failure: Failure
     ) -> None:
-        """Materialize the whole ``HEAD`` tree minus forbidden paths.
+        """Materialize the whole ``HEAD`` tree: ``git sparse-checkout disable``.
 
-        Without forbidden exclusions this is exactly ``git sparse-checkout
-        disable`` (the established full-tree call).  With them, the sparse
-        definition becomes ``/*`` plus the negatives, so the excluded files are
-        skip-worktree and their absence is never reported as a deletion.
         ``failure(detail)`` builds the caller's own error; ``detail`` is the
-        stderr tail of the failing Git step or a ``forbidden_removal_*`` cause.
+        stderr tail of the failing Git step.
         """
-        negatives = self.negative_patterns()
-        if negatives:
-            text = "\n".join(["/*", *negatives]) + "\n"
-            steps: list[tuple[list[str], str | None]] = [
-                (["git", "sparse-checkout", "set", "--no-cone", "--stdin"], text),
-                (["git", "read-tree", "-mu", "HEAD"], None),
-            ]
-        else:
-            steps = [(["git", "sparse-checkout", "disable"], None)]
-        for argv, input_text in steps:
-            kwargs: dict[str, Any] = {
-                "cwd": path, "timeout": timeout, "phase": "workspace_provision",
-            }
-            if input_text is not None:
-                kwargs["input_text"] = input_text
-            result = run(argv, **kwargs)
-            if result.returncode != 0:
-                raise failure(str(result.stderr or "")[-500:])
-        self.remove_forbidden(path, failure=failure)
+        result = run(
+            ["git", "sparse-checkout", "disable"],
+            cwd=path, timeout=timeout, phase="workspace_provision",
+        )
+        if result.returncode != 0:
+            raise failure(str(result.stderr or "")[-500:])
 
     def finish(self, path: Path, *, run: RunGit, timeout: float, failure: Failure) -> None:
-        """Post-sparse step of worker provisioning: full expansion or cleanup."""
+        """Post-sparse step of worker provisioning: full expansion when asked."""
         if self.checkout == "full":
             self.expand_full_tree(path, run=run, timeout=timeout, failure=failure)
-        else:
-            self.remove_forbidden(path, failure=failure)
 
 
 def checkout_policy(
@@ -370,10 +266,8 @@ def checkout_policy(
         if len(globs) > 2 * MAX_MATERIALIZE:
             raise CardCheckoutError("materialize", "too_many", len(globs))
         if not globs and checkout == DEFAULT_CHECKOUT:
-            # Neither option in effect: the legacy rule, whose forbidden list
-            # never shaped the tree, so it is not even parsed here.
-            return CheckoutPolicy()
-        return CheckoutPolicy(globs, checkout, _forbidden_paths(card.get("forbidden")))
+            return CheckoutPolicy()  # neither option in effect: the legacy rule
+        return CheckoutPolicy(globs, checkout)
     except CardCheckoutError as exc:
         if error is None:
             raise

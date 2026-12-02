@@ -5148,8 +5148,8 @@ def create_workspace(
     # Bottleneck audit T4 (2026-09-01): the closure resolution is its own phase.
     phase_started = time.monotonic()
     if pinned_base_oid is None:
-        live_seeded, support_seeded, seeded = policy.drop_forbidden(
-            _declared_workspace_seed_closure(repo, card, allowed)
+        live_seeded, support_seeded, seeded = _declared_workspace_seed_closure(
+            repo, card, allowed
         )
     else:
         # A pinned comparator must derive its dependency closure from the
@@ -5182,8 +5182,8 @@ def create_workspace(
                 # closure, then immediately prune to the same declared sparse
                 # authority used by candidate validation before any command
                 # executes.
-                live_seeded, support_seeded, seeded = policy.drop_forbidden(
-                    _declared_workspace_seed_closure(path, card, allowed)
+                live_seeded, support_seeded, seeded = _declared_workspace_seed_closure(
+                    path, card, allowed
                 )
             _prepare_sparse_worktree(
                 path,
@@ -6005,8 +6005,9 @@ def create_combined_validation_workspace(
     try:
         # ``create_workspace`` seeds only the sparse closure, so tracked modules the
         # repo-declared checks import are absent.  Expand to the full ``HEAD`` union
-        # (minus forbidden paths under the card's materialize/checkout rule) before
-        # the overlays below, which still take precedence.  Fail closed on error.
+        # (``forbidden`` restricts writes only and never removes paths here,
+        # NF-2026-01119) before the overlays below, which still take precedence.
+        # Fail closed on error.
         from . import worker_materialize, workspace_prepare
 
         worker_materialize.expand_full_tree(
