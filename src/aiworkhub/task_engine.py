@@ -948,6 +948,18 @@ def _manager_correction_shape(
             return None, "accepted_outcome_receipt_manager_correction_malformed"
         amended = set(listed)
         fields = fields | {"amended_paths"}
+    # NF-2026-01103: the optional digest of a manager-measured {command,
+    # failing_output} (NF-2026-02304). It is the only thing that lets a
+    # correction name no finding, so it must be a bare 64-hex digest.
+    measured_sha256 = correction.get("manager_measured_sha256")
+    if "manager_measured_sha256" in correction:
+        if (
+            not isinstance(measured_sha256, str)
+            or measured_sha256.startswith("sha256:")
+            or not _is_hex_digest(measured_sha256)
+        ):
+            return None, "accepted_outcome_receipt_manager_correction_malformed"
+        fields = fields | {"manager_measured_sha256"}
     if set(correction) != fields:
         return None, "accepted_outcome_receipt_manager_correction_malformed"
     paths = correction.get("paths")
@@ -958,7 +970,7 @@ def _manager_correction_shape(
         not _is_hex_digest(correction.get("patch_sha256"))
         or not isinstance(correction.get("reason"), str)
         or not isinstance(finding_ids, list)
-        or not finding_ids
+        or (not finding_ids and "manager_measured_sha256" not in correction)
         or any(not isinstance(value, str) or not value for value in finding_ids)
         or finding_ids != sorted(set(finding_ids))
         or not isinstance(paths, list)

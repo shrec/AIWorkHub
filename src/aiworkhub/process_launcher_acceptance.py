@@ -143,9 +143,12 @@ def _correction_identity(
         {str(value) for value in (manager_correction.get("finding_ids") or ())}
     )
     patch_sha256 = str(manager_correction.get("patch_sha256") or "")
+    # NF-2026-01103: the validated record's digest of the manager's own measured
+    # failure (NF-2026-02304). ``None`` when the correction carried none.
+    measured_sha256 = manager_correction.get("manager_measured_sha256")
     landed = {**canonical_hashes, **(merge_candidates or {})}
     field = _correction_mismatch_field(
-        paths, finding_ids, patch_sha256, candidate, corrected, landed
+        paths, finding_ids, patch_sha256, candidate, corrected, landed, measured_sha256
     )
     if field:
         # NF-2026-01008: the refusal names the field that did not match.
@@ -158,6 +161,8 @@ def _correction_identity(
         "corrected_path_hashes": corrected,
         "reason": str(manager_correction.get("reason") or ""),
     }
+    if measured_sha256 is not None:
+        identity["manager_measured_sha256"] = str(measured_sha256)
     origin = manager_correction.get("correction_origin")
     if origin in {"validation_failed", "manager_gate_evidence"}:
         identity["correction_origin"] = origin
@@ -181,11 +186,23 @@ def _correction_mismatch_field(
     candidate: dict[str, str],
     corrected: dict[str, str],
     landed: dict[str, str | None],
+    measured_sha256: object = None,
 ) -> str:
-    """The first correction field that does not match, or ``""`` (NF-2026-01008)."""
+    """The first correction field that does not match, or ``""`` (NF-2026-01008).
+
+    NF-2026-01103: an empty ``finding_ids`` is accepted iff the validated record
+    carries a bare 64-hex ``manager_measured_sha256`` (NF-2026-02304); a present
+    but malformed digest is refused by name, never silently ignored.
+    """
     if not paths:
         return "paths"
-    if not finding_ids:
+    measured = measured_sha256 is not None
+    if measured and not (
+        task_engine._is_hex_digest(measured_sha256)
+        and not str(measured_sha256).startswith("sha256:")
+    ):
+        return "manager_measured_sha256"
+    if not finding_ids and not measured:
         return "finding_ids"
     if len(patch_sha256) != 64:
         return "patch_sha256"
