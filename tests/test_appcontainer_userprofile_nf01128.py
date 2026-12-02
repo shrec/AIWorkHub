@@ -62,6 +62,7 @@ def test_validation_lane_child_gets_the_token_profile_and_keeps_the_rest(
 def test_agent_lane_keeps_the_isolated_request_profile(monkeypatch):
     monkeypatch.setattr(wac.os, "name", "nt")
     monkeypatch.setattr(wac, "_token_profile_directory", lambda: _REAL_PROFILE)
+    monkeypatch.setattr(wac, "resolve_local_appdata", lambda: r"C:\req\local")
     environment = {"USERPROFILE": r"C:\req\home", "HOME": r"C:\req\home"}
     fake = FakeWin32Api()
 

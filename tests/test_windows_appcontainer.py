@@ -4895,6 +4895,7 @@ def test_launch_appcontainer_keeps_git_bash_when_agent_shell_is_false(monkeypatc
     monkeypatch.setattr(
         wac, "resolve_local_appdata", lambda: r"C:\Users\u\AppData\Local"
     )
+    monkeypatch.setattr(wac, "_token_profile_directory", lambda: r"C:\Users\u")
     path = os.pathsep.join([
         r"C:\Program Files\Git\cmd",
         r"C:\Program Files\Git\mingw64\bin",
