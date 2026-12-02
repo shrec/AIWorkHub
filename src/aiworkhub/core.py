@@ -4906,6 +4906,11 @@ def create_task(
     # ``CANONICAL_VALIDATION_PYTHON``), and reported here for a hand-written
     # command so the manager can see the divergence before it becomes 12
     # spellings of one route.
+    #
+    # NF-2026-01109: each entry also names ``executes_as``, the absolute
+    # interpreter the lane will run (``validation_executes_as.executes_as_fields``).
+    from . import validation_executes_as as executes_as_owner
+
     validation_normalization: list[dict[str, str]] = []
     validation_head_warnings: list[str] = []
     for validation_command in validation2:
@@ -4914,6 +4919,7 @@ def create_task(
             validation_normalization.append({
                 "declared": validation_command[:240],
                 "canonical": canonical[:240],
+                **executes_as_owner.executes_as_fields(validation_command, repo_root()),
             })
         validation_head_warnings.extend(
             task_templates.validation_command_head_warnings(validation_command)

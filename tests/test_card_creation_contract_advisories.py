@@ -35,6 +35,7 @@ from aiworkhub import (  # noqa: E402
     task_store,
     task_templates,
     toolchain_authority,
+    validation_executes_as,
     worker_workspace,
 )
 
@@ -301,10 +302,17 @@ def test_create_reports_a_non_canonical_head_without_rewriting_it(coord):
         validation=["pytest -q tests/test_widget.py"],
     )
     assert result["ok"] is True, result
+    # NF-2026-01109: the entry also names the absolute interpreter the lane's
+    # own resolver picks for the declared command.
+    executes_as = validation_executes_as.validation_executes_as(
+        "pytest -q tests/test_widget.py", coord
+    )
+    assert executes_as and Path(executes_as).is_absolute()
     assert result["validation_normalization"] == [
         {
             "declared": "pytest -q tests/test_widget.py",
             "canonical": "python3 -m pytest -q tests/test_widget.py",
+            "executes_as": executes_as,
         }
     ]
     # The stored command is untouched: the declared command IS the acceptance
