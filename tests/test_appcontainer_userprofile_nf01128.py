@@ -164,11 +164,13 @@ def test_contained_powershell_runs_full_language_under_a_tmp_userprofile(tmp_pat
         for fd in fds:
             os.close(fd)
     fields = out.read_text(errors="replace").strip().split("|")
-    assert fields == [
-        "FullLanguage",
-        wac._token_profile_directory(),
-        caller["HOME"],
-        caller["LOCALAPPDATA"],
-        caller["APPDATA"],
-        caller["TEMP"],
-    ], err.read_text(errors="replace")
+    err_text = err.read_text(errors="replace")
+    assert len(fields) == 6, err_text
+    assert fields[:3] == ["FullLanguage", wac._token_profile_directory(), caller["HOME"]], err_text
+    assert fields[4] == caller["APPDATA"], err_text
+    # Windows itself rewrites LOCALAPPDATA and TEMP of an AppContainer child to
+    # its package folder (<LocalAppData>\Packages\<moniker>\AC); measured on the
+    # 0.13.25 release host. The launcher passes both through unchanged.
+    container_root = os.path.join(local_appdata, "Packages").lower() + os.sep
+    for seen, passed in ((fields[3], caller["LOCALAPPDATA"]), (fields[5], caller["TEMP"])):
+        assert seen == passed or seen.lower().startswith(container_root), err_text

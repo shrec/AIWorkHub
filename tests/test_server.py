@@ -261,6 +261,8 @@ def test_manager_archive_and_supersede_use_verified_manager_actor(
     monkeypatch.setattr(server.core, "_reconcile_retained_workspaces", lambda result: result)
     monkeypatch.setattr(server.core, "_rebind_superseded_needfix", lambda *args, **kwargs: None)
     monkeypatch.setattr(server.task_store, "get_task", lambda repo, task_id: None)
+    # NF-2026-01121: supersede without a replacement reads the plan for live dependents.
+    monkeypatch.setattr(server.core, "_full_cards_for_plan", lambda: [])
 
     def fake_archive(repo, task_id, *, actor, reason="", operation="", allow_processing=False, superseded_by=""):
         calls.append(

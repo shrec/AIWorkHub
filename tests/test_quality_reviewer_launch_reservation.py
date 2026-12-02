@@ -109,6 +109,8 @@ def _prepared_result(worker_adapter_id: str = "independent_adapter") -> dict:
             "packet": {
                 "packet_sha256": "b" * 64,
                 "target": {"claim_epoch": 1},
+                # NF-2026-01101: a launch needs the packet to name its changed paths.
+                "candidate": {"changed_paths": [{"path": "candidate.py", "sha256": "a" * 64}]},
             },
         },
     }
