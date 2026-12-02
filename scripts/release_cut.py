@@ -41,11 +41,19 @@ The cut:
                   os.cpu_count() with headroom; every run here and in
                   wsl_tests passes --timeout=PYTEST_TIMEOUT_SECONDS
                   (pytest-timeout), so a stuck test fails with its stack
-                  instead of hanging the cut; a run with no new output and,
-                  on this host, no basetemp change for STALL_BUDGET_SECONDS
-                  has its process tree ended and fails the step, naming the
-                  basetemp entries touched last; up to LOAD_RERUN_MAX_NODES
-                  failed node ids get one serial rerun, and only a node that
+                  instead of hanging the cut, and PYTEST_HANG_OPTIONS
+                  (faulthandler_timeout FAULTHANDLER_HEADROOM_SECONDS past
+                  that limit, faulthandler_exit_on_timeout=true), so a test
+                  pytest-timeout's thread method never ends dumps every
+                  thread and ends its worker; a run with no new output and,
+                  on this host, no new test directory directly under a
+                  popen-gw*/ worker directory (under the basetemp itself on
+                  a serial run) for STALL_BUDGET_SECONDS has its process
+                  tree ended and fails the step, naming the basetemp entries
+                  touched last; a write inside a test directory that already
+                  exists, a leaked writer's included, is no progress; up to
+                  LOAD_RERUN_MAX_NODES failed node ids get one serial rerun,
+                  and only a node that
                   fails again stops the cut. It runs the test-impact selection
                   (aiworkhub.test_impact_select) from the last v* tag on HEAD's
                   first parent to the working tree, plus the invariant tests
@@ -234,17 +242,40 @@ LONG_GIT_TIMEOUT_SECONDS = 900.0
 # The same suite run with --timeout=420
 # finished in 26.5 min; 600 s keeps headroom for a slow test under full xdist load.
 PYTEST_TIMEOUT_SECONDS = 600
+# NF-2026-01097: three cuts (0.13.24 #3, 0.13.25 #2) sat at 99% for 20+ min, and
+# pytest-timeout's thread method never fired; the cut run with PYTEST_ADDOPTS setting
+# both of these options did not hang. So every host and WSL suite run, the serial reruns
+# included, passes PYTEST_HANG_OPTIONS after --timeout: once one test has run
+# FAULTHANDLER_TIMEOUT_SECONDS, faulthandler dumps every thread to stderr and ends its
+# process (an xdist worker, which xdist reports crashed with that node). The headroom
+# past the per-test limit leaves pytest-timeout, which fails the test by name, the first
+# word; the stall guard below waits longer than both.
+FAULTHANDLER_HEADROOM_SECONDS = 60
+FAULTHANDLER_TIMEOUT_SECONDS = PYTEST_TIMEOUT_SECONDS + FAULTHANDLER_HEADROOM_SECONDS
+PYTEST_HANG_OPTIONS: tuple[str, ...] = (
+    "-o",
+    f"faulthandler_timeout={FAULTHANDLER_TIMEOUT_SECONDS}",
+    "-o",
+    "faulthandler_exit_on_timeout=true",
+)
 # NF-2026-02312: on 2026-11-17 host_tests stopped advancing at 06:29 (no new basetemp
 # entry across 12 xdist workers) and the cut waited until it was cancelled at 08:08;
-# --timeout=600 did not end it. A suite run without progress, no new output and no
-# basetemp change, for this long is ended with its process tree (_run_watched). Twice
+# --timeout=600 did not end it. A suite run without progress, no new output and no new
+# test directory, for this long is ended with its process tree (_run_watched). Twice
 # the per-test limit: a legitimately slow test holds its worker at most
-# PYTEST_TIMEOUT_SECONDS, and its result is printed when it ends.
+# PYTEST_TIMEOUT_SECONDS, and its result is printed when it ends. NF-2026-01097: any
+# mtime change under the basetemp used to count as progress, so a Source Graph writer a
+# finished e2e test leaked, still rewriting popen-gw11/<test>/repo_b/.aiworkhub/
+# source_graph/source_graph.sqlite 20 min after that test ended, held the 0.13.24 and
+# 0.13.25 cuts open; only a test directory that is new is progress now (_basetemp_scan).
 STALL_BUDGET_SECONDS = 2.0 * PYTEST_TIMEOUT_SECONDS
 # Seconds between two looks of the watchdog, so watching costs no CPU worth measuring.
 STALL_POLL_SECONDS = 10.0
 # The most entries one look lists under a basetemp, which bounds a look on any suite.
 STALL_SCAN_MAX_ENTRIES = 20_000
+# How pytest-xdist names each worker's own basetemp directory (popen-gw0, popen-gw1, ...):
+# under xdist a test's directory sits in its worker's, in a serial run in the basetemp.
+XDIST_WORKER_DIR_PREFIX = "popen-gw"
 # How long a finished or ended suite run's output pipes may take to close.
 PIPE_DRAIN_SECONDS = 10.0
 PIPE_READ_BYTES = 65_536
@@ -460,9 +491,11 @@ def _run_watched(
 ) -> Completed:
     """One suite run to its end, unless it stops making progress (NF-2026-02312).
 
-    Progress is captured output that grew or, on this host, a change of the newest mtime
-    at most two levels under the run's basetemp (_basetemp_scan); a WSL run's basetemp
-    lies on the Linux filesystem, so there the output alone tells. A run with neither
+    Progress is captured output that grew or, on this host, a test directory that the
+    last look did not find under the run's basetemp (_basetemp_scan); a write inside a
+    test directory that already exists, a leaked writer's included, is none
+    (NF-2026-01097). A WSL run's basetemp lies on the Linux filesystem, so there the
+    output alone tells. A run with neither
     for STALL_BUDGET_SECONDS has its whole process tree ended (_ProcessTree) and answers
     exit -1 with a last stderr line naming how long it stalled and the basetemp entries
     touched last, which name the tests still running. Past ``timeout`` it ends the same
@@ -513,13 +546,14 @@ def _watch(
 ) -> tuple[str, float] | None:
     """Wait for ``proc``: None once it exits, else why the runner has to end it.
 
-    ``("timeout", timeout)`` once ``timeout`` passed, ``("stall", seconds)`` once neither
-    the output nor the newest basetemp mtime changed for STALL_BUDGET_SECONDS. One look
-    comes every STALL_POLL_SECONDS, and between looks the wait blocks.
+    ``("timeout", timeout)`` once ``timeout`` passed, ``("stall", seconds)`` once the
+    output did not grow and no test directory appeared that the last look lacked
+    (_progress) for STALL_BUDGET_SECONDS. One look comes every STALL_POLL_SECONDS, and
+    between looks the wait blocks.
     """
 
     started = last = time.monotonic()
-    seen = _progress(drains, watched)
+    output, tests = _progress(drains, watched)
     while True:
         wait = STALL_POLL_SECONDS
         if timeout is not None:
@@ -532,18 +566,23 @@ def _watch(
         now = time.monotonic()
         if timeout is not None and now - started >= timeout:
             return "timeout", timeout
-        mark = _progress(drains, watched)
-        if mark != seen:
-            seen, last = mark, now
-        elif now - last >= STALL_BUDGET_SECONDS:
+        grown, current = _progress(drains, watched)
+        # A new name is progress; a directory pytest removed is not, so neither is a
+        # look that only lost names.
+        if grown != output or not current <= tests:
+            last = now
+        output, tests = grown, current
+        if now - last >= STALL_BUDGET_SECONDS:
             return "stall", now - last
 
 
-def _progress(drains: Sequence[_Drain], watched: Path | None) -> tuple[int, int | None]:
-    """What one look compares: the output bytes so far and the newest basetemp mtime."""
+def _progress(
+    drains: Sequence[_Drain], watched: Path | None
+) -> tuple[int, frozenset[str]]:
+    """What one look compares: the output bytes so far and the run's test directories."""
 
-    newest = None if watched is None else _basetemp_scan(watched)[0]
-    return sum(drain.size for drain in drains), newest
+    tests = frozenset() if watched is None else _basetemp_scan(watched)[0]
+    return sum(drain.size for drain in drains), tests
 
 
 def _stall_line(seconds: float, watched: Path | None, basetemp: str, reach: str) -> str:
@@ -556,7 +595,7 @@ def _stall_line(seconds: float, watched: Path | None, basetemp: str, reach: str)
         )
     touched = _basetemp_scan(watched)[1]
     return (
-        f"stalled {seconds:.0f} s (no new output, no basetemp change), {reach}; "
+        f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}; "
         f"last touched: {_listing(touched) if touched else 'nothing under the basetemp'}"
     )
 
@@ -578,21 +617,21 @@ def _mtime_ns(entry: os.DirEntry[str]) -> int | None:
         return None
 
 
-def _basetemp_scan(basetemp: Path) -> tuple[int | None, list[str]]:
-    """The newest mtime (ns) at most two levels under ``basetemp``, and what ran last.
+def _basetemp_scan(basetemp: Path) -> tuple[frozenset[str], list[str]]:
+    """The test directories one look finds under ``basetemp``, and what ran last.
 
-    pytest names a test's directory after the test: ``test_x0`` in a serial run,
-    ``popen-gwN/test_x0`` under xdist. So each top-level entry stands for its newest
-    child, or for itself when it has none, and the second answer lists those newest
-    first: under xdist, every worker's latest test. Two levels and
-    STALL_SCAN_MAX_ENTRIES bound one look, and an absent or unreadable entry adds
-    nothing, so it never counts as progress.
+    pytest makes a test's directory as the test starts and names it after the test:
+    ``test_x0`` directly under the basetemp in a serial run, ``popen-gwN/test_x0`` under
+    xdist, one XDIST_WORKER_DIR_PREFIX directory per worker. The first answer names those
+    directories, and only a name the last look lacked is progress (_watch): whatever a
+    test, or a writer it leaked, does inside a directory that already exists changes no
+    name (NF-2026-01097). The second lists what each top-level entry stands for, its
+    newest child by mtime or itself when it has none, newest first: under xdist, every
+    worker's latest test. Two levels and STALL_SCAN_MAX_ENTRIES bound one look, and an
+    absent or unreadable entry adds nothing, so it never counts as progress.
     """
 
-    try:
-        newest = basetemp.stat().st_mtime_ns
-    except OSError:
-        return None, []
+    tests: set[str] = set()
     left = STALL_SCAN_MAX_ENTRIES
     picks: list[tuple[int, str]] = []
     tops = _listed(basetemp, left)
@@ -606,21 +645,27 @@ def _basetemp_scan(basetemp: Path) -> tuple[int | None, list[str]]:
             nested = left > 0 and top.is_dir(follow_symlinks=False) and not top.is_junction()
         except OSError:
             nested = False
+        worker = top.name.startswith(XDIST_WORKER_DIR_PREFIX)
+        if not worker:
+            tests.add(top.name)
         pick: tuple[int, str] | None = None
         if nested:
             children = _listed(top.path, left)
             left -= len(children)
             for child in children:
                 child_stamp = _mtime_ns(child)
-                if child_stamp is not None:
-                    candidate = (child_stamp, f"{top.name}/{child.name}")
-                    pick = candidate if pick is None else max(pick, candidate)
+                if child_stamp is None:
+                    continue
+                name = f"{top.name}/{child.name}"
+                if worker:
+                    tests.add(name)
+                candidate = (child_stamp, name)
+                pick = candidate if pick is None else max(pick, candidate)
         if pick is None:
             pick = (stamp, top.name)
-        newest = max(newest, stamp, pick[0])
         picks.append(pick)
     picks.sort(key=lambda item: (-item[0], item[1]))
-    return newest, [name for _stamp, name in picks]
+    return frozenset(tests), [name for _stamp, name in picks]
 
 
 class _Drain:
@@ -1703,7 +1748,8 @@ class ReleaseCut:
         # With nodes: the serial rerun of exactly those ids, in a basetemp of its own
         # because deleting the full run's basetemp measured 203 s; a later cut's
         # BasetempPrune removes both while its own suite runs. Both runs pass the
-        # per-test --timeout, so a stuck test fails with its stack instead of hanging.
+        # per-test --timeout, so a stuck test fails with its stack instead of hanging,
+        # and PYTEST_HANG_OPTIONS, so one that pytest-timeout never ends still ends.
         # Only the whole-suite run loads TEST_IMPACT_RECORDER_PLUGIN: the recorder would
         # refuse a narrowed run or a rerun the map anyway, so neither carries it.
         records = not nodes and self.test_targets == (FULL_SUITE_TARGET,)
@@ -1714,6 +1760,7 @@ class ReleaseCut:
             "-q",
             "-rfE",
             f"--timeout={PYTEST_TIMEOUT_SECONDS}",
+            *PYTEST_HANG_OPTIONS,
             *(("-p", TEST_IMPACT_RECORDER_PLUGIN) if records else ()),
             "-n",
             "0" if nodes else _xdist_flag(self.workers),
@@ -1728,7 +1775,8 @@ class ReleaseCut:
         # filesystem, which the POSIX suite needs for sockets and file modes;
         # _step_wsl_tests removes it after the run. With nodes: the serial rerun
         # of exactly those ids, in the same basetemp. Both pass the per-test
-        # --timeout the host suite does, which the wsl preflight checks WSL can load.
+        # --timeout the host suite does, which the wsl preflight checks WSL can load,
+        # and its PYTEST_HANG_OPTIONS.
         return [
             "env",
             "PYTHONPATH=src",
@@ -1738,6 +1786,7 @@ class ReleaseCut:
             "-q",
             "-rfE",
             f"--timeout={PYTEST_TIMEOUT_SECONDS}",
+            *PYTEST_HANG_OPTIONS,
             "-p",
             "no:cacheprovider",
             "-o",
@@ -1790,7 +1839,11 @@ class ReleaseCut:
             f"wslpath -a {scratch} must lie under {WSL_MOUNT_ROOT}; baseline {baseline}",
             "bump": f"release_metadata.bump {self.version}",
             "metadata_check": f"release_metadata.check --tag {self.tag}",
-            "host_tests": f"{shlex.join(self._host_test_argv())}; {FULL_SUITE_TARGET} narrows to "
+            "host_tests": f"{shlex.join(self._host_test_argv())}; faulthandler dumps every "
+            "thread and ends the worker of a test still running "
+            f"{FAULTHANDLER_HEADROOM_SECONDS} s past --timeout, the same for wsl_tests, and a "
+            "run with neither new output nor a new test directory for "
+            f"{STALL_BUDGET_SECONDS:g} s is ended; {FULL_SUITE_TARGET} narrows to "
             "the test-impact selection since the last v* tag, the same for wsl_tests, when the "
             "map vouches for every changed path, the tests naming a path it does not record "
             "standing in for it, and neither --full-suite nor the CHANGELOG "

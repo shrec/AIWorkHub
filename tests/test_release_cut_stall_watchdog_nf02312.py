@@ -3,9 +3,12 @@
 NF-2026-02312: on 2026-11-17 host_tests stopped advancing at 06:29 (no new basetemp
 entries across 12 xdist workers) and the cut waited until it was cancelled at 08:08;
 --timeout=600 did not end it. The one runner now watches every suite run: output that
-grows or a basetemp entry that changes is progress, and a run with neither for the stall
+grows or a test directory that is new is progress, and a run with neither for the stall
 budget is ended with its whole process tree and fails its step, naming the stall and the
-basetemp entries touched last. The real-process tests run under a small, monkeypatched
+basetemp entries touched last. NF-2026-01097: a Source Graph writer a finished test leaked
+held two cuts' guard open by writing inside that test's directory, which is no progress
+now, and every suite run passes the faulthandler options that ended a hang pytest-timeout
+did not. The real-process tests run under a small, monkeypatched
 budget with a fake ``pytest`` module on PYTHONPATH as the suite; none of them runs one.
 """
 
@@ -13,9 +16,12 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import math
 import os
 import re
+import shlex
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path, PurePosixPath
@@ -54,11 +60,29 @@ HANG_BUDGET_SECONDS = 3.0
 TOUCH_BUDGET_SECONDS = 2.0
 # Ten heartbeats of a worker that still runs.
 QUIET_SECONDS = 0.5
+# NF-2026-01097: what every host and WSL suite run passes right after --timeout.
+HANG_OPTIONS = (
+    "-o",
+    f"faulthandler_timeout={release_cut.PYTEST_TIMEOUT_SECONDS + 60}",
+    "-o",
+    "faulthandler_exit_on_timeout=true",
+)
+# A leaked writer's run starts two interpreters before it goes quiet, as "hang" does, then
+# stays silent for several budgets: a run the guard did not end takes that long to end.
+LEAK_BUDGET_SECONDS = HANG_BUDGET_SECONDS
+LEAK_QUIET_SECONDS = 20.0
+# The budget the one-look-at-a-time tests run _watch under, and the most looks one gets.
+WATCH_BUDGET_SECONDS = 0.5
+WATCH_MAX_LOOKS = 50
+# Where a test's directory sits: in its xdist worker's directory, or in the basetemp itself.
+LAYOUTS = ("popen-gw11/", "")
+LAYOUT_IDS = ("xdist", "serial")
 
 # ``python -m pytest`` finds this module first on PYTHONPATH. "hang" starts a worker that
-# beats into a file, says so and goes quiet; "touch" adds one basetemp entry per tick and
-# prints nothing more until its summary. Every sleep is bounded, so even a failed test
-# cannot leave a process behind for long.
+# beats into a file, says so and goes quiet; "leak" makes one test directory, starts a
+# writer that churns inside it and beats, says so and goes quiet; "touch" adds one
+# basetemp entry per tick and prints nothing more until its summary. Every sleep is
+# bounded, so even a failed test cannot leave a process behind for long.
 _FAKE_PYTEST = """\
 import os
 import subprocess
@@ -80,6 +104,18 @@ if os.environ["FAKE_PYTEST_MODE"] == "hang":
     sys.stdout.buffer.write(b"ready\\n")
     sys.stdout.flush()
     time.sleep(60)
+elif os.environ["FAKE_PYTEST_MODE"] == "leak":
+    test_dir = basetemp / os.environ["FAKE_PYTEST_TEST_DIR"]
+    test_dir.mkdir(parents=True)
+    beat = work / "heartbeat"
+    writer = subprocess.Popen([sys.executable, str(work / "writer.py"), str(test_dir), str(beat)])
+    (work / "worker.pid").write_text(str(writer.pid), encoding="ascii")
+    deadline = time.monotonic() + 60
+    while not beat.exists() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    sys.stdout.buffer.write(b"ready\\n")
+    sys.stdout.flush()
+    time.sleep(float(os.environ["FAKE_PYTEST_QUIET_SECONDS"]))
 else:
     ticks = int(os.environ["FAKE_PYTEST_TICKS"])
     for tick in range(ticks):
@@ -100,6 +136,33 @@ with open(sys.argv[1], "ab", buffering=0) as beat:
         time.sleep(0.05)
 """
 
+# A Source Graph writer that a finished test leaked: each round it rewrites the test's repo_b
+# database and creates and removes a journal right in the test's directory, so that
+# directory's own mtime keeps changing, then beats; every directory it makes lies inside
+# the test's own. Bounded like the worker.
+_LEAKED_WRITER = """\
+import sys
+import time
+from pathlib import Path
+
+test_dir = Path(sys.argv[1])
+store = test_dir / "repo_b" / ".aiworkhub" / "source_graph"
+store.mkdir(parents=True, exist_ok=True)
+journal = test_dir / "source_graph.sqlite-journal"
+with open(sys.argv[2], "ab", buffering=0) as beat:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            with open(store / "source_graph.sqlite", "ab") as database:
+                database.write(b"page")
+            journal.write_bytes(b"journal")
+            journal.unlink()
+        except OSError:
+            pass
+        beat.write(b".")
+        time.sleep(0.05)
+"""
+
 
 def _cut(tmp_path: Path, mode: str, **env: str) -> tuple[Any, Path]:
     """A cut whose host suite is the fake pytest under the real runner, and its work dir."""
@@ -109,6 +172,7 @@ def _cut(tmp_path: Path, mode: str, **env: str) -> tuple[Any, Path]:
         folder.mkdir()
     (fake / "pytest.py").write_text(_FAKE_PYTEST, encoding="utf-8")
     (work / "worker.py").write_text(_WORKER, encoding="utf-8")
+    (work / "writer.py").write_text(_LEAKED_WRITER, encoding="utf-8")
     host = release_cut.Host(
         root=root,
         runner=release_cut.run_subprocess,
@@ -148,6 +212,27 @@ def _surviving_worker(work: Path) -> int | None:
     pid = int((work / "worker.pid").read_text(encoding="ascii"))
     os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
     return pid
+
+
+class _Looks:
+    """A suite run's Popen as _watch uses it, one look at a time.
+
+    ``act(n)`` runs before look n, the wait then times out as a running run's does, and
+    once ``looks`` looks have passed the run has ended by itself.
+    """
+
+    def __init__(self, looks: int, act: Any) -> None:
+        self.looks = looks
+        self.act = act
+        self.waited = 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.waited == self.looks:
+            return 0
+        self.waited += 1
+        self.act(self.waited)
+        time.sleep(timeout or 0.0)
+        raise subprocess.TimeoutExpired("pytest", timeout or 0.0)
 
 
 class _Export:
@@ -264,7 +349,7 @@ def test_a_silent_suite_run_is_ended_with_its_tree_and_fails_naming_the_tests_st
 
     assert result.status == "failed"
     match = re.fullmatch(
-        r"pytest exited -1: stalled \d+ s \(no new output, no basetemp change\), process "
+        r"pytest exited -1: stalled \d+ s \(no new output, no new test directory\), process "
         r"tree ended; last touched: (?P<touched>.+) "
         rf"\(log \.scratch/release/{re.escape(VERSION)}/host_tests\.log\)",
         result.detail,
@@ -375,13 +460,177 @@ def test_one_look_stays_within_its_bound_and_an_absent_basetemp_adds_nothing(
 ) -> None:
     for index in range(5):
         (tmp_path / "b" / f"popen-gw{index}" / "test_x0").mkdir(parents=True)
-    monkeypatch.setattr(release_cut, "STALL_SCAN_MAX_ENTRIES", 4)
+    monkeypatch.setattr(release_cut, "STALL_SCAN_MAX_ENTRIES", 6)
 
-    newest, touched = release_cut._basetemp_scan(tmp_path / "b")
+    tests, touched = release_cut._basetemp_scan(tmp_path / "b")
 
-    assert newest is not None
-    assert len(touched) == 4
-    assert release_cut._basetemp_scan(tmp_path / "absent") == (None, [])
+    # The five workers take five of the six entries, so the look reaches one test.
+    assert len(touched) == 5
+    assert len(tests) == 1 and next(iter(tests)).endswith("/test_x0")
+    assert release_cut._basetemp_scan(tmp_path / "absent") == (frozenset(), [])
+
+
+def test_every_suite_run_passes_the_faulthandler_options_right_after_its_limit(
+    tmp_path: Path,
+) -> None:
+    """NF-2026-01097: three cuts sat at 99% for 20+ min with pytest-timeout's thread method
+    never firing, and the one run with these options did not hang. Both suites' whole runs
+    and serial reruns pass them, the deadline derived from the per-test limit."""
+
+    seen: list[list[str]] = []
+
+    def recording(argv: Any, *, cwd: Path, env: Any = None, timeout: Any = None) -> Any:
+        seen.append(list(argv))
+        return release_cut.Completed(0)
+
+    host = release_cut.Host(
+        root=tmp_path,
+        runner=recording,
+        python=sys.executable,
+        cpu_count=8,
+        env={},
+        is_windows=True,
+        out=lambda _line: None,
+    )
+    cut = release_cut.ReleaseCut(release_cut.Options(version=VERSION), host)
+
+    cut._run(cut._host_test_argv())
+    cut._run(cut._host_test_argv([NODE]))
+    cut._wsl_in(cut.wsl_tree, cut._wsl_test_command())
+    cut._wsl_in(cut.wsl_tree, cut._wsl_test_command([NODE]))
+
+    assert release_cut.PYTEST_HANG_OPTIONS == HANG_OPTIONS
+    # pytest-timeout names the stuck test first, and the stall guard outwaits both.
+    assert (
+        release_cut.PYTEST_TIMEOUT_SECONDS
+        < release_cut.FAULTHANDLER_TIMEOUT_SECONDS
+        < release_cut.STALL_BUDGET_SECONDS
+    )
+    limit = f"--timeout={release_cut.PYTEST_TIMEOUT_SECONDS}"
+    assert len(seen) == 4
+    for argv in seen:
+        # A WSL run's pytest argv is the script its sh -c guard execs.
+        tokens = shlex.split(argv[-1]) if release_cut._is_wsl(argv[0]) else argv
+        after = tokens.index(limit) + 1
+        basetemp = next(i for i, token in enumerate(tokens) if token.startswith("--basetemp="))
+        assert tuple(tokens[after : after + len(HANG_OPTIONS)]) == HANG_OPTIONS, tokens
+        assert after + len(HANG_OPTIONS) < basetemp, tokens
+
+
+@pytest.mark.parametrize("worker", LAYOUTS, ids=LAYOUT_IDS)
+def test_a_look_names_each_test_directory_and_nothing_written_inside_one(
+    tmp_path: Path, worker: str
+) -> None:
+    basetemp = tmp_path / "b"
+    finished = basetemp / f"{worker}test_old0"
+    (finished / "repo_b" / ".aiworkhub").mkdir(parents=True)
+
+    before, _ = release_cut._basetemp_scan(basetemp)
+    # What a writer the finished test leaked does: rewrite, create and remove inside it.
+    (finished / "repo_b" / ".aiworkhub" / "source_graph.sqlite").write_bytes(b"page")
+    (finished / "source_graph.sqlite-journal").write_bytes(b"journal")
+    (finished / "repo_b" / "wal").mkdir()
+    (finished / "source_graph.sqlite-journal").unlink()
+    inside, touched = release_cut._basetemp_scan(basetemp)
+    # What a test that starts does: make its own directory.
+    (basetemp / f"{worker}test_new0").mkdir()
+    after, _ = release_cut._basetemp_scan(basetemp)
+
+    assert before == inside == {f"{worker}test_old0"}
+    assert touched[0].startswith(f"{worker}test_old0")
+    assert after - inside == {f"{worker}test_new0"}
+
+
+@pytest.mark.parametrize("worker", LAYOUTS, ids=LAYOUT_IDS)
+def test_writes_inside_a_finished_test_directory_never_reset_the_stall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: str
+) -> None:
+    """NF-2026-01097 (a), one look at a time: the run stalls while the writer still writes."""
+
+    _budget(monkeypatch, WATCH_BUDGET_SECONDS)
+    basetemp = tmp_path / "b"
+    finished = basetemp / f"{worker}test_fresh_install_task_contex0"
+    store = finished / "repo_b" / ".aiworkhub" / "source_graph"
+    store.mkdir(parents=True)
+
+    def leak(look: int) -> None:
+        with open(store / "source_graph.sqlite", "ab") as database:
+            database.write(b"page")
+        (finished / f"journal{look}").write_bytes(b"journal")
+        (store / f"wal{look}").mkdir()
+
+    run = _Looks(WATCH_MAX_LOOKS, leak)
+    verdict = release_cut._watch(run, [SimpleNamespace(size=7)], basetemp, None)
+
+    assert verdict is not None and verdict[0] == "stall", verdict
+    assert verdict[1] >= WATCH_BUDGET_SECONDS
+    assert run.waited < WATCH_MAX_LOOKS
+
+
+@pytest.mark.parametrize("worker", LAYOUTS, ids=LAYOUT_IDS)
+def test_a_new_test_directory_resets_the_stall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, worker: str
+) -> None:
+    """NF-2026-01097 (b): a run whose every look finds a test that started outlives three
+    budgets without a byte of new output and answers its own end."""
+
+    _budget(monkeypatch, WATCH_BUDGET_SECONDS)
+    basetemp = tmp_path / "b"
+    looks = math.ceil(3 * WATCH_BUDGET_SECONDS / POLL_SECONDS)
+
+    def start_a_test(look: int) -> None:
+        (basetemp / f"{worker}test_n{look}0").mkdir(parents=True)
+
+    run = _Looks(looks, start_a_test)
+    started = time.monotonic()
+    verdict = release_cut._watch(run, [SimpleNamespace(size=7)], basetemp, None)
+
+    assert verdict is None
+    assert run.waited == looks
+    assert time.monotonic() - started >= 2 * WATCH_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize(
+    "test_dir", [f"{worker}test_fresh_install_task_contex0" for worker in LAYOUTS], ids=LAYOUT_IDS
+)
+def test_a_writer_a_finished_test_leaked_does_not_hold_the_suite_run_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, test_dir: str
+) -> None:
+    """NF-2026-01097 (a), end to end: the 0.13.24 and 0.13.25 cuts sat at 99% while a writer
+    the e2e test leaked kept rewriting popen-gw11/test_fresh_install_task_contex0/repo_b's
+    Source Graph database. Here such a writer churns inside its finished test's directory
+    until the run is ended, which the guard does a budget after the last new output, long
+    before the silent fake would end by itself."""
+
+    _budget(monkeypatch, LEAK_BUDGET_SECONDS)
+    cut, work = _cut(
+        tmp_path,
+        "leak",
+        FAKE_PYTEST_TEST_DIR=test_dir,
+        FAKE_PYTEST_QUIET_SECONDS=str(LEAK_QUIET_SECONDS),
+    )
+
+    started = time.monotonic()
+    try:
+        result = cut._run_step("host_tests")
+    finally:
+        survivor = _surviving_worker(work)
+
+    assert time.monotonic() - started < LEAK_QUIET_SECONDS
+    assert result.status == "failed"
+    match = re.fullmatch(
+        r"pytest exited -1: stalled \d+ s \(no new output, no new test directory\), process "
+        r"tree ended; last touched: (?P<touched>.+) "
+        rf"\(log \.scratch/release/{re.escape(VERSION)}/host_tests\.log\)",
+        result.detail,
+    )
+    assert match, result.detail
+    assert match["touched"].startswith(test_dir)
+    log = (cut.scratch / "host_tests.log").read_text(encoding="utf-8")
+    assert log.startswith("collecting\nready\n"), log
+    # The writer churned through the stall, and nothing writes after it: the end reached it.
+    assert _beats(work) > 1
+    assert survivor is None
 
 
 @windows_only

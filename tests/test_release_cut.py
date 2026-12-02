@@ -49,6 +49,16 @@ WSL_BASETEMP = f"/tmp/aiworkhub-release-{VERSION}"
 WSL_TREE = f"/tmp/aiworkhub-release-{VERSION}-tree"
 # The per-test limit every host and WSL suite run passes (release_cut.PYTEST_TIMEOUT_SECONDS).
 PYTEST_TIMEOUT = "--timeout=600"
+# What every suite run passes right after it (release_cut.PYTEST_HANG_OPTIONS, NF-2026-01097):
+# faulthandler dumps every thread and ends the worker of a test still running a minute past
+# that limit, and exits even where pytest-timeout's thread method never fires.
+HANG_OPTIONS = (
+    "-o",
+    f"faulthandler_timeout={release_cut.PYTEST_TIMEOUT_SECONDS + 60}",
+    "-o",
+    "faulthandler_exit_on_timeout=true",
+)
+HANG = " ".join(HANG_OPTIONS)
 # The plugin only the whole-suite host run loads (release_cut.TEST_IMPACT_RECORDER_PLUGIN).
 RECORDER_PLUGIN = "aiworkhub.test_impact_recorder"
 # What the wsl preflight imports with the WSL interpreter: xdist for -n and
@@ -968,6 +978,7 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             "-q",
             "-rfE",
             PYTEST_TIMEOUT,
+            *HANG_OPTIONS,
             "-p",
             RECORDER_PLUGIN,
             "-n",
@@ -983,7 +994,7 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             "sh",
             "-c",
             f"cd -- {WSL_TREE} || exit 97; exec env PYTHONPATH=src python3 -m pytest "
-            f"-q -rfE {PYTEST_TIMEOUT} -p no:cacheprovider -o pythonpath= -n 12 "
+            f"-q -rfE {PYTEST_TIMEOUT} {HANG} -p no:cacheprovider -o pythonpath= -n 12 "
             f"--basetemp={WSL_BASETEMP} tests",
         )
     ]
@@ -1019,6 +1030,7 @@ def test_a_host_node_that_passes_alone_continues_the_cut_and_the_report_names_it
         "-q",
         "-rfE",
         PYTEST_TIMEOUT,
+        *HANG_OPTIONS,
         "-n",
         "0",
         f"--basetemp={scratch / 'br'}",
@@ -1104,6 +1116,7 @@ def test_a_wsl_node_that_passes_alone_continues_the_cut_and_the_report_names_it(
             "-q",
             "-rfE",
             PYTEST_TIMEOUT,
+            *HANG_OPTIONS,
             "-p",
             "no:cacheprovider",
             "-o",
@@ -1815,6 +1828,7 @@ def test_the_serial_rerun_in_the_impact_lane_still_names_only_the_failed_nodes(
         "-q",
         "-rfE",
         PYTEST_TIMEOUT,
+        *HANG_OPTIONS,
         "-n",
         "0",
         f"--basetemp={scratch / 'br'}",
@@ -1967,7 +1981,7 @@ def test_only_the_whole_suite_host_run_loads_the_test_impact_recorder(tmp_path: 
     code, summary, lines, _ = _cut(_repo(tmp_path / "dry"), "--dry-run")
     assert code == 0, summary["reason"]
     plan = {line.split()[1].rstrip(":"): line for line in lines if line.startswith("plan ")}
-    assert f"{PYTEST_TIMEOUT} -p {RECORDER_PLUGIN} -n 12 " in plan["host_tests"]
+    assert f"{PYTEST_TIMEOUT} {HANG} -p {RECORDER_PLUGIN} -n 12 " in plan["host_tests"]
     assert RECORDER_PLUGIN not in plan["wsl_tests"]
 
 
@@ -2336,6 +2350,10 @@ def test_both_suites_and_their_serial_reruns_pass_the_per_test_timeout(tmp_path:
     for argv in (*host, *wsl):
         basetemp = next(i for i, token in enumerate(argv) if token.startswith("--basetemp="))
         assert argv.count(PYTEST_TIMEOUT) == 1 and argv.index(PYTEST_TIMEOUT) < basetemp
+        # NF-2026-01097: and the faulthandler options right after it, ahead of the basetemp.
+        after = argv.index(PYTEST_TIMEOUT) + 1
+        assert argv[after : after + len(HANG_OPTIONS)] == list(HANG_OPTIONS)
+        assert after + len(HANG_OPTIONS) <= basetemp
     # The WSL interpreter is asked for the plugin before the cut changes anything.
     (preflight,) = [call.argv for call in runner.calls if call.argv[:2] == ("wsl", "--cd")]
     assert preflight[-1] == WSL_IMPORT_PROBE
@@ -2344,6 +2362,8 @@ def test_both_suites_and_their_serial_reruns_pass_the_per_test_timeout(tmp_path:
     assert code == 0, summary["reason"]
     plan = {line.split()[1].rstrip(":"): line for line in lines if line.startswith("plan ")}
     assert PYTEST_TIMEOUT in plan["host_tests"] and PYTEST_TIMEOUT in plan["wsl_tests"]
+    assert f"{PYTEST_TIMEOUT} {HANG} " in plan["host_tests"]
+    assert f"{PYTEST_TIMEOUT} {HANG} " in plan["wsl_tests"]
 
 
 def test_the_real_host_flushes_every_line_it_prints(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -17,15 +17,19 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 import aiworkhub
 from aiworkhub import (
     callback_store,
     context_writes,
     core,
+    platform_io,
     process_launcher,
     repository_bootstrap,
     source_graph,
     source_graph_daemon,
+    source_graph_writer,
     task_engine,
     task_store,
 )
@@ -70,7 +74,7 @@ def _create() -> dict:
     return json.loads(result["stdout"])
 
 
-def _stdio_tool_names(repo: Path) -> set[str]:
+def _stdio_tool_names(repo: Path, children: list[int]) -> set[str]:
     env = dict(os.environ)
     env["AIWORKHUB_REPO_ROOT"] = str(repo)
     env["AIWORKHUB_REPO"] = str(repo)
@@ -87,6 +91,8 @@ def _stdio_tool_names(repo: Path) -> set[str]:
         env=env,
         bufsize=1,
     )
+    # The server bootstraps repo's Source Graph daemon at startup, so it is a writer too.
+    children.append(process.pid)
     assert process.stdin is not None
     assert process.stdout is not None
     assert process.stderr is not None
@@ -150,11 +156,84 @@ def _stdio_tool_names(repo: Path) -> set[str]:
             process.wait(timeout=10)
 
 
-def test_fresh_install_task_context_callback_reload_and_repo_isolation(tmp_path, monkeypatch):
+# NF-2026-01097: how long a writer the teardown stopped may take to be gone, the daemon
+# stop's own bound: a build the stdio MCP child started may still be finishing its write.
+WRITER_EXIT_SECONDS = source_graph_daemon._STOP_DAEMON_WAIT_SECONDS
+
+
+def _writer_pids(repo: Path) -> set[int]:
+    """The pids ``repo``'s durable records name as its Source Graph writers.
+
+    Its writer owner (owner.json) and its retained build child, when either is recorded.
+    """
+
+    owner = source_graph_writer.describe_owner(repo).get("pid")
+    build = (source_graph_daemon._read_build_identity(repo) or {}).get("pid")
+    return {
+        pid
+        for pid in (owner, build)
+        if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    }
+
+
+class _SourceGraphWriters:
+    """The repositories a test gives Source Graph writers, and the MCP children it runs."""
+
+    def __init__(self) -> None:
+        self.repos: list[Path] = []
+        self.children: list[int] = []
+
+    def stop(self) -> None:
+        """Stop every writer, then prove that none survives (NF-2026-01097).
+
+        The 0.13.24 and 0.13.25 release cuts sat at 99% for 20+ min: this test never
+        stopped repo_b's InitRepo daemon, which kept rewriting repo_b's source_graph.sqlite
+        in its xdist worker 20 min after the test ended and held the cut's stall guard
+        open. This process's own daemons are stopped and must release the writer owner
+        record; every other recorded writer, the stdio MCP child and any build child, must
+        be gone. Liveness is platform_io's, which never signals the pid: on Windows
+        os.kill(pid, 0) terminates it.
+        """
+
+        recorded = set(self.children)
+        for repo in self.repos:
+            recorded |= _writer_pids(repo)
+            source_graph_daemon.stop_daemon(repo)
+        for repo in self.repos:
+            assert source_graph_daemon.get_daemon(repo) is None, f"{repo.name} kept a daemon"
+            recorded |= _writer_pids(repo)
+        deadline = time.monotonic() + WRITER_EXIT_SECONDS
+        alive = {pid for pid in recorded - {os.getpid()} if platform_io.process_is_alive(pid)}
+        while alive and time.monotonic() < deadline:
+            time.sleep(0.1)
+            alive = {pid for pid in alive if platform_io.process_is_alive(pid)}
+        assert not alive, f"Source Graph / MCP writer pid(s) alive after teardown: {sorted(alive)}"
+        # This process is alive by definition; stopping its daemons released its ownership.
+        for repo in self.repos:
+            owner = source_graph_writer.describe_owner(repo)
+            pid = owner.get("pid")
+            assert pid is None or not platform_io.process_is_alive(pid), (repo.name, owner)
+
+
+@pytest.fixture
+def source_graph_writers():
+    """Every Source Graph / MCP writer the test starts, stopped in teardown, pass or fail."""
+
+    writers = _SourceGraphWriters()
+    yield writers
+    writers.stop()
+
+
+def test_fresh_install_task_context_callback_reload_and_repo_isolation(
+    tmp_path, monkeypatch, source_graph_writers
+):
     repo_a = tmp_path / "repo_a"
     repo_b = tmp_path / "repo_b"
     repo_a.mkdir()
     repo_b.mkdir()
+    # Teardown stops both repositories' writers, InitRepo's daemons and the stdio MCP
+    # child's, and proves that none is left running (NF-2026-01097).
+    source_graph_writers.repos.extend((repo_a, repo_b))
     # A first index is useful only if it sees real language surfaces.  Keep a
     # Python and PHP function in the portable gate (PHP was a real fresh-install
     # zero-file regression, not optional coverage). Materialize the repository
@@ -321,7 +400,7 @@ def test_fresh_install_task_context_callback_reload_and_repo_isolation(tmp_path,
     assert task_store.get_task(repo_a, TASK_ID)["status"] == "finished"
     assert task_store.get_task(repo_b, TASK_ID)["status"] == "pending"
     assert source_graph_daemon.stop_daemon(repo_a) is True
-    names = _stdio_tool_names(repo_a)
+    names = _stdio_tool_names(repo_a, source_graph_writers.children)
     for required in {
         "aiworkhub_repo_current",
         "aiworkhub_manager_source_graph_query",
