@@ -10915,40 +10915,13 @@ def supersede_task(
     command = ["supersede", task_id, "--runner", actor, "--reason", reason]
     if by:
         command += ["--by", by]
-        try:
-            task_plan.normalize_depends_on([by])
-        except task_plan.TaskPlanError as exc:
-            return _lifecycle_error(str(exc), 2)
-        if by == task_id:
-            return _lifecycle_error("superseded_replacement_self_reference", 2)
-        try:
-            cards = {str(item["task_id"]): item for item in _full_cards_for_plan()}
-        except task_store.TaskStoreError as exc:
-            return _lifecycle_error(str(exc), 1)
-        if by not in cards:
-            return _lifecycle_error(
-                f"superseded_replacement_task_not_found:{by}",
-                2,
-            )
-        probe_cards = dict(cards)
-        probe_cards[task_id] = {
-            **card,
-            "status": "archived",
-            "archived_at": "pending-supersede",
-            "archive_operation": "superseded",
-            "superseded_by": by,
-        }
-        before_snapshot = task_plan.build_snapshot(list(cards.values()))
-        after_snapshot = task_plan.build_snapshot(list(probe_cards.values()))
-        new_cycle_nodes = sorted(
-            set(after_snapshot["cycle_nodes"]) - set(before_snapshot["cycle_nodes"])
-        )
-        if new_cycle_nodes:
-            return _lifecycle_error(
-                "superseded_replacement_cycle_detected:"
-                + ",".join(new_cycle_nodes),
-                2,
-            )
+    try:
+        cards = {str(item["task_id"]): item for item in _full_cards_for_plan()}
+    except task_store.TaskStoreError as exc:
+        return _lifecycle_error(str(exc), 1)
+    blocker = task_plan.supersede_blocker(cards, task_id, card, by)
+    if blocker:
+        return _lifecycle_error(blocker, 2)
     gate = _canonical_write_gate(
         "archive", runner=CODEX_RUNNER, topic=live_topic, coordinator_capability=True
     )

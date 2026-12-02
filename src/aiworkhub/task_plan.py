@@ -395,6 +395,67 @@ def normalize_depends_on(depends_on: list[str] | None) -> list[str]:
     return out
 
 
+_SUPERSEDE_DEAD_DEPENDENT_STATES = frozenset({"finished", "archived", "superseded"})
+
+
+def supersede_blocker(
+    cards: dict[str, dict[str, Any]],
+    task_id: str,
+    card: dict[str, Any],
+    by: str,
+) -> str | None:
+    """Why superseding ``task_id`` (optionally replaced by ``by``) must be refused.
+
+    Pure: ``cards`` is every canonical card keyed by task_id. With ``by`` the
+    replacement is validated (id shape, self-reference, existence, no new
+    dependency cycle). Without ``by`` a card that live (not finished/archived/superseded)
+    cards still list in ``depends_on`` is refused, because the plan would
+    otherwise turn each of them into the permanent blocker
+    ``__superseded_dependency_without_replacement__``. ``None`` means allowed.
+    """
+    if not by:
+        live = sorted(
+            dep_id
+            for dep_id, dep in cards.items()
+            if dep_id != task_id
+            and isinstance(dep, Mapping)
+            and lifecycle_state(dict(dep)) not in _SUPERSEDE_DEAD_DEPENDENT_STATES
+            and isinstance(dep.get("depends_on"), list)
+            and task_id in {str(item or "").strip() for item in dep["depends_on"]}
+        )
+        if live:
+            return (
+                "superseded_live_dependents:" + ",".join(live)
+                + "; pass by=<replacement task id> or archive/re-point those"
+                " dependents first"
+            )
+        return None
+    try:
+        normalize_depends_on([by])
+    except TaskPlanError as exc:
+        return str(exc)
+    if by == task_id:
+        return "superseded_replacement_self_reference"
+    if by not in cards:
+        return f"superseded_replacement_task_not_found:{by}"
+    probe_cards = dict(cards)
+    probe_cards[task_id] = {
+        **card,
+        "status": "archived",
+        "archived_at": "pending-supersede",
+        "archive_operation": "superseded",
+        "superseded_by": by,
+    }
+    before_snapshot = build_snapshot(list(cards.values()))
+    after_snapshot = build_snapshot(list(probe_cards.values()))
+    new_cycle_nodes = sorted(
+        set(after_snapshot["cycle_nodes"]) - set(before_snapshot["cycle_nodes"])
+    )
+    if new_cycle_nodes:
+        return "superseded_replacement_cycle_detected:" + ",".join(new_cycle_nodes)
+    return None
+
+
 ARCHIVED_DEPENDENCY_UNSATISFIED = "dependency_archived_unsatisfied"
 
 
