@@ -6253,8 +6253,11 @@ class ReviewOrchestrator:
                         "request_id": reviewer_request,
                     },
                 )
+            # NF-2026-01117: seal from the card's verified receipt -- no process
+            # event carries it before this accept, and the accept removes the
+            # workspace the measurement reads.
             reviewer_hub_inspection.record_inspection_seal(
-                self.manager, reviewer_request, reviewer_task
+                self.manager, reviewer_request, reviewer_task, receipt
             )
             result = self.manager.accept_review(reviewer_request, reviewer_task)
             self._require_ok(result, "reviewer_accept_failed")

@@ -485,15 +485,28 @@ def _sealed_verdict(events: list[Any], request_id: str, receipt: Mapping[str, An
     return None
 
 
-def inspection_seal(events: Any, request_id: str) -> dict[str, Any] | None:
+def inspection_seal(
+    events: Any, request_id: str, receipt: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
     """The sighted/blind verdict measured NOW for one reviewer, bound to its submission.
 
-    ``None`` when the events carry no sealed receipt or no request id: there is
-    then no submission to bind the verdict to.
+    ``None`` when neither the events nor ``receipt`` carry a sealed receipt, or
+    there is no request id: there is then no submission to bind the verdict to.
+
+    NF-2026-01117: the reviewer's own ``accepted`` event is the first process
+    event that carries its ``quality_review_receipt`` (the finalizers keep it on
+    the card), so a caller sealing BEFORE that accept passes the card's receipt.
+    A receipt already on the events wins.
     """
 
     rid = str(request_id or "")
     events = _event_list(events)
+    if (
+        _sealed_receipt(events) is None
+        and isinstance(receipt, Mapping)
+        and isinstance(receipt.get("report"), Mapping)
+    ):
+        events = [*events, {"request_id": rid, "quality_review_receipt": receipt}]
     receipt = _sealed_receipt(events)
     submission_id = str(receipt.get("submission_id") or "") if receipt is not None else ""
     if not rid or not submission_id:
@@ -507,8 +520,13 @@ def inspection_seal(events: Any, request_id: str) -> dict[str, Any] | None:
     }
 
 
-def record_inspection_seal(manager: Any, request_id: str, task_id: str) -> None:
-    """Append this reviewer's measured verdict to the process ledger, best-effort.
+def record_inspection_seal(
+    manager: Any,
+    request_id: str,
+    task_id: str,
+    receipt: Mapping[str, Any] | None = None,
+) -> bool:
+    """Append this reviewer's measured verdict to the process ledger; ``True`` iff appended.
 
     Called by the review chain while the reviewer's metadata and audit ledger
     still exist, just before the reviewer is accepted (and so archived).  If the
@@ -516,16 +534,21 @@ def record_inspection_seal(manager: Any, request_id: str, task_id: str) -> None:
     blind, exactly as before.  Live reviewers are never sealed away from their
     own metadata: :func:`overlay_unreachable` consults a seal only when the
     metadata is unreadable.
+
+    NF-2026-01117: ``receipt`` is the reviewer card's verified
+    ``quality_review_receipt``.  Before the accept no process event carries it,
+    so without it no seal was ever written (0 seals over 105 reviewer accepts,
+    2026-11-29..12-02) and every clean archived reviewer measured blind.
     """
 
     append = getattr(manager, "_append_event", None)
     read = getattr(manager, "_request_events", None)
     if not callable(append) or not callable(read):
-        return
+        return False
     try:
-        seal = inspection_seal(read(request_id), request_id)
+        seal = inspection_seal(read(request_id), request_id, receipt)
         if seal is None:
-            return
+            return False
         append(
             {
                 "event_type": "reviewer_inspection_sealed",
@@ -534,8 +557,9 @@ def record_inspection_seal(manager: Any, request_id: str, task_id: str) -> None:
                 INSPECTION_SEAL_KEY: seal,
             }
         )
+        return True
     except Exception:  # noqa: BLE001 -- no seal means blind, as before
-        return
+        return False
 
 
 def stamp_report(
