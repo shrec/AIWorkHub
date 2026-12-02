@@ -13199,10 +13199,20 @@ def _validation_roles_requirement(task_plan: Any) -> dict[str, Any] | None:
         str(role or "").strip().lower()
         for role in (task_plan.get("validation_roles") or [])
     ]
+    # A combined role ("reproduction+regression") covers every role it names;
+    # the splitter is the owner's, so an unknown part covers nothing here and
+    # is refused by normalize_behavioral_contract below.
+    covered: set[str] = set()
+    for role in declared:
+        try:
+            covered.update(quality_evidence.validation_role_parts(role))
+        except ValueError:
+            continue
     requirement: dict[str, Any] = {
         "work_kind": work_kind,
         "required_roles": required,
         "declared_roles": declared,
+        "missing_roles": [role for role in required if role not in covered],
         "validation_command_count": len(list(task_plan.get("validation") or [])),
     }
     try:

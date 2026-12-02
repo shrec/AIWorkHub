@@ -88,6 +88,7 @@ def role_contract(card: dict[str, Any], commands: list[str]) -> dict[str, Any]:
     normalize = common.owner_attr("quality_evidence", "normalize_behavioral_contract")
     required_by_kind = common.owner_attr("quality_evidence", "_REQUIRED_BEHAVIORAL_ROLES")
     generic = common.owner_attr("quality_evidence", "WORK_KIND_GENERIC")
+    role_parts = common.owner_attr("quality_evidence", "validation_role_parts")
     work_kind, roles = card.get("work_kind"), card.get("validation_roles")
     kind = str(work_kind or generic).strip().lower()
     declared = (
@@ -95,6 +96,12 @@ def role_contract(card: dict[str, Any], commands: list[str]) -> dict[str, Any]:
         if isinstance(roles, list)
         else []
     )
+    covered: set[str] = set()
+    for role in declared:
+        try:
+            covered.update(role_parts(role))
+        except ValueError:
+            continue  # an unknown role is reported through ``error`` below
     required = list(required_by_kind.get(kind, ()))
     try:
         normalize(work_kind, commands, roles)
@@ -106,7 +113,7 @@ def role_contract(card: dict[str, Any], commands: list[str]) -> dict[str, Any]:
         "work_kind": kind[:80],
         "declared": declared,
         "required": required,
-        "missing": [role for role in required if role not in declared],
+        "missing": [role for role in required if role not in covered],
         "error": error,
     }
 

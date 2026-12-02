@@ -156,6 +156,31 @@ _REQUIRED_BEHAVIORAL_ROLES: dict[str, tuple[str, ...]] = {
         VALIDATION_ROLE_DISTRIBUTION,
     ),
 }
+VALIDATION_ROLE_SEPARATOR = "+"
+
+
+def validation_role_parts(role: Any) -> tuple[str, ...]:
+    """The validation roles one declared role names, in declaration order.
+
+    ``"reproduction+regression"`` names both roles, so one command can serve
+    as the reproduction and the regression check; a single role returns a
+    1-tuple. Every role match (task creation, preflight, the behavioral gate)
+    goes through this one splitter. An empty, unknown or repeated part, or
+    ``generic`` combined with anything, is refused with
+    ``invalid_validation_role``.
+    """
+
+    text = str(role or "").strip().lower()
+    parts = tuple(part.strip() for part in text.split(VALIDATION_ROLE_SEPARATOR))
+    if (
+        any(part not in VALIDATION_ROLES for part in parts)
+        or len(set(parts)) != len(parts)
+        or (len(parts) > 1 and VALIDATION_ROLE_GENERIC in parts)
+    ):
+        raise ValueError("invalid_validation_role")
+    return parts
+
+
 _PERFORMANCE_METRIC_PREFIX = "AIWORKHUB_METRIC:"
 
 RISK_LOW = "low"
@@ -225,14 +250,13 @@ def normalize_behavioral_contract(
                 f"expected={len(commands)}:supplied={len(raw_roles)}:"
                 f"required={','.join(required) or 'none'}"
             )
-        roles = []
-        for value in raw_roles:
-            role = str(value or "").strip().lower()
-            if role not in VALIDATION_ROLES:
-                raise ValueError("invalid_validation_role")
-            roles.append(role)
+        roles = [
+            VALIDATION_ROLE_SEPARATOR.join(validation_role_parts(value))
+            for value in raw_roles
+        ]
     required = _REQUIRED_BEHAVIORAL_ROLES.get(kind, ())
-    missing = [role for role in required if role not in roles]
+    covered = {part for role in roles for part in validation_role_parts(role)}
+    missing = [role for role in required if role not in covered]
     if missing:
         raise ValueError("behavioral_validation_roles_missing:" + ",".join(missing))
     return kind, roles
@@ -403,10 +427,16 @@ def evaluate_behavioral_gate(
     for index, (command, role, receipt) in enumerate(
         zip(commands, declared_roles, receipts, strict=True)
     ):
-        observed_role = str(receipt.get("behavioral_role") or role).strip().lower()
+        role_parts = validation_role_parts(role)
+        try:
+            observed_parts: tuple[str, ...] | None = validation_role_parts(
+                receipt.get("behavioral_role") or role
+            )
+        except ValueError:
+            observed_parts = None
         command_matches = str(receipt.get("declared_command") or receipt.get("command") or "") == str(command)
         passed = (
-            observed_role == role
+            observed_parts == role_parts
             and command_matches
             and _validation_receipt_passed(receipt)
         )
@@ -425,7 +455,8 @@ def evaluate_behavioral_gate(
                 check["unmeasured"] = "no_tests_passed"
                 check["pytest_tally"] = tally
         checks.append(check)
-        by_role.setdefault(role, []).append(receipt)
+        for part in role_parts:
+            by_role.setdefault(part, []).append(receipt)
 
     applicable = kind != WORK_KIND_GENERIC
     required = list(_REQUIRED_BEHAVIORAL_ROLES.get(kind, ()))
@@ -469,7 +500,13 @@ def evaluate_behavioral_gate(
 
     measurements: dict[str, Any] | None = None
     if kind == WORK_KIND_PERFORMANCE:
-        if len(by_role[VALIDATION_ROLE_BASELINE]) != 1 or len(by_role[VALIDATION_ROLE_DELTA]) != 1:
+        # One combined "baseline+delta" command would measure itself against
+        # itself; the baseline and the delta must be two distinct receipts.
+        if (
+            len(by_role[VALIDATION_ROLE_BASELINE]) != 1
+            or len(by_role[VALIDATION_ROLE_DELTA]) != 1
+            or by_role[VALIDATION_ROLE_BASELINE][0] is by_role[VALIDATION_ROLE_DELTA][0]
+        ):
             return {
                 "schema_id": BEHAVIORAL_GATE_SCHEMA_ID,
                 "applicable": True,
