@@ -1072,6 +1072,8 @@ def _prefetch_quality_reviewer_reuse(
     claim_epoch: str,
     lens: str,
     exclude_task_id: str,
+    include_sealed: bool = True,
+    candidate_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Every store read a reviewer reservation needs, with the lock released.
 
@@ -1081,11 +1083,20 @@ def _prefetch_quality_reviewer_reuse(
     over the exact row it was computed from, and ``reuse_inputs`` names the
     rows ``reused`` was computed over; the critical section uses either only
     while those rows still stand.
+
+    NF-2026-01102: ``include_sealed=False`` (explicit manager launch) and a
+    named ``candidate_sha256`` narrow sealed reuse; they are forwarded only
+    when they differ from the identity-only defaults.
     """
 
     resolutions = manager._resolve_unbound_reviewer_claims(
         cast(dict[str, dict[str, Any]], latest)
     )
+    reuse_scope: dict[str, Any] = {}
+    if not include_sealed:
+        reuse_scope["include_sealed"] = False
+    if candidate_sha256 is not None:
+        reuse_scope["candidate_sha256"] = str(candidate_sha256)
     return {
         "unbound_claim_resolutions": {
             request_id: (_ledger_row_fingerprint(latest[request_id]), resolution)
@@ -1104,7 +1115,52 @@ def _prefetch_quality_reviewer_reuse(
             target_request_id=target_request_id,
             claim_epoch=claim_epoch, lens=lens, latest=latest,
             exclude_task_id=exclude_task_id,
+            **reuse_scope,
         ),
+    }
+
+
+def sealed_reviewer_attempt(
+    target_request_id: str,
+    target_task_id: str,
+    lens: str,
+    target_claim_epoch: str,
+    target_candidate_sha256: str | None,
+) -> dict[str, str]:
+    """The ``quality_review_attempt`` a fresh reviewer reservation seals.
+
+    The claim epoch is sealed only when named, as before. NF-2026-01102: so is
+    the target's candidate digest -- the bytes this reviewer was bought for --
+    which is what later automatic reuse is bound to.
+    """
+    attempt = {
+        "target_request_id": target_request_id,
+        "target_task_id": target_task_id,
+        "lens": lens,
+    }
+    if target_claim_epoch:
+        attempt["target_claim_epoch"] = target_claim_epoch
+    if target_candidate_sha256:
+        attempt["target_candidate_sha256"] = target_candidate_sha256
+    return attempt
+
+
+def carried_reviewer_receipt(
+    manager: Any,
+    reused: Mapping[str, Any],
+    latest: Mapping[str, Mapping[str, Any]],
+    lens: str,
+) -> dict[str, Any]:
+    """The receipt a reservation returns when it reuses an existing reviewer.
+
+    NF-2026-01102: it names the reviewer whose evaluation it hands back
+    (``carried_from=<reviewer task id>``), so a reused report is never
+    mistaken for a new evaluation.
+    """
+    return {
+        **manager._reviewer_receipt(reused["request_id"], latest),
+        "reused_existing_reviewer": True, "lens": lens,
+        "carried_from": str(reused.get("task_id") or ""),
     }
 
 
@@ -1137,6 +1193,8 @@ def reserve_with_prefetched_reuse(
     claim_epoch: str,
     lens: str,
     exclude_task_id: str,
+    include_sealed: bool = True,
+    candidate_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Bounded prefetch / re-check loop around the reservation critical section.
 
@@ -1150,6 +1208,8 @@ def reserve_with_prefetched_reuse(
     snapshot, at most ``manager._RESERVATION_RESNAPSHOT_ROUNDS`` times.
     Registry-lock contention, or inputs that keep changing past that bound,
     is a retryable deferral -- never launch_failed and never a blocked card.
+    ``include_sealed`` / ``candidate_sha256`` are the NF-2026-01102 reuse
+    scope, handed unchanged to :func:`_prefetch_quality_reviewer_reuse`.
     """
 
     for _round in range(manager._RESERVATION_RESNAPSHOT_ROUNDS):
@@ -1159,6 +1219,8 @@ def reserve_with_prefetched_reuse(
             target_request_id=target_request_id,
             claim_epoch=claim_epoch, lens=lens,
             exclude_task_id=exclude_task_id,
+            include_sealed=include_sealed,
+            candidate_sha256=candidate_sha256,
         ))
         try:
             decided = manager._decide_on_proven_snapshot(

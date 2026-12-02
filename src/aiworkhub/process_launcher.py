@@ -7148,6 +7148,7 @@ class ProcessManager:
         latest: Mapping[str, Mapping[str, Any]] | None = None,
         include_sealed: bool = True,
         exclude_task_id: str = "",
+        candidate_sha256: str | None = None,
     ) -> dict[str, str] | None:
         """The queued, running or sealed-usable reviewer for this exact target and lens.
 
@@ -7174,6 +7175,7 @@ class ProcessManager:
             lens=lens,
             attempts=attempts,
             include_sealed=include_sealed,
+            candidate_sha256=candidate_sha256,
         )
 
     def _reserve_quality_reviewer_attempt(
@@ -7190,6 +7192,8 @@ class ProcessManager:
         refuse_live_lens: bool = False,
         target_claim_epoch: str = "",
         hedge_incumbent_request_id: str = "",
+        fresh_evaluation: bool = False,
+        target_candidate_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Atomically reserve one exact reviewer attempt before any preparation.
 
@@ -7271,23 +7275,16 @@ class ProcessManager:
                 reused = prefetched["reused"]
                 # NF-2026-00823: a hedge is bought BESIDE its live incumbent.
                 if reused is not None and reused["request_id"] != hedge_incumbent_request_id:
-                    return {
-                        **self._reviewer_receipt(reused["request_id"], latest),
-                        "reused_existing_reviewer": True, "lens": lens,
-                    }
+                    return recovery.carried_reviewer_receipt(self, reused, latest, lens)
                 if self._active_count(latest) >= _configured_limit():
                     return {"ok": False, "error": "concurrency_limit_reached"}
                 provider_refusal = self._provider_launch_refusal(model, latest)
                 if provider_refusal:
                     return {"ok": False, "error": provider_refusal}
                 request_id = uuid.uuid4().hex
-                sealed_attempt = {
-                    "target_request_id": target_request_id,
-                    "target_task_id": target_task_id,
-                    "lens": lens,
-                }
-                if target_claim_epoch:
-                    sealed_attempt["target_claim_epoch"] = target_claim_epoch
+                sealed_attempt = recovery.sealed_reviewer_attempt(
+                    target_request_id, target_task_id, lens, target_claim_epoch,
+                    target_candidate_sha256)
                 self._append_event({
                     "request_id": request_id,
                     "task_id": reviewer_task_id,
@@ -7315,6 +7312,7 @@ class ProcessManager:
                 self, snapshot, _decide, prefetched, target_task_id=target_task_id,
                 target_request_id=target_request_id, claim_epoch=target_claim_epoch,
                 lens=lens, exclude_task_id=reviewer_task_id,
+                include_sealed=not fresh_evaluation, candidate_sha256=target_candidate_sha256,
             )
         finally:
             # Reconciliation above recorded terminal intent only; the SQLite

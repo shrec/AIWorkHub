@@ -4522,6 +4522,9 @@ _LOOKUP_IDENTITY = {
     "target_task_id": "TARGET", "target_request_id": "target-request",
     "claim_epoch": "1", "lens": "correctness",
 }
+# NF-2026-01102: chain adoption also names the chain's candidate digest, so a
+# sealed reviewer is adopted only for byte-identical candidate bytes.
+_CHAIN_LOOKUP = {**_LOOKUP_IDENTITY, "candidate_sha256": "b" * 64}
 
 
 class _ExistingReviewerManager(_Manager):
@@ -4576,7 +4579,7 @@ def test_chain_binds_sealed_manager_reviewer_verdict_without_launching(
     assert driver.drain(max_actions=1, now=NOW).completed == 1
 
     assert manager.launches == []
-    assert manager.lookups[0] == _LOOKUP_IDENTITY
+    assert manager.lookups[0] == _CHAIN_LOOKUP
     attempts = driver._route_attempts(chain.chain_id, "correctness")
     assert [
         (row["reviewer_task_id"], row["reviewer_request_id"], row["state"])
@@ -4677,7 +4680,7 @@ def test_chain_without_existing_reviewer_for_its_lens_still_launches(
 
     assert driver.drain(max_actions=1, now=NOW).completed == 1
 
-    assert manager.lookups == [_LOOKUP_IDENTITY]
+    assert manager.lookups == [_CHAIN_LOOKUP]
     assert len(manager.launches) == 1
     assert manager.launches[0]["reviewer_task_id"] != "MANUAL-REVIEWER"
 

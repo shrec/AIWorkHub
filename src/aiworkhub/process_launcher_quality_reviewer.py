@@ -780,6 +780,13 @@ def launch_quality_reviewer(
             if isinstance(_target_card, Mapping) else None
         )
         target_claim_epoch = "" if card_epoch is None else str(card_epoch)
+    # NF-2026-01102: the candidate digest this reviewer is bought for. An
+    # explicit manager launch (``refuse_live_lens``) always evaluates afresh;
+    # automatic scheduling reuses a sealed reviewer only for byte-identical
+    # bytes; a digest only one side can prove ("" here) reuses none.
+    from . import review_orchestrator as _review_orchestrator
+
+    target_candidate_sha256 = _review_orchestrator.target_candidate_digest(_target_card)
     reservation = self._reserve_quality_reviewer_attempt(
         reviewer_task_id=reviewer_task_id,
         runner=runner,
@@ -793,6 +800,8 @@ def launch_quality_reviewer(
         **({"target_claim_epoch": target_claim_epoch} if target_claim_epoch else {}),
         **({"hedge_incumbent_request_id": hedge_incumbent_request_id}
            if hedge_incumbent_request_id else {}),
+        fresh_evaluation=bool(refuse_live_lens),
+        target_candidate_sha256=target_candidate_sha256,
     )
     if reservation.get("ok") is not True:
         return reservation

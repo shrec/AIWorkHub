@@ -2481,6 +2481,16 @@ def _sealed_hashes(card: Any) -> Mapping[str, Any] | None:
     return hashes
 
 
+def target_candidate_digest(card: Any) -> str:
+    """The target card's candidate digest over its sealed changed-path hashes.
+
+    NF-2026-01102: the digest a reviewer reservation seals and sealed reuse is
+    bound to. ``""`` when the card holds no sealed hashes, which never matches.
+    """
+    hashes = _sealed_hashes(card)
+    return candidate_digest(hashes) if hashes is not None else ""
+
+
 def _quality_gate(card: Any) -> Mapping[str, Any] | None:
     if not isinstance(card, Mapping):
         return None
@@ -2841,6 +2851,8 @@ def _carried_lens_lookup(
                 "task_id": str(row.get("task_id") or ""),
                 "request_id": str(row.get("request_id") or ""),
                 "state": "sealed",
+                # NF-2026-01102: a carried receipt is never a new evaluation.
+                "carried_from": str(row.get("task_id") or ""),
             }
     return by_lens.get if by_lens else None
 
@@ -2954,6 +2966,7 @@ def existing_lens_reviewer(
     lens: str,
     attempts: Iterable[tuple[str, Mapping[str, Any], bool]],
     include_sealed: bool = True,
+    candidate_sha256: str | None = None,
 ) -> dict[str, str] | None:
     """The reviewer already bound to exactly this target identity and lens.
 
@@ -2982,6 +2995,16 @@ def existing_lens_reviewer(
     answer from here -- and the predicate is
     :func:`quality_evidence.reviewer_card_lens_verdict_is_blind`, the one the
     accept fold judges the finished review with.
+
+    NF-2026-01102: ``candidate_sha256`` names the target's candidate digest
+    (its sealed changed-path hashes). When a caller names one -- even an empty
+    one, meaning "unknown" -- a sealed reviewer is reused only under
+    :func:`_sealed_candidate_matches`: byte-identical digests on both sides, or
+    no digest on either side (a pre-digest reservation, decided by the claim
+    epoch alone), so a replay presenting other bytes, or bytes only one side
+    can prove, is reviewed afresh. ``None`` is the pre-digest identity-only key
+    (target task, request, claim epoch, lens), kept for lookups that hand back
+    no report.
     """
     identity = {
         "target_task_id": str(target_task_id or ""),
@@ -3027,6 +3050,7 @@ def existing_lens_reviewer(
             include_sealed
             and identity["claim_epoch"]
             and str(event.get("state") or "") in _REVIEWER_SEALED_EVENT_STATES
+            and _sealed_candidate_matches(attempt, candidate_sha256)
             and _verified_lens_report(card, identity, lens, task_id)
             and _sealed_reviewer_request_id(card) == str(request_id)
             # NF-2026-01158: a sealed report that says "I could not read the
@@ -3066,6 +3090,26 @@ def _sealed_reviewer_request_id(card: Any) -> str:
     receipt = evidence.get("quality_review_receipt") if isinstance(evidence, Mapping) else None
     reviewer = receipt.get("reviewer") if isinstance(receipt, Mapping) else None
     return str(reviewer.get("request_id") or "") if isinstance(reviewer, Mapping) else ""
+
+
+def _sealed_candidate_matches(attempt: Any, candidate_sha256: str | None) -> bool:
+    """Whether a reviewer attempt was sealed to exactly this candidate digest.
+
+    NF-2026-01102: ``None`` asks for no digest binding (identity-only key).
+    When either side names a digest, both must be present and byte-identical:
+    a digest known on one side only never matches (fail closed). When NEITHER
+    side has one -- a pre-digest reservation looked up for a target whose card
+    seals no changed-path hashes -- the claim-epoch identity key is the only
+    binding either party ever recorded, so it decides exactly as before
+    (NF-2026-01158). An explicit manager launch never reaches this check: it
+    excludes sealed reviewers outright (``include_sealed=False``).
+    """
+    if candidate_sha256 is None:
+        return True
+    sealed = attempt.get("target_candidate_sha256") if isinstance(attempt, Mapping) else None
+    if not candidate_sha256 and sealed is None:
+        return True
+    return bool(candidate_sha256) and isinstance(sealed, str) and sealed == candidate_sha256
 
 
 # NF-00853: one recovery pass is bounded by wall clock, not by how many parents
@@ -5202,6 +5246,8 @@ class ReviewOrchestrator:
                 target_request_id=str(identity["target_request_id"]),
                 claim_epoch=str(identity["claim_epoch"]),
                 lens=action.lens,
+                # NF-2026-01102: a sealed reviewer is adopted only for these bytes.
+                candidate_sha256=str(identity.get("candidate_sha256") or ""),
             )
         except Exception:  # noqa: BLE001 -- an unreadable lookup plans normally
             return None
