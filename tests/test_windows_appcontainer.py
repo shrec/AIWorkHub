@@ -2541,7 +2541,14 @@ def test_temp_and_profile_paths_are_refused_when_explicit_and_omitted_when_ambie
     # (NF-2026-01504), which would make the explicit-refusal loop below
     # fail to raise.
     temp = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "Temp")
-    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    # The REAL profile, never USERPROFILE: the host validation stage points
+    # USERPROFILE at its own home under the sandbox root, which is a valid
+    # request leaf, so the refusal loop below would not raise.
+    profile = (
+        wac._token_profile_directory()
+        if os.name == "nt"
+        else os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    )
 
     # The sandbox root itself is not a request leaf either.
     for explicit in (temp, profile, str(outside), str(root)):
