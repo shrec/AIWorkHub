@@ -977,6 +977,9 @@ class AuthorityBinding:
     target_request_id: str = ""
     target_task_id: str = ""
     packet_sha256: str = ""
+    # NF-2026-01100: a reviewer binding's packet-verified ``(path, sha256)``
+    # changed-path digests; ``()`` for every other binding.
+    sealed_path_hashes: tuple[tuple[str, str], ...] = ()
 
 
 _STORAGE_REGISTRY_CACHE: dict[str, dict[str, Any]] = {}
@@ -1511,6 +1514,11 @@ def _candidate_source_graph_binding(ctx: WorkerToolContext) -> AuthorityBinding 
         target_request_id=target_request_id,
         target_task_id=target_task_id,
         packet_sha256=packet_sha256,
+        sealed_path_hashes=tuple(
+            (str(row.get("path") or ""), str(row.get("sha256") or ""))
+            for row in changed_paths
+            if row.get("path") and row.get("sha256")
+        ),
     )
 
 
@@ -3819,6 +3827,35 @@ def _declared_input_file_payload(
 
     payload, _reason = _unindexed_raw_window(ctx.repo, relative_path, relative_path, line_range)
     return payload
+
+
+def _attach_sealed_raw_window_freshness(
+    payload: dict[str, Any], sealed: Mapping[str, str],
+) -> None:
+    """Give a reviewer raw-window row of a sealed changed path its freshness proof.
+
+    NF-2026-01100: an extensionless changed file (``tools/x``, a shebang
+    script) is ``excluded_by_policy`` in Source Graph, so the reviewer reads it
+    through the raw window -- which carried no ``freshness`` dict, leaving the
+    reviewer's step-1 hash check unpassable (``could_not_inspect``).  The proof
+    names the digest of the bytes actually served and is ``fresh`` only when it
+    equals the packet's sealed digest for that exact path; any other path gets
+    no proof (fail closed).
+    """
+
+    matches = payload.get("matches")
+    for row in matches if isinstance(matches, list) else ():
+        if not isinstance(row, dict) or row.get("hash_complete") is not True:
+            continue
+        sealed_sha = sealed.get(str(row.get("file_path") or ""))
+        served_sha = row.get("sha256")
+        if not sealed_sha or not isinstance(served_sha, str) or not served_sha:
+            continue
+        row["freshness"] = {
+            "state": "fresh" if served_sha == sealed_sha else "stale",
+            "indexed_source_hash": served_sha,
+            "disk_source_hash": served_sha,
+        }
 
 
 def _raw_window_request(
@@ -7038,6 +7075,10 @@ def source_graph_query(
         )
         if exact_payload is not None:
             payload = exact_payload
+            if read_root_file is None and binding.sealed_path_hashes:
+                _attach_sealed_raw_window_freshness(
+                    payload, dict(binding.sealed_path_hashes),
+                )
             # Only a window whose ``:START-END`` suffix was split off the
             # scope bypasses the prefix filter (it would drop the bare path).
             raw_window_served = raw_display != scope
