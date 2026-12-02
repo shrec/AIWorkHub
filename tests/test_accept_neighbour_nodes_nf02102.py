@@ -242,8 +242,11 @@ def test_select_neighbour_tests_keeps_file_selection_when_a_path_falls_back(
     assert evidence["selection_mode"] == "file_fallback"
     assert evidence["node_level"] is False
     assert evidence["fallback_reasons"] == [{"path": MOD, "reason": "module_level"}]
+    # NF-2026-01130: the short changed function ``g`` names nothing a reach site could
+    # spell, so the reach tier records it (only the candidate tree knows the names).
+    assert evidence["reach_reason"] == f"unnamed_change:{MOD}"
     assert {k: v for k, v in evidence.items() if k not in {
-        "selection_mode", "node_level", "node_count", "fallback_reasons"
+        "selection_mode", "node_level", "node_count", "fallback_reasons", "reach_reason"
     }} == files.evidence()
 
 

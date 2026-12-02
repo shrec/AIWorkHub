@@ -20,17 +20,24 @@ decision is made over ``ast``, never a regex over arbitrary text; a file that
 mentions the module name but cannot be read or parsed counts as a direct
 importer, because an unknown binding must run more, never less.
 
+NF-2026-01130 adds the *reach* predicates beside it (re-exporters, changed names,
+reach sites, test node spans): see the section comment further down.
+
 :mod:`aiworkhub.accept_neighbour_tests` owns collection, the declared-run
-filter and the worker count; this module owns only the predicate, the scan and
-the cap, so it imports nothing from the selector.
+filter and the worker count; this module owns only the predicates, the scans and
+the caps, so it imports nothing from the selector.
 """
 
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable, Sequence
+import re
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 # The direct tier runs outside the neighbour ``limit`` under its own ceiling;
 # overflow beyond it is reported as ``direct_omitted`` with ``direct_reason``.
@@ -57,12 +64,9 @@ def changed_modules(production_paths: Iterable[str]) -> tuple[str, ...]:
     """
     modules: set[str] = set()
     for path in production_paths:
-        if not (path.startswith(_SRC_PREFIX) and path.endswith(".py")):
-            continue
-        parts = path[len(_SRC_PREFIX) : -len(".py")].split("/")
-        if parts[-1] == "__init__" or not all(part.isidentifier() for part in parts):
-            continue
-        modules.add(".".join(parts))
+        found = module_name(path)
+        if found is not None and not found[1]:
+            modules.add(found[0])
     return tuple(sorted(modules))
 
 
@@ -140,7 +144,423 @@ def scan_direct_importers(
 
 def cap_direct(found: Sequence[str]) -> tuple[tuple[str, ...], int, str]:
     """``(kept, omitted, reason)``: at most ``DIRECT_IMPORTER_CAP`` tests, overflow named."""
-    kept = tuple(found[:DIRECT_IMPORTER_CAP])
+    return cap_tests(found, DIRECT_IMPORTER_CAP, DIRECT_CAP_REASON)
+
+
+def cap_tests(found: Sequence[str], cap: int, label: str) -> tuple[tuple[str, ...], int, str]:
+    """``(kept, omitted, reason)``: at most ``cap`` of ``found``, overflow named by ``label``."""
+    kept = tuple(found[:cap])
     omitted = len(found) - len(kept)
-    reason = f"{DIRECT_CAP_REASON}:{DIRECT_IMPORTER_CAP}:omitted={omitted}" if omitted else ""
+    reason = f"{label}:{cap}:omitted={omitted}" if omitted else ""
     return kept, omitted, reason
+
+
+# --- NF-2026-01130: the reach tier ----------------------------------------------------
+#
+# Measured at the 0.13.25 release cut: two accepted cards broke tests that reach the
+# changed module only through another module and a fake. e5b470bd changed
+# ``core.supersede_task``; tests/test_server.py imports ``server`` (which imports
+# ``core``) and monkeypatches ``server.core``. 71de7c61 changed
+# ``process_launcher_quality_reviewer.prepared_quality_review``, which
+# ``process_launcher`` imports as ``_qr_prepared_quality_review`` behind the wrapper
+# ``ProcessManager._prepared_quality_review``; the broken tests import
+# ``process_launcher`` and monkeypatch ``"_prepared_quality_review"``. Neither file
+# binds the changed module, so the direct tier above cannot see them.
+#
+# A *re-exporter* is a ``src/`` module of the changed module's package that imports a
+# changed module or a name from it. A collected test *reaches* a change when it binds a
+# changed module or a re-exporter AND names the change: an attribute spelled like the
+# changed module (``server.core``), or a changed name or its import alias -- leading
+# underscores ignored, so a private wrapper counts -- as a name, an attribute or a
+# dotted string, which is how ``monkeypatch.setattr`` spells its target. One re-export
+# hop is followed (the known ceiling).
+REACH_CAP = 64
+REACH_CAP_REASON = "reach_cap"
+# A changed name shorter than this, leading underscores stripped, is too generic
+# (``run``, ``get``) to tie a test file to the change on its own.
+MIN_REACH_NAME_CHARS = 6
+_MAX_REACH_STRING_CHARS = 512
+# One import statement, a parenthesised name list included: a source module is parsed
+# for re-exports only when such a statement names a changed module's last name.
+_IMPORT_STATEMENT = re.compile(
+    rb"^[ \t]*(?:from[ \t]+[.\w]+[ \t]+import[ \t]+(?:\([^)]*\)|[^\r\n]*)|import[ \t]+[^\r\n]*)",
+    re.MULTILINE,
+)
+_PARSE_ERRORS = (SyntaxError, ValueError, RecursionError, MemoryError)
+_DEFS = (ast.FunctionDef, ast.AsyncFunctionDef)
+
+
+@dataclass(frozen=True)
+class ReachHit:
+    """One collected test that reaches a change.
+
+    ``nodes`` holds the node-id suffixes (``test_x``, ``TestC::test_m``) whose bodies
+    hold every site; ``None`` when a site lies outside every test node (a helper, a
+    fixture, module level) or the file could not be parsed, so no node of the file
+    is provably unrelated. ``direct`` marks a file the direct tier owns: it binds a
+    changed module itself (or could not be read while mentioning one).
+    """
+
+    test: str
+    direct: bool
+    nodes: frozenset[str] | None
+
+
+def module_name(path: str) -> tuple[str, bool] | None:
+    """``(dotted name, is a package)`` of a ``src/**.py`` path, else ``None``."""
+    if not (path.startswith(_SRC_PREFIX) and path.endswith(".py")):
+        return None
+    parts = path[len(_SRC_PREFIX) : -len(".py")].split("/")
+    if not all(part.isidentifier() for part in parts):
+        return None
+    if parts[-1] == "__init__":
+        return (".".join(parts[:-1]), True) if len(parts) > 1 else None
+    return ".".join(parts), False
+
+
+def _span(node: ast.AST) -> tuple[int, int]:
+    """1-based inclusive lines of ``node``, its decorators included."""
+    decorators = getattr(node, "decorator_list", None) or ()
+    start = min([int(getattr(node, "lineno", 1)), *(item.lineno for item in decorators)])
+    return start, int(getattr(node, "end_lineno", None) or start)
+
+
+def _bound_names(node: ast.stmt) -> frozenset[str]:
+    """The module-level names one top-level statement binds."""
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return frozenset(
+            (alias.asname or alias.name).split(".")[0] for alias in node.names if alias.name != "*"
+        )
+    targets: list[ast.AST] = []
+    if isinstance(node, ast.Assign):
+        targets = list(node.targets)
+    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        targets = [node.target]
+    return frozenset(
+        name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name)
+    )
+
+
+def _definitions(text: str) -> tuple[dict[str, str], Counter[str], dict[str, frozenset[str]]]:
+    """Top-level functions, classes and methods of ``text`` by qualified name with their
+    source (a class's own lines exclude its methods), and every other top-level
+    statement's source with the names it binds."""
+    tree = ast.parse(text)
+    lines = text.split("\n")
+    defs: dict[str, str] = {}
+    others: Counter[str] = Counter()
+    binds: dict[str, frozenset[str]] = {}
+    for node in tree.body:
+        start, end = _span(node)
+        if isinstance(node, _DEFS):
+            defs[node.name] = "\n".join(lines[start - 1 : end])
+        elif isinstance(node, ast.ClassDef):
+            methods: list[tuple[int, int]] = []
+            for item in node.body:
+                if isinstance(item, _DEFS):
+                    low, high = _span(item)
+                    defs[f"{node.name}.{item.name}"] = "\n".join(lines[low - 1 : high])
+                    methods.append((low, high))
+            # The class's own text drops its methods' lines entirely, so a method that
+            # grows or shrinks never marks its class (and every test naming it) changed.
+            defs[node.name] = "\n".join(
+                line
+                for number, line in enumerate(lines[start - 1 : end], start)
+                if not any(low <= number <= high for low, high in methods)
+            )
+        else:
+            source = "\n".join(lines[start - 1 : end])
+            others[source] += 1
+            binds[source] = _bound_names(node)
+    return defs, others, binds
+
+
+def changed_symbols(old_text: str | None, new_text: str | None) -> tuple[frozenset[str], str]:
+    """The names whose source differs between two copies of one module, and ``""`` or why
+    the set is incomplete.
+
+    ``None`` is an absent copy (an added or deleted module). A function, class or
+    method contributes its own name; a changed top-level statement the names it binds.
+    A method whose own name :func:`reach_names` would drop (a dunder, a short name)
+    also contributes its class; a distinctive method name never marks its class. A
+    changed definition or top-level statement that still contributes no name a site
+    could spell is ``unnamed_change``. One that binds no name (a bare call, an ``if``) is
+    ``module_level``; several problems join with ``,``. An unparseable copy is
+    ``unparseable:<error>`` with no names.
+    """
+    empty: tuple[dict[str, str], Counter[str], dict[str, frozenset[str]]] = ({}, Counter(), {})
+    try:
+        old = _definitions(old_text) if old_text is not None else empty
+        new = _definitions(new_text) if new_text is not None else empty
+    except _PARSE_ERRORS as exc:
+        return frozenset(), f"unparseable:{type(exc).__name__}"
+    names: set[str] = set()
+    problems: set[str] = set()
+    for key in set(old[0]) | set(new[0]):
+        if old[0].get(key) == new[0].get(key):
+            continue
+        owner, _, member = key.rpartition(".")
+        contributed = {member}
+        if owner and not reach_names(contributed):
+            contributed.add(owner)
+        names |= contributed
+        if not reach_names(contributed):
+            problems.add("unnamed_change")
+    binds = {**old[2], **new[2]}
+    for source in (old[1] - new[1]) + (new[1] - old[1]):
+        bound = binds.get(source, frozenset())
+        names |= bound
+        if not bound:
+            problems.add("module_level")
+        elif not reach_names(bound):
+            problems.add("unnamed_change")
+    return frozenset(names), ",".join(sorted(problems))
+
+
+def _imports(
+    tree: ast.AST, name: str, is_package: bool
+) -> Iterator[tuple[str, str, str | None]]:
+    """Every ``(absolute module, imported name, alias)`` binding of module ``name``.
+
+    ``import a.b`` yields ``("a.b", "", alias)``; relative imports resolve against
+    ``name``'s package; one that climbs above the top package is skipped.
+    """
+    package = name.split(".") if is_package else name.split(".")[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield alias.name, "", alias.asname
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                if node.level - 1 >= len(package):
+                    continue
+                base = package[: len(package) - (node.level - 1)]
+                module = ".".join([*base, *([node.module] if node.module else [])])
+            else:
+                module = node.module or ""
+            for alias in node.names:
+                yield module, alias.name, alias.asname
+
+
+def _reexport_bindings(
+    path: Path, name: str, is_package: bool, modules: Sequence[str], names: frozenset[str]
+) -> tuple[frozenset[str], frozenset[str]] | None:
+    """``(module aliases, name aliases)`` when the source module ``name`` at ``path``
+    imports a changed module or a name from it, else ``None``.
+
+    Fail closed: a file whose import statements name a changed module but which is
+    oversized or unparseable, or a file that cannot be read, is a re-exporter
+    without known aliases -- the tests binding it still need a site to be selected.
+    """
+    leaves = {module.rsplit(".", 1)[-1].encode("utf-8") for module in modules}
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(DIRECT_SCAN_MAX_BYTES + 1)
+    except OSError:
+        return frozenset(), frozenset()
+    if not any(
+        leaf in statement for statement in _IMPORT_STATEMENT.findall(data) for leaf in leaves
+    ):
+        return None
+    if len(data) > DIRECT_SCAN_MAX_BYTES:
+        return frozenset(), frozenset()
+    try:
+        tree = ast.parse(data)
+    except _PARSE_ERRORS:
+        return frozenset(), frozenset()
+    found = False
+    module_aliases: set[str] = set()
+    name_aliases: set[str] = set()
+    for module, imported, alias in _imports(tree, name, is_package):
+        if imported and any(_within(module, changed) for changed in modules):
+            found = True  # ``from <changed> import x``: a name of the changed module
+            if alias and (imported in names or imported == "*"):
+                name_aliases.add(alias)
+        elif any(
+            _within(f"{module}.{imported}" if imported else module, changed) for changed in modules
+        ):
+            found = True  # ``import <changed>`` / ``from <package> import <leaf>``
+            if alias:
+                module_aliases.add(alias)
+    return (frozenset(module_aliases), frozenset(name_aliases)) if found else None
+
+
+def _map(check: Callable[[Any], Any], items: Sequence[Any], workers: int) -> list[Any]:
+    """``check`` over ``items`` in input order; threads when ``workers`` > 1."""
+    if workers <= 1:
+        return [check(item) for item in items]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(check, items))
+
+
+def scan_reexporters(
+    sources: Sequence[tuple[str, Path]],
+    modules: Sequence[str],
+    names: frozenset[str],
+    *,
+    workers: int,
+) -> tuple[tuple[str, ...], frozenset[str], frozenset[str]]:
+    """``(re-exporting modules, module aliases, name aliases)`` among ``sources``.
+
+    ``sources`` are ``(repo-relative path, path)`` pairs of ``src/`` modules; the
+    changed modules themselves are never their own re-exporters.
+    """
+    entries = [
+        (found[0], found[1], path)
+        for relative, path in sources
+        for found in (module_name(relative),)
+        if found is not None and found[0] not in modules
+    ]
+    results = _map(
+        lambda entry: _reexport_bindings(entry[2], entry[0], entry[1], modules, names),
+        entries,
+        workers,
+    )
+    reexporters: list[str] = []
+    module_aliases: set[str] = set()
+    name_aliases: set[str] = set()
+    for (name, _package, _path), result in zip(entries, results):
+        if result is not None:
+            reexporters.append(name)
+            module_aliases |= result[0]
+            name_aliases |= result[1]
+    return tuple(sorted(reexporters)), frozenset(module_aliases), frozenset(name_aliases)
+
+
+def reach_names(names: Iterable[str]) -> frozenset[str]:
+    """The distinctive changed names, leading underscores stripped, a site must spell."""
+    stripped = {name.lstrip("_") for name in names if not name.startswith("__")}
+    return frozenset(name for name in stripped if len(name) >= MIN_REACH_NAME_CHARS)
+
+
+def _spells_change(value: str, wanted: frozenset[str]) -> bool:
+    """A string such as ``"pkg.mod.name"`` or ``"_name"`` naming a wanted name."""
+    if not value or len(value) > _MAX_REACH_STRING_CHARS:
+        return False
+    parts = value.split(".")
+    return all(part.isidentifier() for part in parts) and any(
+        part.lstrip("_") in wanted for part in parts
+    )
+
+
+def reach_sites(tree: ast.AST, leaves: frozenset[str], wanted: frozenset[str]) -> tuple[int, ...]:
+    """The lines where ``tree`` names a change.
+
+    An attribute in ``leaves`` (a changed module reached through another object,
+    ``server.core``), or a name, an attribute or a dotted string naming one of
+    ``wanted`` once leading underscores are stripped.
+    """
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            hit = node.attr in leaves or node.attr.lstrip("_") in wanted
+        elif isinstance(node, ast.Name):
+            hit = node.id.lstrip("_") in wanted
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            hit = _spells_change(node.value, wanted)
+        else:
+            continue
+        if hit:
+            lines.add(int(getattr(node, "lineno", 0)))
+    return tuple(sorted(lines))
+
+
+def collected_node_spans(tree: ast.Module) -> tuple[tuple[str, int, int], ...]:
+    """``(node-id suffix, first line, last line)`` of every test pytest collects by default:
+    a top-level ``test*`` function, or a ``test*`` method of a top-level ``Test*`` class."""
+    spans: list[tuple[str, int, int]] = []
+    for node in tree.body:
+        if isinstance(node, _DEFS) and node.name.startswith("test"):
+            spans.append((node.name, *_span(node)))
+        elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+            spans.extend(
+                (f"{node.name}::{item.name}", *_span(item))
+                for item in node.body
+                if isinstance(item, _DEFS) and item.name.startswith("test")
+            )
+    return tuple(spans)
+
+
+def file_node_spans(path: Path) -> tuple[tuple[str, int, int], ...] | None:
+    """:func:`collected_node_spans` of the file at ``path``; ``None`` when it cannot be parsed."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(DIRECT_SCAN_MAX_BYTES + 1)
+        if len(data) > DIRECT_SCAN_MAX_BYTES:
+            return None
+        return collected_node_spans(ast.parse(data))
+    except (OSError, *_PARSE_ERRORS):
+        return None
+
+
+def nodes_holding(
+    spans: Sequence[tuple[str, int, int]], lines: Iterable[int]
+) -> frozenset[str] | None:
+    """The node suffixes whose spans hold ``lines``; ``None`` when a line is in none."""
+    held: set[str] = set()
+    for line in lines:
+        inside = [suffix for suffix, start, end in spans if start <= line <= end]
+        if not inside:
+            return None
+        held.update(inside)
+    return frozenset(held)
+
+
+def _reach_hit(
+    item: tuple[str, Path],
+    modules: Sequence[str],
+    binding: Sequence[str],
+    leaves: frozenset[str],
+    wanted: frozenset[str],
+) -> ReachHit | None:
+    test, path = item
+    changed_leaves = [module.rsplit(".", 1)[-1].encode("utf-8") for module in modules]
+    binders = {name.rsplit(".", 1)[-1].encode("utf-8") for name in binding}
+    # A leaf only counts as an attribute (``server.core``), so its needle is ``.core``:
+    # bare ``core`` would also match ``score`` in most of the test tree.
+    needles = [f".{leaf}".encode("utf-8") for leaf in leaves]
+    needles += [name.encode("utf-8") for name in wanted]
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(DIRECT_SCAN_MAX_BYTES + 1)
+    except OSError:
+        return ReachHit(test, True, None)  # the direct tier runs an unreadable file
+    if not any(binder in data for binder in binders) or not any(n in data for n in needles):
+        return None
+    mentions_changed = any(leaf in data for leaf in changed_leaves)
+    if len(data) > DIRECT_SCAN_MAX_BYTES:
+        return ReachHit(test, mentions_changed, None)
+    try:
+        tree = ast.parse(data)
+    except _PARSE_ERRORS:
+        return ReachHit(test, mentions_changed, None)  # unknown binding: run it whole
+    if not binds_module(tree, binding):
+        return None
+    sites = reach_sites(tree, leaves, wanted)
+    if not sites:
+        return None
+    held = nodes_holding(collected_node_spans(tree), sites)
+    return ReachHit(test, binds_module(tree, modules), held)
+
+
+def scan_reach(
+    candidates: Sequence[tuple[str, Path]],
+    modules: Sequence[str],
+    reexporters: Sequence[str],
+    leaves: frozenset[str],
+    wanted: frozenset[str],
+    *,
+    workers: int,
+) -> tuple[ReachHit, ...]:
+    """The tests of ``candidates`` that reach a change, in ``candidates`` order.
+
+    ``leaves`` are the changed modules' last names and their import aliases;
+    ``wanted`` the :func:`reach_names` of the changed names and their aliases.
+    """
+    if not modules or not candidates:
+        return ()
+    binding = tuple(dict.fromkeys((*modules, *reexporters)))
+    found = _map(
+        lambda item: _reach_hit(item, modules, binding, leaves, wanted), candidates, workers
+    )
+    return tuple(hit for hit in found if hit is not None)

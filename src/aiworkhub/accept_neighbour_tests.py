@@ -23,6 +23,12 @@ every changed path, its selection replaces the testmap ranking (``lane: impact_m
 otherwise the ranking above decides unchanged (``lane: structural``), with the reason.
 A collected test the map lacks or records stale always runs whole; any other recorded
 path the map records stale sends the decision to the structural lane.
+
+NF-2026-01130: a test that reaches a changed name only through a re-exporting module
+and a fake (``monkeypatch.setattr(server.core, ...)``, ``"_prepared_quality_review"``)
+runs whole in the reach tier, and node ids of such a file fold into it unless every
+site lies in a selected node. A candidate-added or -changed test file whose every
+selected node skipped in the run is recorded as ``unexecuted``, not as passed.
 """
 
 from __future__ import annotations
@@ -49,7 +55,12 @@ from . import worker_workspace as _workspace
 from .sdlc_attribution import is_test_path
 from .task_templates import split_command_argv
 from .toolchain_authority import RECEIPT_CARD_KEY
-from .validation_skip_audit import VALIDATION_ENV_SKIPPED
+from .validation_skip_audit import (
+    SKIP_REASONS_UNREADABLE,
+    VALIDATION_ENV_SKIPPED,
+    parse_skip_line,
+    skip_location_path,
+)
 from .worker_workspace import ValidationRunError, WorkspaceError
 
 # No commit history was readable when this was written, so recall at a lower cap
@@ -236,6 +247,16 @@ class NeighbourSelection:
     direct_omitted: int = 0
     direct_reason: str = ""
     direct_added: int = 0
+    # NF-2026-01130: the whole test files the reach tier appended (a test reaching a
+    # changed name through a re-exporting module or a fake), the ones among them whose
+    # node ids it folded, how many REACH_CAP left out, and why.
+    reach: tuple[str, ...] = ()
+    reach_folded: tuple[str, ...] = ()
+    reach_omitted: int = 0
+    reach_reason: str = ""
+    # The collected test files the candidate added or changed: a run that only skips
+    # them records them as ``unexecuted``. Bookkeeping, not part of the selection.
+    changed_tests: tuple[str, ...] = field(default=(), compare=False)
 
     def evidence(self) -> dict[str, Any]:
         ranked = (
@@ -245,6 +266,7 @@ class NeighbourSelection:
             - len(self.contract_gate)
             - len(self.contract_tier)
             - len(self.referencing)
+            - len(self.reach)
         )
         record: dict[str, Any] = {
             "selected": list(self.tests),
@@ -276,6 +298,12 @@ class NeighbourSelection:
             record["referencing_omitted"] = self.referencing_omitted
         if self.referencing_reason:
             record["referencing_reason"] = self.referencing_reason
+        if self.reach or self.reach_omitted:
+            record["reach"] = list(self.reach)
+            record["reach_folded"] = list(self.reach_folded)
+            record["reach_omitted"] = self.reach_omitted
+        if self.reach_reason:
+            record["reach_reason"] = self.reach_reason
         if self.reason:
             record["reason"] = self.reason
         if self.unavailable_paths:
@@ -428,6 +456,13 @@ def select_neighbour_tests(
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
         reason = f"referencing_scan_failed:{type(exc).__name__}"
         selection = replace(selection, referencing_reason=reason)
+    try:
+        selection = _with_reach(
+            Path(repo_root), selection, changed_paths, declared_commands, candidate_root
+        )
+    except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
+        selection = replace(selection, reach_reason=f"reach_scan_failed:{type(exc).__name__}")
+    selection = replace(selection, changed_tests=_changed_tests(changed_paths))
     try:
         direct, direct_omitted, direct_reason = _direct_importers(
             Path(repo_root), changed_paths, declared_commands, bounded
@@ -928,7 +963,21 @@ def _collected_tests(root: Path, *, bounded: bool = True) -> list[tuple[str, Pat
     When ``bounded``, files over ``REFERENCING_SCAN_MAX_BYTES`` are skipped; an
     unreadable directory raises, and the caller records that the scan failed.
     """
-    top = root / _TESTS_DIR
+    return _tree_files(
+        root,
+        _TESTS_DIR,
+        lambda child: bool(_TEST_PATH.fullmatch(child) and _COLLECTED_TEST_PATH.fullmatch(child)),
+        bounded=bounded,
+    )
+
+
+def _tree_files(
+    root: Path, relative_top: str, keep: Callable[[str], bool], *, bounded: bool = True
+) -> list[tuple[str, Path]]:
+    """Regular files under ``root/relative_top`` whose repo-relative path ``keep`` accepts,
+    sorted, never through a link; ``bounded`` skips files over
+    ``REFERENCING_SCAN_MAX_BYTES``. An unreadable directory raises."""
+    top = root / relative_top
     try:
         status = os.lstat(top)
     except FileNotFoundError:
@@ -936,7 +985,7 @@ def _collected_tests(root: Path, *, bounded: bool = True) -> list[tuple[str, Pat
     if _is_link(status) or not stat.S_ISDIR(status.st_mode):
         return []
     found: list[tuple[str, Path]] = []
-    pending = [(top, _TESTS_DIR)]
+    pending = [(top, relative_top)]
     while pending:
         directory, relative = pending.pop()
         with os.scandir(directory) as entries:
@@ -950,11 +999,136 @@ def _collected_tests(root: Path, *, bounded: bool = True) -> list[tuple[str, Pat
                 elif (
                     stat.S_ISREG(status.st_mode)
                     and (not bounded or status.st_size <= REFERENCING_SCAN_MAX_BYTES)
-                    and _TEST_PATH.fullmatch(child)
-                    and _COLLECTED_TEST_PATH.fullmatch(child)
+                    and keep(child)
                 ):
                     found.append((child, Path(entry.path)))
     return sorted(found)
+
+
+def _changed_tests(changed_paths: Iterable[Any]) -> tuple[str, ...]:
+    """NF-2026-01130: the collected test files among ``changed_paths``; ``()`` when unreadable."""
+    try:
+        paths = {_advice._normalize_path(path) for path in changed_paths}
+    except Exception:  # bookkeeping for the run's evidence: it never fails the selection
+        return ()
+    return tuple(
+        sorted(
+            path for path in paths
+            if path.startswith(f"{_TESTS_DIR}/")
+            and _TEST_PATH.fullmatch(path)
+            and _COLLECTED_TEST_PATH.fullmatch(path)
+        )
+    )
+
+
+def _read_source(path: Path) -> str | None:
+    """One module's text; ``None`` when absent. An unreadable file raises (named by the caller)."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _with_reach(
+    root: Path,
+    selection: NeighbourSelection,
+    changed_paths: Iterable[Any],
+    declared_commands: Sequence[str],
+    candidate_root: Path | str | None,
+) -> NeighbourSelection:
+    """NF-2026-01130: run whole every test that reaches a changed module through a fake.
+
+    See :mod:`aiworkhub.accept_neighbour_direct` for the predicate. The changed names
+    are the functions, classes, methods and module-level bindings whose source
+    differs between ``root`` and ``candidate_root``; without a candidate tree only a
+    changed module reached as an attribute (``server.core``) selects. A reaching
+    file the selection holds whole needs nothing. One it holds as node ids keeps
+    them only when every site lies inside those very nodes; otherwise no node of it
+    is provably unrelated and the node ids fold into the whole file. Any other
+    reaching file is appended whole -- unless it binds a changed module itself, which
+    the direct tier appends -- in path order, at most ``REACH_CAP`` with the overflow
+    named. Declared, invariant and unreadable-name problems follow the other tiers.
+    """
+    if selection.limit == 0:
+        return selection
+    production = _production_paths(changed_paths)
+    modules = _direct.changed_modules(production)
+    if not modules:
+        return selection
+    names: set[str] = set()
+    problems: list[str] = []
+    if candidate_root is not None:
+        for path in production:
+            try:
+                old, new = _read_source(root / path), _read_source(Path(candidate_root) / path)
+            except (OSError, UnicodeDecodeError) as exc:  # unknown names: the attribute rule stays
+                problems.append(f"unreadable:{type(exc).__name__}:{path}")
+                continue
+            found, problem = _direct.changed_symbols(old, new)
+            names |= found
+            if problem:
+                problems.append(f"{problem}:{path}")
+    packages = sorted({module.split(".", 1)[0] for module in modules})
+    sources = [
+        item
+        for package in packages
+        for item in _tree_files(  # unbounded: an oversized re-exporter fails closed when read
+            root, f"src/{package}", lambda child: child.endswith(".py"), bounded=False
+        )
+    ]
+    reexporters, module_aliases, name_aliases = _direct.scan_reexporters(
+        sources, modules, frozenset(names), workers=_scan_workers(len(sources))
+    )
+    named = _advice._command_names(
+        command for command in declared_commands if isinstance(command, str)
+    )
+    whole = {test for test in selection.tests if "::" not in test}
+    candidates = [
+        (test, path)
+        for test, path in _collected_tests(root)
+        if test not in whole and test not in INVARIANT_TESTS and not _advice._covers(named, test)
+    ]
+    leaves = frozenset({module.rsplit(".", 1)[-1] for module in modules} | module_aliases)
+    hits = _direct.scan_reach(
+        candidates, modules, reexporters, leaves, _direct.reach_names(names | name_aliases),
+        workers=_scan_workers(len(candidates)),
+    )
+    held: dict[str, set[str]] = {}
+    for test in selection.tests:
+        if "::" in test:
+            file, node = test.split("::", 1)
+            held.setdefault(file, set()).add(node)
+    folds: list[str] = []
+    adds: list[str] = []
+    for hit in hits:
+        nodes = held.get(hit.test)
+        if nodes is not None:
+            if hit.nodes is None or not hit.nodes <= nodes:
+                folds.append(hit.test)
+        elif not hit.direct:
+            adds.append(hit.test)
+    kept, omitted, cap_reason = _direct.cap_tests(adds, _direct.REACH_CAP, _direct.REACH_CAP_REASON)
+    # A problem (unreadable/unparseable/unnamed/module-level change) is evidence even
+    # when nothing reaches: the replace below records it with ``reach=()``.
+    if not folds and not kept and not omitted and not problems:
+        return selection
+    folded_files = set(folds)
+    tests = tuple(test for test in selection.tests if test.split("::", 1)[0] not in folded_files)
+    folded = len(selection.tests) - len(tests)
+    appended = tuple(sorted(folded_files | set(kept)))
+    node_count = selection.node_count
+    if selection.selection_mode == "node":
+        node_count = max(0, node_count - folded)
+    return replace(
+        selection,
+        tests=tests + appended,
+        related_count=max(0, selection.related_count - folded),
+        node_count=node_count,
+        reach=appended,
+        reach_folded=tuple(sorted(folded_files)),
+        reach_omitted=omitted,
+        reach_reason=";".join(reason for reason in (*problems, cap_reason) if reason),
+    )
 
 
 def _read_test(path: Path) -> str:
@@ -1319,6 +1493,164 @@ def _env_skipped_only(rows: Sequence[Mapping[str, Any]]) -> bool:
     )
 
 
+# NF-2026-01130: 9c900786 added a real-OS test that skipped wherever it ran, and the green
+# row counted it as a passing neighbour. A test file the candidate added or changed whose
+# every selected node reported SKIPPED in every row of the run is recorded under
+# ``unexecuted`` (node ids, skip reasons) and left out of ``passed_neighbours``; a file
+# whose skips cannot be attributed is named under ``unexecuted_unknown``, never passed.
+# Unchanged files keep the plain green / ``_env_skipped_only`` reading.
+_RAN_OUTCOMES = ("passed", "failed", "errors", "xfailed", "xpassed")
+_SKIPPED, _RAN, _UNKNOWN = "skipped", "ran", "unknown"
+_MAX_SKIP_REASON_CHARS = 300
+
+
+def _location_line(location: str) -> int | None:
+    """The line of a ``path:line`` skip location; ``None`` for a bare ``path``."""
+    _head, separator, tail = location.strip().rpartition(":")
+    return int(tail) if separator and tail.isascii() and tail.isdigit() else None
+
+
+def _row_skips(row: Mapping[str, Any]) -> tuple[list[tuple[str | None, int | None, str]], bool]:
+    """Every ``(path, line, reason)`` skip a row reports, and whether they account for the
+    row's own skipped count: pytest's ``-rs`` lines, else the env-skip audit's entries."""
+    entries: list[tuple[str | None, int | None, str]] = []
+    counted = 0
+    for key in ("stdout_tail", "stderr_tail"):
+        raw = row.get(key)
+        for line in _strip_ansi(raw).splitlines() if isinstance(raw, str) else ():
+            parsed = parse_skip_line(line)
+            if parsed is not None:
+                count, location, reason = parsed
+                counted += count
+                entries.append((skip_location_path(location), _location_line(location), reason))
+    complete = True
+    if not entries:
+        for item in row.get("env_skipped_tests") or ():
+            if not isinstance(item, Mapping):
+                continue
+            location, reason = str(item.get("location") or ""), str(item.get("reason") or "")
+            count = item.get("count")
+            counted += count if isinstance(count, int) and not isinstance(count, bool) else 0
+            complete = complete and reason != SKIP_REASONS_UNREADABLE
+            entries.append((skip_location_path(location), _location_line(location), reason))
+    outcomes = row.get("pytest_outcomes")
+    expected = outcomes.get("skipped") if isinstance(outcomes, Mapping) else None
+    return entries, complete and (not isinstance(expected, int) or expected <= counted)
+
+
+def _file_skip_verdict(
+    row: Mapping[str, Any],
+    test: str,
+    spans: Sequence[tuple[str, int, int]] | None,
+    only_file: bool,
+) -> tuple[str, frozenset[str], frozenset[str]]:
+    """``(verdict, skipped node suffixes, reasons)`` of one changed ``test`` in one row.
+
+    ``spans`` are the selected nodes of the file (``None`` when it cannot be parsed).
+    A row that ran only this file decides by its outcome counts. Otherwise its skip
+    locations are mapped onto ``spans``: every node covered is ``skipped``; a skip
+    the spans cannot place (a fixture, helper or module-level skip) leaves an
+    uncovered node ``unknown``, as does a skip report that misses some skips.
+    """
+    entries, complete = _row_skips(row)
+    mine = [
+        (line, reason[:_MAX_SKIP_REASON_CHARS]) for path, line, reason in entries if path == test
+    ]
+    reasons = frozenset(reason for _line, reason in mine)
+    every = frozenset(suffix for suffix, _start, _end in spans or ())
+    outcomes = row.get("pytest_outcomes")
+    if only_file and isinstance(outcomes, Mapping):
+        ran = sum(
+            value for key in _RAN_OUTCOMES
+            if isinstance(value := outcomes.get(key), int) and not isinstance(value, bool)
+        )
+        skipped = outcomes.get("skipped")
+        if ran == 0 and isinstance(skipped, int) and skipped > 0:
+            return _SKIPPED, every, reasons
+        if ran > 0:
+            return _RAN, frozenset(), frozenset()
+    if not mine:
+        return (_RAN if complete else _UNKNOWN), frozenset(), frozenset()
+    if spans is None:
+        return _UNKNOWN, frozenset(), reasons
+    covered: set[str] = set()
+    placed = True
+    for line, _reason in mine:
+        inside = {s for s, start, end in spans if line is not None and start <= line <= end}
+        covered |= inside
+        placed = placed and bool(inside)
+    if every and covered >= every:
+        return _SKIPPED, every, reasons
+    return (_RAN if placed and complete else _UNKNOWN), frozenset(), frozenset()
+
+
+def _with_unexecuted(
+    evidence: dict[str, Any],
+    selection: NeighbourSelection,
+    rows: Sequence[Mapping[str, Any]],
+    tree: str | None,
+) -> dict[str, Any]:
+    """:func:`_record_unexecuted`, whose own failure is named instead of raised."""
+    try:
+        return _record_unexecuted(evidence, selection, rows, tree)
+    except Exception as exc:  # unknown is never passed: every changed test is then unknown
+        ran = {test.split("::", 1)[0] for test in selection.tests}
+        changed = [test for test in selection.changed_tests if test in ran]
+        if changed:
+            evidence["unexecuted_unknown"] = changed
+            evidence["unexecuted_reason"] = f"unexecuted_scan_failed:{type(exc).__name__}"
+            evidence["passed_neighbours"] = [
+                test for test in selection.tests if test.split("::", 1)[0] not in set(changed)
+            ]
+        return evidence
+
+
+def _record_unexecuted(
+    evidence: dict[str, Any],
+    selection: NeighbourSelection,
+    rows: Sequence[Mapping[str, Any]],
+    tree: str | None,
+) -> dict[str, Any]:
+    """Record the changed test files this run selected but never executed (see above)."""
+    whole = {test for test in selection.tests if "::" not in test}
+    picked: dict[str, set[str]] = {}
+    for test in selection.tests:
+        file, _sep, node = test.partition("::")
+        if node:
+            picked.setdefault(file, set()).add(node)
+    files = whole | set(picked)
+    changed = [test for test in selection.changed_tests if test in files]
+    if not changed or not rows:
+        return evidence
+    unexecuted: list[dict[str, Any]] = []
+    unknown: list[str] = []
+    for test in changed:
+        spans = _direct.file_node_spans(Path(tree) / test) if tree else None
+        if spans is not None and test not in whole:  # only the selected nodes of it ran
+            spans = tuple(span for span in spans if span[0] in picked[test])
+        verdicts = [_file_skip_verdict(row, test, spans, files == {test}) for row in rows]
+        if all(verdict == _SKIPPED for verdict, _nodes, _reasons in verdicts):
+            unexecuted.append({
+                "test": test,
+                "nodes": sorted({f"{test}::{n}" for _v, found, _r in verdicts for n in found}),
+                "reasons": sorted({r for _v, _n, found in verdicts for r in found})[
+                    :MAX_REPORTED_FAILURES
+                ],
+            })
+        elif not any(verdict == _RAN for verdict, _nodes, _reasons in verdicts):
+            unknown.append(test)
+    if unexecuted:
+        evidence["unexecuted"] = unexecuted
+    if unknown:
+        evidence["unexecuted_unknown"] = unknown
+    if unexecuted or unknown:
+        held = {row["test"] for row in unexecuted} | set(unknown)
+        evidence["passed_neighbours"] = [
+            test for test in selection.tests if test.split("::", 1)[0] not in held
+        ]
+    return evidence
+
+
 def _attempt(
     run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
     workspace: Any,
@@ -1624,14 +1956,14 @@ def run_neighbour_tests(
     evidence["duration_seconds"] = round(max(0.0, clock() - started), 3)
     if rows and not error and not _red(rows):
         evidence["validation"] = rows
-        return evidence
+        return _with_unexecuted(evidence, selection, rows, tree)  # NF-2026-01130
     if rows and rerunnable and _env_skipped_only(rows):
         # NF-2026-02319: an env-skipped green row is evidence, not a refusal.
         evidence["validation"] = rows
         evidence["env_skipped"] = [
             dict(item) for row in rows for item in row.get("env_skipped_tests") or ()
         ]
-        return evidence
+        return _with_unexecuted(evidence, selection, rows, tree)
     nodes = _rerun_nodes(selection, rows, rerunnable and _red(rows))
     if not nodes:
         raise _refusal(selection.tests, rows, error, tree=tree)
@@ -1649,7 +1981,7 @@ def run_neighbour_tests(
     evidence["validation"] = rows
     if not rerun_error and rerun_rows and not _red(rerun_rows):
         evidence["neighbour_flaky_rerun"] = rerun
-        return evidence
+        return _with_unexecuted(evidence, selection, rows, tree)
     still_red = _rerun_nodes(selection, rerun_rows, rerun_verdict and _red(rerun_rows))
     base_red, refused = _base_red(
         still_red, card, run=run, workspace=workspace, route_metadata=route_metadata,
