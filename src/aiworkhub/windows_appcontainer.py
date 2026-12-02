@@ -1717,6 +1717,54 @@ def appcontainer_child_environment(
     return merged
 
 
+_USER_PROFILE_ENV = "USERPROFILE"
+
+
+def appcontainer_profile_environment(
+    environment: Mapping[str, str] | None,
+    *,
+    profile: str | None = None,
+) -> Mapping[str, str] | None:
+    """Return ``environment`` with ``USERPROFILE`` set to the token's real profile.
+
+    NF-2026-01128: Windows PowerShell 5.1 inside an AppContainer starts in
+    ConstrainedLanguage when the child's ``USERPROFILE`` names a non-profile
+    directory (the sanitized host validation stage and worker validation
+    environments), so every ``[Type]::new(...)`` fails with
+    MethodInvocationNotSupportedInConstrainedLanguage.  A bisect of the stage
+    environment showed USERPROFILE alone decides it; LOCALAPPDATA, APPDATA,
+    HOME, TEMP, PSMODULEPATH and SYSTEMDRIVE do not.  The value comes from
+    the process token (:func:`_token_profile_directory`), never from the
+    caller's environment, and every other key -- HOME, LOCALAPPDATA, APPDATA,
+    TEMP included -- is kept exactly.  Every USERPROFILE spelling is replaced
+    so the block never carries two case-variants.
+
+    Naming the real profile adds no read authority: the AppContainer token
+    reaches only what its ACLs grant, and grants were derived before this
+    runs.  ``None``, a non-Windows host, and an unresolvable profile return
+    the input unchanged (the child then runs exactly as before this fix).
+    """
+    if environment is None or os.name != "nt":
+        return environment
+    if profile is None:
+        try:
+            profile = _token_profile_directory()
+        except (OSError, AttributeError, ValueError):
+            profile = ""
+    if not profile:
+        return environment
+    keys = [key for key in environment if key.upper() == _USER_PROFILE_ENV]
+    if keys == [_USER_PROFILE_ENV] and environment[_USER_PROFILE_ENV] == profile:
+        return environment
+    merged = {
+        key: value
+        for key, value in environment.items()
+        if key.upper() != _USER_PROFILE_ENV
+    }
+    merged[_USER_PROFILE_ENV] = profile
+    return merged
+
+
 def _path_entry_is_git_bash(entry: str) -> bool:
     parts = [part for part in entry.replace("/", "\\").lower().split("\\") if part]
     if len(parts) >= 2 and parts[-2] == "git" and parts[-1] in {"bin", "cmd"}:
@@ -2257,6 +2305,12 @@ def _launch_prepared_appcontainer(
         # PowerShell forced; the validation lane passes agent_shell=False to
         # keep the PATH/COMSPEC it was given, since it must still find git.exe.
         child_environment = appcontainer_shell_environment(child_environment)
+    else:
+        # NF-2026-01128: the validation lane's PowerShell needs the real
+        # profile in USERPROFILE or it runs ConstrainedLanguage.  The agent
+        # lane keeps the request HOME the supervisor isolated USERPROFILE to:
+        # the provider CLI resolves its home (config, credentials) from it.
+        child_environment = appcontainer_profile_environment(child_environment)
     if child_environment is not request.environment:
         request = replace(request, environment=child_environment)
 
