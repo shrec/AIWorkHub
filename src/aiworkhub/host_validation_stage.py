@@ -68,6 +68,10 @@ HOST_FIELDS = ("host_commands", "host_sweep")
 MAX_HOST_COMMANDS = 16
 MAX_ARGV_TOKENS = 64
 MAX_TOKEN_CHARS = 4096
+# NF-2026-01123: whole-token shell operators refused in host_commands (exact equality only).
+SHELL_OPERATOR_TOKENS = frozenset(
+    {"|", "||", "&", "&&", ";", ">", ">>", "<", "2>", "2>&1", "&>"}
+)
 MAX_SWEEP_TESTS = 512
 MAX_TEST_ID_CHARS = 1024
 HEADROOM_FRACTION = 0.25
@@ -194,6 +198,16 @@ def _commands(raw: object) -> tuple[tuple[str, ...], ...]:
             )
         ):
             raise HostStageError(f"host_command_invalid:{index}:argv")
+        # NF-2026-01123: argv runs shell-free, so a whole-token shell operator
+        # would reach the process as a literal argument; refuse it at create.
+        operator = next((token for token in argv if token in SHELL_OPERATOR_TOKENS), None)
+        if operator is not None:
+            message = (
+                f"host_command_invalid:{index}:shell_operator:{operator}; host_commands are "
+                "argv lists run without a shell -- put the pipeline in a tracked script "
+                "and call that script"
+            )
+            raise HostStageError(message[:200])
         try:
             parsed = worker_workspace.validation_argv(shlex.join(argv))
         except worker_workspace.WorkspaceError as exc:
