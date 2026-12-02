@@ -231,6 +231,25 @@ def test_successor_contract_equals_the_extracted_create_payload(repo):
 
     (call,) = core._created_for_test
     assert call == {"task_id": "NF1837_PAYLOAD-c1", **core._create_payload_from_card(old)}
+    assert call["host_commands"] is None and call["host_sweep"] is None
+
+
+def test_successor_keeps_the_host_stage(repo):
+    # NF-2026-01118: a -c1 successor must not lose its host validation stage.
+    host_commands = [["python", "-m", "pytest", "-q", "tests/test_host_gpu.py"]]
+    host_sweep = {"tests": ["tests/test_host_gpu.py"], "processes": 2}
+    _capped(repo, "NF1837_HOST")
+    _rewrite_card(repo, "NF1837_HOST", host_commands=host_commands, host_sweep=host_sweep)
+
+    result = core.continue_capped_task("NF1837_HOST", reason="decompose by module")
+
+    assert result["ok"] is True
+    (call,) = core._created_for_test
+    assert call["host_commands"] == host_commands
+    assert call["host_sweep"] == host_sweep
+    successor = _card(repo, "NF1837_HOST-c1")
+    assert successor["host_commands"] == host_commands
+    assert successor["host_sweep"] == host_sweep
 
 
 def test_successor_id_takes_the_next_free_suffix_or_the_explicit_by(repo):
