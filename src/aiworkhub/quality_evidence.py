@@ -910,6 +910,54 @@ DECLARED_REPORT_FORMATS = frozenset(
     }
 )
 DESTRUCTIVE_SOURCE_SUFFIXES = frozenset({".py", ".js", ".jsx", ".ts", ".tsx", ".sh", ".bash"})
+# NF-2026-01125: an extensionless script is measured like the language its
+# shebang names. Only the first line of the baseline file is read, bounded.
+DESTRUCTIVE_SHEBANG_MAX_BYTES = 256
+_SHEBANG_INTERPRETER_SUFFIXES = {
+    "python": ".py",
+    "bash": ".sh",
+    "sh": ".sh",
+    "zsh": ".sh",
+    "dash": ".sh",
+    "node": ".js",
+    "ruby": ".rb",
+    "perl": ".pl",
+}
+_SHEBANG_VERSION_RE = re.compile(r"[0-9][0-9.]*$")
+
+
+def destructive_shebang_suffix(path: Path | str) -> str:
+    """Map an extensionless script's shebang interpreter to a source suffix.
+
+    Handles ``#!/usr/bin/env X`` (options such as ``-S`` and ``NAME=value``
+    assignments are skipped) and ``#!/path/to/X``; a trailing version is
+    stripped (``python3.12`` -> ``python``). Returns ``""`` when the file is
+    unreadable, has no shebang, or names an unknown interpreter.
+    """
+    try:
+        with Path(path).open("rb") as handle:
+            head = handle.read(DESTRUCTIVE_SHEBANG_MAX_BYTES)
+    except OSError:
+        return ""
+    if not head.startswith(b"#!"):
+        return ""
+    line = head[2:].split(b"\n", 1)[0].decode("utf-8", errors="replace")
+    tokens = line.split()
+    if not tokens:
+        return ""
+    interpreter = tokens[0].rsplit("/", 1)[-1]
+    if interpreter == "env":
+        operands = [
+            token for token in tokens[1:]
+            if not token.startswith("-") and "=" not in token
+        ]
+        if not operands:
+            return ""
+        interpreter = operands[0].rsplit("/", 1)[-1]
+    interpreter = _SHEBANG_VERSION_RE.sub("", interpreter)
+    return _SHEBANG_INTERPRETER_SUFFIXES.get(interpreter, "")
+
+
 DESTRUCTIVE_MIN_BASELINE_LINES = 200
 DESTRUCTIVE_MIN_REMOVED_LINES = 100
 DESTRUCTIVE_MAX_RETAINED_RATIO = 0.50
@@ -4766,7 +4814,11 @@ def run_destructive_diff_checks(
     )
     checks: list[EvidenceCheck] = []
     for relative in changed[:MAX_AFFECTED_PATHS]:
-        if Path(relative).suffix.lower() not in DESTRUCTIVE_SOURCE_SUFFIXES:
+        # NF-2026-01125: an extensionless baseline maps through its shebang.
+        suffix = Path(relative).suffix.lower() or destructive_shebang_suffix(
+            baseline / relative
+        )
+        if suffix not in DESTRUCTIVE_SOURCE_SUFFIXES:
             continue
         before_path = baseline / relative
         after_path = candidate / relative
@@ -4790,7 +4842,7 @@ def run_destructive_diff_checks(
         }
         before_symbols: set[str] = set()
         after_symbols: set[str] = set()
-        if Path(relative).suffix.lower() == ".py":
+        if suffix == ".py":
             before_symbols = _public_python_symbols(before)
             after_symbols = _public_python_symbols(after)
             if len(before_symbols) >= DESTRUCTIVE_MIN_PUBLIC_SYMBOLS:
