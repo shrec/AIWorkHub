@@ -950,12 +950,14 @@ _PACKET_NON_BLOCKING_CITATION = ("moved", "ok")
 # broken citation) are never removed here.
 # Reviewer observations and findings are never dropped: only their prose
 # shrinks, so no finding id or dispose id is ever lost.
+# NF-2026-01101: diff.changed_paths is never dropped either. Each path is
+# already capped at 300 chars, and a packet that says changed_path_count N
+# with changed_paths [] hides the one fact a reviewer cannot re-derive.
 _PACKET_DROP_ORDER = (
     "finding_diff_context",
     "gate_rows_non_blocking",
     "validation_output_tails",
     "gate_checks_passed",
-    "changed_paths",
     "validation",
     "gate_checks",
     "reviewer_observations_prose",
@@ -970,6 +972,7 @@ _PACKET_IRREDUCIBLE_SECTIONS = (
     "decision",
     "gates.destructive_diff_checks",
     "gates.citation_drift",
+    "diff.changed_paths",
 )
 
 
@@ -1303,11 +1306,6 @@ def _packet_drop(packet: dict[str, Any], section: str) -> bool:
         return len(kept) != len(rows)
     if section == "reviewer_observations_prose":
         return _packet_shorten_prose(packet.get("review", {}).get("observations"))
-    if section == "changed_paths":
-        diff = packet.get("diff", {})
-        had = bool(diff.get("changed_paths"))
-        diff["changed_paths"] = []
-        return had
     if section == "validation":
         gates = packet.get("gates", {})
         had = bool(gates.get("validation"))

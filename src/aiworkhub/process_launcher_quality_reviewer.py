@@ -46,6 +46,7 @@ QUALITY_REVIEW_PRIOR_FINDINGS_SEAM_NAMES: tuple[str, ...] = (
 
 PREPARED_QUALITY_REVIEW_SEAM_NAMES: tuple[str, ...] = (
     "_QualityReviewPrepFlight",
+    "quality_reviewer",
     "threading",
     "time",
 )
@@ -299,6 +300,7 @@ def prepared_quality_review(
     from . import process_launcher as _pl
 
     _QualityReviewPrepFlight = _pl._QualityReviewPrepFlight
+    quality_reviewer = _pl.quality_reviewer
     threading = _pl.threading
     time = _pl.time
 
@@ -355,6 +357,16 @@ def prepared_quality_review(
                 "ok": False,
                 "error": f"quality_review_target_invalid:{exc}",
             }
+        if result.get("ok"):
+            # NF-2026-01101: never cache, hand out or launch on a packet that
+            # names no changed path while the sealed hashes name some.
+            built = result.get("prepared")
+            built = built if isinstance(built, dict) else {}
+            refusal = quality_reviewer.reviewer_packet_changed_paths_refusal(
+                built.get("changed_hashes"), built.get("packet")
+            )
+            if refusal is not None:
+                result = {"ok": False, "error": refusal}
         with self._QUALITY_REVIEW_PREP_CAPACITY:
             if result.get("ok"):
                 cache = self.__dict__.setdefault("_quality_review_prepared", {})

@@ -891,6 +891,33 @@ def build_review_packet(
     return {**body, "packet_sha256": _canonical_digest(body)}
 
 
+# NF-2026-01101: the one refusal code for a reviewer packet that names no
+# changed path while the target's sealed changed_path_hashes are non-empty.
+REVIEWER_PACKET_CHANGED_PATHS_EMPTY = "reviewer_packet_changed_paths_empty"
+
+
+def reviewer_packet_changed_paths_refusal(
+    sealed_changed_path_hashes: object, packet: object
+) -> str | None:
+    """Return the refusal code when a reviewer would be launched blind.
+
+    ``build_review_packet`` builds one ``candidate.changed_paths`` row per
+    sealed hash and ``build_lens_packet`` passes those rows through, so the
+    state is not reachable from the current builders; this is the single
+    fail-closed check that keeps it that way. A packet that cannot be read as
+    a mapping with a non-empty ``candidate.changed_paths`` list is refused
+    whenever the sealed hashes are non-empty. ``None`` means launch may go on.
+    """
+
+    if not isinstance(sealed_changed_path_hashes, Mapping) or not sealed_changed_path_hashes:
+        return None
+    candidate = packet.get("candidate") if isinstance(packet, Mapping) else None
+    rows = candidate.get("changed_paths") if isinstance(candidate, Mapping) else None
+    if isinstance(rows, list) and rows:
+        return None
+    return REVIEWER_PACKET_CHANGED_PATHS_EMPTY
+
+
 def _output_tail(value: object) -> str:
     """Bound one validation output tail to what the finalizer retains."""
 
@@ -4683,7 +4710,9 @@ __all__ = [
     "normalize_packet_findings",
     "packet_candidate_path_hashes",
     "plan_supplemental_inspection",
+    "REVIEWER_PACKET_CHANGED_PATHS_EMPTY",
     "resolve_replay_lens_packet",
+    "reviewer_packet_changed_paths_refusal",
     "rework_delta_hunks",
     "verify_review_packet_candidate",
     "verify_reviewer_receipt",
