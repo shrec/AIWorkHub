@@ -9463,29 +9463,18 @@ class ProcessManager:
         workspace: WorkerWorkspace,
         provider_launch_failure: Mapping[str, Any],
     ) -> dict[str, Any] | None:
-        if str(metadata.get("adapter_id") or "") != "claude_cli":
+        # NF-2026-01113: every declining exit names its reason, never a silent None.
+        classified, skipped = claude_auth.retry_preconditions(metadata, provider_launch_failure)
+        if not skipped:
+            host_auth = claude_auth.refresh_subscription_session_for_retry()
+            if host_auth.get("launchable") is not True:
+                skipped = claude_auth.host_not_launchable_skip_reason(host_auth)
+        if skipped or classified is None:
+            reason = skipped or claude_auth.RETRY_SKIP_NOT_AUTH
+            claude_auth.record_retry_skip(metadata_path, metadata, reason, write_json_0600)
             return None
-        if int(metadata.get("claude_auth_retry_count") or 0) >= 1:
-            return None
-        classified = claude_auth.classify_runtime_auth_failure(
-            http_status=provider_launch_failure.get("http_status"),
-            error_code=provider_launch_failure.get("error_code"),
-            session_id=provider_launch_failure.get("session_id"),
-        )
-        if classified is None:
-            return None
-        worker_argv = metadata.get("worker_argv")
-        if not isinstance(worker_argv, list) or not all(
-            isinstance(value, str) and value for value in worker_argv
-        ):
-            return None
-        worker_cwd = str(metadata.get("worker_cwd") or "").strip()
-        if not worker_cwd:
-            return None
-
-        host_auth = claude_auth.refresh_subscription_session_for_retry()
-        if host_auth.get("launchable") is not True:
-            return None
+        worker_argv = list(metadata["worker_argv"])
+        worker_cwd = str(metadata["worker_cwd"]).strip()
         projection = _worker_workspace.refresh_claude_credential_projection(
             workspace.home
         )
@@ -10555,7 +10544,6 @@ class ProcessManager:
                         provider_output_path, str(metadata.get("model") or "")
                     )
                 if provider_launch_failure is not None:
-                    http_status = int(provider_launch_failure["http_status"])
                     retry_event = self._retry_claude_auth_refresh(
                         request_id=request_id,
                         metadata_path=metadata_path,
@@ -10583,9 +10571,7 @@ class ProcessManager:
                     if (
                         str(metadata.get("adapter_id") or "") == "claude_cli"
                         and claude_auth.record_runtime_auth_failure(
-                            http_status=http_status,
-                            error_code=provider_launch_failure.get("error_code"),
-                            session_id=provider_launch_failure.get("session_id"),
+                            **claude_auth.runtime_auth_failure_inputs(provider_launch_failure)
                         )
                     ):
                         error = claude_auth.RUNTIME_AUTH_FAILURE_REASON
@@ -11650,6 +11636,8 @@ class ProcessManager:
                     if supervisor_state == "spawn_failed"
                     else {}
                 ),
+                # NF-2026-01113: why the automatic auth refresh did not run.
+                **claude_auth.retry_skip_stamp(metadata),
                 "usage": usage,
                 "usage_recorded": usage_recorded,
                 "usage_error": usage_error,

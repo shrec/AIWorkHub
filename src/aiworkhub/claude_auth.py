@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,122 @@ def classify_runtime_auth_failure(
         "http_status": status,
         "session_id_sha256": session_hash,
     }
+
+
+def runtime_auth_failure_inputs(failure: Mapping[str, Any]) -> dict[str, object]:
+    """The ONE projection of a provider launch failure onto the auth predicate.
+
+    NF-2026-01113: the finalizer labels a terminal
+    ``RUNTIME_AUTH_FAILURE_REASON`` only when ``record_runtime_auth_failure``
+    accepts these inputs, and the automatic refresh retry classifies with
+    ``classify_runtime_auth_failure`` on these same inputs.  Both functions run
+    ``_classify_runtime_auth_failure``, so every shape that can be labelled
+    ``claude_subscription_session_refresh_required`` is a shape the retry
+    recognises -- one predicate, fed one projection, never two lists.
+    """
+
+    return {
+        "http_status": failure.get("http_status"),
+        "error_code": failure.get("error_code"),
+        "session_id": failure.get("session_id"),
+    }
+
+
+# NF-2026-01113: the closed vocabulary of reasons the one automatic Claude
+# subscription-session refresh declines to run.  Each is recorded as
+# ``claude_auth_retry_skipped=<reason>`` on the request metadata and the
+# terminal event, so a card that still needs a manual retry says why.
+RETRY_SKIPPED_KEY = "claude_auth_retry_skipped"
+RETRY_SKIP_PERSIST_ERROR_KEY = "claude_auth_retry_skip_persist_error"
+RETRY_SKIP_ADAPTER = "adapter_not_claude_cli"
+RETRY_SKIP_BUDGET = "retry_budget_exhausted"
+RETRY_SKIP_NOT_AUTH = "not_subscription_session_failure"
+RETRY_SKIP_ARGV = "worker_argv_missing"
+RETRY_SKIP_CWD = "worker_cwd_missing"
+RETRY_SKIP_HOST_AUTH = "host_auth_not_launchable"
+_RETRY_SKIP_DETAIL_MAX = 80
+
+
+def host_not_launchable_skip_reason(host_auth: Mapping[str, Any]) -> str:
+    """``host_auth_not_launchable:<cause>`` with a bounded machine-token cause.
+
+    The cause is the refresh probe's own blocker/status token (for example
+    ``claude_auth_status_transient:TimeoutExpired``); anything that is not a
+    bounded ``[A-Za-z0-9_:]`` token is never copied and reads ``unknown``.
+    """
+
+    detail = str(
+        host_auth.get("blocker_reason")
+        or ("transient" if host_auth.get("transient") is True else "")
+        or host_auth.get("status")
+        or ""
+    ).strip()
+    if (
+        not detail
+        or len(detail) > _RETRY_SKIP_DETAIL_MAX
+        or any(not (char.isascii() and (char.isalnum() or char in "_:")) for char in detail)
+    ):
+        detail = "unknown"
+    return f"{RETRY_SKIP_HOST_AUTH}:{detail}"
+
+
+def retry_preconditions(
+    metadata: Mapping[str, Any], failure: Mapping[str, Any]
+) -> tuple[dict[str, Any] | None, str]:
+    """``(classified, "")`` when the one automatic refresh may run, else ``(None, reason)``.
+
+    The budget is ONE automatic refresh per request, never a loop.  The failure
+    is classified through ``runtime_auth_failure_inputs`` -- the same projection
+    the finalizer labels with -- so a labelled terminal is never ``not_auth``.
+    """
+
+    if str(metadata.get("adapter_id") or "") != "claude_cli":
+        return None, RETRY_SKIP_ADAPTER
+    if int(metadata.get("claude_auth_retry_count") or 0) >= 1:
+        return None, RETRY_SKIP_BUDGET
+    classified = classify_runtime_auth_failure(**runtime_auth_failure_inputs(failure))
+    if classified is None:
+        return None, RETRY_SKIP_NOT_AUTH
+    argv = metadata.get("worker_argv")
+    if not isinstance(argv, list) or not all(isinstance(v, str) and v for v in argv):
+        return None, RETRY_SKIP_ARGV
+    if not str(metadata.get("worker_cwd") or "").strip():
+        return None, RETRY_SKIP_CWD
+    return classified, ""
+
+
+def record_retry_skip(
+    metadata_path: Path,
+    metadata: dict[str, Any],
+    reason: str,
+    write_json: Any,
+) -> None:
+    """Name why the automatic auth refresh did not run, on disk and in memory.
+
+    The in-memory ``metadata`` is the finalizer's own dict, so the terminal
+    event it builds carries the same reason (``retry_skip_stamp``).  The caller
+    passes its own owner-only JSON writer; a write that fails is named beside
+    the reason, never swallowed.
+    """
+
+    metadata[RETRY_SKIPPED_KEY] = reason
+    try:
+        write_json(metadata_path, metadata)
+    except OSError as exc:
+        metadata[RETRY_SKIP_PERSIST_ERROR_KEY] = type(exc).__name__
+
+
+def retry_skip_stamp(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The terminal-event fields naming a declined auth refresh, else nothing."""
+
+    reason = metadata.get(RETRY_SKIPPED_KEY)
+    if not isinstance(reason, str) or not reason:
+        return {}
+    stamp: dict[str, Any] = {RETRY_SKIPPED_KEY: reason}
+    persist_error = metadata.get(RETRY_SKIP_PERSIST_ERROR_KEY)
+    if isinstance(persist_error, str) and persist_error:
+        stamp[RETRY_SKIP_PERSIST_ERROR_KEY] = persist_error
+    return stamp
 
 
 def _clear_persisted_runtime_failure(path: str) -> None:
