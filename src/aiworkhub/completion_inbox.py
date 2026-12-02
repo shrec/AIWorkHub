@@ -1334,6 +1334,88 @@ _DECISION_REJECT_TOOL = "aiworkhub_task_reject_review"
 _DECISION_FINDING_BLOCKER_KIND = "refinement_required"
 _DECISION_HIGH_RISK_APPROVAL_KIND = "explicit_human_approval_missing"
 _DECISION_HIGH_TIER = "high"
+# NF-2026-01111: the reject that reaches REJECT_DEPTH_CAP is the last one
+# before the card is continued as a new capped successor.
+_REJECT_DEPTH_UNAVAILABLE_CHARS = 80
+
+
+def continue_capped_next_action(task_id: str) -> str:
+    """The exact supersede call that continues a reject-depth-capped card.
+
+    The single owner of that call's text: the packet's reject warning and
+    ``aiworkhub_task_reject_review``'s ``next_action`` replies both use it.
+    """
+    return f"aiworkhub_task_supersede(task_id={task_id}, continue_capped=true)"
+
+
+def reject_depth_fields(card: dict[str, Any]) -> dict[str, Any]:
+    """``{reject_count, reject_cap}`` for ``card``, from ``review_state_fields``.
+
+    The count ``aiworkhub_task_show`` reports (NF-2026-02241). The packet reads
+    it once where it is built, so :func:`_packet_decision` stays read-only; the
+    reject reply reads it from the post-reject card. A count that cannot be
+    derived is ``None`` plus ``reject_count_unavailable`` -- never a guessed 0.
+    """
+    try:
+        repo: Any = core.repo_root()
+    except Exception:  # noqa: BLE001 -- reported as unavailable, never as zero
+        repo = None
+    try:
+        from aiworkhub import manager_card_amend
+
+        fields = manager_card_amend.review_state_fields(card, repo=repo, manager=None)
+    except Exception as exc:  # noqa: BLE001 -- advisory data must not break the packet
+        return {
+            "reject_count": None,
+            "reject_cap": None,
+            "reject_count_unavailable": type(exc).__name__[:_REJECT_DEPTH_UNAVAILABLE_CHARS],
+        }
+    count = fields.get("reject_count")
+    cap = fields.get("reject_cap")
+    depth: dict[str, Any] = {
+        "reject_count": count if task_store.is_bool_safe_int(count) else None,
+        "reject_cap": cap if task_store.is_bool_safe_int(cap) else None,
+    }
+    if depth["reject_count"] is None:
+        depth["reject_count_unavailable"] = _packet_text(
+            fields.get("reject_count_unavailable") or "reject_count_not_derived",
+            _REJECT_DEPTH_UNAVAILABLE_CHARS,
+        )
+    return depth
+
+
+def _decision_reject_depth(packet: dict[str, Any], task_id: str) -> dict[str, Any]:
+    """``reject_call.reject_depth``: is this reject the last before continuation?
+
+    Built only from the packet's ``reject_depth`` section. An unknown count or
+    cap yields ``last_before_continuation: None`` with the cause, never False.
+    """
+    section = packet.get("reject_depth")
+    section = section if isinstance(section, dict) else {}
+    count = section.get("reject_count")
+    cap = section.get("reject_cap")
+    count = count if task_store.is_bool_safe_int(count) else None
+    cap = cap if task_store.is_bool_safe_int(cap) else None
+    last = count + 1 >= cap if count is not None and cap is not None else None
+    depth: dict[str, Any] = {
+        "reject_count": count,
+        "reject_cap": cap,
+        "last_before_continuation": last,
+        "note": (
+            f"this reject reaches the reject depth cap ({cap}): with relaunch=true "
+            f"it continues the card as a new successor via "
+            f"{continue_capped_next_action(task_id)}"
+            if last
+            else ""
+        ),
+    }
+    if last is None:
+        depth["reject_count_unavailable"] = _packet_text(
+            section.get("reject_count_unavailable")
+            or ("reject_cap_unavailable" if count is not None else "reject_depth_not_in_packet"),
+            _REJECT_DEPTH_UNAVAILABLE_CHARS,
+        )
+    return depth
 
 
 def _packet_decision(packet: dict[str, Any], preview: dict[str, Any]) -> dict[str, Any]:
@@ -1461,6 +1543,9 @@ def _packet_decision(packet: dict[str, Any], preview: dict[str, Any]) -> dict[st
                 "predecessor_request_id": request_id,
                 "reason": "",
             },
+            # NF-2026-01111: beside ``arguments``, never inside it -- those
+            # keys are checked against the reject tool's own signature.
+            "reject_depth": _decision_reject_depth(packet, task_id),
         },
         "already_disposed_finding_count": disposed_count,
         # Blockers no finding disposition answers; an unevaluated preview is
@@ -1837,6 +1922,9 @@ def _review_packet_sections(
             },
         }
     )
+    # NF-2026-01111: read here, with the card in hand, so review_packet and
+    # review_digest both hand _packet_decision a packet that already holds it.
+    packet["reject_depth"] = reject_depth_fields(card)
     if readiness_pending:
         # The blocker vocabulary is the accept fold's (``accept_preview``),
         # copied before truncation so a dropped section cannot erase it. An

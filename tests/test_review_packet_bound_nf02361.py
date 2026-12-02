@@ -31,7 +31,9 @@ _STUB_CI = {"state": "unavailable", "reason": "stubbed", "warnings": []}
 # sha256 of the small fixture's packet as this module encodes it with the
 # NF-2026-02396 finding_diff_context section (worktree_absent), core.repo_root pinned.
 # The earlier pin was computed on the pre-section packet and did not reproduce here.
-SMALL_PACKET_SHA256 = "65c7478e6c4bdff3ac162f28f7f744e33535c6d8c283bc9715dc7decafc6bab2"
+# NF-2026-01111 added the reject_depth section (reject_count unavailable under
+# the pinned root) and decision.reject_call.reject_depth, so the pin moved.
+SMALL_PACKET_SHA256 = "3c6554ed1487207d1a1ef916fb945d0c6d8f4c119097b8a5300314c36d325c98"
 
 
 def _card() -> dict:

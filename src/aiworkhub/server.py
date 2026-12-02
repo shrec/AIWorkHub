@@ -5461,6 +5461,9 @@ def aiworkhub_task_reject_review(
     successor_task_id, delta_digest} plus the successor's launch reply (``ok``
     true only when it launched).  A refused continuation reports ``ok`` false,
     the refusal under ``error`` and ``next_action`` naming that supersede call.
+    Without ``relaunch`` a ``to=pending`` reject that leaves the counted
+    rejects at the cap (NF-2026-01111) adds ``continuation_next``
+    {reject_count, reject_cap, next_action} naming that same supersede call.
 
     Args:
         task_id: Id of the reviewed task card to reject.
@@ -5574,7 +5577,39 @@ def aiworkhub_task_reject_review(
             receipt["relaunch"] = _relaunch_after_reject(
                 task_id, adapter_id=relaunch_adapter_id
             )
+        elif to == "pending" and card is not None:
+            # NF-2026-01111: without relaunch a reject that reached the cap
+            # names the continuation instead of leaving it to the next launch.
+            continuation_next = _continuation_next_after_reject(task_id, card)
+            if continuation_next is not None:
+                receipt["continuation_next"] = continuation_next
     return receipt
+
+
+def _continuation_next_after_reject(
+    task_id: str, card: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """NF-2026-01111: ``{reject_count, reject_cap, next_action}`` once the cap is reached.
+
+    The count is the review packet's (``completion_inbox.reject_depth_fields``,
+    the one ``aiworkhub_task_show`` reports) read from the post-reject card; an
+    unknown count or one below the cap yields ``None``. Never raises: the
+    committed reject must be reported.
+    """
+
+    try:
+        depth = completion_inbox.reject_depth_fields(dict(card))
+    except Exception:  # noqa: BLE001 -- the committed reject must still be reported
+        return None
+    count = depth.get("reject_count")
+    cap = depth.get("reject_cap")
+    if count is None or cap is None or count < cap:
+        return None
+    return {
+        "reject_count": count,
+        "reject_cap": cap,
+        "next_action": completion_inbox.continue_capped_next_action(task_id),
+    }
 
 
 def _relaunch_launch_reply(task_id: str, adapter_id: str | None) -> dict[str, Any]:
@@ -5614,7 +5649,7 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
     the exact follow-up call; nothing here raises or undoes the reject.
     """
 
-    next_action = f"aiworkhub_task_supersede(task_id={task_id}, continue_capped=true)"
+    next_action = completion_inbox.continue_capped_next_action(task_id)
     try:
         outcome = core.continue_capped_task(task_id=task_id, reason="", by="")
     except ValueError as exc:
