@@ -161,22 +161,77 @@ def test_build_proposal_rejects_unverified_child_evidence(tmp_path):
         )
 
 
-def test_build_proposal_rejects_write_collision(tmp_path):
+def test_build_proposal_reports_write_overlap_as_advisory_merge_risk(tmp_path):
+    """NF-2026-01126: two children sharing a write path no longer raise; the
+    proposal carries one advisory merge_risks entry naming both children and
+    the shared path, and that entry is covered by the proposal digest."""
     children = _children()
     children[1]["allowed_writes"] = ["src/a.py"]
     children[1]["required_outputs"] = ["src/a.py"]
 
-    with pytest.raises(
-        task_decomposition.TaskDecompositionError,
-        match="child_write_scope_collision",
-    ):
-        task_decomposition.build_proposal(
-            tmp_path,
-            parent_task_id="parent",
-            objective="Split one verified change.",
-            source_graph_receipt=_receipt(tmp_path),
-            children=children,
+    proposal = task_decomposition.build_proposal(
+        tmp_path,
+        parent_task_id="parent",
+        objective="Split one verified change.",
+        source_graph_receipt=_receipt(tmp_path),
+        children=children,
+    )
+
+    assert proposal["ok"] is True
+    assert proposal["merge_risks"] == [
+        {"task_ids": ["child-a", "child-b"], "paths": ["src/a.py"], "advisory": True}
+    ]
+    canonical = {
+        key: proposal[key]
+        for key in (
+            "schema_id", "approval_boundary", "parent_task_id", "objective",
+            "source_graph", "children", "layers", "merge_risks",
         )
+    }
+    digest = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    assert proposal["proposal_digest"] == digest
+
+
+def test_build_proposal_merge_risks_are_input_order_independent(tmp_path):
+    children = _children()
+    children[1]["allowed_writes"] = ["src/a.py", "src/b.py"]
+    children[1]["depends_on"] = []
+
+    forward = task_decomposition.build_proposal(
+        tmp_path,
+        parent_task_id="parent",
+        objective="Split one verified change.",
+        source_graph_receipt=_receipt(tmp_path),
+        children=children,
+    )
+    reverse = task_decomposition.build_proposal(
+        tmp_path,
+        parent_task_id="parent",
+        objective="Split one verified change.",
+        source_graph_receipt=_receipt(tmp_path),
+        children=list(reversed(children)),
+    )
+
+    assert forward["merge_risks"] == reverse["merge_risks"] == [
+        {"task_ids": ["child-a", "child-b"], "paths": ["src/a.py"], "advisory": True}
+    ]
+    assert forward["proposal_digest"] == reverse["proposal_digest"]
+    # Overlap is advisory: both children stay ready in the same layer.
+    assert forward["parallel_child_count"] == 2
+
+
+def test_build_proposal_without_overlap_has_empty_merge_risks(tmp_path):
+    proposal = task_decomposition.build_proposal(
+        tmp_path,
+        parent_task_id="parent",
+        objective="Split one verified change.",
+        source_graph_receipt=_receipt(tmp_path),
+        children=_children(),
+    )
+
+    assert proposal["merge_risks"] == []
 
 
 def test_build_proposal_rejects_cycle_and_external_dependency(tmp_path):

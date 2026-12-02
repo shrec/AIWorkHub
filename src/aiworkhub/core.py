@@ -2456,9 +2456,9 @@ def eligible_dryrun_candidates(
       * ``ready_ids is None`` (no Plan-DAG filtering requested) OR the card's
         task_id is in ``ready_ids`` -- i.e. every ``depends_on`` entry has
         reached the ``finished`` lifecycle state and its ``allowed_writes``
-        does not overlap a processing/review card's, per
-        ``task_plan.build_snapshot``. Cards with no ``depends_on`` and no
-        overlapping writes behave identically to before this filter existed.
+        does not overlap an in-place canonical writer's (no worktree), per
+        ``task_plan.build_snapshot``; worktree overlap is advisory (NF-2026-01126).
+        Cards with no ``depends_on`` and no such overlap are unaffected.
       * its transient-retry backoff has elapsed (R4/NF-2026-00646). A card
         returned to ``pending`` because the PROVIDER failed transiently is
         genuinely claimable, just not this instant; re-claiming it inside the
@@ -3237,7 +3237,7 @@ def _manager_contract() -> dict[str, Any]:
             },
             "parallelism": [
                 "Parallel launch is encouraged for independent ready cards.",
-                "Never parallelize unmet dependencies or overlapping allowed_writes.",
+                "Never parallelize unmet dependencies; worktree allowed_writes overlap is an advisory merge_risk gated by the accept-time three-way merge plus combined-tree revalidation (a hunk conflict reworks the later card); only an in-place canonical writer (no worktree) owns its writes exclusively.",
                 "Use preflight/workforce evidence and the plan/collision receipts; do not assume a model or route is available.",
             ],
             "callbacks_and_review": [
@@ -11267,7 +11267,7 @@ def collision_guard(print_json: bool = True) -> dict[str, Any]:
     lines: list[str] = []
     if result["collision_free"]:
         lines.append(
-            f"collision_free=true — no overlapping allowed_writes ({result['active_cards']} active cards)"
+            f"collision_free=true — no overlapping allowed_writes ({result['active_cards']} active cards); worktree overlap is advisory"
         )
     else:
         lines.append(

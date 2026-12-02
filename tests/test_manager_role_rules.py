@@ -35,8 +35,9 @@ ROLE_STATEMENTS = (
     "nothing accumulates",
     "Acceptance is decided by measurement",
     "does not ask the owner to approve a production accept",
-    "Launch in parallel only cards whose allowed_writes do not overlap",
-    "two cards that need the same file are sequential work, not parallel",
+    # NF-2026-01126: the worktree merge-risk rule replaced the sequential-work rule.
+    "Launch worktree cards in parallel even when allowed_writes overlap",
+    "overlap is an advisory merge_risk",
     "A card's allowed_writes must include the tests that assert the contract it changes",
     "the production call sites it must wire",
     "it is never a requirement that one vendor review another",
@@ -45,6 +46,17 @@ ROLE_STATEMENTS = (
     # NF-2026-02103: the auto-accept lane and the manager's remaining duty.
     "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane",
     "the manager reviews every candidate with findings or high risk and may revert an auto-accept",
+)
+
+
+# NF-2026-01126: every fragment of the worktree merge-risk launch rule.
+PARALLEL_LAUNCH_STATEMENTS = (
+    "Launch worktree cards in parallel even when allowed_writes overlap",
+    "overlap is an advisory merge_risk",
+    "the accept-time three-way merge plus combined-tree revalidation is the gate",
+    "a real hunk conflict fails closed into rework of the later card",
+    "only in-place canonical writers (no worktree) own their scope exclusively",
+    "unmet dependencies still serialize",
 )
 
 
@@ -212,11 +224,35 @@ def test_role_precedes_the_tool_protocol_in_the_canonical() -> None:
     assert canonical.index("Manager role:") < canonical.index("Order:")
 
 
-def test_parallel_launch_rule_is_present() -> None:
-    """Overlapping allowed_writes are sequential work, not a parallel launch."""
+def test_parallel_launch_rule_is_the_worktree_merge_risk_rule() -> None:
+    """NF-2026-01126: overlapping allowed_writes no longer serialize worktree
+    cards; overlap is an advisory merge_risk, the accept-time three-way merge
+    plus combined-tree revalidation is the gate, and only in-place canonical
+    writers keep exclusive scope. Unmet dependencies still serialize."""
     canonical = instr.render_canonical()
-    assert "Launch in parallel only cards whose allowed_writes do not overlap" in canonical
-    assert "two cards that need the same file are sequential work, not parallel" in canonical
+    for statement in PARALLEL_LAUNCH_STATEMENTS:
+        assert statement in canonical, statement
+    # The retired rule must be gone from the canonical and every projection.
+    for retired in (
+        "Launch in parallel only cards whose allowed_writes do not overlap",
+        "two cards that need the same file are sequential work",
+    ):
+        assert retired not in canonical, retired
+        for provider, text in instr.render_all().items():
+            assert retired not in text, (provider, retired)
+
+
+def test_parallel_launch_rule_in_every_checked_in_document_matches_the_renderer() -> None:
+    """The four checked-in copies carry the new rule line byte-identical to the
+    renderer, and none still carries the retired sequential-work rule."""
+    rule = next(
+        line for line in instr.render_canonical().splitlines()
+        if PARALLEL_LAUNCH_STATEMENTS[0] in line
+    )
+    for relative in _RENDERED_DOCUMENTS:
+        text = (_REPO_ROOT / relative).read_bytes().decode("utf-8")
+        assert text.splitlines().count(rule) == 1, relative
+        assert "two cards that need the same file are sequential work" not in text, relative
 
 
 def test_scope_rule_is_present() -> None:

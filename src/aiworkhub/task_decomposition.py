@@ -196,16 +196,28 @@ def build_proposal(
         except task_plan.TaskPlanError as exc:
             raise TaskDecompositionError(f"child_dag_invalid:{exc}") from exc
 
-    for index, left in enumerate(normalized):
-        for right in normalized[index + 1:]:
-            if any(
-                task_plan.paths_conflict(a, b)
+    # NF-2026-01126: every launched child runs in its own worktree and accept
+    # three-way merges and revalidates the combined tree (NF-2026-01381), so an
+    # overlapping write scope is an advisory merge risk for the manager, not a
+    # refusal; a real hunk conflict fails closed at accept. Pairs and paths are
+    # sorted so the proposal digest does not depend on input order.
+    merge_risks: list[dict[str, Any]] = []
+    ordered = sorted(normalized, key=lambda child: child["task_id"])
+    for index, left in enumerate(ordered):
+        for right in ordered[index + 1:]:
+            shared = sorted({
+                path
                 for a in left["allowed_writes"]
                 for b in right["allowed_writes"]
-            ):
-                raise TaskDecompositionError(
-                    f"child_write_scope_collision:{left['task_id']}:{right['task_id']}"
-                )
+                if task_plan.paths_conflict(a, b)
+                for path in (a, b)
+            })
+            if shared:
+                merge_risks.append({
+                    "task_ids": [left["task_id"], right["task_id"]],
+                    "paths": shared,
+                    "advisory": True,
+                })
 
     snapshot = task_plan.build_snapshot([
         {
@@ -231,6 +243,7 @@ def build_proposal(
         },
         "children": sorted(normalized, key=lambda child: child["task_id"]),
         "layers": snapshot["layers"],
+        "merge_risks": merge_risks,
     }
     digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")

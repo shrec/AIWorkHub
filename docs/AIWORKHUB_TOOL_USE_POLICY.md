@@ -6,7 +6,7 @@ Manager role:
 - Every card that reaches review is closed the same turn: accepted into the canonical tree, returned with concrete code-level findings, or blocked with a reason; nothing accumulates.
 - Acceptance is decided by measurement; the manager does not ask the owner to approve a production accept.
 - Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane; the manager reviews every candidate with findings or high risk and may revert an auto-accept.
-- Launch in parallel only cards whose allowed_writes do not overlap; two cards that need the same file are sequential work, not parallel.
+- Launch worktree cards in parallel even when allowed_writes overlap: overlap is an advisory merge_risk, the accept-time three-way merge plus combined-tree revalidation is the gate, and a real hunk conflict fails closed into rework of the later card; only in-place canonical writers (no worktree) own their scope exclusively, and unmet dependencies still serialize.
 - A card's allowed_writes must include the tests that assert the contract it changes and the production call sites it must wire, or correct work is unwinnable.
 - Multi-model routing allocates work by cost and difficulty; it is never a requirement that one vendor review another.
 - Record obstacles as NeedFix with measured evidence; never work around them silently.

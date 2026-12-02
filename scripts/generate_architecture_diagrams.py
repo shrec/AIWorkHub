@@ -303,7 +303,7 @@ def render_system_diagram(stamp: str) -> str:
             Row("Roadmap outcomes", "roadmap_store.py"),
             Row("Canonical card", "task_store.py · task_fsm.py — one id, real states"),
             Row("Dependency DAG", "task_plan.py · task_decomposition.py"),
-            Row("Collision guard", "overlapping allowed_writes is sequential work"),
+            Row("Collision guard", "overlap is an advisory merge risk; in-place writers exclusive"),
             Row("Template gate", "task_templates.py — required outputs must change"),
         ), index="1"),
         Panel("Context authorities", GREEN, "answer without re-reading the tree", (
@@ -318,7 +318,7 @@ def render_system_diagram(stamp: str) -> str:
             Row("Workforce catalog", "workforce_catalog.py — runners the account can use"),
             Row("Outcome ranking", "workforce_router.py — cost and fit, not vendor"),
             Row("Launch queue", "launch_queue_contract.py · launch_replay_guard.py"),
-            Row("Ready waves", "dependency_autolaunch.py — parallel only if disjoint"),
+            Row("Ready waves", "dependency_autolaunch.py — dependency-ready, overlap advisory"),
             Row("Claim then spawn", "process_launcher.py — pending → processing atomically"),
             Row("Liveness + finalize", "worker_supervisor.py · task_reconciler.py"),
         ), index="3"),
@@ -338,7 +338,7 @@ def render_system_diagram(stamp: str) -> str:
             Row("Manager decision", "accept_review → canonical tree, or reject_review"),
             Row("Learning owed", "learning_commit_store.py — every decision names one"),
         ), index="5"),
-    ], note="cards that overlap in allowed_writes are never launched in parallel")
+    ], note="worktree cards may overlap in allowed_writes; the accept-time three-way merge is the gate")
 
     _render_band(canvas, "DURABLE RUNTIME  ·  WHAT SURVIVES A CRASH", AMBER, [
         Panel("Callbacks", AMBER, "a wake-up, never an acceptance", (

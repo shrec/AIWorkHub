@@ -131,8 +131,17 @@ from . import runtime_adapters
 # CLAUDE.md 9505 -> 10049 (+544 each). Both caps are raised by exactly that
 # measured +544 (7760 -> 8304, 9560 -> 10104), so the headroom stays the 57 /
 # 55 bytes it was before this change.
-CANONICAL_MAX_BYTES = 8304
-PROJECTION_MAX_BYTES = 10104
+#
+# NF-2026-01126 (owner direction) replaces the "allowed_writes do not overlap;
+# sequential work" Manager-role line with the worktree merge-risk rule: overlap
+# is advisory, the accept-time three-way merge plus combined-tree revalidation
+# is the gate, in-place canonical writers stay exclusive. One line rewritten,
+# nothing absorbed. Measured before -> after: canonical 8247 -> 8475, AGENTS.md
+# 8345 -> 8573, copilot 8367 -> 8595, CLAUDE.md 10049 -> 10277 (+228 each).
+# Both caps are raised by exactly that measured +228 (8304 -> 8532, 10104 ->
+# 10332), so the headroom stays the 57 / 55 bytes it was before this change.
+CANONICAL_MAX_BYTES = 8532
+PROJECTION_MAX_BYTES = 10332
 START = "<!-- AIWORKHUB_TOOL_USE_POLICY_START -->"
 END = "<!-- AIWORKHUB_TOOL_USE_POLICY_END -->"
 # Annotated with the Literal it is built from (a forward reference, resolved
@@ -245,7 +254,10 @@ POLICY = ToolPolicy(
         "Acceptance is decided by measurement; the manager does not ask the owner to approve a production accept.",
         # NF-2026-02103: the auto-accept lane (src/aiworkhub/auto_accept_lane.py).
         "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane; the manager reviews every candidate with findings or high risk and may revert an auto-accept.",
-        "Launch in parallel only cards whose allowed_writes do not overlap; two cards that need the same file are sequential work, not parallel.",
+        # NF-2026-01126: every launched card runs in its own worktree and accept
+        # three-way merges plus revalidates the combined tree (NF-2026-01381), so
+        # overlap is an advisory merge risk, not a reason to serialize.
+        "Launch worktree cards in parallel even when allowed_writes overlap: overlap is an advisory merge_risk, the accept-time three-way merge plus combined-tree revalidation is the gate, and a real hunk conflict fails closed into rework of the later card; only in-place canonical writers (no worktree) own their scope exclusively, and unmet dependencies still serialize.",
         "A card's allowed_writes must include the tests that assert the contract it changes and the production call sites it must wire, or correct work is unwinnable.",
         "Multi-model routing allocates work by cost and difficulty; it is never a requirement that one vendor review another.",
         "Record obstacles as NeedFix with measured evidence; never work around them silently.",
