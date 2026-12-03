@@ -108,16 +108,19 @@ The cut:
   push            only with --push: main and the tag in one atomic push,
                   never --force
 
-Progress records (NF-2026-01131): every whole-suite run, on the host and in WSL,
+Progress records (NF-2026-01131): every suite run, on the host and in WSL,
 loads -p aiworkhub.release_node_progress, which appends each node's start and
-outcome to .scratch/release/VERSION/STEP_progress.jsonl as the run goes (WSL
-writes it through its wslpath -a name), behind a header the cut writes first: the
-run's inputs and their digest, the commit its tree is described by and the nodes
-it carries. A rerun of VERSION whose suite has no resume.json entry skips what a
-matching record holds as passed, but for what the impact selection since that
-commit selects again; a record that cannot be read whole, names no commit or does
-not match skips nothing, and neither does the run again after a carried run that
-collected nothing. A stalled run names the nodes its record holds as running.
+outcome to a record in .scratch/release/VERSION/ as the run goes (WSL writes it
+through its wslpath -a name), behind a header the cut writes first: the run's
+inputs and their digest, the commit its tree is described by and the nodes it
+carries. A whole-suite run writes STEP_progress.jsonl; a narrowed or resumed run
+writes STEP_inflight.jsonl and a serial rerun STEP_rerun_inflight.jsonl, which no
+carry reads. Only a rerun of VERSION whose suite has no resume.json entry and
+whose normal selection is the whole suite skips what a matching progress record
+holds as passed, but for what the impact selection since that commit selects
+again; a record that cannot be read whole, names no commit or does not match
+skips nothing, and neither does the run again after a carried run that collected
+nothing. A stalled run names the nodes its record holds as running.
 
 Every subprocess goes through one injectable runner (``Host.runner``), so the
 tests never run npm, WSL or git push. The version, changelog and README rules
