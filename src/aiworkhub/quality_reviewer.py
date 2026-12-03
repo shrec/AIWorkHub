@@ -1435,14 +1435,17 @@ def _omitted_hunk_overlay_instruction(
 ) -> str:
     """Render how to READ the changed hunks the packet's inline diff omits.
 
-    A path is named only when ``candidate_hunk_inspection_coverage`` proves the
-    route: its row is not ``diff_complete``, it itemizes an omitted hunk, and
-    its candidate digest equals the digest the packet sealed for that path.
-    Every other path that is not inline -- no sealed digest, a mismatched one,
-    no itemized hunk -- is named as unreadable and stays a process_limit, and a
-    record that is invalid as a whole (a path outside the declared delta, absent
-    or unparseable evidence) names nothing.  ``""`` when no path qualifies, so
-    a packet with nothing to read keeps its ordinary prompt byte for byte.
+    A path is named readable whenever ``candidate_hunk_inspection_coverage``
+    proves the route: its row is not ``diff_complete`` and its candidate digest
+    equals the digest the packet sealed for that path.  That includes a row
+    whose excerpt was reduced without an itemized hunk count (for example a
+    ``data_file_omitted`` data file): it is listed with its changed hunks and
+    told to read its segments, or bounded line windows when it has none.
+    Every other path that is not inline -- no sealed digest or a mismatched
+    one -- is named as unreadable and stays a process_limit, and a record that
+    is invalid as a whole (a path outside the declared delta, absent or
+    unparseable evidence) names nothing.  ``""`` when no path qualifies, so a
+    packet with nothing to read keeps its ordinary prompt byte for byte.
     """
 
     coverage = candidate_hunk_inspection_coverage(packet)
@@ -1451,32 +1454,44 @@ def _omitted_hunk_overlay_instruction(
     for row in coverage["paths"]:
         if row["inline"]:
             continue
-        if row["overlay_reachable"] and row["omitted_hunks"] > 0:
+        if row["overlay_reachable"]:
             readable.append(row)
         else:
             unreadable.add(row["path"])
     if not readable:
         return ""
-    # NF947: each readable path carries its own copyable query, bound to that
-    # exact path, so a reviewer never guesses target=candidate_overlay.
-    listed = "".join(
-        f"- {json.dumps(row['path'], ensure_ascii=False)}: candidate_sha256 "
-        f"{row['candidate_sha256']}, {row['omitted_hunks']} omitted "
-        f"hunk{'' if row['omitted_hunks'] == 1 else 's'}\n"
-        "  source_graph_query "
-        + json.dumps(
-            {"mode": "file", "query": row["path"], "target": row["path"]},
-            ensure_ascii=False,
+
+    def _listed_row(row: Mapping[str, Any]) -> str:
+        hunks = row["omitted_hunks"] or row["changed_hunks"]
+        reduced = (
+            " (excerpt reduced: read every segments row; with no segments read "
+            "the file in bounded line windows)"
+            if row["omitted_hunks"] == 0
+            else ""
         )
-        + "\n"
-        for row in readable[:MAX_OVERLAY_INSTRUCTION_PATHS]
+        # NF947: each readable path carries its own copyable query, bound to
+        # that exact path, so a reviewer never guesses target=candidate_overlay.
+        return (
+            f"- {json.dumps(row['path'], ensure_ascii=False)}: candidate_sha256 "
+            f"{row['candidate_sha256']}, {hunks} omitted "
+            f"hunk{'' if hunks == 1 else 's'}{reduced}\n"
+            "  source_graph_query "
+            + json.dumps(
+                {"mode": "file", "query": row["path"], "target": row["path"]},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+
+    listed = "".join(
+        _listed_row(row) for row in readable[:MAX_OVERLAY_INSTRUCTION_PATHS]
     )
     if len(readable) > MAX_OVERLAY_INSTRUCTION_PATHS:
         listed += (
             f"- and {len(readable) - MAX_OVERLAY_INSTRUCTION_PATHS} more paths "
             "under the same rule: each candidate.source_evidence row with "
-            "diff_complete false, an omitted hunk in omission_reason and a "
-            "candidate_sha256 equal to its candidate.changed_paths sha256\n"
+            "diff_complete false and a candidate_sha256 equal to its "
+            "candidate.changed_paths sha256\n"
         )
     unreadable_line = ""
     if unreadable:
@@ -1489,7 +1504,7 @@ def _omitted_hunk_overlay_instruction(
             named += f" and {len(ordered) - MAX_OVERLAY_INSTRUCTION_PATHS} more"
         unreadable_line = (
             "The omitted hunks of these paths cannot be read through the overlay "
-            "(no sealed candidate digest matches, or no omitted hunk is itemized): "
+            "(no sealed candidate digest matches): "
             f"{named}. Escalate them as process_limit findings.\n"
         )
     return (

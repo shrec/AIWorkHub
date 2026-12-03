@@ -3246,6 +3246,60 @@ def test_a_path_without_a_sealed_digest_stays_escalated_beside_a_readable_one():
     assert "Escalate them as process_limit findings" in unreadable
 
 
+def _nf1163_data_file_omitted(packet: dict, path: str) -> int:
+    """Reduce ``path`` the way an over-cap data file is reduced; return its hunks."""
+
+    for row in packet["candidate"]["source_evidence"]:
+        if row["path"] == path:
+            row["omission_reason"] = "data_file_omitted"
+            row["excerpt"] = ""
+            row["diff_complete"] = False
+            assert row["candidate_sha256"] == _nf931_digest(path)
+            return len(row["segments"])
+    raise AssertionError(path)
+
+
+def _nf1163_listing(path: str, hunks: int) -> str:
+    noun = "hunk" if hunks == 1 else "hunks"
+    return (
+        f'- "{path}": candidate_sha256 {_nf931_digest(path)}, {hunks} omitted {noun}'
+        " (excerpt reduced: read every segments row; with no segments read "
+        "the file in bounded line windows)\n"
+        f'  source_graph_query {{"mode": "file", "query": "{path}", "target": "{path}"}}\n'
+    )
+
+
+def test_data_file_omitted_row_is_listed_readable_beside_an_itemized_one():
+    """NF-2026-01163: an overlay-reachable reduced data file is never escalated."""
+
+    packet = _nf931_packet()
+    hunks = _nf1163_data_file_omitted(packet, _NF931_BETA)
+    packet = _nf931_resealed(packet)
+
+    prompt = quality_reviewer.build_review_prompt(packet, lens="correctness")
+
+    assert hunks > 0
+    assert _nf931_line(_NF931_ALPHA, 2) in prompt
+    assert _nf1163_listing(_NF931_BETA, hunks) in prompt
+    assert not [
+        line
+        for line in prompt.splitlines()
+        if "cannot be read through the overlay" in line and _NF931_BETA in line
+    ]
+
+
+def test_data_file_omitted_row_alone_still_gets_the_overlay_instruction():
+    packet = _nf931_packet({_NF931_BETA: 1})
+    hunks = _nf1163_data_file_omitted(packet, _NF931_BETA)
+    packet = _nf931_resealed(packet)
+
+    prompt = quality_reviewer.build_review_prompt(packet, lens="correctness")
+
+    assert "OMITTED CHANGED HUNKS." in prompt
+    assert _nf1163_listing(_NF931_BETA, hunks) in prompt
+    assert "cannot be read through the overlay" not in prompt
+
+
 def test_overlay_instruction_names_a_bounded_number_of_paths():
     omitted = {f"src/aiworkhub/bulk_{index:02d}.py": 1 for index in range(30)}
     packet = quality_reviewer.build_lens_packet(_nf931_packet(omitted), lens="correctness")
