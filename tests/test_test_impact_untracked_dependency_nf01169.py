@@ -122,7 +122,8 @@ def test_a_tracked_dependency_is_not_judged_by_disk(tmp_path: Path) -> None:
     repo = _install(tmp_path, _map(recorded_table="z\n"))
     (repo / TABLE).write_bytes(b"z\n")
 
-    assert TRACKED_READER in tis.select_tests(repo, "HEAD").selected
+    # The edit makes it a working-tree change too, so only the stale reason proves the base blob decided.
+    assert f"stale:{TABLE}" in tis.select_tests(repo, "HEAD").selected[TRACKED_READER]
 
 
 def test_tracked_ness_is_resolved_with_one_git_call(
