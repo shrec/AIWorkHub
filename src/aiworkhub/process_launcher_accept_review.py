@@ -989,10 +989,12 @@ def _refinement_blockers(
             severity = str(finding.get("severity") or "")
             stored = by_finding.get((str(reviewer.get("request_id") or ""), finding_id))
             disposition = str(stored.get("disposition") or "") if stored else ""
+            # NF-2026-01138: the fold's own lens rule, so a code_quality HIGH
+            # blocker is liftable here exactly when the fold lifts it.
+            liftable = quality_evidence.finding_blocker_liftable(lens, severity)
             lifted = (
                 disposition == "dismissed"
-                and lens
-                in {quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY}
+                and liftable
                 and quality_evidence.dismissal_lifts_finding(
                     finding_id,
                     severity=severity,
@@ -1013,8 +1015,7 @@ def _refinement_blockers(
                 and finding_id in corrected_finding_ids
                 and disposition == "confirmed"
                 and severity not in quality_evidence.NON_DISMISSABLE_SEVERITIES
-                and lens
-                in {quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY}
+                and liftable
                 and finding_id_counts.get(finding_id) == 1
             )
             lifted = lifted or corrected

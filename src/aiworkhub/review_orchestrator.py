@@ -4633,18 +4633,25 @@ class ReviewOrchestrator:
                     "ok": False,
                     "error": "review_finding_disposition_contract_citation_required",
                 }
-        if disposition == "dismissed" and (
-            finding.get("disposition", quality_evidence.FINDING_DISPOSITION_DEFECT)
-            not in {
-                quality_evidence.FINDING_DISPOSITION_DEFECT,
-                quality_evidence.FINDING_DISPOSITION_PROCESS_LIMIT,
-            }
-            or lens
-            not in {quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY}
+        finding_kind = finding.get(
+            "disposition", quality_evidence.FINDING_DISPOSITION_DEFECT
+        )
+        if disposition == "dismissed" and not (
+            (
+                finding_kind == quality_evidence.FINDING_DISPOSITION_DEFECT
+                and quality_evidence.finding_blocker_liftable(lens, severity)
+            )
+            or (
+                finding_kind == quality_evidence.FINDING_DISPOSITION_PROCESS_LIMIT
+                and lens
+                in {quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY}
+            )
         ):
-            # Only an actionable correctness/security finding is a refinement
-            # blocker, and a process_limit one is the blindness blocker
-            # (NF-2026-01762); dismissing anything else would be a no-op receipt.
+            # A defect finding is dismissable exactly when the accept fold can
+            # lift it (NF-2026-01138: correctness/security at any severity, any
+            # judgment lens at a blocking one), and a correctness/security
+            # process_limit one is the blindness blocker (NF-2026-01762);
+            # dismissing anything else would be a no-op receipt.
             return {"ok": False, "error": "review_finding_disposition_not_a_blocker"}
         # RM-2026-00083: a finding whose reproduction is an executable spec is
         # run by the coordinator before anything is recorded. Only past every

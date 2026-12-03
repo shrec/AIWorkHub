@@ -2308,6 +2308,24 @@ def dismissal_lifts_finding(
     )
 
 
+def finding_blocker_liftable(lens: str, severity: str) -> bool:
+    """THE lens rule for which actionable finding a manager may lift (NF-2026-01138).
+
+    Every correctness/security finding is a refinement blocker, and any
+    judgment-lens finding at a ``BLOCKING_SEVERITIES`` level blocks accept too,
+    so each of those may be lifted by a bound dismissal or a validated manager
+    correction. ``fold_quality_verdict``, ``accept_preview`` and
+    ``dispose_review_finding`` all call this, so a finding that can block
+    accept can always be disposed. CRITICAL stays never-liftable through
+    :func:`dismissal_lifts_finding` and each caller's own
+    ``NON_DISMISSABLE_SEVERITIES`` gate; a non-blocking code_quality finding
+    is still not a blocker and is not liftable.
+    """
+    return lens in {LENS_CORRECTNESS, LENS_SECURITY} or (
+        lens in JUDGMENT_LENSES and severity in BLOCKING_SEVERITIES
+    )
+
+
 def fold_quality_verdict(
     checks: Iterable[EvidenceCheck | Mapping[str, Any]],
     *,
@@ -2493,10 +2511,11 @@ def fold_quality_verdict(
                 row["observation_ids"].append(finding_id)
                 continue
             row["finding_ids"].append(finding_id)
-            dismissal_lifted = lens in {
-                LENS_CORRECTNESS,
-                LENS_SECURITY,
-            } and dismissal_lifts_finding(
+            # NF-2026-01138: one rule names which finding may be lifted, the
+            # same rule dispose_review_finding and accept_preview use, so every
+            # finding that blocks accept here can be disposed there.
+            liftable = finding_blocker_liftable(lens, str(finding["severity"]))
+            dismissal_lifted = liftable and dismissal_lifts_finding(
                 finding_id,
                 severity=str(finding["severity"]),
                 finding_id_counts=finding_id_counts,
@@ -2504,10 +2523,10 @@ def fold_quality_verdict(
             )
             # A confirmed HIGH finding the manager repaired through a validated
             # manager_correction (NF-2026-01105) is lifted like a dismissal:
-            # only on a correctness/security lens, only for a finding id that is
-            # unique across these reports, and never at CRITICAL.
+            # only on a liftable finding, only for a finding id that is unique
+            # across these reports, and never at CRITICAL.
             correction_lifted = (
-                lens in {LENS_CORRECTNESS, LENS_SECURITY}
+                liftable
                 and finding_id in corrected_ids
                 and finding["severity"] not in NON_DISMISSABLE_SEVERITIES
                 and finding_id_counts.get(finding_id) == 1
@@ -2519,44 +2538,44 @@ def fold_quality_verdict(
             ):
                 blockers.append(finding_id)
                 row["status"] = STATUS_FAILED
+            if dismissal_lifted:
+                # A manager-dismissed finding: only THIS finding is lifted,
+                # on the record. A HIGH one is lifted only by a
+                # contract-citing, manager-signed dismissal
+                # (NF-2026-01838); CRITICAL never reaches this branch.
+                contract_dismissal = finding["severity"] in BLOCKING_SEVERITIES
+                manager_dismissed.append(
+                    {
+                        "finding_id": finding_id,
+                        "lens": lens,
+                        "severity": str(finding["severity"]),
+                        "disposition": "dismissed",
+                        "classification": (
+                            "manager_dismissed_contract_counter_evidence"
+                            if contract_dismissal
+                            else "manager_dismissed_reviewer_false_positive"
+                        ),
+                        "receipt_sha256": dismissed_by_finding[finding_id],
+                        **({"manager_signed": True} if contract_dismissal else {}),
+                    }
+                )
+                continue
+            if correction_lifted:
+                # A manager-corrected finding (NF-2026-01469): the fix was
+                # already validated before this fold ran. A confirmed HIGH
+                # is recorded here too (NF-2026-01105); a CRITICAL never
+                # reaches this branch, and an id that is not unique across
+                # these reports is never lifted.
+                manager_corrected.append(
+                    {
+                        "finding_id": finding_id,
+                        "lens": lens,
+                        "severity": str(finding["severity"]),
+                        "classification": "manager_corrected_finding",
+                    }
+                )
+                continue
             if lens in {LENS_CORRECTNESS, LENS_SECURITY}:
-                if dismissal_lifted:
-                    # A manager-dismissed finding: only THIS finding is lifted,
-                    # on the record. A HIGH one is lifted only by a
-                    # contract-citing, manager-signed dismissal
-                    # (NF-2026-01838); CRITICAL never reaches this branch.
-                    contract_dismissal = finding["severity"] in BLOCKING_SEVERITIES
-                    manager_dismissed.append(
-                        {
-                            "finding_id": finding_id,
-                            "lens": lens,
-                            "severity": str(finding["severity"]),
-                            "disposition": "dismissed",
-                            "classification": (
-                                "manager_dismissed_contract_counter_evidence"
-                                if contract_dismissal
-                                else "manager_dismissed_reviewer_false_positive"
-                            ),
-                            "receipt_sha256": dismissed_by_finding[finding_id],
-                            **({"manager_signed": True} if contract_dismissal else {}),
-                        }
-                    )
-                    continue
-                if correction_lifted:
-                    # A manager-corrected finding (NF-2026-01469): the fix was
-                    # already validated before this fold ran. A confirmed HIGH
-                    # is recorded here too (NF-2026-01105); a CRITICAL never
-                    # reaches this branch, and an id that is not unique across
-                    # these reports is never lifted.
-                    manager_corrected.append(
-                        {
-                            "finding_id": finding_id,
-                            "lens": lens,
-                            "severity": str(finding["severity"]),
-                            "classification": "manager_corrected_finding",
-                        }
-                    )
-                    continue
                 refine_required = True
                 if finding["severity"] not in BLOCKING_SEVERITIES:
                     blockers.append(f"refinement_required:{finding_id}")
