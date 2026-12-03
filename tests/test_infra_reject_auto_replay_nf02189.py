@@ -455,6 +455,98 @@ def test_the_flag_refuses_a_rejection_that_was_not_infrastructure(
 
     assert result["ok"] is False, result
     assert "infra_reject_replay_rejection_not_infrastructure" in result["stderr"]
+    assert "validation_only" not in _card(nf1112_coord, task_id)["rejection_disposition"]
+
+
+@pytest.fixture
+def candidate_code_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An explicit failure_category must be infrastructure, so candidate_code
+    # reaches the pinned disposition only through terminal classification.
+    monkeypatch.setattr(
+        core, "classify_terminal_disposition", lambda *_a, **_k: FailureCategory.CANDIDATE_CODE
+    )
+
+
+def _validation_only_reject(task_id: str) -> None:
+    assert core.reject_review(
+        task_id, "re-validate", to="pending", validation_only=True
+    )["ok"] is True
+
+
+def _pinned_candidate_code_validation_only(repo: Path, task_id: str) -> dict[str, Any]:
+    pinned = _card(repo, task_id)["rejection_disposition"]
+    assert pinned["failure_category"] == FailureCategory.CANDIDATE_CODE.value
+    assert pinned["failure_category"] not in accept_failure_cause.INFRA_REJECT_REPLAY_CATEGORIES
+    assert pinned["validation_only"] is True
+    return pinned
+
+
+def test_a_validation_only_candidate_code_reject_passes_the_real_replay_gate(
+    nf1112_coord: Path, manager: _Manager, candidate_code_terminal: None
+) -> None:
+    # NF-2026-01156: the real recover_blocked_rework gate, no mock.
+    task_id = "NF01156_VALIDATION_ONLY_GATE"
+    _retained_review(nf1112_coord, task_id)
+    _validation_only_reject(task_id)
+    _pinned_candidate_code_validation_only(nf1112_coord, task_id)
+
+    result = core.recover_blocked_rework(
+        task_id, feedback_reason="replay", validation_only_replay=True, infra_reject_preimage_out={}
+    )
+
+    assert result["ok"] is True, result
+    card = _card(nf1112_coord, task_id)
+    grant = launch_replay_guard.validation_only_replay_authorization(card, task_id)
+    assert grant is not None
+    assert grant["predecessor_request_id"] == _NF1112_REQUEST
+
+
+def test_a_validation_only_candidate_code_reject_starts_a_provider_free_replay(
+    nf1112_coord: Path, manager: _Manager, candidate_code_terminal: None
+) -> None:
+    # NF-2026-01156: the server's validation_only path through the real gate.
+    task_id = "NF01156_VALIDATION_ONLY_END_TO_END"
+    _retained_review(nf1112_coord, task_id)
+
+    reply = _reject(task_id, to="pending", validation_only=True)
+
+    replay = reply["automatic_validation_replay"]
+    assert replay["succeeded"] is True, replay
+    assert replay["reason"].startswith("validation_only_replay_started:")
+    assert replay["request_id"] == _REPLAY_REQUEST
+    assert manager.launch_calls == [{"task_id": task_id}]
+    _pinned_candidate_code_validation_only(nf1112_coord, task_id)
+    (recovery,) = _events(nf1112_coord, task_id, "blocked_rework_recovery")
+    assert recovery["validation_only_replay"] is True
+
+
+def test_a_validation_only_reject_of_a_replay_does_not_replay_again(
+    nf1112_coord: Path, manager: _Manager, candidate_code_terminal: None
+) -> None:
+    # NF-2026-01156: one-shot holds at the gate itself, not only in the server.
+    task_id = "NF01156_VALIDATION_ONLY_ONE_SHOT"
+    _retained_review(nf1112_coord, task_id)
+    _patch_card(
+        nf1112_coord,
+        task_id,
+        validation_only_replay_authorization={
+            "task_id": task_id,
+            "request_id": _NF1112_REQUEST,
+            "one_episode_binding": True,
+        },
+    )
+    _validation_only_reject(task_id)
+    pinned = _pinned_candidate_code_validation_only(nf1112_coord, task_id)
+    assert pinned["rejected_validation_only_replay"] is True
+    before = _row(nf1112_coord, task_id)
+
+    result = core.recover_blocked_rework(
+        task_id, feedback_reason="replay", validation_only_replay=True, infra_reject_preimage_out={}
+    )
+
+    assert result["ok"] is False, result
+    assert "infra_reject_replay_already_replayed" in result["stderr"]
+    assert _row(nf1112_coord, task_id) == before
 
 
 @_BOTH_DISPOSITIONS

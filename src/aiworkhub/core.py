@@ -7490,7 +7490,7 @@ def reject_review(
     }
     if base_drift_proof is not None:
         card["rejection_disposition"]["base_drift_proof"] = base_drift_proof
-    accept_failure_cause.mark_rejected_replay(card, terminal_disposition, rejected_request_id, _review_identity_request_id(card))
+    accept_failure_cause.mark_rejected_replay(card, terminal_disposition, rejected_request_id, _review_identity_request_id(card), validation_only=validation_only)
     # A validation-only replay grant is bound to the episode the manager just
     # adjudicated.  If that candidate is rejected, the successor must invoke a
     # provider to apply the feedback instead of replaying the rejected bytes.

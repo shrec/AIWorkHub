@@ -8087,10 +8087,15 @@ def _infra_reject_replay_refusal(card: Mapping[str, Any], status: str) -> str | 
     if status not in {"blocked", "pending"}:
         return f"not_blocked:current={status}"
     rejection = card.get("rejection_disposition")
+    # NF-2026-01156: an explicit validation_only reject replays whatever its
+    # terminal category; anything but a literal True keeps the refusal.
     if (
         not isinstance(rejection, dict)
         or rejection.get("to") != status
-        or rejection.get("failure_category") not in INFRA_REJECT_REPLAY_CATEGORIES
+        or (
+            rejection.get("failure_category") not in INFRA_REJECT_REPLAY_CATEGORIES
+            and rejection.get("validation_only") is not True
+        )
     ):
         return "infra_reject_replay_rejection_not_infrastructure"
     if (

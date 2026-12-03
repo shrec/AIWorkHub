@@ -300,14 +300,21 @@ def mark_rejected_replay(
     terminal_disposition: str,
     rejected_request_id: str,
     current_request_id: str,
+    *,
+    validation_only: bool = False,
 ) -> None:
     """Record on the pinned disposition that this reject judged a replay."""
     # NF-2026-02189: one automatic replay per candidate.  The grant below names
     # the replay request and is about to be dropped, so record here that this
-    # reject judged a replay.  Written only for a category that would replay,
-    # which keeps every other reject's card unchanged; an unreadable grant
-    # counts as a replay, so doubt falls back to the rework path.
-    if terminal_disposition not in INFRA_REJECT_REPLAY_CATEGORIES:
+    # reject judged a replay.  Written only for a reject that would replay (an
+    # infrastructure category, or an explicit validation_only reject), which
+    # keeps every other reject's card unchanged; an unreadable grant counts as
+    # a replay, so doubt falls back to the rework path.
+    # NF-2026-01156: a validation_only reject is pinned as such, so the replay
+    # gate admits it whatever its terminal category.
+    if validation_only:
+        card["rejection_disposition"]["validation_only"] = True
+    elif terminal_disposition not in INFRA_REJECT_REPLAY_CATEGORIES:
         return
     replay_grant = card.get("validation_only_replay_authorization")
     if replay_grant is not None and (
