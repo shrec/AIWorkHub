@@ -1185,7 +1185,9 @@ def test_require_finite_rejects_each_invalid_class() -> None:
     assert storage_retention._require_finite(3, "bad_input") == 3.0
 
 
-@pytest.mark.parametrize("bad_now", ["nope", float("nan"), float("inf"), 10**400])
+@pytest.mark.parametrize(
+    "bad_now", ["nope", float("nan"), float("inf"), pytest.param(10**400, id="huge_int")]
+)
 def test_preview_rejects_invalid_now_through_the_same_validator(
     repo_with_worktrees, bad_now
 ) -> None:
