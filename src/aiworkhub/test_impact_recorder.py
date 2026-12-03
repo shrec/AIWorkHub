@@ -40,8 +40,9 @@ interrupted or collection-erroring session leaves the previous map untouched and
 terminal summary says why. Everything is written under
 ``.aiworkhub/runtime/test_impact/`` of the pytest rootdir and nowhere else.
 
-Nothing under ``.git``, ``.aiworkhub``, ``.venv``, the untracked ``.scratch`` and the like
-is recorded, wherever they sit in the path, nor anything under the
+Nothing under ``.git``, ``.aiworkhub``, ``.venv`` and the like is recorded, wherever they
+sit in the path, nor anything under the top-level untracked ``.scratch/`` (a nested
+``.scratch`` directory is tracked content: NF-2026-01154), nor anything under the
 session's ``--basetemp`` when it lies in the repository: a test's ``tmp_path`` output has
 no blob at any base, so as a recorded read, code file or child script it would select its
 test in every selection (NF-2026-01148). A release cut's basetemp is
@@ -74,10 +75,11 @@ _PLUGIN_NAME = "aiworkhub_test_impact_recorder"
 # sys.monitoring reserves ids 0 (debugger), 1 (coverage), 2 (profiler) and
 # 5 (optimizer) by convention; 3 and 4 are unassigned, so they are tried first.
 _TOOL_IDS = (3, 4, 2, 5)
-# Never recorded; SCRATCH_DIRECTORY holds a release cut's pytest basetemp (NF-2026-01148).
+# Never recorded at any depth. The top-level ``.scratch/`` (a release cut's pytest basetemp,
+# NF-2026-01148) is skipped by the selector's shared predicate ``is_scratch`` instead.
 _NOT_RECORDED_PARTS = frozenset(
     {".git", ".aiworkhub", "__pycache__", "site-packages", ".venv", "venv", ".tox", "node_modules"}
-) | {_select.SCRATCH_DIRECTORY}
+)
 # Opening these is importing, not reading data.
 _CODE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".pth"})
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_TRUNC
@@ -166,7 +168,9 @@ def _under(roots: Iterable[str], absolute: str, skipped: Iterable[str] = ()) -> 
     for root in roots:
         if _within(root, folded):
             parts = absolute[len(root) + 1 :].split(os.sep)
-            return None if not _NOT_RECORDED_PARTS.isdisjoint(parts) else "/".join(parts)
+            relative = "/".join(parts)
+            skipped_part = not _NOT_RECORDED_PARTS.isdisjoint(parts)
+            return None if skipped_part or _select.is_scratch(relative) else relative
     return None
 
 

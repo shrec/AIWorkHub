@@ -84,7 +84,7 @@ GLOBAL_INVALIDATORS = frozenset(
 # under .scratch/release/VERSION, so what a test writes to tmp_path lands here: it is never
 # a change nor a dependency, and the recorder records nothing under it (NF-2026-01148).
 SCRATCH_DIRECTORY = ".scratch"
-_IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git", SCRATCH_DIRECTORY})
+_IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git"})
 # pytest's default python_files (test_*.py, *_test.py) under the tests/ testpath.
 _TEST_MODULE = re.compile(r"tests/(?:[^/]+/)*(?:test_[^/]*|[^/]*_test)\.py")
 _DIFF_HEADER = re.compile(r"diff --git a/(.+) b/(.+)")
@@ -403,11 +403,20 @@ def _git_names(root: Path, args: Sequence[str]) -> list[str]:
     return [name for name in raw.split("\0") if name]
 
 
+def is_scratch(path: str) -> bool:
+    """True for a "/"-separated repository path under the top-level ``.scratch/`` only.
+
+    The one scratch predicate: the selector (:func:`is_ignored`) and the recorder both use
+    it, so a nested ``fixtures/.scratch/x.json`` is a tracked file for both (NF-2026-01154).
+    """
+    return path.split("/", 1)[0] == SCRATCH_DIRECTORY
+
+
 def is_ignored(path: str) -> bool:
     """True for a repository path that is never a change nor a dependency: one under
-    ``.aiworkhub/``, ``.git/`` or ``.scratch/`` (SCRATCH_DIRECTORY), or in a ``__pycache__``."""
+    ``.aiworkhub/``, ``.git/`` or ``.scratch/`` (is_scratch), or in a ``__pycache__``."""
     parts = path.split("/")
-    return parts[0] in _IGNORED_TOP_LEVEL or "__pycache__" in parts
+    return parts[0] in _IGNORED_TOP_LEVEL or is_scratch(path) or "__pycache__" in parts
 
 
 def collect_changes(

@@ -126,7 +126,8 @@ def test_a_map_whose_only_stale_entries_are_basetemp_reads_selects_what_a_change
 
 
 def test_the_recorder_and_the_selector_name_one_scratch_directory(tmp_path: Path) -> None:
-    assert recorder._NOT_RECORDED_PARTS >= {tis.SCRATCH_DIRECTORY}
+    # NF-2026-01154: one top-level-only predicate, owned by the selector, used by both.
+    assert all(tis.is_scratch(path) for path in SCRATCH_FILES)
     assert all(tis.is_ignored(path) for path in SCRATCH_FILES)
     assert not tis.is_ignored("src/app/core.py")
     root = str(tmp_path)
