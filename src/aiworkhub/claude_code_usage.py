@@ -177,14 +177,17 @@ def _slugify(repo_root: Path) -> str:
 def _matching_project_dirs(projects_root: Path, slug: str) -> list[Path]:
     """Case-insensitive, exact (never prefix) match against projects_root entries."""
 
-    if not projects_root.is_dir():
+    try:
+        if not projects_root.is_dir():
+            return []
+        target = slug.lower()
+        return sorted(
+            entry
+            for entry in projects_root.iterdir()
+            if entry.is_dir() and entry.name.lower() == target
+        )
+    except OSError:
         return []
-    target = slug.lower()
-    return sorted(
-        entry
-        for entry in projects_root.iterdir()
-        if entry.is_dir() and entry.name.lower() == target
-    )
 
 
 _SYNTHETIC_MODEL = "<synthetic>"

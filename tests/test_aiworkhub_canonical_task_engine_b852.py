@@ -1583,7 +1583,10 @@ def test_run_taskctl_usage_preserves_unobserved_attempt_without_fake_zero(writab
 
 def test_provider_stream_usage_reaches_durable_ledger_without_field_loss(
     writable_repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude_config"))
     _insert_task(
         writable_repo,
         "TASK_USAGE_STREAM",
