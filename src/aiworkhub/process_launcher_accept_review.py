@@ -1871,9 +1871,12 @@ def validate_manager_correction(
             return None, {}, f"patch_changes_nothing:{relative}"[:200]
         candidate_hashes[relative] = hashlib.sha256(before).hexdigest()
         corrected_hashes[relative] = hashlib.sha256(after).hexdigest()
+    from . import host_validation_stage
+
     record: dict[str, Any] = {
         "schema_id": MANAGER_CORRECTION_SCHEMA_ID,
-        "patch_sha256": hashlib.sha256(patch.encode("utf-8")).hexdigest(),
+        # NF-2026-01159: the one definition the host stage keys its result on.
+        "patch_sha256": host_validation_stage.manager_correction_digest(patch),
         "finding_ids": finding_ids,
         "paths": paths,
         "candidate_path_hashes": candidate_hashes,
@@ -4433,11 +4436,14 @@ def accept_review(
         # NF-2026-02240: opt-in host validation stage; "" for every other card.
         from . import host_validation_stage
 
-        host_refusal = host_validation_stage.accept_step(
-            self.repo, card, request_id, task_id, workspace, evidence
-        )
-        if host_refusal:
-            return {"ok": False, "error": host_refusal, "request_id": request_id, "task_id": task_id}
+        # NF-2026-01159: with a manager correction the stage runs below, once the
+        # correction is validated, on the corrected bytes; without one, here.
+        if manager_correction is None:
+            host_refusal = host_validation_stage.accept_step(
+                self.repo, card, request_id, task_id, workspace, evidence
+            )
+            if host_refusal:
+                return {"ok": False, "error": host_refusal, "request_id": request_id, "task_id": task_id}
 
         readonly_quality_review = _card_is_readonly_quality_review(card)
         readonly_research = (
@@ -5215,6 +5221,28 @@ def accept_review(
                 for relative in unsealed_correction_paths(correction_record):
                     if relative not in changed:
                         changed.append(relative)
+                # NF-2026-01159: the host stage judges the CORRECTED bytes. It is
+                # keyed on the validated patch digest, so a stale result (failed
+                # without, or with another, correction) is re-run on a candidate
+                # tree with this patch applied instead of refusing as final.
+                host_refusal = host_validation_stage.accept_step(
+                    self.repo,
+                    card,
+                    request_id,
+                    task_id,
+                    workspace,
+                    evidence,
+                    correction_patch=str(manager_correction.get("patch") or ""),
+                    correction_digest=str(correction_record.get("patch_sha256") or ""),
+                )
+                if host_refusal:
+                    return {
+                        "ok": False,
+                        "error": host_refusal,
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "promoted_paths": [],
+                    }
             # NF-2026-01068: the SAME verdict function accept_preview returns.
             accept_fold = accept_reviewer_verdict(
                 self,

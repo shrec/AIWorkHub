@@ -104,6 +104,11 @@ DIGEST_FIELD = "implementation_digest"
 # canonical fix of a selected (neighbour) test must.
 BASE_DIGEST_FIELD = "canonical_base_digest"
 BASE_DIGEST_SCHEMA = b"aiworkhub.host_stage_canonical_base.v1"
+# NF-2026-01159: result.json is also stamped with the ``patch_sha256`` of the
+# manager correction the stage applied to its candidate tree (``""`` for none),
+# so a failed result never answers an accept carrying another correction.
+CORRECTION_DIGEST_FIELD = "manager_correction_digest"
+CORRECTION_MISMATCH_REFUSAL = "host_validation_stage_correction_digest_mismatch"
 MAX_BASE_INPUT_FILES = 20000
 _BASE_WALK_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
 TREE_FILE = "tree.json"
@@ -1527,16 +1532,22 @@ def card_canonical_base_digest(repo_root: str | os.PathLike[str], card: object) 
     return canonical_base_digest(repo_root, spec)
 
 
-def _result_is_final(result: Mapping[str, Any] | None, base_digest: str) -> bool:
+def _result_is_final(
+    result: Mapping[str, Any] | None, base_digest: str, correction_digest: str = ""
+) -> bool:
     """A persisted result accept may judge: present, not a transient ``error``,
-    stamped by this very stage implementation and computed on the canonical
-    base ``base_digest`` (NF-2026-01129). A failure stamped with both current
-    digests stays final (no rerun loop); a missing/old-format stamp is absent."""
+    stamped by this very stage implementation, computed on the canonical
+    base ``base_digest`` (NF-2026-01129) and run with the manager correction
+    ``correction_digest`` (NF-2026-01159; ``""`` for none, which is also what a
+    result written before that field existed carries). A failure stamped with
+    every current digest stays final (no rerun loop); a missing/old-format
+    implementation or base stamp is absent, and so is another correction's."""
     if result is None or result.get("state") == "error":
         return False
     current = implementation_digest()
     stamped = result.get(DIGEST_FIELD)
     stamped_base = result.get(BASE_DIGEST_FIELD)
+    stamped_correction = result.get(CORRECTION_DIGEST_FIELD, "")
     return (
         bool(current)
         and isinstance(stamped, str)
@@ -1544,7 +1555,80 @@ def _result_is_final(result: Mapping[str, Any] | None, base_digest: str) -> bool
         and bool(base_digest)
         and isinstance(stamped_base, str)
         and stamped_base == base_digest
+        and isinstance(stamped_correction, str)
+        and stamped_correction == correction_digest
     )
+
+
+def manager_correction_digest(patch: str) -> str:
+    """The digest a manager correction is known by: sha256 of its patch text.
+
+    The same value ``validate_manager_correction`` records as ``patch_sha256``,
+    so a stage result is keyed on exactly the correction accept validated.
+    """
+    return hashlib.sha256(patch.encode("utf-8")).hexdigest()
+
+
+class HostStageCorrectionError(HostStageError):
+    """A manager correction that does not apply to the stage's candidate tree."""
+
+
+def apply_correction_to_tree(tree_root: Path, patch: str) -> list[str]:
+    """Apply one manager correction to the stage's OWN candidate tree, strictly.
+
+    The applier is ``manager_correction_patch``'s (no fuzz, no partial
+    application); this only supplies the preimages from ``tree_root`` and
+    writes the result back byte-exactly. Every named path must stay inside the
+    tree with no link on the way; a modified/deleted path must exist and a
+    created one must not. Anything else raises :class:`HostStageCorrectionError`
+    by name BEFORE any byte is written. Returns the sorted changed paths.
+    """
+    from . import manager_correction_patch
+
+    root = Path(tree_root)
+    resolved_root = root.resolve()
+
+    def _target(relative: str) -> Path:
+        target = root / relative
+        if target.is_symlink() or resolved_root not in target.resolve().parents:
+            raise manager_correction_patch.ManagerCorrectionError(
+                f"patch_target_outside_tree:{relative}"[:200]
+            )
+        return target
+
+    def _read(relative: str) -> str:
+        target = _target(relative)
+        if not target.is_file():
+            raise manager_correction_patch.ManagerCorrectionError(
+                f"patch_target_missing:{relative}"[:200]
+            )
+        try:
+            return target.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise manager_correction_patch.ManagerCorrectionError(
+                f"patch_target_unreadable:{relative}"[:200]
+            ) from exc
+
+    def _read_created(relative: str) -> str:
+        if _target(relative).exists():
+            raise manager_correction_patch.ManagerCorrectionError(
+                f"patch_create_target_exists:{relative}"[:200]
+            )
+        return ""
+
+    try:
+        changes = manager_correction_patch.corrected_candidate_changes(
+            patch, _read, read_created=_read_created
+        )
+    except (manager_correction_patch.ManagerCorrectionError, OSError) as exc:
+        raise HostStageCorrectionError(str(exc)[:200] or type(exc).__name__) from exc
+    for relative, text in changes.texts.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(text.encode("utf-8"))
+    for relative in changes.deleted:
+        (root / relative).unlink()
+    return sorted([*changes.texts, *changes.deleted])
 
 
 def _archive_superseded_result(directory: Path) -> Path | None:
@@ -1700,6 +1784,8 @@ def run_host_stage(
     resource_wait_seconds: float = DEFAULT_RESOURCE_WAIT_SECONDS,
     resource_kwargs: Mapping[str, Any] | None = None,
     marker_token: str | None = None,
+    correction_patch: str = "",
+    correction_digest: str = "",
 ) -> dict[str, Any]:
     """Run the whole stage once under ``cpu_heavy`` and the running marker; persist it.
 
@@ -1709,7 +1795,10 @@ def run_host_stage(
     Without one the stage claims its own and, when another run holds it,
     returns ``pending`` without doing any work. The marker is always released
     on the way out. ``runner`` overrides every tree's own validation-lane
-    runner (tests).
+    runner (tests). ``correction_patch`` (NF-2026-01159) is applied to the
+    candidate tree before anything runs and ``correction_digest`` is stamped
+    on the result (``""`` for none); a patch that does not apply fails the
+    stage, never passes it.
     """
     pending = {"schema_id": RESULT_SCHEMA_ID, "request_id": request_id, "state": "pending"}
     directory = stage_dir(repo_root, request_id)
@@ -1737,6 +1826,8 @@ def run_host_stage(
             resource_wait_seconds=resource_wait_seconds,
             resource_kwargs=resource_kwargs,
             base_root=Path(repo_root),
+            correction_patch=correction_patch,
+            correction_digest=correction_digest,
         )
     finally:
         release_running(directory, token)
@@ -1761,6 +1852,8 @@ def _run_host_stage_claimed(
     resource_wait_seconds: float,
     resource_kwargs: Mapping[str, Any] | None,
     base_root: Path | None = None,
+    correction_patch: str = "",
+    correction_digest: str = "",
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "schema_id": RESULT_SCHEMA_ID,
@@ -1795,6 +1888,14 @@ def _run_host_stage_claimed(
                 _write_tree_state(directory, request_id, "failed", None)
                 raise
             try:
+                if correction_patch:
+                    # NF-2026-01159: the corrected bytes, applied BEFORE the
+                    # snapshot so they are the candidate, never "generated".
+                    step = "manager_correction"
+                    result["manager_correction"] = {
+                        "patch_sha256": correction_digest,
+                        "paths": apply_correction_to_tree(tree.path, correction_patch),
+                    }
                 step = "host_commands"
                 tree_runner = runner or _handle_runner(tree)
                 _write_tree_state(directory, request_id, "running", tree)
@@ -1853,6 +1954,13 @@ def _run_host_stage_claimed(
                 tree.cleanup()
                 raise
             _write_tree_state(directory, request_id, "ready", tree)
+    except HostStageCorrectionError as exc:
+        # NF-2026-01159: a correction that does not apply to the stage tree is a
+        # FINAL failure for that correction (never a pass, never a transient
+        # error that would re-run on every accept); another correction re-runs.
+        result["state"] = "failed"
+        result["detail"] = f"host_stage_correction_not_applicable:{exc}"[:500]
+        result["failed_step"] = failing_step_record(step, exc)
     except Exception as exc:  # noqa: BLE001 -- recorded as a named error, never a pass
         result["state"] = "error"
         result["error"] = f"{type(exc).__name__}:{exc}"[:500]
@@ -1860,6 +1968,7 @@ def _run_host_stage_claimed(
     result["finished_at"] = _now()
     result[DIGEST_FIELD] = implementation_digest()
     result[BASE_DIGEST_FIELD] = base_digest
+    result[CORRECTION_DIGEST_FIELD] = correction_digest
     # The per-command scratch and fallback HOME live in the repository's neutral
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
     # runtime; the stage owns their removal, and that of the pre-NF-2026-01081
@@ -1998,27 +2107,41 @@ def accept_step(
     task_id: str,
     workspace: Any,
     evidence: Mapping[str, Any],
+    *,
+    correction_patch: str = "",
+    correction_digest: str = "",
 ) -> str:
     """``""`` when acceptance may continue, otherwise a stable refusal; never blocks.
 
     Without a final result (none yet, a transient ``error``, one stamped by
-    another stage implementation -- NF-2026-01087 -- or one computed on another
-    canonical base of the selected test inputs -- NF-2026-01129) the stage is
-    started in the background under an exclusive running marker and accept
-    refuses with ``host_validation_pending``; while that marker is live every
-    accept refuses the same way and starts nothing. A later accept reads the
-    persisted result: only ``passed`` lets acceptance continue. A superseded
-    result is renamed beside the new one, never deleted.
+    another stage implementation -- NF-2026-01087 -- one computed on another
+    canonical base of the selected test inputs -- NF-2026-01129 -- or one run
+    with another manager correction -- NF-2026-01159) the stage is started in
+    the background under an exclusive running marker and accept refuses with
+    ``host_validation_pending``; while that marker is live every accept refuses
+    the same way and starts nothing. A later accept reads the persisted result:
+    only ``passed`` lets acceptance continue. A superseded result is renamed
+    beside the new one, never deleted.
+
+    ``correction_patch``/``correction_digest`` are an ALREADY validated manager
+    correction and its ``patch_sha256``; both empty (the default) is the
+    uncorrected candidate, exactly as before NF-2026-01159. The stage applies
+    the patch to its own candidate tree, so the result judges the corrected
+    bytes; a digest that is not the patch's own refuses by name.
     """
     # NF-2026-02371: a canonical-authored env-skip row routes its command here.
     card = card_with_env_skip_host_commands(card, _evidence_validation_rows(evidence))
     if not card_requests_host_stage(card):
         return ""
+    if (correction_patch or correction_digest) and (
+        not correction_patch or correction_digest != manager_correction_digest(correction_patch)
+    ):
+        return CORRECTION_MISMATCH_REFUSAL
     result = read_result(repo_root, request_id)
     # Same card, same spec, same canonical tree as the stage reads: a match means
     # the persisted result was computed on today's canonical base.
     base_digest = card_canonical_base_digest(repo_root, card)
-    if _result_is_final(result, base_digest):
+    if _result_is_final(result, base_digest, correction_digest):
         return accept_gate(repo_root, card, request_id)
     try:
         spec = parse_host_spec(card)
@@ -2042,12 +2165,15 @@ def accept_step(
             "allowed_writes": tuple(workspace.allowed_writes),
             "db_path": hub_resource_queue.default_db_path(repo_root),
         }
+        if correction_patch:
+            stage_kwargs["correction_patch"] = correction_patch
+            stage_kwargs["correction_digest"] = correction_digest
         token = claim_running(directory)
         if token is None:
             return PENDING_REFUSAL
         try:
             # A stage that finished between the read above and the claim is final.
-            if _result_is_final(read_result(repo_root, request_id), base_digest):
+            if _result_is_final(read_result(repo_root, request_id), base_digest, correction_digest):
                 release_running(directory, token)
                 return accept_gate(repo_root, card, request_id)
             _archive_superseded_result(directory)
