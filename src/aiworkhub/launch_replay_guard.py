@@ -592,6 +592,10 @@ def counted_candidate_code_rejects(
     made with no manager decision at all, so it must never count toward the
     manager's reject-depth cap (NF-2026-02082). The auto-return loop stays
     bounded by its own ``MAX_AUTO_RETURNS``.
+
+    A validation-only reject (``validation_only`` true, NF-2026-01142) asks the
+    worker for no code change -- it only re-validates the retained candidate --
+    so it is never counted either.
     """
 
     identity = str(contract_identity or "").strip()
@@ -612,6 +616,10 @@ def counted_candidate_code_rejects(
         if str(event.get("actor") or "") == AUTO_REWORK_ACTOR:
             continue
         if str(event.get("reason") or "").startswith(AUTO_REWORK_REASON_PREFIX):
+            continue
+        if event.get("validation_only") is True:
+            # NF-2026-01142: a validation-only reject asked the worker for no
+            # code change (re-validate the same candidate), so it never counts.
             continue
         counted.append(str(event.get("request_id") or "").strip())
     return counted

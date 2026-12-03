@@ -5537,6 +5537,8 @@ def aiworkhub_task_reject_review(
         kwargs["validation_amendment_mode"] = validation_amendment_mode
     if validation_roles_amendment is not None:
         kwargs["validation_roles_amendment"] = validation_roles_amendment
+    if validation_only:
+        kwargs["validation_only"] = True
     result = core.reject_review(**kwargs)
     card = _envelope_card(result)
     extra = (

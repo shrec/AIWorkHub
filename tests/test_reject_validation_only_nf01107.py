@@ -236,15 +236,6 @@ def test_without_the_flag_no_replay_is_started(repo, recovery, manager, launches
     assert launches.calls == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "NF-2026-01107 scope gap: the cap counts durable reject_review rows built by "
-        "core.reject_review (launch_replay_guard.counted_candidate_code_rejects); "
-        "excluding a validation_only reject needs a payload marker there, outside "
-        "this card's allowed_writes"
-    ),
-)
 def test_validation_only_reject_is_not_counted_toward_the_reject_cap(
     repo, recovery, manager, launches
 ):

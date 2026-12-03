@@ -6830,6 +6830,7 @@ def reject_review(
     read_first_amendment: list[str] | None = None,
     validation_amendment_mode: str = "append",
     validation_roles_amendment: list[str] | None = None,
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     card, error = _live_card(task_id)
     if error:
@@ -7602,6 +7603,9 @@ def reject_review(
         }
         if base_drift_proof is not None:
             reject_payload["base_drift_proof"] = base_drift_proof
+        if validation_only:
+            # NF-2026-01142: no code change asked; the cap predicate skips it.
+            reject_payload["validation_only"] = True
         # An amendment applied by this same rejection changes the contract the
         # next launch carries, so its counter starts fresh: no cap record then.
         rejection_depth: dict[str, Any] | None = None
