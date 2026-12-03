@@ -27,6 +27,7 @@ from . import (
     reviewer_hub_inspection,
     reviewer_launch_refusal,
     runtime_adapters,
+    sdlc_phase_timeline,
     sqlite_readonly,
     task_engine,
     task_store,
@@ -3789,6 +3790,16 @@ class ReviewOrchestrator:
             chain_id = int(aggregate["chain_id"])
             if chain_id in projected:
                 continue
+            # NF-2026-01127: stamp manager_ready_at when the aggregate is first seen,
+            # before any lane settles the chain. The auto-accept lane never reaches
+            # publish_manager_ready, and a card accepted before its aggregate fails
+            # that function's review-state check; this card-only stamp covers both.
+            task_store.record_manager_ready_at(
+                self.manager.repo,
+                task_id=str(aggregate["target_task_id"]),
+                request_id=str(aggregate["target_request_id"]),
+                claim_epoch=str(aggregate["claim_epoch"]),
+            )
             if lane_enabled or chain_id in attempted:
                 # NF-2026-02103: a clean chain is accepted by the lane off this
                 # loop; its manager callback waits until that attempt is decided.
@@ -7329,4 +7340,5 @@ class ReviewOrchestrator:
             payload["route_attempt"] = attempt
         preimage = json.dumps(payload,
                               sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        return "QUALITY_REVIEW_" + hashlib.sha256(preimage.encode()).hexdigest()[:24].upper()
+        digest = hashlib.sha256(preimage.encode()).hexdigest()[:24].upper()
+        return sdlc_phase_timeline.REVIEWER_TASK_ID_PREFIX + digest

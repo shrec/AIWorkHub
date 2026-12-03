@@ -23,6 +23,12 @@ Every duration is derived from timestamps and timings the task system already re
   recorded_at`` or the ``terminal_review.recorded_at`` of a reviewer card the target's review
   chains launched).
 * ``manager_wait``: ``manager_ready_at`` -> the accept decision (``accept_evidence.started_at``).
+  The stamp is written once per episode when the review aggregate completes, on every lane;
+  a historic card without it falls back to its last reviewer receipt, labelled
+  ``last_reviewer_receipt_fallback`` in ``known_sources``.
+
+A reviewer card (``QUALITY_REVIEW_*``) has no validation, finalization remainder, reviewers
+or manager wait: those phases are counted ``not_applicable``, never as unknown gaps.
 * ``accept``: the accept decision -> ``accepted_at``.
 
 A missing, unparsable or inverted input makes that phase UNKNOWN for that card with a named
@@ -52,6 +58,13 @@ MAX_CARD_TIMELINE_BYTES = 1024 * 1024
 # A finalization remainder this far below zero is rounding between two clocks, not a gap.
 _REMAINDER_TOLERANCE_SECONDS = 0.5
 PERCENTILE_METHOD = "median: midpoint of the two middle values; p90: nearest rank"
+# The one owner of the reviewer-card task id prefix; review_orchestrator mints ids with it.
+REVIEWER_TASK_ID_PREFIX = "QUALITY_REVIEW_"
+NOT_APPLICABLE = "NOT_APPLICABLE"
+# A reviewer card is never finalized with validation, reviewed or manager-woken itself.
+REVIEWER_NOT_APPLICABLE_PHASES = ("validation", "finalize_other", "reviewers", "manager_wait")
+# Label of a manager_wait measured from the last reviewer receipt on a card with no stamp.
+MANAGER_READY_FALLBACK = "last_reviewer_receipt_fallback"
 
 _EVIDENCE = "$.terminal_review.evidence"
 _SNAPSHOT = _EVIDENCE + ".quality_gate.full_validation_snapshot"
@@ -316,19 +329,59 @@ def _last_reviewer_receipt(
     return best[1] if best else None
 
 
-def derive_card_phases(
-    record: Mapping[str, Any] | None, reviewer_times: Iterable[Any] = ()
-) -> dict[str, Any]:
-    """Durations (seconds) per phase for one card; an unknown phase is None with its cause."""
+def is_reviewer_task(task_id: Any) -> bool:
+    """True for a reviewer card the review orchestrator launched (its minted task id)."""
 
+    return isinstance(task_id, str) and task_id.startswith(REVIEWER_TASK_ID_PREFIX)
+
+
+def _manager_wait(
+    record: Mapping[str, Any], last_reviewer: str | None
+) -> tuple[tuple[float | None, str | None], str | None]:
+    """``manager_ready_at`` -> accept decision, plus the label of a non-stamp source.
+
+    Only a card without the stamp falls back to its last reviewer receipt, and only when
+    that gives a positive wait; the fallback is labelled and never a zero. A stamp later
+    than the accept decision means the card was accepted before its review aggregate.
+    """
+
+    value, cause = _span(record, "manager_ready_at", "accept_started_at")
+    if cause == "negative_interval":
+        return (None, "accepted_before_manager_ready"), None
+    if cause != "manager_ready_at_missing":
+        return (value, cause), None
+    fallback, _ = _span(
+        {**record, "last_reviewer_at": last_reviewer}, "last_reviewer_at", "accept_started_at"
+    )
+    if fallback is None or fallback <= 0:
+        return (None, cause), None
+    return (fallback, None), MANAGER_READY_FALLBACK
+
+
+def derive_card_phases(
+    record: Mapping[str, Any] | None,
+    reviewer_times: Iterable[Any] = (),
+    *,
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Durations (seconds) per phase for one card; an unknown phase is None with its cause.
+
+    ``not_applicable`` names the phases the card's kind never has (a reviewer card), which
+    carry neither a value nor a cause; ``sources`` labels a known value that was not read
+    from the phase's own stamp.
+    """
+
+    skipped = REVIEWER_NOT_APPLICABLE_PHASES if is_reviewer_task(task_id) else ()
     if record is None:
         return {
             "phases": dict.fromkeys(PHASES),
-            "causes": dict.fromkeys(PHASES, "task_card_missing"),
+            "causes": {name: "task_card_missing" for name in PHASES if name not in skipped},
             "validation_parts": dict.fromkeys(VALIDATION_PARTS), "total_seconds": None,
+            "not_applicable": list(skipped), "sources": {},
         }
     phases: dict[str, float | None] = {}
     causes: dict[str, str] = {}
+    sources: dict[str, str] = {}
 
     def put(name: str, value: tuple[float | None, str | None]) -> None:
         phases[name] = value[0]
@@ -368,9 +421,16 @@ def derive_card_phases(
         last = _last_reviewer_receipt(record, reviewer_times)
         put("reviewers", _span({**record, "last_reviewer_at": last}, "review_ready_at",
                                "last_reviewer_at"))
-        put("manager_wait", _span(record, "manager_ready_at", "accept_started_at"))
+        wait, source = _manager_wait(record, last)
+        put("manager_wait", wait)
+        if source is not None:
+            sources["manager_wait"] = source
         put("accept", _span(record, "accept_started_at", "accepted_at"))
         total = _span(record, "created_at", "accepted_at")
+    for name in skipped:
+        phases[name] = None
+        causes.pop(name, None)
+        sources.pop(name, None)
     return {
         "phases": phases,
         "causes": causes,
@@ -378,6 +438,8 @@ def derive_card_phases(
             name: None if value is None else round(value, 3) for name, value in parts.items()
         },
         "total_seconds": total[0],
+        "not_applicable": list(skipped),
+        "sources": sources,
     }
 
 
@@ -460,24 +522,36 @@ def summarize(
     ledger = _latest_review_ready(review_ready_rows) if evidence.available else {}
     known: dict[str, list[float]] = {name: [] for name in PHASES}
     causes: dict[str, Counter[str]] = {name: Counter() for name in PHASES}
+    sources: dict[str, Counter[str]] = {name: Counter() for name in PHASES}
+    not_applicable: Counter[str] = Counter()
     with_unknown = 0
+    with_not_applicable = 0
     ranked: list[tuple[float, str, dict[str, Any]]] = []
     for task_id in ids:
         if evidence.available:
             derived = derive_card_phases(
                 _with_ledger_timing(evidence.records.get(task_id), task_id, ledger),
                 evidence.reviewer_times.get(task_id, ()),
+                task_id=task_id,
             )
         else:
-            derived = derive_card_phases(None)
-            derived["causes"] = dict.fromkeys(PHASES, evidence.failure or "phase_evidence_unread")
+            derived = derive_card_phases(None, task_id=task_id)
+            derived["causes"] = {
+                name: evidence.failure or "phase_evidence_unread"
+                for name in PHASES if name not in derived["not_applicable"]
+            }
         for name in PHASES:
             value = derived["phases"][name]
-            if value is None:
+            if name in derived["not_applicable"]:
+                not_applicable[name] += 1
+            elif value is None:
                 causes[name][derived["causes"][name]] += 1
             else:
                 known[name].append(value)
+                if name in derived["sources"]:
+                    sources[name][derived["sources"][name]] += 1
         with_unknown += int(bool(derived["causes"]))
+        with_not_applicable += int(bool(derived["not_applicable"]))
         if derived["total_seconds"] is not None:
             ranked.append((derived["total_seconds"], task_id, derived))
     ranked.sort(key=lambda item: (-item[0], item[1]))
@@ -492,9 +566,12 @@ def summarize(
             name: {
                 "known": len(known[name]),
                 "unknown": sum(causes[name].values()),
+                "not_applicable": not_applicable[name],
                 "median_seconds": _median(known[name]),
                 "p90_seconds": _p90(known[name]),
                 "unknown_causes": dict(sorted(causes[name].items())),
+                # Known values not read from the phase's own stamp, by labelled source.
+                "known_sources": dict(sorted(sources[name].items())),
             }
             for name in PHASES
         },
@@ -502,16 +579,22 @@ def summarize(
             "cards_with_unknown_phase": with_unknown,
             "phase_values_unknown": sum(sum(counter.values()) for counter in causes.values()),
         },
+        # Phases a card's kind never has (a reviewer card is not validated, reviewed or
+        # manager-woken): neither a measured value nor a gap.
+        "not_applicable": {
+            "cards_with_not_applicable_phase": with_not_applicable,
+            "phase_values_not_applicable": sum(not_applicable.values()),
+        },
         "slowest_cards": [
             {
                 "task_id": task_id,
                 "total_seconds": total,
                 "phases": {
-                    name: UNKNOWN if derived["phases"][name] is None else derived["phases"][name]
-                    for name in PHASES
+                    name: _rendered(derived, name, derived["phases"][name]) for name in PHASES
                 },
+                "phase_sources": dict(derived["sources"]),
                 "validation_parts": {
-                    name: UNKNOWN if value is None else value
+                    name: _rendered(derived, "validation", value)
                     for name, value in derived["validation_parts"].items()
                 },
             }
@@ -521,3 +604,9 @@ def summarize(
         "slowest_truncated": len(ranked) > cap,
         "unranked_total_unknown": len(ids) - len(ranked),
     }
+
+
+def _rendered(derived: Mapping[str, Any], phase: str, value: float | None) -> Any:
+    if phase in derived["not_applicable"]:
+        return NOT_APPLICABLE
+    return UNKNOWN if value is None else value

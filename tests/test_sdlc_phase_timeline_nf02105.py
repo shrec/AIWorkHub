@@ -236,13 +236,18 @@ def test_a_card_that_still_has_per_command_rows_ignores_the_ledger_wall():
     derived = sdlc_phase_timeline.derive_card_phases(record)
     assert derived["phases"] == {
         "queue": 30.0, "worker": 1200.0, "validation": 830.6, "finalize_other": 990.4,
-        "reviewers": 1200.0, "manager_wait": None, "accept": 90.0,
+        "reviewers": 1200.0, "manager_wait": 310.0, "accept": 90.0,
     }
     assert derived["validation_parts"] == {
         "declared": 200.0, "neighbour": 600.0, "provisioning": 30.6,
     }
-    # A missing manager_ready_at is UNKNOWN with its cause, never a zero wait.
-    assert derived["causes"] == {"manager_wait": "manager_ready_at_missing"}
+    # NF-2026-01127: a missing manager_ready_at falls back to the last reviewer receipt,
+    # labelled as such; without a usable receipt it stays UNKNOWN, never a zero wait.
+    assert derived["causes"] == {}
+    assert derived["sources"] == {"manager_wait": "last_reviewer_receipt_fallback"}
+    unlabelled = sdlc_phase_timeline.derive_card_phases(dict(record, reviewer_receipts=[]))
+    assert unlabelled["causes"]["manager_wait"] == "manager_ready_at_missing"
+    assert unlabelled["phases"]["manager_wait"] is None and unlabelled["sources"] == {}
     assert derived["total_seconds"] == 4651
 
 

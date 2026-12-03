@@ -4128,6 +4128,84 @@ def _stored_receipt_is_authenticated(
     return _receipt_canonical_json(receipt) == _receipt_canonical_json(authenticated)
 
 
+def _stamp_manager_ready_at(
+    card: dict[str, Any], *, request_id: str, claim_epoch: str | int, now: str
+) -> bool:
+    """Write ``manager_ready_at`` once per (request, claim) episode; False when already set.
+
+    The single writer of the stamp (NF-2026-01127): the review aggregate's first
+    observation stamps it whatever lane settles the chain, and a later manager wake
+    of the same episode keeps that instant. A new episode replaces a stale stamp.
+    """
+
+    episode = {"request_id": str(request_id), "claim_epoch": str(claim_epoch)}
+    if card.get("manager_ready_at") and card.get("manager_ready_episode") == episode:
+        return False
+    card["manager_ready_at"] = now
+    card["manager_ready_episode"] = episode
+    return True
+
+
+def record_manager_ready_at(
+    root: str | Path,
+    *,
+    task_id: str,
+    request_id: str,
+    claim_epoch: str | int,
+) -> tuple[bool, str]:
+    """Stamp the instant a completed review aggregate makes the target manager-ready.
+
+    Called for every completed chain before any lane decides it, so the auto-accept
+    lane, a manager accept, a continue_capped successor and a retry_terminal card all
+    carry the stamp (NF-2026-01127). Only the card fields change: no event, no
+    callback. The card must still be bound to ``request_id``/``claim_epoch``, as the
+    review-ready target or as the accepted request; a stale chain is refused by name.
+    """
+
+    _readiness, db_path = _require_ready(root)
+    with _write_connection(db_path) as conn:
+        _begin_immediate(conn)
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return False, "task_not_found"
+        try:
+            card = json.loads(str(row["card_json"] or "{}"))
+        except json.JSONDecodeError:
+            card = None
+        if not isinstance(card, dict):
+            conn.rollback()
+            return False, "card_malformed"
+        terminal = card.get("terminal_review")
+        evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+        identity = evidence.get("request_identity") if isinstance(evidence, Mapping) else None
+        bound = {
+            str(card.get("accepted_request_id") or ""),
+            str(identity.get("request_id") or "") if isinstance(identity, Mapping) else "",
+        }
+        if (
+            not request_id
+            or str(request_id) not in bound
+            or str(card.get("claim_epoch") or "") != str(claim_epoch)
+        ):
+            conn.rollback()
+            return False, "manager_ready_target_identity_mismatch"
+        now = datetime.now(timezone.utc).isoformat()
+        if not _stamp_manager_ready_at(
+            card, request_id=request_id, claim_epoch=claim_epoch, now=now
+        ):
+            conn.rollback()
+            return True, "already_recorded"
+        conn.execute(
+            "UPDATE tasks SET card_json=? WHERE task_id=?",
+            (json.dumps(card, ensure_ascii=False, sort_keys=True), task_id),
+        )
+        conn.commit()
+        return True, "recorded"
+
+
 def publish_manager_ready(
     root: str | Path,
     *,
@@ -4210,7 +4288,7 @@ def publish_manager_ready(
         now = datetime.now(timezone.utc).isoformat()
         card["manager_ready_receipt"] = receipt
         card["manager_ready_receipt_sha256"] = receipt_sha256
-        card["manager_ready_at"] = now
+        _stamp_manager_ready_at(card, request_id=request_id, claim_epoch=claim_epoch, now=now)
         conn.execute(
             "UPDATE tasks SET updated_at=?, card_json=? WHERE task_id=?",
             (now, json.dumps(card, ensure_ascii=False, sort_keys=True), task_id),
