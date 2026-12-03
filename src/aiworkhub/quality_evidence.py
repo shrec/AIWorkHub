@@ -1497,11 +1497,88 @@ def normalize_reviewer_reports(
     return normalized, errors
 
 
+BLIND_BRANCH_OVERLAY_UNREACHABLE = "overlay_unreachable"
+BLIND_BRANCH_PROCESS_LIMIT = "process_limit"
+BLIND_BRANCH_ZERO_TELEMETRY = "zero_telemetry"
+
+
+def inspected_report_hashes_bound(
+    report: Mapping[str, Any], changed_path_hashes: Mapping[str, Any] | None
+) -> bool:
+    """True when ``report`` proves it read the candidate's sealed bytes.
+
+    NF-2026-01140: every ``inspected_files`` row must carry the candidate's own
+    hash for its path (:func:`inspected_hashes_match_candidate`) and the list
+    must name every sealed path (:func:`reviewer_report_missing_paths`). Missing,
+    partial, mismatching or absent hashes are not bound. No I/O.
+    """
+
+    return inspected_hashes_match_candidate(
+        report, changed_path_hashes
+    ) and not reviewer_report_missing_paths(report, changed_path_hashes)
+
+
+def reviewer_report_blind_branch(
+    report: Mapping[str, Any],
+    *,
+    disposed_finding_ids: frozenset[str] = frozenset(),
+    overlay_unreachable_reviewers: frozenset[str] = frozenset(),
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+) -> str | None:
+    """The branch that makes a report blind, or ``None`` when none fires.
+
+    Returns ``BLIND_BRANCH_OVERLAY_UNREACHABLE``, ``BLIND_BRANCH_PROCESS_LIMIT``
+    or ``BLIND_BRANCH_ZERO_TELEMETRY``, checked in that order. NF-2026-01140:
+    when the report's inspected-file hashes are bound to the candidate
+    (:func:`inspected_report_hashes_bound`), only the zero-telemetry branch
+    does not fire. The overlay-unreachable branch (NF-2026-02308) is the hub's
+    own audit-ledger measurement and is never overridden by report-supplied
+    hashes: the review packet hands the reviewer those exact hashes, so a blind
+    reviewer would just echo them. The process-limit branch also still fires.
+    Missing or mismatching hashes keep every branch. No I/O.
+    """
+
+    bound = inspected_report_hashes_bound(report, candidate_changed_path_hashes)
+    if overlay_unreachable_reviewers:
+        stamped = report.get("reviewer_request_id")
+        if isinstance(stamped, str) and stamped in overlay_unreachable_reviewers:
+            return BLIND_BRANCH_OVERLAY_UNREACHABLE
+    findings = report.get("findings")
+    if isinstance(findings, list) and findings:
+        all_process_limit = True
+        undisposed = False
+        for finding in findings:
+            if not isinstance(finding, Mapping):
+                all_process_limit = False
+                break
+            if finding.get("disposition") != FINDING_DISPOSITION_PROCESS_LIMIT:
+                all_process_limit = False
+                break
+            raw_id = finding.get("id")
+            if not isinstance(raw_id, str) or (
+                f"reviewer:{report.get('lens')}:{raw_id[:200]}"
+                not in disposed_finding_ids
+            ):
+                undisposed = True
+        if all_process_limit and undisposed:
+            return BLIND_BRANCH_PROCESS_LIMIT
+    usage = report.get("usage")
+    if not bound and isinstance(usage, Mapping):
+        if (
+            usage.get("usage_observed") is False
+            and usage.get("input_tokens") == 0
+            and usage.get("output_tokens") == 0
+        ):
+            return BLIND_BRANCH_ZERO_TELEMETRY
+    return None
+
+
 def reviewer_report_could_not_inspect(
     report: Mapping[str, Any],
     *,
     disposed_finding_ids: frozenset[str] = frozenset(),
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
 ) -> bool:
     """Detect a positive signal that a reviewer could not inspect its packet.
 
@@ -1525,40 +1602,25 @@ def reviewer_report_could_not_inspect(
     (``reviewer_hub_inspection``), as never having read the candidate. A report
     stamped by the caller with one of those ids is blind whatever it found.
     Omitted, this is exactly the rule above.
+
+    NF-2026-01140: ``candidate_changed_path_hashes`` lets a report whose
+    inspected-file hashes all match the candidate escape the zero-telemetry
+    branch only (:func:`reviewer_report_blind_branch`). The overlay-unreachable
+    stamp is the hub's own audit-ledger measurement, and the review packet
+    hands the reviewer the candidate's hashes, so copied hashes cannot clear it.
+    Zero telemetry on a sealed report is a telemetry gap, not blindness: the
+    submit gate already measured the candidate read (NF-2026-01061).
     """
 
-    if overlay_unreachable_reviewers:
-        stamped = report.get("reviewer_request_id")
-        if isinstance(stamped, str) and stamped in overlay_unreachable_reviewers:
-            return True
-    findings = report.get("findings")
-    if isinstance(findings, list) and findings:
-        all_process_limit = True
-        undisposed = False
-        for finding in findings:
-            if not isinstance(finding, Mapping):
-                all_process_limit = False
-                break
-            if finding.get("disposition") != FINDING_DISPOSITION_PROCESS_LIMIT:
-                all_process_limit = False
-                break
-            raw_id = finding.get("id")
-            if not isinstance(raw_id, str) or (
-                f"reviewer:{report.get('lens')}:{raw_id[:200]}"
-                not in disposed_finding_ids
-            ):
-                undisposed = True
-        if all_process_limit and undisposed:
-            return True
-    usage = report.get("usage")
-    if isinstance(usage, Mapping):
-        if (
-            usage.get("usage_observed") is False
-            and usage.get("input_tokens") == 0
-            and usage.get("output_tokens") == 0
-        ):
-            return True
-    return False
+    return (
+        reviewer_report_blind_branch(
+            report,
+            disposed_finding_ids=disposed_finding_ids,
+            overlay_unreachable_reviewers=overlay_unreachable_reviewers,
+            candidate_changed_path_hashes=candidate_changed_path_hashes,
+        )
+        is not None
+    )
 
 
 #: The report field a reviewer may use to name the candidate files it read, as
@@ -1907,9 +1969,7 @@ def reviewer_report_unbound_to_candidate(
     if REVIEWER_INSPECTED_FILES_KEY in report:
         # NF-2026-01068: a list that names only PART of the candidate is not
         # the candidate's list -- the paths it leaves out were never read.
-        return not inspected_hashes_match_candidate(
-            report, changed_path_hashes
-        ) or bool(reviewer_report_missing_paths(report, changed_path_hashes))
+        return not inspected_report_hashes_bound(report, changed_path_hashes)
     findings = report.get("findings")
     if not isinstance(findings, list) or findings:
         return True
@@ -2021,12 +2081,15 @@ def reviewer_report_blind_reasons(
     """
 
     reasons: list[str] = []
-    if reviewer_report_could_not_inspect(
+    branch = reviewer_report_blind_branch(
         report,
         disposed_finding_ids=disposed_finding_ids,
         overlay_unreachable_reviewers=overlay_unreachable_reviewers,
-    ):
+        candidate_changed_path_hashes=candidate_changed_path_hashes,
+    )
+    if branch is not None:
         reasons.append(REVIEWER_BLIND_COULD_NOT_INSPECT)
+        reasons.append(f"{REVIEWER_BLIND_COULD_NOT_INSPECT}:{branch}")
     if candidate_changed_path_hashes is not None and reviewer_report_unbound_to_candidate(
         report, candidate_changed_path_hashes
     ):
