@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 
 from . import parallelism, repo_policy, task_store, worktree_storage
-from .platform_io import lock_fd, unlock_fd
+from .platform_io import AdvisoryLockTimeout, lock_fd, unlock_fd
 from .tool_guard_hook import SCRATCH_DIR
 from .worker_workspace import (
     REWORK_DELTA_BLOB_DIRNAME,
@@ -2879,6 +2879,10 @@ def _janitor_step(
     """
     try:
         result[name] = fn()
+    except AdvisoryLockTimeout as exc:
+        # ponytail: a lock held forever shows only as repeated skips; add a consecutive-skip counter if measured.
+        result[name] = {"ok": True, "skipped": "lock_busy", "detail": str(exc)[:300]}
+        return False
     except Exception as exc:
         error_class = type(exc).__name__
         result[name] = {"ok": False, "error": f"{error_class}: {exc}"[:500]}

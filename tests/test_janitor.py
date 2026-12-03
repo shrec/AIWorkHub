@@ -18,6 +18,7 @@ import pytest
 from aiworkhub import (
     core,
     needfix_store,
+    platform_io,
     process_launcher,
     storage_retention,
     task_store,
@@ -108,6 +109,36 @@ def test_failing_step_is_isolated_and_files_one_deduplicated_needfix(
     assert second["logs"]["error"] == "OSError: other text"
     assert [row["id"] for row in _janitor_needfix(tmp_path)] == [rows[0]["id"]]
     assert second["needfix"] == [rows[0]["id"]]
+
+
+def test_lock_busy_step_is_skipped_without_a_needfix_and_the_next_step_runs(
+    monkeypatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+    filed: list[object] = []
+    real_file = storage_retention._file_janitor_needfix
+
+    def busy_worktrees(root: Path) -> dict:
+        calls.append("worktrees")
+        raise platform_io.AdvisoryLockTimeout("worktree advisory lock busy")
+
+    def recording_file(*args, **kwargs):
+        filed.append(kwargs.get("title", args))
+        return real_file(*args, **kwargs)
+
+    _stub_steps(monkeypatch, calls, _janitor_worktrees=busy_worktrees)
+    monkeypatch.setattr(storage_retention, "_file_janitor_needfix", recording_file)
+
+    result = storage_retention._run_repository_cleanup(tmp_path, base=tmp_path, now=_NOW)
+
+    assert calls == _STEPS
+    assert result["worktrees"]["ok"] is True
+    assert result["worktrees"]["skipped"] == "lock_busy"
+    assert "worktree advisory lock busy" in result["worktrees"]["detail"]
+    assert result["records"] == {"tasks": {}}
+    assert result["ok"] is True
+    assert filed == []
+    assert result.get("needfix", []) == []
 
 
 # (b) GC failures become one NeedFix carrying the failure list
