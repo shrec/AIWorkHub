@@ -744,6 +744,11 @@ def _commit_validation_worker_package(repo: Path) -> None:
         "request_metadata_limits.py",
         # ...and its quality-gate check input seed (NF-2026-01045).
         "worker_workspace_gate_seed.py",
+        # ...and its worker MCP runtime/OpenCode config provisioning, re-exported
+        # at module end (NF-2026-01137).
+        "worker_runtime_provisioning.py",
+        # validation_runner reads leading NAME=VALUE row assignments here (NF-2026-01108).
+        "validation_row_env.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)
     # write_bytes, not write_text: several tests compare a raw on-disk byte

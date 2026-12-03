@@ -13343,7 +13343,7 @@ def test_process_manager_finalization_uses_complete_toolchain_receipt_identity(
     monkeypatch.setattr(
         process_launcher.quality_evidence,
         "normalize_behavioral_contract",
-        lambda work_kind, commands, roles: ("code", ["gate"]),
+        lambda work_kind, commands, roles: ("code", ["generic"]),
     )
     monkeypatch.setattr(
         process_launcher,

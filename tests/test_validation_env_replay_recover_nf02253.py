@@ -287,7 +287,7 @@ def test_reject_receipt_reports_the_card_status_after_the_replay(
     )
     monkeypatch.setattr(server, "_with_learning_closeout", lambda receipt, **_k: receipt)
     monkeypatch.setattr(server, "_attach_reviewer_process_cancellation", lambda *_a, **_k: None)
-    monkeypatch.setattr(server, "_automatic_validation_replay", lambda *_a: dict(started))
+    monkeypatch.setattr(server, "_automatic_validation_replay", lambda *_a, **_k: dict(started))
 
     reply = server.aiworkhub_task_reject_review(
         task_id=TASK_ID, reason="sandbox launch failed", to="blocked", failure_category=_CATEGORY
