@@ -4612,15 +4612,21 @@ class ReviewOrchestrator:
             finding_id = f"reviewer:{lens}:{str(finding.get('id') or '')}"
         severity = str(finding.get("severity") or "")
         contract_citations: list[str] = []
+        # NF-2026-01105: a HIGH finding may be ``confirmed`` -- it stays a
+        # blocker until a validated manager_correction repairs it in the same
+        # accept. CRITICAL is refused for every disposition, exactly as before.
         if severity in quality_evidence.NON_DISMISSABLE_SEVERITIES or (
             severity in quality_evidence.BLOCKING_SEVERITIES
-            and disposition != "dismissed"
+            and disposition not in {"dismissed", "confirmed"}
         ):
             return {
                 "ok": False,
                 "error": "review_finding_disposition_blocking_severity",
             }
-        if severity in quality_evidence.BLOCKING_SEVERITIES:
+        if (
+            severity in quality_evidence.BLOCKING_SEVERITIES
+            and disposition == "dismissed"
+        ):
             contract_citations = _contract_citations(counter_evidence)
             if not contract_citations:
                 return {
@@ -4872,7 +4878,9 @@ class ReviewOrchestrator:
 
         A finding with no stored row gets ``accepted_nonblocking``. A finding
         whose stored row is a manager ``confirmed`` bound to this exact
-        candidate and reviewer receipt, and which the correction repaired, is
+        candidate and reviewer receipt, and which the correction repaired -- a
+        confirmed HIGH one included (NF-2026-01105): ``validate_manager_correction``
+        admitted that correction before the accept landed -- is
         superseded by ``fixed_by_correction`` through the same append-only
         history copy a manager re-disposition uses, so the manager's receipt is
         kept verbatim. Every other stored row -- a manager decision, or a system

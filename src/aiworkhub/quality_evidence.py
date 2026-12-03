@@ -2502,7 +2502,21 @@ def fold_quality_verdict(
                 finding_id_counts=finding_id_counts,
                 dismissed_by_finding=dismissed_by_finding,
             )
-            if finding["severity"] in BLOCKING_SEVERITIES and not dismissal_lifted:
+            # A confirmed HIGH finding the manager repaired through a validated
+            # manager_correction (NF-2026-01105) is lifted like a dismissal:
+            # only on a correctness/security lens, only for a finding id that is
+            # unique across these reports, and never at CRITICAL.
+            correction_lifted = (
+                lens in {LENS_CORRECTNESS, LENS_SECURITY}
+                and finding_id in corrected_ids
+                and finding["severity"] not in NON_DISMISSABLE_SEVERITIES
+                and finding_id_counts.get(finding_id) == 1
+            )
+            if (
+                finding["severity"] in BLOCKING_SEVERITIES
+                and not dismissal_lifted
+                and not correction_lifted
+            ):
                 blockers.append(finding_id)
                 row["status"] = STATUS_FAILED
             if lens in {LENS_CORRECTNESS, LENS_SECURITY}:
@@ -2528,15 +2542,12 @@ def fold_quality_verdict(
                         }
                     )
                     continue
-                if (
-                    finding_id in corrected_ids
-                    and finding["severity"] not in BLOCKING_SEVERITIES
-                    and finding_id_counts.get(finding_id) == 1
-                ):
+                if correction_lifted:
                     # A manager-corrected finding (NF-2026-01469): the fix was
-                    # already validated before this fold ran. A blocking
-                    # severity never reaches this branch, and an id that is
-                    # not unique across these reports is never lifted.
+                    # already validated before this fold ran. A confirmed HIGH
+                    # is recorded here too (NF-2026-01105); a CRITICAL never
+                    # reaches this branch, and an id that is not unique across
+                    # these reports is never lifted.
                     manager_corrected.append(
                         {
                             "finding_id": finding_id,

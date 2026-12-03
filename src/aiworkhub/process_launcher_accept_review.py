@@ -939,10 +939,12 @@ def _refinement_blockers(
 
     ``manager_correction`` is a record ALREADY validated by
     :func:`validate_manager_correction` -- never a caller's claim. Each
-    ``confirmed``, non-blocking correctness/security finding it names is lifted
-    the same way a dismissal lifts one, and its ``disposition_rows`` entry says
-    ``lifted_by`` ``manager_correction`` (NF-2026-01436). A blocking severity is
-    never lifted and no other blocker is affected.
+    ``confirmed`` correctness/security finding it names is lifted the same way
+    a dismissal lifts one, and its ``disposition_rows`` entry says
+    ``lifted_by`` ``manager_correction`` (NF-2026-01436). A confirmed HIGH
+    finding is liftable this way (NF-2026-01105): without that correction it
+    keeps blocking. A CRITICAL finding is never lifted and no other blocker is
+    affected.
     """
     corrected_finding_ids = frozenset(
         str(value)
@@ -998,18 +1000,19 @@ def _refinement_blockers(
                     dismissed_by_finding=dismissed_by_finding,
                 )
             )
-            # NF-2026-01436: a CONFIRMED non-blocking correctness/security
-            # finding the manager has actually fixed, with that fix validated
-            # before this ran. The uniqueness condition is the dismissal path's
-            # own: an id that is not unique across these reports names more than
-            # one finding, so correcting it cannot be proven and lifts nothing.
-            # A blocking severity falls through to the blocking branch below and
-            # is never lifted by either surface.
+            # NF-2026-01436: a CONFIRMED correctness/security finding the
+            # manager has actually fixed, with that fix validated before this
+            # ran. The uniqueness condition is the dismissal path's own: an id
+            # that is not unique across these reports names more than one
+            # finding, so correcting it cannot be proven and lifts nothing.
+            # NF-2026-01105: a confirmed HIGH finding is lifted the same way;
+            # a CRITICAL one falls through to the blocking branch below and is
+            # never lifted by either surface.
             corrected = (
                 not lifted
                 and finding_id in corrected_finding_ids
                 and disposition == "confirmed"
-                and severity not in quality_evidence.BLOCKING_SEVERITIES
+                and severity not in quality_evidence.NON_DISMISSABLE_SEVERITIES
                 and lens
                 in {quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY}
                 and finding_id_counts.get(finding_id) == 1
@@ -1760,6 +1763,14 @@ def validate_manager_correction(
     ``corrected_path_hashes``/``reason`` are the six fields
     ``accepted_outcome_receipt`` binds; ``schema_id`` and ``actor`` stay here,
     on the accept path, and are not part of the receipt identity.
+
+    Each named reviewer finding must be unique, ``confirmed``, on the
+    correctness or security lens, and of a correctable severity. NF-2026-01105:
+    a HIGH finding is correctable -- a correction admitted here is what lets
+    ``_refinement_blockers`` lift that confirmed HIGH finding and lets
+    ``record_accept_system_dispositions`` record it ``fixed_by_correction`` --
+    while a CRITICAL one (``NON_DISMISSABLE_SEVERITIES``) is still refused with
+    ``finding_blocking_severity``.
     """
     if not isinstance(correction, Mapping):
         return None, {}, "not_an_object"
@@ -1892,7 +1903,8 @@ def validate_manager_correction(
             return None, {}, f"finding_not_found:{finding_id}"[:200]
         if counts.get(finding_id, 0) != 1:
             return None, {}, f"finding_id_ambiguous:{finding_id}"[:200]
-        if finding["severity"] in quality_evidence.BLOCKING_SEVERITIES:
+        # NF-2026-01105: a confirmed HIGH finding is correctable; CRITICAL never.
+        if finding["severity"] in quality_evidence.NON_DISMISSABLE_SEVERITIES:
             return None, {}, f"finding_blocking_severity:{finding_id}"[:200]
         if finding["lens"] not in {
             quality_evidence.LENS_CORRECTNESS,

@@ -151,8 +151,13 @@ def test_high_dismissal_without_citation_is_refused(tmp_path: Path) -> None:
         }
 
 
-def test_high_confirmed_disposition_is_refused(tmp_path: Path) -> None:
-    assert _dispose(tmp_path, qe.SEVERITY_HIGH, disposition="confirmed") == {
+def test_high_confirmed_disposition_is_recorded_and_critical_is_refused(tmp_path: Path) -> None:
+    stored = _dispose(tmp_path, qe.SEVERITY_HIGH, disposition="confirmed")
+
+    assert stored["ok"] is True
+    assert stored["disposition"] == "confirmed"
+    assert stored["severity"] == qe.SEVERITY_HIGH
+    assert _dispose(tmp_path, qe.SEVERITY_CRITICAL, disposition="confirmed") == {
         "ok": False,
         "error": "review_finding_disposition_blocking_severity",
     }
@@ -244,13 +249,18 @@ def test_accept_preview_keeps_critical_blocking_with_a_dismissal_row() -> None:
     assert "lifted_by" not in fold["finding_dispositions"][0]
 
 
-def test_accept_preview_manager_correction_cannot_lift_high() -> None:
+def test_accept_preview_manager_correction_lifts_confirmed_high_but_not_critical() -> None:
     row = {**_row(), "disposition": "confirmed"}
-    fold = _preview(
-        qe.SEVERITY_HIGH,
-        [row],
-        manager_correction={"finding_ids": [FINDING_1]},
-    )
+    correction = {"finding_ids": [FINDING_1]}
 
-    refinement = [row for row in fold["blockers"] if row["kind"] == "refinement_required"]
-    assert [row["detail"] for row in refinement] == [FINDING_1]
+    high = _preview(qe.SEVERITY_HIGH, [row], manager_correction=correction)
+    high_refinement = [
+        blocker for blocker in high["blockers"] if blocker["kind"] == "refinement_required"
+    ]
+    assert FINDING_1 not in [blocker["detail"] for blocker in high_refinement]
+
+    critical = _preview(qe.SEVERITY_CRITICAL, [row], manager_correction=correction)
+    critical_refinement = [
+        blocker for blocker in critical["blockers"] if blocker["kind"] == "refinement_required"
+    ]
+    assert [blocker["detail"] for blocker in critical_refinement] == [FINDING_1]
