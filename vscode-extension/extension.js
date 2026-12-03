@@ -3997,6 +3997,10 @@ function vscodeLmAccessState(model) {
   return "unknown";
 }
 
+// NF-2026-00678: bounds of the per-host-session consent cache.
+const VSCODE_LM_SESSION_PERMISSION_MAX_ENTRIES = 64;
+const VSCODE_LM_SESSION_PERMISSION_DECLINE_RETRY_MS = 10 * 60 * 1000;
+
 function vscodeLmPermissionStorageKey(model) {
   const identity = [model && model.vendor, model && model.id, model && model.family]
     .map((value) => String(value || "").trim().toLowerCase())
@@ -6114,9 +6118,12 @@ const VSCODE_LM_WORKER_SOURCE_GRAPH_TOOL = "aiworkhub_worker_source_graph_query"
 const VSCODE_LM_SOURCE_GRAPH_DUPLICATE_SCHEMA = "aiworkhub.vscode_lm.source_graph_duplicate.v1";
 const VSCODE_LM_WORKER_SOURCE_GRAPH_READY_TIMEOUT_MS = 2000;
 const VSCODE_LM_WORKER_SOURCE_GRAPH_READY_POLL_MS = 20;
+// NF-2026-00907: bounded renewals of the readiness wait before failing.
+const VSCODE_LM_WORKER_SOURCE_GRAPH_READY_ATTEMPTS = 3;
 let vscodeLmWorkerSourceGraphReadyTimeoutMs = VSCODE_LM_WORKER_SOURCE_GRAPH_READY_TIMEOUT_MS;
 let vscodeLmWorkerSourceGraphReadinessArmed = false;
 let vscodeLmWorkerSourceGraphReadinessConsumed = false;
+let vscodeLmWorkerSourceGraphReadinessWait = null;
 let vscodeLmWorkerSourceGraphReadinessForceWaitForTest = false;
 const vscodeLmWorkerSourceGraphReadyWaiters = [];
 
@@ -6152,6 +6159,7 @@ function bindVscodeLmProviderBridgeForTest(binding) {
 function resetVscodeLmWorkerSourceGraphReadinessForTest() {
   vscodeLmWorkerSourceGraphReadinessArmed = false;
   vscodeLmWorkerSourceGraphReadinessConsumed = false;
+  vscodeLmWorkerSourceGraphReadinessWait = null;
   vscodeLmWorkerSourceGraphReadinessForceWaitForTest = false;
   vscodeLmWorkerSourceGraphReadyTimeoutMs = VSCODE_LM_WORKER_SOURCE_GRAPH_READY_TIMEOUT_MS;
   vscodeLmWorkerSourceGraphReadyWaiters.splice(0, vscodeLmWorkerSourceGraphReadyWaiters.length);
@@ -6168,6 +6176,33 @@ function setVscodeLmWorkerSourceGraphReadyTimeoutMsForTest(timeoutMs) {
     : VSCODE_LM_WORKER_SOURCE_GRAPH_READY_TIMEOUT_MS;
 }
 
+// NF-2026-00907: the first editor-hosted Source Graph call no longer burns a
+// one-shot budget. The bounded wait is renewed up to
+// VSCODE_LM_WORKER_SOURCE_GRAPH_READY_ATTEMPTS times (re-kicking the window
+// bind each round), concurrent callers share the one in-flight wait, and the
+// readiness is only marked consumed after every round expired unbound.
+async function waitVscodeLmWorkerSourceGraphReadiness() {
+  for (let attempt = 0; attempt < VSCODE_LM_WORKER_SOURCE_GRAPH_READY_ATTEMPTS; attempt += 1) {
+    try {
+      if (extensionContext) getMcpClient(extensionContext);
+    } catch (_err) { /* remain unbound until the window bind lands or the budget expires */ }
+    if (vscodeLmProviderBridgeReady()) return;
+    const deadline = Date.now() + vscodeLmWorkerSourceGraphReadyTimeoutMs;
+    while (Date.now() < deadline) {
+      if (vscodeLmProviderBridgeReady()) return;
+      await new Promise((resolve) => {
+        vscodeLmWorkerSourceGraphReadyWaiters.push(resolve);
+        setTimeout(resolve, VSCODE_LM_WORKER_SOURCE_GRAPH_READY_POLL_MS);
+      });
+    }
+    if (vscodeLmProviderBridgeReady()) return;
+  }
+  vscodeLmWorkerSourceGraphReadinessConsumed = true;
+  const error = new Error("vscode_lm_mcp_unavailable");
+  error.readinessAttempts = VSCODE_LM_WORKER_SOURCE_GRAPH_READY_ATTEMPTS;
+  throw error;
+}
+
 async function awaitVscodeLmWorkerSourceGraphReadinessOnce() {
   if (vscodeLmProviderBridgeReady()) return;
   if (vscodeLmWorkerSourceGraphReadinessConsumed) {
@@ -6175,21 +6210,13 @@ async function awaitVscodeLmWorkerSourceGraphReadinessOnce() {
   }
   if (!vscodeLmWorkerSourceGraphReadinessArmed) return;
   if (!extensionContext && !vscodeLmWorkerSourceGraphReadinessForceWaitForTest) return;
-  vscodeLmWorkerSourceGraphReadinessConsumed = true;
-  try {
-    if (extensionContext) getMcpClient(extensionContext);
-  } catch (_err) { /* remain unbound until the window bind lands or the budget expires */ }
-  if (vscodeLmProviderBridgeReady()) return;
-  const deadline = Date.now() + vscodeLmWorkerSourceGraphReadyTimeoutMs;
-  while (Date.now() < deadline) {
-    if (vscodeLmProviderBridgeReady()) return;
-    await new Promise((resolve) => {
-      vscodeLmWorkerSourceGraphReadyWaiters.push(resolve);
-      setTimeout(resolve, VSCODE_LM_WORKER_SOURCE_GRAPH_READY_POLL_MS);
+  if (!vscodeLmWorkerSourceGraphReadinessWait) {
+    const wait = waitVscodeLmWorkerSourceGraphReadiness().finally(() => {
+      if (vscodeLmWorkerSourceGraphReadinessWait === wait) vscodeLmWorkerSourceGraphReadinessWait = null;
     });
+    vscodeLmWorkerSourceGraphReadinessWait = wait;
   }
-  if (vscodeLmProviderBridgeReady()) return;
-  throw new Error("vscode_lm_mcp_unavailable");
+  return vscodeLmWorkerSourceGraphReadinessWait;
 }
 
 // A no-progress streak of Source Graph calls: novel source evidence or a staged
@@ -6535,6 +6562,26 @@ async function collectVscodeLmResponseText(response, onProviderPart = null, canc
   // can consume and discard non-text parts before diagnostics or a native
   // compatibility path can observe them.  The typed stream is therefore the
   // authority; use `text` only for older/custom responses with no stream.
+  // NF-2026-00706: bytes are counted while streaming so an oversized reply is
+  // stopped at the cap instead of drained, and the failure keeps a bounded
+  // trace of the turn (sizes and part shapes only, never response text).
+  const sizeTrace = { text_bytes: 0, text_parts: 0, recent_part_bytes: [] };
+  let oversized = false;
+  const oversizedError = (channel) => {
+    const error = new Error("vscode_lm_text_response_too_large");
+    error.responseDiagnostics = {
+      channel,
+      max_bytes: VSCODE_LM_MAX_EMULATED_RESPONSE_BYTES,
+      bytes_received: sizeTrace.text_bytes,
+      text_parts: sizeTrace.text_parts,
+      parts_total: partCounts.total,
+      data_parts: partCounts.data,
+      recent_part_bytes: sizeTrace.recent_part_bytes.slice(),
+      non_text_parts: observations[channel] ? observations[channel].slice() : [],
+      stream_stopped_early: oversized,
+    };
+    return error;
+  };
   const collectParts = async (iterable, channel) => {
     if (!iterable || typeof iterable[Symbol.asyncIterator] !== "function") return;
     const iterator = iterable[Symbol.asyncIterator]();
@@ -6549,8 +6596,21 @@ async function collectVscodeLmResponseText(response, onProviderPart = null, canc
         try { onProviderPart(part); } catch (_err) { /* liveness only */ }
       }
       const responseText = languageModelResponseText(part);
-      if (responseText) textParts.push(responseText);
-      else if (observations[channel].length < 4) {
+      if (responseText) {
+        textParts.push(responseText);
+        const partBytes = Buffer.byteLength(responseText, "utf8");
+        sizeTrace.text_bytes += partBytes;
+        sizeTrace.text_parts += 1;
+        sizeTrace.recent_part_bytes.push(partBytes);
+        if (sizeTrace.recent_part_bytes.length > 8) sizeTrace.recent_part_bytes.shift();
+        if (sizeTrace.text_bytes > VSCODE_LM_MAX_EMULATED_RESPONSE_BYTES) {
+          oversized = true;
+          if (typeof iterator.return === "function") {
+            try { Promise.resolve(iterator.return()).catch(() => {}); } catch (_err) { /* best effort */ }
+          }
+          throw oversizedError(channel);
+        }
+      } else if (observations[channel].length < 4) {
         const value = part && part.value;
         observations[channel].push({
           part_type: typeof part,
@@ -6564,7 +6624,10 @@ async function collectVscodeLmResponseText(response, onProviderPart = null, canc
   };
   const textChannel = response && response.text;
   const streamChannel = response && response.stream;
-  if (streamChannel && typeof streamChannel[Symbol.asyncIterator] === "function") {
+  const usedChannel = streamChannel && typeof streamChannel[Symbol.asyncIterator] === "function"
+    ? "stream"
+    : "text";
+  if (usedChannel === "stream") {
     await collectParts(streamChannel, "stream");
   } else {
     await collectParts(textChannel, "text");
@@ -6582,7 +6645,7 @@ async function collectVscodeLmResponseText(response, onProviderPart = null, canc
     throw error;
   }
   if (Buffer.byteLength(text, "utf8") > VSCODE_LM_MAX_EMULATED_RESPONSE_BYTES) {
-    throw new Error("vscode_lm_text_response_too_large");
+    throw oversizedError(usedChannel);
   }
   return text;
 }
@@ -8697,6 +8760,9 @@ class VscodeLmBridgeHost {
     this.cancelledRequestKeys = new Set();
     this.maxParallelRequests = VSCODE_LM_MAX_PARALLEL_REQUESTS;
     this.permissionPrompts = new Map();
+    // permission storage key -> "granted_session" | "authorization_required",
+    // bounded by VSCODE_LM_SESSION_PERMISSION_MAX_ENTRIES (NF-2026-00678).
+    this.sessionModelPermissions = new Map();
     this.disposed = false;
     this.initialHeartbeat = null;
   }
@@ -8775,11 +8841,15 @@ class VscodeLmBridgeHost {
   modelAccessState(model) {
     const nativeState = vscodeLmAccessState(model);
     if (nativeState === "granted") return nativeState;
+    const sessionDecision = this.sessionModelDecision(vscodeLmPermissionStorageKey(model));
     const globalState = this.context && this.context.globalState;
     if (globalState && typeof globalState.get === "function" &&
         globalState.get(vscodeLmPermissionStorageKey(model), false)) {
       return "granted_remembered";
     }
+    if (sessionDecision === "granted_session") return sessionDecision;
+    // A session decline is surfaced as a retryable state, not re-prompted.
+    if (sessionDecision === "authorization_required") return sessionDecision;
     return nativeState;
   }
 
@@ -8834,9 +8904,40 @@ class VscodeLmBridgeHost {
     atomicWriteOwnerJson(hostPath, payload);
   }
 
+  // NF-2026-00678: one consent decision per model per host session. The
+  // decision is recorded before any await so a concurrent task, a failed
+  // globalState write or a flipped native canSendRequest never re-prompts.
+  recordSessionModelPermission(permissionKey, decision) {
+    if (!this.sessionModelPermissions.has(permissionKey) &&
+        this.sessionModelPermissions.size >= VSCODE_LM_SESSION_PERMISSION_MAX_ENTRIES) {
+      this.sessionModelPermissions.delete(this.sessionModelPermissions.keys().next().value);
+    }
+    this.sessionModelPermissions.set(permissionKey, { decision, at: Date.now() });
+  }
+
+  // A grant holds for the whole session. A decline is retryable: it suppresses
+  // the modal for VSCODE_LM_SESSION_PERMISSION_DECLINE_RETRY_MS, then expires
+  // so a later queued task asks exactly once more.
+  sessionModelDecision(permissionKey) {
+    const entry = this.sessionModelPermissions.get(permissionKey);
+    if (!entry) return "";
+    if (entry.decision === "authorization_required" &&
+        Date.now() - entry.at >= VSCODE_LM_SESSION_PERMISSION_DECLINE_RETRY_MS) {
+      this.sessionModelPermissions.delete(permissionKey);
+      return "";
+    }
+    return entry.decision;
+  }
+
   async ensurePermission(model, cancellationToken = null) {
     if (this.modelAccessState(model).startsWith("granted")) return true;
     const permissionKey = vscodeLmPermissionStorageKey(model);
+    if (this.sessionModelDecision(permissionKey) === "authorization_required") {
+      const declined = new Error("vscode_lm_permission_denied");
+      declined.accessState = "authorization_required";
+      declined.retryable = true;
+      throw declined;
+    }
     if (!this.permissionPrompts.has(permissionKey)) {
       const label = String((model && (model.name || model.family || model.id)) || "the selected model");
       const prompt = vscode.window.showInformationMessage(
@@ -8854,7 +8955,11 @@ class VscodeLmBridgeHost {
       this.permissionPrompts.get(permissionKey), cancellationToken,
     );
     throwIfVscodeLmCancelled(cancellationToken);
-    if (choice !== "Allow VS Code models") return false;
+    if (choice !== "Allow VS Code models") {
+      this.recordSessionModelPermission(permissionKey, "authorization_required");
+      return false;
+    }
+    this.recordSessionModelPermission(permissionKey, "granted_session");
     // Persist only while this exact request is still live. A cancelled task
     // must not mutate permission memory when a modal resolves later.
     await raceVscodeLmCancellation(
@@ -16565,12 +16670,26 @@ async function runDeactivateStep(name, step) {
   }
 }
 
+// NF-2026-00303: each dashboard surface's ViewState owns a setInterval refresh
+// poller that only its panel/view onDidDispose cleared. A host deactivate does
+// not guarantee those dispose events fire first, so deactivate disposes every
+// live controller itself -- never leaving an orphan refresh interval behind.
+function disposeDashboardViewStates() {
+  for (const surface of [panel, sidebarView]) {
+    const view = surface && surface.__aiworkhubViewState;
+    if (!view) continue;
+    surface.__aiworkhubViewState = null;
+    view.dispose();
+  }
+}
+
 async function deactivate() {
   stopHostStallProbe();
   stopStableRuntimeLease();
   stopDispatcherWatchdog();
   stopWindowRouteRenewalTimer();
   stopStartupRouteConvergence();
+  await runDeactivateStep("dashboard view dispose", () => disposeDashboardViewStates());
   if (vscodeLmBridgeHost) {
     vscodeLmBridgeHost.dispose();
     vscodeLmBridgeHost = null;
@@ -16812,6 +16931,8 @@ module.exports = {
     armVscodeLmProviderBridgeReadiness,
     bindVscodeLmProviderBridgeForTest,
     resetVscodeLmWorkerSourceGraphReadinessForTest,
+    awaitVscodeLmWorkerSourceGraphReadinessOnce,
+    disposeDashboardViewStates,
     repoBoundPythonChildEnv,
     setVscodeLmWorkerSourceGraphReadyTimeoutMsForTest,
     vscodeLmProtocolToolTransport,
