@@ -1,5 +1,19 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.27 — 2026-12-03
+
+### Changed
+
+- Obsolete runtime generations are pruned automatically in the background after activation; they go to the 7-day undo batch, and the current, the latest 3 and every leased generation stay.
+
+### Fixed
+
+- Bundles runtime 0.13.27: accept neighbour runs receive the full parametrized test id and select tests that stub a changed symbol by name, a `manager_correction` re-runs a failed host validation stage, and validation auto-rework does not relaunch for failures outside `allowed_writes`.
+- A clean reviewer whose audit key is gone is no longer reported `could_not_inspect`, and a `validation_only` reject replays even after a `candidate_code` terminal.
+- The manager console renders every recorded event type; the refresh-interval leak, the VS Code LM consent cache and oversized-response diagnostics are fixed.
+- Claude CLI workers: auth preflight, effort policy and AppContainer fixes; a worker in the AppContainer lane no longer gets a shell tool that reported false success.
+- `release_cut` again runs only the tests a change reaches instead of the whole suite.
+
 ## 0.13.26 — 2026-12-03
 
 ### Fixed

@@ -6,8 +6,34 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.27] - 2026-12-03
+
 ### Changed
-- Runtime Cache generations are now pruned automatically at extension activation: one background pass runs at least 60 s after activation, off the extension-host thread, without any prompt. Obsolete generations are quarantined into the 7-day undo batch and expired batches are purged. The current generation, the latest 3 generations and every live or unknown lease stay protected. The manual Runtime Cache button is unchanged.
+
+- Runtime Cache generations are now pruned automatically at extension activation: one background pass runs at least 60 s after activation, off the extension-host thread, without any prompt. Obsolete generations are quarantined into the 7-day undo batch and expired batches are purged. The current generation, the latest 3 generations and every live or unknown lease stay protected. The manual Runtime Cache button is unchanged (NF-2026-00967).
+
+### Fixed
+
+- A finalization neighbour run receives the full parametrized test id; an id over the 2048-character bound is marked `test_clipped` and the rerun refuses it instead of passing a truncated id that pytest reports as not found (NF-2026-01166).
+- Accept neighbour selection includes tests that stub a changed symbol by name or copy a module list (NF-2026-01146).
+- A `manager_correction` re-runs a failed host validation stage on the corrected bytes (NF-2026-01159).
+- Validation auto-rework does not relaunch a card whose failing tests lie outside its `allowed_writes` (NF-2026-01157).
+- A `validation_only` reject passes the replay gate even when the terminal category is `candidate_code` (NF-2026-01156).
+- A clean reviewer whose audit key is gone but whose metadata remains is sealed instead of reported `could_not_inspect` (NF-2026-01158).
+- An auth-killed provider attempt records its worktree delta, so `task_retry_terminal` carries the partial work (NF-2026-01152).
+- `review_packet` prefills a dispose call for every undisposed `process_limit` observation (NF-2026-01164), and overlay-readable reduced data-file rows are listed readable instead of escalated as `process_limit` (NF-2026-01163).
+- `citation_drift` resolves a citation of a `def` line through the symbol's new start (NF-2026-01165).
+- Claude workers in the AppContainer lane no longer get a shell tool, which started PowerShell at `C:\` and reported false success (NF-2026-01144).
+- Worker instructions name semantic create for a new file instead of built-in Write (NF-2026-01143).
+- Claude CLI: auth preflight, effort policy, the AppContainer hint and per-request SID, the approval boundary, and refusal of an unwinnable card (NF-2026-00793).
+- The manager contract names the operator recipes, and `recipe_list`/`recipe_usage` no longer show the 15 hub-internal recipes as dead code (NF-2026-01153).
+- The manager console renders every recorded event type with its data, like the worker view (NF-2026-00980).
+- Extension: the refresh-interval leak, the VS Code LM consent cache, oversized-response diagnostics and the Source Graph readiness retry (NF-2026-00303).
+- The storage janitor treats a busy advisory lock as a skipped step instead of filing a failure NeedFix (NF-2026-01162).
+- `release_cut` no longer reruns the whole suite on every cut: pytest basetemp reads stay out of the test-impact map, so selection, resume and carry work again (NF-2026-01148), and the recorder and selector share one `.scratch` predicate (NF-2026-01154).
+- An edit of `scripts/release_cut.py` is no longer marked critical by a `/release` path substring, which ran the worker and three reviewers on Opus at max effort (NF-2026-01151).
+- The env-skip audit does not withhold a green row when 64 or more skip locations parse fully (NF-2026-01150).
+- Tests: the heap census test no longer hangs in `gc.collect()` inside a long-lived xdist worker (NF-2026-01147), the test git helper no longer raises in a reader thread on an undecodable path (NF-2026-01149), and the usage-ledger test no longer reads the host `~/.claude/projects` (NF-2026-01155).
 
 ## [0.13.26] - 2026-12-03
 

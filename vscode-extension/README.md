@@ -94,12 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.26
+## What's new in 0.13.27
 
-- Manager corrections go further: a confirmed HIGH finding can be fixed by `manager_correction`, a correction can create and delete files, `accept_preview` checks it first, and a blocking `code_quality` finding can be dismissed or corrected.
-- Cheaper rework: `reject_review(validation_only=true)` replays validation without spending the reject cap, the last reject before a `-c1` continuation is announced, and a blind reviewer verdict names the signal that fired.
-- Validation rows can set allowlisted environment variables such as `QT_QPA_PLATFORM=offscreen`, and the receipt names the interpreter that actually ran.
-- `release_cut` ends a hung suite with a stack dump and resumes a killed one from the unfinished tests.
+- Steadier accept: neighbour test runs receive the full parametrized test id and find tests that stub a changed symbol by name, and a `manager_correction` re-runs a failed host validation stage on the corrected bytes.
+- Fewer false blocks: a clean reviewer is no longer called blind when its audit key is gone, a `validation_only` reject always replays, and validation auto-rework stops when the failing tests lie outside `allowed_writes`.
+- Runtime Cache generations are pruned automatically after activation, and the manager console shows every recorded event type with its data.
+- `release_cut` again runs only the tests a change reaches instead of the whole suite.
 
 ## Get started
 
