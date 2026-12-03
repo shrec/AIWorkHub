@@ -61,6 +61,10 @@ HANG_OPTIONS = (
 HANG = " ".join(HANG_OPTIONS)
 # The plugin only the whole-suite host run loads (release_cut.TEST_IMPACT_RECORDER_PLUGIN).
 RECORDER_PLUGIN = "aiworkhub.test_impact_recorder"
+# The plugin every suite run loads, on the host and in WSL, and the option naming the record
+# it streams to (release_cut.NODE_PROGRESS_PLUGIN and NODE_PROGRESS_OPTION, NF-2026-01131).
+PROGRESS_PLUGIN = "aiworkhub.release_node_progress"
+PROGRESS_OPTION = "--release-node-progress"
 # What the wsl preflight imports with the WSL interpreter: xdist for -n and
 # pytest_timeout for --timeout.
 WSL_IMPORT_PROBE = "import pytest, xdist, pytest_timeout"
@@ -960,6 +964,12 @@ def _detail(summary: dict[str, Any], name: str) -> str:
     return next(step["detail"] for step in summary["steps"] if step["name"] == name)
 
 
+def _plugins(argv: Sequence[str]) -> list[str]:
+    """The plugins one suite run loads with -p, in the order it names them."""
+
+    return [argv[index + 1] for index, token in enumerate(argv[:-1]) if token == "-p"]
+
+
 def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_identical(
     tmp_path: Path,
 ) -> None:
@@ -970,6 +980,8 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
     assert code == 0, summary["reason"]
     assert runner.labels == FULL_CUT
     scratch = root / ".scratch" / "release" / VERSION
+    # NF-2026-01131: both whole-suite runs stream each node to their progress record, named
+    # after -n: the host's by its path here, the WSL one's by the path WSL names it by.
     assert runner.argv_of("pytest") == [
         (
             "python",
@@ -983,6 +995,9 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             RECORDER_PLUGIN,
             "-n",
             "12",
+            "-p",
+            PROGRESS_PLUGIN,
+            f"{PROGRESS_OPTION}={scratch / 'host_tests_progress.jsonl'}",
             f"--basetemp={scratch / 'b'}",
             "tests",
         )
@@ -995,6 +1010,7 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             "-c",
             f"cd -- {WSL_TREE} || exit 97; exec env PYTHONPATH=src python3 -m pytest "
             f"-q -rfE {PYTEST_TIMEOUT} {HANG} -p no:cacheprovider -o pythonpath= -n 12 "
+            f"-p {PROGRESS_PLUGIN} {PROGRESS_OPTION}={LINUX_SCRATCH}/wsl_tests_progress.jsonl "
             f"--basetemp={WSL_BASETEMP} tests",
         )
     ]
@@ -1033,6 +1049,11 @@ def test_a_host_node_that_passes_alone_continues_the_cut_and_the_report_names_it
         *HANG_OPTIONS,
         "-n",
         "0",
+        # NF-2026-01131: a record of its own, so a stall names its node while the whole
+        # run's progress record stays as that run left it.
+        "-p",
+        PROGRESS_PLUGIN,
+        f"{PROGRESS_OPTION}={scratch / 'host_tests_rerun_inflight.jsonl'}",
         f"--basetemp={scratch / 'br'}",
         HOST_NODE,
     )
@@ -1123,6 +1144,10 @@ def test_a_wsl_node_that_passes_alone_continues_the_cut_and_the_report_names_it(
             "pythonpath=",
             "-n",
             "0",
+            # NF-2026-01131: a record of its own, named by the path WSL gives the scratch.
+            "-p",
+            PROGRESS_PLUGIN,
+            f"{PROGRESS_OPTION}={LINUX_SCRATCH}/wsl_tests_rerun_inflight.jsonl",
             f"--basetemp={WSL_BASETEMP}",
             WSL_NODE,
         ],
@@ -1831,6 +1856,10 @@ def test_the_serial_rerun_in_the_impact_lane_still_names_only_the_failed_nodes(
         *HANG_OPTIONS,
         "-n",
         "0",
+        # NF-2026-01131: a record of its own, never the progress record a rerun resumes from.
+        "-p",
+        PROGRESS_PLUGIN,
+        f"{PROGRESS_OPTION}={scratch / 'host_tests_rerun_inflight.jsonl'}",
         f"--basetemp={scratch / 'br'}",
         HOST_NODE,
     )
@@ -1961,7 +1990,8 @@ def test_only_the_whole_suite_host_run_loads_the_test_impact_recorder(tmp_path: 
     full, rerun = runner.argv_of("pytest")
     plugin = full.index("-p")
     assert full[plugin : plugin + 2] == ("-p", RECORDER_PLUGIN) and full[-1] == "tests"
-    assert "-p" not in rerun and RECORDER_PLUGIN not in rerun and rerun[-1] == HOST_NODE
+    # NF-2026-01131: the rerun loads the progress plugin alone, which every run loads.
+    assert _plugins(rerun) == [PROGRESS_PLUGIN] and rerun[-1] == HOST_NODE
     (suite,) = runner.argv_of("wsl pytest")
     assert RECORDER_PLUGIN not in _guarded(suite)[1]
 
@@ -1975,7 +2005,7 @@ def test_only_the_whole_suite_host_run_loads_the_test_impact_recorder(tmp_path: 
     narrowed, rerun = runner.argv_of("pytest")
     assert RATCHET in narrowed and "tests" not in narrowed
     for argv in (narrowed, rerun):
-        assert "-p" not in argv and RECORDER_PLUGIN not in argv
+        assert _plugins(argv) == [PROGRESS_PLUGIN] and RECORDER_PLUGIN not in argv
 
     # The plan names the whole-suite command with the plugin and the WSL one without it.
     code, summary, lines, _ = _cut(_repo(tmp_path / "dry"), "--dry-run")

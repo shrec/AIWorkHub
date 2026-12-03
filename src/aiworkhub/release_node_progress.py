@@ -1,0 +1,325 @@
+"""Each node's start and outcome in one release suite run, streamed to disk (NF-2026-01131).
+
+Opt in with ``python -m pytest -p aiworkhub.release_node_progress
+--release-node-progress=PATH``. scripts/release_cut.py loads it in every suite run, on the
+host and in WSL: a whole-suite run with PATH ``.scratch/release/VERSION/STEP_progress.jsonl``,
+any other run with an in-flight record of its own beside it, which only a stall reads. The
+cut's resume record was written only once pytest had exited, so the 0.13.25 cut, killed by
+an editor reload mid-suite, left nothing behind and its rerun started the ~29.6k-node suite
+over.
+
+The record is JSON lines. The cut writes the first before the run (``write_header``): the
+run's inputs and their digest, with under ``inputs["passed"]`` the node ids an earlier run
+recorded as passed that this run carries instead of running them again. The plugin then
+appends one line as each node starts and one as it finishes:
+
+* ``{"event": "start", "nodeid": ID}`` from ``pytest_runtest_logstart``;
+* ``{"event": "finish", "nodeid": ID, "outcome": O, "when": W}`` from the node's last
+  ``pytest_runtest_logreport``: its teardown, or the report xdist makes up for a node whose
+  worker crashed (``when`` ``???``). O is ``failed`` when a phase failed, else ``skipped``
+  when one skipped, else ``passed``; W is the phase that decided it.
+
+Only the process that reports writes: the xdist controller, or the one process under
+``-n 0``. A worker's hooks write nothing, so no two processes append to the file. Each line
+is one unbuffered write of the line and its newline, handed to the OS before the next
+report is read: a kill (the stall guard ending the tree, an editor reload ending the cut)
+loses at most the line being written, and ``read_record`` parses every complete line and
+leaves out a last one without its newline. Nothing is fsynced, so a lost machine may lose
+lines a killed process keeps.
+
+Where the run collects (each xdist worker, or the one process) the plugin deselects the
+nodes the header carries as passed. It reads them from the first line alone, which the cut
+wrote before the run and nothing rewrites during it, so a worker xdist starts late collects
+what the others did. A header that cannot be read carries nothing, and the run runs all it
+selected. A write that fails ends the record, which the terminal summary names, and never
+fails the run: whatever the record lacks runs again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+SCHEMA_ID = "aiworkhub.release_node_progress.v1"
+# The option naming the record. scripts/release_cut.py builds it into every suite run as
+# NODE_PROGRESS_OPTION, whose identity with this one
+# tests/test_release_cut_node_progress_resume_nf01131.py asserts.
+OPTION = "--release-node-progress"
+_DEST = "release_node_progress"
+_PLUGIN_NAME = "aiworkhub_release_node_progress"
+# A whole ~29.6k-node run writes ~7 MB and a header carrying every node id ~3 MB; a record
+# past this bound is never read, so it carries nothing.
+MAX_RECORD_BYTES = 64 * 1024 * 1024
+START = "start"
+FINISH = "finish"
+# By rank: a node's outcome is the highest one of its phases reported.
+OUTCOMES: tuple[str, ...] = ("passed", "skipped", "failed")
+_RANK = {outcome: rank for rank, outcome in enumerate(OUTCOMES)}
+# After these phases a node has another report coming; any other phase is its last.
+_EARLY_PHASES = frozenset({"setup", "call"})
+_HEADER_KEYS = frozenset({"schema_id", "inputs", "inputs_digest"})
+_START_KEYS = frozenset({"event", "nodeid"})
+_FINISH_KEYS = frozenset({"event", "nodeid", "outcome", "when"})
+
+
+@dataclass(frozen=True)
+class Record:
+    """A progress record read whole: its header and the last line of each node."""
+
+    inputs: dict[str, Any]
+    inputs_digest: str
+    # (outcome, when) of each node whose last line is a finish line.
+    outcomes: dict[str, tuple[str, str]]
+    # Each node whose last line is a start line, in the order they started.
+    in_flight: tuple[str, ...]
+
+    @property
+    def carried(self) -> tuple[str, ...]:
+        """The passed node ids the header carried from an earlier run."""
+
+        return tuple(self.inputs["passed"])
+
+    @property
+    def passed(self) -> frozenset[str]:
+        """Every node the record holds as passed: carried and not run again, or finished so."""
+
+        ran = {*self.outcomes, *self.in_flight}
+        carried = [node for node in self.carried if node not in ran]
+        finished = [node for node, (outcome, _) in self.outcomes.items() if outcome == "passed"]
+        return frozenset([*carried, *finished])
+
+
+def _line(payload: Mapping[str, Any]) -> bytes:
+    """One record line: canonical JSON in ASCII, so no value can hold a newline."""
+
+    return (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
+
+
+def _object(line: bytes) -> tuple[dict[str, Any] | None, str]:
+    try:
+        value = json.loads(line)
+    except (ValueError, RecursionError):  # RecursionError: nested past json's depth
+        return None, "invalid_json"
+    if not isinstance(value, dict):
+        return None, "not_an_object"
+    return value, ""
+
+
+def _header(line: bytes) -> tuple[dict[str, Any] | None, str]:
+    """The header line as written (``write_header``), else ``(None, why)``."""
+
+    value, why = _object(line)
+    if value is None:
+        return None, why
+    if set(value) != _HEADER_KEYS or value["schema_id"] != SCHEMA_ID:
+        return None, "header_schema_mismatch"
+    inputs = value["inputs"]
+    passed = inputs.get("passed") if isinstance(inputs, dict) else None
+    if not isinstance(value["inputs_digest"], str) or not isinstance(passed, list):
+        return None, "header_schema_mismatch"
+    if not all(isinstance(node, str) and node for node in passed):
+        return None, "header_schema_mismatch"
+    return value, ""
+
+
+def _event(line: bytes) -> tuple[tuple[str, ...] | None, str]:
+    """A body line as ``(START, node)`` or ``(FINISH, node, outcome, when)``, else ``(None, why)``."""
+
+    value, why = _object(line)
+    if value is None:
+        return None, why
+    node, event = value.get("nodeid"), value.get("event")
+    if not isinstance(node, str) or not node:
+        return None, "event_schema_mismatch"
+    if event == START and set(value) == _START_KEYS:
+        return (START, node), ""
+    outcome, when = value.get("outcome"), value.get("when")
+    if (
+        event == FINISH
+        and set(value) == _FINISH_KEYS
+        and isinstance(outcome, str)
+        and outcome in _RANK
+        and isinstance(when, str)
+        and when
+    ):
+        return (FINISH, node, outcome, when), ""
+    return None, "event_schema_mismatch"
+
+
+def read_record(path: Path) -> tuple[Record | None, str]:
+    """The record at ``path`` read whole, else ``(None, why)``; ``(None, "")`` when there is none.
+
+    Every complete line must be one this module writes, the first a header, or the record
+    is unusable (``record_unreadable:line_N:WHY``) and never read in part. A last line
+    without its newline is one a kill cut short, and is left out.
+    """
+
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_RECORD_BYTES + 1)
+    except FileNotFoundError:
+        return None, ""
+    except OSError as exc:
+        return None, f"record_unreadable:{type(exc).__name__}"
+    if len(raw) > MAX_RECORD_BYTES:
+        return None, f"record_over_{MAX_RECORD_BYTES}_bytes"
+    # Whatever follows the last newline is a line a kill cut short, or nothing.
+    lines = raw.split(b"\n")[:-1]
+    if not lines:
+        return None, "record_unreadable:no_header"
+    header, why = _header(lines[0])
+    if header is None:
+        return None, f"record_unreadable:line_1:{why}"
+    last: dict[str, tuple[str, ...]] = {}
+    for number, line in enumerate(lines[1:], start=2):
+        event, why = _event(line)
+        if event is None:
+            return None, f"record_unreadable:line_{number}:{why}"
+        # Moved to the end, so the order is that of each node's last line.
+        last.pop(event[1], None)
+        last[event[1]] = event
+    outcomes = {node: (event[2], event[3]) for node, event in last.items() if event[0] == FINISH}
+    in_flight = tuple(node for node, event in last.items() if event[0] == START)
+    return Record(dict(header["inputs"]), header["inputs_digest"], outcomes, in_flight), ""
+
+
+def carried_passed(path: Path) -> frozenset[str]:
+    """The node ids the header at ``path`` carries as passed; none when it cannot be read."""
+
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(MAX_RECORD_BYTES + 1)
+    except OSError:
+        return frozenset()
+    if not first.endswith(b"\n"):
+        return frozenset()
+    header, _why = _header(first[:-1])
+    return frozenset(header["inputs"]["passed"]) if header is not None else frozenset()
+
+
+def write_header(path: Path, inputs: Mapping[str, Any], digest: str) -> None:
+    """Start the record at ``path`` with its header alone, replacing it atomically.
+
+    ``inputs["passed"]`` lists the node ids the run carries as passed. Raises ValueError for
+    a header ``read_record`` would refuse, and OSError when the record cannot be written,
+    once the partial file is removed.
+    """
+
+    line = _line({"schema_id": SCHEMA_ID, "inputs": dict(inputs), "inputs_digest": digest})
+    if _header(line[:-1])[0] is None:
+        raise ValueError("a progress header needs a digest and inputs['passed'], node ids")
+    partial = path.with_name(f"{path.name}.partial")
+    try:
+        partial.write_bytes(line)
+        os.replace(partial, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
+        raise
+
+
+def _decided(earlier: tuple[str, str] | None, outcome: str, when: str) -> tuple[str, str]:
+    """A node's outcome and deciding phase after one more report.
+
+    The highest-ranked outcome stands with the first phase that reported it, but a passed
+    node is named by its call.
+    """
+
+    if earlier is None or _RANK[outcome] > _RANK[earlier[0]]:
+        return outcome, when
+    if outcome == earlier[0] == "passed" and when == "call":
+        return outcome, when
+    return earlier
+
+
+class NodeProgress:
+    """One run's record: deselects what the header carries, appends each start and finish.
+
+    ``reports`` marks the process whose hooks see every node's reports, the xdist controller
+    or the one process under ``-n 0``: the record's only writer. Its hooks are the plugin's;
+    tests drive them as pytest does.
+    """
+
+    def __init__(self, path: Path, *, reports: bool) -> None:
+        self.path = path
+        self.reports = reports
+        self.stopped = ""
+        self._phases: dict[str, tuple[str, str]] = {}
+        self._file: Any = None
+
+    def pytest_collection_modifyitems(self, config: Any, items: list[Any]) -> None:
+        carried = carried_passed(self.path)
+        dropped = [item for item in items if item.nodeid in carried]
+        if dropped:
+            config.hook.pytest_deselected(items=dropped)
+            items[:] = [item for item in items if item.nodeid not in carried]
+
+    def pytest_runtest_logstart(self, nodeid: str) -> None:
+        if self.reports:
+            self._append({"event": START, "nodeid": nodeid})
+
+    def pytest_runtest_logreport(self, report: Any) -> None:
+        outcome, when = report.outcome, str(report.when)
+        # Another plugin's interim outcome (a rerun's) is no verdict; its last report is.
+        if not self.reports or outcome not in _RANK:
+            return
+        node = report.nodeid
+        decided = _decided(self._phases.pop(node, None), outcome, when)
+        if when in _EARLY_PHASES:
+            self._phases[node] = decided
+            return
+        self._append({"event": FINISH, "nodeid": node, "outcome": decided[0], "when": decided[1]})
+
+    def pytest_terminal_summary(self, terminalreporter: Any) -> None:
+        if self.stopped:
+            terminalreporter.write_line(
+                f"release node progress: stopped appending to {self.path}: {self.stopped}"
+            )
+
+    def _append(self, payload: Mapping[str, Any]) -> None:
+        if self.stopped:
+            return
+        view = memoryview(_line(payload))
+        try:
+            if self._file is None:
+                # Unbuffered: each write below reaches the OS before the next report.
+                self._file = open(self.path, "ab", buffering=0)
+            while view:
+                written = self._file.write(view)
+                if not written:
+                    raise OSError(f"wrote nothing of {len(view)} byte(s)")
+                view = view[written:]
+        except OSError as exc:
+            self.stopped = f"{type(exc).__name__}: {exc.strerror or exc}"
+            self.close()
+
+    def close(self) -> None:
+        if self._file is not None:
+            with contextlib.suppress(OSError):
+                self._file.close()
+            self._file = None
+
+
+def pytest_addoption(parser: Any) -> None:
+    parser.getgroup("aiworkhub").addoption(
+        OPTION,
+        dest=_DEST,
+        default=None,
+        metavar="PATH",
+        help=(
+            "append each node's start and outcome to the release progress record PATH and "
+            "deselect the nodes its header carries as passed (scripts/release_cut.py)"
+        ),
+    )
+
+
+def pytest_configure(config: Any) -> None:
+    path = config.getoption(_DEST)
+    if path:
+        progress = NodeProgress(Path(path), reports=not hasattr(config, "workerinput"))
+        config.pluginmanager.register(progress, _PLUGIN_NAME)
+        config.add_cleanup(progress.close)

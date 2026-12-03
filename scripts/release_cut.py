@@ -108,6 +108,17 @@ The cut:
   push            only with --push: main and the tag in one atomic push,
                   never --force
 
+Progress records (NF-2026-01131): every whole-suite run, on the host and in WSL,
+loads -p aiworkhub.release_node_progress, which appends each node's start and
+outcome to .scratch/release/VERSION/STEP_progress.jsonl as the run goes (WSL
+writes it through its wslpath -a name), behind a header the cut writes first: the
+run's inputs and their digest, the commit its tree is described by and the nodes
+it carries. A rerun of VERSION whose suite has no resume.json entry skips what a
+matching record holds as passed, but for what the impact selection since that
+commit selects again; a record that cannot be read whole, names no commit or does
+not match skips nothing, and neither does the run again after a carried run that
+collected nothing. A stalled run names the nodes its record holds as running.
+
 Every subprocess goes through one injectable runner (``Host.runner``), so the
 tests never run npm, WSL or git push. The version, changelog and README rules
 belong to scripts/release_metadata.py and the receipt to
@@ -174,22 +185,33 @@ def _load_sibling(name: str, directory: Path | None = None) -> ModuleType:
 release_metadata = _load_sibling("release_metadata")
 
 
-def _impact_modules() -> tuple[ModuleType, ModuleType]:
-    """``aiworkhub.accept_neighbour_tests`` and ``aiworkhub.test_impact_select``, in-process.
-
-    Imported only when a cut decides its test lane, from this repository's src/ when
-    the interpreter has no aiworkhub of its own; an import failure is the caller's
-    full-suite fallback.
-    """
+def _src_module(name: str) -> ModuleType:
+    """The aiworkhub module ``name``, in-process: imported from this repository's src/ when
+    the interpreter has no aiworkhub of its own."""
 
     try:
         import aiworkhub  # noqa: F401
     except ModuleNotFoundError:
         sys.path.insert(0, str(REPO_ROOT / "src"))
-    import aiworkhub.accept_neighbour_tests as neighbours
-    import aiworkhub.test_impact_select as impact
+    return importlib.import_module(name)
 
+
+def _impact_modules() -> tuple[ModuleType, ModuleType]:
+    """``aiworkhub.accept_neighbour_tests`` and ``aiworkhub.test_impact_select``, in-process.
+
+    Imported only when a cut decides its test lane (_src_module); an import failure is
+    the caller's full-suite fallback.
+    """
+
+    neighbours = _src_module("aiworkhub.accept_neighbour_tests")
+    impact = _src_module("aiworkhub.test_impact_select")
     return neighbours, impact
+
+
+def _node_progress() -> ModuleType:
+    """NODE_PROGRESS_PLUGIN in-process (_src_module), the one reader and writer of a record."""
+
+    return _src_module(NODE_PROGRESS_PLUGIN)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -363,6 +385,25 @@ STALE_NODE_EXITS: tuple[int, ...] = (PYTEST_USAGE_ERROR, PYTEST_NO_TESTS_COLLECT
 # How the cut reads HEAD's commit id: the release commit's (the commit step) and, for the
 # resume record entry of a cut that made none, HEAD's (ReleaseCut._head_commit).
 HEAD_COMMIT_ARGS: tuple[str, ...] = ("rev-parse", "--verify", "HEAD")
+# NF-2026-01131: a resume record entry is written only once a suite run ends with a verdict,
+# so the 0.13.25 cut, whose host suite an editor reload killed, restarted the ~29.6k-node
+# suite from zero (35-57 min on the host, ~26 min in WSL). Every suite run, on the host and
+# in WSL, loads this plugin, which appends each node's start and outcome to the record the
+# run names (ReleaseCut._record_name) as the run goes. The whole-suite run names
+# .scratch/release/VERSION/STEP_progress.jsonl, from which a rerun skips what a matching
+# record holds as passed (ReleaseCut._carry); a narrowed or a resumed run names
+# STEP_inflight.jsonl and a serial rerun STEP_rerun_inflight.jsonl, records of their own that
+# no carry reads, so none of them ever touches the progress record. A stall of any run names
+# the nodes its record holds as still running (_in_flight). The plugin's module and option are
+# aiworkhub.release_node_progress's, the identity
+# tests/test_release_cut_node_progress_resume_nf01131.py asserts.
+NODE_PROGRESS_PLUGIN = "aiworkhub.release_node_progress"
+NODE_PROGRESS_OPTION = "--release-node-progress"
+NODE_PROGRESS_SUFFIX = "_progress.jsonl"
+NODE_IN_FLIGHT_SUFFIX = "_inflight.jsonl"
+NODE_RERUN_IN_FLIGHT_SUFFIX = "_rerun_inflight.jsonl"
+# Where a prefix of a node id ends that a target may name: a nested node or a parametrization.
+NODE_ID_CUTS = re.compile(r"::|\[")
 
 PREFLIGHT_STEPS: tuple[str, ...] = (
     "version",
@@ -483,16 +524,52 @@ def _pytest_basetemp(argv: Sequence[str]) -> str | None:
     cut passes it, and for those this answers None.
     """
 
+    return _suite_option(argv, BASETEMP_OPTION)
+
+
+def _suite_option(argv: Sequence[str], prefix: str) -> str | None:
+    """What the last ``prefix`` token of a suite run's pytest command holds after it.
+
+    A host run's tokens are its argv; a WSL run's are those of the ``sh -c`` script
+    _wsl_in wraps _wsl_test_command in, and a script that does not split holds none.
+    """
+
     tokens = list(argv)
     if tokens and _is_wsl(tokens[0]) and "-c" in tokens[:-1]:
         try:
             tokens = shlex.split(tokens[-1])
         except ValueError:  # not a script _wsl_guarded_script built
             return None
-    found = [
-        token[len(BASETEMP_OPTION) :] for token in tokens if token.startswith(BASETEMP_OPTION)
-    ]
+    found = [token[len(prefix) :] for token in tokens if token.startswith(prefix)]
     return found[-1] if found else None
+
+
+def _in_flight(argv: Sequence[str], cwd: Path) -> list[str]:
+    """The nodes a suite run's progress record holds as started and not finished.
+
+    The record is the one the run names with NODE_PROGRESS_OPTION (NF-2026-01131): a host
+    run's path as given, relative to its ``cwd``; a WSL run's /mnt/ path read as the same
+    file under ``cwd``, the repository root, by its RELEASE_SCRATCH_PARTS/VERSION/NAME
+    tail. A run naming none, a WSL path of another shape and a record that cannot be read
+    whole name nothing, and nothing here raises.
+    """
+
+    value = _suite_option(argv, f"{NODE_PROGRESS_OPTION}=")
+    if not value:
+        return []
+    if _is_wsl(argv[0]):
+        parts = PurePosixPath(value).parts
+        tail = parts[-4:]
+        if len(parts) < 5 or ".." in parts or tail[:2] != RELEASE_SCRATCH_PARTS:
+            return []
+        path = cwd.joinpath(*tail)
+    else:
+        path = cwd / value
+    try:
+        record, _why = _node_progress().read_record(path)
+    except Exception:  # a stalled run's diagnosis never changes how it is reported
+        return []
+    return list(record.in_flight) if record is not None else []
 
 
 def _run_watched(
@@ -512,8 +589,9 @@ def _run_watched(
     (NF-2026-01097). A WSL run's basetemp lies on the Linux filesystem, so there the
     output alone tells. A run with neither
     for STALL_BUDGET_SECONDS has its whole process tree ended (_ProcessTree) and answers
-    exit -1 with a last stderr line naming how long it stalled and the basetemp entries
-    touched last, which name the tests still running. Past ``timeout`` it ends the same
+    exit -1 with a last stderr line naming how long it stalled and the tests still
+    running: the nodes its progress record holds as started and not finished
+    (NF-2026-01131), else the basetemp entries touched last. Past ``timeout`` it ends the same
     way and answers as the plain runner does. A run that ends by itself answers exactly
     what it exited with and printed, and what it left running is ended.
     """
@@ -549,7 +627,7 @@ def _run_watched(
     kind, seconds = verdict
     if kind == "timeout":
         raise subprocess.TimeoutExpired(command, seconds, output=out, stderr=err)
-    line = _stall_line(seconds, watched, basetemp, tree.reach)
+    line = _stall_line(seconds, watched, basetemp, tree.reach, _in_flight(command, cwd))
     return Completed(-1, _decode(out, wsl=wsl), f"{_decode(err, wsl=wsl)}\n{line}")
 
 
@@ -600,14 +678,28 @@ def _progress(
     return sum(drain.size for drain in drains), tests
 
 
-def _stall_line(seconds: float, watched: Path | None, basetemp: str, reach: str) -> str:
-    """A stalled suite run's last stderr line: how long, what was ended, what ran last."""
+def _stall_line(
+    seconds: float,
+    watched: Path | None,
+    basetemp: str,
+    reach: str,
+    in_flight: Sequence[str] = (),
+) -> str:
+    """A stalled suite run's last stderr line: how long, what was ended, what ran last.
 
+    What ran last is the nodes the run's progress record holds as started and not finished
+    (_in_flight, NF-2026-01131); without them, on this host, the basetemp entries touched
+    last, the line it always was.
+    """
+
+    flight = f"; in flight: {_listing(in_flight)}" if in_flight else ""
     if watched is None:
         return (
             f"stalled {seconds:.0f} s (no new output; the WSL basetemp {basetemp} is not "
-            f"visible from this host), {reach}"
+            f"visible from this host), {reach}{flight}"
         )
+    if in_flight:
+        return f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}{flight}"
     touched = _basetemp_scan(watched)[1]
     return (
         f"stalled {seconds:.0f} s (no new output, no new test directory), {reach}; "
@@ -1192,6 +1284,40 @@ def _is_commit_id(value: object) -> bool:
     return isinstance(value, str) and COMMIT_ID.fullmatch(value) is not None
 
 
+def _progress_name(step: str) -> str:
+    """The file name of ``step``'s progress record in the scratch directory (NF-2026-01131)."""
+
+    return f"{step}{NODE_PROGRESS_SUFFIX}"
+
+
+def _progress_args(record: Path | PurePosixPath) -> tuple[str, ...]:
+    """The pytest arguments that load NODE_PROGRESS_PLUGIN and name its ``record``."""
+
+    return ("-p", NODE_PROGRESS_PLUGIN, f"{NODE_PROGRESS_OPTION}={record}")
+
+
+def _unselected(nodes: Sequence[str], targets: Sequence[str]) -> list[str]:
+    """Each of ``nodes`` that none of a suite run's ``targets`` selects, in their order.
+
+    A path target selects every node in its file or under its directory; a node id target
+    selects itself, each parametrization of it (``ID[...]``) and each node nested in it
+    (``ID::...``). Each node is looked up by its own prefixes, so the work grows with the
+    nodes, ~29.6k in a whole-suite record (NF-2026-01131), not with nodes times targets.
+    """
+
+    ids = {target for target in targets if "::" in target}
+    paths = {target.rstrip("/") for target in targets if "::" not in target}
+
+    def selected(node: str) -> bool:
+        parts = node.partition("::")[0].split("/")
+        if any("/".join(parts[:count]) in paths for count in range(1, len(parts) + 1)):
+            return True
+        cuts = (cut.start() for cut in NODE_ID_CUTS.finditer(node))
+        return node in ids or any(node[:cut] in ids for cut in cuts)
+
+    return [node for node in nodes if not selected(node)]
+
+
 def dirty_paths(porcelain: str) -> list[str]:
     """Every path ``git status --porcelain=v1 -z`` names; a rename or copy names both."""
 
@@ -1499,6 +1625,13 @@ class ReleaseCut:
         self.lane_notes: dict[str, str] = {}
         self.dropped: set[str] = set()
         self.dirty_allowed: tuple[str, ...] = ()
+        # NF-2026-01131: the node ids each suite carries as passed from its progress record
+        # (_carry); the scratch directory as WSL names it once _wsl_scratch translated it;
+        # and HEAD's commit id once this cut asked for it (_head_once).
+        self.carried: dict[str, tuple[str, ...]] = {}
+        self.wsl_scratch: PurePosixPath | None = None
+        self._head: str | None = None
+        self._head_asked = False
         # NF-2026-02429: earlier versions' host basetemps, removed on a daemon thread the
         # cut starts with its first cut step (_run_steps) and joins before it reports.
         self.basetemp_prune = BasetempPrune(self.root, self.version, rmtree=host.rmtree)
@@ -1766,8 +1899,14 @@ class ReleaseCut:
         # per-test --timeout, so a stuck test fails with its stack instead of hanging,
         # and PYTEST_HANG_OPTIONS, so one that pytest-timeout never ends still ends.
         # Only the whole-suite run loads TEST_IMPACT_RECORDER_PLUGIN: the recorder would
-        # refuse a narrowed run or a rerun the map anyway, so neither carries it.
-        records = not nodes and self.test_targets == (FULL_SUITE_TARGET,)
+        # refuse a narrowed run or a rerun the map anyway, so neither carries it, nor does
+        # a run that skips the nodes its progress record carries as passed (NF-2026-01131).
+        # Every run loads NODE_PROGRESS_PLUGIN with the record it names (_record_name): the
+        # whole-suite run its progress record, any other run, each serial rerun included,
+        # an in-flight record of its own. That plugin comes after -n, so the recorder stays
+        # the first one named.
+        whole = not nodes and self.test_targets == (FULL_SUITE_TARGET,)
+        records = whole and "host_tests" not in self.carried
         return [
             self.host.python,
             "-m",
@@ -1779,6 +1918,7 @@ class ReleaseCut:
             *(("-p", TEST_IMPACT_RECORDER_PLUGIN) if records else ()),
             "-n",
             "0" if nodes else _xdist_flag(self.workers),
+            *_progress_args(self.scratch / self._record_name("host_tests", nodes)),
             f"{BASETEMP_OPTION}{self.scratch / (HOST_RERUN_BASETEMP if nodes else HOST_BASETEMP)}",
             *(nodes or self.test_targets),
         ]
@@ -1791,7 +1931,16 @@ class ReleaseCut:
         # _step_wsl_tests removes it after the run. With nodes: the serial rerun
         # of exactly those ids, in the same basetemp. Both pass the per-test
         # --timeout the host suite does, which the wsl preflight checks WSL can load,
-        # and its PYTEST_HANG_OPTIONS.
+        # and its PYTEST_HANG_OPTIONS. NF-2026-01131: every run also loads
+        # NODE_PROGRESS_PLUGIN with the record it names (_record_name) under the path WSL
+        # gave the scratch directory (_wsl_scratch): a whole-suite run its progress record,
+        # any other run, each serial rerun included, an in-flight record of its own. That
+        # path is derived here, never passed in, so the step, the plan and any later caller
+        # build one and the same command.
+        scratch = self.wsl_scratch
+        progress: tuple[str, ...] = ()
+        if scratch is not None:
+            progress = _progress_args(scratch / self._record_name("wsl_tests", nodes))
         return [
             "env",
             "PYTHONPATH=src",
@@ -1808,6 +1957,7 @@ class ReleaseCut:
             "pythonpath=",
             "-n",
             "0" if nodes else _xdist_flag(self.workers),
+            *progress,
             f"{BASETEMP_OPTION}{self.wsl_basetemp}",
             *(nodes or self.wsl_test_targets),
         ]
@@ -1865,7 +2015,12 @@ class ReleaseCut:
             f"notes' {FULL_SUITE_MARKER} asks for everything; only a whole-suite run loads "
             f"-p {TEST_IMPACT_RECORDER_PLUGIN}, which records the map the next cut narrows with; "
             "a rerun after a failed cut resumes each suite whose entry in "
-            f"{scratch}/{RESUME_RECORD} matches its inputs",
+            f"{scratch}/{RESUME_RECORD} matches its inputs; a whole-suite run, the same for "
+            f"wsl_tests, streams each node to {scratch}/STEP{NODE_PROGRESS_SUFFIX} "
+            f"(-p {NODE_PROGRESS_PLUGIN}), and the rerun of a suite without an entry skips "
+            "what a matching record holds as passed but for what changed since its commit; "
+            f"every other run streams to STEP{NODE_IN_FLIGHT_SUFFIX} and each serial rerun "
+            f"to STEP{NODE_RERUN_IN_FLIGHT_SUFFIX}, which only a stall reads",
             "package": shlex.join(self._package_argv()),
             "commit": shlex.join(["git", *self._commit_args()]),
             "wsl_tests": f"git archive HEAD to {scratch}/head.tar, read at its wslpath -a path "
@@ -2007,9 +2162,12 @@ class ReleaseCut:
         commit, and test_selection names the ``resume`` lane when the host suite does.
         --full-suite, the notes' marker and unreadable notes never resume; a suite whose
         resumed run pytest exits PYTEST_USAGE_ERROR for runs the normal selection instead
-        (_abandon_resume). The reason string names a widened or resumed selection, a
-        dropped entry and an unusable record as well as a fallback; it is None only for
-        the plain impact selection.
+        (_abandon_resume). A suite without an entry whose normal selection is the whole
+        suite skips what its progress record holds as passed, unless the impact selection
+        since the record's commit selects it again (NF-2026-01131, ``_carry``). The reason
+        string names a widened, resumed or carried selection, a dropped entry and an
+        unusable record as well as a fallback; it is None only for the plain impact
+        selection.
         """
 
         targets: tuple[str, ...] = ()
@@ -2036,26 +2194,33 @@ class ReleaseCut:
         wsl: tuple[str, ...] = ()
         if resumable:
             records, unusable = self._read_resume_records()
+            # A note is "" only for a step a usable record has no entry for: its last run
+            # may have ended without a verdict, so its progress record may hold what that
+            # run finished (NF-2026-01131, _carry).
             host, note = self._resume("host_tests", records, unusable)
-            self.lane_notes["host_tests"] = note
+            self.lane_notes["host_tests"] = note or self._carry("host_tests")
             if not self.options.skip_wsl:
                 wsl, note = self._resume("wsl_tests", records, unusable)
-                self.lane_notes["wsl_tests"] = note
+                self.lane_notes["wsl_tests"] = note or self._carry("wsl_tests")
         self.test_targets = host or self.normal_test_targets
         self.wsl_test_targets = wsl or self.normal_test_targets
         self._note_test_selection()
 
     def _note_test_selection(self) -> None:
         """test_selection as the suites run now, again once a resumed run proves its entry
-        stale (_abandon_resume): resume while the host suite resumes, else the normal lane;
-        the host count; each note in order, the normal selection's first."""
+        stale (_abandon_resume) or a carried run collects nothing (_drop_carried): resume
+        while the host suite resumes or carries (NF-2026-01131), else the normal lane; the
+        host count, which only pytest knows for a carried run; each note in order, the
+        normal selection's first."""
 
-        lane = LANE_RESUME if "host_tests" in self.resumed else self.normal_lane
+        carried = "host_tests" in self.carried
+        lane = LANE_RESUME if "host_tests" in self.resumed or carried else self.normal_lane
         why = ";".join(note for note in self.lane_notes.values() if note)
+        counted = lane != LANE_FULL_SUITE and not carried
         self.test_selection = {
             "lane": lane,
             "base_tag": self.base_tag,
-            "selected_count": None if lane == LANE_FULL_SUITE else len(self.test_targets),
+            "selected_count": len(self.test_targets) if counted else None,
             "fallback_reason": _one_line(why) if why else None,
         }
 
@@ -2214,7 +2379,8 @@ class ReleaseCut:
                 continue
             if since is None:
                 if not asked:
-                    head, asked = self._head_commit(), True
+                    # The commit the host run's progress header named, if it asked already.
+                    head, asked = self._head_once(), True
                 since = head
             inputs = self._resume_inputs(step, since, failed)
             entries[step] = {"inputs": inputs, "inputs_digest": _resume_digest(inputs)}
@@ -2302,6 +2468,173 @@ class ReleaseCut:
             self.wsl_test_targets = self.normal_test_targets
         self.lane_notes[step] = self._drop_resume_entry(step, why)
         self._note_test_selection()
+
+    # -- progress records (NF-2026-01131) ------------------------------------
+
+    def _streams(self, step: str, targets: Sequence[str]) -> bool:
+        """Whether ``step``'s run of ``targets`` streams each node to its progress record.
+
+        Only a run of the whole suite does, the ~29.6k-node run a kill or a stall costs the
+        most, and in WSL only once WSL named the scratch directory (_wsl_scratch) whose file
+        this host reads. Such a run, and only such a run, has that record's header written
+        (_start_progress), names it to NODE_PROGRESS_PLUGIN (_record_name) and carries what
+        an earlier record holds as passed (_carry). A narrowed run, a resumed one and every
+        serial rerun load the plugin as well, but name an in-flight record of their own,
+        which only a stall reads: none of them touches the progress record.
+        """
+
+        whole = tuple(targets) == (FULL_SUITE_TARGET,)
+        return whole and (step != "wsl_tests" or self.wsl_scratch is not None)
+
+    def _progress_path(self, step: str) -> Path:
+        """``step``'s progress record as this host names it: in the scratch directory."""
+
+        return self.scratch / _progress_name(step)
+
+    def _record_name(self, step: str, nodes: Sequence[str] = ()) -> str:
+        """The file name of the record ``step``'s run of ``nodes``, else of its targets, names.
+
+        The whole-suite run (_streams) names its progress record (_progress_name). Any other
+        run names an in-flight record of its own: a narrowed or a resumed run
+        STEP_inflight.jsonl (NODE_IN_FLIGHT_SUFFIX), the serial rerun of ``nodes``
+        STEP_rerun_inflight.jsonl (NODE_RERUN_IN_FLIGHT_SUFFIX). Each lies in the scratch
+        directory, where _in_flight reads a WSL run's by its /mnt/ path too. The argv
+        (_host_test_argv, _wsl_test_command) and the header (_start_record) both take the
+        name from here.
+        """
+
+        targets = self.test_targets if step == "host_tests" else self.wsl_test_targets
+        if not nodes and self._streams(step, targets):
+            return _progress_name(step)
+        return f"{step}{NODE_RERUN_IN_FLIGHT_SUFFIX if nodes else NODE_IN_FLIGHT_SUFFIX}"
+
+    def _progress_inputs(
+        self, step: str, since: str | None, passed: Sequence[str]
+    ) -> dict[str, Any]:
+        """What one suite run's progress record holds for, which keys its header.
+
+        The inputs a resume record entry holds for (_resume_inputs), with the node ids the
+        run carries as passed in place of the failed ones, so an edited header matches no
+        cut either.
+        """
+
+        inputs = self._resume_inputs(step, since, ())
+        del inputs["failed"]
+        inputs["passed"] = sorted(passed)
+        return inputs
+
+    def _head_once(self) -> str | None:
+        """HEAD's commit id as this cut found it (_head_commit), asked of git once a cut.
+
+        Only the commit step moves HEAD, after the host suite ran, so the host run's header
+        and a resume record entry of a cut without a release commit name the same commit.
+        """
+
+        if not self._head_asked:
+            self._head, self._head_asked = self._head_commit(), True
+        return self._head
+
+    def _start_progress(self, step: str) -> None:
+        """Write the header of ``step``'s progress record, which its run then appends to.
+
+        The header names the commit the run's tree is described by: for the host suite HEAD
+        (_head_once), but none with --allow-dirty paths dirty, as no commit holds them; for
+        the WSL suite the release commit it archived. It lists the nodes the run carries as
+        passed (_carry). A header that cannot be written fails the step: the plugin would
+        append to the record already there, whose commit and inputs this run does not share.
+        """
+
+        if step == "host_tests":
+            since = None if self.dirty_allowed else self._head_once()
+        else:
+            since = self.release_commit if _is_commit_id(self.release_commit) else None
+        inputs = self._progress_inputs(step, since, self.carried.get(step, ()))
+        _node_progress().write_header(self._progress_path(step), inputs, _resume_digest(inputs))
+
+    def _start_record(self, step: str, nodes: Sequence[str] = ()) -> None:
+        """Start the record ``step``'s run of ``nodes``, else of its targets, names.
+
+        The whole-suite run's is its progress record, whose header _start_progress writes.
+        Any other run's is an in-flight record of its own (_record_name), started afresh
+        with a header that carries no node: the plugin appends that run's starts and
+        finishes there, so a stall names what the run left running (_in_flight), and the
+        progress record stays as the last whole-suite run left it for _carry, which never
+        reads an in-flight record nor checks its digest. A WSL command names no record
+        before WSL named the scratch directory (_wsl_test_command), so none is started then.
+        A header that cannot be written fails the step, as _start_progress's does: the plugin
+        would append to whatever record an earlier run left there.
+        """
+
+        name = self._record_name(step, nodes)
+        if name == _progress_name(step):
+            self._start_progress(step)
+        elif step != "wsl_tests" or self.wsl_scratch is not None:
+            inputs: dict[str, Any] = {"passed": []}
+            _node_progress().write_header(self.scratch / name, inputs, _resume_digest(inputs))
+
+    def _carry(self, step: str) -> str:
+        """Carry what ``step``'s progress record holds as passed into its run; the note.
+
+        Asked for a step without a resume record entry, whose last run may have ended
+        without a verdict, and only when its normal selection is the whole suite
+        (_streams): else, without a record, or with one holding no node as passed, ``""``.
+        A record that cannot be read whole, names no commit or whose inputs digest is not
+        this cut's (_progress_inputs) carries nothing, ``STEP_progress_skipped:WHY``, and
+        neither does one when the impact selection since its commit (_impact_targets)
+        cannot answer, as for _resume. Otherwise the run skips each node the record holds
+        as passed that this selection does not select again:
+        ``STEP_progress_resumed:since:SHA:passed:COUNT``.
+        """
+
+        def skipped(why: str) -> str:
+            return f"{step}_progress_skipped:{why}"
+
+        if not self._streams(step, self.normal_test_targets):
+            return ""
+        record, why = _node_progress().read_record(self._progress_path(step))
+        if record is None:
+            return skipped(why) if why else ""
+        if not record.passed:
+            return ""
+        since = record.inputs.get("since")
+        if not _is_commit_id(since):
+            return skipped("no_commit_recorded")
+        if record.inputs_digest != _resume_digest(
+            self._progress_inputs(step, since, record.carried)
+        ):
+            return skipped("inputs_digest_mismatch")
+        targets, reason = self._guarded_impact_targets(since)
+        if not targets:
+            return skipped(reason or "impact_map_selected_nothing")
+        carried = _unselected(sorted(record.passed), targets)
+        if not carried:
+            return ""
+        self.carried[step] = tuple(carried)
+        note = f"{step}_progress_resumed:since:{since[:12]}:passed:{len(carried)}"
+        return f"{note};{reason}" if reason else note
+
+    def _drop_carried(self, step: str, why: str) -> None:
+        """Run ``step`` once more, carrying nothing, after its carried run collected nothing.
+
+        Exit PYTEST_NO_TESTS_COLLECTED names no node's outcome, so the rerun skips nothing
+        and its record starts over with no node carried.
+        """
+
+        self.carried.pop(step, None)
+        self.lane_notes[step] = f"{step}_progress_dropped:{why}"
+        self._note_test_selection()
+
+    def _host_suite(self) -> Completed:
+        """The host suite's run of its targets, the record it names started first."""
+
+        self._start_record("host_tests")
+        return self._run(self._host_test_argv())
+
+    def _wsl_suite(self, tree: PurePosixPath) -> Completed:
+        """The WSL suite's run in ``tree``, the record it names started first."""
+
+        self._start_record("wsl_tests")
+        return self._wsl_in(tree, self._wsl_test_command())
 
     def _metadata_full_suite_reason(self) -> str:
         """Why the release metadata requires the whole suite, else ``""``.
@@ -2516,12 +2849,17 @@ class ReleaseCut:
     def _step_host_tests(self) -> str:
         self.scratch.mkdir(parents=True, exist_ok=True)
         self._decide_test_lane()
-        done = self._run(self._host_test_argv())
+        done = self._host_suite()
         if done.returncode in STALE_NODE_EXITS and "host_tests" in self.resumed:
             # NF-2026-00976: pytest found no recorded node, so the entry is stale.
             self._write_log("host_tests_resumed", done)
             self._abandon_resume("host_tests", f"pytest_exit_{done.returncode}")
-            done = self._run(self._host_test_argv())
+            done = self._host_suite()
+        elif done.returncode == PYTEST_NO_TESTS_COLLECTED and "host_tests" in self.carried:
+            # NF-2026-01131: a carried run that collected nothing is no verdict either.
+            self._write_log("host_tests_carried", done)
+            self._drop_carried("host_tests", f"pytest_exit_{done.returncode}")
+            done = self._host_suite()
         log = self._write_log("host_tests", done)
         cores = max(1, int(self.host.cpu_count or 1))
         detail = f"{_last_line(done.output)} with {self.workers} worker(s) on {cores} core(s)"
@@ -2536,6 +2874,7 @@ class ReleaseCut:
                 f"pytest exited {done.returncode}: {_last_line(done.output)} (log {log})"
             )
         self._verdict("host_tests", nodes)
+        self._start_record("host_tests", nodes)
         redone = self._run(self._host_test_argv(nodes))
         rerun_log = self._write_log("host_tests_rerun", redone)
         if redone.returncode != 0:
@@ -2588,6 +2927,9 @@ class ReleaseCut:
                 f"WSL names {relative} {text!r}, not a path under {WSL_MOUNT_ROOT} ending in "
                 f"{relative}; nothing is cleared or run there"
             )
+        # NF-2026-01131: the WSL suite names its progress record under this path, only
+        # once it passed the /mnt/ rule (_wsl_test_command).
+        self.wsl_scratch = linux
         return linux
 
     def _step_wsl_tests(self) -> str:
@@ -2626,12 +2968,17 @@ class ReleaseCut:
                 "extracting HEAD in WSL",
             )
             self._commit_wsl_tree(tree)
-            done = self._wsl_in(tree, self._wsl_test_command())
+            done = self._wsl_suite(tree)
             if done.returncode in STALE_NODE_EXITS and "wsl_tests" in self.resumed:
                 # NF-2026-00976: pytest found no recorded node, so the entry is stale.
                 self._write_log("wsl_tests_resumed", done)
                 self._abandon_resume("wsl_tests", f"pytest_exit_{done.returncode}")
-                done = self._wsl_in(tree, self._wsl_test_command())
+                done = self._wsl_suite(tree)
+            elif done.returncode == PYTEST_NO_TESTS_COLLECTED and "wsl_tests" in self.carried:
+                # NF-2026-01131: a carried run that collected nothing is no verdict either.
+                self._write_log("wsl_tests_carried", done)
+                self._drop_carried("wsl_tests", f"pytest_exit_{done.returncode}")
+                done = self._wsl_suite(tree)
             return self._wsl_verdict(done, self._write_log("wsl_tests", done), tree)
         finally:
             # WSL removes the tree, the archive and pytest's basetemp, pass or fail.
@@ -2674,6 +3021,7 @@ class ReleaseCut:
                 raise StepFailed(f"{stopped} (log {log})")
             # Every other target passed or failed in the baseline, which the verdict excuses.
             self._verdict("wsl_tests", new)
+            self._start_record("wsl_tests", new)
             redone = self._wsl_in(tree, self._wsl_test_command(new))
             rerun_log = self._write_log("wsl_tests_rerun", redone)
             if redone.returncode != 0:
