@@ -3337,7 +3337,7 @@ def test_appcontainer_temp_trampoline_and_site_shim_on_the_host(tmp_path: Path) 
 
 @pytest.mark.skipif(
     os.name != "nt" or os.environ.get("AIWORKHUB_LIVE_APPCONTAINER_PROBE") != "1",
-    reason="live AppContainer probe: Windows and AIWORKHUB_LIVE_APPCONTAINER_PROBE=1",
+    reason="opt-in live probe: Windows and the live-probe env flag above set to 1",
 )
 def test_live_appcontainer_nested_child_sees_the_request_temp(tmp_path: Path) -> None:
     r"""NF-2026-01341, measured: without the trampoline a nested child sees
