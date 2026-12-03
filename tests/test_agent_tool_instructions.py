@@ -376,6 +376,8 @@ def test_semantic_edit_is_mandatory_in_every_projection() -> None:
         text = instr.render_projection(provider)
         assert "Semantic edit (mandatory):" in text, provider
         assert "a whole-file rewrite is not an editing strategy" in text, provider
+        assert "create=true" in text, provider
+        assert "start_line=0" in text, provider
 
 
 def test_semantic_edit_exceptions_are_named_so_the_rule_is_followable() -> None:

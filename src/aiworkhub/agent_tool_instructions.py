@@ -321,7 +321,7 @@ POLICY = ToolPolicy(
     # range."), so CANONICAL_MAX_BYTES did not move.
     semantic_edit=(
         "Every seat changes an existing file with aiworkhub_worker_semantic_edit_prepare then _apply, or the manager pair, on the smallest verified range; a whole-file rewrite is not an editing strategy.",
-        "Exceptions: a new file, a change spanning most of a file, or an adapter without these tools; record which one applies, never a silent raw edit.",
+        "Exceptions: a new file (prepare start_line=0, create=true), a change spanning most of a file, or an adapter without these tools; record which one applies, never a silent raw edit.",
         "prepare is an edit step, not a reader: read with body/file preview, never a built-in Read, and never reread an unchanged range.",
     ),
     validation=(
@@ -626,7 +626,11 @@ MANDATORY_AIWORKHUB_TOOLS:
   take. The only exceptions are creating a NEW file, a change that genuinely
   spans most of a file, and a provider whose adapter does not expose these two
   tools; in those cases make the smallest possible bounded edit and say which
-  exception applied in the final message. The local applier verifies the
+  exception applied in the final message. Create a NEW file (or fill a 0-byte
+  placeholder) with aiworkhub_worker_semantic_edit_prepare(file_path=<path>,
+  start_line=0, end_line=0, create=true) and no anchors, then
+  aiworkhub_worker_semantic_edit_apply with the full new content; built-in
+  Write is denied for Claude CLI workers. The local applier verifies the
   full-file preimage and fragment hash before mutating the isolated worktree.
 - prepare is an EDIT step, not a reader. Never prepare a range you are not
   about to change: read code with Source Graph body/file. A prepare for a range
