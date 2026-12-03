@@ -1,5 +1,13 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.28 — 2026-12-04
+
+### Fixed
+
+- Bundles runtime 0.13.28: a lens reviewer that the hub measured as never reading the candidate is replaced automatically by one stronger reviewer, on another adapter or else the next model on the same adapter.
+- A `reviewer_could_not_inspect` blocker names why the reviewer is blind, and each reviewer's `per_lens` row keeps its own state when another reviewer for the lens reports.
+- A green env-skip validation row that is not routed to the host stage says why, and the skip audit falls back to the creation manifest on any Git failure.
+
 ## 0.13.27 — 2026-12-03
 
 ### Changed

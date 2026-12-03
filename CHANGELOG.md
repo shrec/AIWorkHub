@@ -6,6 +6,14 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.28] - 2026-12-04
+
+### Fixed
+
+- A lens reviewer that the hub measured as never reading the candidate is retired as `could_not_inspect:overlay_unreachable`, and one successor is launched automatically: the next ranked route on another adapter or, when none is left, the next model on the same adapter. A report that calls itself blind still excludes its whole adapter (NF-2026-01096).
+- `reviewer_could_not_inspect` names its blind reasons, including `inspected_files_listed_without_measured_read`, and each `per_lens` row keeps the state of its own report instead of flipping when another reviewer for the lens reports (NF-2026-01172).
+- A green env-skip validation row that is not routed to the host stage records `env_skip_route_withheld_reason`, and the skip audit falls back to the creation manifest on any Git failure (NF-2026-01170).
+
 ## [0.13.27] - 2026-12-03
 
 ### Changed

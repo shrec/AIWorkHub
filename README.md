@@ -264,12 +264,11 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.27
+## What's new in 0.13.28
 
-- Steadier accept: neighbour test runs receive the full parametrized test id and find tests that stub a changed symbol by name, and a `manager_correction` re-runs a failed host validation stage on the corrected bytes.
-- Fewer false blocks: a clean reviewer is no longer called blind when its audit key is gone, a reviewer of a `validation_failed` card gets its evidence packet, a `validation_only` reject always replays, a `manager_correction` can fix a card whose only failure is the quality gate, and validation auto-rework stops when the failing tests lie outside `allowed_writes`.
-- Runtime Cache generations are pruned automatically after activation, the manager console shows every recorded event type with its data, and the phase timeline measures the manager wait on every lane.
-- `release_cut` again runs only the tests a change reaches instead of the whole suite.
+- A blind reviewer is replaced automatically: when the hub measures that a lens reviewer never read the candidate, one stronger reviewer is launched on another adapter or, when none is left, on the next model of the same adapter.
+- A `reviewer_could_not_inspect` blocker names why the reviewer is blind, and each reviewer's lens row keeps its own state when a second reviewer reports.
+- A green env-skip validation row that is not routed to the host stage says why, and the skip audit falls back to the creation manifest on any Git failure.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
