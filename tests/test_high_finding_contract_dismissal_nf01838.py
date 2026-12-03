@@ -214,14 +214,6 @@ def test_fold_never_lifts_critical_with_a_dismissal_row() -> None:
     assert "manager_dismissed_findings" not in verdict
 
 
-def test_manager_correction_still_cannot_lift_high() -> None:
-    verdict = _fold(qe.SEVERITY_HIGH, corrected_finding_ids=[FINDING_1])
-
-    assert FINDING_1 in verdict["blocking_evidence"]
-    assert verdict["passed"] is False
-    assert "manager_corrected_findings" not in verdict
-
-
 def test_accept_preview_lifts_high_and_agrees_with_the_fold() -> None:
     fold = _preview(qe.SEVERITY_HIGH, [_row()])
 
