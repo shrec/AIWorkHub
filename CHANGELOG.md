@@ -14,6 +14,10 @@ noted by package/extension version and release tag.
 
 ### Fixed
 
+- A reviewer for a `validation_failed` target gets its evidence packet: a failed validation row that carries its output tail is static evidence, and a preparation that is still refused ends the reviewer as `reviewer_preparation_refused`, which is never relaunched, instead of `liveness_lost` (NF-2026-01161).
+- A `manager_correction` is admitted on a `validation_failed` card whose validation rows all passed and whose only failure is the quality gate, in `accept_preview` and accept alike (NF-2026-01160).
+- `manager_ready_at` is stamped once when the review aggregate completes, on every lane including auto-accept; the phase timeline labels the last-reviewer-receipt fallback for older cards and counts a reviewer card's validation, reviewers and manager-wait phases as not applicable instead of unknown (NF-2026-01127).
+- The VSIX packaging test retries node with `--preserve-symlinks-main` when the AppContainer lane denies the drive-root lstat, and skips a sparse checkout without the packaging inputs (NF-2026-01136).
 - A finalization neighbour run receives the full parametrized test id; an id over the 2048-character bound is marked `test_clipped` and the rerun refuses it instead of passing a truncated id that pytest reports as not found (NF-2026-01166).
 - Accept neighbour selection includes tests that stub a changed symbol by name or copy a module list (NF-2026-01146).
 - A `manager_correction` re-runs a failed host validation stage on the corrected bytes (NF-2026-01159).

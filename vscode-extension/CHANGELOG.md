@@ -9,7 +9,8 @@
 ### Fixed
 
 - Bundles runtime 0.13.27: accept neighbour runs receive the full parametrized test id and select tests that stub a changed symbol by name, a `manager_correction` re-runs a failed host validation stage, and validation auto-rework does not relaunch for failures outside `allowed_writes`.
-- A clean reviewer whose audit key is gone is no longer reported `could_not_inspect`, and a `validation_only` reject replays even after a `candidate_code` terminal.
+- A clean reviewer whose audit key is gone is no longer reported `could_not_inspect`, a reviewer of a `validation_failed` card gets its evidence packet and a refused reviewer preparation is not relaunched, and a `validation_only` reject replays even after a `candidate_code` terminal.
+- A `manager_correction` can land on a card whose only failure is the quality gate, and the phase timeline measures the manager wait on every lane, auto-accept included.
 - The manager console renders every recorded event type; the refresh-interval leak, the VS Code LM consent cache and oversized-response diagnostics are fixed.
 - Claude CLI workers: auth preflight, effort policy and AppContainer fixes; a worker in the AppContainer lane no longer gets a shell tool that reported false success.
 - `release_cut` again runs only the tests a change reaches instead of the whole suite.

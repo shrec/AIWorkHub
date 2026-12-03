@@ -97,8 +97,8 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
 ## What's new in 0.13.27
 
 - Steadier accept: neighbour test runs receive the full parametrized test id and find tests that stub a changed symbol by name, and a `manager_correction` re-runs a failed host validation stage on the corrected bytes.
-- Fewer false blocks: a clean reviewer is no longer called blind when its audit key is gone, a `validation_only` reject always replays, and validation auto-rework stops when the failing tests lie outside `allowed_writes`.
-- Runtime Cache generations are pruned automatically after activation, and the manager console shows every recorded event type with its data.
+- Fewer false blocks: a clean reviewer is no longer called blind when its audit key is gone, a reviewer of a `validation_failed` card gets its evidence packet, a `validation_only` reject always replays, a `manager_correction` can fix a card whose only failure is the quality gate, and validation auto-rework stops when the failing tests lie outside `allowed_writes`.
+- Runtime Cache generations are pruned automatically after activation, the manager console shows every recorded event type with its data, and the phase timeline measures the manager wait on every lane.
 - `release_cut` again runs only the tests a change reaches instead of the whole suite.
 
 ## Get started
