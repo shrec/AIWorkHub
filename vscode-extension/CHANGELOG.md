@@ -1,13 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
-## 0.13.25 — 2026-12-02
+## 0.13.26 — 2026-12-03
 
 ### Fixed
 
-- Bundles runtime 0.13.25: clean reviewers are no longer reported blind, reviewer callbacks name their target card, and the review packet always lists the changed paths.
-- Overlapping `allowed_writes` between worktree cards is advisory; the launch collision guard no longer refuses it.
+- Bundles runtime 0.13.26 (0.13.25 was never tagged): a reviewer that read the candidate is no longer called blind on missing telemetry alone and a blind verdict names its cause, reviewer callbacks name their target card, and the review packet always lists the changed paths.
+- `manager_correction` can lift a confirmed HIGH finding, create and delete files, applies across CRLF/LF, and is checked by `accept_preview`; a blocking `code_quality` finding can be dismissed or corrected.
+- `reject_review` takes `validation_only=true` without spending the reject cap, warns before the reject that continues a card, and a `base_drift` reject of a replay replays again on a moved base.
+- Validation rows can set allowlisted environment variables (`QT_QPA_PLATFORM=offscreen`), one row can serve both bugfix roles, and the receipt names the interpreter that ran.
+- `release_cut` ends a hung suite with a stack dump, resumes a killed suite from the unfinished nodes, and runs only the tests a change reaches.
 - Windows validation: PowerShell 5.1 runs in FullLanguage in the AppContainer validation lane, `bash`/`sh`/`wsl` command heads are refused before spawn, and a host-stage failure written by an older implementation is re-run.
-- `manager_correction` patches apply across CRLF/LF, extensionless shebang scripts are reviewed and measured, and tracked dot-paths such as `.github/**` are readable.
+- Overlapping `allowed_writes` between worktree cards is advisory; extensionless shebang scripts are reviewed and measured, and tracked dot-paths such as `.github/**` are readable.
 
 ## 0.13.24 — 2026-12-02
 

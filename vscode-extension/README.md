@@ -94,11 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.24
+## What's new in 0.13.26
 
-- OpenCode workers can read again: worker Source Graph `file` mode serves a confined, bounded raw window for files the graph does not index and for paths under a card's `read_roots`, honouring `deny_read`.
-- `read_roots` cards no longer fail with `authority_source_graph_db_unreadable`: the sandbox grants read access to the worker-read authority databases.
-- The Claude advisor applies to the resolved executor model, and each run now measures `advisor_call_count`, `advisor_cost_usd` and `executor_model_source`, so an executor+advisor pair can be compared against a single-model baseline.
+- Manager corrections go further: a confirmed HIGH finding can be fixed by `manager_correction`, a correction can create and delete files, `accept_preview` checks it first, and a blocking `code_quality` finding can be dismissed or corrected.
+- Cheaper rework: `reject_review(validation_only=true)` replays validation without spending the reject cap, the last reject before a `-c1` continuation is announced, and a blind reviewer verdict names the signal that fired.
+- Validation rows can set allowlisted environment variables such as `QT_QPA_PLATFORM=offscreen`, and the receipt names the interpreter that actually ran.
+- `release_cut` ends a hung suite with a stack dump and resumes a killed one from the unfinished tests.
 
 ## Get started
 

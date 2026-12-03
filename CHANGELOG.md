@@ -6,10 +6,33 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.25] - 2026-12-02
+## [0.13.26] - 2026-12-03
+
+0.13.25 was prepared but never tagged; its fixes ship in this release and are listed after this wave's.
 
 ### Fixed
 
+- A reviewer whose inspected file hashes match the candidate is no longer reported `could_not_inspect` on missing telemetry alone; the ledger and process-limit signals still apply, and a blind verdict names the branch that fired, e.g. `could_not_inspect:zero_telemetry` (NF-2026-01140).
+- After `validation_only_replay`, a fresh reviewer evaluates the new candidate instead of returning the earlier reviewer's cached report (NF-2026-01102).
+- A HIGH reviewer finding can be lifted by a confirmed disposition plus a validated `manager_correction`; CRITICAL stays non-correctable (NF-2026-01105).
+- A blocking `code_quality` finding can be dismissed with contract-cited counter-evidence or corrected, like a correctness or security finding (NF-2026-01138).
+- `manager_correction` can create and delete files inside `allowed_writes` (NF-2026-01104).
+- `accept_preview` runs the cheap checks of a proposed `manager_correction`, so it no longer reports unblocked for a correction that accept then refuses (NF-2026-01106).
+- Accept neighbour selection includes test files that reach a changed symbol, closing a gap the release suite used to catch (NF-2026-01130).
+- A host-stage result is keyed on the canonical base inputs, so a canonical fix of a neighbour test re-runs the stage instead of replaying the stale failure (NF-2026-01129).
+- `reject_review` takes `validation_only=true` to replay validation on the retained candidate without asking for a code change (NF-2026-01107), and such a reject does not count toward the reject cap (NF-2026-01142).
+- The review packet, accept preview and reject prefill state `reject_count`/`reject_cap` and warn before the reject that continues the card as `<task>-c1`; the reject reply names the continuation (NF-2026-01111).
+- A `base_drift` reject of a validation-only replay starts a new replay when the base moved instead of leaving the card pending and unclaimed; the same base is never replayed twice (NF-2026-01139).
+- A validation row can set allowlisted environment variables with leading `NAME=VALUE` assignments such as `QT_QPA_PLATFORM=offscreen` (NF-2026-01108).
+- One validation row can serve both the reproduction and the regression role, so a bugfix card no longer declares the same command twice (NF-2026-01110).
+- The validation receipt names the absolute lane interpreter that ran (`executes_as`), not a normalized `python3` that may be the Windows Store alias (NF-2026-01109).
+- A `claude_cli` launch that ends on `claude_subscription_session_refresh_required` refreshes and relaunches automatically, and every skipped retry names its reason (NF-2026-01113).
+- An unreadable Kilo auth file is reported unavailable instead of crashing preflight (NF-2026-01135).
+- `release_cut` has a built-in hang watchdog: a stalled suite is ended with a stack dump and a failure summary, and a leaked writer cannot hold the stall guard open (NF-2026-01097, NF-2026-01134).
+- `release_cut` keeps bump-only projections and release documents out of the test-impact diff, so a cut or resume runs the tests the change reaches instead of the whole suite (NF-2026-01132).
+- A stalled or killed host/WSL suite resumes from the nodes that have not finished instead of from zero (NF-2026-01131).
+- The real-git `release_cut` tests skip where the lane's native git cannot read its working directory (NF-2026-01133).
+- Worker MCP runtime and OpenCode config provisioning moved from `worker_workspace.py` to `worker_runtime_provisioning.py`, restoring module-size headroom (NF-2026-01137).
 - A clean reviewer's verdict is sealed from the card's receipt before accept, so the target accept no longer reports `could_not_inspect` for a reviewer that read the candidate.
 - The quality reviewer reads, and the destructive-diff check measures, extensionless shebang scripts like any other changed file (NF-2026-01100, NF-2026-01125).
 - The review packet never drops `diff.changed_paths` while `changed_path_count > 0`, and a reviewer launch refuses a packet whose changed paths are empty (NF-2026-01101).
