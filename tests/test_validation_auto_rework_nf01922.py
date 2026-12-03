@@ -387,7 +387,8 @@ def _store_repo(tmp_path: Path) -> Path:
     task_store.initialize_repository(repo)
     now = datetime.now(timezone.utc).isoformat()
     card = {"task_id": _TASK, "callback_required": True, "coordinator_provider": "claude", "claim_epoch": 1,
-            "allowed_writes": ["src/x.py"], "required_outputs": ["src/x.py"], "validation": [_CMD],
+            # NF-2026-01157: the failing test is in scope, else the auto-return is refused.
+            "allowed_writes": ["src/x.py", "tests/test_x.py"], "required_outputs": ["src/x.py"], "validation": [_CMD],
             "validation_roles": ["reproduction"]}
     _sql(repo,
          "INSERT INTO tasks(task_id, runner, topic, status, worker_status, card_json,"

@@ -35,6 +35,7 @@ therefore on the validation_failed packet).
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -257,6 +258,80 @@ def _manager_record(cause: str, prior: int | None, signature: str = "") -> dict[
     }
 
 
+# NF-2026-01157: a failing test the card may not edit makes the rework unwinnable
+# (only weakening the production change could turn it green): hold for the
+# manager with the paths as a proposed allowed_writes amendment.
+OUT_OF_SCOPE_CAUSE = "auto_rework_refused:failing_tests_outside_allowed_writes"
+
+
+def _scope_path(path: Any) -> str:
+    text = str(path or "").strip().replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text
+
+
+def _failing_test_files(packet: Mapping[str, Any], evidence: Mapping[str, Any], error: str) -> set[str]:
+    """Repository-relative ``.py`` files named by the failing node ids.
+
+    Sources: each failing row's ``failing_nodeids`` (finalization neighbour rows
+    included), the recorded red finalization neighbour run and the
+    ``finalization_neighbour_tests_failed:`` refusal detail in ``error``. A node
+    id whose file cannot be read off (absolute, escaping, not a ``.py``) is
+    skipped: an undeterminable file never refuses, it keeps today's path.
+    """
+    from .accept_neighbour_tests import (
+        FINALIZATION_FAILURE_PREFIX,
+        NEIGHBOUR_FAILURE_PREFIX,
+        red_neighbour_view,
+    )
+
+    nodeids: list[Any] = [
+        nodeid
+        for entry in packet.get("failing") or []
+        if isinstance(entry, Mapping)
+        for nodeid in entry.get("failing_nodeids") or []
+    ]
+    gate = evidence.get("quality_gate")
+    snapshot = gate.get("full_validation_snapshot") if isinstance(gate, Mapping) else None
+    recorded = [snapshot.get("neighbour_tests") if isinstance(snapshot, Mapping) else None]
+    _, found, detail = str(error or "").partition(FINALIZATION_FAILURE_PREFIX)
+    if found:
+        recorded.append({"passed": False, "error": NEIGHBOUR_FAILURE_PREFIX + detail})
+    for record in recorded:
+        view = red_neighbour_view(record)
+        if view:
+            nodeids.extend(view["failed"])
+    files: set[str] = set()
+    for nodeid in nodeids:
+        path = _scope_path(str(nodeid).split("::", 1)[0])
+        if path.endswith(".py") and not path.startswith(("/", "../")) and ":" not in path:
+            files.add(path)
+    return files
+
+
+def failing_tests_outside_allowed_writes(
+    packet: Mapping[str, Any], evidence: Mapping[str, Any], error: str, allowed_writes: Any
+) -> list[str]:
+    """Sorted failing test files outside ``allowed_writes``; ``[]`` when none or unknown.
+
+    An absent or empty scope is unknown, not "nothing allowed": it never refuses.
+    """
+    if not isinstance(allowed_writes, list):
+        return []
+    scope = {_scope_path(entry).rstrip("/") for entry in allowed_writes if _scope_path(entry)}
+    if not scope:
+        return []
+    return sorted(
+        path
+        for path in _failing_test_files(packet, evidence, error)
+        if not any(
+            path == entry or path.startswith(entry + "/") or fnmatch.fnmatchcase(path, entry)
+            for entry in scope
+        )
+    )
+
+
 def _decide(
     repo: Path, metadata: Mapping[str, Any], terminal_state: str, error: str,
     evidence: Mapping[str, Any], reject_events: list[dict[str, Any]],
@@ -288,6 +363,12 @@ def _decide(
         for marker in _SCOPE_CHANGE_MARKERS
     ):
         return _manager_record("scope_change_needed", prior, signature)
+    out_of_scope = failing_tests_outside_allowed_writes(packet, evidence, error, card.get("allowed_writes"))
+    if out_of_scope:
+        return {
+            **_manager_record(OUT_OF_SCOPE_CAUSE, prior, signature),
+            "proposed_allowed_writes_amendment": out_of_scope,
+        }
     predecessor = card.get("rework_predecessor")
     if isinstance(predecessor, dict):
         predecessor_hashes = predecessor.get("changed_path_hashes")
