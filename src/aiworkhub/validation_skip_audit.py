@@ -51,6 +51,8 @@ ENV_SKIP_CANDIDATE_AUTHORED = "env_skip_candidate_authored"
 # Row keys whose skipped-path list routes the row's command to the host stage.
 ENV_SKIP_ROUTED_KEYS: tuple[str, ...] = (ENV_SKIP_CANONICAL, ENV_SKIP_CANDIDATE_CHANGED)
 HOST_STAGE_COMMAND = "host_stage_command"
+# NF-2026-01170: why a green env-skip row was withheld instead of routed (absent when routed).
+ENV_SKIP_ROUTE_WITHHELD_REASON = "env_skip_route_withheld_reason"
 MAX_REPORTED_SKIPS = 64
 MAX_REASON_CHARS = 300
 MAX_LINE_CHARS = 4096
@@ -229,18 +231,17 @@ def conftest_chain(path: str) -> list[str]:
     return ["/".join((*parents[:depth], "conftest.py")) for depth in range(len(parents) + 1)]
 
 
-def env_skip_path_split(
+def env_skip_split_or_reason(
     skips: list[dict[str, Any]],
     changed_paths: Collection[str],
     *,
     scan: EnvSkipScan | None = None,
-) -> tuple[list[str], list[str]] | None:
-    """``(skipping files, candidate-changed ones)``; ``None`` when the row must be withheld.
+) -> tuple[tuple[list[str], list[str]] | None, str]:
+    """``(split, "")`` when routable, else ``(None, reason)`` naming the withhold branch.
 
-    Withheld (``None``): no skips, a truncated report, an unparseable location,
-    a changed pytest rootdir file, or a changed ``conftest.py`` on any skipping
-    file's path.  Otherwise the second list names the skipping files the
-    candidate itself changed (NF-2026-02374); it is empty for a canonical skip.
+    The one definition of the routing decision (NF-2026-01170); the reason is one
+    of ``no_env_skips``, ``report_truncated``, ``unparseable_location``,
+    ``rootdir_file_changed:<path>`` or ``conftest_changed:<path>``.
 
     NF-2026-01150: with *scan* (from :func:`scan_environment_skips`) the path set
     comes from ALL parsed env-skip locations and the report is truncated only
@@ -254,18 +255,39 @@ def env_skip_path_split(
     else:
         truncated = scan.truncated
         paths = list(scan.paths) if scan.paths else None
-    if not skips or truncated:
-        return None  # truncated report: an unlisted skip could be candidate-authored
+    if not skips:
+        return None, "no_env_skips"
+    if truncated:
+        return None, "report_truncated"  # an unlisted skip could be candidate-authored
     if paths is None:
-        return None
+        return None, "unparseable_location"
     changed = {posixpath.normpath(str(item).replace("\\", "/")) for item in changed_paths}
     # A changed ini file can move pytest's rootdir, so skip locations stop being repo-relative.
-    if any(PurePosixPath(path).name in PYTEST_ROOTDIR_FILES for path in changed):
-        return None
+    for path in sorted(changed):
+        if PurePosixPath(path).name in PYTEST_ROOTDIR_FILES:
+            return None, f"rootdir_file_changed:{path}"
     for path in paths:
-        if any(conftest in changed for conftest in conftest_chain(path)):
-            return None
-    return paths, [path for path in paths if path in changed]
+        for conftest in conftest_chain(path):
+            if conftest in changed:
+                return None, f"conftest_changed:{conftest}"
+    return (paths, [path for path in paths if path in changed]), ""
+
+
+def env_skip_path_split(
+    skips: list[dict[str, Any]],
+    changed_paths: Collection[str],
+    *,
+    scan: EnvSkipScan | None = None,
+) -> tuple[list[str], list[str]] | None:
+    """``(skipping files, candidate-changed ones)``; ``None`` when the row must be withheld.
+
+    Withheld (``None``): no skips, a truncated report, an unparseable location,
+    a changed pytest rootdir file, or a changed ``conftest.py`` on any skipping
+    file's path.  Otherwise the second list names the skipping files the
+    candidate itself changed (NF-2026-02374); it is empty for a canonical skip.
+    The withhold reason is :func:`env_skip_split_or_reason`'s second element.
+    """
+    return env_skip_split_or_reason(skips, changed_paths, scan=scan)[0]
 
 
 def canonical_env_skip_paths(
@@ -368,18 +390,29 @@ def apply_env_skip_audit(
     scan = scan_environment_skips(output, expected if isinstance(expected, int) else None)
     skips = scan.skips
     if skips:
+        updated.pop(ENV_SKIP_ROUTE_WITHHELD_REASON, None)  # a routed row carries no reason
         delta: frozenset[str] | None = None
-        if changed_paths is not None and not updated.get("timed_out"):
+        reason = ""
+        if changed_paths is None:
+            reason = "no_changed_paths_callable"
+        elif updated.get("timed_out"):
+            reason = "timed_out"
+        else:
             try:
                 delta = frozenset(changed_paths())
             # Broad on purpose: WorkspaceError cannot be imported (circular) and any failure must withhold.
-            except Exception:
-                delta = None
-        split = env_skip_path_split(skips, delta, scan=scan) if delta is not None else None
+            except Exception as exc:
+                reason = f"changed_paths_error:{type(exc).__name__}:{' '.join(str(exc).split())[:200]}"
         fields: dict[str, Any] | None = None
-        if split is not None and not split[1]:
-            fields = env_skip_canonical_fields(updated, skips, split[0])
-        elif split is not None:
-            fields = env_skip_candidate_fields(updated, skips, split[0], split[1])
-        updated.update(fields if fields is not None else env_skip_row_fields(skips))
+        if delta is not None:
+            split, reason = env_skip_split_or_reason(skips, delta, scan=scan)
+            if split is not None and not split[1]:
+                fields = env_skip_canonical_fields(updated, skips, split[0])
+            elif split is not None:
+                fields = env_skip_candidate_fields(updated, skips, split[0], split[1])
+            if split is not None and fields is None:
+                reason = "no_declared_command"
+        if fields is None:
+            fields = {**env_skip_row_fields(skips), ENV_SKIP_ROUTE_WITHHELD_REASON: reason}
+        updated.update(fields)
     return updated

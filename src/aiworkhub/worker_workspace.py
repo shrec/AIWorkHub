@@ -6098,6 +6098,29 @@ def enforce_scope(
     return changed
 
 
+def _env_skip_audit_changed_paths(workspace: WorkerWorkspace) -> list[str]:
+    """Candidate delta for the post-validation env-skip audit (NF-2026-01170).
+
+    ``changed_paths`` falls back to the complete creation-time manifest only when
+    Git times out; any other Git failure (unlaunchable child, nonzero exit)
+    propagated out of the audit, which then withheld every env-skip row.  The
+    audit only classifies and never gates scope, so it takes the same complete
+    manifest fallback on any Git failure; if that fails too the error propagates
+    and the row is withheld with the named reason.  ``enforce_scope`` is unchanged.
+    """
+    phase = "validation_env_skip_audit"
+    try:
+        rows = changed_paths(workspace, git_phase=phase)
+    except (OSError, WorkspaceError) as git_error:
+        try:
+            rows = _manifest_changed_paths(workspace, git_phase=phase)
+        except (OSError, RuntimeError, ValueError, WorkspaceError) as fallback_error:
+            raise WorkspaceError(
+                f"{phase}_git_fallback_failed:primary={git_error}:fallback={fallback_error}"
+            ) from fallback_error
+    return [*rows, *workspace.inherited_rework_paths]
+
+
 def _required_output_glob_matches(workspace_path: Path, pattern: str) -> list[str]:
     if pattern.endswith("/**"):
         base = pattern[:-3]
@@ -13296,8 +13319,8 @@ def run_validations(
 
             record.update(validation_runner.pytest_validation_evidence(stdout, result.returncode))
             if _is_pytest_validation_command(tokens):  # NF-2026-02307 / NF-2026-02371
-                record = validation_skip_audit.apply_env_skip_audit(record, stdout, changed_paths=lambda: (
-                    *changed_paths(workspace, git_phase="validation_env_skip_audit"), *workspace.inherited_rework_paths))
+                record = validation_skip_audit.apply_env_skip_audit(
+                    record, stdout, changed_paths=lambda: _env_skip_audit_changed_paths(workspace))
             if broker_evidence:
                 record["metadata_broker_denials"] = broker_evidence
                 # This attribution is launcher-authored from the private pipe;
