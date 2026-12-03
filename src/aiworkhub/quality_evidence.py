@@ -658,7 +658,12 @@ def derive_risk_signals(
         for path in production
     ):
         signals.add("security_sensitive")
-    if path_has("pyproject.toml", "package.json", "/release", ".github/workflows/"):
+    # NF-2026-01151: the release signal marks shipped release artifacts only. A
+    # bare "/release" substring made scripts/release_cut.py critical (Opus at max
+    # effort); the exact artifacts are manifests, workflows and a CHANGELOG.md basename.
+    if path_has("pyproject.toml", "package.json", ".github/workflows/") or any(
+        path.rsplit("/", 1)[-1] == "changelog.md" for path in production
+    ):
         signals.add("release")
 
     for check in destructive_checks:
