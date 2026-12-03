@@ -997,13 +997,18 @@ def _packet_failure_digest(value: Any) -> dict[str, Any] | None:
     for entry in value.get("failures") or []:
         if not isinstance(entry, dict) or len(failures) >= 40:
             continue
-        failures.append(
-            {
-                "kind": "error" if entry.get("kind") == "error" else "failed",
-                "test": _packet_text(entry.get("test"), 300),
-                "message": _packet_text(entry.get("message"), 300),
-            }
-        )
+        # NF-2026-01166: the node id keeps the identifier bound (same constant as
+        # the digest producer); an id still over it is cut and flagged clipped.
+        test_limit = validation_runner.PYTEST_DIGEST_TEST_MAX_CHARS
+        raw_test = str(entry.get("test") or "")
+        item: dict[str, Any] = {
+            "kind": "error" if entry.get("kind") == "error" else "failed",
+            "test": _packet_text(raw_test, test_limit),
+            "message": _packet_text(entry.get("message"), 300),
+        }
+        if entry.get("test_clipped") is True or len(raw_test) > test_limit:
+            item["test_clipped"] = True
+        failures.append(item)
     omitted = value.get("omitted")
     omitted = omitted if isinstance(omitted, int) and not isinstance(omitted, bool) else 0
     totals = value.get("totals")

@@ -1420,6 +1420,8 @@ PYTEST_FAILURE_DIGEST_SCHEMA = "aiworkhub.pytest_failure_digest.v1"
 _PYTEST_DIGEST_MAX_FAILURES = 40
 _PYTEST_DIGEST_MAX_NODEIDS = 200  # accept_neighbour_tests.MAX_RERUN_NODES
 _PYTEST_DIGEST_MESSAGE_MAX_CHARS = 300
+# NF-2026-01166: node ids are identifiers; clipping one like prose breaks its rerun.
+PYTEST_DIGEST_TEST_MAX_CHARS = 2048
 _PYTEST_SHORT_SUMMARY_HEADER_RE = re.compile(r"^=+\s*short test summary info\s*=+$")
 _PYTEST_SHORT_SUMMARY_ENTRY_RE = re.compile(r"^(FAILED|ERROR) (\S.*)$")
 
@@ -1527,6 +1529,25 @@ def _clip_digest_text(text: str) -> str:
     return text[: _PYTEST_DIGEST_MESSAGE_MAX_CHARS - 3] + "..."
 
 
+def _digest_failure(kind: str, test: str, message: str) -> dict[str, Any]:
+    """One digest item. NF-2026-01166: a node id is an identifier, not prose.
+
+    ``test`` is bounded by ``PYTEST_DIGEST_TEST_MAX_CHARS`` (not the 300-char
+    message bound) so a long parametrized id survives byte-for-byte; only an id
+    past that bound is clipped, and it is then flagged ``test_clipped`` so a
+    mangled id never reaches a rerun argv.
+    """
+    test = test.strip()
+    item: dict[str, Any] = {"kind": kind}
+    if len(test) <= PYTEST_DIGEST_TEST_MAX_CHARS:
+        item["test"] = test
+    else:
+        item["test"] = test[: PYTEST_DIGEST_TEST_MAX_CHARS - 3] + "..."
+        item["test_clipped"] = True
+    item["message"] = _clip_digest_text(message)
+    return item
+
+
 def _pytest_short_summary_failures(lines: list[str]) -> list[dict[str, str]]:
     """``FAILED``/``ERROR`` entries inside the ``short test summary info`` section."""
     failures: list[dict[str, str]] = []
@@ -1544,13 +1565,7 @@ def _pytest_short_summary_failures(lines: list[str]) -> list[dict[str, str]]:
         if match is None:
             continue
         test, _, message = match.group(2).partition(" - ")
-        failures.append(
-            {
-                "kind": match.group(1).lower(),
-                "test": _clip_digest_text(test),
-                "message": _clip_digest_text(message),
-            }
-        )
+        failures.append(_digest_failure(match.group(1).lower(), test, message))
     return failures
 
 
@@ -1573,11 +1588,9 @@ def _pytest_header_failures(lines: list[str]) -> list[dict[str, str]]:
             continue
         if _PYTEST_TEST_HEADER_RE.match(stripped):
             name = stripped.strip("_").strip()
-            current = {
-                "kind": "error" if kind == "error" or name.startswith("ERROR ") else "failed",
-                "test": _clip_digest_text(name),
-                "message": "",
-            }
+            current = _digest_failure(
+                "error" if kind == "error" or name.startswith("ERROR ") else "failed", name, ""
+            )
             failures.append(current)
             continue
         if current is not None and not current["message"] and line.startswith("E   "):

@@ -1474,6 +1474,18 @@ def _digest_entries(row: Mapping[str, Any]) -> tuple[list[tuple[str, str]], int]
     return entries, omitted_count
 
 
+def _digest_has_clipped_test(rows: Iterable[Mapping[str, Any]]) -> bool:
+    """NF-2026-01166: whether any row's digest carries an item flagged ``test_clipped``."""
+    for row in rows:
+        digest = row.get("pytest_failure_digest")
+        failures = digest.get("failures") if isinstance(digest, Mapping) else None
+        if not isinstance(failures, (list, tuple)):
+            continue
+        if any(isinstance(item, Mapping) and item.get("test_clipped") for item in failures):
+            return True
+    return False
+
+
 def _failed_tests(
     rows: Iterable[Mapping[str, Any]], limit: int = MAX_REPORTED_FAILURES
 ) -> tuple[list[str], str]:
@@ -1957,7 +1969,13 @@ def _rerun_nodes(
     """
     if not rerunnable or not rows:
         return []
+    # NF-2026-01166: a clipped node id is an identifier pytest cannot find; refuse
+    # the whole rerun rather than hand a mangled id to argv.
+    if _digest_has_clipped_test(rows):
+        return []
     nodes, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
+    if any(node.endswith("...") for node in nodes):
+        return []
     if len(nodes) > MAX_RERUN_NODES:
         return []
     if len(nodes) > MAX_REPORTED_FAILURES and _red_totals(rows) != len(nodes):
