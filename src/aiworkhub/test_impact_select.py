@@ -641,6 +641,13 @@ class _Selector:
                 sources[name] = (self.root / name).read_bytes()
         return sources
 
+    def _disk_digest(self, path: str) -> str:
+        """Digest of the working-tree file; ``missing`` when it is absent or unreadable."""
+        try:
+            return content_digest((self.root / path).read_bytes())
+        except OSError:
+            return content_digest(None)
+
     def run(self, changes: Sequence[ChangedFile], changed_paths: tuple[str, ...]) -> Selection:
         new_sources = self._new_python_sources()
         self.new_sources = new_sources
@@ -657,7 +664,18 @@ class _Selector:
         self._apply_children(graph, changed_python, set(changed_paths))
         self._apply_dynamic(graph, set(changed_paths))
         self._apply_unmapped(new_sources, {c.path for c in changes if c.status == "added"})
-        stale = {p for p, digest in recorded.items() if content_digest(base_blobs.get(p)) != digest}
+        # NF-2026-01169: a recorded dependency git does not track (an ignored
+        # src/*.egg-info/entry_points.txt) has no blob at any base, so it would be stale in every
+        # selection. It is judged by the working tree instead; a missing file or a different
+        # digest stays stale. Tracked-ness is read once for the whole set, and only when needed.
+        blobless = [p for p in recorded if base_blobs.get(p) is None]
+        tracked = set(_git_names(self.root, ["ls-files", "-z", "--cached"])) if blobless else set()
+        on_disk = {p for p in blobless if p not in tracked}
+        stale = {
+            p
+            for p, digest in recorded.items()
+            if (self._disk_digest(p) if p in on_disk else content_digest(base_blobs.get(p))) != digest
+        }
         for nodeid, test in self.tests.items():
             references = {test.file} | test.code_files | test.reads | test.children
             for path in sorted(references & stale):
