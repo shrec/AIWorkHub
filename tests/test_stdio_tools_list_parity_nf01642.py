@@ -320,9 +320,12 @@ def test_reject_review_schema_keeps_its_names_types_and_required_list(fallback_t
         "no_new_lesson_reason", "request_id", "relaunch", "relaunch_adapter_id",
         "promote_ai_memory", "extra_evidence_ids",
         "validation_amendment_mode", "validation_roles_amendment",
+        "validation_only",
     }
     assert schema["properties"]["task_id"]["type"] == "string"
     assert schema["properties"]["residual_identities"]["type"] == "array"
+    assert schema["properties"]["validation_only"]["type"] == "boolean"
+    assert "validation_only" not in schema["required"]
     assert all(str(spec.get("description", "")).strip() for spec in schema["properties"].values())
 
 

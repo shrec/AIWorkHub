@@ -182,6 +182,10 @@ WRITE_GATED_TOOLS: tuple[str, ...] = (
 # shape still valid; ``aiworkhub_task_codex_handoff_markdown`` is now a deprecated
 # alias of ``aiworkhub_task_codex_handoff(format='markdown')`` -- only its
 # description changed, so its description-stripped fingerprint is unchanged.
+#
+# RE-FROZEN 2026-12-03, one tool (NF-2026-01107): ``aiworkhub_task_reject_review``
+# gained the optional ``validation_only`` (default False) -- additive; dropping it
+# from the live schema reproduces the previous pin exactly.
 FROZEN_SCHEMA_FINGERPRINTS: dict[str, str] = {
     "aiworkhub_agent_cancel_task": "f1d9792f94307639105434caa381c54857d7c292dab122b4cd4e9333dd0552f3",
     "aiworkhub_agent_collect_result": "c291cac06bc81689a1b0df1357facb97c5806fefd0a447ef3245e38976077a3f",
@@ -210,7 +214,7 @@ FROZEN_SCHEMA_FINGERPRINTS: dict[str, str] = {
     "aiworkhub_task_mark_review": "1722a2665425d2ebd8573c3425ee2d04b8c71ae3db24ace3c97e5a82d7e92bd4",
     "aiworkhub_task_pending_for_runner": "864d85c9f3a5a7020e270ddd71f9aeea2ab65ca35932aaf869afaa837950b16d",
     "aiworkhub_task_queue_request": "2c43bb4347d3806b3f373390c95cfc7c4f398b4404860ff4a1722269edeb7fa5",
-    "aiworkhub_task_reject_review": "4a26b2769289afaa2353be1d75654801b00ea3eceebf0cf64f33ed9e3d00f365",
+    "aiworkhub_task_reject_review": "a2c29393aaa55b9b596f2793e509c25894e56c2c600b73d128c7586fca3101da",
     "aiworkhub_task_review_queue": "b5728f6f46c22488977fe80e794f420203cf6725367eb9271cfdad1c6538b878",
     "aiworkhub_task_review_summarize": "e535208ce91e843357bb2efb237b656c50ad1a0b4e1be4111c9ae2356c647e01",
     "aiworkhub_task_show": "e759b7fd116eb1b4762fd62fd1bb65d86b2e3b60afee4ceba6e19fa91ee4df2e",

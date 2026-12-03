@@ -5393,6 +5393,7 @@ def aiworkhub_task_reject_review(
     request_id: str | None = None,
     relaunch: bool = False,
     relaunch_adapter_id: str = "",
+    validation_only: bool = False,
 ) -> dict[str, Any]:
     """Write-gated Codex action: reject a reviewed task with exact feedback and
     an explicit disposition. ``to`` = pending (rework, default) | blocked |
@@ -5424,10 +5425,12 @@ def aiworkhub_task_reject_review(
     learning_commit_owed, card_sha256/card_bytes. The reason and the argv are
     never echoed; ``include_card`` = none (default) | summary | full.
 
-    A base_drift or validation_environment reject also starts one provider-free
-    replay of the retained candidate and adds ``automatic_validation_replay``
-    {attempted, succeeded, reason, request_id}; a replay that cannot start
-    leaves the reject and the card as they were, and no other reject has the key.
+    A base_drift or validation_environment reject -- or any ``to=pending``
+    reject with ``validation_only`` true (NF-2026-01107) -- also starts one
+    provider-free replay of the retained candidate and adds
+    ``automatic_validation_replay`` {attempted, succeeded, reason, request_id};
+    a replay that cannot start leaves the reject and the card as they were, and
+    no other reject has the key.
     A validation_environment replay runs at most once per candidate and failure
     signature: a repeat is skipped with ``attempted`` false and reason
     ``environment_failure_repeated:validation_environment``.  After the replay
@@ -5485,6 +5488,7 @@ def aiworkhub_task_reject_review(
         request_id: Optional identity assertion: the review request you are rejecting. It must equal the card's current review request, else the call is refused with request_id_mismatch (or request_id_unverifiable when the card names none) and nothing changes; omit to skip the check.
         relaunch: Set true to launch the rework worker for this card in the same call, after the reject has landed (the same launch aiworkhub_agent_launch_task would do with the card's own runner and topic); only with to=pending (else refused with relaunch_requires_pending) and not with failure_category base_drift or validation_environment, which start their own automatic validation replay (refused with relaunch_conflicts_with_automatic_replay). At the reject depth cap the card is continued as aiworkhub_task_supersede(continue_capped=true) would, reusing this reason as the successor's feedback, and the successor is launched; relaunch then carries continued_capped {predecessor_task_id, successor_task_id, delta_digest}, or next_action naming that supersede call when the continuation is refused. Default false.
         relaunch_adapter_id: Adapter for the relaunch; empty (default) derives it from the card's runner. Only used with relaunch=true.
+        validation_only: Set true to re-validate the same retained candidate after a canonical/base fix, without picking a failure_category: once the reject lands it starts the provider-free validation-only replay a base_drift or validation_environment reject starts, whatever the category, reported under automatic_validation_replay (with validation_only true on the receipt); only with to=pending (else refused with validation_only_requires_pending) and not with relaunch (refused with validation_only_conflicts_with_relaunch), both before anything changes. Default false.
     """
 
     refusal = _include_card_refusal(include_card) or _learning_closeout_refusal(
@@ -5492,6 +5496,13 @@ def aiworkhub_task_reject_review(
         promote_ai_memory=promote_ai_memory,
         no_new_lesson_reason=no_new_lesson_reason,
     )
+    if refusal is None and validation_only:
+        # NF-2026-01107: refused before anything is committed, ahead of the
+        # relaunch checks so the validation_only cause is the one named.
+        if relaunch:
+            refusal = {"ok": False, "error": "validation_only_conflicts_with_relaunch"}
+        elif to != "pending":
+            refusal = {"ok": False, "error": "validation_only_requires_pending"}
     if refusal is None and relaunch:
         # NF-2026-02167: refused before anything is committed.
         if to != "pending":
@@ -5562,13 +5573,25 @@ def aiworkhub_task_reject_review(
         )
         # NF-2026-02189: last, so a replay that cannot start skips nothing above.
         replay_category = receipt.get("failure_category")
-        if (
+        infra_replay = (
             to in ("blocked", "pending")
             and isinstance(replay_category, str)
             and replay_category in accept_failure_cause.INFRA_REJECT_REPLAY_CATEGORIES
-        ):
+        )
+        if validation_only:
+            # NF-2026-01107: the manager asked for a re-validation of the same
+            # candidate; at most one replay, whatever the category.
+            receipt["validation_only"] = True
+        if infra_replay or validation_only:
             receipt["automatic_validation_replay"] = _automatic_validation_replay(
-                task_id, replay_category, card or {}
+                task_id,
+                str(replay_category) if infra_replay else _VALIDATION_ONLY_REJECT_LABEL,
+                card or {},
+                feedback_reason=(
+                    None
+                    if infra_replay
+                    else "Validation-only replay requested by the manager's reject"
+                ),
             )
             _refresh_receipt_status(receipt, task_id=task_id, include_card=include_card)
         # NF-2026-02167: after the reject is committed; a failed launch never
@@ -5737,6 +5760,9 @@ def _refresh_receipt_status(
 
 
 _AUTOMATIC_REPLAY_REASON_MAX_CHARS = 500
+# NF-2026-01107: the replay label of an explicit ``validation_only`` reject; it
+# names no failure category, because the manager asserted none.
+_VALIDATION_ONLY_REJECT_LABEL = "manager_validation_only"
 
 
 def _attach_reviewer_process_cancellation(
@@ -5802,7 +5828,11 @@ def _undo_infra_reject_replay(task_id: str, *, preimage: Mapping[str, Any]) -> d
 
 
 def _automatic_validation_replay(
-    task_id: str, category: str, card: Mapping[str, Any]
+    task_id: str,
+    category: str,
+    card: Mapping[str, Any],
+    *,
+    feedback_reason: str | None = None,
 ) -> dict[str, Any]:
     """Start the one provider-free replay an infrastructure reject earns.
 
@@ -5811,6 +5841,10 @@ def _automatic_validation_replay(
     A replay that cannot start puts the card back as the reject left it.  The
     launch omits runner, topic and adapter, so ``ProcessManager.launch`` derives
     them exactly as ``aiworkhub_agent_launch_task`` does.
+
+    NF-2026-01107: an explicit ``validation_only`` reject reuses this path with
+    ``category`` = ``_VALIDATION_ONLY_REJECT_LABEL`` and its own
+    ``feedback_reason``; omitted, the infrastructure feedback text is used.
     """
 
     def report(
@@ -5836,7 +5870,8 @@ def _automatic_validation_replay(
     try:
         recovery = core.recover_blocked_rework(
             task_id,
-            feedback_reason=f"Automatic validation-only replay after infrastructure reject: {category}",
+            feedback_reason=feedback_reason
+            or f"Automatic validation-only replay after infrastructure reject: {category}",
             validation_only_replay=True,
             infra_reject_preimage_out=preimage,
         )
