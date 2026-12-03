@@ -145,11 +145,13 @@ def test_changed_conftest_or_rootdir_file_withholds(changed: tuple[str, ...]) ->
 
 
 def test_truncated_skip_report_withholds() -> None:
+    # NF-2026-01150: a full cap of parsed skips is complete; an entry pytest
+    # counted but never printed is what makes the report truncated.
     lines = "".join(
         f"SKIPPED [1] tests/test_m{index}.py:1: requires host\n"
         for index in range(audit.MAX_REPORTED_SKIPS)
     )
-    output = f"{lines}{audit.MAX_REPORTED_SKIPS} skipped in 0.1s\n"
+    output = f"{lines}{audit.MAX_REPORTED_SKIPS + 1} skipped in 0.1s\n"
     _assert_withheld(_audit(output, changed=("tests/test_m0.py",)))
 
 

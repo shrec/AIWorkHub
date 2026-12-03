@@ -24,7 +24,7 @@ import posixpath
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 # The one marker vocabulary (case-insensitive substrings of the skip reason).
 ENVIRONMENT_SKIP_MARKERS: tuple[str, ...] = (
@@ -95,6 +95,59 @@ def parse_skip_line(raw_line: str) -> tuple[int, str, str] | None:
     return int(count_text), location.strip(), reason.strip()
 
 
+class EnvSkipScan(NamedTuple):
+    """One parse of a ``-rs`` report (NF-2026-01150).
+
+    ``skips`` is the stored list, capped at ``MAX_REPORTED_SKIPS`` (plus the one
+    ``skip_reasons_unreadable`` entry).  ``paths`` is every distinct skipping
+    file of ALL parsed env-skip locations, uncapped by the stored list, or
+    ``None`` when some location is unparseable.  ``truncated`` is true only when
+    an env-skip entry was actually dropped: an unparseable location or fewer
+    parsed skips than pytest reported.
+    """
+
+    skips: list[dict[str, Any]]
+    paths: list[str] | None
+    truncated: bool
+
+
+def scan_environment_skips(output: str, expected_skipped: int | None = None) -> EnvSkipScan:
+    """Parse *output* once: stored env-skip entries plus the full routing path set."""
+    found: list[dict[str, Any]] = []
+    paths: list[str] = []
+    seen: set[str] = set()
+    truncated = False
+    parsed_total = 0
+    for raw_line in str(output or "").splitlines():
+        parsed = parse_skip_line(raw_line)
+        if parsed is None:
+            continue
+        count, location, reason = parsed
+        parsed_total += count
+        if not is_environment_reason(reason):
+            continue
+        path = skip_location_path(location)
+        if path is None:
+            truncated = True
+        elif path not in seen:
+            seen.add(path)
+            paths.append(path)
+        if len(found) < MAX_REPORTED_SKIPS:
+            found.append(
+                {"location": location, "count": count, "reason": reason[:MAX_REASON_CHARS]}
+            )
+    if isinstance(expected_skipped, int) and expected_skipped > parsed_total:
+        truncated = True  # pytest reported skips whose reasons were never printed
+        found.append(
+            {
+                "location": "",
+                "count": expected_skipped - parsed_total,
+                "reason": SKIP_REASONS_UNREADABLE,
+            }
+        )
+    return EnvSkipScan(found, None if truncated or not paths else paths, truncated)
+
+
 def environment_skips(output: str, expected_skipped: int | None = None) -> list[dict[str, Any]]:
     """Skipped tests of a pytest run whose skip reason names the environment.
 
@@ -104,30 +157,10 @@ def environment_skips(output: str, expected_skipped: int | None = None) -> list[
     other reason (``skipif(os.name ...)``) are not reported.  When
     *expected_skipped* (pytest's own final-summary count) exceeds the sum of
     ALL parsed ``SKIPPED`` counts, whatever their reason, the reasons were not
-    printed and one ``skip_reasons_unreadable`` entry is returned.  Bounded and
-    deterministic.
+    printed and one ``skip_reasons_unreadable`` entry is returned.  The list is
+    capped at ``MAX_REPORTED_SKIPS``.  Bounded and deterministic.
     """
-    found: list[dict[str, Any]] = []
-    parsed_total = 0
-    for raw_line in str(output or "").splitlines():
-        parsed = parse_skip_line(raw_line)
-        if parsed is None:
-            continue
-        count, location, reason = parsed
-        parsed_total += count
-        if len(found) < MAX_REPORTED_SKIPS and is_environment_reason(reason):
-            found.append(
-                {"location": location, "count": count, "reason": reason[:MAX_REASON_CHARS]}
-            )
-    if isinstance(expected_skipped, int) and expected_skipped > parsed_total:
-        found.append(
-            {
-                "location": "",
-                "count": expected_skipped - parsed_total,
-                "reason": SKIP_REASONS_UNREADABLE,
-            }
-        )
-    return found
+    return scan_environment_skips(output, expected_skipped).skips
 
 
 def env_skip_row_fields(skips: list[dict[str, Any]]) -> dict[str, Any]:
@@ -197,7 +230,10 @@ def conftest_chain(path: str) -> list[str]:
 
 
 def env_skip_path_split(
-    skips: list[dict[str, Any]], changed_paths: Collection[str]
+    skips: list[dict[str, Any]],
+    changed_paths: Collection[str],
+    *,
+    scan: EnvSkipScan | None = None,
 ) -> tuple[list[str], list[str]] | None:
     """``(skipping files, candidate-changed ones)``; ``None`` when the row must be withheld.
 
@@ -205,10 +241,21 @@ def env_skip_path_split(
     a changed pytest rootdir file, or a changed ``conftest.py`` on any skipping
     file's path.  Otherwise the second list names the skipping files the
     candidate itself changed (NF-2026-02374); it is empty for a canonical skip.
+
+    NF-2026-01150: with *scan* (from :func:`scan_environment_skips`) the path set
+    comes from ALL parsed env-skip locations and the report is truncated only
+    when an entry was actually dropped, so a complete parse of >= 64 locations
+    routes like a short one.  Without *scan* the stored list is all that is
+    known, so a list at the cap stays withheld (fail closed).
     """
-    if not skips or len(skips) >= MAX_REPORTED_SKIPS:
+    if scan is None:
+        truncated = len(skips) >= MAX_REPORTED_SKIPS
+        paths = environment_skip_paths(skips)
+    else:
+        truncated = scan.truncated
+        paths = list(scan.paths) if scan.paths else None
+    if not skips or truncated:
         return None  # truncated report: an unlisted skip could be candidate-authored
-    paths = environment_skip_paths(skips)
     if paths is None:
         return None
     changed = {posixpath.normpath(str(item).replace("\\", "/")) for item in changed_paths}
@@ -318,7 +365,8 @@ def apply_env_skip_audit(
         return updated
     outcomes = updated.get("pytest_outcomes")
     expected = outcomes.get("skipped") if isinstance(outcomes, Mapping) else None
-    skips = environment_skips(output, expected if isinstance(expected, int) else None)
+    scan = scan_environment_skips(output, expected if isinstance(expected, int) else None)
+    skips = scan.skips
     if skips:
         delta: frozenset[str] | None = None
         if changed_paths is not None and not updated.get("timed_out"):
@@ -327,7 +375,7 @@ def apply_env_skip_audit(
             # Broad on purpose: WorkspaceError cannot be imported (circular) and any failure must withhold.
             except Exception:
                 delta = None
-        split = env_skip_path_split(skips, delta) if delta is not None else None
+        split = env_skip_path_split(skips, delta, scan=scan) if delta is not None else None
         fields: dict[str, Any] | None = None
         if split is not None and not split[1]:
             fields = env_skip_canonical_fields(updated, skips, split[0])
