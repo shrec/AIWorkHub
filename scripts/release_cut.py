@@ -2165,12 +2165,13 @@ class ReleaseCut:
         commit, and test_selection names the ``resume`` lane when the host suite does.
         --full-suite, the notes' marker and unreadable notes never resume; a suite whose
         resumed run pytest exits PYTEST_USAGE_ERROR for runs the normal selection instead
-        (_abandon_resume). A suite without an entry whose normal selection is the whole
-        suite skips what its progress record holds as passed, unless the impact selection
-        since the record's commit selects it again (NF-2026-01131, ``_carry``). The reason
-        string names a widened, resumed or carried selection, a dropped entry and an
-        unusable record as well as a fallback; it is None only for the plain impact
-        selection.
+        (_abandon_resume). A suite that does not resume (no entry, or one skipped or
+        dropped) and whose normal selection is the whole suite skips what its progress
+        record holds as passed, unless the impact selection since the record's commit
+        selects it again (NF-2026-01131, ``_carry``; NF-2026-01148, ``_resume_or_carry``).
+        The reason string names a widened, resumed or carried selection, a skipped or
+        dropped entry and an unusable record as well as a fallback; it is None only for the
+        plain impact selection.
         """
 
         targets: tuple[str, ...] = ()
@@ -2197,17 +2198,30 @@ class ReleaseCut:
         wsl: tuple[str, ...] = ()
         if resumable:
             records, unusable = self._read_resume_records()
-            # A note is "" only for a step a usable record has no entry for: its last run
-            # may have ended without a verdict, so its progress record may hold what that
-            # run finished (NF-2026-01131, _carry).
-            host, note = self._resume("host_tests", records, unusable)
-            self.lane_notes["host_tests"] = note or self._carry("host_tests")
+            host = self._resume_or_carry("host_tests", records, unusable)
             if not self.options.skip_wsl:
-                wsl, note = self._resume("wsl_tests", records, unusable)
-                self.lane_notes["wsl_tests"] = note or self._carry("wsl_tests")
+                wsl = self._resume_or_carry("wsl_tests", records, unusable)
         self.test_targets = host or self.normal_test_targets
         self.wsl_test_targets = wsl or self.normal_test_targets
         self._note_test_selection()
+
+    def _resume_or_carry(
+        self, step: str, records: Mapping[str, Any], unusable: str
+    ) -> tuple[str, ...]:
+        """What ``step`` resumes with (_resume), else ``()`` and what it carries (_carry).
+
+        A step that does not resume -- the record has no entry for it, or one this cut skips
+        or drops -- runs its normal selection, and its last run may have ended without a
+        verdict, so its progress record may hold what that run finished (NF-2026-01131). An
+        entry this cut cannot use never masks a newer record (NF-2026-01148): the step's
+        lane note names the resume note, then the carry note, each only when there is one.
+        """
+
+        targets, note = self._resume(step, records, unusable)
+        if not targets:
+            note = ";".join(part for part in (note, self._carry(step)) if part)
+        self.lane_notes[step] = note
+        return targets
 
     def _note_test_selection(self) -> None:
         """test_selection as the suites run now, again once a resumed run proves its entry
@@ -2578,8 +2592,8 @@ class ReleaseCut:
     def _carry(self, step: str) -> str:
         """Carry what ``step``'s progress record holds as passed into its run; the note.
 
-        Asked for a step without a resume record entry, whose last run may have ended
-        without a verdict, and only when its normal selection is the whole suite
+        Asked for a step that does not resume (_resume_or_carry), whose last run may have
+        ended without a verdict, and only when its normal selection is the whole suite
         (_streams): else, without a record, or with one holding no node as passed, ``""``.
         A record that cannot be read whole, names no commit or whose inputs digest is not
         this cut's (_progress_inputs) carries nothing, ``STEP_progress_skipped:WHY``, and
@@ -2719,7 +2733,8 @@ class ReleaseCut:
         Returns ``(tests, "")``, ``(tests, "impact_map_unmapped_referenced:PATH:COUNT")``
         when such paths widened the selection by COUNT test files, or ``((), reason)`` when
         the map is missing, a changed path no test names or the scan cannot decide, the map
-        records stale another changed path, or it records an unchanged non-test path stale.
+        records stale another changed path, or it records an unchanged non-test path stale
+        that the selector does not ignore (``is_ignored``: ``.scratch/`` is, NF-2026-01148).
         Every ``_impact_targets`` base works alike: a release tag, or the commit a resume
         record names (``_resume``). The selection always adds every
         ``accept_neighbour_tests.INVARIANT_TESTS`` file (the module size ratchet among
@@ -2784,9 +2799,11 @@ class ReleaseCut:
         if stale:
             return (), f"impact_map_stale:{stale[0]}"
         for path in sorted(set(digests) - set(changed)):
-            if not impact.is_test_module(path) and neighbours._map_state(
-                self.root, digests, path
-            ):
+            # Untracked scratch is no dependency: a map recorded before NF-2026-01148 holds
+            # the suite's tmp_path reads under .scratch/, which every cut's basetemp rewrites.
+            if impact.is_test_module(path) or impact.is_ignored(path):
+                continue
+            if neighbours._map_state(self.root, digests, path):
                 return (), f"impact_map_stale_dependency:{path}"
         entries: dict[str, tuple[str, ...]] = dict(result.selected)
         for test, reasons in referencing.items():

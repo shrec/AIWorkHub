@@ -37,8 +37,11 @@ whose *body* contains it, and the tests are selected by these rules:
   missing/unreadable/foreign map, sets ``full_suite_required`` with its reason instead
   of selecting anything. An unknown never selects less.
 
-Comment-only and blank-line changes select nothing. This module owns the map's
-vocabulary (location, schema, digest, module resolution); the recorder imports it.
+Comment-only and blank-line changes select nothing. A path under ``.aiworkhub/``, ``.git/``
+or the untracked ``.scratch/`` (a release cut's pytest basetemp), or in a ``__pycache__``,
+is neither a change nor a dependency (``is_ignored``): a digest an older map recorded
+there never makes a test stale (NF-2026-01148). This module owns the map's vocabulary
+(location, schema, digest, module resolution, ignored paths); the recorder imports it.
 """
 
 from __future__ import annotations
@@ -77,7 +80,11 @@ GLOBAL_INVALIDATORS = frozenset(
         "test_impact_select.py",
     }
 )
-_IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git"})
+# Untracked scratch (/.scratch/ in .gitignore). A release cut hands pytest its --basetemp
+# under .scratch/release/VERSION, so what a test writes to tmp_path lands here: it is never
+# a change nor a dependency, and the recorder records nothing under it (NF-2026-01148).
+SCRATCH_DIRECTORY = ".scratch"
+_IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git", SCRATCH_DIRECTORY})
 # pytest's default python_files (test_*.py, *_test.py) under the tests/ testpath.
 _TEST_MODULE = re.compile(r"tests/(?:[^/]+/)*(?:test_[^/]*|[^/]*_test)\.py")
 _DIFF_HEADER = re.compile(r"diff --git a/(.+) b/(.+)")
@@ -396,7 +403,9 @@ def _git_names(root: Path, args: Sequence[str]) -> list[str]:
     return [name for name in raw.split("\0") if name]
 
 
-def _ignored(path: str) -> bool:
+def is_ignored(path: str) -> bool:
+    """True for a repository path that is never a change nor a dependency: one under
+    ``.aiworkhub/``, ``.git/`` or ``.scratch/`` (SCRATCH_DIRECTORY), or in a ``__pycache__``."""
     parts = path.split("/")
     return parts[0] in _IGNORED_TOP_LEVEL or "__pycache__" in parts
 
@@ -414,7 +423,7 @@ def collect_changes(
     if head is None:
         untracked = ["ls-files", "-z", "--others", "--exclude-standard", "--", *paths]
         changes += [ChangedFile(name, "added") for name in _git_names(root, untracked)]
-    return [change for change in changes if not _ignored(change.path)]
+    return [change for change in changes if not is_ignored(change.path)]
 
 
 def read_blobs(root: Path, rev: str, paths: Sequence[str]) -> dict[str, bytes | None]:
@@ -614,12 +623,12 @@ class _Selector:
     def _new_python_sources(self) -> dict[str, bytes]:
         if self.head is not None:
             names = _git_names(self.root, ["ls-tree", "-r", "-z", "--name-only", self.head])
-            wanted = [name for name in names if name.endswith(".py") and not _ignored(name)]
+            wanted = [name for name in names if name.endswith(".py") and not is_ignored(name)]
             return {k: v for k, v in read_blobs(self.root, self.head, wanted).items() if v is not None}
         listing = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
         sources: dict[str, bytes] = {}
         for name in _git_names(self.root, listing):
-            if name.endswith(".py") and not _ignored(name) and (self.root / name).is_file():
+            if name.endswith(".py") and not is_ignored(name) and (self.root / name).is_file():
                 sources[name] = (self.root / name).read_bytes()
         return sources
 
@@ -628,14 +637,18 @@ class _Selector:
         self.new_sources = new_sources
         graph = ImportGraph(new_sources, (c.path for c in changes if c.status == "deleted"))
         changed_python = {change.path for change in changes if change.path.endswith(".py")}
-        wanted = sorted(set(self.digests) | {c.path for c in changes if c.status != "added"})
+        # Only repository files are dependencies: a map recorded before NF-2026-01148 holds
+        # tmp_path reads under .scratch/, pytest's in-repo basetemp, which no base has a blob
+        # of, so each would be stale for ever and select its tests in every selection.
+        recorded = {path: digest for path, digest in self.digests.items() if not is_ignored(path)}
+        wanted = sorted(set(recorded) | {c.path for c in changes if c.status != "added"})
         base_blobs = read_blobs(self.root, self.base, wanted)
         for change in changes:
             self._apply_change(change, base_blobs, new_sources, graph)
         self._apply_children(graph, changed_python, set(changed_paths))
         self._apply_dynamic(graph, set(changed_paths))
         self._apply_unmapped(new_sources, {c.path for c in changes if c.status == "added"})
-        stale = {p for p, digest in self.digests.items() if content_digest(base_blobs.get(p)) != digest}
+        stale = {p for p, digest in recorded.items() if content_digest(base_blobs.get(p)) != digest}
         for nodeid, test in self.tests.items():
             references = {test.file} | test.code_files | test.reads | test.children
             for path in sorted(references & stale):

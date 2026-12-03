@@ -671,6 +671,90 @@ def test_a_record_that_does_not_match_or_cannot_be_read_runs_the_full_suite(
     assert _collected(root) == _suite(cut)
 
 
+# -- NF-2026-01148: what the cut cannot resume from never masks what it can carry ------------
+
+
+def _unusable_resume_record(cut: ModuleType, root: Path, entry: dict[str, Any] | None) -> None:
+    """A resume record whose host_tests ``entry`` this cut skips, or one it cannot read."""
+
+    steps = {"host_tests": entry}
+    text = "{" if entry is None else json.dumps({"schema_id": cut.RESUME_SCHEMA_ID, "steps": steps})
+    _write(root / SCRATCH / cut.RESUME_RECORD, text)
+
+
+@pytest.mark.parametrize(
+    ("entry", "notes"),
+    [
+        (
+            {"inputs": {"since": SINCE, "failed": []}, "inputs_digest": "0" * 64},
+            "host_tests_resume_skipped:inputs_digest_mismatch",
+        ),
+        (
+            {"inputs": {"since": None, "failed": []}, "inputs_digest": ""},
+            "host_tests_resume_skipped:no_commit_recorded",
+        ),
+        (None, "host_tests_resume_skipped:record_unreadable:invalid_json"),
+    ],
+    ids=["digest_mismatch", "no_commit", "unreadable_record"],
+)
+def test_a_resume_entry_the_cut_skips_still_carries_what_the_progress_record_holds(
+    cut: ModuleType, tmp_path: Path, entry: dict[str, Any] | None, notes: str
+) -> None:
+    """A skipped entry used to fill the host suite's note, so _carry was never asked and the
+    whole suite ran again although a later killed run had recorded what it finished."""
+
+    root = _repo(cut, tmp_path / "repo")
+    _killed_host_cut(cut, root)
+    _unusable_resume_record(cut, root, entry)
+    runner = FakeRunner(cut, root)
+    selector = Selector({IMPACT_BASE: _selection(cut, full=FULL_REASON), SINCE: _selection(cut)})
+
+    code, summary = _run_cut(cut, root, runner=runner, selector=selector)
+
+    assert code == 0, summary["reason"]
+    (argv,) = runner.argv_of("pytest")
+    assert _after_basetemp(argv) == ["tests"]
+    assert f"{progress.OPTION}={root / HOST_RECORD}" in argv
+    assert cut.TEST_IMPACT_RECORDER_PLUGIN not in argv
+    # The skipped entry is never asked what changed since its commit; the record is.
+    assert selector.calls == [(root, IMPACT_BASE), (root, SINCE)]
+    # The reason names both, the skipped entry first; an unreadable record skips WSL's too.
+    wsl = ";wsl_tests_resume_skipped:record_unreadable:invalid_json" if entry is None else ""
+    assert summary["test_selection"] == {
+        "lane": "resume",
+        "base_tag": IMPACT_BASE,
+        "selected_count": None,
+        "fallback_reason": (
+            f"{NORMAL};{notes};host_tests_progress_resumed:since:{SINCE[:12]}:passed:2{wsl}"
+        ),
+    }
+    record, why = progress.read_record(root / HOST_RECORD)
+    assert why == "" and record is not None and record.carried == PASSED
+
+
+def test_an_old_map_holding_basetemp_reads_still_narrows_the_cut(
+    cut: ModuleType, tmp_path: Path
+) -> None:
+    """The 0.13.26 map held what its suite read back from its basetemp under .scratch/, which
+    every cut rewrites, so each cut ran the whole suite for
+    impact_map_stale_dependency:.scratch/...: an ignored path is no dependency."""
+
+    root = _repo(cut, tmp_path / "repo")
+    _, impact = cut._impact_modules()
+    path = impact.map_directory(root) / impact.MAP_FILE_NAME
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["digests"][f"{SCRATCH}/b/popen-gw0/nf011630/report.xml"] = impact.content_digest(b"x")
+    _write(path, json.dumps(payload))
+    runner = FakeRunner(cut, root)
+    selector = Selector({IMPACT_BASE: _selection(cut)})
+
+    code, summary = _run_cut(cut, root, runner=runner, selector=selector)
+
+    assert code == 0, summary["reason"]
+    assert summary["test_selection"]["lane"] == cut.LANE_IMPACT_MAP
+    assert summary["test_selection"]["fallback_reason"] is None
+
+
 def test_a_wsl_suite_killed_mid_run_resumes_from_its_record_beside_the_host_entry(
     cut: ModuleType, tmp_path: Path
 ) -> None:

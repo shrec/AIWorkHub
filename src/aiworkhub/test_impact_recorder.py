@@ -39,6 +39,13 @@ session that ran the whole configured suite: a deselected, path-narrowed, stoppe
 interrupted or collection-erroring session leaves the previous map untouched and the
 terminal summary says why. Everything is written under
 ``.aiworkhub/runtime/test_impact/`` of the pytest rootdir and nowhere else.
+
+Nothing under ``.git``, ``.aiworkhub``, ``.venv``, the untracked ``.scratch`` and the like
+is recorded, wherever they sit in the path, nor anything under the
+session's ``--basetemp`` when it lies in the repository: a test's ``tmp_path`` output has
+no blob at any base, so as a recorded read, code file or child script it would select its
+test in every selection (NF-2026-01148). A release cut's basetemp is
+``.scratch/release/VERSION/b``; each xdist worker's is its ``popen-gwN`` directory there.
 """
 
 from __future__ import annotations
@@ -67,9 +74,10 @@ _PLUGIN_NAME = "aiworkhub_test_impact_recorder"
 # sys.monitoring reserves ids 0 (debugger), 1 (coverage), 2 (profiler) and
 # 5 (optimizer) by convention; 3 and 4 are unassigned, so they are tried first.
 _TOOL_IDS = (3, 4, 2, 5)
+# Never recorded; SCRATCH_DIRECTORY holds a release cut's pytest basetemp (NF-2026-01148).
 _NOT_RECORDED_PARTS = frozenset(
     {".git", ".aiworkhub", "__pycache__", "site-packages", ".venv", "venv", ".tox", "node_modules"}
-)
+) | {_select.SCRATCH_DIRECTORY}
 # Opening these is importing, not reading data.
 _CODE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".pth"})
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_TRUNC
@@ -146,21 +154,33 @@ def function_qualname(qualname: str) -> str:
     return ".".join(parts)
 
 
-def _under(roots: Iterable[str], absolute: str) -> str | None:
+def _within(directory: str, folded: str) -> bool:
+    """Whether the normcased absolute path ``folded`` lies strictly under ``directory``."""
+    return folded.startswith(os.path.normcase(directory) + os.sep)
+
+
+def _under(roots: Iterable[str], absolute: str, skipped: Iterable[str] = ()) -> str | None:
     folded = os.path.normcase(absolute)
+    if any(_within(place, folded) for place in skipped):
+        return None
     for root in roots:
-        if folded.startswith(os.path.normcase(root) + os.sep):
+        if _within(root, folded):
             parts = absolute[len(root) + 1 :].split(os.sep)
             return None if not _NOT_RECORDED_PARTS.isdisjoint(parts) else "/".join(parts)
     return None
 
 
-def repo_relative(roots: Iterable[str], path: str) -> str | None:
-    """``path`` relative to the repository with "/" separators, or None outside it."""
-    roots = tuple(roots)
+def repo_relative(roots: Iterable[str], path: str, *, skipped: Iterable[str] = ()) -> str | None:
+    """``path`` relative to the repository with "/" separators, or None outside it.
+
+    A path under a ``skipped`` directory -- the session's basetemp, normcased
+    (:meth:`ImpactRecorder.skip_basetemp`) -- is none either, unless it is a link whose
+    real path is a repository path.
+    """
+    roots, skipped = tuple(roots), tuple(skipped)
     absolute = os.path.abspath(path)
-    found = _under(roots, absolute)
-    return found if found is not None else _under(roots, os.path.realpath(absolute))
+    found = _under(roots, absolute, skipped)
+    return found if found is not None else _under(roots, os.path.realpath(absolute), skipped)
 
 
 def _writes(mode: object, flags: object) -> bool:
@@ -439,6 +459,9 @@ class ImpactRecorder:
         self._roots = tuple(dict.fromkeys((os.path.abspath(root), os.path.realpath(root))))
         own = (repo_relative(self._roots, path) for path in (__file__, _select.__file__))
         self._own = frozenset(path for path in own if path is not None)
+        # Normcased directories under the repository whose files are no repository paths:
+        # the session's basetemp, once pytest_configure named it (skip_basetemp).
+        self._skipped: tuple[str, ...] = ()
         # co_filename -> repository path or None: one entry per distinct code file this
         # process executes, so it is bounded by the files the process loaded.
         self._code_paths: dict[str, str | None] = {}
@@ -486,6 +509,30 @@ class ImpactRecorder:
         monitoring.free_tool_id(self._tool_id)
         self._tool_id = None
 
+    def skip_basetemp(self, config: pytest.Config) -> None:
+        """Record nothing under the session's ``--basetemp`` when it lies in the repository.
+
+        What a test writes to ``tmp_path`` is untracked, so a read, code file or child script
+        there has no blob at any base and would select the test for ever (NF-2026-01148).
+        pytest makes ``--basetemp`` absolute against the working directory, as this does,
+        and xdist hands each worker its ``popen-gwN`` directory under the controller's.
+        Without the option the basetemp lies under the system temp directory, and
+        ``getbasetemp()`` would create it now, so it is not asked. Only a basetemp strictly
+        under a root is skipped: pytest refuses the working directory and its ancestors.
+        """
+        given = getattr(config.option, "basetemp", None)
+        if not given or not isinstance(given, (str, os.PathLike)):
+            return
+        place = os.path.abspath(os.fsdecode(given))
+        forms = dict.fromkeys(os.path.normcase(form) for form in (place, os.path.realpath(place)))
+        self._skipped = tuple(
+            form for form in forms if any(_within(root, form) for root in self._roots)
+        )
+        self._code_paths.clear()  # resolved before the basetemp was known
+
+    def _relative(self, path: str) -> str | None:
+        return repo_relative(self._roots, path, skipped=self._skipped)
+
     def _code_path(self, filename: str) -> str | None:
         known = self._code_paths.get(filename, _UNSEEN)
         if known is not _UNSEEN:
@@ -493,7 +540,7 @@ class ImpactRecorder:
         found = None
         if filename and not filename.startswith("<"):
             try:
-                found = repo_relative(self._roots, filename)
+                found = self._relative(filename)
             except ValueError:
                 found = None
             if found in self._own:
@@ -582,7 +629,7 @@ class ImpactRecorder:
         text = os.fsdecode(path)
         if os.path.splitext(text)[1].lower() in _CODE_SUFFIXES:
             return
-        found = repo_relative(self._roots, text)
+        found = self._relative(text)
         if found is None or not os.path.isfile(text):
             return
         module = self._importing_module()
@@ -636,7 +683,7 @@ class ImpactRecorder:
                     return set()
                 index += 1
                 continue
-            script = repo_relative(self._roots, os.path.join(cwd, word))
+            script = self._relative(os.path.join(cwd, word))
             return {script} if script is not None and script.endswith(".py") else {_select.WHOLE_REPOSITORY}
         return {_select.WHOLE_REPOSITORY}  # no script and no -c/-m: the program comes from stdin
 
@@ -818,7 +865,9 @@ def pytest_configure(config: pytest.Config) -> None:
     worker_id = str(workerinput["workerid"]) if workerinput else None
     if worker_id is None:
         clear_shards(config.rootpath)
-    _started_recorder(config).worker_id = worker_id
+    recorder = _started_recorder(config)
+    recorder.worker_id = worker_id
+    recorder.skip_basetemp(config)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
