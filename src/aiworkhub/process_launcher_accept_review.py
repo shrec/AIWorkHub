@@ -1503,6 +1503,60 @@ def failed_validation_rows(terminal_review: Mapping[str, Any]) -> frozenset[int]
     )
 
 
+def quality_gate_only_failure(terminal_review: Any) -> bool:
+    """NF-2026-01160: a validation_failed candidate whose ONLY red is the gate.
+
+    True exactly when the sealed evidence names at least one declared
+    validation row, EVERY row measurably passed (``returncode`` the integer 0
+    and not timed out -- an unrun ``None`` row is not a pass), and the sealed
+    completion quality gate measurably failed (``passed is False``). Such a
+    candidate has no ``validation:<index>`` row a correction could name, so a
+    manager-measured correction (``manager_measured`` or ``manager:`` evidence)
+    is what repairs it. Absent or unreadable evidence is never this case.
+    """
+    if not isinstance(terminal_review, Mapping) or (
+        str(terminal_review.get("substatus") or "") != "validation_failed"
+    ):
+        return False
+    evidence = terminal_review.get("evidence")
+    if not isinstance(evidence, Mapping):
+        return False
+    rows = evidence.get("validation")
+    gate = evidence.get("quality_gate")
+    return (
+        isinstance(rows, (list, tuple))
+        and bool(rows)
+        and all(
+            isinstance(row, Mapping)
+            and not row.get("timed_out")
+            and type(row.get("returncode")) is int
+            and row.get("returncode") == 0
+            for row in rows
+        )
+        and isinstance(gate, Mapping)
+        and gate.get("passed") is False
+    )
+
+
+def validation_failed_correction_admitted(
+    terminal_substatus: Any, manager_correction: Mapping[str, Any] | None
+) -> bool:
+    """THE predicate that lets a VALIDATED correction admit validation_failed.
+
+    NF-2026-01160: one definition for ``accept_preview`` and ``accept_review``
+    (both reach it through :func:`fold_accept_blockers`). Only the validated
+    record's ``correction_origin`` decides, and ``validate_manager_correction``
+    sets that origin both for a named failed ``validation:<index>`` row and for
+    a manager-measured correction of a :func:`quality_gate_only_failure`
+    candidate -- the same origin ``task_engine``'s accept guard requires.
+    """
+    return (
+        str(terminal_substatus) == "validation_failed"
+        and isinstance(manager_correction, Mapping)
+        and manager_correction.get("correction_origin") == "validation_failed"
+    )
+
+
 def validation_failed_source_evidence(
     events: Sequence[Mapping[str, Any]], evidence: Mapping[str, Any]
 ) -> tuple[Any, Any]:
@@ -1887,13 +1941,22 @@ def validate_manager_correction(
     if measured_sha256:
         # NF-2026-02304: the manager's own measured failure, bound by digest.
         record["manager_measured_sha256"] = measured_sha256
-    if from_validation_failed and named_rows:
+    # NF-2026-01160: the origin is decided ONCE. A validation_failed candidate
+    # whose only red is the quality gate has no ``validation:<index>`` row to
+    # name, so a manager-measured correction (``manager_measured`` or
+    # ``manager:`` evidence) of it carries the validation_failed origin too --
+    # the origin both the accept fold and the task_engine guard admit. A
+    # candidate with a failed declared row still needs that row named.
+    if (from_validation_failed and named_rows) or (
+        (measured_sha256 or manager_evidence)
+        and quality_gate_only_failure(terminal_review)
+    ):
         record["correction_origin"] = "validation_failed"
     if manager_evidence:
         record["manager_evidence"] = sorted(
             manager_evidence, key=lambda entry: (entry["path"], entry["sha256"])
         )
-        if not named_rows:
+        if "correction_origin" not in record:
             record["correction_origin"] = MANAGER_GATE_EVIDENCE_ORIGIN
     if amended:
         # NF-2026-02241: the widened scope travels with the validated record
@@ -2727,11 +2790,10 @@ def fold_accept_blockers(
     source = selection["source"]
     blockers: list[dict[str, Any]] = []
     # NF-2026-01845: only a VALIDATED correction whose origin is the
-    # validation_failed substatus itself admits that substatus.
+    # validation_failed substatus itself admits that substatus. NF-2026-01160:
+    # through the ONE predicate accept_preview and accept_review both fold.
     if str(terminal_substatus) != "review_ready" and not (
-        str(terminal_substatus) == "validation_failed"
-        and manager_correction is not None
-        and manager_correction.get("correction_origin") == "validation_failed"
+        validation_failed_correction_admitted(terminal_substatus, manager_correction)
     ):
         blockers.append(
             _blocker("terminal_substatus_not_review_ready", str(terminal_substatus))
@@ -4295,6 +4357,10 @@ def accept_review(
         terminal_review = card.get("terminal_review") or {}
         # NF-2026-01845: a validation_failed candidate is admitted ONLY with a
         # manager correction; without one the refusal below is unchanged.
+        # NF-2026-01160: this is only the cheap "a correction was offered"
+        # pre-check on the RAW payload. The decision is
+        # ``validation_failed_correction_admitted`` on the VALIDATED record,
+        # inside the fold accept_preview returns too (``accept_fold`` below).
         if str(terminal_review.get("substatus") or "") != "review_ready" and not (
             str(terminal_review.get("substatus") or "") == "validation_failed"
             and manager_correction is not None
