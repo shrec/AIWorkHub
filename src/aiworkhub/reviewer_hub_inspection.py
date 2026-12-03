@@ -42,12 +42,17 @@ from typing import Any
 REVIEWER_REQUEST_ID_KEY = "reviewer_request_id"
 
 
+#: ``verify_audit_ledger`` reasons under which nothing can be re-measured: the
+#: overlay rule answers "not measured" and :func:`_measure` consults a seal.
+UNVERIFIABLE_LEDGER_REASONS = frozenset({"audit_key_unreadable", "audit_ledger_unreadable"})
+
+
 def overlay_unreachable_from_verification(verification: Mapping[str, Any]) -> bool:
     """The measured rule, over one ``verify_audit_ledger`` result."""
 
     if not isinstance(verification, Mapping):
         return False
-    if verification.get("reason") in {"audit_key_unreadable", "audit_ledger_unreadable"}:
+    if verification.get("reason") in UNVERIFIABLE_LEDGER_REASONS:
         return False
     try:
         unavailable = int(verification.get("candidate_overlay_unavailable_calls") or 0)
@@ -385,7 +390,10 @@ def overlay_unreachable(events: Any, request_id: str = "") -> bool:
     NF-2026-01086: once the reviewer's metadata is gone (archived after its own
     auto-accept), the verdict sealed by :func:`record_inspection_seal` while the
     metadata still existed stands, bound to this request and its submission.
-    Without that seal, or with metadata present, the measurement above runs.
+    NF-2026-01158: the same holds while the metadata lingers but its audit key
+    or ledger is already unreadable, or its sealed changed paths are.  Without
+    that seal, or with a verifiable ledger and readable changed paths, the
+    measurement above runs.
     """
 
     try:
@@ -406,10 +414,18 @@ def _measure(events: list[Any], request_id: str, *, consult_seal: bool) -> tuple
     """``(blind, candidate_reads_measured)`` for one reviewer request.
 
     The measured rules of :func:`overlay_unreachable`, unchanged.  With
-    ``consult_seal`` a reviewer whose metadata is unreadable takes its sealed
-    verdict when one is bound to this request and receipt; otherwise (and always
-    with ``consult_seal`` False, as when sealing) the rules run on what is
-    readable, and no metadata means no measured reads.
+    ``consult_seal`` a reviewer whose re-measurement can no longer verify
+    anything takes its sealed verdict when one is bound to this request and
+    receipt; otherwise (and always with ``consult_seal`` False, as when sealing)
+    the rules run on what is readable, and no metadata means no measured reads.
+
+    "Can no longer verify anything" (NF-2026-01086, NF-2026-01158): the
+    metadata is unreadable, the live ledger verification reports
+    :data:`UNVERIFIABLE_LEDGER_REASONS` (the finished reviewer's audit key is
+    deleted while its metadata lingers), or the sealed changed paths are no
+    longer readable.  A verifiable NF-2026-02308 overlay-unreachable result is
+    returned before any seal is consulted.  Without a matching seal the
+    fail-closed measurement below runs unchanged.
     """
 
     try:
@@ -422,10 +438,6 @@ def _measure(events: list[Any], request_id: str, *, consult_seal: bool) -> tuple
         metadata = _read_metadata(events)
     except Exception:  # noqa: BLE001 -- unreadable metadata is not measured
         metadata = None
-    if metadata is None and consult_seal and receipt is not None:
-        sealed = _sealed_verdict(events, request_id, receipt)
-        if sealed is not None:
-            return sealed
     try:
         verification = (
             _verification(metadata, request_id) if metadata is not None else None
@@ -437,9 +449,23 @@ def _measure(events: list[Any], request_id: str, *, consult_seal: bool) -> tuple
     if receipt is None:
         return False, False
     try:
+        changed_path_hashes = _candidate_changed_path_hashes(metadata, receipt)
+    except Exception:  # noqa: BLE001 -- unreadable hashes are no evidence
+        changed_path_hashes = {}
+    if consult_seal and (
+        metadata is None
+        or not changed_path_hashes
+        or (
+            isinstance(verification, Mapping)
+            and verification.get("reason") in UNVERIFIABLE_LEDGER_REASONS
+        )
+    ):
+        sealed = _sealed_verdict(events, request_id, receipt)
+        if sealed is not None:
+            return sealed
+    try:
         from . import quality_evidence
 
-        changed_path_hashes = _candidate_changed_path_hashes(metadata, receipt)
         try:
             reads = _changed_path_reads_measured(
                 metadata, request_id, verification, changed_path_hashes.keys()
@@ -531,9 +557,10 @@ def record_inspection_seal(
     Called by the review chain while the reviewer's metadata and audit ledger
     still exist, just before the reviewer is accepted (and so archived).  If the
     write fails or is fenced, no seal exists and the archived reviewer stays
-    blind, exactly as before.  Live reviewers are never sealed away from their
-    own metadata: :func:`overlay_unreachable` consults a seal only when the
-    metadata is unreadable.
+    blind, exactly as before.  :func:`overlay_unreachable` consults a seal only
+    when the live re-measurement can no longer verify anything: the metadata is
+    unreadable, the audit key or ledger is unreadable, or no sealed changed
+    paths are readable (NF-2026-01158).
 
     NF-2026-01117: ``receipt`` is the reviewer card's verified
     ``quality_review_receipt``.  Before the accept no process event carries it,

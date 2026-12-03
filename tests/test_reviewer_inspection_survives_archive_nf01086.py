@@ -81,13 +81,21 @@ def test_seal_for_another_submission_stays_blind(tmp_path: Path) -> None:
     assert rhi.overlay_unreachable(events, REQUEST_ID) is True
 
 
-def test_live_reviewer_with_readable_metadata_ignores_seal(tmp_path: Path) -> None:
-    # Metadata still readable: the seal is never consulted, so the live
-    # measurement runs and, with no candidate read, the clean report is blind.
+def test_live_reviewer_with_verifiable_ledger_ignores_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Metadata readable, ledger verifiable and sealed changed paths readable:
+    # the seal is never consulted, so the live measurement runs and, with no
+    # candidate read, the clean report is blind.  (NF-2026-01158: an
+    # unverifiable ledger or unreadable changed paths consult the seal.)
     metadata_path = tmp_path / "R-1.request.json"
     metadata_path.write_text(
         json.dumps({"task_id": "T-1", "runner": "codex", "topic": "code"}),
         encoding="utf-8",
+    )
+    monkeypatch.setattr(rhi, "_verification", lambda metadata, rid: {"ok": True, "reason": ""})
+    monkeypatch.setattr(
+        rhi, "_candidate_changed_path_hashes", lambda metadata, receipt: {"src/x.py": "0" * 64}
     )
     events = _clean_events(metadata_path) + [_seal_event(blind=False, reads=True)]
 
