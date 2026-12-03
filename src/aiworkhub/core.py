@@ -48,6 +48,7 @@ from . import dependency_autolaunch
 from . import learning_commit
 from . import terminal_failure_classification
 from . import tree_baseline_projection
+from .manager_operator_recipes import OPERATOR_RECIPES_CONTRACT
 from .learning_commit import FailureCategory, classify_failure_category
 from .route_identity import MANAGER_PROVIDERS
 
@@ -3251,6 +3252,7 @@ def _manager_contract() -> dict[str, Any]:
                 "Retry an identical create payload with the same task_id; never create a replacement ID to guess around a lost response.",
                 "On repository switch or runtime reload, call bootstrap/current-state again before acting.",
             ],
+            "operator_recipes": OPERATOR_RECIPES_CONTRACT,
         },
         "workflow": [
             "aiworkhub_manager_source_graph_query / session_current_state / ai_memory_search / kb_*",

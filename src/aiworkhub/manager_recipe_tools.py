@@ -52,6 +52,7 @@ from . import recipe_runner
 from . import task_templates
 from . import tool_recipes as tr
 from . import tool_recipes_store as store
+from .manager_operator_recipes import HAND_COMMAND_RECIPES, OPERATOR_RECIPE_IDS
 
 # Bound every read surface so a caller can never receive an unbounded result.
 DEFAULT_LIST_LIMIT = 100
@@ -495,7 +496,10 @@ def list_registered(*, limit: int = DEFAULT_LIST_LIMIT, offset: int = 0) -> dict
         "registry_count": len(recipes),
         "limit": bounded,
         "offset": max(0, int(offset)),
-        "recipes": [_summary(recipe) for recipe in recipes],
+        "recipes": [
+            {**_summary(recipe), "consumer": recipe_consumer(recipe.id)}
+            for recipe in recipes
+        ],
         "manager": manager,
         "surface": "manager_mcp",
     }
@@ -553,6 +557,7 @@ def usage(
         rows.append(
             {
                 "recipe_id": recipe.id,
+                "consumer": recipe_consumer(recipe.id),
                 "version": recipe.version,
                 "task_kind": recipe.task_kind.value,
                 "risk_class": recipe.risk_class.value,
@@ -583,6 +588,16 @@ def usage(
     ]
 
     used = sum(1 for row in rows if row["used"])
+    unused_manager = sum(
+        1
+        for row in rows
+        if not row["used"] and row["consumer"] == RECIPE_CONSUMER_MANAGER
+    )
+    unused_hub_internal = sum(
+        1
+        for row in rows
+        if not row["used"] and row["consumer"] == RECIPE_CONSUMER_HUB_INTERNAL
+    )
     rows.sort(key=lambda row: (-row["runs"], row["recipe_id"], row["version"]))
     return {
         "ok": True,
@@ -590,6 +605,8 @@ def usage(
         "registered_count": len(recipes),
         "used_count": used,
         "unused_count": len(recipes) - used,
+        "unused_manager_count": unused_manager,
+        "unused_hub_internal_count": unused_hub_internal,
         "run_count": int(totals["runs"]),
         "distinct_actor_count": int(totals["distinct_actors"]),
         "attributed_run_count": int(totals["attributed_runs"]),
@@ -1602,6 +1619,42 @@ OPERATOR_SCRIPT_PATHS: tuple[tuple[str, str], ...] = tuple(
     and token.text.startswith(OPERATOR_MODULE_PREFIX)
 )
 
+# ---------------------------------------------------------------------------
+# Who consumes a recipe (NF-2026-01153).
+#
+# The catalogue mixes two audiences. ``aiworkhub.operator.*`` recipes are the
+# manager's own tools; ``finalization`` / ``validation`` / ``workspace`` recipes
+# DESCRIBE invocations the hub performs internally and no manager ever runs
+# through ``aiworkhub_manager_recipe_run``. Reporting both as one "unused"
+# population made 15 hub-internal manifests read as dead code. ``consumer``
+# names the audience so ``unused_manager_count`` is the actionable number.
+# ---------------------------------------------------------------------------
+OPERATOR_RECIPE_ID_PREFIX = "aiworkhub.operator."
+HUB_INTERNAL_RECIPE_ID_PREFIXES: tuple[str, ...] = (
+    "aiworkhub.finalization.",
+    "aiworkhub.validation.",
+    "aiworkhub.workspace.",
+)
+RECIPE_CONSUMER_MANAGER = "manager"
+RECIPE_CONSUMER_HUB_INTERNAL = "hub_internal"
+RECIPE_CONSUMER_PROJECT = "project"
+
+
+def recipe_consumer(recipe_id: str) -> str:
+    """The audience of one recipe id: manager, hub_internal or project."""
+    text = str(recipe_id or "")
+    if text.startswith(OPERATOR_RECIPE_ID_PREFIX):
+        return RECIPE_CONSUMER_MANAGER
+    if text.startswith(HUB_INTERNAL_RECIPE_ID_PREFIXES):
+        return RECIPE_CONSUMER_HUB_INTERNAL
+    return RECIPE_CONSUMER_PROJECT
+
+
+# ``OPERATOR_RECIPE_IDS`` / ``HAND_COMMAND_RECIPES`` are re-exported from the
+# leaf module ``manager_operator_recipes`` (imported above): ``core`` reads them
+# at import time and this module imports ``core``. Drift against the catalogue
+# is asserted by tests/test_manager_recipe_contract_nf01153.py.
+
 
 # ---------------------------------------------------------------------------
 # Per-project seeding.
@@ -1877,8 +1930,14 @@ __all__ = [
     "CONDITIONAL_REQUIREMENTS",
     "DEFAULT_LIST_LIMIT",
     "MAX_LIST_LIMIT",
+    "HAND_COMMAND_RECIPES",
     "OPERATOR_MODULE_PREFIX",
+    "OPERATOR_RECIPE_IDS",
     "OPERATOR_SCRIPT_PATHS",
+    "RECIPE_CONSUMER_HUB_INTERNAL",
+    "RECIPE_CONSUMER_MANAGER",
+    "RECIPE_CONSUMER_PROJECT",
+    "recipe_consumer",
     "UNIVERSAL_RECIPES",
     "RecipeRequirement",
     "list_registered",
