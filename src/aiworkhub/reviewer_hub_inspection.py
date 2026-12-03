@@ -569,11 +569,10 @@ def record_inspection_seal(
     """
 
     append = getattr(manager, "_append_event", None)
-    read = getattr(manager, "_request_events", None)
-    if not callable(append) or not callable(read):
+    if not callable(append):
         return False
     try:
-        seal = inspection_seal(read(request_id), request_id, receipt)
+        seal = _request_inspection_seal(manager, request_id, receipt)
         if seal is None:
             return False
         append(
@@ -587,6 +586,43 @@ def record_inspection_seal(
         return True
     except Exception:  # noqa: BLE001 -- no seal means blind, as before
         return False
+
+
+def _request_inspection_seal(
+    manager: Any, request_id: str, receipt: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """:func:`inspection_seal` over the manager's own events for ``request_id``.
+
+    The ONE read path shared by :func:`record_inspection_seal` and
+    :func:`request_inspection_blind`. ``None`` when the manager exposes no
+    event reader or no submission can be bound; exceptions propagate to the
+    caller, which owns the "unknown" answer.
+    """
+
+    read = getattr(manager, "_request_events", None)
+    if not callable(read):
+        return None
+    return inspection_seal(read(request_id), request_id, receipt)
+
+
+def request_inspection_blind(
+    manager: Any, request_id: str, receipt: Mapping[str, Any] | None = None
+) -> bool:
+    """NF-2026-01096: the hub measured this reviewer request as blind, before its accept.
+
+    The verdict :func:`record_inspection_seal` would seal -- the same events,
+    the same verified card ``receipt``, the same :func:`_measure` rules -- read
+    at the review chain's retirement decision, so a reviewer the ledger proves
+    never read the candidate is retired there instead of only being refused
+    later by the accept fold. Nothing the report says can set this. Unknown
+    (no event reader, no bindable submission, any failure) is never blind.
+    """
+
+    try:
+        seal = _request_inspection_seal(manager, request_id, receipt)
+    except Exception:  # noqa: BLE001 -- unknown is never blind
+        return False
+    return bool(seal is not None and seal.get("blind") is True)
 
 
 def stamp_report(

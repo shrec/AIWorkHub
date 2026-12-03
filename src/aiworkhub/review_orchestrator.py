@@ -1036,6 +1036,26 @@ def reviewer_route_could_not_inspect(failure_reason: Any) -> bool:
     return quality_evidence.STATUS_REVIEWER_COULD_NOT_INSPECT in tokens
 
 
+# NF-2026-01096: the same retirement when the HUB measured the reviewer blind
+# (its audit ledger saw no candidate-overlay read). That is a fact about the one
+# reviewer session, so only this reason may fall back to another model on the
+# same adapter; a report-side could-not-inspect keeps indicting the adapter.
+_OVERLAY_UNREACHABLE_RETIREMENT = (
+    _COULD_NOT_INSPECT_RETIREMENT
+    + ":"
+    + quality_evidence.BLIND_BRANCH_OVERLAY_UNREACHABLE
+)
+
+
+def reviewer_route_overlay_unreachable(failure_reason: Any) -> bool:
+    """Whether a retired attempt's reason is the hub-measured could-not-inspect one."""
+    tokens = [token.strip() for token in str(failure_reason or "").split(":")]
+    return (
+        reviewer_route_could_not_inspect(failure_reason)
+        and quality_evidence.BLIND_BRANCH_OVERLAY_UNREACHABLE in tokens
+    )
+
+
 def blind_accept_receipt_fields(
     report: Any, lens: str, target_changed_path_hashes: Mapping[str, Any] | None
 ) -> dict[str, Any] | None:
@@ -1066,6 +1086,30 @@ def blind_accept_receipt_fields(
             quality_evidence.blind_lens_missing_paths((report,), hashes).get(lens, ())
         ),
     }
+
+
+def _with_hub_overlay_unreachable(
+    blind_fields: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """NF-2026-01096: ``blind_fields`` once the hub measured the reviewer blind.
+
+    The reasons are the accept fold's own vocabulary for the overlay-unreachable
+    branch (``quality_evidence.reviewer_report_blind_reasons``), unioned with
+    whatever the report-side rules already found; the fact itself comes only
+    from ``reviewer_hub_inspection.request_inspection_blind``.
+    """
+
+    fields = dict(blind_fields or {})
+    reasons = set(fields.get("blind_reasons") or ())
+    reasons.update((
+        quality_evidence.REVIEWER_BLIND_COULD_NOT_INSPECT,
+        f"{quality_evidence.REVIEWER_BLIND_COULD_NOT_INSPECT}:"
+        f"{quality_evidence.BLIND_BRANCH_OVERLAY_UNREACHABLE}",
+    ))
+    fields["could_not_inspect"] = True
+    fields["blind_reasons"] = sorted(reasons)
+    fields["missing_paths"] = list(fields.get("missing_paths") or ())
+    return fields
 
 
 def accept_receipt_could_not_inspect(receipt: Any) -> bool:
@@ -1301,11 +1345,19 @@ def _successor_launch_raised_again(attempt: Mapping[str, Any]) -> bool:
 
 def _route_attempt_exclusions(
     attempts: Iterable[Mapping[str, Any]],
+    *,
+    could_not_inspect_adapter_wide: bool = True,
 ) -> tuple[frozenset[tuple[str, str, str]], frozenset[str]]:
     """The exact routes, and the whole adapters, a lens's retired attempts exclude.
 
     ONE derivation, shared by the planner and by the could-not-inspect successor
-    check that has to agree with it before a retirement commits.
+    check that has to agree with it before a retirement commits (both reach it
+    through ``ReviewOrchestrator._select_successor_route``).
+
+    ``could_not_inspect_adapter_wide=False`` is the NF-2026-01096 fallback: a
+    HUB-MEASURED could-not-inspect retirement (``_OVERLAY_UNREACHABLE_RETIREMENT``)
+    then indicts only its exact route, while a report-side could-not-inspect and
+    every other adapter-wide reason still exclude their whole adapter.
     """
     retired = [row for row in attempts if row["state"] == "retired"]
     excluded = frozenset(
@@ -1326,7 +1378,13 @@ def _route_attempt_exclusions(
             row["failure_reason"]
         )
         or reviewer_route_account_limited(row["failure_reason"])
-        or reviewer_route_could_not_inspect(row["failure_reason"])
+        or (
+            reviewer_route_could_not_inspect(row["failure_reason"])
+            and (
+                could_not_inspect_adapter_wide
+                or not reviewer_route_overlay_unreachable(row["failure_reason"])
+            )
+        )
         or reviewer_launch_refusal.launch_class_retirement(row["failure_reason"])
         or reviewer_route_adapter_credential(row["failure_reason"])
     )
@@ -5339,6 +5397,48 @@ class ReviewOrchestrator:
         )
         return str(attempt.get("reviewer_task_id") or "") != canonical
 
+    def _select_successor_route(
+        self,
+        reviewer_task_id: str,
+        lens: str,
+        attempts: Iterable[Mapping[str, Any]],
+        *,
+        started_routes: tuple[tuple[str, str, str], ...] = (),
+    ) -> dict[str, Any]:
+        """The next route for a lens given its attempts -- the ONE selection.
+
+        Shared by ``_plan_route_attempt`` and ``_successor_route_selectable`` so
+        a could-not-inspect retirement only commits when the planner will find
+        the same successor. NF-2026-01620: a could-not-inspect retirement first
+        excludes its whole adapter. NF-2026-01096: when that leaves no route
+        (``review_route_unavailable``), a HUB-MEASURED could-not-inspect
+        retirement falls back to excluding only its exact route, so the next
+        ranked route on the same adapter (another model) is chosen; a report-side
+        could-not-inspect and every other adapter-wide reason still exclude their
+        adapter. Any other refusal propagates unchanged.
+        """
+        rows = list(attempts)
+        excluded, excluded_adapters = _route_attempt_exclusions(rows)
+        try:
+            return self._select_attempt_route(
+                reviewer_task_id, lens, excluded,
+                excluded_adapters=excluded_adapters,
+                started_routes=started_routes,
+            )
+        except RuntimeError as exc:
+            if not str(exc).startswith("review_route_unavailable:"):
+                raise
+            _same, narrowed_adapters = _route_attempt_exclusions(
+                rows, could_not_inspect_adapter_wide=False
+            )
+            if narrowed_adapters == excluded_adapters:
+                raise
+        return self._select_attempt_route(
+            reviewer_task_id, lens, excluded,
+            excluded_adapters=narrowed_adapters,
+            started_routes=started_routes,
+        )
+
     def _plan_route_attempt(
         self, action: review_lifecycle.ReviewAction
     ) -> dict[str, Any]:
@@ -5385,11 +5485,10 @@ class ReviewOrchestrator:
         reviewer_task_id = self._reviewer_task_id(
             identity, action.lens, attempt_index=attempt_index
         )
-        excluded, excluded_adapters = _route_attempt_exclusions(attempts)
+        # The could-not-inspect successor check shares this exact selection.
         try:
-            route = self._select_attempt_route(
-                reviewer_task_id, action.lens, excluded,
-                excluded_adapters=excluded_adapters,
+            route = self._select_successor_route(
+                reviewer_task_id, action.lens, attempts,
                 started_routes=self._started_routes() if attempts else (),
             )
         except ReviewRouteUnavailable:
@@ -5486,14 +5585,14 @@ class ReviewOrchestrator:
             row for row in self._route_attempts(action.chain_id, action.lens)
             if int(row["attempt_index"]) != int(attempt["attempt_index"])
         ] + [retiring]
-        excluded, excluded_adapters = _route_attempt_exclusions(attempts)
+        # NF-2026-01096: the planner's own selection, fallback included.
         try:
-            self._select_attempt_route(
+            self._select_successor_route(
                 self._reviewer_task_id(
                     action.descriptor["chain_identity"], action.lens,
                     attempt_index=len(attempts) + 1,
                 ),
-                action.lens, excluded, excluded_adapters=excluded_adapters,
+                action.lens, attempts,
                 started_routes=self._started_routes(),
             )
         except RuntimeError as exc:
@@ -6254,6 +6353,17 @@ class ReviewOrchestrator:
                     target_task, str(identity.get("candidate_sha256") or "")
                 ),
             )
+            # NF-2026-01096: the hub's OWN measurement of this reviewer request
+            # (the events record_inspection_seal reads, never the report) is
+            # consulted here too, so a reviewer the ledger proves never read the
+            # candidate is retired below instead of only being refused later by
+            # the accept fold. Still after the verifier above.
+            retirement = _COULD_NOT_INSPECT_RETIREMENT
+            if reviewer_hub_inspection.request_inspection_blind(
+                self.manager, reviewer_request, receipt
+            ):
+                blind_fields = _with_hub_overlay_unreachable(blind_fields)
+                retirement = _OVERLAY_UNREACHABLE_RETIREMENT
             if (
                 # Counted over the whole lens, so a hedge race winner at index 1
                 # never buys a third route (NF-2026-00823).
@@ -6261,22 +6371,24 @@ class ReviewOrchestrator:
                 < _MAX_ROUTE_ATTEMPTS
                 and blind_fields is not None
                 and self._attempt_route_binding_matches(status, attempt)
-                and self._successor_route_selectable(action, attempt)
+                and self._successor_route_selectable(
+                    action, attempt, retirement=retirement
+                )
             ):
                 # NF-2026-01620: a reviewer whose OWN verified report says it
                 # could not inspect the candidate is no verdict on this lens --
                 # the accept fold would only refuse it as
                 # reviewer_could_not_inspect -- and its adapter could not read
                 # these bytes. While the NF847 ceiling still has a slot AND a
-                # route off that adapter is selectable, the attempt is retired
-                # as exactly that, so the successor planned from it leaves the
-                # whole adapter for a route that can read them. Otherwise the
-                # blind report is recorded below and the fold names the lens: a
-                # retirement nothing can succeed would only lose the report and
-                # park the lens on review_route_unavailable.
-                if not self._retire_route_attempt(
-                    action, attempt, _COULD_NOT_INSPECT_RETIREMENT
-                ):
+                # successor route is selectable, the attempt is retired as
+                # exactly that, so the successor planned from it leaves the
+                # whole adapter when another adapter can take it, or else --
+                # only when the hub measured it blind (NF-2026-01096) -- takes
+                # the next model on it. Otherwise the blind report is recorded
+                # below and the fold names the lens: a retirement nothing can
+                # succeed would only lose the report and park the lens on
+                # review_route_unavailable.
+                if not self._retire_route_attempt(action, attempt, retirement):
                     return None
                 self._launch_with_successor(
                     action, self._plan_deferrable_route_attempt(action)

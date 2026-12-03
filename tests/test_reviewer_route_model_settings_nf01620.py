@@ -440,8 +440,11 @@ def test_a_blind_report_the_verifier_refuses_never_retires_its_attempt(
 
 @pytest.mark.parametrize(
     "routes",
-    [(_VSCODE_OPUS, _VSCODE_SONNET), (_CLAUDE_OPUS, _CLAUDE_SONNET)],
-    ids=["every-route-vscode_lm", "every-route-claude_cli"],
+    # NF-2026-01096: a second model on the blind adapter IS a successor now
+    # (tests/test_blind_reviewer_auto_relaunch_nf01096.py), so "no route left"
+    # is one ranked route per adapter.
+    [(_VSCODE_OPUS,), (_CLAUDE_OPUS,)],
+    ids=["only-route-vscode_lm", "only-route-claude_cli"],
 )
 def test_no_route_off_the_blind_adapter_keeps_the_blind_report_for_the_accept_fold(
     monkeypatch, tmp_path: Path, routes,
