@@ -1449,7 +1449,15 @@ def _packet_decision(packet: dict[str, Any], preview: dict[str, Any]) -> dict[st
             disposed.add((str(row.get("reviewer_request_id") or ""), disposed_id))
     disposed_ids = {finding_id for _, finding_id in disposed}
     review = packet.get("review")
-    findings = (review if isinstance(review, dict) else {}).get("findings") or []
+    review = review if isinstance(review, dict) else {}
+    # A process_limit observation blinds its lens until disposed
+    # (NF-2026-01762), so it gets the same prefilled dispose call a defect does.
+    observations = review.get("observations") or []
+    findings = list(review.get("findings") or []) + [
+        row
+        for row in (observations if isinstance(observations, list) else [])
+        if isinstance(row, dict) and row.get("disposition") == "process_limit"
+    ]
     dispose_calls: list[dict[str, Any]] = []
     pending_ids: set[str] = set()
     disposed_count = 0

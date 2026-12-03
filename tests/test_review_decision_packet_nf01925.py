@@ -433,3 +433,85 @@ def test_merged_multi_lens_finding_gets_one_dispose_call_per_reviewer():
         "reviewer:correctness:F-1",
     ]
     assert decision["already_disposed_finding_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-01164: a process_limit observation is disposable, so it is prefilled
+# ---------------------------------------------------------------------------
+
+
+def _process_limit_reports() -> list[dict]:
+    return [
+        {
+            "lens": "security",
+            "reviewer_request_id": "RV-9",
+            "findings": [
+                {"id": "PL-1", "severity": "medium", "disposition": "process_limit",
+                 "category": "reviewer_could_not_inspect", "summary": "diff too large",
+                 "evidence": "src/aiworkhub/mod_0.py:1"},
+            ],
+        }
+    ]
+
+
+def _process_limit_packet(preview: dict | None = None) -> dict:
+    preview = preview or {
+        "evaluated": True,
+        "blocked": True,
+        "blockers": [{"kind": "refinement_required",
+                      "error": "reviewer_could_not_inspect:security"}],
+    }
+    return completion_inbox.review_packet(
+        "R-1", card=_card(tier="medium"), task_id="T-1",
+        accept_preview=preview, reviewer_reports=_process_limit_reports(),
+    )
+
+
+def test_process_limit_observation_yields_one_dispose_call():
+    packet = _process_limit_packet()
+    assert packet["review"]["findings"] == []
+    [observation] = packet["review"]["observations"]
+    assert observation["disposition"] == "process_limit"
+    decision = packet["decision"]
+    [call] = decision["dispose_calls"]
+    assert call["tool"] == "aiworkhub_manager_review_finding_dispose"
+    assert call["arguments"] == {
+        "task_id": "T-1",
+        "request_id": "R-1",
+        "reviewer_request_id": "RV-9",
+        "finding_id": "reviewer:security:PL-1",
+        "disposition": "",
+    }
+    assert call["lens"] == "security"
+    assert call["severity"] == "medium"
+    assert call["reviewer_request_id_source"] == "reviewer_report"
+    _assert_callable(server.aiworkhub_manager_review_finding_dispose, call["arguments"])
+
+
+def test_process_limit_observation_already_disposed_yields_no_dispose_call():
+    preview = {
+        "evaluated": True,
+        "blocked": False,
+        "blockers": [],
+        "finding_dispositions": [{
+            "finding_id": "reviewer:security:PL-1", "reviewer_request_id": "RV-9",
+            "disposition": "dismissed", "receipt_sha256": "d" * 64,
+        }],
+    }
+    decision = _process_limit_packet(preview)["decision"]
+    assert decision["dispose_calls"] == []
+    assert decision["already_disposed_finding_count"] == 1
+
+
+def test_process_limit_does_not_prefill_plain_observations():
+    # O-1 in _reports() is a plain observation: still no dispose call for it.
+    calls = _packet()["decision"]["dispose_calls"]
+    assert "reviewer:correctness:O-1" not in [c["arguments"]["finding_id"] for c in calls]
+    reports = _process_limit_reports()
+    reports[0]["findings"][0]["disposition"] = "nit"
+    decision = completion_inbox.review_packet(
+        "R-1", card=_card(tier="medium"), task_id="T-1",
+        accept_preview={"evaluated": True, "blocked": False, "blockers": []},
+        reviewer_reports=reports,
+    )["decision"]
+    assert decision["dispose_calls"] == []
