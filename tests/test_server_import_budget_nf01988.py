@@ -25,7 +25,10 @@ SERVER_PATH = SRC_ROOT / "aiworkhub" / "server.py"
 
 # Executed aiworkhub modules (the package included) after a bare
 # ``import aiworkhub.server``. Measured 2026-11-03: 44 (before NF-2026-01988: 197).
-EAGER_AIWORKHUB_MODULE_CEILING = 50
+# Measured 2026-12-03: 51. The 51st is manager_operator_recipes (NF-2026-01153), an
+# import-free constants leaf that core's import-time MANAGER_CONTRACT reads; it
+# costs 78 us of a 1.7 s import (-X importtime), so the ceiling follows it.
+EAGER_AIWORKHUB_MODULE_CEILING = 51
 SURFACES = ("manager", "worker", "dashboard", "all")
 CHILD_TIMEOUT_SECONDS = 600
 
