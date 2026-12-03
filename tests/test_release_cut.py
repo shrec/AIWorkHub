@@ -18,7 +18,8 @@ import shutil
 import sys
 import threading
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any, Sequence
 
 import pytest
@@ -59,6 +60,9 @@ HANG_OPTIONS = (
     "faulthandler_exit_on_timeout=true",
 )
 HANG = " ".join(HANG_OPTIONS)
+# What every suite run passes right after its xdist worker count (release_cut.
+# XDIST_NO_RESTART_OPTION, NF-2026-01147): a crashed worker ends the run, never replaced.
+NO_RESTART = "--max-worker-restart=0"
 # The plugin only the whole-suite host run loads (release_cut.TEST_IMPACT_RECORDER_PLUGIN).
 RECORDER_PLUGIN = "aiworkhub.test_impact_recorder"
 # The plugin every suite run loads, on the host and in WSL, and the option naming the record
@@ -213,11 +217,48 @@ def _guarded(argv: Sequence[str]) -> tuple[str, list[str]]:
     return directory, shlex.split(command)
 
 
+def count_what_it_streamed(root: Path, argv: Sequence[str], done: Any) -> None:
+    """NF-2026-01147: the collected line of a fake suite run that exited 0 or 1.
+
+    A real run's plugin writes one before any node starts. No fake answer streams a node
+    to the record the run names, so the line counts none, as many as it streamed; a record
+    that already holds a collected line or a node keeps what it holds. ``root`` is the
+    repository the fake wslpath mounts at LINUX_ROOT. The fake runners of the nf00976,
+    nf01132 and nf02194 modules import this one; nf01131 keeps its own equivalent.
+    """
+
+    if done.returncode not in release_cut.PYTEST_VERDICT_EXITS:
+        return
+    tokens = list(argv)
+    if tokens[0] == "wsl":
+        guarded = tokens[1:3] == ["-e", "sh"]
+        tokens = _guarded(argv)[1] if guarded else tokens[tokens.index("-e") + 1 :]
+    prefix = f"{PROGRESS_OPTION}="
+    named = [token[len(prefix) :] for token in tokens if token.startswith(prefix)]
+    if not named:
+        return
+    (value,) = named
+    if argv[0] != "wsl":
+        path = Path(value)
+    elif value.startswith(f"{LINUX_ROOT}/"):
+        path = root / PurePosixPath(value).relative_to(LINUX_ROOT)
+    else:
+        return
+    progress = release_cut._node_progress()
+    record, _ = progress.read_record(path)
+    if record is None or record.collected is not None or record.outcomes or record.in_flight:
+        return
+    plugin = progress.NodeProgress(path, reports=True)
+    plugin.pytest_collection_finish(SimpleNamespace(items=[]))
+    plugin.close()
+
+
 class FakeRunner:
     """Records every command; answers from ``responses`` (by label) or a passing default.
 
     A response may be a callable of the ``Call``: what it returns answers the
-    command, and None leaves the answer to the passing default.
+    command, and None leaves the answer to the passing default. A suite run that
+    exits 0 or 1 leaves its record the collected line (count_what_it_streamed).
     """
 
     def __init__(self, root: Path, responses: dict[str, Any] | None = None) -> None:
@@ -239,9 +280,10 @@ class FakeRunner:
         response = self.responses.get(name)
         if callable(response):
             response = response(call)
-        if response is not None:
-            return response
-        return self._passing(name, call)
+        done = response if response is not None else self._passing(name, call)
+        if name in ("pytest", "wsl pytest"):
+            count_what_it_streamed(self.root, call.argv, done)
+        return done
 
     def _passing(self, name: str, call: Call) -> Any:
         if name == "git symbolic-ref":
@@ -995,6 +1037,7 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             RECORDER_PLUGIN,
             "-n",
             "12",
+            NO_RESTART,
             "-p",
             PROGRESS_PLUGIN,
             f"{PROGRESS_OPTION}={scratch / 'host_tests_progress.jsonl'}",
@@ -1010,6 +1053,7 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             "-c",
             f"cd -- {WSL_TREE} || exit 97; exec env PYTHONPATH=src python3 -m pytest "
             f"-q -rfE {PYTEST_TIMEOUT} {HANG} -p no:cacheprovider -o pythonpath= -n 12 "
+            f"{NO_RESTART} "
             f"-p {PROGRESS_PLUGIN} {PROGRESS_OPTION}={LINUX_SCRATCH}/wsl_tests_progress.jsonl "
             f"--basetemp={WSL_BASETEMP} tests",
         )
@@ -1049,6 +1093,7 @@ def test_a_host_node_that_passes_alone_continues_the_cut_and_the_report_names_it
         *HANG_OPTIONS,
         "-n",
         "0",
+        NO_RESTART,
         # NF-2026-01131: a record of its own, so a stall names its node while the whole
         # run's progress record stays as that run left it.
         "-p",
@@ -1144,6 +1189,7 @@ def test_a_wsl_node_that_passes_alone_continues_the_cut_and_the_report_names_it(
             "pythonpath=",
             "-n",
             "0",
+            NO_RESTART,
             # NF-2026-01131: a record of its own, named by the path WSL gives the scratch.
             "-p",
             PROGRESS_PLUGIN,
@@ -1856,6 +1902,7 @@ def test_the_serial_rerun_in_the_impact_lane_still_names_only_the_failed_nodes(
         *HANG_OPTIONS,
         "-n",
         "0",
+        NO_RESTART,
         # NF-2026-01131: a record of its own, never the progress record a rerun resumes from.
         "-p",
         PROGRESS_PLUGIN,
@@ -2384,6 +2431,8 @@ def test_both_suites_and_their_serial_reruns_pass_the_per_test_timeout(tmp_path:
         after = argv.index(PYTEST_TIMEOUT) + 1
         assert argv[after : after + len(HANG_OPTIONS)] == list(HANG_OPTIONS)
         assert after + len(HANG_OPTIONS) <= basetemp
+        # NF-2026-01147: and, right after the worker count, no restart of a crashed worker.
+        assert argv.count(NO_RESTART) == 1 and argv[argv.index("-n") + 2] == NO_RESTART
     # The WSL interpreter is asked for the plugin before the cut changes anything.
     (preflight,) = [call.argv for call in runner.calls if call.argv[:2] == ("wsl", "--cd")]
     assert preflight[-1] == WSL_IMPORT_PROBE
@@ -2394,6 +2443,9 @@ def test_both_suites_and_their_serial_reruns_pass_the_per_test_timeout(tmp_path:
     assert PYTEST_TIMEOUT in plan["host_tests"] and PYTEST_TIMEOUT in plan["wsl_tests"]
     assert f"{PYTEST_TIMEOUT} {HANG} " in plan["host_tests"]
     assert f"{PYTEST_TIMEOUT} {HANG} " in plan["wsl_tests"]
+    # NF-2026-01147: and both name, right after the worker count, no restart of a worker.
+    assert f" -n 12 {NO_RESTART} " in plan["host_tests"]
+    assert f" -n 12 {NO_RESTART} " in plan["wsl_tests"]
 
 
 def test_the_real_host_flushes_every_line_it_prints(monkeypatch: pytest.MonkeyPatch) -> None:

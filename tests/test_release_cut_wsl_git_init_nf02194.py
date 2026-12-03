@@ -23,6 +23,8 @@ from typing import Any, Sequence
 
 import pytest
 
+from test_release_cut import count_what_it_streamed
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -82,7 +84,8 @@ class RecordingRunner:
     """The step's command runner: records every call and answers it.
 
     ``answers`` maps the sh -c text of a guarded WSL command to what that command
-    returns; every other command gets a passing default.
+    returns; every other command gets a passing default. A suite run that exits 0 or 1
+    leaves its record the collected line (count_what_it_streamed).
     """
 
     def __init__(self, root: Path, answers: dict[str, Any] | None = None) -> None:
@@ -110,11 +113,16 @@ class RecordingRunner:
             return Completed(0, f"{LINUX_ROOT}/{windows.relative_to(self.root).as_posix()}\n")
         script = call.script
         assert script is not None, f"a WSL command outside a cd guard: {call.argv}"
+        suite = " -m pytest " in script
         if script in self.answers:
-            return self.answers[script]
-        if " -m pytest " in script:
-            return Completed(0, "........\n8 passed in 1.00s\n")
-        return Completed(0)
+            done = self.answers[script]
+        elif suite:
+            done = Completed(0, "........\n8 passed in 1.00s\n")
+        else:
+            done = Completed(0)
+        if suite:
+            count_what_it_streamed(self.root, call.argv, done)
+        return done
 
     @property
     def scripts(self) -> list[str | None]:

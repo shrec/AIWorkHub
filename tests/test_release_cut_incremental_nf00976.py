@@ -27,6 +27,8 @@ from typing import Any, Callable, Sequence
 
 import pytest
 
+from test_release_cut import count_what_it_streamed
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -166,7 +168,8 @@ def label(argv: Sequence[str]) -> str:
 class FakeRunner:
     """Records every command; answers from ``responses`` by label, else as a passing cut.
 
-    A response may be a callable of the argv: what it returns answers the command.
+    A response may be a callable of the argv: what it returns answers the command. A suite
+    run that exits 0 or 1 leaves its record the collected line (count_what_it_streamed).
     """
 
     def __init__(self, root: Path, responses: dict[str, Any] | None = None) -> None:
@@ -188,7 +191,10 @@ class FakeRunner:
         response = self.responses.get(name)
         if callable(response):
             response = response(call)
-        return response if response is not None else self._passing(name, call)
+        done = response if response is not None else self._passing(name, call)
+        if name in ("pytest", "wsl pytest"):
+            count_what_it_streamed(self.root, call, done)
+        return done
 
     def _passing(self, name: str, call: tuple[str, ...]) -> Any:
         if name == "git symbolic-ref":

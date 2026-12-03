@@ -45,13 +45,20 @@ The cut:
                   (faulthandler_timeout FAULTHANDLER_HEADROOM_SECONDS past
                   that limit, faulthandler_exit_on_timeout=true), so a test
                   pytest-timeout's thread method never ends dumps every
-                  thread and ends its worker; a run with no new output and,
+                  thread and ends its worker, and XDIST_NO_RESTART_OPTION
+                  (--max-worker-restart=0), so a crashed worker, one that
+                  faulthandler ended included, ends the run instead of xdist
+                  replacing it (NF-2026-01147); a run with no new output and,
                   on this host, no new test directory directly under a
                   popen-gw*/ worker directory (under the basetemp itself on
                   a serial run) for STALL_BUDGET_SECONDS has its process
                   tree ended and fails the step, naming the basetemp entries
                   touched last; a write inside a test directory that already
-                  exists, a leaked writer's included, is no progress; up to
+                  exists, a leaked writer's included, is no progress; a run
+                  that exits 0 or 1 reaches a verdict only when its record
+                  holds each node the run collected as finished: none never
+                  started and none a crashed worker's, else the step fails
+                  naming how many; up to
                   LOAD_RERUN_MAX_NODES failed node ids get one serial rerun,
                   and only a node that
                   fails again stops the cut. It runs the test-impact selection
@@ -98,7 +105,9 @@ The cut:
                   suite has finished; every WSL command takes absolute paths
                   behind a cd guard; a failing node id absent from
                   --wsl-baseline stops the cut, unless it
-                  passes the same one serial rerun as host_tests; before the
+                  passes the same one serial rerun as host_tests, and a run
+                  whose record leaves a node unfinished stops it as there
+                  (NF-2026-01147); before the
                   suite, git init, add -A and commit (identity given with -c)
                   make the extracted tree a one-commit repository, which the
                   tests that run git against the checkout need, and a failing
@@ -120,7 +129,10 @@ whose normal selection is the whole suite skips what a matching progress record
 holds as passed, but for what the impact selection since that commit selects
 again; a record that cannot be read whole, names no commit or does not match
 skips nothing, and neither does the run again after a carried run that collected
-nothing. A stalled run names the nodes its record holds as running.
+nothing. A stalled run names the nodes its record holds as running. A run that
+exits 0 or 1 while its record holds a node as started and not finished, or as one
+a crashed worker was running (NF-2026-01147), fails its step without a verdict, so
+no resume.json entry vouches for what it never ran: the rerun of VERSION runs it.
 
 Every subprocess goes through one injectable runner (``Host.runner``), so the
 tests never run npm, WSL or git push. The version, changelog and README rules
@@ -286,6 +298,25 @@ PYTEST_HANG_OPTIONS: tuple[str, ...] = (
     "-o",
     "faulthandler_exit_on_timeout=true",
 )
+# NF-2026-01147: faulthandler ending a worker is by design, but xdist then started another:
+# in release 0.13.26 run 2 a heap census test sat 11 min in gc.collect(), faulthandler ended
+# its worker, and the replacement produced nothing for 20 min, until the stall guard ended
+# the run. So every host and WSL suite run passes this right after -n, the serial reruns
+# included, where -n 0 starts no worker: a crashed worker ends the run. xdist reports the
+# node that worker was running failed, in phase XDIST_CRASH_PHASE, or none when it crashed
+# between two nodes, lets every other worker finish what it holds, hands out nothing more
+# and exits 1, or 0 when no node failed, as after a run whose tests merely failed or passed.
+# So a run never goes green on its exit or the serial rerun of its failed nodes alone: its
+# record must hold every node the run collected as finished (ReleaseCut._require_finished).
+XDIST_NO_RESTART_OPTION = "--max-worker-restart=0"
+# The phase of the failed report xdist makes up for the node a crashed worker was running
+# (DSession.handle_crashitem), which aiworkhub.release_node_progress records as that node's
+# finish line: the node itself never finished.
+XDIST_CRASH_PHASE = "???"
+# What pytest exits with after a run that ended by itself: 0 when every node it ran passed,
+# 1 when some failed; a run a crashed worker ended exits either. Only after one of these
+# may a suite step reach a verdict (ReleaseCut._require_finished).
+PYTEST_VERDICT_EXITS: tuple[int, ...] = (0, 1)
 # NF-2026-02312: on 2026-11-17 host_tests stopped advancing at 06:29 (no new basetemp
 # entry across 12 xdist workers) and the cut waited until it was cancelled at 08:08;
 # --timeout=600 did not end it. A suite run without progress, no new output and no new
@@ -1900,7 +1931,9 @@ class ReleaseCut:
         # because deleting the full run's basetemp measured 203 s; a later cut's
         # BasetempPrune removes both while its own suite runs. Both runs pass the
         # per-test --timeout, so a stuck test fails with its stack instead of hanging,
-        # and PYTEST_HANG_OPTIONS, so one that pytest-timeout never ends still ends.
+        # PYTEST_HANG_OPTIONS, so one that pytest-timeout never ends still ends, and right
+        # after -n XDIST_NO_RESTART_OPTION, so the worker that ending crashes ends the run
+        # instead of xdist starting another (NF-2026-01147); under -n 0 it starts none.
         # Only the whole-suite run loads TEST_IMPACT_RECORDER_PLUGIN: the recorder would
         # refuse a narrowed run or a rerun the map anyway, so neither carries it, nor does
         # a run that skips the nodes its progress record carries as passed (NF-2026-01131).
@@ -1921,6 +1954,7 @@ class ReleaseCut:
             *(("-p", TEST_IMPACT_RECORDER_PLUGIN) if records else ()),
             "-n",
             "0" if nodes else _xdist_flag(self.workers),
+            XDIST_NO_RESTART_OPTION,
             *_progress_args(self.scratch / self._record_name("host_tests", nodes)),
             f"{BASETEMP_OPTION}{self.scratch / (HOST_RERUN_BASETEMP if nodes else HOST_BASETEMP)}",
             *(nodes or self.test_targets),
@@ -1934,7 +1968,8 @@ class ReleaseCut:
         # _step_wsl_tests removes it after the run. With nodes: the serial rerun
         # of exactly those ids, in the same basetemp. Both pass the per-test
         # --timeout the host suite does, which the wsl preflight checks WSL can load,
-        # and its PYTEST_HANG_OPTIONS. NF-2026-01131: every run also loads
+        # its PYTEST_HANG_OPTIONS and, right after -n, its XDIST_NO_RESTART_OPTION
+        # (NF-2026-01147). NF-2026-01131: every run also loads
         # NODE_PROGRESS_PLUGIN with the record it names (_record_name) under the path WSL
         # gave the scratch directory (_wsl_scratch): a whole-suite run its progress record,
         # any other run, each serial rerun included, an in-flight record of its own. That
@@ -1960,6 +1995,7 @@ class ReleaseCut:
             "pythonpath=",
             "-n",
             "0" if nodes else _xdist_flag(self.workers),
+            XDIST_NO_RESTART_OPTION,
             *progress,
             f"{BASETEMP_OPTION}{self.wsl_basetemp}",
             *(nodes or self.wsl_test_targets),
@@ -2009,7 +2045,13 @@ class ReleaseCut:
             "metadata_check": f"release_metadata.check --tag {self.tag}",
             "host_tests": f"{shlex.join(self._host_test_argv())}; faulthandler dumps every "
             "thread and ends the worker of a test still running "
-            f"{FAULTHANDLER_HEADROOM_SECONDS} s past --timeout, the same for wsl_tests, and a "
+            f"{FAULTHANDLER_HEADROOM_SECONDS} s past --timeout, the same for wsl_tests; "
+            f"{XDIST_NO_RESTART_OPTION} ends a run whose worker crashed, faulthandler's "
+            "included, instead of xdist replacing that worker, and a run that exits 0 or 1 "
+            "while its record does not hold each node the run collected as finished, one "
+            "started and not finished, a crashed worker's or one never started, fails the "
+            "step without a verdict, whatever the serial rerun of its failed nodes shows, the "
+            "same for wsl_tests; and a "
             "run with neither new output nor a new test directory for "
             f"{STALL_BUDGET_SECONDS:g} s is ended; {FULL_SUITE_TARGET} narrows to "
             "the test-impact selection since the last v* tag, the same for wsl_tests, when the "
@@ -2653,6 +2695,69 @@ class ReleaseCut:
         self._start_record("wsl_tests")
         return self._wsl_in(tree, self._wsl_test_command())
 
+    def _require_finished(self, step: str, done: Completed, log: str) -> None:
+        """Fail ``step`` unless its run's record holds each node the run collected as finished.
+
+        NF-2026-01147: pytest exits 1 alike for a run whose tests failed and for one a crashed
+        worker ended (XDIST_NO_RESTART_OPTION), and 0 for the latter when no node it ran
+        failed: xdist reports the node that worker was running failed, in phase
+        XDIST_CRASH_PHASE, or none when it crashed between two nodes, and what it had not
+        handed out never runs, so no line of the record names it. The serial rerun of the
+        failed nodes proves nothing about those, so a run that exits one of
+        PYTEST_VERDICT_EXITS goes on to a verdict only when the record it streamed to
+        (_record_name) counts the nodes the run collected and holds each as finished: none
+        started and not finished, none a crashed worker's, none never started, which is the
+        count less every node a line names. Else, and when that record cannot be read whole,
+        lacks its collected line or names more nodes than it counts, the step fails here,
+        naming how many, before any verdict: no resume record entry vouches for the rest, and
+        a rerun of this version runs them again, a whole-suite run skipping only what its
+        progress record holds as passed (_carry).
+        """
+
+        path = self.scratch / self._record_name(step)
+        where = self._relative(path)
+        exited = (
+            f"{'WSL pytest' if step == 'wsl_tests' else 'pytest'} exited {done.returncode}: "
+            f"{_last_line(done.output)} (log {log})"
+        )
+        record, why = _node_progress().read_record(path)
+        if record is None:
+            raise StepFailed(
+                f"{exited}, but its record {where} cannot be read ({why or 'missing'}), so no "
+                "node of the run is known to have finished"
+            )
+        if record.collected is None:
+            raise StepFailed(
+                f"{exited}, but its record {where} lacks the collected line, so how many nodes "
+                "of the run never started is unknown"
+            )
+        outcomes = record.outcomes.items()
+        crashed = [node for node, (_, when) in outcomes if when == XDIST_CRASH_PHASE]
+        finished = len(record.outcomes) - len(crashed)
+        # Every node a line names started; the rest of what the run collected never did.
+        started = finished + len(record.in_flight) + len(crashed)
+        never = record.collected - started
+        if never < 0:
+            raise StepFailed(
+                f"{exited}, but its record {where} names {started} node(s) of a run that "
+                f"collected {record.collected}, so which of them finished is unknown"
+            )
+        unfinished = [*record.in_flight, *crashed]
+        if not unfinished and not never:
+            return
+        counts = (
+            (len(record.in_flight), "started and never finished"),
+            (len(crashed), "on a worker that crashed"),
+            (never, "never started"),
+        )
+        kinds = ", ".join(f"{count} {kind}" for count, kind in counts if count)
+        listed = f": {_listing(unfinished)}" if unfinished else ""
+        raise StepFailed(
+            f"{exited}, but {len(unfinished) + never} of the {record.collected} node(s) the "
+            f"run collected have no finished outcome in {where} ({kinds}); a rerun of this "
+            f"version runs them again{listed}"
+        )
+
     def _metadata_full_suite_reason(self) -> str:
         """Why the release metadata requires the whole suite, else ``""``.
 
@@ -2881,6 +2986,10 @@ class ReleaseCut:
             self._drop_carried("host_tests", f"pytest_exit_{done.returncode}")
             done = self._host_suite()
         log = self._write_log("host_tests", done)
+        if done.returncode in PYTEST_VERDICT_EXITS:
+            # NF-2026-01147: a run a crashed worker ended exits 1 as well, leaving nodes
+            # unrun, and the serial rerun below never vouches for those.
+            self._require_finished("host_tests", done, log)
         cores = max(1, int(self.host.cpu_count or 1))
         detail = f"{_last_line(done.output)} with {self.workers} worker(s) on {cores} core(s)"
         if done.returncode == 0:
@@ -3026,6 +3135,10 @@ class ReleaseCut:
 
     def _wsl_verdict(self, done: Completed, log: str, tree: PurePosixPath) -> str:
         summary = _last_line(done.output)
+        if done.returncode in PYTEST_VERDICT_EXITS:
+            # NF-2026-01147: a run a crashed worker ended exits 1 as well, leaving nodes
+            # unrun, and neither the baseline nor the serial rerun below vouches for those.
+            self._require_finished("wsl_tests", done, log)
         if done.returncode == 0:
             self._verdict("wsl_tests", ())
             return f"WSL suite passed: {summary}"

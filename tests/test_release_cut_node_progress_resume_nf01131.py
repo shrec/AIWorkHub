@@ -106,14 +106,16 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_bytes().split(b"\n")[1:-1]]
 
 
-def _feed(path: Path, outcomes: dict[str, str | None]) -> None:
+def _feed(path: Path, outcomes: dict[str, str | None], *, collected: int | None = None) -> None:
     """Drive the plugin's own hooks as pytest does in the reporting process.
 
-    Each node starts and reports its phases; one without an outcome stops after its setup,
-    where a kill leaves it.
+    The run first collects ``collected`` nodes, when given. Each node starts and reports its
+    phases; one without an outcome stops after its setup, where a kill leaves it.
     """
 
     plugin = progress.NodeProgress(path, reports=True)
+    if collected is not None:
+        plugin.pytest_collection_finish(SimpleNamespace(items=[None] * collected))
     for node, outcome in outcomes.items():
         plugin.pytest_runtest_logstart(node)
         if outcome is None:
@@ -194,10 +196,13 @@ def test_the_plugin_writes_one_line_per_node_and_a_kill_keeps_every_finished_one
         node("test_param[2]"): ("passed", "call"),
     }
     lines = _lines(record)
-    # One start line per node that started and one finish line per node that finished, in
-    # the order they ran; the killed node started and never finished.
+    # First the one collected line, all eight nodes (NF-2026-01147); then one start line per
+    # node that started and one finish line per node that finished, in the order they ran.
+    # The killed node started and never finished; the last one never started.
+    assert lines[0] == {"event": "collected", "count": 8}
     starts = [line["nodeid"] for line in lines if line["event"] == "start"]
     finishes = [line for line in lines if line["event"] == "finish"]
+    assert len(lines) == 1 + len(starts) + len(finishes)
     assert starts == [*finished, node("test_killed")]
     assert [line["nodeid"] for line in finishes] == list(finished)
     assert {line["nodeid"]: (line["outcome"], line["when"]) for line in finishes} == finished
@@ -205,6 +210,7 @@ def test_the_plugin_writes_one_line_per_node_and_a_kill_keeps_every_finished_one
     assert why == "" and parsed is not None
     assert parsed.outcomes == finished
     assert parsed.in_flight == (node("test_killed"),)
+    assert parsed.collected == 8
     assert parsed.passed == {node("test_pass"), node("test_param[1]"), node("test_param[2]")}
 
     # A kill in the middle of a write leaves the last line without its newline: the record
@@ -235,15 +241,18 @@ def test_under_xdist_only_the_controller_writes_and_every_worker_skips_the_carri
     assert done.returncode == 0, done.stdout + done.stderr
     ran = [node for node in every if node not in carried]
     lines = _lines(record)
-    # Each worker deselected what the header carries, and the controller alone wrote one
-    # start and one finish line for every other node: no worker wrote a line.
+    # Each worker deselected what the header carries, and the controller alone wrote the
+    # count of what the first worker collected, once, then one start and one finish line for
+    # every other node: no worker wrote a line.
+    assert lines[0] == {"event": "collected", "count": len(ran)}
+    assert len(lines) == 1 + 2 * len(ran)
     assert sorted(line["nodeid"] for line in lines if line["event"] == "start") == ran
     finishes = [line for line in lines if line["event"] == "finish"]
     assert sorted(line["nodeid"] for line in finishes) == ran
     assert {(line["outcome"], line["when"]) for line in finishes} == {("passed", "call")}
     parsed, why = progress.read_record(record)
     assert why == "" and parsed is not None and parsed.in_flight == ()
-    assert parsed.passed == set(every)
+    assert parsed.collected == len(ran) and parsed.passed == set(every)
 
 
 def test_a_header_that_cannot_be_read_carries_nothing_and_none_is_written_unreadable(
@@ -397,7 +406,8 @@ def _label(argv: Sequence[str]) -> str:
 class FakeRunner:
     """Records every command; answers from ``responses`` by label, else as a passing cut.
 
-    A response may be a callable of the argv: what it returns answers the command.
+    A response may be a callable of the argv: what it returns answers the command. A suite
+    run that exits 0 or 1 leaves its record the collected line (_count_what_it_streamed).
     """
 
     def __init__(self, cut: ModuleType, root: Path, responses: dict[str, Any] | None = None):
@@ -415,7 +425,10 @@ class FakeRunner:
         response = self.responses.get(name)
         if callable(response):
             response = response(call)
-        return response if response is not None else self._passing(name, call)
+        done = response if response is not None else self._passing(name, call)
+        if name in ("pytest", "wsl pytest") and done.returncode in self.cut.PYTEST_VERDICT_EXITS:
+            _count_what_it_streamed(self.root, call)
+        return done
 
     def _passing(self, name: str, call: tuple[str, ...]) -> Any:
         completed = self.cut.Completed
@@ -501,6 +514,26 @@ def _record_path(root: Path, call: Sequence[str]) -> Path:
     if call[0] == "wsl":
         return root / PurePosixPath(value).relative_to(LINUX_ROOT)
     return Path(value)
+
+
+def _count_what_it_streamed(root: Path, call: Sequence[str]) -> None:
+    """NF-2026-01147: the collected line of a fake suite run that exited 0 or 1.
+
+    A real run's plugin writes one before any node starts. A response that streams its run
+    (_crash_ended) writes its count with it; for a run that streamed nothing to the record
+    it names, this writes the count of what it streamed: none.
+    """
+
+    tokens = _guarded(call)[1] if call[0] == "wsl" else list(call)
+    if not any(token.startswith(f"{progress.OPTION}=") for token in tokens):
+        return
+    path = _record_path(root, call)
+    record, _ = progress.read_record(path)
+    if record is None or record.collected is not None or record.outcomes or record.in_flight:
+        return
+    plugin = progress.NodeProgress(path, reports=True)
+    plugin.pytest_collection_finish(SimpleNamespace(items=[]))
+    plugin.close()
 
 
 def _killed(cut: ModuleType, root: Path) -> Callable[[tuple[str, ...]], Any]:
@@ -857,6 +890,72 @@ def test_a_carried_run_pytest_collects_nothing_in_runs_again_skipping_nothing(
     }
     record, _ = progress.read_record(root / HOST_RECORD)
     assert record is not None and record.carried == ()
+
+
+def _crash_ended(cut: ModuleType, root: Path) -> Callable[[tuple[str, ...]], Any]:
+    """NF-2026-01147: a suite run a crashed worker ended under --max-worker-restart=0.
+
+    It collected every node of the suite. STARTED's worker crashed, so xdist reported it
+    failed in its crash phase, LATER's nodes were never handed out, and pytest exited 1 naming
+    both failed nodes, as after tests that merely failed. The serial rerun of those nodes
+    passes.
+    """
+
+    def respond(call: tuple[str, ...]) -> Any:
+        command = _guarded(call)[1] if call[0] == "wsl" else list(call)
+        if command[command.index("-n") + 1] == "0":
+            return cut.Completed(0, ".\n1 passed in 0.10s\n")
+        record = _record_path(root, call)
+        outcomes: dict[str, str | None] = {
+            node: "passed" for node in (*_invariant_nodes(cut), IMPACT_NODE, *PASSED)
+        }
+        outcomes.update({FAILED: "failed", SKIPPED: "skipped"})
+        _feed(record, outcomes, collected=len(_suite(cut)))
+        plugin = progress.NodeProgress(record, reports=True)
+        plugin.pytest_runtest_logstart(STARTED)
+        crash = SimpleNamespace(nodeid=STARTED, outcome="failed", when=cut.XDIST_CRASH_PHASE)
+        plugin.pytest_runtest_logreport(crash)
+        plugin.close()
+        failures = f"FAILED {FAILED} - assert 0\nFAILED {STARTED}\n"
+        return cut.Completed(1, f"..F.sF\n{SUMMARY_HEADER}\n{failures}2 failed, 5 passed\n")
+
+    return respond
+
+
+def test_a_run_a_crashed_worker_ended_fails_its_step_and_the_rerun_runs_what_it_left(
+    cut: ModuleType, tmp_path: Path
+) -> None:
+    root = _repo(cut, tmp_path / "repo")
+    runner = FakeRunner(cut, root, {"pytest": _crash_ended(cut, root)})
+    selector = Selector({IMPACT_BASE: _selection(cut, full=FULL_REASON)})
+
+    code, summary = _run_cut(cut, root, runner=runner, selector=selector)
+
+    assert code == 1 and summary["failed_step"] == "host_tests", summary["reason"]
+    # Never green on the serial rerun, which would pass both failed nodes: the record holds
+    # the crashed worker's node unfinished, and its count of what the run collected shows
+    # LATER's, which no line names, never started.
+    assert len(runner.argv_of("pytest")) == 1
+    assert (
+        f"but 3 of the {len(_suite(cut))} node(s) the run collected have no finished outcome "
+        f"in {HOST_RECORD} (1 on a worker that crashed, 2 never started); a rerun of this "
+        f"version runs them again: {STARTED}"
+    ) in summary["reason"]
+    # No verdict, so no resume record entry: the rerun resumes from the progress record.
+    assert not (root / SCRATCH / cut.RESUME_RECORD).exists()
+    _release_files(root)  # the recovery line's checkout of what the bump rewrote
+    runner = FakeRunner(cut, root)
+    selector = Selector({IMPACT_BASE: _selection(cut, full=FULL_REASON), SINCE: _selection(cut)})
+
+    code, summary = _run_cut(cut, root, runner=runner, selector=selector)
+
+    assert code == 0, summary["reason"]
+    assert summary["test_selection"]["fallback_reason"] == (
+        f"{NORMAL};host_tests_progress_resumed:since:{SINCE[:12]}:passed:2"
+    )
+    # It runs every node the record does not hold as passed: the failed and the skipped one,
+    # the crashed worker's, LATER's that never started, and what changed since its commit.
+    assert _collected(root) == sorted(set(_suite(cut)) - set(PASSED))
 
 
 def test_a_carried_node_is_one_no_target_selects(cut: ModuleType) -> None:

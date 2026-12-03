@@ -11,8 +11,14 @@ over.
 The record is JSON lines. The cut writes the first before the run (``write_header``): the
 run's inputs and their digest, with under ``inputs["passed"]`` the node ids an earlier run
 recorded as passed that this run carries instead of running them again. The plugin then
-appends one line as each node starts and one as it finishes:
+appends one line once the run collected, one as each node starts and one as it finishes:
 
+* ``{"event": "collected", "count": N}``, once: how many nodes the run collected, the
+  carried ones deselected (NF-2026-01147). Under ``-n 0`` from ``pytest_collection_finish``;
+  under xdist, whose controller collects nothing, from the first
+  ``pytest_xdist_node_collection_finished``, every worker collecting the same nodes. A node
+  of those no other line names never started: what xdist had not handed out when a crashed
+  worker ended the run leaves no line of its own;
 * ``{"event": "start", "nodeid": ID}`` from ``pytest_runtest_logstart``;
 * ``{"event": "finish", "nodeid": ID, "outcome": O, "when": W}`` from the node's last
   ``pytest_runtest_logreport``: its teardown, or the report xdist makes up for a node whose
@@ -42,7 +48,9 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+import pytest
 
 SCHEMA_ID = "aiworkhub.release_node_progress.v1"
 # The option naming the record. scripts/release_cut.py builds it into every suite run as
@@ -56,6 +64,7 @@ _PLUGIN_NAME = "aiworkhub_release_node_progress"
 MAX_RECORD_BYTES = 64 * 1024 * 1024
 START = "start"
 FINISH = "finish"
+COLLECTED = "collected"
 # By rank: a node's outcome is the highest one of its phases reported.
 OUTCOMES: tuple[str, ...] = ("passed", "skipped", "failed")
 _RANK = {outcome: rank for rank, outcome in enumerate(OUTCOMES)}
@@ -64,11 +73,13 @@ _EARLY_PHASES = frozenset({"setup", "call"})
 _HEADER_KEYS = frozenset({"schema_id", "inputs", "inputs_digest"})
 _START_KEYS = frozenset({"event", "nodeid"})
 _FINISH_KEYS = frozenset({"event", "nodeid", "outcome", "when"})
+_COLLECTED_KEYS = frozenset({"event", "count"})
 
 
 @dataclass(frozen=True)
 class Record:
-    """A progress record read whole: its header and the last line of each node."""
+    """A progress record read whole: its header, the last line of each node and how many nodes
+    its run collected."""
 
     inputs: dict[str, Any]
     inputs_digest: str
@@ -76,6 +87,9 @@ class Record:
     outcomes: dict[str, tuple[str, str]]
     # Each node whose last line is a start line, in the order they started.
     in_flight: tuple[str, ...]
+    # The count of the collected line; None without one, when how many nodes of the run
+    # never started is unknown.
+    collected: int | None = None
 
     @property
     def carried(self) -> tuple[str, ...]:
@@ -126,13 +140,21 @@ def _header(line: bytes) -> tuple[dict[str, Any] | None, str]:
     return value, ""
 
 
-def _event(line: bytes) -> tuple[tuple[str, ...] | None, str]:
-    """A body line as ``(START, node)`` or ``(FINISH, node, outcome, when)``, else ``(None, why)``."""
+def _event(line: bytes) -> tuple[tuple[Any, ...] | None, str]:
+    """A body line as ``(COLLECTED, count)``, ``(START, node)`` or
+    ``(FINISH, node, outcome, when)``, else ``(None, why)``."""
 
     value, why = _object(line)
     if value is None:
         return None, why
-    node, event = value.get("nodeid"), value.get("event")
+    event = value.get("event")
+    if event == COLLECTED:
+        count = value.get("count")
+        # type(), never isinstance(): True is an int, and no count.
+        if set(value) == _COLLECTED_KEYS and type(count) is int and count >= 0:
+            return (COLLECTED, count), ""
+        return None, "event_schema_mismatch"
+    node = value.get("nodeid")
     if not isinstance(node, str) or not node:
         return None, "event_schema_mismatch"
     if event == START and set(value) == _START_KEYS:
@@ -154,8 +176,9 @@ def read_record(path: Path) -> tuple[Record | None, str]:
     """The record at ``path`` read whole, else ``(None, why)``; ``(None, "")`` when there is none.
 
     Every complete line must be one this module writes, the first a header, or the record
-    is unusable (``record_unreadable:line_N:WHY``) and never read in part. A last line
-    without its newline is one a kill cut short, and is left out.
+    is unusable (``record_unreadable:line_N:WHY``) and never read in part. So is one with a
+    second collected line: the plugin writes one, and two leave the run's count unknown. A
+    last line without its newline is one a kill cut short, and is left out.
     """
 
     try:
@@ -174,17 +197,24 @@ def read_record(path: Path) -> tuple[Record | None, str]:
     header, why = _header(lines[0])
     if header is None:
         return None, f"record_unreadable:line_1:{why}"
-    last: dict[str, tuple[str, ...]] = {}
+    last: dict[str, tuple[Any, ...]] = {}
+    collected: int | None = None
     for number, line in enumerate(lines[1:], start=2):
         event, why = _event(line)
         if event is None:
             return None, f"record_unreadable:line_{number}:{why}"
+        if event[0] == COLLECTED:
+            if collected is not None:
+                return None, f"record_unreadable:line_{number}:collected_repeated"
+            collected = event[1]
+            continue
         # Moved to the end, so the order is that of each node's last line.
         last.pop(event[1], None)
         last[event[1]] = event
     outcomes = {node: (event[2], event[3]) for node, event in last.items() if event[0] == FINISH}
     in_flight = tuple(node for node, event in last.items() if event[0] == START)
-    return Record(dict(header["inputs"]), header["inputs_digest"], outcomes, in_flight), ""
+    inputs, digest = dict(header["inputs"]), header["inputs_digest"]
+    return Record(inputs, digest, outcomes, in_flight, collected), ""
 
 
 def carried_passed(path: Path) -> frozenset[str]:
@@ -237,7 +267,8 @@ def _decided(earlier: tuple[str, str] | None, outcome: str, when: str) -> tuple[
 
 
 class NodeProgress:
-    """One run's record: deselects what the header carries, appends each start and finish.
+    """One run's record: deselects what the header carries, appends how many nodes the run
+    collected, then each start and finish.
 
     ``reports`` marks the process whose hooks see every node's reports, the xdist controller
     or the one process under ``-n 0``: the record's only writer. Its hooks are the plugin's;
@@ -248,6 +279,7 @@ class NodeProgress:
         self.path = path
         self.reports = reports
         self.stopped = ""
+        self._counted = False
         self._phases: dict[str, tuple[str, str]] = {}
         self._file: Any = None
 
@@ -257,6 +289,17 @@ class NodeProgress:
         if dropped:
             config.hook.pytest_deselected(items=dropped)
             items[:] = [item for item in items if item.nodeid not in carried]
+
+    def pytest_collection_finish(self, session: Any) -> None:
+        # Under -n 0 the one process collected, the carried nodes deselected above. An xdist
+        # controller collects nothing, so this never runs there.
+        self._count(len(session.items))
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_xdist_node_collection_finished(self, node: Any, ids: Sequence[str]) -> None:
+        # Under xdist, on the controller: what one worker collected, its carried nodes
+        # deselected. Optional, so a run without xdist loaded accepts the plugin.
+        self._count(len(ids))
 
     def pytest_runtest_logstart(self, nodeid: str) -> None:
         if self.reports:
@@ -279,6 +322,13 @@ class NodeProgress:
             terminalreporter.write_line(
                 f"release node progress: stopped appending to {self.path}: {self.stopped}"
             )
+
+    def _count(self, count: int) -> None:
+        # Once: xdist hands out no node before every worker collected the same ids, so the
+        # first worker's count is the run's.
+        if self.reports and not self._counted:
+            self._counted = True
+            self._append({"event": COLLECTED, "count": count})
 
     def _append(self, payload: Mapping[str, Any]) -> None:
         if self.stopped:
