@@ -5332,6 +5332,24 @@ def run_citation_drift_checks(
                         row["suggested_citation"] = (
                             f"{relative}::{enclosing}" if enclosing else None
                         )
+                        # NF-2026-01165: a cited `def` line whose text the
+                        # candidate rewrote (signature change) still names the
+                        # symbol's start; resolve it through the symbol's new
+                        # first line instead of reporting target_changed.
+                        # ponytail: spans start at the first decorator, so a
+                        # decorated def cited at its `def` line is not covered.
+                        after_spans = py_spans[relative][1]
+                        if (
+                            new_start is None
+                            and old_end is None
+                            and enclosing
+                            and old_spans is not None
+                            and old_spans[enclosing][0] == old_start
+                            and after_spans is not None
+                            and enclosing in after_spans
+                        ):
+                            new_start = after_spans[enclosing][0]
+                            row["new_line"] = new_start
                     # A range whose ends now resolve out of order no longer
                     # names one span: it is target_changed, never "moved".
                     resolved = new_start is not None and (

@@ -149,3 +149,34 @@ def test_syntax_error_on_either_side_yields_no_symbol_rows(tmp_path):
         old_lines=[*OLD_LINES, "def broken(:"],
     )
     assert _check(baseline2, candidate2) == []
+
+
+# NF-2026-01165: a citation of exactly an undecorated `def` line whose
+# signature the candidate rewrote resolves through the symbol's new start.
+DEF_OLD = ["# h", "def f(a):", "    return a"]
+
+
+def test_def_line_signature_rewrite_in_place_yields_no_row(tmp_path):
+    new = ["# h", "def f(a, b):", "    return a"]
+    baseline, candidate = _pair(tmp_path, new, "See src/m.py:2 here.\n", old_lines=DEF_OLD)
+    assert _check(baseline, candidate) == []
+
+
+def test_def_line_signature_rewrite_shifted_is_moved(tmp_path):
+    new = ["# h", "x = 1", "y = 2", "def f(a, b):", "    return a"]
+    baseline, candidate = _pair(tmp_path, new, "See src/m.py:2 here.\n", old_lines=DEF_OLD)
+    rows = _check(baseline, candidate)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "moved"
+    assert rows[0]["replacement"] == "src/m.py:4"
+    assert rows[0]["new_line"] == 4
+    assert rows[0]["suggested_citation"] == "src/m.py::f"
+
+
+def test_def_line_fix_keeps_rewritten_body_line_target_changed(tmp_path):
+    new = ["# h", "def f(a, b):", "    return a + b"]
+    baseline, candidate = _pair(tmp_path, new, "See src/m.py:3 here.\n", old_lines=DEF_OLD)
+    rows = _check(baseline, candidate)
+    assert len(rows) == 1
+    assert rows[0]["status"] == quality_evidence.CITATION_DRIFT_STATUS_TARGET_CHANGED
+    assert rows[0]["replacement"] is None
