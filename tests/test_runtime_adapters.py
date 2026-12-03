@@ -152,8 +152,13 @@ def test_claude_worker_tools_flag_is_the_role_builtin_set(
     assert plan.argv, plan.validation_reason
     names = plan.argv[plan.argv.index("--tools") + 1].split(",")
     expected = (
-        ["Read", shell, "Grep", "Glob"] if read_only else ["Read", shell, "Write"]
+        [name for name in ["Read", shell, "Grep", "Glob"] if name != "PowerShell"]
+        if read_only
+        else [name for name in ["Read", shell, "Write"] if name != "PowerShell"]
     ) + ["ToolSearch"]
+    # NF-2026-01144: the AppContainer worker gets no shell name in --tools.
+    if windows_powershell:
+        assert "PowerShell" not in names and "Bash" not in names
     assert names == expected
     assert "--disable-slash-commands" in plan.argv
     assert not any(name.startswith("mcp__") for name in names)
@@ -183,14 +188,19 @@ def test_claude_windows_appcontainer_worker_gets_powershell_lists(
     assert plan.argv, plan.validation_reason
     allowed, denied = _claude_tool_lists(plan.argv)
     shell = runtime_adapters.CLAUDE_SHELL_POWERSHELL
-    assert allowed == list(
-        runtime_adapters.claude_allowed_tools(read_only=read_only, shell=shell)
-    )
-    assert denied == list(
-        runtime_adapters.claude_disallowed_tools(read_only=read_only, shell=shell)
-    )
-    assert "PowerShell" in allowed and "Bash" not in allowed
+    # NF-2026-01144: AppContainer PowerShell starts at C:\ -- no shell at all.
+    assert allowed == [
+        name
+        for name in runtime_adapters.claude_allowed_tools(read_only=read_only, shell=shell)
+        if name != "PowerShell"
+    ]
+    assert "PowerShell" not in allowed and "Bash" not in allowed
+    assert "PowerShell" in denied
     assert "Bash" in denied
+    for name in runtime_adapters.claude_disallowed_tools(read_only=read_only, shell=shell):
+        assert name in denied
+    tools = plan.argv[plan.argv.index("--tools") + 1].split(",")
+    assert "PowerShell" not in tools and "Bash" not in tools
 
 
 def test_claude_non_windows_worker_argv_is_unchanged(tmp_path):

@@ -2783,6 +2783,26 @@ def build_runtime_command(
         worker_shell = (
             CLAUDE_SHELL_POWERSHELL if _is_windows_host() else CLAUDE_SHELL_BASH
         )
+        worker_builtin_tools = list(
+            claude_builtin_tools(read_only=read_only, shell=worker_shell)
+        )
+        worker_allowed_tools = list(
+            claude_allowed_tools(read_only=read_only, shell=worker_shell)
+        )
+        worker_disallowed_tools = list(
+            claude_disallowed_tools(read_only=read_only, shell=worker_shell)
+        )
+        if worker_shell == CLAUDE_SHELL_POWERSHELL:
+            # NF-2026-01144: inside the AppContainer PowerShell starts at C:\ and
+            # cannot reach the worktree, reporting false success; give no shell.
+            worker_builtin_tools = [
+                name for name in worker_builtin_tools if name != CLAUDE_SHELL_POWERSHELL
+            ]
+            worker_allowed_tools = [
+                name for name in worker_allowed_tools if name != CLAUDE_SHELL_POWERSHELL
+            ]
+            if CLAUDE_SHELL_POWERSHELL not in worker_disallowed_tools:
+                worker_disallowed_tools.insert(0, CLAUDE_SHELL_POWERSHELL)
         argv = [
             executable,
             "-p",
@@ -2796,7 +2816,7 @@ def build_runtime_command(
                 if _manager_host
                 else (
                     "--tools",
-                    ",".join(claude_builtin_tools(read_only=read_only, shell=worker_shell)),
+                    ",".join(worker_builtin_tools),
                     "--disable-slash-commands",
                 )
             ),
@@ -2804,14 +2824,14 @@ def build_runtime_command(
             *(
                 CLAUDE_MANAGER_ALLOWED_TOOLS
                 if _manager_host
-                else claude_allowed_tools(read_only=read_only, shell=worker_shell)
+                else worker_allowed_tools
             ),
             "--no-session-persistence",
             "--disallowedTools",
             *(
                 CLAUDE_MANAGER_DISALLOWED_TOOLS
                 if _manager_host
-                else claude_disallowed_tools(read_only=read_only, shell=worker_shell)
+                else worker_disallowed_tools
             ),
         ]
         # Partial-message mode emits a JSON event for nearly every provider
