@@ -27,6 +27,7 @@ import io
 import json
 import os
 import queue
+import re
 import selectors
 import subprocess
 import sys
@@ -40,6 +41,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]  # tools/geoai-task-mcp
 SRC = REPO / "src"
 EXT_DIR = REPO / "vscode-extension"
+_PACKAGING_OUTPUT_TAIL_CHARS = 4000
+_NODE_ROOT_LSTAT_DENIED = re.compile(r"EPERM: operation not permitted, lstat '[A-Za-z]:\\\\?'")
 
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
@@ -59,14 +62,58 @@ def _vsix_path(output_dir: Path) -> Path:
     now routed through ``AIWORKHUB_VALIDATION_EXEC_SCRATCH_ROOT`` into
     ``output_dir`` so the build never touches the release ``dist/`` directory.
     """
+    # Measured in the sparse AppContainer validation worktree: the extension
+    # sources are not materialised there, so the fixture used to die with a
+    # bare FileNotFoundError before node even ran. Skip only on that measured
+    # absence, naming exactly what is missing; a healthy checkout has both.
+    missing_inputs = [
+        rel
+        for rel in ("package.json", "test/package-vsix.js")
+        if not (EXT_DIR / rel).is_file()
+    ]
+    if missing_inputs:
+        pytest.skip(
+            "host-only: VSIX packaging inputs absent from this (sparse) checkout: "
+            + ", ".join(f"vscode-extension/{rel}" for rel in missing_inputs)
+        )
     version = json.loads((EXT_DIR / "package.json").read_text(encoding="utf-8"))["version"]
-    subprocess.run(
-        ["node", "test/package-vsix.js"],
-        cwd=str(EXT_DIR),
-        check=True,
-        timeout=120,
-        env={**os.environ, "AIWORKHUB_VALIDATION_EXEC_SCRATCH_ROOT": str(output_dir)},
-    )
+    scratch_env = {**os.environ, "AIWORKHUB_VALIDATION_EXEC_SCRATCH_ROOT": str(output_dir)}
+
+    def _run_node(*node_flags: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["node", *node_flags, "test/package-vsix.js"],
+            cwd=str(EXT_DIR),
+            check=False,
+            timeout=120,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=scratch_env,
+        )
+
+    try:
+        completed = _run_node()
+        # Measured in the Windows AppContainer validation lane: node's CJS
+        # loader realpath()s the entry script before any user code runs and
+        # that lstat()s every ancestor including the drive root, which the
+        # sandbox denies (``EPERM: operation not permitted, lstat 'D:\'``).
+        # package-vsix.js never gets control, so the only remedy is to tell
+        # node not to resolve symlinks for the entry script. Retry only on
+        # that measured failure so a healthy host keeps the plain invocation.
+        if completed.returncode != 0 and _NODE_ROOT_LSTAT_DENIED.search(completed.stdout or ""):
+            completed = _run_node("--preserve-symlinks-main", "--preserve-symlinks")
+    except FileNotFoundError as exc:
+        pytest.skip(f"host-only: the `node` executable could not be launched ({exc})")
+    if completed.returncode != 0:
+        output = completed.stdout or ""
+        tail = output[-_PACKAGING_OUTPUT_TAIL_CHARS:]
+        pytest.fail(
+            f"node test/package-vsix.js exited {completed.returncode}; "
+            f"output tail ({_PACKAGING_OUTPUT_TAIL_CHARS} chars max):\n{tail}",
+            pytrace=False,
+        )
     built = output_dir / f"aiworkhub-{version}.vsix"
     assert built.is_file(), f"packaging step did not produce {built.name}"
     return built
