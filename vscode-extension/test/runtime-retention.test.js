@@ -145,6 +145,78 @@ function fixture() {
   }
 }
 
+// autoPrune: the unattended prune reuses scan, quarantine and purge. It keeps the
+// current, latest KEEP_GENERATIONS and leased generations, keeps a batch inside
+// its undo window, purges it after UNDO_MS, and a second run is a no-op.
+{
+  const value = fixture();
+  try {
+    const first = retention.autoPrune({ ...value, isPidAlive: () => false });
+    assert.equal(first.quarantined, 2);
+    assert.deepEqual(first.errors, []);
+    assert.equal(first.purged_batches, 0);
+    assert.ok(!fs.existsSync(path.join(value.storageRoot, "runtime", "generations", value.names[0])));
+    assert.ok(!fs.existsSync(path.join(value.storageRoot, "runtime", "generations", value.names[1])));
+    for (const name of value.names.slice(2)) {
+      assert.ok(fs.existsSync(path.join(value.storageRoot, "runtime", "generations", name)), `kept ${name}`);
+    }
+    const inside = retention.autoPrune({
+      storageRoot: value.storageRoot,
+      nowMs: value.nowMs + retention.UNDO_MS - 1,
+      isPidAlive: () => false,
+    });
+    assert.equal(inside.purged_batches, 0);
+    assert.equal(retention.listBatches(value).count, 1);
+    const expired = retention.autoPrune({
+      storageRoot: value.storageRoot,
+      nowMs: value.nowMs + retention.UNDO_MS + 1,
+      isPidAlive: () => false,
+    });
+    assert.equal(expired.purged_batches, 1);
+    assert.ok(expired.purged_bytes > 0);
+    assert.equal(retention.listBatches(value).count, 0);
+    const again = retention.autoPrune({
+      storageRoot: value.storageRoot,
+      nowMs: value.nowMs + retention.UNDO_MS + 1,
+      isPidAlive: () => false,
+    });
+    assert.deepEqual(again, { quarantined: 0, purged_batches: 0, purged_bytes: 0, errors: [] });
+  } finally {
+    fs.rmSync(value.storageRoot, { recursive: true, force: true });
+  }
+}
+
+{
+  const value = fixture();
+  try {
+    const lease = retention.acquireLease({
+      generationRoot: path.join(value.storageRoot, "runtime", "generations", value.names[0]),
+      windowId: "window_test",
+      pid: process.pid,
+    });
+    const result = retention.autoPrune({ ...value, isPidAlive: () => true });
+    assert.equal(result.quarantined, 1);
+    assert.ok(fs.existsSync(path.join(value.storageRoot, "runtime", "generations", value.names[0])));
+    assert.ok(!fs.existsSync(path.join(value.storageRoot, "runtime", "generations", value.names[1])));
+    lease.dispose();
+  } finally {
+    fs.rmSync(value.storageRoot, { recursive: true, force: true });
+  }
+}
+
+{
+  const storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-runtime-retention-"));
+  try {
+    fs.mkdirSync(path.join(storageRoot, "runtime"), { recursive: true });
+    fs.writeFileSync(path.join(storageRoot, "runtime", "generations"), "not-a-directory\n");
+    const result = retention.autoPrune({ storageRoot, isPidAlive: () => false });
+    assert.equal(result.quarantined, 0);
+    assert.deepEqual(result.errors, ["scan:runtime_generations_root_invalid"]);
+  } finally {
+    fs.rmSync(storageRoot, { recursive: true, force: true });
+  }
+}
+
 console.log("runtime retention lifecycle: ok");
 
 // NF-2026-02223: the worker-thread scan is the same scan, byte for byte.
@@ -161,6 +233,24 @@ console.log("runtime retention lifecycle: ok");
     fs.rmSync(value.storageRoot, { recursive: true, force: true });
   }
   console.log("runtime retention scanAsync: ok");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+
+// autoPruneAsync runs the same autoPrune on a worker thread and must agree with it.
+(async () => {
+  const value = fixture();
+  try {
+    const result = await retention.autoPruneAsync({ storageRoot: value.storageRoot, nowMs: value.nowMs });
+    assert.equal(result.quarantined, 2);
+    assert.deepEqual(result.errors, []);
+    assert.ok(!fs.existsSync(path.join(value.storageRoot, "runtime", "generations", value.names[0])));
+    assert.ok(fs.existsSync(path.join(value.storageRoot, "runtime", "generations", value.names[4])));
+  } finally {
+    fs.rmSync(value.storageRoot, { recursive: true, force: true });
+  }
+  console.log("runtime retention autoPruneAsync: ok");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

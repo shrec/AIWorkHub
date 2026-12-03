@@ -10,6 +10,7 @@ const LEASE_SCHEMA = "aiworkhub.stable_runtime_lease.v1";
 const RETENTION_SCHEMA = "aiworkhub.runtime_retention.v1";
 const RETENTION_MARKER_SCHEMA = "aiworkhub.runtime_retention_marker.v1";
 const SCAN_WORKER_SCHEMA = "aiworkhub.runtime_retention_scan_worker.v1";
+const AUTO_PRUNE_WORKER_SCHEMA = "aiworkhub.runtime_retention_auto_prune_worker.v1";
 const KEEP_GENERATIONS = 3;
 const MIN_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const LEASE_FRESH_MS = 10 * 60 * 1000;
@@ -397,11 +398,7 @@ function purge(options) {
 // extension-host thread that stalls every extension in the window. scanAsync
 // runs the same scan() in a worker thread of THIS file (no extra file to
 // package) with the default pidAlive, and resolves with its exact payload.
-function scanAsync(options) {
-  const input = {
-    storageRoot: String(path.resolve(options.storageRoot)),
-    nowMs: Number.isFinite(options.nowMs) ? options.nowMs : Date.now(),
-  };
+function runWorker(schemaId, input, failureTag) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const settle = (fn, value) => {
@@ -411,18 +408,87 @@ function scanAsync(options) {
     };
     let worker;
     try {
-      worker = new Worker(__filename, { workerData: { schema_id: SCAN_WORKER_SCHEMA, options: input } });
+      worker = new Worker(__filename, { workerData: { schema_id: schemaId, options: input } });
     } catch (err) {
       reject(err);
       return;
     }
     worker.once("message", (reply) => {
       if (reply && reply.ok === true) settle(resolve, reply.payload);
-      else settle(reject, new Error(String((reply && reply.error) || "runtime_retention_scan_worker_failed")));
+      else settle(reject, new Error(String((reply && reply.error) || `${failureTag}_failed`)));
     });
     worker.once("error", (err) => settle(reject, err));
-    worker.once("exit", (code) => settle(reject, new Error(`runtime_retention_scan_worker_exit:${code}`)));
+    worker.once("exit", (code) => settle(reject, new Error(`${failureTag}_exit:${code}`)));
   });
+}
+
+function scanAsync(options) {
+  const input = {
+    storageRoot: String(path.resolve(options.storageRoot)),
+    nowMs: Number.isFinite(options.nowMs) ? options.nowMs : Date.now(),
+  };
+  return runWorker(SCAN_WORKER_SCHEMA, input, "runtime_retention_scan_worker");
+}
+
+// autoPrune is the unattended twin of the manual Runtime Cache button. It reuses
+// scan (current, latest KEEP_GENERATIONS, live/unknown leases and MIN_AGE_MS stay
+// protected), quarantine (bound to the scan's preview digest, confirmed) and
+// purge (UNDO_MS gate). A failure is recorded in errors[] and never thrown.
+function autoPrune(options) {
+  const storageRoot = path.resolve(options.storageRoot);
+  const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const isPidAlive = options.isPidAlive || pidAlive;
+  const errorText = (err) => String((err && err.message) || err);
+  const result = { quarantined: 0, purged_batches: 0, purged_bytes: 0, errors: [] };
+  let preview = null;
+  try {
+    preview = scan({ storageRoot, nowMs, isPidAlive });
+  } catch (err) {
+    result.errors.push(`scan:${errorText(err)}`);
+  }
+  if (preview && !preview.ok) {
+    result.errors.push(`scan:${String(preview.error || "runtime_retention_scan_failed")}`);
+  } else if (preview && preview.candidates.length) {
+    try {
+      const moved = quarantine({
+        storageRoot,
+        nowMs,
+        isPidAlive,
+        previewDigest: preview.preview_digest,
+        confirm: true,
+      });
+      result.quarantined = Number(moved.quarantined || 0);
+    } catch (err) {
+      result.errors.push(`quarantine:${errorText(err)}`);
+    }
+  }
+  let batches = [];
+  try {
+    batches = listBatches({ storageRoot, nowMs }).batches;
+  } catch (err) {
+    result.errors.push(`list:${errorText(err)}`);
+  }
+  for (const batch of batches) {
+    if (!batch.purge_eligible) continue;
+    try {
+      const purged = purge({ storageRoot, batchId: batch.batch_id, confirm: true, nowMs });
+      result.purged_batches += 1;
+      result.purged_bytes += Number(purged.bytes || 0);
+    } catch (err) {
+      result.errors.push(`purge:${batch.batch_id}:${errorText(err)}`);
+    }
+  }
+  return result;
+}
+
+// NF-2026-02223: autoPrune walks and renames generation trees, so it runs on a
+// worker thread of this file, the same way scanAsync does.
+function autoPruneAsync(options) {
+  const input = {
+    storageRoot: String(path.resolve(options.storageRoot)),
+    nowMs: Number.isFinite(options.nowMs) ? options.nowMs : Date.now(),
+  };
+  return runWorker(AUTO_PRUNE_WORKER_SCHEMA, input, "runtime_retention_auto_prune_worker");
 }
 
 module.exports = {
@@ -434,6 +500,8 @@ module.exports = {
   RETENTION_MARKER_SCHEMA,
   UNDO_MS,
   acquireLease,
+  autoPrune,
+  autoPruneAsync,
   listBatches,
   purge,
   quarantine,
@@ -442,10 +510,15 @@ module.exports = {
   scanAsync,
 };
 
-if (!isMainThread && workerData && workerData.schema_id === SCAN_WORKER_SCHEMA) {
+const WORKER_ENTRIES = {
+  [SCAN_WORKER_SCHEMA]: scan,
+  [AUTO_PRUNE_WORKER_SCHEMA]: autoPrune,
+};
+
+if (!isMainThread && workerData && Object.prototype.hasOwnProperty.call(WORKER_ENTRIES, workerData.schema_id)) {
   let reply;
   try {
-    reply = { ok: true, payload: scan(workerData.options) };
+    reply = { ok: true, payload: WORKER_ENTRIES[workerData.schema_id](workerData.options) };
   } catch (err) {
     reply = { ok: false, error: String((err && err.message) || err) };
   }

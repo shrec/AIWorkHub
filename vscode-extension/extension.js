@@ -3726,6 +3726,38 @@ function scanRuntimeRetentionOffThread() {
     });
 }
 
+// Generations accumulate with no unattended cleanup, so each activation schedules
+// one autoPrune, at least 60 s after activation, unref'd and cleared on dispose.
+// It runs on a worker thread (NF-2026-02223), logs to the output channel, shows
+// no modal and no prompt. The manual Runtime Cache button is unchanged.
+const RUNTIME_AUTO_PRUNE_DELAY_MS = 60 * 1000;
+
+function scheduleRuntimeAutoPrune(context, stableRuntime) {
+  const storageRoot = stableRuntime && stableRuntime.storageRoot;
+  if (!storageRoot) return;
+  const timer = setTimeout(() => {
+    runRuntimeAutoPrune(storageRoot);
+  }, RUNTIME_AUTO_PRUNE_DELAY_MS);
+  if (typeof timer.unref === "function") timer.unref();
+  context.subscriptions.push({ dispose: () => clearTimeout(timer) });
+}
+
+async function runRuntimeAutoPrune(storageRoot) {
+  try {
+    const result = await runtimeRetention.autoPruneAsync({ storageRoot, nowMs: Date.now() });
+    outputChannel.appendLine(
+      `[runtime] auto-prune: quarantined ${Number(result.quarantined || 0)} generation(s), purged ${Number(result.purged_batches || 0)} expired batch(es) (${Number(result.purged_bytes || 0)} bytes), ${result.errors.length} error(s)`,
+    );
+    for (const message of result.errors) {
+      outputChannel.appendLine(`[runtime] auto-prune error: ${message}`);
+    }
+  } catch (err) {
+    outputChannel.appendLine(`[runtime] auto-prune failed: ${sanitizeErrorMessage(err)}`);
+  } finally {
+    invalidateRuntimeRetentionCache();
+  }
+}
+
 function startRuntimeRetentionScan() {
   if (runtimeRetentionScanPromise) return runtimeRetentionScanPromise;
   const run = scanRuntimeRetentionOffThread().finally(() => {
@@ -16432,6 +16464,7 @@ async function activate(context) {
   extensionRuntimeDir = stableRuntime.runtimeDir;
   try {
     startStableRuntimeLease(stableRuntime);
+    scheduleRuntimeAutoPrune(context, stableRuntime);
   } catch (err) {
     stableRuntimeInfo = stableRuntime;
     runtimeRetentionCache = {

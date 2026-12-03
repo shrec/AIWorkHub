@@ -6,6 +6,9 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+### Changed
+- Runtime Cache generations are now pruned automatically at extension activation: one background pass runs at least 60 s after activation, off the extension-host thread, without any prompt. Obsolete generations are quarantined into the 7-day undo batch and expired batches are purged. The current generation, the latest 3 generations and every live or unknown lease stay protected. The manual Runtime Cache button is unchanged.
+
 ## [0.13.26] - 2026-12-03
 
 0.13.25 was prepared but never tagged; its fixes ship in this release and are listed after this wave's.
