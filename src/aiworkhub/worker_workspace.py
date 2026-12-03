@@ -8079,7 +8079,7 @@ def _normalize_validation_interpreter_argv(
 
 
 def resolve_worker_validation_argv(
-    workspace: WorkerWorkspace, command: str
+    workspace: WorkerWorkspace, command: str, *, card: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
     """Resolve one declared validation command for IN-SANDBOX worker execution.
 
@@ -8106,8 +8106,13 @@ def resolve_worker_validation_argv(
     if command.startswith("lane:"):
         from .build_lane import resolve_lane_argv
         return resolve_lane_argv(command)
-    tokens, components, _tmpdir_override, cd_relative = (
-        _parse_validation_command_detailed(command)
+    from . import validation_row_env
+    tokens, components, _tmpdir_override, cd_relative = _parse_validation_command_detailed(command)
+    # NF-2026-01108: the lane's own row-env parse, read_roots and overlay (run_validations).
+    row_read_roots = validation_row_env.lane_read_roots(workspace, card)
+    row_env = _parse_validation_command_with_env(command, read_roots=row_read_roots)[4]
+    row_env_overlay = validation_row_env.resolved_overlay(
+        row_env, WorkspaceError, workspace_root=workspace.path, read_roots=row_read_roots
     )
     declared_head = tokens[0] if tokens else ""
     tokens, interpreter_authority = _normalize_validation_interpreter_argv(
@@ -8134,6 +8139,9 @@ def resolve_worker_validation_argv(
         "cd_relative": cd_relative,
         "interpreter_authority": interpreter_authority,
         "is_pytest": _is_pytest_validation_command(tokens),
+        # NF-2026-01108: stripped row env + overlay; apply via apply_resolved_overlay.
+        "row_env": row_env.receipt(),
+        "row_env_overlay": row_env_overlay,
     }
 
 
@@ -11681,52 +11689,44 @@ def _landlock_exec(argv: list[str]) -> int:
     return 126
 
 
+def _lex_validation_command(command: str, punctuation_chars: str = "") -> list[str]:
+    """POSIX-quote lexing of one validation row; never interprets it.
+
+    Keep POSIX-style quote removal because task-card validation commands are
+    cross-platform, but on Windows do not treat every backslash in a native
+    path as an escape character. With ``punctuation_chars`` an unquoted
+    operator character becomes its own token while a quoted one stays inside
+    its argument.
+    """
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=punctuation_chars)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if _is_windows_host():
+        lexer.escape = ""
+    return list(lexer)
+
+
 def _tokenize_validation_command(command: str) -> list[str]:
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         raise WorkspaceError("invalid_validation_command")
-    if any(ch in command for ch in ("\n", "\r", "|", ";", "`", ">", "<")):
+    if any(ch in command for ch in ("\n", "\r", "|", "`", ">", "<")):
         raise WorkspaceError(f"validation_shell_syntax_forbidden:{command[:120]}")
     try:
-        if _is_windows_host():
-            # Keep POSIX-style quote removal because task-card validation
-            # commands are cross-platform, but do not treat every backslash
-            # in a native Windows path as an escape character.
-            lexer = shlex.shlex(command, posix=True)
-            lexer.whitespace_split = True
-            lexer.commenters = ""
-            lexer.escape = ""
-            argv = list(lexer)
-        else:
-            argv = shlex.split(command, posix=True)
+        argv = _lex_validation_command(command)
+        # NF-2026-01108: only an UNQUOTED ``;`` separates; ``-c "a; b"`` is one argument.
+        lexed = _lex_validation_command(command, ";") if ";" in command else []
+        separated = any(set(token) == {";"} for token in lexed)
     except ValueError as exc:
         raise WorkspaceError(f"validation_parse_failed:{exc}") from exc
+    if separated:
+        raise WorkspaceError(f"validation_shell_syntax_forbidden:{command[:120]}")
     if not argv:
         raise WorkspaceError("validation_argv_empty")
     return argv
 
 
-_ENV_ASSIGNMENT_TOKEN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
-_SUPPORTED_VALIDATION_ENV_ASSIGNMENTS = frozenset({"PYTHONPATH", "TMPDIR"})
 _PYTHONPATH_FORBIDDEN_VALUE_CHARS = frozenset("$`*?[]~{}()|;&<>\n\r\t ")
 _SUPPORTED_VALIDATION_TMPDIR_VALUE = "/dev/shm"
-
-
-def _split_validation_env_prefix(argv: list[str]) -> tuple[dict[str, str], list[str]]:
-    """Extract at most one supported leading validation-only assignment."""
-    if not argv:
-        return {}, argv
-    match = _ENV_ASSIGNMENT_TOKEN_RE.match(argv[0])
-    if match is None:
-        return {}, argv
-    name, raw_value = match.group(1), match.group(2)
-    if name not in _SUPPORTED_VALIDATION_ENV_ASSIGNMENTS:
-        raise WorkspaceError(f"validation_env_assignment_not_supported:{name}")
-    rest = argv[1:]
-    if not rest:
-        raise WorkspaceError("validation_env_assignment_without_executable")
-    if _ENV_ASSIGNMENT_TOKEN_RE.match(rest[0]) is not None:
-        raise WorkspaceError("validation_env_assignment_multiple_not_supported")
-    return {name: raw_value}, rest
 
 
 def _validate_pythonpath_value(raw_value: str) -> tuple[str, ...]:
@@ -11797,37 +11797,31 @@ def _split_validation_cwd_prefix(argv: list[str]) -> tuple[str | None, list[str]
     return relative, rest
 
 
+def _parse_validation_command_with_env(
+    command: str,
+    *,
+    read_roots: tuple[str, ...] | None = None,
+    legacy_names: frozenset[str] | None = None,
+) -> tuple[list[str], tuple[str, ...], str | None, str | None, Any]:
+    """Legacy PYTHONPATH=/TMPDIR= keep their contract; row env comes back fifth (NF-2026-01108)."""
+    from . import validation_row_env
+
+    env, cd_relative, rest = validation_row_env.split_around_cwd(
+        _tokenize_validation_command(command), _split_validation_cwd_prefix, WorkspaceError,
+        read_roots=read_roots, legacy_names=legacy_names,
+    )
+    raw_pythonpath, tmpdir_override = env.legacy.get("PYTHONPATH"), env.legacy.get("TMPDIR")
+    components = () if raw_pythonpath is None else _validate_pythonpath_value(raw_pythonpath)
+    if tmpdir_override not in (None, _SUPPORTED_VALIDATION_TMPDIR_VALUE):
+        raise WorkspaceError(f"validation_tmpdir_value_not_supported:{tmpdir_override}")
+    return rest, components, tmpdir_override, cd_relative, env
+
+
 def _parse_validation_command_detailed(
     command: str,
 ) -> tuple[list[str], tuple[str, ...], str | None, str | None]:
-    """Parse the private validation-only environment and cwd-prefix channel.
-
-    The public ``parse_validation_command`` API intentionally remains a
-    two-tuple.  TMPDIR is accepted only for the one canonical value used by
-    task cards; arbitrary assignments and alternate paths stay fail-closed.
-    An optional environment-assignment prefix (``PYTHONPATH=``/``TMPDIR=``)
-    is accepted in EITHER of two positions -- never both -- so a command
-    shaped either ``PYTHONPATH=. cd sub && python3 -m pytest`` (env before
-    ``cd``) or ``cd sub && PYTHONPATH=. python3 -m pytest`` (env immediately
-    after the ``cd RELATIVE_DIR &&`` prefix) strips exactly one supported
-    assignment and merges it into the same ``components``/``tmpdir_override``
-    result.
-    """
-    argv = _tokenize_validation_command(command)
-    env, argv = _split_validation_env_prefix(argv)
-    cd_relative, rest = _split_validation_cwd_prefix(argv)
-    if not env and cd_relative is not None:
-        env, rest = _split_validation_env_prefix(rest)
-    components: tuple[str, ...] = ()
-    tmpdir_override: str | None = None
-    if "PYTHONPATH" in env:
-        components = _validate_pythonpath_value(env["PYTHONPATH"])
-    if "TMPDIR" in env:
-        raw_value = env["TMPDIR"]
-        if raw_value != _SUPPORTED_VALIDATION_TMPDIR_VALUE:
-            raise WorkspaceError(f"validation_tmpdir_value_not_supported:{raw_value}")
-        tmpdir_override = raw_value
-    return rest, components, tmpdir_override, cd_relative
+    """Four-tuple view of :func:`_parse_validation_command_with_env`; assignments are stripped."""
+    return _parse_validation_command_with_env(command)[:4]
 
 
 def parse_validation_command(command: str) -> tuple[list[str], tuple[str, ...]]:
@@ -13204,7 +13198,8 @@ def run_validations(
         )
         if batch_short_tmp is not None:
             tmp_env_value = str(batch_short_tmp)
-        from . import metadata_broker_status, toolchain_authority as _ta, validation_runner
+        from . import metadata_broker_status, toolchain_authority as _ta, validation_row_env
+        from . import validation_runner
         version_probes = _ta.ExecutableProbeCache()  # one --version probe per path per run
         for index, command in enumerate(rows):
             if results and results[-1].get("timed_out") is True:  # NF-2026-02096: never
@@ -13217,12 +13212,10 @@ def run_validations(
                 from .build_lane import run_lane_validation
                 results.append(run_lane_validation(workspace, command))
                 continue
-            (
-                tokens,
-                pythonpath_components,
-                tmpdir_override,
-                cd_relative,
-            ) = _parse_validation_command_detailed(command)
+            row_read_roots = validation_row_env.lane_read_roots(workspace, toolchain_authority_card)
+            tokens, pythonpath_components, tmpdir_override, cd_relative, row_env = (
+                _parse_validation_command_with_env(command, read_roots=row_read_roots)
+            )  # NF-2026-01108: argv[0] is the real command; row_env is this row's only
             declared_argv = list(tokens)
             if selected_backend == WINDOWS_APPCONTAINER_BACKEND:
                 tokens, interpreter_authority = _normalize_validation_interpreter_argv(
@@ -13306,6 +13299,11 @@ def run_validations(
                 isolated_task_queue_db=True,
                 verify_preprovisioned_home=selected_backend == "landlock",
             ) | cpu_budget_env(selected_backend)
+            env = validation_row_env.apply_for_workspace(  # NF-2026-01108: this row only
+                env, row_env, WorkspaceError, workspace_root=workspace.path,
+                read_roots=row_read_roots,
+                alias_root=SANDBOX_WORKSPACE if selected_backend == "bubblewrap" else None,
+            )
             tokens, tool_receipt = _ta.select_validation_executable(  # NF-2026-01969
                 declared_argv, tokens, env, version_probes, probe=not validation_executable_roots,
                 fact=_verify_authority_receipt_executable(
@@ -13558,6 +13556,8 @@ def run_validations(
                 "interpreter_authority": interpreter_authority,
                 "toolchain_authority_receipt": tool_receipt,
             }
+            if row_env.applied:  # NF-2026-01108: applied names (+ allowlisted values)
+                base_record["row_env"] = row_env.receipt()
             metadata_broker_status.annotate_landlock_record(base_record, selected_backend)  # NF-2026-01031
             started = time.monotonic()
             broker_read_fd: int | None = None

@@ -115,7 +115,6 @@ _CHMOD_TOKENS = (
     "setxattr",
     "utimensat",
 )
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 @dataclass(frozen=True)
@@ -1060,13 +1059,11 @@ def _command_segments(command: str) -> list[list[str]]:
             continue
         current.append(token)
     segments.append(current)
-    stripped: list[list[str]] = []
-    for segment in segments:
-        index = 0
-        while index < len(segment) and _ENV_ASSIGN_RE.match(segment[index]):
-            index += 1
-        stripped.append(segment[index:])
-    return stripped
+    # NF-2026-01108: the one shared assignment grammar (``NAME=``/``PATH+=``),
+    # so a row-env prefix is never classified as the segment's program.
+    from .validation_row_env import strip_leading_assignments
+
+    return [strip_leading_assignments(segment) for segment in segments]
 
 
 def _pytest_args(tokens: list[str]) -> list[str] | None:

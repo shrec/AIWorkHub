@@ -200,7 +200,7 @@ def _commands(raw: object) -> tuple[tuple[str, ...], ...]:
     """
     if not isinstance(raw, list) or len(raw) > MAX_HOST_COMMANDS:
         raise HostStageError(f"host_commands_invalid:list_of_at_most_{MAX_HOST_COMMANDS}")
-    from . import worker_workspace
+    from . import validation_row_env, worker_workspace
 
     commands: list[tuple[str, ...]] = []
     for index, argv in enumerate(raw):
@@ -227,11 +227,17 @@ def _commands(raw: object) -> tuple[tuple[str, ...], ...]:
                 "and call that script"
             )
             raise HostStageError(message[:200])
+        # NF-2026-01108: leading allowlisted ``NAME=VALUE``/``PATH+=<dir>``
+        # tokens are the row env (shared parser); the rest must read back unchanged.
         try:
-            parsed = worker_workspace.validation_argv(shlex.join(argv))
+            _row_env, command_argv = validation_row_env.split_leading_assignments(argv)
+        except validation_row_env.RowEnvError as exc:
+            raise HostStageError(f"host_command_invalid:{index}:{exc.reason}"[:200]) from exc
+        try:
+            parsed = worker_workspace.validation_argv(shlex.join(command_argv))
         except worker_workspace.WorkspaceError as exc:
             raise HostStageError(f"host_command_invalid:{index}:{exc}"[:200]) from exc
-        if parsed != list(argv):
+        if parsed != command_argv:
             raise HostStageError(f"host_command_invalid:{index}:prefix_form_unsupported")
         commands.append(tuple(argv))
     return tuple(commands)
@@ -424,7 +430,12 @@ def _env_skip_routes(
             argv = [""]
         else:
             try:
-                argv = worker_workspace.validation_argv(text)
+                # NF-2026-01108: the row's allowlisted assignments travel with
+                # the routed argv, so the host run gets the same row env.
+                rest, _components, _tmpdir, _cd, row_env = (
+                    worker_workspace._parse_validation_command_with_env(text)
+                )
+                argv = [*row_env.tokens(), *rest]
             except worker_workspace.WorkspaceError:
                 argv = [""]
         paths = list(skipped) if paths_ok else []
@@ -671,7 +682,11 @@ def _claim_scratch_leaf(scratch_root: Path) -> Path:
 
 
 def validation_command(
-    workspace: Any, argv: Sequence[str], scratch_root: Path
+    workspace: Any,
+    argv: Sequence[str],
+    scratch_root: Path,
+    *,
+    read_roots: Sequence[str] = (),
 ) -> tuple[list[str], dict[str, str]]:
     """``(argv, env)`` for one host command exactly as the card validation lane builds it.
 
@@ -685,9 +700,21 @@ def validation_command(
     holding that command's fresh pytest basetemp, and the lane's
     ``sanitized_env("validation")``.
     """
-    from . import platform_io, runtime_temp, worker_workspace as ww
+    from . import platform_io, runtime_temp, validation_row_env, worker_workspace as ww
 
     tree = Path(workspace.path)
+    # NF-2026-01108: leading allowlisted assignments (an env-skip route of a
+    # ``QT_QPA_PLATFORM=offscreen ...`` row) are split by the one shared parser
+    # and never reach interpreter/executable resolution as argv[0].
+    # ``read_roots`` are the card's, exactly as the lane passes them
+    # (``validation_row_env.lane_read_roots``), so an absolute ``PATH+=`` under a
+    # card read_root that task creation and the lane accept is accepted here too.
+    try:
+        row_env, argv = validation_row_env.split_leading_assignments(
+            argv, read_roots=tuple(read_roots)
+        )
+    except validation_row_env.RowEnvError as exc:
+        raise ww.WorkspaceError(exc.reason) from exc
     tokens, _interpreter = ww._normalize_validation_interpreter_argv(workspace, list(argv))
     is_pytest = ww._is_pytest_validation_command(tokens)
     components: tuple[str, ...] = ()
@@ -716,6 +743,15 @@ def validation_command(
     home = getattr(workspace, "home", None) or scratch_root / "home"
     env = ww.sanitized_env(
         "validation", home=Path(home), repo=Path(workspace.repo), isolated_task_queue_db=True
+    )
+    # NF-2026-01108: the row's allowlisted assignments, exactly as the lane
+    # applies them; the stage-owned keys set below still win.
+    env = validation_row_env.apply_for_workspace(
+        env,
+        row_env,
+        ww.WorkspaceError,
+        workspace_root=Path(workspace.path),
+        read_roots=tuple(read_roots),
     )
     if components:
         env["PYTHONPATH"] = os.pathsep.join(
@@ -747,19 +783,24 @@ def validation_command(
 class HostRunner:
     """The runner of one tree: lane-built argv/env, then :func:`run_argv`.
 
-    ``log_dir`` (the stage dir's ``logs``) is bound by the stage after
-    construction, so :func:`host_runner` keeps its ``(workspace, scratch_root)``
-    call shape; while it is ``None`` no per-command log is persisted.
+    ``log_dir`` (the stage dir's ``logs``) and ``read_roots`` (the card's
+    ``read_roots`` for ``PATH+=`` containment, NF-2026-01108) are bound by the
+    stage after construction, so :func:`host_runner` keeps its
+    ``(workspace, scratch_root)`` call shape; while ``log_dir`` is ``None`` no
+    per-command log is persisted.
     """
 
     def __init__(self, workspace: Any, scratch_root: Path) -> None:
         self.workspace = workspace
         self.scratch_root = scratch_root
         self.log_dir: Path | None = None
+        self.read_roots: tuple[str, ...] = ()
 
     def __call__(self, argv: Sequence[str], cwd: Path) -> Row:
         try:
-            built, env = validation_command(self.workspace, argv, self.scratch_root)
+            built, env = validation_command(
+                self.workspace, argv, self.scratch_root, read_roots=self.read_roots
+            )
         except Exception as exc:  # noqa: BLE001 -- a failed row naming the cause, never a pass
             return {
                 "argv": list(argv),
@@ -769,6 +810,12 @@ class HostRunner:
             }
         row = run_argv(built, cwd, env=env, log_dir=self.log_dir)
         row["declared_argv"] = list(argv)
+        from .validation_row_env import split_leading_assignments
+
+        # NF-2026-01108: already validated by ``validation_command`` above.
+        row_env_receipt = split_leading_assignments(argv)[0].receipt()
+        if row_env_receipt is not None:
+            row["row_env"] = row_env_receipt
         return row
 
 
@@ -1842,7 +1889,11 @@ def workspace_tree_ops(
         }
         runner = host_runner(tree, neutral_scratch_root(workspace.repo, state_dir.name))
         if isinstance(runner, HostRunner):
+            from .validation_row_env import lane_read_roots
+
             runner.log_dir = state_dir / LOG_DIR
+            # NF-2026-01108: the card's read_roots, exactly as run_validations passes them.
+            runner.read_roots = lane_read_roots(tree, card)
         return TreeHandle(
             path=Path(tree.path),
             record=record,

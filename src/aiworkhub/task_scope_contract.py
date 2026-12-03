@@ -206,12 +206,18 @@ _PLACEHOLDER_HEAD_RE = re.compile(r"^\{[^{}\s]*\}")
 
 
 def validation_placeholder_head(card: Mapping[str, Any]) -> tuple[int, str] | None:
-    """First ``(row_index, head)`` whose validation command starts with a ``{...}`` placeholder."""
+    """First ``(row_index, head)`` whose validation command starts with a ``{...}`` placeholder.
+
+    NF-2026-01108: leading ``NAME=VALUE`` assignments are skipped with the
+    shared row-env grammar, so the head checked is the real argv[0].
+    """
+    from .validation_row_env import strip_leading_assignments
+
     rows = card.get("validation") or []
     if not isinstance(rows, list):
         return None
     for index, row in enumerate(rows):
-        tokens = row.split() if isinstance(row, str) else []
+        tokens = strip_leading_assignments(row.split()) if isinstance(row, str) else []
         if tokens and _PLACEHOLDER_HEAD_RE.match(tokens[0]):
             return index, tokens[0][:240]
     return None
@@ -244,12 +250,77 @@ def validation_head_placeholder_refusal(card: Mapping[str, Any]) -> dict[str, An
     return result
 
 
+VALIDATION_ROW_ENV_REASON = "validation_row_env_refused"
+
+
+def validation_row_env_refusal_detail(card: Mapping[str, Any]) -> tuple[int, str, str] | None:
+    """First ``(row_index, name, reason)`` whose leading assignments are refused (NF-2026-01108).
+
+    The row goes through the lane's own parse path
+    (``worker_workspace._parse_validation_command_with_env``, which calls the
+    one shared ``validation_row_env`` parser) with
+    ``CREATION_LEGACY_NAMES``, so a denied name such as PYTHONPATH or
+    GITHUB_TOKEN, a non-allowlisted name, ``PATH=``, or a ``PATH+=`` directory
+    outside the workspace and the card's ``read_roots`` is refused here by
+    name. Any other parse failure is not this check's to report.
+    """
+    from . import validation_row_env, worker_workspace
+
+    rows = card.get("validation") or []
+    if not isinstance(rows, list):
+        return None
+    raw_roots = card.get("read_roots") or []
+    read_roots = tuple(
+        root for root in (raw_roots if isinstance(raw_roots, list) else []) if isinstance(root, str)
+    )
+    for index, row in enumerate(rows):
+        if not isinstance(row, str) or row.startswith("lane:"):
+            continue
+        try:
+            worker_workspace._parse_validation_command_with_env(
+                row,
+                read_roots=read_roots,
+                legacy_names=validation_row_env.CREATION_LEGACY_NAMES,
+            )
+        except worker_workspace.WorkspaceError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, validation_row_env.RowEnvError):
+                return index, cause.name[:240], cause.reason[:240]
+    return None
+
+
+def validation_row_env_refusal(card: Mapping[str, Any]) -> dict[str, Any] | None:
+    """``validation_row_env_refused:<reason>`` lifecycle error naming the variable, or None."""
+    from . import core
+
+    found = validation_row_env_refusal_detail(card)
+    if found is None:
+        return None
+    index, name, reason = found
+    result = core._lifecycle_error(f"{VALIDATION_ROW_ENV_REASON}:{reason}", 2)
+    result.update(
+        reason=VALIDATION_ROW_ENV_REASON,
+        field="validation",
+        validation_index=index,
+        name=name,
+        detail=reason,
+        hint=(
+            f"validation row {index} sets `{name}`, which a validation row may not set; "
+            "only allowlisted names (QT_*, LANG, LC_*, TZ, NO_COLOR, FORCE_COLOR, CI, "
+            "PYTHONHASHSEED, PYTHONUTF8, *_OFFSCREEN, ...) and `PATH+=<dir under the "
+            "workspace or a read_root>` are accepted"
+        ),
+    )
+    return result
+
+
 def creation_scope_refusal(repo: Path, card: Mapping[str, Any]) -> dict[str, Any] | None:
     """The first create-time scope refusal: forbidden contradictions, unresolved
-    validation head placeholders, then nested repos."""
+    validation head placeholders, refused row assignments, then nested repos."""
     return (
         path_contract_refusal(card)
         or validation_head_placeholder_refusal(card)
+        or validation_row_env_refusal(card)
         or nested_repository_refusal(repo, card)
     )
 
@@ -262,6 +333,9 @@ def creation_scope_reason(repo: Path, card: Mapping[str, Any]) -> str | None:
     placeholder = validation_placeholder_head(card)
     if placeholder is not None:
         return f"{VALIDATION_HEAD_PLACEHOLDER_REASON}:{placeholder[1]}"
+    row_env = validation_row_env_refusal_detail(card)
+    if row_env is not None:
+        return f"{VALIDATION_ROW_ENV_REASON}:{row_env[2]}"
     found = nested_repository_conflict(repo, card)
     if found is not None:
         return f"task_path_in_nested_repository:{found[0]}:{found[1][:240]}"
