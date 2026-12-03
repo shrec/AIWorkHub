@@ -90,7 +90,8 @@ function managerChatEventNode(event, chat = null) {
     const hint = managerChatToolHint(payload);
     const row = createElement("details", "manager-chat-tool-row is-result");
     row.open = false;
-    row.appendChild(managerConsoleToolSummary(name, (shown) => [shown + " result", hint].filter(Boolean).join(" · ")));
+    const bytes = managerConsoleOutputBytes(payload.output);
+    row.appendChild(managerConsoleToolSummary(name, (shown) => [shown + " result", hint, bytes === null ? "" : managerConsoleByteText(bytes)].filter(Boolean).join(" · ")));
     const body = createElement("div", "manager-chat-tool-row-body");
     const task = managerConsoleTaskOf(payload);
     if (task) body.appendChild(managerConsoleTaskHead(task));
@@ -162,6 +163,22 @@ function managerConsoleDroppedCount(payload) {
   return Math.max(0, numberValue(value));
 }
 
+// The size of a tool result's output in UTF-8 bytes; null when the result carries no output.
+function managerConsoleOutputBytes(output) {
+  if (output === undefined || output === null) return null;
+  const text = typeof output === "string" ? output : JSON.stringify(output) || "";
+  let bytes = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+function managerConsoleByteText(count) {
+  return `${count} byte${count === 1 ? "" : "s"}`;
+}
+
 // An owner echo's delivery, shown on its bubble: only a polled user_message (no `local`) was delivered.
 function managerConsoleDeliveryLabel(event) {
   const local = event && event.local;
@@ -176,12 +193,15 @@ const MANAGER_CONSOLE_CALLBACK_PREVIEW = 120;
 // A long wake-up text collapses to its first line's worth; the whole text is one click away.
 function managerConsoleCallbackNode(payload) {
   const text = payload.text ? String(payload.text) : "";
+  // The task and its state name what woke the manager; both are plain text from the log.
+  const detail = [payload.task_id ? `task ${payload.task_id}` : "", payload.state ? String(payload.state) : ""].filter(Boolean).join(" · ");
+  const head = `Automatic wake-up${detail ? ` · ${detail}` : ""}`;
   if (text.length <= MANAGER_CONSOLE_CALLBACK_PREVIEW) {
-    return createElement("div", "manager-chat-marker", `Automatic wake-up${text ? `: ${text}` : ""}`);
+    return createElement("div", "manager-chat-marker", `${head}${text ? `: ${text}` : ""}`);
   }
   const row = createElement("details", "manager-chat-tool-row is-callback");
   row.open = false;
-  row.appendChild(createElement("summary", "manager-chat-marker", `Automatic wake-up: ${limitText(text, MANAGER_CONSOLE_CALLBACK_PREVIEW)}`));
+  row.appendChild(createElement("summary", "manager-chat-marker", `${head}: ${limitText(text, MANAGER_CONSOLE_CALLBACK_PREVIEW)}`));
   const body = createElement("div", "manager-chat-tool-row-body");
   body.appendChild(document.createTextNode(text));
   row.appendChild(body);
@@ -567,7 +587,8 @@ function managerConsoleUsage(usage) {
   const output = pick("output", "output_tokens");
   if (input === null && output === null) return null;
   const cache = (pick("cache_read", "cache_read_input_tokens") || 0) + (pick("cache_write", "cache_creation_input_tokens") || 0);
-  return { input: input || 0, cache, output: output || 0 };
+  const fill = typeof usage.context_fill === "number" && Number.isFinite(usage.context_fill) && usage.context_fill >= 0 ? usage.context_fill : null;
+  return { input: input || 0, cache, output: output || 0, fill };
 }
 
 // One pass over the raw events: per-turn first event and tool ids, the end time of each reasoning
@@ -643,6 +664,7 @@ function managerConsoleFooterText(event, chat = null) {
   const parts = [Number.isInteger(turn) ? `turn ${turn}` : "turn", `${tools} tool${tools === 1 ? "" : "s"}`];
   const usage = managerConsoleUsage(event && event.payload && event.payload.usage);
   if (usage) parts.push(`in ${managerConsoleCompact(usage.input)}`, `cache ${managerConsoleCompact(usage.cache)}`, `out ${managerConsoleCompact(usage.output)}`);
+  if (usage && usage.fill !== null) parts.push(`ctx ${Math.round(usage.fill * 100)}%`);
   // managerChatEventTime is 0 without a timestamp; no duration is better than a made-up one.
   const start = info ? managerChatEventTime(info.first) : 0;
   const end = managerChatEventTime(event);

@@ -453,8 +453,8 @@ test("a tool title hides the MCP prefix, keeps it in title and puts status befor
   assert.equal(call.textContent, "task_read · done · a.py");
   assert.equal(call.attrs.title, "mcp__aiworkhub_tools__task_read · done · a.py");
   const result = flat(api.managerChatEventNode({ type: "tool_result", payload: { name: "mcp__s__read", output: "x" } })).find((n) => n.tag === "summary");
-  assert.equal(result.textContent, "read result");
-  assert.equal(result.attrs.title, "mcp__s__read result");
+  assert.equal(result.textContent, "read result · 1 byte");
+  assert.equal(result.attrs.title, "mcp__s__read result · 1 byte");
   const plain = flat(api.managerChatEventNode({ type: "tool_call", payload: { name: "Bash", input: {} } })).find((n) => n.tag === "summary");
   assert.equal(plain.textContent, "Bash · running");
 });
