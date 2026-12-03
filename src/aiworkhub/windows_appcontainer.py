@@ -1375,6 +1375,43 @@ def _all_packages_grant_hint(path: str) -> str:
     return detail if len(detail) <= _GRANT_HINT_MAX_CHARS else command
 
 
+# NF-2026-00039: the closed vocabulary a card-level terminal record may carry
+# for an AppContainer launch failure, so the actionable icacls hint is never
+# reduced to an opaque ``worker_failed`` exit 126.
+TERMINAL_REASON_INSTALL_ROOT_NEEDS_OWNER_GRANT = (
+    "appcontainer_install_root_needs_owner_grant"
+)
+TERMINAL_REASON_LAUNCH_FAILED = "appcontainer_launch_failed"
+
+
+def terminal_failure_reason(exc: BaseException) -> dict[str, str]:
+    """Typed terminal reason for a launch-time exception, or ``{}``.
+
+    Only an :class:`AppContainerError` maps; anything else is not ours to name.
+    A filesystem grant refused for lack of WRITE_DAC on a persistent install
+    root (the :func:`_all_packages_grant_hint` detail) is
+    ``appcontainer_install_root_needs_owner_grant`` with the bounded icacls
+    text as ``remediation``; every other AppContainerError is
+    ``appcontainer_launch_failed`` with its structured reason.
+    """
+    if not isinstance(exc, AppContainerError):
+        return {}
+    detail = str(exc.detail or "")
+    if (
+        exc.reason == AppContainerReason.FILESYSTEM_GRANT_FAILED
+        and "icacls " in detail
+    ):
+        return {
+            "terminal_reason": TERMINAL_REASON_INSTALL_ROOT_NEEDS_OWNER_GRANT,
+            "appcontainer_reason": exc.reason.value,
+            "remediation": detail[:_GRANT_HINT_MAX_CHARS],
+        }
+    return {
+        "terminal_reason": TERMINAL_REASON_LAUNCH_FAILED,
+        "appcontainer_reason": exc.reason.value,
+    }
+
+
 
 # ---------------------------------------------------------------------------
 # Argv-preserving Windows command line construction (no shell parsing)

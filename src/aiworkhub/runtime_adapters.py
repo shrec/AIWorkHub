@@ -3146,6 +3146,8 @@ REFUSAL_QUOTA_EXHAUSTED = "quota_exhausted"
 REFUSAL_BALANCE_EXHAUSTED = "balance_exhausted"
 REFUSAL_RATE_LIMITED = "rate_limited"
 REFUSAL_CREDENTIAL_REJECTED = "credential_rejected"
+# The one remediation a credential_rejected outcome carries (NF-2026-00793).
+REMEDIATION_REAUTHENTICATION_REQUIRED = "reauthentication_required"
 REFUSAL_PROVIDER_UNAVAILABLE = "provider_unavailable"
 # A bare 401/403 whose body names no cause: authentication, quota and rate
 # limiting are indistinguishable from the status code alone, so the classifier
@@ -3235,6 +3237,13 @@ _CREDENTIAL_TOKENS: tuple[str, ...] = (
     "token expired",
     "oauth session expired",
     "oauth expired",
+    # NF-2026-00793: the Claude CLI's own expired-OAuth 401 body reads
+    # "OAuth token has expired. Please obtain a new token or refresh your
+    # existing token." and, for a logged-out profile, "Please run /login".
+    # Both name the credential, so the bare-401 fallback must not swallow them.
+    "token has expired",
+    "please run /login",
+    "invalid bearer token",
     "session expired",
     "revoked",
 )
@@ -3583,6 +3592,14 @@ def classify_provider_outcome(
         "exit_code": code,
         "status_code": status_code,
         "reason": reason,
+        # NF-2026-00793: a rejected credential (e.g. an expired Claude CLI
+        # OAuth token) is never retried on the same route; the operator must
+        # re-authenticate, and the outcome says so in one closed token.
+        **(
+            {"remediation": REMEDIATION_REAUTHENTICATION_REQUIRED}
+            if kind == REFUSAL_CREDENTIAL_REJECTED
+            else {}
+        ),
     }
 
 

@@ -28,6 +28,10 @@ try:
     from . import appcontainer_loopback_relay, windows_appcontainer
     from .windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 except ImportError:  # direct-script entrypoint
+    # NF-2026-00992: PYTHONSAFEPATH=1 drops the script dir from sys.path; put
+    # back the trusted install dir (never cwd) so sibling modules resolve.
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     import appcontainer_loopback_relay  # type: ignore[no-redef]
     import windows_appcontainer  # type: ignore[no-redef]
     from windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
@@ -45,6 +49,8 @@ try:
         supervisor_evidence,
     )
 except ImportError:  # direct-script entrypoint
+    if str(Path(__file__).resolve().parent) not in sys.path:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
     from platform_io import atomic_replace, chmod_fd, chmod_path, retrying_unlink
     from provider_usage import live_total_tokens, read_provider_usage
     from token_budget import (  # type: ignore[no-redef]
@@ -1668,6 +1674,9 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                 "stdout_tail": _stdout_tail,
                 "stderr_tail": _stderr_tail,
                 "error": (f"{type(exc).__name__}:{exc}" + cleanup_error)[:500],
+                # NF-2026-00039: a typed terminal reason (and the icacls
+                # remediation, when that is the cause) instead of a bare 126.
+                **windows_appcontainer.terminal_failure_reason(exc),
                 "started_at_epoch": started_epoch,
                 "finished_at_epoch": time.time(),
                 "deadline_epoch": deadline_epoch,
