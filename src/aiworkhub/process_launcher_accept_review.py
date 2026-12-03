@@ -525,6 +525,31 @@ def reviewer_evidence(
             key=lambda attempt: (attempt["finished_at"], attempt["request_id"]),
             default=None,
         )
+        # NF-2026-01172: the row's report is the card's sealed receipt. When
+        # that receipt names the reviewer request that sealed it, THAT attempt
+        # supplies the row's request id, state and hub measurement -- a later
+        # attempt of the same reviewer task never lends its state to an
+        # earlier report it did not seal.
+        receipt = row.get("receipt")
+        sealer = receipt.get("reviewer") if isinstance(receipt, Mapping) else None
+        sealed_request_id = (
+            str(sealer.get("request_id") or "") if isinstance(sealer, Mapping) else ""
+        )
+        sealed_attempt = next(
+            (
+                attempt
+                for attempt in candidates
+                if sealed_request_id and attempt["request_id"] == sealed_request_id
+            ),
+            None,
+        )
+        if sealed_attempt is not None:
+            chosen = sealed_attempt
+            usable = (
+                [sealed_attempt]
+                if sealed_attempt["state"] in _REVIEWER_USABLE_STATES
+                else []
+            )
         running = live_by_task.get(row["task_id"])
         chosen_request_id = str((chosen or {}).get("request_id") or "")
         resolved.append(
@@ -543,7 +568,7 @@ def reviewer_evidence(
                 # candidate; never derived from its report.
                 **(
                     {"overlay_unreachable": True}
-                    if usable
+                    if chosen is not None
                     and reviewer_hub_inspection.overlay_unreachable(
                         lambda rid=chosen_request_id: self._request_events(rid),
                         chosen_request_id,
@@ -2353,6 +2378,39 @@ def blind_reviewer_lens_missing_paths(
     ``quality_evidence.blind_lens_missing_paths`` and are empty for a lens
     blind for another reason (process_limit only, constant report).
     """
+    return {
+        lens: list(entry["missing_paths"])
+        for lens, entry in blind_reviewer_lens_evidence(
+            reviewers,
+            finding_dispositions,
+            candidate_changed_path_hashes,
+            other_candidate_digests,
+        ).items()
+    }
+
+
+# NF-2026-01172: the reviewer listed the packet's own candidate hashes in
+# ``inspected_files`` while the hub measured no candidate read for its request.
+BLIND_REASON_DETAIL_INSPECTED_WITHOUT_MEASURED_READ = (
+    "inspected_files_listed_without_measured_read"
+)
+
+
+def blind_reviewer_lens_evidence(
+    reviewers: list[dict[str, Any]],
+    finding_dispositions: list[Mapping[str, Any]] | None = None,
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
+    other_candidate_digests: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Each blind lens -> ``missing_paths``, ``reasons`` and an optional ``reason_detail``.
+
+    ONE computation (NF-2026-01172): the lens set and its reasons are
+    ``quality_evidence.blind_reviewer_lens_reasons`` -- whose keys ARE
+    ``quality_evidence.blind_reviewer_lenses`` -- over exactly the inputs the
+    fold uses, so naming a reason can never add or drop a blind lens.
+    ``reason_detail`` is set when an overlay-unreachable report of the lens
+    nonetheless lists ``inspected_files`` whose hashes match the candidate.
+    """
     # NF-2026-02308: the hub-measured set, stamped onto the reports by id, so the
     # preview predicts the fold's refusal for a reviewer that never read the
     # candidate exactly where the fold makes it.
@@ -2362,7 +2420,7 @@ def blind_reviewer_lens_missing_paths(
         if isinstance(candidate_changed_path_hashes, Mapping)
         else None
     )
-    blind = quality_evidence.blind_reviewer_lenses(
+    reasons_by_lens = quality_evidence.blind_reviewer_lens_reasons(
         reports,
         dismissed_by_finding=quality_evidence.dismissed_finding_receipts(
             finding_dispositions
@@ -2382,7 +2440,27 @@ def blind_reviewer_lens_missing_paths(
         ),
     )
     missing = _blind_lens_missing_paths(reports, hashes)
-    return {lens: list(missing.get(lens, ())) for lens in sorted(blind)}
+    overlay_reason = (
+        f"{quality_evidence.REVIEWER_BLIND_COULD_NOT_INSPECT}:"
+        f"{quality_evidence.BLIND_BRANCH_OVERLAY_UNREACHABLE}"
+    )
+    evidence: dict[str, dict[str, Any]] = {}
+    for lens in sorted(reasons_by_lens):
+        reasons = reasons_by_lens[lens]
+        entry: dict[str, Any] = {
+            "missing_paths": list(missing.get(lens, ())),
+            "reasons": list(reasons),
+        }
+        if overlay_reason in reasons and any(
+            report.get("lens") == lens
+            and report.get(reviewer_hub_inspection.REVIEWER_REQUEST_ID_KEY)
+            in unreachable
+            and quality_evidence.inspected_hashes_match_candidate(report, hashes)
+            for report in reports
+        ):
+            entry["reason_detail"] = BLIND_REASON_DETAIL_INSPECTED_WITHOUT_MEASURED_READ
+        evidence[lens] = entry
+    return evidence
 
 
 def sealed_reviewer_binding_hashes(
@@ -2903,20 +2981,17 @@ def fold_accept_blockers(
     # report for any judgment lens, and predicting less would be the same
     # disagreement in the other direction.
     if required:
-        blind_paths = blind_reviewer_lens_missing_paths(
+        # NF-2026-01172: ONE computation names the blind lenses, the paths they
+        # left unread and WHY each is blind -- the reasons come from the same
+        # classifier call that decided the lens set, never a second rule.
+        blind_lenses = blind_reviewer_lens_evidence(
             evidence_rows,
             finding_dispositions,
             candidate_changed_path_hashes,
             other_candidate_digests,
         )
-        for lens in sorted(
-            _blind_reviewer_lenses(
-                evidence_rows,
-                finding_dispositions=finding_dispositions,
-                candidate_changed_path_hashes=candidate_changed_path_hashes,
-                other_candidate_digests=other_candidate_digests,
-            )
-        ):
+        for lens in sorted(blind_lenses):
+            entry = blind_lenses[lens]
             # NF-2026-01068: the blocker names the candidate paths nothing of
             # this lens read, so the manager knows what a fresh reviewer owes.
             blockers.append(
@@ -2925,29 +3000,50 @@ def fold_accept_blockers(
                     lens,
                     lens=lens,
                     **(
-                        {"missing_paths": list(blind_paths[lens])}
-                        if blind_paths.get(lens)
+                        {"missing_paths": list(entry["missing_paths"])}
+                        if entry["missing_paths"]
+                        else {}
+                    ),
+                    reasons=list(entry["reasons"]),
+                    **(
+                        {"reason_detail": entry["reason_detail"]}
+                        if entry.get("reason_detail")
                         else {}
                     ),
                 )
             )
-    # NF-2026-01068: a reviewer row whose OWN sealed report is blind is never
-    # shown as a usable verdict: the packet's lens state says could_not_inspect
-    # and names the paths it left unread, by the fold's own classifier.
-    blind_row_paths: dict[int, list[str]] = {}
+    # NF-2026-01068 / NF-2026-01172: a reviewer row whose OWN sealed report is
+    # blind is never shown as a usable verdict, whatever its attempt state: the
+    # row says could_not_inspect, names the paths it left unread and the
+    # reasons, judged from that row's report alone -- never from another
+    # attempt or another reviewer of the same lens.
+    blind_rows: dict[int, dict[str, Any]] = {}
     for row in reviewers:
-        if not row.get("usable") or not isinstance(row.get("receipt"), Mapping):
+        if not isinstance(row.get("receipt"), Mapping):
             continue
-        row_blind = blind_reviewer_lens_missing_paths(
+        row_blind = blind_reviewer_lens_evidence(
             [row],
             finding_dispositions,
             candidate_changed_path_hashes,
             other_candidate_digests,
         )
         if row_blind:
-            blind_row_paths[id(row)] = sorted(
-                {path for paths in row_blind.values() for path in paths}
-            )
+            blind_rows[id(row)] = {
+                "missing_paths": sorted(
+                    {
+                        path
+                        for entry in row_blind.values()
+                        for path in entry["missing_paths"]
+                    }
+                ),
+                "blind_reasons": sorted(
+                    {
+                        reason
+                        for entry in row_blind.values()
+                        for reason in entry["reasons"]
+                    }
+                ),
+            }
     # NF-2026-01742: the manager's ``confirm_high_risk`` and an owner approval
     # are different facts; the one shared predicate decides which clears this.
     if risk_profile.get(
@@ -2982,21 +3078,17 @@ def fold_accept_blockers(
                     "request_id": row["request_id"],
                     "state": (
                         REVIEWER_LENS_STATE_COULD_NOT_INSPECT
-                        if id(row) in blind_row_paths
+                        if id(row) in blind_rows
                         else row["state"]
                     ),
-                    "usable": bool(row["usable"]) and id(row) not in blind_row_paths,
+                    "usable": bool(row["usable"]) and id(row) not in blind_rows,
                     "running": bool(row.get("running")),
                     "required": row["lens"] in required,
                     "selected": any(
                         chosen_row is row for chosen_row in chosen
                     ),
                     "has_verified_report": isinstance(row.get("receipt"), Mapping),
-                    **(
-                        {"missing_paths": blind_row_paths[id(row)]}
-                        if id(row) in blind_row_paths
-                        else {}
-                    ),
+                    **blind_rows.get(id(row), {}),
                 }
                 for row in reviewers
             ),
