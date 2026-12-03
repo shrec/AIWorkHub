@@ -4953,6 +4953,46 @@ def review_feedback_identity(card: Mapping[str, Any] | None) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _terminal_failure_record(
+    card: Mapping[str, Any],
+    substatus: str,
+    evidence_payload: Mapping[str, Any],
+    *,
+    runner: str,
+    card_claim_epoch: int,
+    attached_request_id: str,
+    now: str,
+) -> tuple[dict[str, Any], Any]:
+    """The one ``terminal_failure`` record shape and its verification.
+
+    Shared by ``mark_terminal_failure`` and
+    ``record_launch_failed_attempt_delta`` (NF-2026-01152) so the record the
+    retry carry authenticates has exactly one definition.
+    """
+    deterministic_verification = _deterministic_verification_for_evidence(
+        substatus, evidence_payload, claim_epoch=card_claim_epoch, card=card
+    )
+    terminal = {
+        "substatus": substatus,
+        "evidence": evidence_payload,
+        "deterministic_verification": deterministic_verification,
+        "recorded_at": now,
+        "runner": runner,
+        "claim_epoch": card_claim_epoch,
+        # NF-2026-00548: the identical-relaunch guard compares the card as
+        # it stood at this failure against the card at the next launch.
+        # Without these stamps the guard is fail-open forever.
+        "request_id": str(
+            evidence_payload.get("request_id") or attached_request_id or ""
+        ),
+        "adapter_id": str(evidence_payload.get("adapter_id") or ""),
+        "error_hash": bounded_error_hash(evidence_payload.get("error")),
+        "card_content_sha256": card_content_identity(card),
+        "review_feedback_identity": review_feedback_identity(card),
+    }
+    return terminal, deterministic_verification
+
+
 def mark_terminal_failure(
     root: str | Path,
     task_id: str,
@@ -5024,28 +5064,16 @@ def mark_terminal_failure(
                 f"claim_epoch_mismatch:expected={claim_epoch}"
                 f":current={card_claim_epoch}"
             )
-        deterministic_verification = _deterministic_verification_for_evidence(
-            substatus, evidence_payload, claim_epoch=card_claim_epoch, card=card
-        )
         now = datetime.now(timezone.utc).isoformat()
-        terminal = {
-            "substatus": substatus,
-            "evidence": evidence_payload,
-            "deterministic_verification": deterministic_verification,
-            "recorded_at": now,
-            "runner": runner,
-            "claim_epoch": card_claim_epoch,
-            # NF-2026-00548: the identical-relaunch guard compares the card as
-            # it stood at this failure against the card at the next launch.
-            # Without these stamps the guard is fail-open forever.
-            "request_id": str(
-                evidence_payload.get("request_id") or attached_request_id or ""
-            ),
-            "adapter_id": str(evidence_payload.get("adapter_id") or ""),
-            "error_hash": bounded_error_hash(evidence_payload.get("error")),
-            "card_content_sha256": card_content_identity(card),
-            "review_feedback_identity": review_feedback_identity(card),
-        }
+        terminal, deterministic_verification = _terminal_failure_record(
+            card,
+            substatus,
+            evidence_payload,
+            runner=runner,
+            card_claim_epoch=card_claim_epoch,
+            attached_request_id=attached_request_id,
+            now=now,
+        )
         card.update(
             status="blocked",
             worker_status=substatus,
@@ -5084,6 +5112,125 @@ def mark_terminal_failure(
         )
         conn.commit()
         return True, "blocked"
+
+
+def record_launch_failed_attempt_delta(
+    root: str | Path,
+    task_id: str,
+    *,
+    runner: str,
+    request_id: str,
+    evidence: Mapping[str, Any] | None = None,
+    reason: str = "",
+) -> tuple[bool, str]:
+    """Bind a provider-launched ``launch_failed`` attempt's measured delta.
+
+    NF-2026-01152: ``mark_launch_failed`` records no ``terminal_failure``, so
+    an attempt whose credential expired after the provider had edited its
+    retained worktree retried with ``predecessor_carry="no_changes"``.  The
+    measured evidence becomes this blocked episode's ``terminal_failure``
+    record and event -- built by the same ``_terminal_failure_record``
+    ``mark_terminal_failure`` uses -- which ``terminal_retry_rework_carry``
+    then authenticates unchanged.  ``reason`` names an unmeasured delta
+    instead: only the receipt is written and the retry behaves as before.
+    Compare-and-swap on the exact blocked episode; never moves the card.
+    """
+    request_id = str(request_id or "").strip()
+    reason = str(reason or "").strip()[:300]
+    payload = dict(evidence or {})
+    changed = payload.get("changed_paths")
+    if not request_id:
+        return False, "launch_request_id_required"
+    if not reason and (not isinstance(changed, list) or not changed):
+        return False, "no_changes"
+    _readiness, db_path = _require_ready(root)
+    with _write_connection(db_path) as conn:
+        _begin_immediate(conn)
+        row = conn.execute(
+            "SELECT runner, status, worker_status, card_json FROM tasks WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False, "task_not_found"
+        if str(row["runner"] or "") != runner:
+            return False, "runner_mismatch"
+        current = (str(row["status"] or ""), str(row["worker_status"] or ""))
+        if current != ("blocked", "launch_failed"):
+            return False, f"not_launch_failed:current={current[0]}/{current[1]}"
+        raw_card_json = str(row["card_json"] or "{}")
+        try:
+            card = json.loads(raw_card_json)
+        except json.JSONDecodeError:
+            card = None
+        if not isinstance(card, dict):
+            return False, "card_unreadable"
+        if str(card.get("launch_request_id") or "") != request_id:
+            return False, "launch_request_mismatch"
+        # Idempotent per launch episode, not per card: a record left by an
+        # older request_id is overwritten by this episode's measurement.
+        prior = card.get("launch_failed_attempt_delta")
+        if isinstance(prior, dict) and str(prior.get("request_id") or "") == request_id:
+            return False, "attempt_delta_already_recorded"
+        prior_terminal = card.get("terminal_failure")
+        if (
+            isinstance(prior_terminal, dict)
+            and str(prior_terminal.get("request_id") or "") == request_id
+        ):
+            return False, "attempt_delta_already_recorded"
+        now = datetime.now(timezone.utc).isoformat()
+        receipt: dict[str, Any] = {
+            "schema_id": "aiworkhub.launch_failed_attempt_delta.v1",
+            "request_id": request_id,
+            "recorded_at": now,
+            "state": reason or "recorded",
+        }
+        terminal: dict[str, Any] | None = None
+        if not reason:
+            payload["request_id"] = request_id
+            try:
+                card_claim_epoch = max(0, int(card.get("claim_epoch") or 0))
+            except (TypeError, ValueError):
+                card_claim_epoch = 0
+            terminal, _verification = _terminal_failure_record(
+                card,
+                "launch_failed",
+                payload,
+                runner=runner,
+                card_claim_epoch=card_claim_epoch,
+                attached_request_id=request_id,
+                now=now,
+            )
+            card["terminal_failure"] = terminal
+            receipt["changed_paths"] = sorted(
+                {str(path)[:300] for path in changed}
+            )[:_RETRY_CARRY_RECEIPT_MAX_PATHS]
+        card["launch_failed_attempt_delta"] = receipt
+        cur = conn.execute(
+            "UPDATE tasks SET updated_at=?, card_json=? WHERE task_id=? "
+            "AND status='blocked' AND worker_status='launch_failed' AND card_json=?",
+            (
+                now,
+                json.dumps(card, ensure_ascii=False, sort_keys=True),
+                task_id,
+                raw_card_json,
+            ),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return False, "attempt_delta_transition_conflict"
+        if terminal is not None:
+            conn.execute(
+                "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
+                "VALUES (?, 'terminal_failure', ?, ?, ?)",
+                (
+                    task_id,
+                    runner,
+                    json.dumps(terminal, ensure_ascii=False, sort_keys=True),
+                    now,
+                ),
+            )
+        conn.commit()
+        return True, str(receipt["state"])
 
 
 # ``mark_terminal_failure`` states proving no later attempt could ever move

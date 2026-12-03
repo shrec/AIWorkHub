@@ -10788,6 +10788,14 @@ class ProcessManager:
                             reason=_settle_terminal_failure_authority()["error"],
                             request_id=request_id,
                         )
+                        if release_result.get("ok"):  # NF-2026-01152: carry a launched attempt's delta
+                            from . import terminal_attempt_delta
+
+                            release_result["attempt_delta"] = terminal_attempt_delta.record_launch_failed_attempt_delta(
+                                self.repo, workspace, metadata, request_id,
+                                supervisor_state=supervisor_state,
+                                supervisor_status=supervisor_status, retained=not cleanup,
+                            )
                     else:
                         failure_evidence = {
                             "request_id": request_id,
