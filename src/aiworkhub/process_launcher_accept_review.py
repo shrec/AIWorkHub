@@ -1526,180 +1526,30 @@ def validation_failed_source_evidence(
         found[key] = value
     return found["attempt_artifact_manifest"], found["evidence_record"]
 
-# Bounded inputs: a correction is a small repair of an already-reviewed
-# candidate, never a second candidate. Each cap refuses by name instead of
-# reading further.
-MAX_MANAGER_CORRECTION_PATCH_BYTES = 256 * 1024
-MAX_MANAGER_CORRECTION_FILES = 16
-MAX_MANAGER_CORRECTION_HUNKS = 256
-MAX_MANAGER_CORRECTION_TARGET_BYTES = 4 * 1024 * 1024
-
-_MANAGER_CORRECTION_HUNK = re.compile(
-    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
+# NF-2026-01104: the correction-patch applier and its write/receipt helpers live
+# in ``manager_correction_patch`` (one definition, re-exported here so every
+# existing caller keeps reading them from this module).
+from .manager_correction_patch import (  # noqa: E402
+    _MANAGER_CORRECTION_HUNK,
+    _MANAGER_CORRECTION_PREAMBLE,
+    CREATED_PATHS_KEY,
+    DELETED_PATHS_KEY,
+    MAX_MANAGER_CORRECTION_FILES,
+    MAX_MANAGER_CORRECTION_HUNKS,
+    MAX_MANAGER_CORRECTION_PATCH_BYTES,
+    MAX_MANAGER_CORRECTION_TARGET_BYTES,
+    ManagerCorrectionError,
+    _manager_correction_path,
+    check_create_target,
+    corrected_candidate_changes,
+    corrected_candidate_texts,
+    correction_identity,
+    in_allowed_writes,
+    receipt_with_correction,
+    unsealed_correction_paths,
+    widen_workspace_for_created,
+    write_corrected_candidate,
 )
-
-# The non-content header lines a ``git diff`` preamble may carry before the
-# ``---``/``+++`` pair. Anything else outside a hunk is unparsable, not noise.
-_MANAGER_CORRECTION_PREAMBLE = (
-    "diff ",
-    "index ",
-    "old mode ",
-    "new mode ",
-    "similarity ",
-    "dissimilarity ",
-    "rename ",
-    "copy ",
-)
-
-
-class ManagerCorrectionError(Exception):
-    """One named reason a manager correction is refused.
-
-    Carries a reason token only -- never patch text, file content or a digest --
-    so the message can be returned to the caller verbatim.
-    """
-
-
-def _manager_correction_path(raw: str) -> str:
-    """The repo-relative path one diff header names, or a named refusal."""
-    candidate = raw.split("\t", 1)[0].strip()
-    if candidate in ("", "/dev/null"):
-        raise ManagerCorrectionError("patch_file_create_or_delete_unsupported")
-    for prefix in ("a/", "b/"):
-        if candidate.startswith(prefix):
-            candidate = candidate[len(prefix):]
-            break
-    normalized = candidate.replace("\\", "/")
-    if (
-        not normalized
-        or normalized.startswith("/")
-        or ".." in normalized.split("/")
-        or "\x00" in normalized
-        or any(char in normalized for char in "*?[")
-        or ":" in normalized
-    ):
-        raise ManagerCorrectionError("patch_path_invalid")
-    return normalized
-
-
-def corrected_candidate_texts(patch: str, read_text: Any) -> dict[str, str]:
-    """Apply one unified diff to the sealed candidate, strictly.
-
-    ``read_text(relative)`` supplies the preimage for each path the patch names
-    and may itself raise :class:`ManagerCorrectionError`. Every hunk must land
-    at the line its own header states and its context and deleted lines must
-    match the preimage exactly: there is no fuzz, no offset search and no
-    partial application. A patch that does not parse, names a path twice,
-    creates or deletes a file, renames one, or disagrees with a single byte of
-    the candidate raises and NOTHING is written anywhere -- this function
-    returns the corrected text and never touches the filesystem itself.
-
-    Lines are split on ``\\n``; context and deleted lines match the preimage
-    ignoring exactly one trailing ``\\r`` on either side, so a CRLF file takes
-    an LF patch and vice versa (NF-2026-01116). The result keeps the file's own
-    line-ending style: unchanged lines are re-emitted byte-for-byte and added
-    lines take ``\\r\\n`` when the preimage uses it. Any other difference still
-    refuses ``patch_context_mismatch``. A ``\\ No newline at end of file`` marker
-    refuses by name rather than being guessed at.
-    """
-    if not isinstance(patch, str) or not patch.strip():
-        raise ManagerCorrectionError("patch_empty")
-    if len(patch.encode("utf-8")) > MAX_MANAGER_CORRECTION_PATCH_BYTES:
-        raise ManagerCorrectionError("patch_too_large")
-    lines = patch.replace("\r\n", "\n").split("\n")
-    corrected: dict[str, str] = {}
-    hunks = 0
-    index = 0
-    while index < len(lines):
-        header = lines[index]
-        if not header.startswith("--- "):
-            if header.strip() and not header.startswith(_MANAGER_CORRECTION_PREAMBLE):
-                raise ManagerCorrectionError("patch_unparsable")
-            index += 1
-            continue
-        if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
-            raise ManagerCorrectionError("patch_unparsable")
-        old_path = _manager_correction_path(header[4:])
-        new_path = _manager_correction_path(lines[index + 1][4:])
-        if old_path != new_path:
-            raise ManagerCorrectionError("patch_rename_unsupported")
-        if new_path in corrected:
-            raise ManagerCorrectionError("patch_duplicate_file")
-        if len(corrected) >= MAX_MANAGER_CORRECTION_FILES:
-            raise ManagerCorrectionError("patch_too_many_files")
-        index += 2
-        preimage = read_text(new_path)
-        # Splitting on "\n" keeps a CRLF file's "\r" on each line, so the
-        # unchanged lines are re-emitted byte-for-byte below.
-        crlf = "\r\n" in preimage
-        source = preimage.split("\n")
-        trailing_newline = bool(source) and source[-1] == ""
-        if trailing_newline:
-            source = source[:-1]
-        out: list[str] = []
-        cursor = 0
-        saw_hunk = False
-        while index < len(lines):
-            match = _MANAGER_CORRECTION_HUNK.match(lines[index])
-            if match is None:
-                break
-            saw_hunk = True
-            hunks += 1
-            if hunks > MAX_MANAGER_CORRECTION_HUNKS:
-                raise ManagerCorrectionError("patch_too_many_hunks")
-            old_start = int(match.group(1))
-            old_count = 1 if match.group(2) is None else int(match.group(2))
-            new_count = 1 if match.group(4) is None else int(match.group(4))
-            # An insertion-only hunk states the line BEFORE the insertion point;
-            # every other hunk states its own first line, 1-indexed.
-            start = old_start - 1 if old_count else old_start
-            if start < cursor or start + old_count > len(source):
-                raise ManagerCorrectionError("patch_hunk_out_of_range")
-            out.extend(source[cursor:start])
-            cursor = start
-            index += 1
-            taken_old = 0
-            taken_new = 0
-            while taken_old < old_count or taken_new < new_count:
-                if index >= len(lines):
-                    raise ManagerCorrectionError("patch_hunk_truncated")
-                body = lines[index]
-                index += 1
-                if body.startswith("\\"):
-                    raise ManagerCorrectionError(
-                        "patch_no_newline_marker_unsupported"
-                    )
-                # A trimmed empty context line is the one accepted shorthand:
-                # the declared counts, not the line shape, end the hunk.
-                kind = body[:1] if body else " "
-                text = body[1:] if body else ""
-                if kind == "+":
-                    taken_new += 1
-                    # An added line takes the FILE's line-ending style, not
-                    # the patch's: a CRLF file stays CRLF throughout.
-                    out.append(text.removesuffix("\r") + ("\r" if crlf else ""))
-                    continue
-                if kind not in (" ", "-"):
-                    raise ManagerCorrectionError("patch_unparsable")
-                # Exactly one trailing "\r" is the only tolerated difference;
-                # anything wider (whitespace, content) is still a mismatch.
-                if taken_old >= old_count or (
-                    source[cursor].removesuffix("\r") != text.removesuffix("\r")
-                ):
-                    raise ManagerCorrectionError("patch_context_mismatch")
-                original = source[cursor]
-                taken_old += 1
-                cursor += 1
-                if kind == " ":
-                    taken_new += 1
-                    out.append(original)
-        if not saw_hunk:
-            raise ManagerCorrectionError("patch_no_hunks")
-        out.extend(source[cursor:])
-        corrected[new_path] = "\n".join(out) + ("\n" if trailing_newline else "")
-    if not corrected:
-        raise ManagerCorrectionError("patch_no_file_headers")
-    return corrected
 
 
 def _verified_manager_identity(self: Any, core: Any, path_cls: Any) -> tuple[str, str]:
@@ -1748,6 +1598,7 @@ def validate_manager_correction(
     finding_dispositions: list[Mapping[str, Any]],
     core: Any,
     path_cls: Any,
+    confirm_destructive_change: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, str], str]:
     """Decide one manager correction BEFORE any promotion or state change.
 
@@ -1914,9 +1765,10 @@ def validate_manager_correction(
         if (finding["reviewer_request_id"], finding_id) not in confirmed:
             return None, {}, f"finding_not_confirmed:{finding_id}"[:200]
 
-    allowed = [
+    own_allowed = [
         value for value in (card.get("allowed_writes") or []) if isinstance(value, str)
     ]
+    allowed = list(own_allowed)
     # NF-2026-02241: the amended exact paths join the scope for THIS patch.
     allowed.extend(amended)
     amended_set = set(amended)
@@ -1927,10 +1779,7 @@ def validate_manager_correction(
         # Scope is decided BEFORE the file is opened: a path outside the card's
         # own ``allowed_writes`` is one this accept must not read, let alone
         # promote, and saying so by name is what makes the refusal legible.
-        if not any(
-            relative == pattern or fnmatch.fnmatchcase(relative, pattern)
-            for pattern in allowed
-        ):
+        if not in_allowed_writes(relative, allowed):
             raise ManagerCorrectionError(
                 f"path_outside_allowed_writes:{relative}"[:200]
             )
@@ -1966,21 +1815,56 @@ def validate_manager_correction(
         candidate_bytes[relative] = raw
         return text
 
+    def _read_created(relative: str) -> str:
+        # NF-2026-01104: a created path must match the card's OWN
+        # allowed_writes (an amendment admits existing canonical files only)
+        # and exist in neither the candidate, the accept tree nor canonical.
+        check_create_target(
+            relative,
+            allowed_writes=own_allowed,
+            in_candidate=in_candidate,
+            workspace_root=workspace.path,
+            repo_root=Path(str(self.repo)),
+        )
+        candidate_bytes[relative] = b""
+        return ""
+
     try:
-        corrected_texts = corrected_candidate_texts(patch, _read_candidate)
+        changes = corrected_candidate_changes(
+            patch, _read_candidate, read_created=_read_created
+        )
     except ManagerCorrectionError as exc:
         return None, {}, str(exc)[:200]
+    corrected_texts = changes.texts
+    created = set(changes.created)
+    deleted = set(changes.deleted)
+    for relative in changes.deleted:
+        # Only a sealed candidate path may be deleted, and only when the
+        # manager confirmed the destructive change; otherwise nothing changes.
+        if relative not in in_candidate:
+            return None, {}, f"patch_delete_target_not_in_candidate:{relative}"[:200]
+        if not confirm_destructive_change:
+            return (
+                None,
+                {},
+                f"patch_delete_requires_confirm_destructive_change:{relative}"[:200],
+            )
     # Every amended path must be one this patch actually corrects: the
     # amendment widens scope for the patch, never for anything else.
     untouched = [relative for relative in amended if relative not in corrected_texts]
     if untouched:
         return None, {}, f"allowed_writes_amendment_path_untouched:{untouched[0]}"[:200]
 
-    paths = sorted(corrected_texts)
+    paths = sorted([*corrected_texts, *deleted])
     candidate_hashes: dict[str, str] = {}
-    corrected_hashes: dict[str, str] = {}
+    corrected_hashes: dict[str, str | None] = {}
     for relative in paths:
         before = candidate_bytes[relative]
+        if relative in deleted:
+            # A deleted path's corrected digest is ``None``: absent after.
+            candidate_hashes[relative] = hashlib.sha256(before).hexdigest()
+            corrected_hashes[relative] = None
+            continue
         after = corrected_texts[relative].encode("utf-8")
         if before == after:
             return None, {}, f"patch_changes_nothing:{relative}"[:200]
@@ -2012,7 +1896,11 @@ def validate_manager_correction(
         # (the reply and the card history name it); the receipt identity still
         # binds every corrected path, amended or not, by its digests.
         record["allowed_writes_amendment"] = list(amended)
-        outside = sorted(relative for relative in paths if relative not in in_candidate)
+        outside = sorted(
+            relative
+            for relative in paths
+            if relative not in in_candidate and relative not in created
+        )
         if outside:
             from . import manager_card_amend
 
@@ -2022,6 +1910,12 @@ def validate_manager_correction(
             record[manager_card_amend.CANONICAL_PREIMAGE_KEY] = {
                 relative: candidate_hashes[relative] for relative in outside
             }
+    # NF-2026-01104: named only when present, so a modify-only record is
+    # exactly the record it always was.
+    if changes.created:
+        record[CREATED_PATHS_KEY] = list(changes.created)
+    if changes.deleted:
+        record[DELETED_PATHS_KEY] = list(changes.deleted)
     return record, corrected_texts, ""
 
 
@@ -2065,6 +1959,7 @@ def preview_manager_correction(
     reviewers: list[dict[str, Any]],
     reviewer_request_ids: list[str] | None,
     finding_dispositions: list[Mapping[str, Any]],
+    confirm_destructive_change: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read-only: the verdict ``accept_review`` reaches on ``correction``.
 
@@ -2101,6 +1996,7 @@ def preview_manager_correction(
             finding_dispositions=finding_dispositions,
             core=_pl.core,
             path_cls=_pl.Path,
+            confirm_destructive_change=confirm_destructive_change,
         )
     except Exception as exc:  # noqa: BLE001 -- a preview never raises at a manager
         unevaluated = f"manager_correction_unevaluated:{type(exc).__name__}"
@@ -3712,6 +3608,7 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             reviewers=preview_reviewers,
             reviewer_request_ids=overrides.get("reviewer_request_ids"),
             finding_dispositions=preview_dispositions,
+            confirm_destructive_change=bool(overrides.get("confirm_destructive_change")),
         )
     # The CANONICAL repository's policy, as accept_review reads it; a repo the
     # preview cannot read fails closed to requiring the owner.
@@ -4088,6 +3985,15 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "sealed_binding_blind_lenses",
     "accepted_reviewer_sealed_inputs",
     "manager_correction_refusal_error",
+    # NF-2026-01104: imported from ``manager_correction_patch``, its owner.
+    "CREATED_PATHS_KEY",
+    "DELETED_PATHS_KEY",
+    "ManagerCorrectionError",
+    "correction_identity",
+    "receipt_with_correction",
+    "unsealed_correction_paths",
+    "widen_workspace_for_created",
+    "write_corrected_candidate",
 )
 
 ACCEPT_REVIEW_SEAM_NAMES: tuple[str, ...] = (
@@ -5291,6 +5197,7 @@ def accept_review(
                         finding_dispositions=sealed_finding_dispositions,
                         core=core,
                         path_cls=Path,
+                        confirm_destructive_change=confirm_destructive_change,
                     )
                 )
                 if correction_record is None:
@@ -5303,7 +5210,8 @@ def accept_review(
                     }
                 # NF-2026-02241: a path the correction amended in by exact path
                 # is promoted, hashed and receipted like every changed path.
-                for relative in correction_record.get("paths_outside_candidate") or ():
+                # NF-2026-01104: so is a path the correction creates.
+                for relative in unsealed_correction_paths(correction_record):
                     if relative not in changed:
                         changed.append(relative)
             # NF-2026-01068: the SAME verdict function accept_preview returns.
@@ -5411,12 +5319,47 @@ def accept_review(
                         "task_id": task_id,
                         "promoted_paths": [],
                     }
+                # NF-2026-01104: created and deleted paths are written by
+                # ``write_corrected_candidate`` below; a modified path keeps
+                # this original overwrite loop.
+                not_modified = {
+                    *(correction_record.get(CREATED_PATHS_KEY) or ()),
+                    *(correction_record.get(DELETED_PATHS_KEY) or ()),
+                }
                 for relative in correction_record["paths"]:
+                    if relative in not_modified:
+                        continue
                     target_path = workspace.path / relative
                     correction_originals[relative] = target_path.read_bytes()
                     target_path.write_bytes(
                         corrected_texts[relative].encode("utf-8")
                     )
+                if not_modified:
+                    workspace = widen_workspace_for_created(workspace, correction_record)
+                    try:
+                        write_corrected_candidate(
+                            workspace.path,
+                            correction_record,
+                            corrected_texts,
+                            correction_originals,
+                        )
+                    except (ManagerCorrectionError, OSError) as exc:
+                        write_reason = (
+                            str(exc)
+                            if isinstance(exc, ManagerCorrectionError)
+                            else f"patch_write_failed:{type(exc).__name__}"
+                        )
+                        return _reply_with_correction_restored(
+                            workspace,
+                            correction_originals,
+                            {
+                                "ok": False,
+                                "error": manager_correction_refusal_error(write_reason),
+                                "request_id": request_id,
+                                "task_id": task_id,
+                                "promoted_paths": [],
+                            },
+                        )
                 accepted_path_hashes = {
                     **stored_hashes,
                     **correction_record["corrected_path_hashes"],
@@ -6232,7 +6175,17 @@ def accept_review(
         from . import process_launcher_acceptance as _acceptance
 
         try:
-            if correction_record is not None:
+            if correction_record is not None and correction_record.get(
+                DELETED_PATHS_KEY
+            ):
+                # NF-2026-01104: the same owner predicate, a deleted path read
+                # as absent from the corrected candidate.
+                correction_identity(
+                    _acceptance._correction_identity,
+                    correction_record,
+                    _changed_path_hashes(workspace, changed),
+                )
+            elif correction_record is not None:
                 _acceptance.verify_manager_correction_candidate(
                     correction_record, _changed_path_hashes(workspace, changed)
                 )
@@ -6310,10 +6263,13 @@ def accept_review(
                     changed_path_hashes=accepted_path_hashes,
                     attempt_artifact_manifest=attempt_artifact_receipt,
                     # Named only when a correction landed, so an accept without one
-                    # calls exactly the receipt builder it always called.
+                    # calls exactly the receipt builder it always called. A
+                    # correction that deletes a path is spliced in below instead
+                    # (NF-2026-01104): the builder cannot express a removed path.
                     **(
                         {"manager_correction": correction_record}
                         if correction_record is not None
+                        and not correction_record.get(DELETED_PATHS_KEY)
                         else {}
                     ),
                     # Likewise named only when a merge landed: each merge consumed
@@ -6333,16 +6289,25 @@ def accept_review(
                         else {}
                     ),
                 )
+                if correction_record is not None and correction_record.get(
+                    DELETED_PATHS_KEY
+                ):
+                    accepted_outcome_receipt = receipt_with_correction(
+                        accepted_outcome_receipt,
+                        correction_record,
+                        _acceptance._correction_identity,
+                    )
                 # NF-2026-02241: corrected paths admitted by an allowed_writes
                 # amendment were never sealed, so the receipt names them
                 # (``manager_correction.amended_paths``); without one it is unchanged.
-                if correction_record is not None and correction_record.get(
-                    "paths_outside_candidate"
-                ):
+                # NF-2026-01104: a created path is unsealed the same way.
+                unsealed = unsealed_correction_paths(correction_record)
+                if correction_record is not None and unsealed:
                     from . import manager_card_amend
 
                     accepted_outcome_receipt = manager_card_amend.receipt_with_amended_paths(
-                        accepted_outcome_receipt, correction_record
+                        accepted_outcome_receipt,
+                        {**correction_record, "paths_outside_candidate": unsealed},
                     )
             except (OSError, TypeError, ValueError, WorkspaceError) as exc:
                 # NF-2026-01008: the accept is atomic. Every promoted canonical

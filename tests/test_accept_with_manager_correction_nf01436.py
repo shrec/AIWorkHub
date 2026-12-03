@@ -422,8 +422,15 @@ class _StubManager:
         promoted: list[str] = []
         for relative in sorted(changed):
             target = self.repo / relative
+            source = workspace.path / relative
+            # NF-2026-01104: a path absent from the candidate is a deletion,
+            # promoted by unlinking it, as the real ``promote`` does.
+            if not source.exists():
+                target.unlink(missing_ok=True)
+                promoted.append(relative)
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes((workspace.path / relative).read_bytes())
+            target.write_bytes(source.read_bytes())
             promoted.append(relative)
         self.promoted.append(promoted)
         return promoted

@@ -889,7 +889,7 @@ def _canonical_json_hash(value: Any) -> str:
 
 def _manager_correction_shape(
     correction: Any, sealed_paths: list[str], sealed_hashes: dict[str, Any]
-) -> tuple[dict[str, str] | None, str]:
+) -> tuple[dict[str, str | None] | None, str]:
     """The corrected digests one receipt's ``manager_correction`` declares.
 
     Returns ``({path: corrected_digest}, "")`` when the optional object is
@@ -983,8 +983,17 @@ def _manager_correction_shape(
         or paths != sorted(candidate)
         or paths != sorted(corrected)
         or any(
-            not _is_hex_digest(candidate[relative])
-            or not _is_hex_digest(corrected[relative])
+            # NF-2026-01104: a ``None`` digest is a path absent on that side --
+            # a created path (amended, absent at baseline) or a deleted sealed
+            # path (absent after the correction). None on both is a no-op.
+            not (
+                _is_hex_digest(candidate[relative])
+                or (candidate[relative] is None and relative in amended)
+            )
+            or not (
+                _is_hex_digest(corrected[relative])
+                or (corrected[relative] is None and relative not in amended)
+            )
             or candidate[relative] == corrected[relative]
             or (
                 relative in sealed_paths
@@ -1015,7 +1024,10 @@ def _manager_correction_shape(
         or (cited_evidence and origin is None)
     ):
         return None, "accepted_outcome_receipt_manager_correction_malformed"
-    return {relative: str(corrected[relative]) for relative in paths}, ""
+    return {
+        relative: None if corrected[relative] is None else str(corrected[relative])
+        for relative in paths
+    }, ""
 
 
 def _promotion_merge_shape(
