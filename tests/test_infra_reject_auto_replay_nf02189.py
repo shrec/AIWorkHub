@@ -285,7 +285,9 @@ def test_every_other_reject_has_no_key_and_starts_nothing(
 
 
 @_BOTH_DISPOSITIONS
-@pytest.mark.parametrize("route", ["validation_environment", "base_drift", "classify"])
+# NF-2026-01139: the base_drift route of a replay's reject is covered by
+# tests/test_base_drift_replay_of_replay_nf01139.py.
+@pytest.mark.parametrize("route", ["validation_environment", "classify"])
 def test_rejecting_a_replay_does_not_replay_again(
     nf1112_coord: Path, manager: _Manager, proven_drift: None, to: str, route: str
 ) -> None:

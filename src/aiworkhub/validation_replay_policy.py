@@ -32,6 +32,11 @@ KEY_SCHEMA_ID = "aiworkhub.automatic_validation_replay_key.v1"
 CAPPED_CATEGORIES: frozenset[str] = frozenset({"validation_environment"})
 REPEATED_REFUSAL = "infra_reject_replay_environment_failure_repeated"
 SKIP_REASON = "environment_failure_repeated"
+# NF-2026-01139: the reject of a validation-only replay replays again only for
+# this category, and never onto the HEAD the rejected replay already ran on.
+DRIFT_CATEGORY = "base_drift"
+ONE_SHOT_REFUSAL = "rejected_request_was_validation_only_replay"
+SAME_BASE_REFUSAL = "base_drift_replay_same_base"
 # Bounds: the history scan, the failing rows read, and each folded text.
 MAX_HISTORY_EVENTS = 256
 _MAX_ROWS = 32
@@ -149,6 +154,32 @@ def same_failure(prior: Any, key: Mapping[str, Any]) -> bool:
         bool(key.get(field)) and prior.get(field) == key.get(field)
         for field in ("predecessor_request_id", "candidate_sha256")
     )
+
+
+def base_drift_replay_refusal(rejection: Mapping[str, Any] | None) -> str | None:
+    """Why the reject of a validation-only replay may not replay again, or None.
+
+    NF-2026-01139: a replay is replayed again only for base_drift, and only
+    onto a new canonical HEAD.  The reject's git proof pins both sides:
+    ``base_drift_proof['base_oid']`` is the base the rejected replay's own
+    terminal recorded (the same workspace field ``base_oid`` reads) and
+    ``head_oid`` is the canonical HEAD it was proven against.  Equal means this
+    candidate already ran on this HEAD (``SAME_BASE_REFUSAL``); either side
+    unknown, or any other category, keeps the one-shot refusal.
+    """
+    rejection = rejection if isinstance(rejection, Mapping) else {}
+    if rejection.get("failure_category") != DRIFT_CATEGORY:
+        return ONE_SHOT_REFUSAL
+    proof = rejection.get("base_drift_proof")
+    proof = proof if isinstance(proof, Mapping) else {}
+    # The proof's base is the run's workspace base: read it with ``base_oid``.
+    ran_on = base_oid({"evidence": {"workspace": {"base_oid": proof.get("base_oid")}}})
+    head = base_oid({"evidence": {"workspace": {"base_oid": proof.get("head_oid")}}})
+    if not head or not ran_on:
+        return ONE_SHOT_REFUSAL
+    if ran_on == head:
+        return SAME_BASE_REFUSAL
+    return None
 
 
 def replay_feedback(predecessor_request_id: str) -> str:

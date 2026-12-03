@@ -8082,6 +8082,7 @@ def _infra_reject_replay_refusal(card: Mapping[str, Any], status: str) -> str | 
     is never synthesized from a terminal event on this path.
     """
     from .accept_failure_cause import INFRA_REJECT_REPLAY_CATEGORIES
+    from .validation_replay_policy import base_drift_replay_refusal
 
     if status not in {"blocked", "pending"}:
         return f"not_blocked:current={status}"
@@ -8092,7 +8093,10 @@ def _infra_reject_replay_refusal(card: Mapping[str, Any], status: str) -> str | 
         or rejection.get("failure_category") not in INFRA_REJECT_REPLAY_CATEGORIES
     ):
         return "infra_reject_replay_rejection_not_infrastructure"
-    if rejection.get("rejected_validation_only_replay") is True:
+    if (
+        rejection.get("rejected_validation_only_replay") is True
+        and base_drift_replay_refusal(rejection) is not None
+    ):
         return "infra_reject_replay_already_replayed"
     predecessor = card.get("rework_predecessor")
     request_id = (
