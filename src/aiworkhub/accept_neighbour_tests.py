@@ -58,6 +58,7 @@ from .toolchain_authority import RECEIPT_CARD_KEY
 from .validation_skip_audit import (
     SKIP_REASONS_UNREADABLE,
     VALIDATION_ENV_SKIPPED,
+    is_environment_reason,
     parse_skip_line,
     skip_location_path,
 )
@@ -451,7 +452,7 @@ def select_neighbour_tests(
         selection = replace(selection, contract_tier_reason=failed)
     try:
         selection = _with_referencing(
-            Path(repo_root), selection, changed_paths, declared_commands
+            Path(repo_root), selection, changed_paths, declared_commands, candidate_root
         )
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
         reason = f"referencing_scan_failed:{type(exc).__name__}"
@@ -849,11 +850,43 @@ def _is_added_test(root: Path, path: str, candidate_root: Path | str | None) -> 
     return candidate_root is None or os.path.lexists(Path(candidate_root) / path)
 
 
+def _added_importer_stems(
+    root: Path, candidate_root: Path | str | None, changed_paths: Iterable[Any]
+) -> set[str]:
+    """NF-2026-01146: the stems of src/ modules that import a module this candidate adds.
+
+    A module the candidate adds (absent under ``root``) is imported by existing modules
+    whose own tests copy module lists as file-name literals (``"worker_workspace.py"`` in
+    ``tests/test_worker_workspace.py``). The import exists only in the candidate tree, so
+    the importers are read there; their stems join the referencing stems. Without a
+    candidate tree no import is visible and nothing is added.
+    """
+    if candidate_root is None:
+        return set()
+    added = [path for path in _production_paths(changed_paths) if not (root / path).is_file()]
+    modules = _direct.changed_modules(added)
+    if not modules:
+        return set()
+    packages = sorted({module.split(".", 1)[0] for module in modules})
+    sources = [
+        item
+        for package in packages
+        for item in _tree_files(
+            Path(candidate_root), f"src/{package}", lambda child: child.endswith(".py"), bounded=False
+        )
+    ]
+    importers, _module_aliases, _name_aliases = _direct.scan_reexporters(
+        sources, modules, frozenset(), workers=_scan_workers(len(sources))
+    )
+    return {name.rsplit(".", 1)[-1] for name in importers}
+
+
 def _with_referencing(
     root: Path,
     selection: NeighbourSelection,
     changed_paths: Iterable[Any],
     declared_commands: Sequence[str],
+    candidate_root: Path | str | None = None,
 ) -> NeighbourSelection:
     """Add the tests that load a changed module by path or ratchet its size.
 
@@ -866,7 +899,10 @@ def _with_referencing(
     if selection.limit == 0:
         return selection
     stems = sorted(
-        {path.rsplit("/", 1)[-1][: -len(".py")] for path in _production_paths(changed_paths)}
+        (
+            {path.rsplit("/", 1)[-1][: -len(".py")] for path in _production_paths(changed_paths)}
+            | _added_importer_stems(root, candidate_root, changed_paths)
+        )
         - {"__init__"}  # a package's __init__.py is named by fixtures that build packages
     )
     extra = [] if selection.lane == LANE_IMPACT_MAP else _non_python_paths(changed_paths)
@@ -1045,9 +1081,11 @@ def _with_reach(
     file the selection holds whole needs nothing. One it holds as node ids keeps
     them only when every site lies inside those very nodes; otherwise no node of it
     is provably unrelated and the node ids fold into the whole file. Any other
-    reaching file is appended whole -- unless it binds a changed module itself, which
-    the direct tier appends -- in path order, at most ``REACH_CAP`` with the overflow
-    named. Declared, invariant and unreadable-name problems follow the other tiers.
+    reaching file is appended whole, in path order, at most ``REACH_CAP`` with the overflow
+    named. A reaching file that binds a changed module itself is appended here too
+    (NF-2026-01146: the direct tier may cap it out); ``_with_direct``, which runs after,
+    skips the files already covered. Declared, invariant and unreadable-name problems follow
+    the other tiers.
     """
     if selection.limit == 0:
         return selection
@@ -1105,7 +1143,7 @@ def _with_reach(
         if nodes is not None:
             if hit.nodes is None or not hit.nodes <= nodes:
                 folds.append(hit.test)
-        elif not hit.direct:
+        else:  # NF-2026-01146: a direct-tier file that reaches a change is reached here too
             adds.append(hit.test)
     kept, omitted, cap_reason = _direct.cap_tests(adds, _direct.REACH_CAP, _direct.REACH_CAP_REASON)
     # A problem (unreadable/unparseable/unnamed/module-level change) is evidence even
@@ -1611,7 +1649,13 @@ def _record_unexecuted(
     rows: Sequence[Mapping[str, Any]],
     tree: str | None,
 ) -> dict[str, Any]:
-    """Record the changed test files this run selected but never executed (see above)."""
+    """Record the selected test files this run never executed (see above).
+
+    A changed test file that every row skipped is ``unexecuted``. NF-2026-01146: any other
+    selected file that every row skipped for an environment reason only (a host-only skip, say)
+    is ``skipped_neighbours``, named rather than counted as passed. Unknown is never success:
+    a changed file that no row shows running is ``unexecuted_unknown``.
+    """
     whole = {test for test in selection.tests if "::" not in test}
     picked: dict[str, set[str]] = {}
     for test in selection.tests:
@@ -1619,32 +1663,39 @@ def _record_unexecuted(
         if node:
             picked.setdefault(file, set()).add(node)
     files = whole | set(picked)
-    changed = [test for test in selection.changed_tests if test in files]
-    if not changed or not rows:
+    if not files or not rows:
         return evidence
+    changed = [test for test in selection.changed_tests if test in files]
+    others = sorted(files.difference(changed))
     unexecuted: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
     unknown: list[str] = []
-    for test in changed:
+    for test in [*changed, *others]:
         spans = _direct.file_node_spans(Path(tree) / test) if tree else None
         if spans is not None and test not in whole:  # only the selected nodes of it ran
             spans = tuple(span for span in spans if span[0] in picked[test])
         verdicts = [_file_skip_verdict(row, test, spans, files == {test}) for row in rows]
         if all(verdict == _SKIPPED for verdict, _nodes, _reasons in verdicts):
-            unexecuted.append({
+            reasons = {reason for _v, _n, found in verdicts for reason in found}
+            record = {
                 "test": test,
                 "nodes": sorted({f"{test}::{n}" for _v, found, _r in verdicts for n in found}),
-                "reasons": sorted({r for _v, _n, found in verdicts for r in found})[
-                    :MAX_REPORTED_FAILURES
-                ],
-            })
-        elif not any(verdict == _RAN for verdict, _nodes, _reasons in verdicts):
+                "reasons": sorted(reasons)[:MAX_REPORTED_FAILURES],
+            }
+            if test in changed:
+                unexecuted.append(record)
+            elif reasons and all(is_environment_reason(reason) for reason in reasons):
+                skipped.append(record)  # NF-2026-01146 (c): a host-only skip, named not passed
+        elif test in changed and not any(verdict == _RAN for verdict, _nodes, _reasons in verdicts):
             unknown.append(test)
     if unexecuted:
         evidence["unexecuted"] = unexecuted
+    if skipped:
+        evidence["skipped_neighbours"] = skipped
     if unknown:
         evidence["unexecuted_unknown"] = unknown
-    if unexecuted or unknown:
-        held = {row["test"] for row in unexecuted} | set(unknown)
+    held = {row["test"] for row in (*unexecuted, *skipped)} | set(unknown)
+    if held:
         evidence["passed_neighbours"] = [
             test for test in selection.tests if test.split("::", 1)[0] not in held
         ]

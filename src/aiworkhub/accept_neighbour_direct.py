@@ -314,7 +314,96 @@ def changed_symbols(old_text: str | None, new_text: str | None) -> tuple[frozens
             problems.add("module_level")
         elif not reach_names(bound):
             problems.add("unnamed_change")
-    return frozenset(names), ",".join(sorted(problems))
+    return frozenset(names | call_site_names(old_text, new_text)), ",".join(sorted(problems))
+
+
+# --- NF-2026-01146: call-site neighbours of a changed definition -----------------------
+# A test stubs a changed symbol by name, but the name need not be redefined by the diff.
+# Two kinds of name are touched by a change without being redefined: a callee whose call
+# site changed (``f(a, b)`` became ``f(a, b, feedback_reason=...)``), and a same-module
+# caller or callee of a changed definition (``evaluate_gate`` calls
+# ``normalize_contract``). Both join the changed names, so the reach tier sees them.
+
+
+def _call_sites(text: str) -> dict[str, frozenset[tuple[str, str]]]:
+    """Each top-level def and method of ``text`` with its ``(callee, argument text)`` pairs."""
+    tree = ast.parse(text)
+    functions: list[tuple[str, ast.AST]] = []
+    for node in tree.body:
+        if isinstance(node, _DEFS):
+            functions.append((node.name, node))
+        elif isinstance(node, ast.ClassDef):
+            functions.extend(
+                (f"{node.name}.{item.name}", item) for item in node.body if isinstance(item, _DEFS)
+            )
+    sites: dict[str, frozenset[tuple[str, str]]] = {}
+    for key, node in functions:
+        pairs: set[tuple[str, str]] = set()
+        for call in ast.walk(node):
+            if not isinstance(call, ast.Call):
+                continue
+            func = call.func
+            if isinstance(func, ast.Name):
+                callee = func.id
+            elif isinstance(func, ast.Attribute):
+                callee = func.attr
+            else:
+                continue
+            arguments = [ast.unparse(arg) for arg in call.args]
+            arguments += [f"{kw.arg or '**'}={ast.unparse(kw.value)}" for kw in call.keywords]
+            pairs.add((callee, ", ".join(arguments)))
+        sites[key] = frozenset(pairs)
+    return sites
+
+
+def _import_bindings(text: str) -> frozenset[str]:
+    """The module-level names ``text`` binds by an import or a from-import (alias if any)."""
+    tree = ast.parse(text)
+    return frozenset(
+        name
+        for node in tree.body
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for name in _bound_names(node)
+    )
+
+
+def call_site_names(old_text: str | None, new_text: str | None) -> frozenset[str]:
+    """The names a test may stub to reach a change that only touches call sites.
+
+    Within each changed definition: every callee the module defines or binds by import whose
+    ``(callee, argument list)`` pair the diff added or removed. Within the bound module: the same-module callees and the
+    same-module callers of each changed definition. An absent copy (an added or deleted
+    module) adds nothing, because its own names already are changed names. An unparseable
+    copy adds nothing either; :func:`changed_symbols` names that problem.
+    """
+    if old_text is None or new_text is None:
+        return frozenset()
+    try:
+        old_defs = _definitions(old_text)[0]
+        new_defs = _definitions(new_text)[0]
+        old_sites = _call_sites(old_text)
+        new_sites = _call_sites(new_text)
+    except _PARSE_ERRORS:
+        return frozenset()
+    module_defs = {key.rsplit(".", 1)[-1] for key in new_defs}
+    # Over-selection guard (NF-2026-01146): a moved callee counts only if this module defines
+    # it or binds it by import, so ``items.append`` or ``json.dumps`` never becomes a name.
+    known = module_defs | _import_bindings(old_text) | _import_bindings(new_text)
+    changed = {key for key in set(old_defs) | set(new_defs) if old_defs.get(key) != new_defs.get(key)}
+    names: set[str] = set()
+    for key in changed:
+        leaf = key.rsplit(".", 1)[-1]
+        moved = old_sites.get(key, frozenset()) ^ new_sites.get(key, frozenset())
+        names |= {callee for callee, _arguments in moved if callee in known}
+        names |= {
+            callee for callee, _arguments in new_sites.get(key, frozenset()) if callee in module_defs
+        }
+        names |= {
+            caller.rsplit(".", 1)[-1]
+            for caller, pairs in new_sites.items()
+            if any(callee == leaf for callee, _arguments in pairs)
+        }
+    return frozenset(names)
 
 
 def _imports(
