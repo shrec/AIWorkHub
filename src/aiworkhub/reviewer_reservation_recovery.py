@@ -507,6 +507,24 @@ def settle_reviewer_terminal_intents(
     return settled
 
 
+# NF-2026-01161: a reviewer whose packet preparation was refused never started
+# a provider, so its terminal substatus is not ``liveness_lost``.  The refusal
+# is deterministic for the target, so this substatus is a member of no
+# relaunch/recoverable set: a manager reads the reason in first_failure.
+REVIEWER_PREPARATION_REFUSED_SUBSTATUS = "reviewer_preparation_refused"
+REVIEWER_PREPARATION_REFUSED_REASON_PREFIX = "quality_review_preparation_failed:"
+
+
+def reviewer_terminal_intent_substatus(
+    manager: ReviewerReservationRecoveryManager, blocked_reason: str
+) -> str:
+    """The one terminal substatus a reviewer intent with this reason records."""
+
+    if blocked_reason.startswith(REVIEWER_PREPARATION_REFUSED_REASON_PREFIX):
+        return REVIEWER_PREPARATION_REFUSED_SUBSTATUS
+    return manager._REVIEWER_TERMINAL_INTENT_SUBSTATUS
+
+
 def record_reviewer_terminal_intent(
     manager: ReviewerReservationRecoveryManager,
     request_id: str,
@@ -539,6 +557,9 @@ def record_reviewer_terminal_intent(
     claim_epoch_int = int(cast(int, claim_epoch))
     if not task_id or not runner or claim_epoch_int < 1:
         return "identity_incomplete"
+    # One local, used by both the replay check and the write: if they
+    # differed, a replayed preparation intent would read as record_failed.
+    substatus = reviewer_terminal_intent_substatus(manager, blocked_reason)
     path = manager._reviewer_terminal_intent_path(request_id)
     try:
         existing_raw, _opened = manager._read_regular_intent(path)
@@ -557,7 +578,7 @@ def record_reviewer_terminal_intent(
             "task_id": task_id,
             "runner": runner,
             "reviewer_claim_epoch": claim_epoch_int,
-            "substatus": manager._REVIEWER_TERMINAL_INTENT_SUBSTATUS,
+            "substatus": substatus,
             "blocked_reason": blocked_reason,
         }
         if not isinstance(existing, dict) or any(
@@ -574,7 +595,7 @@ def record_reviewer_terminal_intent(
             "task_id": task_id,
             "runner": runner,
             "reviewer_claim_epoch": claim_epoch_int,
-            "substatus": manager._REVIEWER_TERMINAL_INTENT_SUBSTATUS,
+            "substatus": substatus,
             "blocked_reason": blocked_reason,
             "recorded_at": utcnow(),
         })

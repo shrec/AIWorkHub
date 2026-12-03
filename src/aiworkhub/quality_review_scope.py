@@ -25,6 +25,7 @@ from . import source_graph
 from . import source_graph_ast as sgast
 from .evidence_levels import EvidenceLevel
 from .scoped_audit import (
+    BLOCKER_MIN_EVIDENCE_LEVEL,
     MAX_COLLECTION_SIZE,
     ChangedPath,
     EvidenceReference,
@@ -722,19 +723,28 @@ def build_scoped_audits(
             description = f"Executed validation returned {returncode}: {command}"
             if last_line:
                 description += f"; last output line: {last_line}"
+            # NF-2026-01161: a failed row that carries its command, exit code
+            # and output tail is a recorded measurement, not a bare
+            # observation, so it is static evidence that may ground a blocker.
+            # A failed row without a tail stays an observation and never
+            # claims blocker support, so the lens-level gate still bites.
+            if returncode == 0:
+                level = EvidenceLevel.TESTED
+            elif last_line:
+                level = EvidenceLevel.STATIC_EVIDENCE
+            else:
+                level = EvidenceLevel.OBSERVATION
             executed[identity] = EvidenceReference(
                 identity=identity,
                 evidence_kind="test_target",
-                evidence_level=(
-                    EvidenceLevel.TESTED
-                    if returncode == 0
-                    else EvidenceLevel.OBSERVATION
-                ),
+                evidence_level=level,
                 path=changed.path,
                 line_start=changed.line_start,
                 line_end=changed.line_end,
                 description=description[:1024],
-                supports_blocker=returncode != 0,
+                supports_blocker=(
+                    returncode != 0 and level >= BLOCKER_MIN_EVIDENCE_LEVEL
+                ),
             )
         tests = {**executed, **tests}
 

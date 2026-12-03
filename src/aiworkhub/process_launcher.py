@@ -7813,7 +7813,7 @@ class ProcessManager:
             )
             if not prep.get("ok"):
                 _fail(
-                    "quality_review_preparation_failed:"
+                    reviewer_reservation_recovery.REVIEWER_PREPARATION_REFUSED_REASON_PREFIX
                     + str(prep.get("error") or "unknown")[:500]
                 )
                 return
@@ -7848,7 +7848,12 @@ class ProcessManager:
                     prepared["packet"], lens=lens
                 )
             except quality_reviewer.ReviewerEvidenceError as exc:
-                _fail(f"quality_review_preparation_failed:lens_packet:{exc}"[:500])
+                _fail(
+                    (
+                        reviewer_reservation_recovery.REVIEWER_PREPARATION_REFUSED_REASON_PREFIX
+                        + f"lens_packet:{exc}"
+                    )[:500]
+                )
                 return
             _progress("packet_prepared")
             binding = {

@@ -117,6 +117,12 @@ KNOWN_TERMINAL_SUBSTATUSES: frozenset[str] = frozenset(
         "monitor_error",
         "token_budget_exceeded",
         "output_budget_exceeded",
+        # NF-2026-01161: a reviewer whose packet preparation was refused
+        # deterministically (e.g. ``quality_review_target_invalid``). It never
+        # started a provider, so it is not ``liveness_lost`` and a relaunch
+        # would only meet the same refusal: it is deliberately absent from
+        # every relaunch/recoverable set.
+        "reviewer_preparation_refused",
     }
 )
 
@@ -158,6 +164,7 @@ MARK_TERMINAL_FAILURE_SUBSTATUSES: frozenset[str] = frozenset(
         "finalize_failed",
         "cancelled",
         "liveness_lost",
+        "reviewer_preparation_refused",
     }
 )
 
@@ -194,6 +201,7 @@ TERMINAL_SUBSTATUS_TO_CALLBACK_CLASS: Mapping[str, str] = MappingProxyType(
         "blocked": "blocked",
         "dependency_blocked": "blocked",
         "liveness_lost": "blocked",
+        "reviewer_preparation_refused": "blocked",
         "promotion_conflict": "blocked",
         "finalize_failed": "blocked",
         "finalize_abandoned": "blocked",

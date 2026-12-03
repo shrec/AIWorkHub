@@ -3198,6 +3198,11 @@ _SUBSTATUS_CAUSE: dict[str, str] = {
     # shaped, so a manager decides rather than a relaunch.
     "exited_without_review": CAUSE_PROVIDER_RUNTIME_UNCLASSIFIED,
     "stale": CAUSE_PROVIDER_RUNTIME_UNCLASSIFIED,
+    # NF-2026-01161: the reviewer's packet preparation was refused before any
+    # provider started. Not provider runtime (nothing ran) and not candidate
+    # rework (a fresh reviewer meets the same refusal): a manager decides from
+    # the refusal text in first_failure, and nothing is retried automatically.
+    "reviewer_preparation_refused": CAUSE_NOT_ESTABLISHED,
     # Deliberately no cause: a bare process exit, the canonical ``blocked``
     # bucket and AIWorkHub's own monitor failing say nothing about the work,
     # the provider or the environment. The lookup below treats these as
