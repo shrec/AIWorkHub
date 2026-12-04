@@ -146,6 +146,51 @@ def test_a_card_carrying_the_legacy_gate_runs_each_gate_test_once(production):
     assert with_package_gate(card, validation, roles) == (validation, roles)
 
 
+_DESCRIPTION_REFS = "tests/test_mcp_tool_description_refs_nf02138.py"
+_LEGACY_SURFACE_TESTS = (
+    "tests/test_dashboard_mcp_tool_descriptions.py",
+    "tests/test_mcp_tool_metadata_tdqs.py",
+    "tests/test_stdio_tools_list_parity_nf01642.py",
+)
+
+
+def test_the_derived_surface_gate_runs_the_description_reference_scan():
+    """NF-2026-01178: description references are checked before review."""
+    assert _DESCRIPTION_REFS in task_templates.MCP_SURFACE_GATE_TESTS
+    card = _bugfix("src/aiworkhub/server.py")
+    gates = [command for command in card["validation"] if _DESCRIPTION_REFS in command]
+    assert gates == [_SURFACE_GATE]
+
+
+def test_a_card_carrying_the_legacy_surface_gate_runs_each_surface_test_once():
+    """A stored three-test surface gate is kept and only the new node appended."""
+    card = _bugfix("src/aiworkhub/server.py")
+    legacy_surface = _pytest(_LEGACY_SURFACE_TESTS)
+    stored = [*_OVERRIDE, _PACKAGE_GATE, legacy_surface]
+    validation, roles = with_package_gate(card, stored, [*_ROLES, "generic", "generic"])
+
+    assert validation == [*stored, _pytest((_DESCRIPTION_REFS,))]
+    assert roles == [*_ROLES, "generic", "generic", "generic"]
+    assert _SURFACE_GATE not in validation
+    tokens = [token for command in validation for token in command.split()]
+    for test in task_templates.MCP_SURFACE_GATE_TESTS:
+        assert tokens.count(test) == 1, test
+    assert with_package_gate(card, validation, roles) == (validation, roles)
+
+
+def test_both_legacy_gates_are_narrowed_together():
+    card = _bugfix("src/aiworkhub/server.py")
+    stored = [
+        *_OVERRIDE,
+        _pytest((_RATCHET, _INVARIANTS)),
+        _pytest(_LEGACY_SURFACE_TESTS),
+    ]
+    validation, roles = with_package_gate(card, stored, [*_ROLES, "generic", "generic"])
+    assert validation == [*stored, _pytest((_DENIAL_NODE,)), _pytest((_DESCRIPTION_REFS,))]
+    assert len(roles) == len(validation)
+    assert with_package_gate(card, validation, roles) == (validation, roles)
+
+
 def test_a_read_only_surface_card_carries_no_gate():
     card = expand_template(
         "read_only_analysis", production_paths=["src/aiworkhub/server.py"]

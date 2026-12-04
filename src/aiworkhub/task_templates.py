@@ -1137,12 +1137,22 @@ MCP_SURFACE_GATE_TESTS: tuple[str, ...] = (
     "tests/test_dashboard_mcp_tool_descriptions.py",
     "tests/test_mcp_tool_metadata_tdqs.py",
     "tests/test_stdio_tools_list_parity_nf01642.py",
+    "tests/test_mcp_tool_description_refs_nf02138.py",
 )
 
 
 # The package gate as cards stored it before NF-2026-01216 added the
 # launch-denial node. A validation still carrying it keeps it byte for byte.
 _LEGACY_PACKAGE_GATE_TESTS: tuple[str, ...] = PACKAGE_GATE_TESTS[:2]
+# The surface gate as cards stored it before NF-2026-01178 added the
+# tool-description reference scan; kept byte for byte the same way.
+_LEGACY_MCP_SURFACE_GATE_TESTS: tuple[str, ...] = MCP_SURFACE_GATE_TESTS[:3]
+# Each current gate paired with the legacy spelling a stored validation may
+# still carry.
+_LEGACY_GATES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (PACKAGE_GATE_TESTS, _LEGACY_PACKAGE_GATE_TESTS),
+    (MCP_SURFACE_GATE_TESTS, _LEGACY_MCP_SURFACE_GATE_TESTS),
+)
 
 
 def _pytest_gate(tests: Sequence[str]) -> str:
@@ -1169,26 +1179,20 @@ def _missing_package_gates(
 ) -> list[str]:
     """The derived gates ``commands`` does not already run, in derived order.
 
-    Deduped by ``canonical_validation_command``. A validation carrying the
-    legacy package gate gets only the ``PACKAGE_GATE_TESTS`` entries it lacks,
-    so the ratchet and the invariants never run twice.
+    Deduped by ``canonical_validation_command``. A validation carrying a
+    legacy gate (``_LEGACY_GATES``) gets only the current entries it lacks, so
+    no test the legacy command already names ever runs twice.
     """
     canonical = {canonical_validation_command(item) for item in commands}
-    package_gate = _pytest_gate(PACKAGE_GATE_TESTS)
-    legacy_present = (
-        canonical_validation_command(_pytest_gate(_LEGACY_PACKAGE_GATE_TESTS))
-        in canonical
-    )
+    narrowed: dict[str, str] = {}
+    for current, legacy in _LEGACY_GATES:
+        if canonical_validation_command(_pytest_gate(legacy)) in canonical:
+            narrowed[_pytest_gate(current)] = _pytest_gate(
+                [test for test in current if test not in legacy]
+            )
     missing: list[str] = []
     for gate in _package_gate_commands(paths):
-        if gate == package_gate and legacy_present:
-            gate = _pytest_gate(
-                [
-                    test
-                    for test in PACKAGE_GATE_TESTS
-                    if test not in _LEGACY_PACKAGE_GATE_TESTS
-                ]
-            )
+        gate = narrowed.get(gate, gate)
         if canonical_validation_command(gate) not in canonical:
             missing.append(gate)
     return missing
