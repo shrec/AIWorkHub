@@ -317,6 +317,18 @@ def test_a_hanging_probe_is_killed_and_last_known_good_is_served(
     monkeypatch.setattr(repo_policy, "_OPENCODE_PROBE_RETRY_TIMEOUT_SECONDS", 1)
     executable, pid_file = _fake_opencode(tmp_path, "hang", sleep=120.0, output=MODEL_OUTPUT)
     repo_policy._OPENCODE_LAST_GOOD_MODELS[executable] = [LAST_GOOD_MODEL]
+    # Each probe attempt is one spawn through _PolledChild._spawn, counted here
+    # rather than by the pids a child may never get to write.
+    spawns: list[list[str]] = []
+    original_spawn = repo_policy._PolledChild._spawn
+
+    def counting_spawn(
+        self: Any, argv: list[str], timeout: float, **kwargs: Any
+    ) -> str | None:
+        spawns.append(list(argv))
+        return original_spawn(self, argv, timeout, **kwargs)
+
+    monkeypatch.setattr(repo_policy._PolledChild, "_spawn", counting_spawn)
 
     assert _probing(_lookup(executable))
     published = _drain_until_published(executable)
@@ -329,8 +341,7 @@ def test_a_hanging_probe_is_killed_and_last_known_good_is_served(
     assert repo_policy._opencode_probe_record(executable) == published["record"]
     assert _lookup(executable) == published
     _assert_pids_gone(pid_file)
-    # The first attempt and its one retry each ran (and were killed).
-    assert len(pid_file.read_text(encoding="utf-8").split()) == 2
+    assert len(spawns) == 2, spawns
     assert _runtime_files(reader_repo) == []
 
 
