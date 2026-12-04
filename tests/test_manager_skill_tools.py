@@ -1602,3 +1602,99 @@ def test_retirement_report_summary_passes_a_refusal_through(monkeypatch):
     assert summary["error"] == "verified_manager_identity_required"
     assert "skills" not in summary
     assert summary == server.aiworkhub_manager_skill_retirement_report(full=True)
+
+
+def _rework_record(root):
+    return store.load_registry(root).get(BASE["identity"], BASE["version"])
+
+
+def _select_for_card(root, task_id, request_id):
+    return store.record_selection(
+        root,
+        task_id=task_id,
+        request_id=request_id,
+        packet={
+            "skills": [
+                {"identity": BASE["identity"], "version": BASE["version"], "digest": "d"}
+            ]
+        },
+    )
+
+
+def test_accept_resolves_the_same_cards_rework_negatives(manager):
+    _propose()
+    _seed_skill_card(manager, "T_REWORK", runner="claude_sonnet-5")
+    _select_for_card(manager, "T_REWORK", "req-r1")
+    rejected = mst.record_decision_evidence(
+        manager, task_id="T_REWORK", request_id="req-r1", outcome="rejected"
+    )
+    assert rejected["ok"] is True
+    assert sr.unresolved_negative_evidence(_rework_record(manager))
+
+    _select_for_card(manager, "T_REWORK", "req-r2")
+    accepted = mst.record_decision_evidence(
+        manager, task_id="T_REWORK", request_id="req-r2", outcome="accepted"
+    )
+
+    assert accepted["ok"] is True
+    assert accepted["refused"] == []
+    assert [row["source"] for row in accepted["resolved_negatives"]] == ["req-r1"]
+    record = _rework_record(manager)
+    assert sr.unresolved_negative_evidence(record) == ()
+    (row,) = [
+        item for item in record.evidence
+        if item.outcome is sr.EvidenceOutcome.NEGATIVE and item.source == "req-r1"
+    ]
+    assert row.resolved is True
+    assert "accepted in request req-r2" in row.note
+
+
+def test_repeated_accept_resolves_nothing_and_appends_nothing(manager):
+    _propose()
+    _seed_skill_card(manager, "T_TWICE", runner="claude_sonnet-5")
+    _select_for_card(manager, "T_TWICE", "req-t1")
+    mst.record_decision_evidence(manager, task_id="T_TWICE", request_id="req-t1", outcome="rejected")
+    _select_for_card(manager, "T_TWICE", "req-t2")
+    first = mst.record_decision_evidence(manager, task_id="T_TWICE", request_id="req-t2", outcome="accepted")
+    rows_after_first = len(_rework_record(manager).evidence)
+
+    second = mst.record_decision_evidence(manager, task_id="T_TWICE", request_id="req-t2", outcome="accepted")
+
+    assert first["resolved_negatives"] != []
+    assert second["ok"] is True
+    assert second["refused"] == []
+    assert second["resolved_negatives"] == []
+    assert len(_rework_record(manager).evidence) == rows_after_first
+
+
+def test_negative_sourced_by_a_different_tasks_request_stays_unresolved(manager):
+    _propose()
+    _seed_skill_card(manager, "T_OTHER", runner="codex_gpt-5.5")
+    _select_for_card(manager, "T_OTHER", "req-other")
+    mst.record_decision_evidence(manager, task_id="T_OTHER", request_id="req-other", outcome="rejected")
+    _seed_skill_card(manager, "T_MINE", runner="claude_sonnet-5")
+    _select_for_card(manager, "T_MINE", "req-mine")
+
+    accepted = mst.record_decision_evidence(manager, task_id="T_MINE", request_id="req-mine", outcome="accepted")
+
+    assert accepted["ok"] is True
+    assert accepted["resolved_negatives"] == []
+    (row,) = sr.unresolved_negative_evidence(_rework_record(manager))
+    assert row.source == "req-other"
+
+
+def test_usage_lists_the_unresolved_negative_rows_for_adjudication(manager):
+    _propose()
+    _seed_skill_card(manager, "T_BLOCK", runner="codex_gpt-5.5")
+    _select_for_card(manager, "T_BLOCK", "req-block")
+    mst.record_decision_evidence(manager, task_id="T_BLOCK", request_id="req-block", outcome="rejected")
+    (row,) = sr.unresolved_negative_evidence(_rework_record(manager))
+
+    report = mst.usage()
+
+    (skill,) = report["skills"]
+    assert skill["unresolved_negative_evidence"] == 1
+    assert skill["unresolved_negative_rows"] == [
+        {"source": "req-block", "actor_id": row.actor_id, "note": row.note[:240]}
+    ]
+    assert row.actor_id

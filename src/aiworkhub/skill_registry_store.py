@@ -1050,6 +1050,27 @@ def get_selection(
     return None if row is None else _receipt_row(row)
 
 
+def selection_request_ids(repo_root: str | Path, task_id: str) -> frozenset[str]:
+    """Return every request id that holds a selection receipt for one card.
+
+    Read-only, and it never creates the DB: a missing database is an empty set.
+    An unreadable database raises, so a caller can refuse instead of reading
+    "no requests" as "nothing to match".
+    """
+    path = _db_path(repo_root)
+    if not path.exists():
+        return frozenset()
+    conn = connect_readonly(path)
+    try:
+        rows = conn.execute(
+            "SELECT DISTINCT request_id FROM skill_selection_receipts WHERE task_id=?",
+            (str(task_id),),
+        ).fetchall()
+    finally:
+        conn.close()
+    return frozenset(str(row[0]).strip() for row in rows if str(row[0] or "").strip())
+
+
 def list_selections(
     repo_root: str | Path,
     *,

@@ -596,6 +596,24 @@ def record_decision_evidence(
         recorded.append({"identity": identity, "version": version,
                          "outcome": evidence_outcome, "actor_id": actor_id,
                          "idempotent": False})
+    resolved_negatives: list[dict[str, Any]] = []
+    if evidence_outcome == sr.EvidenceOutcome.ACCEPTED.value:
+        # An accept is the manager's decision that this card's rework is good.
+        # The negatives its own earlier rejections left on the skills it received
+        # are resolved here, and only here: a rejection never clears anything.
+        # The resolution is a manager write, so it needs the verified manager
+        # session for THIS repository; without one it is refused, not faked.
+        manager_root, manager_token, manager_ctx = _manager_context()
+        if manager_root is None or manager_root != root.resolve():
+            refused.append({
+                "reason": "accept_resolution_requires_verified_manager_for_this_repo",
+                "error": str(manager_ctx.get("error") or "")[:120],
+            })
+        else:
+            resolved_negatives, resolve_refused = _resolve_rework_negatives(
+                root, str(task_id), str(request_id or ""), receipt["skills"], manager_token
+            )
+            refused.extend(resolve_refused)
     return {
         "ok": True,
         "schema_id": "aiworkhub.skill_decision_evidence.v1",
@@ -608,7 +626,81 @@ def record_decision_evidence(
         "actor_source": "task_card_runner",
         "recorded": recorded,
         "refused": refused,
+        "resolved_negatives": resolved_negatives,
     }
+
+
+# The manager-side identity that authors a rework's negative resolutions. The
+# accept path is the manager's decision, so the resolution is attributed to this
+# stable hub identity, never to the worker or reviewer whose row it clears.
+_HUB_ACCEPT_ACTOR = "hub.accept"
+
+
+def _resolve_rework_negatives(
+    root: Path,
+    task_id: str,
+    request_id: str,
+    skills: list[dict[str, Any]],
+    manager_token: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Resolve unresolved negatives this card's own rejections left on its skills.
+
+    A row is resolved only when its ``source`` is a request id that the selection
+    receipts hold for THIS ``task_id``. A negative sourced by any other card's
+    request is never touched, so cross-task negatives stay for the manager to
+    adjudicate explicitly. Already-resolved rows are not in the unresolved set, so
+    a repeated accept resolves nothing and appends nothing.
+
+    ``manager_token`` is the verified manager session's gate token. The registry
+    refuses a manager authority whose token is empty, so the caller must supply
+    the real one from :func:`_manager_context`; this helper never fabricates it.
+
+    Returns ``(resolved, refused)``. Each resolution is its own compare-and-swap
+    write through :func:`skill_registry_store.advance_record`.
+    """
+    try:
+        task_requests = frozenset(
+            rid[:128] for rid in store.selection_request_ids(root, task_id)
+        )
+    except (store.SkillStoreError, OSError, sqlite3.Error) as exc:
+        return [], [{"reason": f"selection_receipts_unreadable:{type(exc).__name__}"}]
+    reason = f"card {task_id} accepted in request {request_id} after rework"
+    authority = sr.Authority(
+        sr.AuthorityRole.MANAGER, actor_id=_HUB_ACCEPT_ACTOR, token=manager_token
+    )
+    resolved: list[dict[str, Any]] = []
+    refused: list[dict[str, Any]] = []
+    for row in skills:
+        identity = str(row.get("identity") or "")
+        version = str(row.get("version") or "")
+        try:
+            registry = store.load_registry(root, demote_unverified_active=False)
+            record = registry.get(identity, version)
+            if record is None:
+                refused.append({"identity": identity, "version": version,
+                                "reason": "skill_version_not_stored"})
+                continue
+            sources = sorted(
+                {
+                    item.source
+                    for item in sr.unresolved_negative_evidence(record)
+                    if item.source in task_requests
+                }
+            )
+            for source in sources:
+                # Reload per resolution: each advance changes the stored digest.
+                registry = store.load_registry(root, demote_unverified_active=False)
+                expected = store.stored_state_digest(root, identity, version)
+                updated = registry.resolve_negative_evidence(
+                    identity, version, source, reason, authority
+                )
+                store.advance_record(root, updated, expected_state_digest=expected)
+                resolved.append({"identity": identity, "version": version,
+                                 "source": source, "reason": reason})
+        except (sr.SkillRegistryError, store.SkillStoreError, OSError, sqlite3.Error) as exc:
+            refused.append({"identity": identity, "version": version,
+                            "reason": str(exc)[:200]})
+    return resolved, refused
 
 
 def _decision_contradiction(
@@ -689,6 +781,17 @@ def usage(*, min_accepted_evidence: int = 2) -> dict[str, Any]:
                 "unresolved_negative_evidence": len(
                     sr.unresolved_negative_evidence(record)
                 ),
+                # The blocking rows themselves, bounded, so the manager can
+                # adjudicate a cross-task negative through skill_add_evidence
+                # resolve_negative_source instead of seeing only a count.
+                "unresolved_negative_rows": [
+                    {
+                        "source": item.source,
+                        "actor_id": item.actor_id,
+                        "note": item.note[:240],
+                    }
+                    for item in sr.unresolved_negative_evidence(record)[:20]
+                ],
                 "injectable": bool(injectable),
                 "injectable_reason": reason,
                 "injected_cards": int(counts.get("injected_cards", 0)),
