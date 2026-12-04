@@ -13,7 +13,7 @@ that silently covers a quarter of what it is trusted for is worse than no gate,
 so the honest split is now in the report itself -- ``RULE_DETECTORS`` maps each
 rule's forbidden tokens to the detectors that execute them, every token that does
 not execute is listed by name in ``unevaluated`` with the reason, and
-``all_declared_obligations_checked`` says plainly that the answer today is 5 of
+``all_declared_obligations_checked`` says plainly that the answer today is 6 of
 63. A rule added to the manifest with no detector and no written reason fails
 this module immediately, the way
 ``dependency_autolaunch.unclassified_denial_reasons`` fails on a new reason.
@@ -38,6 +38,15 @@ the measurement that found it. None is a general style preference:
     connection. Measured: 50 sequential ``with sqlite3.connect(p) as c`` blocks
     left 50 extra open file descriptors. Nine call sites relied on that block to
     scope a connection; exactly one in the repository did it correctly.
+
+``task_status_writes_check_the_status_they_replace``
+    ``UPDATE tasks SET status=... WHERE task_id=?`` overwrites whatever state a
+    concurrent writer left, so a finished or superseded card can be returned to an
+    earlier state by the writer that lost the race. The compare-and-set form
+    names the expected status in the WHERE and matches zero rows when it lost.
+    Eighteen writers exist; those without that predicate are recorded in
+    ``STATUS_WRITE_ALLOWLIST`` as a ratchet that may only shrink: a new unguarded
+    literal fails, and an entry that no longer matches fails too.
 
 ``one_policy_one_predicate``
     ``chmod_fd`` and ``chmod_path`` decided "do POSIX mode bits apply here" by two
@@ -78,7 +87,7 @@ import hashlib
 import os
 import re
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -310,6 +319,8 @@ class _ModuleScan:
 
     definitions: list[_Definition]
     cache_violations: list[Violation]
+    status_writes: list[_StatusWrite] = field(default_factory=list)
+    path: str = ""
 
 
 def _scan_module(path: str, root: str) -> _ModuleScan:
@@ -327,10 +338,21 @@ def _scan_module(path: str, root: str) -> _ModuleScan:
     tree = ast.parse(source, filename=path)
 
     definitions: list[_Definition] = []
+    status_writes: list[_StatusWrite] = []
     scope: list[str] = []
 
     def walk(node: ast.AST) -> None:
         for child in ast.iter_child_nodes(node):
+            if (
+                isinstance(child, ast.Expr)
+                and isinstance(child.value, ast.Constant)
+                and isinstance(child.value.value, str)
+                and isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+                and node.body
+                and node.body[0] is child
+            ):
+                # A docstring describes a statement; it does not run one.
+                continue
             if isinstance(child, ast.ClassDef):
                 scope.append(child.name)
                 walk(child)
@@ -350,6 +372,14 @@ def _scan_module(path: str, root: str) -> _ModuleScan:
                 scope.append(child.name)
                 walk(child)
                 scope.pop()
+            elif isinstance(child, (ast.Constant, ast.JoinedStr)):
+                # A leaf for this walk: an f-string's own parts are folded into
+                # its text, so a literal is read once and never twice.
+                excerpt = _unguarded_status_write(_literal_text(child))
+                if excerpt:
+                    status_writes.append(_StatusWrite(
+                        relative, ".".join(scope) or "<module>", child.lineno, excerpt,
+                    ))
             else:
                 walk(child)
 
@@ -398,7 +428,7 @@ def _scan_module(path: str, root: str) -> _ModuleScan:
                         getattr(node, "lineno", 0),
                     ))
 
-    return _ModuleScan(definitions, cache_violations)
+    return _ModuleScan(definitions, cache_violations, status_writes, relative)
 
 
 # Measured on this repository, 2026-09-07, 16 cores, 152 modules / 161,710 lines:
@@ -670,6 +700,145 @@ def sqlite_context_managers_close(src_root: Path) -> list[Violation]:
 
 
 # --------------------------------------------------------------------------- #
+# task status is written against the status it replaces
+# --------------------------------------------------------------------------- #
+#
+# A task's status is a state machine, and ``UPDATE tasks SET status=... WHERE
+# task_id=?`` is a write that does not look at the state it replaces: two writers
+# racing on one card both succeed, and whichever commits last silently reverses
+# the other -- a finished card returned to ``running``, a superseded one
+# resurrected. The compare-and-set form names the expected state in the WHERE
+# clause (``AND status=?`` / ``AND status IN (...)``) so the loser matches zero
+# rows and finds out.
+#
+# What this reads, exactly: every string literal and f-string in the package
+# (docstrings excluded) that contains ``UPDATE tasks SET status``. The literal
+# is unguarded when it has no ``WHERE`` or when the text after its first
+# ``WHERE`` never mentions the word ``status``. It is a lexical test on the
+# literal, so it does not see a statement assembled by concatenating literals
+# with ``+``, an ``UPDATE tasks SET updated_at=?, status=?`` that puts another
+# column first, or a predicate that guards through ``changes()`` rather than a
+# column. It reports a literal that mentions ``status`` in its WHERE for any
+# reason as guarded; it does not prove the predicate compares the right state.
+#
+# Today's offenders are recorded below rather than fixed here, because each is
+# a behaviour change to a lifecycle writer that needs its own card and its own
+# test. The list is a ratchet in both directions: a new unguarded literal fails,
+# and an entry whose count no longer matches fails too, so the list can only
+# shrink. The value is the number of unguarded literals in that function, so a
+# second one added to an already-listed function is a new offender, not a
+# tolerated one.
+
+_STATUS_WRITE_RE = re.compile(r"\bUPDATE\s+tasks\s+SET\s+status\b", re.IGNORECASE)
+_WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
+_STATUS_WORD_RE = re.compile(r"\bstatus\b", re.IGNORECASE)
+_STATUS_EXCERPT_LIMIT = 120
+
+# ``path:function`` -> how many unguarded literals that function holds today.
+STATUS_WRITE_ALLOWLIST: dict[str, int] = {
+    "src/aiworkhub/task_engine.py:disposition_reviewer_children": 2,
+    "src/aiworkhub/task_store.py:_mark_terminal_review_transaction": 1,
+    "src/aiworkhub/task_store.py:recover_blocked_rework": 1,
+    "src/aiworkhub/task_store.py:return_cancelled_launch_to_pending": 1,
+    "src/aiworkhub/task_store.py:undo_infra_reject_replay": 1,
+}
+
+
+@dataclass(frozen=True)
+class _StatusWrite:
+    """One unguarded ``UPDATE tasks SET status`` literal and where it sits."""
+
+    path: str
+    function: str
+    line: int
+    excerpt: str
+
+
+def _literal_text(node: ast.AST) -> str:
+    """Return a string literal's text; an f-string's with ``{}`` per placeholder."""
+
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else ""
+    if isinstance(node, ast.JoinedStr):
+        return "".join(
+            part.value
+            if isinstance(part, ast.Constant) and isinstance(part.value, str)
+            else "{}"
+            for part in node.values
+        )
+    return ""
+
+
+def _unguarded_status_write(text: str) -> str:
+    """Return an excerpt when ``text`` writes task status with no status predicate.
+
+    Empty when the literal is not a task-status write or is guarded.
+    """
+
+    start = _STATUS_WRITE_RE.search(text)
+    if start is None:
+        return ""
+    statement = text[start.start():]
+    where = _WHERE_RE.search(statement)
+    if where is not None and _STATUS_WORD_RE.search(statement[where.end():]):
+        return ""
+    return " ".join(statement.split())[:_STATUS_EXCERPT_LIMIT]
+
+
+def _status_write_violations_from_scans(
+    scans: list[_ModuleScan], allowlist: dict[str, int] | None = None
+) -> list[Violation]:
+    allowed = STATUS_WRITE_ALLOWLIST if allowlist is None else allowlist
+    invariant = "task_status_writes_check_the_status_they_replace"
+    found: dict[str, list[_StatusWrite]] = {}
+    scanned: set[str] = set()
+    for scan in scans:
+        if scan.path:
+            scanned.add(scan.path)
+        for write in scan.status_writes:
+            found.setdefault(f"{write.path}:{write.function}", []).append(write)
+
+    violations: list[Violation] = []
+    for key in sorted(found):
+        writes = found[key]
+        expected = allowed.get(key, 0)
+        for write in writes[expected:]:
+            violations.append(Violation(
+                invariant, write.path,
+                f"{write.function} writes task status with no status predicate in "
+                f"its WHERE, so it overwrites whatever state a concurrent writer "
+                f"left: {write.excerpt!r}. Add AND status = ? (or status IN (...)) "
+                "and handle zero rows changed; this list may not grow",
+                write.line,
+            ))
+        if len(writes) < expected:
+            violations.append(Violation(
+                invariant, writes[0].path,
+                f"allowlist entry {key} expects {expected} unguarded status "
+                f"write(s) but the tree has {len(writes)}; the allowlist may only "
+                "shrink, so lower the entry to match",
+                writes[0].line,
+            ))
+    for key in sorted(set(allowed) - set(found)):
+        path = key.rsplit(":", 1)[0]
+        # An entry for a module this scan did not read (a fixture tree, a sparse
+        # worktree) is not stale; one for a module it read and found clean is.
+        if path in scanned:
+            violations.append(Violation(
+                invariant, path,
+                f"allowlist entry {key} no longer matches an unguarded status "
+                "write; the allowlist may only shrink, so delete the entry",
+            ))
+    return violations[:MAX_VIOLATIONS_PER_INVARIANT]
+
+
+def task_status_writes_check_the_status_they_replace(src_root: Path) -> list[Violation]:
+    """``UPDATE tasks SET status`` must name the status it replaces in its WHERE."""
+
+    return _status_write_violations_from_scans(_scan_modules(src_root))
+
+
+# --------------------------------------------------------------------------- #
 # the learning duty is discharged
 # --------------------------------------------------------------------------- #
 
@@ -784,6 +953,10 @@ def _canonical_store_reason(repo_root: Path) -> str:
 _TREE_INVARIANTS: tuple[tuple[str, Callable[[Path], list[Violation]]], ...] = (
     ("module_level_caches_are_bounded", module_level_caches_are_bounded),
     ("sqlite_context_managers_close", sqlite_context_managers_close),
+    (
+        "task_status_writes_check_the_status_they_replace",
+        task_status_writes_check_the_status_they_replace,
+    ),
 )
 
 _RUNTIME_INVARIANTS: tuple[tuple[str, Callable[[], list[Violation]]], ...] = (
@@ -825,7 +998,7 @@ INVARIANT_NAMES: tuple[str, ...] = tuple(
 # what the manifest declares, and what actually executes
 # --------------------------------------------------------------------------- #
 #
-# ``development_rules.json`` declares 20 rules. This module executes seven
+# ``development_rules.json`` declares 20 rules. This module executes eight
 # detectors. Before RM-2026-00048 the two facts never met: ``check`` hardcoded
 # its own list, named the manifest only in a comment, and returned
 # ``unevaluated: []`` with ``passed: true`` -- so a report that covered a
@@ -849,6 +1022,18 @@ RULE_DETECTORS: dict[str, dict[str, str]] = {
     },
     "cache_discipline": {
         "cache_without_bound": "module_level_caches_are_bounded",
+    },
+    # The manifest has no token named for "one writer per task status" or
+    # "compare-and-set". The nearest token it does forbid, and the only one on a
+    # rule that governs exactly the Python files this detector reads
+    # (``src/aiworkhub/*.py``), is a database write with no owner: an
+    # ``UPDATE tasks SET status`` whose WHERE names no status is a write that
+    # does not check which writer's state it replaces, so two writers both
+    # "win" and the later one silently reverses the earlier. This maps the
+    # detector to that token rather than inventing a manifest entry, which this
+    # module cannot write.
+    "sqlite_concurrency": {
+        "database_lock_without_owner": "task_status_writes_check_the_status_they_replace",
     },
 }
 
@@ -943,7 +1128,6 @@ ACCEPTED_UNDETECTED: dict[str, str] = {
     "self_hosting_break_glass:scope_expansion_during_break_glass": _PROCESS_DISCIPLINE,
     "self_hosting_break_glass:silent_task_system_bypass": _PROCESS_DISCIPLINE,
     "self_hosting_break_glass:unmeasured_break_glass": _PROCESS_DISCIPLINE,
-    "sqlite_concurrency:database_lock_without_owner": _NO_DETECTOR_YET,
     "sqlite_concurrency:long_write_transaction": _NEEDS_MEASUREMENT,
     "sqlite_concurrency:network_db_dependency": _NO_DETECTOR_YET,
     "subprocess_lifecycle:elapsed_time_worker_kill": _NO_DETECTOR_YET,
@@ -1202,7 +1386,7 @@ def check(
     is how many of those were blind spots. ``passed`` says no detector that ran
     found a breach. ``all_declared_obligations_checked`` says whether everything
     ``development_rules.json`` declares was both covered by a detector and
-    actually executed -- and on this repository it is False, because 5 of 63
+    actually executed -- and on this repository it is False, because 6 of 63
     declared obligations execute. Before RM-2026-00048 only ``passed`` existed
     and it read as the second claim while meaning the first: 15 of 20 declared
     rules were unchecked and the report said ``unevaluated: []``. Every
@@ -1315,6 +1499,8 @@ def check(
         try:
             if tree_check is module_level_caches_are_bounded:
                 found = _cache_violations_from_scans(get_scans())
+            elif tree_check is task_status_writes_check_the_status_they_replace:
+                found = _status_write_violations_from_scans(get_scans())
             else:
                 found = tree_check(root)
         except Exception as exc:  # noqa: BLE001 - unevaluable is a violation

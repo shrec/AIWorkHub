@@ -1142,3 +1142,223 @@ def test_shape_erasure_keeps_child_nodes(tmp_path: Path):
     # A pure rename, though, must still share a shape.
     renamed = ast.parse("def h():\n    return other(1, 2)\n").body[0]
     assert di._shape_dump(returns_a_call) == di._shape_dump(renamed)
+
+
+# --------------------------------------------------------------------------- #
+# task status writes name the status they replace
+# --------------------------------------------------------------------------- #
+
+_STATUS_INVARIANT = "task_status_writes_check_the_status_they_replace"
+
+_UNGUARDED_WRITER = (
+    "def finish(conn, task_id):\n"
+    "    conn.execute(\n"
+    "        \"UPDATE tasks SET status='finished', updated_at=? \"\n"
+    "        \"WHERE task_id=?\",\n"
+    "        (1, task_id),\n"
+    "    )\n"
+)
+
+_GUARDED_WRITER = (
+    "def finish(conn, task_id):\n"
+    "    conn.execute(\n"
+    "        \"UPDATE tasks SET status='finished', updated_at=? \"\n"
+    "        \"WHERE task_id=? AND status IN ('running', 'review')\",\n"
+    "        (1, task_id),\n"
+    "    )\n"
+)
+
+
+def _status_package(tmp_path: Path, source: str, name: str = "writer.py") -> Path:
+    package = tmp_path / "src" / "aiworkhub"
+    package.mkdir(parents=True)
+    (package / name).write_text(source, encoding="utf-8")
+    return package
+
+
+def _status_violations(report: dict) -> list[dict]:
+    return [v for v in report["violations"] if v["invariant"] == _STATUS_INVARIANT]
+
+
+def test_an_unguarded_task_status_write_is_caught(tmp_path: Path):
+    package = _status_package(tmp_path, _UNGUARDED_WRITER)
+
+    report = di.check(package)
+
+    assert not report["passed"]
+    found = _status_violations(report)
+    assert len(found) == 1
+    assert found[0]["path"] == "src/aiworkhub/writer.py"
+    assert "finish" in found[0]["detail"]
+    assert "UPDATE tasks SET status='finished'" in found[0]["detail"]
+
+
+def test_a_task_status_write_with_a_status_predicate_passes(tmp_path: Path):
+    package = _status_package(tmp_path, _GUARDED_WRITER)
+
+    report = di.check(package)
+
+    assert not _status_violations(report), report["violations"]
+    rows = {row["invariant"]: row for row in report["invariants"]}
+    assert rows[_STATUS_INVARIANT]["evaluated"] is True
+
+
+def test_the_status_predicate_must_be_in_the_where_clause_and_a_whole_word(tmp_path: Path):
+    """``status`` in the SET list, or inside ``lease_status``, is not a guard."""
+    source = (
+        "def a(conn):\n"
+        "    conn.execute(\"UPDATE tasks SET status='x', worker_status='y' WHERE task_id=?\")\n"
+        "\n"
+        "def b(conn):\n"
+        "    conn.execute(\"UPDATE tasks SET status='x' WHERE task_id=? AND lease_status=?\")\n"
+        "\n"
+        "def c(conn):\n"
+        "    conn.execute(\"UPDATE tasks SET status='x'\")\n"
+        "\n"
+        "def d(conn):\n"
+        "    conn.execute(\"update tasks\\n   set status='x' where task_id=? and STATUS=?\")\n"
+    )
+    package = _status_package(tmp_path, source)
+
+    found = _status_violations(di.check(package))
+
+    assert sorted(v["detail"].split(" ", 1)[0] for v in found) == ["a", "b", "c"]
+
+
+def test_an_fstring_status_write_is_read_and_a_docstring_is_not(tmp_path: Path):
+    source = (
+        "def a(conn, table_ids):\n"
+        "    \"\"\"Runs UPDATE tasks SET status='x' WHERE task_id=? and nothing else.\"\"\"\n"
+        "    marks = ','.join('?' for _ in table_ids)\n"
+        "    conn.execute(f\"UPDATE tasks SET status='x' WHERE task_id IN ({marks})\")\n"
+        "\n"
+        "def b(conn, table_ids):\n"
+        "    marks = ','.join('?' for _ in table_ids)\n"
+        "    conn.execute(f\"UPDATE tasks SET status='x' WHERE task_id IN ({marks}) AND status=?\")\n"
+    )
+    package = _status_package(tmp_path, source)
+
+    found = _status_violations(di.check(package))
+
+    assert [v["detail"].split(" ", 1)[0] for v in found] == ["a"]
+
+
+def test_a_method_is_named_by_its_qualified_name(tmp_path: Path):
+    package = _status_package(
+        tmp_path,
+        "class Store:\n"
+        "    def finish(self, conn):\n"
+        "        conn.execute(\"UPDATE tasks SET status='finished' WHERE task_id=?\")\n",
+    )
+
+    scans = di._scan_modules(package)
+
+    assert [(w.path, w.function) for scan in scans for w in scan.status_writes] == [
+        ("src/aiworkhub/writer.py", "Store.finish"),
+    ]
+
+
+def test_an_allowlisted_offender_passes_but_a_new_one_fails(tmp_path: Path):
+    package = _status_package(tmp_path, _UNGUARDED_WRITER)
+    scans = di._scan_modules(package)
+
+    allowlist = {"src/aiworkhub/writer.py:finish": 1}
+    assert di._status_write_violations_from_scans(scans, allowlist) == []
+
+    # The same function gaining a second unguarded literal is a new offender,
+    # not something the existing entry quietly absorbs.
+    doubled = _status_package(
+        tmp_path / "doubled",
+        _UNGUARDED_WRITER + _UNGUARDED_WRITER.replace("def finish", "def finish_again"),
+    )
+    found = di._status_write_violations_from_scans(di._scan_modules(doubled), allowlist)
+    assert [v.detail.split(" ", 1)[0] for v in found] == ["finish_again"]
+
+    # And an empty allowlist reports the original.
+    assert len(di._status_write_violations_from_scans(scans, {})) == 1
+
+
+def test_a_stale_allowlist_entry_fails_so_the_list_can_only_shrink(tmp_path: Path):
+    guarded = di._scan_modules(_status_package(tmp_path / "guarded", _GUARDED_WRITER))
+    allowlist = {"src/aiworkhub/writer.py:finish": 1}
+
+    stale = di._status_write_violations_from_scans(guarded, allowlist)
+    assert len(stale) == 1
+    assert "no longer matches" in stale[0].detail
+    assert stale[0].path == "src/aiworkhub/writer.py"
+
+    # A count that is too high is stale in the same way: fixing one of two
+    # writers must lower the entry, not leave slack for a new one.
+    unguarded = di._scan_modules(_status_package(tmp_path / "unguarded", _UNGUARDED_WRITER))
+    too_high = di._status_write_violations_from_scans(
+        unguarded, {"src/aiworkhub/writer.py:finish": 2}
+    )
+    assert len(too_high) == 1
+    assert "expects 2" in too_high[0].detail
+
+
+def test_an_allowlist_entry_for_a_module_that_was_not_scanned_is_not_stale(tmp_path: Path):
+    """A fixture tree or sparse worktree that lacks the module cannot call it stale."""
+    scans = di._scan_modules(_status_package(tmp_path, _GUARDED_WRITER))
+
+    assert di._status_write_violations_from_scans(
+        scans, {"src/aiworkhub/not_in_this_tree.py:finish": 1}
+    ) == []
+
+
+def test_the_recorded_allowlist_matches_the_canonical_tree_exactly(package_scan):
+    """Every recorded offender still exists, and no unrecorded one does."""
+    assert di._status_write_violations_from_scans(package_scan) == []
+
+    counts: dict[str, int] = {}
+    for scan in package_scan:
+        for write in scan.status_writes:
+            key = f"{write.path}:{write.function}"
+            counts[key] = counts.get(key, 0) + 1
+    assert counts == di.STATUS_WRITE_ALLOWLIST
+
+
+def test_a_stale_entry_is_caught_on_the_canonical_tree(package_scan):
+    allowlist = dict(di.STATUS_WRITE_ALLOWLIST)
+    allowlist["src/aiworkhub/task_engine.py:a_function_that_was_fixed"] = 1
+
+    found = di._status_write_violations_from_scans(package_scan, allowlist)
+
+    assert len(found) == 1
+    assert "a_function_that_was_fixed" in found[0].detail
+
+
+def test_the_status_detector_is_registered_and_no_longer_accepted_as_undetected():
+    detectors = di.RULE_DETECTORS["sqlite_concurrency"]
+    assert detectors["database_lock_without_owner"] == _STATUS_INVARIANT
+    assert _STATUS_INVARIANT in di.INVARIANT_NAMES
+    assert "sqlite_concurrency:database_lock_without_owner" not in di.ACCEPTED_UNDETECTED
+    assert sum(len(tokens) for tokens in di.RULE_DETECTORS.values()) == 6
+
+
+@pytest.mark.usefixtures("cached_package_scan")
+def test_the_report_counts_the_status_detector_among_the_executed_obligations():
+    repo = Path(__file__).resolve().parents[1]
+    coverage = di.check(_PACKAGE, repo_root=repo)["rule_coverage"]
+
+    detected = {(row["rule"], row["forbids"]) for row in coverage["detected"]}
+    assert ("sqlite_concurrency", "database_lock_without_owner") in detected
+    assert len(coverage["detected"]) == 6
+    assert coverage["obligations"] == 63
+    assert "sqlite_concurrency" in coverage["rules_partly_covered"]
+
+
+def test_a_scan_error_fails_the_status_detector_closed(tmp_path: Path, monkeypatch):
+    package = _status_package(tmp_path, _GUARDED_WRITER)
+
+    def _explode(_root: Path):
+        raise RuntimeError("scan unavailable")
+
+    monkeypatch.setattr(di, "_scan_modules", _explode)
+
+    report = di.check(package)
+
+    rows = {row["invariant"]: row for row in report["invariants"]}
+    assert rows[_STATUS_INVARIANT]["evaluated"] is False
+    assert rows[_STATUS_INVARIANT]["unevaluable"]
+    assert not report["passed"]
