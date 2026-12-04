@@ -610,13 +610,19 @@ def test_manager_bootstrap_keeps_diagnostics_on_request_and_with_the_contract(
     monkeypatch.setattr(
         server.core, "manager_bootstrap", lambda **_kwargs: json.loads(json.dumps(suppressed))
     )
-    assert server.aiworkhub_manager_bootstrap(include_diagnostics=True) == suppressed
+    reply = server.aiworkhub_manager_bootstrap(include_diagnostics=True)
+    assert "repository_rules" in reply
+    reply.pop("repository_rules")
+    assert reply == suppressed
 
     delivered = _bootstrap_reply(contract_delivered=True)
     monkeypatch.setattr(
         server.core, "manager_bootstrap", lambda **_kwargs: json.loads(json.dumps(delivered))
     )
-    assert server.aiworkhub_manager_bootstrap() == delivered
+    reply = server.aiworkhub_manager_bootstrap()
+    assert "repository_rules" in reply
+    reply.pop("repository_rules")
+    assert reply == delivered
 
 
 # ---------------------------------------------------------------------------

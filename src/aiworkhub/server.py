@@ -2156,6 +2156,77 @@ RiskSignal = Literal[
     "release",
 ]
 
+_BOOTSTRAP_RULES_REASON_MAX_CHARS = 160
+_BOOTSTRAP_RULES_HINT = (
+    "This repository declares no development rules or quality checks that "
+    "workers and reviewers would receive; see aiworkhub_manager_development_rules."
+)
+
+
+def _bootstrap_rules_reason(prefix: str, exc: BaseException) -> str:
+    return f"{prefix}{type(exc).__name__}: {exc}"[:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
+
+
+def _bootstrap_development_rules_entry(repo_root: Any) -> dict[str, Any]:
+    """Fold the development rules report to state, count, digest or reason."""
+
+    report = _development_rules_report(repo_root, False)
+    state = report.get("state") if isinstance(report, Mapping) else None
+    if state == "absent":
+        return {"state": "absent"}
+    if state == "valid":
+        return {
+            "state": "valid",
+            "rule_count": report.get("rule_count"),
+            "digest": report.get("manifest_digest"),
+        }
+    if state == "invalid":
+        return {
+            "state": "invalid",
+            "reason": str(report.get("reason") or "")[:_BOOTSTRAP_RULES_REASON_MAX_CHARS],
+        }
+    return {"state": "unknown", "reason": "development_rules_state_unrecognised"}
+
+
+def _bootstrap_repository_rules() -> dict[str, Any]:
+    """Compact first-contact statement of the repository's declared rules; never raises."""
+
+    try:
+        repo_root = core.repo_root()
+    except Exception as exc:
+        reason = _bootstrap_rules_reason("repo_root_unavailable: ", exc)
+        return {
+            "development_rules": {"state": "unknown", "reason": reason},
+            "quality_checks": {"status": "unknown", "reason": reason},
+            "hint": _BOOTSTRAP_RULES_HINT,
+        }
+    try:
+        development_rules = _bootstrap_development_rules_entry(repo_root)
+    except Exception as exc:
+        development_rules = {
+            "state": "unknown",
+            "reason": _bootstrap_rules_reason("", exc),
+        }
+    try:
+        quality_checks = dict(quality_evidence.repo_config_status(repo_root))
+    except quality_evidence.MalformedConfigError as exc:
+        quality_checks = {
+            "status": "invalid",
+            "reason": str(exc)[:_BOOTSTRAP_RULES_REASON_MAX_CHARS],
+        }
+    except Exception as exc:
+        quality_checks = {"status": "unknown", "reason": _bootstrap_rules_reason("", exc)}
+    if isinstance(quality_checks.get("reason"), str):
+        quality_checks["reason"] = quality_checks["reason"][:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
+    block: dict[str, Any] = {
+        "development_rules": development_rules,
+        "quality_checks": quality_checks,
+    }
+    declared = quality_checks.get("declared_check_count")
+    if development_rules.get("state") != "valid" or not declared:
+        block["hint"] = _BOOTSTRAP_RULES_HINT
+    return block
+
 
 @mcp.tool()
 def aiworkhub_manager_bootstrap(
@@ -2192,12 +2263,15 @@ def aiworkhub_manager_bootstrap(
         known_contract_sha256=str(known_contract_sha256 or ""),
         bootstrap_call=True,
     )
-    if (
-        not isinstance(reply, dict)
-        or bool(include_diagnostics)
-        or reply.get("contract_delivered")
-    ):
+    if not isinstance(reply, dict):
         return reply
+    # Built here, never in core.manager_bootstrap: that function is the route
+    # gate behind most manager tools and must stay free of extra file reads.
+    repository_rules = _bootstrap_repository_rules()
+    if bool(include_diagnostics) or reply.get("contract_delivered"):
+        full_reply = dict(reply)
+        full_reply["repository_rules"] = repository_rules
+        return full_reply
     compact = dict(reply)
     if "task_hygiene" in compact:
         compact["task_hygiene"] = _bootstrap_diagnostics_folded(compact["task_hygiene"])
@@ -2208,6 +2282,7 @@ def aiworkhub_manager_bootstrap(
         "tool": "aiworkhub_manager_bootstrap",
         "include_diagnostics": True,
     }
+    compact["repository_rules"] = repository_rules
     return compact
 
 
