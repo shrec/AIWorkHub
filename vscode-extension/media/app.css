@@ -101,7 +101,10 @@ body.vscode-high-contrast-light {
 }
 
 body {
-  min-height: 100vh;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   margin: 0;
   color: var(--ink);
   background: var(--canvas);
@@ -286,6 +289,7 @@ summary:focus-visible,
 }
 
 .app-header {
+  flex: none;
   position: sticky;
   z-index: 20;
   top: 0;
@@ -1206,6 +1210,22 @@ th {
 
 main {
   width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+main > * {
+  flex: none;
+}
+
+main > .workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
 }
 
 /* Two labelled rows -- what is moving now, and what has already landed -- so
@@ -3148,12 +3168,17 @@ tbody tr.is-selected td:first-child {
 .dashboard-shell {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(320px, 30vw, 520px);
+  grid-template-rows: minmax(0, 1fr);
   align-items: start;
+  flex: 1 1 auto;
   min-width: 0;
-  min-height: 100vh;
+  min-height: 0;
 }
 
 .dashboard-column {
+  display: flex;
+  flex-direction: column;
+  align-self: stretch;
   min-width: 0;
   min-height: 0;
 }
@@ -4526,3 +4551,24 @@ tbody tr.is-selected td:first-child {
 }
 
 .history-provenance .history-panel-note { margin: 0; }
+
+/* Short panels, and narrow ones where the manager sidebar stacks below the
+   dashboard: the fixed top block would eat the viewport, so fall back to
+   normal page scroll. */
+@media (max-height: 560px), (max-width: 900px) {
+  body {
+    height: auto;
+    min-height: 100vh;
+    display: block;
+    overflow: visible;
+  }
+
+  main > .workspace {
+    overflow: visible;
+  }
+
+  .dashboard-shell {
+    grid-template-rows: auto;
+    min-height: 100vh;
+  }
+}
