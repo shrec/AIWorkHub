@@ -6,6 +6,28 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.29] - 2026-12-04
+
+### Added
+
+- The independent reviewer receives the repository's own scoped development rules and judges changed lines against them.
+- `aiworkhub_manager_development_rules` shows, validates and explains the repository's development rules manifest (NF-2026-01174).
+- Manager bootstrap states on first contact whether the repository declares development rules and quality checks.
+- Source Graph `impact` replies carry `query_symbol`, `result_state` and `incomplete_reason`: a reply is `complete` only when the query resolved to exactly one symbol, no same-name caller was withheld and the caller list was not cut by the edge cap or the row budget, so an empty or short caller list is never read as "no callers".
+- The doctor probes `processing` cards whose worker pid is dead and names the repair tool for each problem.
+- SDLC outcome metrics report `accepted_throughput`, accepted tasks per hour over the measured window; it is `unknown` below five accepted tasks or when the population was cut.
+- The callback outbox detects and reclaims stranded in-flight batches whose lease is empty or unparseable.
+- Every confirm-gated MCP tool declares an approval action class, enforced by a contract test.
+- A declared-invariant detector flags task status writes without a status preimage predicate, against a shrink-only allowlist.
+
+### Fixed
+
+- The promotion in-flight marker has one owner: it is named `<request_id>.<pid>` and stamps the owner's pid and process start ticks, so a live owner refuses a second workspace and a dead owner's marker is reclaimed instead of blocking promotion. On Windows the owner overwrites its own leftover even while a concurrent reader holds it open.
+- An extension root the AppContainer validation sandbox cannot stat is treated as absent instead of crashing every preflight caller (NF-2026-01175).
+- Accept resolves the same card's rework negatives on its skills, and `skill_usage` lists the blocking rows (NF-2026-01173).
+- The impact selector judges an untracked or git-ignored recorded dependency against disk, not the absent base blob (NF-2026-01169).
+- The launcher's dead `promoted` accumulator is deleted and the stale rollback-boundary docstring corrected.
+
 ## [0.13.28] - 2026-12-04
 
 ### Fixed

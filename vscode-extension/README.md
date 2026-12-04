@@ -94,11 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.28
+## What's new in 0.13.29
 
-- A blind reviewer is replaced automatically: when the hub measures that a lens reviewer never read the candidate, one stronger reviewer is launched on another adapter or, when none is left, on the next model of the same adapter.
-- A `reviewer_could_not_inspect` blocker names why the reviewer is blind, and each reviewer's lens row keeps its own state when a second reviewer reports.
-- A green env-skip validation row that is not routed to the host stage says why, and the skip audit falls back to the creation manifest on any Git failure.
+- The independent reviewer judges changed lines against the repository's own development rules; `aiworkhub_manager_development_rules` shows, validates and explains that manifest, and manager bootstrap says on first contact whether the repository declares rules and quality checks.
+- Source Graph `impact` says whether its caller list is complete (`result_state`, `incomplete_reason`) instead of returning a confident zero.
+- The doctor names the repair tool for each `processing` card whose worker died, and SDLC metrics report accepted tasks per hour.
+- A dead owner's promotion marker no longer blocks promotion, and stranded callback batches are reclaimed.
 
 ## Get started
 

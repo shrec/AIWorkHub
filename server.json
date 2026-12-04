@@ -6,12 +6,12 @@
     "url": "https://github.com/shrec/AIWorkHub",
     "source": "github"
   },
-  "version": "0.13.28",
+  "version": "0.13.29",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "aiworkhub",
-      "version": "0.13.28",
+      "version": "0.13.29",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

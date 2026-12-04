@@ -1,5 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.29 — 2026-12-04
+
+### Added
+
+- Bundles runtime 0.13.29: the independent reviewer judges changed lines against the repository's own development rules, `aiworkhub_manager_development_rules` shows and validates that manifest, and manager bootstrap says on first contact whether the repository declares rules and quality checks.
+- Source Graph `impact` says whether its caller list is complete (`result_state`, `incomplete_reason`) instead of a confident zero; the doctor names the repair tool for each `processing` card whose worker died; SDLC metrics report accepted tasks per hour.
+
+### Fixed
+
+- A dead owner's promotion marker no longer blocks promotion (one owner, identified by pid and start ticks), stranded callback batches are reclaimed, and an extension root the AppContainer sandbox cannot stat no longer crashes preflight.
+
 ## 0.13.28 — 2026-12-04
 
 ### Fixed
