@@ -13581,19 +13581,23 @@ def roadmap_add(
 
 
 def roadmap_transition(
-    roadmap_id: str, target_status: str, *, reason: str
+    roadmap_id: str, target_status: str, *, reason: str,
+    lost_task_commits: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     roadmap_ns = _roadmap_store_module()
     current = roadmap_ns.get_item(repo_root(), roadmap_id)
+    if lost_task_commits and target_status != "completed":
+        raise roadmap_ns.RoadmapValidationError("lost_task_commits requires target_status=completed")
     if target_status == "completed":
         if not current["acceptance"]:
             raise roadmap_ns.RoadmapConflictError(
                 "roadmap completion requires explicit acceptance criteria"
             )
-        cards = {
-            task_id: task_store.get_task(repo_root(), task_id)
-            for task_id in current["task_ids"]
-        }
+        cards = {t: task_store.get_task(repo_root(), t) for t in current["task_ids"]}
+        if lost_task_commits:
+            roadmap_ns.record_lost_task_evidence(
+                repo_root(), roadmap_id, current["task_ids"], cards, lost_task_commits,
+                lambda c: _verify_integrated_commit(repo_root(), c))
         unfinished: list[str] = []
         missing: list[str] = []
         for task_id, status, outcome in roadmap_ns.linked_task_outcomes(

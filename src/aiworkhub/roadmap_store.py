@@ -723,6 +723,79 @@ def record_task_retired(repo_root: str | Path, task_id: str, status: str) -> int
     return record_tasks_retired(repo_root, {task_id: status})
 
 
+def record_lost_task_evidence(
+    repo_root: str | Path,
+    roadmap_id: str,
+    task_ids: Sequence[str],
+    cards: Mapping[str, Mapping[str, Any] | None],
+    lost_task_commits: Mapping[str, str],
+    verify: Callable[[str], str | None],
+) -> list[str]:
+    """Record verified commit evidence for linked tasks whose card was lost.
+
+    Every entry is validated before anything is written: ids must be linked to
+    the item, must have no live card, and must name a commit ``verify``
+    resolves to a full oid. An id that already has a retired record is skipped
+    (idempotent). The remaining ids are written as ``task_retired`` events with
+    status ``finished`` in one transaction; the ids written are returned.
+    """
+    if not isinstance(lost_task_commits, Mapping) or any(
+        not isinstance(key, str)
+        or not key.strip()
+        or not isinstance(value, str)
+        or not value.strip()
+        for key, value in lost_task_commits.items()
+    ):
+        raise RoadmapValidationError(
+            "lost_task_commits must map non-blank task ids to commit shas"
+        )
+    linked = set(task_ids)
+    oids: dict[str, str] = {}
+    for task_id, commit in lost_task_commits.items():
+        if task_id not in linked:
+            raise RoadmapConflictError(
+                f"lost_task_commits: {task_id} is not linked to {roadmap_id}"
+            )
+        if cards.get(task_id) is not None:
+            raise RoadmapConflictError(
+                f"lost_task_commits: {task_id} has a live card; it is never overridden"
+            )
+        oid = verify(commit.strip())
+        if oid is None:
+            raise RoadmapConflictError(
+                f"lost_task_commits: {task_id} commit is not a real commit "
+                "reachable from HEAD"
+            )
+        oids[task_id] = oid
+    retired = retired_task_statuses(repo_root, list(oids))
+    pending = {t: o for t, o in oids.items() if t not in retired}
+    if not pending:
+        return []
+    conn = _connect(repo_root)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        for task_id, oid in pending.items():
+            _event(
+                conn,
+                roadmap_id,
+                TASK_RETIRED_EVENT,
+                {
+                    "task_id": task_id,
+                    "status": "finished",
+                    "source": "manager_lost_link_evidence",
+                    "commit": oid,
+                },
+            )
+        conn.commit()
+        return list(pending)
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def retired_task_statuses(
     repo_root: str | Path, task_ids: Sequence[str]
 ) -> dict[str, str]:

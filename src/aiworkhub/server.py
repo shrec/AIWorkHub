@@ -10800,7 +10800,12 @@ def roadmap_add(
 
 
 @mcp.tool(name="aiworkhub_roadmap_transition")
-def roadmap_transition(roadmap_id: str, target_status: str, reason: str) -> dict:
+def roadmap_transition(
+    roadmap_id: str,
+    target_status: str,
+    reason: str,
+    lost_task_commits: dict[str, str] | None = None,
+) -> dict:
     """Manager-only guarded Roadmap lifecycle transition.
 
     Use this to change an outcome's status; use aiworkhub_roadmap_link_task to
@@ -10810,8 +10815,11 @@ def roadmap_transition(roadmap_id: str, target_status: str, reason: str) -> dict
         roadmap_id: Roadmap outcome id in the form RM-YYYY-NNNNN, e.g. RM-2026-00001.
         target_status: Status to move to: approved, in_progress, blocked, deferred, completed or archived; a move the current status does not allow is refused.
         reason: Required non-blank explanation, at most 4000 bytes, recorded in the audit event.
+        lost_task_commits: Only with target_status=completed: {task_id: commit_sha} for linked tasks whose card no longer exists (no live card, no retired record); each commit must be a real commit reachable from HEAD and is recorded as task_retired evidence. Live, unlinked or unverifiable entries are refused.
     """
-    return core.roadmap_transition(roadmap_id, target_status, reason=reason)
+    return core.roadmap_transition(
+        roadmap_id, target_status, reason=reason, lost_task_commits=lost_task_commits
+    )
 
 
 @mcp.tool(name="aiworkhub_roadmap_link_task")
