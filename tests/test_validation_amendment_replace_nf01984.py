@@ -186,7 +186,10 @@ def test_remove_breaking_bugfix_role_gate_is_refused(monkeypatch, tmp_path):
     )
 
     assert result["ok"] is False
-    assert result["stderr"] == "behavioral_validation_roles_missing:regression"
+    assert result["stderr"] == (
+        "behavioral_validation_roles_missing:regression"
+        ":hint=one_command_may_declare=reproduction+regression"
+    )
     assert task_store.get_task(root, task_id) == before
 
 
