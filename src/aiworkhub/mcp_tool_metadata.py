@@ -46,6 +46,7 @@ __all__ = [
     "exposing_profiles",
     "NEEDFIX_BULK_MAX_IDS",
     "needfix_ids_refusal",
+    "TOOL_APPROVAL_CLASS",
 ]
 
 _SECTION_HEADERS = ("Returns:", "Raises:", "Example:", "Examples:", "Note:")
@@ -879,3 +880,41 @@ def exposing_profiles(name: Any) -> tuple[str, ...]:
     """Every profile that lists or calls ``name``, in MCP_PROFILES order, then ``all``."""
     named = [profile for profile in MCP_PROFILES if tool_profile_visibility(name, profile)]
     return (*named, MCP_PROFILE_ALL)
+
+
+# RM-17 operator trust surface: every MCP tool whose function takes a ``confirm``
+# parameter declares the approval action class (task_decomposition.
+# APPROVAL_ACTION_CLASSES) it gates. Each of these tools purges, quarantines,
+# archives, restores or rewrites stored records, so all map to
+# ``destructive_storage``. The values are literals so this module stays
+# stdlib-only; tests/test_approval_class_contract.py pins that the keys are
+# exactly the confirm-gated tools of server and dashboard_mcp_app and that every
+# value is an APPROVAL_ACTION_CLASSES member. No runtime behaviour reads this.
+_DESTRUCTIVE_STORAGE = "destructive_storage"
+TOOL_APPROVAL_CLASS: Mapping[str, str] = MappingProxyType({
+    "aiworkhub_storage_recover_stranded_worktrees": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_needfix_transition": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_transition": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_storage_quarantine": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_storage_registration_prune": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_storage_restore": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_storage_purge": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_terminal_log_usage_backfill": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_terminal_log_quarantine": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_terminal_log_restore": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_terminal_log_purge": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_task_archive": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_task_restore": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_task_restart": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_task_quarantine": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_task_quarantine_restore": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_task_quarantine_purge": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_archive": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_restore": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_purge": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_convert_commit": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_link_existing_task": _DESTRUCTIVE_STORAGE,
+    "aiworkhub_dashboard_needfix_reopen_superseded_task_link": _DESTRUCTIVE_STORAGE,
+    # Pairs/unpairs LAN WorkHub Mail peers: a trust change, not a storage delete.
+    "aiworkhub_dashboard_hub_mail_peers": "security_sensitive_change",
+})
