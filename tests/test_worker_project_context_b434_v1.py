@@ -261,7 +261,7 @@ def test_development_rules_reach_actual_worker_prompt_deterministically(tmp_path
 
 @pytest.mark.parametrize("change", [
     {"allowed_writes": ["../escape.py"]}, {"allowed_writes": ["/abs.py"]},
-    {"allowed_writes": ["src/*.py"]}, {"allowed_writes": [42]},
+    {"allowed_writes": ["src/[a.py"]}, {"allowed_writes": [42]},
     {"allowed_writes": "src/a.py"}, {"language": "unknown"},
     {"task_category": "bad task"}, {"risk_tier": "unknown"},
 ])

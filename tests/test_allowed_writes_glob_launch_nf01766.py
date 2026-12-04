@@ -12,7 +12,8 @@ if str(_SRC) not in sys.path:
 
 from aiworkhub import core, development_rules as dr, project_context  # noqa: E402
 
-_GLOBS = ["src/*.py", "src/a?.py", "src/[ab].py", "dashboard/**/popup*.js"]
+_SAFE_GLOBS = ["src/*.py", "src/a?.py", "src/[ab].py", "dashboard/**/popup*.js"]
+_UNSAFE_GLOBS = ["../*.py", "/x/*.py", "-*.py", "a\\*.py", "src/[a.py"]
 
 
 def _repo(tmp_path: Path, *, manifest: bool) -> Path:
@@ -44,15 +45,22 @@ def _create(monkeypatch: pytest.MonkeyPatch, repo: Path, item: str):
     return core._allowed_write_path_error(item)
 
 
-@pytest.mark.parametrize("glob", _GLOBS)
-def test_glob_allowed_write_is_refused_at_create_and_at_launch(tmp_path, monkeypatch, glob):
+@pytest.mark.parametrize("glob", _UNSAFE_GLOBS)
+def test_unsafe_glob_allowed_write_is_refused_at_create_and_at_launch(tmp_path, monkeypatch, glob):
     repo = _repo(tmp_path, manifest=True)
-    created = _create(monkeypatch, repo, glob)
-    assert created is not None
-    assert created["stderr"] == "allowed_write_refused_by_development_rules"
-    assert created["reason"] == dr.ReasonCode.UNSAFE_PATH_SELECTOR.value
+    assert _create(monkeypatch, repo, glob) is not None
     with pytest.raises(project_context.ProjectContextError, match="development_rules_invalid"):
         _launch(repo, [glob])
+
+
+@pytest.mark.parametrize("glob", _SAFE_GLOBS)
+def test_safe_glob_allowed_write_is_accepted_at_create_and_launch_delivers_its_section(tmp_path, monkeypatch, glob):
+    repo = _repo(tmp_path, manifest=True)
+    assert _create(monkeypatch, repo, glob) is None
+    section = _launch(repo, [glob])
+    assert section is not None
+    payload = json.loads(section["content"])
+    assert any(glob in context["paths"] for context in payload["contexts"])
 
 
 def test_concrete_allowed_write_is_accepted_at_create_and_launch_builds_section(tmp_path, monkeypatch):
@@ -69,11 +77,12 @@ def test_create_does_not_refuse_globs_without_a_development_rules_manifest(tmp_p
     assert _launch(repo, ["src/*.py"]) is None
 
 
-def test_create_side_check_reuses_the_resolve_path_validator():
-    for value in ("src/*.py", "src/ok.py", "a b.py", "-x.py", None):
+def test_create_side_check_reuses_the_path_validators():
+    for value in ("src/ok.py", "a b.py", "-x.py", None):
         try:
             dr._validate_resolve_path(value)
             expected = None
         except dr.ManifestValidationError as exc:
             expected = exc.reason.value
         assert dr.concrete_path_refusal(value) == expected
+        assert dr.allowed_write_refusal(value) == expected

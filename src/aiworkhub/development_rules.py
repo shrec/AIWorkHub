@@ -809,12 +809,16 @@ def _dimension_matches(rule_values: tuple, context_value: object) -> bool:
     return context_value in rule_values
 
 
-def _applies(applicability: Applicability, language: str | None, path: str | None, task: str | None, risk: RiskLevel | None) -> bool:
+def _dimensions_apply(applicability: Applicability, language: str | None, task: str | None, risk: RiskLevel | None) -> bool:
     if not _dimension_matches(applicability.languages, language):
         return False
     if not _dimension_matches(applicability.tasks, task):
         return False
-    if not _dimension_matches(applicability.risk_levels, risk):
+    return _dimension_matches(applicability.risk_levels, risk)
+
+
+def _applies(applicability: Applicability, language: str | None, path: str | None, task: str | None, risk: RiskLevel | None) -> bool:
+    if not _dimensions_apply(applicability, language, task, risk):
         return False
     if applicability.paths:
         if path is None:
@@ -863,31 +867,82 @@ def _validate_resolve_task(value: object, *, path: str = "task") -> str | None:
 
 
 _RESOLVE_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_GLOB_PATH_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.*?\[\]-]+")
 
 
-def _validate_resolve_path(value: object) -> str | None:
-    if value is None:
-        return None
+def is_glob_path(value: str) -> bool:
+    """True when a path carries glob metacharacters (``*?[``)."""
+    return not _is_exact_path_selector(value)
+
+
+def _has_unclosed_bracket(segment: str) -> bool:
+    # Mirrors fnmatch's bracket scan: an optional leading "!" and a leading "]" belong to the class.
+    index = 0
+    while index < len(segment):
+        if segment[index] != "[":
+            index += 1
+            continue
+        cursor = index + 1
+        if cursor < len(segment) and segment[cursor] == "!":
+            cursor += 1
+        if cursor < len(segment) and segment[cursor] == "]":
+            cursor += 1
+        close = segment.find("]", cursor)
+        if close < 0:
+            return True
+        index = close + 1
+    return False
+
+
+def _unsafe_path_segment(segment: str, *, allow_glob: bool) -> bool:
+    if segment == ".":
+        return True
+    if not allow_glob:
+        return _RESOLVE_PATH_SEGMENT_RE.fullmatch(segment) is None
+    return _GLOB_PATH_SEGMENT_RE.fullmatch(segment) is None or _has_unclosed_bracket(segment)
+
+
+def _validate_path_text(value: object, *, allow_glob: bool) -> str:
     if not isinstance(value, str) or not value:
         raise ManifestValidationError(ReasonCode.WRONG_TYPE, f"path: expected non-empty str, got {value!r}")
     if len(value) > _MAX_PATH_SELECTOR_LENGTH:
         raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, "path: exceeds max length")
     if value.startswith("/") or ".." in value or "\\" in value or "\x00" in value:
         raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"path: unsafe path {value!r}")
-    if any(ch in value for ch in "*?[]"):
+    if not allow_glob and any(ch in value for ch in "*?[]"):
         raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"path: unsafe path {value!r}")
     # Concrete paths may be dot-prefixed (selectors may not); a leading "-", empty and "." segments stay rejected.
-    if value.startswith("-") or any(
-        segment == "." or not _RESOLVE_PATH_SEGMENT_RE.fullmatch(segment) for segment in value.split("/")
-    ):
+    if value.startswith("-") or any(_unsafe_path_segment(segment, allow_glob=allow_glob) for segment in value.split("/")):
         raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"path: unsafe path {value!r}")
     return value
+
+
+def _validate_resolve_path(value: object) -> str | None:
+    if value is None:
+        return None
+    return _validate_path_text(value, allow_glob=False)
 
 
 def concrete_path_refusal(value: object) -> str | None:
     """Stable reason code when ``resolve(path=value)`` would refuse it, else None."""
     try:
         _validate_resolve_path(value)
+    except ManifestValidationError as exc:
+        return exc.reason.value
+    return None
+
+
+def allowed_write_refusal(value: object) -> str | None:
+    """Stable reason code when an allowed_writes entry is refused at create, else None.
+
+    A glob entry (``*?[`` allowed) goes through the glob validator, which keeps every
+    other unsafe check; a concrete entry follows ``concrete_path_refusal``.
+    """
+    try:
+        if isinstance(value, str) and is_glob_path(value):
+            _validate_path_text(value, allow_glob=True)
+        else:
+            _validate_resolve_path(value)
     except ManifestValidationError as exc:
         return exc.reason.value
     return None
@@ -965,6 +1020,62 @@ def resolve(
         task=validated_task,
         risk=resolved_risk,
         rules=winning_rules,
+        manifest_digest=canonical_digest(manifest),
+    )
+
+
+def _selector_may_overlap_glob(selector: str, glob: str) -> bool:
+    """Conservative overlap: False only when the selector is provably disjoint from the glob."""
+    if fnmatch.fnmatchcase(glob, selector) or fnmatch.fnmatchcase(selector, glob):
+        return True
+    glob_prefix = _static_glob_prefix(glob)
+    selector_prefix = _static_glob_prefix(selector)
+    return glob_prefix.startswith(selector_prefix) or selector_prefix.startswith(glob_prefix)
+
+
+def _static_glob_prefix(pattern: str) -> str:
+    cuts = [pattern.find(ch) for ch in "*?[" if ch in pattern]
+    return pattern[: min(cuts)] if cuts else pattern
+
+
+def resolve_glob(
+    manifest: DevelopmentRulesManifest,
+    *,
+    path_glob: str,
+    language: str | None = None,
+    task: str | None = None,
+    risk: RiskLevel | str | None = None,
+) -> ResolvedRuleSet:
+    """Resolve the rules that may apply to any file matching ``path_glob``.
+
+    Over-delivers by design: a rule with path selectors is kept when any selector
+    may overlap the glob. No specificity filter or tie check runs, because files
+    under one glob may legitimately get different rules. Nothing is expanded
+    against the tree.
+    """
+    known_languages = frozenset(manifest.languages)
+    validated_language = _validate_resolve_language(language, known_languages=known_languages)
+    validated_glob = _validate_path_text(path_glob, allow_glob=True)
+    validated_task = _validate_resolve_task(task)
+    resolved_risk = _coerce_risk(risk)
+    matches = sorted(
+        (
+            rule
+            for rule in manifest.rules
+            if _dimensions_apply(rule.applicability, validated_language, validated_task, resolved_risk)
+            and (
+                not rule.applicability.paths
+                or any(_selector_may_overlap_glob(selector, validated_glob) for selector in rule.applicability.paths)
+            )
+        ),
+        key=lambda rule: rule.id,
+    )
+    return ResolvedRuleSet(
+        language=validated_language,
+        path=validated_glob,
+        task=validated_task,
+        risk=resolved_risk,
+        rules=tuple(matches),
         manifest_digest=canonical_digest(manifest),
     )
 

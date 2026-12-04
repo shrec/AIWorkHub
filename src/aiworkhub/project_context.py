@@ -1523,6 +1523,42 @@ def _skill_selection_metadata(section: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _scope_language(target: str | None) -> str | None:
+    """Language of a scope target; a glob's language comes only from a concrete suffix."""
+    from . import development_rules as rules, source_graph_languages
+
+    if target is None:
+        return None
+    suffix = Path(target).suffix
+    if rules.is_glob_path(target) and (not suffix or rules.is_glob_path(suffix)):
+        return None
+    return source_graph_languages.language_for_path(Path(target))
+
+
+def _rebase_allowed_write_paths(workspace_root: Path, repo: Path, raw_paths: list[str]) -> list[str]:
+    """Rebase scopes like _rebase_targets; a glob keeps its tail under the rebased static dir."""
+    from . import development_rules as rules
+
+    rebased = _rebase_targets(workspace_root, repo, [raw for raw in raw_paths if not rules.is_glob_path(raw)])
+    for raw in raw_paths:
+        if not rules.is_glob_path(raw):
+            continue
+        head = raw[: min(raw.find(ch) for ch in "*?[" if ch in raw)]
+        head_dir = head.rsplit("/", 1)[0] if "/" in head else ""
+        tail = raw[len(head_dir) + 1:] if head_dir else raw
+        bases = _rebase_targets(workspace_root, repo, [head_dir or "."])
+        static_dir = (workspace_root / (head_dir or ".")).resolve()
+        if not bases and tail.startswith("**/") and static_dir in repo.resolve().parents:
+            # ``**`` spans the path from an ancestor static dir down into the repo.
+            # ponytail: a tail that names the repo dir itself (``**/pkg/x``) still drops.
+            bases = ["."]
+        for base in bases:
+            glob = tail if base == "." else f"{base}/{tail}"
+            if glob not in rebased:
+                rebased.append(glob)
+    return rebased
+
+
 def _development_rules_section(
     repo: Path, card: dict[str, Any], *, workspace_root: Path,
 ) -> dict[str, Any] | None:
@@ -1556,8 +1592,11 @@ def _development_rules_section(
         for raw_path in raw_paths:
             if not isinstance(raw_path, str) or not raw_path:
                 raise ProjectContextError("development_rules_path_must_be_nonempty_string")
-            rules.resolve(manifest, path=raw_path)
-        paths = _rebase_targets(workspace_root, repo, raw_paths)
+            if rules.is_glob_path(raw_path):
+                rules.resolve_glob(manifest, path_glob=raw_path)
+            else:
+                rules.resolve(manifest, path=raw_path)
+        paths = _rebase_allowed_write_paths(workspace_root, repo, raw_paths)
         explicit_language = card.get("language")
         task = card.get("skill_task_family", _template_skill_task_family(card) or card.get("task_category"))
         risk = card.get("risk_tier")
@@ -1566,13 +1605,16 @@ def _development_rules_section(
         contexts: dict[tuple[Any, ...], dict[str, Any]] = {}
         # Sequential: byte-bounded scopes over a tiny immutable manifest; no IO per path.
         for target in sorted(set(paths)) or [None]:
-            inferred = source_graph_languages.language_for_path(Path(target)) if target else None
+            inferred = _scope_language(target)
             language = inferred if inferred in manifest.languages else None
             if explicit_language is not None:
                 if language is not None and language != explicit_language:
                     raise ProjectContextError("development_rules_language_conflicts_with_path")
                 language = explicit_language
-            resolved = rules.resolve(manifest, language=language, path=target, task=task, risk=risk)
+            if target is not None and rules.is_glob_path(target):
+                resolved = rules.resolve_glob(manifest, path_glob=target, language=language, task=task, risk=risk)
+            else:
+                resolved = rules.resolve(manifest, language=language, path=target, task=task, risk=risk)
             key = (language, tuple(rule.id for rule in resolved.rules))
             context = contexts.setdefault(key, {
                 "paths": [], "language": language, "rule_ids": list(key[1]),
