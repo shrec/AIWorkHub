@@ -4447,16 +4447,17 @@ def accept_review(
             }
 
         terminal_review = card.get("terminal_review") or {}
+        correction_offered = (
+            str(terminal_review.get("substatus") or "") == "validation_failed"
+            and manager_correction is not None
+        )
         # NF-2026-01845: a validation_failed candidate is admitted ONLY with a
         # manager correction; without one the refusal below is unchanged.
         # NF-2026-01160: this is only the cheap "a correction was offered"
         # pre-check on the RAW payload. The decision is
         # ``validation_failed_correction_admitted`` on the VALIDATED record,
         # inside the fold accept_preview returns too (``accept_fold`` below).
-        if str(terminal_review.get("substatus") or "") != "review_ready" and not (
-            str(terminal_review.get("substatus") or "") == "validation_failed"
-            and manager_correction is not None
-        ):
+        if str(terminal_review.get("substatus") or "") != "review_ready" and not correction_offered:
             return {
                 "ok": False,
                 "error": (
@@ -4480,7 +4481,19 @@ def accept_review(
                     "request_id": request_id,
                     "task_id": task_id,
                 }
-        if deterministic.get("applicable") and not deterministic.get("pass"):
+        # NF-2026-01194: task_fsm.deterministic_verification reports pass=False
+        # for EVERY non-success substatus, validation_failed included, so the
+        # correction lane the pre-check above admits could never get past this
+        # gate. The same raw condition lets it through; the validated decision
+        # stays in fold_accept_blockers, and the declared validations plus the
+        # mechanical gate re-run on the CORRECTED bytes later in accept. The
+        # claim_epoch check above is unchanged; without a correction this
+        # refusal is unchanged.
+        if (
+            deterministic.get("applicable")
+            and not deterministic.get("pass")
+            and not correction_offered
+        ):
             return {
                 "ok": False,
                 "error": "deterministic_verification_failed",
