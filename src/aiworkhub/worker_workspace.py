@@ -6505,15 +6505,38 @@ def _promotion_begin(workspace: "WorkerWorkspace") -> Path | None:
     promotion proceeds exactly as before -- the guard only ever ADDS protection.
     """
     try:
+        import datetime
+
+        from . import process_identity
+
         directory = _promotion_inflight_dir(workspace.repo)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        marker = directory / workspace.request_id
-        # O_CREAT (no O_EXCL): a same-request re-promotion reuses its marker
-        # instead of failing, and the finally-block removal keeps it bounded.
-        fd = os.open(marker, os.O_CREAT | os.O_WRONLY, 0o600)
-        os.close(fd)
+        pid = os.getpid()
+        # Per-owner name: reclaiming a dead owner's marker only ever unlinks the
+        # file named for that dead pid, never a live re-promotion's own file.
+        marker = directory / f"{workspace.request_id}.{pid}"
+        stamp = json.dumps(
+            {
+                "pid": pid,
+                "start_ticks": process_identity._pid_start_ticks(pid),
+                "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            },
+            sort_keys=True,
+        ).encode("utf-8")
+        # An empty read is "unknown" (fail closed), so no atomic replace. O_TRUNC,
+        # not unlink+O_EXCL: the name is this pid's own, and Windows cannot unlink
+        # a leftover that a concurrent _promotion_marker_verdict holds open.
+        fd = os.open(
+            marker,
+            os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, stamp)
+        finally:
+            os.close(fd)
         return marker
-    except (OSError, WorkspaceError):
+    except (OSError, WorkspaceError, ImportError):
         return None
 
 
@@ -6539,10 +6562,51 @@ def _refuse_if_promotion_in_flight(repo: Path) -> None:
         )
     except OSError:
         return
-    if entries:
+    live: list[str] = []
+    unknown: list[str] = []
+    for name in entries:
+        verdict = _promotion_marker_verdict(directory / name)
+        if verdict == "live":
+            live.append(name)
+        elif verdict == "unknown":
+            unknown.append(name)
+    if live:
         raise WorkspaceError(
-            f"worktree_seed_refused_promotion_in_flight:{repo}:{entries[:8]}"
+            f"worktree_seed_refused_promotion_in_flight:{repo}:{live[:8]}"
         )
+    if unknown:
+        raise WorkspaceError(
+            "worktree_seed_refused_promotion_in_flight:owner_unknown:"
+            f"{repo}:{unknown[:8]}"
+        )
+
+
+def _promotion_marker_verdict(marker: Path) -> str:
+    """Classify one in-flight marker: ``live``, ``dead`` (already unlinked) or
+    ``unknown``. Fail closed: only a stamped owner PROVEN dead is reclaimed; an
+    empty, unparseable or unstamped marker, or one that cannot be read, is
+    ``unknown`` and keeps refusing."""
+    from . import process_identity
+
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return "unknown"
+        with open(marker, "rb") as handle:
+            raw = handle.read(4097)
+        if not raw or len(raw) > 4096:
+            return "unknown"
+        stamp = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return "unknown"
+    if not isinstance(stamp, dict):
+        return "unknown"
+    pid = stamp.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "unknown"
+    if process_identity._pid_matches(pid, stamp.get("start_ticks")):
+        return "live"
+    unlink_if_regular(marker)
+    return "dead"
 
 
 def promote(workspace: WorkerWorkspace, changed: Iterable[str]) -> list[str]:

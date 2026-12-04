@@ -6567,7 +6567,9 @@ def test_create_workspace_refuses_to_seed_during_promotion_in_flight(
     inflight = worker_workspace._promotion_inflight_dir(repo)
     inflight.mkdir(parents=True, exist_ok=True)
     marker = inflight / "other-request"
-    marker.write_text("", encoding="utf-8")
+    marker.write_text(
+        json.dumps({"pid": os.getpid(), "start_ticks": None}), encoding="utf-8"
+    )
 
     with pytest.raises(
         worker_workspace.WorkspaceError,
@@ -6600,7 +6602,12 @@ def test_promote_marks_and_clears_the_in_flight_window(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
 ) -> None:
     workspace = _workspace(monkeypatch, tmp_path, repo, "promo-window")
-    marker = worker_workspace._promotion_inflight_dir(repo) / workspace.request_id
+    marker_dir = worker_workspace._promotion_inflight_dir(repo)
+
+    def _markers() -> list[Path]:
+        # Markers are per-owner: <request_id>.<pid>.
+        return list(marker_dir.glob(f"{workspace.request_id}.*"))
+
     observed = {"during_write": None}
     try:
         (workspace.path / "out" / "result.txt").write_bytes(b"result-v2\n")
@@ -6608,7 +6615,7 @@ def test_promote_marks_and_clears_the_in_flight_window(
         real_copyfile = worker_workspace.shutil.copyfile
 
         def _spy_copyfile(source, destination, *args, **kwargs):
-            observed["during_write"] = marker.exists()
+            observed["during_write"] = bool(_markers())
             return real_copyfile(source, destination, *args, **kwargs)
 
         monkeypatch.setattr(worker_workspace.shutil, "copyfile", _spy_copyfile)
@@ -6620,7 +6627,7 @@ def test_promote_marks_and_clears_the_in_flight_window(
         assert observed["during_write"] is True
         # ...and was cleared once promotion finished, so later creates are not
         # blocked forever.
-        assert not marker.exists()
+        assert not _markers()
         assert (repo / "out" / "result.txt").read_bytes() == b"result-v2\n"
     finally:
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
@@ -6644,7 +6651,10 @@ def test_create_workspace_rechecks_promotion_marker_appearing_during_seed(
     def _plant_marker_mid_seed(source, destination):
         if not planted["done"]:
             inflight.mkdir(parents=True, exist_ok=True)
-            (inflight / "concurrent-promotion").write_text("", encoding="utf-8")
+            (inflight / "concurrent-promotion").write_text(
+                json.dumps({"pid": os.getpid(), "start_ticks": None}),
+                encoding="utf-8",
+            )
             planted["done"] = True
         return real_copy_one(source, destination)
 
@@ -6665,6 +6675,206 @@ def test_create_workspace_rechecks_promotion_marker_appearing_during_seed(
     assert planted["done"] is True
     # ...and the half-seeded worktree was cleaned up rather than handed back.
     assert not (tmp_path / "worktrees" / "req-marker-mid-seed").exists()
+
+
+# ── RM38: owner-stamped promotion marker ───────────────────────────────────
+
+_RM38_INPUTS = {"allowed_writes": ["out/result.txt"], "read_first": ["read/input.txt"]}
+
+
+def _rm38_exited_child() -> tuple[int, int | None]:
+    """A pid (and its start ticks) of a child that has already exited."""
+    from aiworkhub import process_identity
+
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    ticks = process_identity._pid_start_ticks(child.pid)
+    child.wait()
+    return child.pid, ticks
+
+
+def _rm38_create(repo: Path, request_id: str):
+    return worker_workspace.create_workspace(repo, request_id, _RM38_INPUTS, "validation")
+
+
+def test_promotion_begin_stamps_owner_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
+) -> None:
+    from aiworkhub import process_identity
+
+    workspace = _workspace(monkeypatch, tmp_path, repo, "rm38-stamp")
+    marker = worker_workspace._promotion_begin(workspace)
+    try:
+        assert marker is not None
+        stamp = json.loads(marker.read_text(encoding="utf-8"))
+        assert stamp["pid"] == os.getpid()
+        assert stamp["start_ticks"] == process_identity._pid_start_ticks(os.getpid())
+        assert isinstance(stamp["created_at"], str) and stamp["created_at"]
+        # No scratch file is left behind in the listing directory.
+        assert [p.name for p in marker.parent.iterdir()] == [marker.name]
+    finally:
+        worker_workspace._promotion_end(marker)
+        worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
+
+
+def test_promotion_begin_writes_over_own_leftover_held_open_by_a_reader(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
+) -> None:
+    # Windows cannot unlink a file another handle holds open: a leftover marker
+    # under this pid's own name, held by a concurrent verdict read, must still be
+    # overwritten -- never a silent unguarded promotion (marker None).
+    workspace = _workspace(monkeypatch, tmp_path, repo, "rm38-held")
+    leftover = worker_workspace._promotion_inflight_dir(repo) / (
+        f"{workspace.request_id}.{os.getpid()}"
+    )
+    leftover.parent.mkdir(parents=True, exist_ok=True)
+    leftover.write_bytes(b"stale")
+    marker = None
+    try:
+        with open(leftover, "rb"):
+            marker = worker_workspace._promotion_begin(workspace)
+        assert marker == leftover
+        assert json.loads(marker.read_text(encoding="utf-8"))["pid"] == os.getpid()
+    finally:
+        worker_workspace._promotion_end(marker)
+        worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
+
+
+def test_live_owner_marker_refuses_create_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
+) -> None:
+    from aiworkhub import process_identity
+
+    monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
+    inflight = worker_workspace._promotion_inflight_dir(repo)
+    inflight.mkdir(parents=True, exist_ok=True)
+    marker = inflight / "live-owner"
+    marker.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "start_ticks": process_identity._pid_start_ticks(os.getpid()),
+                "created_at": "2026-01-01T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        worker_workspace.WorkspaceError,
+        match="worktree_seed_refused_promotion_in_flight",
+    ) as caught:
+        _rm38_create(repo, "rm38-live")
+    assert "owner_unknown" not in str(caught.value)
+    assert marker.exists()
+
+
+def test_dead_pid_marker_is_reclaimed_and_create_proceeds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
+) -> None:
+    monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
+    pid, ticks = _rm38_exited_child()
+    inflight = worker_workspace._promotion_inflight_dir(repo)
+    inflight.mkdir(parents=True, exist_ok=True)
+    marker = inflight / "dead-owner"
+    marker.write_text(
+        json.dumps({"pid": pid, "start_ticks": ticks, "created_at": "x"}),
+        encoding="utf-8",
+    )
+    workspace = _rm38_create(repo, "rm38-dead")
+    try:
+        assert not marker.exists()
+        assert workspace.path.is_dir()
+    finally:
+        worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
+
+
+def test_mismatched_start_ticks_marker_is_reclaimed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
+) -> None:
+    from aiworkhub import process_identity
+
+    ticks = process_identity._pid_start_ticks(os.getpid())
+    if ticks is None:
+        pytest.skip("process start ticks unavailable on this platform")
+    monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
+    inflight = worker_workspace._promotion_inflight_dir(repo)
+    inflight.mkdir(parents=True, exist_ok=True)
+    marker = inflight / "reused-pid"
+    marker.write_text(
+        json.dumps({"pid": os.getpid(), "start_ticks": ticks + 1, "created_at": "x"}),
+        encoding="utf-8",
+    )
+    workspace = _rm38_create(repo, "rm38-reused")
+    try:
+        assert not marker.exists()
+    finally:
+        worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        "not json {",
+        "[]",
+        "{}",
+        '{"start_ticks": 5}',
+        '{"pid": "abc", "start_ticks": 5}',
+        '{"pid": true}',
+        '{"pid": 0}',
+    ],
+)
+def test_empty_or_unparseable_marker_refuses_owner_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path, content: str
+) -> None:
+    monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
+    inflight = worker_workspace._promotion_inflight_dir(repo)
+    inflight.mkdir(parents=True, exist_ok=True)
+    marker = inflight / "unknown-owner"
+    marker.write_text(content, encoding="utf-8")
+    with pytest.raises(
+        worker_workspace.WorkspaceError,
+        match="promotion_in_flight:owner_unknown",
+    ):
+        _rm38_create(repo, "rm38-unknown")
+    # Fail closed: an unprovable marker is never reclaimed.
+    assert marker.exists()
+
+
+def test_same_request_dead_and_live_owner_markers_reclaim_only_the_dead_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, repo: Path
+) -> None:
+    from aiworkhub import process_identity
+
+    monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
+    dead_pid, dead_ticks = _rm38_exited_child()
+    inflight = worker_workspace._promotion_inflight_dir(repo)
+    inflight.mkdir(parents=True, exist_ok=True)
+    dead_marker = inflight / f"same-request.{dead_pid}"
+    dead_marker.write_text(
+        json.dumps({"pid": dead_pid, "start_ticks": dead_ticks, "created_at": "x"}),
+        encoding="utf-8",
+    )
+    live_marker = inflight / f"same-request.{os.getpid()}"
+    live_marker.write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "start_ticks": process_identity._pid_start_ticks(os.getpid()),
+                "created_at": "x",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        worker_workspace.WorkspaceError,
+        match="worktree_seed_refused_promotion_in_flight",
+    ) as caught:
+        _rm38_create(repo, "rm38-two-owners")
+    assert live_marker.name in str(caught.value)
+    assert dead_marker.name not in str(caught.value)
+    assert "owner_unknown" not in str(caught.value)
+    assert live_marker.exists()
+    assert not dead_marker.exists()
 
 
 # ── NF-WAVE-SANDBOX-TRUTH (rework, HIGH SECURITY): the host validator probe

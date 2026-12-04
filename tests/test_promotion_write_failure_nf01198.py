@@ -99,7 +99,7 @@ def test_regression_replace_permission_error_named_no_leftovers_marker_released(
     assert leftovers == []
 
     marker_dir = worker_workspace._promotion_inflight_dir(workspace.repo)
-    assert not (marker_dir / workspace.request_id).exists()
+    assert list(marker_dir.glob(f"{workspace.request_id}.*")) == []
 
 
 # ---------------------------------------------------------------------------
