@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from production_card import production_cards  # noqa: F401 - session fixture
 
 try:
     from aiworkhub import process_launcher_read_efficiency as parser
@@ -298,7 +299,7 @@ def test_evidence_check_row_is_canonical_and_non_blocking_by_default():
     assert blocking_check.status == quality_evidence.STATUS_FAILED
 
 
-def test_a_fired_observation_cannot_escalate_the_monotonic_risk_floors():
+def test_a_fired_observation_cannot_escalate_the_monotonic_risk_floors(production_cards):  # noqa: F811
     """While the switch is off the observation must not raise the risk tier.
 
     ``derive_risk_signals`` promotes any failed check it is handed to
@@ -308,7 +309,7 @@ def test_a_fired_observation_cannot_escalate_the_monotonic_risk_floors():
     """
 
     worst = record(40, unbounded=40, unknown=39)
-    card = {"task_type": "code", "validation": ["pytest"]}
+    card = production_cards.card()
     paths = ["src/aiworkhub/read_efficiency.py"]
 
     observation = quality_evidence.read_efficiency_evidence_check(worst)

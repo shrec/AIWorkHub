@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from production_card import production_cards  # noqa: F401 - session fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -492,8 +493,8 @@ def test_known_bug_check_labels_skip_truthfully(tmp_path: Path):
     assert "skipped_paths" in check.summary
 
 
-def test_read_only_code_card_without_candidate_paths_has_no_code_risk():
-    card = {"task_type": "code", "read_only": True, "validation": []}
+def test_read_only_code_card_without_candidate_paths_has_no_code_risk(production_cards):  # noqa: F811
+    card = production_cards.card(read_only=True, validation=[])
 
     assert qe.derive_risk_signals(card, []) == []
     assert qe.derive_risk_signals(card, ["src/changed.py"]) == [
@@ -502,9 +503,10 @@ def test_read_only_code_card_without_candidate_paths_has_no_code_risk():
     ]
 
 
-def test_review_ready_risk_observation_names_the_tier_and_its_lenses():
+def test_review_ready_risk_observation_names_the_tier_and_its_lenses(production_cards):  # noqa: F811
+    card = production_cards.card()
     observation = qe.review_ready_risk_observation(
-        _code_card(),
+        card,
         ["src/aiworkhub/process_launcher.py", "src/aiworkhub/task_store.py"],
     )
 
@@ -512,7 +514,7 @@ def test_review_ready_risk_observation_names_the_tier_and_its_lenses():
     assert observation["error"] == ""
     # Exactly what resolve_risk_profile derives from the same signals.
     profile = qe.resolve_risk_profile(
-        qe.RISK_LOW, signals=qe.derive_risk_signals(_code_card(), [
+        qe.RISK_LOW, signals=qe.derive_risk_signals(card, [
             "src/aiworkhub/process_launcher.py", "src/aiworkhub/task_store.py",
         ])
     )

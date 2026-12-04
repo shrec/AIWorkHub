@@ -17,6 +17,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from production_card import (  # noqa: E402,F401 - session fixture
+    DEFAULT_VALIDATION,
+    ProductionCardFactory,
+    production_cards,
+)
+
 from aiworkhub import quality_evidence, server  # noqa: E402
 
 NEEDFIX_ID = "NF-2026-02074"
@@ -69,17 +75,21 @@ def _plan(**overrides: Any) -> dict[str, Any]:
     return plan
 
 
-def _create_derived_tier(plan: dict[str, Any], declared: str | None = None) -> str:
+def _create_derived_tier(
+    cards: ProductionCardFactory, plan: dict[str, Any], declared: str | None = None
+) -> str:
     """The derivation core.create_task runs, over the same plan fields."""
 
-    signals = quality_evidence.derive_risk_signals(
-        {
-            "task_type": plan["task_type"],
-            "validation": plan["validation"],
-            "read_only": plan["read_only"],
-        },
-        plan["allowed_writes"],
+    stored = cards.card(
+        task_type=plan["task_type"],
+        read_only=plan["read_only"],
+        allowed_writes=list(plan["allowed_writes"]),
+        validation=list(plan["validation"]) or list(DEFAULT_VALIDATION),
     )
+    # create_task refuses a write-scoped card without validation, so the
+    # plan's own (possibly empty) validation list is restored on the row.
+    card = {**stored, "validation": list(plan["validation"])}
+    signals = quality_evidence.derive_risk_signals(card, plan["allowed_writes"])
     return quality_evidence.resolve_risk_profile(
         declared or quality_evidence.RISK_LOW, signals=signals
     )["effective_tier"]
@@ -92,27 +102,31 @@ def test_undeclared_tier_ranks_at_the_derived_high_not_medium(rank_risks: list[s
     assert contract == {"runner": "ranked-runner-nf02074"}
 
 
-def test_rank_risk_equals_the_tier_create_derives(rank_risks: list[str]) -> None:
+def test_rank_risk_equals_the_tier_create_derives(
+    rank_risks: list[str], production_cards: ProductionCardFactory  # noqa: F811
+) -> None:
     for plan in (
         _plan(),
         _plan(allowed_writes=["docs/nf02074.md"], validation=[], task_type="research"),
         _plan(allowed_writes=["src/aiworkhub/example_nf02074.py"]),
     ):
         server._needfix_rank_launch_contract(NEEDFIX_ID, plan)
-        assert rank_risks[-1] == _create_derived_tier(plan), plan
-    assert _create_derived_tier(_plan()) == "high"
+        assert rank_risks[-1] == _create_derived_tier(production_cards, plan), plan
+    assert _create_derived_tier(production_cards, _plan()) == "high"
 
 
 @pytest.mark.parametrize("declared", ["low", "medium"])
 def test_lower_declared_tier_never_lowers_the_rank_risk(
-    rank_risks: list[str], declared: str
+    rank_risks: list[str],
+    production_cards: ProductionCardFactory,  # noqa: F811
+    declared: str,
 ) -> None:
     plan = _plan(risk_tier=declared)
 
     server._needfix_rank_launch_contract(NEEDFIX_ID, plan)
 
     assert rank_risks == ["high"]
-    assert rank_risks[0] == _create_derived_tier(plan, declared)
+    assert rank_risks[0] == _create_derived_tier(production_cards, plan, declared)
 
 
 def test_declared_critical_is_kept(rank_risks: list[str]) -> None:
@@ -135,13 +149,16 @@ def test_derivation_failure_keeps_declared_tier_or_medium(
     assert rank_risks == ["medium", "high"]
 
 
-def _create_derived_tier_for_conversion(scope_files: list[str], plan: dict[str, Any]) -> str:
+def _create_derived_tier_for_conversion(
+    cards: ProductionCardFactory, scope_files: list[str], plan: dict[str, Any]
+) -> str:
     """The tier create derives over the card conversion really builds."""
 
     card = server.needfix_store.normalize_task_plan(
         _snapshot(scope_files), {"runner": "r-nf02075", "topic": "t-nf02075", **plan}
     )
     return _create_derived_tier(
+        cards,
         {
             "task_type": card["task_type"],
             "validation": card.get("validation", []),
@@ -153,7 +170,9 @@ def _create_derived_tier_for_conversion(scope_files: list[str], plan: dict[str, 
 
 
 def test_omitted_allowed_writes_inherits_scope_files_for_the_rank(
-    rank_risks: list[str], monkeypatch: pytest.MonkeyPatch
+    rank_risks: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    production_cards: ProductionCardFactory,  # noqa: F811
 ) -> None:
     scope = list(HIGH_WRITES)
     _patch_snapshot(monkeypatch, scope)
@@ -165,12 +184,14 @@ def test_omitted_allowed_writes_inherits_scope_files_for_the_rank(
 
     assert contract == {"runner": "ranked-runner-nf02074"}
     assert rank_risks == ["high"]
-    assert rank_risks[0] == _create_derived_tier_for_conversion(scope, plan)
+    assert rank_risks[0] == _create_derived_tier_for_conversion(production_cards, scope, plan)
     assert plan == {"required_outputs": ["tests/test_example_nf02074.py"]}
 
 
 def test_plan_allowed_writes_override_scope_files_for_the_rank(
-    rank_risks: list[str], monkeypatch: pytest.MonkeyPatch
+    rank_risks: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    production_cards: ProductionCardFactory,  # noqa: F811
 ) -> None:
     scope = list(HIGH_WRITES)
     _patch_snapshot(monkeypatch, scope)
@@ -183,12 +204,14 @@ def test_plan_allowed_writes_override_scope_files_for_the_rank(
 
     server._needfix_rank_launch_contract(NEEDFIX_ID, plan)
 
-    assert rank_risks[0] == _create_derived_tier_for_conversion(scope, plan)
+    assert rank_risks[0] == _create_derived_tier_for_conversion(production_cards, scope, plan)
     assert rank_risks[0] != "high"
 
 
 def test_unreadable_snapshot_falls_back_to_the_raw_plan(
-    rank_risks: list[str], monkeypatch: pytest.MonkeyPatch
+    rank_risks: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    production_cards: ProductionCardFactory,  # noqa: F811
 ) -> None:
     def _unreadable(*_a: Any, **_k: Any) -> dict[str, Any]:
         raise server.needfix_store.NeedFixNotFoundError(NEEDFIX_ID)
@@ -198,4 +221,4 @@ def test_unreadable_snapshot_falls_back_to_the_raw_plan(
     contract = server._needfix_rank_launch_contract(NEEDFIX_ID, _plan())
 
     assert contract == {"runner": "ranked-runner-nf02074"}
-    assert rank_risks == [_create_derived_tier(_plan())] == ["high"]
+    assert rank_risks == [_create_derived_tier(production_cards, _plan())] == ["high"]

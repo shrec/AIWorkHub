@@ -24,6 +24,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from production_card import production_cards  # noqa: F401 - session fixture
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
@@ -337,9 +338,9 @@ def test_card_with_nothing_derivable_selects_nothing() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_create_time_tier_matches_the_accept_time_computation() -> None:
+def test_create_time_tier_matches_the_accept_time_computation(production_cards) -> None:  # noqa: F811
     """The same two functions, on allowed_writes instead of the diff."""
-    card = {"task_type": "code", "validation": ["pytest tests/test_x.py"]}
+    card = production_cards.card()
     writes = ["src/aiworkhub/process_launcher.py", "tests/test_x.py"]
     signals = quality_evidence.derive_risk_signals(card, writes)
     tier = quality_evidence.resolve_risk_profile(
@@ -350,9 +351,9 @@ def test_create_time_tier_matches_the_accept_time_computation() -> None:
     assert tier == quality_evidence.RISK_HIGH
 
 
-def test_declared_tier_is_a_floor_and_never_a_ceiling() -> None:
+def test_declared_tier_is_a_floor_and_never_a_ceiling(production_cards) -> None:  # noqa: F811
     signals = quality_evidence.derive_risk_signals(
-        {"task_type": "code", "validation": ["pytest tests/test_x.py"]},
+        production_cards.card(),
         ["src/aiworkhub/repository_state.py", "tests/test_x.py"],
     )
     lowered = quality_evidence.resolve_risk_profile(

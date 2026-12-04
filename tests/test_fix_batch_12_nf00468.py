@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+from production_card import production_cards  # noqa: F401 - session fixture
+
 from aiworkhub import quality_evidence as qe
 from aiworkhub import quality_reviewer
 
@@ -62,25 +65,31 @@ def test_combined_tree_failure_carries_declared_invariant_diagnostics() -> None:
 # NF-2026-00601 -------------------------------------------------------------
 
 
-def _security(path: str) -> bool:
-    return "security_sensitive" in qe.derive_risk_signals({}, [path])
+@pytest.fixture(scope="module")
+def card(production_cards):  # noqa: F811
+    # security_sensitive is path-derived; any stored card exercises it.
+    return production_cards.card()
 
 
-def test_token_usage_meters_are_not_security_sensitive() -> None:
-    assert not _security("src/aiworkhub/token_usage.py")
-    assert not _security("src/aiworkhub/tokens_counter.py")
-    assert not _security("src/aiworkhub/token_meter.py")
+def _security(card: dict, path: str) -> bool:
+    return "security_sensitive" in qe.derive_risk_signals(card, [path])
 
 
-def test_auth_token_paths_remain_security_sensitive() -> None:
-    assert _security("src/x/apitoken.py")
-    assert _security("src/x/accessToken.ts")
-    assert _security("src/x/csrftoken.py")
-    assert _security("src/accounting/api_token.py")
-    assert _security("src/telemetry/refresh_token.py")
-    assert _security("src/aiworkhub/access_token.py")
-    assert _security("src/aiworkhub/tokens/refresh.py")
-    assert _security("src/aiworkhub/secret_store.py")
+def test_token_usage_meters_are_not_security_sensitive(card) -> None:
+    assert not _security(card, "src/aiworkhub/token_usage.py")
+    assert not _security(card, "src/aiworkhub/tokens_counter.py")
+    assert not _security(card, "src/aiworkhub/token_meter.py")
+
+
+def test_auth_token_paths_remain_security_sensitive(card) -> None:
+    assert _security(card, "src/x/apitoken.py")
+    assert _security(card, "src/x/accessToken.ts")
+    assert _security(card, "src/x/csrftoken.py")
+    assert _security(card, "src/accounting/api_token.py")
+    assert _security(card, "src/telemetry/refresh_token.py")
+    assert _security(card, "src/aiworkhub/access_token.py")
+    assert _security(card, "src/aiworkhub/tokens/refresh.py")
+    assert _security(card, "src/aiworkhub/secret_store.py")
 
 
 # NF-2026-00663 -------------------------------------------------------------

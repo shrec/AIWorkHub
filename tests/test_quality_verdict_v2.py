@@ -3,8 +3,19 @@ from __future__ import annotations
 import json
 
 import pytest
+from production_card import production_cards  # noqa: F401 - session fixture
 
 from aiworkhub import quality_evidence as qe
+
+
+@pytest.fixture(scope="module")
+def code_card(production_cards):  # noqa: F811
+    return production_cards.card()
+
+
+@pytest.fixture(scope="module")
+def research_card(production_cards):  # noqa: F811
+    return production_cards.card(task_type="research")
 
 
 def _check(
@@ -91,12 +102,9 @@ def test_risk_signals_can_raise_but_never_lower_requested_tier() -> None:
     assert released["effective_tier"] == "critical"
 
 
-def test_risk_signals_are_derived_from_exact_card_and_changed_paths() -> None:
+def test_risk_signals_are_derived_from_exact_card_and_changed_paths(code_card) -> None:
     signals = qe.derive_risk_signals(
-        {
-            "task_type": "code",
-            "validation": ["pytest -q"],
-        },
+        code_card,
         ["src/aiworkhub/runtime_adapters.py", "tests/test_runtime_adapters.py"],
     )
 
@@ -108,9 +116,11 @@ def test_risk_signals_are_derived_from_exact_card_and_changed_paths() -> None:
     assert profile["required_reviewer_lenses"] == [qe.LENS_CORRECTNESS]
 
 
-def test_missing_validation_and_destructive_diff_raise_automatic_floor() -> None:
+def test_missing_validation_and_destructive_diff_raise_automatic_floor(code_card) -> None:
+    # create_task refuses an unvalidated code card, so validation is cleared here.
+    unvalidated = {**code_card, "validation": []}
     signals = qe.derive_risk_signals(
-        {"task_type": "code", "validation": []},
+        unvalidated,
         ["src/aiworkhub/core.py"],
         destructive_checks=[_check("destructive", status=qe.STATUS_FAILED)],
     )
@@ -458,18 +468,25 @@ def test_negative_fixture_matrix_good_green_each_bad_red(tmp_path) -> None:
         "scripts/BUILD.SH",
     ],
 )
-def test_script_and_module_suffixes_are_code_changes(path: str) -> None:
+def test_script_and_module_suffixes_are_code_changes(research_card, path: str) -> None:
+    # A non-code (research) card: only the path suffix can make it code.
     signals = qe.derive_risk_signals(
-        {"task_type": "docs", "validation": ["pytest -q"]},
+        research_card,
         [path],
     )
 
     assert "code_change" in signals
 
 
-def test_production_project_context_code_task_cannot_bypass_validation_floor() -> None:
+def test_production_project_context_code_task_cannot_bypass_validation_floor(
+    code_card,
+) -> None:
+    # The stored card keeps task_type only under project_context. create_task
+    # refuses an unvalidated code card, so its validation is cleared here.
+    unvalidated = {**code_card, "validation": []}
+    assert "task_type" not in unvalidated
     signals = qe.derive_risk_signals(
-        {"project_context": {"task_type": "code"}},
+        unvalidated,
         ["scripts/run_stdio.sh"],
     )
 
@@ -479,12 +496,12 @@ def test_production_project_context_code_task_cannot_bypass_validation_floor() -
     assert profile["required_reviewer_lenses"]
 
 
-def test_explicit_non_code_task_type_overrides_project_context() -> None:
+def test_explicit_non_code_task_type_overrides_project_context(code_card) -> None:
+    # A legacy top-level task_type beside the stored project_context one.
+    legacy = {**code_card, "task_type": "docs"}
+    assert legacy["project_context"]["task_type"] == "code"
     signals = qe.derive_risk_signals(
-        {
-            "task_type": "docs",
-            "project_context": {"task_type": "code"},
-        },
+        legacy,
         ["README.md"],
     )
 
