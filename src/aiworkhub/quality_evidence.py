@@ -4289,8 +4289,12 @@ def _is_jsx_dialect(root: Path, candidate: Path, *, timeout_seconds: int) -> boo
     return False
 
 
-def _tree_sitter_syntax(grammar: str, raw: bytes) -> tuple[str, str, str]:
-    """Parse ``raw`` with one tree-sitter grammar. Returns (status, summary, error)."""
+def _tree_sitter_parse(grammar: str, raw: bytes) -> tuple[str, str, str, int | None]:
+    """Parse ``raw`` with one tree-sitter grammar.
+
+    Returns (status, summary, error, error_count). ``error_count`` counts ERROR
+    and MISSING nodes, or is None when the parser could not run.
+    """
     try:
         from importlib import metadata
 
@@ -4300,7 +4304,7 @@ def _tree_sitter_syntax(grammar: str, raw: bytes) -> tuple[str, str, str]:
         parser = get_parser(grammar)
     except Exception as exc:  # ImportError, missing grammar or ABI failure
         reason = f"jsx_parser_unavailable:{type(exc).__name__}:{exc}"[:MAX_SUMMARY_CHARS]
-        return STATUS_NOT_AVAILABLE, reason, reason
+        return STATUS_NOT_AVAILABLE, reason, reason, None
     # Keep Parser and Tree referenced for the whole walk: some language-pack
     # builds release native state once either is dropped (see
     # source_graph_semantic.extract_semantic_file).
@@ -4309,10 +4313,11 @@ def _tree_sitter_syntax(grammar: str, raw: bytes) -> tuple[str, str, str]:
         node = tree.root_node
     except Exception as exc:  # native parse or ABI failure
         reason = f"jsx_parser_unavailable:{type(exc).__name__}:{exc}"[:MAX_SUMMARY_CHARS]
-        return STATUS_NOT_AVAILABLE, reason, reason
+        return STATUS_NOT_AVAILABLE, reason, reason, None
     label = f"tree-sitter {grammar} (tree-sitter-language-pack {version})"
     if not node.has_error:
-        return STATUS_PASSED, f"syntax valid: {label}", ""
+        return STATUS_PASSED, f"syntax valid: {label}", "", 0
+    root = node
     stack = [node]
     found = None
     while stack:
@@ -4330,7 +4335,57 @@ def _tree_sitter_syntax(grammar: str, raw: bytes) -> tuple[str, str, str]:
     column = offset - (raw.rfind(b"\n", 0, offset) + 1) + 1
     kind = "missing node" if found is not None and found.is_missing else "syntax error"
     error = f"{kind} at line {line}:{column}"
-    return STATUS_FAILED, f"{label}: {error}", error
+    return STATUS_FAILED, f"{label}: {error}", error, _count_error_nodes(root)
+
+
+def _count_error_nodes(root) -> int:
+    """Count ERROR and MISSING nodes, walking only subtrees that report has_error."""
+    count = 0
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node.type == "ERROR" or node.is_missing:
+            count += 1
+        stack.extend(child for child in node.children if child.has_error)
+    return count
+
+
+def _tree_sitter_syntax(grammar: str, raw: bytes) -> tuple[str, str, str]:
+    """Parse ``raw`` with one tree-sitter grammar. Returns (status, summary, error)."""
+    status, summary, error, _error_count = _tree_sitter_parse(grammar, raw)
+    return status, summary, error
+
+
+def _pre_existing_tree_sitter_error(
+    grammar: str,
+    baseline_file: Path | None,
+    summary: str,
+    error: str,
+    candidate_errors: int | None,
+) -> tuple[str, str, str]:
+    """Keep a candidate tree-sitter failure unless the baseline proves it pre-existing.
+
+    Passes only when the baseline file parses with the same grammar, also fails,
+    and the candidate has no more ERROR/MISSING nodes than the baseline. Every
+    other case, including a missing or unreadable baseline, keeps the candidate
+    failure (fail closed).
+    """
+    if not candidate_errors or baseline_file is None:
+        return STATUS_FAILED, summary, error
+    if baseline_file.is_symlink() or not baseline_file.is_file():
+        return STATUS_FAILED, summary, error
+    try:
+        baseline_raw = baseline_file.read_bytes()
+    except OSError:
+        return STATUS_FAILED, summary, error
+    baseline_status, _baseline_summary, _baseline_error, baseline_errors = _tree_sitter_parse(
+        grammar, baseline_raw
+    )
+    if baseline_status != STATUS_FAILED or baseline_errors is None:
+        return STATUS_FAILED, summary, error
+    if candidate_errors > baseline_errors:
+        return STATUS_FAILED, summary, error
+    return STATUS_PASSED, f"pre-existing parser error, unchanged from baseline: {summary}", ""
 
 
 def run_builtin_static_checks(
@@ -4348,6 +4403,7 @@ def run_builtin_static_checks(
     """
     root = Path(repo_root).resolve()
     paths = tuple(sorted(dict.fromkeys(str(p) for p in (changed_paths or ()))))[:MAX_AFFECTED_PATHS]
+    baseline_base = Path(baseline_root).resolve(strict=False) if baseline_root is not None else None
     checks: list[EvidenceCheck] = []
     for relative in paths:
         candidate = (root / relative).resolve(strict=False)
@@ -4383,7 +4439,13 @@ def run_builtin_static_checks(
             ):
                 grammar = "tsx" if suffix == ".tsx" else "javascript"
                 command = ("tree-sitter", grammar)
-                status, summary, error = _tree_sitter_syntax(grammar, candidate.read_bytes())
+                raw = candidate.read_bytes()
+                status, summary, error, candidate_errors = _tree_sitter_parse(grammar, raw)
+                if status == STATUS_FAILED:
+                    baseline_file = None if baseline_base is None else baseline_base / relative
+                    status, summary, error = _pre_existing_tree_sitter_error(
+                        grammar, baseline_file, summary, error, candidate_errors
+                    )
             elif suffix in {".js", ".cjs", ".mjs"}:
                 command = ("node", "--check", relative)
                 status, stdout, stderr, _duration = _run_command_array(
