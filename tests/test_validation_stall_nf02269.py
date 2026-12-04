@@ -29,6 +29,21 @@ def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.fixture(autouse=True)
+def _children_at_the_runner_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep this module's real children at the test runner's own priority.
+
+    NF-2026-01195 starts run_watched children below normal priority. Here the runner
+    itself sits at normal priority beside busy xdist workers, and these windows (1.5 s)
+    are shorter than the OS starvation boost, so a below-normal CPU burner could look
+    idle. In production the whole tree shares the inherited class and the window is
+    STALL_SECONDS. The priority itself is asserted in test_background_priority_nf01195.
+    """
+
+    monkeypatch.setattr(validation_stall, "background_creationflags", lambda: 0)
+    monkeypatch.setattr(validation_stall, "lower_background_priority", lambda pid: None)
+
+
 @pytest.fixture
 def short_stall(monkeypatch: pytest.MonkeyPatch) -> float:
     monkeypatch.setenv(validation_stall.STALL_SECONDS_ENV, "1.5")

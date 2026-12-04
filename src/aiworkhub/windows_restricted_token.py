@@ -55,10 +55,12 @@ try:
     from . import windows_appcontainer as _appcontainer
     from . import windows_job_structures as _job_structures
     from .platform_io import is_windows
+    from .validation_stall import BELOW_NORMAL_PRIORITY_CLASS
 except ImportError:  # direct-script entrypoint
     import windows_appcontainer as _appcontainer  # type: ignore[no-redef]
     import windows_job_structures as _job_structures  # type: ignore[no-redef]
     from platform_io import is_windows  # type: ignore[no-redef]
+    from validation_stall import BELOW_NORMAL_PRIORITY_CLASS  # type: ignore[no-redef]
 
 __all__ = [
     "RestrictedTokenProbe",
@@ -979,6 +981,8 @@ def _creation_flags(request: RestrictedTokenRequest) -> int:
 
     flags = (
         _CREATE_SUSPENDED | _CREATE_UNICODE_ENVIRONMENT | _EXTENDED_STARTUPINFO_PRESENT
+        # NF-2026-01195: sandboxed validation runs below normal priority.
+        | BELOW_NORMAL_PRIORITY_CLASS
     )
     if request.create_no_window:
         flags |= _CREATE_NO_WINDOW

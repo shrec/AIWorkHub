@@ -811,6 +811,7 @@ def test_the_child_joins_the_job_before_it_runs_with_the_model_ui_mask():
     assert api.spec.creation_flags & 0x00000400  # CREATE_UNICODE_ENVIRONMENT
     assert api.spec.creation_flags & 0x00080000  # EXTENDED_STARTUPINFO_PRESENT
     assert api.spec.creation_flags & 0x08000000  # CREATE_NO_WINDOW
+    assert api.spec.creation_flags & 0x00004000  # BELOW_NORMAL_PRIORITY_CLASS (NF-2026-01195)
     process.close()
 
 

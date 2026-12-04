@@ -644,6 +644,9 @@ def _run_watched(
     watched = None if wsl else cwd / basetemp
     drains: list[_Drain] = []
     verdict: tuple[str, float] | None = None
+    # NF-2026-01195: the suite starts below normal priority (one owner: validation_stall)
+    # so the interactive MCP server and dashboard reader keep their CPU share.
+    priority = _src_module("aiworkhub.validation_stall")
     with subprocess.Popen(
         command,
         cwd=cwd,
@@ -652,7 +655,9 @@ def _run_watched(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,  # POSIX: the child leads a process group; unused on Windows
+        creationflags=priority.background_creationflags(),  # Windows only; 0 on POSIX
     ) as proc:
+        priority.lower_background_priority(proc.pid)  # POSIX only, best effort
         tree = _ProcessTree(proc)
         try:
             drains.append(_Drain(proc.stdout))

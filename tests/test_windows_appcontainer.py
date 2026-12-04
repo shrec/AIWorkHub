@@ -355,6 +355,8 @@ def test_handle_inheritance_and_creation_flags():
     assert spec.creation_flags & wac.EXTENDED_STARTUPINFO_PRESENT
     assert spec.creation_flags & wac.CREATE_SUSPENDED
     assert spec.creation_flags & wac.CREATE_NO_WINDOW
+    # NF-2026-01195: sandboxed validation starts below normal priority.
+    assert spec.creation_flags & wac.BELOW_NORMAL_PRIORITY_CLASS
 
 
 def test_no_std_handles_skips_handle_list_and_inheritance():

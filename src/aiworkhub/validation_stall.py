@@ -77,6 +77,43 @@ class _PlatformIO:
 
 platform_io = _PlatformIO()
 
+# NF-2026-01195: CPU-heavy background children (validation runs, release host_tests,
+# sandboxed validation) start below normal priority so the interactive MCP server and
+# the dashboard reader keep their CPU share. Priority changes scheduling only, never
+# results or exit codes, and children inherit it (xdist workers, nested pytest).
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+# POSIX: niceness added to a background child after spawn, capped at the POSIX maximum.
+BACKGROUND_NICE_INCREMENT = 10
+_MAX_NICENESS = 19
+
+
+def background_creationflags() -> int:
+    """The ``creationflags`` bit that starts a child below normal priority on
+    Windows; ``0`` elsewhere, which ``subprocess.Popen`` accepts on POSIX."""
+
+    return BELOW_NORMAL_PRIORITY_CLASS if platform_io.is_windows() else 0
+
+
+def lower_background_priority(pid: int | None) -> None:
+    """Best effort on POSIX: raise child ``pid``'s niceness by
+    BACKGROUND_NICE_INCREMENT after spawn (no ``preexec_fn`` in a threaded server).
+
+    Never touches this process (pid 0 or our own pid), never fails the run: an
+    OSError (child already gone, no permission) leaves the child as it is. A no-op
+    on Windows, where background_creationflags already set the priority class.
+    """
+
+    if platform_io.is_windows() or not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return
+    setpriority = getattr(os, "setpriority", None)
+    getpriority = getattr(os, "getpriority", None)
+    which = getattr(os, "PRIO_PROCESS", None)
+    if setpriority is None or getpriority is None or which is None:
+        return
+    with contextlib.suppress(OSError):
+        current = int(getpriority(which, pid))
+        setpriority(which, pid, min(_MAX_NICENESS, current + BACKGROUND_NICE_INCREMENT))
+
 STALL_SECONDS = 600.0
 STALL_SECONDS_ENV = "AIWORKHUB_VALIDATION_STALL_SECONDS"
 HUNG_REASON_PREFIX = "validation_hung"
@@ -582,7 +619,10 @@ def run_watched(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProce
     if pass_fds:
         popen_kwargs["pass_fds"] = pass_fds
     if platform_io.is_windows():
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+        popen_kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+            | background_creationflags()
+        )
     else:
         popen_kwargs["start_new_session"] = True
     return _run_popen(list(argv), popen_kwargs, float(timeout), encoding, errors)
@@ -599,6 +639,7 @@ def _run_popen(
     err: list[bytes] = []
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, **popen_kwargs) as proc:
+        lower_background_priority(proc.pid)
         assert proc.stdout is not None and proc.stderr is not None
         watchdog = StallWatchdog(cpu_probe=lambda: process_tree_cpu_seconds(proc.pid))
         drains = [

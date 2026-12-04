@@ -32,6 +32,7 @@ import pytest
 
 # Imported, not only loaded: the validation worktree materializes the import closure, and
 # the script's by-path load of the job layouts is invisible to that closure.
+from aiworkhub import validation_stall
 from aiworkhub.windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 
 
@@ -46,6 +47,21 @@ SPEC.loader.exec_module(release_cut)
 
 windows_only = pytest.mark.skipif(os.name != "nt", reason="a Windows Job Object")
 posix_only = pytest.mark.skipif(os.name == "nt", reason="a POSIX process group")
+
+
+@pytest.fixture(autouse=True)
+def _suite_at_the_runner_priority(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep this module's real suite children at the test runner's own priority.
+
+    NF-2026-01195 starts _run_watched suites below normal priority. Here the runner itself
+    sits at normal priority beside busy xdist workers, and these stall budgets (2-3 s) are
+    shorter than the OS starvation boost, so a below-normal child that prints on time could
+    look stalled. In production the whole tree shares the inherited class and the budget is
+    STALL_BUDGET_SECONDS. The priority itself is asserted in test_background_priority_nf01195.
+    """
+
+    monkeypatch.setattr(validation_stall, "background_creationflags", lambda: 0)
+    monkeypatch.setattr(validation_stall, "lower_background_priority", lambda pid: None)
 
 VERSION = "0.13.0"
 NODE = "tests/test_x.py::test_y"

@@ -43,9 +43,11 @@ from typing import Any, Callable, Mapping, Protocol, Sequence, cast
 
 try:
     from .validation_runner import temp_root_blocks_nested_lsp_helper
+    from .validation_stall import BELOW_NORMAL_PRIORITY_CLASS
     from .windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 except ImportError:  # direct-script entrypoint
     from validation_runner import temp_root_blocks_nested_lsp_helper
+    from validation_stall import BELOW_NORMAL_PRIORITY_CLASS
     from windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 
 __all__ = [
@@ -3039,7 +3041,8 @@ def _attribute_count(std_handles: Sequence[int]) -> int:
 
 
 def _creation_flags(request: AppContainerRequest) -> int:
-    flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
+    # NF-2026-01195: sandboxed validation runs below normal priority.
+    flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS
     if request.create_no_window:
         flags |= CREATE_NO_WINDOW
     if request.environment is not None:
