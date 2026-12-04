@@ -15061,13 +15061,13 @@ function codingFoundationRulesModel(projection) {
   // and returning null lets the caller keep what the full snapshot brought.
   if (projection.state !== "measured" || !Array.isArray(projection.rules)) return null;
   const rows = [];
-  for (let i = 0; i < projection.rules.length && rows.length < 64; i += 1) {
+  for (let i = 0; i < projection.rules.length && rows.length < 200; i += 1) {
     const row = codingFoundationRulesRow(projection.rules[i]);
     if (row) rows.push(row);
   }
   const languages = [];
   const rawLanguages = Array.isArray(projection.languages) ? projection.languages : [];
-  for (let i = 0; i < rawLanguages.length && languages.length < 16; i += 1) {
+  for (let i = 0; i < rawLanguages.length && languages.length < 200; i += 1) {
     if (typeof rawLanguages[i] === "string" && rawLanguages[i]) {
       languages.push(codingFoundationBoundText(rawLanguages[i], 40));
     }
@@ -15100,6 +15100,7 @@ function codingFoundationRulesModel(projection) {
     truncated: projection.rules_truncated === true || (known != null && known > rows.length),
     rows: rows,
     languages: languages,
+    languagesTotal: codingFoundationBoundedCount(projection.languages_total),
     checks: checks,
     violationState: typeof projection.violation_evidence_state === "string"
       ? projection.violation_evidence_state
@@ -15186,9 +15187,13 @@ function codingFoundationRulesWindow(doc, host, model) {
       }
     }
   }
+  const languagesText = model.languages.length ? model.languages.join(", ") : "none declared";
+  const languagesMore = typeof model.languagesTotal === "number" && model.languagesTotal > model.languages.length
+    ? " (showing " + model.languages.length + " of " + model.languagesTotal + ")"
+    : "";
   codingFoundationEl(doc, "p", {
     className: prefix + "-languages", parent: root, style: styles.sentence,
-    text: "Languages: " + (model.languages.length ? model.languages.join(", ") : "none declared"),
+    text: "Languages: " + languagesText + languagesMore,
   });
   if (model.checks.length === 0) {
     codingFoundationEl(doc, "p", {

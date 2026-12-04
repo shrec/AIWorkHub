@@ -1828,26 +1828,53 @@ def test_development_rules_summary_projection_carries_no_rule_rows() -> None:
         assert key not in rules
 
 
-def test_development_rules_rows_are_bounded_with_exact_total() -> None:
-    manifest = _rules_manifest_mapping()
-    manifest["rules"] = [
+def _forbidden_pattern_rules(count: int) -> list[dict]:
+    return [
         {
-            "id": f"rule_{chr(ord('a') + index)}",
+            "id": f"rule_{index:03d}",
             "kind": "forbidden_pattern",
             "applicability": {},
-            "forbid": [f"pattern_{chr(ord('a') + index)}"],
+            "forbid": [f"pattern_{index:03d}"],
             "payload": {"severity": "error", "rationale_id": "security_risk"},
         }
-        for index in range(dashboard._PROJECTION_LIST_LIMIT + 3)
+        for index in range(count)
     ]
+
+
+def test_development_rules_rows_are_bounded_with_exact_total() -> None:
+    limit = dashboard._SKILL_RECORD_ROW_LIMIT
+    manifest = _rules_manifest_mapping()
+    manifest["rules"] = _forbidden_pattern_rules(limit + 3)
     rules = dashboard._coding_foundation_projections(
         _FoundationProvider(development_rules={"manifest": manifest}),
         ownership="full",
     )["development_rules"]
-    assert rules["rules_total"] == dashboard._PROJECTION_LIST_LIMIT + 3
-    assert rules["declared_rule_count"] == dashboard._PROJECTION_LIST_LIMIT + 3
-    assert len(rules["rules"]) == dashboard._PROJECTION_LIST_LIMIT
+    assert rules["rules_total"] == limit + 3
+    assert rules["declared_rule_count"] == limit + 3
+    assert len(rules["rules"]) == limit
     assert rules["rules_truncated"] is True
+
+
+def test_development_rules_window_lists_more_than_the_panel_bound() -> None:
+    manifest = _rules_manifest_mapping()
+    manifest["rules"] = _forbidden_pattern_rules(20)
+    rules = dashboard._coding_foundation_projections(
+        _FoundationProvider(development_rules={"manifest": manifest}),
+        ownership="full",
+    )["development_rules"]
+    assert len(rules["rules"]) == 20
+    assert rules["rules_total"] == 20
+    assert rules["rules_truncated"] is False
+
+    languages = [f"language_{index:02d}" for index in range(11)]
+    manifest = _rules_manifest_mapping()
+    manifest["languages"] = languages
+    rules = dashboard._coding_foundation_projections(
+        _FoundationProvider(development_rules={"manifest": manifest}),
+        ownership="full",
+    )["development_rules"]
+    assert rules["languages"] == languages
+    assert rules["languages_total"] == 11
 
 
 def test_development_rules_absent_manifest_is_no_sample_with_reason(tmp_path) -> None:

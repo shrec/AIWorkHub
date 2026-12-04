@@ -191,6 +191,8 @@ _DEVELOPMENT_RULES_MANIFEST_RELPATH = ".aiworkhub/config/development_rules.json"
 # ``_PROJECTION_LIST_LIMIT``. They are disclosure bounds, not silent caps: over
 # ``_SKILL_RECORD_ROW_LIMIT`` the projection sets ``records_truncated`` and
 # refuses to publish the page it read as the population.
+# The Development Rules window is a third such window: its ``rules`` list is
+# bounded by ``_SKILL_RECORD_ROW_LIMIT`` too, not by the panel bound.
 _SKILL_RECORD_ROW_LIMIT = 200
 _SKILL_ROW_TEXT_LIMIT = 240
 _SKILL_ROW_EVIDENCE_LIMIT = 10
@@ -3599,24 +3601,17 @@ def _development_rules_full_fields(
 
     rules = tuple(getattr(manifest, "rules", ()) or ())
     total = len(rules)
-    raw_rows = []
-    raw_paths = []
-    for rule in rules[:_PROJECTION_LIST_LIMIT]:
+    rows: list[dict[str, Any]] = []
+    for rule in rules[:_SKILL_RECORD_ROW_LIMIT]:
         row = _development_rule_row(rule, resolved_ids)
-        if row is not None:
-            raw_rows.append(row)
-            raw_paths.append(_development_rule_paths(rule))
-    bounded = _bounded_projection_items(raw_rows)
-    rows = bounded[0] if bounded is not None else []
-    # Path selectors are attached AFTER the bounded read: its string pass treats
-    # a "/..." run as a host path and rewrites ``src/**/*.py`` to a placeholder.
-    # A selector is a repo-relative glob the manifest parser already validated,
-    # so it is bounded here and nowhere else. Rows keep their order (every raw
-    # row has an id, so none is dropped); a count mismatch attaches nothing.
-    if len(rows) == len(raw_paths):
-        for row, paths in zip(rows, raw_paths):
-            if paths is not None:
-                row["paths"] = paths
+        if row is None:
+            continue
+        # Each row is already scalar-bounded by _development_rule_row; the path
+        # selector is a manifest-validated repo-relative glob attached here.
+        paths = _development_rule_paths(rule)
+        if paths is not None:
+            row["paths"] = paths
+        rows.append(row)
     fields: dict[str, Any] = {
         "rules": rows,
         # The total is the manifest's own count, not the length of the bounded
@@ -3630,7 +3625,7 @@ def _development_rules_full_fields(
         for text in (
             _projection_string(value, 40)
             for value in tuple(getattr(manifest, "languages", ()) or ())[
-                :_PROJECTION_LIST_LIMIT
+                :_SKILL_RECORD_ROW_LIMIT
             ]
         )
         if text is not None

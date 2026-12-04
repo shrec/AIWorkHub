@@ -203,6 +203,35 @@ function measuredProjection(overrides) {
   }, overrides || {});
 }
 
+test("languages sentence discloses a language total larger than the shown list", () => {
+  const model = internals.codingFoundationRulesModel(measuredProjection({
+    languages: ["python", "javascript", "typescript", "go", "rust", "java", "ruby", "kotlin"],
+    languages_total: 11,
+  }));
+  const text = internals.codingFoundationRulesWindow(fakeDocument, null, model).textContent;
+  assert.match(text, /showing 8 of 11/);
+});
+
+test("a 20-row projection renders 20 table rows with no truncation caption", () => {
+  const rows = Array.from({ length: 20 }, (_, index) => ({
+    id: `rule_${String(index).padStart(3, "0")}`,
+    title: `rule ${index}`,
+    kind: "forbidden_pattern",
+    severity: "error",
+    applicable: true,
+  }));
+  const model = internals.codingFoundationRulesModel(measuredProjection({
+    rules: rows,
+    rules_total: 20,
+    rules_truncated: false,
+    declared_rule_count: 20,
+  }));
+  const root = internals.codingFoundationRulesWindow(fakeDocument, null, model);
+  const tableRows = descendants(root).filter((node) => node.className === "coding-foundation-rules-row");
+  assert.equal(tableRows.length, 20);
+  assert.doesNotMatch(root.textContent, /Showing the first/);
+});
+
 const absentProjection = {
   schema_id: internals.CODING_FOUNDATION_SCHEMAS.development_rules,
   state: "no_sample",
