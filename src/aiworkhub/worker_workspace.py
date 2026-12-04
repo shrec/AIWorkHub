@@ -6562,14 +6562,13 @@ def promote(workspace: WorkerWorkspace, changed: Iterable[str]) -> list[str]:
     parent tree, and deleting them again on the same code path than wrote
     them risks losing forward progress and touching the parent repo AGAIN
     on an already-failing path. The caller
-    (ProcessManager._finalize_isolated_request) is the actual rollback
-    boundary: when ``promoted`` is non-empty and promotion still raises, it
-    sets ``cleanup=False`` and reports ``review_pending`` instead of a
-    terminal failure state, and leaves the worker's isolated worktree
-    in place -- so a human/Codex reviewer can inspect exactly what was
-    partially promoted before the workspace is ever deleted, rather than
-    silently discarding evidence or half-applying a "fix" that could touch
-    parent files a second time.
+    (process_launcher_accept_review ``accept_review``, which calls
+    ``restore_canonical_preimages``) is the actual rollback boundary: it
+    restores the canonical preimages of the promoted files, and the
+    worker's isolated worktree stays in place -- so a human/Codex reviewer
+    can inspect exactly what was partially promoted before the workspace
+    is ever deleted, rather than silently discarding evidence or
+    half-applying a "fix" that could touch parent files a second time.
 
     NF-2026-01198: every write below goes through ``promotion_write``, which
     names any OSError as ``WorkspaceError("promotion_write_failed:<relative>:

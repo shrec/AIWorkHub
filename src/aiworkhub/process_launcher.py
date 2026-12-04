@@ -10649,7 +10649,6 @@ class ProcessManager:
                 )
 
             changed: list[str] = []
-            promoted: list[str] = []
             validations: list[dict[str, Any]] = []
             required_output_records: list[dict[str, Any]] = []
             review_result: dict[str, Any] | None = None
@@ -11298,7 +11297,7 @@ class ProcessManager:
                 if ownership_lost and (sealed := self._accepted_attempt_row(fresh_events, metadata, request_id)) is not None:
                     return self._restore_buried_accepted_row(split_lifecycle_tail(fresh_events)[0], sealed, metadata)
                 cleanup = False
-                if not ownership_lost and not promoted:
+                if not ownership_lost:
                     retained_candidate: dict[str, Any] = {}
                     if terminal_state in {
                         "validation_failed",
@@ -11320,7 +11319,7 @@ class ProcessManager:
                     terminal_evidence = {
                         "request_id": request_id,
                         "changed_paths": changed,
-                        "promoted_paths": promoted,
+                        "promoted_paths": [],
                         "required_outputs": required_output_records,
                         "validation": validations,
                         "worker_mcp_gate": worker_mcp_gate,
@@ -11363,41 +11362,37 @@ class ProcessManager:
                 # NF-2026-01351: a filename-less OSError (bare "[Errno 13]") names
                 # its raising aiworkhub frame so the site is traceable.
                 error = exception_text_with_site(exc)[:500]
-                if promoted:
-                    cleanup = False
-                    terminal_state = "review_pending"
-                else:
-                    terminal_state = "finalize_failed"
-                    cleanup = False
-                    failed_candidate: dict[str, Any] = {}
-                    try:
-                        failed_candidate = _retained_candidate_identity_evidence(
-                            workspace, metadata, request_id, changed, claim_state
-                        )
-                    except WorkspaceError:
-                        pass
-                    release_result = phase_clock.transition(self._terminal_failure_exact,
-                        metadata,
-                        terminal_state,
-                        request_id=request_id,
-                        evidence={
-                            "request_id": request_id,
-                            "error": error[:500],
-                            "changed_paths": changed,
-                            "promoted_paths": promoted,
-                            "workspace": _card_workspace_metadata(workspace),
-                            "request_identity": {
-                                "request_id": request_id,
-                                "task_id": str(metadata["task_id"]),
-                                "runner": str(metadata["runner"]),
-                                "topic": str(metadata["topic"]),
-                            },
-                            **failed_candidate,
-                        },
+                terminal_state = "finalize_failed"
+                cleanup = False
+                failed_candidate: dict[str, Any] = {}
+                try:
+                    failed_candidate = _retained_candidate_identity_evidence(
+                        workspace, metadata, request_id, changed, claim_state
                     )
-                    if not release_result.get("ok"):
-                        cleanup = False
-                        terminal_state = "release_pending"
+                except WorkspaceError:
+                    pass
+                release_result = phase_clock.transition(self._terminal_failure_exact,
+                    metadata,
+                    terminal_state,
+                    request_id=request_id,
+                    evidence={
+                        "request_id": request_id,
+                        "error": error[:500],
+                        "changed_paths": changed,
+                        "promoted_paths": [],
+                        "workspace": _card_workspace_metadata(workspace),
+                        "request_identity": {
+                            "request_id": request_id,
+                            "task_id": str(metadata["task_id"]),
+                            "runner": str(metadata["runner"]),
+                            "topic": str(metadata["topic"]),
+                        },
+                        **failed_candidate,
+                    },
+                )
+                if not release_result.get("ok"):
+                    cleanup = False
+                    terminal_state = "release_pending"
 
             if attempt_artifact_receipt is None:
                 try:
@@ -11612,7 +11607,7 @@ class ProcessManager:
                 "finalization_retry": finalization_retry,
                 "finalization_retry_provider_launched": False if finalization_retry else None,
                 "changed_paths": changed,
-                "promoted_paths": promoted,
+                "promoted_paths": [],
                 "required_outputs": required_output_records,
                 "validation": validations,
                 "review_transition_ok": bool(review_result and review_result.get("ok")),
