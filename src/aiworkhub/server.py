@@ -8703,12 +8703,20 @@ def aiworkhub_dispatcher_health() -> dict[str, Any]:
     return core.dispatcher_health()
 
 
+def _doctor_stale_processing_probe() -> dict[str, Any]:
+    """Doctor probe: cards left ``processing`` with a dead worker (read-only)."""
+
+    return doctor.stale_processing_result(stale_recovery.build_recovery_actions())
+
+
 @mcp.tool()
 def aiworkhub_doctor_diagnose(heap_census: bool = False) -> dict[str, Any]:
     """READ-ONLY: what is wrong right now. Runs the task, dispatcher,
-    source-graph and manager-route health probes concurrently and returns one
-    verdict (ok/problem/unavailable) with the non-ok probes and the tool to
-    call next, plus server_process: this answering process's pid, memory and
+    source-graph, manager-route and stale-processing health probes concurrently
+    and returns one verdict (ok/problem/unavailable) with the non-ok probes, the
+    tool to call next and, where one exists, the repair_tool to run (never run
+    by the doctor), each probe's elapsed_ms, plus server_process: this answering
+    process's pid, memory and
     runtime generation. heap_census=true adds server_process.heap_census, a
     bounded live-heap census (top types, largest containers, gc counts; type
     names and sizes only) -- slower, use when hunting the server's memory.
@@ -8724,6 +8732,7 @@ def aiworkhub_doctor_diagnose(heap_census: bool = False) -> dict[str, Any]:
             "aiworkhub_dispatcher_health": core.dispatcher_health,
             "aiworkhub_source_graph_health": core.source_graph_health,
             "aiworkhub_manager_route_health": manager_lane.route_health,
+            doctor.STALE_PROCESSING_PROBE: _doctor_stale_processing_probe,
         },
         heap_census=heap_census,
     )

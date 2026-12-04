@@ -10,7 +10,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import doctor, server  # noqa: E402
+from aiworkhub import doctor, server, stale_recovery  # noqa: E402
 
 
 def _only(report: dict, name: str) -> dict:
@@ -23,7 +23,7 @@ def test_ok_probe_is_ok() -> None:
     entry = _only(report, "aiworkhub_task_health")
     assert entry["state"] == "ok"
     assert entry["next_tool"] == "aiworkhub_task_health"
-    assert set(entry) == {"name", "state", "summary", "next_tool"}
+    assert set(entry) == {"name", "state", "summary", "next_tool", "elapsed_ms"}
 
 
 def test_ok_false_is_problem_with_bounded_excerpt() -> None:
@@ -150,7 +150,10 @@ def test_concurrent_results_match_sequential_calls_in_probe_order() -> None:
     }
     report = doctor.diagnose(probes)
     expected = [doctor._classify(name, probe()) for name, probe in probes.items()]
-    assert report["probes"] == expected
+    # elapsed_ms is measured per run; every other field must match the sequential call.
+    observed = [{k: v for k, v in e.items() if k != "elapsed_ms"} for e in report["probes"]]
+    assert observed == expected
+    assert all("elapsed_ms" in entry for entry in report["probes"])
 
 
 def test_reply_stays_under_eight_kib_by_dropping_summaries_first() -> None:
@@ -184,11 +187,27 @@ def test_server_registers_doctor_diagnose_tool() -> None:
     assert (server.aiworkhub_doctor_diagnose.__doc__ or "").lstrip().startswith("READ-ONLY:")
 
 
-def test_server_tool_composes_the_four_health_probes(monkeypatch) -> None:
+_REAL_BUILD_RECOVERY_ACTIONS = stale_recovery.build_recovery_actions
+
+
+def _stale_recovery(rows: list[dict]) -> dict:
+    # The real builder, captured before any test patches it, fed a fixture inbox.
+    return _REAL_BUILD_RECOVERY_ACTIONS(inbox={"stale_processing": rows}, launch_log={})
+
+
+def _patch_healthy_probes(monkeypatch) -> None:
     monkeypatch.setattr(server, "aiworkhub_task_health", lambda: {"ok": True})
-    monkeypatch.setattr(server.core, "dispatcher_health", lambda: {"ok": False, "error": "stopped"})
+    monkeypatch.setattr(server.core, "dispatcher_health", lambda: {"ok": True})
     monkeypatch.setattr(server.core, "source_graph_health", lambda: {"ok": True})
     monkeypatch.setattr(server.manager_lane, "route_health", lambda: {"ok": True})
+
+
+def test_server_tool_composes_the_five_health_probes(monkeypatch) -> None:
+    _patch_healthy_probes(monkeypatch)
+    monkeypatch.setattr(server.core, "dispatcher_health", lambda: {"ok": False, "error": "stopped"})
+    monkeypatch.setattr(
+        server.stale_recovery, "build_recovery_actions", lambda: _stale_recovery([])
+    )
     report = server.aiworkhub_doctor_diagnose()
     assert report["verdict"] == "problem"
     assert [entry["name"] for entry in report["probes"]] == [
@@ -196,5 +215,84 @@ def test_server_tool_composes_the_four_health_probes(monkeypatch) -> None:
         "aiworkhub_dispatcher_health",
         "aiworkhub_source_graph_health",
         "aiworkhub_manager_route_health",
+        "aiworkhub_task_stale_recovery_recommend",
     ]
     assert [entry["name"] for entry in report["problems"]] == ["aiworkhub_dispatcher_health"]
+    assert report["problems"][0]["repair_tool"] == "aiworkhub_dispatcher_ensure_started"
+    assert all(isinstance(entry["elapsed_ms"], int) for entry in report["probes"])
+
+
+def test_dead_pid_processing_card_is_a_problem_naming_its_repair_tool(monkeypatch) -> None:
+    _patch_healthy_probes(monkeypatch)
+    rows = [{"task_id": "T-1", "pid": 999999}, {"task_id": "T-2", "pid": 999998}]
+    monkeypatch.setattr(
+        server.stale_recovery, "build_recovery_actions", lambda: _stale_recovery(rows)
+    )
+    report = server.aiworkhub_doctor_diagnose()
+    assert report["verdict"] == "problem"
+    [problem] = report["problems"]
+    assert problem["name"] == "aiworkhub_task_stale_recovery_recommend"
+    assert problem["state"] == "problem"
+    assert problem["summary"] == "stale_processing:2"
+    assert problem["repair_tool"] == "aiworkhub_manager_reconcile_dead_processing"
+    assert problem["next_tool"] == "aiworkhub_task_stale_recovery_recommend"
+
+
+def test_no_stale_processing_card_keeps_the_probe_ok(monkeypatch) -> None:
+    _patch_healthy_probes(monkeypatch)
+    monkeypatch.setattr(
+        server.stale_recovery, "build_recovery_actions", lambda: _stale_recovery([])
+    )
+    report = server.aiworkhub_doctor_diagnose()
+    assert report["verdict"] == "ok"
+    assert report["problems"] == []
+    entry = _only(report, "aiworkhub_task_stale_recovery_recommend")
+    assert entry["state"] == "ok"
+    assert "repair_tool" not in entry
+
+
+def test_stale_processing_result_fails_closed_on_an_unreadable_count() -> None:
+    assert doctor.stale_processing_result({}) == {"ok": False, "error": "stale_processing_unreadable"}
+    bad = {"counts": {"stale_processing": "3"}}
+    assert doctor.stale_processing_result(bad)["ok"] is False
+
+
+def test_doctor_runs_no_repair_action(monkeypatch) -> None:
+    _patch_healthy_probes(monkeypatch)
+    monkeypatch.setattr(
+        server.stale_recovery,
+        "build_recovery_actions",
+        lambda: _stale_recovery([{"task_id": "T-1", "pid": 999999}]),
+    )
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("the doctor must not run a repair")
+
+    monkeypatch.setattr(server.core, "reconcile_dead_processing_task", forbidden)
+    monkeypatch.setattr(server, "aiworkhub_dispatcher_ensure_started", forbidden)
+    assert server.aiworkhub_doctor_diagnose()["verdict"] == "problem"
+
+
+def test_repair_surfaces_name_only_existing_tools() -> None:
+    assert doctor.REPAIR_SURFACES["aiworkhub_task_stale_recovery_recommend"] == (
+        "aiworkhub_manager_reconcile_dead_processing"
+    )
+    assert doctor.REPAIR_SURFACES["aiworkhub_dispatcher_health"] == (
+        "aiworkhub_dispatcher_ensure_started"
+    )
+    for tool in doctor.REPAIR_SURFACES.values():
+        assert callable(getattr(server, tool))
+    entry = _only(doctor.diagnose({"p": lambda: {"ok": False, "error": "e"}}), "p")
+    assert "repair_tool" not in entry
+
+
+def test_every_probe_result_carries_elapsed_ms() -> None:
+    def boom() -> dict:
+        raise ValueError
+
+    report = doctor.diagnose(
+        {"a": lambda: {"ok": True}, "b": boom, "c": lambda: {"ok": False, "error": "e"}}
+    )
+    for entry in report["probes"]:
+        assert isinstance(entry["elapsed_ms"], int)
+        assert entry["elapsed_ms"] >= 0

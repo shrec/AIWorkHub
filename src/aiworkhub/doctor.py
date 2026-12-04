@@ -116,8 +116,39 @@ def _problem_summary(result: Mapping[str, Any]) -> str | None:
     return _source_graph_generation_problem(result)
 
 
+STALE_PROCESSING_PROBE = "aiworkhub_task_stale_recovery_recommend"
+# Probe name -> the existing tool that repairs that probe's problem. A probe with no
+# repair tool is absent: a repair surface is never invented. The doctor only names
+# the tool; it never runs it.
+REPAIR_SURFACES: Mapping[str, str] = types.MappingProxyType(
+    {
+        STALE_PROCESSING_PROBE: "aiworkhub_manager_reconcile_dead_processing",
+        "aiworkhub_dispatcher_health": "aiworkhub_dispatcher_ensure_started",
+    }
+)
+
+
+def stale_processing_result(recovery: Mapping[str, Any]) -> dict[str, Any]:
+    """Fold a ``stale_recovery.build_recovery_actions`` reply into a doctor probe result.
+
+    ``ok:false`` with ``stale_processing:<n>`` when a card sits ``processing`` with
+    a dead worker; a reply whose count cannot be read fails closed, never ok.
+    """
+    counts = recovery.get("counts")
+    stale = counts.get("stale_processing") if isinstance(counts, Mapping) else None
+    if isinstance(stale, bool) or not isinstance(stale, int) or stale < 0:
+        return {"ok": False, "error": "stale_processing_unreadable"}
+    if stale > 0:
+        return {"ok": False, "error": f"stale_processing:{stale}", "stale_processing": stale}
+    return {"ok": True, "stale_processing": 0}
+
+
 def _entry(name: str, state: str, summary: str) -> dict[str, Any]:
-    return {"name": name, "state": state, "summary": summary, "next_tool": name}
+    entry = {"name": name, "state": state, "summary": summary, "next_tool": name}
+    repair_tool = REPAIR_SURFACES.get(name)
+    if repair_tool is not None and state != STATE_OK:
+        entry["repair_tool"] = repair_tool
+    return entry
 
 
 def _classify(name: str, result: Any) -> dict[str, Any]:
@@ -162,28 +193,47 @@ def diagnose(
     pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=workers, thread_name_prefix="aiworkhub-doctor"
     )
+    started: dict[str, float] = {}
+    finished: dict[str, float] = {}
+
+    def timed(name: str, probe: Probe) -> dict[str, Any]:
+        started[name] = time.monotonic()
+        try:
+            return probe()
+        finally:
+            finished[name] = time.monotonic()
+
     try:
-        futures = {name: pool.submit(probe) for name, probe in probes.items()}
+        futures = {name: pool.submit(timed, name, probe) for name, probe in probes.items()}
         concurrent.futures.wait(futures.values(), timeout=deadline)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
+    waited = time.monotonic()
+
+    def elapsed_ms(name: str) -> int:
+        # A probe that never started ran for 0 ms; a hung one ran until the deadline.
+        begin = started.get(name)
+        if begin is None:
+            return 0
+        return max(0, round((finished.get(name, waited) - begin) * 1000))
+
     entries: list[dict[str, Any]] = []
     for name, future in futures.items():
         if future.cancelled():
             # Still queued behind a hung probe at the deadline: it never ran.
-            entries.append(_entry(name, STATE_UNAVAILABLE, "not_started"))
-            continue
-        if not future.done():
+            entry = _entry(name, STATE_UNAVAILABLE, "not_started")
+        elif not future.done():
             # Still running at the deadline: slow, not down (NF-2026-01967).
-            slow = _entry(name, STATE_SLOW, "timeout")
-            slow["timeout_seconds"] = timeout_seconds
-            entries.append(slow)
-            continue
-        error = future.exception()
-        if error is not None:
-            entries.append(_entry(name, STATE_UNAVAILABLE, type(error).__name__))
-            continue
-        entries.append(_classify(name, future.result()))
+            entry = _entry(name, STATE_SLOW, "timeout")
+            entry["timeout_seconds"] = timeout_seconds
+        else:
+            error = future.exception()
+            if error is not None:
+                entry = _entry(name, STATE_UNAVAILABLE, type(error).__name__)
+            else:
+                entry = _classify(name, future.result())
+        entry["elapsed_ms"] = elapsed_ms(name)
+        entries.append(entry)
     reply: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
         "verdict": _verdict(entries),

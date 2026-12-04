@@ -104,6 +104,12 @@ def test_doctor_reports_the_peer_route_split_the_base_probes_miss(lane, monkeypa
     monkeypatch.setattr(server, "aiworkhub_task_health", lambda: {"ok": True})
     monkeypatch.setattr(core, "dispatcher_health", lambda: {"ok": True})
     monkeypatch.setattr(core, "source_graph_health", lambda: {"ok": True})
+    # The fifth doctor probe reads the real completion inbox; pin it to "nothing stale".
+    monkeypatch.setattr(
+        server.stale_recovery,
+        "build_recovery_actions",
+        lambda: {"counts": {"stale_processing": 0}},
+    )
 
     base = doctor.diagnose(
         {
