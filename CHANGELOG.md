@@ -6,6 +6,36 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.30] - 2026-12-04
+
+### Added
+
+- Live worker steering: a manager correction reaches a running worker without killing it.
+- The dashboard has a Development Rules window that lists every rule (record bound 200, not the panel bound of 8), the manifest facts and the language total; `no_sample` names the missing manifest (NF-2026-01181, NF-2026-01182).
+- The dashboard's top panel is fixed; only the Tasks workspace scrolls.
+- A release cut snapshots the four tracked `.aiworkhub` stores (roadmap, NeedFix, AI Memory, KB), refuses and restores on a row regression, and the doctor reports it; NeedFix ids never fall below the highest id ever issued (NF-2026-00986).
+- Tests build cards from one shared production-shaped card factory instead of hand-written dicts.
+
+### Fixed
+
+- `roadmap_transition` to `completed` resolves a lost task link with verified commit evidence (`lost_task_commits`) instead of refusing the outcome forever (NF-2026-01193).
+- `accept_review` lets an admitted manager correction of a `validation_failed` candidate past the deterministic verification gate, so the correction can repair what failed (NF-2026-01194).
+- The quality gate's pytest child gets a short in-repo `--basetemp` (NF-2026-01180) and its check subprocess no longer inherits the MCP server's canonical repository binding (NF-2026-01179).
+- The MCP surface gate runs the tool-description reference test (NF-2026-01178).
+- A callback ack that arrives after its claim lease expired is accepted as a late ack instead of `batch_not_inflight`; an ack on a batch that was re-claimed is refused as `lease_superseded` (NF-2026-01201).
+- The manager callback watcher is published with `--follow` as the default, so it is not restarted after every callback (NF-2026-01197).
+- A required-lens reviewer that ends in a provider timeout gets one automatic relaunch on a different model (NF-2026-01206).
+- `review_finding_dispose` binds a `validation_failed` candidate by request identity and candidate digest, without the sealed packet digest (NF-2026-01204).
+- `allowed_writes` accepts glob entries in repositories with a development rules manifest; rule overlap is conservative and still fails closed (NF-2026-01198).
+- `validation_roles` refusals name the combined role `reproduction+regression`, so a one-command bugfix card is not refused (NF-2026-01205).
+- The auto-rework out-of-scope refusal carries the base comparison verdict, so a red neighbour test is not rerun on base by hand (NF-2026-01199).
+- `agent_launch_task` runs a bounded early-exit probe, so the launch reply does not say `running` for a process that already died (NF-2026-01184).
+- `agent_task_status` `first_failure` reports a typed `failure_class` and the provider-error tail for `launch_failed` and `worker_failed` (NF-2026-01190).
+- Background test and validation children start at below-normal CPU priority, so the MCP server and dashboard stay responsive (NF-2026-01195).
+- `claude_cli` reports a rejected env OAuth token as a typed error, retries once without the token passthrough and marks the lane unhealthy (NF-2026-01183).
+- The `vscode_lm` bridge accepts glob `required_outputs` the way the `claude_cli` path does (NF-2026-01186).
+- `builtin:syntax` no longer fails a `.tsx`/`.jsx` file whose baseline already fails tree-sitter when the candidate has no more error nodes than the baseline (NF-2026-01187).
+
 ## [0.13.29] - 2026-12-04
 
 ### Added

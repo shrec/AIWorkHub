@@ -1,5 +1,18 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.30 — 2026-12-04
+
+### Added
+
+- Bundles runtime 0.13.30: live worker steering lets a manager correction reach a running worker without killing it; a release cut snapshots the tracked roadmap, NeedFix, AI Memory and KB stores and refuses and restores on a row regression.
+- Dashboard: a Development Rules window lists every rule and the manifest facts, and the top panel stays fixed while only the Tasks workspace scrolls.
+
+### Fixed
+
+- `roadmap_transition` completes an outcome whose task link was lost by citing the verified commit; `accept_review` lets an admitted correction of a `validation_failed` candidate past the deterministic gate; the quality gate's pytest child gets a short in-repo `--basetemp` and no longer inherits the server's repository binding.
+- Self-recovery: a late callback ack is accepted instead of `batch_not_inflight`, a reviewer that times out is relaunched once on a different model, a launch reply no longer says `running` for a dead worker, the callback watcher follows by default, and background test children run at below-normal CPU priority.
+- Card contracts: `allowed_writes` globs work with development rules, a one-command bugfix card satisfies `reproduction+regression`, and a finding on a `validation_failed` candidate can be disposed.
+
 ## 0.13.29 — 2026-12-04
 
 ### Added

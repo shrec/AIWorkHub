@@ -264,12 +264,13 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.29
+## What's new in 0.13.30
 
-- The independent reviewer judges changed lines against the repository's own development rules; `aiworkhub_manager_development_rules` shows, validates and explains that manifest, and manager bootstrap says on first contact whether the repository declares rules and quality checks.
-- Source Graph `impact` says whether its caller list is complete (`result_state`, `incomplete_reason`) instead of returning a confident zero.
-- The doctor names the repair tool for each `processing` card whose worker died, and SDLC metrics report accepted tasks per hour.
-- A dead owner's promotion marker no longer blocks promotion, and stranded callback batches are reclaimed.
+- Live worker steering: a manager correction reaches a running worker without killing it.
+- The dashboard has a Development Rules window listing every rule and the manifest facts, and its top panel stays fixed while only the Tasks workspace scrolls.
+- A release cut snapshots the tracked roadmap, NeedFix, AI Memory and KB stores and refuses and restores on a row regression.
+- `roadmap_transition` can complete an outcome whose task link was lost by citing the verified commit (`lost_task_commits`).
+- The system recovers by itself more often: a late callback ack is accepted, a reviewer that times out is relaunched once on a different model, and a launch reply no longer says `running` for a worker that already died.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
