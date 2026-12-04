@@ -73,6 +73,56 @@ class TestNeedFixIdGeneration:
             assert needfix_store.NF_ID_RE.match(r["id"])
 
 
+class TestNeedFixIdFloor:
+    """A new id is above shared_store_guard.needfix_id_floor, and only then differs."""
+
+    @staticmethod
+    def _floor_from_log(repo_root: Path, number: int) -> None:
+        from datetime import datetime, timezone
+
+        from aiworkhub import shared_store_guard
+
+        year = datetime.now(timezone.utc).year
+        shared_store_guard.snapshot(
+            repo_root, git_log=lambda _root: f"release\n\nResolves: NF-{year}-{number:05d}\n"
+        )
+
+    @staticmethod
+    def _number(created: dict) -> int:
+        return int(created["id"].split("-")[2])
+
+    def test_next_id_is_above_a_floor_that_exceeds_the_stores_max_id(self, init_store: Path):
+        first = needfix_store.capture_proposal(init_store, title="A", description="First")
+        assert self._number(first) == 1
+        self._floor_from_log(init_store, 500)
+
+        second = needfix_store.capture_proposal(init_store, title="B", description="Second")
+        third = needfix_store.capture_proposal(init_store, title="C", description="Third")
+
+        assert self._number(second) == 501
+        assert self._number(third) == 502
+        # The ids already in the store are untouched.
+        assert needfix_store.get_needfix(init_store, first["id"])["id"] == first["id"]
+
+    def test_allocation_is_unchanged_when_the_floor_is_at_or_below_the_stores_max_id(
+        self, init_store: Path
+    ):
+        for title in ("A", "B", "C"):
+            created = needfix_store.capture_proposal(init_store, title=title, description=title)
+        assert self._number(created) == 3
+        self._floor_from_log(init_store, 2)
+
+        fourth = needfix_store.capture_proposal(init_store, title="D", description="Fourth")
+
+        assert self._number(fourth) == 4
+
+    def test_allocation_is_unchanged_without_any_sentinel(self, init_store: Path):
+        first = needfix_store.capture_proposal(init_store, title="A", description="First")
+        second = needfix_store.capture_proposal(init_store, title="B", description="Second")
+
+        assert (self._number(first), self._number(second)) == (1, 2)
+
+
 def test_task_store_initialization_creates_needfix_for_first_dashboard_read(
     tmp_path: Path,
 ):

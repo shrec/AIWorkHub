@@ -200,6 +200,9 @@ def _patch_healthy_probes(monkeypatch) -> None:
     monkeypatch.setattr(server.core, "dispatcher_health", lambda: {"ok": True})
     monkeypatch.setattr(server.core, "source_graph_health", lambda: {"ok": True})
     monkeypatch.setattr(server.manager_lane, "route_health", lambda: {"ok": True})
+    # The store-regression section reads this root: a path with no sentinel, so it is
+    # no_sample here and never reads the real repository's stores.
+    monkeypatch.setattr(server.core, "repo_root", lambda: Path("no-such-repository-root"))
 
 
 def test_server_tool_composes_the_five_health_probes(monkeypatch) -> None:
@@ -296,3 +299,77 @@ def test_every_probe_result_carries_elapsed_ms() -> None:
     for entry in report["probes"]:
         assert isinstance(entry["elapsed_ms"], int)
         assert entry["elapsed_ms"] >= 0
+
+
+# -- shared_store_regression (aiworkhub.shared_store_guard) ----------------------------------
+
+
+def _doctor_store(root: Path, ids: list[str]) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    path = root / ".aiworkhub" / "memory" / "memory.sqlite"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS memories (id TEXT PRIMARY KEY, updated_at TEXT)")
+        conn.execute("DELETE FROM memories")
+        conn.executemany("INSERT INTO memories VALUES (?, '2026-11-01')", [(i,) for i in ids])
+        conn.commit()
+
+
+def _diagnose_in(monkeypatch, root: Path) -> dict:
+    _patch_healthy_probes(monkeypatch)
+    monkeypatch.setattr(
+        server.stale_recovery, "build_recovery_actions", lambda: _stale_recovery([])
+    )
+    monkeypatch.setattr(server.core, "repo_root", lambda: root)
+    return server.aiworkhub_doctor_diagnose()
+
+
+def test_doctor_reports_no_sample_without_a_sentinel_never_healthy(monkeypatch, tmp_path) -> None:
+    _doctor_store(tmp_path, ["m1", "m2"])
+
+    report = _diagnose_in(monkeypatch, tmp_path)
+
+    section = report["shared_store_regression"]
+    assert section["state"] == "no_sample" and section["regressions"] == []
+    assert report["verdict"] == "ok"
+
+
+def test_doctor_reports_healthy_then_regressed_with_the_per_store_rows(
+    monkeypatch, tmp_path
+) -> None:
+    from aiworkhub import shared_store_guard
+
+    _doctor_store(tmp_path, ["m1", "m2", "m3"])
+    shared_store_guard.snapshot(tmp_path, git_log=lambda _root: None)
+
+    healthy = _diagnose_in(monkeypatch, tmp_path)
+    assert healthy["shared_store_regression"]["state"] == "healthy"
+    assert healthy["verdict"] == "ok"
+
+    _doctor_store(tmp_path, ["m1"])
+    report = _diagnose_in(monkeypatch, tmp_path)
+
+    section = report["shared_store_regression"]
+    assert section["state"] == "regressed"
+    (row,) = [r for r in section["stores"] if r["path"] == ".aiworkhub/memory/memory.sqlite"]
+    assert (row["before"]["row_count"], row["after"]["row_count"]) == (3, 1)
+    assert [item["path"] for item in section["regressions"]] == [row["path"]]
+    assert report["verdict"] == "problem"
+    assert "shared_store_regression" in [entry["name"] for entry in report["problems"]]
+    # The probe list is unchanged: the section is not a sixth probe.
+    assert len(report["probes"]) == 5
+
+
+def test_doctor_names_a_check_that_cannot_run_as_no_sample(monkeypatch, tmp_path) -> None:
+    from aiworkhub import shared_store_guard
+
+    def broken(_root):
+        raise OSError("disk unreadable")
+
+    monkeypatch.setattr(shared_store_guard, "check", broken)
+
+    section = _diagnose_in(monkeypatch, tmp_path)["shared_store_regression"]
+
+    assert section["state"] == "no_sample" and "disk unreadable" in section["error"]

@@ -161,7 +161,12 @@ def test_current_tree_passes_and_baseline_is_sorted():
     # aiworkhub, so it cannot reach sqlite_readonly -- card_read_roots.py is the
     # precedent. storage_retention.py's new session-document reader was routed
     # through sqlite_readonly.connect_readonly instead of recorded.
-    assert sum(entry.count for entry in boundary.baseline) == 132
+    # 132 -> 133 on 2026-12-04: shared_store_guard.py opens one writable sqlite
+    # connection as the backup-API destination of a snapshot/restore;
+    # sqlite_readonly cannot be a backup target. Its reads go through
+    # sqlite_readonly.connect_readonly and restore reuses _backup, so the module
+    # records one identity, not three.
+    assert sum(entry.count for entry in boundary.baseline) == 133
 
 
 def test_new_identity_and_same_identity_growth_fail(tmp_path):

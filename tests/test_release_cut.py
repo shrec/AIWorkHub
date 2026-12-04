@@ -85,6 +85,7 @@ STEP_ORDER = [
     "branch",
     "tag_free",
     "wsl",
+    "store_snapshot",
     "bump",
     "metadata_check",
     "host_tests",
@@ -93,6 +94,7 @@ STEP_ORDER = [
     "wsl_tests",
     "receipt",
     "tag",
+    "store_check",
     "push",
 ]
 PREFLIGHT = STEP_ORDER[: STEP_ORDER.index("bump")]
@@ -834,8 +836,11 @@ def test_a_wsl_path_outside_mnt_fails_the_read_only_wsl_preflight_before_any_bum
     assert code == 1 and summary["failed_step"] == "wsl"
     assert "not a path under /mnt/" in summary["reason"] and outside in summary["reason"]
     statuses = _statuses(summary)
-    assert [statuses[name] for name in PREFLIGHT[:-1]] == ["ok"] * (len(PREFLIGHT) - 1)
-    assert {statuses[name] for name in CUT} == {"not_run"}
+    # wsl is no longer the last preflight step: store_snapshot follows it and so is not run.
+    before_wsl = PREFLIGHT[: PREFLIGHT.index("wsl")]
+    assert [statuses[name] for name in before_wsl] == ["ok"] * len(before_wsl)
+    after_wsl = PREFLIGHT[PREFLIGHT.index("wsl") + 1 :]
+    assert {statuses[name] for name in after_wsl + CUT} == {"not_run"}
     assert summary["recovery"] is None
     # Nothing past the read-only checks ran: no bump, no commit, no scratch directory.
     assert runner.labels == READ_ONLY
@@ -2551,3 +2556,148 @@ def test_a_describe_answer_that_is_no_semver_release_tag_is_no_base(
     runner.responses["git describe"] = Completed(0, f"{RELEASE_BASE}\n")
     assert cut._last_release_tag() == RELEASE_BASE
     assert runner.argv_of("git describe") == [DESCRIBE, DESCRIBE]
+
+
+# -- a tracked store never goes backwards silently (shared_store_guard) ---------------------
+
+NEEDFIX_STORE = ".aiworkhub/tasking/needfix.sqlite"
+MEMORY_STORE = ".aiworkhub/memory/memory.sqlite"
+
+
+def _store(root: Path, relative: str, table: str, ids: list[str]) -> None:
+    """A small real sqlite store at ``relative`` holding exactly ``ids``."""
+
+    import sqlite3
+    from contextlib import closing
+
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT PRIMARY KEY, updated_at TEXT)")
+        conn.execute(f"DELETE FROM {table}")
+        conn.executemany(f"INSERT INTO {table} VALUES (?, '2026-11-01T00:00:00Z')", [(i,) for i in ids])
+        conn.commit()
+
+
+def _rows(root: Path, relative: str) -> int:
+    guard = release_cut._src_module("aiworkhub.shared_store_guard")
+    return guard.measure(root / relative)["row_count"]
+
+
+def _seed_stores(root: Path) -> None:
+    _store(root, NEEDFIX_STORE, "needfix", [f"NF-2026-{n:05d}" for n in (1, 2, 3, 4)])
+    _store(root, MEMORY_STORE, "memories", ["m1", "m2"])
+
+
+def test_a_cut_snapshots_the_stores_first_and_a_healthy_check_passes_after_the_tag(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _seed_stores(root)
+
+    code, summary, _, _ = _cut(root)
+
+    assert code == 0, summary["reason"]
+    statuses = _statuses(summary)
+    assert statuses["store_snapshot"] == statuses["store_check"] == "ok"
+    (snapshot,) = (root / ".aiworkhub" / "runtime" / "store_snapshots").iterdir()
+    assert (snapshot / "sentinel.json").is_file() and (snapshot / "needfix.sqlite").is_file()
+    assert summary["steps"][STEP_ORDER.index("store_snapshot")]["detail"].startswith("2 of 4")
+
+
+def test_a_store_replaced_by_an_older_copy_during_the_cut_is_restored_and_fails_the_cut(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _seed_stores(root)
+
+    def replace_with_the_committed_blob(_call: Call) -> None:
+        # What the 2026-11-26 incident did: the live store is overwritten by an older file.
+        _store(root, NEEDFIX_STORE, "needfix", ["NF-2026-00001", "NF-2026-00002"])
+
+    runner = FakeRunner(root, {"git tag": replace_with_the_committed_blob})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "store_check"
+    reason = summary["reason"]
+    assert NEEDFIX_STORE in reason and "rows 4 -> 2" in reason
+    assert "NF-2026-00004 -> NF-2026-00002" in reason and "restored" in reason
+    assert MEMORY_STORE not in reason  # the untouched store is not named
+    # The rows are back: restored through the backup API, so the cut's failure loses none.
+    assert _rows(root, NEEDFIX_STORE) == 4 and _rows(root, MEMORY_STORE) == 2
+    statuses = _statuses(summary)
+    assert statuses["tag"] == "ok" and statuses["push"] == "not_run"
+    # The tag exists, so the recovery line says so.
+    assert f"tag {TAG} exists" in summary["recovery"]
+
+
+def test_a_store_that_already_lost_rows_since_the_last_snapshot_stops_the_cut_first(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _seed_stores(root)
+    guard = release_cut._src_module("aiworkhub.shared_store_guard")
+    guard.snapshot(root)
+    _store(root, MEMORY_STORE, "memories", ["m1"])
+
+    code, summary, _, runner = _cut(root)
+
+    assert code == 1 and summary["failed_step"] == "store_snapshot"
+    assert MEMORY_STORE in summary["reason"] and "rows 2 -> 1" in summary["reason"]
+    # Refused before anything else changed: nothing past the read-only preflight ran.
+    assert runner.labels == READ_ONLY
+    assert _statuses(summary)["bump"] == "not_run"
+    assert summary["recovery"] is None
+
+
+def test_a_dry_run_copies_no_store_and_checks_only(tmp_path: Path) -> None:
+    root = _repo(tmp_path)
+    _seed_stores(root)
+
+    code, summary, lines, _ = _cut(root, "--dry-run")
+
+    assert code == 0, summary["reason"]
+    assert not (root / ".aiworkhub" / "runtime").exists()
+    assert "nothing copied" in summary["steps"][STEP_ORDER.index("store_snapshot")]["detail"]
+    assert any(line.startswith("plan    store_check") for line in lines)
+
+
+def test_a_cut_that_fails_before_store_check_still_checks_and_restores_the_stores(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _seed_stores(root)
+
+    def replace_with_the_committed_blob(_call: Call) -> None:
+        _store(root, NEEDFIX_STORE, "needfix", ["NF-2026-00001", "NF-2026-00002"])
+
+    runner = FakeRunner(
+        root,
+        {
+            "git commit": replace_with_the_committed_blob,
+            "receipt record": Completed(2, "", "vsix not found\n"),
+        },
+    )
+
+    code, summary, lines, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "receipt"
+    assert _statuses(summary)["store_check"] == "not_run"
+    recovery = summary["recovery"]
+    assert NEEDFIX_STORE in recovery and "rows 4 -> 2" in recovery and "restored" in recovery
+    assert lines[-2] == f"recovery: {recovery}"
+    assert _rows(root, NEEDFIX_STORE) == 4
+
+
+def test_a_cut_that_fails_with_healthy_stores_adds_nothing_to_its_recovery(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path)
+    _seed_stores(root)
+    runner = FakeRunner(root, {"receipt record": Completed(2, "", "vsix not found\n")})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "receipt"
+    assert "shared store" not in summary["recovery"]

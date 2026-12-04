@@ -8962,6 +8962,42 @@ def _doctor_stale_processing_probe() -> dict[str, Any]:
     return doctor.stale_processing_result(stale_recovery.build_recovery_actions())
 
 
+def _doctor_shared_store_regression(reply: dict[str, Any]) -> dict[str, Any]:
+    """Doctor section: did a tracked shared store go backwards (read-only).
+
+    ``shared_store_guard.check``'s answer: ``state`` healthy, regressed or no_sample (no
+    sentinel to compare with, never reported healthy) and one row per store. A regressed
+    state is also a problem of the verdict. A check that cannot run is ``no_sample`` with
+    its ``error``, never healthy.
+    """
+
+    from . import shared_store_guard
+
+    try:
+        section = shared_store_guard.check(core.repo_root())
+    except Exception as exc:  # the doctor reports, it never raises
+        return {
+            "state": shared_store_guard.STATE_NO_SAMPLE,
+            "snapshot": None,
+            "stores": [],
+            "regressions": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    if section["state"] == shared_store_guard.STATE_REGRESSED:
+        reply["verdict"] = "problem"
+        reply.setdefault("problems", []).append(
+            {
+                "name": "shared_store_regression",
+                "state": "problem",
+                "summary": "; ".join(
+                    shared_store_guard.describe(item) for item in section["regressions"]
+                )[: doctor.SUMMARY_MAX_CHARS],
+                "next_tool": "aiworkhub_doctor_diagnose",
+            }
+        )
+    return section
+
+
 @mcp.tool()
 def aiworkhub_doctor_diagnose(heap_census: bool = False) -> dict[str, Any]:
     """READ-ONLY: what is wrong right now. Runs the task, dispatcher,
@@ -8991,6 +9027,7 @@ def aiworkhub_doctor_diagnose(heap_census: bool = False) -> dict[str, Any]:
     )
     if "server_process" not in reply:
         reply["server_process"] = doctor.server_process()
+    reply["shared_store_regression"] = _doctor_shared_store_regression(reply)
     return reply
 
 

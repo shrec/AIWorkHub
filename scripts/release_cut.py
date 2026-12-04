@@ -32,6 +32,11 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
                   POSIX path --wsl-python names) imports pytest, xdist and
                   pytest_timeout, whose wslpath -a names .scratch/release/VERSION
                   under /mnt/, and a readable --wsl-baseline
+  store_snapshot  aiworkhub.shared_store_guard copies .aiworkhub's four tracked
+                  stores (needfix, roadmap, memory, kb) and a sentinel of their
+                  row counts to .aiworkhub/runtime/store_snapshots/; a store that
+                  already lost rows since the last snapshot fails the step.
+                  --dry-run copies nothing and only checks
 
 The cut:
 
@@ -114,6 +119,10 @@ The cut:
                   git command stops the cut with its stderr
   receipt         scripts/release_receipt.py record
   tag             git tag vVERSION
+  store_check     the four tracked stores are not behind this cut's snapshot;
+                  one that lost rows, or whose highest id dropped, is restored
+                  from the snapshot (sqlite backup API, never git) and the cut
+                  fails naming the store and its before and after counts
   push            only with --push: main and the tag in one atomic push,
                   never --force
 
@@ -447,6 +456,7 @@ PREFLIGHT_STEPS: tuple[str, ...] = (
     "branch",
     "tag_free",
     "wsl",
+    "store_snapshot",
 )
 CUT_STEPS: tuple[str, ...] = (
     "bump",
@@ -457,6 +467,7 @@ CUT_STEPS: tuple[str, ...] = (
     "wsl_tests",
     "receipt",
     "tag",
+    "store_check",
     "push",
 )
 STEPS: tuple[str, ...] = PREFLIGHT_STEPS + CUT_STEPS
@@ -1634,6 +1645,9 @@ class ReleaseCut:
         # recovery line truncates back to; None until that step starts.
         self.ledger_bytes_before_receipt: int | None = None
         self.results: list[StepResult] = []
+        # The snapshot reply of the store_snapshot step (aiworkhub.shared_store_guard), which
+        # the store_check step after the tag compares the shared stores with; None until then.
+        self.store_snapshot: dict[str, Any] | None = None
         # What the host and the WSL suite run, and the lane that decided it; the host_tests
         # step decides once (_decide_test_lane), and until then each is everything. The two
         # differ only when one suite resumes from the resume record (NF-2026-00976).
@@ -1678,6 +1692,7 @@ class ReleaseCut:
             "branch": self._step_branch,
             "tag_free": self._step_tag_free,
             "wsl": self._step_wsl,
+            "store_snapshot": self._step_store_snapshot,
             "bump": self._step_bump,
             "metadata_check": self._step_metadata_check,
             "host_tests": self._step_host_tests,
@@ -1686,6 +1701,7 @@ class ReleaseCut:
             "wsl_tests": self._step_wsl_tests,
             "receipt": self._step_receipt,
             "tag": self._step_tag,
+            "store_check": self._step_store_check,
             "push": self._step_push,
         }
 
@@ -1726,6 +1742,10 @@ class ReleaseCut:
         # Before the recovery line, which stays the one just above the summary.
         self.pruned_basetemps = self._join_basetemp_prune()
         recovery = self._recovery(failed)
+        # A cut that failed before store_check still checks the stores it snapshotted.
+        stores = self._stores_after_failed_cut(failed)
+        if stores is not None:
+            recovery = stores if recovery is None else f"{recovery}; {stores}"
         if recovery is not None and self.verdicts:
             # NF-2026-00976: what the suites proved, which a rerun of this version resumes from.
             noted = self._write_resume_record()
@@ -2077,6 +2097,12 @@ class ReleaseCut:
             f"{self.wsl_basetemp} removed before and after; baseline {baseline}",
             "receipt": shlex.join(self._receipt_argv()),
             "tag": f"git tag {self.tag}",
+            "store_snapshot": "aiworkhub.shared_store_guard.snapshot copies the four tracked "
+            "stores (backup API) and their sentinel to .aiworkhub/runtime/store_snapshots/; "
+            "--dry-run only checks them against the newest sentinel",
+            "store_check": "aiworkhub.shared_store_guard.check against this cut's snapshot; a "
+            "store that lost rows is restored from it (backup API, never git) and the cut "
+            "fails naming the store and its counts",
             "push": shlex.join(["git", *self._push_args()]),
         }
         return plans[name]
@@ -3176,6 +3202,125 @@ class ReleaseCut:
     def _step_tag(self) -> str:
         self._require(self._git("tag", self.tag), f"git tag {self.tag}")
         return f"tagged {self.tag}"
+
+    # -- the shared-store guard (aiworkhub.shared_store_guard) ---------------
+
+    @staticmethod
+    def _guard() -> ModuleType:
+        """The guard module, in-process (_src_module); it is the one owner of what a
+        store regression is, so this script restates none of it."""
+
+        return _src_module("aiworkhub.shared_store_guard")
+
+    def _step_store_snapshot(self) -> str:
+        """Copy the four tracked stores and their sentinel before the cut changes anything.
+
+        ``--dry-run`` copies nothing: it only checks the stores against the newest
+        sentinel. A store that already lost rows since that sentinel fails the step, as
+        a snapshot of it would make the loss the baseline.
+        """
+
+        guard = self._guard()
+        if self.options.dry_run:
+            done = guard.check(self.root)
+            if done["regressions"]:
+                raise StepFailed(self._regression_text(guard, done["regressions"], ()))
+            return (
+                f"dry run, nothing copied: the shared stores are {done['state']} "
+                f"against snapshot {done['snapshot']}"
+            )
+        done = guard.snapshot(self.root)
+        if done["state"] != "ok":
+            # An intended drop (a purge, a retention run) is accepted by a snapshot that says so.
+            accept = (
+                "python -c \"from aiworkhub import shared_store_guard as g; "
+                "g.snapshot('.', accept_regression=True)\""
+            )
+            raise StepFailed(
+                "refusing to snapshot, the shared stores already regressed since the last "
+                f"snapshot: {self._regression_text(guard, done['regressions'], ())}; "
+                f"restore them with shared_store_guard.restore, or accept the drop with {accept}"
+            )
+        self.store_snapshot = done
+        copied = sum(1 for store in done["stores"].values() if store["exists"])
+        return (
+            f"{copied} of {len(guard.SHARED_STORES)} shared stores copied to "
+            f"{guard.SNAPSHOT_ROOT_PARTS[-1]}/{done['snapshot']} (floor {done['floor_source']})"
+        )
+
+    def _step_store_check(self) -> str:
+        """After the commit and the tag: no shared store may be behind this cut's snapshot.
+
+        A store that lost rows is restored from the snapshot through the backup API,
+        never by git, and the cut fails naming it with its before and after counts. A
+        store that cannot be read is named and left as it is.
+        """
+
+        snapshot, regressed = self._check_and_restore(self._guard())
+        if regressed is not None:
+            raise StepFailed(regressed)
+        return f"the shared stores are at or above snapshot {snapshot}"
+
+    def _check_and_restore(self, guard: ModuleType) -> tuple[str, str | None]:
+        """Check the shared stores against this cut's snapshot, restoring any that regressed.
+
+        Returns the snapshot's name and None when no store is behind it, else that name
+        and the line naming each regressed store with its counts and what restoring it
+        did. Restores from this run's own snapshot directory (never git). Refuses, as
+        StepFailed, when there is nothing to compare with.
+        """
+
+        taken = self.store_snapshot
+        if taken is None:
+            raise StepFailed("this cut took no store snapshot, so the stores cannot be checked")
+        done = guard.check(self.root)
+        if done["state"] == guard.STATE_NO_SAMPLE:
+            raise StepFailed("the store snapshot's sentinel is gone, so the stores cannot be checked")
+        if not done["regressions"]:
+            return str(done["snapshot"]), None
+        wanted = [item["path"] for item in done["regressions"] if item["restorable"]]
+        restored = guard.restore(self.root, Path(taken["path"]), wanted) if wanted else []
+        text = self._regression_text(guard, done["regressions"], restored)
+        if not wanted:
+            text += "; none of them is restorable, nothing was restored"
+        return str(done["snapshot"]), text
+
+    def _stores_after_failed_cut(self, failed: StepResult | None) -> str | None:
+        """What the store check finds when the cut failed after its snapshot and before store_check.
+
+        A failure at wsl_tests, the receipt or the tag leaves store_check not run, yet the
+        stores can have gone backwards in that window (as on 2026-11-26): they are checked
+        and restored here, and the line is None when none is behind. Never raises.
+        """
+
+        ran = any(r.name == "store_check" and r.status != "not_run" for r in self.results)
+        if failed is None or self.store_snapshot is None or ran or self.options.dry_run:
+            return None
+        try:
+            _, regressed = self._check_and_restore(self._guard())
+        except Exception as exc:  # a recovery note must never replace the cut's own failure
+            return f"the shared stores could not be checked: {_one_line(str(exc) or type(exc).__name__)}"
+        return regressed
+
+    @staticmethod
+    def _regression_text(
+        guard: ModuleType, regressions: Sequence[Mapping[str, Any]], restored: Sequence[Any]
+    ) -> str:
+        """One line per regressed store: its counts, and what restoring it did."""
+
+        outcome = {item["path"]: item for item in restored}
+        parts = []
+        for regression in regressions:
+            text = guard.describe(regression)
+            attempt = outcome.get(regression["path"])
+            if attempt is None:
+                text += "; not restored" if restored else ""
+            elif attempt["restored"]:
+                text += f"; restored from {regression['snapshot']} ({attempt['after']['row_count']} rows)"
+            else:
+                text += f"; restore failed: {attempt.get('error')}"
+            parts.append(text)
+        return f"shared store regression: {' | '.join(parts)}"
 
     def _step_push(self) -> str:
         if not self.options.push:

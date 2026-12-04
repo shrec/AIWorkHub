@@ -61,7 +61,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from . import task_plan
+from . import shared_store_guard, task_plan
 
 SCHEMA_ID = "aiworkhub.needfix_store.v4"
 CAUSED_BY_SCHEMA_ID = "aiworkhub.accepted_outcome_identity.v1"
@@ -480,10 +480,13 @@ def _connect(repo_root: str | Path) -> sqlite3.Connection:
     return conn
 
 
-def _generate_nf_id(conn: sqlite3.Connection) -> str:
+def _generate_nf_id(conn: sqlite3.Connection, repo_root: str | Path | None = None) -> str:
     """Generate a stable NF-YYYY-NNNNN ID scoped to this repository.
 
-    Sequence resets per year and is repo-isolated via the single database.
+    Sequence resets per year and is repo-isolated via the single database. With
+    ``repo_root`` the id is also above shared_store_guard.needfix_id_floor (read once
+    here: the retained sentinels' highest NF number), so a store that went backwards
+    never hands out an id the repository already released; existing ids are untouched.
     """
     year = datetime.now(timezone.utc).strftime("%Y")
     row = conn.execute(
@@ -495,6 +498,8 @@ def _generate_nf_id(conn: sqlite3.Connection) -> str:
         next_num = last_num + 1
     else:
         next_num = 1
+    if repo_root is not None:
+        next_num = max(next_num, shared_store_guard.needfix_id_floor(repo_root, year) + 1)
     if next_num > MAX_ID_SEQUENCE:
         raise NeedFixError(f"NF ID sequence exhausted for year {year}")
     return f"NF-{year}-{next_num:05d}"
@@ -1586,7 +1591,7 @@ def _insert(
                 else:
                     _record_event(conn, needfix_id, "dedupe_hit", {"dedupe_key": dedupe_key})
             else:
-                needfix_id = _generate_nf_id(conn)
+                needfix_id = _generate_nf_id(conn, repo_root)
                 now = _utcnow_iso()
                 cur = conn.execute(
                     """INSERT INTO needfix
