@@ -283,6 +283,7 @@ class _Acceptance(NamedTuple):
     identity_key: str
     elapsed_seconds: float | None
     reworks: int = 0
+    accepted_at: str = ""
 
     @property
     def first_pass(self) -> bool:
@@ -308,8 +309,48 @@ def _first_verified_acceptance(
             key,
             _seconds_between(ordered[0].get("created_at"), event.get("created_at")),
             sum(name in _REWORK_EVENTS for name in prior_events),
+            str(event.get("created_at") or ""),
         )
     return None
+
+
+_MIN_THROUGHPUT_ACCEPTED = 5
+
+
+def _accepted_throughput(
+    accepted: Mapping[str, _Acceptance], *, population_cut: bool
+) -> dict[str, Any]:
+    """Accepted tasks per hour over the min..max accept time; UNKNOWN names its reason."""
+
+    stamps = [item.accepted_at for item in accepted.values()]
+    start = end = None
+    minutes = 0.0
+    parseable = all(stamp and _seconds_between(stamp, stamp) is not None for stamp in stamps)
+    if stamps and parseable:
+        start = end = stamps[0]
+        for stamp in stamps[1:]:
+            if _seconds_between(stamp, start) is not None:
+                start = stamp
+            if _seconds_between(end, stamp) is not None:
+                end = stamp
+        minutes = (_seconds_between(start, end) or 0.0) / 60
+    if len(stamps) < _MIN_THROUGHPUT_ACCEPTED:
+        reason = "insufficient_accepted"
+    elif population_cut:
+        reason = "population_cut"
+    elif not parseable or minutes <= 0:
+        reason = "window_unmeasurable"
+    else:
+        reason = None
+    return {
+        "accepted_count": len(stamps),
+        "window_start": start,
+        "window_end": end,
+        "window_minutes": minutes if parseable and stamps else None,
+        "per_hour": round(len(stamps) / (minutes / 60), 3) if reason is None else None,
+        "state": "measured" if reason is None else "UNKNOWN",
+        "unknown_reason": reason,
+    }
 
 
 class _Joined(NamedTuple):
@@ -1134,6 +1175,8 @@ def aggregate(
             phase_evidence, tuple(accepted),
             attempts.review_ready_rows if attempts is not None else (),
         ),
+        # RM-2026-00018: accepted tasks per hour over the span of their accept events.
+        "accepted_throughput": _accepted_throughput(accepted, population_cut=events_truncated),
     }
 
 

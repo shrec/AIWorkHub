@@ -803,7 +803,10 @@ def test_small_store_reads_the_same_metrics_as_the_pure_aggregate(tmp_path, monk
     stored = _read_store(tmp_path, monkeypatch, _numbered(events), limit=100, causes=causes)
     pure = sdlc_outcome_metrics.aggregate(
         [
-            {"event_id": event_id, "task_id": task_id, "event": event, "payload": payload}
+            {
+                "event_id": event_id, "task_id": task_id, "event": event, "payload": payload,
+                "created_at": "2026-09-20T00:00:00Z",
+            }
             for event_id, task_id, event, payload in _numbered(events)
         ],
         [
@@ -1293,6 +1296,65 @@ def test_small_complete_fixture_retains_first_pass_and_review_round_values():
     assert cohort["comparable"] is False
     assert cohort["metrics"]["first_pass_acceptance"] == _metric(1, 2, 2, 2)
     assert cohort["metrics"]["review_rounds_per_accepted_task"] == _metric(4, 2, 2, 2)
+
+
+def _throughput(stamps, **kwargs):
+    pop = _Population()
+    for index, stamp in enumerate(stamps):
+        pop.task(f"T{index}")
+    for event in pop.events:
+        if event.get("event") == "accept_review":
+            event["created_at"] = stamps[int(event["task_id"][1:])]
+    return pop.aggregate(**kwargs)["accepted_throughput"]
+
+
+def test_accepted_throughput_measures_exact_per_hour_over_the_accept_window():
+    stamps = [f"2026-09-21T1{hour}:00:00Z" for hour in (0, 1, 2, 3, 4)]
+    assert _throughput(stamps) == {
+        "accepted_count": 5,
+        "window_start": "2026-09-21T10:00:00Z",
+        "window_end": "2026-09-21T14:00:00Z",
+        "window_minutes": 240.0,
+        "per_hour": 1.25,
+        "state": "measured",
+        "unknown_reason": None,
+    }
+
+
+def test_accepted_throughput_is_unknown_below_five_accepted_tasks():
+    result = _throughput([f"2026-09-21T1{hour}:00:00Z" for hour in range(4)])
+    assert (result["state"], result["unknown_reason"], result["per_hour"]) == (
+        "UNKNOWN", "insufficient_accepted", None
+    )
+    assert result["accepted_count"] == 4
+
+
+def test_accepted_throughput_is_unknown_when_the_population_was_cut():
+    stamps = [f"2026-09-21T1{hour}:00:00Z" for hour in range(5)]
+    result = _throughput(stamps, complete=())
+    assert result["unknown_reason"] == "insufficient_accepted"
+    pop = _Population()
+    for index in range(5):
+        pop.task(f"T{index}")
+    for event in pop.events:
+        event["created_at"] = f"2026-09-21T1{int(event['task_id'][1:])}:00:00Z"
+    pop.events.extend(
+        {"event_id": 900 + i, "task_id": "OTHER", "event": "claim_start", "payload": {}}
+        for i in range(3)
+    )
+    cut = pop.aggregate(limit=len(pop.events) - 1)["accepted_throughput"]
+    assert (cut["state"], cut["unknown_reason"], cut["per_hour"]) == (
+        "UNKNOWN", "population_cut", None
+    )
+
+
+def test_accepted_throughput_is_unknown_when_the_window_is_unmeasurable():
+    same = _throughput(["2026-09-21T10:00:00Z"] * 5)
+    assert (same["state"], same["unknown_reason"], same["per_hour"]) == (
+        "UNKNOWN", "window_unmeasurable", None
+    )
+    bad = _throughput(["2026-09-21T10:00:00Z"] * 4 + ["not-a-time"])
+    assert bad["unknown_reason"] == "window_unmeasurable"
 
 
 def test_requested_high_effort_the_host_could_not_apply_is_never_an_applied_arm():
