@@ -180,6 +180,9 @@ GROUP BY population
 _DIGEST_PREFIX_LEN = 12
 _PROJECTION_LIST_LIMIT = 8
 _PROJECTION_TEXT_LIMIT = 80
+# Repo-relative, forward-slash: the provider reads it and the projection names
+# it, so both say the same path from one definition.
+_DEVELOPMENT_RULES_MANIFEST_RELPATH = ".aiworkhub/config/development_rules.json"
 # NF-2026-01399, extended by NF-2026-01424. An owner-facing per-record window
 # needs one row per stored record, which the eight-item panel bound deliberately
 # does not give it. These three bound the ``records`` list of EVERY such window
@@ -2444,7 +2447,7 @@ class DashboardProvider:
         api = _load_development_rules_api()
         if api is None:
             raise RuntimeError("development_rules_unavailable")
-        path = self.repo_root / ".aiworkhub" / "config" / "development_rules.json"
+        path = self.repo_root / _DEVELOPMENT_RULES_MANIFEST_RELPATH
         try:
             data = path.read_bytes()
         except FileNotFoundError:
@@ -2455,6 +2458,18 @@ class DashboardProvider:
         if len(data) > 2 * 1024 * 1024:
             raise RuntimeError("development_rules_manifest_too_large")
         return {"manifest": api.parse_manifest_bytes(data)}
+
+    def development_rules_manifest_absent(self) -> bool:
+        """Whether an empty rules input means "there is no manifest file".
+
+        ``get_development_rules_projection_input`` returns None for exactly
+        that and the projection layer sees only the None, which a test or
+        another provider returns for other reasons. Asked only after a None, so
+        the dashboard can say "No manifest" for a repository that has none
+        without claiming it of a provider that never said so.
+        """
+
+        return not (self.repo_root / _DEVELOPMENT_RULES_MANIFEST_RELPATH).exists()
 
     def get_skills_projection_input(self) -> Any | None:
         api = _load_skill_registry_api()
@@ -3469,13 +3484,190 @@ def _load_tool_recipes_store() -> Any | None:
     return module
 
 
+def _manifest_absent_projection(ownership: str) -> dict[str, Any]:
+    """The shell state ``no_sample``, naming WHY there is no sample.
+
+    A repository with no ``development_rules.json`` has measured nothing, and
+    "No sample / No evidence" says that without saying that the owner can fix
+    it. ``reason`` and ``manifest_path`` ride on the shell for both ownerships:
+    the summary is the first paint, and first paint is where the card has to say
+    "No manifest".
+    """
+
+    projected = _projection_shell("development_rules", "no_sample", ownership)
+    projected["reason"] = "manifest_absent"
+    projected["manifest_path"] = _DEVELOPMENT_RULES_MANIFEST_RELPATH
+    return projected
+
+
+def _development_rule_values(values: Any) -> str | None:
+    """One bounded text for a tuple of identifiers/enums, or None when empty."""
+
+    parts: list[str] = []
+    for value in tuple(values or ())[:_PROJECTION_LIST_LIMIT]:
+        text = getattr(value, "value", value)
+        if isinstance(text, str) and text:
+            parts.append(text)
+    return _projection_string(", ".join(parts), 2 * _PROJECTION_TEXT_LIMIT)
+
+
+def _development_rule_row(rule: Any, resolved_ids: Any) -> dict[str, Any] | None:
+    """Flatten one declared rule to scalars.
+
+    ``_bounded_projection_items`` keeps only str/int/bool fields, so the
+    applicability tuples are joined into text HERE rather than silently
+    dropped there. ``title`` is the rule's ``topic`` -- the manifest has no
+    separate title. ``severity`` exists only on the two payloads that declare
+    one; a rule without it is described by its ``kind`` and never given a
+    default severity it did not state.
+    """
+
+    rule_id = _projection_string(getattr(rule, "id", None), 64)
+    if rule_id is None:
+        return None
+    row: dict[str, Any] = {"id": rule_id}
+    title = _projection_string(getattr(rule, "topic", None), _PROJECTION_TEXT_LIMIT)
+    if title is not None:
+        row["title"] = title
+    kind = _projection_string(getattr(getattr(rule, "kind", None), "value", None), 40)
+    if kind is not None:
+        row["kind"] = kind
+    payload = getattr(rule, "payload", None)
+    severity = _projection_string(
+        getattr(getattr(payload, "severity", None), "value", None), 16
+    )
+    if severity is not None:
+        row["severity"] = severity
+    applicability = getattr(rule, "applicability", None)
+    for key, attr in (
+        ("languages", "languages"),
+        ("tasks", "tasks"),
+        ("risks", "risk_levels"),
+    ):
+        text = _development_rule_values(getattr(applicability, attr, ()))
+        if text is not None:
+            row[key] = text
+    for key, attr in (("allow_count", "allow"), ("forbid_count", "forbid")):
+        count = _projection_count(len(getattr(rule, attr, ()) or ()))
+        if count is not None:
+            row[key] = count
+    if resolved_ids is not None:
+        row["applicable"] = rule_id in resolved_ids
+    return row
+
+
+def _development_rule_paths(rule: Any) -> str | None:
+    """A rule's path selectors as one bounded text, or None when it has none.
+
+    Kept apart from ``_development_rule_row`` because the bounded-items pass
+    rewrites a ``/...`` run to a host-path placeholder; see
+    ``_development_rules_full_fields`` for where it is attached.
+    """
+
+    selectors = getattr(getattr(rule, "applicability", None), "paths", ()) or ()
+    parts = [
+        selector
+        for selector in tuple(selectors)[:_PROJECTION_LIST_LIMIT]
+        if isinstance(selector, str) and selector
+    ]
+    text = ", ".join(parts)[: 2 * _PROJECTION_TEXT_LIMIT]
+    return text or None
+
+
+def _development_rule_boundary(name: str, boundary: Any) -> dict[str, Any] | None:
+    if boundary is None:
+        return None
+    check: dict[str, Any] = {"id": name}
+    scan_root = _projection_string(getattr(boundary, "scan_root", None), 120)
+    if scan_root is not None:
+        check["scan_root"] = scan_root
+    for key, value in (
+        ("pattern_count", len(getattr(boundary, "patterns", ()) or ())),
+        ("current_total", getattr(boundary, "current_total", None)),
+        ("reference_total", getattr(boundary, "reference_total", None)),
+    ):
+        count = _projection_count(value)
+        if count is not None:
+            check[key] = count
+    return check
+
+
+def _development_rules_full_fields(
+    manifest: Any, resolved_ids: Any
+) -> dict[str, Any]:
+    """Per-rule rows and manifest facts: a FULL-ownership field and nothing else."""
+
+    rules = tuple(getattr(manifest, "rules", ()) or ())
+    total = len(rules)
+    raw_rows = []
+    raw_paths = []
+    for rule in rules[:_PROJECTION_LIST_LIMIT]:
+        row = _development_rule_row(rule, resolved_ids)
+        if row is not None:
+            raw_rows.append(row)
+            raw_paths.append(_development_rule_paths(rule))
+    bounded = _bounded_projection_items(raw_rows)
+    rows = bounded[0] if bounded is not None else []
+    # Path selectors are attached AFTER the bounded read: its string pass treats
+    # a "/..." run as a host path and rewrites ``src/**/*.py`` to a placeholder.
+    # A selector is a repo-relative glob the manifest parser already validated,
+    # so it is bounded here and nowhere else. Rows keep their order (every raw
+    # row has an id, so none is dropped); a count mismatch attaches nothing.
+    if len(rows) == len(raw_paths):
+        for row, paths in zip(rows, raw_paths):
+            if paths is not None:
+                row["paths"] = paths
+    fields: dict[str, Any] = {
+        "rules": rows,
+        # The total is the manifest's own count, not the length of the bounded
+        # read: a list cut at the bound must not restate the bound as the total.
+        "rules_total": total,
+        "rules_truncated": total > len(rows),
+        "manifest_path": _DEVELOPMENT_RULES_MANIFEST_RELPATH,
+    }
+    languages = [
+        text
+        for text in (
+            _projection_string(value, 40)
+            for value in tuple(getattr(manifest, "languages", ()) or ())[
+                :_PROJECTION_LIST_LIMIT
+            ]
+        )
+        if text is not None
+    ]
+    fields["languages"] = languages
+    fields["languages_total"] = len(getattr(manifest, "languages", ()) or ())
+    checks = [
+        check
+        for check in (
+            _development_rule_boundary(
+                "os_dependency_boundary",
+                getattr(manifest, "os_dependency_boundary", None),
+            ),
+            _development_rule_boundary(
+                "single_definition_boundary",
+                getattr(manifest, "single_definition_boundary", None),
+            ),
+        )
+        if check is not None
+    ]
+    fields["quality_checks"] = checks
+    return fields
+
+
 def _project_development_rules(
     payload: Any,
     *,
     ownership: str,
     input_state: str,
+    manifest_absent: bool = False,
 ) -> dict[str, Any]:
     if input_state != "present":
+        # ``manifest_absent`` is the provider's own statement that the empty
+        # input means "no manifest file", not merely "nothing to show"; a
+        # provider that does not say so keeps the plain, unexplained shell.
+        if input_state == "no_sample" and manifest_absent:
+            return _manifest_absent_projection(ownership)
         return _projection_shell("development_rules", input_state, ownership)
     api = _load_development_rules_api()
     if api is None:
@@ -3519,13 +3711,19 @@ def _project_development_rules(
             value = resolve_raw.get(key)
             if isinstance(value, str) and value:
                 resolve_kwargs[key] = value
+    resolved_ids: frozenset[str] | None = None
     try:
         resolved = api.resolve(manifest, **resolve_kwargs)
         resolved_count = _projection_count(len(getattr(resolved, "rules", ())))
         if resolved_count is not None:
             projected["resolved_rule_count"] = resolved_count
+        resolved_ids = frozenset(
+            rule.id for rule in getattr(resolved, "rules", ())
+        )
     except Exception:
-        pass
+        # A resolve that failed leaves ``applicable`` unstated on every row: an
+        # unresolved set is not "nothing applies".
+        resolved_ids = None
     if not has_violations:
         projected["violation_evidence_state"] = "no_sample"
     elif violations_raw is None or violations_raw == "unknown":
@@ -3543,6 +3741,8 @@ def _project_development_rules(
             if ownership == "full":
                 projected["violations"] = items
                 projected["violations_truncated"] = truncated
+    if ownership == "full":
+        projected.update(_development_rules_full_fields(manifest, resolved_ids))
     if ownership == "summary":
         return _cheap_projection(projected)
     return projected
@@ -4667,9 +4867,20 @@ def _coding_foundation_projections(
     recipes_state, recipes_payload = _provider_projection_input(
         provider, "get_tool_recipes_projection_input"
     )
+    rules_absent = False
+    if rules_state == "no_sample":
+        absent_probe = getattr(provider, "development_rules_manifest_absent", None)
+        if callable(absent_probe):
+            try:
+                rules_absent = absent_probe() is True
+            except Exception:  # noqa: BLE001 - an unanswered probe leaves plain no_sample
+                rules_absent = False
     return {
         "development_rules": _project_development_rules(
-            rules_payload, ownership=ownership, input_state=rules_state
+            rules_payload,
+            ownership=ownership,
+            input_state=rules_state,
+            manifest_absent=rules_absent,
         ),
         "skills": _project_skills(
             skills_payload,

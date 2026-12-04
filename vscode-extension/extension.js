@@ -13901,6 +13901,15 @@ function codingFoundationCardModel(kind, projection) {
   if (typeof state !== "string" || !state) return null;
   const label = CODING_FOUNDATION_LABELS[kind] || kind;
   if (state === "no_sample") {
+    // NF-2026-01181. A repository with no manifest has measured nothing, but
+    // "No sample / No evidence" names neither the cause nor the fix. When the
+    // projection says WHY, the card says it and gives the path to create.
+    if (kind === "development_rules" && projection.reason === "manifest_absent") {
+      const manifestPath = typeof projection.manifest_path === "string" && projection.manifest_path
+        ? codingFoundationBoundText(projection.manifest_path, 120)
+        : "No manifest";
+      return { state: state, value: "No manifest", detail: manifestPath, breakdown: manifestPath, title: label + ": no manifest" };
+    }
     return { state: state, value: "No sample", detail: "No evidence", breakdown: "No evidence", title: label + ": no sample" };
   }
   if (state === "unknown") {
@@ -15001,6 +15010,233 @@ function codingFoundationSemanticWindow(doc, host, model) {
   return root;
 }
 
+// NF-2026-01181. The Development Rules WINDOW. The card used to show "20 rules"
+// and nothing else, so an owner could not read WHICH rules, how severe, or
+// where they apply -- and a repository with no manifest read "No sample / No
+// evidence", which names no cause and no fix.
+//
+// Same constraints as the Skills window above: every manifest string is
+// untrusted repository text and goes in through textContent only, so a rule
+// title that contains a script tag reads as exactly those characters; layout
+// goes through the CSSOM with the shared style table.
+const CODING_FOUNDATION_RULES_COLUMNS = [
+  "Rule", "Title", "Kind", "Severity", "Applies to", "Applicable",
+];
+
+function codingFoundationRulesRow(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const text = function text(value, limit) {
+    return typeof value === "string" ? codingFoundationBoundText(value, limit) : "";
+  };
+  const id = text(raw.id, 64);
+  if (!id) return null;
+  const scope = [
+    ["languages", text(raw.languages, 120)],
+    ["paths", text(raw.paths, 160)],
+    ["tasks", text(raw.tasks, 120)],
+    ["risk", text(raw.risks, 80)],
+  ].filter(function present(part) { return part[1] !== ""; })
+    .map(function label(part) { return part[0] + ": " + part[1]; });
+  return {
+    id: id,
+    title: text(raw.title, 80),
+    kind: text(raw.kind, 40),
+    severity: text(raw.severity, 16),
+    appliesTo: scope.length ? scope.join(" · ") : "every language, path, task and risk",
+    applicable: typeof raw.applicable === "boolean" ? raw.applicable : null,
+  };
+}
+
+function codingFoundationRulesModel(projection) {
+  if (!projection || typeof projection !== "object" || Array.isArray(projection)) return null;
+  if (projection.schema_id != null
+    && projection.schema_id !== CODING_FOUNDATION_SCHEMAS.development_rules) return null;
+  const manifestPath = typeof projection.manifest_path === "string"
+    ? codingFoundationBoundText(projection.manifest_path, 120)
+    : "";
+  if (projection.state === "no_sample" && projection.reason === "manifest_absent") {
+    return { absent: true, manifestPath: manifestPath };
+  }
+  // A summary projection carries counts and no rows: it has nothing to list,
+  // and returning null lets the caller keep what the full snapshot brought.
+  if (projection.state !== "measured" || !Array.isArray(projection.rules)) return null;
+  const rows = [];
+  for (let i = 0; i < projection.rules.length && rows.length < 64; i += 1) {
+    const row = codingFoundationRulesRow(projection.rules[i]);
+    if (row) rows.push(row);
+  }
+  const languages = [];
+  const rawLanguages = Array.isArray(projection.languages) ? projection.languages : [];
+  for (let i = 0; i < rawLanguages.length && languages.length < 16; i += 1) {
+    if (typeof rawLanguages[i] === "string" && rawLanguages[i]) {
+      languages.push(codingFoundationBoundText(rawLanguages[i], 40));
+    }
+  }
+  const checks = [];
+  const rawChecks = Array.isArray(projection.quality_checks) ? projection.quality_checks : [];
+  for (let i = 0; i < rawChecks.length && checks.length < 8; i += 1) {
+    const check = rawChecks[i];
+    if (!check || typeof check !== "object" || Array.isArray(check)) continue;
+    if (typeof check.id !== "string" || !check.id) continue;
+    checks.push({
+      id: codingFoundationBoundText(check.id, 64),
+      scanRoot: typeof check.scan_root === "string" ? codingFoundationBoundText(check.scan_root, 120) : "",
+      patterns: codingFoundationBoundedCount(check.pattern_count),
+      current: codingFoundationBoundedCount(check.current_total),
+      reference: codingFoundationBoundedCount(check.reference_total),
+    });
+  }
+  const declared = codingFoundationBoundedCount(projection.declared_rule_count);
+  const total = codingFoundationBoundedCount(projection.rules_total);
+  const known = total == null ? declared : total;
+  return {
+    absent: false,
+    manifestPath: manifestPath,
+    version: typeof projection.version === "string" ? codingFoundationBoundText(projection.version, 16) : "",
+    digest: typeof projection.digest_prefix === "string" ? codingFoundationBoundText(projection.digest_prefix, 16) : "",
+    declared: declared,
+    applicable: codingFoundationBoundedCount(projection.resolved_rule_count),
+    total: known == null ? rows.length : known,
+    truncated: projection.rules_truncated === true || (known != null && known > rows.length),
+    rows: rows,
+    languages: languages,
+    checks: checks,
+    violationState: typeof projection.violation_evidence_state === "string"
+      ? projection.violation_evidence_state
+      : "unknown",
+    violationCount: codingFoundationBoundedCount(projection.violation_count),
+  };
+}
+
+function codingFoundationRulesWindow(doc, host, model) {
+  const styles = CODING_FOUNDATION_SKILL_STYLES;
+  const prefix = "coding-foundation-rules";
+  const root = codingFoundationEl(doc, "div", {
+    className: prefix, style: styles.window, parent: host,
+  });
+  if (model.absent) {
+    const path = model.manifestPath || "the development rules manifest";
+    codingFoundationEl(doc, "p", {
+      className: prefix + "-absent", parent: root, style: styles.sentence,
+      text: "No development rules are declared: " + path + " does not exist.",
+    });
+    codingFoundationEl(doc, "p", {
+      className: prefix + "-consequence", parent: root, style: styles.muted,
+      text: "Workers and reviewers receive no repository rules. Create " + path
+        + " to declare them.",
+    });
+    return root;
+  }
+  const declared = model.declared == null ? model.total : model.declared;
+  codingFoundationEl(doc, "p", {
+    className: prefix + "-header", parent: root, style: styles.sentence,
+    text: [
+      model.version ? "Version " + model.version : "",
+      model.digest ? "digest " + model.digest : "",
+      codingFoundationSemanticCount(declared) + " declared",
+      codingFoundationSemanticCount(model.applicable) + " applicable",
+      model.manifestPath,
+    ].filter(function present(part) { return part !== ""; }).join(" · "),
+  });
+  if (model.rows.length === 0) {
+    codingFoundationEl(doc, "p", {
+      className: prefix + "-empty", parent: root, style: styles.empty,
+      text: "The manifest declares no rules.",
+    });
+  } else {
+    const scroll = codingFoundationEl(doc, "div", {
+      className: prefix + "-scroll", style: styles.scroll, parent: root,
+    });
+    const table = codingFoundationEl(doc, "table", {
+      className: prefix + "-table", style: styles.table, parent: scroll,
+    });
+    if (model.truncated) {
+      codingFoundationEl(doc, "caption", {
+        parent: table, style: styles.caption,
+        text: "Showing the first " + model.rows.length + " of " + model.total + " rules.",
+      });
+    }
+    const headRow = codingFoundationEl(doc, "tr", {
+      parent: codingFoundationEl(doc, "thead", { parent: table }),
+    });
+    for (let i = 0; i < CODING_FOUNDATION_RULES_COLUMNS.length; i += 1) {
+      codingFoundationEl(doc, "th", {
+        parent: headRow, style: styles.th, attrs: { scope: "col" },
+        text: CODING_FOUNDATION_RULES_COLUMNS[i],
+      });
+    }
+    const body = codingFoundationEl(doc, "tbody", { parent: table });
+    for (let i = 0; i < model.rows.length; i += 1) {
+      const row = model.rows[i];
+      const tr = codingFoundationEl(doc, "tr", {
+        className: prefix + "-row", parent: body,
+      });
+      codingFoundationEl(doc, "th", {
+        parent: tr, style: styles.rowHeader, attrs: { scope: "row" }, text: row.id,
+      });
+      const cells = [
+        row.title || "—",
+        row.kind || "—",
+        row.severity || "not declared",
+        row.appliesTo,
+        row.applicable == null ? "unknown" : (row.applicable ? "yes" : "no"),
+      ];
+      for (let c = 0; c < cells.length; c += 1) {
+        codingFoundationEl(doc, "td", { parent: tr, style: styles.td, text: cells[c] });
+      }
+    }
+  }
+  codingFoundationEl(doc, "p", {
+    className: prefix + "-languages", parent: root, style: styles.sentence,
+    text: "Languages: " + (model.languages.length ? model.languages.join(", ") : "none declared"),
+  });
+  if (model.checks.length === 0) {
+    codingFoundationEl(doc, "p", {
+      className: prefix + "-checks", parent: root, style: styles.muted,
+      text: "Quality checks: none declared.",
+    });
+  } else {
+    codingFoundationEl(doc, "p", {
+      className: prefix + "-checks-title", parent: root, style: styles.muted,
+      text: "Quality checks",
+    });
+    const list = codingFoundationEl(doc, "ul", {
+      className: prefix + "-checks", parent: root, style: styles.list,
+    });
+    for (let i = 0; i < model.checks.length; i += 1) {
+      const check = model.checks[i];
+      codingFoundationEl(doc, "li", {
+        parent: list,
+        text: [
+          check.id,
+          check.scanRoot ? "scans " + check.scanRoot : "",
+          check.patterns == null ? "" : check.patterns + " patterns",
+          check.current == null ? "" : check.current + " found now",
+          check.reference == null ? "" : check.reference + " at reference",
+        ].filter(function present(part) { return part !== ""; }).join(" · "),
+      });
+    }
+  }
+  // no_sample means no violation run was recorded. It is NOT zero violations,
+  // and the sentence says so rather than leaving the reader to infer it.
+  let evidence = "Violation evidence: unknown.";
+  if (model.violationState === "no_sample") {
+    evidence = "Violation evidence: not measured. No violation run has been recorded yet.";
+  } else if (model.violationState === "measured") {
+    evidence = model.violationCount == null
+      ? "Violation evidence: measured, count unknown."
+      : "Violation evidence: " + model.violationCount + " violation"
+        + (model.violationCount === 1 ? "" : "s") + " recorded.";
+  } else if (model.violationState === "invalid") {
+    evidence = "Violation evidence: invalid.";
+  }
+  codingFoundationEl(doc, "p", {
+    className: prefix + "-violations", parent: root, style: styles.sentence,
+    text: evidence,
+  });
+  return root;
+}
+
 // NF-2026-00675. A field the summary snapshot deliberately did not send must
 // not read as a field the server could not produce. `snapshot_mode: "summary"`
 // keeps a bounded set and names the rest in `omitted_fields`; the webview then
@@ -15075,6 +15311,7 @@ function bindCodingFoundationDashboard(doc) {
   let skillWindow = null;
   let recipeWindow = null;
   let semanticWindow = null;
+  let rulesWindow = null;
   const fillFoundationDialog = function fillFoundationDialog(kind) {
     selectedKind = kind;
     const label = CODING_FOUNDATION_LABELS[kind] || kind;
@@ -15100,9 +15337,14 @@ function bindCodingFoundationDashboard(doc) {
     // zero.
     const isRecipes = kind === "tool_recipes";
     const isSemantic = kind === "semantic_edit_coverage";
+    // NF-2026-01181. Development Rules joins them: the rows, or the statement
+    // that no manifest exists, rather than the one-line count.
+    const isRules = kind === "development_rules";
     const record = kind === "skills"
       ? skillWindow
-      : (isRecipes ? recipeWindow : (isSemantic ? semanticWindow : null));
+      : (isRecipes
+        ? recipeWindow
+        : (isSemantic ? semanticWindow : (isRules ? rulesWindow : null)));
     if (record && typeof root.createElement === "function") {
       // Built DETACHED and attached last: a renderer that throws part-way then
       // leaves the aggregate line standing instead of an empty dialog, and
@@ -15111,7 +15353,9 @@ function bindCodingFoundationDashboard(doc) {
         ? codingFoundationRecipesWindow(root, null, record)
         : (isSemantic
           ? codingFoundationSemanticWindow(root, null, record)
-          : codingFoundationSkillsWindow(root, null, record));
+          : (isRules
+            ? codingFoundationRulesWindow(root, null, record)
+            : codingFoundationSkillsWindow(root, null, record)));
       // Assigning textContent is what removes a previously rendered window, so
       // every refill starts from an empty body rather than stacking a second.
       dialogBody.textContent = "";
@@ -15126,7 +15370,6 @@ function bindCodingFoundationDashboard(doc) {
   };
   for (let i = 0; i < CODING_FOUNDATION_CARD_KEYS.length; i += 1) {
     const kind = CODING_FOUNDATION_CARD_KEYS[i];
-    if (kind === "development_rules") continue;
     const card = elements[kind] && elements[kind].card;
     if (!card || typeof card.addEventListener !== "function") continue;
     card.addEventListener("click", function onFoundationCardClick() {
@@ -15155,6 +15398,17 @@ function bindCodingFoundationDashboard(doc) {
     // dialog never shows numbers the card no longer vouches for.
     if (snap.semantic_edit_coverage !== undefined) {
       semanticWindow = codingFoundationSemanticModel(snap.semantic_edit_coverage);
+    }
+    // NF-2026-01181. A summary refresh carries the rules COUNTS but no rows, so
+    // it yields no model and must not blank the rows the full snapshot brought.
+    // Two things do clear it: a projection that is no longer measured, and a
+    // measured one arriving while the window still says "no manifest".
+    const rulesProjection = snap.development_rules;
+    const rulesModel = codingFoundationRulesModel(rulesProjection);
+    if (rulesModel) {
+      rulesWindow = rulesModel;
+    } else if (rulesProjection && typeof rulesProjection === "object" && !Array.isArray(rulesProjection)) {
+      if (rulesProjection.state !== "measured" || (rulesWindow && rulesWindow.absent)) rulesWindow = null;
     }
     if (dialog && dialog.open && selectedKind) fillFoundationDialog(selectedKind);
   };
@@ -15271,11 +15525,13 @@ function codingFoundationHeaderMarkup() {
   // thing nobody has looked at. The owner read exactly that and asked why the
   // rule count had gone, while the full snapshot held 20 rules the whole time.
   return [
-    '<div class="header-insight-card" id="header-development-rules" data-state="pending" title="Development Rules snapshot projection">',
+    // NF-2026-01181. A button like the other three: the rules, not just their
+    // count, are one click away. data-state stays directly after the id.
+    '<button class="header-insight-card" id="header-development-rules" data-state="pending" type="button" data-foundation-kind="development_rules" aria-haspopup="dialog" aria-controls="coding-foundation-dialog" title="Development Rules snapshot projection">',
     '<span class="header-storage-label">Development Rules</span>',
     '<strong id="header-development-rules-value">Loading</strong>',
     '<span class="header-insight-detail" id="header-development-rules-detail">Awaiting the full snapshot</span>',
-    "</div>",
+    "</button>",
     '<button class="header-insight-card" id="header-skills" type="button" data-state="pending" data-foundation-kind="skills" aria-haspopup="dialog" aria-controls="coding-foundation-dialog" title="Skills snapshot projection">',
     '<span class="header-storage-label">Skills</span>',
     '<strong id="header-skills-value">Loading</strong>',
@@ -15356,6 +15612,13 @@ function codingFoundationDashboardSource() {
     codingFoundationSemanticStat.toString(),
     codingFoundationSemanticRuntimeRow.toString(),
     codingFoundationSemanticWindow.toString(),
+    // NF-2026-01181. The Development Rules window ships through this same list.
+    // A helper left out here is a ReferenceError the direct unit calls cannot
+    // see, which is why the rules test executes this exact string.
+    "const CODING_FOUNDATION_RULES_COLUMNS = " + JSON.stringify(CODING_FOUNDATION_RULES_COLUMNS) + ";",
+    codingFoundationRulesModel.toString(),
+    codingFoundationRulesRow.toString(),
+    codingFoundationRulesWindow.toString(),
     renderCodingFoundationCards.toString(),
     bindCodingFoundationDashboard.toString(),
     "bindCodingFoundationDashboard();",
@@ -16765,6 +17028,8 @@ module.exports = {
     codingFoundationRecipeSentence,
     codingFoundationRecipeKpis,
     codingFoundationRecipesWindow,
+    codingFoundationRulesModel,
+    codingFoundationRulesWindow,
     renderCodingFoundationCards,
     bindCodingFoundationDashboard,
     headerInsightsStateStore,

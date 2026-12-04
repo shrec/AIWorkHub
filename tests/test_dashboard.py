@@ -1775,6 +1775,103 @@ def test_dashboard_provider_projects_repository_development_rules(tmp_path) -> N
     assert rules["violation_evidence_state"] == "no_sample"
 
 
+def test_development_rules_full_projection_carries_bounded_rule_rows() -> None:
+    provider = _FoundationProvider(
+        development_rules={
+            "manifest": _rules_manifest_mapping(),
+            "resolve": {"language": "python"},
+        }
+    )
+    rules = dashboard._coding_foundation_projections(provider, ownership="full")[
+        "development_rules"
+    ]
+    assert rules["state"] == "measured"
+    assert rules["rules_total"] == 2
+    assert rules["rules_truncated"] is False
+    assert rules["manifest_path"] == ".aiworkhub/config/development_rules.json"
+    assert rules["languages"] == ["python"]
+    rows = {row["id"]: row for row in rules["rules"]}
+    assert set(rows) == {"forbidden_pattern_rule", "coding_convention_rule"}
+    forbidden = rows["forbidden_pattern_rule"]
+    assert forbidden["severity"] == "error"
+    assert forbidden["kind"] == "forbidden_pattern"
+    assert forbidden["title"]
+    assert forbidden["applicable"] is True
+    convention = rows["coding_convention_rule"]
+    assert convention["severity"] == "warning"
+    assert convention["paths"] == "src/**/*.py"
+    assert convention["applicable"] is False
+    # Violation evidence was never supplied: it is not measured, and the
+    # projection must not say 0 violations in its place.
+    assert rules["violation_evidence_state"] == "no_sample"
+    assert "violation_count" not in rules
+    assert rules["quality_checks"] == []
+
+
+def test_development_rules_summary_projection_carries_no_rule_rows() -> None:
+    provider = _FoundationProvider(
+        development_rules={"manifest": _rules_manifest_mapping()}
+    )
+    rules = dashboard._coding_foundation_projections(provider, ownership="summary")[
+        "development_rules"
+    ]
+    assert rules["state"] == "measured"
+    assert rules["declared_rule_count"] == 2
+    for key in (
+        "rules",
+        "rules_total",
+        "rules_truncated",
+        "languages",
+        "quality_checks",
+        "manifest_path",
+    ):
+        assert key not in rules
+
+
+def test_development_rules_rows_are_bounded_with_exact_total() -> None:
+    manifest = _rules_manifest_mapping()
+    manifest["rules"] = [
+        {
+            "id": f"rule_{chr(ord('a') + index)}",
+            "kind": "forbidden_pattern",
+            "applicability": {},
+            "forbid": [f"pattern_{chr(ord('a') + index)}"],
+            "payload": {"severity": "error", "rationale_id": "security_risk"},
+        }
+        for index in range(dashboard._PROJECTION_LIST_LIMIT + 3)
+    ]
+    rules = dashboard._coding_foundation_projections(
+        _FoundationProvider(development_rules={"manifest": manifest}),
+        ownership="full",
+    )["development_rules"]
+    assert rules["rules_total"] == dashboard._PROJECTION_LIST_LIMIT + 3
+    assert rules["declared_rule_count"] == dashboard._PROJECTION_LIST_LIMIT + 3
+    assert len(rules["rules"]) == dashboard._PROJECTION_LIST_LIMIT
+    assert rules["rules_truncated"] is True
+
+
+def test_development_rules_absent_manifest_is_no_sample_with_reason(tmp_path) -> None:
+    provider = dashboard.DashboardProvider(repo_root=tmp_path)
+    for ownership in ("full", "summary"):
+        rules = dashboard._coding_foundation_projections(
+            provider, ownership=ownership
+        )["development_rules"]
+        assert rules["state"] == "no_sample"
+        assert rules["reason"] == "manifest_absent"
+        assert rules["manifest_path"] == ".aiworkhub/config/development_rules.json"
+        assert "declared_rule_count" not in rules
+        assert "rules" not in rules
+
+
+def test_development_rules_plain_none_input_stays_unexplained_no_sample() -> None:
+    rules = dashboard._coding_foundation_projections(
+        _FoundationProvider(development_rules=None), ownership="full"
+    )["development_rules"]
+    assert rules["state"] == "no_sample"
+    assert "reason" not in rules
+    assert "manifest_path" not in rules
+
+
 def test_coding_foundation_positive_measured_projections() -> None:
     provider = _FoundationProvider(
         development_rules={
