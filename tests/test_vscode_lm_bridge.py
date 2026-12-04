@@ -1299,7 +1299,11 @@ def test_worker_rejects_whole_mixed_scope_response_before_writing(tmp_path: Path
     assert not (workspace / "out" / "good.txt").exists()
 
 
-def test_worker_surfaces_bounded_bridge_diagnostics_on_provider_failure(tmp_path: Path) -> None:
+def test_worker_surfaces_bounded_bridge_diagnostics_on_provider_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(vscode_lm_bridge.BRIDGE_ROOT_ENV, str(tmp_path / "bridge"))
     repo = _repo(tmp_path)
     request_id = "e" * 32
     workspace = tmp_path / request_id / "worktree"
@@ -2585,16 +2589,33 @@ def test_normalize_required_outputs_accepts_glob_covered_output() -> None:
     ) == ["docs/guide/a.md", "src/app.py", "tests/test_x.py"]
 
 
+def test_normalize_required_outputs_accepts_glob_equal_to_allowed_glob() -> None:
+    assert vscode_lm_bridge._normalize_required_outputs(
+        ["tests/test_*.py", "apps/dashboard/**"],
+        ["src/app.py", "tests/test_*.py", "apps/dashboard/**"],
+    ) == ["apps/dashboard/**", "tests/test_*.py"]
+
+
+def test_normalize_required_outputs_refuses_unsafe_glob_even_if_allowed() -> None:
+    for unsafe in ("../x/**", "/abs/**", "C:/abs/*.py", "tests/../x/*.py"):
+        with pytest.raises(
+            vscode_lm_bridge.BridgeError,
+            match="bridge_required_outputs_invalid",
+        ):
+            vscode_lm_bridge._normalize_required_outputs([unsafe], [unsafe])
+
+
 @pytest.mark.parametrize(
     "required_outputs",
     [
         ["tests/helper.py"],
         ["tests/sub/test_x.py"],
         ["src/other.py"],
-        ["tests/test_*.py"],
+        ["tests/*.py"],
         ["tests/../secret.py"],
+        ["/abs/tests/test_*.py"],
     ],
-    ids=["no-glob-match", "glob-single-segment", "no-exact-no-glob", "glob-literal", "traversal"],
+    ids=["no-glob-match", "glob-single-segment", "no-exact-no-glob", "glob-broader-than-allowed", "traversal", "glob-absolute"],
 )
 def test_normalize_required_outputs_refuses_uncovered_with_glob_allowed(
     required_outputs: list[str],

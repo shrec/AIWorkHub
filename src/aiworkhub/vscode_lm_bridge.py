@@ -731,11 +731,11 @@ def derived_candidate_blocker(
     return ""
 
 
-def _normalize_required_output_path(value: object) -> str:
+def _normalize_required_output_path(value: object, *, allow_glob: bool = False) -> str:
     if not isinstance(value, str):
         raise BridgeError("bridge_required_outputs_invalid")
     raw = value.replace("\\", "/").strip()
-    if not raw or any(marker in raw for marker in ("*", "?", "[")):
+    if not raw or (not allow_glob and any(marker in raw for marker in ("*", "?", "["))):
         raise BridgeError("bridge_required_outputs_invalid")
     if raw.startswith("/") or raw.startswith("//") or (len(raw) >= 2 and raw[1] == ":"):
         raise BridgeError("bridge_required_outputs_invalid")
@@ -783,11 +783,21 @@ def _normalize_required_outputs(
                 continue
         return False
 
+    allowed_glob_forms: set[str] = set()
+    for pattern in allowed_globs:
+        try:
+            allowed_glob_forms.add(_normalize_required_output_path(pattern, allow_glob=True))
+        except BridgeError:
+            continue
     seen: set[str] = set()
     normalized: list[str] = []
     for item in required_outputs:
-        path = _normalize_required_output_path(item)
-        if path in seen or not (path in allowed_exact or covered_by_glob(path)):
+        path = _normalize_required_output_path(item, allow_glob=True)
+        if any(marker in path for marker in ("*", "?", "[")):
+            covered = path in allowed_glob_forms
+        else:
+            covered = path in allowed_exact or covered_by_glob(path)
+        if path in seen or not covered:
             raise BridgeError("bridge_required_outputs_invalid")
         seen.add(path)
         normalized.append(path)
