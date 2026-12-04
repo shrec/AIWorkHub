@@ -507,7 +507,7 @@ def test_from_template_validation_override_is_authenticated_and_idempotent(
             },
             (
                 "validation_roles_length_mismatch:expected=2:supplied=1:"
-                "required=reproduction,regression"
+                "required=reproduction,regression:hint=one_command_may_declare=reproduction+regression"
             ),
         ),
         (

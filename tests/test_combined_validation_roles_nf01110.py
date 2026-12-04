@@ -178,7 +178,10 @@ def test_preflight_winnability_single_roles_unchanged():
         {"work_kind": "bugfix", "validation_roles": ["reproduction"]}, [COMMAND]
     )
     assert contract["missing"] == ["regression"]
-    assert contract["error"] == "behavioral_validation_roles_missing:regression"
+    assert contract["error"] == (
+        "behavioral_validation_roles_missing:regression"
+        ":hint=one_command_may_declare=reproduction+regression"
+    )
 
 
 def test_needfix_preview_requirement_accepts_combined_role():

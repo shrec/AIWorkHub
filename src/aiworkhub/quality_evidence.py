@@ -182,6 +182,19 @@ def validation_role_parts(role: Any) -> tuple[str, ...]:
     return parts
 
 
+def _combined_role_hint(required: tuple[str, ...]) -> str:
+    """The refusal suffix naming the one combined role a command may declare.
+
+    Only a contract that requires more than one role gets a hint; the combined
+    form ``reproduction+regression`` is the spelling ``validation_role_parts``
+    already accepts, so the hint names exactly what would satisfy the contract.
+    """
+
+    if len(required) <= 1:
+        return ""
+    return ":hint=one_command_may_declare=" + VALIDATION_ROLE_SEPARATOR.join(required)
+
+
 _PERFORMANCE_METRIC_PREFIX = "AIWORKHUB_METRIC:"
 
 RISK_LOW = "low"
@@ -250,6 +263,7 @@ def normalize_behavioral_contract(
                 "validation_roles_length_mismatch:"
                 f"expected={len(commands)}:supplied={len(raw_roles)}:"
                 f"required={','.join(required) or 'none'}"
+                + _combined_role_hint(required)
             )
         roles = [
             VALIDATION_ROLE_SEPARATOR.join(validation_role_parts(value))
@@ -259,7 +273,11 @@ def normalize_behavioral_contract(
     covered = {part for role in roles for part in validation_role_parts(role)}
     missing = [role for role in required if role not in covered]
     if missing:
-        raise ValueError("behavioral_validation_roles_missing:" + ",".join(missing))
+        raise ValueError(
+            "behavioral_validation_roles_missing:"
+            + ",".join(missing)
+            + _combined_role_hint(required)
+        )
     return kind, roles
 
 

@@ -4541,7 +4541,7 @@ def aiworkhub_task_create(
         "Accepted validation_roles: " + ", ".join(quality_evidence.VALIDATION_ROLES)
         + ". Supply one role per validation command. Required: bugfix=reproduction+regression; "
         "refactor=parity; performance=baseline+delta; security=negative_fixture; "
-        "data_ml=schema+distribution. Case and surrounding space are normalized by core. "
+        "data_ml=schema+distribution. One command may declare a combined role joined by '+', e.g. a bugfix with one test uses validation_roles=['reproduction+regression']. Case and surrounding space are normalized by core. "
         "suite_vs_base: a pytest command that passes when every failing test also fails on the candidate's base.",
         [["reproduction", "regression"], ["generic"]],
     )] = None,
@@ -4670,6 +4670,8 @@ def aiworkhub_task_create(
     failing test also fails on the candidate's base.
     Required roles: bugfix=reproduction+regression; refactor=parity;
     performance=baseline+delta; security=negative_fixture; data_ml=schema+distribution.
+    One command may declare a combined role joined by '+', e.g. a bugfix with one
+    test uses validation_roles=["reproduction+regression"].
     validation: shell-free executable commands; no environment assignments,
     pipes, redirects or chaining. Set environment outside validation argv.
     custom_template_escape: audited_custom_unclassified, explicitly audited
@@ -4729,6 +4731,8 @@ def aiworkhub_task_create(
     entry per validation command: bugfix=reproduction+regression,
     refactor=parity, performance=baseline+delta, security=negative_fixture,
     and data_ml=schema+distribution. Missing roles are rejected before launch.
+    One command may declare a combined role joined by '+', e.g. a bugfix with one
+    test uses validation_roles=["reproduction+regression"].
     suite_vs_base: a pytest command that passes when every failing test also
     fails on the candidate's base.
     ``risk_tier`` is optional explicit routing/economic evidence. It is never
