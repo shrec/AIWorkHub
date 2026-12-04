@@ -907,9 +907,11 @@ def _resolve_kilo_extension_executable(adapter_id: str) -> ExecutableResolution:
     binary_name = platform_io.executable_name("kilo")
     candidates: list[Path] = []
     for root in _default_kilo_extension_roots():
-        if root.is_symlink() or not root.is_dir():
-            continue
+        # A root the process may not stat (an AppContainer sandbox denies the
+        # user profile) is an absent root, never a provider-preflight crash.
         try:
+            if root.is_symlink() or not root.is_dir():
+                continue
             extension_dirs = sorted(
                 root.glob(_KILO_EXTENSION_DIR_GLOB), key=lambda path: path.name
             )[:128]

@@ -946,6 +946,28 @@ def test_grok_kilo_extension_symlink_is_rejected(monkeypatch, tmp_path, make_sym
     assert plan.validation_reason == "executable not found: kilo"
 
 
+def test_grok_kilo_unstattable_extension_root_is_absent(monkeypatch, tmp_path):
+    """A sandbox that denies stat on the extension root (WinError 5 inside an
+    AppContainer) reports kilo as not found instead of raising."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    class _DeniedRoot(type(tmp_path)):
+        def is_symlink(self):
+            raise PermissionError(5, "Access is denied", str(self))
+
+    monkeypatch.setattr(runtime_adapters.shutil, "which", lambda _: None)
+    monkeypatch.setattr(
+        runtime_adapters,
+        "_default_kilo_extension_roots",
+        lambda: (_DeniedRoot(tmp_path / "extensions"),),
+    )
+
+    plan = runtime_adapters.build_runtime_command("grok_kilo_cli", "Prompt", repo)
+    assert plan.launchable is False
+    assert plan.validation_reason == "executable not found: kilo"
+
+
 def test_worker_temp_env_vars_is_the_frozen_temp_key_declaration() -> None:
     """NF430: the single declaration of which env keys carry a worker's TMPDIR.
 
