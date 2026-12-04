@@ -3903,7 +3903,15 @@ def _run_command_array(
             }
         )
     try:
-        env = dict(_process_environ)
+        # The check runs against the candidate tree (cwd). An inherited
+        # AIWORKHUB_REPO_ROOT / AIWORKHUB_REPO binds core.repo_root to the
+        # canonical repo and trips repo_root_env_mismatch for any candidate test
+        # that binds its own repo, so drop both (key match is case-insensitive).
+        env = {
+            key: value
+            for key, value in _process_environ.items()
+            if key.upper() not in {"AIWORKHUB_REPO_ROOT", "AIWORKHUB_REPO"}
+        }
         candidate_src = cwd / "src"
         if candidate_src.is_dir():
             inherited = env.get("PYTHONPATH", "")
