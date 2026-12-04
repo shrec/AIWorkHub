@@ -332,6 +332,68 @@ def failing_tests_outside_allowed_writes(
     )
 
 
+BASE_COMPARISON_VERDICTS = (
+    "base_green",
+    "base_unavailable",
+    "base_not_a_test_verdict",
+    "rerun_not_a_parseable_test_verdict",
+)
+BASE_COMPARISON_DETAIL_CHARS = 300
+
+
+def _base_comparison(
+    evidence: Mapping[str, Any], error: str, out_of_scope: list[str]
+) -> list[dict[str, Any]]:
+    """What the base check said about each out-of-scope source (NF-2026-01199).
+
+    Read-only: it reports the ``base_red_refused`` verdict that a finalization
+    neighbour refusal already carries and never reruns the base. A missing or
+    unparseable detail is ``unknown``; this never raises and never changes the
+    refuse/continue decision.
+    """
+    from .accept_neighbour_tests import (
+        FINALIZATION_FAILURE_PREFIX,
+        NEIGHBOUR_FAILURE_PREFIX,
+        _refusal_detail,
+    )
+
+    details: list[dict[str, Any]] = []
+    text = str(error or "")
+    _, found, tail = text.partition(FINALIZATION_FAILURE_PREFIX)
+    if found:
+        details.append(_refusal_detail(NEIGHBOUR_FAILURE_PREFIX + tail))
+    gate = evidence.get("quality_gate")
+    snapshot = gate.get("full_validation_snapshot") if isinstance(gate, Mapping) else None
+    record = snapshot.get("neighbour_tests") if isinstance(snapshot, Mapping) else None
+    record_error = record.get("error") if isinstance(record, Mapping) else None
+    if isinstance(record_error, str) and record_error.startswith(NEIGHBOUR_FAILURE_PREFIX):
+        details.append(_refusal_detail(record_error))
+
+    # Packet failing rows do not say which row was a neighbour, so the
+    # neighbour-sourced files are the packet-independent set; any other
+    # out-of-scope file came from a declared validation row.
+    neighbour_files = _failing_test_files({}, evidence, error)
+    comparison: list[dict[str, Any]] = []
+    if details and any(path in neighbour_files for path in out_of_scope):
+        refused = next(
+            (
+                detail["base_red_refused"]
+                for detail in details
+                if isinstance(detail.get("base_red_refused"), str) and detail["base_red_refused"]
+            ),
+            "",
+        )
+        head = refused.partition(":")[0]
+        comparison.append({
+            "source": "finalization_neighbour",
+            "verdict": head if head in BASE_COMPARISON_VERDICTS else "unknown",
+            "detail": refused[:BASE_COMPARISON_DETAIL_CHARS],
+        })
+    if any(path not in neighbour_files for path in out_of_scope):
+        comparison.append({"source": "declared_validation", "verdict": "not_compared"})
+    return comparison
+
+
 def _decide(
     repo: Path, metadata: Mapping[str, Any], terminal_state: str, error: str,
     evidence: Mapping[str, Any], reject_events: list[dict[str, Any]],
@@ -368,6 +430,7 @@ def _decide(
         return {
             **_manager_record(OUT_OF_SCOPE_CAUSE, prior, signature),
             "proposed_allowed_writes_amendment": out_of_scope,
+            "base_comparison": _base_comparison(evidence, error, out_of_scope),
         }
     predecessor = card.get("rework_predecessor")
     if isinstance(predecessor, dict):
