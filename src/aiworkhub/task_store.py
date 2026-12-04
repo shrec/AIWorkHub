@@ -2446,6 +2446,17 @@ def callback_bridge_health(root: str | Path) -> dict[str, Any]:
             "SELECT member_count, updated_at, last_error FROM callback_batches "
             "WHERE state='dead_letter' ORDER BY updated_at DESC LIMIT 1"
         ).fetchone()
+        # RM-2026-00040: same predicate the claim-path reclaim uses, evaluated
+        # read-only on this connection (no write, no new connection).
+        from . import callback_store
+
+        stranded_inflight_count = len(
+            callback_store.stranded_inflight_batches(
+                conn,
+                now=callback_store.utc_now(),
+                grace_seconds=callback_store.STRANDED_INFLIGHT_GRACE_SECONDS,
+            )
+        )
     finally:
         conn.close()
     backlog_count = counts["pending"] + counts["inflight"]
@@ -2494,6 +2505,7 @@ def callback_bridge_health(root: str | Path) -> dict[str, Any]:
             "last_dead_letter_batch_member_count": int(last_dead_batch["member_count"] if last_dead_batch else 0),
             "last_dead_letter_batch_at": str(last_dead_batch["updated_at"] if last_dead_batch else ""),
             "last_dead_letter_batch_error": str(last_dead_batch["last_error"] if last_dead_batch else "")[:500],
+            "stranded_inflight_count": stranded_inflight_count,
         },
         "bound_task_count": bound_task_count,
         "unbound_task_count": max(0, total_tasks - bound_task_count),

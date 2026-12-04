@@ -1146,11 +1146,81 @@ def _expired_batch_ids(conn: sqlite3.Connection, now_iso: str) -> list[str]:
     ]
 
 
+# RM-2026-00040: an inflight batch whose lease_expires_at is empty or not a
+# parseable timestamp is invisible to ``_expired_batch_ids`` (it needs a
+# comparable lease), so its members would stay inflight forever and the manager
+# would never be woken.  A claim is stamped with a lease in the same write that
+# makes it inflight, so a lease-less inflight batch is only ever a torn/legacy
+# write; it is reclaimed once its last update is older than this grace so a
+# batch that is merely mid-claim is never reverted.
+STRANDED_INFLIGHT_GRACE_SECONDS = 1800
+
+
+def stranded_inflight_batches(
+    conn: sqlite3.Connection,
+    *,
+    now: datetime | str,
+    grace_seconds: float,
+) -> list[dict[str, Any]]:
+    """Read-only: inflight batches that can no longer be reclaimed by lease expiry.
+
+    ``reason`` is ``lease_empty``, ``lease_unparseable`` or
+    ``lease_expired_past_grace`` (a parseable lease older than ``now`` minus
+    ``grace_seconds``).  ``age_seconds`` is measured from ``updated_at`` (else
+    ``created_at``); an unreadable age is reported as 0 so it is never
+    reclaimed on a guess.  Never writes."""
+    now_dt = now if isinstance(now, datetime) else _parse_instant(now)
+    if now_dt is None:
+        raise ValueError("stranded_inflight_batches requires a parseable now")
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    stranded: list[dict[str, Any]] = []
+    for row in conn.execute(
+        "SELECT batch_id, provider, member_count, created_at, updated_at, lease_expires_at "
+        "FROM callback_batches WHERE state='inflight' ORDER BY created_at, batch_id"
+    ).fetchall():
+        lease = str(row["lease_expires_at"] or "").strip()
+        if not lease:
+            reason = "lease_empty"
+        else:
+            lease_at = _parse_instant(lease)
+            if lease_at is None:
+                reason = "lease_unparseable"
+            elif (now_dt - lease_at).total_seconds() > float(grace_seconds):
+                reason = "lease_expired_past_grace"
+            else:
+                continue
+        updated_at = str(row["updated_at"] or "") or str(row["created_at"] or "")
+        stamped = _parse_instant(updated_at)
+        age = max(0.0, (now_dt - stamped).total_seconds()) if stamped is not None else 0.0
+        stranded.append({
+            "batch_id": str(row["batch_id"]),
+            "provider": str(row["provider"] or ""),
+            "member_count": int(row["member_count"] or 0),
+            "updated_at": updated_at,
+            "age_seconds": age,
+            "reason": reason,
+        })
+    return stranded
+
+
 def _reclaim_expired_batches(conn: sqlite3.Connection, now_iso: str) -> None:
     """Revert any inflight batch (and its still-inflight member rows) whose
     lease expired back to pending -- a crashed bridge's claim is recoverable
-    with the SAME durable batch identity/membership."""
-    for batch_id in _expired_batch_ids(conn, now_iso):
+    with the SAME durable batch identity/membership.  Lease-less (empty or
+    unparseable) inflight batches idle past ``STRANDED_INFLIGHT_GRACE_SECONDS``
+    are reclaimed the same way (RM-2026-00040)."""
+    batch_ids = _expired_batch_ids(conn, now_iso)
+    for stranded in stranded_inflight_batches(
+        conn, now=now_iso, grace_seconds=STRANDED_INFLIGHT_GRACE_SECONDS,
+    ):
+        if (
+            stranded["reason"] in ("lease_empty", "lease_unparseable")
+            and stranded["age_seconds"] > STRANDED_INFLIGHT_GRACE_SECONDS
+            and stranded["batch_id"] not in batch_ids
+        ):
+            batch_ids.append(stranded["batch_id"])
+    for batch_id in batch_ids:
         conn.execute(
             "UPDATE callback_batches SET state='pending', lease_id='', lease_expires_at='', "
             "not_before_at='' WHERE batch_id=?",
