@@ -252,7 +252,9 @@ def test_promotion_marker_ignores_a_foreign_root(
 
     # The foreign override is ignored: the marker lands under repo's own root.
     marker = worker_workspace._promotion_begin(workspace)
-    assert marker == _runtime_worktrees(repo) / ".promotion_inflight" / SUCCESSOR
+    # The root is what this test pins; the name is "<request_id>.<pid>" (RM38).
+    assert marker.parent == _runtime_worktrees(repo) / ".promotion_inflight"
+    assert marker.name.split(".")[0] == SUCCESSOR
     assert not _runtime_worktrees(foreign).exists()
 
 
