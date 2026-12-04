@@ -676,13 +676,22 @@ def _for_other_request() -> dict:
     return {**card, "status": "review"}
 
 
+def _for_other_task() -> dict:
+    card = _target_card()
+    card["terminal_review"]["evidence"]["request_identity"]["task_id"] = "OTHER"
+    return {**card, "status": "review", "substatus": "review_ready"}
+
+
+# NF-2026-01204: a card lacking ONLY the sealed packet digest
+# (attempt_artifact_manifest) now binds, so its former ``no_manifest`` refusal
+# case is replaced by a task-identity mismatch, which a disposition does need.
 @pytest.mark.parametrize(
     ("card", "unresolved", "substatus", "terminal_request_id"),
     [
         (_without_terminal_review(), ["terminal_evidence"], "review_ready", ""),
         (
-            _without_evidence_key("attempt_artifact_manifest"),
-            ["packet_sha256"],
+            _for_other_task(),
+            ["target_task_id"],
             "review_ready",
             "target-request",
         ),
@@ -694,7 +703,7 @@ def _for_other_request() -> dict:
         ),
         (_for_other_request(), ["request_mismatch"], "", "other-request"),
     ],
-    ids=["no_terminal_review", "no_manifest", "no_changed_path_hashes", "other_request"],
+    ids=["no_terminal_review", "other_task", "no_changed_path_hashes", "other_request"],
 )
 def test_candidate_unavailable_refusal_names_cause(
     monkeypatch, tmp_path: Path, card, unresolved, substatus, terminal_request_id

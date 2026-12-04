@@ -6892,12 +6892,24 @@ def dispose_review_finding(
         ),
         None,
     )
-    target_identity = review_orchestrator.target_identity_from_card(card)
+    # NF-2026-01204: a disposition binds only the request identity and the
+    # candidate digest. The sealed packet digest is not required, so a
+    # validation_failed candidate (which never seals a packet) still binds.
+    identity_values = review_orchestrator._target_identity_values(card)
+    target_values = identity_values or {}
+    target_task_id = str(target_values.get("target_task_id") or "")
+    target_request_id = str(target_values.get("target_request_id") or "")
+    target_candidate = str(target_values.get("candidate_sha256") or "")
     # Terminal evidence that resolves for another request belongs to that
     # request: nothing may be recorded against it (NF-2026-01180).
-    request_mismatch = bool(target_identity) and target_identity.get(
-        "target_request_id"
-    ) != str(request_id)
+    request_mismatch = bool(target_request_id) and target_request_id != str(request_id)
+    bound_candidate = (
+        target_candidate
+        if target_task_id == str(task_id)
+        and target_request_id == str(request_id)
+        and target_candidate
+        else ""
+    )
     # RM-2026-00083: a report carrying an executable reproduction spec gets
     # the coordinator's reproduction callback; any other report takes the
     # exact pre-existing path, with no callback at all. NF-2026-02184: only a
@@ -6927,28 +6939,37 @@ def dispose_review_finding(
         reason=reason,
         actor=f"{provider}:{session_id}",
         reviewer_receipt=(bound or {}).get("receipt"),
-        candidate_sha256=(
-            "" if request_mismatch else str(target_identity.get("candidate_sha256") or "")
-        ),
+        candidate_sha256=bound_candidate,
         **reproduction,
     )
     if result.get("error") != "review_finding_disposition_candidate_unavailable":
         return result
-    # Names and ids only: never a hash, a path or evidence content.
-    named = review_orchestrator._target_identity_values(card) or {}
+    # Names and ids only: never a hash, a path or evidence content. Only the
+    # fields a disposition binds are named; a task id that resolves to
+    # another task is as unbound as an empty one.
+    if identity_values is None:
+        unresolved = ["terminal_evidence"]
+    elif request_mismatch:
+        unresolved = ["request_mismatch"]
+    else:
+        unresolved = sorted(
+            field
+            for field, resolved in (
+                ("target_task_id", bool(target_task_id) and target_task_id == task_id),
+                ("target_request_id", bool(target_request_id)),
+                ("candidate_sha256", bool(target_candidate)),
+            )
+            if not resolved
+        ) or ["candidate_sha256"]
     return {
         **result,
         "detail": {
-            "unresolved": (
-                ["request_mismatch"]
-                if request_mismatch
-                else review_orchestrator.target_identity_unresolved(card)
-            ),
+            "unresolved": unresolved,
             "task_status": str(card.get("status") or ""),
             "task_substatus": str(
                 card.get("substatus") or card.get("terminal_substatus") or ""
             ),
-            "terminal_request_id": str(named.get("target_request_id") or ""),
+            "terminal_request_id": target_request_id,
             "requested_request_id": str(request_id),
         },
     }
