@@ -43,10 +43,33 @@ MAX_STATUS_BYTES = 16 * 1024
 MAX_FAILURE_STATE_BYTES = 4 * 1024
 MAX_SESSION_ID_HASH_BYTES = 64
 RUNTIME_AUTH_FAILURE_REASON = "claude_subscription_session_refresh_required"
+# NF-2026-01183: a CLAUDE_CODE_OAUTH_TOKEN in the host environment is passed
+# through to the claude_cli worker.  When the provider rejects THAT token (for
+# example 403 oauth_not_allowed_for_organization) while the host's own login is
+# valid, the failure is the env token's, not the session's.  It is typed
+# separately, retried once with the passthrough dropped, and remembered only by
+# a sha256 prefix of the token -- never its value -- until the token changes.
+ENV_OAUTH_TOKEN_VAR = "CLAUDE_CODE_OAUTH_TOKEN"
+ENV_OAUTH_TOKEN_REJECTED_REASON = "claude_env_oauth_token_rejected"
+ENV_OAUTH_TOKEN_DROPPED_KEY = "env_oauth_token_dropped"
+ENV_OAUTH_TOKEN_DIGEST_KEY = "env_oauth_token_sha256_prefix"
+ENV_OAUTH_TOKEN_DIGEST_CHARS = 16
+ENV_OAUTH_REJECTION_SCHEMA_ID = "aiworkhub.claude_env_oauth_rejection.v1"
+_ENV_OAUTH_REJECTION_STATUSES = frozenset({401, 403})
+_ENV_OAUTH_REJECTION_CODES = frozenset(
+    {
+        "oauth_not_allowed_for_organization",
+        "authentication_failed",
+        "unauthorized",
+        "invalid_api_key",
+    }
+)
 
 _lock = threading.Lock()
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _runtime_failures: dict[str, tuple[float, int, str]] = {}
+# At most one entry: the digest prefix of the last rejected env token -> status.
+_env_oauth_rejections: dict[str, int] = {}
 _probe_latencies: dict[str, deque[float]] = {}
 _EDITOR_LAUNCHER_NAMES = frozenset(
     {
@@ -125,6 +148,210 @@ def runtime_auth_failure_inputs(failure: Mapping[str, Any]) -> dict[str, object]
     }
 
 
+def env_oauth_token_digest(token: object) -> str:
+    """The bounded sha256 prefix that names an env token -- never its value."""
+
+    if not isinstance(token, str) or not token.strip():
+        return ""
+    digest = hashlib.sha256(token.encode("utf-8", errors="surrogatepass")).hexdigest()
+    return digest[:ENV_OAUTH_TOKEN_DIGEST_CHARS]
+
+
+def classify_env_oauth_token_rejection(
+    *,
+    http_status: object,
+    error_code: object,
+    session_id: object,
+    env_token: object = None,
+) -> dict[str, Any] | None:
+    """Type a 401/403 auth rejection while the env OAuth token was passed through.
+
+    ``env_token`` defaults to the coordinator's own ``CLAUDE_CODE_OAUTH_TOKEN``
+    -- the exact value ``sanitized_env`` passes to a ``claude_cli`` worker.  No
+    token, a non-auth status or an unrecognised code is never this class.
+    """
+
+    digest = env_oauth_token_digest(
+        os.environ.get(ENV_OAUTH_TOKEN_VAR) if env_token is None else env_token
+    )
+    if not digest:
+        return None
+    if type(http_status) is not int or http_status not in _ENV_OAUTH_REJECTION_STATUSES:
+        return None
+    code = error_code.strip().lower() if isinstance(error_code, str) else ""
+    if code not in _ENV_OAUTH_REJECTION_CODES:
+        return None
+    session_hash = (
+        _session_identity(session_id)[:MAX_SESSION_ID_HASH_BYTES]
+        if isinstance(session_id, str) and session_id
+        else ""
+    )
+    return {
+        "reason": ENV_OAUTH_TOKEN_REJECTED_REASON,
+        "http_status": http_status,
+        "error_code": code,
+        "session_id_sha256": session_hash,
+        ENV_OAUTH_TOKEN_DIGEST_KEY: digest,
+    }
+
+
+def _env_oauth_state_path() -> Path:
+    return _failure_state_path().with_name("claude_env_oauth_rejected.json")
+
+
+def _env_oauth_rejection_locked(token: object) -> tuple[int, str] | None:
+    """``(http_status, digest)`` when the CURRENT env token is the rejected one.
+
+    The caller holds ``_lock``.  A record naming a different digest means the
+    token changed, so it is dropped from memory and disk.
+    """
+
+    digest = env_oauth_token_digest(token)
+    if not digest:
+        return None
+    known = _env_oauth_rejections.get(digest)
+    if known is not None:
+        return known, digest
+    state_path = _env_oauth_state_path()
+    try:
+        raw = state_path.read_bytes()
+    except OSError:
+        return None
+    if len(raw) > MAX_FAILURE_STATE_BYTES:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_id") != ENV_OAUTH_REJECTION_SCHEMA_ID:
+        return None
+    if payload.get(ENV_OAUTH_TOKEN_DIGEST_KEY) != digest:
+        _env_oauth_rejections.clear()
+        try:
+            state_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    status = payload.get("http_status")
+    if type(status) is not int or status not in _ENV_OAUTH_REJECTION_STATUSES:
+        return None
+    _env_oauth_rejections.clear()
+    _env_oauth_rejections[digest] = status
+    return status, digest
+
+
+def record_env_oauth_token_rejection(classified: Mapping[str, Any]) -> bool:
+    """Close the env-token lane for this token digest, in memory and on disk.
+
+    Only the digest prefix, status and time are stored -- never the token.
+    """
+
+    digest = classified.get(ENV_OAUTH_TOKEN_DIGEST_KEY)
+    status = classified.get("http_status")
+    if (
+        classified.get("reason") != ENV_OAUTH_TOKEN_REJECTED_REASON
+        or not isinstance(digest, str)
+        or len(digest) != ENV_OAUTH_TOKEN_DIGEST_CHARS
+        or type(status) is not int
+        or status not in _ENV_OAUTH_REJECTION_STATUSES
+    ):
+        return False
+    with _lock:
+        _cache.clear()
+        _env_oauth_rejections.clear()
+        _env_oauth_rejections[digest] = status
+    _write_owner_only_state(
+        _env_oauth_state_path(),
+        {
+            "schema_id": ENV_OAUTH_REJECTION_SCHEMA_ID,
+            "observed_at": time.time(),
+            "http_status": status,
+            ENV_OAUTH_TOKEN_DIGEST_KEY: digest,
+        },
+    )
+    return True
+
+
+def env_oauth_rejection_active(env_token: object = None) -> bool:
+    """Whether the current env token (or ``env_token``) is a recorded rejection."""
+
+    token = os.environ.get(ENV_OAUTH_TOKEN_VAR) if env_token is None else env_token
+    with _lock:
+        return _env_oauth_rejection_locked(token) is not None
+
+
+def env_oauth_retry_evidence(classified: Mapping[str, Any]) -> dict[str, Any]:
+    """The retry-evidence fields naming a dropped env-token passthrough, else ``{}``."""
+
+    if classified.get("reason") != ENV_OAUTH_TOKEN_REJECTED_REASON:
+        return {}
+    return {
+        ENV_OAUTH_TOKEN_DROPPED_KEY: True,
+        ENV_OAUTH_TOKEN_DIGEST_KEY: str(classified.get(ENV_OAUTH_TOKEN_DIGEST_KEY) or ""),
+    }
+
+
+def env_oauth_token_terminal(
+    metadata: Mapping[str, Any],
+    failure: Mapping[str, Any],
+    *,
+    env_token: object = None,
+) -> dict[str, Any] | None:
+    """The typed, recorded env-token terminal for this failure, else ``None``.
+
+    A first rejection whose one retry did not run, and a 401/403 failure of
+    the retry that already dropped the passthrough, both end here: terminal
+    with ``claude_env_oauth_token_rejected``, never another relaunch.
+    """
+
+    if str(metadata.get("adapter_id") or "") != "claude_cli":
+        return None
+    classified = classify_env_oauth_token_rejection(
+        **runtime_auth_failure_inputs(failure), env_token=env_token
+    )
+    if classified is not None:
+        record_env_oauth_token_rejection(classified)
+        return classified
+    retry = metadata.get("claude_auth_retry")
+    if (
+        isinstance(retry, Mapping)
+        and retry.get(ENV_OAUTH_TOKEN_DROPPED_KEY) is True
+        # Only an auth-shaped failure of the token-less retry is this class: a
+        # 429 or a model rejection keeps its own, non-credential reason.
+        and failure.get("http_status") in _ENV_OAUTH_REJECTION_STATUSES
+    ):
+        return {
+            "reason": ENV_OAUTH_TOKEN_REJECTED_REASON,
+            "http_status": failure.get("http_status"),
+            ENV_OAUTH_TOKEN_DIGEST_KEY: str(retry.get(ENV_OAUTH_TOKEN_DIGEST_KEY) or ""),
+            "retry_exhausted": True,
+        }
+    return None
+
+
+# The typed auth terminals the finalizer keeps as the blocker reason instead of
+# the provider's raw refusal text: the session-refresh circuit's verdict and the
+# NF-2026-01183 env-token rejection (a refused passthrough, or the one retry
+# that dropped it failing too -- terminal, and the lane closed by digest).
+TYPED_AUTH_FAILURE_REASONS = frozenset(
+    {RUNTIME_AUTH_FAILURE_REASON, ENV_OAUTH_TOKEN_REJECTED_REASON}
+)
+
+
+def drop_rejected_env_token(
+    launch_env: dict[str, str], retry_evidence: Mapping[str, Any]
+) -> None:
+    """Drop the env OAuth passthrough from the one relaunch that retries without it.
+
+    NF-2026-01183: when the retry evidence names a rejected env token, that
+    single relaunch runs on the host login, so ``CLAUDE_CODE_OAUTH_TOKEN`` is
+    removed from its environment.  Any other retry keeps the env unchanged.
+    """
+
+    if retry_evidence.get(ENV_OAUTH_TOKEN_DROPPED_KEY) is True:
+        launch_env.pop(ENV_OAUTH_TOKEN_VAR, None)
+
+
 # NF-2026-01113: the closed vocabulary of reasons the one automatic Claude
 # subscription-session refresh declines to run.  Each is recorded as
 # ``claude_auth_retry_skipped=<reason>`` on the request metadata and the
@@ -177,7 +404,11 @@ def retry_preconditions(
         return None, RETRY_SKIP_ADAPTER
     if int(metadata.get("claude_auth_retry_count") or 0) >= 1:
         return None, RETRY_SKIP_BUDGET
-    classified = classify_runtime_auth_failure(**runtime_auth_failure_inputs(failure))
+    # NF-2026-01183: with the env token passed through, an auth rejection is
+    # the token's -- the one retry then drops the passthrough instead.
+    classified = classify_env_oauth_token_rejection(
+        **runtime_auth_failure_inputs(failure)
+    ) or classify_runtime_auth_failure(**runtime_auth_failure_inputs(failure))
     if classified is None:
         return None, RETRY_SKIP_NOT_AUTH
     argv = metadata.get("worker_argv")
@@ -245,17 +476,24 @@ def _clear_persisted_runtime_failure(path: str) -> None:
 def _persist_runtime_failure(path: str, http_status: int, session_hash: str) -> None:
     """Persist only non-secret circuit metadata across MCP/runtime reloads."""
 
-    state_path = _failure_state_path()
+    _write_owner_only_state(
+        _failure_state_path(),
+        {
+            "schema_id": "aiworkhub.claude_auth_failure.v1",
+            "executable_sha256": _executable_identity(path),
+            "observed_at": time.time(),
+            "http_status": http_status,
+            "session_id_sha256": session_hash,
+        },
+    )
+
+
+def _write_owner_only_state(state_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically replace one small owner-only JSON state file; OSError is absorbed."""
+
     temporary = state_path.with_name(
         f".{state_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     )
-    payload = {
-        "schema_id": "aiworkhub.claude_auth_failure.v1",
-        "executable_sha256": _executable_identity(path),
-        "observed_at": time.time(),
-        "http_status": http_status,
-        "session_id_sha256": session_hash,
-    }
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
@@ -510,6 +748,22 @@ def _status_without_probe(
         }
     now = time.monotonic()
     with _lock:
+        # NF-2026-01183: a rejected env token keeps the lane closed until the
+        # token changes; no TTL, keyed by the token digest only.
+        env_rejection = _env_oauth_rejection_locked(os.environ.get(ENV_OAUTH_TOKEN_VAR))
+        if env_rejection is not None:
+            env_status, env_digest = env_rejection
+            return path, now, {
+                "ok": False,
+                "authenticated": False,
+                "launchable": False,
+                "status": "authentication_rejected",
+                "blocker_reason": ENV_OAUTH_TOKEN_REJECTED_REASON,
+                "http_status": env_status,
+                ENV_OAUTH_TOKEN_DIGEST_KEY: env_digest,
+                "runtime_observed": True,
+                "cache_hit": True,
+            }
         runtime_failure = _runtime_failures.get(path)
         if runtime_failure is not None:
             observed_at, http_status, _session_hash = runtime_failure
@@ -752,11 +1006,17 @@ def invalidate() -> None:
         _cache.clear()
         _runtime_failures.clear()
         _probe_latencies.clear()
+        _env_oauth_rejections.clear()
 
 
 __all__ = [
     "auth_status",
+    "classify_env_oauth_token_rejection",
     "classify_runtime_auth_failure",
+    "env_oauth_rejection_active",
+    "env_oauth_token_digest",
+    "env_oauth_token_terminal",
+    "record_env_oauth_token_rejection",
     "clear_runtime_auth_failure",
     "invalidate",
     "refresh_subscription_session_for_retry",

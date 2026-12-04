@@ -275,7 +275,13 @@ def _provider_auth_failure_from_output(path: Path) -> dict[str, Any] | None:
             candidate_code = raw_error.strip().lower()
             if _is_bounded_machine_code(candidate_code) and (
                 candidate_code
-                in {"authentication_failed", "unauthorized", "invalid_api_key"}
+                in {
+                    "authentication_failed",
+                    "unauthorized",
+                    "invalid_api_key",
+                    # NF-2026-01183: an env OAuth token the org refuses (403).
+                    "oauth_not_allowed_for_organization",
+                }
                 or runtime_adapters.provider_body_names_cause(candidate_code)
             ):
                 error_code = candidate_code

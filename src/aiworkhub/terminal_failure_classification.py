@@ -1167,6 +1167,9 @@ _PROVIDER_REFUSAL_REASONS: tuple[str, ...] = (
     # ``claude_auth.RUNTIME_AUTH_FAILURE_REASON`` -- the subscription-session
     # circuit's own verdict. Minted by this repository, not by a provider.
     "claude_subscription_session_refresh_required",
+    # ``claude_auth.ENV_OAUTH_TOKEN_REJECTED_REASON`` (NF-2026-01183): the
+    # passed-through env OAuth token was refused. Minted by this repository.
+    "claude_env_oauth_token_rejected",
 ) + tuple(
     f"provider_refused_{kind}{tail}"
     for kind in (
@@ -1951,6 +1954,9 @@ _TRANSIENT_REASONS: frozenset[str] = frozenset({
 # This is the reason on the card that spent 190.8M tokens and $46.07.
 _CREDENTIAL_REASONS: frozenset[str] = frozenset({
     "claude_subscription_session_refresh_required",
+    # ``claude_auth.ENV_OAUTH_TOKEN_REJECTED_REASON`` (NF-2026-01183): the
+    # passed-through CLAUDE_CODE_OAUTH_TOKEN was refused by the provider.
+    "claude_env_oauth_token_rejected",
 })
 
 
@@ -3311,6 +3317,7 @@ _REASON_CAUSE: dict[str, str] = {
     # The model wrote its tool calls as text: another route can run the card, this one cannot.
     PROVIDER_TEXT_TOOL_CALL_PROTOCOL: CAUSE_PROVIDER_TRANSIENT,
     "claude_subscription_session_refresh_required": CAUSE_PROVIDER_CREDENTIAL,
+    "claude_env_oauth_token_rejected": CAUSE_PROVIDER_CREDENTIAL,
     "validation_unsupported_in_sandbox": CAUSE_SANDBOX_UNSUPPORTED,
     # NF-2026-00993: an OpenCode worker launched with no worker MCP tools. Same
     # shape as WORKER_MCP_CONNECT_FAILED: infrastructure, one distinct-route retry.
@@ -3827,7 +3834,7 @@ def adapter_scoped_credential_failure(disposition: Any) -> bool:
         return value in _SEALED_CREDENTIAL_CODES - _SEALED_BALANCE_CODES
     if kind == "control_plane_reason":
         return (
-            value == "claude_subscription_session_refresh_required"
+            value in _CREDENTIAL_REASONS
             or value.startswith("provider_refused_credential_rejected")
         )
     return False

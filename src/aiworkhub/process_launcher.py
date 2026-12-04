@@ -9477,6 +9477,7 @@ class ProcessManager:
             reason = skipped or claude_auth.RETRY_SKIP_NOT_AUTH
             claude_auth.record_retry_skip(metadata_path, metadata, reason, write_json_0600)
             return None
+        claude_auth.record_env_oauth_token_rejection(classified)
         worker_argv = list(metadata["worker_argv"])
         worker_cwd = str(metadata["worker_cwd"]).strip()
         projection = _worker_workspace.refresh_claude_credential_projection(
@@ -9513,6 +9514,7 @@ class ProcessManager:
             "credential_projection_sha256": str(projection.get("destination_sha256") or ""),
             "host_auth_refreshed": True,
             "attempt1_paths": rotated,
+            **claude_auth.env_oauth_retry_evidence(classified),
         }
         write_json_0600(metadata_path, {
             **metadata, "claude_auth_retry_count": 1, "claude_auth_retry": retry_evidence,
@@ -9564,6 +9566,7 @@ class ProcessManager:
             )
             if sandbox_backend == "windows_appcontainer":
                 windows_appcontainer.supervisor_appdata_env(launch_env)
+            claude_auth.drop_rejected_env_token(launch_env, retry_evidence)
             try:
                 process = _spawn_with_stdin_payload(
                     self._popen,
@@ -10572,7 +10575,9 @@ class ProcessManager:
                     # The auth-readiness circuit is a claim about the credential,
                     # so it only trips on an authentication-shaped Claude receipt:
                     # a rate/quota refusal must not re-authenticate the route.
-                    if (
+                    if claude_auth.env_oauth_token_terminal(metadata, provider_launch_failure):
+                        error = claude_auth.ENV_OAUTH_TOKEN_REJECTED_REASON
+                    elif (
                         str(metadata.get("adapter_id") or "") == "claude_cli"
                         and claude_auth.record_runtime_auth_failure(
                             **claude_auth.runtime_auth_failure_inputs(provider_launch_failure)
@@ -10584,7 +10589,7 @@ class ProcessManager:
                     # derived from the provider's OWN response body here where it
                     # is still in hand -- not a status-only guess and not the
                     # downstream exit_code=1 (NF-2026-00275, NF-2026-00326).
-                    if error != claude_auth.RUNTIME_AUTH_FAILURE_REASON:
+                    if error not in claude_auth.TYPED_AUTH_FAILURE_REASONS:
                         error = str(provider_launch_failure["reason"])
                     # Both branches assigned a constant this repository owns --
                     # the auth circuit's own verdict, or ``classify_provider_
