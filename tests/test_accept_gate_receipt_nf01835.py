@@ -15,6 +15,7 @@ import pytest
 
 import aiworkhub.core as core
 from aiworkhub import accept_gate as ag
+from aiworkhub import host_heavy_slots
 from aiworkhub import manager_recipe_tools as mrt
 from aiworkhub import process_launcher_accept_review as par
 from aiworkhub import recipe_runner as rr
@@ -28,6 +29,12 @@ REQ = "req-abc123"
 CAND = "c" * 64
 PARAMS = {"mode": "ok"}
 _REAL_POPEN = subprocess.Popen
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_host_slots(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the in-process detached child's heavy slot off the real home dir."""
+    monkeypatch.setattr(host_heavy_slots, "default_slots_dir", lambda: tmp_path / "slots")
 
 
 def _recipe() -> tr.Recipe:

@@ -2169,8 +2169,13 @@ def _append_audit(
     provider_call_id: str = "",
     provenance: str = "",
     max_payload_bytes: int = MAX_TOOL_OUTPUT_BYTES,
+    record_call: bool = True,
 ) -> bool:
-    _record_tool_call(ctx, tool, ok)
+    # record_call=False: a bookkeeping row (RM-2026-00047 steering delivery)
+    # that rides on a call already recorded, so the workflow-stage facts
+    # (_TOOL_CALL_STATE) see the worker's call, not the bookkeeping.
+    if record_call:
+        _record_tool_call(ctx, tool, ok)
     if ctx.audit_ledger_path is None or ctx.audit_hmac_key_path is None:
         return False
     try:
@@ -11597,7 +11602,80 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "aiworkhub_worker_validation_run",
     "aiworkhub_worker_validation_output_page",
     "aiworkhub_worker_exit_preflight",
+    "aiworkhub_worker_steering_ack",
 )
+
+
+def _carry_manager_corrections(
+    ctx: WorkerToolContext, delivery: Any, tool_name: str, result: Any
+) -> Any:
+    """Attach undelivered/unacked manager corrections to one tool reply.
+
+    RM-2026-00047. Called once per reply by the registration proxy below, so
+    no tool body knows about steering. A non-dict reply is returned unchanged.
+    The first reply that carries a seq writes one ``steering_delivery`` row to
+    the HMAC audit ledger with ``delivered_seq``; it is bookkeeping on a call
+    already recorded, so it does not count as a tool call itself.
+    """
+
+    if not isinstance(result, dict):
+        return result
+    fields, fresh = delivery.pending()
+    if not fields:
+        return result
+    carried = {**result, **fields}
+    if fresh:
+        receipt_written = delivery.record_delivery(fresh, tool_name)
+        _append_audit(
+            ctx, tool="steering_delivery", ok=True, cache_hit=False,
+            hit_count=len(fresh), bytes_returned=0,
+            payload={
+                "delivered_seq": list(fresh),
+                "carried_by": tool_name[:96],
+                "receipt_written": bool(receipt_written),
+            },
+            record_call=False,
+        )
+    return carried
+
+
+class _SteeringToolRegistrar:
+    """``mcp`` as seen by :func:`register_tools`: every tool bound through
+    ``tool(...)`` returns its reply with the pending manager corrections.
+
+    The wrapper keeps the tool's signature, name and docstring
+    (``functools.wraps``), so FastMCP and the stdlib fallback derive the same
+    inputSchema, and the decorated name in ``register_tools`` stays the
+    original function.
+    """
+
+    def __init__(self, mcp: Any, ctx: WorkerToolContext, delivery: Any) -> None:
+        self._mcp = mcp
+        self._ctx = ctx
+        self._delivery = delivery
+
+    def tool(self, *args: Any, **kwargs: Any) -> Any:
+        import functools
+
+        register = self._mcp.tool(*args, **kwargs)
+        tool_name = str(kwargs.get("name") or "")
+
+        def decorate(function: Any) -> Any:
+            @functools.wraps(function)
+            def with_manager_corrections(*call_args: Any, **call_kwargs: Any) -> Any:
+                return _carry_manager_corrections(
+                    self._ctx, self._delivery,
+                    tool_name or function.__name__,
+                    function(*call_args, **call_kwargs),
+                )
+
+            register(with_manager_corrections)
+            return function
+
+        return decorate
+
+    def __getattr__(self, attribute: str) -> Any:
+        return getattr(self._mcp, attribute)
 
 
 def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
@@ -11606,8 +11684,16 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
     No registered tool accepts a repository path, database path, task_id,
     runner or topic argument -- every one of those is closed over from
     ``ctx`` and cannot be overridden by the caller.
+
+    RM-2026-00047: this is the single registration point, so it is also where
+    every reply gains the pending manager corrections (``manager_corrections``)
+    -- once, through ``_SteeringToolRegistrar``, never per tool.
     """
 
+    from . import worker_steering
+
+    steering = worker_steering.WorkerSteeringDelivery(ctx.authority_repo, ctx.request_id)
+    mcp = _SteeringToolRegistrar(mcp, ctx, steering)
     semantic_edits = WorkerSemanticEditSession(ctx)
 
     @mcp.tool(name="aiworkhub_worker_source_graph_query")
@@ -11864,6 +11950,37 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
     def _exit_preflight() -> dict[str, Any]:
         """Rehearse the coordinator's exit contract; satisfies nothing."""
         return exit_preflight(ctx)
+
+    @mcp.tool(
+        name="aiworkhub_worker_steering_ack",
+        description=(
+            "Acknowledge the manager corrections this run has obeyed. Every "
+            "worker tool reply carries manager_corrections (seq, message) until "
+            "they are acknowledged: apply them within the unchanged card and "
+            "allowed_writes, then call this with the highest seq applied; every "
+            "correction up to seq is acknowledged and stops being repeated. "
+            "note is optional, at most 500 characters. A correction never "
+            "changes the card, allowed_writes, forbidden, required_outputs or "
+            "risk tier."
+        ),
+    )
+    def _steering_ack(seq: int, note: str = "") -> dict[str, Any]:
+        """Acknowledge every delivered manager correction up to ``seq``."""
+        result = steering.ack(seq, note)
+        _append_audit(
+            ctx, tool="steering_ack", ok=bool(result.get("ok")), cache_hit=False,
+            hit_count=0,
+            bytes_returned=len(json.dumps(result, ensure_ascii=False, default=str)),
+            violation="" if result.get("ok") else str(result.get("error") or ""),
+            payload={
+                "requested_seq": seq if isinstance(seq, int) and not isinstance(seq, bool) else 0,
+                "acked_seq": int(result.get("acked_seq") or 0),
+                "note_sha256": hashlib.sha256(
+                    (note if isinstance(note, str) else "").encode("utf-8")
+                ).hexdigest(),
+            },
+        )
+        return result
 
     return MCP_TOOL_NAMES
 

@@ -24,7 +24,8 @@
     "aiworkhub_worker_quality_review_submit",
     "aiworkhub_worker_validation_run",
     "aiworkhub_worker_validation_output_page",
-    "aiworkhub_worker_exit_preflight"
+    "aiworkhub_worker_exit_preflight",
+    "aiworkhub_worker_steering_ack"
   ],
   "bound_env_vars": [
     "AIWORKHUB_WORKER_MCP_CONTRACT_PACKET_PATH",

@@ -52,8 +52,9 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # aiworkhub_roadmap_wave_* authoring tools (NF-2026-00987), plus the provider-neutral
 # aiworkhub_manager_callback_wait/_ack mailbox tools (NF-2026-00240).
 # aiworkhub_manager_development_rules (rm35_development_rules) is the 260th registered tool.
-_PRE_TABLE_ALL_COUNT = 260
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 256
+# aiworkhub_manager_worker_steer (RM-2026-00047) is the 261st; it is not write-gated.
+_PRE_TABLE_ALL_COUNT = 261
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 257
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
@@ -64,7 +65,9 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 256
 # unmeasured (ledger unreadable from the worker sandbox), so no zero-call tool was unlisted; worker and
 # dashboard are unchanged. Pinned as a literal so the table and MANAGER_LISTED_CEILING cannot drift together.
 # rm35_development_rules: aiworkhub_manager_development_rules is manager-callable (unlisted), so 116 stays.
-_LISTED_COUNTS = {"manager": 116, "worker": 19, "dashboard": 67}
+# RM-2026-00047: aiworkhub_manager_worker_steer is manager-callable (unlisted), so 116 stays; the worker
+# profile gains aiworkhub_worker_steering_ack, 19 -> 20.
+_LISTED_COUNTS = {"manager": 116, "worker": 20, "dashboard": 67}
 # NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
 _NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")
 # NF-2026-02139: callable by exact name on manager, absent from its tools/list. The extension (dashboard

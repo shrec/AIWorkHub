@@ -26,6 +26,8 @@ _CODE_WORKER_REQUIRED = (
     "aiworkhub_worker_validation_run",
     "aiworkhub_worker_validation_output_page",
     "aiworkhub_worker_exit_preflight",
+    # RM-2026-00047: a code worker must be able to acknowledge a manager correction.
+    "aiworkhub_worker_steering_ack",
 )
 _SESSION_MEMORY_KB = (
     "aiworkhub_worker_session_current_state",

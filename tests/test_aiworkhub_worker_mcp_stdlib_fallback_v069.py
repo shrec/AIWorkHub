@@ -66,6 +66,7 @@ def test_worker_mcp_starts_without_optional_mcp_package(tmp_path: Path) -> None:
         "aiworkhub_worker_validation_run",
         "aiworkhub_worker_validation_output_page",
         "aiworkhub_worker_exit_preflight",
+        "aiworkhub_worker_steering_ack",
     }
     source_schema = tools["aiworkhub_worker_source_graph_query"]["inputSchema"]
     assert source_schema["properties"]["budget"]["type"] == "integer"

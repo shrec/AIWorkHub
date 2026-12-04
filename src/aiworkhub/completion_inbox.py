@@ -1704,6 +1704,37 @@ def _packet_preview_lenses(per_lens: Any, reviewer_reports: Any) -> list[dict[st
     return rows
 
 
+def _packet_steering_section(request_id: str) -> dict[str, Any] | None:
+    """The RM-2026-00047 steering section, or ``None`` when no history exists.
+
+    The ordered history comes from :func:`worker_steering.review_section`; a
+    broken seq order is its typed conformance error, never reordered. Each
+    message is bounded here to the packet's text limit (``message_sha256``
+    still names the full text in the durable store). An unreadable store is
+    reported as ``unavailable``, never as "no corrections".
+    """
+
+    from aiworkhub import worker_steering
+
+    try:
+        section = worker_steering.review_section(core.repo_root(), str(request_id))
+    except Exception as exc:  # noqa: BLE001 -- unreadable is reported, not skipped
+        return {
+            "schema_id": worker_steering.REVIEW_SECTION_SCHEMA_ID,
+            "request_id": _packet_text(request_id, 100),
+            "state": "unavailable",
+            "reason": type(exc).__name__,
+        }
+    if section.get("state") == "absent":
+        return None
+    for row in section.get("corrections") or []:
+        message = str(row.get("message") or "")
+        if len(message) > _PACKET_TEXT_CHARS:
+            row["message"] = message[:_PACKET_TEXT_CHARS]
+            row["message_clipped"] = True
+    return section
+
+
 def _review_packet_sections(
     request_id: str,
     *,
@@ -1997,6 +2028,13 @@ def review_packet(
         except Exception as exc:  # noqa: BLE001 -- advisory data must not break the packet
             base_ci = {"state": "unavailable", "reason": type(exc).__name__, "warnings": []}
     packet["base_ci"] = base_ci
+    # RM-2026-00047: the manager corrections sent to this live attempt, in seq
+    # order, with delivered/acked state per seq. Present only when a history
+    # exists or cannot be read; a delivered but unacked correction is listed as
+    # steering_unacknowledged evidence, never an automatic reject.
+    steering = _packet_steering_section(request_id)
+    if steering is not None:
+        packet["steering"] = steering
     # NF-2026-02396: advisory per-finding diff context from this request's
     # retained worktree. Built before truncation and first in _PACKET_DROP_ORDER,
     # so the bound drops it before any evidence. It never raises into the packet.

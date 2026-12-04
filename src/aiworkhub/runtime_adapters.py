@@ -1608,6 +1608,9 @@ CLAUDE_READ_TOOLS: tuple[str, ...] = (
     f"{_WORKER}kb_related",
     f"{_WORKER}validation_output_page",
     f"{_WORKER}exit_preflight",
+    # RM-2026-00047: any worker may receive a manager correction and must be
+    # able to acknowledge it; the ack changes no repository file.
+    f"{_WORKER}steering_ack",
 )
 
 # Tools that change something. A read-only reviewer must not be handed one:
@@ -1913,6 +1916,9 @@ OPENCODE_WORKER_MCP_TOOLS: tuple[str, ...] = (
     # worker that reaches for them is refused there, not here.
     "aiworkhub_worker_quality_review_packet_read",
     "aiworkhub_worker_quality_review_submit",
+    # RM-2026-00047: every worker reply may carry manager corrections; the
+    # worker acknowledges them through this tool, so it must be reachable.
+    "aiworkhub_worker_steering_ack",
 )
 OPENCODE_DENIED_BUILTIN_TOOLS: tuple[str, ...] = (
     "read",

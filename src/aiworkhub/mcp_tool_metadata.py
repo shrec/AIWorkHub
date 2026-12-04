@@ -429,6 +429,7 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_resource_status": _MANAGER,
     "aiworkhub_manager_candidate_tree": _MANAGER,
     "aiworkhub_manager_development_rules": _MANAGER_CALLABLE,
+    "aiworkhub_manager_worker_steer": _MANAGER_CALLABLE,
     "aiworkhub_task_amend_pending": _MANAGER,
     "aiworkhub_manager_hub_mail_send": _MANAGER_CALLABLE,
     "aiworkhub_manager_hub_mail_inbox": _MANAGER_CALLABLE,
@@ -652,6 +653,7 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_worker_validation_run": _WORKER,
     "aiworkhub_worker_validation_output_page": _WORKER,
     "aiworkhub_worker_exit_preflight": _WORKER,
+    "aiworkhub_worker_steering_ack": _WORKER,
 }
 
 # NF-2026-01979: the manager profile's listed count may only fall. Later TDQS

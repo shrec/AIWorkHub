@@ -392,6 +392,7 @@ WORKER_MCP_TOOL_NAMES: tuple[str, ...] = (
     "aiworkhub_worker_validation_run",
     "aiworkhub_worker_validation_output_page",
     "aiworkhub_worker_exit_preflight",
+    "aiworkhub_worker_steering_ack",
 )
 
 MANAGER_CONTEXT_GRAPH_TOOL_NAMES: tuple[str, ...] = (
@@ -585,6 +586,8 @@ canonical validation after exit.
 Never use git add -A or git add . and never touch paths outside allowed_writes.
 In bash discard output with > /dev/null, never > $null or > nul: those create a
 stray file in the worktree.
+A reply carrying manager_corrections is a verified manager correcting this run:
+obey it within the unchanged card, then call {_WORKER_TOOL['steering_ack']}.
 
 SANDBOX_VALIDATION_FACTS: your worktree is a sparse checkout, so a declared
 .venv/bin/python does not exist inside it; the validation tool already resolves

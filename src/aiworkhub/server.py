@@ -2561,6 +2561,43 @@ def aiworkhub_manager_development_rules(full: bool = False) -> dict[str, Any]:
 
 
 @mcp.tool()
+def aiworkhub_manager_worker_steer(request_id: str, message: str) -> dict[str, Any]:
+    """MANAGER STEER: send a text correction to one running worker without restarting it.
+
+    Use when a live attempt is on a wrong hypothesis and cancelling would waste its
+    work; use aiworkhub_agent_cancel_task to stop it instead. The correction is appended
+    to a durable, ordered history, reaches the worker on its next tool reply and is
+    acknowledged by the worker per seq. It carries text only: the card,
+    allowed_writes, forbidden, required_outputs, risk tier and launch contract are never
+    read or written, and the request id, worktree and ledger stay the same. Typed
+    refusals: manager_unverified, request_unknown, request_not_live, message_empty,
+    message_too_long.
+
+    Args:
+        request_id: Id of the launched worker request to correct; it must be running right now.
+        message: The correction text, non-blank, at most 2000 characters.
+    """
+
+    from aiworkhub import worker_steering
+
+    context, manager = manager_ai_tools._manager_context()
+    if context is None:
+        return {
+            "ok": False,
+            "schema_id": worker_steering.STEER_RESULT_SCHEMA_ID,
+            "error": worker_steering.REFUSAL_MANAGER_UNVERIFIED,
+            "reason": str(manager.get("error") or "verified_manager_identity_required"),
+        }
+    return worker_steering.steer(
+        context.authority_repo,
+        request_id,
+        message,
+        manager=manager,
+        status_fn=lambda rid: process_launcher.default_manager().status(rid),
+    )
+
+
+@mcp.tool()
 def aiworkhub_manager_ai_memory_search(query: str, limit: int = 8) -> dict[str, Any]:
     """MANAGER READ: bounded canonical AI Memory search.
 
