@@ -29,6 +29,7 @@ from . import (
     platform_io,
     quality_review,
     quality_reviewer,
+    runtime_temp,
 )
 
 # ---------------------------------------------------------------------------
@@ -3894,6 +3895,21 @@ def _run_command_array(
                 time.monotonic() - start,
             )
         argv = native_argv
+    # NF-2026-01180: each pytest gate child gets its own short in-repo basetemp
+    # (runtime_temp's short root) instead of pytest's system-temp default, and
+    # that scratch is disposed in the ``finally`` around the child below. Non-
+    # pytest argv is never touched. Created after the Windows native-argv
+    # resolution so its early return cannot leak a scratch directory.
+    scratch: Path | None = None
+    scratch_repo: Path | None = None
+    is_pytest = pytest_entrypoint is not None or declared_argv[1:3] == ["-m", "pytest"]
+    if is_pytest:
+        scratch_repo = Path(toolchain_root) if toolchain_root is not None else Path(cwd)
+        try:
+            scratch = runtime_temp.short_temp_dir(scratch_repo)
+        except (runtime_temp.RuntimeTempError, OSError):
+            return STATUS_NOT_AVAILABLE, "", "pytest_basetemp_unavailable", time.monotonic() - start
+        argv = runtime_temp.pytest_basetemp_argv(argv, scratch)
     if execution_receipt is not None:
         execution_receipt.update(
             {
@@ -3938,6 +3954,11 @@ def _run_command_array(
         return STATUS_FAILED, stdout_tail, stderr_text, elapsed
     except OSError:
         return STATUS_NOT_AVAILABLE, "", "process_start_failed", time.monotonic() - start
+    finally:
+        # NF-2026-01179 / NF-2026-01180: dispose the pytest gate's own short
+        # basetemp scratch on every exit (pass, fail, timeout, OSError).
+        if scratch is not None:
+            runtime_temp.dispose_request_temp(scratch, repo=scratch_repo)
     duration = time.monotonic() - start
     status = STATUS_PASSED if completed.returncode == 0 else STATUS_FAILED
     return status, completed.stdout, completed.stderr, duration

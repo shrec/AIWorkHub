@@ -762,7 +762,11 @@ def test_pytest_quality_check_prefers_toolchain_entrypoint_even_when_runtime_imp
     )
 
     assert status == "passed"
-    assert observed["argv"] == [str(entrypoint), "-q"]
+    argv = observed["argv"]
+    assert argv[:2] == [str(entrypoint), "-q"]
+    assert len(argv) == 3 and argv[2].startswith("--basetemp=")
+    basetemp = argv[2].split("=", 1)[1]
+    assert os.path.commonpath([str(tmp_path), basetemp]) == str(tmp_path)
 
 
 def test_completion_quality_gate_accepts_codeql_like_static_analysis_kind(tmp_path) -> None:
