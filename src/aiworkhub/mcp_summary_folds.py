@@ -825,13 +825,56 @@ def _first_failed_row(rows: list[Any]) -> dict[str, Any] | None:
     return None
 
 
+def _stored_provider_error(*sources: Any) -> dict[str, Any] | None:
+    # NF-2026-01190: the bounded provider error the finalizer stored -- the
+    # unsealed summary (error_code) or a sealed route error (code).
+    for source in sources:
+        value = source.get("provider_error") if isinstance(source, dict) else None
+        if isinstance(value, dict) and value:
+            return value
+    return None
+
+
+def _provider_error_code(record: dict[str, Any]) -> str:
+    return _short_text(record.get("error_code"), record.get("code")) or ""
+
+
+def _provider_error_class(record: dict[str, Any]) -> str:
+    stored = _short_text(record.get("failure_class"))
+    if stored is not None:
+        return stored
+    # Lazy: terminal_failure_classification owns the vocabulary and is heavy.
+    # Machine fields only: a stored free-form message/detail is never read.
+    from . import terminal_failure_classification
+
+    return terminal_failure_classification.provider_failure_class(
+        record.get("http_status"), _provider_error_code(record)
+    )
+
+
+def _provider_error_tail(record: dict[str, Any]) -> str:
+    parts = ["provider_error"]
+    status = record.get("http_status")
+    if isinstance(status, int) and not isinstance(status, bool):
+        parts.append(f"http_status={status}")
+    code = _provider_error_code(record)
+    if code:
+        parts.append(f"code={code}")
+    parts.append(f"class={_provider_error_class(record)}")
+    line = " ".join(parts)
+    return line.encode("utf-8")[:FIRST_FAILURE_TAIL_BYTES].decode("utf-8", "ignore")
+
+
 def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
     """First failed validation command (declaration order) from the UNFOLDED event.
 
     Falls back to the failed row a finalize/validation failure stored in the
     card's ``terminal_failure.evidence.validation`` (NF-2026-02269: that is
     where finalization records it), then to the terminal record itself. Pure:
-    reads stored records only and never re-runs anything.
+    reads stored records only and never re-runs anything. NF-2026-01190: a
+    stored ``provider_error`` (terminal evidence, the terminal record, then the
+    request's terminal event) supplies the typed class and, when no stream tail
+    was stored, a one-line tail naming the provider status/code/class.
     """
 
     failure = _first_failed_row(_validation_rows(event))
@@ -839,17 +882,24 @@ def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
         return failure
     terminal = card.get("terminal_failure") if isinstance(card, dict) else None
     if not isinstance(terminal, dict) or not terminal:
-        return None
+        if _stored_provider_error(event) is None:
+            return None
+        terminal = {}
     evidence = terminal.get("evidence") if isinstance(terminal.get("evidence"), dict) else {}
     failure = _first_failed_row(_validation_rows(evidence))
     if failure is not None:
         return failure
+    provider_error = _stored_provider_error(evidence, terminal, event)
     tail, tail_source = _pick_tail(evidence, terminal)
+    if not tail and provider_error is not None:
+        tail = _provider_error_tail(provider_error)
+        tail_source = "provider_error" if tail else None
     failure = {
         "command": _command_text(evidence, terminal),
         "index": None,
         "exit_code": _exit_code(evidence, terminal),
         "failure_class": _short_text(
+            _provider_error_class(provider_error) if provider_error is not None else None,
             evidence.get("failure_class"), terminal.get("category"),
             terminal.get("substatus"), terminal.get("reason"),
         ),

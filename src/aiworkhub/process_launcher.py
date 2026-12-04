@@ -10619,18 +10619,16 @@ class ProcessManager:
             terminal_state, error, reason = runtime_adapters.opencode_worker_mcp_tools_gate(
                 metadata, request_id, terminal_state, error, reason, provider_sealed_failure
             )
+            terminal_log_paths = {k: metadata.get(k) for k in ("stdout_path", "stderr_path")}
+            sealed_map = provider_sealed_failure if isinstance(provider_sealed_failure, dict) else {}
             terminal_disposition = terminal_failure_classification.failure_disposition_from_paths(
-                state=terminal_state,
-                error=error,
-                refusal_kind=(
-                    str(provider_sealed_failure.get("refusal_kind") or "")
-                    if isinstance(provider_sealed_failure, dict)
-                    else ""
-                ),
-                stdout_path=metadata.get("stdout_path"),
-                stderr_path=metadata.get("stderr_path"),
+                state=terminal_state, error=error, **terminal_log_paths,
+                refusal_kind=str(sealed_map.get("refusal_kind") or ""),
             )
             failure_class = str(terminal_disposition["failure_class"])
+            provider_error_fields = terminal_failure_classification.provider_error_record(
+                state=terminal_state, sealed_failure=provider_sealed_failure, **terminal_log_paths
+            )
 
             # NF-2026-00622 V7 rework (temporal-drift fix): terminal_state/
             # error/exit_code can still change below (validation_failed,
@@ -10834,7 +10832,7 @@ class ProcessManager:
                                 and isinstance(
                                     provider_sealed_failure.get("provider_error"), dict
                                 )
-                                else {}
+                                else provider_error_fields
                             ),
                             "error": _settle_terminal_failure_authority()["diagnostic"],
                             "supervisor_state": supervisor_state,
@@ -11640,6 +11638,7 @@ class ProcessManager:
                 "stall_supervisor_pid": supervisor_pid,
                 "stall_supervisor_pid_start_ticks": supervisor_ticks,
                 **final_terminal_failure_authority,
+                **(provider_error_fields if terminal_state in {"launch_failed", "worker_failed"} else {}),
                 **(
                     {
                         "terminal_reason": {"code": "sandbox_spawn_failed"},

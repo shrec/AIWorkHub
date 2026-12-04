@@ -2854,6 +2854,234 @@ def failure_disposition_from_paths(
     return disposition
 
 
+# NF-2026-01190: the ONE bounded provider-error summary a launch_failed /
+# worker_failed terminal record carries, so ``first_failure`` can name the
+# provider's own status/code and a typed class from stored records instead of
+# ``unknown``. Machine-shaped fields only: free-form provider text never persists.
+PROVIDER_ERROR_SUMMARY_SCHEMA = "aiworkhub.provider_error_summary.v1"
+PROVIDER_FAILURE_AUTH = "provider_auth"
+PROVIDER_FAILURE_CONFIG = "provider_config"
+PROVIDER_FAILURE_QUOTA = "provider_quota"
+PROVIDER_FAILURE_ERROR = "provider_error"
+_PROVIDER_SUMMARY_STATES = frozenset({"launch_failed", "worker_failed"})
+_PROVIDER_SUMMARY_MAX_LINES = 400
+_PROVIDER_SUMMARY_TAIL_BYTES = 256 * 1024
+_PROVIDER_SUMMARY_ENVELOPES = frozenset({"error", "session.error", "session_error", "turn.failed"})
+_PROVIDER_AUTH_CODES = frozenset({
+    "authentication_failed", "authentication_error", "unauthorized",
+    "invalid_api_key", "permission_denied", "forbidden",
+})
+_PROVIDER_CONFIG_RE = re.compile(
+    r"\b(?:api[ _-]?key|credentials?|access[ _-]?token|auth(?:entication)?[ _-]?token)s?\b"
+    r"[^\n]{0,80}?\bnot[ _]+(?:configured|set|found|provided)\b"
+    r"|\b(?:missing|no)[ _]+(?:api[ _-]?key|credentials?)\b",
+    re.IGNORECASE,
+)
+_PROVIDER_QUOTA_RE = re.compile(
+    r"quota|rate[ _-]?limit|session[ _-]?limit|usage[ _-]?limit|insufficient[ _-]?balance",
+    re.IGNORECASE,
+)
+_PROVIDER_MACHINE_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9._:/-]{0,127}$")
+_PROVIDER_SECRET_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+"
+    r"|\b(?:sk|pk|rk|ghp|gho|ghs|xox[abps])[-_][A-Za-z0-9_-]{6,}"
+    r"|\b(?:api[_-]?key|x-api-key|token|secret|password|authorization)\b\s*[:=]\s*"
+    r"(?:(?:bearer|basic)\s+)?\S+"
+    r"|(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}"
+)
+
+
+def _provider_machine_code(value: object) -> str:
+    code = str(value or "").strip().lower() if isinstance(value, str) else ""
+    if not _PROVIDER_MACHINE_CODE_RE.match(code) or _PROVIDER_SECRET_RE.search(code):
+        return ""
+    return code
+
+
+_PROVIDER_STRING_CODE_RE = re.compile(r"^[a-z]+(?:[._][a-z0-9]+)+$")
+
+
+def _provider_string_code(value: str) -> str:
+    """A machine code taken from free-form text only when it is separator-shaped."""
+    code = _provider_machine_code(value)
+    return code if _PROVIDER_STRING_CODE_RE.match(code) else ""
+
+
+def _provider_http_status(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and 100 <= value <= 599:
+        return value
+    return None
+
+
+def provider_failure_class(
+    http_status: object = None, error_code: object = "", message: object = "",
+) -> str:
+    """Typed class of one provider error: auth, config, quota, else error."""
+    code = str(error_code or "").strip().lower()
+    text = str(message or "")
+    status = _provider_http_status(http_status)
+    if _PROVIDER_CONFIG_RE.search(f"{code} {text}"):
+        return PROVIDER_FAILURE_CONFIG
+    if status in (402, 429) or _PROVIDER_QUOTA_RE.search(code):
+        return PROVIDER_FAILURE_QUOTA
+    if (
+        status in (401, 403)
+        or code in _PROVIDER_AUTH_CODES
+        or code.startswith("oauth_")
+        or "authentication" in code
+        or "credential" in code
+    ):
+        return PROVIDER_FAILURE_AUTH
+    if _PROVIDER_QUOTA_RE.search(text):
+        return PROVIDER_FAILURE_QUOTA
+    return PROVIDER_FAILURE_ERROR
+
+
+def _provider_error_fields(event: object) -> tuple[int | None, str, str] | None:
+    """Status/code/message of ONE provider- or CLI-owned error envelope."""
+    if not isinstance(event, dict):
+        return None
+    kind = str(event.get("type") or "").strip().lower()
+    subtype = str(event.get("subtype") or "").strip().lower()
+    assistant = kind == "assistant" and event.get("is_api_error_message") is True
+    if not (
+        (kind == "result" and event.get("is_error") is True)
+        or (kind == "system" and subtype == "api_retry")
+        or assistant
+        or kind in _PROVIDER_SUMMARY_ENVELOPES
+    ):
+        return None
+    status = None
+    for field in ("api_error_status", "error_status", "status"):
+        status = _provider_http_status(event.get(field))
+        if status is not None:
+            break
+    body = event.get("error")
+    code = ""
+    message = ""
+    if isinstance(body, str):
+        # A bare string is free-form text: keep only a separator-shaped code
+        # (authentication_failed), never a lone word that could be a credential.
+        # ponytail: shape heuristic; an underscore-shaped secret still passes.
+        code = _provider_string_code(body)
+        if not code:
+            head, sep, rest = body.strip().partition(":")
+            code = _provider_string_code(head) if sep else ""
+            message = rest if code else body
+    elif isinstance(body, dict):
+        code = _provider_machine_code(body.get("code") or body.get("type"))
+        if status is None:
+            status = _provider_http_status(body.get("status"))
+        data = body.get("data")
+        for candidate in (body.get("message"), data.get("message") if isinstance(data, dict) else None):
+            if isinstance(candidate, str) and candidate.strip():
+                message = candidate
+                break
+    # An assistant line's own content is MODEL output: only its code is read.
+    if not message and not assistant:
+        for field in ("result", "message"):
+            candidate = event.get(field)
+            if isinstance(candidate, str) and candidate.strip():
+                message = candidate
+                break
+    if status is None and not code and not message.strip():
+        return None
+    return status, code, message
+
+
+def provider_error_summary(
+    *,
+    state: str | None,
+    sealed_failure: Mapping[str, Any] | None = None,
+    stdout_path: str | Path | None = None,
+    stderr_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Bounded ``{http_status, error_code, failure_class, source}`` for a
+    launch_failed/worker_failed terminal, read where the logs are still in hand.
+
+    The launcher's sealed refusal record (when one was parsed) wins for status
+    and code; the LAST provider/CLI-owned error envelope of the stream supplies
+    whatever it lacks. The provider's free-form message is read only to type
+    the failure and is NEVER stored: it can carry a token or key value, so the
+    record holds machine-shaped fields only (status, code, class).
+    """
+    if str(state or "").strip().lower() not in _PROVIDER_SUMMARY_STATES:
+        return None
+    found: tuple[int | None, str, str] | None = None
+    for path in (stdout_path, stderr_path):
+        # A stream-json ``result`` line carries usage blocks and can exceed the
+        # classifier's 4 KiB window, which drops a cut line; read a wider window.
+        tail = _read_log_tail(path, max_bytes=_PROVIDER_SUMMARY_TAIL_BYTES)
+        lines = tail.splitlines()[-_PROVIDER_SUMMARY_MAX_LINES:]
+        for raw_line in lines:
+            line = raw_line.strip()
+            if line.startswith("data:"):
+                line = line[5:].strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except (TypeError, ValueError, RecursionError):
+                continue
+            fields = _provider_error_fields(event)
+            if isinstance(event, dict) and str(event.get("type") or "").strip().lower() == "result":
+                # The run's own result line is authoritative: a clean one, or an
+                # is_error one with no status/code/text (error_max_turns), means
+                # an earlier retry/error envelope was not this terminal's cause.
+                found = fields
+            elif fields is not None:
+                found = fields
+        if found is not None:
+            break
+    status, code, message = found if found is not None else (None, "", "")
+    sealed = sealed_failure if isinstance(sealed_failure, Mapping) else {}
+    sealed_error = sealed.get("provider_error")
+    sealed_error = sealed_error if isinstance(sealed_error, Mapping) else {}
+    sealed_status = _provider_http_status(sealed.get("http_status")) or _provider_http_status(
+        sealed_error.get("http_status")
+    )
+    sealed_code = _provider_machine_code(sealed.get("error_code")) or _provider_machine_code(
+        sealed_error.get("code")
+    )
+    status = sealed_status or status
+    code = sealed_code or code
+    if not message.strip() and isinstance(sealed_error.get("detail"), str):
+        message = sealed_error["detail"]
+    if status is None and not code:
+        # Free text alone never types a stored record: without a status or a
+        # machine code the terminal classifier's own class stands.
+        return None
+    # ``message`` only classifies: free-form provider text is never persisted.
+    return {
+        "schema_id": PROVIDER_ERROR_SUMMARY_SCHEMA,
+        "http_status": status,
+        "error_code": code,
+        "failure_class": provider_failure_class(status, code, message),
+        "source": "sealed" if (sealed_status or sealed_code) else "stream",
+    }
+
+
+def provider_error_record(
+    *,
+    state: str | None,
+    sealed_failure: object = None,
+    stdout_path: str | Path | None = None,
+    stderr_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """``{}`` or ``{"provider_error": summary}`` for a terminal record to merge.
+
+    The ONE call the launcher makes at terminal time (NF-2026-01190); the
+    summary is unsealed, so no route circuit ever trusts it.
+    """
+    summary = provider_error_summary(
+        state=state,
+        sealed_failure=sealed_failure if isinstance(sealed_failure, Mapping) else None,
+        stdout_path=stdout_path,
+        stderr_path=stderr_path,
+    )
+    return {} if summary is None else {"provider_error": summary}
+
+
 def terminal_workspace_cleanup_allowed(
     *, terminal_state: str | None, failure_class: str | None,
 ) -> bool:
