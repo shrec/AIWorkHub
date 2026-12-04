@@ -1688,3 +1688,147 @@ def test_an_unexpected_verifier_error_is_named_by_class_and_never_by_message(
 
     _assert_hunk_surface_only(delta, "delta_error:RuntimeError")
     assert str(tmp_path) not in json.dumps(delta)
+
+
+# The development_rules section is opaque to the reviewer module: the
+# repository's manifest decides what it holds, so these tests use made-up ids.
+def _rules_section(*rule_ids: str) -> dict[str, object]:
+    return {
+        "name": "development_rules",
+        "hit_count": len(rule_ids),
+        "content": json.dumps(
+            {
+                "schema_id": "aiworkhub.development_rules_prompt.v1",
+                "selected_rule_count": len(rule_ids),
+                "rules": [{"id": rule_id} for rule_id in rule_ids],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+    }
+
+
+def _all_lens_packet(**extra: object) -> dict[str, object]:
+    digest = hashlib.sha256(b"candidate-bytes").hexdigest()
+    return quality_reviewer.build_review_packet(
+        request_id="req-1",
+        task_id=TASK_ID,
+        claim_epoch=1,
+        worker_provider="claude",
+        changed_path_hashes={CANDIDATE_PATH: digest},
+        objective="deliver the packet as content",
+        scoped_audits={lens: _scoped_audit(lens, [CANDIDATE_PATH]) for lens in LENSES},
+        **extra,
+    )
+
+
+def test_a_packet_without_development_rules_is_byte_identical_to_today() -> None:
+    without = _packet()
+    explicit_none = _packet(development_rules=None)
+
+    assert "development_rules" not in without
+    assert explicit_none == without
+    assert explicit_none["packet_sha256"] == without["packet_sha256"]
+
+
+def test_development_rules_sit_at_the_top_level_and_the_digest_covers_them() -> None:
+    section = _rules_section("rule_a", "rule_b")
+    baseline = _packet()
+    packet = _packet(development_rules=section)
+
+    assert packet["development_rules"] == section
+    assert "development_rules" not in packet["contract"]
+    assert packet["packet_sha256"] != baseline["packet_sha256"]
+    other = _packet(development_rules=_rules_section("rule_a"))
+    assert other["packet_sha256"] != packet["packet_sha256"]
+    body = {k: v for k, v in packet.items() if k != "packet_sha256"}
+    assert quality_reviewer._canonical_digest(body) == packet["packet_sha256"]
+
+
+@pytest.mark.parametrize("lens", LENSES)
+def test_every_lens_packet_carries_development_rules_unchanged(lens: str) -> None:
+    section = _rules_section("rule_a")
+    packet = _all_lens_packet(development_rules=section)
+
+    lens_packet = quality_reviewer.build_lens_packet(packet, lens=lens)
+
+    assert lens_packet["development_rules"] == section
+    # The lens packet is re-sealed (its scoped audits were sliced) over a body
+    # that still includes the section.
+    assert lens_packet["packet_sha256"] != packet["packet_sha256"]
+    body = {k: v for k, v in lens_packet.items() if k != "packet_sha256"}
+    assert quality_reviewer._canonical_digest(body) == lens_packet["packet_sha256"]
+
+
+def test_the_rule_check_instruction_appears_only_with_selected_rules() -> None:
+    line = quality_reviewer.DEVELOPMENT_RULES_PROMPT_LINE
+
+    def prompt_for(**extra: object) -> str:
+        packet = _packet(**extra)
+        return quality_reviewer.build_review_prompt(
+            quality_reviewer.build_lens_packet(packet, lens="correctness"),
+            lens="correctness",
+        )
+
+    baseline = prompt_for()
+    assert line not in baseline
+    # Absent section: the prompt is the one built before the section existed.
+    assert prompt_for(development_rules=None) == baseline
+    selected = prompt_for(development_rules=_rules_section("rule_a"))
+    assert line in selected
+    assert "cites the rule id" in line
+    for no_rules in (
+        {"state": "unavailable", "reason": "development_rules_manifest_broken_symlink"},
+        _rules_section(),
+        {"name": "development_rules", "content": "not json"},
+        {},
+    ):
+        assert line not in prompt_for(development_rules=no_rules)
+
+
+def test_the_launcher_passes_the_scoped_development_rules_to_the_packet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    section = _rules_section("rule_a")
+    seen: dict[str, object] = {}
+
+    def fake_section(repo: Path, card: dict[str, object], *, workspace_root: Path) -> object:
+        seen["workspace_root"] = workspace_root
+        seen["task_id"] = card.get("task_id")
+        return section
+
+    monkeypatch.setattr(
+        process_launcher.project_context, "_development_rules_section", fake_section
+    )
+
+    packet = _launched_review_packet(tmp_path, monkeypatch)
+
+    assert packet["development_rules"] == section
+    assert seen["task_id"] == TASK_ID
+    assert Path(str(seen["workspace_root"])).name == "worktree"
+
+
+def test_the_launcher_marks_rules_unavailable_and_still_builds_the_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_args: object, **_kwargs: object) -> object:
+        raise process_launcher.project_context.ProjectContextError(
+            "development_rules_manifest_untrusted_or_unreadable"
+        )
+
+    monkeypatch.setattr(
+        process_launcher.project_context, "_development_rules_section", refuse
+    )
+
+    packet = _launched_review_packet(tmp_path, monkeypatch)
+
+    assert packet["development_rules"] == {
+        "state": "unavailable",
+        "reason": "development_rules_manifest_untrusted_or_unreadable",
+    }
+    assert quality_reviewer.DEVELOPMENT_RULES_PROMPT_LINE not in (
+        quality_reviewer.build_review_prompt(
+            quality_reviewer.build_lens_packet(packet, lens="correctness"),
+            lens="correctness",
+        )
+    )

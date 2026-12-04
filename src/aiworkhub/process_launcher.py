@@ -6722,6 +6722,7 @@ class ProcessManager:
                 candidate_delta=candidate_delta,
                 prior_findings=prior_findings,
                 manager_amendment=card.get("review_feedback"),
+                development_rules=quality_reviewer.development_rules_for(self.repo, card, workspace.path),
             )
             # Bind immutable inputs and the launch's sandbox_visibility receipt
             # into the sealed packet contract, then refresh its canonical digest.

@@ -110,6 +110,15 @@ MANAGER_AMENDMENT_PROMPT_LINE = (
     "Read manager_amendment before judging; it takes precedence over "
     "contract.acceptance; behaviour it requires is not a finding.\n"
 )
+# Emitted by build_review_prompt only when the packet's development_rules
+# section carries selected rules.  Rule-agnostic: it names no rule, topic or
+# path; the repository's manifest is the only source of what is required.
+DEVELOPMENT_RULES_PROMPT_LINE = (
+    "The packet's development_rules are this repository's own rules, already "
+    "scoped to this task. A changed line that violates a selected rule is a "
+    "finding, and the finding cites the rule id. The rules are requirements to "
+    "check, not evidence that they were checked.\n"
+)
 # Guidance only, emitted by build_review_prompt for the security lens alone; it
 # adds no finding schema, evidence level or severity rule.
 SECURITY_LENS_CHECKLIST = (
@@ -687,6 +696,7 @@ def build_review_packet(
     candidate_delta: Mapping[str, Any] | None = None,
     prior_findings: Mapping[str, Any] | None = None,
     manager_amendment: Mapping[str, Any] | None = None,
+    development_rules: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the only evidence packet an independent reviewer may receive.
 
@@ -716,6 +726,12 @@ def build_review_packet(
     level beside ``contract`` and ``packet_sha256`` covers it.  A first attempt
     has none: the key is then absent and the packet is byte-identical to one
     built without the argument.  See ``_manager_amendment_section``.
+
+    ``development_rules`` is the repository's own rule section already scoped
+    to this card (``project_context._development_rules_section``, or an
+    ``{"state": "unavailable", "reason": ...}`` marker).  It is requirements to
+    check, never evidence that they were checked; it sits at the top level so
+    ``packet_sha256`` covers it, and ``None`` leaves the packet unchanged.
 
     ``contract_truncation`` appears only if a contract field was cut at the cap.
     """
@@ -886,6 +902,11 @@ def build_review_packet(
     amendment = _manager_amendment_section(manager_amendment)
     if amendment is not None:
         body["manager_amendment"] = amendment
+    # The repository's own scoped rules are contract, like the amendment: a
+    # top-level section ``packet_sha256`` covers.  ``None`` leaves the key
+    # absent, so the packet stays byte-identical to one built without it.
+    if development_rules is not None:
+        body["development_rules"] = copy.deepcopy(dict(development_rules))
     if contract_truncations:
         body["contract_truncation"] = contract_truncations
     return {**body, "packet_sha256": _canonical_digest(body)}
@@ -948,7 +969,9 @@ def build_lens_packet(packet: Mapping[str, Any], *, lens: str) -> dict[str, Any]
 
     ``manager_amendment`` is deliberately NOT sliced: it amends the contract
     every lens judges against, so each lens packet carries it whole and its
-    re-seal covers it.
+    re-seal covers it.  ``development_rules`` gets the same treatment: the
+    repository's rules apply to every lens alike, and ``lens_body`` is a copy
+    of the whole body, so it is carried unchanged and re-sealed with it.
 
     The delta is sliced per lens too (NF-2026-02305): ``unchanged_since_reviewed``
     and ``rework_hunks`` say "already reviewed", which only a lens whose own
@@ -1817,6 +1840,14 @@ def build_review_prompt(
         if isinstance(packet.get("manager_amendment"), Mapping)
         else ""
     )
+    # Same rule for development_rules: the line exists only when the packet
+    # carries rules the repository selected for this card.  Absent, empty or
+    # "unavailable" sections add nothing.
+    development_rules_instruction = (
+        DEVELOPMENT_RULES_PROMPT_LINE
+        if _development_rules_selected(packet.get("development_rules"))
+        else ""
+    )
     use_file_transport = uses_packet_file_transport(packet_file, packet_root)
     if use_file_transport and packet_file is not None:
         _write_review_packet_file(Path(packet_file), encoded, packet_root=packet_root)
@@ -1875,6 +1906,7 @@ def build_review_prompt(
         "You are intentionally not given the worker's rationale, self-verdict, or final answer. "
         "Do not write, edit, format, or delete repository files.\n"
         f"{amendment_instruction}"
+        f"{development_rules_instruction}"
         f"{HUNK_REVIEW_SURFACE_INSTRUCTION}"
         f"{INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION}"
         f"{rework_instruction}"
@@ -3931,6 +3963,58 @@ def _manager_amendment_section(value: object) -> dict[str, str] | None:
         "instruction": instruction[:MAX_MANAGER_AMENDMENT_CHARS],
         "predecessor_request_id": str(value.get("predecessor_request_id") or "")[:200],
     }
+
+
+def _development_rules_selected(section: object) -> bool:
+    """True only when the packet's development_rules section carries rules.
+
+    The section is whatever ``project_context._development_rules_section``
+    produced (rules JSON-encoded under ``content``) or an
+    ``{"state": "unavailable", "reason": ...}`` marker.  Only rules the
+    repository actually selected for this card justify the prompt line; a
+    marker, an unreadable body or an empty selection is "no rules" here and
+    the prompt stays as it was.  Nothing about any rule is interpreted.
+    """
+
+    if not isinstance(section, Mapping):
+        return False
+    rules = section.get("rules")
+    if rules is None:
+        content = section.get("content")
+        if not isinstance(content, str):
+            return False
+        try:
+            parsed = json.loads(content)
+        except ValueError:
+            return False
+        rules = parsed.get("rules") if isinstance(parsed, Mapping) else None
+    return isinstance(rules, (list, tuple)) and len(rules) > 0
+
+
+def development_rules_for(
+    repo: Path, card: Mapping[str, Any], workspace_root: Path
+) -> dict[str, Any] | None:
+    """The repository's own rules scoped to ``card``, ready for the packet.
+
+    The rules are contract the reviewer judges changed lines against.  This
+    owns the ``project_context`` call so the launcher passes one argument: a
+    repository whose manifest cannot be supplied is named in the packet as
+    ``{"state": "unavailable", "reason": <error code>}`` and never fails the
+    review.  ``None`` (no manifest) leaves the packet byte-identical to one
+    built without the section.  Nothing about any rule is interpreted here.
+    """
+
+    try:
+        from . import project_context
+    except ImportError:
+        return {"state": "unavailable", "reason": "project_context_unavailable"}
+    try:
+        section = project_context._development_rules_section(
+            repo, dict(card), workspace_root=workspace_root
+        )
+    except project_context.ProjectContextError as exc:
+        return {"state": "unavailable", "reason": str(exc) or type(exc).__name__}
+    return dict(section) if isinstance(section, Mapping) else None
 
 
 def _prior_findings_rows(
