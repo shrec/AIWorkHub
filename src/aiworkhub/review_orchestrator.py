@@ -271,14 +271,21 @@ def _review_route_policy_enabled(
 
 
 _REVIEW_ROUTE_SKIP_LIMIT = 16
+# NF-2026-01206: the eligible exclusions that say the worker is BELOW the task's
+# risk or quality floor (haiku for a high-risk reviewer task, say). A timeout
+# fallback must not trade a stalled model for a weaker one, so for it these
+# are hard; every other selection keeps them soft exactly as before.
+_REVIEW_CAPABILITY_FLOOR_EXCLUSIONS = (
+    "observed_or_prior_quality_below_floor",
+    "quality_ceiling_below_floor",
+    "risk_exceeds_worker_limit",
+)
 # Ranker exclusions a read-only reviewer can still run under; any other reason
 # (unavailable, credentials, quota, provider, pin, kind) means it cannot run.
 _REVIEW_FALLBACK_ELIGIBLE_EXCLUSIONS = (
     provider_route_contracts.REASON_NOT_DECLARED + ":",
     "missing_tools:",
-    "observed_or_prior_quality_below_floor",
-    "quality_ceiling_below_floor",
-    "risk_exceeds_worker_limit",
+    *_REVIEW_CAPABILITY_FLOOR_EXCLUSIONS,
 )
 
 
@@ -299,10 +306,17 @@ def _ranker_exclusion_reasons(candidate: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(str(reason) for reason in raw if str(reason))
 
 
-def _ranker_exclusion_is_fallback_eligible(reasons: tuple[str, ...]) -> bool:
+def _ranker_exclusion_is_fallback_eligible(
+    reasons: tuple[str, ...], *, capability_floor_strict: bool = False,
+) -> bool:
     # No stated reason is unknown, and unknown is never eligible.
     return bool(reasons) and all(
-        reason.startswith(_REVIEW_FALLBACK_ELIGIBLE_EXCLUSIONS) for reason in reasons
+        reason.startswith(_REVIEW_FALLBACK_ELIGIBLE_EXCLUSIONS)
+        and not (
+            capability_floor_strict
+            and reason.startswith(_REVIEW_CAPABILITY_FLOOR_EXCLUSIONS)
+        )
+        for reason in reasons
     )
 
 
@@ -503,11 +517,17 @@ def select_reviewer_route(
     excluded_routes: frozenset[tuple[str, str, str]] = frozenset(),
     excluded_adapters: frozenset[str] = frozenset(),
     started_routes: tuple[tuple[str, str, str], ...] = (),
+    excluded_models: frozenset[str] = frozenset(),
+    capability_floor_strict: bool = False,
 ) -> Mapping[str, Any]:
     """Select one currently available review worker through canonical policy.
 
     ``started_routes`` (NF-2026-02356) are routes with a recorded successful
     start on this host, best first; empty keeps the plain ranked selection.
+    ``excluded_models`` and ``capability_floor_strict`` (NF-2026-01206) are set
+    only for a timeout fallback: every route serving the timed-out model is
+    skipped, and a route the ranker set aside for the risk/quality floor is
+    never taken as a fallback.
     """
     readiness = task_store.storage_readiness(repo)
     if not readiness.ready:
@@ -613,6 +633,8 @@ def select_reviewer_route(
         seen.add(identity)
         if absent:
             return route, absent
+        if _route_model_excluded(route, excluded_models):
+            return route, "excluded_model"
         return route, _review_route_refusal(
             repo, route, identity, model_policy, excluded_routes, excluded_adapters,
         )
@@ -654,7 +676,9 @@ def select_reviewer_route(
     ranker_hard = {
         _review_route_identity(entry): reasons
         for entry, reasons in ranker_excluded
-        if not _ranker_exclusion_is_fallback_eligible(reasons)
+        if not _ranker_exclusion_is_fallback_eligible(
+            reasons, capability_floor_strict=capability_floor_strict,
+        )
     }
     for identity in started_routes:
         examined = _examine(dict(zip(("runner", "adapter_id", "model"), identity)))
@@ -677,7 +701,9 @@ def select_reviewer_route(
         if examined is None:
             continue
         route, refusal = examined
-        if not _ranker_exclusion_is_fallback_eligible(reasons):
+        if not _ranker_exclusion_is_fallback_eligible(
+            reasons, capability_floor_strict=capability_floor_strict,
+        ):
             _record_skip(route, "ranker_excluded:" + ",".join(reasons))
             continue
         if refusal:
@@ -872,7 +898,9 @@ def _reviewer_route_retry_barred(state: str, card: Mapping[str, Any]) -> bool:
     return isinstance(evidence, Mapping) and evidence.get("quality_review_receipt") is not None
 
 
-def reviewer_terminal_disposition(status: Any) -> dict[str, Any]:
+def reviewer_terminal_disposition(
+    status: Any, *, timeout_route_retry: bool = True,
+) -> dict[str, Any]:
     """Canonical typed disposition for one terminal reviewer/worker status.
 
     Reads ONLY structured, system-owned fields: the process state, the card's
@@ -921,7 +949,8 @@ def reviewer_terminal_disposition(status: Any) -> dict[str, Any]:
     # sandbox (NF-2026-02086) each name the ADAPTER, not the candidate or the
     # manager: route_retry on a distinct route instead of a manager hold --
     # unless the manager cancelled the reviewer or it already submitted.
-    if not _reviewer_route_retry_barred(state, card):
+    barred = _reviewer_route_retry_barred(state, card)
+    if not barred:
         credential_code = terminal_failure_classification.reviewer_route_credential_code(
             reason
         )
@@ -940,7 +969,7 @@ def reviewer_terminal_disposition(status: Any) -> dict[str, Any]:
             return terminal_failure_classification.reviewer_route_retry_disposition(
                 behaviour_code, terminal_state=state,
             )
-    return terminal_failure_classification.failure_disposition_from_substatus(
+    disposition = terminal_failure_classification.failure_disposition_from_substatus(
         terminal_substatus=state,
         sealed_diagnostics=sealed,
         # ``error_code`` is the launcher's own closed-vocabulary field on a
@@ -953,6 +982,25 @@ def reviewer_terminal_disposition(status: Any) -> dict[str, Any]:
         ),
         reason=reason,
     )
+    # NF-2026-01206: a reviewer that timed out or stalled, and that nothing
+    # stronger placed (a sealed receipt, a refusal kind, a minted reason all
+    # win), failed on its ROUTE: one distinct-route retry instead of the
+    # fail-closed manager hold. Only the structured state, the card's own
+    # terminal failure class/substatus and the minted reason are read.
+    if (
+        timeout_route_retry
+        and not barred
+        and terminal_failure_classification.disposition_action(disposition)
+        == terminal_failure_classification.ACTION_MANAGER_JUDGMENT_UNKNOWN
+    ):
+        timeout_code = terminal_failure_classification.reviewer_route_timeout_code(
+            state, terminal.get("failure_class"), terminal.get("substatus"), reason,
+        )
+        if timeout_code:
+            return terminal_failure_classification.reviewer_route_timeout_disposition(
+                timeout_code, terminal_state=state,
+            )
+    return disposition
 
 
 # The actions after which ANOTHER reviewer attempt on this lens cannot help:
@@ -1407,6 +1455,14 @@ def reviewer_recovery_dispatch(
     pass. The telemetry counts the provider launch each decision avoided.
     """
     disposition = reviewer_terminal_disposition(status)
+    if terminal_failure_classification.reviewer_route_timeout(
+        disposition
+    ) and not terminal_failure_classification.distinct_route_retry_allowed(
+        disposition=disposition, attempts_made=attempts_made,
+    ):
+        # NF-2026-01206: the ONE timeout fallback is spent. A further timeout on
+        # this lens ends exactly as a reviewer timeout always did.
+        disposition = reviewer_terminal_disposition(status, timeout_route_retry=False)
     action = terminal_failure_classification.disposition_action(disposition)
     adapter_credential = (
         terminal_failure_classification.adapter_scoped_credential_failure(disposition)
@@ -1511,6 +1567,84 @@ def _same_route_successor(attempts: list[dict[str, Any]]) -> dict[str, Any] | No
         "adapter_id": str(last["adapter_id"]),
         "model": str(last["model"]),
     }
+
+
+# --- provider-timeout fallback (NF-2026-01206) ---------------------------
+#
+# A required-lens reviewer that timed out (an Opus stall, measured on a hosted
+# project) used to sit on a manager hold until someone launched another model
+# by hand. Its ONE distinct-route retry is now automatic, and the durable
+# retirement carries this marker so the planner -- on this pass or a later one,
+# in this process or a restarted one -- knows the successor is a timeout
+# fallback: another MODEL, never a route the ranker set aside for the risk or
+# quality floor, recorded as ``route_fallback.reason == "provider_timeout"``.
+_TIMEOUT_FALLBACK_MARKER = ":provider_timeout_fallback"
+REVIEWER_TIMEOUT_FALLBACK_REASON = "provider_timeout"
+
+
+def _mark_timeout_fallback(retirement: str, dispatch: Mapping[str, Any]) -> str:
+    """Stamp a retirement whose dispatch spends the one timeout fallback."""
+    if dispatch.get("relaunch_distinct_route") is True and (
+        terminal_failure_classification.reviewer_route_timeout(dispatch.get("disposition"))
+    ):
+        return retirement + _TIMEOUT_FALLBACK_MARKER
+    return retirement
+
+
+def _timeout_failed_route(
+    attempts: list[dict[str, Any]],
+) -> tuple[str, str, str] | None:
+    """The timed-out route a successor is still owed a fallback for, or ``None``.
+
+    The last attempt that actually STARTED decides: a fallback that never
+    started (NF-2026-02356 start failure) spends no slot, so the successor
+    planned after it is still the timeout fallback and keeps its constraints.
+    """
+    started = [
+        row for row in attempts
+        if str(row["state"]) == "retired"
+        and not _attempt_never_started(row["failure_reason"])
+    ]
+    if not attempts or str(attempts[-1]["state"]) != "retired" or not started:
+        return None
+    last = started[-1]
+    tokens = {token.strip() for token in str(last["failure_reason"] or "").split(":")}
+    if _TIMEOUT_FALLBACK_MARKER.lstrip(":") not in tokens:
+        return None
+    return (str(last["runner"]), str(last["adapter_id"]), str(last["model"]))
+
+
+def _timeout_excluded_models(failed: tuple[str, str, str] | None) -> frozenset[str]:
+    """The failed route's model, as recorded and as the launcher resolves it."""
+    if failed is None:
+        return frozenset()
+    return frozenset({failed[2], _canonical_route_model(*failed)} - {""})
+
+
+def _route_model_excluded(route: Mapping[str, Any], models: frozenset[str]) -> bool:
+    """Whether ``route`` serves one of ``models`` (either spelling)."""
+    if not models:
+        return False
+    model = str(route.get("model") or "")
+    return model in models or _canonical_route_model(
+        str(route.get("runner") or ""), str(route.get("adapter_id") or ""), model,
+    ) in models
+
+
+def _with_timeout_fallback(
+    route: dict[str, Any], failed: tuple[str, str, str] | None,
+) -> dict[str, Any]:
+    """Record why a timeout successor was chosen, keeping any selection fallback."""
+    if failed is None:
+        return route
+    fallback: dict[str, Any] = {
+        "reason": REVIEWER_TIMEOUT_FALLBACK_REASON,
+        "failed_route": dict(zip(("runner", "adapter_id", "model"), failed)),
+    }
+    prior = route.get("route_fallback")
+    if isinstance(prior, Mapping):
+        fallback["selection_fallback"] = dict(prior)
+    return {**route, "route_fallback": fallback}
 
 
 # --- mechanical short-circuit -------------------------------------------
@@ -5144,6 +5278,8 @@ class ReviewOrchestrator:
         *,
         excluded_adapters: frozenset[str] = frozenset(),
         started_routes: tuple[tuple[str, str, str], ...] = (),
+        excluded_models: frozenset[str] = frozenset(),
+        capability_floor_strict: bool = False,
     ) -> dict[str, Any]:
         if self.route_selector is select_reviewer_route:
             selected = select_reviewer_route(
@@ -5151,6 +5287,8 @@ class ReviewOrchestrator:
                 excluded_routes=excluded,
                 excluded_adapters=excluded_adapters,
                 started_routes=started_routes,
+                excluded_models=excluded_models,
+                capability_floor_strict=capability_floor_strict,
             )
         else:
             selected = self.route_selector(self.manager.repo, reviewer_task_id, lens)
@@ -5169,6 +5307,10 @@ class ReviewOrchestrator:
                     "excluded_route" if identity in excluded else "excluded_adapter"
                 ),
             }])
+        # NF-2026-01206: whatever selector chose it, a timeout fallback never
+        # runs the timed-out model again.
+        if _route_model_excluded(route, excluded_models):
+            raise ReviewRouteUnavailable(lens, [{**route, "skip": "excluded_model"}])
         # NF-2026-02388: whatever selector chose it, an adapter the launcher
         # cannot pin is skipped with its reason here, never launched.
         unpinnable = reviewer_route_adapter_refusal(route)
@@ -5303,6 +5445,7 @@ class ReviewOrchestrator:
             retirement, dispatch = _allow_same_route_successor(
                 attempt, retirement, dispatch,
             )
+        retirement = _mark_timeout_fallback(retirement, dispatch)
         if dispatch["route_hold"]:
             retirement = f"{retirement}{_ROUTE_HOLD_MARKER}{dispatch['action']}"
         if not self._retire_route_attempt(action, attempt, retirement):
@@ -5419,11 +5562,19 @@ class ReviewOrchestrator:
         """
         rows = list(attempts)
         excluded, excluded_adapters = _route_attempt_exclusions(rows)
+        # NF-2026-01206: a timeout fallback also excludes the timed-out MODEL
+        # on every adapter, and never falls back below the capability floor.
+        timed_out = _timeout_failed_route(rows)
+        floor: dict[str, Any] = {
+            "excluded_models": _timeout_excluded_models(timed_out),
+            "capability_floor_strict": timed_out is not None,
+        }
         try:
-            return self._select_attempt_route(
+            route = self._select_attempt_route(
                 reviewer_task_id, lens, excluded,
                 excluded_adapters=excluded_adapters,
                 started_routes=started_routes,
+                **floor,
             )
         except RuntimeError as exc:
             if not str(exc).startswith("review_route_unavailable:"):
@@ -5433,11 +5584,13 @@ class ReviewOrchestrator:
             )
             if narrowed_adapters == excluded_adapters:
                 raise
-        return self._select_attempt_route(
-            reviewer_task_id, lens, excluded,
-            excluded_adapters=narrowed_adapters,
-            started_routes=started_routes,
-        )
+            route = self._select_attempt_route(
+                reviewer_task_id, lens, excluded,
+                excluded_adapters=narrowed_adapters,
+                started_routes=started_routes,
+                **floor,
+            )
+        return _with_timeout_fallback(route, timed_out)
 
     def _plan_route_attempt(
         self, action: review_lifecycle.ReviewAction
@@ -5827,6 +5980,7 @@ class ReviewOrchestrator:
             retirement, dispatch = _mark_start_failure(
                 attempt, result, retirement, dispatch,
             )
+            retirement = _mark_timeout_fallback(retirement, dispatch)
             pre_provider_credential_hold = (
                 dispatch["action"]
                 == terminal_failure_classification.ACTION_CREDENTIAL_HOLD
@@ -6236,6 +6390,7 @@ class ReviewOrchestrator:
                 retirement, dispatch = _allow_same_route_successor(
                     attempt, retirement, dispatch,
                 )
+                retirement = _mark_timeout_fallback(retirement, dispatch)
                 if dispatch["route_hold"]:
                     retirement = (
                         f"{retirement}{_ROUTE_HOLD_MARKER}{dispatch['action']}"

@@ -3839,6 +3839,57 @@ def reviewer_route_retry_disposition(
     )
 
 
+# NF-2026-01206: a REVIEWER that timed out or stalled (``timed_out``, a
+# provider/stall timeout class, ``no_terminal_event``) only failed to report on
+# its route; it judged nothing. The worker path keeps ``CAUSE_TIMEOUT`` ->
+# ``manager_judgment_unknown`` exactly, because there a timeout can be an
+# infinite loop in the candidate. Closed vocabulary, matched by whole token.
+# The timeout/stall STATES are the module's own (``liveness_lost`` is a lost
+# process, not a timeout, and stays out); the reviewer-only codes are added.
+REVIEWER_ROUTE_TIMEOUT_CODES: frozenset[str] = frozenset(
+    _TIMEOUT_STALL_STATES - {"liveness_lost"}
+) | frozenset({
+    "worker_timed_out", "provider_timeout", "stall_timeout", "no_terminal_event",
+})
+_REVIEWER_ROUTE_TIMEOUT_EVIDENCE = "reviewer_route_timeout"
+
+
+def reviewer_route_timeout_code(*values: Any) -> str:
+    """The first timeout code among ``values``' ``:``-separated tokens, or ``""``."""
+    for value in values:
+        for token in str(value or "").strip().lower().split(":"):
+            token = token.strip()
+            if token in REVIEWER_ROUTE_TIMEOUT_CODES:
+                return token
+    return ""
+
+
+def reviewer_route_timeout_disposition(
+    code: str, *, terminal_state: str | None = None,
+) -> dict[str, Any]:
+    """The typed distinct-route retry for one reviewer's own timeout.
+
+    ``route_retry`` through :data:`CAUSE_PROVIDER_TRANSIENT`, so the one
+    :data:`MAX_DISTINCT_ROUTE_RETRIES` budget bounds it. ``failure_class`` is
+    pinned to unknown, never transient: a timed-out model is not evidence that
+    its own route will answer next time, so no same-route successor is earned.
+    """
+    return _typed_disposition(
+        cause=CAUSE_PROVIDER_TRANSIENT,
+        evidence_authority=EVIDENCE_AUTHORITY_AIWORKHUB_REASON,
+        evidence=f"{_REVIEWER_ROUTE_TIMEOUT_EVIDENCE}={code}",
+        terminal_state=terminal_state,
+        failure_class=FAILURE_CLASS_UNKNOWN,
+    )
+
+
+def reviewer_route_timeout(disposition: Any) -> bool:
+    """Whether ``disposition`` is :func:`reviewer_route_timeout_disposition`'s."""
+    return isinstance(disposition, Mapping) and str(
+        disposition.get("evidence") or ""
+    ).startswith(_REVIEWER_ROUTE_TIMEOUT_EVIDENCE + "=")
+
+
 def reviewer_route_credential_code(reason: Any) -> str:
     """The adapter-scoped credential code owning one reviewer's reason, or ``""``.
 
