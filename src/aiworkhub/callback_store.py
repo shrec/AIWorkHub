@@ -311,7 +311,8 @@ def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
           member_count INTEGER NOT NULL DEFAULT 0,
           not_before_at TEXT NOT NULL DEFAULT '',
           hard_failure_count INTEGER NOT NULL DEFAULT 0,
-          last_failure_kind TEXT NOT NULL DEFAULT ''
+          last_failure_kind TEXT NOT NULL DEFAULT '',
+          expired_lease_id TEXT NOT NULL DEFAULT ''
         )
         """
     )
@@ -326,6 +327,9 @@ def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
         ("not_before_at", "TEXT NOT NULL DEFAULT ''"),
         ("hard_failure_count", "INTEGER NOT NULL DEFAULT 0"),
         ("last_failure_kind", "TEXT NOT NULL DEFAULT ''"),
+        # NF-2026-01201: the lease ``_reclaim_expired_batches`` cleared, kept
+        # so a late ack can be told apart from a foreign/superseded one.
+        ("expired_lease_id", "TEXT NOT NULL DEFAULT ''"),
     ):
         if not _column_exists(conn, "callback_batches", column):
             try:
@@ -1221,9 +1225,13 @@ def _reclaim_expired_batches(conn: sqlite3.Connection, now_iso: str) -> None:
         ):
             batch_ids.append(stranded["batch_id"])
     for batch_id in batch_ids:
+        # NF-2026-01201: keep the cleared lease in ``expired_lease_id`` so a
+        # late ack from the expired owner can be told apart from a foreign
+        # one.  A lease-less stranded batch never overwrites a kept lease.
         conn.execute(
-            "UPDATE callback_batches SET state='pending', lease_id='', lease_expires_at='', "
-            "not_before_at='' WHERE batch_id=?",
+            "UPDATE callback_batches SET state='pending', "
+            "expired_lease_id=CASE WHEN lease_id<>'' THEN lease_id ELSE expired_lease_id END, "
+            "lease_id='', lease_expires_at='', not_before_at='' WHERE batch_id=?",
             (batch_id,),
         )
         conn.execute(
@@ -1431,26 +1439,61 @@ def _acknowledge_inside_transaction(
         return {"acknowledged": False, "batch_id": batch_id, "reason": "lease_id_required"}
     lease_id = lease_id.strip()
     row = conn.execute(
-        "SELECT state, lease_id, provider, origin_thread_id "
+        "SELECT state, lease_id, expired_lease_id, provider, origin_thread_id "
         "FROM callback_batches WHERE batch_id=?",
         (batch_id,),
     ).fetchone()
     if row is None:
         return {"acknowledged": False, "batch_id": batch_id, "reason": "batch_not_found"}
+    same_route = (
+        str(row["provider"] or "").lower() == str(provider or "").lower()
+        and row["origin_thread_id"] == origin_thread_id
+    )
     if (
         idempotent_on_delivered
         and row["state"] == "delivered"
         and row["lease_id"] == lease_id
-        and str(row["provider"] or "").lower() == str(provider or "").lower()
-        and row["origin_thread_id"] == origin_thread_id
+        and same_route
     ):
         return {"acknowledged": True, "batch_id": batch_id, "reason": "already_delivered"}
+    # NF-2026-01201: a review can outlive the claim lease, so another claim's
+    # ``_reclaim_expired_batches`` may revert this batch to pending before the
+    # manager acks it.  The reclaim kept the lease it cleared in
+    # ``expired_lease_id``; the same route returning with exactly that lease
+    # on the still-unclaimed batch proves receipt, so it is delivered instead
+    # of being redelivered for a card that was already handled.
+    if (
+        row["state"] == "pending"
+        and not row["lease_id"]
+        and row["expired_lease_id"] == lease_id
+        and same_route
+    ):
+        late = conn.execute(
+            """
+            UPDATE callback_batches
+            SET state='delivered', lease_id=?, updated_at=?
+            WHERE batch_id=? AND state='pending' AND lease_id='' AND expired_lease_id=?
+            """,
+            (lease_id, now_iso, batch_id, lease_id),
+        )
+        if late.rowcount != 1:
+            return {"acknowledged": False, "batch_id": batch_id, "reason": "batch_changed_under_ack"}
+        conn.execute(
+            "UPDATE callback_outbox SET state='delivered', updated_at=? WHERE batch_id=? AND state='pending'",
+            (now_iso, batch_id),
+        )
+        return {"acknowledged": True, "batch_id": batch_id, "reason": "late_ack_after_lease_expiry"}
     if row["state"] != "inflight":
         return {
             "acknowledged": False, "batch_id": batch_id,
             "reason": f"batch_not_inflight:{row['state']}",
         }
     if row["lease_id"] != lease_id:
+        # The batch was reclaimed and claimed again under a successor lease:
+        # the old lease is told apart from a foreign one and refused without
+        # mutation, so the successor still owns the delivery.
+        if row["expired_lease_id"] == lease_id and same_route:
+            return {"acknowledged": False, "batch_id": batch_id, "reason": "lease_superseded"}
         return {"acknowledged": False, "batch_id": batch_id, "reason": "lease_mismatch"}
     if str(row["provider"] or "").lower() != str(provider or "").lower():
         return {"acknowledged": False, "batch_id": batch_id, "reason": "provider_mismatch"}
