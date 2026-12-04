@@ -14,6 +14,7 @@ silently, with the tests still green.
 
 from __future__ import annotations
 
+import time
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:  # names used only in annotations, which are never evaluated
@@ -41,6 +42,85 @@ LAUNCH_ISOLATED_ANNOTATION_ALIASES: tuple[str, ...] = (
     "_PathT",
     "_WorkerWorkspaceT",
 )
+
+# NF-2026-01184: a provider that dies within ~1 s of spawn (e.g. a 403
+# oauth_not_allowed_for_organization) used to be reported as 'running'.  After
+# spawn the launch reply waits at most this many seconds for the child; 0
+# disables the probe and restores the old immediate 'running' reply.  Read at
+# call time (never bound as a default) so tests can monkeypatch it.
+LAUNCH_EARLY_EXIT_PROBE_SECONDS: float = 3.0
+LAUNCH_EARLY_EXIT_POLL_SECONDS: float = 0.1
+LAUNCH_EARLY_EXIT_STATUS_HINT = (
+    "the launched process exited during the launch probe; agent_task_status "
+    "holds the classified terminal failure for this request"
+)
+# Bounded subset of the finalizer's terminal event surfaced in the reply; the
+# full event stays in the request log, which agent_task_status reads.
+_EARLY_EXIT_TERMINAL_EVENT_KEYS: tuple[str, ...] = (
+    "state",
+    "exit_code",
+    "returncode",
+    "error",
+    "reason",
+    "substatus",
+    "failure_class",
+    "failure_kind",
+    "terminal_failure",
+    "provider_failure",
+)
+
+
+def probe_launch_early_exit(
+    manager: Any,
+    request_id: str,
+    process: Any,
+    monitor: Any,
+    reply: dict[str, Any],
+) -> dict[str, Any]:
+    """Return ``reply``, or a non-'running' copy when the child already exited.
+
+    Waits on the already started monitor thread -- which runs the existing
+    finalizer -- for at most ``LAUNCH_EARLY_EXIT_PROBE_SECONDS``.  It never
+    kills the child and never finalizes on its own: when the monitor finished
+    in time the finalizer's own terminal event supplies the state, otherwise
+    the reply says 'exited' with the exit code and points at agent_task_status.
+    """
+
+    window = float(LAUNCH_EARLY_EXIT_PROBE_SECONDS)
+    if window <= 0:
+        return reply
+    probed = dict(reply)
+    try:
+        deadline = time.monotonic() + window
+        while monitor.is_alive():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            monitor.join(min(LAUNCH_EARLY_EXIT_POLL_SECONDS, remaining))
+        exit_code = process.poll()
+        if exit_code is None:
+            return reply
+        # Once an exit is observed it is never undone: a later error keeps 'exited'.
+        probed["state"] = "exited"
+        probed["exit_code"] = exit_code
+        probed["early_exit_probe_seconds"] = window
+        probed["status_hint"] = LAUNCH_EARLY_EXIT_STATUS_HINT
+        if monitor.is_alive():
+            return probed
+        events = manager._request_events(request_id)
+        latest = events[-1] if events else None
+        state = latest.get("state") if isinstance(latest, dict) else None
+        if isinstance(state, str) and state and state != "running":
+            probed["state"] = state
+            probed["terminal_event"] = {
+                key: latest[key]
+                for key in _EARLY_EXIT_TERMINAL_EVENT_KEYS
+                if key in latest
+            }
+        return probed
+    except Exception as exc:  # noqa: BLE001 - the child is live and monitored
+        probed["early_exit_probe_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return probed
 
 # The seams are runtime names only.  ``Any`` and ``Callable`` appear solely in
 # annotations -- which are never evaluated -- so they are resolved from this
@@ -1708,7 +1788,7 @@ def launch_isolated(
             )
             thread.start()
 
-        return {
+        reply = {
             "ok": True,
             "launch_implemented": LAUNCH_IMPLEMENTED,
             "launch_enabled": True,
@@ -1729,6 +1809,11 @@ def launch_isolated(
             "shell": False,
             **_legacy_timeout_fields(timeout_seconds),
         }
+        # NF-2026-01184: never answer 'running' for a child that already died.
+        # Imported here, not re-bound as a seam: the helper lives in this module.
+        from .process_launcher_launch_isolated import probe_launch_early_exit
+
+        return probe_launch_early_exit(self, request_id, process, thread, reply)
     except _ReviewerReservationTerminalized:
         return _abandon_terminalized_reviewer()
     except Exception as exc:  # noqa: BLE001 - return durable launch diagnostics

@@ -87,6 +87,24 @@ def deterministic_process_launch_capacity(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def launch_early_exit_probe_disabled(monkeypatch):
+    """Disable the NF-2026-01184 launch probe unless a test opts back in.
+
+    Launcher tests drive ``launch_isolated`` with fake processes whose ``poll``
+    never settles (or real children that exit at once) and fake monitor
+    threads; the probe would block each for the full window or rewrite the
+    'running' reply they assert.  tests/test_launch_early_exit_nf01184.py
+    re-enables it per test with its own monkeypatch.
+    """
+
+    from aiworkhub import process_launcher_launch_isolated
+
+    monkeypatch.setattr(
+        process_launcher_launch_isolated, "LAUNCH_EARLY_EXIT_PROBE_SECONDS", 0.0
+    )
+
+
+@pytest.fixture(autouse=True)
 def pinned_toolchain_authority_secret(monkeypatch):
     """A contained validation lane cannot create the on-disk authority key, so pin it."""
 
