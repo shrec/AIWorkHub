@@ -7990,6 +7990,7 @@ _FIT_PROTECTED_KEYS: frozenset[str] = frozenset({
     "retrieval_expression", "match_kind", "fit_dropped", "bundle_type",
     "files_scanned", "bytes_scanned", "scan_truncated", "scan_file_cap",
     "scan_byte_cap", "oversized_files_skipped", "refresh", "refreshed_files",
+    "query_symbol", "result_state", "incomplete_reason",
 })
 # Explicit fit priority (source_graph-1).  Sections that restate or decorate
 # the primary rows are dropped WHOLE, least valuable first, before a single
@@ -8816,19 +8817,62 @@ def _merge_impact_call_edges(
 
 def _impact_symbol_call_edges(
     conn: sqlite3.Connection, query: str, *, limit: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+) -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]], str, dict[str, Any], int,
+]:
     """Call edges of the one symbol ``query`` names, or nothing if it is not one.
 
     Same rule as ``calls``: only an exact definition is bound.  An ambiguous
-    name is not guessed, and an unresolved edge is not given a target.
+    name is not guessed, and an unresolved edge is not given a target.  The
+    fourth item is the ``query_symbol`` receipt (``requested``, ``resolved``,
+    ``resolution`` in ``calls`` vocabulary) so an empty edge list can be told
+    apart from a symbol nobody calls; the fifth is the count of same-name
+    unresolved callers that could not be attributed to the symbol.
     """
 
     candidates, resolution = _resolve_calls_query_symbol(conn, query, "")
+    query_symbol: dict[str, Any] = {
+        "requested": str(query or "").strip(),
+        "resolved": None,
+        "resolution": resolution,
+    }
     if resolution != "exact_symbol_match":
-        return [], [], ""
+        return [], [], "", query_symbol, 0
     symbol = candidates[0]
-    outgoing, incoming = _calls_edges_for_symbol(conn, symbol, limit=limit)
-    return outgoing, incoming, str(symbol.get("file_path") or "")
+    outgoing, incoming, unattributed = _calls_edges_and_unattributed_count(
+        conn, symbol, limit=limit,
+    )
+    query_symbol["resolved"] = str(symbol.get("qualname") or "")
+    return (
+        outgoing, incoming, str(symbol.get("file_path") or ""),
+        query_symbol, unattributed,
+    )
+
+
+def _impact_result_state(
+    query_symbol: dict[str, Any], unattributed: int, *, has_edges: bool,
+    truncated: bool = False,
+) -> tuple[str, str]:
+    """``(result_state, incomplete_reason)`` for an ``impact`` reply.
+
+    ``complete`` only when the query resolved to exactly one symbol, no
+    same-name incoming edge was withheld and the incoming caller list was not
+    cut by the edge cap or the row budget; every other reply names why an empty
+    or short caller list must not be read as "no callers".
+    """
+
+    resolution = str(query_symbol.get("resolution") or "unknown")
+    if resolution == "exact_symbol_match":
+        if truncated:
+            return "incomplete", "incoming_edges_truncated"
+        if unattributed <= 0:
+            return "complete", ""
+        if not has_edges:
+            return "incomplete", f"no_graph_evidence:{resolution}"
+        return "incomplete", "unresolved_same_name_edges_not_attributed"
+    if not has_edges:
+        return "incomplete", f"no_graph_evidence:{resolution}"
+    return "incomplete", f"non_exact_resolution:{resolution}"
 
 
 def _impact_inbound_count(
@@ -8947,9 +8991,10 @@ def impact(repo_root: Path, query: str, budget: int = 64) -> dict[str, Any]:
         sampled_outgoing, sampled_incoming = _call_edges_for_files(
             conn, files, limit=edge_limit,
         )
-        symbol_outgoing, symbol_incoming, symbol_file = _impact_symbol_call_edges(
-            conn, query, limit=edge_limit,
-        )
+        (
+            symbol_outgoing, symbol_incoming, symbol_file,
+            query_symbol, symbol_unattributed,
+        ) = _impact_symbol_call_edges(conn, query, limit=edge_limit)
         if symbol_file and symbol_file not in files:
             files.append(symbol_file)
         outgoing = _merge_impact_call_edges(
@@ -8993,12 +9038,23 @@ def impact(repo_root: Path, query: str, budget: int = 64) -> dict[str, Any]:
             sampled_outgoing=sampled_outgoing,
             limit=budget,
         )
+        incoming_truncated = (
+            len(symbol_incoming) >= edge_limit or len(incoming) > budget
+        )
+        result_state, incomplete_reason = _impact_result_state(
+            query_symbol, symbol_unattributed,
+            has_edges=bool(incoming or outgoing),
+            truncated=incoming_truncated,
+        )
         return _fit_payload_bytes({
             "mode": "impact", "query": query, "budget": budget,
             "impacted_files": rows[:budget],
             "incoming_calls": incoming[:budget],
             **insights,
             "affected_files": affected,
+            "query_symbol": query_symbol,
+            "result_state": result_state,
+            "incomplete_reason": incomplete_reason,
             "truncated": len(rows) > budget or len(incoming) > budget,
         }, max(512, budget * 768))
     finally:

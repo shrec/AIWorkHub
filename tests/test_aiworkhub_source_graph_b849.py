@@ -7217,3 +7217,87 @@ def _content_json(content):
     """Compatibility shim: NF-2026-01448 made a single-page source_graph
     reply's ``content`` a dict; accept either shape."""
     return content if isinstance(content, dict) else json.loads(content)
+
+
+def _impact_completeness_repo(tmp_path):
+    repo = _new_repo(tmp_path, "repo")
+    _write(
+        repo / "pkg" / "helpers.py",
+        "def rm56_target(value):\n    return value + 1\n",
+    )
+    _write(
+        repo / "pkg" / "caller.py",
+        "from pkg.helpers import rm56_target\n\n"
+        "def run(value):\n    return rm56_target(value)\n",
+    )
+    sg.build_index(repo, incremental=False)
+    return repo
+
+
+def test_impact_exact_symbol_with_callers_is_complete(tmp_path):
+    repo = _impact_completeness_repo(tmp_path)
+
+    impacted = sg.impact(repo, "rm56_target", budget=16)
+
+    assert impacted["query_symbol"]["requested"] == "rm56_target"
+    assert impacted["query_symbol"]["resolution"] == "exact_symbol_match"
+    assert impacted["query_symbol"]["resolved"]
+    assert impacted["result_state"] == "complete"
+    assert impacted["incomplete_reason"] == ""
+    assert any(
+        edge.get("caller_file") == "pkg/caller.py"
+        for edge in impacted["incoming_calls"]
+    )
+
+
+def test_impact_unknown_symbol_is_incomplete_with_named_reason(tmp_path):
+    repo = _impact_completeness_repo(tmp_path)
+
+    impacted = sg.impact(repo, "rm56_no_such_symbol", budget=16)
+
+    assert impacted["query_symbol"]["requested"] == "rm56_no_such_symbol"
+    assert impacted["query_symbol"]["resolved"] is None
+    assert impacted["query_symbol"]["resolution"] != "exact_symbol_match"
+    assert impacted["result_state"] == "incomplete"
+    assert impacted["incomplete_reason"]
+    assert impacted["incomplete_reason"].endswith(
+        impacted["query_symbol"]["resolution"]
+    )
+    assert not impacted["incoming_calls"]
+
+
+def test_impact_truncated_caller_list_is_incomplete(tmp_path):
+    repo = _new_repo(tmp_path, "repo")
+    _write(
+        repo / "pkg" / "helpers.py",
+        "def rm56_target(value):\n    return value + 1\n",
+    )
+    for name in ("alpha", "beta", "gamma"):
+        _write(
+            repo / "pkg" / f"caller_{name}.py",
+            "from pkg.helpers import rm56_target\n\n"
+            f"def run_{name}(value):\n    return rm56_target(value)\n",
+        )
+    sg.build_index(repo, incremental=False)
+
+    impacted = sg.impact(repo, "rm56_target", budget=1)
+
+    assert impacted["query_symbol"]["resolution"] == "exact_symbol_match"
+    assert impacted["result_state"] == "incomplete"
+    assert impacted["incomplete_reason"] == "incoming_edges_truncated"
+
+
+def test_impact_completeness_keys_survive_budget_fitting():
+    for key in ("query_symbol", "result_state", "incomplete_reason"):
+        assert key in sg._FIT_PROTECTED_KEYS
+    fitted = sg._fit_payload_bytes({
+        "mode": "impact", "query": "q", "budget": 1,
+        "impacted_files": [{"file_path": f"f{i}.py", "pad": "x" * 200} for i in range(40)],
+        "query_symbol": {"requested": "q", "resolved": None, "resolution": "x"},
+        "result_state": "incomplete",
+        "incomplete_reason": "no_graph_evidence:x",
+        "truncated": False,
+    }, 512)
+    assert fitted["query_symbol"]["resolution"] == "x"
+    assert fitted["result_state"] == "incomplete"
+    assert fitted["incomplete_reason"] == "no_graph_evidence:x"
