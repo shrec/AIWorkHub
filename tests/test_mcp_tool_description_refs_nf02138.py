@@ -37,6 +37,7 @@ _SUFFIX_ALLOWLIST = frozenset({
     "review_queue",  # facet key of the aiworkhub_completion_inbox reply (the tool is named in full beside it)
     "task_health",  # section key of the aiworkhub_manager_bootstrap reply (task_hygiene/task_health bodies)
     "learning_commit",  # reply key under which accept/reject return the inline learning-commit reply
+    "development_rules",  # stem of the .aiworkhub/config/development_rules.json manifest path the tool reports
 })
 
 _CHILD = r"""
