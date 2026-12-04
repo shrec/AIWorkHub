@@ -66,7 +66,14 @@ def test_claude_callback_contract_names_the_watcher_and_the_loop():
     assert "aiworkhub_claude_callback_wait" in contract
     assert "immediately ack" in contract
     assert contract.index("aiworkhub_claude_callback_wait") > contract.index(_WATCHER)
-    assert contract.endswith("then restart the watcher")
+    # NF-2026-01197: the published command is the --follow form under a line
+    # monitor; each callback_pending line is wait + ack with no restart, and the
+    # one-shot fallback for hosts without a line monitor is still named.
+    assert "--origin-thread-id <manager session id> --follow`" in contract
+    assert "line monitor" in contract and "Monitor tool" in contract
+    assert "callback_pending" in contract
+    assert "with no restart" in contract
+    assert contract.endswith("one-shot form exits on each callback and is restarted after the ack")
 
 
 def test_remediation_names_the_watcher_and_the_loop():
@@ -74,7 +81,12 @@ def test_remediation_names_the_watcher_and_the_loop():
     assert _WATCHER in text
     assert "aiworkhub_claude_callback_wait" in text
     assert "aiworkhub_claude_callback_ack" in text
-    assert "restart the watcher" in text
+    # NF-2026-01197: the follow watcher stays alive; each line is wait + ack, no restart.
+    assert "--origin-thread-id <manager session id> --follow`" in text
+    assert "callback_pending" in text
+    assert "with no restart" in text
+    assert text.index("aiworkhub_claude_callback_wait") < text.index("aiworkhub_claude_callback_ack")
+    assert "one-shot form exits on each callback and is restarted after the ack" in text
 
 
 def test_health_with_no_live_delivery_carries_remediation(monkeypatch):
@@ -105,7 +117,11 @@ def test_docs_claude_code_bullets_name_the_watcher_and_the_loop():
         assert "once per session" in bullet.lower(), name
         assert "aiworkhub_claude_callback_wait" in bullet, name
         assert "aiworkhub_claude_callback_ack" in bullet, name
-        assert "restart the watcher" in bullet, name
+        # NF-2026-01197: the published form is --follow; it is never restarted.
+        assert "--origin-thread-id <manager session id> --follow" in bullet, name
+        assert "callback_pending" in bullet, name
+        assert "with no restart" in bullet, name
+        assert bullet.index("aiworkhub_claude_callback_wait") < bullet.index("aiworkhub_claude_callback_ack"), name
 
 
 def test_codex_manager_inbox_gets_no_claude_remediation(monkeypatch):

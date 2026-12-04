@@ -34,11 +34,15 @@ Which manager chat is woken automatically depends on the client:
   `aiworkhub_claude_callback_wait` / `aiworkhub_claude_callback_ack` (a
   two-phase MCP long-poll) return the same batch, lease and ack results on a
   Claude route. Once per session, after bootstrap, start the watcher in the
-  background (bootstrap returns it as `mailbox.watch_argv`):
-  `python -m aiworkhub.manager_callback_watch --repo <repo> --provider claude --origin-thread-id <manager session id>`.
-  It exits when a callback is pending (without claiming it), which re-invokes
-  the model. The loop is wake -> `aiworkhub_claude_callback_wait` -> immediate
-  `aiworkhub_claude_callback_ack` -> restart the watcher. Without the watcher
+  background under the host's line monitor (in Claude Code, the Monitor tool
+  streams each stdout line):
+  `python -m aiworkhub.manager_callback_watch --repo <repo> --provider claude --origin-thread-id <manager session id> --follow`.
+  It stays alive and prints one `callback_pending` JSON line per pending batch
+  (without claiming it), which re-invokes the model. Each line means
+  `aiworkhub_claude_callback_wait` -> immediate `aiworkhub_claude_callback_ack`,
+  with no restart. Hosts without a line monitor run the one-shot form (without
+  `--follow`, as bootstrap's `mailbox.watch_argv` renders it); it exits on each
+  callback and is restarted after the ack. Without the watcher
   the chat only polls and `aiworkhub_dispatcher_health` reports
   `manager_inbox_no_live_delivery` with a `remediation` naming it.
 - **Codex VS Code sidebar chat:** manager inbox only. The App Server mux that

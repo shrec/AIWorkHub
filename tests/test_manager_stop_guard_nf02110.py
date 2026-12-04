@@ -111,6 +111,8 @@ def test_blocks_on_processing_card_without_a_heartbeat(tmp_path: Path) -> None:
     assert "--provider claude" in reason
     assert f"--origin-thread-id {SESSION}" in reason
     assert "--timeout 86400" in reason
+    # NF-2026-01197: the remediation renders the long-lived --follow watcher.
+    assert f"--origin-thread-id {SESSION} --follow --timeout 86400" in reason
 
 
 def test_allows_processing_card_with_a_fresh_live_heartbeat(tmp_path: Path) -> None:

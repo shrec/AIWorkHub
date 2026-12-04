@@ -2474,11 +2474,14 @@ CALLBACK_BACKLOG_EXPIRED_EVENT = "callback_backlog_expired"
 # by dispatcher_health as `remediation` beside manager_inbox_no_live_delivery.
 _WATCH_COMMAND = tool_guard_hook.manager_watch_command(None, None, provider=None, timeout=None)
 MANAGER_INBOX_REMEDIATION = (
-    "Start the background watcher once per session: "
+    "Start the background watcher once per session, under the host's line monitor "
+    "(in Claude Code, the Monitor tool streams each stdout line): "
     f"`{_WATCH_COMMAND}`. "
-    "It exits when a callback is pending "
-    "without claiming it; then call aiworkhub_claude_callback_wait, immediately "
-    "aiworkhub_claude_callback_ack, and restart the watcher (wake -> callback_wait -> ack loop)."
+    "It stays alive and prints one `callback_pending` line per pending batch "
+    "without claiming it; on each line call aiworkhub_claude_callback_wait, then "
+    "immediately aiworkhub_claude_callback_ack, with no restart (wake -> callback_wait "
+    "-> ack loop). Hosts without a line monitor run it without --follow; that "
+    "one-shot form exits on each callback and is restarted after the ack."
 )
 
 

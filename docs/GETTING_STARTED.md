@@ -265,11 +265,15 @@ transport/lease/batching contract):
 - **Claude Code chat**: automatic through the manager mailbox loop below
   (`aiworkhub_claude_callback_wait` / `aiworkhub_claude_callback_ack` remain
   aliases of the provider-neutral tools). Once per session, after bootstrap,
-  start the watcher bootstrap returns as `mailbox.watch_argv`, i.e.
-  `python -m aiworkhub.manager_callback_watch --repo <repo> --provider claude --origin-thread-id <manager session id>`
-  in the background; when it exits, call `aiworkhub_claude_callback_wait`,
-  immediately `aiworkhub_claude_callback_ack`, then restart the watcher
-  (wake -> wait -> ack).
+  start
+  `python -m aiworkhub.manager_callback_watch --repo <repo> --provider claude --origin-thread-id <manager session id> --follow`
+  in the background under the host's line monitor (in Claude Code, the Monitor
+  tool streams each stdout line). It stays alive; on each `callback_pending`
+  line call `aiworkhub_claude_callback_wait`, then immediately
+  `aiworkhub_claude_callback_ack`, with no restart (wake -> wait -> ack). Hosts
+  without a line monitor run the one-shot form bootstrap returns as
+  `mailbox.watch_argv` (no `--follow`); it exits on each callback and is
+  restarted after the ack.
 - **Codex VS Code sidebar chat**: inbox only since the Codex mux was retired in
   0.12.85. A `route_pending` route with `codex_thread_id_not_observed` is the
   expected state when Codex does not pass its thread id to the MCP server. The

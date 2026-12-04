@@ -2156,13 +2156,18 @@ def manager_watch_command(
     *,
     provider: str | None = "claude",
     timeout: int | None = 86400,
+    follow: bool = True,
 ) -> str:
     """The one rendering of every published watcher command.
 
     ``root``/``session_id``/``provider`` of ``None`` render the unquoted
     placeholders ``<repo>``, ``<manager session id>`` and ``<provider>``;
-    ``timeout=None`` omits ``--timeout``.  The environment is an ``NAME=value``
-    prefix, which POSIX shells and Git Bash (the Claude Bash tool) both accept.
+    ``timeout=None`` omits ``--timeout``.  ``follow`` (the default,
+    NF-2026-01197) renders ``--follow``: the watcher stays alive and prints one
+    ``callback_pending`` line per new batch instead of exiting on each one;
+    ``follow=False`` renders the one-shot form.  The environment is an
+    ``NAME=value`` prefix, which POSIX shells and Git Bash (the Claude Bash
+    tool) both accept.
     """
 
     argv, env = watcher_launcher(root)
@@ -2185,6 +2190,8 @@ def manager_watch_command(
             "<manager session id>" if session_id is None else _shell_arg(session_id),
         )
     )
+    if follow:
+        words.append("--follow")
     if timeout is not None:
         words.extend(("--timeout", str(int(timeout))))
     return " ".join(words)
@@ -2199,10 +2206,13 @@ def claude_callback_contract() -> str:
 
     return (
         "call aiworkhub_dispatcher_ensure_started; once per session after bootstrap, "
-        "start in the background "
+        "start in the background under the host's line monitor (in Claude Code, the "
+        "Monitor tool streams each stdout line) "
         f"`{manager_watch_command(None, None, provider=None, timeout=None)}`; "
-        "when it exits, call aiworkhub_claude_callback_wait and immediately ack, then "
-        "restart the watcher"
+        "it stays alive, and each `callback_pending` line means: call "
+        "aiworkhub_claude_callback_wait and immediately ack, with no restart. Hosts "
+        "without a line monitor run it without --follow; that one-shot form exits on "
+        "each callback and is restarted after the ack"
     )
 
 
@@ -2246,8 +2256,9 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
         return None
     reason = (
         f"AIWorkHub: card(s) this session dispatched are processing ({_listed(processing)}) "
-        "and no live callback watcher wakes you when they finish. Start it in the "
-        f"background, then stop: {manager_watch_command(root, session_id)}"
+        "and no live callback watcher wakes you when they finish. Start it once in the "
+        "background under your line monitor (it stays alive across callbacks), then stop: "
+        f"{manager_watch_command(root, session_id)}"
     )
     return _clip(reason, STOP_REASON_MAX_CHARS)
 

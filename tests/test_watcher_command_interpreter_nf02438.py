@@ -54,11 +54,15 @@ def test_paths_with_spaces_are_shell_quoted(monkeypatch: pytest.MonkeyPatch, tmp
 
 
 def test_placeholder_rendering_keeps_the_documented_arguments() -> None:
+    documented = f"{_MODULE_ARGS} --repo <repo> --provider <provider> --origin-thread-id <manager session id>"
     command = hook.manager_watch_command(None, None, provider=None, timeout=None)
-    assert command.endswith(
-        f"{_MODULE_ARGS} --repo <repo> --provider <provider> --origin-thread-id <manager session id>"
-    )
+    # NF-2026-01197: the published default is the --follow form.
+    assert command.endswith(f"{documented} --follow")
     assert "--timeout" not in command
+    one_shot = hook.manager_watch_command(None, None, provider=None, timeout=None, follow=False)
+    assert one_shot.endswith(documented)
+    assert "--follow" not in one_shot
+    assert one_shot == command[: -len(" --follow")]
 
 
 def test_every_published_text_uses_the_one_helper() -> None:
