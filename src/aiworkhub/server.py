@@ -2344,6 +2344,147 @@ def aiworkhub_manager_candidate_tree(request_id: str) -> dict[str, Any]:
     return host_validation_stage.candidate_tree(core.repo_root(), request_id)
 
 
+_DEVELOPMENT_RULES_REPORT_SCHEMA = "aiworkhub.development_rules_report.v1"
+_DEVELOPMENT_RULES_MANIFEST_RELPATH = ".aiworkhub/config/development_rules.json"
+# Same bound the dashboard applies before parsing a repository manifest.
+_DEVELOPMENT_RULES_MAX_BYTES = 2 * 1024 * 1024
+_DEVELOPMENT_RULES_REASON_MAX_CHARS = 500
+_DEVELOPMENT_RULES_ABSENT_NOTE = (
+    "No development rules manifest: workers and reviewers receive no repository rules."
+)
+
+
+def _development_rules_example_manifest(rules: Any) -> dict[str, Any]:
+    """Smallest manifest the parser accepts, built from the parser's own vocabulary."""
+
+    return {
+        "schema": rules.SCHEMA_ID,
+        "schema_version": rules.SCHEMA_VERSION,
+        "languages": ["python"],
+        "rules": [
+            {
+                "id": "example_rule",
+                "kind": rules.RuleKind.CODING_CONVENTION.value,
+                "payload": {
+                    "guideline_ids": ["example_guideline"],
+                    "severity": rules.Severity.ERROR.value,
+                },
+            }
+        ],
+    }
+
+
+def _development_rules_fold(value: Any, *, full: bool) -> Any:
+    """Return ``value`` itself when full, else its ``{count, sha256}`` fold."""
+
+    if full:
+        return value
+    import hashlib
+    import json
+
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return {"count": len(value), "sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest()}
+
+
+def _development_rules_report(repo_root: Any, full: bool) -> dict[str, Any]:
+    """Build the development rules report for one repository; never raises."""
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "schema_id": _DEVELOPMENT_RULES_REPORT_SCHEMA,
+        "path": _DEVELOPMENT_RULES_MANIFEST_RELPATH,
+    }
+
+    def invalid(reason: str, code: str = "") -> dict[str, Any]:
+        report["state"] = "invalid"
+        report["reason"] = reason[:_DEVELOPMENT_RULES_REASON_MAX_CHARS]
+        if code:
+            report["reason_code"] = code
+        return report
+
+    try:
+        from pathlib import Path
+
+        from . import development_rules as rules
+
+        root = Path(repo_root)
+        path = root / _DEVELOPMENT_RULES_MANIFEST_RELPATH
+        try:
+            path.resolve().relative_to(root.resolve())
+            with path.open("rb") as stream:
+                data = stream.read(_DEVELOPMENT_RULES_MAX_BYTES + 1)
+        except FileNotFoundError:
+            if path.is_symlink():
+                return invalid("development_rules_manifest_broken_symlink")
+            report["state"] = "absent"
+            report["message"] = _DEVELOPMENT_RULES_ABSENT_NOTE
+            report["example_manifest"] = _development_rules_example_manifest(rules)
+            return report
+        except (OSError, RuntimeError, ValueError) as exc:
+            return invalid(f"development_rules_manifest_unreadable: {type(exc).__name__}: {exc}")
+        if len(data) > _DEVELOPMENT_RULES_MAX_BYTES:
+            return invalid(
+                f"development_rules_manifest_too_large: exceeds {_DEVELOPMENT_RULES_MAX_BYTES} bytes"
+            )
+        try:
+            manifest = rules.parse_manifest_bytes(data)
+        except rules.ManifestValidationError as exc:
+            return invalid(str(exc), exc.reason.value)
+        rule_rows = []
+        for rule in manifest.rules:
+            payload = rules._to_canonical(rule.payload)
+            rule_rows.append(
+                {
+                    "id": rule.id,
+                    "topic": rule.topic,
+                    "kind": rule.kind.value,
+                    "applicability": rules._to_canonical(rule.applicability),
+                    "allow": _development_rules_fold(list(rule.allow), full=full),
+                    "forbid": _development_rules_fold(list(rule.forbid), full=full),
+                    "payload": _development_rules_fold(payload, full=full),
+                }
+            )
+        manifest_digest = rules.canonical_digest(manifest)
+        report["state"] = "valid"
+        report["schema"] = manifest.schema
+        report["schema_version"] = manifest.schema_version
+        report["manifest_digest"] = manifest_digest
+        report["rule_count"] = len(manifest.rules)
+        report["full"] = bool(full)
+        report["rules"] = rule_rows
+        return report
+    except Exception as exc:  # the tool reports a broken manifest; it never raises
+        return invalid(f"development_rules_report_failed: {type(exc).__name__}: {exc}")
+
+
+@mcp.tool()
+def aiworkhub_manager_development_rules(full: bool = False) -> dict[str, Any]:
+    """MANAGER READ: show, validate and explain this repository's development rules manifest.
+
+    Reports whether .aiworkhub/config/development_rules.json is absent, valid or
+    invalid (state), and never writes. A valid manifest lists each rule's id, topic,
+    kind and applicability; an absent one returns a minimal example_manifest that the
+    parser accepts; an invalid one returns the parser's bounded error.
+
+    Args:
+        full: When true, return each rule's allow, forbid and payload bodies in full; default false folds each to count and sha256.
+    """
+
+    try:
+        repo_root = core.repo_root()
+    except Exception as exc:
+        return {
+            "ok": True,
+            "schema_id": _DEVELOPMENT_RULES_REPORT_SCHEMA,
+            "path": _DEVELOPMENT_RULES_MANIFEST_RELPATH,
+            "state": "invalid",
+            "reason": f"repo_root_unavailable: {type(exc).__name__}: {exc}"[
+                :_DEVELOPMENT_RULES_REASON_MAX_CHARS
+            ],
+        }
+    return _development_rules_report(repo_root, bool(full))
+
+
 @mcp.tool()
 def aiworkhub_manager_ai_memory_search(query: str, limit: int = 8) -> dict[str, Any]:
     """MANAGER READ: bounded canonical AI Memory search.
