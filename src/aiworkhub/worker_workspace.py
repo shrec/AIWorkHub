@@ -5511,7 +5511,13 @@ def _canonical_worktree_delta_paths(repo: Path) -> list[str]:
 def _canonical_worktree_delta_split(repo: Path) -> tuple[list[str], list[str]]:
     """Return the live canonical delta as sorted ``(tracked, untracked)`` rows (NF-2026-02267)."""
 
-    tracked = _run(["git", "diff", "--name-only", "--no-renames", "-z", "HEAD"], cwd=repo)
+    # NF-2026-02477: a submodule is never the candidate's content; the combined
+    # tree keeps the base gitlink, so its directory row must not reach _copy_one.
+    # ls-files --others never descends into an indexed gitlink directory.
+    tracked = _run(
+        ["git", "diff", "--name-only", "--no-renames", "--ignore-submodules=all", "-z", "HEAD"],
+        cwd=repo,
+    )
     if tracked.returncode != 0:
         raise WorkspaceError(f"combined_tree_git_diff_failed:{tracked.stderr[:300]}")
     untracked = _run(
