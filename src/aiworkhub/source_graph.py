@@ -6069,40 +6069,181 @@ def _bodygrep_cursor_digest(term: str, target: str, budget: int) -> str:
 
 def _encode_bodygrep_cursor(
     after_file: str, after_line: int, *, term: str, target: str, budget: int,
+    byte_offset: int | None = None, offset_line: int = 0,
 ) -> str:
+    """Encode a resume point; ``byte_offset`` adds a position inside the file.
+
+    NF-2026-02487: a streamed oversized file resumes by seeking to
+    ``byte_offset`` (a line start) with ``offset_line`` lines already behind it.
+    Without it the three-field encoding is unchanged, so old cursors still decode.
+    """
+
     af_hex = after_file.encode("utf-8").hex()
-    return f"{af_hex}-{int(after_line)}-{_bodygrep_cursor_digest(term, target, budget)}"
+    base = f"{af_hex}-{int(after_line)}-{_bodygrep_cursor_digest(term, target, budget)}"
+    if byte_offset is None:
+        return base
+    return f"{base}-{int(byte_offset)}-{int(offset_line)}"
 
 
-def _decode_bodygrep_cursor(
+def _bodygrep_cursor_number(text: str) -> int:
+    """One bounded ASCII-decimal cursor field; anything else is a forged cursor."""
+
+    if len(text) > _BODYGREP_MAX_CURSOR_LINE_DIGITS or not (
+        text.isascii() and text.isdigit()
+    ):
+        raise SourceGraphError("invalid_cursor")
+    return int(text)
+
+
+def _decode_bodygrep_cursor_position(
     cursor: str | None, *, term: str, target: str, budget: int,
-) -> tuple[str, int] | None:
+) -> tuple[str, int, int, int] | None:
+    """Decode ``(file, after_line, byte_offset, offset_line)``; offsets are 0 if absent."""
+
     if cursor is None:
         return None
     raw = str(cursor).strip()
     if not raw:
         return None
     parts = raw.split("-")
-    if len(parts) != 3:
+    if len(parts) not in (3, 5):
         raise SourceGraphError("invalid_cursor")
-    af_hex, after_line_text, digest = parts
+    af_hex, after_line_text, digest = parts[:3]
     # ``str.isdigit()`` accepts Unicode digits (e.g. U+00B2, U+2464) that
     # ``int()`` cannot convert; require an exact ASCII-decimal field so the
     # line offset is always int-convertible and never leaks a ValueError.
-    if (
-        len(after_line_text) > _BODYGREP_MAX_CURSOR_LINE_DIGITS
-        or not (after_line_text.isascii() and after_line_text.isdigit())
-        or digest != _bodygrep_cursor_digest(term, target, budget)
-    ):
+    if digest != _bodygrep_cursor_digest(term, target, budget):
         raise SourceGraphError("invalid_cursor")
+    after_line = _bodygrep_cursor_number(after_line_text)
+    byte_offset = _bodygrep_cursor_number(parts[3]) if len(parts) == 5 else 0
+    offset_line = _bodygrep_cursor_number(parts[4]) if len(parts) == 5 else 0
     try:
         after_file = bytes.fromhex(af_hex).decode("utf-8")
     except (ValueError, UnicodeDecodeError) as exc:
         raise SourceGraphError("invalid_cursor") from exc
-    # ``after_line_text`` is already a bounded ASCII-decimal field (the guard
-    # above rejects anything else), so this conversion cannot raise.
-    after_line = int(after_line_text)
-    return (after_file, after_line)
+    return (after_file, after_line, byte_offset, offset_line)
+
+
+def _decode_bodygrep_cursor(
+    cursor: str | None, *, term: str, target: str, budget: int,
+) -> tuple[str, int] | None:
+    position = _decode_bodygrep_cursor_position(
+        cursor, term=term, target=target, budget=budget,
+    )
+    return None if position is None else (position[0], position[1])
+
+
+# NF-2026-02487: most bytes ONE call streams out of an oversized explicit target
+# before it stops with scan_truncated and a resumable cursor.
+_BODYGREP_STREAM_CEILING_BYTES = 1 << 30
+# Most bytes of one line held at once; the rest of a longer line is read past
+# and dropped, so a single huge line can never grow memory.
+_BODYGREP_STREAM_LINE_BYTES = 1 << 20
+
+
+def _bodygrep_match_row(
+    file_path: str, search_term: str, match_kind: str, line_number: int, line: str,
+    token_hits: int | None = None,
+) -> dict[str, Any]:
+    row = {
+        "file_path": file_path,
+        "kind": "body_match",
+        "name": search_term,
+        "qualname": f"{file_path}:{line_number}",
+        "line_start": line_number,
+        "line_end": line_number,
+        "signature": line.strip()[:320],
+        "evidence_label": "EXTRACTED",
+        "confidence": 1.0,
+    }
+    if match_kind != "literal":
+        row["match_kind"] = match_kind
+    if token_hits is not None:
+        row["token_hits"] = token_hits
+    return row
+
+
+def _bodygrep_stream_chunks(
+    path: Path, start: int, ceiling: int,
+) -> Iterator[tuple[int, int, str]]:
+    """Yield ``(line_offset, next_offset, text)`` for each ``\\n``-ended line.
+
+    Binary reads, one decoded line at a time (undecodable bytes become U+FFFD so
+    line numbers stay exact). It stops once ``ceiling`` bytes were consumed since
+    ``start``; the caller learns where from the last ``next_offset``.
+    """
+
+    pos = start
+    with path.open("rb") as handle:
+        handle.seek(start)
+        while pos - start < ceiling:
+            head = handle.readline(_BODYGREP_STREAM_LINE_BYTES)
+            if not head:
+                return
+            consumed = len(head)
+            if not head.endswith(b"\n") and consumed >= _BODYGREP_STREAM_LINE_BYTES:
+                while True:
+                    rest = handle.readline(_BODYGREP_STREAM_LINE_BYTES)
+                    consumed += len(rest)
+                    if not rest or rest.endswith(b"\n"):
+                        break
+            yield pos, pos + consumed, head.decode("utf-8", "replace")
+            pos += consumed
+
+
+def _bodygrep_stream_file(
+    candidate: Path, file_path: str, *, needle: str, match_kind: str,
+    tokens: list[str], search_term: str, budget: int, start_after: int,
+    offset: int, offset_line: int, ceiling: int,
+) -> dict[str, Any]:
+    """Scan one oversized explicit target in bounded memory (NF-2026-02487).
+
+    Matches line by line with the in-memory path's semantics and line numbers
+    (each ``\\n``-ended chunk is split with ``str.splitlines``, which equals
+    splitting the whole text). ``token_and_file`` cannot prove file-level
+    coverage without holding the file, so it degrades to ``token_and_line``.
+    ``resume`` is ``(line, byte_offset)`` when the match budget filled or the
+    ceiling stopped the scan before EOF, else ``None``.
+    """
+
+    degraded = match_kind == "token_and_file"
+    row_kind = "token_and_line" if degraded else match_kind
+    rows: list[dict[str, Any]] = []
+    marks: dict[int, tuple[int, int]] = {}
+    line_number = offset_line
+    pos = offset
+    for chunk_offset, next_offset, text in _bodygrep_stream_chunks(
+        candidate, offset, ceiling,
+    ):
+        base_line = line_number
+        for line in text.splitlines():
+            line_number += 1
+            if line_number <= start_after:
+                continue
+            folded = line.casefold()
+            if match_kind == "literal":
+                if needle not in folded:
+                    continue
+            elif not all(token in folded for token in tokens):
+                continue
+            rows.append(_bodygrep_match_row(
+                file_path, search_term, row_kind, line_number, line,
+                len(tokens) if degraded else None,
+            ))
+            marks[line_number] = (chunk_offset, base_line)
+        pos = next_offset
+        if len(rows) >= budget:
+            break
+    try:
+        size = candidate.stat().st_size
+    except OSError:
+        size = pos
+    return {
+        "rows": rows,
+        "marks": marks,
+        "bytes_read": pos - offset,
+        "resume": (line_number, pos) if pos < size or len(rows) >= budget else None,
+    }
 
 
 # Line boundaries ``str.splitlines()`` recognizes.  ``\r\n`` is the only
@@ -6587,11 +6728,15 @@ def _bodygrep_query_page(
     # tier is derived from the cursor's own file, so the same cursor always
     # yields the same page. The cursor is bound to this exact (term, target,
     # budget) tuple.
-    resume = _decode_bodygrep_cursor(
+    resume = _decode_bodygrep_cursor_position(
         cursor, term=cursor_term, target=normalized_target, budget=budget,
     )
     resume_file = resume[0] if resume else None
     resume_line = resume[1] if resume else 0
+    # NF-2026-02487: byte offset (and the line count before it) a streamed
+    # oversized target resumes from; 0/0 for every ordinary cursor.
+    resume_offset = resume[2] if resume else 0
+    resume_offset_line = resume[3] if resume else 0
     exact_target, indexed_target = _bodygrep_target_resolution(repo_root, normalized_target)
     if normalized_target and not indexed_target and not _bodygrep_target_on_disk(
         repo_root, normalized_target,
@@ -6631,6 +6776,10 @@ def _bodygrep_query_page(
     oversized_skipped: list[str] = []
     last_scanned_file: str | None = None
     next_cursor: str | None = None
+    # NF-2026-02487: line -> (chunk byte offset, lines before it) for rows of a
+    # streamed oversized target, so a byte-trimmed page resumes inside the file.
+    stream_marks: dict[int, tuple[int, int]] = {}
+    stream_degraded = False
     for file_path in candidates:
         candidate = (repo_root / file_path).resolve()
         if not candidate.is_relative_to(repo_root):
@@ -6657,6 +6806,39 @@ def _bodygrep_query_page(
                 )
                 break
             disk_files += 1
+        if file_size > scan_byte_cap and exact_target:
+            # NF-2026-02487: the caller named exactly this one file, so skipping
+            # it would answer "searched" with nothing looked at. Stream it line
+            # by line in bounded memory; scan_byte_cap still bounds the reply
+            # (_bounded_rows), the per-call ceiling bounds the scan, and the
+            # cursor resumes at a byte offset inside the file.
+            if file_path == resume_file and resume_line >= _BODYGREP_SKIP_ALL_LINES:
+                continue
+            resumed = file_path == resume_file
+            stream = _bodygrep_stream_file(
+                candidate, file_path, needle=needle, match_kind=match_kind,
+                tokens=tokens, search_term=search_term, budget=budget,
+                start_after=resume_line if resumed else 0,
+                offset=resume_offset if resumed else 0,
+                offset_line=resume_offset_line if resumed else 0,
+                ceiling=_BODYGREP_STREAM_CEILING_BYTES,
+            )
+            bytes_scanned += stream["bytes_read"]
+            files_scanned += 1
+            last_scanned_file = file_path
+            stream_marks.update(stream["marks"])
+            stream_degraded = stream_degraded or (match_kind == "token_and_file")
+            matches.extend(stream["rows"])
+            if stream["resume"] is not None:
+                scan_truncated = True
+                after_line, after_offset = stream["resume"]
+                next_cursor = _encode_bodygrep_cursor(
+                    file_path, after_line,
+                    term=cursor_term, target=normalized_target, budget=budget,
+                    byte_offset=after_offset, offset_line=after_line,
+                )
+                break
+            continue
         if file_size > scan_byte_cap:
             # A file larger than the ENTIRE byte cap can never fit on any page,
             # at any position, so neither scanning it nor stopping on it can
@@ -6734,22 +6916,9 @@ def _bodygrep_query_page(
         def match_row(
             line_number: int, line: str, token_hits: int | None = None,
         ) -> dict[str, Any]:
-            row = {
-                "file_path": file_path,
-                "kind": "body_match",
-                "name": search_term,
-                "qualname": f"{file_path}:{line_number}",
-                "line_start": line_number,
-                "line_end": line_number,
-                "signature": line.strip()[:320],
-                "evidence_label": "EXTRACTED",
-                "confidence": 1.0,
-            }
-            if match_kind != "literal":
-                row["match_kind"] = match_kind
-            if token_hits is not None:
-                row["token_hits"] = token_hits
-            return row
+            return _bodygrep_match_row(
+                file_path, search_term, match_kind, line_number, line, token_hits,
+            )
 
         # token_and_file holds this file's best-scoring lines (a min-heap of
         # (score, -line, row), at most `budget` long) until the whole file has
@@ -6835,11 +7004,17 @@ def _bodygrep_query_page(
     payload = {
         "mode": "bodygrep", "query": term, "budget": budget,
         # NF-2026-01957: which rule combined the terms, named on every reply.
-        "match_semantics": {
-            "literal": "exact_phrase",
-            "token_and_line": "all_tokens_on_one_line",
-            "token_and_file": "any_token_ranked_by_coverage",
-        }.get(match_kind, match_kind),
+        "match_semantics": (
+            # NF-2026-02487: a streamed file cannot prove file-level token
+            # coverage without holding it, so it is matched per line and named.
+            "all_tokens_on_one_line:degraded_from_token_and_file_oversized_target"
+            if stream_degraded
+            else {
+                "literal": "exact_phrase",
+                "token_and_line": "all_tokens_on_one_line",
+                "token_and_file": "any_token_ranked_by_coverage",
+            }.get(match_kind, match_kind)
+        ),
         "matches": rows,
         "candidate_files": _candidate_files(rows, limit=min(16, budget)),
         "files_scanned": files_scanned,
@@ -6879,7 +7054,7 @@ def _bodygrep_query_page(
     fitted = _fit_payload_bytes(payload, byte_cap)
     returned = fitted.get("matches")
     if (
-        match_kind != "token_and_file"
+        (match_kind != "token_and_file" or stream_marks)
         and isinstance(returned, list)
         and len(returned) < len(matches)
     ):
@@ -6888,9 +7063,16 @@ def _bodygrep_query_page(
         # instead of staying past it (a row that is never returned and never
         # re-offered is a false zero).
         first_dropped = matches[len(returned)]
+        dropped_mark = (
+            stream_marks.get(first_dropped["line_start"]) if stream_marks else None
+        )
+        # A streamed row resumes at the byte offset of the line chunk holding
+        # it, so the next page continues inside the file instead of at line 1.
         fitted["next_cursor"] = _encode_bodygrep_cursor(
             first_dropped["file_path"], first_dropped["line_start"] - 1,
             term=cursor_term, target=normalized_target, budget=budget,
+            byte_offset=dropped_mark[0] if dropped_mark else None,
+            offset_line=dropped_mark[1] if dropped_mark else 0,
         )
         fitted["scan_truncated"] = True
         fitted["truncated"] = True
