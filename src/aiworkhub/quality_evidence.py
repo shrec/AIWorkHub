@@ -3975,8 +3975,16 @@ def _run_command_array(
     finally:
         # NF-2026-01179 / NF-2026-01180: dispose the pytest gate's own short
         # basetemp scratch on every exit (pass, fail, timeout, OSError).
+        # NF-2026-02468: a disposal failure is recorded, never raised, so it
+        # cannot replace the gate's own verdict (or its in-flight exception).
         if scratch is not None:
-            runtime_temp.dispose_request_temp(scratch, repo=scratch_repo)
+            try:
+                runtime_temp.dispose_request_temp(scratch, repo=scratch_repo)
+            except (runtime_temp.RuntimeTempError, OSError) as dispose_exc:
+                if execution_receipt is not None:
+                    execution_receipt["scratch_dispose_error"] = (
+                        f"{type(dispose_exc).__name__}:{scratch.name}"
+                    )
     duration = time.monotonic() - start
     status = STATUS_PASSED if completed.returncode == 0 else STATUS_FAILED
     return status, completed.stdout, completed.stderr, duration

@@ -1226,6 +1226,38 @@ def _dir_size(directory: Path) -> int:
     return total
 
 
+def _make_writable(target: str) -> None:
+    """Best-effort: clear the read-only bit on ``target`` and its parent dir."""
+    for candidate in (target, os.path.dirname(target)):
+        if not candidate:
+            continue
+        try:
+            os.chmod(candidate, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        except OSError:
+            pass
+
+
+def _rmtree_repair_and_retry(function: Callable[[str], Any], target: str, exc: Any) -> None:
+    """rmtree error handler: repair permissions once, retry, else re-raise.
+
+    ``exc`` is the exception (onexc, Python >= 3.12) or an ``exc_info`` tuple
+    (onerror, older Pythons).  Anything that is not an ``OSError`` is re-raised
+    unchanged; a retry that fails again propagates its own error.
+    """
+    error = exc[1] if isinstance(exc, tuple) else exc
+    if not isinstance(error, OSError):
+        raise error
+    _make_writable(target)
+    function(target)
+
+
+def _rmtree_clearing_readonly(target: Path) -> None:
+    try:
+        shutil.rmtree(target, onexc=_rmtree_repair_and_retry)
+    except TypeError:  # pragma: no cover - Python <3.12 compatibility
+        shutil.rmtree(target, onerror=_rmtree_repair_and_retry)
+
+
 def dispose_request_temp(
     path: Path,
     *,
@@ -1236,7 +1268,8 @@ def dispose_request_temp(
 
     Never follows a symlink and never deletes outside the repository-owned
     temp authority.  Returns True only when the exact request directory was
-    removed.
+    removed.  Read-only files (git object files, notably on Windows) are made
+    writable and retried once instead of aborting the removal.
     """
     if path is None:
         return False
@@ -1257,7 +1290,7 @@ def dispose_request_temp(
             )
     if not resolved.is_dir():
         return False
-    shutil.rmtree(resolved, ignore_errors=False)
+    _rmtree_clearing_readonly(resolved)
     return True
 
 
