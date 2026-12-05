@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, cast
 
 from . import adapter_capability, core, rework_overlay_packet as _rework_overlay_packet
-from . import sandbox_cpu_budget, worker_context_budget as _wcb
+from . import sandbox_cpu_budget, validation_stall, worker_context_budget as _wcb
 from . import attempt_artifacts
 from . import claude_auth
 from . import cli_model_discovery
@@ -1406,6 +1406,10 @@ class _FinalizerHeartbeat:
                 "phase": self._phase,
                 "total": self._total,
                 "elapsed_seconds": round(time.monotonic() - self._phase_started, 1),
+                # NF-2026-02486: the watchdog's progress stamp and the row limits
+                # the reconciler decides "hung" from; never a bare clock.
+                **(validation_stall.liveness_fields()
+                   if self._phase == FINALIZER_VALIDATING_PHASE else {}),
             })
 
     def note(self, phase: str = "", total: int = 0) -> None:

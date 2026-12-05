@@ -46,8 +46,10 @@ def _children_at_the_runner_priority(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def short_stall(monkeypatch: pytest.MonkeyPatch) -> float:
-    monkeypatch.setenv(validation_stall.STALL_SECONDS_ENV, "1.5")
-    return 1.5
+    # NF-2026-02486: 4 s, not 1.5 s -- interpreter startup inside the Windows
+    # AppContainer can block past a shorter window with no output or visible CPU.
+    monkeypatch.setenv(validation_stall.STALL_SECONDS_ENV, "4")
+    return 4.0
 
 
 def test_stall_window_comes_from_env_or_the_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,7 +93,8 @@ def test_silent_idle_command_is_killed_as_hung(short_stall: float) -> None:
     assert "waiting on lock" in str(caught.value.output)
     assert isinstance(caught.value, subprocess.TimeoutExpired)
     assert str(caught.value).startswith("validation_hung")
-    assert validation_stall.hung_reason("flutter test", short_stall) == "validation_hung:flutter test:1.5"
+    assert validation_stall.hung_reason("flutter test", short_stall) == "validation_hung:flutter test:4"
+    assert validation_stall.hung_reason("flutter test", 1.5) == "validation_hung:flutter test:1.5"
 
 
 def test_command_that_keeps_printing_past_the_window_is_not_killed(short_stall: float) -> None:
@@ -113,7 +116,7 @@ def test_command_that_keeps_printing_past_the_window_is_not_killed(short_stall: 
 def test_silent_command_burning_cpu_past_the_window_is_not_killed(short_stall: float) -> None:
     code = (
         "import time\n"
-        "end = time.monotonic() + 4.0\n"
+        "end = time.monotonic() + 6.0\n"
         "n = 0\n"
         "while time.monotonic() < end:\n"
         "    n += 1\n"
@@ -225,7 +228,8 @@ def test_worker_workspace_script_mode_binds_the_stall_names(monkeypatch: pytest.
     spec.loader.exec_module(module)
     assert not module.__package__
     for bound in ("run_watched", "StallWatchdog", "wait_appcontainer_watched",
-                  "annotate_stalled", "hung_reason_detail"):
+                  "annotate_stalled", "timeout_reason_detail", "ValidationBackstop",
+                  "bind_row_limits", "clear_row_limits"):
         assert callable(getattr(module, bound)), bound
 
 

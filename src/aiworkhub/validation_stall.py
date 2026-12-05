@@ -1,8 +1,9 @@
 """Progress-based stall watchdog shared by every validation backend (NF-2026-02269).
 
-A validation command has a wall-clock cap (``worker_workspace.MAX_VALIDATION_
-SECONDS``), but a command that sits on a lock with no output and no CPU use
-would hold finalization for that whole cap.  :class:`StallWatchdog` observes
+A validation command has a large fixed backstop (``max_row_seconds``, default
+``worker_workspace.MAX_VALIDATION_SECONDS``), but a command that sits on a lock
+with no output and no CPU use would hold finalization for that whole backstop.
+:class:`StallWatchdog` observes
 progress -- bytes the child wrote to stdout/stderr and, where the platform
 exposes it without extra dependencies, the process-tree CPU time -- and fires
 only when *neither* advanced for one stall window.  The window restarts on
@@ -12,7 +13,14 @@ killed; only a silent, idle one is.
 On fire the backend kills the process tree and raises :class:`ValidationStalled`
 (a :class:`subprocess.TimeoutExpired`, so every existing timeout handler still
 catches it); ``run_validations`` finishes the row with
-``validation_hung:<command>:<stall seconds>`` and the captured output tail.
+``validation_hung:<command>:<stall seconds>`` and the captured output tail.  A
+row that reaches the backstop instead raises :class:`ValidationBackstop` and
+finishes ``validation_backstop:<command>:<seconds>`` (NF-2026-02486).
+
+NF-2026-02486: both limits resolve per repository (:func:`resolve_limits`), and
+the last progress epoch of every running watchdog is published in-process
+(:func:`last_progress_epoch`) so the finalizer heartbeat can carry it to the
+reconciler, which then decides "hung" from progress rather than the clock.
 """
 
 from __future__ import annotations
@@ -117,6 +125,10 @@ def lower_background_priority(pid: int | None) -> None:
 STALL_SECONDS = 600.0
 STALL_SECONDS_ENV = "AIWORKHUB_VALIDATION_STALL_SECONDS"
 HUNG_REASON_PREFIX = "validation_hung"
+BACKSTOP_REASON_PREFIX = "validation_backstop"
+# NF-2026-02486: the policy bound for ``validation.stall_seconds`` and
+# ``validation.max_row_seconds`` (one day); repo_policy refuses anything above.
+LIMIT_CEILING_SECONDS = 86_400
 _MAX_POLL_SECONDS = 5.0
 _MIN_POLL_SECONDS = 0.05
 _CPU_EPSILON_SECONDS = 0.01
@@ -131,19 +143,118 @@ _SUPPORTED_RUN_KWARGS = frozenset(
     }
 )
 
+# NF-2026-02486: in-process liveness registry.  ``_BOUND_LIMITS`` holds the
+# limits a running ``run_validations`` bound for its own thread (one entry per
+# validating thread, removed when the run ends); ``_PROGRESS_EPOCHS`` holds the
+# wall-clock epoch of each running watchdog's last progress (one entry per
+# monitored watchdog, removed when its monitor exits).  Both are bounded by the
+# number of concurrently validating threads.
+_LIVENESS_LOCK = threading.Lock()
+_BOUND_LIMITS: dict[int, tuple[float, int]] = {}
+_PROGRESS_EPOCHS: dict[int, float] = {}
 
-def stall_seconds() -> float:
-    """The stall window: ``STALL_SECONDS`` unless the env names a positive number."""
+
+def _env_stall_seconds() -> float | None:
+    """The env stall override when it names a positive number, else ``None``."""
 
     raw = os.environ.get(STALL_SECONDS_ENV, "").strip()
     if raw:
         try:
             value = float(raw)
         except ValueError:
-            return STALL_SECONDS
+            return None
         if value > 0:
             return value
-    return STALL_SECONDS
+    return None
+
+
+def _bound_limits() -> tuple[float, int] | None:
+    with _LIVENESS_LOCK:
+        return _BOUND_LIMITS.get(threading.get_ident())
+
+
+def stall_seconds() -> float:
+    """The stall window: the limits bound for this thread's validation run,
+    else the env override, else ``STALL_SECONDS``."""
+
+    bound = _bound_limits()
+    if bound is not None:
+        return bound[0]
+    override = _env_stall_seconds()
+    return STALL_SECONDS if override is None else override
+
+
+def resolve_limits(repo_root: Path | str) -> tuple[float, int]:
+    """``(stall_seconds, max_row_seconds)`` for validation rows of ``repo_root``.
+
+    NF-2026-02486: the env ``AIWORKHUB_VALIDATION_STALL_SECONDS`` still wins
+    for the stall window; otherwise both come from the repository policy's
+    ``validation`` section, whose absent keys answer the defaults.  The policy
+    is validated fail closed: a malformed one raises ``RepoPolicyError`` and no
+    row runs on a guessed limit.
+    """
+
+    if not __package__:
+        raise RuntimeError("validation_limits_require_the_aiworkhub_package")
+    repo_policy = importlib.import_module(".repo_policy", __package__)
+    section = repo_policy.load_policy(repo_root)["validation"]
+    override = _env_stall_seconds()
+    if override is not None and override > LIMIT_CEILING_SECONDS:
+        # Fail closed: a window the reconciler would refuse as malformed must
+        # never reach the heartbeat, where it would disable the backstop too.
+        raise ValueError(f"{STALL_SECONDS_ENV}_above_ceiling:{LIMIT_CEILING_SECONDS}")
+    stall = override if override is not None else float(section["stall_seconds"])
+    return stall, int(section["max_row_seconds"])
+
+
+def bind_row_limits(
+    repo_root: Path | str, timeout_seconds: int | None
+) -> tuple[int, dict[str, Any]]:
+    """Bind this thread's row limits; ``(row backstop seconds, row limit fields)``.
+
+    The backstop is ``max_row_seconds``, lowered only by an explicit smaller
+    ``timeout_seconds``.  Every :class:`StallWatchdog` built on this thread
+    until :func:`clear_row_limits` uses the bound stall window.
+    """
+
+    stall, max_row = resolve_limits(repo_root)
+    with _LIVENESS_LOCK:
+        _BOUND_LIMITS[threading.get_ident()] = (stall, max_row)
+    bounded = max_row if timeout_seconds is None else max(1, min(timeout_seconds, max_row))
+    return bounded, {"stall_seconds": stall, "max_row_seconds": max_row}
+
+
+def clear_row_limits() -> None:
+    with _LIVENESS_LOCK:
+        _BOUND_LIMITS.pop(threading.get_ident(), None)
+
+
+def last_progress_epoch() -> float | None:
+    """Wall-clock epoch of the latest progress of any running watchdog, else ``None``."""
+
+    with _LIVENESS_LOCK:
+        return max(_PROGRESS_EPOCHS.values(), default=None)
+
+
+def liveness_fields() -> dict[str, Any]:
+    """The finalizer-heartbeat liveness fields while validating (NF-2026-02486).
+
+    ``progress_at_epoch`` is omitted while no running watchdog has progressed;
+    ``stall_seconds``/``max_row_seconds`` are omitted while no run is bound.
+    Concurrent runs in one process answer the widest limits, so a stamp is
+    never read against a window narrower than the one its row runs under.
+    """
+
+    progress = last_progress_epoch()
+    with _LIVENESS_LOCK:
+        limits = list(_BOUND_LIMITS.values())
+    fields: dict[str, Any] = {}
+    if progress is not None:
+        fields["progress_at_epoch"] = progress
+    if limits:
+        fields["stall_seconds"] = max(stall for stall, _row in limits)
+        fields["max_row_seconds"] = max(row for _stall, row in limits)
+    return fields
 
 
 def format_stall_seconds(value: float) -> str:
@@ -152,6 +263,10 @@ def format_stall_seconds(value: float) -> str:
 
 def hung_reason(command: str, window: float) -> str:
     return f"{HUNG_REASON_PREFIX}:{command}:{format_stall_seconds(window)}"
+
+
+def backstop_reason(command: str, seconds: float) -> str:
+    return f"{BACKSTOP_REASON_PREFIX}:{command}:{format_stall_seconds(seconds)}"
 
 
 class ValidationStalled(subprocess.TimeoutExpired):
@@ -172,6 +287,14 @@ class ValidationStalled(subprocess.TimeoutExpired):
             f"{HUNG_REASON_PREFIX}: command {self.cmd!r} made no output or CPU "
             f"progress for {format_stall_seconds(self.stall_seconds)} seconds"
         )
+
+
+class ValidationBackstop(subprocess.TimeoutExpired):
+    """A validation row reached its ``max_row_seconds`` backstop (NF-2026-02486).
+
+    Raised by the watched backends at the row deadline; unlike
+    :class:`ValidationStalled` the row may still have been progressing.
+    """
 
 
 def _linux_tree(pid: int) -> Iterator[tuple[int, list[str]]]:
@@ -361,12 +484,17 @@ class StallWatchdog:
         *,
         cpu_probe: Callable[[], float | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.window = float(window if window is not None else stall_seconds())
         if self.window <= 0:
             raise ValueError(f"stall_window_not_positive:{self.window}")
         self._cpu_probe = cpu_probe
         self._clock = clock
+        self._wall_clock = wall_clock
+        # Progress is published only while :meth:`monitor` runs, so every
+        # registry entry has an owner that withdraws it.
+        self._monitored = False
         self._lock = threading.Lock()
         self._bytes = 0
         self._seen_bytes = 0
@@ -408,27 +536,48 @@ class StallWatchdog:
             self.fired = False
 
     def check(self) -> bool:
-        """Sample progress once; ``True`` when the stall window has elapsed."""
+        """Sample progress once; ``True`` when the stall window has elapsed.
+
+        While :meth:`monitor` runs, every advance is also published as this
+        watchdog's wall-clock progress epoch (:func:`last_progress_epoch`,
+        NF-2026-02486).
+        """
 
         now = self._clock()
+        progressed = False
         with self._lock:
             observed = self._bytes
         if observed != self._seen_bytes:
             self._seen_bytes = observed
-            self._last_progress = now
+            progressed = True
         cpu = self._cpu_probe() if self._cpu_probe is not None else None
         if cpu is not None:
             # Compare with the PREVIOUS sample, never a peak: when a CPU-heavy
             # child exits the tree total drops, and a new busy child must be
             # credited from that lower baseline.  A drop itself is not progress.
             if self._seen_cpu is None or cpu > self._seen_cpu + _CPU_EPSILON_SECONDS:
-                self._last_progress = now
+                progressed = True
             self._seen_cpu = cpu
+        if progressed:
+            self._last_progress = now
+            with _LIVENESS_LOCK:
+                if self._monitored:
+                    _PROGRESS_EPOCHS[id(self)] = self._wall_clock()
         return now - self._last_progress >= self.window
+
+    def forget_progress(self) -> None:
+        """Stop publishing and withdraw this watchdog's progress epoch."""
+
+        with _LIVENESS_LOCK:
+            self._monitored = False
+            _PROGRESS_EPOCHS.pop(id(self), None)
 
     @contextlib.contextmanager
     def monitor(self, on_stall: Callable[[], None]) -> Iterator[StallWatchdog]:
-        """Run :meth:`check` on a thread; call ``on_stall`` once when it fires."""
+        """Run :meth:`check` on a thread; call ``on_stall`` once when it fires.
+
+        Progress is published while the monitor runs and withdrawn on exit.
+        """
 
         stop = threading.Event()
 
@@ -440,13 +589,17 @@ class StallWatchdog:
                         on_stall()
                     return
 
+        with _LIVENESS_LOCK:
+            self._monitored = True
         thread = threading.Thread(target=_loop, name="validation-stall-watchdog", daemon=True)
-        thread.start()
         try:
+            thread.start()
             yield self
         finally:
             stop.set()
-            thread.join(self.poll_seconds + _DRAIN_GRACE_SECONDS)
+            if thread.ident is not None:
+                thread.join(self.poll_seconds + _DRAIN_GRACE_SECONDS)
+            self.forget_progress()
 
 
 _LINUX_STARTTIME_INDEX = 19  # stat field 22 (starttime), counted from field 3
@@ -669,7 +822,7 @@ def _run_popen(
         if watchdog.fired:
             raise ValidationStalled(argv, watchdog.window, output=stdout, stderr=stderr)
         if timed_out:
-            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr)
+            raise ValidationBackstop(argv, timeout, output=stdout, stderr=stderr)
         returncode = proc.wait()
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
 
@@ -722,12 +875,17 @@ def wait_appcontainer_watched(
 
 
 def annotate_stalled(record: dict[str, Any], exc: BaseException, command: str) -> None:
-    """Mark a timeout ``record`` as hung when ``exc`` is :class:`ValidationStalled` (NF-2026-02269)."""
+    """Mark a timeout ``record`` as hung when ``exc`` is :class:`ValidationStalled`
+    (NF-2026-02269), or as backstopped when it is :class:`ValidationBackstop`
+    (NF-2026-02486); any other timeout keeps its plain ``validation_timeout``."""
 
     if isinstance(exc, ValidationStalled):
         record["stalled"] = True
         record["stall_seconds"] = exc.stall_seconds
         record["failure_reason"] = hung_reason(command, exc.stall_seconds)
+    elif isinstance(exc, ValidationBackstop):
+        record["backstop"] = True
+        record["failure_reason"] = backstop_reason(command, float(exc.timeout))
 
 
 def _escaped_tail(value: Any) -> str:
@@ -741,3 +899,15 @@ def hung_reason_detail(row: Mapping[str, Any]) -> str:
         f"{row.get('failure_reason')}:"
         f"stdout={_escaped_tail(row.get('stdout_tail'))}:stderr={_escaped_tail(row.get('stderr_tail'))}"
     )
+
+
+def timeout_reason_detail(row: Mapping[str, Any], timeout_seconds: float) -> str:
+    """The batch reason for a timed-out first failing ``row`` (NF-2026-02486).
+
+    A hung or backstopped row answers its ``failure_reason`` plus its output
+    tail; any other timeout answers ``validation_timeout:<command>:timeout_seconds=N``.
+    """
+
+    if row.get("failure_reason"):
+        return hung_reason_detail(row)
+    return f"validation_timeout:{row.get('command')}:timeout_seconds={timeout_seconds}"

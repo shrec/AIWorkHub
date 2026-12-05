@@ -228,10 +228,11 @@ def abandoned_finalizer_state(latest: dict[str, Any]) -> str:
 # nothing can settle it any more.
 FINALIZER_DEAD_REASON = "finalize_failed:finalizer_dead"
 VALIDATION_HUNG_REASON = "validation_failed:validation_hung"
-# Every declared validation command is bounded by
-# ``worker_workspace.MAX_VALIDATION_SECONDS`` and they run in sequence, so a
-# validating phase older than ``total`` such ceilings plus this grace has
-# outlived every timeout the validator enforces: it is hung, not slow.
+# Every declared validation command is bounded by its ``max_row_seconds``
+# backstop (default ``worker_workspace.MAX_VALIDATION_SECONDS``) and they run
+# in sequence, so a validating phase older than ``total`` such backstops plus
+# this grace has outlived every limit the validator enforces; a progress stamp
+# older than the stall window plus this grace is hung as well (NF-2026-02486).
 VALIDATION_DEADLINE_GRACE_SECONDS = 300.0
 
 
@@ -399,6 +400,42 @@ def _finalizer_identity(status_now: Any) -> tuple[int, int] | None:
     return pid, ticks
 
 
+def _section_limits(
+    section: Mapping[str, Any], now: float
+) -> tuple[float | None, float, float] | None:
+    """``(progress_at_epoch | None, stall, max_row)`` of a validating finalizer section.
+
+    NF-2026-02486: absent ``stall_seconds``/``max_row_seconds`` fall back to the
+    defaults (``validation_stall.STALL_SECONDS`` / ``MAX_VALIDATION_SECONDS``);
+    an absent ``progress_at_epoch`` is ``None`` (the backstop formula alone).
+    Any present-but-malformed value -- non-numeric, bool, outside
+    ``(0, LIMIT_CEILING_SECONDS]`` or a stamp in the future -- answers
+    ``None`` and the caller answers ``""``.
+    """
+    from . import process_launcher as pl  # lazy: process_launcher imports this module
+    from . import validation_stall
+    from .worker_workspace import MAX_VALIDATION_SECONDS
+
+    values: list[float] = []
+    for key, default in (
+        ("stall_seconds", validation_stall.STALL_SECONDS),
+        ("max_row_seconds", MAX_VALIDATION_SECONDS),
+    ):
+        raw = section.get(key, default)
+        if type(raw) not in (int, float) or not 0 < raw <= validation_stall.LIMIT_CEILING_SECONDS:
+            return None
+        values.append(float(raw))
+    progress_at = section.get("progress_at_epoch")
+    if progress_at is None:
+        return None, values[0], values[1]
+    if (
+        type(progress_at) not in (int, float)
+        or not 0 <= progress_at <= now + pl.FINALIZER_CLOCK_SKEW_SECONDS
+    ):
+        return None
+    return float(progress_at), values[0], values[1]
+
+
 def dead_finalizer_reason(latest: dict[str, Any], *, now_epoch: float | None = None) -> str:
     """Why a ``finalizing`` row can no longer settle itself, else ``""``.
 
@@ -410,13 +447,17 @@ def dead_finalizer_reason(latest: dict[str, Any], *, now_epoch: float | None = N
       ``finalize_failed:finalizer_dead`` -- however fresh its heartbeat
       timestamp, because a beat written by a process that has since died says
       nothing about the present;
-    * the finalizer is alive but its validating phase has outlived every
-      enforced validation timeout: ``validation_failed:validation_hung``.
+    * the finalizer is alive but its validating phase is hung:
+      ``validation_failed:validation_hung``.  NF-2026-02486: with a numeric
+      ``progress_at_epoch`` (the stall watchdog's last observed progress) it
+      is hung once that stamp is older than ``stall_seconds`` + grace, or the
+      phase outlived ``max(1, total) * max_row_seconds`` + grace; without one
+      only the latter backstop applies.  A fresh heartbeat alone never
+      extends either deadline.
 
     A hung-but-alive validation command is handled by NF-2026-02269.
     """
     from . import process_launcher as pl  # lazy: process_launcher imports this module
-    from .worker_workspace import MAX_VALIDATION_SECONDS
 
     raw_path = str(latest.get("supervisor_status_path") or "")
     if latest.get("state") != "finalizing" or raw_path in {"", "."}:
@@ -450,13 +491,22 @@ def dead_finalizer_reason(latest: dict[str, Any], *, now_epoch: float | None = N
         or not 0 <= total <= pl.FINALIZER_PROGRESS_MAX_TOTAL
     ):
         return ""
+    limits = _section_limits(section, now)
+    if limits is None:
+        return ""
+    progress_at, stall, max_row = limits
     # ``beat - elapsed`` is the phase start: stable while a hung finalizer's
     # heartbeat thread keeps beating, so a fresh beat cannot extend it.
     deadline = (
         float(beat) - float(elapsed)
-        + max(1, total) * MAX_VALIDATION_SECONDS
+        + max(1, total) * max_row
         + VALIDATION_DEADLINE_GRACE_SECONDS
     )
+    if progress_at is not None:
+        # NF-2026-02486: a progress stamp decides "hung" by liveness evidence --
+        # the watchdog's last observed progress, never the heartbeat's own
+        # timestamp -- and the backstop above still bounds a busy phase.
+        deadline = min(deadline, progress_at + stall + VALIDATION_DEADLINE_GRACE_SECONDS)
     return VALIDATION_HUNG_REASON if now > deadline else ""
 
 

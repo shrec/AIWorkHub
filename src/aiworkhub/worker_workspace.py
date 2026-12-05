@@ -54,13 +54,13 @@ if __package__:
     )
     from .host_heavy_slots import slotted
     from .closure_probe_scope import shared_closure_probes
-    from .validation_stall import StallWatchdog, annotate_stalled, hung_reason_detail, run_watched, wait_appcontainer_watched
+    from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
 else:
     slotted = shared_closure_probes = lambda max_wait_seconds=0: lambda fn: fn
     try:  # script mode: the file's own dir is on sys.path unless loaded bare
-        from validation_stall import StallWatchdog, annotate_stalled, hung_reason_detail, run_watched, wait_appcontainer_watched
+        from validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
     except ImportError:  # bare Landlock wrapper: no validation backend runs there
-        StallWatchdog = annotate_stalled = hung_reason_detail = run_watched = wait_appcontainer_watched = None  # type: ignore[assignment,misc]
+        StallWatchdog = ValidationBackstop = annotate_stalled = bind_row_limits = clear_row_limits = run_watched = timeout_reason_detail = wait_appcontainer_watched = None  # type: ignore[assignment,misc]
 
 # ``VALIDATION_FAILED`` / ``VALIDATION_ENVIRONMENT_BLOCKED`` name the two terminal
 # states this module's ``ValidationRunError`` hierarchy carries at class-definition
@@ -334,7 +334,7 @@ MAX_REWORK_OVERLAY_CONTENT_BYTES = 8 * 1024 * 1024
 MAX_REWORK_CARRIED_BYTES = 2 * 1024 * 1024 * 1024
 REWORK_DELTA_BLOB_DIRNAME = "blobs"
 MAX_VALIDATION_COMMANDS = 32
-MAX_VALIDATION_SECONDS = 1_800
+MAX_VALIDATION_SECONDS = 14_400  # NF-2026-02486: default row backstop (policy max_row_seconds)
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 # B753: validation commands previously inherited TMPDIR/HOME from a mount that
@@ -12731,7 +12731,7 @@ def _run_appcontainer_validation(
             partial_stdout = captured["stdout"].decode("utf-8", errors="replace")
             partial_stderr = captured["stderr"].decode("utf-8", errors="replace")
             if outcome.state is AppContainerLifecycleState.TIMEOUT:
-                raise subprocess.TimeoutExpired(
+                raise ValidationBackstop(  # NF-2026-02486: the row backstop, not a stall
                     list(effective_argv),
                     timeout_seconds,
                     output=partial_stdout,
@@ -12774,7 +12774,7 @@ def run_validations(
     workspace: WorkerWorkspace,
     commands: Iterable[str],
     *,
-    timeout_seconds: int = MAX_VALIDATION_SECONDS,
+    timeout_seconds: int | None = None,  # NF-2026-02486: None = the policy max_row_seconds
     backend: str | None = None,
     adapter_id: str = "",
     outer_validation_authority: bool = False,
@@ -12829,7 +12829,6 @@ def run_validations(
         in {"landlock", VSCODE_LM_IN_PROCESS_BACKEND, WINDOWS_APPCONTAINER_BACKEND}
         else None
     )
-    bounded_timeout = max(1, min(timeout_seconds, MAX_VALIDATION_SECONDS))
     # B753: one private, exec-probed scratch directory for this whole
     # validation run -- provisioned before any command executes, and always
     # torn down in the ``finally`` below regardless of how the run ends
@@ -12882,6 +12881,7 @@ def run_validations(
     tmp_env_value = scratch_env_value
     batch_short_tmp: Path | None = None
     try:
+        bounded_timeout, row_limits = bind_row_limits(workspace.repo, timeout_seconds)
         # NF-2026-01775: one short private TMPDIR for the whole batch, minted
         # here so every command's Landlock child adopts the same tree.
         batch_short_tmp = _mint_batch_short_tmpdir(
@@ -13246,6 +13246,7 @@ def run_validations(
                 "python_candidate_authority": candidate_authority_ref,
                 "interpreter_authority": interpreter_authority,
                 "toolchain_authority_receipt": tool_receipt,
+                **row_limits,  # NF-2026-02486: stall_seconds + max_row_seconds
             }
             if row_env.applied:  # NF-2026-01108: applied names (+ allowlisted values)
                 base_record["row_env"] = row_env.receipt()
@@ -13436,11 +13437,8 @@ def run_validations(
                     restriction=terminal.restriction or "",
                     restrictions=terminal.restrictions,
                 )
-            if first.get("timed_out"):
-                reason = hung_reason_detail(first) if first.get("stalled") else (
-                    f"validation_timeout:{first.get('command')}:"
-                    f"timeout_seconds={bounded_timeout}"
-                )
+            if first.get("timed_out"):  # NF-2026-02486: hung / backstop / plain timeout
+                reason = timeout_reason_detail(first, bounded_timeout)
             else:
                 stdout_detail = str(first.get("stdout_tail") or "")[-1_000:].replace("\n", "\\n")
                 stderr_detail = str(first.get("stderr_tail") or "")[-1_000:].replace("\n", "\\n")
@@ -13452,6 +13450,7 @@ def run_validations(
             raise ValidationRunError(reason, results)
         return results
     finally:
+        clear_row_limits()  # NF-2026-02486: this thread's bound stall/backstop limits
         if batch_short_tmp is not None:
             shutil.rmtree(batch_short_tmp, ignore_errors=True)
         cleanup_validation_exec_scratch(scratch_dir)

@@ -35,6 +35,7 @@ from . import (
     runtime_adapters,
     source_graph_daemon,
     task_store,
+    validation_stall,
     worker_workspace,
     workspace_hygiene,
 )
@@ -159,6 +160,27 @@ def _bounded_int(value: Any, field: str, minimum: int, maximum: int) -> int:
     return value
 
 
+# NF-2026-02486: a validation row lives while liveness evidence advances; the
+# stall window kills only a stalled row and max_row_seconds is the large fixed
+# backstop.  Absent keys keep the defaults; anything else is refused.
+DEFAULT_VALIDATION_STALL_SECONDS = int(validation_stall.STALL_SECONDS)
+DEFAULT_VALIDATION_MAX_ROW_SECONDS = worker_workspace.MAX_VALIDATION_SECONDS
+
+
+def _validation_limits(validation: Mapping[str, Any]) -> dict[str, int]:
+    ceiling = validation_stall.LIMIT_CEILING_SECONDS
+    return {
+        "stall_seconds": _bounded_int(
+            validation.get("stall_seconds", DEFAULT_VALIDATION_STALL_SECONDS),
+            "stall_seconds", 1, ceiling,
+        ),
+        "max_row_seconds": _bounded_int(
+            validation.get("max_row_seconds", DEFAULT_VALIDATION_MAX_ROW_SECONDS),
+            "max_row_seconds", 1, ceiling,
+        ),
+    }
+
+
 def _deploy_section(value: Any) -> dict[str, Any]:
     """Where a proven Deploy may land, and the one seat that approves it."""
     if not isinstance(value, Mapping):
@@ -207,7 +229,10 @@ def validate_policy(value: Any) -> dict[str, Any]:
             ],
             "raw_discovery_forbidden": raw_denies,
         },
-        "validation": {"required_check_ids": required_checks},
+        "validation": {
+            "required_check_ids": required_checks,
+            **_validation_limits(validation),
+        },
         "deploy": _deploy_section(value.get("deploy", DEFAULT_POLICY["deploy"])),
         "retention": {
             "logs_days": _bounded_int(retention.get("logs_days"), "logs_days", 1, 7),
