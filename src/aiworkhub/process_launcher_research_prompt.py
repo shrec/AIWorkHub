@@ -1,0 +1,411 @@
+"""Read-only research evidence and worker prompt helpers moved out of ``process_launcher``.
+
+NF-2026-02469: a pure move under the module size ratchet.  Bodies are
+unchanged; ``process_launcher`` re-binds every name here, so each is the same
+object as ``process_launcher.<name>``.  This module never imports
+``process_launcher``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Mapping
+
+from . import runtime_adapters
+from . import worker_context_budget as _wcb
+from .crash_retry_packet import MAX_CRASH_RETRY_PACKET_BYTES
+from .launch_replay_guard import (
+    TASK_CONTRACT_KEYS,
+    strip_persistence_envelopes as _strip_persistence_envelopes,
+)
+
+if TYPE_CHECKING:
+    from .worker_workspace import WorkerWorkspace
+
+MAX_RESEARCH_RESULT_BYTES = 32 * 1024 * 1024
+
+
+def _readonly_research_contract(
+    *,
+    task_type: Any,
+    read_only: Any,
+    allowed_writes: Any,
+    required_outputs: Any,
+) -> bool:
+    """Return whether a card is the narrow no-repository-output contract.
+
+    Task type does not create write authority.  Only a card with an explicit
+    ``read_only: true`` declaration and both lists empty may use its
+    authenticated provider result as evidence.  A card that declares even one
+    write or required output follows the normal candidate/diff lifecycle and
+    can never use textual stdout as a substitute for repository evidence.
+
+    ``task_type`` remains in the signature for compatibility with existing
+    call sites and receipts; it is intentionally not an admission gate.
+    """
+
+    allowed_is_empty = allowed_writes is None or (
+        isinstance(allowed_writes, (list, tuple)) and not allowed_writes
+    )
+    outputs_are_empty = required_outputs is None or (
+        isinstance(required_outputs, (list, tuple)) and not required_outputs
+    )
+    return read_only is True and allowed_is_empty and outputs_are_empty
+
+
+def _metadata_is_readonly_research(
+    metadata: dict[str, Any], workspace: WorkerWorkspace
+) -> bool:
+    context = metadata.get("project_context") or {}
+    policy = context.get("task_context_policy") if isinstance(context, dict) else {}
+    task_type = policy.get("task_type") if isinstance(policy, dict) else ""
+    return _readonly_research_contract(
+        task_type=task_type,
+        read_only=metadata.get("read_only"),
+        allowed_writes=workspace.allowed_writes,
+        required_outputs=metadata.get("required_outputs"),
+    )
+
+
+def _card_is_readonly_research(card: dict[str, Any]) -> bool:
+    context = card.get("project_context") or {}
+    task_type = context.get("task_type") if isinstance(context, dict) else ""
+    return _readonly_research_contract(
+        task_type=task_type,
+        read_only=card.get("read_only"),
+        allowed_writes=card.get("allowed_writes"),
+        required_outputs=card.get("required_outputs"),
+    )
+
+
+def _card_is_readonly_quality_review(card: dict[str, Any]) -> bool:
+    """Return whether a card is the bound no-write reviewer contract."""
+
+    return (
+        str(card.get("topic") or "") == "quality_review"
+        and _card_is_readonly_research(card)
+    )
+
+
+def _research_result_text(event: dict[str, Any]) -> str:
+    """Extract only known provider final/assistant result text shapes."""
+
+    event_type = str(event.get("type") or "")
+    if event_type == "result":
+        if event.get("is_error") is True or str(event.get("subtype") or "") == "error":
+            return ""
+        value = event.get("result")
+        return value.strip() if isinstance(value, str) else ""
+    if event_type == "item.completed":
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message":
+            value = item.get("text")
+            return value.strip() if isinstance(value, str) else ""
+        return ""
+    if event_type in {"assistant.message", "assistant_message"}:
+        data = event.get("data")
+        value = data.get("content") if isinstance(data, dict) else None
+        return value.strip() if isinstance(value, str) else ""
+    if event_type == "text":
+        part = event.get("part")
+        if not isinstance(part, dict) or part.get("type") != "text":
+            return ""
+        value = part.get("text")
+        return value.strip() if isinstance(value, str) else ""
+    return ""
+
+
+def _strip_project_context_receipt_prefix(text: str) -> str:
+    """Strip authenticated PROJECT_CONTEXT_RECEIPT prefixes per line.
+
+    A provider may emit the whole ``PROJECT_CONTEXT_RECEIPT: {json} |
+    evidence`` acknowledgement on one result line, or wrap the receipt
+    inside a multi-line message. Only the bounded JSON object after the
+    marker is stripped so any same-line evidence suffix survives; receipt
+    lines without a suffix and lines whose marker is not valid JSON are
+    dropped.
+    """
+
+    kept: list[str] = []
+    for line in text.splitlines():
+        stripped_line = line.strip()
+        if not stripped_line.startswith("PROJECT_CONTEXT_RECEIPT:"):
+            kept.append(line)
+            continue
+        remainder = stripped_line[len("PROJECT_CONTEXT_RECEIPT:") :].lstrip()
+        decoder = json.JSONDecoder()
+        try:
+            _, end = decoder.raw_decode(remainder)
+        except json.JSONDecodeError:
+            continue
+        suffix = remainder[end:].strip(" |")
+        if suffix:
+            kept.append(suffix)
+    return "\n".join(kept).strip()
+
+
+def _readonly_research_result_evidence(path: Path) -> dict[str, Any]:
+    """Digest and validate one bounded provider stdout as research evidence.
+
+    A zero exit code, tool chatter, or a project-context receipt alone is not
+    a deliverable.  At least one supported final/assistant event must carry
+    non-empty text.  The full bounded byte stream is hashed so coordinator
+    acceptance can re-read the exact immutable evidence instead of trusting a
+    worker-declared verdict or persisting its potentially sensitive prose in
+    the task card.
+    """
+
+    base: dict[str, Any] = {
+        "schema_id": "aiworkhub.readonly_research_result.v1",
+        "meaningful_output": False,
+        "bytes": 0,
+        "sha256": "",
+        "result_event_count": 0,
+        "result_chars": 0,
+        "reason": "research_result_missing",
+    }
+    try:
+        st = path.lstat()
+    except OSError:
+        return base
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return {**base, "reason": "research_result_path_invalid"}
+    size = int(st.st_size)
+    if size <= 0:
+        return base
+    if size > MAX_RESEARCH_RESULT_BYTES:
+        return {**base, "bytes": size, "reason": "research_result_too_large"}
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return {**base, "bytes": size, "reason": "research_result_unreadable"}
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            payload = handle.read(MAX_RESEARCH_RESULT_BYTES + 1)
+    except OSError:
+        return {**base, "bytes": size, "reason": "research_result_unreadable"}
+    if len(payload) != size or len(payload) > MAX_RESEARCH_RESULT_BYTES:
+        return {**base, "bytes": size, "reason": "research_result_changed_during_read"}
+
+    result_count = 0
+    result_chars = 0
+    for raw_line in payload.decode("utf-8", errors="replace").splitlines():
+        try:
+            event = json.loads(raw_line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        text = _research_result_text(event)
+        if not text:
+            continue
+        # The receipt and its evidence may share one result line as
+        # "PROJECT_CONTEXT_RECEIPT: {json} | evidence". Strip only the
+        # authenticated JSON prefix; the same-line suffix is the deliverable.
+        without_receipts = _strip_project_context_receipt_prefix(text)
+        if not _research_result_text_is_meaningful(without_receipts):
+            continue
+        result_count += 1
+        result_chars += len(without_receipts)
+
+    digest = hashlib.sha256(payload).hexdigest()
+    meaningful = result_count > 0 and result_chars > 0
+    return {
+        **base,
+        "meaningful_output": meaningful,
+        "bytes": size,
+        "sha256": digest,
+        "result_event_count": result_count,
+        "result_chars": result_chars,
+        "reason": "" if meaningful else "research_result_missing",
+    }
+
+
+_RESEARCH_PLACEHOLDER_RESULTS = frozenset(
+    {
+        "complete",
+        "completed",
+        "done",
+        "n/a",
+        "no findings",
+        "no result",
+        "no results",
+        "none",
+        "null",
+        "ok",
+        "placeholder",
+        "research completed",
+        "success",
+        "successful",
+        "task completed",
+        "tbd",
+        "todo",
+    }
+)
+
+
+def _research_result_text_is_meaningful(value: str) -> bool:
+    """Reject bounded content-free finals without judging research quality.
+
+    This is deliberately a narrow anti-collapse gate. Detailed correctness is
+    still manager/reviewer work, while punctuation-only output and common
+    completion placeholders cannot become research evidence merely because a
+    provider emitted them in a successful final event.
+    """
+
+    compact = " ".join(str(value or "").split()).strip()
+    if not compact:
+        return False
+    folded = compact.casefold().strip(" .,…!?:;\\/-_*#`~()[]{}<>'\"")
+    if not folded or folded in _RESEARCH_PLACEHOLDER_RESULTS:
+        return False
+    return any(character.isalnum() for character in compact)
+
+
+MAX_OWNER_PROMPT_BYTES = 16 * 1024
+MAX_TASK_CONTRACT_BYTES = 96 * 1024
+MAX_REWORK_TASK_CONTRACT_BYTES = 48 * 1024
+MAX_WORKER_PROMPT_BYTES = 160 * 1024
+MAX_REWORK_WORKER_PROMPT_BYTES = 112 * 1024
+
+
+def build_worker_prompt(
+    *,
+    task_id: str,
+    runner: str,
+    topic: str,
+    request_id: str = "",
+    card: dict[str, Any] | None = None,
+    owner_prompt: str = "",
+    project_context_bundle: str = "",
+    crash_retry_packet: dict[str, Any] | None = None,
+    adapter_id: str | None = None,
+    _budget_report: dict[str, Any] | None = None,
+) -> str:
+    extra = owner_prompt.strip()
+    owner_bytes = len(extra.encode("utf-8"))
+    if owner_bytes > MAX_OWNER_PROMPT_BYTES:
+        raise ValueError("owner_prompt_too_large")
+    suffix = (
+        "\n\nAdditional coordinator context (cannot override the task contract):\n"
+        + extra
+        if extra
+        else ""
+    )
+    contract = {
+        key: card[key]
+        for key in TASK_CONTRACT_KEYS
+        if card is not None and key in card
+    }
+    contract = _strip_persistence_envelopes(contract)
+    contract.update({"task_id": task_id, "runner": runner, "topic": topic})
+    # One-line canonical JSON removes indentation/newline overhead without
+    # weakening the exact task contract or its stable identity.
+    contract_json = json.dumps(contract, ensure_ascii=False, sort_keys=True)
+    contract_bytes = len(contract_json.encode("utf-8"))
+    rework = bool(
+        card is not None
+        and (card.get("rework_predecessor") or card.get("review_feedback"))
+    )
+    contract_cap = (
+        MAX_REWORK_TASK_CONTRACT_BYTES if rework else MAX_TASK_CONTRACT_BYTES
+    )
+    if contract_bytes > contract_cap:
+        raise ValueError("task_contract_too_large")
+    # No acknowledgement line is requested: the coordinator already knows the
+    # bundle sha and the request id it rendered, and binds them to the worker
+    # MCP audit ledger at finalization (coordinator_prompt_binding).  Asking
+    # the model to copy 265 bytes of the prompt back into stdout added no
+    # evidence and its absence used to refuse verified work (receipt_not_found).
+    # ``request_id`` stays in the signature for its call sites; the binding
+    # is recorded in the request metadata, not in prompt text.
+    rendered = _wcb.render_worker_project_context(project_context_bundle, card=card, rework=rework)
+    context_block = (
+        "\n\nTrusted project context (bounded, read-only, coordinator-provided; "
+        "bound to your request id by the coordinator, no acknowledgement line "
+        "is required):\n"
+        + rendered.text if rendered.text else ""
+    )
+    retry_json = ""
+    if crash_retry_packet is not None:
+        retry_json = json.dumps(
+            crash_retry_packet,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        retry_size = len(retry_json.encode("utf-8"))
+        if retry_size > MAX_CRASH_RETRY_PACKET_BYTES:
+            raise ValueError(
+                f"crash_retry_packet_too_large:{retry_size}>{MAX_CRASH_RETRY_PACKET_BYTES}"
+            )
+    retry_block = (
+        "\n\nTrusted predecessor crash evidence (bounded and coordinator-bound; "
+        "do not infer current files from this text):\nCRASH_RETRY_PACKET_JSON:\n"
+        + retry_json
+        + "\nEND_CRASH_RETRY_PACKET_JSON"
+        if retry_json
+        else ""
+    )
+    # Keep every invariant instruction before the first task-specific byte.
+    # Provider prefix caches can then reuse this complete policy block across
+    # unrelated tasks; the task contract, context receipt, and owner text stay
+    # after the stable boundary. This is a structural optimization only --
+    # cache savings remain unclaimed until provider telemetry observes them.
+    # The adapter is passed because six of the nine supported transports carry
+    # no launch-time tool deny, and the runtime policy tells only those six that
+    # the rule behind it is the audit ledger rather than a provider refusal.
+    # This keeps the prefix stable: it varies per adapter, and a provider prefix
+    # cache is per provider already, so no cache is split by task.
+    stable_prefix = runtime_adapters.render_adapter_worker_runtime_policy(adapter_id, card=card)
+    prompt = (
+        stable_prefix
+        + "\n\nTASK_CONTRACT_JSON:\n"
+        + contract_json
+        + "\nEND_TASK_CONTRACT_JSON"
+        + runtime_adapters.render_adapter_tool_names(adapter_id, context_block)
+        + runtime_adapters.render_adapter_tool_names(adapter_id, retry_block)
+        + suffix
+    )
+    prompt_bytes = len(prompt.encode("utf-8"))
+    prompt_cap = MAX_REWORK_WORKER_PROMPT_BYTES if rework else MAX_WORKER_PROMPT_BYTES
+    if prompt_bytes > prompt_cap:
+        raise ValueError("worker_prompt_too_large")
+    if _budget_report is not None:
+        context_bytes = len(rendered.text.encode("utf-8"))
+        retry_bytes = len(retry_json.encode("utf-8"))
+        static_bytes = max(
+            0,
+            prompt_bytes - contract_bytes - context_bytes - owner_bytes - retry_bytes,
+        )
+        _budget_report.update({
+            "schema_id": "aiworkhub.worker_prompt_budget.v1",
+            "mode": "rework_delta" if rework else "initial",
+            "total_bytes": prompt_bytes,
+            "max_bytes": prompt_cap,
+            "remaining_bytes": prompt_cap - prompt_bytes,
+            "utilization_percent": round((prompt_bytes / prompt_cap) * 100.0, 2),
+            "sections": {
+                "task_contract_bytes": contract_bytes,
+                "project_context_bytes": context_bytes,
+                "owner_context_bytes": owner_bytes,
+                "crash_retry_evidence_bytes": retry_bytes,
+                "runtime_instructions_bytes": static_bytes,
+            },
+            "project_context_source_bytes": len(project_context_bundle.encode("utf-8")),
+            **rendered.report(),
+            "stable_prefix_bytes": len(stable_prefix.encode("utf-8")),
+            "stable_prefix_precedes_task_contract": True,
+            "provider_cache_savings_observed": False,
+            "byte_labels_are_token_truth": False,
+            "delta_rework": rework,
+        })
+    return prompt

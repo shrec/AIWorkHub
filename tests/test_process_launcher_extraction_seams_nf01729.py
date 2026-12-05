@@ -29,6 +29,7 @@ from aiworkhub import process_launcher_workspace_gc as workspace_gc
 from aiworkhub import process_launcher_review_context as review_context
 from aiworkhub import process_launcher_accepted_row_restore as accepted_row_restore
 from aiworkhub import process_launcher_quality_reviewer as quality_reviewer_cluster
+from aiworkhub import process_launcher_research_prompt as research_prompt
 
 # 13574 -> 13681 (0.12.78): five accepted launch/accept fixes, measured; the
 # next extraction ratchets it back down.
@@ -54,6 +55,7 @@ from aiworkhub import process_launcher_quality_reviewer as quality_reviewer_clus
 # admission helpers and their state into reviewer_launch_admission, measured.
 # 13753 -> 13253 (2026-11-23): NF-2026-02379 moved the quality-reviewer cluster
 # into process_launcher_quality_reviewer, measured at 12997 lines.
+# 13252 -> 12876 (2026-12-05): NF-2026-02469 moved the read-only research evidence helpers and build_worker_prompt into process_launcher_research_prompt, measured; cap kept for headroom.
 PROCESS_LAUNCHER_MAX_LINES = 13253
 
 # (module, function, seam tuple attribute, ProcessManager method)
@@ -442,3 +444,39 @@ def test_prior_reviewer_receipts_moved_body_observes_a_process_launcher_monkeypa
     assert accepted_row_restore.prior_reviewer_receipts(fake, "TARGET", "req-now") == ([], {})
     assert process_launcher.ProcessManager._prior_reviewer_receipts(fake, "TARGET", "req-now") == ([], {})
     assert seen == ["repo-marker"] * 2
+
+
+RESEARCH_PROMPT_MOVED_NAMES = (
+    "MAX_OWNER_PROMPT_BYTES",
+    "MAX_REWORK_TASK_CONTRACT_BYTES",
+    "MAX_REWORK_WORKER_PROMPT_BYTES",
+    "MAX_RESEARCH_RESULT_BYTES",
+    "MAX_TASK_CONTRACT_BYTES",
+    "MAX_WORKER_PROMPT_BYTES",
+    "_RESEARCH_PLACEHOLDER_RESULTS",
+    "_card_is_readonly_quality_review",
+    "_card_is_readonly_research",
+    "_metadata_is_readonly_research",
+    "_readonly_research_contract",
+    "_readonly_research_result_evidence",
+    "_research_result_text",
+    "_research_result_text_is_meaningful",
+    "_strip_project_context_receipt_prefix",
+    "build_worker_prompt",
+)
+
+
+@pytest.mark.parametrize("name", RESEARCH_PROMPT_MOVED_NAMES)
+def test_research_prompt_names_are_the_same_objects_on_both_modules(name: str) -> None:
+    assert getattr(process_launcher, name) is getattr(research_prompt, name)
+
+
+def test_research_prompt_module_does_not_import_process_launcher() -> None:
+    imported: set[str] = set()
+    for node in ast.walk(_module_tree(research_prompt)):
+        if isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+    assert not {name for name in imported if name.split(".")[-1] == "process_launcher"}
