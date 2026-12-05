@@ -1835,6 +1835,30 @@ def peek_claimable_callback(
     }
 
 
+# NF-2026-02453: the bounded final message of a provider_no_effect:blocked_with_finding
+# run rides the card's terminal_review evidence; the claimed member carries it so the
+# manager reads the finding without a log tail.
+WORKER_FINAL_TEXT_MAX_BYTES = 4096
+
+
+def _member_with_worker_final_text(conn: sqlite3.Connection, member: dict[str, Any]) -> dict[str, Any]:
+    """``member`` plus ``worker_final_text`` when its card carries one; read-only, fail-open to ``member``."""
+    try:
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (member.get("task_id"),)
+        ).fetchone()
+        card = json.loads(row[0] or "{}") if row is not None else {}
+    except (sqlite3.Error, TypeError, ValueError):
+        return member
+    terminal_review = card.get("terminal_review") if isinstance(card, dict) else None
+    evidence = terminal_review.get("evidence") if isinstance(terminal_review, dict) else None
+    text = evidence.get("worker_final_text") if isinstance(evidence, dict) else None
+    if isinstance(text, str) and text.strip():
+        tail = text.encode("utf-8", "replace")[-WORKER_FINAL_TEXT_MAX_BYTES:]
+        return {**member, "worker_final_text": tail.decode("utf-8", "ignore")}
+    return member
+
+
 def _claim_pending_callback_batch(
     conn: sqlite3.Connection,
     *,
@@ -1956,7 +1980,7 @@ def _claim_pending_callback_batch(
             "lease_id": lease_id,
             "lease_expires_at": lease_expires_iso,
             "attempts": int(batch_row["attempts"]),
-            "members": [dict(m) for m in member_rows],
+            "members": [_member_with_worker_final_text(conn, dict(m)) for m in member_rows],
         }, ack_result
 
 

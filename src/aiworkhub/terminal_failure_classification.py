@@ -4,7 +4,7 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1478,6 +1478,32 @@ def workspace_error_reason(
     if not code.startswith("required_output"):
         return TerminalReason(code)
     return required_output_reason(code, raw.partition(":")[2], declared_outputs)
+
+
+# NF-2026-02453: a provider that exits 0, changes nothing and leaves a final
+# message stopped on purpose; the substatus names that, the text is the finding.
+PROVIDER_NO_EFFECT_FINDING_SUBSTATUS = "blocked_with_finding"
+WORKER_FINAL_TEXT_MAX_BYTES = 4096
+
+
+def provider_no_effect_finding(
+    error: str,
+    exit_code: object,
+    stdout_path: object,
+    read_result: Callable[[Path], dict[str, Any]],
+) -> tuple[str, str]:
+    """``(error, worker_final_text)``; only exit 0 + non-empty final result text upgrades it.
+
+    ``read_result`` is the launcher's existing final-result-row extractor and is
+    only called for a plain ``PROVIDER_NO_EFFECT`` on exit 0 with a stdout path.
+    """
+    if error != PROVIDER_NO_EFFECT or exit_code != 0 or not stdout_path:
+        return error, ""
+    result = read_result(Path(str(stdout_path))).get("result")
+    if not isinstance(result, str) or not result.strip():
+        return error, ""
+    tail = result.encode("utf-8", "replace")[-WORKER_FINAL_TEXT_MAX_BYTES:]  # a JSON "\ud83d" escape decodes to a lone surrogate
+    return f"{error}:{PROVIDER_NO_EFFECT_FINDING_SUBSTATUS}", tail.decode("utf-8", "ignore")
 
 
 def required_output_reason(

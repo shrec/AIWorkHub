@@ -11283,7 +11283,7 @@ class ProcessManager:
             except WorkspaceError as exc:
                 if isinstance(exc, ValidationRunError):
                     validations = [dict(row) for row in exc.results]
-                error = str(exc)
+                error, worker_final_text = terminal_failure_classification.provider_no_effect_finding(str(exc), exit_code, metadata.get("stdout_path"), _worker_result_line)
                 # A workspace error reads ``<constant>:<caller text>``: the
                 # prefix is a reason this repository mints, the tail is a path,
                 # a card field or an exception. Only the prefix is typed, and
@@ -11336,6 +11336,7 @@ class ProcessManager:
                             "topic": str(metadata["topic"]),
                         },
                         **retained_candidate,
+                        **({"worker_final_text": worker_final_text} if worker_final_text else {}),
                         **_launcher_validation.validation_environment_evidence(terminal_state, metadata, validations, required_output_records),
                     }
                     # ``worker_failed``: an attempt that produced no new work is blocked, never sent to review (NF-2026-01370).
