@@ -192,16 +192,21 @@ def _reconcile(
 
 
 class _Mgr:
-    """What the reconciler pass may use: the repo, process status, and nothing else."""
+    """What the reconciler pass may use: the repo and request events, never status()."""
 
     def __init__(self, repo: Path, statuses: dict[str, dict] | None = None) -> None:
         self.repo = repo
         self.statuses = statuses or {}
         self.status_calls: list[str] = []
+        self.event_calls: list[str] = []
+
+    def _request_events(self, request_id: str) -> list[dict]:
+        self.event_calls.append(request_id)
+        return [self.statuses[request_id]] if request_id in self.statuses else []
 
     def status(self, request_id: str) -> dict:
         self.status_calls.append(request_id)
-        return self.statuses.get(request_id) or _not_found(request_id)
+        raise AssertionError("orphan pass must not call status")
 
     def reconcile(self, *, include_gc: bool = True) -> dict:
         return {"finalized": 3, "watched": 1, "gc_included": include_gc}
@@ -406,10 +411,32 @@ def test_pass_releases_only_aged_cards_whose_request_has_no_process_record(
 
     assert result == {"released": ["NF01634_ORPHAN"], "within_grace": ["NF01634_FRESH"]}
     assert sorted(offered) == ["NF01634_FRESH", "NF01634_ORPHAN"]
-    assert sorted(mgr.status_calls) == [_rid(1), _rid(2), _rid(3), _rid(4)]
+    assert sorted(mgr.event_calls) == [_rid(1), _rid(2), _rid(3), _rid(4)]
     assert {task_id: _snapshot(store, task_id) for task_id in untouched} == before
     assert task_store.get_task(store, "NF01634_ORPHAN")["status"] == "blocked"
     assert _reconcile_actors(store, "NF01634_ORPHAN") == ["task_reconciler"]
+
+
+def test_pass_leaves_an_aged_claim_with_request_events_untouched_and_never_calls_status(
+    store: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _insert(store, TASK, claimed_at=_aged(_grace() + 600))
+    mgr = _Mgr(store, {REQUEST_ID: _dead(REQUEST_ID, TASK)})
+    before = _snapshot(store, TASK)
+    offered: list[str] = []
+    monkeypatch.setattr(
+        stale_recovery, "reconcile_dead_processing_claim",
+        lambda **kwargs: offered.append(kwargs["task_id"]),
+    )
+
+    result = task_reconciler._scan_orphan_claims(mgr)
+
+    assert result == {"released": [], "within_grace": []}
+    assert offered == []
+    assert mgr.event_calls == [REQUEST_ID]
+    assert mgr.status_calls == []
+    assert _snapshot(store, TASK) == before
+    assert _reconcile_actors(store, TASK) == []
 
 
 def test_pass_is_idempotent(store: Path) -> None:
@@ -438,10 +465,10 @@ def test_pass_loses_the_compare_and_swap_to_a_claim_retaken_after_the_scan(
     _insert(store, TASK, claimed_at=_aged(_grace() + 600))
 
     class _RetakingMgr(_Mgr):
-        def status(self, request_id: str) -> dict:
-            payload = super().status(request_id)
+        def _request_events(self, request_id: str) -> list[dict]:
+            events = super()._request_events(request_id)
             _retake(store, TASK, request_id=new_request_id)
-            return payload
+            return events
 
     result = task_reconciler._scan_orphan_claims(_RetakingMgr(store))
 
@@ -479,7 +506,7 @@ def test_failing_orphan_pass_never_aborts_the_scan(
     )
 
     class _BrokenMgr(_Mgr):
-        def status(self, request_id: str) -> dict:
+        def _request_events(self, request_id: str) -> list[dict]:
             raise OSError("process ledger unreadable")
 
     result = task_reconciler.run_scan(_BrokenMgr(store), include_gc=False)

@@ -1488,12 +1488,13 @@ def _scan_orphan_claims(mgr: process_launcher.ProcessManager) -> dict[str, Any]:
             request_id = str(card.get("launch_request_id") or "")
             if not request_id:
                 continue
-            status = mgr.status(request_id)
-            if status.get("state") != "not_found":
+            # status() finalizes an exited worker inline (host validations): never call it here.
+            if mgr._request_events(request_id):
                 continue
             ok, state = stale_recovery.reconcile_dead_processing_claim(
                 root=str(root), task_id=task_id, request_id=request_id,
-                claim_epoch=card.get("claim_epoch"), process_status=status,
+                claim_epoch=card.get("claim_epoch"),
+                process_status={"ok": False, "request_id": request_id, "state": "not_found"},
                 actor="task_reconciler", claimed_at=str(card.get("claimed_at") or ""),
             )
             if ok:
