@@ -284,11 +284,34 @@ def _breakaway_creation_flag() -> int:
     return int(getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000))
 
 
+def popen_breaking_away(
+    popen: Callable[..., Any], argv: list[str], *, stdin: Any, **popen_kwargs: Any
+) -> Any:
+    """Spawn ``argv`` outside the caller's Windows job where the job allows it.
+
+    NF-2026-01094: the MCP server's Windows job dies with its host, taking the
+    supervisor with it; break away, and retry once if the job forbids it.  The
+    NF-2026-02484 trampoline spawns the real supervisor through here too.
+    """
+    if _is_windows_host():
+        breakaway_kwargs = dict(popen_kwargs)
+        breakaway_kwargs["creationflags"] = (
+            popen_kwargs.get("creationflags") or 0
+        ) | _breakaway_creation_flag()
+        try:
+            return popen(argv, stdin=stdin, **breakaway_kwargs)
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) != 5:
+                raise
+    return popen(argv, stdin=stdin, **popen_kwargs)
+
+
 def spawn_with_stdin_payload(
     popen: Callable[..., Any],
     argv: list[str],
     *,
     stdin_payload: bytes | None,
+    detach_status_path: Any = None,
     **popen_kwargs: Any,
 ) -> Any:
     """Start a process and deliver ``stdin_payload`` on its stdin, or fail loud.
@@ -297,25 +320,22 @@ def spawn_with_stdin_payload(
     launch, the Claude auth relaunch and the direct launch all spawn here, so a
     second spawn site can no longer quietly hand a prompt-on-stdin CLI
     ``DEVNULL``.  ``None`` keeps ``DEVNULL`` for a plan with no prompt.
+
+    NF-2026-02484: a supervisor spawn passes its status file as
+    ``detach_status_path``; where the trampoline applies (see
+    ``process_launcher_supervisor_detach.detaches``) the supervisor is started
+    outside this process's tree and a handle on its real pid is returned.
     """
     from . import process_launcher as _pl
+    from . import process_launcher_supervisor_detach as _detach
 
+    if detach_status_path is not None and _detach.detaches(popen):
+        return _detach.spawn_detached_supervisor(
+            popen, argv, stdin_payload=stdin_payload,
+            status_path=detach_status_path, **popen_kwargs,
+        )
     stdin_arg = _pl.subprocess.PIPE if stdin_payload is not None else _pl.subprocess.DEVNULL
-    # NF-2026-01094: the MCP server's Windows job dies with its host, taking the
-    # supervisor with it; break away, and retry once if the job forbids it.
-    if _is_windows_host():
-        breakaway_kwargs = dict(popen_kwargs)
-        breakaway_kwargs["creationflags"] = (
-            popen_kwargs.get("creationflags") or 0
-        ) | _breakaway_creation_flag()
-        try:
-            process = popen(argv, stdin=stdin_arg, **breakaway_kwargs)
-        except PermissionError as exc:
-            if getattr(exc, "winerror", None) != 5:
-                raise
-            process = popen(argv, stdin=stdin_arg, **popen_kwargs)
-    else:
-        process = popen(argv, stdin=stdin_arg, **popen_kwargs)
+    process = popen_breaking_away(popen, argv, stdin=stdin_arg, **popen_kwargs)
     if stdin_payload is None:
         return process
     # NF-2026-01159: this was a fire-and-forget daemon thread that swallowed
@@ -1702,6 +1722,8 @@ def launch_isolated(
                 self._popen,
                 [sys.executable, str(supervisor), "--spec", str(spec_path)],
                 stdin_payload=stdin_payload,
+                # NF-2026-02484: outlive a tree kill of this MCP server.
+                detach_status_path=status_path,
                 cwd=launch_cwd,
                 env=launch_env,
                 stdout=subprocess.DEVNULL,
@@ -1711,7 +1733,11 @@ def launch_isolated(
             )
             started_at = _utcnow()
             launch_phase = "supervisor_pid_identity"
-            start_ticks = _pid_start_ticks(process.pid)
+            # A detached supervisor's ticks were read by the trampoline while
+            # it still held the supervisor's handle.
+            start_ticks = getattr(process, "pid_start_ticks", None)
+            if type(start_ticks) is not int:
+                start_ticks = _pid_start_ticks(process.pid)
             if start_ticks is None:
                 _terminate_process_group(process.pid, grace_seconds=5.0)
                 raise LaunchRejected("supervisor_pid_identity_unavailable")

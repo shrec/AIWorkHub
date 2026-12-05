@@ -90,6 +90,7 @@ from .process_launcher_launch_isolated import bind_review_contract as _bind_revi
 from .process_launcher_launch_isolated import launch_isolated as _launch_isolated_impl
 from .process_launcher_launch_isolated import relaunch_input_paths as _relaunch_input_paths
 from .process_launcher_launch_isolated import spawn_with_stdin_payload as _spawn_with_stdin_payload
+from .process_launcher_supervisor_detach import adopt_persisted_supervisor as _adopt_persisted_supervisor
 from .process_launcher_vscode_lm_tool import (
     invoke_vscode_lm_worker_tool_bound as _invoke_vscode_lm_worker_tool_bound_impl,
 )
@@ -9200,6 +9201,7 @@ class ProcessManager:
                     self._popen,
                     [sys.executable, str(_worker_supervisor_script()), "--spec", str(spec_path)],
                     stdin_payload=stdin_payload,
+                    detach_status_path=status_path,  # NF-2026-02484
                     cwd=worker_cwd,
                     env=launch_env,
                     stdout=subprocess.DEVNULL,
@@ -9213,7 +9215,9 @@ class ProcessManager:
                     f"supervisor_spawn_failed:{type(exc).__name__}"
                 )
             else:
-                start_ticks = _pid_start_ticks(process.pid)
+                start_ticks = getattr(process, "pid_start_ticks", None)
+                if type(start_ticks) is not int:
+                    start_ticks = _pid_start_ticks(process.pid)
                 if start_ticks is None:
                     _terminate_process_group(process.pid, grace_seconds=5.0)
                     refusal = "supervisor_pid_identity_unavailable"
@@ -9298,6 +9302,8 @@ class ProcessManager:
         start_ticks: Any,
     ) -> None:
         unknown_streak = 0
+        adoption_tried = False
+        adopted = None
         try:
             while True:
                 verdict = _pid_identity_evidence(pid, start_ticks).verdict
@@ -9306,6 +9312,14 @@ class ProcessManager:
                     return
                 if verdict is PidIdentityVerdict.MATCH:
                     unknown_streak = 0
+                    if not adoption_tried:
+                        # NF-2026-02484: a supervisor that outlived the server
+                        # that launched it is live work again, not just watched.
+                        adoption_tried = True
+                        try:
+                            adopted = _adopt_persisted_supervisor(self, request_id, pid, start_ticks)
+                        except Exception:  # noqa: BLE001 - this watcher still finalizes it
+                            adopted = None
                 else:
                     unknown_streak += 1
                     if unknown_streak >= _PERSISTED_WATCH_UNKNOWN_MAX_CONSECUTIVE:
@@ -9314,6 +9328,8 @@ class ProcessManager:
         finally:
             with self._lock:
                 self._watching.discard(request_id)
+                if adopted is not None:
+                    self._remove_live_if_current(adopted)
 
     def _finalize_after_process_exit(
         self,

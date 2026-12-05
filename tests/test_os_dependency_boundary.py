@@ -166,7 +166,11 @@ def test_current_tree_passes_and_baseline_is_sorted():
     # sqlite_readonly cannot be a backup target. Its reads go through
     # sqlite_readonly.connect_readonly and restore reuses _backup, so the module
     # records one identity, not three.
-    assert sum(entry.count for entry in boundary.baseline) == 133
+    # 133 -> 137 on 2026-12-05: process_launcher_supervisor_detach.py (NF-2026-02484)
+    # is the supervisor trampoline, run by path. It parses the launcher's
+    # ``--creationflags`` value and forwards it to Popen unchanged: four token
+    # reads, no OS branch of its own -- the launcher still chooses the flags.
+    assert sum(entry.count for entry in boundary.baseline) == 137
 
 
 def test_new_identity_and_same_identity_growth_fail(tmp_path):
