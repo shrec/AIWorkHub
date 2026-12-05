@@ -61,6 +61,16 @@ test("only the workspace region scrolls", () => {
   assert.ok(/flex:\s*none;/.test(ruleBody(base, ".app-header")), "header must not grow");
 });
 
+test("workspace grid rows size to content so the inspector cannot overlap the list", () => {
+  const { base } = splitFallback();
+  const workspace = ruleBody(base, "main > .workspace");
+  assert.ok(
+    /grid-auto-rows:\s*max-content;/.test(workspace),
+    "workspace needs grid-auto-rows: max-content"
+  );
+  assert.ok(/align-content:\s*start;/.test(workspace), "workspace needs align-content: start");
+});
+
 test("the shell chain between body and main stays bounded", () => {
   const { base } = splitFallback();
   const shell = ruleBody(base, ".dashboard-shell");

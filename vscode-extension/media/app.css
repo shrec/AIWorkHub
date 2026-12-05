@@ -1226,6 +1226,8 @@ main > .workspace {
   overflow: auto;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
+  grid-auto-rows: max-content;
+  align-content: start;
 }
 
 /* Two labelled rows -- what is moving now, and what has already landed -- so
