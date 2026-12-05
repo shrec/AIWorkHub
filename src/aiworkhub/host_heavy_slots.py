@@ -159,18 +159,29 @@ def slotted(max_wait_seconds: float) -> Callable[[Callable[..., Any]], Callable[
             total = slot_count()
             limit = kwargs.get("timeout_seconds", max_wait_seconds)
             slot, waited, reason = wait_acquire(max(0, limit), count=total)
-            try:
-                result = fn(*args, **kwargs)
-            finally:
-                if slot is not None:
-                    slot.release()
-            if reason != "acquired" and isinstance(result, list):
+            note = None
+            if reason != "acquired":
                 note = {
                     "slots": total,
                     "waited_seconds": round(waited, 3),
                     "acquired": slot is not None,
                     "reason": reason,
                 }
+            try:
+                result = fn(*args, **kwargs)
+            except Exception as exc:
+                # NF-2026-02488: a raised batch still names a slot-starved run on the
+                # rows the exception carries; the exception itself propagates unchanged.
+                rows = getattr(exc, "results", None)
+                if note is not None and isinstance(rows, list):
+                    for row in rows:
+                        if isinstance(row, dict):
+                            row["host_slot_wait"] = dict(note)
+                raise
+            finally:
+                if slot is not None:
+                    slot.release()
+            if note is not None and isinstance(result, list):
                 for row in result:
                     if isinstance(row, dict):
                         row["host_slot_wait"] = dict(note)

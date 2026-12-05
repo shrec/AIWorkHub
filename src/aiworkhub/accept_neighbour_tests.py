@@ -1841,6 +1841,25 @@ def _fit_detail(detail: dict[str, Any]) -> str:
     """``detail`` as JSON within ``NEIGHBOUR_FAILURE_DETAIL_CHARS``, trimming the
     output tail first and then the test list, never the JSON structure."""
     text = json.dumps(detail)
+    # NF-2026-02488: a neighbour command lists every selected test file and alone can
+    # exceed the bound, which used to empty first_failure and output_tail. Shorten it
+    # to its head plus a ``...(+N more)`` marker first, then give the test list up
+    # before the tail, so the cause (first_failure, output_tail) survives.
+    command = detail.get("command")
+    command_cap = NEIGHBOUR_FAILURE_DETAIL_CHARS // 8
+    shortened = False
+    if len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(command, str):
+        tokens = command.split()
+        if len(command) > command_cap and len(tokens) > 1:
+            kept = len(tokens) - 1
+            while kept > 1 and len(json.dumps(" ".join(tokens[:kept]))) > command_cap:
+                kept -= 1
+            detail["command"] = " ".join(tokens[:kept]) + f" ...(+{len(tokens) - kept} more)"
+            text = json.dumps(detail)
+            shortened = True
+    while shortened and len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and detail["tests"]:
+        detail["tests"] = detail["tests"][:-1]
+        text = json.dumps(detail)
     tail = detail.get("output_tail")
     if len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and tail:
         # JSON escaping makes the cost per char vary: keep the longest suffix that fits.
@@ -2397,10 +2416,14 @@ def finalization_neighbour_refusal(
         for key in ("cause", "exit_code", "command", "output_tail")
         if recorded.get(key) not in (None, "")
     }
-    return WorkspaceError(
+    error = WorkspaceError(
         FINALIZATION_UNRUNNABLE_PREFIX
         + _view_detail(view, failure_kind=view["failure_kind"], **cause)
     )
+    # NF-2026-02488: the finalizer persists ``getattr(exc, "results", None)`` as the
+    # attempt's validation rows; carry them so the cause is not lost with the error text.
+    error.results = rows  # type: ignore[attr-defined]
+    return error
 
 
 def _matched_finalization_record(
