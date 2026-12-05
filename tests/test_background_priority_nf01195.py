@@ -245,7 +245,14 @@ def test_release_cut_run_watched_posix_niceness(monkeypatch, tmp_path, release_c
 
 @pytest.mark.parametrize("create_no_window", [True, False])
 def test_sandbox_creation_flags_include_below_normal(create_no_window):
-    request = SimpleNamespace(create_no_window=create_no_window, environment=None)
+    # NF-2026-02464: only the validation lane (agent_shell=False) is below normal.
+    validation = SimpleNamespace(
+        create_no_window=create_no_window, environment=None, agent_shell=False
+    )
+    agent = SimpleNamespace(
+        create_no_window=create_no_window, environment=None, agent_shell=True
+    )
 
-    assert wac._creation_flags(request) & BELOW_NORMAL
-    assert wrt._creation_flags(request) & BELOW_NORMAL
+    assert wac._creation_flags(validation) & BELOW_NORMAL
+    assert not wac._creation_flags(agent) & BELOW_NORMAL
+    assert wrt._creation_flags(validation) & BELOW_NORMAL

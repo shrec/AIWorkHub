@@ -355,8 +355,15 @@ def test_handle_inheritance_and_creation_flags():
     assert spec.creation_flags & wac.EXTENDED_STARTUPINFO_PRESENT
     assert spec.creation_flags & wac.CREATE_SUSPENDED
     assert spec.creation_flags & wac.CREATE_NO_WINDOW
-    # NF-2026-01195: sandboxed validation starts below normal priority.
-    assert spec.creation_flags & wac.BELOW_NORMAL_PRIORITY_CLASS
+    # NF-2026-02464: the agent lane (agent_shell defaults True) keeps normal priority.
+    assert not spec.creation_flags & wac.BELOW_NORMAL_PRIORITY_CLASS
+
+    # NF-2026-01195: the validation lane (agent_shell=False) starts below normal priority.
+    validation = FakeWin32Api()
+    launch_appcontainer(make_request(agent_shell=False), api=validation)
+    assert validation.spec is not None
+    assert validation.spec.creation_flags & wac.BELOW_NORMAL_PRIORITY_CLASS
+    assert validation.spec.creation_flags & wac.CREATE_NO_WINDOW
 
 
 def test_no_std_handles_skips_handle_list_and_inheritance():

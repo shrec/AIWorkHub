@@ -11001,9 +11001,7 @@ class ProcessManager:
                             and not validation_only_replay
                             and not _metadata_is_readonly_research(metadata, workspace)
                         ):
-                            raise WorkspaceError(
-                                terminal_failure_classification.PROVIDER_NO_EFFECT
-                            )
+                            raise WorkspaceError(terminal_failure_classification.PROVIDER_NO_EFFECT)
                         required_output_records = validate_required_outputs(
                             workspace,
                             metadata.get("required_outputs") or [],

@@ -368,6 +368,12 @@ _VSCODE_LM_SIGNATURE_COUNT = len(_VSCODE_LM_CODES)
 # Launcher-minted prefix: a writable attempt finalized with nothing changed.
 PROVIDER_NO_EFFECT = "provider_no_effect"
 
+# NF-2026-01717 / NF-2026-02464: the claude CLI's stream-json init event reported an
+# ``aiworkhub_worker*`` MCP server as ``failed`` (connect timeout under host load) and
+# the attempt made no edit. Infrastructure, never candidate work; also the launcher's
+# no-change finalization reason (``no_effect_failure_reason``).
+WORKER_MCP_CONNECT_FAILED = "worker_mcp_connect_failed"
+
 # NF-2026-01749: an opencode run whose text parts carry tool calls as plain-text XML
 # and which made no structured tool call, so nothing executed.
 PROVIDER_TEXT_TOOL_CALL_PROTOCOL = "provider_text_tool_call_protocol"
@@ -1220,6 +1226,7 @@ _LAUNCHER_MINTED_REASONS: tuple[str, ...] = (
     WORKER_MCP_TOOLS_UNAVAILABLE,
     WORKER_MCP_RUNTIME_NOT_PROVISIONED,
     AUDIT_LEDGER_UNVERIFIABLE,
+    WORKER_MCP_CONNECT_FAILED,
 )
 
 # The one registry every typed reason draws from. Values are the module's own
@@ -1496,9 +1503,14 @@ def provider_no_effect_finding(
 
     ``read_result`` is the launcher's existing final-result-row extractor and is
     only called for a plain ``PROVIDER_NO_EFFECT`` on exit 0 with a stdout path.
+    NF-2026-02464: an init-event ``aiworkhub_worker*`` server ``failed`` (the typed
+    signal, which a clean ``result`` success line cannot hide) wins first and
+    returns ``(WORKER_MCP_CONNECT_FAILED, "")`` instead of a no-op finding.
     """
     if error != PROVIDER_NO_EFFECT or exit_code != 0 or not stdout_path:
         return error, ""
+    if no_effect_failure_reason(str(stdout_path)) == WORKER_MCP_CONNECT_FAILED:
+        return WORKER_MCP_CONNECT_FAILED, ""
     result = read_result(Path(str(stdout_path))).get("result")
     if not isinstance(result, str) or not result.strip():
         return error, ""
@@ -1566,6 +1578,8 @@ _WORKSPACE_ERROR_REASONS: frozenset[str] = frozenset({
     "claim_ownership_lost",
     "required_output_mismatch",
     PROVIDER_NO_EFFECT,
+    # NF-2026-02464: the no-change gate's other verdict (``no_effect_failure_reason``).
+    WORKER_MCP_CONNECT_FAILED,
 })
 
 
@@ -1826,7 +1840,7 @@ _PROVIDER_TERMINAL_ENVELOPES: tuple[str, ...] = (
 # NF-2026-01717: the claude CLI's stream-json init event reported an
 # ``aiworkhub_worker*`` MCP server as ``failed`` (connect timeout under host
 # load) and the attempt made no edit. Infrastructure, never candidate work.
-WORKER_MCP_CONNECT_FAILED = "worker_mcp_connect_failed"
+# (``WORKER_MCP_CONNECT_FAILED`` is defined beside ``PROVIDER_NO_EFFECT`` above.)
 _WORKER_MCP_SERVER_PREFIX = "aiworkhub_worker"
 _EDIT_TOOL_NAMES = frozenset({"Edit", "Write", "MultiEdit", "NotebookEdit", "apply_patch"})
 _EDIT_TOOL_SUFFIX = "semantic_edit_apply"
@@ -2051,6 +2065,9 @@ REASON_DISPOSITION: dict[str, str] = {
     # NF-2026-00993: the launcher's own verdict that an OpenCode worker never
     # reached its worker MCP tools -- infrastructure, never the candidate's work.
     WORKER_MCP_TOOLS_UNAVAILABLE: FAILURE_CLASS_TRANSIENT,
+    # NF-2026-02464: the finalization reason for a claude worker MCP server that
+    # failed to connect in a no-change attempt -- infrastructure, never the work.
+    WORKER_MCP_CONNECT_FAILED: FAILURE_CLASS_TRANSIENT,
 }
 
 # Reasons deliberately left unplaced, and why they cannot be placed:
@@ -2880,6 +2897,21 @@ def failure_disposition_from_paths(
     return disposition
 
 
+def no_effect_failure_reason(stdout_path: str | Path | None) -> str:
+    """The launcher-minted reason for a writable attempt that changed nothing.
+
+    NF-2026-02464: ``worker_mcp_connect_failed`` when the provider's own stream-json
+    init event named an ``aiworkhub_worker*`` MCP server ``failed`` (read through the
+    same typed signal reader as every other provider envelope, so a clean ``result``
+    success line cannot hide it); ``provider_no_effect`` otherwise. Both strings are
+    this module's own constants.
+    """
+    signal = provider_terminal_signal(_read_log_tail(stdout_path))
+    if signal["code"] == WORKER_MCP_CONNECT_FAILED:
+        return WORKER_MCP_CONNECT_FAILED
+    return PROVIDER_NO_EFFECT
+
+
 # NF-2026-01190: the ONE bounded provider-error summary a launch_failed /
 # worker_failed terminal record carries, so ``first_failure`` can name the
 # provider's own status/code and a typed class from stored records instead of
@@ -3576,6 +3608,8 @@ _REASON_CAUSE: dict[str, str] = {
     # NF-2026-00993: an OpenCode worker launched with no worker MCP tools. Same
     # shape as WORKER_MCP_CONNECT_FAILED: infrastructure, one distinct-route retry.
     WORKER_MCP_TOOLS_UNAVAILABLE: CAUSE_PROVIDER_TRANSIENT,
+    # NF-2026-02464: the launcher-minted finalization reason for the same MCP failure.
+    WORKER_MCP_CONNECT_FAILED: CAUSE_PROVIDER_TRANSIENT,
     # Every control-plane reason that says the CARD ROW moved or that this
     # finalizer could not complete its transition. None of them says anything
     # about the work or the provider, and every one of them is settled by

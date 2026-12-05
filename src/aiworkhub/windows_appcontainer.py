@@ -3041,8 +3041,13 @@ def _attribute_count(std_handles: Sequence[int]) -> int:
 
 
 def _creation_flags(request: AppContainerRequest) -> int:
-    # NF-2026-01195: sandboxed validation runs below normal priority.
-    flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS
+    # NF-2026-01195 applies to validation children only (NF-2026-02464): the
+    # agent lane (supervisor, provider CLI and its stdio worker MCP server)
+    # keeps the parent's normal class, because starving the MCP server made
+    # every concurrent claude_cli worker fail its connect handshake.
+    flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
+    if not request.agent_shell:
+        flags |= BELOW_NORMAL_PRIORITY_CLASS
     if request.create_no_window:
         flags |= CREATE_NO_WINDOW
     if request.environment is not None:
