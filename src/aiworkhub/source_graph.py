@@ -1410,6 +1410,7 @@ def _is_repository_root_generated_data_jsonl(relative_path: str) -> bool:
 # choose what to read first.
 VENDORED_DIR_NAMES = frozenset({
     "third_party", "third-party", "thirdparty", "3rdparty", "vendor", "vendored",
+    "boost", "external", "extern", "deps",
 })
 
 
@@ -5890,6 +5891,7 @@ def find(
     *,
     limit: int = 24,
     retrieval: str = "ranked",
+    vendored: Any = None,
 ) -> list[dict[str, Any]]:
     """Ranked symbol lookup: phrase -> AND -> (OR) -> LIKE.
 
@@ -5897,19 +5899,30 @@ def find(
     skips the phrase and AND passes that already missed and runs the any-token
     OR expression directly (then the LIKE pass), so a wrapper can broaden a
     miss in the same turn instead of asking the model to retype the query.
+
+    ``vendored`` is a :class:`source_graph_vendored.VendoredPaths`; when given,
+    vendored paths rank behind first-party rows of comparable score (a
+    penalty, never a filter).
     """
 
     term = (term or "").strip()
     if not term:
         return []
     limit = max(1, min(int(limit), MAX_BUDGET_ROWS))
+    vendor_penalty = ""
+    if vendored is not None:
+        from . import source_graph_vendored as _sgv
+        _sgv.register(conn, vendored)
+        vendor_penalty = _sgv.bm25_penalty_sql("e.file_path")
     # A composed view unions two independent entity-id spaces, so the FTS
     # id-join below cannot run against its ``entities`` view. When a base index
     # is attached, delegate to the composed finder, which runs the same FTS
     # expressions per schema with partition-wins precedence.
     from . import source_graph_partition as _sgp
     if _sgp.is_composed(conn):
-        return _sgp.composed_find(conn, term, limit=limit)
+        return _sgp.composed_find(
+            conn, term, limit=limit, vendored=vendored is not None,
+        )
     rows = []
     tokens = _query_tokens(term)
     if retrieval == "or_terms":
@@ -5935,7 +5948,10 @@ def find(
             # or path text.  Keep the decomposition explicit so generated/data
             # paths cannot outrank an exact code authority merely by repeating
             # the query term in their filename.
-            "bm25(entities_fts, 10.0, 6.0, 2.0, 0.5), "
+            # A vendored path adds a small bm25 penalty (a tie-break, never a
+            # filter): it trails a first-party hit of comparable score but a
+            # clearly stronger vendored hit still wins.
+            f"bm25(entities_fts, 10.0, 6.0, 2.0, 0.5){vendor_penalty}, "
             "e.file_path, e.line_start LIMIT ?",
                 (expression, term, term, f"{term}%", limit),
             ).fetchall()
@@ -5953,27 +5969,33 @@ def find(
         if rows:
             break
     if not rows:
-        rows = _find_like_rows(conn, term, limit)
+        rows = _find_like_rows(conn, term, limit, vendored=vendored is not None)
     return [dict(row) for row in rows]
 
 
-def _find_like_rows(conn: sqlite3.Connection, term: str, limit: int) -> list[Any]:
+def _find_like_rows(
+    conn: sqlite3.Connection, term: str, limit: int, *, vendored: bool = False,
+) -> list[Any]:
     """The substring pass :func:`find` runs after every FTS expression missed.
 
     It reads the plain ``entities`` relation -- no FTS id-join -- so the
     composed finder (:func:`source_graph_partition.composed_find`) runs this
     SAME pass against its composed ``entities`` view; a fragment of a
     CamelCase identifier then hits on a reviewer overlay exactly as it does
-    canonically instead of reading as zero there.
+    canonically instead of reading as zero there.  ``vendored=True`` (the
+    caller registered ``aiworkhub_vendored`` on ``conn``) sorts vendored paths
+    after first-party rows of equal rank.
     """
 
     like = f"%{term}%"
+    from . import source_graph_vendored as _sgv
+    vendor_order = _sgv.order_sql("file_path") if vendored else ""
     return conn.execute(
         "SELECT file_path, kind, name, qualname, line_start, line_end, signature, "
         "evidence_label, confidence FROM entities WHERE name LIKE ? OR qualname LIKE ? "
         "ORDER BY CASE WHEN lower(qualname)=lower(?) THEN 0 "
         "WHEN lower(name)=lower(?) THEN 1 ELSE 2 END, "
-        "confidence DESC, file_path, line_start LIMIT ?",
+        f"confidence DESC, {vendor_order}file_path, line_start LIMIT ?",
         (like, like, term, term, limit),
     ).fetchall()
 
@@ -8664,7 +8686,13 @@ def _query_payload(
         # rows still fill the budget instead of being crowded out by overlays.
         fetch = min(MAX_BUDGET_ROWS, budget * 4) if omit_roots else budget
         try:
-            matches = find(conn, lookup, limit=fetch, retrieval=retrieval)
+            # Classified once for the whole query (cached per repo root), then
+            # used only as a tie-break inside ``find``.
+            from . import source_graph_vendored as _sgv
+            matches = find(
+                conn, lookup, limit=fetch, retrieval=retrieval,
+                vendored=_sgv.vendored_paths(repo_root),
+            )
         except SourceGraphCorruptIndexError as exc:
             return _corrupt_query_payload(mode, query, budget, target, exc)
         matches, find_omitted = _split_include_root_rows(matches, omit_roots)

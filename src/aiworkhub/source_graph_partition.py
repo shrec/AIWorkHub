@@ -1232,7 +1232,7 @@ def _schema_has_fts(conn: sqlite3.Connection, schema: str) -> bool:
 
 
 def composed_find(
-    conn: sqlite3.Connection, term: str, *, limit: int = 24
+    conn: sqlite3.Connection, term: str, *, limit: int = 24, vendored: bool = False,
 ) -> list[dict[str, Any]]:
     """FTS ``find`` across a composed view with per-file precedence.
 
@@ -1248,6 +1248,10 @@ def composed_find(
     if not term:
         return []
     limit = max(1, min(int(limit), sg.MAX_BUDGET_ROWS))
+    # ``vendored``: the caller registered ``aiworkhub_vendored`` on ``conn``;
+    # vendored rows then trail first-party rows of equal rank (never dropped).
+    from . import source_graph_vendored as _sgv
+    vendor_order = _sgv.order_sql("e.file_path") if vendored else ""
     expressions = [sg._fts_phrase(term)]
     tokens = sg._query_tokens(term)
     if len(tokens) > 1:
@@ -1290,7 +1294,7 @@ def composed_find(
                     "ORDER BY CASE WHEN lower(e.qualname)=lower(?) THEN 0 "
                     "WHEN lower(e.name)=lower(?) THEN 1 "
                     "WHEN lower(e.name) LIKE lower(?) THEN 2 ELSE 3 END, "
-                    "e.file_path, e.line_start LIMIT ?",
+                    f"{vendor_order}e.file_path, e.line_start LIMIT ?",
                     (expression, term, term, f"{term}%", limit),
                 ).fetchall()
             except sqlite3.OperationalError:
@@ -1310,7 +1314,10 @@ def composed_find(
         # The canonical finder's substring pass, run against the composed
         # ``entities`` view (partition wins, scoped base rows hidden), so a
         # query that hits canonically never reads as zero on the overlay.
-        out = [dict(row) for row in sg._find_like_rows(conn, term, limit)]
+        out = [
+            dict(row)
+            for row in sg._find_like_rows(conn, term, limit, vendored=vendored)
+        ]
     return out
 
 
