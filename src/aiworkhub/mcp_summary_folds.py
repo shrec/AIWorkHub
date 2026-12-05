@@ -865,6 +865,13 @@ def _provider_error_tail(record: dict[str, Any]) -> str:
     return line.encode("utf-8")[:FIRST_FAILURE_TAIL_BYTES].decode("utf-8", "ignore")
 
 
+def _blocker_reason_text(card: Any) -> str:
+    """The card's terminal ``blocker_reason``, bounded like any other tail; ``""`` when absent."""
+
+    value = card.get("blocker_reason") if isinstance(card, dict) else None
+    return _bounded_tail(value) if isinstance(value, str) and value.strip() else ""
+
+
 def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
     """First failed validation command (declaration order) from the UNFOLDED event.
 
@@ -881,9 +888,20 @@ def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
     if failure is not None:
         return failure
     terminal = card.get("terminal_failure") if isinstance(card, dict) else None
+    blocker = _blocker_reason_text(card)
     if not isinstance(terminal, dict) or not terminal:
         if _stored_provider_error(event) is None:
-            return None
+            if not blocker:
+                return None
+            # NF-2026-02480: only the card's terminal reason names the cause.
+            return {
+                "command": "",
+                "index": None,
+                "exit_code": None,
+                "failure_class": None,
+                "tail": blocker,
+                "tail_source": "blocker_reason",
+            }
         terminal = {}
     evidence = terminal.get("evidence") if isinstance(terminal.get("evidence"), dict) else {}
     failure = _first_failed_row(_validation_rows(evidence))
@@ -894,6 +912,8 @@ def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
     if not tail and provider_error is not None:
         tail = _provider_error_tail(provider_error)
         tail_source = "provider_error" if tail else None
+    if not tail and blocker:
+        tail, tail_source = blocker, "blocker_reason"
     failure = {
         "command": _command_text(evidence, terminal),
         "index": None,

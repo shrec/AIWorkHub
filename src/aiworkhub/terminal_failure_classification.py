@@ -317,6 +317,9 @@ _SANDBOX_CODES: tuple[str, ...] = (
 # about its own refusal, so it is a whole-token assertion, not prose, and it
 # sits ahead of auth_forbidden.
 _VALIDATION_LANE_FORBIDDEN = "validation_lane_forbidden"
+# NF-2026-02480: the workspace seeder's own refusals (``symlink_seed_forbidden:<path>``,
+# ``non_regular_seed_forbidden:<path>``) -- a workspace fact, never a credential one.
+_WORKSPACE_SEED_FORBIDDEN = "workspace_seed_forbidden"
 
 # ``windows_appcontainer.AppContainerReason.FILESYSTEM_GRANT_FAILED``, reached
 # here inside the launcher-minted ``AppContainerError:<reason>: <detail>``.
@@ -342,6 +345,10 @@ _SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (_whole_token_pattern(_FILESYSTEM_GRANT_FAILED_REASON), _SANDBOX_FILESYSTEM_GRANT_FAILED),
     (_OS_FILESYSTEM_DENIAL, _SANDBOX_FILESYSTEM_DENIED),
     (_whole_token_pattern("vscode_lm_in_process_validation_adapter_forbidden"), _VALIDATION_LANE_FORBIDDEN),
+    # NF-2026-02480: repository-minted seed refusals contain ``forbidden``, so
+    # they must outrank the ``auth_forbidden`` substring match below.
+    (_whole_token_pattern("symlink_seed_forbidden"), _WORKSPACE_SEED_FORBIDDEN),
+    (_whole_token_pattern("non_regular_seed_forbidden"), _WORKSPACE_SEED_FORBIDDEN),
     (re.compile(r"invalid credential|re-?authenticat", re.I), "auth_invalid_credential"),
     (re.compile(r"cause_not_distinguished", re.I), "auth_cause_not_distinguished"),
     (re.compile(r"unauthoriz", re.I), "auth_unauthorized"),
@@ -521,6 +528,10 @@ _CONTROL_PLANE_REASONS: tuple[str, ...] = (
     # ``permission denied`` tail cannot win ``auth_forbidden`` for posix_shm
     # or named_semaphore backends.
     "validation_unsupported_in_sandbox",
+    # NF-2026-02480: ``validation_failed:validation_hung`` -- the validation
+    # lane's own stall verdict (``failure_class`` on a stalled row). No prose
+    # signature matches it, so it was filed ``unclassified:exit_code=0``.
+    "validation_hung",
     # Toolchain-authority receipt refusals (NF-2026-01346): bare literals from
     # ``toolchain_authority._verified_receipt_snapshot`` and worker_workspace's
     # ``_authority_receipt_fact``/``_verify_authority_receipt_executable``,
