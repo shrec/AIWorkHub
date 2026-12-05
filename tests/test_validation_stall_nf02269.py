@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -402,3 +404,124 @@ def test_private_session_relay_keeps_a_hang_a_hang() -> None:
         windows_private_session._relayed_validation_result(0, (raw, False), b"")
     assert caught.value.stall_seconds == 600.0
     assert caught.value.output == "lock"
+
+
+# --- NF-2026-02478: the one run_watched implementation takes a cancel hook --- #
+
+_SLEEPER = "import time; print('busy', flush=True); time.sleep(120)"
+
+
+@pytest.fixture
+def spawned(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
+    """Every Popen run_watched creates, so a test can prove its child is gone."""
+
+    seen: list[subprocess.Popen[bytes]] = []
+
+    class _Recording(subprocess.Popen):  # type: ignore[type-arg]
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+            seen.append(self)
+
+    monkeypatch.setattr(subprocess, "Popen", _Recording)
+    return seen
+
+
+def _run_cancellable(
+    argv: list[str], cancel: threading.Event, timeout: int = 60
+) -> subprocess.CompletedProcess[str]:
+    return validation_stall.run_watched(
+        argv,
+        cancel=cancel,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=timeout,
+        check=False,
+        shell=False,
+    )
+
+
+def test_cancel_kills_the_running_command_and_raises_cancelled(
+    spawned: list[subprocess.Popen[bytes]],
+) -> None:
+    cancel = threading.Event()
+    timer = threading.Timer(1.0, cancel.set)
+    started = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(validation_stall.ValidationCancelled) as caught:
+            _run_cancellable(_python(_SLEEPER), cancel)
+    finally:
+        timer.cancel()
+    assert time.monotonic() - started < 30
+    # No validation handler may turn a cancel into a row.
+    assert not isinstance(caught.value, (subprocess.TimeoutExpired, OSError))
+    assert str(caught.value).startswith("validation_cancelled")
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None  # the child was killed, not left running
+
+
+def test_a_cancel_set_before_the_run_spawns_nothing(
+    spawned: list[subprocess.Popen[bytes]],
+) -> None:
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(validation_stall.ValidationCancelled):
+        _run_cancellable(_python("print('never')"), cancel)
+    assert spawned == []
+
+
+def test_an_unset_cancel_leaves_the_run_unchanged() -> None:
+    result = _run_cancellable(
+        _python("import sys; print('done'); sys.exit(4)"), threading.Event()
+    )
+    assert result.returncode == 4
+    assert result.stdout.strip() == "done"
+
+
+def test_an_unset_cancel_keeps_the_wall_deadline_backstop() -> None:
+    with pytest.raises(validation_stall.ValidationBackstop):
+        _run_cancellable(_python(_SLEEPER), threading.Event(), timeout=1)
+
+
+def test_cancel_is_never_forwarded_to_a_substituted_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(dict(kwargs))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    _run_cancellable(["anything"], threading.Event())
+    assert len(calls) == 1 and "cancel" not in calls[0]
+
+
+@pytest.mark.parametrize("failure", ["before_drains", "inside_wait"])
+def test_an_error_after_spawn_kills_the_child_instead_of_blocking(
+    monkeypatch: pytest.MonkeyPatch, spawned: list[subprocess.Popen[bytes]], failure: str
+) -> None:
+    error: type[BaseException]
+    if failure == "before_drains":
+        error = RuntimeError
+
+        def _raise(_pid: object) -> None:
+            raise RuntimeError("priority_probe_failed")
+
+        monkeypatch.setattr(validation_stall, "lower_background_priority", _raise)
+    else:
+        error = KeyboardInterrupt
+
+        @contextlib.contextmanager
+        def _broken_monitor(self: object, on_stall: object):  # type: ignore[no-untyped-def]
+            raise KeyboardInterrupt
+            yield self  # pragma: no cover - makes this a generator
+
+        monkeypatch.setattr(validation_stall.StallWatchdog, "monitor", _broken_monitor)
+    started = time.monotonic()
+    with pytest.raises(error):
+        _run(_python(_SLEEPER))
+    # Popen.__exit__ would have waited the full 120 s on a live child.
+    assert time.monotonic() - started < 30
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None

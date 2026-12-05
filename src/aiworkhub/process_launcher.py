@@ -11004,6 +11004,8 @@ class ProcessManager:
                     if not release_result.get("ok"):
                         cleanup = False
                         terminal_state = "release_pending"
+            except finalize_retry_dispatch.FinalizationCancelled:
+                raise  # NF-2026-02478: fenced as hung; the verdict already recorded the end
             except Exception as exc:
                 # NF-2026-01351: a filename-less OSError (bare "[Errno 13]") names
                 # its raising aiworkhub frame so the site is traceable.
@@ -12347,7 +12349,7 @@ class ProcessManager:
                 **({"toolchain_authority_receipt_refreshed": receipt_drift} if receipt_drift else {}),
                 **({"finalization_retry_reclaimed_abandoned": True} if retryable_abandoned else {}),
             })
-            finalize_retry_dispatch.mark_admitted(request_id)  # NF-2026-02099: caller gets its receipt
+            finalize_retry_dispatch.mark_admitted(request_id, heartbeat.claim_epoch)  # NF-2026-02099/02478
         return finalize_retry_dispatch.settle_admitted(self, request_id, task_id)  # NF-2026-02099
 
     def _candidate_reachability_inputs(

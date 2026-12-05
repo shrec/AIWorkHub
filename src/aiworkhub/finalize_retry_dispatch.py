@@ -52,9 +52,19 @@ _ERROR_MAX_CHARS = 500
 
 
 class _Retry:
-    """One dispatched retry: its admission/settlement signals and outcome."""
+    """One dispatched retry: its admission/settlement signals and outcome.
 
-    __slots__ = ("request_id", "task_id", "admitted", "settled", "done", "result")
+    ``cancel`` is the NF-2026-02478 cooperative-cancellation signal: set (with
+    ``fence_reason``) when the request is fenced as hung, it makes the running
+    validation kill its own child tree and unwind. ``claim_epoch`` is the
+    finalizer claim epoch this retry's ``finalizing`` row was published under
+    (``None`` until admitted); only a verdict on exactly that epoch cancels it.
+    """
+
+    __slots__ = (
+        "request_id", "task_id", "admitted", "settled", "done", "result",
+        "cancel", "fence_reason", "claim_epoch",
+    )
 
     def __init__(self, request_id: str, task_id: str) -> None:
         self.request_id = request_id
@@ -63,6 +73,9 @@ class _Retry:
         self.settled = threading.Event()  # admitted or done
         self.done = threading.Event()
         self.result: dict[str, Any] | None = None
+        self.cancel = threading.Event()
+        self.fence_reason = ""
+        self.claim_epoch: int | None = None
 
 
 _GUARD = threading.Lock()
@@ -72,20 +85,72 @@ _IN_FLIGHT: dict[str, _Retry] = {}
 _CURRENT = threading.local()
 
 
+class FinalizationCancelled(Exception):
+    """NF-2026-02478: this thread's finalization was fenced and must unwind.
+
+    Deliberately neither ``OSError`` nor ``subprocess.TimeoutExpired``: the
+    validation loop turns those into rows and continues, a cancel must not.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"finalization_cancelled:{reason}"[:_ERROR_MAX_CHARS])
+        self.reason = str(reason)
+
+
 def in_flight(request_id: str) -> bool:
     """Whether a dispatched retry of ``request_id`` is still running here."""
     with _GUARD:
         return request_id in _IN_FLIGHT
 
 
-def mark_admitted(request_id: str) -> None:
+def cancel_in_flight(request_id: str, reason: str, *, claim_epoch: int | None) -> bool:
+    """Ask the dispatched retry of ``request_id`` judged at ``claim_epoch`` to stop.
+
+    ``True`` when that exact attempt runs here. A retry admitted under another
+    epoch (a newer one dispatched after the verdict), one not yet admitted, or
+    an unknown ``claim_epoch`` is never cancelled.
+
+    Never kills a thread or this process: the retry's validation runner polls
+    the event, terminates only its own child tree and unwinds the thread
+    through its ``finally`` blocks (request lock, ``_IN_FLIGHT`` entry).
+    """
+    if type(claim_epoch) is not int:
+        return False
+    with _GUARD:
+        live = _IN_FLIGHT.get(request_id)
+        if live is None or live.claim_epoch != claim_epoch:
+            return False
+        if not live.cancel.is_set():
+            live.fence_reason = str(reason)[:300]
+            live.cancel.set()
+        return True
+
+
+def current_cancel_event() -> threading.Event | None:
+    """The cancel signal of the dispatched retry running on this thread, else ``None``."""
+    retry = getattr(_CURRENT, "retry", None)
+    return retry.cancel if retry is not None else None
+
+
+def raise_if_cancelled() -> None:
+    """Raise :class:`FinalizationCancelled` when this thread's retry was fenced."""
+    retry = getattr(_CURRENT, "retry", None)
+    if retry is not None and retry.cancel.is_set():
+        raise FinalizationCancelled(retry.fence_reason)
+
+
+def mark_admitted(request_id: str, claim_epoch: int | None = None) -> None:
     """Signal that the running retry published its ``finalizing`` row.
 
-    Only the dispatch thread that owns ``request_id`` can signal; a direct,
+    ``claim_epoch`` is the finalizer claim epoch that row carries: the
+    identity a later hung verdict must name to cancel this retry. Only the
+    dispatch thread that owns ``request_id`` can signal; a direct,
     undispatched call of the retry body is a no-op.
     """
     retry = getattr(_CURRENT, "retry", None)
     if retry is not None and retry.request_id == request_id:
+        with _GUARD:
+            retry.claim_epoch = claim_epoch if type(claim_epoch) is int else None
         retry.admitted = True
         retry.settled.set()
 
@@ -159,6 +224,19 @@ def dispatch(request_id: str, task_id: str, run: Callable[[], dict[str, Any]]) -
                     "error": (
                         f"finalization_retry_task_identity_mismatch:in_flight_task_id={live.task_id}"
                     )[:_ERROR_MAX_CHARS],
+                }
+            if live.cancel.is_set():
+                # NF-2026-02478: the live finalizer was fenced and is unwinding;
+                # say so instead of a bare already_in_flight=true.
+                return {
+                    **receipt(request_id, live.task_id, admitted=live.admitted, already_in_flight=True),
+                    "ok": False,
+                    "state": "cancelling",
+                    "cancelling": True,
+                    "finalization_retry_dispatched": False,
+                    "finalization_end_reason": live.fence_reason,
+                    "outcome_delivery": "poll_task_status",
+                    "error": f"finalization_retry_cancelling:{live.fence_reason}"[:_ERROR_MAX_CHARS],
                 }
             # The live retry's own admission, read under the guard: a duplicate
             # of a retry still pending admission is told exactly that.
@@ -264,8 +342,10 @@ def finalizer_fence_path(manager: Any, request_id: str) -> Path:
     return Path(manager.process_dir) / ".finalizer-fences" / f"{identity}.json"
 
 
-def fence_finalizer(manager: Any, request_id: str, reason: str, latest: Mapping[str, Any]) -> None:
+def fence_finalizer(manager: Any, request_id: str, reason: str, latest: Mapping[str, Any]) -> int:
     """NF-2026-02275: every later write of this request's current finalizer is ignored.
+
+    Answers the claim epoch it fenced (NF-2026-02478: the attempt identity).
 
     The fence names ``{request_id, claim_epoch}``: only a finalizer writing
     under exactly that epoch is dropped, so a retry under a fresh epoch
@@ -285,6 +365,7 @@ def fence_finalizer(manager: Any, request_id: str, reason: str, latest: Mapping[
         "reason": str(reason)[:300],
         "fenced_at": pl._utcnow(),
     })
+    return epoch
 
 
 def stored_fence_epoch(manager: Any, request_id: str) -> int | None:
@@ -588,7 +669,11 @@ def _end_finalization(
 ) -> dict[str, Any]:
     from . import process_launcher as pl  # lazy: process_launcher imports this module
 
-    fence_finalizer(manager, request_id, reason, latest)
+    fenced_epoch = fence_finalizer(manager, request_id, reason, latest)
+    # NF-2026-02478: a hung finalizer of this process holds the request lock
+    # and its dispatch entry; ask exactly the fenced attempt to stop so it
+    # unwinds and releases both (a newer retry is never cancelled).
+    cancel_in_flight(request_id, reason, claim_epoch=fenced_epoch)
     events = manager._request_events(request_id)
     tail = pl.split_lifecycle_tail(events)[0]
     if tail.get("state") in pl.TERMINAL_PROCESS_STATES:
@@ -866,6 +951,25 @@ def settle_admitted(manager: Any, request_id: str, task_id: str) -> dict[str, An
     try:
         event = manager._finalize_isolated_request(request_id, 0)
         failure = "" if event is not None else "finalization_retry_no_terminal_event"
+    except FinalizationCancelled as exc:
+        # NF-2026-02478: the fence already recorded this request's end
+        # (validation_hung); the cancelled finalizer unwinds and records nothing.
+        cancelled_events = manager._request_events(request_id)
+        return {
+            "ok": False,
+            "request_id": request_id,
+            "task_id": task_id,
+            "state": (
+                str(pl.split_lifecycle_tail(cancelled_events)[0].get("state") or "")
+                if cancelled_events
+                else ""
+            ),
+            "finalization_cancelled": True,
+            "finalization_end_reason": exc.reason,
+            "provider_relaunched": False,
+            "workspace_retained": True,
+            "error": str(exc)[:_ERROR_MAX_CHARS],
+        }
     except pl._BridgeCancellationDeferred:
         event, failure, deferred_reason = None, "", "bridge_cancellation_pending"
     except pl._PidIdentityUnknownDeferred:

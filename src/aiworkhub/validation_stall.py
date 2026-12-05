@@ -133,6 +133,8 @@ _MAX_POLL_SECONDS = 5.0
 _MIN_POLL_SECONDS = 0.05
 _CPU_EPSILON_SECONDS = 0.01
 _DRAIN_GRACE_SECONDS = 5.0
+# NF-2026-02478: the longest a cancellable run waits before re-checking its cancel.
+CANCEL_POLL_SECONDS = 0.25
 _MAX_TREE_PIDS = 4_096
 _MAX_SNAPSHOT_ENTRIES = 65_536
 _READ_CHUNK = 65_536
@@ -295,6 +297,20 @@ class ValidationBackstop(subprocess.TimeoutExpired):
     Raised by the watched backends at the row deadline; unlike
     :class:`ValidationStalled` the row may still have been progressing.
     """
+
+
+class ValidationCancelled(Exception):
+    """The run's ``cancel`` event was set and its process tree killed (NF-2026-02478).
+
+    Deliberately neither :class:`subprocess.TimeoutExpired` nor ``OSError``:
+    the validation loop turns those into rows and continues, a cancel must not.
+    """
+
+    def __init__(self, cmd: Any, output: str | None = None, stderr: str | None = None) -> None:
+        super().__init__(f"validation_cancelled: command {cmd!r}")
+        self.cmd = cmd
+        self.output = output
+        self.stderr = stderr
 
 
 def _linux_tree(pid: int) -> Iterator[tuple[int, list[str]]]:
@@ -737,7 +753,9 @@ def _is_stdlib_run() -> bool:
     ) == "run"
 
 
-def run_watched(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+def run_watched(
+    argv: Sequence[str], *, cancel: threading.Event | None = None, **kwargs: Any
+) -> subprocess.CompletedProcess[str]:
     """``subprocess.run`` for one validation command, plus the stall watchdog.
 
     Accepts the subset of ``subprocess.run`` keywords validation uses and
@@ -746,6 +764,10 @@ def run_watched(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProce
     :class:`ValidationStalled` when the command made no progress for the stall
     window.  When ``subprocess.run`` has been substituted (a test double), the
     substitute owns execution and receives the identical arguments.
+
+    NF-2026-02478: ``cancel`` is consumed here and never passed on.  While it
+    is unset the run is unchanged; once set, the command's process tree is
+    killed and :class:`ValidationCancelled` is raised.
     """
 
     unsupported = sorted(set(kwargs) - _SUPPORTED_RUN_KWARGS)
@@ -778,7 +800,55 @@ def run_watched(argv: Sequence[str], **kwargs: Any) -> subprocess.CompletedProce
         )
     else:
         popen_kwargs["start_new_session"] = True
-    return _run_popen(list(argv), popen_kwargs, float(timeout), encoding, errors)
+    args = (list(argv), popen_kwargs, float(timeout), encoding, errors)
+    # Without a cancel the call is exactly the pre-NF-2026-02478 one.
+    return _run_popen(*args) if cancel is None else _run_popen(*args, cancel=cancel)
+
+
+def _sliced_wait(
+    wait: Callable[[float], bool], deadline: float, cancel: threading.Event
+) -> bool:
+    """``True`` once ``wait(seconds)`` reports done; ``False`` at ``deadline`` or on cancel.
+
+    Each ``wait`` lasts at most ``CANCEL_POLL_SECONDS``, so a set ``cancel``
+    is noticed within one slice (NF-2026-02478).
+    """
+
+    while not cancel.is_set():
+        remaining = max(0.0, deadline - time.monotonic())
+        if wait(min(remaining, CANCEL_POLL_SECONDS)):
+            return True
+        if remaining <= 0:
+            return False
+    return False
+
+
+def _process_exit_wait(proc: subprocess.Popen[bytes]) -> Callable[[float], bool]:
+    def wait(seconds: float) -> bool:
+        try:
+            proc.wait(seconds)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+    return wait
+
+
+def _drain_wait(thread: threading.Thread) -> Callable[[float], bool]:
+    def wait(seconds: float) -> bool:
+        thread.join(seconds)
+        return not thread.is_alive()
+
+    return wait
+
+
+def _kill_and_drain(proc: subprocess.Popen[bytes], drains: Sequence[threading.Thread]) -> None:
+    """Kill ``proc``'s tree; each started drain gets ``_DRAIN_GRACE_SECONDS`` for the tail."""
+
+    kill_process_tree(proc)
+    for thread in drains:
+        if thread.ident is not None:  # joining a never-started thread raises
+            thread.join(_DRAIN_GRACE_SECONDS)
 
 
 def _run_popen(
@@ -787,38 +857,57 @@ def _run_popen(
     timeout: float,
     encoding: str,
     errors: str,
+    cancel: threading.Event | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    if cancel is not None and cancel.is_set():
+        raise ValidationCancelled(argv)  # NF-2026-02478: nothing is spawned once cancelled
     out: list[bytes] = []
     err: list[bytes] = []
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, **popen_kwargs) as proc:
-        lower_background_priority(proc.pid)
-        assert proc.stdout is not None and proc.stderr is not None
-        watchdog = StallWatchdog(cpu_probe=lambda: process_tree_cpu_seconds(proc.pid))
-        drains = [
-            threading.Thread(target=_drain, args=(proc.stdout, out, watchdog), daemon=True),
-            threading.Thread(target=_drain, args=(proc.stderr, err, watchdog), daemon=True),
-        ]
-        for thread in drains:
-            thread.start()
-        timed_out = False
-        with watchdog.monitor(lambda: kill_process_tree(proc)):
-            try:
-                proc.wait(max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                timed_out = True
-            # A grandchild may still hold the pipes after the child exits; the
-            # watchdog stays armed while they drain, up to the same deadline.
+        drains: list[threading.Thread] = []
+        try:
+            lower_background_priority(proc.pid)
+            assert proc.stdout is not None and proc.stderr is not None
+            watchdog = StallWatchdog(cpu_probe=lambda: process_tree_cpu_seconds(proc.pid))
+            drains = [
+                threading.Thread(target=_drain, args=(proc.stdout, out, watchdog), daemon=True),
+                threading.Thread(target=_drain, args=(proc.stderr, err, watchdog), daemon=True),
+            ]
             for thread in drains:
-                thread.join(max(0.0, deadline - time.monotonic()))
-            if any(thread.is_alive() for thread in drains):
-                timed_out = True
-        if timed_out or watchdog.fired:
-            kill_process_tree(proc)
-            for thread in drains:
-                thread.join(_DRAIN_GRACE_SECONDS)
+                thread.start()
+            timed_out = False
+            with watchdog.monitor(lambda: kill_process_tree(proc)):
+                if cancel is None:
+                    try:
+                        proc.wait(max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                    # A grandchild may still hold the pipes after the child exits; the
+                    # watchdog stays armed while they drain, up to the same deadline.
+                    for thread in drains:
+                        thread.join(max(0.0, deadline - time.monotonic()))
+                else:
+                    # NF-2026-02478: the same waits, in slices that notice a cancel.
+                    timed_out = not _sliced_wait(_process_exit_wait(proc), deadline, cancel)
+                    for thread in drains:
+                        _sliced_wait(_drain_wait(thread), deadline, cancel)
+                if any(thread.is_alive() for thread in drains):
+                    timed_out = True
+            cancelled = timed_out and cancel is not None and cancel.is_set()
+            if timed_out or watchdog.fired:
+                _kill_and_drain(proc, drains)
+        except BaseException:
+            # NF-2026-02478: an error never leaves the child running behind it
+            # (``Popen.__exit__`` would block on it); the original error, never
+            # one from this cleanup, is what propagates.
+            with contextlib.suppress(Exception):
+                _kill_and_drain(proc, drains)
+            raise
         stdout = _decode(out, encoding, errors)
         stderr = _decode(err, encoding, errors)
+        if cancelled:
+            raise ValidationCancelled(argv, output=stdout, stderr=stderr)
         if watchdog.fired:
             raise ValidationStalled(argv, watchdog.window, output=stdout, stderr=stderr)
         if timed_out:

@@ -62,6 +62,40 @@ else:
     except ImportError:  # bare Landlock wrapper: no validation backend runs there
         StallWatchdog = ValidationBackstop = annotate_stalled = bind_row_limits = clear_row_limits = run_watched = timeout_reason_detail = wait_appcontainer_watched = None  # type: ignore[assignment,misc]
 
+
+def _raise_if_finalization_cancelled() -> None:
+    """NF-2026-02478: stop work of a finalization fenced as hung (no-op elsewhere)."""
+    if __package__:  # script mode never runs a dispatched finalization
+        from .finalize_retry_dispatch import raise_if_cancelled
+
+        raise_if_cancelled()
+
+
+def _run_validation_command(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    """``run_watched``, cancellable by a fenced finalization (NF-2026-02478)."""
+    if not __package__:
+        return run_watched(argv, **kwargs)
+    from .finalize_retry_dispatch import current_cancel_event, raise_if_cancelled
+    from .validation_stall import ValidationCancelled
+
+    cancel = current_cancel_event()
+    if cancel is None:  # not a dispatched finalization: the call is unchanged
+        return run_watched(argv, **kwargs)
+    try:
+        return run_watched(argv, cancel=cancel, **kwargs)
+    except ValidationCancelled:
+        raise_if_cancelled()  # -> FinalizationCancelled, naming the fence reason
+        raise
+
+
+def _validation_watchdog() -> Any:
+    """The AppContainer ``StallWatchdog``; it also fires on a fenced cancel (NF-2026-02478)."""
+    if not __package__:
+        return StallWatchdog()
+    from .process_launcher_cancellable_run import cancellable_watchdog
+
+    return cancellable_watchdog(StallWatchdog)
+
 # ``VALIDATION_FAILED`` / ``VALIDATION_ENVIRONMENT_BLOCKED`` name the two terminal
 # states this module's ``ValidationRunError`` hierarchy carries at class-definition
 # time.  ``validation_runner`` is their authoritative source of truth, but this
@@ -5626,6 +5660,8 @@ def create_combined_validation_workspace(
             failure=lambda d: WorkspaceError("combined_tree_full_union_failed:" + d),
         )
         for relative in canonical_delta:
+            # NF-2026-02478: a finalization fenced as hung stops between files.
+            _raise_if_finalization_cancelled()
             _overlay_regular_path(repo, combined.path, relative)
         baseline_paths = sorted(set(combined.workspace_baseline) | set(canonical_delta))
         combined = replace(
@@ -5639,6 +5675,7 @@ def create_combined_validation_workspace(
 
         merges = plan_merges(source_workspace, candidate)
         for relative in candidate:
+            _raise_if_finalization_cancelled()
             if relative in merges:
                 (combined.path / relative).write_bytes(merges[relative])
             else:
@@ -12662,7 +12699,7 @@ def _run_appcontainer_validation(
     stdout_read, stdout_write = os.pipe()
     stderr_read, stderr_write = os.pipe()
     captured: dict[str, bytes] = {"stdout": b"", "stderr": b""}
-    watchdog = StallWatchdog()
+    watchdog = _validation_watchdog()  # NF-2026-02478: also fires on a fenced cancel
 
     def _drain(fd: int, key: str) -> None:
         chunks: list[bytes] = []
@@ -13257,6 +13294,7 @@ def run_validations(
             if row_env.applied:  # NF-2026-01108: applied names (+ allowlisted values)
                 base_record["row_env"] = row_env.receipt()
             metadata_broker_status.annotate_landlock_record(base_record, selected_backend)  # NF-2026-01031
+            _raise_if_finalization_cancelled()  # NF-2026-02478: no next command once fenced
             started = time.monotonic()
             broker_read_fd: int | None = None
             broker_write_fd: int | None = None
@@ -13296,7 +13334,7 @@ def run_validations(
                             f"ninja_named_pipe_denied:{command}"
                         )
                 else:
-                    result = run_watched(
+                    result = _run_validation_command(  # NF-2026-02478: cancellable
                         wrapped,
                         cwd=subprocess_cwd,
                         env=env,
@@ -13310,6 +13348,8 @@ def run_validations(
                         pass_fds=(broker_write_fd,) if broker_write_fd is not None else (),
                     )
             except subprocess.TimeoutExpired as exc:
+                # NF-2026-02478: a cancel-fired AppContainer watchdog is no row.
+                _raise_if_finalization_cancelled()
                 stdout = validation_runner.decode_timeout_stream(exc.stdout)
                 stderr = validation_runner.decode_timeout_stream(exc.stderr)
                 timeout_record = {
