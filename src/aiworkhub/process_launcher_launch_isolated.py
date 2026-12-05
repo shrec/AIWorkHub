@@ -1324,6 +1324,11 @@ def launch_isolated(
             declared_immutable_inputs = [
                 str(p) for p in (card.get("immutable_inputs") or [])
             ]
+            # NF-2026-02493: captured before the claim-card swap below, which
+            # drops the dependency marker the enriched card carried.
+            declared_dependency_materialized_inputs = [
+                str(p) for p in (card.get("dependency_materialized_inputs") or [])
+            ]
             immutable_input_manifest = _path_manifest(
                 self.repo, declared_immutable_inputs
             )
@@ -1553,7 +1558,7 @@ def launch_isolated(
                     card.get("allow_unchanged_required_outputs") or []
                 ),
                 "immutable_inputs": declared_immutable_inputs,
-                "dependency_materialized_inputs": list(card.get("dependency_materialized_inputs") or []),
+                "dependency_materialized_inputs": declared_dependency_materialized_inputs,
                 "immutable_input_manifest": immutable_input_manifest,
                 "residual_contract_manifest": residual_contract_manifest,
                 "crash_retry_packet": (

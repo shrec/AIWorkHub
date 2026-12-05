@@ -5763,6 +5763,8 @@ class ProcessManager:
                 immutable_inputs = [
                     str(path) for path in (card.get("immutable_inputs") or [])
                 ]
+                # NF-2026-02493: capture before the claim-card swap drops it.
+                dependency_materialized_inputs = [str(p) for p in (card.get("dependency_materialized_inputs") or [])]
                 immutable_input_manifest = _path_manifest(
                     self.repo, immutable_inputs
                 )
@@ -5883,7 +5885,7 @@ class ProcessManager:
                         card.get("allow_unchanged_required_outputs") or []
                     ),
                     "immutable_inputs": immutable_inputs,
-                    "dependency_materialized_inputs": list(card.get("dependency_materialized_inputs") or []),
+                    "dependency_materialized_inputs": dependency_materialized_inputs,
                     "immutable_input_manifest": immutable_input_manifest,
                     "residual_contract_manifest": residual_contract_manifest,
                     "external_readonly_dirs": [],
