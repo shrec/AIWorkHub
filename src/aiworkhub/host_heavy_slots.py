@@ -24,18 +24,31 @@ def default_slots_dir() -> Path:
     return Path.home() / ".aiworkhub" / "host-slots"
 
 
+def per_run_cores(cpu_capacity: int | None = None) -> int:
+    """Return the core budget of one heavy run: ``max(2, capacity // 4)``.
+
+    ``capacity`` defaults to ``parallelism.get_cpu_capacity()``. ``slot_count``
+    and the neighbour xdist width (NF-2026-02489) both use this one budget.
+    """
+
+    from . import parallelism
+
+    capacity = parallelism.get_cpu_capacity() if cpu_capacity is None else cpu_capacity
+    return max(2, capacity // 4)
+
+
 def slot_count(cpu_capacity: int | None = None) -> int:
     """Return how many heavy runs may hold a slot at once.
 
     ``capacity`` defaults to ``parallelism.get_cpu_capacity()``. One run is
-    budgeted ``per_run = max(2, capacity // 4)`` cores and one run's worth of
+    budgeted ``per_run = per_run_cores(capacity)`` cores and one run's worth of
     capacity stays free for the host: ``max(1, capacity // per_run - 1)``.
     """
 
     from . import parallelism
 
     capacity = parallelism.get_cpu_capacity() if cpu_capacity is None else cpu_capacity
-    per_run = max(2, capacity // 4)
+    per_run = per_run_cores(capacity)
     return max(1, capacity // per_run - 1)
 
 

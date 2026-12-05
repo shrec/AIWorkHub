@@ -46,12 +46,12 @@ def _files(count: int) -> list[str]:
 @pytest.mark.parametrize(
     ("cores", "files", "width"),
     [
-        (16, 12, 12), (16, 20, 12), (16, 3, 3),
+        (16, 12, 4), (16, 20, 4), (16, 3, 3),
         (4, 12, 2), (4, 1, 1),
-        (1, 12, 1), (None, 12, 1), (2, 12, 1), (8, 12, 6),
+        (1, 12, 1), (None, 12, 1), (2, 12, 1), (8, 12, 2),
     ],
 )
-def test_width_is_cores_minus_headroom_capped_by_files(
+def test_width_is_slot_core_budget_capped_by_files(
     monkeypatch: pytest.MonkeyPatch, cores: int | None, files: int, width: int
 ) -> None:
     _cores(monkeypatch, cores)
@@ -75,7 +75,7 @@ def test_width_counts_distinct_files_not_node_ids(monkeypatch: pytest.MonkeyPatc
 def test_cores_are_sampled_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
     tests = _files(12)
     _cores(monkeypatch, 16)
-    assert " -n 12 " in neighbours.neighbour_command(tests)
+    assert " -n 4 " in neighbours.neighbour_command(tests)
     _cores(monkeypatch, 4)
     assert " -n 2 " in neighbours.neighbour_command(tests)
 

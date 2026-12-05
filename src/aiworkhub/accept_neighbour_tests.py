@@ -1371,20 +1371,24 @@ def _with_nodes(
 
 
 def neighbour_width(tests: Sequence[str]) -> int:
-    """xdist workers for one neighbour run (NF-2026-02069, NF-2026-02434).
+    """xdist workers for one neighbour run (NF-2026-02069, NF-2026-02434, NF-2026-02489).
 
-    ``max(1, min(distinct test files, cores - headroom))`` with
-    ``headroom = max(2, cores // 4)`` and ``cores`` sampled now, so the run never
-    takes every core and never starts more workers than it has files. The result
-    never exceeds ``validation_runner.bounded_xdist_workers()`` for the same host
-    facts, so the memory bound of the worker lane applies here too.
+    ``max(1, min(distinct test files, per_run_cores(cores)))`` with ``cores``
+    sampled now. The width is one heavy slot's core budget
+    (``host_heavy_slots.per_run_cores``), so ``slot_count`` concurrent runs
+    together stay within ``cores - per_run_cores`` (one run of headroom) on
+    hosts with more than one slot, and a run never starts more workers than it
+    has files. The result never exceeds
+    ``validation_runner.bounded_xdist_workers()`` for the same host facts, so
+    the memory bound of the worker lane applies here too.
     """
+    from . import host_heavy_slots
     from .validation_runner import bounded_xdist_workers
 
     files = {str(test).split("::", 1)[0] for test in tests}
     cores = os.cpu_count() or 1
-    headroom = max(2, cores // 4)
-    return max(1, min(len(files), cores - headroom, bounded_xdist_workers()))
+    budget = host_heavy_slots.per_run_cores(cores)
+    return max(1, min(len(files), budget, bounded_xdist_workers()))
 
 
 def _neighbour_config_args(tree: str | os.PathLike[str] | None) -> str:

@@ -130,7 +130,8 @@ def test_width_is_capped_by_low_available_memory(monkeypatch: pytest.MonkeyPatch
     assert neighbours.neighbour_width(tests) == 3
     assert " -n 3 " in neighbours.neighbour_command(tests)
     _host(monkeypatch, 16, 64 * GIB)
-    assert neighbours.neighbour_width(tests) == 12
+    # NF-2026-02489: ample memory leaves the heavy-slot core budget (4 on 16 cores).
+    assert neighbours.neighbour_width(tests) == 4
 
 
 def test_width_never_below_one_worker(monkeypatch: pytest.MonkeyPatch) -> None:
