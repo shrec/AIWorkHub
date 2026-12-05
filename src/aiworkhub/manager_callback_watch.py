@@ -23,7 +23,14 @@ never re-emitted; the seen-set keeps only the last ``FOLLOW_SEEN_LIMIT`` ids.
 It still only peeks.
 
 Exit codes: 0 callback pending, 3 timeout, 2 store error.  With ``--follow``
-the process ends only on timeout (3) or a store error (2).
+the process ends only on timeout (3) or a store error (2).  A not-ready store
+(``callback_store_not_ready``) is not an error for ``--follow`` at first
+(NF-2026-02483): it emits ``{"status":"store_not_ready","reason":...,"attempt":n}``,
+sleeps with exponential backoff (``poll_interval`` doubling, capped at
+``NOT_READY_BACKOFF_CAP_SECONDS``), keeps the heartbeat alive and retries.  It
+exits 2 only once not-ready has lasted longer than
+``NOT_READY_WALL_CLOCK_SECONDS``; any other store error exits 2 at once, and
+without ``--follow`` a not-ready store exits 2 immediately.
 """
 
 from __future__ import annotations
@@ -98,6 +105,10 @@ def _remove_heartbeat(path: Path | None) -> None:
 
 SEED_PEEK_INTERVAL_SECONDS = 30.0
 FOLLOW_SEEN_LIMIT = 1024
+# NF-2026-02483: --follow retries a not-ready store with exponential backoff
+# (poll_interval doubling, capped) and gives up once it has lasted this long.
+NOT_READY_WALL_CLOCK_SECONDS = 300.0
+NOT_READY_BACKOFF_CAP_SECONDS = 30.0
 
 
 def _batch_identity(batch: dict) -> str:
@@ -107,6 +118,36 @@ def _batch_identity(batch: dict) -> str:
     if batch_id:
         return f"batch_id:{batch_id}"
     return "json:" + json.dumps(batch, sort_keys=True)
+
+
+def _peek_once(db_path: Path, args: argparse.Namespace, include_seed: bool) -> dict | None:
+    """One read-only peek through a short-lived connection."""
+
+    conn = connect_readonly(db_path)
+    try:
+        conn.row_factory = sqlite3.Row
+        # NF-2026-01112: never wake on a review_ready/worker_done batch
+        # of a card the manager already decided (done/archived); it
+        # stays queued for callback_wait, untouched.  The plain peek
+        # runs first; only a decided batch triggers a skip_decided
+        # re-peek for the next actionable one.
+        batch = callback_store.peek_claimable_callback(
+            conn,
+            provider=args.provider,
+            origin_thread_id=args.origin_thread_id,
+            include_seed=include_seed,
+        )
+        if callback_store.peek_batch_decided(conn, batch):
+            batch = callback_store.peek_claimable_callback(
+                conn,
+                provider=args.provider,
+                origin_thread_id=args.origin_thread_id,
+                include_seed=include_seed,
+                skip_decided=True,
+            )
+        return batch
+    finally:
+        conn.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -131,36 +172,43 @@ def main(argv: Sequence[str] | None = None) -> int:
     last_seed_at: float | None = None
     # --follow only: identities already emitted, oldest first, capped at FOLLOW_SEEN_LIMIT.
     seen: OrderedDict[str, None] = OrderedDict()
+    # --follow only: when the store first reported not-ready (monotonic), and how often in a row.
+    not_ready_since: float | None = None
+    not_ready_attempt = 0
+    db_path: Path | None = None
     try:
-        db_path = callback_store.resolve_db_path(args.repo)
         while True:
             _write_heartbeat(heartbeat, poll_interval, args.provider)
             now = time.monotonic()
             include_seed = last_seed_at is None or (now - last_seed_at) >= SEED_PEEK_INTERVAL_SECONDS
-            conn = connect_readonly(db_path)
             try:
-                conn.row_factory = sqlite3.Row
-                # NF-2026-01112: never wake on a review_ready/worker_done batch
-                # of a card the manager already decided (done/archived); it
-                # stays queued for callback_wait, untouched.  The plain peek
-                # runs first; only a decided batch triggers a skip_decided
-                # re-peek for the next actionable one.
-                batch = callback_store.peek_claimable_callback(
-                    conn,
-                    provider=args.provider,
-                    origin_thread_id=args.origin_thread_id,
-                    include_seed=include_seed,
-                )
-                if callback_store.peek_batch_decided(conn, batch):
-                    batch = callback_store.peek_claimable_callback(
-                        conn,
-                        provider=args.provider,
-                        origin_thread_id=args.origin_thread_id,
-                        include_seed=include_seed,
-                        skip_decided=True,
-                    )
-            finally:
-                conn.close()
+                if db_path is None:
+                    db_path = callback_store.resolve_db_path(args.repo)
+                batch = _peek_once(db_path, args, include_seed)
+            except callback_store.CallbackStoreError as exc:
+                # NF-2026-02483: a transient not-ready store must not end a
+                # --follow watch; any other store error, or a not-ready that
+                # outlasts NOT_READY_WALL_CLOCK_SECONDS, still exits.
+                if not args.follow or exc.category != callback_store._NOT_READY_CATEGORY:
+                    raise
+                now = time.monotonic()
+                if not_ready_since is None:
+                    not_ready_since = now
+                if now - not_ready_since > NOT_READY_WALL_CLOCK_SECONDS:
+                    raise
+                not_ready_attempt += 1
+                _emit({"status": "store_not_ready", "reason": exc.reason, "attempt": not_ready_attempt})
+                backoff = min(NOT_READY_BACKOFF_CAP_SECONDS, poll_interval * 2 ** min(not_ready_attempt - 1, 16))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _emit({"status": "timeout"})
+                    return EXIT_TIMEOUT
+                # Advertise the longer backoff sleep so the lease never looks stale mid-backoff.
+                _write_heartbeat(heartbeat, backoff, args.provider)
+                time.sleep(min(backoff, remaining))
+                continue
+            not_ready_since = None
+            not_ready_attempt = 0
             if include_seed:
                 # Seed scan ran this poll; throttle until SEED_PEEK_INTERVAL_SECONDS elapses.
                 last_seed_at = now
