@@ -10245,7 +10245,7 @@ def analytics_query(
             )
             if mode == "symbols":
                 payload = _include_semantic_symbols(
-                    payload, corpus, limit=analytic_budget,
+                    payload, sganalytics.bound_symbol_rows(payload, corpus), limit=analytic_budget,
                 )
             if mode == "calls":
                 # ``calls`` publishes edges as fact, so it has to answer about

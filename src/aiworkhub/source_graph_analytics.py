@@ -1113,6 +1113,41 @@ _SYMBOL_METRIC_MODES: frozenset[str] = frozenset({
     "hotspots", "complexity", "bottlenecks", "reviewqueue", "symbols", "summarize", "pipeline",
 })
 
+_UNBOUND_QUERY_KINDS: frozenset[str] = frozenset({"file", "module"})
+
+
+def bind_rows_to_query_tokens(
+    rows: list[dict[str, Any]], query_text: str,
+) -> list[dict[str, Any]]:
+    """Keep the rows whose symbol name answers a whitespace-separated query token.
+
+    Per token an exact name match wins; only a token with no exact match falls
+    back to a case-sensitive name prefix. Row order is preserved.
+    """
+
+    tokens = list(dict.fromkeys(str(query_text or "").split()))
+    candidates = [
+        row for row in rows
+        if row.get("name") and str(row.get("kind") or "") not in _UNBOUND_QUERY_KINDS
+    ]
+    selected: set[int] = set()
+    for token in tokens:
+        exact = [i for i, row in enumerate(candidates) if str(row["name"]) == token]
+        selected.update(exact or [
+            i for i, row in enumerate(candidates) if str(row["name"]).startswith(token)
+        ])
+    return [row for i, row in enumerate(candidates) if i in selected]
+
+
+def bound_symbol_rows(
+    payload: dict[str, Any], corpus: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """The corpus rows a symbols payload may add: bound ones when it claimed a match."""
+
+    if payload.get("scope") != "query_matches":
+        return corpus
+    return bind_rows_to_query_tokens(corpus, str(payload.get("query") or ""))
+
 
 def query(
     conn: sqlite3.Connection,
@@ -1129,6 +1164,17 @@ def query(
         raise ValueError(f"unsupported_source_graph_analytic:{mode}")
     budget = max(1, min(int(budget), 200))
     scoped_matches = _scope_matches(conn, matches, budget=budget)
+    scope_label = "query_matches" if matches else "repository_fallback"
+    query_match_count = len(scoped_matches) if matches else 0
+    if mode == "symbols" and matches:
+        # Bind the rows to the query like ``calls`` does (NF-2026-00861), or say
+        # the scoped file rows are all there is rather than claim a query match.
+        bound = bind_rows_to_query_tokens(scoped_matches, query_text)
+        query_match_count = len(bound)
+        if bound:
+            scoped_matches = bound
+        else:
+            scope_label = "file_fallback"
     files = _scope_files(conn, matches, budget=budget)
     symbol_metrics: list[dict[str, Any]] = []
     if mode in _SYMBOL_METRIC_MODES:
@@ -1148,8 +1194,13 @@ def query(
         "mode": mode,
         "query": query_text,
         "budget": budget,
-        "scope": "query_matches" if matches else "repository_fallback",
+        "scope": scope_label,
     }
+    if mode == "symbols" and query_match_count:
+        # Emitted only for a bound answer. A query that binds nothing keeps the
+        # byte-identical payload it always had (only ``scope`` says
+        # ``file_fallback``), so budget-tight paging and truncation are unchanged.
+        base["query_match_count"] = query_match_count
 
     if mode == "tags":
         tagged = [
