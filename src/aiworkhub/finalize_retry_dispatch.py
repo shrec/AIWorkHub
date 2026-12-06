@@ -312,6 +312,98 @@ VALIDATION_HUNG_REASON = "validation_failed:validation_hung"
 # this grace has outlived every limit the validator enforces; a progress stamp
 # older than the stall window plus this grace is hung as well (NF-2026-02486).
 VALIDATION_DEADLINE_GRACE_SECONDS = 300.0
+# NF-2026-02479: building the combined validation tree is its own phase, so the
+# per-command deadline above starts only when the declared commands start. A
+# materializing finalizer is judged by progress, never by a wall clock: it
+# stamps ``materialize_progress_at_epoch`` per overlaid file and per bounded Git
+# step, and is stalled once that stamp is older than its window plus this grace.
+FINALIZER_MATERIALIZING_PHASE = "materializing"
+MATERIALIZATION_STALLED_REASON = "finalize_failed:materialization_stalled"
+MATERIALIZATION_STALL_GRACE_SECONDS = 300.0
+# Reasons decided while the finalizer is alive and still holds the request lock.
+_LIVE_FINALIZER_REASONS = frozenset({VALIDATION_HUNG_REASON, MATERIALIZATION_STALLED_REASON})
+
+
+def materialization_stall_seconds() -> float:
+    """The progress window of a materializing finalizer (NF-2026-02479).
+
+    The longest stretch between two progress stamps is one bounded Git step,
+    so the window is that step's enforced timeout: a Git step still inside its
+    own limit is never reported stalled.
+    """
+    from .worker_workspace import WORKTREE_CREATE_TIMEOUT_SECONDS
+
+    return float(WORKTREE_CREATE_TIMEOUT_SECONDS)
+
+
+def _active_heartbeat() -> Any:
+    """This thread's active finalizer heartbeat, else ``None``.
+
+    Read from the already-loaded launcher only: a process that never imported
+    it (a worker sandbox running Git) has no finalizer and pays no import.
+    """
+    import sys
+
+    pl = sys.modules.get(f"{__package__}.process_launcher")
+    if pl is None:
+        return None
+    return getattr(pl._FinalizerHeartbeat._active, "heartbeat", None)
+
+
+def note_materializing(total: int) -> None:
+    """Enter the materializing phase on this thread's finalizer (no-op without one)."""
+    heartbeat = _active_heartbeat()
+    if heartbeat is not None:
+        heartbeat.materialize_progress_at = time.time()
+        heartbeat.note(FINALIZER_MATERIALIZING_PHASE, total)
+
+
+def note_validating(total: int) -> None:
+    """Enter the validating phase: the per-command deadline starts here."""
+    heartbeat = _active_heartbeat()
+    if heartbeat is not None:
+        from . import process_launcher as pl  # loaded: a heartbeat exists
+
+        heartbeat.note(pl.FINALIZER_VALIDATING_PHASE, total)
+
+
+def note_materialization_progress() -> None:
+    """Stamp progress of this thread's materializing finalizer (no-op otherwise)."""
+    heartbeat = _active_heartbeat()
+    if heartbeat is not None and heartbeat._phase == FINALIZER_MATERIALIZING_PHASE:
+        heartbeat.materialize_progress_at = time.time()
+
+
+def materializing_liveness_fields(heartbeat: Any) -> dict[str, Any]:
+    """The heartbeat fields a materializing finalizer is judged by, else ``{}``."""
+    if getattr(heartbeat, "_phase", "") != FINALIZER_MATERIALIZING_PHASE:
+        return {}
+    fields: dict[str, Any] = {"materialize_stall_seconds": materialization_stall_seconds()}
+    stamp = getattr(heartbeat, "materialize_progress_at", None)
+    if type(stamp) is float:
+        fields["materialize_progress_at_epoch"] = stamp
+    return fields
+
+
+def _materialization_stall_reason(section: Mapping[str, Any], now: float) -> str:
+    """``MATERIALIZATION_STALLED_REASON`` once the progress stamp outlived its window.
+
+    Positive evidence only: an absent or malformed stamp or window answers ``""``.
+    """
+    from . import process_launcher as pl  # lazy: process_launcher imports this module
+    from . import validation_stall
+
+    stamp = section.get("materialize_progress_at_epoch")
+    window = section.get("materialize_stall_seconds")
+    if (
+        type(stamp) not in (int, float)
+        or not 0 <= stamp <= now + pl.FINALIZER_CLOCK_SKEW_SECONDS
+        or type(window) not in (int, float)
+        or not 0 < window <= validation_stall.LIMIT_CEILING_SECONDS
+    ):
+        return ""
+    stalled = now > float(stamp) + float(window) + MATERIALIZATION_STALL_GRACE_SECONDS
+    return MATERIALIZATION_STALLED_REASON if stalled else ""
 
 
 def finalizer_claim_epoch(events: Iterable[Mapping[str, Any]]) -> int:
@@ -534,7 +626,13 @@ def dead_finalizer_reason(latest: dict[str, Any], *, now_epoch: float | None = N
       is hung once that stamp is older than ``stall_seconds`` + grace, or the
       phase outlived ``max(1, total) * max_row_seconds`` + grace; without one
       only the latter backstop applies.  A fresh heartbeat alone never
-      extends either deadline.
+      extends either deadline.  NF-2026-02479: that deadline starts when the
+      declared commands start, never during the combined-tree build;
+    * the finalizer is alive but its materializing phase stopped progressing:
+      ``finalize_failed:materialization_stalled`` once
+      ``materialize_progress_at_epoch`` is older than
+      ``materialize_stall_seconds`` + grace.  No wall-clock bound applies to
+      a materializer that keeps progressing.
 
     A hung-but-alive validation command is handled by NF-2026-02269.
     """
@@ -560,6 +658,8 @@ def dead_finalizer_reason(latest: dict[str, Any], *, now_epoch: float | None = N
         return FINALIZER_DEAD_REASON
     section = status_now[pl.FINALIZER_STATUS_SECTION]
     now = time.time() if now_epoch is None else now_epoch
+    if section.get("phase") == FINALIZER_MATERIALIZING_PHASE:
+        return _materialization_stall_reason(section, now)
     beat, elapsed, total = (
         section.get(key) for key in ("heartbeat_at_epoch", "elapsed_seconds", "total")
     )
@@ -609,9 +709,10 @@ def end_if_finalizer_dead(manager: Any, request_id: str) -> dict[str, Any] | Non
     the candidate the dead finalizer left is re-finalized through the same
     retry path ``agent_retry_finalization`` uses, under a fresh claim epoch:
     a sealed diff that validates reaches review, anything else fails. A hung
-    finalizer still holds the lock, so ``validation_hung`` is decided without
-    it -- the fence written first makes every later write of that finalizer
-    a no-op -- and recorded ``finalize_failed``.
+    finalizer still holds the lock, so ``validation_hung`` (and, NF-2026-02479,
+    ``materialization_stalled``) is decided without it -- the fence written
+    first makes every later write of that finalizer a no-op -- and recorded
+    ``finalize_failed``.
     """
     from . import core  # lazy, like process_launcher: keeps this module import-light
     from . import process_launcher as pl  # lazy: process_launcher imports this module
@@ -625,7 +726,7 @@ def end_if_finalizer_dead(manager: Any, request_id: str) -> dict[str, Any] | Non
     reason = dead_finalizer_reason(latest) if latest else ""
     if not reason:
         return None
-    if reason == VALIDATION_HUNG_REASON:
+    if reason in _LIVE_FINALIZER_REASONS:
         return _end_finalization(manager, request_id, latest, reason)
     try:
         with manager._request_lock(request_id, blocking=False):

@@ -82,6 +82,14 @@ def _raise_if_finalization_cancelled() -> None:
         dispatch.raise_if_cancelled()
 
 
+def _note_materialization_progress() -> None:
+    """NF-2026-02479: stamp a materializing finalizer's progress (no-op elsewhere)."""
+    if __package__:  # script mode never runs a finalizer
+        from .finalize_retry_dispatch import note_materialization_progress
+
+        note_materialization_progress()
+
+
 def _run_validation_command(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     """``run_watched``, cancellable by a fenced finalization (NF-2026-02478)."""
     dispatch = _finalization_dispatch()
@@ -805,6 +813,9 @@ def _run(
         popen_kwargs["creationflags"] = 0x00000200
     else:
         popen_kwargs["start_new_session"] = True
+    # NF-2026-02479: each bounded Git step of a combined-tree build is progress;
+    # the stall window equals the longest such step's own timeout.
+    _note_materialization_progress()
     process = subprocess.Popen(argv, **popen_kwargs)
     try:
         if input_text is None:
@@ -5681,8 +5692,10 @@ def create_combined_validation_workspace(
             failure=lambda d: WorkspaceError("combined_tree_full_union_failed:" + d),
         )
         for relative in canonical_delta:
-            # NF-2026-02478: a finalization fenced as hung stops between files.
+            # NF-2026-02478: a finalization fenced as hung stops between files;
+            # NF-2026-02479: every overlaid file is materialization progress.
             _raise_if_finalization_cancelled()
+            _note_materialization_progress()
             _overlay_regular_path(repo, combined.path, relative)
         baseline_paths = sorted(set(combined.workspace_baseline) | set(canonical_delta))
         combined = replace(
@@ -5697,6 +5710,7 @@ def create_combined_validation_workspace(
         merges = plan_merges(source_workspace, candidate)
         for relative in candidate:
             _raise_if_finalization_cancelled()
+            _note_materialization_progress()
             if relative in merges:
                 (combined.path / relative).write_bytes(merges[relative])
             else:

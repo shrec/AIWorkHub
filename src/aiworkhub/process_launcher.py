@@ -1368,6 +1368,8 @@ class _FinalizerHeartbeat:
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._enclosing: "_FinalizerHeartbeat | None" = None
+        # NF-2026-02479: the materializer's last progress stamp (finalize_retry_dispatch)
+        self.materialize_progress_at: float | None = None
 
     def __enter__(self) -> "_FinalizerHeartbeat":
         enclosing = getattr(self._active, "heartbeat", None)
@@ -1409,8 +1411,10 @@ class _FinalizerHeartbeat:
                 "elapsed_seconds": round(time.monotonic() - self._phase_started, 1),
                 # NF-2026-02486: the watchdog's progress stamp and the row limits
                 # the reconciler decides "hung" from; never a bare clock.
+                # NF-2026-02479: a materializer publishes its own progress stamp.
                 **(validation_stall.liveness_fields()
-                   if self._phase == FINALIZER_VALIDATING_PHASE else {}),
+                   if self._phase == FINALIZER_VALIDATING_PHASE
+                   else finalize_retry_dispatch.materializing_liveness_fields(self)),
             })
 
     def note(self, phase: str = "", total: int = 0) -> None:
@@ -10338,10 +10342,14 @@ class ProcessManager:
                 phase_started = time.monotonic()
                 try:
                     commands = _declared_validation_commands(metadata)
-                    if commands:
-                        heartbeat.note(FINALIZER_VALIDATING_PHASE, len(commands))
                     if not candidate_changed_paths:
+                        if commands:
+                            heartbeat.note(FINALIZER_VALIDATING_PHASE, len(commands))
                         return _run_declared_validations(workspace, metadata, metadata)
+                    # NF-2026-02479: ``materializing`` from here until the combined tree
+                    # exists; the snapshot runner notes ``validating`` as commands start.
+                    if commands:
+                        finalize_retry_dispatch.note_materializing(len(commands))
                     validations, full_validation_snapshot = (
                         _run_full_snapshot_validations(
                             workspace, metadata, metadata, candidate_changed_paths,

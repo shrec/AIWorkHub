@@ -997,14 +997,20 @@ def _until_probed(probes: list[dict], call):
 
 
 def _assert_validating(probe: dict) -> None:
+    """The probe replaces the full-snapshot runner, which starts by building the combined tree.
+
+    NF-2026-02479: that build is published as ``materializing``; the snapshot runner
+    itself notes ``validating`` only once the declared commands start.
+    """
+    phase = process_launcher.finalize_retry_dispatch.FINALIZER_MATERIALIZING_PHASE
     assert probe["state"] in process_launcher.FINALIZATION_PENDING_STATES
     liveness = probe["liveness"]
     assert liveness.get("liveness_state") == "finalizing", liveness
     progress = liveness["finalization_progress"]
-    assert (progress["phase"], progress["total"]) == (process_launcher.FINALIZER_VALIDATING_PHASE, len(COMMANDS))
+    assert (progress["phase"], progress["total"]) == (phase, len(COMMANDS))
     assert set(progress) == {"phase", "total", "elapsed_seconds"}
     assert process_launcher.format_finalization_progress(progress).startswith(
-        f"validating {len(COMMANDS)} command(s), "
+        f"{phase} {len(COMMANDS)} command(s), "
     )
 
 

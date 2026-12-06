@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from collections import Counter
 from contextvars import ContextVar
@@ -16,6 +17,7 @@ from threading import Lock
 from typing import Any, Callable, Iterable, Mapping
 
 from . import quality_evidence, terminal_failure_classification, validation_runner
+from . import finalize_retry_dispatch as _finalize_dispatch
 from .promotion_conflict_detail import PROMOTION_CONFLICT_PREFIXES
 from . import toolchain_authority as _toolchain_authority
 from . import worker_workspace as _worker_workspace
@@ -1202,6 +1204,10 @@ def run_full_snapshot_validations(
             "source_base_oid": workspace.base_oid,
             "candidate_changed_paths": candidate,
         }
+    # NF-2026-02479: building the combined tree is ``materializing``, judged by
+    # its progress stamps; the per-command deadline starts at ``validating``.
+    _finalize_dispatch.note_materializing(len(commands))
+    materialize_started = time.monotonic()
     identity = combined_tree_identity(
         workspace,
         authority,
@@ -1213,9 +1219,15 @@ def run_full_snapshot_validations(
         reuse, identity=identity, workspace=workspace, command_count=len(commands)
     )
     if reused is not None:
+        # A reuse hit builds nothing: leave ``materializing`` exactly as a fresh
+        # run does, so the finalizer work after it is judged as ``validating``.
+        _finalize_dispatch.note_validating(len(commands))
         return reused
     snapshot, combined_tree = create_snapshot(workspace, authority, candidate)
+    materialize_ms = int((time.monotonic() - materialize_started) * 1000)
     try:
+        _finalize_dispatch.note_validating(len(commands))
+        commands_started = time.monotonic()
         validations = run_declared_validations(
             snapshot,
             authority,
@@ -1224,6 +1236,7 @@ def run_full_snapshot_validations(
             route_resolver=route_resolver,
             baseline_comparer=baseline_comparer,
         )
+        commands_ms = int((time.monotonic() - commands_started) * 1000)
         all_passed = not any(validation_runner._is_failing_row(row) for row in validations)
         record: dict[str, Any] = {
             "schema_id": "aiworkhub.full_validation_snapshot.v1",
@@ -1235,6 +1248,9 @@ def run_full_snapshot_validations(
             "tree_identity_sha256": None if identity is None else str(identity),
             **_identity_record_fields(identity),
             "validations_all_passed": all_passed,
+            # NF-2026-02479: where the finalization time went.
+            "materialize_ms": materialize_ms,
+            "commands_ms": commands_ms,
         }
         if all_passed:  # NF-2026-02069: neighbours on this sealed tree
             from . import accept_neighbour_tests
