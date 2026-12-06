@@ -63,38 +63,57 @@ else:
         StallWatchdog = ValidationBackstop = annotate_stalled = bind_row_limits = clear_row_limits = run_watched = timeout_reason_detail = wait_appcontainer_watched = None  # type: ignore[assignment,misc]
 
 
+def _finalization_dispatch() -> Any:
+    """Loaded ``finalize_retry_dispatch`` module when a retry is active, else ``None``.
+
+    Looked up in ``sys.modules`` instead of statically imported: a dispatched
+    finalization can only run on this thread if ``finalize_retry_dispatch`` is
+    already loaded, and keeping it out of the static import graph prevents
+    ``python_import_closure`` from pulling ``process_launcher`` and ``core``
+    into every sparse validation worktree.
+    """
+    return sys.modules.get(f"{__package__}.finalize_retry_dispatch") if __package__ else None
+
+
 def _raise_if_finalization_cancelled() -> None:
     """NF-2026-02478: stop work of a finalization fenced as hung (no-op elsewhere)."""
-    if __package__:  # script mode never runs a dispatched finalization
-        from .finalize_retry_dispatch import raise_if_cancelled
-
-        raise_if_cancelled()
+    dispatch = _finalization_dispatch()
+    if dispatch is not None:
+        dispatch.raise_if_cancelled()
 
 
 def _run_validation_command(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
     """``run_watched``, cancellable by a fenced finalization (NF-2026-02478)."""
-    if not __package__:
-        return run_watched(argv, **kwargs)
-    from .finalize_retry_dispatch import current_cancel_event, raise_if_cancelled
-    from .validation_stall import ValidationCancelled
-
-    cancel = current_cancel_event()
+    dispatch = _finalization_dispatch()
+    cancel = dispatch.current_cancel_event() if dispatch is not None else None
     if cancel is None:  # not a dispatched finalization: the call is unchanged
         return run_watched(argv, **kwargs)
+    from .validation_stall import ValidationCancelled
+
     try:
         return run_watched(argv, cancel=cancel, **kwargs)
     except ValidationCancelled:
-        raise_if_cancelled()  # -> FinalizationCancelled, naming the fence reason
+        dispatch.raise_if_cancelled()  # -> FinalizationCancelled, naming the fence reason
         raise
 
 
 def _validation_watchdog() -> Any:
     """The AppContainer ``StallWatchdog``; it also fires on a fenced cancel (NF-2026-02478)."""
-    if not __package__:
+    dispatch = _finalization_dispatch()
+    cancel = dispatch.current_cancel_event() if dispatch is not None else None
+    if cancel is None:
         return StallWatchdog()
-    from .process_launcher_cancellable_run import cancellable_watchdog
+    from .validation_stall import CANCEL_POLL_SECONDS
 
-    return cancellable_watchdog(StallWatchdog)
+    class _CancellableWatchdog(StallWatchdog):
+        @property
+        def poll_seconds(self) -> float:
+            return min(super().poll_seconds, CANCEL_POLL_SECONDS)
+
+        def check(self) -> bool:
+            return cancel.is_set() or super().check()
+
+    return _CancellableWatchdog()
 
 # ``VALIDATION_FAILED`` / ``VALIDATION_ENVIRONMENT_BLOCKED`` name the two terminal
 # states this module's ``ValidationRunError`` hierarchy carries at class-definition
