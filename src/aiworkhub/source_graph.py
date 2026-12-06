@@ -2103,7 +2103,14 @@ def _index_quality_scorecard(
             prior_density
         )
         row["entities_per_kloc_delta_ratio"] = round(relative_delta, 6)
-        if relative_delta < -0.20:
+        # A file_evidence language yields one entity per file, so its density
+        # is a function of file size, not parser health: one large file is not
+        # a regression. The capability comes from the language registry; a
+        # language the registry does not know stays checked (fail closed).
+        if relative_delta < -0.20 and LANGUAGE_CAPABILITIES.get(language) not in (
+            "file_evidence",
+            "file_evidence_only",
+        ):
             density_regressions.append({
                 "language": language,
                 "previous": prior_density,
