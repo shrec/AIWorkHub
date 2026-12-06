@@ -11140,7 +11140,8 @@ def _card_dependencies_have_accepted_outcomes(
     A bare lifecycle projection such as ``finished`` / ``done`` is not
     acceptance authority. Pending cards blocked by an unauthenticated
     predecessor do not own write scope yet and therefore must not create
-    global collision noise.
+    global collision noise. The launch preflight reuses this one predicate
+    per dependency (``launch_dependency_gate``).
     """
     dependencies = card.get("depends_on") or []
     if not isinstance(dependencies, list):
@@ -11158,10 +11159,7 @@ def _card_dependencies_have_accepted_outcomes(
                 dependency = task_store.get_task(root, dependency_id)
             except task_store.TaskStoreError:
                 return False
-        if (
-            dependency is None
-            or task_store.canonical_status(dependency) != "finished"
-        ):
+        if dependency is None or task_store.canonical_status(dependency) != "finished":
             return False
         accept_evidence = dependency.get("accept_evidence")
         receipt = (

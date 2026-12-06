@@ -156,6 +156,8 @@ TRANSIENT_DENIAL_REASONS = frozenset(
         "vscode_lm_initial_source_graph_prefetch_failed",
         # NF-2026-02484 transient: trampoline timeout/spawn failure; breakaway denial is retried.
         "supervisor_detach_failed",
+        # NF-2026-02449 transient: the predecessor can be accepted without the card changing.
+        "dependency_not_done",
         # -- task-DB storage/IO failures (NF-2026-02131), not card-row facts.
         # core._check_card_scoped_write_authority raises
         # ``card_scoped_task_lookup_failed`` when show_task could not READ the

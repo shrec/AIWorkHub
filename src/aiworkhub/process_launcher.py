@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, cast
 
 from . import adapter_capability, core, rework_overlay_packet as _rework_overlay_packet
-from . import sandbox_cpu_budget, validation_stall, worker_context_budget as _wcb
+from . import sandbox_cpu_budget, validation_stall, worker_context_budget as _wcb, launch_dependency_gate
 from . import attempt_artifacts
 from . import claude_auth
 from . import cli_model_discovery
@@ -5248,6 +5248,7 @@ class ProcessManager:
                 )
         else:
             raise LaunchRejected(f"task_not_launchable:{lifecycle}")
+        launch_dependency_gate.refuse_unaccepted_dependency(card, self._show_task, LaunchRejected)  # NF-2026-02449
         _validate_scope(self.repo, card)
         _validate_required_outputs_contract(card)
         path_conflicts = core.task_card_path_conflicts(card)
