@@ -1,5 +1,14 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.31 — 2026-12-06
+
+### Fixed
+
+- Bundles runtime 0.13.31: worker supervisors detach from the MCP server process tree so live workers survive a VS Code window reload and are re-adopted on restart.
+- Validation and finalization reliability: validation rows track progress evidence with configurable per-repo stall/backstop windows, hung finalization unwinds cleanly via cooperative cancel, Windows temp disposal clears read-only git objects without turning passing gates into `finalize_failed`, combined-tree validation ignores submodule gitlinks, and concurrent neighbour runs respect the per-run core budget.
+- Source Graph and callbacks: `bodygrep` stream-scans explicitly targeted oversized files, `symbols` binds rows to query tokens (or labels `scope=file_fallback`), `focus` down-ranks vendored third-party paths below equal-score first-party matches, and `manager_callback_watch --follow` rides out transient `callback_store_not_ready` errors.
+- Dashboard: the Tasks inspector no longer overlaps the task list in the fixed-height workspace.
+
 ## 0.13.30 — 2026-12-04
 
 ### Added

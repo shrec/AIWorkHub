@@ -264,13 +264,13 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.30
+## What's new in 0.13.31
 
-- Live worker steering: a manager correction reaches a running worker without killing it.
-- The dashboard has a Development Rules window listing every rule and the manifest facts, and its top panel stays fixed while only the Tasks workspace scrolls.
-- A release cut snapshots the tracked roadmap, NeedFix, AI Memory and KB stores and refuses and restores on a row regression.
-- `roadmap_transition` can complete an outcome whose task link was lost by citing the verified commit (`lost_task_commits`).
-- The system recovers by itself more often: a late callback ack is accepted, a reviewer that times out is relaunched once on a different model, and a launch reply no longer says `running` for a worker that already died.
+- Worker supervisors detach from the MCP server process tree so live workers survive a VS Code window reload and are re-adopted on restart.
+- Validation rows track progress evidence rather than a fixed wall clock, with configurable per-repo stall/backstop windows and cooperative cancel on `validation_hung` so `retry_finalization` works without reloading the window.
+- Windows temp disposal clears read-only git object bits cleanly, combined-tree validation ignores submodule gitlinks, and concurrent neighbour xdist runs respect the per-run core budget.
+- Source Graph `bodygrep` stream-scans explicitly targeted oversized files, `symbols` binds rows to query tokens (or labels `scope=file_fallback`), and `focus` ranks first-party matches above equal-score vendored paths.
+- Cleaner failure diagnostics and dashboard layout: `manager_callback_watch --follow` rides out transient store hiccups, exit-0 no-write runs surface bounded findings, and the Tasks inspector no longer overlaps the task list.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

@@ -6,6 +6,23 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.31] - 2026-12-06
+
+### Fixed
+
+- Worker supervisors detach from the MCP server process tree so live workers survive a VS Code window reload and are re-adopted on server restart (NF-2026-02484).
+- Validation rows now live on progress evidence instead of a fixed wall clock: the stall watchdog's last progress epoch rides the finalizer heartbeat, per-repo `validation.stall_seconds` and `validation.max_row_seconds` replace the fixed 1800 s cap (default backstop 14400 s), and hung finalization unwinds via cooperative cancel so `retry_finalization` works without a window reload (NF-2026-02486, NF-2026-02478).
+- `dispose_request_temp` clears read-only attributes on Windows git object files and retries once, and the quality gate records disposal failures in its execution receipt instead of replacing a passing verdict with `finalize_failed` (NF-2026-02468).
+- Combined-tree validation ignores submodule gitlinks in the canonical worktree delta, preventing dirty submodules from failing with `non_regular_seed_forbidden` (NF-2026-02477).
+- Finalization neighbour xdist width matches the heavy-slot per-run core budget so concurrent neighbour runs stop oversubscribing the host, and unrunnable neighbour blockers keep their cause by trimming the command first, carrying neighbour rows and recording `host_slot_wait` (NF-2026-02489, NF-2026-02488).
+- `dependency_materialized_inputs` is carried across the claim-card swap into launch metadata for both isolated launches and validation-only replays (NF-2026-02493).
+- Source Graph `bodygrep` stream-scans an explicitly targeted oversized file line by line instead of returning a false zero; `symbols` binds rows to query tokens or labels fallback honestly (`scope=file_fallback`); `focus` down-ranks vendored third-party paths below first-party matches of equal score without dropping them (NF-2026-02487, NF-2026-02481, NF-2026-02482).
+- `manager_callback_watch --follow` rides out transient `callback_store_not_ready` errors (NF-2026-02483).
+- Reconciler orphan-claim pass inspects request events instead of calling `ProcessManager.status`, so it never finalizes a worker inline (NF-2026-02470).
+- Failure classification and visibility: `*_seed_forbidden` is classified as a workspace-seed failure (not `auth_forbidden`) with brief `first_failure` filled from `blocker_reason`; an exit-0 no-write run with a final message is classified `provider_no_effect:blocked_with_finding` with bounded final text on the card and callback; provider workers keep normal CPU priority and an observed worker MCP connect failure takes precedence over `provider_no_effect` (NF-2026-02480, NF-2026-02453, NF-2026-02464).
+- Dashboard: the Tasks inspector no longer overlaps the task list in the fixed-height workspace (NF-2026-02472).
+- Restored `process_launcher.py` size-ratchet headroom by extracting a self-contained helper cluster (NF-2026-02469).
+
 ## [0.13.30] - 2026-12-04
 
 ### Added
