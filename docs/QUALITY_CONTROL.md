@@ -153,6 +153,55 @@ malformed or below-threshold report is blocking. Coverage percentages are
 imported evidence, not a claim of changed-line coverage or test adequacy by
 themselves.
 
+## Repository quality-check configuration
+
+A repository declares its own mechanical quality checks in
+`.aiworkhub/quality.json` (`CONFIG_RELATIVE_PATH` in
+`src/aiworkhub/quality_evidence.py`). The file is non-executable data: it is
+loaded by `load_repo_config` and fails closed, so invalid JSON, a non-object
+root, a non-array `checks`, a non-regular path or any invalid entry is reported
+as a malformed config rather than ignored. A missing file means "no quality
+checks declared" (`quality_config_missing`), never a pass.
+
+The root is a JSON object with a `checks` array. Each entry is an object:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `id` | yes | Non-empty string naming the check. |
+| `kind` | yes | One of `build`, `test`, `lint`, `typecheck`, `static_analysis`, `security`, `dependency`, `secret_scan`, `coverage`, `benchmark`, `memory_safety`, `robustness`. |
+| `command` | yes | Non-empty array of strings, an argv executed with `shell=False`. |
+| `paths` | no | Bounded non-empty array of repository-relative path patterns that scope the check to changed paths; a `!` prefix negates, at least one pattern must be non-negated, and absolute or `..` patterns are refused. |
+| `minimum_risk` | no | Lowest risk tier (`low`, `medium`, `high`, `critical`) at which the check is required. |
+| `report` | no | One bounded report artifact, see "Normalized command reports" above. |
+
+The top level may also carry `explicit_human_approval_required` (boolean) to
+require an owner-authenticated approval for high-risk work.
+
+Minimal valid example:
+
+```json
+{
+  "checks": [
+    {
+      "id": "unit-tests",
+      "kind": "test",
+      "command": ["python", "-m", "pytest", "-q"]
+    }
+  ]
+}
+```
+
+Bootstrap discovery: `aiworkhub_manager_bootstrap` replies with a
+`repository_rules` block whose `quality_checks` entry comes from
+`repo_config_status`. It reports `config_present`, `declared_check_count` and a
+`status`: `configured` when at least one check is declared, `unverified` when
+the file is missing (`quality_config_missing`) or declares no checks
+(`quality_checks_empty`), and `invalid` when the file is malformed. The block
+carries a `hint` unless both valid development rules and at least one quality
+check are declared. The hint names only what is missing: when valid development
+rules exist but no quality checks do, it states the rule count and points at
+this page; when neither is declared it keeps the generic text.
+
 ## What we adopt from kimi-atlas
 
 The useful transferable mechanisms are its falsifiable named lenses, pure

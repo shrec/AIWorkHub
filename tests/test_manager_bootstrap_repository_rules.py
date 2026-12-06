@@ -107,7 +107,8 @@ def test_valid_manifest_without_declared_checks_still_carries_hint(tmp_path):
 
     assert block["development_rules"]["state"] == "valid"
     assert block["quality_checks"]["declared_check_count"] == 0
-    assert block["hint"] == _HINT
+    assert block["hint"] != _HINT
+    assert "1 development rule but no quality checks" in block["hint"]
 
 
 def test_malformed_manifest_is_invalid_with_reason_and_bootstrap_succeeds(tmp_path):
@@ -134,7 +135,10 @@ def test_malformed_quality_config_is_invalid_with_reason_and_bootstrap_succeeds(
     quality = reply["repository_rules"]["quality_checks"]
     assert quality["status"] == "invalid"
     assert quality["reason"]
-    assert reply["repository_rules"]["hint"] == _HINT
+    hint = reply["repository_rules"]["hint"]
+    assert "no development rules" not in hint
+    assert "1 development rule but its quality checks in" in hint
+    assert "are invalid" in hint
     assert "toolsearch_select" in reply
     assert _size(reply["repository_rules"]) < 1024
 

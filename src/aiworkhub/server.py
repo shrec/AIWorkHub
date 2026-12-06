@@ -2161,6 +2161,36 @@ _BOOTSTRAP_RULES_HINT = (
     "This repository declares no development rules or quality checks that "
     "workers and reviewers would receive; see aiworkhub_manager_development_rules."
 )
+_BOOTSTRAP_QUALITY_DOC_RELPATH = "docs/QUALITY_CONTROL.md"
+
+
+def _bootstrap_rules_hint(development_rules: Mapping[str, Any], quality_checks: Mapping[str, Any]) -> str | None:
+    """Name only what is missing, reading the same fields the reply reports."""
+
+    if development_rules.get("state") == "valid" and quality_checks.get("declared_check_count"):
+        return None
+    rule_count = development_rules.get("rule_count")
+    if (
+        development_rules.get("state") == "valid"
+        and isinstance(rule_count, int)
+        and not isinstance(rule_count, bool)
+        and rule_count > 0
+    ):
+        noun = "development rule" if rule_count == 1 else "development rules"
+        status = quality_checks.get("status")
+        if status == "unverified":
+            return (
+                f"This repository declares {rule_count} {noun} but no quality checks; "
+                f"declare them in {quality_evidence.CONFIG_RELATIVE_PATH} "
+                f"(see {_BOOTSTRAP_QUALITY_DOC_RELPATH})."
+            )
+        # A malformed or unreadable quality config is not "no rules": name it.
+        return (
+            f"This repository declares {rule_count} {noun} but its quality checks in "
+            f"{quality_evidence.CONFIG_RELATIVE_PATH} are {status or 'unknown'}; "
+            f"fix them (see {_BOOTSTRAP_QUALITY_DOC_RELPATH})."
+        )
+    return _BOOTSTRAP_RULES_HINT
 
 
 def _bootstrap_rules_reason(prefix: str, exc: BaseException) -> str:
@@ -2195,10 +2225,12 @@ def _bootstrap_repository_rules() -> dict[str, Any]:
         repo_root = core.repo_root()
     except Exception as exc:
         reason = _bootstrap_rules_reason("repo_root_unavailable: ", exc)
+        development_rules = {"state": "unknown", "reason": reason}
+        quality_checks = {"status": "unknown", "reason": reason}
         return {
-            "development_rules": {"state": "unknown", "reason": reason},
-            "quality_checks": {"status": "unknown", "reason": reason},
-            "hint": _BOOTSTRAP_RULES_HINT,
+            "development_rules": development_rules,
+            "quality_checks": quality_checks,
+            "hint": _bootstrap_rules_hint(development_rules, quality_checks),
         }
     try:
         development_rules = _bootstrap_development_rules_entry(repo_root)
@@ -2222,9 +2254,9 @@ def _bootstrap_repository_rules() -> dict[str, Any]:
         "development_rules": development_rules,
         "quality_checks": quality_checks,
     }
-    declared = quality_checks.get("declared_check_count")
-    if development_rules.get("state") != "valid" or not declared:
-        block["hint"] = _BOOTSTRAP_RULES_HINT
+    hint = _bootstrap_rules_hint(development_rules, quality_checks)
+    if hint:
+        block["hint"] = hint
     return block
 
 
