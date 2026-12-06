@@ -384,6 +384,45 @@ def packet_too_large_refusal(measured: int, limit: int, *, unit: str = "bytes") 
 # carried in the packet by path, size and sha256 only, never by content.
 MAX_DATA_FILE_EXCERPT_CHARS = 8192
 DATA_FILE_SUFFIXES = (".json", ".jsonl", ".ndjson", ".csv", ".tsv")
+# NF-2026-02450: an ADDED data file at or under this many bytes keeps its whole
+# content in the packet (an eval fixture reduced to its digest left the
+# correctness reviewer unable to inspect it), as long as it fits the shared
+# source-evidence total; otherwise it is carried by path, size and sha256.
+MAX_ADDED_DATA_FILE_KEEP_BYTES = 64 * 1024
+
+
+def _is_whole_added_file_excerpt(
+    excerpt: str, segments: list[dict[str, Any]], source_bytes: int
+) -> bool:
+    """True only when ``excerpt`` is the complete body of a newly added file.
+
+    The producer emits an added file as ONE untruncated ``insert`` hunk against
+    an empty baseline: one ``@@`` header and nothing but ``+`` lines whose
+    bodies add up to the file's own ``source_bytes`` (plus at most the newline
+    the producer appends to an unterminated last line).  Anything else -- a
+    changed file, a truncated hunk, context lines -- is not kept by this rule.
+    """
+
+    if source_bytes <= 0 or len(segments) != 1:
+        return False
+    segment = segments[0]
+    if (
+        segment["kind"] != "insert"
+        or segment["truncated"]
+        or segment["baseline_start_line"] != 1
+        or segment["baseline_end_line"] != 1
+        or segment["changed_start_line"] != 1
+        or segment["candidate_start_line"] != 1
+    ):
+        return False
+    lines = excerpt.split("\n")
+    if len(lines) < 3 or not lines[0].startswith("@@ ") or lines[-1] != "":
+        return False
+    body = lines[1:-1]
+    if not all(line.startswith("+") for line in body):
+        return False
+    body_bytes = sum(len(line[1:].encode("utf-8")) + 1 for line in body)
+    return source_bytes <= body_bytes <= source_bytes + 1
 
 
 # NF-2026-02234: the dispositions of a reviewer card that already exists when a
@@ -4345,71 +4384,17 @@ def _source_evidence_rows(
     expected = {row["path"]: row["sha256"] for row in path_rows}
     if set(source_evidence) != set(expected):
         raise ReviewerEvidenceError("candidate_source_evidence_path_mismatch")
-    rows: list[dict[str, Any]] = []
-    total = 0
-    for path in sorted(expected):
-        row = source_evidence[path]
-        if not isinstance(row, Mapping):
-            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
-        expected_digest = expected[path]
-        digest = row.get("candidate_sha256")
-        if expected_digest is None:
-            if digest is not None:
-                raise ReviewerEvidenceError("candidate_source_evidence_hash_mismatch")
-        else:
-            digest = str(digest or "")
-            if not _SHA256_RE.fullmatch(digest) or digest != expected_digest:
-                raise ReviewerEvidenceError("candidate_source_evidence_hash_mismatch")
-        excerpt = row.get("excerpt")
-        if not isinstance(excerpt, str):
-            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
-        segments = segment_rows(row.get("segments"))
-        # The declared sizes are bound to the excerpt the producer emitted,
-        # BEFORE any reduction below: an added file's unified diff (an ``@@``
-        # header plus ``+`` lines) is legitimately larger than the file.
-        original = excerpt
-        source_bytes = bounded_int(row.get("source_bytes"), "source_bytes")
-        excerpt_bytes = bounded_int(row.get("excerpt_bytes"), "excerpt_bytes")
-        if excerpt_bytes > max(source_bytes, len(original.encode("utf-8"))):
-            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
-        # Policy and config under .aiworkhub/ (e.g. .aiworkhub/quality.json)
-        # always keep their content: they are never carried by hash alone.
-        policy_path = path.replace("\\", "/").removeprefix("./").casefold()
-        data_file = path.endswith(DATA_FILE_SUFFIXES) and not policy_path.startswith(
-            ".aiworkhub/"
-        )
-        reduction = ""
-        if data_file and len(excerpt) > MAX_DATA_FILE_EXCERPT_CHARS:
-            # A large data file keeps its changed hunks when that reduced form
-            # fits the data bound; only otherwise is it carried by path, size
-            # and sha256, so its content cannot overflow the packet.
-            reduced = _hunks_with_context(excerpt)
-            if reduced is not None and len(reduced) <= MAX_DATA_FILE_EXCERPT_CHARS:
-                excerpt = reduced
-                reduction = "hunks_with_context"
-            else:
-                excerpt = ""
-                reduction = "data_file_omitted"
-        elif len(excerpt) > MAX_SOURCE_EVIDENCE_CHARS:
-            # A changed file over the per-path bound keeps every changed line
-            # and bounded context, never the whole file.  Only a file whose
-            # reduced form is still over the bound is refused, naming its size.
-            reduced = _hunks_with_context(excerpt)
-            if reduced is None or len(reduced) > MAX_SOURCE_EVIDENCE_CHARS:
-                raise ReviewerEvidenceError(
-                    packet_too_large_refusal(
-                        len(excerpt), MAX_SOURCE_EVIDENCE_CHARS, unit="chars"
-                    )
-                )
-            excerpt = reduced
-            reduction = "hunks_with_context"
-        total += len(excerpt)
-        if total > MAX_SOURCE_EVIDENCE_TOTAL_CHARS:
-            raise ReviewerEvidenceError(
-                packet_too_large_refusal(
-                    total, MAX_SOURCE_EVIDENCE_TOTAL_CHARS, unit="chars"
-                )
-            )
+
+    def finished_row(
+        path: str,
+        row: Mapping[str, Any],
+        digest: str | None,
+        excerpt: str,
+        reduction: str,
+        segments: list[dict[str, Any]],
+        excerpt_bytes: int,
+        source_bytes: int,
+    ) -> dict[str, Any]:
         omission_reason = str(row.get("omission_reason") or "")
         if reduction:
             # Appended, never overwritten: an existing changed_hunks_omitted:N
@@ -4468,7 +4453,111 @@ def _source_evidence_rows(
         )[:MAX_TEXT_CHARS]
         if baseline_omission:
             result["baseline_omission_reason"] = baseline_omission
-        rows.append(result)
+        return result
+
+    rows: list[dict[str, Any]] = []
+    # (row index, reduced excerpt length, whole-content row) per added data
+    # file eligible to be kept whole, upgraded after the loop (NF-2026-02450).
+    keep_candidates: list[tuple[int, int, dict[str, Any]]] = []
+    total = 0
+    for path in sorted(expected):
+        row = source_evidence[path]
+        if not isinstance(row, Mapping):
+            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
+        expected_digest = expected[path]
+        digest = row.get("candidate_sha256")
+        if expected_digest is None:
+            if digest is not None:
+                raise ReviewerEvidenceError("candidate_source_evidence_hash_mismatch")
+        else:
+            digest = str(digest or "")
+            if not _SHA256_RE.fullmatch(digest) or digest != expected_digest:
+                raise ReviewerEvidenceError("candidate_source_evidence_hash_mismatch")
+        excerpt = row.get("excerpt")
+        if not isinstance(excerpt, str):
+            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
+        segments = segment_rows(row.get("segments"))
+        # The declared sizes are bound to the excerpt the producer emitted,
+        # BEFORE any reduction below: an added file's unified diff (an ``@@``
+        # header plus ``+`` lines) is legitimately larger than the file.
+        original = excerpt
+        source_bytes = bounded_int(row.get("source_bytes"), "source_bytes")
+        excerpt_bytes = bounded_int(row.get("excerpt_bytes"), "excerpt_bytes")
+        if excerpt_bytes > max(source_bytes, len(original.encode("utf-8"))):
+            raise ReviewerEvidenceError("invalid_candidate_source_evidence")
+        # Policy and config under .aiworkhub/ (e.g. .aiworkhub/quality.json)
+        # always keep their content: they are never carried by hash alone.
+        policy_path = path.replace("\\", "/").removeprefix("./").casefold()
+        data_file = path.endswith(DATA_FILE_SUFFIXES) and not policy_path.startswith(
+            ".aiworkhub/"
+        )
+        reduction = ""
+        # NF-2026-02450: an added data file small enough to read whole is a
+        # keep candidate.  Its row is reduced below exactly like any other data
+        # file and counted at that reduced size; only after every path is bound
+        # is it upgraded to its whole content (see the pass after this loop),
+        # so keeping a whole file can never cause a packet_too_large refusal.
+        keep_added_data_file = (
+            data_file
+            and len(excerpt) > MAX_DATA_FILE_EXCERPT_CHARS
+            and source_bytes <= MAX_ADDED_DATA_FILE_KEEP_BYTES
+            and _is_whole_added_file_excerpt(excerpt, segments, source_bytes)
+        )
+        if data_file and len(excerpt) > MAX_DATA_FILE_EXCERPT_CHARS:
+            # A large data file keeps its changed hunks when that reduced form
+            # fits the data bound; only otherwise is it carried by path, size
+            # and sha256, so its content cannot overflow the packet.
+            reduced = _hunks_with_context(excerpt)
+            if reduced is not None and len(reduced) <= MAX_DATA_FILE_EXCERPT_CHARS:
+                excerpt = reduced
+                reduction = "hunks_with_context"
+            else:
+                excerpt = ""
+                reduction = "data_file_omitted"
+        elif len(excerpt) > MAX_SOURCE_EVIDENCE_CHARS:
+            # A changed file over the per-path bound keeps every changed line
+            # and bounded context, never the whole file.  Only a file whose
+            # reduced form is still over the bound is refused, naming its size.
+            reduced = _hunks_with_context(excerpt)
+            if reduced is None or len(reduced) > MAX_SOURCE_EVIDENCE_CHARS:
+                raise ReviewerEvidenceError(
+                    packet_too_large_refusal(
+                        len(excerpt), MAX_SOURCE_EVIDENCE_CHARS, unit="chars"
+                    )
+                )
+            excerpt = reduced
+            reduction = "hunks_with_context"
+        total += len(excerpt)
+        if total > MAX_SOURCE_EVIDENCE_TOTAL_CHARS:
+            raise ReviewerEvidenceError(
+                packet_too_large_refusal(
+                    total, MAX_SOURCE_EVIDENCE_TOTAL_CHARS, unit="chars"
+                )
+            )
+        rows.append(
+            finished_row(
+                path, row, digest, excerpt, reduction, segments, excerpt_bytes, source_bytes
+            )
+        )
+        if keep_added_data_file:
+            try:
+                kept = finished_row(
+                    path, row, digest, original, "", segments, excerpt_bytes, source_bytes
+                )
+            except ReviewerEvidenceError:
+                # The whole form fails a row check its reduced form passed:
+                # the reduced row already bound above stands (its reduction is
+                # named in omission_reason), so keeping never refuses.
+                continue
+            keep_candidates.append((len(rows) - 1, len(excerpt), kept))
+    # NF-2026-02450: upgrade keep candidates in sorted path order, each only
+    # while its whole content still fits the shared total in place of the
+    # reduced row already counted; one that does not fit keeps that row.
+    for index, fallback_len, kept in keep_candidates:
+        upgraded_total = total - fallback_len + len(kept["excerpt"])
+        if upgraded_total <= MAX_SOURCE_EVIDENCE_TOTAL_CHARS:
+            rows[index] = kept
+            total = upgraded_total
     return rows
 
 

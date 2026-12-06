@@ -246,10 +246,12 @@ def test_added_data_file_in_production_form_passes_the_integrity_check(
     tmp_path: Path,
 ):
     path = "data/added.json"
-    hashes, evidence, _ = _produce(
-        tmp_path, {}, {path: _json_lines(1500)}, path_max=_WIDE, total_max=4 * _WIDE
+    # NF-2026-02450: over the added-data-file keep bound, so still omitted.
+    hashes, evidence, worktree = _produce(
+        tmp_path, {}, {path: _json_lines(3000)}, path_max=_WIDE, total_max=4 * _WIDE
     )
     produced = evidence[path]
+    assert produced["source_bytes"] > quality_reviewer.MAX_ADDED_DATA_FILE_KEEP_BYTES
     # An added file's unified diff is larger than the file itself.
     assert produced["excerpt"].startswith("@@ path:")
     assert produced["excerpt_bytes"] > produced["source_bytes"]
@@ -261,6 +263,32 @@ def test_added_data_file_in_production_form_passes_the_integrity_check(
     assert row["omission_reason"] == "data_file_omitted"
     assert row["excerpt_bytes"] == produced["excerpt_bytes"]
     assert row["source_bytes"] == produced["source_bytes"]
+    # Carried by path, size and sha256 even though its content is omitted.
+    assert row["path"] == path
+    assert row["candidate_sha256"] == _sha((worktree / path).read_bytes())
+
+
+def test_added_data_file_under_the_keep_bound_keeps_its_whole_content(
+    tmp_path: Path,
+):
+    # NF-2026-02450: an added data file between the 8 KB data bound and the
+    # 64 KB keep bound is no longer reduced to its digest.
+    path = "eval/added.json"
+    hashes, evidence, worktree = _produce(
+        tmp_path, {}, {path: _json_lines(1000)}, path_max=_WIDE, total_max=4 * _WIDE
+    )
+    produced = evidence[path]
+    body = (worktree / path).read_bytes()
+    assert DATA_CHARS < len(produced["excerpt"])
+    assert len(body) <= quality_reviewer.MAX_ADDED_DATA_FILE_KEEP_BYTES
+
+    row = _row(_build(hashes, evidence), path)
+
+    assert row["excerpt"] == produced["excerpt"]
+    assert "omission_reason" not in row
+    assert row["diff_complete"] is True
+    assert row["candidate_sha256"] == _sha(body)
+    assert row["source_bytes"] == len(body)
 
 
 def test_added_code_file_over_the_bound_is_refused_by_size_not_integrity(
