@@ -33,14 +33,17 @@ Entry points:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import itertools
 import json
+import os
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from aiworkhub import attempt_trajectory_export as trajectory_export
-from aiworkhub import eval_artifact_gate, sdlc_attribution, task_engine, task_store
+from aiworkhub import eval_artifact_gate, process_event_ledger, sdlc_attribution, task_engine, task_store
 
 SCHEMA_ID = "aiworkhub.accepted_task_trajectories.v1"
 ROW_SCHEMA_ID = "aiworkhub.accepted_task_trajectories.row.v1"
@@ -342,26 +345,47 @@ def verify_provenance(
     """
     if not rows:
         return
-    manager_decisions, usage_rows = _provenance_snapshot(repo_root)
+    manager_decisions, usage_rows, ledger_events = _provenance_snapshot(repo_root)
     authority = accepted_outcome_authority or partial(
         historical_accepted_outcome_authority, repo_root,
     )
-    for row in rows:
-        failure = _row_provenance_failure(
-            repo_root, row, authority=authority,
-            manager_decisions=manager_decisions, usage_rows=usage_rows,
-        )
+    check_row = partial(
+        _row_provenance_failure,
+        repo_root,
+        authority=authority,
+        manager_decisions=manager_decisions,
+        usage_rows=usage_rows,
+        ledger_events=ledger_events,
+    )
+    workers = min(len(rows), max(1, (os.cpu_count() or 2) // 2))
+    if workers <= 1:
+        failures = [check_row(row) for row in rows]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            failures = list(pool.map(check_row, rows))
+    for failure in failures:
         if failure:
             raise AcceptedTaskEvalError(failure)
 
 
-def _provenance_snapshot(repo_root: Path) -> tuple[Any, Any]:
+def _provenance_snapshot(repo_root: Path) -> tuple[Any, Any, list[dict[str, Any]]]:
     try:
         manager_decisions = task_store.latest_manager_decisions(repo_root)
         usage_rows = task_store.list_usage_events(repo_root, limit=10_000)
     except task_store.TaskStoreError as orig:
         raise AcceptedTaskEvalError(f"task_store_unavailable:{orig}") from orig
-    return manager_decisions, usage_rows
+    ledger_path = repo_root / trajectory_export._PROCESS_EVENTS_RELATIVE_PATH
+    ledger_events = (
+        list(
+            itertools.islice(
+                process_event_ledger.iter_events(ledger_path),
+                trajectory_export._MAX_RAW_LEDGER_EVENTS_READ,
+            )
+        )
+        if ledger_path.is_file()
+        else []
+    )
+    return manager_decisions, usage_rows, ledger_events
 
 
 def _row_provenance_failure(
@@ -371,6 +395,7 @@ def _row_provenance_failure(
     authority: trajectory_export.AcceptedOutcomeAuthority,
     manager_decisions: Any,
     usage_rows: Any,
+    ledger_events: list[dict[str, Any]] | None = None,
 ) -> str:
     """Return the ``verify_provenance`` refusal for one row, or ``""``."""
     task_id = str(row.get("task_id") or "")
@@ -379,6 +404,7 @@ def _row_provenance_failure(
         trajectory = trajectory_export.export_attempt_trajectory(
             repo_root, task_id=task_id, request_id=request_id,
             manager_decisions=manager_decisions, usage_rows=usage_rows,
+            ledger_events=ledger_events,
             accepted_outcome_authority=authority,
         )
     except trajectory_export.AttemptTrajectoryExportError as orig:
@@ -405,7 +431,7 @@ def exclude_historically_unprovable(
     """
     if not candidates:
         return [], []
-    manager_decisions, usage_rows = _provenance_snapshot(repo_root)
+    manager_decisions, usage_rows, ledger_events = _provenance_snapshot(repo_root)
     authority = partial(historical_accepted_outcome_authority, repo_root)
     kept: list[dict[str, Any]] = []
     excluded: list[dict[str, Any]] = []
@@ -413,6 +439,7 @@ def exclude_historically_unprovable(
         failure = _row_provenance_failure(
             repo_root, _row_from_candidate(candidate), authority=authority,
             manager_decisions=manager_decisions, usage_rows=usage_rows,
+            ledger_events=ledger_events,
         )
         if failure:
             excluded.append({

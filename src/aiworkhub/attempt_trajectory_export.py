@@ -480,6 +480,7 @@ def export_attempt_trajectory(
     attempt_artifact_bundle_dir: str | Path | None = None,
     manager_decisions: dict[str, dict[str, str]] | None = None,
     usage_rows: list[dict[str, Any]] | None = None,
+    ledger_events: list[dict[str, Any]] | None = None,
     accepted_outcome_authority: AcceptedOutcomeAuthority | None = None,
 ) -> dict[str, Any]:
     """Compose one deterministic, read-only attempt trajectory export.
@@ -537,15 +538,16 @@ def export_attempt_trajectory(
     else:
         manager_decision = manager_decisions.get(task_id)
 
-    ledger_events = (
-        list(
-            itertools.islice(
-                process_event_ledger.iter_events(ledger_path), _MAX_RAW_LEDGER_EVENTS_READ
+    if ledger_events is None:
+        ledger_events = (
+            list(
+                itertools.islice(
+                    process_event_ledger.iter_events(ledger_path), _MAX_RAW_LEDGER_EVENTS_READ
+                )
             )
+            if ledger_path.is_file()
+            else []
         )
-        if ledger_path.is_file()
-        else []
-    )
 
     artifact_bundle: dict[str, Any] | None = None
     if bundle_dir.is_dir() and not bundle_dir.is_symlink():
