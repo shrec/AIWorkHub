@@ -236,7 +236,7 @@ def test_validation_timeout_raises_and_cleans_scratch(
     monkeypatch.setattr(worker_workspace, "provision_validation_exec_scratch", _capture)
     try:
         _write_helper_script(workspace, "import time\ntime.sleep(5)\n")
-        with pytest.raises(worker_workspace.WorkspaceError, match="validation_timeout"):
+        with pytest.raises(worker_workspace.WorkspaceError, match="validation_backstop"):
             worker_workspace.run_validations(
                 workspace, ["python3 helper.py"], timeout_seconds=1
             )
