@@ -101,6 +101,9 @@ def test_absolute_missing_path_and_other_kinds_keep_plain_text() -> None:
     assert message == _PREFIX + '["executable:/missing-validator","module:pytest"]'
 
 
+_PREPARE_REMEDY = "; " + task_templates.EMBEDDED_PATH_PREPARE_REMEDY
+
+
 def test_embedded_path_refusal_names_token_and_reason_for_non_head() -> None:
     with pytest.raises(task_templates.TaskTemplateError) as caught:
         task_templates.validate_custom_validation_roles(
@@ -110,7 +113,9 @@ def test_embedded_path_refusal_names_token_and_reason_for_non_head() -> None:
     assert (
         str(caught.value)
         == "invalid_validation_embedded_path:/etc/shadow.cpp:invalid_validation_path_absolute"
+        + _PREPARE_REMEDY
     )
+    assert REGISTRY_RELATIVE_PATH.as_posix() not in str(caught.value)
 
 
 def test_embedded_path_refusal_for_absolute_head_adds_registry_remedy() -> None:
@@ -127,7 +132,7 @@ def test_embedded_path_refusal_for_absolute_head_adds_registry_remedy() -> None:
     )
     assert str(caught.value) == expected_prefix + registry_entry_remedy(
         "clang++", "/usr/lib/llvm-20"
-    )
+    ) + _PREPARE_REMEDY
 
 
 def test_embedded_path_refusal_bounds_the_token() -> None:
@@ -139,6 +144,7 @@ def test_embedded_path_refusal_bounds_the_token() -> None:
     assert str(caught.value) == (
         f"invalid_validation_embedded_path:{long_head[:200]}"
         ":invalid_validation_path_absolute"
+        + _PREPARE_REMEDY
     )
 
 
@@ -147,4 +153,14 @@ def test_embedded_path_refusal_non_absolute_head_gets_no_remedy() -> None:
         "a:b", "invalid_validation_path_other", head=True
     )
 
-    assert str(error) == "invalid_validation_embedded_path:a:b:invalid_validation_path_other"
+    assert str(error) == (
+        "invalid_validation_embedded_path:a:b:invalid_validation_path_other" + _PREPARE_REMEDY
+    )
+    assert REGISTRY_RELATIVE_PATH.as_posix() not in str(error)
+
+
+def test_embedded_path_prepare_remedy_names_the_workspace_prepare_hook() -> None:
+    """NF-2026-02448: tree preparation is the repo hook, not a validation command."""
+    assert task_templates.EMBEDDED_PATH_PREPARE_REMEDY == (
+        "tree preparation belongs in .aiworkhub/config/project.json workspace_prepare"
+    )

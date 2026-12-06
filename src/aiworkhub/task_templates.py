@@ -1737,6 +1737,16 @@ def _validated_validation_token(token: str) -> None:
 _EMBEDDED_PATH_TOKEN_CHARS = 200
 
 
+def _embedded_path_prepare_remedy() -> str:
+    """Where tree preparation belongs instead of a path-laden check (NF-2026-02448)."""
+    from .workspace_prepare import CONFIG_KEY, CONFIG_RELATIVE_PATH
+
+    return f"tree preparation belongs in {'/'.join(CONFIG_RELATIVE_PATH)} {CONFIG_KEY}"
+
+
+EMBEDDED_PATH_PREPARE_REMEDY = _embedded_path_prepare_remedy()
+
+
 def _embedded_path_refusal(
     token: str, reason: str, *, head: bool = False
 ) -> TaskTemplateError:
@@ -1746,6 +1756,9 @@ def _embedded_path_refusal(
     names the ``toolchains.json`` registration that makes the bare name usable.
     The remedy is purely lexical (no filesystem access on the caller's token)
     and is added only for a token within the bound, so the text stays bounded.
+    Every refusal then ends with ``EMBEDDED_PATH_PREPARE_REMEDY`` (NF-2026-02448):
+    a repo command that prepares the tree is the ``workspace_prepare`` hook,
+    not a validation command.  The reason prefix is unchanged.
     """
     text = (
         f"invalid_validation_embedded_path:{token[:_EMBEDDED_PATH_TOKEN_CHARS]}:{reason}"
@@ -1765,7 +1778,7 @@ def _embedded_path_refusal(
             f"; register the bare name in {REGISTRY_RELATIVE_PATH.as_posix()}: "
             + registry_entry_remedy(pure.name, _install_root(pure).as_posix())
         )
-    return TaskTemplateError(text)
+    return TaskTemplateError(text + "; " + EMBEDDED_PATH_PREPARE_REMEDY)
 
 
 def validate_custom_validation_roles(

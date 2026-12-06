@@ -546,6 +546,12 @@ def compare_schema_mypy_baseline(
             adapter_id,
             pinned_base_oid=workspace.base_oid,
         )
+        # NF-2026-02448: the suite-vs-base tree gets the repo hook's untracked
+        # assets too, or the base run is red where canonical is green.  It has
+        # no candidate delta, so the index already equals the base commit's.
+        baseline_workspace, _prepared = _worker_workspace.prepare_validation_tree(
+            baseline_workspace, (), prefix="baseline_tree_"
+        )
         for row in failed:
             is_pytest = _is_suite_vs_base_row(row)
             command = str(row.get("declared_command") or row.get("command") or "")

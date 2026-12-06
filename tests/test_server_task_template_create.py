@@ -209,9 +209,9 @@ def test_custom_escape_create_rejects_unsafe_include_root(
         custom_template_escape=task_templates.AUDITED_CUSTOM_ESCAPE,
     )
     assert result["ok"] is False
-    assert (
-        result["stderr"]
-        == "invalid_validation_embedded_path:../secret:invalid_validation_path_escape"
+    assert result["stderr"] == (
+        "invalid_validation_embedded_path:../secret:invalid_validation_path_escape"
+        "; " + task_templates.EMBEDDED_PATH_PREPARE_REMEDY
     )
 
 
@@ -233,9 +233,9 @@ def test_custom_escape_create_rejects_malformed_separated_include_option(
         custom_template_escape=task_templates.AUDITED_CUSTOM_ESCAPE,
     )
     assert result["ok"] is False
-    assert (
-        result["stderr"]
-        == "invalid_validation_embedded_path:-I:include_root_operand_missing"
+    assert result["stderr"] == (
+        "invalid_validation_embedded_path:-I:include_root_operand_missing"
+        "; " + task_templates.EMBEDDED_PATH_PREPARE_REMEDY
     )
 
 

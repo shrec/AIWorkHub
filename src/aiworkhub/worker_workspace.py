@@ -5077,6 +5077,7 @@ def rebuild_collected_rework_predecessor(
         raise WorkspaceError("rework_predecessor_rebuild_root_mismatch")
     # Only the predecessor's scope is provisioned: the sealed delta is the sole
     # content source, and the provider-free adapter projects no credential.
+    # No workspace_prepare here (NF-2026-02448): this only re-hashes the sealed delta, which a hook could perturb.
     workspace = create_workspace(
         repo,
         request_id,
@@ -5382,6 +5383,7 @@ def finalization_preflight_probe(
     started = time.monotonic()
     cleanup_ms = 0.0
     try:
+        # No workspace_prepare here (NF-2026-02448): a zero-diff probe that runs no validation.
         workspace = create_workspace(
             repo,
             request_id,
@@ -5672,7 +5674,7 @@ def create_combined_validation_workspace(
         # (``forbidden`` restricts writes only and never removes paths here,
         # NF-2026-01119) before the overlays below, which still take precedence.
         # Fail closed on error.
-        from . import worker_materialize, workspace_prepare
+        from . import worker_materialize
 
         worker_materialize.expand_full_tree(
             combined.path, union_card, repo, run=_run, timeout=WORKTREE_CREATE_TIMEOUT_SECONDS,
@@ -5713,9 +5715,9 @@ def create_combined_validation_workspace(
             raise WorkspaceError(
                 "combined_tree_candidate_not_materialized:" + ",".join(missing[:20])
             )
-        combined, prepared = workspace_prepare.prepare_combined_tree(  # NF-2026-02410
-            repo, combined, candidate, changed=changed_paths, hash_path=_hash_path,
-            failure=WorkspaceError,
+        # NF-2026-02410 hook + NF-2026-02448 index parity, one shared step.
+        combined, prepared = prepare_validation_tree(
+            combined, candidate, prefix="combined_tree_"
         )
         return combined, {
             "schema_id": "aiworkhub.combined_tree.v1",
@@ -5729,6 +5731,119 @@ def create_combined_validation_workspace(
     except Exception:
         cleanup_workspace(repo, combined.path, combined.home)
         raise
+
+
+_INDEX_SYNC_GIT_TIMEOUT_SECONDS = 120.0
+
+
+def sync_candidate_index(
+    tree: WorkerWorkspace,
+    candidate_paths: Iterable[str],
+    *,
+    prefix: str,
+    failure: Callable[[str], Exception] = WorkspaceError,
+) -> dict[str, list[str]]:
+    """Make the tree's index list what the accept commit lists (NF-2026-02448).
+
+    An added candidate path gets an intent-to-add entry (``git add -N``) and a
+    deleted one leaves the index (``git rm --cached``), so ``git ls-files`` in a
+    validation tree equals the accept commit's list.  No content is staged and
+    ``changed_paths`` is unchanged: an intent-to-add path moves from
+    ``ls-files --others`` into ``git diff <base>``, and a path missing from both
+    index and disk stays a deletion there.  A skip-worktree (sparse) entry is
+    never read as deleted.  Nothing to sync spawns nothing; a git failure is
+    ``failure(prefix + "index_sync_failed:...")``.
+    """
+    paths = sorted({_relative_repo_path(value) for value in candidate_paths})
+    if not paths:
+        return {"added": [], "deleted": []}
+    root = Path(tree.path)
+    phase = "validation_tree_index_sync"
+
+    def _git(argv: list[str], step: str, input_text: str | None = None) -> str:
+        try:
+            result = _run(
+                argv, cwd=root, timeout=_INDEX_SYNC_GIT_TIMEOUT_SECONDS,
+                phase=phase, input_text=input_text,
+            )
+        except GitCommandTimeout as exc:
+            raise failure(f"{prefix}index_sync_failed:{step}:timeout") from exc
+        if result.returncode != 0:
+            detail = str(result.stderr or "").strip()[-300:]
+            raise failure(f"{prefix}index_sync_failed:{step}:rc={result.returncode}:{detail}")
+        return str(result.stdout or "")
+
+    tags: dict[str, str] = {}
+    for item in _git(["git", "ls-files", "-z", "-t", "--cached"], "ls-files").split("\x00"):
+        if len(item) > 2 and item[1] == " ":
+            tags[item[2:]] = item[0]
+    added = [
+        relative for relative in paths
+        if relative not in tags and os.path.lexists(root / relative)
+    ]
+    deleted = [
+        relative for relative in paths
+        if relative in tags and tags[relative] != "S"
+        and not os.path.lexists(root / relative)
+    ]
+    for argv, step, chosen in (
+        (["git", "--literal-pathspecs", "add", "-N", "-f"], "add", added),
+        (["git", "--literal-pathspecs", "rm", "--cached", "-q", "--ignore-unmatch"], "rm", deleted),
+    ):
+        if chosen:
+            _git(
+                [*argv, "--pathspec-from-file=-", "--pathspec-file-nul"], step,
+                input_text="\x00".join(chosen) + "\x00",
+            )
+    return {"added": added, "deleted": deleted}
+
+
+def prepare_validation_tree(
+    tree: WorkerWorkspace,
+    candidate_paths: Iterable[str] = (),
+    *,
+    prefix: str,
+    failure: Callable[[str], Exception] = WorkspaceError,
+) -> tuple[WorkerWorkspace, dict[str, Any]]:
+    """The one post-materialization step of every validating tree (NF-2026-02448).
+
+    Call it once the tree is fully materialized and inside the caller's
+    cleanup scope; rebind the returned tree.  It syncs the git index to the
+    candidate's added/deleted paths (:func:`sync_candidate_index`), then runs
+    the repo ``workspace_prepare`` hook exactly once with its receipt under the
+    tree's own home, folding hook output into ``workspace_baseline`` so
+    ``changed_paths`` still reports only the candidate delta.  A failing hook
+    is ``failure(prefix + "workspace_prepare_<status>:exit=<rc>:...")`` chained
+    to the typed ``WorkspacePrepareError`` whose ``receipt`` keeps the rc.
+    """
+    from . import workspace_prepare
+
+    paths = sorted({_relative_repo_path(value) for value in candidate_paths})
+    sync_candidate_index(tree, paths, prefix=prefix, failure=failure)
+    return workspace_prepare.prepare_combined_tree(
+        tree.repo, tree, paths, changed=changed_paths, hash_path=_hash_path,
+        failure=failure, prefix=prefix,
+    )
+
+
+def prepare_worker_tree(
+    tree: WorkerWorkspace,
+    state_dir: Path,
+    failure: Callable[[str], Exception] = WorkspaceError,
+) -> dict[str, Any]:
+    """Worker-shaped tree: run the repo hook once (NF-2026-02448).
+
+    Same as the worker launch, process_launcher_launch_isolated.py ~851-856.
+
+    A failing hook is ``failure(str(exc))`` chained to the typed
+    ``WorkspacePrepareError`` whose ``receipt`` keeps the rc.
+    """
+    from . import workspace_prepare
+
+    try:
+        return workspace_prepare.prepare_once(tree.repo, tree.path, state_dir=state_dir)
+    except workspace_prepare.WorkspacePrepareError as exc:
+        raise failure(str(exc)) from exc
 
 
 def _quality_review_read_only_input_paths(
@@ -5906,7 +6021,19 @@ def create_quality_review_workspace(
                 "quality_review_candidate_mismatch:"
                 + ",".join(sorted(set(observed) ^ set(candidate))[:20])
             )
-        workspace_baseline_paths = sorted(set(baseline_paths) | set(candidate))
+        # NF-2026-02448: a reviewer may run the candidate's checks, so this tree
+        # gets the same index parity and repo hook as the combined tree; hook
+        # output joins the read-only baseline and is never a reviewer edit.
+        review_workspace, review_prepared = prepare_validation_tree(
+            replace(review_workspace, workspace_baseline=canonical_baseline),
+            candidate,
+            prefix="quality_review_",
+        )
+        workspace_baseline_paths = sorted(
+            set(baseline_paths)
+            | set(candidate)
+            | set(review_prepared.get("baseline_paths") or ())
+        )
         readonly = replace(
             review_workspace,
             allowed_writes=(),

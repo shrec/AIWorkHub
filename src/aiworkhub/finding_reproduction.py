@@ -1057,6 +1057,13 @@ def manager_reproducer(
                         "finding_reproduction_base_sparse_disable_failed:" + detail[-300:]
                     ),
                 )
+                # NF-2026-02448: the base side gets the repo hook's assets, as
+                # the combined candidate side already does; no candidate delta.
+                from . import worker_workspace
+
+                workspace, _prepared = worker_workspace.prepare_validation_tree(
+                    workspace, (), prefix="finding_reproduction_base_", failure=RuntimeError
+                )
             except Exception:
                 _pl.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
                 raise

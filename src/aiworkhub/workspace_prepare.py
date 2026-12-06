@@ -310,6 +310,7 @@ def prepare_combined_tree(
     hash_path: Callable[[Path], str | None],
     failure: Callable[[str], Exception],
     run: Callable[..., dict[str, Any]] = run_hook,
+    prefix: str = "combined_tree_",
 ) -> tuple[Any, dict[str, Any]]:
     """Run the hook once on a combined validation tree (NF-2026-02410).
 
@@ -320,7 +321,10 @@ def prepare_combined_tree(
     hash, so later ``changed_paths`` scope checks still observe only the
     candidate delta.  A hook that rewrites a candidate path is refused: the
     tree would no longer validate the candidate's bytes.  Every refusal is
-    ``failure("combined_tree_...")``; the caller owns removing the tree.
+    ``failure(prefix + "workspace_prepare_...")`` chained to the typed
+    :class:`WorkspacePrepareError` (whose ``receipt`` keeps the exit code);
+    ``prefix`` names the tree kind (NF-2026-02448).  The caller owns removing
+    the tree.
     """
     root = Path(tree.path)
     paths = sorted(set(candidate))
@@ -331,11 +335,11 @@ def prepare_combined_tree(
         before = {relative: hash_path(root / relative) for relative in paths}
         receipt = prepare_once(repo, root, state_dir=state_dir, run=run)
     except WorkspacePrepareError as exc:
-        raise failure("combined_tree_" + str(exc)) from exc
+        raise failure(prefix + str(exc)) from exc
     touched = [relative for relative in paths if hash_path(root / relative) != before[relative]]
     if touched:
         raise failure(
-            "combined_tree_workspace_prepare_touched_candidate:" + ",".join(touched[:20])
+            prefix + "workspace_prepare_touched_candidate:" + ",".join(touched[:20])
         )
     created = sorted(set(changed(tree)) - set(paths))
     baseline = dict(tree.workspace_baseline)

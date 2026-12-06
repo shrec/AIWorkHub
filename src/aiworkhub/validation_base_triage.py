@@ -213,6 +213,14 @@ def run_base(
         allowed_writes=(),
     )
     try:
+        # NF-2026-02448: the base run sees the repo hook's assets, exactly as the
+        # candidate tree does; no candidate delta, so no index sync applies.
+        # A failing hook raises here, which the caller records as unrunnable.
+        from . import worker_workspace
+
+        workspace, _prepared = worker_workspace.prepare_validation_tree(
+            workspace, (), prefix="vbase_tree_"
+        )
         try:
             rows = _pl._run_validations_with_toolchain_receipt(
                 workspace,

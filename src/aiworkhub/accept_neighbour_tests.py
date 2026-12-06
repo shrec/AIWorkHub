@@ -2121,6 +2121,11 @@ def base_commit_workspace(workspace: Any, card: Mapping[str, Any]) -> Iterator[A
             timeout=_workspace.WORKTREE_CREATE_TIMEOUT_SECONDS,
             failure=lambda _detail: WorkspaceError("neighbour_base_full_tree_failed"),
         )
+        # NF-2026-02448: the base-red run sees the repo hook's assets like the
+        # combined tree; a pinned HEAD has no candidate delta to index.
+        base, _prepared = _workspace.prepare_validation_tree(
+            base, (), prefix="neighbour_base_"
+        )
         yield base
     finally:
         _workspace.cleanup_workspace(base.repo, base.path, base.home)
