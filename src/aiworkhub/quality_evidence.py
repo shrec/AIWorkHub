@@ -1041,26 +1041,53 @@ SUMMARY_FAILURE_MARKERS = (
     "✖",
     "AssertionError",
     "Error:",
+    # doctest
+    "ERROR:",
+    "TEST CASE:",
+    # ctest / pytest (``FAILED`` covers ``FAILED tests/x.py::t`` and
+    # ``The following tests FAILED:``; ``***Failed`` is ctest's per-test line)
+    "FAILED",
+    "***Failed",
+    # python
+    "Traceback",
+    # compilers / linkers
+    "error:",
+    "fatal error",
+    "undefined reference",
 )
+# Patterns that need an anchor or digits: pytest's ``E   `` detail lines at the
+# start of a line, and MSVC's ``error C2065`` style codes. Case-sensitive.
+_SUMMARY_FAILURE_LINE_RE = re.compile(r"^E   |error C\d+")
 SUMMARY_FAILURE_EXIT_LINE = "failed with exit code"
 SUMMARY_FAILURE_CONTEXT_LINES = 2
 
 
-def _failure_marker_block(text: str, *, budget: int) -> str:
+def _is_failure_line(line: str) -> bool:
+    """True when ``line`` names a failure or a diagnostic."""
+
+    return any(marker in line for marker in SUMMARY_FAILURE_MARKERS) or (
+        _SUMMARY_FAILURE_LINE_RE.search(line) is not None
+    )
+
+
+def _failure_marker_block(
+    text: str, *, budget: int, context_budget: int | None = None
+) -> str:
     """Return the failure-marker lines of ``text`` with context, within ``budget``.
 
-    Exit-code lines claim their window first, then the other markers in their
-    original order. A marker line whose full window does not fit is kept alone
-    when it fits. Output keeps the original line order.
+    Exit-code lines claim their full window first. Every other marker line is
+    then kept bare, in original order (first error first), up to ``budget``.
+    Context windows are added last, in the same priority order, only while the
+    block stays within ``context_budget`` (default ``budget``), so context never
+    crowds out a later marker line. Output keeps the original line order.
     """
 
     lines = text.splitlines()
-    marked = [
-        index
-        for index, line in enumerate(lines)
-        if any(marker in line for marker in SUMMARY_FAILURE_MARKERS)
-    ]
-    marked.sort(key=lambda index: (SUMMARY_FAILURE_EXIT_LINE not in lines[index], index))
+    marked = [index for index, line in enumerate(lines) if _is_failure_line(line)]
+    exit_marked = [i for i in marked if SUMMARY_FAILURE_EXIT_LINE in lines[i]]
+    exit_set = set(exit_marked)
+    ordered = exit_marked + [i for i in marked if i not in exit_set]
+    soft = budget if context_budget is None else max(0, min(budget, context_budget))
     emitted: set[int] = set()
 
     def render(indices: set[int]) -> str:
@@ -1073,33 +1100,43 @@ def _failure_marker_block(text: str, *, budget: int) -> str:
             previous = j
         return "".join(parts)
 
-    used = 0
-    for index in marked:
-        if used >= budget:
-            break
+    def window(index: int) -> set[int]:
         low = max(0, index - SUMMARY_FAILURE_CONTEXT_LINES)
         high = min(len(lines), index + SUMMARY_FAILURE_CONTEXT_LINES + 1)
-        window = set(range(low, high))
-        candidate = render(emitted | window)
-        if len(candidate) <= budget:
-            emitted |= window
-            used = len(candidate)
-            continue
+        return set(range(low, high))
+
+    def try_add(extra: set[int], limit: int) -> int:
+        candidate = render(emitted | extra)
+        if len(candidate) <= limit:
+            emitted.update(extra)
+            return len(candidate)
+        return -1
+
+    for index in exit_marked:
+        try_add(window(index), soft)
+    used = len(render(emitted))
+    for index in ordered:
+        if used >= budget:
+            break
         if index not in emitted:
-            candidate = render(emitted | {index})
-            if len(candidate) <= budget:
-                emitted.add(index)
-                used = len(candidate)
+            added = try_add({index}, budget)
+            if added >= 0:
+                used = added
+    for index in ordered:
+        if len(render(emitted)) >= soft:
+            break
+        try_add(window(index), soft)
     return render(emitted)
 
 
 def _bounded_summary(text: str, *, status: str = "") -> str:
     """Bound a summary to ``MAX_SUMMARY_CHARS``, always marking a real cut.
 
-    A failing check keeps the lines that name a failure (with context) first,
-    then the head and tail, so the line that says what broke survives; any
-    truncated result carries :data:`SUMMARY_TRUNCATION_MARKER`, so a reader can
-    never mistake cut output for short output.
+    A failing check keeps the lines that name a failure (with context when it
+    fits) first, then the head and tail, so the line that says what broke
+    survives; any truncated result carries :data:`SUMMARY_TRUNCATION_MARKER`,
+    so a reader can never mistake cut output for short output. The elision note
+    only claims ``failure lines above`` when such a block was kept.
     """
 
     if len(text) <= MAX_SUMMARY_CHARS:
@@ -1109,6 +1146,9 @@ def _bounded_summary(text: str, *, status: str = "") -> str:
         head_len = tail_len = 0
         note = ""
         block = ""
+        block_head = f"[{SUMMARY_TRUNCATION_MARKER}: failure lines]\n"
+        block_tail = "[end failure lines]\n"
+        wrap = len(block_head) + len(block_tail)
         # The total length is exactly ``MAX_SUMMARY_CHARS`` regardless of
         # convergence; the loop only refines the reported ``dropped`` count.
         for _ in range(4):
@@ -1117,13 +1157,23 @@ def _bounded_summary(text: str, *, status: str = "") -> str:
                 "head/tail window; failure lines above]\n"
             )
             room = max(0, MAX_SUMMARY_CHARS - len(note))
-            block = _failure_marker_block(text, budget=room // 2)
-            if block:
-                block = (
-                    f"[{SUMMARY_TRUNCATION_MARKER}: failure lines]\n"
-                    + block
-                    + "[end failure lines]\n"
+            # The failure block may exceed half the room when its marker
+            # lines need it, but head+tail always keep a floor of the room.
+            hard = room - wrap - room // 5
+            inner = ""
+            if hard > 0:
+                inner = _failure_marker_block(
+                    text, budget=hard, context_budget=max(0, room // 2 - wrap)
                 )
+            if inner:
+                block = block_head + inner + block_tail
+            else:
+                block = ""
+                note = (
+                    f"\n[{SUMMARY_TRUNCATION_MARKER}: {dropped} characters elided "
+                    "from head/tail window; no diagnostic line recognised]\n"
+                )
+                room = max(0, MAX_SUMMARY_CHARS - len(note))
             available = max(0, room - len(block))
             head_len = available // 4
             tail_len = available - head_len
