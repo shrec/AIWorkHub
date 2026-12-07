@@ -2184,11 +2184,15 @@ class DashboardProvider:
     def list_tasks(self, status: str) -> list[dict[str, Any]]:
         return [dict(row) for row in self._task_rows(status)]
 
+    # NF-2026-02505: task detail is read-only, so a cold quick_check verdict
+    # is scanned in the background instead of blocking the request.
     def get_task(self, task_id: str) -> dict[str, Any] | None:
-        return task_store.get_task(self.repo_root, task_id)
+        with task_store.read_only_readiness():
+            return task_store.get_task(self.repo_root, task_id)
 
     def get_task_events(self, task_id: str) -> list[dict[str, Any]]:
-        return task_store.get_task_events(self.repo_root, task_id)
+        with task_store.read_only_readiness():
+            return task_store.get_task_events(self.repo_root, task_id)
 
     def get_completion_inbox(self) -> dict[str, Any]:
         review_rows = self.list_tasks("review")

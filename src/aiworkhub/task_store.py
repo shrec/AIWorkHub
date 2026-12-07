@@ -24,6 +24,7 @@ Two responsibilities live here:
 
 from __future__ import annotations
 
+import contextvars
 import functools
 import hashlib
 import json
@@ -884,6 +885,10 @@ _QUICK_CHECK_TTL_SECONDS = 300.0
 _QUICK_CHECK_CACHE_MAX_ENTRIES = 32
 _QUICK_CHECK_LOCK = threading.RLock()
 _QUICK_CHECK_CACHE: "OrderedDict[tuple[str, int, int], tuple[float, str]]" = OrderedDict()
+# NF-2026-02505: identities whose most recent scan was NOT ok (bounded like the
+# cache). Read-only callers never wait on a cold identity -- except one of
+# these, which they scan synchronously so a known-bad store is refused.
+_QUICK_CHECK_FAILED: "OrderedDict[tuple[str, int, int], None]" = OrderedDict()
 _QUICK_CHECK_REFRESHING: "dict[tuple[str, int, int], threading.Thread]" = {}
 _QUICK_CHECK_GENERATION = 0
 
@@ -925,6 +930,7 @@ def reset_storage_readiness_cache() -> None:
     global _READINESS_MEMO_GENERATION, _QUICK_CHECK_GENERATION
     with _QUICK_CHECK_LOCK:
         _QUICK_CHECK_CACHE.clear()
+        _QUICK_CHECK_FAILED.clear()
         _QUICK_CHECK_REFRESHING.clear()
         _QUICK_CHECK_GENERATION += 1
     with _READINESS_MEMO_LOCK:
@@ -935,10 +941,23 @@ def reset_storage_readiness_cache() -> None:
 
 def _store_quick_check_ok(key: tuple[str, int, int], stored_at: float) -> None:
     """Remember an ok verdict; the caller holds ``_QUICK_CHECK_LOCK``."""
+    _QUICK_CHECK_FAILED.pop(key, None)
     _QUICK_CHECK_CACHE[key] = (stored_at, "ok")
     _QUICK_CHECK_CACHE.move_to_end(key)
     while len(_QUICK_CHECK_CACHE) > _QUICK_CHECK_CACHE_MAX_ENTRIES:
         _QUICK_CHECK_CACHE.popitem(last=False)
+
+
+def _record_quick_check_failure(key: tuple[str, int, int]) -> None:
+    """Remember that ``key``'s last scan was not ok; caller holds the lock.
+
+    Only consulted by ``_cached_quick_check(wait=False)``: such an identity is
+    scanned synchronously instead of being served on the schema probe.
+    """
+    _QUICK_CHECK_FAILED[key] = None
+    _QUICK_CHECK_FAILED.move_to_end(key)
+    while len(_QUICK_CHECK_FAILED) > _QUICK_CHECK_CACHE_MAX_ENTRIES:
+        _QUICK_CHECK_FAILED.popitem(last=False)
 
 
 def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int) -> None:
@@ -958,8 +977,10 @@ def _refresh_quick_check(path: Path, key: tuple[str, int, int], generation: int)
         if result == "ok":
             _store_quick_check_ok(key, started)
         else:
-            # Fail closed: the next request re-scans synchronously and sees it.
+            # Fail closed: the next request re-scans synchronously and sees it,
+            # read-only callers included (``_QUICK_CHECK_FAILED``).
             _QUICK_CHECK_CACHE.pop(key, None)
+            _record_quick_check_failure(key)
             failed = True
     if failed:
         with _READINESS_MEMO_LOCK:
@@ -990,8 +1011,15 @@ def _schedule_quick_check_refresh(path: Path, key: tuple[str, int, int]) -> bool
     return True
 
 
-def _cached_quick_check(path: Path) -> str:
-    """``quick_check`` bounded by database identity, stale-while-revalidate."""
+def _cached_quick_check(path: Path, *, wait: bool = True) -> str | None:
+    """``quick_check`` bounded by database identity, stale-while-revalidate.
+
+    NF-2026-02505: ``wait=False`` (read-only callers) never blocks on an
+    identity with no cached verdict: it starts the single background scan and
+    returns None ("not verified yet"). It still scans synchronously when the
+    last scan of this identity was not ok or no thread could be started, so a
+    known-bad database is refused rather than served (fail closed).
+    """
 
     try:
         info = path.stat()
@@ -1005,10 +1033,13 @@ def _cached_quick_check(path: Path) -> str:
             _QUICK_CHECK_CACHE.move_to_end(key)
             if now - cached[0] <= _QUICK_CHECK_TTL_SECONDS or _schedule_quick_check_refresh(path, key):
                 return cached[1]
+        elif not wait and key not in _QUICK_CHECK_FAILED and _schedule_quick_check_refresh(path, key):
+            return None
     result = quick_check(path)
-    if result != "ok":
-        return result
     with _QUICK_CHECK_LOCK:
+        if result != "ok":
+            _record_quick_check_failure(key)
+            return result
         _store_quick_check_ok(key, now)
     return result
 
@@ -1282,6 +1313,34 @@ def _readiness_memo_lookup(key: str) -> StorageReadiness | None:
     return verdict
 
 
+# NF-2026-02505: set only inside ``read_only_readiness()``. It relaxes WAITING,
+# never authority: manifest, registry, canonical/cutover and schema are still
+# checked on every call; only a cold quick_check runs in the background.
+_READ_ONLY_READINESS: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "aiworkhub_task_store_read_only_readiness", default=False
+)
+
+
+@contextmanager
+def read_only_readiness() -> Iterator[None]:
+    """Scope in which readiness checks serve a read-only caller.
+
+    Inside it, a database identity with no quick_check verdict yet does not
+    block: the single background scan is started, the schema probe answers,
+    and that unverified verdict is never memoized, so a writer outside the
+    scope still waits for the real scan. An identity whose last scan was not
+    ok is still scanned synchronously (fail closed). Writers, the readiness
+    and doctor surfaces never enter it. A scope rather than a keyword so the
+    existing ``get_task``/``_require_ready``/``storage_readiness`` call
+    signatures -- and every caller and test double of them -- are unchanged.
+    """
+    token = _READ_ONLY_READINESS.set(True)
+    try:
+        yield
+    finally:
+        _READ_ONLY_READINESS.reset(token)
+
+
 def storage_readiness(root: str | Path, *, integrity_check: bool = True) -> StorageReadiness:
     """Verified registry/database authority readiness.
 
@@ -1293,6 +1352,7 @@ def storage_readiness(root: str | Path, *, integrity_check: bool = True) -> Stor
     A ready verdict is memoized per resolved root and served only while the
     stat fingerprint of the manifest, registry and database is unchanged
     (NF-2026-02059); a not-ready verdict always re-runs the full check.
+    Inside :func:`read_only_readiness` a cold quick_check does not block.
     """
     key = _readiness_memo_key(root)
     prior: tuple[str, ...] | None = None
@@ -1313,7 +1373,10 @@ def storage_readiness(root: str | Path, *, integrity_check: bool = True) -> Stor
     with _READINESS_MEMO_LOCK:
         generation = _READINESS_MEMO_GENERATION
     started_at = time.monotonic()
-    readiness, inputs, repo_root = _storage_readiness_full(root)
+    if _READ_ONLY_READINESS.get():
+        readiness, inputs, repo_root = _storage_readiness_full(root, readonly=True)
+    else:
+        readiness, inputs, repo_root = _storage_readiness_full(root)
     if not readiness.ready or key is None or inputs is None or repo_root is None:
         return readiness
     try:
@@ -1348,6 +1411,7 @@ def _storage_readiness_full(
     root: str | Path,
     *,
     integrity_check: bool = True,
+    readonly: bool = False,
 ) -> tuple[StorageReadiness, tuple[str, ...] | None, Path | None]:
     """The uncached readiness check, plus the files a ready verdict read."""
     try:
@@ -1408,13 +1472,23 @@ def _storage_readiness_full(
         )
 
     try:
-        qc = _cached_quick_check(canonical_db) if integrity_check else "ok"
+        if not integrity_check:
+            qc: str | None = "ok"
+        elif readonly:
+            qc = _cached_quick_check(canonical_db, wait=False)
+        else:
+            qc = _cached_quick_check(canonical_db)
     except sqlite3.DatabaseError:
         return (
             StorageReadiness(False, "canonical_db_corrupt", repo.manifest.repo_id, str(canonical_db)),
             None,
             None,
         )
+    ready = StorageReadiness(True, "ready", repo.manifest.repo_id, str(canonical_db))
+    if qc is None:
+        # NF-2026-02505: read-only caller, no verified verdict yet; the scan
+        # runs in the background. No inputs, so this verdict is never memoized.
+        return ready, None, None
     if qc != "ok":
         return (
             StorageReadiness(False, f"quick_check_failed:{qc}", repo.manifest.repo_id, str(canonical_db)),
@@ -1423,7 +1497,7 @@ def _storage_readiness_full(
         )
 
     inputs = (str(repo.manifest_path), str(registry.registry_path), str(canonical_db))
-    return StorageReadiness(True, "ready", repo.manifest.repo_id, str(canonical_db)), inputs, repo.root
+    return ready, inputs, repo.root
 
 
 def _require_ready(root: str | Path) -> tuple[StorageReadiness, Path]:
