@@ -360,27 +360,32 @@ def test_python_module_rebind_invalidates_class_member_destination(
 
 def test_python_many_predeclaration_member_accesses_stay_bounded(tmp_path):
     repo = _new_repo(tmp_path, "python_predeclaration_scaling")
-    target = repo / "many_before.py"
-    accesses = "".join("Worker.noinline()\n" for _ in range(2000))
-    _write(
-        target,
-        accesses
-        + "class Worker:\n"
-        "    def noinline(self):\n"
-        "        return None\n",
-    )
-
     clock = __import__("time").perf_counter
-    started = clock()
-    extraction = sgast.extract_file(repo, target, build_revision="nf590-predecl-scale")
-    elapsed = clock() - started
+
+    def extract(count):
+        target = repo / f"many_before_{count}.py"
+        _write(
+            target,
+            "Worker.noinline()\n" * count
+            + "class Worker:\n"
+            "    def noinline(self):\n"
+            "        return None\n",
+        )
+        started = clock()
+        extraction = sgast.extract_file(repo, target, build_revision="nf590-predecl-scale")
+        return clock() - started, extraction
+
+    small = min(extract(250)[0] for _ in range(2))
+    elapsed, extraction = extract(2000)
     calls = [
         edge for edge in extraction.edges
         if edge.kind == "calls" and edge.dst_name == "noinline"
     ]
     assert len(calls) == 2000
     assert all(edge.dst_qualname is None for edge in calls)
-    assert elapsed < 2.0
+    # 8x the accesses: linear costs ~8x the small file, quadratic ~64x. The
+    # ratio holds on a loaded host, where a wall-clock bound alone does not.
+    assert elapsed < max(2.0, 24 * small)
 
 def test_db_path_requires_manifest_never_falls_back_to_cwd(tmp_path, monkeypatch):
     unmanaged = tmp_path / "no_manifest"

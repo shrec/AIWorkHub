@@ -35,7 +35,10 @@ from aiworkhub import (
 )
 
 _ROWS = ["opencode/a-free", "opencode-go/b"]
-_BLOCK_SECONDS = 30.0
+# Every test releases its blocked call itself, so this only bounds a regression.
+# It is far above a snapshot's wall time on a loaded host (37.9s measured), so
+# "returned before half of it" separates "never waited" from "waited" under load.
+_BLOCK_SECONDS = 300.0
 
 
 def _wait(predicate, seconds: float = 10.0) -> None:
