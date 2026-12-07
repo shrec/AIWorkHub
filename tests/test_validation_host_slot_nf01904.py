@@ -142,3 +142,59 @@ def test_held_env_other_than_one_does_not_opt_out(monkeypatch: pytest.MonkeyPatc
         for slot in held:
             slot.release()
     assert rows[0]["host_slot_wait"]["reason"] == "wait_timeout"
+
+
+def test_batches_inside_hold_take_no_slot_of_their_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    # NF-2026-02551: the only slot is the hold's; a batch that queued again would time out.
+    monkeypatch.setattr(host_heavy_slots, "slot_count", lambda cpu_capacity=None: 1)
+    with host_heavy_slots.hold(0) as note:
+        rows = [slotted(max_wait_seconds=0)(_rows)()[0] for _ in range(3)]
+    assert note is None
+    assert all("host_slot_wait" not in row for row in rows)
+    again = try_acquire(count=1)
+    assert again is not None
+    again.release()
+
+
+def test_hold_wait_note_lands_on_every_batch_row() -> None:
+    held = _hold_all()
+    try:
+        with host_heavy_slots.hold(0) as note:
+            rows = [slotted(max_wait_seconds=0)(_rows)()[0] for _ in range(2)]
+    finally:
+        for slot in held:
+            slot.release()
+    assert note is not None and note["reason"] == "wait_timeout"
+    assert [row["host_slot_wait"] for row in rows] == [note, note]
+
+
+def test_hold_is_per_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host_heavy_slots, "slot_count", lambda cpu_capacity=None: 1)
+    out: list[list[dict[str, object]]] = []
+    with host_heavy_slots.hold(0):
+        thread = threading.Thread(target=lambda: out.append(slotted(max_wait_seconds=0)(_rows)()))
+        thread.start()
+        thread.join()
+    assert out[0][0]["host_slot_wait"]["reason"] == "wait_timeout"
+
+
+def test_neighbour_stage_runs_inside_one_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from aiworkhub import accept_neighbour_tests as neighbours
+
+    entered: list[float] = []
+
+    @contextmanager
+    def fake_hold(seconds: float):  # type: ignore[no-untyped-def]
+        entered.append(seconds)
+        yield {"waited_seconds": 2.5}
+
+    monkeypatch.setattr(host_heavy_slots, "hold", fake_hold)
+    monkeypatch.setattr(
+        neighbours, "_run_selection", lambda selection, card, **kw: {"duration_seconds": 1.0}
+    )
+    selection = SimpleNamespace(tests=("tests/test_x.py",), evidence=dict)
+    assert neighbours.run_neighbour_tests(selection, {}, run=None) == {"duration_seconds": 3.5}
+    assert entered == [worker_workspace.MAX_VALIDATION_SECONDS]

@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -142,13 +144,53 @@ def wait_acquire(
         sleep(min(poll_seconds, remaining))
 
 
+def _wait_note(total: int, waited: float, slot: HostSlot | None, reason: str) -> dict[str, Any]:
+    return {
+        "slots": total,
+        "waited_seconds": round(waited, 3),
+        "acquired": slot is not None,
+        "reason": reason,
+    }
+
+
+_THREAD = threading.local()
+
+
+@contextmanager
+def hold(max_wait_seconds: float) -> Iterator[dict[str, Any] | None]:
+    """Hold one slot on this thread; ``slotted`` batches inside it take no other.
+
+    NF-2026-02551: a stage of several batches (neighbour run, serial rerun,
+    base-red run) queued for a slot before each one. Thread-local, unlike
+    ``HELD_ENV``, so the server's other threads still contend. Yields the wait
+    note -- ``None`` for an immediate acquire or a slot already held -- which
+    ``slotted`` copies onto the rows of every batch inside. A timeout or an
+    unusable directory runs the stage unslotted, as ``slotted`` does.
+    """
+
+    if os.environ.get(HELD_ENV) == "1" or getattr(_THREAD, "held", False):
+        yield None
+        return
+    total = slot_count()
+    slot, waited, reason = wait_acquire(max(0, max_wait_seconds), count=total)
+    note = None if reason == "acquired" else _wait_note(total, waited, slot, reason)
+    _THREAD.held, _THREAD.note = True, note
+    try:
+        yield note
+    finally:
+        _THREAD.held, _THREAD.note = False, None
+        if slot is not None:
+            slot.release()
+
+
 def slotted(max_wait_seconds: float) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Hold one host slot while the wrapped batch function runs.
 
     The wait is bounded by the call's ``timeout_seconds`` keyword (default
     ``max_wait_seconds``). Anything but an immediate acquire is recorded as
     ``host_slot_wait`` on every returned row; a timeout or unusable slots
-    directory runs the batch unslotted. Under ``HELD_ENV`` no slot is taken.
+    directory runs the batch unslotted. Under ``HELD_ENV`` no slot is taken;
+    inside :func:`hold` the held slot and its wait note are used.
     """
 
     def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -156,17 +198,13 @@ def slotted(max_wait_seconds: float) -> Callable[[Callable[..., Any]], Callable[
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             if os.environ.get(HELD_ENV) == "1":
                 return fn(*args, **kwargs)
-            total = slot_count()
-            limit = kwargs.get("timeout_seconds", max_wait_seconds)
-            slot, waited, reason = wait_acquire(max(0, limit), count=total)
-            note = None
-            if reason != "acquired":
-                note = {
-                    "slots": total,
-                    "waited_seconds": round(waited, 3),
-                    "acquired": slot is not None,
-                    "reason": reason,
-                }
+            if getattr(_THREAD, "held", False):
+                slot, note = None, getattr(_THREAD, "note", None)
+            else:
+                total = slot_count()
+                limit = kwargs.get("timeout_seconds", max_wait_seconds)
+                slot, waited, reason = wait_acquire(max(0, limit), count=total)
+                note = None if reason == "acquired" else _wait_note(total, waited, slot, reason)
             try:
                 result = fn(*args, **kwargs)
             except Exception as exc:

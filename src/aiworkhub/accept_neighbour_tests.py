@@ -50,6 +50,7 @@ from typing import Any
 from . import accept_neighbour_direct as _direct
 from . import accept_neighbour_nodes as _nodes
 from . import card_contract_advice as _advice
+from . import host_heavy_slots
 from . import test_impact_select as _impact
 from . import worker_workspace as _workspace
 from .sdlc_attribution import is_test_path
@@ -2140,6 +2141,27 @@ def _rerun_nodes(
 
 
 def run_neighbour_tests(
+    selection: NeighbourSelection, card: Mapping[str, Any], **kwargs: Any
+) -> dict[str, Any]:
+    """:func:`_run_selection` holding one host slot for the whole stage.
+
+    NF-2026-02551: the run, its serial rerun and the base-red run each queued for
+    a slot of their own (81% of one 6257s neighbour stage was queueing); now they
+    share one. The wait still counts in ``duration_seconds``, as it did when it
+    happened inside the first run.
+    """
+    if not selection.tests:
+        return selection.evidence()
+    with host_heavy_slots.hold(_workspace.MAX_VALIDATION_SECONDS) as slot_wait:
+        evidence = _run_selection(selection, card, **kwargs)
+    if slot_wait is not None and "duration_seconds" in evidence:
+        evidence["duration_seconds"] = round(
+            evidence["duration_seconds"] + slot_wait["waited_seconds"], 3
+        )
+    return evidence
+
+
+def _run_selection(
     selection: NeighbourSelection,
     card: Mapping[str, Any],
     *,
