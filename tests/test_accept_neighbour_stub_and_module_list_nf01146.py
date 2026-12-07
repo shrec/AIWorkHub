@@ -167,8 +167,10 @@ def test_case_a_callee_with_changed_call_site_is_reached(tmp_path, structural_la
         {SERVER: SERVER_BEFORE, TEST_A: TEST_A_TEXT},
         {SERVER: SERVER_AFTER},
     )
-    assert TEST_A in selection.tests
-    assert TEST_A in selection.reach
+    # NF-2026-02540: the stub site lies inside the test node, so the node id is appended.
+    node = f"{TEST_A}::test_reject_review_replays_validation"
+    assert node in selection.tests
+    assert node in selection.reach
 
 
 def test_case_a_measured_miss_without_call_site_names(tmp_path, monkeypatch, structural_lanes_off):
@@ -190,7 +192,7 @@ def test_case_b_same_module_callee_of_changed_gate_is_reached(tmp_path, structur
         {QUALITY: QUALITY_BEFORE, LAUNCHER: LAUNCHER_TEXT, TEST_B: TEST_B_TEXT},
         {QUALITY: QUALITY_AFTER},
     )
-    assert TEST_B in selection.reach
+    assert f"{TEST_B}::test_gate_stub_by_name" in selection.reach  # NF-2026-02540: node level
 
 
 def test_case_b_measured_miss_without_caller_callee_names(

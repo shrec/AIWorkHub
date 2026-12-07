@@ -50,6 +50,10 @@ from typing import Any
 # score before the cut, so the least-related importers are dropped first.
 DIRECT_IMPORTER_CAP = 64
 DIRECT_CAP_REASON = "direct_importer_cap"
+# NF-2026-02540: with every changed name known, an importer that names a change is the
+# reach tier's; the direct tier keeps only the importers the testmap relates to a
+# changed path and names the rest ``direct_unrelated:omitted=N`` (the full suite runs them).
+DIRECT_UNRELATED_REASON = "direct_unrelated"
 # A test file larger than this is not parsed; when it mentions a changed module
 # name it counts as a direct importer (fail closed).
 DIRECT_SCAN_MAX_BYTES = 4 * 1024 * 1024

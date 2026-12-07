@@ -248,9 +248,10 @@ class NeighbourSelection:
     direct_omitted: int = 0
     direct_reason: str = ""
     direct_added: int = 0
-    # NF-2026-01130: the whole test files the reach tier appended (a test reaching a
-    # changed name through a re-exporting module or a fake), the ones among them whose
-    # node ids it folded, how many REACH_CAP left out, and why.
+    # NF-2026-01130: the entries the reach tier appended (a test reaching a changed
+    # name through a re-exporting module or a fake) -- node ids where every site lies
+    # in a test node (NF-2026-02540), whole files otherwise -- the files whose node ids
+    # it folded, how many whole files REACH_CAP left out, and why.
     reach: tuple[str, ...] = ()
     reach_folded: tuple[str, ...] = ()
     reach_omitted: int = 0
@@ -410,6 +411,10 @@ def select_neighbour_tests(
     with any overflow in ``direct_omitted``/``direct_reason``. The tier is strictly
     additive: every entry above stays as it was, node ids included, and only the
     importers no entry already covers are appended.
+
+    NF-2026-02540: both tiers cut by relevance, not count. The reach tier appends
+    node ids where its sites lie inside test nodes; with every changed name known
+    the direct tier keeps only testmap-related importers (``direct_unrelated``).
     """
     bounded = _bounded_limit(limit)
     try:
@@ -457,16 +462,32 @@ def select_neighbour_tests(
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
         reason = f"referencing_scan_failed:{type(exc).__name__}"
         selection = replace(selection, referencing_reason=reason)
+    changed: tuple[frozenset[str], tuple[str, ...]] | None = None
+    if candidate_root is not None:
+        try:  # NF-2026-02540: one changed-name diff shared by the reach and direct tiers
+            changed = _changed_names(
+                Path(repo_root), _production_paths(changed_paths), candidate_root
+            )
+        except Exception:  # each tier recomputes it and names its own failure
+            changed = None
+    reach_ok = True
     try:
         selection = _with_reach(
-            Path(repo_root), selection, changed_paths, declared_commands, candidate_root
+            Path(repo_root), selection, changed_paths, declared_commands, candidate_root,
+            changed=changed,
         )
     except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
+        reach_ok = False
         selection = replace(selection, reach_reason=f"reach_scan_failed:{type(exc).__name__}")
     selection = replace(selection, changed_tests=_changed_tests(changed_paths))
     try:
+        # NF-2026-02540: the direct tier trusts the reach tier for importers naming a
+        # change; when that scan failed or its cap omitted files it gets no candidate
+        # tree and fails closed.
         direct, direct_omitted, direct_reason = _direct_importers(
-            Path(repo_root), changed_paths, declared_commands, bounded
+            Path(repo_root), changed_paths, declared_commands, bounded,
+            candidate_root if reach_ok and not selection.reach_omitted else None,
+            changed=changed,
         )
         return _with_direct(selection, direct, direct_omitted, direct_reason)
     except Exception as exc:  # a failed scan keeps the selection and is named, never silent
@@ -1065,27 +1086,64 @@ def _read_source(path: Path) -> str | None:
         return None
 
 
+def _changed_names(
+    root: Path, production: Sequence[str], candidate_root: Path | str | None
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    """``(names, problems)``: the changed names of ``production`` between ``root`` and
+    ``candidate_root``, and every reason they are incomplete, each ``<problem>:<path>``.
+
+    A problem is ``unreadable:<error>``, or what :func:`changed_symbols` names
+    (``unparseable:``, ``unnamed_change``, ``module_level``). Without
+    ``candidate_root`` no name is known (the caller treats that as unknown too).
+    The reach and direct tiers share one result (NF-2026-02540): parsed once.
+    """
+    if candidate_root is None:
+        return frozenset(), ()
+    names: set[str] = set()
+    problems: list[str] = []
+    for path in production:
+        try:
+            old, new = _read_source(root / path), _read_source(Path(candidate_root) / path)
+        except (OSError, UnicodeDecodeError) as exc:  # unknown names: the attribute rule stays
+            problems.append(f"unreadable:{type(exc).__name__}:{path}")
+            continue
+        found, problem = _direct.changed_symbols(old, new)
+        names |= found
+        if problem:
+            problems.append(f"{problem}:{path}")
+    return frozenset(names), tuple(problems)
+
+
 def _with_reach(
     root: Path,
     selection: NeighbourSelection,
     changed_paths: Iterable[Any],
     declared_commands: Sequence[str],
     candidate_root: Path | str | None,
+    *,
+    changed: tuple[frozenset[str], tuple[str, ...]] | None = None,
 ) -> NeighbourSelection:
-    """NF-2026-01130: run whole every test that reaches a changed module through a fake.
+    """NF-2026-01130: run every test that reaches a changed module through a fake.
 
     See :mod:`aiworkhub.accept_neighbour_direct` for the predicate. The changed names
-    are the functions, classes, methods and module-level bindings whose source
-    differs between ``root`` and ``candidate_root``; without a candidate tree only a
-    changed module reached as an attribute (``server.core``) selects. A reaching
-    file the selection holds whole needs nothing. One it holds as node ids keeps
-    them only when every site lies inside those very nodes; otherwise no node of it
-    is provably unrelated and the node ids fold into the whole file. Any other
-    reaching file is appended whole, in path order, at most ``REACH_CAP`` with the overflow
-    named. A reaching file that binds a changed module itself is appended here too
-    (NF-2026-01146: the direct tier may cap it out); ``_with_direct``, which runs after,
-    skips the files already covered. Declared, invariant and unreadable-name problems follow
-    the other tiers.
+    (:func:`_changed_names`; ``changed`` is that result when the caller has it) are the
+    functions, classes, methods and module-level bindings whose source differs between
+    ``root`` and ``candidate_root``; without a candidate tree only a changed module
+    reached as an attribute (``server.core``) selects. A reaching file the selection
+    holds whole needs nothing. One it holds as node ids keeps them only when every
+    site lies inside those very nodes; otherwise no node of it is provably unrelated
+    and the node ids fold into the whole file.
+
+    NF-2026-02540: any other reaching file whose sites all lie inside known test
+    nodes is appended as those node ids (``file::node``, sorted), uncapped -- relevant
+    by construction. A file that binds a changed module itself is appended that way
+    only when every changed name is known; with unknown names it stays whole, as the
+    direct tier it would otherwise have run under. The remaining files (a site in a
+    helper, a fixture, module level, or an unparseable file) are appended whole, at
+    most ``REACH_CAP``; on overflow they are ordered by testmap score first
+    (:func:`_overflow_order`, ``:unranked:<why>`` when it cannot answer) and the
+    overflow is named. ``_with_direct``, which runs after, skips files already
+    covered. Declared, invariant and unreadable-name problems follow the other tiers.
     """
     if selection.limit == 0:
         return selection
@@ -1093,19 +1151,11 @@ def _with_reach(
     modules = _direct.changed_modules(production)
     if not modules:
         return selection
-    names: set[str] = set()
-    problems: list[str] = []
-    if candidate_root is not None:
-        for path in production:
-            try:
-                old, new = _read_source(root / path), _read_source(Path(candidate_root) / path)
-            except (OSError, UnicodeDecodeError) as exc:  # unknown names: the attribute rule stays
-                problems.append(f"unreadable:{type(exc).__name__}:{path}")
-                continue
-            found, problem = _direct.changed_symbols(old, new)
-            names |= found
-            if problem:
-                problems.append(f"{problem}:{path}")
+    if changed is None:
+        changed = _changed_names(root, production, candidate_root)
+    names = set(changed[0])
+    problems = list(changed[1])
+    known = candidate_root is not None and not problems
     packages = sorted({module.split(".", 1)[0] for module in modules})
     sources = [
         item
@@ -1137,23 +1187,35 @@ def _with_reach(
             file, node = test.split("::", 1)
             held.setdefault(file, set()).add(node)
     folds: list[str] = []
-    adds: list[str] = []
+    file_adds: list[str] = []
+    node_adds: list[str] = []
     for hit in hits:
         nodes = held.get(hit.test)
         if nodes is not None:
             if hit.nodes is None or not hit.nodes <= nodes:
                 folds.append(hit.test)
+        elif hit.nodes is not None and (known or not hit.direct):
+            node_adds.extend(f"{hit.test}::{node}" for node in sorted(hit.nodes))
         else:  # NF-2026-01146: a direct-tier file that reaches a change is reached here too
-            adds.append(hit.test)
-    kept, omitted, cap_reason = _direct.cap_tests(adds, _direct.REACH_CAP, _direct.REACH_CAP_REASON)
+            file_adds.append(hit.test)
+    unranked = ""
+    if len(file_adds) > _direct.REACH_CAP:
+        scores, why, _complete = _testmap_scores(root, production, named)
+        file_adds_ranked, unranked = _overflow_order(file_adds, scores, why)
+        file_adds = list(file_adds_ranked)
+    kept, omitted, cap_reason = _direct.cap_tests(
+        file_adds, _direct.REACH_CAP, _direct.REACH_CAP_REASON
+    )
+    if cap_reason:
+        cap_reason += unranked
     # A problem (unreadable/unparseable/unnamed/module-level change) is evidence even
     # when nothing reaches: the replace below records it with ``reach=()``.
-    if not folds and not kept and not omitted and not problems:
+    if not folds and not kept and not node_adds and not omitted and not problems:
         return selection
     folded_files = set(folds)
     tests = tuple(test for test in selection.tests if test.split("::", 1)[0] not in folded_files)
     folded = len(selection.tests) - len(tests)
-    appended = tuple(sorted(folded_files | set(kept)))
+    appended = tuple(sorted(folded_files | set(kept) | set(node_adds)))
     node_count = selection.node_count
     if selection.selection_mode == "node":
         node_count = max(0, node_count - folded)
@@ -1188,18 +1250,31 @@ def _direct_importers(
     changed_paths: Iterable[Any],
     declared_commands: Sequence[str],
     limit: int,
+    candidate_root: Path | str | None = None,
+    *,
+    changed: tuple[frozenset[str], tuple[str, ...]] | None = None,
 ) -> tuple[tuple[str, ...], int, str]:
     """NF-2026-02390: ``(direct, omitted, reason)`` for the changed ``src/`` modules.
 
     Every collected test that imports a changed module (see
     :mod:`aiworkhub.accept_neighbour_direct`), minus the tests the declared
-    validation names and ``INVARIANT_TESTS``, capped at ``DIRECT_IMPORTER_CAP``
-    with the overflow counted and named. Within the cap the files keep path
-    order. On overflow they are first ordered by the ranked lane's testmap score
-    (highest first, ties by path), so the cut drops the least-related importers
-    and never the alphabetically last ones. The extra testmap lookup runs only
-    on overflow. When the scores cannot be read, path order decides and the
-    reason says ``unranked``.
+    validation names and ``INVARIANT_TESTS``.
+
+    NF-2026-02540: when the changed names are known for every changed production
+    path (``candidate_root`` given and :func:`_changed_names` named no problem --
+    ``changed`` is that result when the caller already has it), an importer that
+    names a change is the reach tier's, so only the importers the testmap relates
+    to a changed path (score > 0) are kept, highest score first, uncapped, followed by
+    any importer the reach tier never scanned (over ``REFERENCING_SCAN_MAX_BYTES``);
+    the rest are counted in ``omitted`` with ``direct_unrelated:omitted=N``.
+
+    Fail closed to the NF-2026-02390 tier otherwise -- no ``candidate_root``, any
+    changed-name problem, or a testmap that does not answer for every changed
+    path: all importers, capped at ``DIRECT_IMPORTER_CAP`` with the overflow
+    counted and named. Within the cap the files keep path order; on overflow they
+    are first ordered by testmap score (:func:`_overflow_order`), so the cut drops
+    the least-related importers. When the scores cannot be read, path order
+    decides and the reason says ``unranked``.
     """
     if limit == 0:
         return (), 0, ""
@@ -1218,22 +1293,75 @@ def _direct_importers(
     found = _direct.scan_direct_importers(
         candidates, modules, workers=_scan_workers(len(candidates))
     )
+    if not found:
+        return (), 0, ""
+    known = False
+    if candidate_root is not None:
+        try:
+            if changed is None:
+                changed = _changed_names(root, production, candidate_root)
+            known = not changed[1]
+        except Exception:  # unknown names: the unfiltered tier decides
+            known = False
+    if not known and len(found) <= _direct.DIRECT_IMPORTER_CAP:
+        return _direct.cap_direct(found)
+    scores, why, complete = _testmap_scores(root, production, named)
+    if known and complete and scores is not None:
+        # The reach tier only lists files within REFERENCING_SCAN_MAX_BYTES: an importer
+        # it never saw is not proven unrelated, so it stays (fail closed), after the related.
+        offered = {test for test, _path in _collected_tests(root)}
+        related = _by_score([test for test in found if scores.get(test, 0.0) > 0], scores)
+        unseen = tuple(test for test in found if test not in offered and test not in related)
+        kept = related + unseen
+        omitted = len(found) - len(kept)
+        reason = f"{_direct.DIRECT_UNRELATED_REASON}:omitted={omitted}" if omitted else ""
+        return kept, omitted, reason
     if len(found) <= _direct.DIRECT_IMPORTER_CAP:
         return _direct.cap_direct(found)
-    unranked = ""
+    ranked, unranked = _overflow_order(found, scores, why)
+    kept, omitted, reason = _direct.cap_direct(ranked)
+    return kept, omitted, reason + unranked
+
+
+def _testmap_scores(
+    root: Path, production: Sequence[str], named: Any
+) -> tuple[dict[str, float] | None, str, bool]:
+    """NF-2026-02540: ``(scores, why, complete)`` from the ranked lane's testmap lookup.
+
+    ``scores`` maps a related test to its best score, or is ``None`` with ``why``
+    (the exception name, or ``testmap_not_answered``) when the testmap gave no answer.
+    ``complete`` is true only when every changed production path was consulted and
+    answered, so a score of 0 proves the testmap relates the test to no changed path.
+    """
     try:
         consulted = tuple(production[: _advice.MAX_PRODUCTION_PATHS])
-        _freshness, best, _unavailable, answered = _testmap_related(root, consulted, named)
-    except Exception as exc:  # unknown ranking: scan order, and the reason says so
-        answered, unranked = False, f":unranked:{type(exc).__name__}"
-    else:
-        if not answered:  # an unanswered testmap is no ranking: never present it as one
-            unranked = ":unranked:testmap_not_answered"
-    if answered:
-        scores = {test: float(score) for test, (score, _path) in best.items()}
-        found = tuple(sorted(found, key=lambda test: (-scores.get(test, 0.0), test)))
-    kept, omitted, reason = _direct.cap_direct(found)
-    return kept, omitted, reason + unranked
+        _freshness, best, unavailable, answered = _testmap_related(root, consulted, named)
+    except Exception as exc:  # unknown ranking: never presented as one
+        return None, type(exc).__name__, False
+    if not answered:  # an unanswered testmap is no ranking: never present it as one
+        return None, "testmap_not_answered", False
+    scores = {test: float(score) for test, (score, _path) in best.items()}
+    complete = not unavailable and len(production) <= _advice.MAX_PRODUCTION_PATHS
+    return scores, "", complete
+
+
+def _by_score(found: Iterable[str], scores: Mapping[str, float]) -> tuple[str, ...]:
+    """``found`` by testmap score, highest first, ties by path."""
+    return tuple(sorted(found, key=lambda test: (-scores.get(test, 0.0), test)))
+
+
+def _overflow_order(
+    found: Sequence[str], scores: Mapping[str, float] | None, why: str
+) -> tuple[tuple[str, ...], str]:
+    """``found`` ordered for an overflow cut, and ``""`` or ``:unranked:<why>``.
+
+    The one definition the reach and direct overflow cuts share: :func:`_by_score`
+    with the scores of :func:`_testmap_scores`; when the testmap gave none, ``found``
+    keeps its order and the suffix names why.
+    """
+    if scores is None:
+        return tuple(found), f":unranked:{why}"
+    return _by_score(found, scores), ""
 
 
 def _testmap_related(

@@ -273,7 +273,11 @@ def test_e5b470bd_shape_was_dropped_at_file_level_before_the_fix(
     assert before.direct == (TEST_CORE_PLAN,)
     monkeypatch.setattr(neighbours, "_with_reach", real_with_reach)
     after = neighbours.select_neighbour_tests(root, [CORE], [], candidate_root=candidate)
-    assert after.tests == (TEST_CORE_PLAN, TEST_SERVER) and after.reach == (TEST_SERVER,)
+    # NF-2026-02540: every site lies inside one test node, so that node is appended.
+    assert after.tests == (TEST_CORE_PLAN, SUPERSEDE_NODE) and after.reach == (SUPERSEDE_NODE,)
+
+
+SUPERSEDE_NODE = f"{TEST_SERVER}::{SUPERSEDE_TEST}"
 
 
 def test_e5b470bd_shape_is_selected_whole_after_the_fix(
@@ -282,23 +286,26 @@ def test_e5b470bd_shape_is_selected_whole_after_the_fix(
     root, candidate = _supersede_repo(tmp_path)
     _fake_index(monkeypatch, [(TEST_CORE_PLAN, 90)], SUPERSEDE_ENTITIES, SUPERSEDE_EDGES)
     after = neighbours.select_neighbour_tests(root, [CORE], [], candidate_root=candidate)
-    assert after.tests == (TEST_CORE_PLAN, TEST_SERVER)
-    assert after.reach == (TEST_SERVER,)
+    # NF-2026-02540: selected at node level -- the reaching node, not the whole file.
+    assert after.tests == (TEST_CORE_PLAN, SUPERSEDE_NODE)
+    assert after.reach == (SUPERSEDE_NODE,)
     evidence = after.evidence()
-    assert evidence["reach"] == [TEST_SERVER]
+    assert evidence["reach"] == [SUPERSEDE_NODE]
     assert evidence["reach_folded"] == [] and evidence["reach_omitted"] == 0
     assert evidence["omitted"] == 0  # the reach tier is outside the ranked count
-    assert "tests/test_server_other.py" not in after.tests
-    assert "tests/test_lookalike.py" not in after.tests
+    assert not any(test.startswith("tests/test_server_other.py") for test in after.tests)
+    assert not any(test.startswith("tests/test_lookalike.py") for test in after.tests)
     # Without a candidate tree the changed names are unknown, yet ``server.core`` still
-    # names the changed module through its re-exporter.
+    # names the changed module through its re-exporter (a file the direct tier does not
+    # own, so its reaching node is enough).
     no_tree = neighbours.select_neighbour_tests(root, [CORE], [])
-    assert no_tree.reach == (TEST_SERVER,)
+    assert no_tree.reach == (SUPERSEDE_NODE,)
     # A declared run that already names the file is not run twice.
     named = neighbours.select_neighbour_tests(
         root, [CORE], [f"python -m pytest -q {TEST_SERVER}"], candidate_root=candidate
     )
-    assert named.reach == () and TEST_SERVER not in named.tests
+    assert named.reach == ()
+    assert not any(test.split("::", 1)[0] == TEST_SERVER for test in named.tests)
 
 
 # --- 71de7c61: reached through an aliased import and a monkeypatched private wrapper -----
@@ -345,9 +352,14 @@ def test_71de7c61_shape_is_selected_whole_after_the_fix(
     root, candidate = _reservation_repo(tmp_path)
     _fake_index(monkeypatch, [], QR_ENTITIES, [])
     after = neighbours.select_neighbour_tests(root, [QR], [], candidate_root=candidate)
-    assert after.tests == (TEST_RESERVATION,)
-    assert after.reach == (TEST_RESERVATION,)
-    assert "tests/test_launcher_other.py" not in after.tests
+    # NF-2026-02540: the stub site lies inside one test node; only that node runs.
+    reservation_node = (
+        f"{TEST_RESERVATION}::test_launch_quality_reviewer_is_idempotent_for_live_reservation"
+    )
+    assert after.tests == (reservation_node,)
+    assert after.reach == (reservation_node,)
+    assert f"{TEST_RESERVATION}::test_launch_with_a_fake_packet" not in after.tests
+    assert not any(test.startswith("tests/test_launcher_other.py") for test in after.tests)
 
 
 def test_reexporter_scan_records_the_import_alias(tmp_path: Path) -> None:
