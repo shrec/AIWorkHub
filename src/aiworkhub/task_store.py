@@ -7625,20 +7625,36 @@ def record_allowed_writes_amendment(
 
 
 def _candidate_path_in_scope(path: object, allowed_writes: Sequence[object]) -> bool:
-    # Membership reuses _write_path_touches: an exact entry or a directory
-    # entry ("src/") covers the path.  A shape-valid path never ends in "/",
-    # so only the entry-side directory prefix can match.
-    return (
+    # Membership is the worker/finalize scope gate's own matcher
+    # (worker_workspace._matches: exact or segment-wise glob) so a retained
+    # path the launch/finalize gate admitted under a glob entry is not refused
+    # here.  An exact or directory ("src/") entry still covers the path via
+    # _write_path_touches, which stays fail-closed on globs for the collision
+    # guard.  A shape-valid path never ends in "/".
+    if not (
         isinstance(path, str)
-        and bool(path)
+        and path
         and not path.startswith("/")
         and "\\" not in path
+        # A drive-relative "C:x" escapes the workspace on Windows and "a:b"
+        # names an NTFS alternate data stream; both match a glob such as "*.py".
+        and ":" not in path
         and not any(part in {"", ".", ".."} for part in path.split("/"))
-        and any(
-            isinstance(entry, str) and _write_path_touches(entry, path)
-            for entry in allowed_writes
-        )
-    )
+    ):
+        return False
+    from . import worker_workspace as _ww
+
+    for entry in allowed_writes:
+        if not isinstance(entry, str):
+            continue
+        if _write_path_touches(entry, path):
+            return True
+        try:
+            if _ww._matches(path, [entry]):
+                return True
+        except _ww.WorkspaceError:
+            continue
+    return False
 
 
 def _replay_path_has_symlink_parent(
