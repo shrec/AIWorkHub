@@ -24,7 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 KEY_SCHEMA_ID = "aiworkhub.automatic_validation_replay_key.v1"
 # Categories whose automatic replay is capped per failure signature.  base_drift
@@ -36,6 +36,12 @@ SKIP_REASON = "environment_failure_repeated"
 # this category, and never onto the HEAD the rejected replay already ran on.
 DRIFT_CATEGORY = "base_drift"
 ONE_SHOT_REFUSAL = "rejected_request_was_validation_only_replay"
+# NF-2026-02491: a ``validation_only`` reject of a request that was itself a
+# validation-only replay (and that no base_drift/validation_environment cause
+# lets replay again) is refused before the reject lands; the manager's next
+# step is the finalization retry, not another replay.
+REPLAY_REPEATED_ERROR = "validation_only_replay_repeated"
+REPLAY_REPEATED_NEXT_ACTION = "aiworkhub_agent_retry_finalization"
 SAME_BASE_REFUSAL = "base_drift_replay_same_base"
 # Bounds: the history scan, the failing rows read, and each folded text.
 MAX_HISTORY_EVENTS = 256
@@ -180,6 +186,44 @@ def base_drift_replay_refusal(rejection: Mapping[str, Any] | None) -> str | None
     if ran_on == head:
         return SAME_BASE_REFUSAL
     return None
+
+
+def repeated_replay_refusal(
+    card: Mapping[str, Any],
+    terminal_disposition: str,
+    rejected_request_id: str,
+    review_request_id: str,
+    validation_only: bool,
+    refusal_reply: Callable[[str], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """The refusal for a ``validation_only`` reject of a request that was a replay, or None.
+
+    NF-2026-02491: decided before the reject's first write, so the card stays in
+    review.  A cause that may replay on its own terms (base_drift /
+    validation_environment) keeps its own decision.  The owner of "this reject
+    judged a replay" (``mark_rejected_replay``) answers on a throwaway card, so
+    the predicate is never restated here.
+    """
+    from . import accept_failure_cause  # local: keeps this policy import-light
+
+    if not validation_only or terminal_disposition in (
+        accept_failure_cause.INFRA_REJECT_REPLAY_CATEGORIES
+    ):
+        return None
+    probe: dict[str, Any] = {
+        "rejection_disposition": {},
+        "validation_only_replay_authorization": card.get("validation_only_replay_authorization"),
+    }
+    accept_failure_cause.mark_rejected_replay(
+        probe, terminal_disposition, rejected_request_id, review_request_id, validation_only=True
+    )
+    if probe["rejection_disposition"].get("rejected_validation_only_replay") is not True:
+        return None
+    return {
+        **refusal_reply(REPLAY_REPEATED_ERROR),
+        "error": REPLAY_REPEATED_ERROR,
+        "next_action": REPLAY_REPEATED_NEXT_ACTION,
+    }
 
 
 def replay_feedback(predecessor_request_id: str) -> str:

@@ -7259,7 +7259,9 @@ def reject_review(
     # NF-2026-00638: the contract this rejection judged, pinned on the durable
     # event before any amendment below can change the card.  The reject depth
     # cap counts only rows whose pinned identity equals the relaunched card's.
-    from . import launch_replay_guard  # local: launch_replay_guard imports core
+    from . import launch_replay_guard, validation_replay_policy  # local: launch_replay_guard imports core
+    if refusal := validation_replay_policy.repeated_replay_refusal(card, terminal_disposition, rejected_request_id, _review_identity_request_id(card), validation_only and disposition == "pending", _lifecycle_error):
+        return refusal  # NF-2026-02491: refused before the first write
 
     judged_contract_identity = launch_replay_guard.task_contract_identity(card)
     command = [

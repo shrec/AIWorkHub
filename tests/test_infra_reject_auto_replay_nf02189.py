@@ -524,18 +524,20 @@ def test_a_validation_only_reject_of_a_replay_does_not_replay_again(
     nf1112_coord: Path, manager: _Manager, candidate_code_terminal: None
 ) -> None:
     # NF-2026-01156: one-shot holds at the gate itself, not only in the server.
+    # NF-2026-02491: the reject of a replay request is now refused up front, so
+    # the pinned "this reject judged a replay" state is reached by landing a
+    # validation_only reject and marking its pin; the gate must still refuse.
     task_id = "NF01156_VALIDATION_ONLY_ONE_SHOT"
     _retained_review(nf1112_coord, task_id)
+    _validation_only_reject(task_id)
     _patch_card(
         nf1112_coord,
         task_id,
-        validation_only_replay_authorization={
-            "task_id": task_id,
-            "request_id": _NF1112_REQUEST,
-            "one_episode_binding": True,
+        rejection_disposition={
+            **_card(nf1112_coord, task_id)["rejection_disposition"],
+            "rejected_validation_only_replay": True,
         },
     )
-    _validation_only_reject(task_id)
     pinned = _pinned_candidate_code_validation_only(nf1112_coord, task_id)
     assert pinned["rejected_validation_only_replay"] is True
     before = _row(nf1112_coord, task_id)
