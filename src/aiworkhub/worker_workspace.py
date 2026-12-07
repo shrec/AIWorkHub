@@ -5705,8 +5705,14 @@ def create_combined_validation_workspace(
                 for relative in baseline_paths
             },
         )
-        from .promotion_merge import merged_path_hashes, plan_merges  # NF-2026-01381 part A
+        from .promotion_merge import (  # NF-2026-01381 part A
+            drop_noop_candidate_paths,
+            merged_path_hashes,
+            plan_merges,
+        )
 
+        # NF-2026-02452: a path restored to its base bytes is a no-op, never "missing".
+        candidate = drop_noop_candidate_paths(source_workspace, candidate)
         merges = plan_merges(source_workspace, candidate)
         for relative in candidate:
             _raise_if_finalization_cancelled()

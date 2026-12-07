@@ -113,11 +113,55 @@ def _cat_blob(repo: Path, oid: str) -> bytes | None:
     return result.stdout
 
 
+def _merge_attribute_is_union(home: Path, repo: Path, rel: str) -> bool:
+    """True only when ``git check-attr merge`` reports ``union`` for ``rel``.
+
+    Any failure (spawn error, non-zero exit, unparsable output) is False so the
+    conflict stays a conflict (fail closed, NF-2026-02452).  ``-C`` points at
+    the canonical repository; the process cwd stays ``home`` (NF-2026-01401).
+    """
+
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "check-attr", "merge", "--", rel],
+            cwd=home,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    line = result.stdout.decode("utf-8", "replace").strip()
+    return line.rsplit(": ", 1)[-1].strip() == "union"
+
+
+def drop_noop_candidate_paths(
+    workspace: WorkerWorkspace, paths: Iterable[str]
+) -> list[str]:
+    """Sorted unique ``paths`` minus those whose candidate bytes equal the base.
+
+    A path whose candidate hash equals its recorded parent baseline changed
+    nothing (a manager correction restored it); it must never reach the
+    combined tree or ``promoted_paths`` (NF-2026-02452).  A path with no
+    recorded baseline entry is kept.
+    """
+
+    worktree = workspace.path.resolve()
+    return [
+        rel
+        for rel in sorted(set(paths))
+        if rel not in workspace.parent_baseline
+        or _hash_path(worktree / rel) != workspace.parent_baseline[rel]
+    ]
+
+
 def _merge_file(
     home: Path,
     parent_path: Path,
     base: bytes,
     candidate_path: Path,
+    union: bool = False,
 ) -> tuple[int | None, bytes]:
     """Run ``git merge-file -p``; ``(None, b"")`` means skip this path."""
 
@@ -130,6 +174,7 @@ def _merge_file(
                 "git",
                 "merge-file",
                 "-p",
+                *(["--union"] if union else []),
                 "-L",
                 "canonical",
                 "-L",
@@ -206,6 +251,15 @@ def plan_merges(
         )
         if returncode is None:
             continue
+        if returncode != 0 and _merge_attribute_is_union(
+            workspace.home, repo, rel
+        ):
+            # NF-2026-02452: ``merge=union`` keeps both sides' inserts.
+            returncode, merged_bytes = _merge_file(
+                workspace.home, parent_path, base, candidate_path, union=True
+            )
+            if returncode is None:
+                continue
         if returncode != 0:
             raise WorkspaceError(
                 f"promotion_merge_conflict:{rel}:conflicts={returncode}"
@@ -236,7 +290,7 @@ def promote_merged(
     provided it must equal the merged paths' sha256 mapping.
     """
     observed: dict[str, str] = {}
-    changed_rel = sorted(set(changed))
+    changed_rel = drop_noop_candidate_paths(workspace, changed)  # NF-2026-02452
     merges = plan_merges(workspace, changed_rel, observed)
     if merged_hashes is not None and merged_path_hashes(merges) != {
         str(rel): str(digest) for rel, digest in merged_hashes.items()
