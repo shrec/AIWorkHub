@@ -2738,12 +2738,13 @@ def test_validation_only_replay_direct_sealed_deletion_junction_parent_refuses(
         ("src/x.py", ["src/x.py"], True),
         ("src/x.py", ["src/"], True),
         ("src/x.py", ["src"], False),
-        ("src/x.py", ["src/*.py"], False),
+        # 44c71a5f: a glob entry the worker scope gate admits is in scope too.
+        ("src/x.py", ["src/*.py"], True),
         ("src/x.py", [None, 7, Path("src/x.py")], False),
     ],
     ids=["exact", "directory_entry", "bare_dir_name", "glob_entry", "non_str_entry"],
 )
-def test_candidate_path_in_scope_matches_exact_and_directory_entries_only(
+def test_candidate_path_in_scope_matches_exact_directory_and_glob_entries(
     path, allowed_writes, expected
 ):
     assert task_store._candidate_path_in_scope(path, allowed_writes) is expected
