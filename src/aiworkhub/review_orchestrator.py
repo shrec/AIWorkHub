@@ -2113,6 +2113,29 @@ def target_identity_from_card(card: Any) -> dict[str, str]:
     return identity
 
 
+def disposition_candidate_sha256(card: Any, task_id: str, request_id: str) -> str:
+    """The candidate digest a finding disposition binds to, or ``""``.
+
+    One reader for the dispose tool (which stores it) and the accept fold
+    (which binds against it), so both surfaces agree (NF-2026-02490). Only the
+    request identity and the candidate digest are required -- not the sealed
+    packet digest -- so a validation_failed candidate whose evidence carries no
+    ``attempt_artifact_manifest`` still binds. Terminal evidence naming another
+    task or request binds nothing.
+    """
+    identity = _target_identity_values(card)
+    if identity is None:
+        return ""
+    candidate = identity["candidate_sha256"]
+    if (
+        not candidate
+        or identity["target_task_id"] != str(task_id)
+        or identity["target_request_id"] != str(request_id)
+    ):
+        return ""
+    return candidate
+
+
 def target_identity_unresolved(card: Any) -> list[str]:
     """Name why :func:`target_identity_from_card` yields no identity.
 

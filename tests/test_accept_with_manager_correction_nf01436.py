@@ -593,6 +593,11 @@ def _accept_env(
         process_launcher_accept_review, "_target_candidate_sha256",
         lambda card: CANDIDATE_SHA,
     )
+    # NF-2026-02490: dispositions bind through the dispose tool's own reader.
+    monkeypatch.setattr(
+        process_launcher_accept_review, "_disposition_candidate_sha256",
+        lambda card, task_id, request_id: CANDIDATE_SHA,
+    )
     monkeypatch.setattr(
         process_launcher_accept_review, "_receipt_sha256", lambda value: RECEIPT_SHA
     )

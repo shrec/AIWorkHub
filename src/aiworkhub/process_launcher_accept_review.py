@@ -1138,6 +1138,18 @@ def _target_candidate_sha256(card: Any) -> str:
     )
 
 
+def _disposition_candidate_sha256(card: Any, task_id: str, request_id: str) -> str:
+    """The candidate digest finding dispositions bind on (NF-2026-02490).
+
+    The dispose tool's own reader: candidate digest plus request identity, no
+    sealed packet digest, so a validation_failed candidate binds exactly the
+    rows the dispose tool stored for it.
+    """
+    from . import review_orchestrator
+
+    return review_orchestrator.disposition_candidate_sha256(card, task_id, request_id)
+
+
 def bound_finding_dispositions(
     self: Any,
     task_id: str,
@@ -1242,7 +1254,7 @@ def record_accept_finding_dispositions(
         ).record_accept_system_dispositions(
             task_id=task_id,
             request_id=request_id,
-            candidate_sha256=_target_candidate_sha256(card),
+            candidate_sha256=_disposition_candidate_sha256(card, task_id, request_id),
             accept_receipt_sha256=str(
                 accepted_outcome_receipt.get("receipt_id") or ""
             ).removeprefix("sha256:"),
@@ -3747,7 +3759,7 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         self,
         task_id,
         request_id,
-        candidate_sha256=_target_candidate_sha256(card),
+        candidate_sha256=_disposition_candidate_sha256(card, task_id, request_id),
         receipt_sha256_by_reviewer=_sealed_receipt_sha256(preview_reviewers),
     )
     # NF-2026-01106: an optional manager_correction is decided by the same
@@ -4114,7 +4126,7 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_union_validations_once",
     "_sealed_receipt_sha256",
     "_stale_inputs_touching_candidate",
-    "_target_candidate_sha256",
+    "_disposition_candidate_sha256",
     "bound_finding_dispositions",
     "contextlib",
     "create_supplemental_inspection_rounds",
@@ -5347,7 +5359,9 @@ def accept_review(
                 self,
                 task_id,
                 request_id,
-                candidate_sha256=_target_candidate_sha256(card),
+                candidate_sha256=_disposition_candidate_sha256(
+                    card, task_id, request_id
+                ),
                 receipt_sha256_by_reviewer=_sealed_receipt_sha256(reviewers),
             )
             # NF-2026-01436: the manager correction is decided HERE -- before
@@ -5982,7 +5996,9 @@ def accept_review(
                 self,
                 task_id,
                 request_id,
-                candidate_sha256=_target_candidate_sha256(card),
+                candidate_sha256=_disposition_candidate_sha256(
+                    card, task_id, request_id
+                ),
                 receipt_sha256_by_reviewer=verified_receipt_sha256,
             )
             # NF-2026-01935: a ``manager:`` evidence id lifts no reviewer
@@ -6903,12 +6919,9 @@ def dispose_review_finding(
     # Terminal evidence that resolves for another request belongs to that
     # request: nothing may be recorded against it (NF-2026-01180).
     request_mismatch = bool(target_request_id) and target_request_id != str(request_id)
-    bound_candidate = (
-        target_candidate
-        if target_task_id == str(task_id)
-        and target_request_id == str(request_id)
-        and target_candidate
-        else ""
+    # NF-2026-02490: the same reader the accept fold binds against.
+    bound_candidate = review_orchestrator.disposition_candidate_sha256(
+        card, task_id, request_id
     )
     # RM-2026-00083: a report carrying an executable reproduction spec gets
     # the coordinator's reproduction callback; any other report takes the
