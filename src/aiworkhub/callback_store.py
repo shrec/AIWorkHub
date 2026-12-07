@@ -1304,6 +1304,56 @@ def recover_incompatible_long_inflight_batches(
     return recovered
 
 
+# NF-2026-02503: the ack reason of a reviewer callback whose target candidate is dead.
+STALE_REVIEWER_REASON = "stale_reviewer"
+
+
+def _stale_reviewer_member(conn: sqlite3.Connection, member: sqlite3.Row) -> bool:
+    """Is ``member`` a quality-reviewer callback whose target is provably dead?
+
+    A reviewer card is bound to ``(target_task_id, target_request_id)``
+    (``quality_review.reviewer_card_binding``, the single owner).  The callback
+    is stale when the target card is no longer in review, or when it names a
+    current review request other than the bound one
+    (``quality_review.assess_reviewer_target_identity``).  Anything unreadable,
+    unbound or unknown is NOT stale: such a callback is still delivered."""
+    from .quality_review import assess_reviewer_target_identity, reviewer_card_binding  # lazy
+
+    def _card_of(row: Any) -> dict[str, Any]:
+        try:
+            card = json.loads(row["card_json"] or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return card if isinstance(card, dict) else {}
+
+    try:
+        own = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (member["task_id"],)
+        ).fetchone()
+        if own is None:
+            return False
+        binding = reviewer_card_binding(_card_of(own))
+        target_task_id = str(binding.get("target_task_id") or "").strip()
+        if not target_task_id or target_task_id == member["task_id"]:
+            return False
+        target = conn.execute(
+            "SELECT card_json, status, worker_status, archived_at FROM tasks WHERE task_id=?",
+            (target_task_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    if target is None:
+        return False
+    target_card = _card_of(target)
+    if task_store.canonical_status({**target_card, **dict(target)}) != "review":
+        return True
+    return bool(
+        assess_reviewer_target_identity(
+            target_card=target_card, target_request_id=str(binding.get("target_request_id") or ""),
+        )
+    )
+
+
 def _outbox_member_deliverable(conn: sqlite3.Connection, member: sqlite3.Row) -> bool:
     """The one delivery-eligibility predicate for an outbox member
     (NF-2026-02261): is its task STILL in the terminal state/episode the row
@@ -1311,10 +1361,13 @@ def _outbox_member_deliverable(conn: sqlite3.Connection, member: sqlite3.Row) ->
     (``_supersede_stale_batch_members``) and ``peek_claimable_callback``
     reports only members that pass it, so the watcher's pending scan and the
     claim can never disagree about a stale member -- e.g. a cancelled request
-    whose card was retried and relaunched."""
+    whose card was retried and relaunched.
+
+    NF-2026-02503: a reviewer callback bound to a superseded worker request (or
+    to a card no longer in review) fails it too (``stale_reviewer``)."""
     return _task_still_in_matching_terminal_state(
         conn, member["task_id"], member["transition"], member["episode_id"],
-    )
+    ) and not _stale_reviewer_member(conn, member)
 
 
 def _supersede_stale_batch_members(conn: sqlite3.Connection, batch_id: str) -> int:
@@ -1330,15 +1383,25 @@ def _supersede_stale_batch_members(conn: sqlite3.Connection, batch_id: str) -> i
         if _outbox_member_deliverable(conn, member):
             remaining += 1
             continue
+        # Own card still matches => only the reviewer binding failed the predicate.
+        own_state_matches = _task_still_in_matching_terminal_state(
+            conn, member["task_id"], member["transition"], member["episode_id"],
+        )
         conn.execute(
             """
             UPDATE callback_outbox
             SET state='superseded',
-                last_error='task_no_longer_in_matching_terminal_state_or_episode',
+                last_error=?,
                 updated_at=?
             WHERE outbox_id=?
             """,
-            (utc_now(), member["outbox_id"]),
+            (
+                STALE_REVIEWER_REASON
+                if own_state_matches
+                else "task_no_longer_in_matching_terminal_state_or_episode",
+                utc_now(),
+                member["outbox_id"],
+            ),
         )
         append_event(
             conn, member["task_id"], "callback_superseded", "",
@@ -1358,6 +1421,11 @@ def stale_outbox_member_reason(conn: sqlite3.Connection, member: Any) -> str:
     """
     if _outbox_member_deliverable(conn, member):
         return ""
+    if _task_still_in_matching_terminal_state(
+        conn, member["task_id"], member["transition"], member["episode_id"],
+    ):
+        # The member's own card still matches: only the reviewer binding failed.
+        return STALE_REVIEWER_REASON
     row = conn.execute(
         "SELECT card_json, status, worker_status, archived_at FROM tasks WHERE task_id=?",
         (member["task_id"],),
@@ -3106,6 +3174,13 @@ def _seed_review_decision(
     liveness lookup so a read-only watcher connection works (NF-2026-01903).
     None means the seed skips this row."""
     task_id = str(row["task_id"] or "")
+    # NF-2026-02503: a reviewer whose target is provably dead is never seeded
+    # or recovered -- otherwise the claim's stale_reviewer supersede (state
+    # superseded, recovery_count 0) is resurrected by the next seed and the
+    # watch's seed peek wakes the manager for the dead candidate. Same single
+    # predicate the outbox peek and claim use; it only SELECTs (readonly-safe).
+    if _stale_reviewer_member(conn, row):
+        return None
     try:
         card = json.loads(row["card_json"] or "{}")
     except (TypeError, json.JSONDecodeError):
