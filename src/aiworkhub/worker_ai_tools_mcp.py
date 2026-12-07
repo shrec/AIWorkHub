@@ -92,6 +92,7 @@ import hashlib
 import hmac
 import json
 import errno
+import math
 import os
 import re
 import secrets
@@ -7986,8 +7987,125 @@ def session_current_state(ctx: WorkerToolContext, *, limit: int = 12) -> dict[st
     }
 
 
-def ai_memory_search(ctx: WorkerToolContext, *, query: str, limit: int = 8) -> dict[str, Any]:
-    """Bounded AI Memory search.
+_MEMORY_TERM_RE = re.compile(r"[^\W_]+", re.UNICODE)
+# Function words that carry no retrieval signal: one of them in a long record
+# must never be enough to surface that record for a multi-word query.
+_MEMORY_SEARCH_STOPWORDS = frozenset(
+    "a about all also am an and any are as at be been but by can could did do "
+    "does for from had has have how i if in into is it its just may me more my "
+    "no not of on or our out should so some than that the their them then "
+    "there these they this to up us was we were what when where which who why "
+    "will with would you your".split()
+)
+_MEMORY_SEARCH_MAX_TERMS = 32
+_MEMORY_SEARCH_CANDIDATES = 100
+_MEMORY_SEARCH_SUMMARY_CHARS = 400
+# bm25() column weights for memories_fts(key, value, tags, scope): key and
+# value score, tags and scope do not.
+_MEMORY_SEARCH_BM25_WEIGHTS = "2.0, 1.0, 0.0, 0.0"
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+
+
+def _memory_search_terms(raw: str) -> list[str]:
+    """Distinct casefolded non-stopword terms of a query, in query order, capped."""
+    terms: list[str] = []
+    seen: set[str] = set()
+    for token in _MEMORY_TERM_RE.findall(raw.casefold()):
+        if token in _MEMORY_SEARCH_STOPWORDS or token in seen:
+            continue
+        seen.add(token)
+        terms.append(token)
+        if len(terms) >= _MEMORY_SEARCH_MAX_TERMS:
+            break
+    return terms
+
+
+def _memory_search_floor(term_count: int) -> int:
+    """Distinct query terms a hit must match: ``min(3, ceil(q / 3))``."""
+    return min(3, -(-term_count // 3))
+
+
+def _memory_search_summary(value: str) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= _MEMORY_SEARCH_SUMMARY_CHARS:
+        return text
+    return text[: _MEMORY_SEARCH_SUMMARY_CHARS - 3] + "..."
+
+
+def _memory_search_doc_tokens(row: sqlite3.Row) -> list[str]:
+    return _MEMORY_TERM_RE.findall(
+        (str(row["key"] or "") + " " + str(row["value"] or "")).casefold()
+    )
+
+
+def _python_bm25_scores(
+    rows: Sequence[sqlite3.Row], terms: Sequence[str],
+) -> list[float]:
+    """BM25 over the candidate rows only (key+value), for a store without FTS5 bm25().
+
+    Statistics come from the candidate set, so scores are comparable only
+    within one result list, which is all ranking needs.
+    """
+    docs = [_memory_search_doc_tokens(row) for row in rows]
+    count = len(docs)
+    if count == 0:
+        return []
+    avg_len = (sum(len(doc) for doc in docs) / count) or 1.0
+    doc_freq = {term: sum(1 for doc in docs if term in doc) for term in terms}
+    scores: list[float] = []
+    for doc in docs:
+        score = 0.0
+        for term in terms:
+            tf = doc.count(term)
+            if not tf:
+                continue
+            idf = math.log(1.0 + (count - doc_freq[term] + 0.5) / (doc_freq[term] + 0.5))
+            norm = tf + _BM25_K1 * (1.0 - _BM25_B + _BM25_B * len(doc) / avg_len)
+            score += idf * tf * (_BM25_K1 + 1.0) / norm
+        scores.append(score)
+    return scores
+
+
+def _ranked_memory_hits(
+    rows: Sequence[sqlite3.Row], scores: Sequence[float], terms: Sequence[str],
+    *, limit: int, full: bool,
+) -> list[dict[str, Any]]:
+    """Apply the relevance floor, order by score, shape summary (or full) hits."""
+    floor = _memory_search_floor(len(terms))
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for row, score in zip(rows, scores):
+        present = set(_memory_search_doc_tokens(row))
+        matched = [term for term in terms if term in present]
+        if len(matched) < floor:
+            continue
+        raw_value = str(row["value"] or "")
+        hit: dict[str, Any] = {
+            "key": row["key"], "score": round(score, 4), "matched_terms": matched,
+            "updated_at": row["updated_at"],
+            "summary": _memory_search_summary(raw_value),
+        }
+        if full:
+            hit.update(
+                value=raw_value, value_truncated=False,
+                tags=row["tags"], scope=row["scope"],
+            )
+        else:
+            # Every row keeps a ``value`` key for existing consumers, but it is
+            # bounded: the full text needs ``full=True`` or ``ai_memory_get``.
+            hit.update(
+                value=raw_value[:_MEMORY_SEARCH_SUMMARY_CHARS],
+                value_truncated=len(raw_value) > _MEMORY_SEARCH_SUMMARY_CHARS,
+            )
+        scored.append((score, str(row["key"]), hit))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    return [hit for _score, _key, hit in scored[:limit]]
+
+
+def ai_memory_search(
+    ctx: WorkerToolContext, *, query: str, limit: int = 8, full: bool = False,
+) -> dict[str, Any]:
+    """Bounded AI Memory search: BM25 over key+value with a relevance floor.
 
     Self-contained (B878): reads the canonical memory database's
     ``memories`` / ``memories_fts`` tables directly, in-process, read-only.
@@ -7995,6 +8113,15 @@ def ai_memory_search(ctx: WorkerToolContext, *, query: str, limit: int = 8) -> d
     own ``__file__`` with no path-override flag -- a canonical-only
     repository (no adjacent ``AITools/ai_memory/ai_memory.db``) could never
     satisfy that hardcoded path, so this tool no longer shells out to it.
+
+    Candidates are the FTS5 OR-match of the non-stopword query terms, ranked by
+    ``bm25()``.  A hit must match at least ``min(3, ceil(q/3))`` distinct terms
+    in key+value, so one common word in a long record cannot surface it.  Each
+    hit carries ``key``, ``score``, ``matched_terms``, ``updated_at`` and a
+    summary; the full value only with ``full=True`` (or via ``ai_memory_get``).
+    Zero hits is a valid answer.  A missing ``memories_fts`` is refused, as
+    before; only a failing ``bm25()`` call falls back to Python BM25 over the
+    candidate rows.
     """
 
     tool = "ai_memory"
@@ -8009,6 +8136,7 @@ def ai_memory_search(ctx: WorkerToolContext, *, query: str, limit: int = 8) -> d
         limit = max(MIN_LIMIT, min(int(limit), 10))
     except (TypeError, ValueError):
         return _violation(ctx, tool, "invalid_limit")
+    full = bool(full)
     try:
         binding = _resolve_authority_db(ctx, component="memory", db_id="memory")
     except WorkerToolError as exc:
@@ -8021,35 +8149,50 @@ def ai_memory_search(ctx: WorkerToolContext, *, query: str, limit: int = 8) -> d
     # built, and a degraded read must still be NAMED in that reply.
     degraded = _readonly_degraded_fields(con)
     stats: dict[str, Any] = {"store_rows": 0, "last_write_at": None}
+    terms = _memory_search_terms(bounded)
+    hits: list[dict[str, Any]] = []
+    ranking = "fts5_bm25"
     try:
-        rows: list[sqlite3.Row] = []
         if not _table_exists(con, "memories"):
             return _violation(ctx, tool, "fts_unavailable:memories_table_absent")
         if not _table_exists(con, "memories_fts"):
             return _violation(ctx, tool, "fts_unavailable:memories_fts_absent")
-        match_expr = _fts_match_expr(bounded)
-        if match_expr is not None:
-            # OR candidates, over-fetched so coverage ranking has rows to order.
-            fetch_limit = min(64, limit * 4)
-            if _table_exists(con, "context_entity_state"):
-                rows = con.execute(
-                    "SELECT m.key AS key, m.value AS value, m.tags AS tags, m.scope AS scope "
-                    "FROM memories m JOIN memories_fts f ON m.id = f.rowid "
-                    "LEFT JOIN context_entity_state s ON s.entity_type='memory' AND s.entity_id=m.id "
-                    "WHERE memories_fts MATCH ? AND COALESCE(s.status,'active')='active' "
-                    "ORDER BY rank LIMIT ?",
-                    (match_expr, fetch_limit),
+        if terms:
+            # Legacy stores may predate the nullable updated_at column.
+            has_updated = any(
+                column[1] == "updated_at"
+                for column in con.execute("PRAGMA table_info(memories)").fetchall()
+            )
+            state_join = (
+                "LEFT JOIN context_entity_state s ON s.entity_type='memory' AND s.entity_id=m.id "
+                if _table_exists(con, "context_entity_state") else ""
+            )
+            state_filter = "AND COALESCE(s.status,'active')='active' " if state_join else ""
+            match_expr = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+
+            def fetch(score_sql: str, order_sql: str) -> list[sqlite3.Row]:
+                return con.execute(
+                    "SELECT m.key AS key, m.value AS value, m.tags AS tags, m.scope AS scope, "
+                    + ("m.updated_at" if has_updated else "NULL") + " AS updated_at, "
+                    + score_sql + " AS bm "
+                    "FROM memories m JOIN memories_fts f ON m.id = f.rowid " + state_join +
+                    "WHERE memories_fts MATCH ? " + state_filter + order_sql + " LIMIT ?",
+                    (match_expr, _MEMORY_SEARCH_CANDIDATES),
                 ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT m.key AS key, m.value AS value, m.tags AS tags, m.scope AS scope "
-                    "FROM memories m JOIN memories_fts f ON m.id = f.rowid "
-                    "WHERE memories_fts MATCH ? ORDER BY rank LIMIT ?",
-                    (match_expr, fetch_limit),
-                ).fetchall()
-            rows = _rank_fts_rows(
-                rows, _fts_query_tokens(bounded), fields=("key", "value", "tags"),
-            )[:limit]
+
+            try:
+                rows = fetch(
+                    f"bm25(memories_fts, {_MEMORY_SEARCH_BM25_WEIGHTS})", "ORDER BY bm",
+                )
+                scores = [-float(row["bm"]) for row in rows]
+            except sqlite3.OperationalError:
+                # bm25() itself is unusable: rank the candidate rows in Python.
+                # Deterministic candidate window (newest first); the reply names
+                # the fallback so a degraded ranking is never silent.
+                rows = fetch("0.0", "ORDER BY m.id DESC")
+                scores = _python_bm25_scores(rows, terms)
+                ranking = "python_bm25_fallback"
+            hits = _ranked_memory_hits(rows, scores, terms, limit=limit, full=full)
         stats = _context_store_stats(con, table="memories", component="memory")
     except sqlite3.Error as exc:
         return _violation(ctx, tool, f"tool_query_failed:{tool}:{exc}"[:160])
@@ -8057,12 +8200,13 @@ def ai_memory_search(ctx: WorkerToolContext, *, query: str, limit: int = 8) -> d
         con.close()
 
     payload = {
-        "results": [dict(row) for row in rows], "count": len(rows),
-        "match_semantics": "any_token_ranked_by_coverage",
+        "results": hits, "count": len(hits),
+        "match_semantics": "bm25_min_distinct_terms", "ranking": ranking,
+        "terms": terms, "min_terms": _memory_search_floor(len(terms)),
         **stats,
     }
     text, truncated, kept_rows = fit_result_rows(payload, 8 * 1024)
-    hit_count = len(rows) if kept_rows is None else kept_rows
+    hit_count = len(hits) if kept_rows is None else kept_rows
     bytes_returned = len(text.encode("utf-8"))
     _append_audit(
         ctx, tool=tool, ok=True, cache_hit=False, hit_count=hit_count, bytes_returned=bytes_returned,
@@ -11880,9 +12024,9 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         return session_current_state(ctx, limit=limit)
 
     @mcp.tool(name="aiworkhub_worker_ai_memory_search")
-    def _ai_memory_search(query: str, limit: int = 8) -> dict[str, Any]:
-        """Bounded AI Memory search."""
-        return ai_memory_search(ctx, query=query, limit=limit)
+    def _ai_memory_search(query: str, limit: int = 8, full: bool = False) -> dict[str, Any]:
+        """Bounded AI Memory search; hits are summaries unless full=true."""
+        return ai_memory_search(ctx, query=query, limit=limit, full=full)
 
     @mcp.tool(name="aiworkhub_worker_ai_memory_get")
     def _ai_memory_get(key: str) -> dict[str, Any]:

@@ -2629,16 +2629,61 @@ def aiworkhub_manager_worker_steer(request_id: str, message: str) -> dict[str, A
     )
 
 
+_MANAGER_MEMORY_SEARCH_MAX_BYTES = 8 * 1024
+
+
+def _manager_ai_memory_search(query: str, limit: int, full: bool) -> dict[str, Any]:
+    """Summary search through ``manager_ai_tools``; ``full`` fills each hit via exact get.
+
+    The search keeps its FTS repair and journal sync in ``manager_ai_tools``;
+    ``full`` only replaces each hit's summary-only shape with the exact
+    memory ``ai_memory_get`` returns, then re-bounds the reply to the same cap.
+    """
+
+    result = manager_ai_tools.ai_memory_search(query=query, limit=limit)
+    if not full or result.get("ok") is not True:
+        return result
+    try:
+        payload = json.loads(result["content"])
+        hits = payload["results"]
+    except (KeyError, TypeError, ValueError):
+        return result
+    if not isinstance(hits, list):
+        return result
+    for hit in hits:
+        got = manager_ai_tools.ai_memory_get(key=str(hit.get("key", "")))
+        try:
+            memory = json.loads(got["content"])["memory"] if got.get("ok") is True else None
+        except (KeyError, TypeError, ValueError):
+            memory = None
+        if isinstance(memory, dict):
+            hit.update(
+                value=memory.get("value"), value_truncated=False,
+                tags=memory.get("tags"), scope=memory.get("scope"),
+            )
+        else:
+            hit["full_value_error"] = "ai_memory_get_unavailable"
+    text, truncated, kept = worker_ai_tools_mcp.fit_result_rows(
+        payload, _MANAGER_MEMORY_SEARCH_MAX_BYTES,
+    )
+    return {
+        **result, "content": text, "truncated": bool(result.get("truncated")) or truncated,
+        "hit_count": len(hits) if kept is None else kept,
+        "bytes": len(text.encode("utf-8")),
+    }
+
+
 @mcp.tool()
-def aiworkhub_manager_ai_memory_search(query: str, limit: int = 8) -> dict[str, Any]:
+def aiworkhub_manager_ai_memory_search(query: str, limit: int = 8, full: bool = False) -> dict[str, Any]:
     """MANAGER READ: bounded canonical AI Memory search.
 
     Args:
-        query: Words to search active AI Memories for, non-blank, at most 512 bytes; any word may match and results are ranked by how many do.
+        query: Words to search active AI Memories for, non-blank, at most 512 bytes. Results are BM25-ranked over key+value after dropping stopwords; a hit must match at least min(3, ceil(q/3)) distinct query terms, so zero hits is a valid answer.
         limit: Maximum memories to return; default 8, clamped to 1-10.
+        full: Default false: each hit is key, score, matched_terms, updated_at and a summary of at most 400 characters. True also returns the full value, tags and scope; aiworkhub_manager_ai_memory_get returns the full value for one key.
     """
 
-    return manager_ai_tools.ai_memory_search(query=query, limit=limit)
+    return _manager_ai_memory_search(query, limit, bool(full))
 
 
 @mcp.tool()

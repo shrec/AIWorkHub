@@ -2309,7 +2309,9 @@ def test_context_stores_report_their_size_and_any_token_match_semantics(
     assert memory["hit_count"] > 0
     assert memory["store_rows"] > 0
     payload = json.loads(memory["content"])
-    assert payload["match_semantics"] == "any_token_ranked_by_coverage"
+    # NF-2026-02511: AI Memory search now ranks with BM25 and applies a
+    # min-distinct-terms relevance floor; KB search keeps coverage ranking.
+    assert payload["match_semantics"] == "bm25_min_distinct_terms"
     assert payload["store_rows"] == memory["store_rows"]
 
     kb = w.kb_search(ctx, query="bounded Source Graph context for worker tools")
