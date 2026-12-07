@@ -3334,8 +3334,15 @@ _RESET_IN_RE = re.compile(
 _RESET_AT_RE = re.compile(
     r"resets?(?:\s+at)?\s+(\d{4}-\d{2}-\d{2}T[0-9:.+Z-]+)", re.IGNORECASE
 )
+# A parsed reset is believed only inside (now, now + MAX_RESET_HORIZON]: the
+# longest window a provider reports is a weekly limit.
+MAX_RESET_HORIZON = timedelta(days=8)
 _RESET_WALL_CLOCK_RE = re.compile(
-    r"resets\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(([A-Za-z0-9_+/-]{1,64})\)",
+    r"resets\s+"
+    r"(?:(?:(?P<month>[A-Za-z]{3,9})\.?\s+(?P<day>\d{1,2})|(?P<iso>\d{4}-\d{2}-\d{2}))"
+    r"[,\s]+(?:at\s+)?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<meridiem>am|pm)?"
+    r"(?:\s*\((?P<zone>[A-Za-z0-9_+:/-]{1,64})\))?",
     re.IGNORECASE,
 )
 
@@ -3366,38 +3373,192 @@ def _host_local_reset_at(current: datetime, hour24: int, minute: int) -> str:
     return datetime.fromtimestamp(stamp, timezone.utc).isoformat()
 
 
-def _wall_clock_reset_at(text: str, now: datetime | None) -> str | None:
-    """Resolve ``resets 2:40am (Asia/Tbilisi)`` to its next UTC instant, else ``None``.
+_MONTHS: tuple[str, ...] = (
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+)
+_UTC_ZONE_NAMES: frozenset[str] = frozenset(
+    {"UTC", "GMT", "UT", "Z", "ETC/UTC", "ETC/GMT", "ETC/UCT", "UCT", "ZULU"}
+)
+_FIXED_OFFSET_RE = re.compile(r"^(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?$")
+# Anything shaped like a fixed offset (``UTC+15``, ``UTC-13``, ``+14:60``) is
+# resolved by ``_fixed_zone`` or by nothing: never by a tz-database or host lookup.
+_OFFSET_SHAPED_RE = re.compile(r"^(?:UTC|GMT|UT)?\s*[+-]\s*\d")
+# The civil range of UTC offsets: UTC-12:00 (see NAIVE_RESET_ASSUMED_UTC_OFFSET)
+# through UTC+14:00.
+_MIN_FIXED_OFFSET = timedelta(hours=-12)
+_MAX_FIXED_OFFSET = timedelta(hours=14)
 
-    The next occurrence of that local time, never before ``now``.  An unknown
-    zone or an hour/minute outside the 12-hour clock names no instant, so the
-    window stays unreported rather than guessed.  Only a host with no tz
-    database at all (Windows without tzdata) cannot check the name, and reads
-    the time in its own zone instead.
+
+def _fixed_zone(name: str) -> timezone | None:
+    """Resolve ``UTC``/``GMT``/``Z`` and ``UTC+4``/``+04:00`` with no tz database.
+
+    An offset outside ``[UTC-12:00, UTC+14:00]`` or with minutes over 59 is ``None``.
     """
 
-    match = _RESET_WALL_CLOCK_RE.search(text)
+    upper = name.strip().upper()
+    if upper in _UTC_ZONE_NAMES:
+        return timezone.utc
+    match = _FIXED_OFFSET_RE.match(upper)
     if match is None:
         return None
-    hour, minute = int(match.group(1)), int(match.group(2) or 0)
-    if not 1 <= hour <= 12 or minute > 59:
+    hours, minutes = int(match.group(2)), int(match.group(3) or 0)
+    if minutes > 59:
         return None
+    magnitude = timedelta(hours=hours, minutes=minutes)
+    offset = -magnitude if match.group(1) == "-" else magnitude
+    if not _MIN_FIXED_OFFSET <= offset <= _MAX_FIXED_OFFSET:
+        return None
+    return timezone(offset)
+
+
+def _month_number(name: str) -> int | None:
+    lowered = name.lower().rstrip(".")
+    if lowered == "sept":
+        return 9
+    for number, month in enumerate(_MONTHS, start=1):
+        if lowered == month or (len(lowered) == 3 and month.startswith(lowered)):
+            return number
+    return None
+
+
+def _reset_clock(now: datetime | None) -> datetime:
+    """``now`` (default: the current time) as an aware UTC instant; naive is read as UTC."""
+
     current = now if now is not None else datetime.now(timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
-    current = current.astimezone(timezone.utc)
-    hour24 = hour % 12 + (12 if match.group(3).lower() == "pm" else 0)
+    return current.astimezone(timezone.utc)
+
+
+def _bounded_reset(candidate: datetime, current: datetime) -> str | None:
+    """UTC ISO of ``candidate`` when it lies in ``(current, current + MAX_RESET_HORIZON]``.
+
+    An instant at or before ``current`` is no future reset, and one past the
+    horizon is longer than any window a provider reports; both name no window.
+    """
+
     try:
-        zone = ZoneInfo(match.group(4))
-    except ZoneInfoNotFoundError:
-        if zoneinfo.available_timezones():
-            return None
-        # The Claude CLI is launched on this host and prints the reset in this host's zone.
-        return _host_local_reset_at(current, hour24, minute)
-    except (ValueError, OSError):
+        instant = candidate.astimezone(timezone.utc)
+    except OverflowError:  # a year-1 / year-9999 stamp shifted out of datetime's range
         return None
+    if not current < instant <= current + MAX_RESET_HORIZON:
+        return None
+    return instant.isoformat()
+
+
+def _bounded_iso_reset(stamp: str, current: datetime) -> str | None:
+    """Bound an ISO ``reset_at`` stamp like ``_bounded_reset``; unparseable is ``None``.
+
+    A zone-less stamp is read at ``NAIVE_RESET_ASSUMED_UTC_OFFSET``, the same
+    assumption every other zone-less reset uses.
+    """
+
+    text = stamp.strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        candidate = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if candidate.tzinfo is None:
+        candidate = candidate.replace(tzinfo=timezone(NAIVE_RESET_ASSUMED_UTC_OFFSET))
+    return _bounded_reset(candidate, current)
+
+
+def _wall_clock_reset_at(text: str, now: datetime | None) -> str | None:
+    """Resolve ``resets 2:40am (Asia/Tbilisi)`` to its next UTC instant, else ``None``.
+
+    The next occurrence of that local time, after ``now`` and never more than
+    ``MAX_RESET_HORIZON`` after it.  ``resets Dec 7, 4:30pm (UTC)`` and
+    ``resets 2026-12-07, 16:30 (+04:00)`` name a date; a date with no zone is read
+    at ``NAIVE_RESET_ASSUMED_UTC_OFFSET``.  ``UTC``/``GMT``/``Z`` and fixed offsets
+    resolve with ``datetime.timezone`` alone.  An unknown zone, an offset outside
+    the civil range, an hour/minute outside its clock, or a time with neither a
+    date nor a zone names no instant, so the window stays unreported rather than
+    guessed.  Only a host with no tz database at all (Windows without tzdata)
+    cannot check a NAMED zone, and reads a date-less time in its own zone instead.
+    Every ``resets`` phrase is tried in order and the first that names a valid,
+    bounded instant wins, so an earlier ``resets 12 items`` cannot hide a later
+    ``resets 4pm (UTC)``.
+    """
+
+    current = _reset_clock(now)
+    for match in _RESET_WALL_CLOCK_RE.finditer(text):
+        reset_at = _wall_clock_match_reset_at(match, current)
+        if reset_at is not None:
+            return reset_at
+    return None
+
+
+def _wall_clock_match_reset_at(match: re.Match[str], current: datetime) -> str | None:
+    """The bounded UTC instant one ``_RESET_WALL_CLOCK_RE`` match names, else ``None``."""
+
+    hour, minute = int(match.group("hour")), int(match.group("minute") or 0)
+    meridiem = (match.group("meridiem") or "").lower()
+    dated = bool(match.group("month") or match.group("iso"))
+    zone_name = match.group("zone")
+    if meridiem:
+        if not 1 <= hour <= 12 or minute > 59:
+            return None
+        hour24 = hour % 12 + (12 if meridiem == "pm" else 0)
+    else:
+        # A 24-hour ``16:30`` is believed only beside a date; a bare one is ambiguous.
+        if not dated or match.group("minute") is None or hour > 23 or minute > 59:
+            return None
+        hour24 = hour
+    if not dated and not zone_name:
+        return None
+    host_local = False
+    zone: Any
+    if not zone_name:
+        zone = timezone(NAIVE_RESET_ASSUMED_UTC_OFFSET)
+    else:
+        zone = _fixed_zone(zone_name)
+        if zone is None and _OFFSET_SHAPED_RE.match(zone_name.strip().upper()):
+            # An offset outside the civil range names no instant, tz database or not;
+            # it must never fall back to the host's own clock.
+            return None
+        if zone is None:
+            try:
+                zone = ZoneInfo(zone_name)
+            except ZoneInfoNotFoundError:
+                if zoneinfo.available_timezones() or dated:
+                    return None
+                # The Claude CLI is launched on this host and prints the reset in this host's zone.
+                host_local = True
+            except (ValueError, OSError):
+                return None
+    if host_local:
+        return _bounded_reset(
+            datetime.fromisoformat(_host_local_reset_at(current, hour24, minute)), current
+        )
+    local_now = current.astimezone(zone)
+    if dated:
+        if match.group("iso"):
+            # The regex guarantees ``YYYY-MM-DD`` digits; a month/day out of range
+            # fails at the datetime constructor below and stays unreported.
+            year_text, month_text, day_text = match.group("iso").split("-")
+            fields = (int(year_text), int(month_text), int(day_text))
+            years = (0,)
+        else:
+            month = _month_number(match.group("month"))
+            if month is None:
+                return None
+            fields = (local_now.year, month, int(match.group("day")))
+            years = (0, 1)
+        for bump in years:
+            try:
+                candidate = datetime(
+                    fields[0] + bump, fields[1], fields[2], hour24, minute, tzinfo=zone, fold=0
+                )
+            except ValueError:
+                return None
+            if candidate.astimezone(timezone.utc) >= current:
+                break
+        return _bounded_reset(candidate, current)
     # fold=0 pins an ambiguous (DST fall-back) local time to its first occurrence.
-    candidate = current.astimezone(zone).replace(
+    candidate = local_now.replace(
         hour=hour24, minute=minute, second=0, microsecond=0, fold=0
     )
     if candidate.astimezone(timezone.utc) < current:
@@ -3407,7 +3568,7 @@ def _wall_clock_reset_at(text: str, now: datetime | None) -> str | None:
             candidate = repeated
         else:
             candidate += timedelta(days=1)
-    return candidate.astimezone(timezone.utc).isoformat()
+    return _bounded_reset(candidate, current)
 
 
 # A provider that prints ``reset at 2026-10-17 06:35:11`` names a wall-clock
@@ -3518,6 +3679,7 @@ def classify_provider_outcome(
     stderr: str = "",
     machine_code: str = "",
     now: datetime | None = None,
+    reset_text: str = "",
 ) -> dict[str, Any]:
     """Classify a worker exit as provider refusal, worker crash, or clean exit.
 
@@ -3590,6 +3752,20 @@ def classify_provider_outcome(
         and status_code not in _NEVER_RECOVERABLE_STATUSES
     )
     retry_after, reset_at = _reset_window(text, now) if recoverable else (None, None)
+    if recoverable and retry_after is None and reset_at is None and reset_text:
+        # NF-2026-02498: ``reset_text`` is the provider's terminal ``result`` prose.
+        # The refusal and its kind were decided above from the structured status /
+        # machine code alone; the prose is read ONLY for the window it reports, and
+        # every window it names is bounded to (now, now + MAX_RESET_HORIZON].
+        retry_after, reset_at = _reset_window(str(reset_text), now)
+        horizon_seconds = MAX_RESET_HORIZON.total_seconds()
+        if retry_after is not None and not 0 < retry_after <= horizon_seconds:
+            retry_after = None
+        if reset_at is not None:
+            reset_at = _bounded_iso_reset(reset_at, _reset_clock(now))
+            if reset_at is None:
+                # An instant outside the window reports no window at all.
+                retry_after = None
     reset_reported = recoverable and (retry_after is not None or reset_at is not None)
     if kind == REFUSAL_CAUSE_NOT_DISTINGUISHED:
         # A bare 401/403: name the status and say explicitly that the response

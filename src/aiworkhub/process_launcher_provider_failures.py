@@ -212,7 +212,9 @@ def _provider_balance_refusal_from_event(
     }
 
 
-def _provider_auth_failure_from_output(path: Path) -> dict[str, Any] | None:
+def _provider_auth_failure_from_output(
+    path: Path, now: datetime | None = None
+) -> dict[str, Any] | None:
     """Return a bounded, body-classified provider-refusal record, no secret text.
 
     Only provider-owned JSONL fields are authoritative. Model prose and raw
@@ -330,8 +332,15 @@ def _provider_auth_failure_from_output(path: Path) -> dict[str, Any] | None:
         # Hand the provider's OWN status and machine error code to the classifier
         # -- never the ``result``/message prose, which an agent could author.
         provider_body = f"http_status={status} {error_code}".strip()
+        # NF-2026-02498: the structured terminal result has ALREADY established the
+        # refusal above.  Only then is its ``result`` prose handed over, and only as
+        # ``reset_text``: the classifier reads it for the reset window and for
+        # nothing else, so prose alone can never make or name a refusal.
+        reset_text = ""
+        if structured_result_error and isinstance(event.get("result"), str):
+            reset_text = event["result"][:1000]
         outcome = runtime_adapters.classify_provider_outcome(
-            exit_code=1, message=provider_body
+            exit_code=1, message=provider_body, now=now, reset_text=reset_text
         )
         if outcome.get("outcome") != runtime_adapters.OUTCOME_PROVIDER_REFUSED:
             # The launch-time detector ESTABLISHED a provider refusal above -- a
@@ -374,7 +383,7 @@ def _provider_auth_failure_from_output(path: Path) -> dict[str, Any] | None:
                     or ""
                 )
             return undistinguished
-        return {
+        record: dict[str, Any] = {
             "schema_id": "aiworkhub.provider_launch_failure.v1",
             "reason": str(outcome.get("reason") or "provider_refused"),
             "refusal_kind": str(outcome.get("refusal_kind") or ""),
@@ -388,6 +397,12 @@ def _provider_auth_failure_from_output(path: Path) -> dict[str, Any] | None:
                 or ""
             ),
         }
+        # The reset window the provider reported (NF-2026-02498), only when named.
+        if outcome.get("reset_at") is not None:
+            record["reset_at"] = outcome["reset_at"]
+        if outcome.get("retry_after_seconds") is not None:
+            record["retry_after_seconds"] = outcome["retry_after_seconds"]
+        return record
     return None
 
 
