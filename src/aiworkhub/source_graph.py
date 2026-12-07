@@ -7312,6 +7312,104 @@ def _ranged_file_preview(
     return ranged_text_preview(data.decode("utf-8", errors="replace"), line_range)
 
 
+# NF-2026-02509: ``mode="lines"`` is the lean read of the same ranged window.
+LINES_MODE_DEFAULT_WINDOW = 400
+_LINES_MODE_HEAD_QUERIES = frozenset({"", "head", "all"})
+
+
+def parse_lines_mode_query(query: str) -> tuple[tuple[int, int], bool] | None:
+    """Resolve a ``lines`` query to ``((start, end), defaulted)``, or ``None``.
+
+    ``START-END`` is the exact window.  No range (blank, ``head``, ``all``) is
+    the first ``LINES_MODE_DEFAULT_WINDOW`` lines; a bare ``N`` starts that
+    default window at line N.  Anything else is invalid, never a silent head read.
+    """
+
+    text = query.strip() if isinstance(query, str) else ""
+    if text.casefold() in _LINES_MODE_HEAD_QUERIES:
+        return (1, LINES_MODE_DEFAULT_WINDOW), True
+    window = parse_file_line_range(text)
+    if window is not None:
+        return window, False
+    if text.isascii() and text.isdigit() and int(text) >= 1:
+        start = int(text)
+        return (start, start + LINES_MODE_DEFAULT_WINDOW - 1), True
+    return None
+
+
+def lines_reply_from_file_payload(
+    payload: Any, line_range: tuple[int, int], *, defaulted: bool,
+) -> dict[str, Any] | None:
+    """Reduce a ranged ``file`` payload to the lean ``lines`` reply.
+
+    The payload is what ``file_query`` (indexed) or the raw window (unindexed
+    or live-overlay file) produced for ``line_range``, so freshness, the READ
+    gate and the candidate overlay were already applied to it.  Returns
+    ``None`` when it carries no served line of the requested window (an
+    unknown file, an empty file, a range past the end, an oversized line):
+    the caller names that failure instead of answering an empty ``text``.
+    ``capped`` appears only when a cap ended the window before the file did.
+    """
+
+    if not isinstance(payload, dict):
+        return None
+    contexts = payload.get("contexts")
+    matches = payload.get("matches")
+    if isinstance(contexts, list) and contexts and isinstance(contexts[0], dict):
+        row = contexts[0]
+        file_row = row.get("file")
+        source_hash = file_row.get("source_hash") if isinstance(file_row, dict) else None
+        text = row.get("source_preview")
+    elif (
+        isinstance(matches, list) and matches and isinstance(matches[0], dict)
+        and matches[0].get("kind") == "declared_input_file"
+    ):
+        row = matches[0]
+        source_hash = row.get("sha256")
+        text = row.get("preview")
+    else:
+        return None
+    file_path = row.get("file_path")
+    served = [
+        row.get("source_preview_line_start"),
+        row.get("source_preview_line_end"),
+        row.get("source_preview_total_lines"),
+    ]
+    if (
+        not isinstance(text, str) or not isinstance(file_path, str) or not file_path
+        or not isinstance(source_hash, str) or not source_hash
+        or any(isinstance(value, bool) or not isinstance(value, int) for value in served)
+    ):
+        return None
+    first, last, total = served
+    first_wanted = max(first, line_range[0])
+    last_wanted = min(last, line_range[1])
+    if first < 1 or last_wanted < first_wanted:
+        return None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    chosen = lines[first_wanted - first : last_wanted - first + 1]
+    if len(chosen) != last_wanted - first_wanted + 1:
+        return None
+    reply: dict[str, Any] = {
+        "ok": True,
+        "file_path": file_path,
+        "line_start": first_wanted,
+        "line_end": last_wanted,
+        "total_lines": total,
+        "source_hash": source_hash,
+        "text": "\n".join(
+            f"{number}:{line}" for number, line in enumerate(chosen, first_wanted)
+        ),
+    }
+    # Capped: the default window, or the byte cap, stopped short of the file's end
+    # while the caller asked for more lines than were served.
+    if last_wanted < min(line_range[1], total) or (defaulted and last_wanted < total):
+        reply["capped"] = True
+    return reply
+
+
 _TRIVIAL_ANNOTATION_TARGETS = sganalytics._PYTHON_BUILTIN_NAMES | frozenset({
     "Any", "Callable", "ClassVar", "Dict", "Final", "FrozenSet", "List", "Literal",
     "LiteralString", "Never", "NoReturn", "Optional", "Self", "Set", "Tuple", "Type",

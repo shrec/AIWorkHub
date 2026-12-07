@@ -244,7 +244,7 @@ STORAGE_REGISTRY_RELATIVE_PATH = Path(".aiworkhub") / "config" / "storage.json"
 
 SOURCE_GRAPH_MODES: tuple[str, ...] = (
     "focus", "slice", "context", "file", "function", "class", "body", "bodygrep",
-    "impact", "trace", "deps", "bundle", "diff",
+    "impact", "trace", "deps", "bundle", "diff", "lines",
     "tags", "hotspots", "coverage", "churn", "reviewqueue", "ownership",
     "testmap", "calls", "symbols", "bottlenecks", "auditmap", "complexity",
     "stats", "summarize", "pipeline",
@@ -293,7 +293,7 @@ SOURCE_GRAPH_BUNDLE_TYPES: tuple[str, ...] = (
 )
 SourceGraphMode = Literal[
     "focus", "slice", "context", "file", "function", "class", "body", "bodygrep",
-    "impact", "trace", "deps", "bundle", "diff",
+    "impact", "trace", "deps", "bundle", "diff", "lines",
     "tags", "hotspots", "coverage", "churn", "reviewqueue", "ownership",
     "testmap", "calls", "symbols", "bottlenecks", "auditmap", "complexity",
     "stats", "summarize", "pipeline",
@@ -6683,6 +6683,33 @@ def source_graph_query(
         result = _violation(ctx, tool, f"invalid_workflow_stage:{workflow_stage}")
         result["allowed_workflow_stages"] = list(WORKFLOW_STAGES)
         return result
+    lines_window: tuple[tuple[int, int], bool] | None = None
+    if mode == "lines":
+        # NF-2026-02509: ``lines`` is the lean reply of the ranged ``file``
+        # read, so it runs the file branch unchanged (freshness, READ gate,
+        # candidate overlay) and only the reply envelope differs.
+        from . import source_graph as _source_graph_mod
+
+        if not isinstance(target, str) or not target.strip():
+            return _violation(
+                ctx, tool, "lines_mode_requires_target",
+                valid_next_call="Pass the exact file path as target and 'START-END' as query.",
+            )
+        if cursor is not None or continuation_cursor is not None:
+            return _violation(
+                ctx, tool, "lines_mode_has_no_cursor",
+                valid_next_call="Request the next window with a new 'START-END' query.",
+            )
+        lines_window = _source_graph_mod.parse_lines_mode_query(query)
+        if lines_window is None:
+            return _violation(
+                ctx, tool, "lines_query_invalid",
+                valid_next_call=(
+                    "Use query 'START-END' (1-based, inclusive); an empty query or "
+                    f"'head' reads the first {_source_graph_mod.LINES_MODE_DEFAULT_WINDOW} lines."
+                ),
+            )
+        mode, query = "file", f"{lines_window[0][0]}-{lines_window[0][1]}"
     bounded_query = _bounded_query(query)
     if bounded_query is None:
         return _violation(ctx, tool, "invalid_query")
@@ -6849,7 +6876,12 @@ def source_graph_query(
     # replayed after a mutation the key cannot see. Neither read nor write the
     # cache in that state -- fall back to the live query every time.
     generation_is_definite = _source_graph_generation_is_definite(index_identity)
-    cached = _source_graph_cache_get(cache_key) if generation_is_definite else None
+    # A ``lines`` call never reads the file-mode cache entry its rewritten key
+    # shares, and it returns before the cache store below.
+    cached = (
+        _source_graph_cache_get(cache_key)
+        if generation_is_definite and lines_window is None else None
+    )
     # Stage: declared by the caller, else inferred from what this server has
     # already served for the request (worker_prompt-5 / source_graph-7).
     if workflow_stage == "unspecified":
@@ -7289,6 +7321,52 @@ def source_graph_query(
         if overlay_applied and overlay_view is not None
         else binding.packet_sha256
     )
+
+    if lines_window is not None:
+        # NF-2026-02509: ``mode="lines"`` answers the SAME ranged window the
+        # file branch above produced (freshness, READ gate and candidate
+        # overlay already applied) as numbered text in a minimal envelope.
+        lines_reply = _source_graph_mod.lines_reply_from_file_payload(
+            payload, lines_window[0], defaulted=lines_window[1],
+        )
+        if lines_reply is None:
+            return _violation(
+                ctx, tool, "lines_window_unavailable",
+                requested_target=scope,
+                valid_next_call=(
+                    "mode=lines needs an exact file target that Source Graph or the "
+                    "worktree can serve and a START-END range inside the file."
+                ),
+            )
+        _append_audit(
+            ctx, tool=tool, ok=True, cache_hit=False, hit_count=hit_count,
+            bytes_returned=len(json.dumps(
+                lines_reply, ensure_ascii=False, separators=(",", ":"),
+            ).encode("utf-8")),
+            authority_source=authority_source,
+            authority_state=authority_state,
+            authority_repo=query_repo,
+            provenance=ctx.provenance or "live",
+            payload={
+                "mode": "lines",
+                "query_sha256": query_sha256,
+                "target_sha256": target_sha256,
+                "workflow_stage": effective_stage,
+                "workflow_stage_source": stage_source,
+                "declared_workflow_stage": workflow_stage,
+                "latency_ms": round((time.perf_counter() - started) * 1000.0, 3),
+                "index_revision": index_identity["build_revision"],
+                "index_finished_at": index_identity["finished_at"],
+                "evidence_counts": evidence_counts,
+                "target_request_id": target_request_id,
+                "target_task_id": target_task_id,
+                "packet_sha256": packet_sha256,
+                "receipt_id": receipt_id,
+                "line_start": lines_reply["line_start"],
+                "line_end": lines_reply["line_end"],
+            },
+        )
+        return lines_reply
 
     # Model-facing envelope (source_graph-3): only what drives the next call.
     # Index generation, evidence counts, the cap, authority state and the
