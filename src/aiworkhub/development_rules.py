@@ -362,10 +362,9 @@ def _validate_identifier_tuple(values: object, *, path: str, allow_empty: bool) 
 def _validate_path_selector(value: object, *, path: str) -> str:
     if not isinstance(value, str) or not value:
         raise ManifestValidationError(ReasonCode.WRONG_TYPE, f"{path}: expected non-empty str, got {value!r}")
-    if len(value) > _MAX_PATH_SELECTOR_LENGTH:
-        raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"{path}: selector exceeds max length")
-    if value.startswith("/") or ".." in value or "\\" in value or "\x00" in value:
-        raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"{path}: unsafe selector {value!r}")
+    # Manifest selectors share the allowed_writes length/character checks and are then
+    # held to the stricter selector regex below (no dot-, dash- or slash-led selector).
+    _check_path_text_basics(value, label=path)
     if not _PATH_SELECTOR_RE.match(value):
         raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"{path}: unsafe selector {value!r}")
     return value
@@ -902,13 +901,18 @@ def _unsafe_path_segment(segment: str, *, allow_glob: bool) -> bool:
     return _GLOB_PATH_SEGMENT_RE.fullmatch(segment) is None or _has_unclosed_bracket(segment)
 
 
+def _check_path_text_basics(value: str, *, label: str) -> None:
+    """Length and character checks shared by manifest selectors and allowed_writes paths."""
+    if len(value) > _MAX_PATH_SELECTOR_LENGTH:
+        raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"{label}: exceeds max length")
+    if value.startswith("/") or ".." in value or "\\" in value or "\x00" in value:
+        raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"{label}: unsafe path {value!r}")
+
+
 def _validate_path_text(value: object, *, allow_glob: bool) -> str:
     if not isinstance(value, str) or not value:
         raise ManifestValidationError(ReasonCode.WRONG_TYPE, f"path: expected non-empty str, got {value!r}")
-    if len(value) > _MAX_PATH_SELECTOR_LENGTH:
-        raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, "path: exceeds max length")
-    if value.startswith("/") or ".." in value or "\\" in value or "\x00" in value:
-        raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"path: unsafe path {value!r}")
+    _check_path_text_basics(value, label="path")
     if not allow_glob and any(ch in value for ch in "*?[]"):
         raise ManifestValidationError(ReasonCode.UNSAFE_PATH_SELECTOR, f"path: unsafe path {value!r}")
     # Concrete paths may be dot-prefixed (selectors may not); a leading "-", empty and "." segments stay rejected.
@@ -933,8 +937,11 @@ def concrete_path_refusal(value: object) -> str | None:
 
 
 def allowed_write_refusal(value: object) -> str | None:
-    """Stable reason code when an allowed_writes entry is refused at create, else None.
+    """Stable reason code when an allowed_writes entry is refused, else None.
 
+    NF-2026-02451: the one allowed_writes selector validator. task_create,
+    task_amend_pending and the launch gate (project_context) all call it, so the
+    three surfaces accept and refuse the same selectors with the same reason.
     A glob entry (``*?[`` allowed) goes through the glob validator, which keeps every
     other unsafe check; a concrete entry follows ``concrete_path_refusal``.
     """

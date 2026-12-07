@@ -268,7 +268,8 @@ def test_development_rules_reach_actual_worker_prompt_deterministically(tmp_path
 def test_development_rules_refuse_unsafe_card_context(tmp_path, monkeypatch, change):
     repo, card, _manifest, _path = _development_rules_case(tmp_path, monkeypatch)
     card.update(change)
-    with pytest.raises(project_context.ProjectContextError, match="development_rules"):
+    # NF-2026-02451: a refused card selector is an allowed_writes_invalid card error.
+    with pytest.raises(project_context.ProjectContextError, match="development_rules|allowed_writes_invalid"):
         project_context.collect_project_context(repo, card)
 
 

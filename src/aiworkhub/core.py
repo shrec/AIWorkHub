@@ -3835,10 +3835,17 @@ def bounded_strings(value: list[str] | None, name: str, *, required: bool = Fals
     return result
 
 
+def _invalid_allowed_write_path_error(item: str) -> dict[str, Any]:
+    from . import project_context
+
+    fields = project_context.allowed_write_error_fields(repo_root(), item)
+    return {**_lifecycle_error("invalid_allowed_write_path", 2), **fields}
+
+
 def _allowed_write_path_error(item: str) -> dict[str, Any] | None:
     path = Path(item)
     if path.is_absolute() or ".." in path.parts:
-        return _lifecycle_error("invalid_allowed_write_path", 2)
+        return _invalid_allowed_write_path_error(item)
     # NF-2026-00266: a directory in allowed_writes passes creation but cannot
     # be promoted -- promotion materializes exact declared files, so a
     # directory scope silently discards the worker's work at the end. Reject
@@ -3847,18 +3854,11 @@ def _allowed_write_path_error(item: str) -> dict[str, Any] | None:
         result = _lifecycle_error("allowed_write_is_directory", 2)
         result["allowed_write"] = item[:240]
         return result
-    # NF-2026-01766: launch resolves every allowed_writes entry against the
-    # development rules, so refuse here what it would refuse. NF-2026-01198:
-    # globs are accepted; only unsafe selectors are refused.
-    if (repo_root() / ".aiworkhub/config/development_rules.json").is_file():
-        from . import development_rules
+    # NF-2026-01766/01198: refuse what launch refuses; globs are accepted.
+    from . import project_context
 
-        reason = development_rules.allowed_write_refusal(item)
-        if reason is not None:
-            result = _lifecycle_error("allowed_write_refused_by_development_rules", 2)
-            result.update(allowed_write=item[:240], reason=reason)
-            return result
-    return None
+    fields = project_context.allowed_write_error_fields(repo_root(), item)
+    return {**_lifecycle_error("allowed_write_refused_by_development_rules", 2), **fields} if fields else None
 
 
 _OBJECTIVE_PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.[A-Za-z0-9_]+")
@@ -6643,7 +6643,7 @@ def _validate_allowed_writes_amendment_paths(
             or PureWindowsPath(item).drive
             or ".." in portable.parts
         ):
-            return _lifecycle_error("invalid_allowed_write_path", 2)
+            return _invalid_allowed_write_path_error(item)
         probe = portable.as_posix().lower()
         # fnmatch's * crosses "/", so a glob whose literal prefix still leads
         # into a reserved root (".gi*/config") can match paths under it.

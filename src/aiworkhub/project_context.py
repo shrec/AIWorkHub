@@ -1559,6 +1559,20 @@ def _rebase_allowed_write_paths(workspace_root: Path, repo: Path, raw_paths: lis
     return rebased
 
 
+def allowed_write_error_fields(repo: Path, value: object) -> dict[str, str]:
+    """``{allowed_write, reason}`` for a refused card selector in a manifest repo, else ``{}``.
+
+    NF-2026-02451: task_create and task_amend_pending attach this to their error so
+    they report the reason the launch gate reports; a repo without a manifest adds nothing.
+    """
+    from . import development_rules as rules
+
+    if not (repo / ".aiworkhub/config/development_rules.json").is_file():
+        return {}
+    reason = rules.allowed_write_refusal(value)
+    return {} if reason is None else {"allowed_write": str(value)[:240], "reason": reason}
+
+
 def _development_rules_section(
     repo: Path, card: dict[str, Any], *, workspace_root: Path,
 ) -> dict[str, Any] | None:
@@ -1581,7 +1595,9 @@ def _development_rules_section(
             raise ProjectContextError("development_rules_manifest_budget_overflow")
         manifest = rules.parse_manifest_bytes(data)
         raw_paths = card.get("allowed_writes")
-        if raw_paths is None or raw_paths == []:
+        # NF-2026-02451: a refused card selector is a card error, not a manifest error.
+        card_selectors = not (raw_paths is None or raw_paths == [])
+        if not card_selectors:
             raw_paths = card.get("read_first", [])
         if not isinstance(raw_paths, list):
             raise ProjectContextError("development_rules_paths_must_be_list")
@@ -1592,6 +1608,11 @@ def _development_rules_section(
         for raw_path in raw_paths:
             if not isinstance(raw_path, str) or not raw_path:
                 raise ProjectContextError("development_rules_path_must_be_nonempty_string")
+            if card_selectors:
+                # The same validator task_create and task_amend_pending call.
+                selector_reason = rules.allowed_write_refusal(raw_path)
+                if selector_reason is not None:
+                    raise ProjectContextError(f"allowed_writes_invalid:{selector_reason}:{raw_path[:240]}")
             if rules.is_glob_path(raw_path):
                 rules.resolve_glob(manifest, path_glob=raw_path)
             else:

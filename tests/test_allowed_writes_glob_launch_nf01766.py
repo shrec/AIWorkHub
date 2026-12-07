@@ -49,7 +49,7 @@ def _create(monkeypatch: pytest.MonkeyPatch, repo: Path, item: str):
 def test_unsafe_glob_allowed_write_is_refused_at_create_and_at_launch(tmp_path, monkeypatch, glob):
     repo = _repo(tmp_path, manifest=True)
     assert _create(monkeypatch, repo, glob) is not None
-    with pytest.raises(project_context.ProjectContextError, match="development_rules_invalid"):
+    with pytest.raises(project_context.ProjectContextError, match="^allowed_writes_invalid:unsafe_path_selector:"):
         _launch(repo, [glob])
 
 
