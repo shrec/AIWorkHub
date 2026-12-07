@@ -9213,7 +9213,16 @@ def aiworkhub_manager_callback_wait(
         ack_lease_id: lease_id from that same callback_ready reply; pass it together with ack_batch_id.
     """
 
-    return core.manager_mailbox.manager_callback_wait(timeout_seconds, ack_batch_id, ack_lease_id)
+    # NF-2026-02499: the reply is assembled by the route's own wait; pending
+    # provider quota events are claimed exactly once after it succeeds and ride
+    # it as ``quota_events`` (callback_store.callback_wait_with_quota_events).
+    return core.callback_store.callback_wait_with_quota_events(
+        core.manager_mailbox.manager_callback_wait,
+        core._canonical_connect,
+        timeout_seconds,
+        ack_batch_id,
+        ack_lease_id,
+    )
 
 
 @mcp.tool()
@@ -9246,7 +9255,14 @@ def aiworkhub_claude_callback_wait(
         ack_lease_id: lease_id from that same callback_ready reply; pass it together with ack_batch_id.
     """
 
-    return core.claude_callback_wait(timeout_seconds, ack_batch_id, ack_lease_id)
+    # NF-2026-02499: pending provider quota events ride the reply as ``quota_events``.
+    return core.callback_store.callback_wait_with_quota_events(
+        core.claude_callback_wait,
+        core._canonical_connect,
+        timeout_seconds,
+        ack_batch_id,
+        ack_lease_id,
+    )
 
 
 @mcp.tool()

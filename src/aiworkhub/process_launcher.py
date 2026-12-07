@@ -10407,9 +10407,17 @@ class ProcessManager:
                         #
                         # Called on the store directly rather than through
                         # ``task_engine``: this transition is not terminal and
-                        # owes the manager no callback, because there is no
-                        # decision to make about a card that is back in the
-                        # queue.
+                        # owes the manager no per-card callback, because there
+                        # is no decision to make about a card that is back in
+                        # the queue.  NF-2026-02499: a RECOVERABLE refusal
+                        # (quota/session/rate limit) parks the card until the
+                        # reported reset instead of spending the count budget;
+                        # the store records one quota event per provider and
+                        # reset window, not one per card.
+                        from .process_launcher_provider_failures import (
+                            quota_wait_evidence,
+                        )
+
                         transient_requeued, transient_state = (
                             phase_clock.transition(task_store.mark_transient_retry,
                                 self.repo,
@@ -10417,6 +10425,11 @@ class ProcessManager:
                                 runner=str(metadata["runner"]),
                                 reason=_settle_terminal_failure_authority()["error"],
                                 request_id=request_id,
+                                **quota_wait_evidence(
+                                    provider_sealed_failure,
+                                    disposition=terminal_disposition,
+                                    metadata=metadata,
+                                ),
                             )
                         )
                         if transient_requeued:

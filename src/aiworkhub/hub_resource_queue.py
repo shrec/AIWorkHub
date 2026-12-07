@@ -84,9 +84,14 @@ def default_db_path(repo_root: str | os.PathLike[str]) -> Path:
 
 
 def status_reply(repo_root: str | os.PathLike[str], resource: str = "") -> dict[str, Any]:
-    """Manager tool reply: the queue view, or a named refusal (never an empty pass)."""
+    """Manager tool reply: the queue view, or a named refusal (never an empty pass).
+
+    NF-2026-02499: the reply also carries ``provider_quota`` -- per provider the
+    last quota refusal, its kind, reset_at and the parked card count.
+    """
     try:
-        return status(default_db_path(repo_root), resource)
+        db_path = default_db_path(repo_root)
+        reply = status(db_path, resource)
     except (ResourceQueueError, task_store.TaskStoreError, sqlite3.Error, OSError) as exc:
         return {
             "schema_id": STATUS_SCHEMA_ID,
@@ -94,6 +99,8 @@ def status_reply(repo_root: str | os.PathLike[str], resource: str = "") -> dict[
             "readonly": True,
             "error": f"{type(exc).__name__}:{exc}"[:300],
         }
+    reply["provider_quota"] = _provider_quota_gauge(db_path)
+    return reply
 
 
 def _resource(name: object) -> str:
@@ -337,3 +344,15 @@ def status(
         "resources": [views[name] for name in names],
         "truncated": len(rows) > bound,
     }
+
+
+def _provider_quota_gauge(path: Path) -> dict[str, Any]:
+    """NF-2026-02499: the provider quota gauge, or a named refusal, never a blank."""
+    try:
+        return task_store.provider_quota_gauge(path)
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        return {
+            "schema_id": task_store.PROVIDER_QUOTA_GAUGE_SCHEMA_ID,
+            "ok": False,
+            "error": f"{type(exc).__name__}:{exc}"[:300],
+        }

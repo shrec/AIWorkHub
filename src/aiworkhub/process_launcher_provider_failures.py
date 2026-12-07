@@ -955,3 +955,95 @@ def _coordinator_bound_context_ack(
         "section_count": section_count,
         "reason": "coordinator_prompt_binding",
     }
+
+
+# NF-2026-02499: the launcher's quota-wait inputs for ``mark_transient_retry``.
+_QUOTA_ADAPTER_METADATA_KEYS = ("adapter", "runtime_adapter", "adapter_id")
+
+
+def _quota_retry_after(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        seconds = int(value)
+    except (OverflowError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
+
+
+def _quota_provider(metadata: Mapping[str, Any]) -> str:
+    """The quota's owner: the adapter's route family (``runtime_adapters``).
+
+    Keyed on the family, not the runner, so cards on different runners of one
+    provider account coalesce into one quota event.  The runner is the last
+    resort only when the launch metadata names no adapter at all.
+    """
+    explicit = str(metadata.get("provider") or "").strip()
+    if explicit:
+        return explicit
+    for key in _QUOTA_ADAPTER_METADATA_KEYS:
+        adapter = str(metadata.get(key) or "").strip()
+        if adapter:
+            family = str(runtime_adapters.route_family(adapter) or "").strip()
+            return family if family and family != "unknown" else adapter
+    return str(metadata.get("runner") or "").strip()
+
+
+def quota_wait_evidence(
+    sealed_failure: object,
+    *,
+    disposition: Mapping[str, Any] | None,
+    metadata: Mapping[str, Any],
+) -> dict[str, Any]:
+    """``mark_transient_retry`` quota kwargs for a RECOVERABLE refusal, else ``{}``.
+
+    The sealed refusal record wins: it was read from the provider's own
+    response.  Without one, the bounded log tails are classified by
+    ``runtime_adapters.classify_provider_outcome`` -- the owner of the
+    recoverable kinds and of ``reset_at``/``retry_after_seconds`` -- but only
+    when the terminal classifier already rested its transient verdict on a
+    provider-asserted 429 or a named recoverable kind, so model prose alone
+    can never turn an ordinary transient into a quota wait.  A provider-asserted
+    HTTP 429 whose body names no cause is ``rate_limited`` with no reported
+    window (bounded backoff); one whose body names a NON-recoverable cause
+    (credential, balance) is never a quota wait.  An empty result keeps the
+    existing count-budgeted transient retry unchanged.
+    """
+    recoverable = runtime_adapters._RECOVERABLE_REFUSALS
+    sealed = sealed_failure if isinstance(sealed_failure, Mapping) else {}
+    kind = str(sealed.get("refusal_kind") or "").strip().lower()
+    reset_at: object = sealed.get("reset_at")
+    retry_after: object = sealed.get("retry_after_seconds")
+    if kind not in recoverable:
+        if kind:
+            # The sealed record named a cause, and it is not recoverable.
+            return {}
+        evidence = str((disposition or {}).get("evidence") or "")
+        provider_429 = evidence == "provider_status=429"
+        if not provider_429 and not any(token in evidence for token in recoverable):
+            return {}
+        outcome = runtime_adapters.classify_provider_outcome(
+            exit_code=1,
+            message=terminal_failure_classification._read_log_tail(
+                metadata.get("stdout_path")
+            ),
+            stderr=terminal_failure_classification._read_log_tail(
+                metadata.get("stderr_path")
+            ),
+        )
+        kind = str(outcome.get("refusal_kind") or "").strip().lower()
+        if kind not in recoverable or outcome.get("recoverable") is not True:
+            names_other_cause = bool(kind) and (
+                kind != runtime_adapters.REFUSAL_CAUSE_NOT_DISTINGUISHED
+            )
+            if not provider_429 or names_other_cause:
+                return {}
+            kind = runtime_adapters.REFUSAL_RATE_LIMITED
+        reset_at = outcome.get("reset_at")
+        retry_after = outcome.get("retry_after_seconds")
+    return {
+        "refusal_kind": kind,
+        "reset_at": str(reset_at or "")[:64],
+        "retry_after_seconds": _quota_retry_after(retry_after),
+        "provider": _quota_provider(metadata)[:80],
+    }

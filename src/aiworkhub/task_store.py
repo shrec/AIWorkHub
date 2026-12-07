@@ -4600,6 +4600,388 @@ def transient_retry_not_before(attempts: int, *, now: datetime | None = None) ->
     return (base + timedelta(seconds=delay)).isoformat()
 
 
+# NF-2026-02499.  A RECOVERABLE provider refusal (a weekly usage limit, a
+# session limit, a 429 that reports its window) is not a failed attempt: the
+# provider has said when it will serve again.  Measured: four cards spent the
+# three-attempt budget inside ~7 minutes against a limit that reset ~16.5 h
+# later, then sat blocked until a manager requeued each one by hand.  A quota
+# wait therefore parks the card until the reported reset (plus a small,
+# deterministic per-card jitter so the parked cards do not all relaunch in the
+# same second), spends none of the count budget, and is bounded by TIME.
+#
+# THE ONE BOUNDING RULE: a run of consecutive quota waits on one card may not
+# resume later than ``QUOTA_WAIT_MAX_TOTAL_SECONDS`` (8 days: a weekly limit
+# plus a day of slack) after the first of them parked it.  A wait that would
+# cross that line is refused with ``quota_wait_window_exhausted`` and the
+# caller's ordinary terminal path blocks the card exactly as before.  With no
+# reported window the backoff doubles from 60 s to an hourly ceiling, so the
+# same 8-day line bounds that case too.
+QUOTA_WAIT_KIND = "quota_wait"
+QUOTA_WAIT_JITTER_MAX_SECONDS = 120
+QUOTA_WAIT_BACKOFF_BASE_SECONDS = 60
+QUOTA_WAIT_BACKOFF_CAP_SECONDS = 3600
+QUOTA_WAIT_MAX_TOTAL_SECONDS = 8 * 24 * 3600
+# A quota wait spends no count budget, so its predecessor carry is derived as
+# if inside any budget; the card's own ``transient_retry_attempts`` is untouched.
+QUOTA_WAIT_CARRY_BUDGET = 1 << 30
+# Cards one provider parks with NO reported window belong to one quota event
+# while each arrives within this long of the previous one.  Cards parked on the
+# same reported reset window belong to one event until that window passes.
+QUOTA_EVENT_COALESCE_SECONDS = 300
+QUOTA_EVENT_MAX_TASK_IDS = 200
+QUOTA_EVENT_RETAINED_ROWS = 500
+PROVIDER_QUOTA_GAUGE_SCHEMA_ID = "aiworkhub.provider_quota_gauge.v1"
+QUOTA_GAUGE_MAX_PROVIDERS = 50
+QUOTA_GAUGE_MAX_PARKED_ROWS = 2000
+MAX_QUOTA_PROVIDER_CHARS = 80
+
+# One row per quota EVENT (provider + reset window), not per card: the first
+# card parked on a window inserts it with ``callback_state='pending'`` -- the
+# single manager notice for the event -- and every later card parked on the
+# same window only appends its task id, never re-arming the notice.  The
+# terminal callback outbox is not used: it is keyed per task and accepts
+# terminal transitions only, and an auto-resuming card owes the manager nothing
+# until it reaches review or fails.  ``callback_store`` delivers the notice:
+# its watch peek reports a pending event and the manager callback wait claims
+# it, flipping ``pending`` -> ``delivered`` in one transaction (exactly once).
+PROVIDER_QUOTA_EVENTS_TABLE = "provider_quota_events"
+QUOTA_EVENT_CALLBACK_PENDING = "pending"
+QUOTA_EVENT_CALLBACK_DELIVERED = "delivered"
+_PROVIDER_QUOTA_EVENTS_DDL: tuple[str, ...] = (
+    "CREATE TABLE IF NOT EXISTS provider_quota_events ("
+    " event_id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    " provider TEXT NOT NULL,"
+    " window_key TEXT NOT NULL,"
+    " refusal_kind TEXT NOT NULL,"
+    " reset_at TEXT NOT NULL,"
+    " opened_at TEXT NOT NULL,"
+    " last_refusal_at TEXT NOT NULL,"
+    " closes_at TEXT NOT NULL,"
+    " task_ids_json TEXT NOT NULL,"
+    " parked_total INTEGER NOT NULL,"
+    " callback_state TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_provider_quota_events_window"
+    " ON provider_quota_events(provider, window_key, closes_at)",
+)
+
+
+def quota_wait_refusal_kind(refusal_kind: object) -> str:
+    """The refusal kind when a quota wait applies to it, else ``""``.
+
+    The recoverable set is owned by ``runtime_adapters`` and imported, never
+    restated.  A non-recoverable refusal (credential_rejected,
+    balance_exhausted) or an absent kind keeps the count-budgeted path.
+    """
+    kind = str(refusal_kind or "").strip().lower()
+    if not kind:
+        return ""
+    from . import runtime_adapters
+
+    return kind if kind in runtime_adapters._RECOVERABLE_REFUSALS else ""
+
+
+def quota_wait_backoff_seconds(no_window_waits: int) -> int:
+    """60, 120, 240 ... capped at 3600 s for the n-th consecutive no-window wait."""
+    exponent = max(0, min(int(no_window_waits), 16))
+    return min(
+        QUOTA_WAIT_BACKOFF_BASE_SECONDS * (2 ** exponent),
+        QUOTA_WAIT_BACKOFF_CAP_SECONDS,
+    )
+
+
+def _utc_instant(value: object) -> datetime | None:
+    """An aware UTC instant from an ISO string (``Z`` accepted), or ``None``."""
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        if text[-1:] in {"Z", "z"}:
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _bounded_retry_after(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        seconds = int(value)
+    except (OverflowError, ValueError):
+        return None
+    if seconds < 0 or seconds > QUOTA_WAIT_MAX_TOTAL_SECONDS:
+        return None
+    return seconds
+
+
+def _quota_wait_jitter_seconds(task_id: str, window: datetime) -> int:
+    """Deterministic 0..QUOTA_WAIT_JITTER_MAX_SECONDS spread per card and window."""
+    digest = hashlib.sha256(
+        f"{task_id}|{window.isoformat()}".encode("utf-8")
+    ).hexdigest()
+    return int(digest[:8], 16) % (QUOTA_WAIT_JITTER_MAX_SECONDS + 1)
+
+
+def _quota_wait_plan(
+    card: Mapping[str, Any],
+    *,
+    task_id: str,
+    refusal_kind: str,
+    reset_at: object,
+    retry_after_seconds: object,
+    provider: str,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """When a quota-refused card resumes, or ``None`` past the time bound."""
+    prior_raw = card.get("transient_retry")
+    prior: Mapping[str, Any] = (
+        prior_raw
+        if isinstance(prior_raw, Mapping) and prior_raw.get("kind") == QUOTA_WAIT_KIND
+        else {}
+    )
+    started = _utc_instant(prior.get("quota_wait_started_at")) or now
+    if started > now:
+        started = now
+    try:
+        no_window_waits = max(0, int(prior.get("no_window_waits") or 0))
+    except (TypeError, ValueError):
+        no_window_waits = 0
+    try:
+        quota_waits = max(0, int(prior.get("quota_waits") or 0))
+    except (TypeError, ValueError):
+        quota_waits = 0
+    reported_reset = _utc_instant(reset_at)
+    retry_after = _bounded_retry_after(retry_after_seconds)
+    # A reported window that is already over (a stale or mis-parsed reset, or
+    # retry-after 0) says nothing about when the provider serves again; taking
+    # it at face value would relaunch every few seconds for eight days, so it
+    # falls back to the bounded no-window backoff instead.
+    window: datetime | None
+    if reported_reset is not None and reported_reset > now:
+        window, window_source = reported_reset, "reset_at"
+    elif retry_after is not None and retry_after > 0:
+        window, window_source = now + timedelta(seconds=retry_after), "retry_after"
+    else:
+        window, window_source = None, "backoff"
+    if window is not None:
+        window = window.replace(microsecond=0)
+        jitter = _quota_wait_jitter_seconds(task_id, window)
+        resume = window + timedelta(seconds=jitter)
+        if window_source == "reset_at":
+            # Only a reported reset names one shared instant: key by its minute.
+            window_key = "reset:" + window.replace(second=0).isoformat()
+            closes_at = window
+        else:
+            # A retry-after is relative to each refusal, so cards refused a
+            # minute apart name different instants for the same limit.  It
+            # coalesces like the no-window path: joined while the refusal falls
+            # before the open event's closes_at or within
+            # QUOTA_EVENT_COALESCE_SECONDS of its last refusal (each join
+            # extends closes_at, see ``_record_provider_quota_event``).
+            window_key = "retry_after"
+            closes_at = max(window, now + timedelta(seconds=QUOTA_EVENT_COALESCE_SECONDS))
+        next_no_window = 0
+    else:
+        jitter = 0
+        resume = now + timedelta(seconds=quota_wait_backoff_seconds(no_window_waits))
+        window_key = "backoff"
+        closes_at = now + timedelta(seconds=QUOTA_EVENT_COALESCE_SECONDS)
+        next_no_window = no_window_waits + 1
+    if (resume - started).total_seconds() > QUOTA_WAIT_MAX_TOTAL_SECONDS:
+        return None
+    bounded_provider = (
+        str(provider or "").strip().lower()[:MAX_QUOTA_PROVIDER_CHARS] or "unknown"
+    )
+    return {
+        "resume_at": resume.isoformat(),
+        "provider": bounded_provider,
+        "refusal_kind": refusal_kind,
+        "window_key": window_key,
+        "closes_at": closes_at.isoformat(timespec="seconds"),
+        "record": {
+            "resume_at": resume.isoformat(),
+            "provider": bounded_provider,
+            "refusal_kind": refusal_kind,
+            "reset_at": window.isoformat() if window is not None else "",
+            "reset_reported": window is not None,
+            "window_source": window_source,
+            "jitter_seconds": jitter,
+            "no_window_waits": next_no_window,
+            "quota_waits": quota_waits + 1,
+            "quota_wait_started_at": started.isoformat(),
+            "max_total_seconds": QUOTA_WAIT_MAX_TOTAL_SECONDS,
+        },
+    }
+
+
+def _record_provider_quota_event(
+    conn: sqlite3.Connection,
+    *,
+    task_id: str,
+    plan: Mapping[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """Open, or join, the one quota event for this provider and reset window.
+
+    Runs inside the caller's write transaction, so a lost compare-and-swap on
+    the card rolls the event row back with it.
+    """
+    for statement in _PROVIDER_QUOTA_EVENTS_DDL:
+        conn.execute(statement)
+    stamp = now.isoformat(timespec="seconds")
+    row = conn.execute(
+        "SELECT event_id, task_ids_json, closes_at FROM provider_quota_events "
+        "WHERE provider=? AND window_key=? AND closes_at > ? "
+        "ORDER BY event_id DESC LIMIT 1",
+        (plan["provider"], plan["window_key"], stamp),
+    ).fetchone()
+    if row is None:
+        cur = conn.execute(
+            "INSERT INTO provider_quota_events(provider, window_key, refusal_kind, "
+            "reset_at, opened_at, last_refusal_at, closes_at, task_ids_json, "
+            "parked_total, callback_state) VALUES (?,?,?,?,?,?,?,?,1,?)",
+            (
+                plan["provider"],
+                plan["window_key"],
+                plan["refusal_kind"],
+                plan["record"]["reset_at"],
+                stamp,
+                stamp,
+                plan["closes_at"],
+                json.dumps([task_id], ensure_ascii=False),
+                QUOTA_EVENT_CALLBACK_PENDING,
+            ),
+        )
+        event_id = int(cur.lastrowid or 0)
+        conn.execute(
+            "DELETE FROM provider_quota_events WHERE event_id <= ?",
+            (event_id - QUOTA_EVENT_RETAINED_ROWS,),
+        )
+        return {"event_id": event_id, "coalesced": False}
+    try:
+        task_ids = json.loads(str(row["task_ids_json"] or "[]"))
+    except json.JSONDecodeError:
+        task_ids = []
+    if not isinstance(task_ids, list):
+        task_ids = []
+    added = task_id not in task_ids
+    if added and len(task_ids) < QUOTA_EVENT_MAX_TASK_IDS:
+        task_ids.append(task_id)
+    conn.execute(
+        "UPDATE provider_quota_events SET last_refusal_at=?, closes_at=?, "
+        "refusal_kind=?, task_ids_json=?, parked_total=parked_total+? "
+        "WHERE event_id=?",
+        (
+            stamp,
+            max(str(row["closes_at"]), str(plan["closes_at"])),
+            plan["refusal_kind"],
+            json.dumps(task_ids, ensure_ascii=False),
+            1 if added else 0,
+            int(row["event_id"]),
+        ),
+    )
+    return {"event_id": int(row["event_id"]), "coalesced": True}
+
+
+def _quota_rows(
+    conn: sqlite3.Connection, sql: str, params: tuple[Any, ...]
+) -> list[sqlite3.Row]:
+    try:
+        return conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return []
+        raise
+
+
+def provider_quota_gauge(db_path: str | Path) -> dict[str, Any]:
+    """Per provider: last quota refusal, its kind, reset_at and parked card count.
+
+    Read-only.  The parked count is derived live from pending/unclaimed cards
+    carrying ``transient_retry.kind == quota_wait``, so a relaunched card drops
+    out by itself; the refusal fields come from the newest quota event.
+    """
+    path = Path(db_path)
+    event_rows: list[sqlite3.Row] = []
+    parked_rows: list[sqlite3.Row] = []
+    if path.exists():
+        conn = _connect(path, readonly=True)
+        try:
+            event_rows = _quota_rows(
+                conn,
+                "SELECT event_id, provider, refusal_kind, reset_at, last_refusal_at, "
+                "parked_total FROM provider_quota_events "
+                "ORDER BY last_refusal_at DESC, event_id DESC LIMIT ?",
+                (QUOTA_EVENT_RETAINED_ROWS,),
+            )
+            parked_rows = _quota_rows(
+                conn,
+                "SELECT task_id, card_json FROM tasks "
+                "WHERE status='pending' AND worker_status='unclaimed' "
+                "AND instr(card_json, ?) > 0 ORDER BY task_id LIMIT ?",
+                (QUOTA_WAIT_KIND, QUOTA_GAUGE_MAX_PARKED_ROWS + 1),
+            )
+        finally:
+            conn.close()
+    providers: dict[str, dict[str, Any]] = {}
+    for row in event_rows:
+        name = str(row["provider"])
+        if name in providers or len(providers) >= QUOTA_GAUGE_MAX_PROVIDERS:
+            continue
+        providers[name] = {
+            "provider": name,
+            "last_refusal_at": str(row["last_refusal_at"]),
+            "refusal_kind": str(row["refusal_kind"]),
+            "reset_at": str(row["reset_at"]),
+            "last_event_id": int(row["event_id"]),
+            "event_parked_total": int(row["parked_total"]),
+            "parked_count": 0,
+            "next_resume_at": "",
+        }
+    parked_total = 0
+    for row in parked_rows[:QUOTA_GAUGE_MAX_PARKED_ROWS]:
+        try:
+            card = json.loads(str(row["card_json"] or "{}"))
+        except json.JSONDecodeError:
+            continue
+        transient = card.get("transient_retry") if isinstance(card, dict) else None
+        if not isinstance(transient, Mapping) or transient.get("kind") != QUOTA_WAIT_KIND:
+            continue
+        name = str(transient.get("provider") or "unknown")
+        entry = providers.get(name)
+        if entry is None:
+            if len(providers) >= QUOTA_GAUGE_MAX_PROVIDERS:
+                continue
+            entry = providers[name] = {
+                "provider": name,
+                "last_refusal_at": str(transient.get("recorded_at") or ""),
+                "refusal_kind": str(transient.get("refusal_kind") or ""),
+                "reset_at": str(transient.get("reset_at") or ""),
+                "last_event_id": None,
+                "event_parked_total": 0,
+                "parked_count": 0,
+                "next_resume_at": "",
+            }
+        entry["parked_count"] += 1
+        parked_total += 1
+        resume = str(transient.get("resume_at") or "")
+        if resume and (not entry["next_resume_at"] or resume < entry["next_resume_at"]):
+            entry["next_resume_at"] = resume
+    return {
+        "schema_id": PROVIDER_QUOTA_GAUGE_SCHEMA_ID,
+        "ok": True,
+        "providers": [providers[name] for name in sorted(providers)],
+        "parked_total": parked_total,
+        "truncated": len(parked_rows) > QUOTA_GAUGE_MAX_PARKED_ROWS,
+    }
+
+
 def mark_transient_retry(
     root: str | Path,
     task_id: str,
@@ -4608,6 +4990,11 @@ def mark_transient_retry(
     reason: str,
     request_id: str = "",
     budget: int = TRANSIENT_RETRY_BUDGET,
+    refusal_kind: str = "",
+    reset_at: str = "",
+    retry_after_seconds: int | None = None,
+    provider: str = "",
+    now: datetime | None = None,
 ) -> tuple[bool, str]:
     """Return a card whose attempt died on a TRANSIENT provider failure to ``pending``.
 
@@ -4626,13 +5013,29 @@ def mark_transient_retry(
     its budget, so the caller falls through to the ordinary terminal path
     instead of looping.  ``reason`` must already be a bounded, sanitised
     diagnostic; this function never sees provider text.
+
+    NF-2026-02499: when ``refusal_kind`` names a RECOVERABLE provider refusal
+    (``runtime_adapters._RECOVERABLE_REFUSALS``: session_limit, quota_exhausted,
+    rate_limited) the requeue is a QUOTA WAIT instead: ``retry_not_before`` is
+    the reported ``reset_at`` (or now + ``retry_after_seconds``) plus a
+    deterministic jitter of at most ``QUOTA_WAIT_JITTER_MAX_SECONDS``, or, with
+    no reported window, an exponential backoff from 60 s capped at 3600 s.  It
+    spends none of the count budget and is bounded by time instead (refused
+    with ``quota_wait_window_exhausted``, see ``QUOTA_WAIT_MAX_TOTAL_SECONDS``),
+    and it is recorded once per quota event in ``provider_quota_events``.
     """
+    quota_kind = quota_wait_refusal_kind(refusal_kind)
     _readiness, db_path = _require_ready(root)
     # NF-2026-01662: the requeued attempt resumes from its own retained,
     # in-scope, hash-verified changes instead of HEAD.  Derived before the
-    # lease because it reads git and seals bytes; bound under it below.
+    # lease because it reads git and seals bytes; bound under it below.  A
+    # quota wait spends no count budget, so its carry is never refused for one.
     carried_predecessor, predecessor_carry = _transient_retry_rework_carry(
-        root, db_path, task_id, request_id=request_id, budget=budget
+        root,
+        db_path,
+        task_id,
+        request_id=request_id,
+        budget=QUOTA_WAIT_CARRY_BUDGET if quota_kind else budget,
     )
     with _write_connection(db_path) as conn:
         _begin_immediate(conn)
@@ -4669,10 +5072,13 @@ def mark_transient_retry(
             attempts = max(0, int(card.get("transient_retry_attempts") or 0))
         except (TypeError, ValueError):
             attempts = 0
-        if attempts >= max(0, int(budget)):
+        # NF-2026-02499: a quota wait spends no count budget -- it is bounded
+        # by time in ``_quota_wait_plan`` instead.
+        if quota_kind == "" and attempts >= max(0, int(budget)):
             return False, "transient_retry_budget_exhausted"
 
-        now = datetime.now(timezone.utc).isoformat()
+        now_dt = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
         bounded_reason = blocker_reason_or_named_gap(
             reason, path="mark_transient_retry"
         )
@@ -4682,24 +5088,64 @@ def mark_transient_retry(
         ):
             carried_predecessor = None
             predecessor_carry = {"predecessor_carry": "attempt_claim_changed"}
+        quota_plan: dict[str, Any] | None = None
+        if quota_kind:
+            quota_plan = _quota_wait_plan(
+                card,
+                task_id=task_id,
+                refusal_kind=quota_kind,
+                reset_at=reset_at,
+                retry_after_seconds=retry_after_seconds,
+                provider=provider,
+                now=now_dt,
+            )
+            if quota_plan is None:
+                # Past the time bound: the caller's ordinary terminal path runs.
+                return False, "quota_wait_window_exhausted"
         if carried_predecessor is not None:
             card["rework_predecessor"] = carried_predecessor
-        attempts += 1
-        card.update(
-            status="pending",
-            worker_status="unclaimed",
-            claimed_by=None,
-            transient_retry_attempts=attempts,
-            transient_retry={
+        if quota_plan is None:
+            attempts += 1
+            transient_record: dict[str, Any] = {
                 "schema_id": "aiworkhub.transient_retry.v1",
                 "attempts": attempts,
                 "budget": int(budget),
                 "reason": bounded_reason,
                 "request_id": request_id[:120],
-                "recorded_at": now,
+                "recorded_at": now_iso,
                 **predecessor_carry,
-            },
-            retry_not_before=transient_retry_not_before(attempts),
+            }
+            retry_not_before = transient_retry_not_before(attempts, now=now_dt)
+        else:
+            # ``attempts``/``budget`` keep the shape the transient-retry
+            # reconciler selects on (1 <= attempts <= budget), exactly as
+            # ``mark_admission_deferred`` does; the card's own count,
+            # ``transient_retry_attempts``, is left untouched.
+            selection_attempts = max(1, attempts)
+            quota_event = _record_provider_quota_event(
+                conn, task_id=task_id, plan=quota_plan, now=now_dt
+            )
+            transient_record = {
+                "schema_id": "aiworkhub.transient_retry.v1",
+                "kind": QUOTA_WAIT_KIND,
+                "attempts": selection_attempts,
+                "budget": max(int(budget), selection_attempts),
+                "count_attempts": attempts,
+                "reason": bounded_reason,
+                "request_id": request_id[:120],
+                "recorded_at": now_iso,
+                "quota_event_id": quota_event["event_id"],
+                **quota_plan["record"],
+                **predecessor_carry,
+            }
+            retry_not_before = quota_plan["resume_at"]
+        card.update(
+            status="pending",
+            worker_status="unclaimed",
+            claimed_by=None,
+            transient_retry_attempts=attempts,
+            transient_retry=transient_record,
+            retry_not_before=retry_not_before,
         )
         # A transient outcome is not a blocked outcome.  A blocker stamp left by
         # an earlier episode would otherwise outlive the card's return to
@@ -4715,7 +5161,7 @@ def mark_transient_retry(
             "WHERE task_id=? AND status='processing' AND worker_status='claimed' "
             "AND claimed_by=? AND card_json=?",
             (
-                now,
+                now_iso,
                 json.dumps(card, ensure_ascii=False, sort_keys=True),
                 task_id,
                 runner,
@@ -4725,27 +5171,33 @@ def mark_transient_retry(
         if cur.rowcount != 1:
             conn.rollback()
             return False, "transient_retry_transition_conflict"
+        event_payload: dict[str, Any] = {
+            "reason": bounded_reason,
+            "attempts": attempts,
+            "budget": int(budget),
+            "request_id": request_id[:120],
+            "transition": "processing->pending",
+            "recorded_at": now_iso,
+            "runner": runner,
+            **predecessor_carry,
+        }
+        if quota_plan is not None:
+            event_payload.update(
+                kind=QUOTA_WAIT_KIND,
+                resume_at=quota_plan["resume_at"],
+                provider=quota_plan["provider"],
+                refusal_kind=quota_plan["refusal_kind"],
+                reset_at=quota_plan["record"]["reset_at"],
+                quota_event_id=transient_record["quota_event_id"],
+            )
         conn.execute(
             "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
             "VALUES (?, 'transient_retry', ?, ?, ?)",
             (
                 task_id,
                 runner,
-                json.dumps(
-                    {
-                        "reason": bounded_reason,
-                        "attempts": attempts,
-                        "budget": int(budget),
-                        "request_id": request_id[:120],
-                        "transition": "processing->pending",
-                        "recorded_at": now,
-                        "runner": runner,
-                        **predecessor_carry,
-                    },
-                    ensure_ascii=False,
-                    sort_keys=True,
-                ),
-                now,
+                json.dumps(event_payload, ensure_ascii=False, sort_keys=True),
+                now_iso,
             ),
         )
         conn.commit()

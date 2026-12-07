@@ -1764,7 +1764,7 @@ def peek_claimable_callback(
         ).fetchall()
     }
     if present != {"callback_outbox", "callback_batches"}:
-        return None
+        return _quota_wake(conn)
     now_iso = utc_now()
     expired_batch_ids = frozenset(_expired_batch_ids(conn, now_iso))
     skipped_batch_ids: set[str] = set()
@@ -1781,8 +1781,10 @@ def peek_claimable_callback(
             excluded_outbox_ids=frozenset(skipped_outbox_ids),
         )
         if target is None:
+            # NF-2026-02499: with nothing claimable a pending quota event
+            # still wakes the watch (after the seed, which outranks it).
             if not include_seed:
-                return None
+                return _quota_wake(conn)
             seed_members = _peek_seed_eligible_members(
                 conn,
                 provider=provider,
@@ -1790,7 +1792,7 @@ def peek_claimable_callback(
                 max_members=max_members,
             )
             if not seed_members:
-                return None
+                return _quota_wake(conn)
             return {"batch_id": "", "members": seed_members, "seed_pending": True}
         batch_id, _thread_id, outbox_ids = target
         if batch_id:
@@ -1833,6 +1835,159 @@ def peek_claimable_callback(
             for row in rows
         ],
     }
+
+
+# NF-2026-02499: one manager notice per provider quota EVENT (provider + reset
+# window + the parked card ids), never one per card.  ``task_store`` owns the
+# ``provider_quota_events`` table and its callback_state vocabulary; this module
+# only delivers it.  The watch peek reports a pending event so the watch wakes
+# on it with an empty outbox; ``callback_wait_with_quota_events`` hands pending
+# events to a verified manager wait reply as ``quota_events``, flipping each
+# 'pending' -> 'delivered' inside one write transaction, so delivery is exactly
+# once.  A later card parked on the same window only appends its task id to the
+# row (``task_store._record_provider_quota_event``) and never re-arms it.  The
+# events are hub-wide: their ``provider`` is the refusing model route family,
+# not the manager mailbox provider, so they are never filtered by route.
+QUOTA_EVENT_CLAIM_LIMIT = 50
+# A wait entered while a quota event is already pending returns promptly with
+# it instead of blocking for the caller's whole timeout.
+QUOTA_EVENT_WAKE_TIMEOUT_SECONDS = 1
+
+
+def _pending_quota_event_rows(conn: sqlite3.Connection, *, limit: int) -> list[Any]:
+    """Oldest-first pending quota events, bounded; an absent table is none."""
+    try:
+        return conn.execute(
+            "SELECT event_id, provider, refusal_kind, reset_at, opened_at, "
+            "last_refusal_at, task_ids_json, parked_total FROM "
+            + task_store.PROVIDER_QUOTA_EVENTS_TABLE
+            + " WHERE callback_state=? ORDER BY event_id ASC LIMIT ?",
+            (task_store.QUOTA_EVENT_CALLBACK_PENDING, max(1, int(limit))),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return []
+        raise
+
+
+def peek_pending_quota_event_ids(
+    conn: sqlite3.Connection, *, limit: int = QUOTA_EVENT_CLAIM_LIMIT
+) -> list[int]:
+    """Ids of the quota events a claim would deliver right now.  Read-only."""
+    return [int(row[0]) for row in _pending_quota_event_rows(conn, limit=limit)]
+
+
+def _quota_wake(conn: sqlite3.Connection) -> dict | None:
+    """The watch-peek reply for pending quota events with nothing else queued.
+
+    Carries only the stable event ids (no timestamps), so a ``--follow`` watch
+    identifies it by content and emits it once; empty ``members`` is never
+    ``peek_batch_decided``, so it always wakes the watch."""
+    event_ids = peek_pending_quota_event_ids(conn)
+    if not event_ids:
+        return None
+    return {"batch_id": "", "members": [], "quota_events_pending": event_ids}
+
+
+def _quota_event_entry(row: Any) -> dict[str, Any]:
+    try:
+        task_ids = json.loads(str(row[6] or "[]"))
+    except json.JSONDecodeError:
+        task_ids = []
+    if not isinstance(task_ids, list):
+        task_ids = []
+    return {
+        "event_id": int(row[0]),
+        "provider": str(row[1]),
+        "refusal_kind": str(row[2]),
+        "reset_at": str(row[3]),
+        "opened_at": str(row[4]),
+        "last_refusal_at": str(row[5]),
+        "task_ids": [str(task_id) for task_id in task_ids],
+        "parked_total": int(row[7]),
+    }
+
+
+def claim_pending_quota_events(
+    conn: sqlite3.Connection, *, limit: int = QUOTA_EVENT_CLAIM_LIMIT
+) -> list[dict[str, Any]]:
+    """Deliver pending quota events exactly once: read and flip each to
+    'delivered' in one write transaction.  Takes no write lock when nothing is
+    pending; a concurrent claimer that flipped a row first keeps it."""
+    if not peek_pending_quota_event_ids(conn, limit=1):
+        return []
+    claimed: list[dict[str, Any]] = []
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for row in _pending_quota_event_rows(conn, limit=limit):
+            updated = conn.execute(
+                "UPDATE "
+                + task_store.PROVIDER_QUOTA_EVENTS_TABLE
+                + " SET callback_state=? WHERE event_id=? AND callback_state=?",
+                (
+                    task_store.QUOTA_EVENT_CALLBACK_DELIVERED,
+                    int(row[0]),
+                    task_store.QUOTA_EVENT_CALLBACK_PENDING,
+                ),
+            )
+            if updated.rowcount == 1:
+                claimed.append(_quota_event_entry(row))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return claimed
+
+
+def callback_wait_with_quota_events(
+    wait: Callable[[int, str, str], dict[str, Any]],
+    connect: Callable[[], sqlite3.Connection],
+    timeout_seconds: int,
+    ack_batch_id: str = "",
+    ack_lease_id: str = "",
+) -> dict[str, Any]:
+    """Run one manager callback wait and attach pending quota events to it.
+
+    ``wait`` is the verified route's own wait (it owns identity, ack and the
+    outbox claim).  Events are claimed only after it returns ``ok: True``, so a
+    refused or failed wait leaves them pending for the next one.  A pending
+    event shortens the wait to ``QUOTA_EVENT_WAKE_TIMEOUT_SECONDS`` so the
+    manager woken for it is answered at once; the reply's status is untouched.
+
+    The notice never fails the wait it rides on: a store that cannot be read
+    is treated as no pending event, and a claim that fails rolls back (the
+    events stay pending) and is named in ``quota_events_unavailable`` when a
+    pending event was seen.
+    """
+    pending = False
+    try:
+        conn = connect()
+        try:
+            pending = bool(peek_pending_quota_event_ids(conn, limit=1))
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 -- the notice is advisory; the wait still runs
+        pending = False
+    reply = wait(
+        QUOTA_EVENT_WAKE_TIMEOUT_SECONDS if pending else timeout_seconds,
+        ack_batch_id,
+        ack_lease_id,
+    )
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        return reply
+    try:
+        conn = connect()
+        try:
+            events = claim_pending_quota_events(conn)
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001 -- rolled back; delivered by a later wait
+        if pending:
+            return {**reply, "quota_events_unavailable": type(exc).__name__}
+        return reply
+    if not events:
+        return reply
+    return {**reply, "quota_events": events}
 
 
 # NF-2026-02453: the bounded final message of a provider_no_effect:blocked_with_finding
