@@ -10697,13 +10697,17 @@ def _run_one_validation(
             "returncode": None,
             "failure_class": "tool_unavailable",
             "unchanged_since_last_run": False,
+            # NF-2026-02554: the exact refusal code and which registry decided.
+            **_validation_registry_receipt(workspace, str(exc)),
         }
         refused_head = _refused_validation_executable_name(str(exc))
         if refused_head:
             # NF-2026-02164: the same typed reason and toolchains.json remedy
             # the AppContainer lane returns, on every non-AppContainer lane.
             refusal["spawn_diagnosis"] = _validation_spawn_diagnosis(
-                refused_head, str(exc)
+                refused_head,
+                str(exc),
+                registry_root=getattr(workspace, "repo", None),
             )
         return refusal
 
@@ -10734,7 +10738,9 @@ def _run_one_validation(
     except OSError as exc:
         argv = [str(token) for token in resolution["argv"]]
         head = (resolution.get("declared_argv") or argv or [""])[0]
-        diagnosis = _validation_spawn_diagnosis(str(head), str(exc))
+        diagnosis = _validation_spawn_diagnosis(
+            str(head), str(exc), registry_root=getattr(workspace, "repo", None)
+        )
         _append_audit(
             ctx,
             tool="validation_command",
@@ -10928,22 +10934,29 @@ def _run_contained_validations(
     return [receipts[position] for position in selected]
 
 
-_REFUSED_EXECUTABLE_PREFIXES = (
-    "validation_executable_not_approved:",
-    "validation_executable_unavailable:",
-)
-
-
 def _refused_validation_executable_name(message: str) -> str:
-    """The bare head named by a head-resolution refusal, else ``""`` (NF-2026-02164)."""
-    for prefix in _REFUSED_EXECUTABLE_PREFIXES:
+    """The head named by a head-resolution refusal, else ``""`` (NF-2026-02164).
+
+    The prefixes are ``toolchain_registry``'s single definition; a
+    ``not_executable`` refusal names the resolved path, which the diagnosis
+    accepts as an absolute head.
+    """
+    from .toolchain_registry import VALIDATION_EXECUTABLE_REFUSAL_PREFIXES
+
+    for prefix in VALIDATION_EXECUTABLE_REFUSAL_PREFIXES:
         if message.startswith(prefix):
             return message[len(prefix):].strip()
     return ""
 
 
-def _validation_spawn_diagnosis(declared_head: str, launch_message: str) -> dict[str, Any]:
-    """Typed reason and remedy for one failed validation launch (NF-2026-01936)."""
+def _validation_spawn_diagnosis(
+    declared_head: str, launch_message: str, registry_root: Path | None = None
+) -> dict[str, Any]:
+    """Typed reason and remedy for one failed validation launch (NF-2026-01936).
+
+    ``registry_root`` is the launch-bound canonical repo the resolution read
+    (NF-2026-02554), so the diagnosis never re-reads a different registry.
+    """
     from .validation_spawn_diagnosis import diagnose_validation_spawn_failure
 
     return diagnose_validation_spawn_failure(
@@ -10951,7 +10964,19 @@ def _validation_spawn_diagnosis(declared_head: str, launch_message: str) -> dict
         launch_message,
         path=os.environ.get("PATH", ""),
         pathext=os.environ.get("PATHEXT", ""),
+        registry_root=registry_root,
     )
+
+
+def _validation_registry_receipt(workspace: Any, message: str) -> dict[str, Any]:
+    """Exact refusal code plus the registry consulted for it (NF-2026-02554)."""
+    from .toolchain_registry import registry_consulted, validation_executable_refusal_code
+
+    repo = getattr(workspace, "repo", None)
+    return {
+        "refusal_code": validation_executable_refusal_code(message),
+        "toolchain_registry": registry_consulted(Path(repo) if repo is not None else None),
+    }
 
 
 def _contained_validation_receipt(

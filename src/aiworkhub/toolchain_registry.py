@@ -249,9 +249,36 @@ def parse_registry(raw: bytes, repo: Path) -> ToolchainRegistry:
     return ToolchainRegistry(hashlib.sha256(raw).hexdigest(), toolchains)
 
 
-def load_registry() -> ToolchainRegistry:
-    """Read ONLY the canonical registry; absent means empty, malformed refuses."""
-    root = canonical_repo_root()
+def _registry_root(root: Path | None) -> Path | None:
+    """``root`` when the caller bound one at launch, else :func:`canonical_repo_root`.
+
+    NF-2026-02554: a worker's in-sandbox MCP process has no canonical-root env
+    binding and runs from the worktree, so it passes the coordinator-bound
+    canonical repo (``WorkerWorkspace.repo``) explicitly instead.
+    """
+    return Path(root).resolve() if root is not None else canonical_repo_root()
+
+
+def registry_consulted(root: Path | None = None) -> dict[str, Any]:
+    """Which registry file ``root`` (or the canonical default) reads, and whether it exists."""
+    resolved = _registry_root(root)
+    if resolved is None:
+        return {"path": None, "found": False}
+    path = resolved / REGISTRY_RELATIVE_PATH
+    try:
+        found = path.is_file()
+    except OSError as exc:  # unreadable is named, never reported as absent
+        return {"path": str(path), "found": False, "unreadable": type(exc).__name__}
+    return {"path": str(path), "found": found}
+
+
+def load_registry(root: Path | None = None) -> ToolchainRegistry:
+    """Read ONLY the canonical registry; absent means empty, malformed refuses.
+
+    ``root`` must be a coordinator-bound canonical repository, never a worktree
+    or candidate; ``None`` keeps the process's canonical root.
+    """
+    root = _registry_root(root)
     if root is None:
         return _EMPTY_REGISTRY
     try:
@@ -266,10 +293,11 @@ def load_registry() -> ToolchainRegistry:
     return parse_registry(raw, root)
 
 
-def registered_toolchain(name: str) -> Toolchain | None:
+def registered_toolchain(name: str, registry_root: Path | None = None) -> Toolchain | None:
     if not name or name in PYTHON_VALIDATION_EXECUTABLES:
         return None
-    return load_registry().for_executable(name)
+    registry = load_registry() if registry_root is None else load_registry(registry_root)
+    return registry.for_executable(name)
 
 
 def toolchain_for_launch(executable: str) -> Toolchain | None:
@@ -315,17 +343,50 @@ def _discover_unregistered_executable(name: str) -> str | None:
     return shutil.which(name, path=VALIDATION_POSIX_PATH) or shutil.which(name)
 
 
+VALIDATION_EXECUTABLE_REFUSAL_PREFIXES = (
+    "validation_executable_not_approved:",
+    "validation_executable_unavailable:",
+    "validation_executable_not_executable:",
+)
+
+
+def validation_executable_refusal_code(message: str) -> str:
+    """The exact head-resolution refusal code carried by ``message``, else ``""``."""
+    text = str(message or "")
+    # The diagnosis prefixes name a head; repository_owned and
+    # outside_toolchain_roots name a resolved path but are refusals too.
+    prefixes = (
+        *VALIDATION_EXECUTABLE_REFUSAL_PREFIXES,
+        "validation_executable_repository_owned:",
+        "validation_executable_outside_toolchain_roots:",
+    )
+    return text if text.startswith(prefixes) else ""
+
+
 def _resolve_trusted_system_validation_executable(
-    name: str, repo: Path | None = None
+    name: str, repo: Path | None = None, *, registry_root: Path | None = None
 ) -> Path:
-    """Resolve one explicitly approved host tool to an immutable absolute path."""
-    toolchain = registered_toolchain(name)
+    """Resolve one explicitly approved host tool to an immutable absolute path.
+
+    ``registry_root`` is the coordinator-bound canonical repo whose registry
+    decides (NF-2026-02554); ``None`` keeps :func:`canonical_repo_root`.
+    """
+    toolchain = (
+        registered_toolchain(name)
+        if registry_root is None
+        else registered_toolchain(name, registry_root)
+    )
     if toolchain is None and name not in SYSTEM_VALIDATION_EXECUTABLES:
         raise _refusal(f"validation_executable_not_approved:{name}")
     if toolchain is None:
         discovered = _discover_unregistered_executable(name)
     else:
-        search = os.pathsep.join([*toolchain.path_prepend, os.environ.get("PATH", "")])
+        # NF-2026-02554: a roots-only entry (the shape registry_entry_remedy
+        # prints) resolves inside its own roots even when the sandbox PATH
+        # lacks them; ``_under`` below still bounds the result to the entry.
+        search = os.pathsep.join(
+            [*toolchain.path_prepend, *toolchain.roots, os.environ.get("PATH", "")]
+        )
         discovered = shutil.which(name, path=search)
     if not discovered:
         raise _refusal(f"validation_executable_unavailable:{name}")

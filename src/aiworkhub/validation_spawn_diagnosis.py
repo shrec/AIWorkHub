@@ -110,6 +110,7 @@ def diagnose_validation_spawn_failure(
     path: str,
     pathext: str,
     registry: ToolchainRegistry | None = None,
+    registry_root: Path | None = None,
 ) -> dict[str, Any]:
     """Return ``{reason, resolved_path, remedy}`` for one failed validation launch.
 
@@ -155,7 +156,7 @@ def diagnose_validation_spawn_failure(
         }
     if registry is None:
         try:
-            registry = load_registry()
+            registry = load_registry() if registry_root is None else load_registry(registry_root)
         except Exception as exc:  # a malformed registry is reported, never ignored
             return {
                 "reason": "unknown",

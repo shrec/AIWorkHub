@@ -7695,7 +7695,7 @@ else:
     _CMAKE_FAMILY_SYSTEM_EXECUTABLES = _NODE_FAMILY_SYSTEM_EXECUTABLES = frozenset()
     _TRUSTED_VALIDATION_SYSTEM_EXECUTABLES = frozenset()
 
-    def registered_toolchain(_name: str) -> None:
+    def registered_toolchain(_name: str, registry_root: Path | None = None) -> None:
         return None
 SANDBOX_VALIDATION_EXECUTABLE_ROOT = "/validation-executable-root"
 
@@ -8017,9 +8017,13 @@ def resolve_worker_validation_argv(
         tokens = _normalize_pytest_validation_argv(tokens)
     if _is_python_validation_command(tokens):
         components = _candidate_pythonpath_components(workspace, components)
+    # NF-2026-02554: this process has no canonical-root env binding and runs
+    # from the worktree, so the registry is read from the launch-bound
+    # canonical repo (workspace.repo, the coordinator's authority repo) --
+    # never from a toolchains.json inside the worktree/candidate.
     tokens, _validation_executable_roots, module_interpreter_authority = (
         _normalize_trusted_validation_executable_argv_with_authority(
-            tokens, workspace.repo
+            tokens, workspace.repo, registry_root=Path(workspace.repo)
         )
     )
     if module_interpreter_authority is not None:
@@ -8743,7 +8747,7 @@ def _normalize_trusted_validation_executable_argv_with_roots(
 
 
 def _normalize_trusted_validation_executable_argv_with_authority(
-    argv: list[str], repo: Path | None = None
+    argv: list[str], repo: Path | None = None, *, registry_root: Path | None = None
 ) -> tuple[list[str], tuple[Path, ...], dict[str, Any] | None]:
     if not argv:
         return [], (), None
@@ -8772,8 +8776,20 @@ def _normalize_trusted_validation_executable_argv_with_authority(
     # here, preserving their existing fail-closed rules.
     if _BARE_PYTHON_INTERPRETER_RE.match(head):
         return [sys.executable, *argv[1:]], (), None
-    if head in _TRUSTED_VALIDATION_SYSTEM_EXECUTABLES or registered_toolchain(head):
-        executable = _resolve_trusted_system_validation_executable(head, repo)
+    # NF-2026-02554: only the worker resolver binds ``registry_root``; every
+    # other caller keeps the canonical_repo_root() default byte-for-byte.
+    if head in _TRUSTED_VALIDATION_SYSTEM_EXECUTABLES or (
+        registered_toolchain(head)
+        if registry_root is None
+        else registered_toolchain(head, registry_root)
+    ):
+        executable = (
+            _resolve_trusted_system_validation_executable(head, repo)
+            if registry_root is None
+            else _resolve_trusted_system_validation_executable(
+                head, repo, registry_root=registry_root
+            )
+        )
         # node/npm/npx are commonly installed through nvm outside /usr.
         # Bubblewrap cannot execute that absolute path unless the immutable
         # version root is explicitly bound.  Preserve the normal system-tool
