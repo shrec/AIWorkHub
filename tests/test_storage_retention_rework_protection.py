@@ -28,6 +28,7 @@ forbids ``os.utime``.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -79,12 +80,18 @@ def repo_with_worktrees(tmp_path: Path) -> dict[str, Path]:
     repo = tmp_path / "repo"
     base = tmp_path / "worktrees"
     base.mkdir()
-    _git(tmp_path, "init", "--bare", str(remote))
+    # Create each directory here and init inside it: ``git init <abs path>``
+    # walks every ancestor of the absolute path, and inside the AppContainer
+    # an unreadable ancestor makes git fail with "cannot mkdir ... Permission
+    # denied" although the leaf is writable.
+    remote.mkdir()
+    repo.mkdir()
+    _git(remote, "init", "--bare")
     # No transport at all: ``git clone``/``push``/``fetch`` over a local path
     # must spawn a git-receive-pack/upload-pack child, and the validation
     # sandbox refuses that child ("Could not read from remote repository").
     # init + remote add + update-ref builds the same origin-tracking layout.
-    _git(tmp_path, "init", str(repo))
+    _git(repo, "init")
     _git(repo, "remote", "add", "origin", str(remote))
     (repo / "file.txt").write_text("base\n", encoding="utf-8")
     _git(repo, "add", "file.txt")
@@ -98,7 +105,8 @@ def _add_worktree(repo: Path, base: Path, entry_id: str, *, unpushed: bool = Tru
     entry = base / entry_id
     worktree = entry / "worktree"
     entry.mkdir()
-    _git(repo, "worktree", "add", "--detach", str(worktree), "HEAD")
+    # Relative to ``repo`` for the same ancestor-walk reason as the fixture.
+    _git(repo, "worktree", "add", "--detach", os.path.relpath(worktree, repo), "HEAD")
     if unpushed:
         # A deliberately-unpushed local commit: exactly what a rejected/
         # superseded rework attempt looks like on disk. Absent lineage
