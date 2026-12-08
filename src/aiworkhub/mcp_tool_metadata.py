@@ -430,6 +430,10 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_recipe_run": _MANAGER,
     "aiworkhub_manager_recipe_run_status": _MANAGER,
     "aiworkhub_manager_resource_status": _MANAGER,
+    # NF-2026-02500: the host job primitive (resume is a start argument).
+    "aiworkhub_manager_host_job_start": _MANAGER,
+    "aiworkhub_manager_host_job_status": _MANAGER,
+    "aiworkhub_manager_host_job_cancel": _MANAGER,
     "aiworkhub_manager_candidate_tree": _MANAGER,
     "aiworkhub_manager_development_rules": _MANAGER_CALLABLE,
     "aiworkhub_manager_worker_steer": _MANAGER_CALLABLE,
@@ -682,7 +686,9 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # measured zero-call evidence exists to unlist them (fail closed); a follow-up
 # card that can read the ledger re-measures and lowers this ceiling. The fold
 # candidates that stay listed carry their reason in MCP_FOLD_KEPT_REASONS.
-MANAGER_LISTED_CEILING = 116
+# NF-2026-02500: 116 -> 119, the three listed host job manager tools
+# (aiworkhub_manager_host_job_start/_status/_cancel) the card registers as _MANAGER.
+MANAGER_LISTED_CEILING = 119
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.

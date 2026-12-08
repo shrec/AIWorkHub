@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub import platform_io
+from aiworkhub import host_heavy_slots, platform_io
 from aiworkhub import recipe_runner as rr
 from aiworkhub import tool_recipes as tr
 from aiworkhub import tool_recipes_store as store
@@ -53,6 +53,23 @@ def install(repo: Path):
         return recipe
 
     return _install
+
+
+@pytest.fixture(autouse=True)
+def isolated_host_slots(tmp_path_factory, monkeypatch) -> Path:
+    """Point the per-user host-slot directory at a test-owned home.
+
+    A detached child takes a host slot under ``Path.home()`` (it inherits this
+    process's environment), so without this every run here would lock files in
+    the real user home -- contending with live host runs, and failing outright
+    wherever that home is not writable (a sandboxed validation run).
+    ``Path.home()`` reads ``USERPROFILE`` on Windows and ``HOME`` elsewhere.
+    """
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    assert host_heavy_slots.default_slots_dir() == home / ".aiworkhub" / "host-slots"
+    return home
 
 
 class _FakeProcess:

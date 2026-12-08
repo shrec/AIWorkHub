@@ -4292,6 +4292,103 @@ def aiworkhub_manager_recipe_run_status(
     return manager_recipe_tools.run_status(run_id=run_id, wait_seconds=wait_seconds)
 
 
+@mcp.tool()
+def aiworkhub_manager_host_job_start(
+    steps: list[dict[str, Any]] | None = None,
+    commit: str = "HEAD",
+    on_fail: str | None = None,
+    promote_allowed: list[str] | None = None,
+    callback_task_id: str | None = None,
+    callback_provider: str | None = None,
+    callback_thread_id: str | None = None,
+    resume_job_id: str | None = None,
+    resume_from: str | None = None,
+) -> dict[str, Any]:
+    """MANAGER EXECUTE: start (or resume) one detached host job of ordered argv steps.
+
+    Use this when a build -> measure -> decide -> rollback sequence must run on
+    the host instead of chaining recipe runs by hand. The job runs on ONE pinned
+    commit (``commit`` resolved to a full object id at start) in a hub-owned
+    scratch tree under the repository's runtime area, never the canonical tree,
+    holding the hub cpu_heavy lease while its steps run. Every ``run`` step is an
+    argv list checked by the validation-command parser and spawned without a
+    shell. ``decide`` steps read a JSON file an earlier step wrote and map the
+    value at ``path`` to the next step (``$end`` ends the job); ``promote`` steps
+    copy declared outputs back to canonical only inside ``promote_allowed``. One
+    durable record and one receipt per job; poll aiworkhub_manager_host_job_status.
+
+    Args:
+        steps: Ordered step objects: {name, kind: run|decide|promote, argv (run), cwd (run, relative), next, file/path/map/default (decide), paths (promote)}. Omit when resuming.
+        commit: Commit-ish to pin the job tree to; resolved once at start; default HEAD.
+        on_fail: Name of a run step executed when any step exits non-zero or fails.
+        promote_allowed: Relative path patterns a promote step may copy back to the canonical tree.
+        callback_task_id: Task id the finished job's manager callback is filed under; omit for no callback.
+        callback_provider: Manager provider of the callback route (for example codex or claude).
+        callback_thread_id: Manager thread or session id the callback is routed to.
+        resume_job_id: Job id to resume in its same tree instead of starting a new job.
+        resume_from: Step name the resumed job restarts from; required with resume_job_id.
+    """
+
+    from . import host_job
+
+    callback = None
+    if callback_task_id or callback_thread_id:
+        callback = {
+            "task_id": callback_task_id or "",
+            "provider": callback_provider or "",
+            "thread_id": callback_thread_id or "",
+        }
+    return host_job.start_reply(
+        core.repo_root(),
+        steps=steps,
+        commit=commit,
+        on_fail=on_fail,
+        promote_allowed=promote_allowed,
+        callback=callback,
+        resume_job_id=resume_job_id,
+        resume_from=resume_from,
+    )
+
+
+@mcp.tool()
+def aiworkhub_manager_host_job_status(job_id: str, wait_seconds: float = 0) -> dict[str, Any]:
+    """MANAGER READ: one host job's durable record, optionally waiting for it to finish.
+
+    Use this after aiworkhub_manager_host_job_start to follow a job: state
+    (queued, waiting_resource, running, completed, failed, cancelled or lost),
+    the pinned commit, every step row with its rc, start/end, wall time and a
+    bounded log head/tail, the decide verdict, changed files and the callback
+    outcome. A job whose processes died before finishing reads as lost.
+
+    Args:
+        job_id: The 32-character lowercase hex job_id returned by aiworkhub_manager_host_job_start.
+        wait_seconds: Seconds to wait for a terminal state before returning the current one; clamped to 0-300.
+    """
+
+    from . import host_job
+
+    return host_job.status_reply(core.repo_root(), job_id, wait_seconds=wait_seconds)
+
+
+@mcp.tool()
+def aiworkhub_manager_host_job_cancel(job_id: str) -> dict[str, Any]:
+    """MANAGER EXECUTE: cancel a running host job, killing its process tree.
+
+    Use this instead of killing processes by hand: the job's child and its
+    running step's whole process tree are terminated, the cpu_heavy lease is
+    released, and the job is marked cancelled. The record, receipt and scratch
+    tree are kept, so aiworkhub_manager_host_job_start with resume_job_id can
+    restart it from any step.
+
+    Args:
+        job_id: The 32-character lowercase hex job_id returned by aiworkhub_manager_host_job_start.
+    """
+
+    from . import host_job
+
+    return host_job.cancel_reply(core.repo_root(), job_id)
+
+
 def _hub_mail_local(
     *, writing: bool, ensure_listener: bool = True,
 ) -> tuple[dict[str, str] | None, dict[str, Any] | None]:

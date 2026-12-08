@@ -55,8 +55,9 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # aiworkhub_manager_worker_steer (RM-2026-00047) is the 261st; it is not write-gated.
 # aiworkhub_manager_runtime_publish (NF-2026-02495) is the 262nd; it is manager-callable (unlisted) and
 # not registration-gated: manager_ai_tools._write_invoke refuses it with write_gate_closed instead.
-_PRE_TABLE_ALL_COUNT = 262
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 258
+# NF-2026-02500: + aiworkhub_manager_host_job_start/_status/_cancel (not write-gated): 265 / 261.
+_PRE_TABLE_ALL_COUNT = 265
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 261
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
@@ -69,7 +70,9 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 258
 # rm35_development_rules: aiworkhub_manager_development_rules is manager-callable (unlisted), so 116 stays.
 # RM-2026-00047: aiworkhub_manager_worker_steer is manager-callable (unlisted), so 116 stays; the worker
 # profile gains aiworkhub_worker_steering_ack, 19 -> 20.
-_LISTED_COUNTS = {"manager": 116, "worker": 20, "dashboard": 67}
+# NF-2026-02495: aiworkhub_manager_runtime_publish is manager-callable (unlisted), so 116 stays.
+# NF-2026-02500: 116 -> 119, aiworkhub_manager_host_job_start/_status/_cancel are listed _MANAGER rows.
+_LISTED_COUNTS = {"manager": 119, "worker": 20, "dashboard": 67}
 # NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
 _NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")
 # NF-2026-02139: callable by exact name on manager, absent from its tools/list. The extension (dashboard
