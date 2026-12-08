@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import repository_state
+from . import untrusted_text as _untrusted
 from . import worker_ai_tools_mcp as _worker_tools
 
 
@@ -1249,6 +1250,50 @@ def _canonical_tool_result(result: dict[str, Any], tool: str) -> tuple[str, bool
 # Column that holds a nested learning-commit JSON document, per context store.
 _ROW_JSON_FIELDS = {"ai_memory": "value", "kb": "body"}
 
+# NF-2026-02475: retrieved evidence is untrusted data. Prose sections get the
+# full untrusted_text.sanitize_prose treatment (invisible/bidi strip, NFKC,
+# mixed-script lookalike fold); every other evidence section (Source Graph
+# code excerpts, skills, project tools) gets invisible/bidi stripping only so
+# code text is never rewritten. Coordinator-authored sections stay verbatim.
+_PROSE_EVIDENCE_SECTIONS = frozenset({"kb", "ai_memory", "session_current_state"})
+_VERBATIM_EVIDENCE_SECTIONS = frozenset({"development_rules"})
+
+
+_PROSE_ROW_LIST_FIELDS = {"kb": "results", "ai_memory": "results", "session_current_state": "evidence"}
+# Lookup identifiers a later get-by-key round trip must match byte-for-byte.
+# Only the top-level row field is exempt from NFKC/lookalike folding (it still
+# loses invisibles): a same-named key nested in decoded row JSON (kb.body,
+# ai_memory.value) is payload text and keeps the full prose treatment.
+_ROW_IDENTIFIER_FIELDS = ("key", "source_id")
+
+
+def _prose_rows(value: Any, list_field: str) -> list[Any]:
+    """Top-level rows of one prose section, unwrapping the annotation envelope."""
+
+    if isinstance(value, dict) and list_field not in value and isinstance(value.get("data"), dict):
+        value = value["data"]
+    rows = value.get(list_field) if isinstance(value, dict) else None
+    return rows if isinstance(rows, list) else []
+
+
+def _sanitized_evidence(name: str, value: Any) -> Any:
+    """Sanitise one parsed evidence value by section (never JSON text)."""
+
+    if name in _VERBATIM_EVIDENCE_SECTIONS:
+        return value
+    prose = name in _PROSE_EVIDENCE_SECTIONS
+    sanitized = _untrusted.sanitize_value(value, prose=prose)
+    list_field = _PROSE_ROW_LIST_FIELDS.get(name)
+    if prose and list_field is not None:
+        # sanitize_value keeps list order and length, so rows pair by index.
+        for original, row in zip(_prose_rows(value, list_field), _prose_rows(sanitized, list_field)):
+            if not (isinstance(original, dict) and isinstance(row, dict)):
+                continue
+            for field in _ROW_IDENTIFIER_FIELDS:
+                if isinstance(original.get(field), str):
+                    row[field] = _untrusted.strip_invisible(original[field])
+    return sanitized
+
 
 def _result_rows(parsed: Any) -> list[dict[str, Any]]:
     rows = parsed.get("results") if isinstance(parsed, dict) else None
@@ -2054,10 +2099,16 @@ def collect_project_context(repo: Path, card: dict[str, Any]) -> ProjectContextR
             # Zero-hit optional tools and empty/degraded evidence carry no
             # bootstrap value; their facts still live in metadata below.
             continue
+        name = str(section["name"])
+        legacy_content = str(section["content"])
+        if name not in _VERBATIM_EVIDENCE_SECTIONS:
+            # Legacy content is serialised JSON text (metrics only): strip
+            # invisibles but never NFKC it, which could forge a structural quote.
+            legacy_content = _untrusted.strip_invisible(legacy_content)
         legacy_entry: dict[str, Any] = {
             "name": section["name"],
             "hit_count": section["hit_count"],
-            "content": section["content"],
+            "content": legacy_content,
         }
         if section["name"] == "source_graph" and section.get("target"):
             legacy_entry["target"] = section["target"]
@@ -2070,7 +2121,7 @@ def collect_project_context(repo: Path, card: dict[str, Any]) -> ProjectContextR
         if not section.get("executed", True):
             legacy_entry["executed"] = False
         legacy_prompt_sections.append(legacy_entry)
-        prompt_evidence[str(section["name"])] = _prompt_evidence_value(section)
+        prompt_evidence[name] = _sanitized_evidence(name, _prompt_evidence_value(section))
     prompt_payload["evidence"] = prompt_evidence
 
     legacy_prompt_payload: dict[str, Any] = {

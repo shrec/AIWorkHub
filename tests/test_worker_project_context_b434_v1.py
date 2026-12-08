@@ -528,7 +528,7 @@ def test_identical_bundle_reaches_all_adapter_prompts_and_metadata_is_redacted(
         )
         for adapter in ("claude", "codex", "deepseek")
     ]
-    bundles = [prompt.split("PROJECT_CONTEXT_BUNDLE:", 1)[1] for prompt in prompts]
+    bundles = [_fenced_context(prompt) for prompt in prompts]
     assert bundles[0] == bundles[1] == bundles[2]
     assert result.metadata["bundle_sha256"]
     assert "ProcessManager" not in json.dumps(result.metadata)
@@ -583,6 +583,26 @@ def test_worker_prompt_bounds_contract_and_excludes_recursive_persistence_envelo
 
 
 _CONTEXT_HEADER = "no acknowledgement line is required):\n"
+
+
+def _fenced_context(prompt: str) -> str:
+    """The rendered project context between the per-call evidence fence lines."""
+
+    from aiworkhub import untrusted_text
+
+    begin, rest = prompt.split(_CONTEXT_HEADER, 1)[1].split("\n", 1)
+    assert begin.startswith(untrusted_text.BEGIN_MARKER + " nonce=")
+    nonce = begin.split("nonce=", 1)[1]
+    end_line = f"\n{untrusted_text.END_MARKER} nonce={nonce}"
+    assert rest.count(end_line) == 1
+    return rest.split(end_line, 1)[0]
+
+
+def _trusted_rules(prompt: str) -> dict:
+    """The coordinator-authored rules block rendered before the evidence fence."""
+
+    body = prompt.split("\nDEVELOPMENT_RULES_JSON:\n", 1)[1].split("\nEND_DEVELOPMENT_RULES_JSON", 1)[0]
+    return json.loads(body)["development_rules"]
 
 
 def _typical_budget_card(**extra) -> dict:
@@ -644,18 +664,26 @@ def test_initial_project_context_is_bounded_with_named_retrieval_pointers() -> N
         task_id=card["task_id"], runner=card["runner"], topic=card["topic"],
         card=card, project_context_bundle=bundle, _budget_report=budget,
     )
-    context = prompt.split(_CONTEXT_HEADER, 1)[1]
-    assert len(context.encode("utf-8")) <= process_launcher._wcb.MAX_INITIAL_PROJECT_CONTEXT_BYTES == 8192
-    assert budget["sections"]["project_context_bytes"] == len(context.encode("utf-8"))
+    context = _fenced_context(prompt)
+    rendered = process_launcher._wcb.render_worker_project_context(bundle, card=card, rework=False)
+    rendered_bytes = len(rendered.text.encode("utf-8"))
+    assert rendered_bytes <= process_launcher._wcb.MAX_INITIAL_PROJECT_CONTEXT_BYTES == 8192
+    assert len(context.encode("utf-8")) < rendered_bytes
+    assert budget["sections"]["project_context_bytes"] == rendered_bytes
     assert budget["project_context_source_bytes"] == len(bundle.encode("utf-8"))
     payload = json.loads(context.split("PROJECT_CONTEXT_BUNDLE:\n", 1)[1])
     evidence = payload["evidence"]
-    # Development rules reach the prompt verbatim.
+    # The fenced evidence is the rendered bundle minus the lifted rules.
+    expected = json.loads(rendered.text.split("PROJECT_CONTEXT_BUNDLE:\n", 1)[1])
+    expected["evidence"].pop("development_rules")
+    assert payload == expected
+    # Development rules reach the prompt verbatim, in the trusted block before the fence.
     original = json.loads(bundle.split("PROJECT_CONTEXT_BUNDLE:\n", 1)[1])["evidence"]
-    assert evidence["development_rules"] == original["development_rules"]
-    assert "FORBID_RULE_23" in prompt
-    # Every original section is present: either verbatim or a named pointer.
-    assert set(evidence) == set(original)
+    assert _trusted_rules(prompt) == original["development_rules"]
+    assert "development_rules" not in evidence
+    assert "FORBID_RULE_23" in prompt and "FORBID_RULE_23" not in context
+    # Every original section is present: verbatim, a named pointer, or trusted rules.
+    assert set(evidence) | {"development_rules"} == set(original)
     pointers = {name: v for name, v in evidence.items() if isinstance(v, dict) and v.get("omitted")}
     assert {"source_graph", "kb", "ai_memory"} <= set(pointers)
     assert "development_rules" not in pointers
@@ -676,12 +704,13 @@ def test_initial_project_context_is_bounded_with_named_retrieval_pointers() -> N
     contract = json.loads(prompt.split("TASK_CONTRACT_JSON:\n", 1)[1].split("\nEND_TASK_CONTRACT_JSON", 1)[0])
     for key in ("allowed_writes", "acceptance", "validation", "required_outputs"):
         assert contract[key] == card[key]
-    # Deterministic rendering.
+    # Deterministic rendering (only the per-call fence nonce differs).
     again = process_launcher.build_worker_prompt(
         task_id=card["task_id"], runner=card["runner"], topic=card["topic"],
         card=card, project_context_bundle=bundle,
     )
-    assert again == prompt
+    assert again.split(_CONTEXT_HEADER, 1)[0] == prompt.split(_CONTEXT_HEADER, 1)[0]
+    assert _fenced_context(again) == context
 
 
 def test_small_project_context_bundle_passes_through_unchanged() -> None:
@@ -690,7 +719,7 @@ def test_small_project_context_bundle_passes_through_unchanged() -> None:
         task_id="T", runner="claude", topic="t", card={"objective": "o"},
         project_context_bundle=bundle,
     )
-    assert prompt.endswith(bundle)
+    assert _fenced_context(prompt) == bundle
 
 
 def test_rework_delta_ships_only_findings_and_a_context_pointer() -> None:
@@ -704,24 +733,32 @@ def test_rework_delta_ships_only_findings_and_a_context_pointer() -> None:
         card=card, project_context_bundle=bundle, _budget_report=budget,
     )
     assert budget["mode"] == "rework_delta"
-    context = prompt.split(_CONTEXT_HEADER, 1)[1]
+    context = _fenced_context(prompt)
+    rendered = process_launcher._wcb.render_worker_project_context(bundle, card=card, rework=True)
+    rendered_bytes = len(rendered.text.encode("utf-8"))
     original = json.loads(bundle.split("PROJECT_CONTEXT_BUNDLE:\n", 1)[1])["evidence"]
     rules_bytes = len(json.dumps(
         original["development_rules"], ensure_ascii=False, separators=(",", ":"), sort_keys=True,
     ).encode("utf-8"))
     # development_rules travels verbatim and is counted outside the 1 KiB cap.
     assert budget["project_context_required_bytes"] == rules_bytes
-    assert budget["project_context_budgeted_bytes"] == len(context.encode("utf-8")) - rules_bytes
+    assert budget["project_context_budgeted_bytes"] == rendered_bytes - rules_bytes
     assert budget["project_context_budgeted_bytes"] <= process_launcher._wcb.MAX_REWORK_PROJECT_CONTEXT_BYTES == 1024
     assert budget["project_context_over_budget"] is False
-    assert budget["sections"]["project_context_bytes"] == len(context.encode("utf-8"))
+    assert budget["sections"]["project_context_bytes"] == rendered_bytes
+    assert len(context.encode("utf-8")) < rendered_bytes - rules_bytes
     assert len(context.encode("utf-8")) < len(bundle.encode("utf-8")) // 4
     assert "REJECT_FINDING_ROW_7" in prompt
     for marker in ("SG_ROW_", "KB_BODY_", "MEM_VALUE_", "SKILL_STEP_"):
         assert marker not in prompt
-    assert "FORBID_RULE_23" in prompt
+    assert "FORBID_RULE_23" in prompt and "FORBID_RULE_23" not in context
     pointer = json.loads(context.split("PROJECT_CONTEXT_POINTER:\n", 1)[1])
-    assert pointer["development_rules"] == original["development_rules"]
+    # The fenced pointer is the rendered pointer minus the lifted rules, which
+    # travel verbatim in the trusted block before the fence.
+    expected = json.loads(rendered.text.split("PROJECT_CONTEXT_POINTER:\n", 1)[1])
+    assert expected.pop("development_rules") == original["development_rules"]
+    assert pointer == expected
+    assert _trusted_rules(prompt) == original["development_rules"]
     assert pointer["mode"] == "rework_delta"
     assert pointer["bundle_bytes"] == len(bundle.encode("utf-8"))
     assert len(pointer["bundle_sha256"]) == 64
@@ -742,7 +779,7 @@ def test_rework_delta_passes_small_bundle_through_unchanged() -> None:
         task_id=card["task_id"], runner=card["runner"], topic=card["topic"],
         card=card, project_context_bundle=bundle, _budget_report=budget,
     )
-    assert prompt.split(_CONTEXT_HEADER, 1)[1] == bundle
+    assert _fenced_context(prompt) == bundle
     assert "PROJECT_CONTEXT_POINTER:" not in prompt
     assert budget["project_context_mode"] == "passthrough"
     assert budget["project_context_over_budget"] is False

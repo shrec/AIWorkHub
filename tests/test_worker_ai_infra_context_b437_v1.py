@@ -272,7 +272,13 @@ def test_common_prompt_delivery_and_receipt_are_distinct(
         )
         for runner in ("codex_b437", "claude_b437", "deepseek_b437")
     ]
-    assert prompts[0].split("PROJECT_CONTEXT_BUNDLE:", 1)[1] == prompts[1].split("PROJECT_CONTEXT_BUNDLE:", 1)[1]
+    # Each build fences the bundle with its own nonce (NF-2026-02475); the
+    # evidence between the fence lines is identical across adapters.
+    fenced = [
+        prompt.split("PROJECT_CONTEXT_BUNDLE:", 1)[1].rsplit("\nEND_UNTRUSTED_PROJECT_EVIDENCE nonce=", 1)[0]
+        for prompt in prompts
+    ]
+    assert fenced[0] == fenced[1] == fenced[2]
     # worker_prompt-3: the prompt carries the bundle but no longer asks the
     # model to copy the coordinator's own sha back; acknowledgement is derived
     # server-side (coordinator_prompt_binding). The receipt parser below stays
