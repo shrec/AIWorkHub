@@ -134,9 +134,11 @@ from .launch_zero_delta import (
     ZERO_DELTA_MIN_SECONDS,
     ZERO_DELTA_NOTICE,
     ZERO_DELTA_POLL_SECONDS,
+    InFlightToolClock,
     ZeroDeltaTripwire,
     changed_allowed_write_paths,
     evaluate_zero_delta_tripwire,
+    read_in_flight_hub_tool,
     split_lifecycle_tail,
     stated_lifecycle_tail,
     zero_delta_elapsed_share,
@@ -3880,6 +3882,9 @@ class _LiveProcess:
     zero_delta_tripwire_settled: bool = False
     zero_delta_notice_emitted: bool = False
     zero_delta_enforce_noticed: bool = False
+    # NF-2026-02571: seconds excluded from the stall clock while a hub-owned
+    # tool call heartbeats in the worker stream (immutable, so a safe default).
+    zero_delta_tool_clock: InFlightToolClock = InFlightToolClock()
 
 
 class _QualityReviewPrepFlight:
@@ -8177,6 +8182,12 @@ class ProcessManager:
             workspace = WorkerWorkspace.from_metadata(dict(workspace_metadata))
         except (KeyError, TypeError, ValueError, OSError):
             return None
+        # NF-2026-02571: time spent inside a heartbeating hub-owned tool call
+        # (the hub's own validation_run) is waiting, not stalling.
+        live.zero_delta_tool_clock = live.zero_delta_tool_clock.observe(
+            read_in_flight_hub_tool(live.stdout_path), now=time.monotonic()
+        )
+        tool_clock = live.zero_delta_tool_clock
         try:
             observation = evaluate_zero_delta_tripwire(
                 workspace=workspace,
@@ -8188,6 +8199,8 @@ class ProcessManager:
                     metadata.get("allow_unchanged_required_outputs") or ()
                 ),
                 notice_emitted=live.zero_delta_notice_emitted,
+                excluded_seconds=tool_clock.excluded_seconds,
+                in_flight_tool=tool_clock.in_flight_tool,
             )
         except OSError:
             # An unreadable workspace is not evidence of an empty run.
