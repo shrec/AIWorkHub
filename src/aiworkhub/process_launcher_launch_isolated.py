@@ -730,6 +730,18 @@ def launch_isolated(
             )
         except ValueError as exc:
             raise LaunchRejected(str(exc)) from exc
+        # NF-2026-02497: refuse a card the finalizer would refuse from its
+        # launch-fixed inputs.  It runs after every existing identity,
+        # admission, read-surface and backend refusal (so each keeps its own
+        # reason and order) and before the reservation, workspace, claim or
+        # provider.  The validation-only replay lane above re-validates a
+        # retained candidate and launches no provider, so it is not gated;
+        # reviewers provision via create_quality_review_workspace, not the
+        # seed closure.
+        if quality_review_binding is None:
+            from . import launch_preflight as _launch_preflight
+
+            _launch_preflight.refuse_unwinnable_launch(self.repo, card, LaunchRejected)
         prepare_receipt: dict[str, Any] | None = None
         launch_phase = "workspace_and_runtime_provision"
         reservation_ctx = (

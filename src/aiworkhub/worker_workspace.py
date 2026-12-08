@@ -6530,12 +6530,11 @@ def validate_required_outputs(
     unchanged_mandatory_outputs: list[str] = []
     scope_violations: list[dict[str, str]] = []
     legacy_error_codes: list[str] = []
+    from . import launch_preflight as _launch_preflight  # one scope check (NF-2026-02497)
     for pattern in required_patterns:
-        if not _matches(pattern, workspace.allowed_writes):
-            scope_violations.append(
-                {"path": pattern, "reason": "required_output_not_allowed"}
-            )
-            legacy_error_codes.append(f"required_output_not_allowed:{pattern}")
+        if violation := _launch_preflight.required_output_scope_violation(pattern, workspace.allowed_writes):
+            scope_violations.append(violation[0])
+            legacy_error_codes.append(violation[1])
             continue
         matches: list[str]
         if is_glob := any(ch in pattern for ch in "*?["):
@@ -6678,16 +6677,8 @@ def validate_required_outputs(
                 for p in allowed
             )
     if missing_required_artifacts or unchanged_mandatory_outputs or scope_violations:
-        diagnostics = {
-            "missing_required_artifacts": missing_required_artifacts,
-            "unchanged_mandatory_outputs": unchanged_mandatory_outputs,
-            "scope_violations": scope_violations,
-            "primary_validation_result": records,
-            "legacy_error_codes": legacy_error_codes,
-        }
-        raise WorkspaceError(
-            "required_output_mismatch:"
-            + json.dumps(diagnostics, sort_keys=True, separators=(",", ":"))
+        raise _launch_preflight.required_output_mismatch_error(
+            missing_required_artifacts, unchanged_mandatory_outputs, scope_violations, records, legacy_error_codes
         )
     return records
 
