@@ -216,6 +216,16 @@ def _processing_task_queue(root):
         conn.close()
 
 
+def _read_heartbeat(path):
+    """The heartbeat JSON; Windows refuses an open while the watcher's os.replace swaps it."""
+    for _ in range(100):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except PermissionError:
+            time.sleep(0.01)
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
 def test_watch_heartbeat_is_kept_while_polling_and_removed_on_timeout(db_path, tmp_path, capsys, monkeypatch):
     heartbeat = _heartbeat_path(tmp_path)
     _processing_task_queue(tmp_path)
@@ -255,7 +265,7 @@ def test_watch_heartbeat_is_kept_while_polling_and_removed_on_timeout(db_path, t
         deadline = time.monotonic() + 5.0
         while not heartbeat.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
-        record = json.loads(heartbeat.read_text(encoding="utf-8"))
+        record = _read_heartbeat(heartbeat)
         assert record["pid"] == os.getpid()
         assert record["poll_interval"] == 0.05
         first = datetime.fromisoformat(record["updated_at"])
@@ -265,7 +275,7 @@ def test_watch_heartbeat_is_kept_while_polling_and_removed_on_timeout(db_path, t
         refresh_deadline = time.monotonic() + 20.0
         while later <= first and time.monotonic() < refresh_deadline:
             time.sleep(0.02)
-            later = datetime.fromisoformat(json.loads(heartbeat.read_text(encoding="utf-8"))["updated_at"])
+            later = datetime.fromisoformat(_read_heartbeat(heartbeat)["updated_at"])
         assert later > first
         # A live watcher satisfies the Stop guard for this session's processing card.
         assert tool_guard_hook.stop_decision(stop_payload, tmp_path) is None

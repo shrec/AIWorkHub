@@ -204,7 +204,8 @@ def test_on_a_claude_route_the_neutral_tools_match_the_claude_aliases(tmp_path, 
     assert [m["task_id"] for m in via_alias["second"]["members"]] == ["T-2"]
     assert via_alias["second"]["ack"]  # the first batch rode on the second wait
     assert (via_alias["acked"]["ok"], via_alias["acked"]["status"]) == (True, "delivered")
-    assert (via_alias["again"]["ok"], via_alias["again"]["status"]) == (False, "ack_rejected")
+    # NF-2026-02556: a re-ack by the same lease after delivery is idempotent.
+    assert (via_alias["again"]["ok"], via_alias["again"]["status"]) == (True, "already_delivered")
     assert via_alias["idle"][:2] == (True, "timeout_no_callback")
     assert {row[3] for row in via_alias["outbox"]} == {"delivered"}
     assert {row[1] for row in via_alias["outbox"]} == {"claude"}
@@ -270,7 +271,7 @@ def test_a_verified_opencode_route_bootstraps_receives_and_acks(repo, monkeypatc
     acked = manager_mailbox.manager_callback_ack(first["batch_id"], first["lease_id"])
     assert acked == {"ok": True, "status": "delivered", "provider": "opencode", "batch_id": first["batch_id"]}
     again = manager_mailbox.manager_callback_ack(first["batch_id"], first["lease_id"])
-    assert (again["ok"], again["status"]) == (False, "ack_rejected")
+    assert (again["ok"], again["status"], again["reason"]) == (True, "already_delivered", "already_delivered")
     assert _outbox() == [("T-OC", "opencode", _SES, "delivered")]
     # The Claude-named alias never serves an OpenCode route.
     assert core.claude_callback_wait(1)["reason"] == "verified_claude_manager_required"

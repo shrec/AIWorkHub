@@ -2285,6 +2285,64 @@ def mark_batch_delivered(conn: sqlite3.Connection, batch_id: str, lease_id: str)
     return True
 
 
+def acknowledge_callback_batch_result(
+    conn: sqlite3.Connection,
+    batch_id: str,
+    lease_id: str,
+    *,
+    provider: str,
+    origin_thread_id: str,
+    idempotent_on_delivered: bool = False,
+) -> dict[str, Any]:
+    """Acknowledge one exact leased batch and report why (NF-2026-02556).
+
+    Same predicate as :func:`acknowledge_callback_batch`
+    (:func:`_acknowledge_inside_transaction`), but the refusal/acceptance
+    reason is returned.  With ``idempotent_on_delivered`` the same lease on
+    the same provider/origin route that already delivered the batch (auto-acked
+    by reference from a same-session accept/reject, or by the piggyback ack on
+    the next wait) is acknowledged with reason ``already_delivered``; a
+    delivered batch under a different lease or route is refused naming
+    ``lease_mismatch`` / ``provider_mismatch`` / ``origin_thread_mismatch``
+    instead of the generic ``batch_not_inflight:delivered``.  An unknown batch
+    still refuses with ``batch_not_found``.
+    """
+    _ensure_callback_batches_table(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        result = _acknowledge_inside_transaction(
+            conn,
+            batch_id=batch_id,
+            lease_id=lease_id,
+            provider=provider,
+            origin_thread_id=origin_thread_id,
+            now_iso=utc_now(),
+            idempotent_on_delivered=idempotent_on_delivered,
+        )
+        if (
+            idempotent_on_delivered
+            and not result["acknowledged"]
+            and result["reason"] == "batch_not_inflight:delivered"
+        ):
+            row = conn.execute(
+                "SELECT lease_id, provider, origin_thread_id "
+                "FROM callback_batches WHERE batch_id=?",
+                (result["batch_id"],),
+            ).fetchone()
+            if row is not None:
+                if row["lease_id"] != str(lease_id).strip():
+                    result["reason"] = "lease_mismatch"
+                elif str(row["provider"] or "").lower() != str(provider or "").lower():
+                    result["reason"] = "provider_mismatch"
+                elif row["origin_thread_id"] != origin_thread_id:
+                    result["reason"] = "origin_thread_mismatch"
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return result
+
+
 def acknowledge_callback_batch(
     conn: sqlite3.Connection,
     batch_id: str,
@@ -2301,23 +2359,17 @@ def acknowledge_callback_batch(
 
     The predicate is :func:`_acknowledge_inside_transaction`, shared with the
     piggybacked ack of :func:`acknowledge_then_claim`, so the two ack paths
-    can never drift.
+    can never drift.  A second ack of an already-delivered batch stays
+    ``False`` here; :func:`acknowledge_callback_batch_result` is the
+    idempotent, reason-returning variant.
     """
-    _ensure_callback_batches_table(conn)
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        result = _acknowledge_inside_transaction(
-            conn,
-            batch_id=batch_id,
-            lease_id=lease_id,
-            provider=provider,
-            origin_thread_id=origin_thread_id,
-            now_iso=utc_now(),
-        )
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
+    result = acknowledge_callback_batch_result(
+        conn,
+        batch_id,
+        lease_id,
+        provider=provider,
+        origin_thread_id=origin_thread_id,
+    )
     return bool(result["acknowledged"])
 
 

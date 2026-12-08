@@ -1000,22 +1000,39 @@ def claude_callback_ack(batch_id: str, lease_id: str) -> dict[str, Any]:
 def route_callback_ack(
     identity: Mapping[str, str], provider: str, batch_id: str, lease_id: str,
 ) -> dict[str, Any]:
-    """Acknowledge one batch on one already-verified mailbox route (NF-2026-00240)."""
+    """Acknowledge one batch on one already-verified mailbox route (NF-2026-00240).
+
+    NF-2026-02556: an explicit ack of a batch this same lease on this same
+    route already delivered (auto-acked by reference from a same-session
+    accept/reject, or by the piggyback ack on the next wait) is
+    ``ok: true, status: already_delivered``; every other refusal is
+    ``ok: false, status: ack_rejected`` and names its ``reason``.
+    """
     from . import core  # lazy: core re-exports this module
     conn = core._canonical_connect()
     try:
-        acknowledged = core.callback_store.acknowledge_callback_batch(
+        result = core.callback_store.acknowledge_callback_batch_result(
             conn,
             batch_id,
             lease_id,
             provider=provider,
             origin_thread_id=identity["session_id"],
+            idempotent_on_delivered=True,
         )
     finally:
         conn.close()
-    return {
+    acknowledged = bool(result["acknowledged"])
+    reason = str(result.get("reason") or "")
+    if acknowledged:
+        status = "already_delivered" if reason == "already_delivered" else "delivered"
+    else:
+        status = "ack_rejected"
+    reply: dict[str, Any] = {
         "ok": acknowledged,
-        "status": "delivered" if acknowledged else "ack_rejected",
+        "status": status,
         "provider": provider,
         "batch_id": batch_id,
     }
+    if reason:  # a plain delivered ack stays byte-identical; refusals/idempotent name why
+        reply["reason"] = reason
+    return reply
