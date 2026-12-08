@@ -62,6 +62,21 @@ def _write(path: Path, text: str) -> None:
     path.write_bytes(text.encode("utf-8"))
 
 
+# NF-2026-02558: the two concurrency tests that park a builder thread on an
+# Event while the main thread queries failed only inside the loaded AppContainer
+# finalization neighbour run (-n 4, 3598 tests, 1347s); their failure message was
+# lost to diagnostic-tail truncation.  Measured: this whole file passes inside the
+# same AppContainer lane on its own (272 passed, the only 4 failures being the
+# b895 key-DACL tests), so no static lane property (native git cwd, chmod,
+# symlink, long path, 8.3 names) is involved, and sg.focus/file_query only open a
+# read-only connection.  Inferred cause: the fixed 5s/10s handshake deadlines --
+# under that load the parked thread's own wait expires before the main thread's
+# queries finish, so the build or publication raises.  The waits return as soon
+# as the event is set, so a wide bound changes nothing on a fast host and only
+# stops charging lane load as a failure.
+_HANDSHAKE_WAIT_SECONDS = 120
+
+
 @pytest.mark.parametrize("operation", ["index", "remove"])
 def test_single_file_mutation_publishes_staging_without_writable_canonical(
     tmp_path, monkeypatch, operation,
@@ -161,7 +176,7 @@ def test_single_file_mutation_is_visible_only_after_publication(
     def gated_publish(staging_path, canonical_path, **kwargs):
         assert Path(canonical_path) == canonical
         candidate_ready.set()
-        assert release_publication.wait(10)
+        assert release_publication.wait(_HANDSHAKE_WAIT_SECONDS)
         return original_publish(staging_path, canonical_path, **kwargs)
 
     monkeypatch.setattr(sg, "_publish_staged_generation", gated_publish)
@@ -179,14 +194,14 @@ def test_single_file_mutation_is_visible_only_after_publication(
 
     thread = threading.Thread(target=mutate)
     thread.start()
-    assert candidate_ready.wait(10)
+    assert candidate_ready.wait(_HANDSHAKE_WAIT_SECONDS)
     assert sg.focus(repo, "committed", budget=8)["matches"]
     assert sg.file_query(repo, "app.py", budget=8)["matches"]
     if operation == "index":
         assert not sg.focus(repo, "refreshed", budget=8)["matches"]
 
     release_publication.set()
-    thread.join(10)
+    thread.join(_HANDSHAKE_WAIT_SECONDS)
     assert not thread.is_alive()
     assert errors == []
     if operation == "index":
@@ -1723,7 +1738,7 @@ def test_committed_generation_remains_queryable_during_next_build_extraction(
         if not blocked_once:
             blocked_once = True
             entered.set()
-            assert release.wait(5)
+            assert release.wait(_HANDSHAKE_WAIT_SECONDS)
         return original_extract(*args, **kwargs)
 
     monkeypatch.setattr(sgast, "extract_file", delayed_extract)
@@ -1737,13 +1752,13 @@ def test_committed_generation_remains_queryable_during_next_build_extraction(
 
     thread = threading.Thread(target=build, daemon=True)
     thread.start()
-    assert entered.wait(5)
+    assert entered.wait(_HANDSHAKE_WAIT_SECONDS)
     try:
         queries = [sg.focus(repo, "stable_probe", 8) for _ in range(3)]
         assert all(result["matches"] for result in queries)
     finally:
         release.set()
-        thread.join(10)
+        thread.join(_HANDSHAKE_WAIT_SECONDS)
     assert len(outcome) == 1
     assert isinstance(outcome[0], sg.BuildReport)
 

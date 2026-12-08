@@ -74,6 +74,28 @@ def _ensure_deepseek_credentials_stub() -> None:
 _ensure_deepseek_credentials_stub()
 
 from aiworkhub import process_launcher, worker_workspace  # noqa: E402
+from terminal_authority_dacl_probe import (  # noqa: E402
+    TERMINAL_AUTHORITY_DACL_SKIP_REASON,
+    probe_terminal_authority_dacl_blocked,
+)
+
+# NF-2026-02558: every test here mints a terminal-authority key, whose owner-only
+# DACL hardening the AppContainer validation lane refuses with WRITE_DAC error 5.
+# Skips only when the helper module's measured probe sees exactly that refusal.
+pytestmark = pytest.mark.usefixtures("terminal_authority_dacl_or_skip")
+
+
+@pytest.fixture(scope="module")
+def terminal_authority_dacl_blocked(tmp_path_factory: pytest.TempPathFactory) -> bool:
+    """Probe terminal-authority key DACL hardening ONCE per module."""
+
+    return probe_terminal_authority_dacl_blocked(tmp_path_factory)
+
+
+@pytest.fixture
+def terminal_authority_dacl_or_skip(terminal_authority_dacl_blocked: bool) -> None:
+    if terminal_authority_dacl_blocked:
+        pytest.skip(TERMINAL_AUTHORITY_DACL_SKIP_REASON)
 
 
 def _chmod_blocked_by_sandbox() -> bool:

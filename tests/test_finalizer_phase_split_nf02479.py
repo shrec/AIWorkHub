@@ -47,8 +47,11 @@ CHILD = (5102, 22)
 FINALIZER = (5103, 23)
 RID, TID, RUNNER = "3f0c2a9e7b5d4e0f8a1b2c3d4e5f6a7b", "phase-split-card", "claude_a"
 # The shortened per-command deadline: every slow phase below outlives it.
-SHORT_MAX_SECONDS = 0.5
-SLOW_SECONDS = 1.2
+# NF-2026-02558: margins sized for a loaded AppContainer neighbour lane, where
+# the gap between entering ``validating`` and the first command read exceeded
+# a 0.5 s deadline; SLOW stays twice the deadline so every "past it" holds.
+SHORT_MAX_SECONDS = 1.5
+SLOW_SECONDS = 3.0
 STALL_WINDOW_SECONDS = 0.4
 BEAT_INTERVAL_SECONDS = 0.05
 

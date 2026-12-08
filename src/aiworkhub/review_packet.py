@@ -87,6 +87,10 @@ def red_finalization_neighbours(evidence: Any) -> dict[str, Any] | None:
     ``evidence`` is a terminal review's evidence; the run sits at
     ``quality_gate.full_validation_snapshot.neighbour_tests``. The view names the
     failed tests, so a manager never re-runs the suite to learn them.
+    NF-2026-02558: it also carries ``failure_reasons`` (each charged node's first
+    error line), ``base_red`` and ``base_red_refused`` (why the base_red rule did
+    not excuse the nodes), so a manager can tell a lane failure from a candidate
+    failure without reading process logs.
     """
     from .accept_neighbour_tests import red_neighbour_view
 

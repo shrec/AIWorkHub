@@ -412,9 +412,15 @@ def test_failing_neighbour_refuses_naming_the_failed_test() -> None:
         "first_failure": "FAILED tests/test_a.py::test_contract - AssertionError: drift",
         # NF-2026-02101: the still-red nodes were tried on canonical HEAD; a
         # workspace without a repository HEAD cannot excuse them, and says so.
+        "base_red": False,
         "base_red_refused": (
             "base_unavailable:WorkspaceError:neighbour_canonical_head_unavailable"
         ),
+        # NF-2026-02558: each reported node's own first error line.
+        "failure_reasons": {
+            "tests/test_a.py::test_contract": "AssertionError: drift",
+            "tests/test_b.py": "ImportError",
+        },
     }
 
 

@@ -153,6 +153,13 @@ MAX_REPORTED_FAILURES = 20
 # base; MAX_REPORTED_FAILURES caps only what a refusal reports.
 MAX_RERUN_NODES = 200
 _FIRST_FAILURE_CHARS = 500
+# NF-2026-02558: a refusal names each reported node's first error line, capped per
+# node and shrunk to this head before any failed node is dropped from the detail.
+_NODE_REASON_CHARS = 200
+_NODE_REASON_MIN_CHARS = 40
+# NF-2026-02558: the base_red rule could not run because the red run named no
+# rerunnable failed nodes; recorded so a refusal never leaves base_red unexplained.
+RERUN_NOT_ATTEMPTED = "rerun_not_attempted:no_rerunnable_failed_nodes"
 # A selected path becomes one argv token of ``python -m pytest``; anything
 # needing quoting is not a test path this lane runs.
 _TEST_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py")
@@ -1655,6 +1662,51 @@ def _failed_tests(
     return failed[:limit], first_line[:_FIRST_FAILURE_CHARS]
 
 
+def _node_reasons(rows: Iterable[Mapping[str, Any]], nodes: Sequence[str]) -> dict[str, str]:
+    """NF-2026-02558: each of ``nodes``' first error line, bounded, in ``nodes`` order.
+
+    Read from the same summary lines :func:`_failed_tests` parses (the digest
+    first, the ANSI-stripped tails after); a line with a ``- <message>`` part
+    beats a bare ``FAILED <node>`` one. The reason is that message, else the bare
+    line, so a node with no recorded message is still named, never invented.
+    """
+    wanted = [str(node) for node in nodes][:MAX_REPORTED_FAILURES]
+    lines: dict[str, str] = {}
+
+    def offer(node: str, line: str) -> None:
+        if node in wanted and (node not in lines or (" - " in line and " - " not in lines[node])):
+            lines[node] = line
+
+    for row in rows:
+        for node, line in _digest_entries(row)[0]:
+            offer(node, line)
+        for key in ("stdout_tail", "stderr_tail"):
+            raw = row.get(key)
+            if not isinstance(raw, str):
+                continue
+            text = _strip_ansi(raw)
+            for match in _PYTEST_FAILURE.finditer(text):
+                offer(match.group(1), text[match.start() :].split("\n", 1)[0].strip())
+    reasons: dict[str, str] = {}
+    for node in wanted:
+        head, sep, message = lines.get(node, "").partition(" - ")
+        reason = (message if sep else head).strip()
+        if reason:
+            reasons[node] = reason[:_NODE_REASON_CHARS]
+    return reasons
+
+
+def _reasons_of(value: Any) -> dict[str, str]:
+    """A recorded ``failure_reasons`` map, bounded and string-typed; ``{}`` otherwise."""
+    if not isinstance(value, Mapping):
+        return {}
+    return {
+        str(node): str(reason)[:_NODE_REASON_CHARS]
+        for node, reason in list(value.items())[:MAX_REPORTED_FAILURES]
+        if str(reason).strip()
+    }
+
+
 def _red(rows: Sequence[Mapping[str, Any]]) -> bool:
     return any(row.get("returncode") != 0 or row.get("timed_out") for row in rows)
 
@@ -2013,6 +2065,22 @@ def _fit_detail(detail: dict[str, Any]) -> str:
     def _trimmable() -> bool:
         return len(detail["failed"]) > 1 or len(detail.get("environment_suspect_nodes") or ()) > 1
 
+    # NF-2026-02558: per-node reasons shrink before any failed node is dropped:
+    # halve the texts down to a short head, then drop reasons from the end.
+    reasons = detail.get("failure_reasons")
+    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(reasons, dict) and reasons:
+        if max(len(value) for value in reasons.values()) > _NODE_REASON_MIN_CHARS:
+            reasons = {
+                node: value[: max(_NODE_REASON_MIN_CHARS, len(value) // 2)]
+                for node, value in reasons.items()
+            }
+        else:
+            reasons = dict(list(reasons.items())[:-1])
+        detail["failure_reasons"] = reasons
+        text = json.dumps(detail)
+    if isinstance(reasons, dict) and not reasons:
+        del detail["failure_reasons"]
+        text = json.dumps(detail)
     while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and _trimmable():
         if len(detail["failed"]) > 1:
             detail["failed"] = detail["failed"][:-1]
@@ -2081,7 +2149,12 @@ def _refusal(
             detail["output_tail"] = tail
     if base_red_refused:
         # NF-2026-02101: why the still-red nodes were not excused as base_red.
+        detail["base_red"] = False
         detail["base_red_refused"] = base_red_refused[:_FIRST_FAILURE_CHARS]
+    # NF-2026-02558: each reported node's own first error line.
+    reasons = _node_reasons(rows, failed)
+    if reasons:
+        detail["failure_reasons"] = reasons
     return WorkspaceError(NEIGHBOUR_FAILURE_PREFIX + _fit_detail(detail))
 
 
@@ -2208,7 +2281,10 @@ def _run_selection(
         return _with_unexecuted(evidence, selection, rows, tree)
     nodes = _rerun_nodes(selection, rows, rerunnable and _red(rows))
     if not nodes:
-        raise _refusal(selection.tests, rows, error, tree=tree)
+        # NF-2026-02558: the base_red rule never ran -- say so instead of nothing.
+        raise _refusal(
+            selection.tests, rows, error, base_red_refused=RERUN_NOT_ATTEMPTED, tree=tree
+        )
     rerun_command = neighbour_command(nodes, serial=True, tree=tree)
     started = clock()
     rerun_rows, rerun_error, rerun_verdict = _attempt(
@@ -2488,6 +2564,15 @@ def run_finalization_neighbours(
         failed["first_failure"] = str(
             detail.get("first_failure") or failed["error"]
         )[:_FIRST_FAILURE_CHARS]
+        # NF-2026-02558: each charged node's first error line and why base_red did
+        # not excuse it, so a reviewer tells a lane failure from a candidate one.
+        failed["failure_reasons"] = _reasons_of(detail.get("failure_reasons")) or _node_reasons(
+            rows, failed["failed"]
+        )
+        failed["base_red"] = bool(detail.get("base_red"))
+        failed["base_red_refused"] = str(detail.get("base_red_refused") or "")[
+            :_FIRST_FAILURE_CHARS
+        ]
         failed["failure_kind"] = _failure_kind(cause, failed["failed"])
         if failed["failure_kind"] == FAILURE_KIND_ENVIRONMENT:
             failed["restriction"] = str(getattr(cause, "restriction", "") or "")
@@ -2526,13 +2611,27 @@ def red_neighbour_view(recorded: Any) -> dict[str, Any] | None:
         "first_failure": str(
             recorded.get("first_failure") or detail.get("first_failure") or error
         )[:_FIRST_FAILURE_CHARS],
+        # NF-2026-02558: why each node was charged, and why base_red did not excuse it.
+        "failure_reasons": _reasons_of(
+            recorded.get("failure_reasons") or detail.get("failure_reasons")
+        ),
+        "base_red": bool(recorded.get("base_red") or detail.get("base_red")),
+        "base_red_refused": str(
+            recorded.get("base_red_refused") or detail.get("base_red_refused") or ""
+        )[:_FIRST_FAILURE_CHARS],
     }
 
 
 def _view_detail(view: Mapping[str, Any], **extra: Any) -> str:
+    named: dict[str, Any] = {}
+    if view.get("failure_reasons"):
+        named["failure_reasons"] = dict(view["failure_reasons"])
+    if view.get("base_red_refused"):
+        named["base_red"] = bool(view.get("base_red"))
+        named["base_red_refused"] = str(view["base_red_refused"])
     return _fit_detail({
         "tests": list(view["selected"]), "failed": list(view["failed"]),
-        "first_failure": str(view["first_failure"]), **extra,
+        "first_failure": str(view["first_failure"]), **named, **extra,
     })
 
 
