@@ -83,11 +83,15 @@ def _raise_if_finalization_cancelled() -> None:
 
 
 def _note_materialization_progress() -> None:
-    """NF-2026-02479: stamp a materializing finalizer's progress (no-op elsewhere)."""
-    if __package__:  # script mode never runs a finalizer
-        from .finalize_retry_dispatch import note_materialization_progress
+    """NF-2026-02479: stamp a materializing finalizer's progress (no-op elsewhere).
 
-        note_materialization_progress()
+    Looked up like its siblings above: a materializing finalizer only runs with
+    ``finalize_retry_dispatch`` loaded, and the former static import put
+    ``process_launcher`` and ``core`` into every seed closure.
+    """
+    dispatch = _finalization_dispatch()
+    if dispatch is not None:
+        dispatch.note_materialization_progress()
 
 
 def _run_validation_command(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
