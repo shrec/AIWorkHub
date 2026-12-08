@@ -4626,7 +4626,14 @@ def accept_review(
                 self.repo, card, request_id, task_id, workspace, evidence
             )
             if host_refusal:
-                return {"ok": False, "error": host_refusal, "request_id": request_id, "task_id": task_id}
+                # NF-2026-01176: the refusal names the stage verdict it read.
+                return {
+                    "ok": False,
+                    "error": host_refusal,
+                    "request_id": request_id,
+                    "task_id": task_id,
+                    "host_stage": host_validation_stage.refusal_detail(self.repo, request_id),
+                }
 
         readonly_quality_review = _card_is_readonly_quality_review(card)
         readonly_research = (
@@ -5427,6 +5434,10 @@ def accept_review(
                         "request_id": request_id,
                         "task_id": task_id,
                         "promoted_paths": [],
+                        # NF-2026-01176: the refusal names the stage verdict it read.
+                        "host_stage": host_validation_stage.refusal_detail(
+                            self.repo, request_id
+                        ),
                     }
             # NF-2026-01068: the SAME verdict function accept_preview returns.
             accept_fold = accept_reviewer_verdict(

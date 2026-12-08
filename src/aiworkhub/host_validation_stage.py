@@ -87,6 +87,15 @@ SECTION_TAIL_CHARS = 1024
 MAX_FAILURE_LINES = 50
 MAX_FAILURE_LINE_CHARS = 512
 _FAILURE_LINE = re.compile(r"(?:FAILED|ERROR) \S")
+# NF-2026-01176: under ``-rs`` (or any -r without f/E) the short summary has no
+# FAILED/ERROR line, so failures are also read from the FAILURES/ERRORS banners.
+_SECTION_HEADER = re.compile(r"=+ (?P<name>.+?) =+")
+_FAILURE_SECTIONS = {"FAILURES": "FAILED", "ERRORS": "ERROR"}
+_FAILURE_BANNER = re.compile(r"_{3,} (?P<name>.+?) _{3,}")
+_ERROR_BANNER_PREFIX = re.compile(r"ERROR (?:at (?:setup|call|teardown) of |collecting )")
+_TRACE_LOCATION = re.compile(r"(?P<path>(?:[A-Za-z]:)?[^\s:]+\.py):\d+:(?:\s|$)")
+# Shown in an accept refusal's ``host_stage`` detail (NF-2026-01176).
+MAX_REFUSAL_FAILED_TESTS = 8
 MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
 MAX_REPORTED_PATHS = 200
 MARKER_WRITE_GRACE_SECONDS = 60.0
@@ -519,19 +528,59 @@ def _tail(path: Path) -> tuple[str, bool]:
     return data.decode("utf-8", "replace"), size > MAX_OUTPUT_TAIL_BYTES
 
 
+def _is_test_file(path: str) -> bool:
+    name = path.replace("\\", "/").rsplit("/", 1)[-1]
+    return name.startswith("test_") or name.endswith("_test.py")
+
+
+def _banner_entry(banner: Mapping[str, str]) -> tuple[str, str, str]:
+    """``(line, node id, bare name)`` of one FAILURES/ERRORS banner (NF-2026-01176).
+
+    ``Class.test`` becomes ``Class::test``; the first test-file traceback
+    location (else the first location) names the file; without one the line
+    carries the bare banner name. A ``collecting <path>`` banner is its path.
+    """
+    kind, name = banner["kind"], banner["name"]
+    prefix = _ERROR_BANNER_PREFIX.match(name)
+    if prefix is not None:
+        name = name[prefix.end():]
+    path_part = name.partition("[")[0]  # a parametrize id may contain '/'
+    if "/" in path_part or "\\" in path_part or path_part.endswith(".py"):
+        node = name.replace("\\", "/")
+        return f"{kind} {node}"[:MAX_FAILURE_LINE_CHARS], node, node
+    head, bracket, params = name.partition("[")
+    bare = "::".join(part for part in head.split(".") if part) + bracket + params
+    location = (banner.get("test_location") or banner.get("location") or "").replace("\\", "/")
+    node = f"{location}::{bare}" if location else bare
+    return f"{kind} {node}"[:MAX_FAILURE_LINE_CHARS], node, bare
+
+
+def _summary_node(line: str) -> str:
+    return line.split(" ", 1)[-1].split(" - ", 1)[0].strip()
+
+
 def failure_summary_lines(*paths: Path) -> list[str]:
     """pytest ``FAILED <nodeid>`` / ``ERROR <nodeid>`` lines from the FULL output files.
 
     NF-2026-01006: the stored tails keep only the last bytes, so a long run's
     failing node ids would be lost. Streams each file line by line; keeps at
     most :data:`MAX_FAILURE_LINES` lines, each cut to :data:`MAX_FAILURE_LINE_CHARS`.
+
+    NF-2026-01176: a run whose ``-r`` flags omit ``f``/``E`` (e.g. ``-rs``) has
+    no such summary line, so each ``____ name ____`` banner inside the
+    ``= FAILURES =`` / ``= ERRORS =`` sections also yields one entry; a banner
+    whose test already has a summary line is dropped, so a default run's list
+    is exactly the summary lines, in their order.
     """
     found: list[str] = []
+    banners: list[dict[str, str]] = []
     for path in paths:
         try:
             handle = open(path, "rb")
         except OSError:
             continue
+        section = ""
+        pending: dict[str, str] | None = None
         with handle:
             for raw in handle:
                 line = raw.decode("utf-8", "replace").strip()
@@ -539,6 +588,47 @@ def failure_summary_lines(*paths: Path) -> list[str]:
                     found.append(line[:MAX_FAILURE_LINE_CHARS])
                     if len(found) >= MAX_FAILURE_LINES:
                         return found
+                    continue
+                header = _SECTION_HEADER.fullmatch(line)
+                if header is not None:
+                    section = _FAILURE_SECTIONS.get(header.group("name").strip(), "")
+                    pending = None
+                    continue
+                if not section:
+                    continue
+                banner = _FAILURE_BANNER.fullmatch(line)
+                if banner is not None:
+                    pending = None
+                    if len(banners) < MAX_FAILURE_LINES:
+                        pending = {"kind": section, "name": banner.group("name").strip()}
+                        banners.append(pending)
+                    continue
+                if pending is None or pending.get("test_location"):
+                    continue
+                location = _TRACE_LOCATION.match(line)
+                if location is not None:
+                    where = location.group("path")
+                    pending.setdefault("location", where)
+                    if _is_test_file(where):
+                        pending["test_location"] = where
+    # Dedupe by (kind, node): a FAILED and a teardown ERROR of one test are two
+    # entries, as in pytest's own summary. The bare-name match runs only against
+    # pytest's summary lines, so same-named tests in two files never shadow
+    # each other under ``-rs``.
+    summary = {(line.split(" ", 1)[0], _summary_node(line)) for line in found}
+    seen = set(summary)
+    for banner in banners:
+        entry, node, bare = _banner_entry(banner)
+        kind = banner["kind"]
+        if (kind, node) in seen or any(
+            known_kind == kind and (known == bare or known.endswith("::" + bare))
+            for known_kind, known in summary
+        ):
+            continue
+        seen.add((kind, node))
+        found.append(entry)
+        if len(found) >= MAX_FAILURE_LINES:
+            break
     return found
 
 
@@ -2320,6 +2410,48 @@ def accept_gate(repo_root: Path, card: Mapping[str, Any], request_id: str) -> st
     return "" if state == "passed" else f"host_validation_stage_{state}"
 
 
+def refusal_detail(repo_root: str | os.PathLike[str], request_id: str) -> dict[str, Any]:
+    """What an accept refusal shows of this request's host stage result (NF-2026-01176).
+
+    ``state`` is the persisted result's (``missing`` without one, ``unreadable``
+    when it cannot be read, ``identity_mismatch`` for another request's);
+    ``failed_tests`` are the first :data:`MAX_REFUSAL_FAILED_TESTS` across the
+    host commands; ``returncode`` and the log paths are the first failing host
+    command's. Read-only and never raises: it explains a refusal, it never
+    decides one -- :func:`accept_gate` alone does.
+    """
+    try:
+        result = read_result(repo_root, request_id)
+        if result is None:
+            return {"state": "missing"}
+        state = str(result.get("state") or "unknown")
+        if state == "unreadable":
+            return {"state": "unreadable", "reason": result.get("reason")}
+        if result.get("request_id") != request_id:
+            return {"state": "identity_mismatch"}
+        commands = result.get("host_commands")
+        listed = commands if isinstance(commands, list) else []
+        rows = [row for row in listed if isinstance(row, Mapping)]
+        failed_tests: list[str] = []
+        for row in rows:
+            tests = row.get("failed_tests")
+            for line in tests if isinstance(tests, list) else []:
+                if len(failed_tests) >= MAX_REFUSAL_FAILED_TESTS:
+                    break
+                failed_tests.append(str(line)[:MAX_FAILURE_LINE_CHARS])
+        failing: Mapping[str, Any] = next((row for row in rows if _row_failed(row)), {})
+        return {
+            "state": state,
+            "failed_step": result.get("failed_step"),
+            "failed_tests": failed_tests,
+            "returncode": failing.get("returncode"),
+            "stdout_log": failing.get("stdout_log"),
+            "stderr_log": failing.get("stderr_log"),
+        }
+    except Exception as exc:  # noqa: BLE001 -- detail only; the refusal itself stands
+        return {"state": "unreadable", "reason": type(exc).__name__}
+
+
 # ------------------------------------------------------------------- read views
 
 
@@ -2391,10 +2523,17 @@ def candidate_tree(repo_root: str | os.PathLike[str], request_id: str) -> dict[s
         "path": path,
         "updated_at": state.get("updated_at"),
     }
+    # NF-2026-01176: the stage verdict sits beside the unchanged tree state, so a
+    # ready tree is never read as a passed stage; only this request's own
+    # ``passed`` result is ``stage_passed`` (fail closed).
     # NF-2026-02557: a failed stage names its cause here (e.g. the merge conflict).
     result = read_result(repo_root, request_id)
-    if isinstance(result, Mapping) and result.get("state") == "failed":
-        view["stage_state"] = "failed"
+    stage_state = "missing" if result is None else str(result.get("state") or "unknown")
+    view["stage_state"] = stage_state
+    view["stage_passed"] = (
+        stage_state == "passed" and result is not None and result.get("request_id") == request_id
+    )
+    if result is not None and stage_state == "failed":
         view["detail"] = result.get("detail")
         view["failed_step"] = result.get("failed_step")
     return view
