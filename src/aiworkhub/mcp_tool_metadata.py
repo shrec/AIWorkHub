@@ -393,6 +393,9 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_learning_commit": _MANAGER,
     "aiworkhub_manager_needfix_markdown_preview": _MANAGER_CALLABLE,
     "aiworkhub_manager_needfix_markdown_commit": _MANAGER_CALLABLE,
+    # NF-2026-02495: self-hosting runtime publish; callable by exact name because
+    # MANAGER_LISTED_CEILING may only fall.
+    "aiworkhub_manager_runtime_publish": _MANAGER_CALLABLE,
     "aiworkhub_manager_workforce_upsert": _MANAGER,
     "aiworkhub_manager_context_import": _MANAGER_CALLABLE,
     "aiworkhub_manager_context_write_intents": _MANAGER,

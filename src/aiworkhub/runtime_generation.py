@@ -54,13 +54,28 @@ def own_generation(own_path: Path | str | None = None) -> str | None:
     return root[0] if root else None
 
 
-def current_generation(own_path: Path | str | None = None) -> str | None:
-    """The generation ``runtime/current.json`` names; None on any doubt."""
+def valid_generation_name(name: object) -> bool:
+    """True when ``name`` is a generation directory name this module accepts."""
+
+    return isinstance(name, str) and bool(_GENERATION_RE.match(name))
+
+
+def storage_runtime_root(own_path: Path | str | None = None) -> Path | None:
+    """``<globalStorage>/runtime`` for an installed module path; None for a dev checkout."""
 
     root = _generation_root(own_path)
-    if root is None:
-        return None
-    target = root[1] / "current.json"
+    return root[1] if root else None
+
+
+def read_current_pointer(runtime_root: Path | str) -> tuple[bytes, dict[str, object]] | None:
+    """(raw bytes, record) of ``<runtime_root>/current.json``; None on any doubt.
+
+    The one reader of the pointer (NF-2026-02495): a valid record is a regular
+    file of at most MAX_CURRENT_BYTES whose JSON object carries CURRENT_SCHEMA_ID
+    and a valid ``generation`` name.
+    """
+
+    target = Path(runtime_root) / "current.json"
     try:
         metadata = os.stat(target, follow_symlinks=False)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_CURRENT_BYTES:
@@ -74,10 +89,21 @@ def current_generation(own_path: Path | str | None = None) -> str | None:
         return None
     if not isinstance(record, dict) or record.get("schema_id") != CURRENT_SCHEMA_ID:
         return None
-    generation = record.get("generation")
-    if not isinstance(generation, str) or not _GENERATION_RE.match(generation):
+    if not valid_generation_name(record.get("generation")):
         return None
-    return generation
+    return raw, record
+
+
+def current_generation(own_path: Path | str | None = None) -> str | None:
+    """The generation ``runtime/current.json`` names; None on any doubt."""
+
+    root = _generation_root(own_path)
+    if root is None:
+        return None
+    pointer = read_current_pointer(root[1])
+    if pointer is None:
+        return None
+    return str(pointer[1]["generation"])
 
 
 def generation_pair(own_path: Path | str | None = None) -> tuple[str | None, str | None]:

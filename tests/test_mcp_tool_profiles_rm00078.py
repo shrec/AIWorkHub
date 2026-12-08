@@ -53,8 +53,10 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # aiworkhub_manager_callback_wait/_ack mailbox tools (NF-2026-00240).
 # aiworkhub_manager_development_rules (rm35_development_rules) is the 260th registered tool.
 # aiworkhub_manager_worker_steer (RM-2026-00047) is the 261st; it is not write-gated.
-_PRE_TABLE_ALL_COUNT = 261
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 257
+# aiworkhub_manager_runtime_publish (NF-2026-02495) is the 262nd; it is manager-callable (unlisted) and
+# not registration-gated: manager_ai_tools._write_invoke refuses it with write_gate_closed instead.
+_PRE_TABLE_ALL_COUNT = 262
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 258
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).

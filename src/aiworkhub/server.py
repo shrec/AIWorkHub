@@ -845,6 +845,8 @@ from . import process_launcher
 from . import process_launcher_accept_review
 from . import process_launcher_evidence
 from . import review_summarizer
+from . import runtime_generation
+from . import runtime_publish
 from . import skill_miner
 from . import stale_recovery
 from . import task_engine
@@ -1643,6 +1645,24 @@ def _detail_refusal(detail: str, modes: tuple[str, ...] = _STATUS_DETAIL_MODES) 
         "allowed": list(modes),
         "received": str(detail)[:40],
     }
+
+
+def _with_runtime_generation(result: Any) -> Any:
+    """Stamp which runtime generation served a launch/finalize reply (NF-2026-02495).
+
+    Same ``runtime_generation.status()`` shape bootstrap and repo_current carry:
+    ``{serving, current, stale}``, so a receipt names the code that produced it
+    after a runtime publish swaps generations. Only stamped when a published
+    generation exists (non-empty ``serving`` or ``current``); a dev checkout or
+    a non-dict reply is returned unchanged so pinned replies stay byte-identical.
+    """
+
+    if not isinstance(result, dict):
+        return result
+    status = runtime_generation.status()
+    if status.get("serving") or status.get("current"):
+        result.setdefault("runtime_generation", status)
+    return result
 
 
 def _lifecycle_receipt(
@@ -3375,6 +3395,30 @@ def aiworkhub_manager_needfix_markdown_commit(
         source_paths=source_paths,
         preview_id=preview_id,
         follow_links=follow_links,
+    )
+
+
+@mcp.tool()
+def aiworkhub_manager_runtime_publish() -> dict[str, Any]:
+    """MANAGER WRITE: publish canonical HEAD's src/aiworkhub as a new installed runtime generation.
+
+    Use this when an accepted runtime fix must go live for the next launches
+    before the release cut (NF-2026-02495 self-hosting fast path). Builds
+    ``<globalStorage>/runtime/generations/<version>-<shortsha>-dev`` from the
+    tracked HEAD tree (never the dirty worktree), smoke-imports it with the
+    runtime's python, and only on success atomically repoints
+    ``runtime/current.json`` (aiworkhub.stable_runtime.v1). New launches,
+    finalizations and retries through the stable launcher pick it up; in-flight
+    ones finish on their generation. Fails closed with a named error and an
+    untouched current.json; a dev checkout is refused as
+    ``runtime_publish_refused_dev_checkout``. Nothing is pruned. The release
+    cut stays the publishing path: an extension restart re-materializes the
+    packaged generation.
+    """
+
+    return manager_ai_tools._write_invoke(
+        lambda repo, actor: runtime_publish.publish(repo),
+        topic="runtime_publish",
     )
 
 
@@ -5661,11 +5705,13 @@ def aiworkhub_task_mark_done(task_id: str, include_card: CardInclude = "none") -
     refusal = _include_card_refusal(include_card)
     if refusal is not None:
         return refusal
-    return _lifecycle_receipt(
-        core.mark_done(task_id=task_id),
-        schema_id="aiworkhub.mark_done_receipt.v1",
-        task_id=task_id,
-        include_card=include_card,
+    return _with_runtime_generation(
+        _lifecycle_receipt(
+            core.mark_done(task_id=task_id),
+            schema_id="aiworkhub.mark_done_receipt.v1",
+            task_id=task_id,
+            include_card=include_card,
+        )
     )
 
 
@@ -8219,7 +8265,7 @@ def _launch_task_internal(
             from . import launch_admission
 
             result = launch_admission.normalize_queued_reply(manager.repo, result)
-    return result
+    return _with_runtime_generation(result)
 
 
 @mcp.tool()
@@ -8827,6 +8873,7 @@ def aiworkhub_agent_accept_review(
         if not isinstance(result, dict) or not result.get("ok"):
             return {**result, phase_key: dict(phases)} if isinstance(result, dict) else result
         receipt: dict[str, Any] = {"schema_id": "aiworkhub.accept_review_receipt.v1", **result}
+        _with_runtime_generation(receipt)  # NF-2026-02495
         # The accept reply never carried the card; its identity is one bounded
         # read, best-effort so a read failure cannot fail an accept that landed.
         try:
