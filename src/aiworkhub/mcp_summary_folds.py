@@ -805,6 +805,11 @@ def _first_failed_row(rows: list[Any]) -> dict[str, Any] | None:
         if not timed_out and not stalled and code in (0, None):
             continue
         tail, tail_source = _pick_tail(row)
+        error_text = row.get("error")
+        if not tail and timed_out and isinstance(error_text, str) and error_text.strip():
+            # NF-2026-02549: a quality-gate row carries no stream tails; its
+            # typed ``error`` names the timeout limit.
+            tail, tail_source = _bounded_tail(error_text), "error"
         failure: dict[str, Any] = {
             "command": _command_text(row),
             "index": index,
@@ -812,6 +817,7 @@ def _first_failed_row(rows: list[Any]) -> dict[str, Any] | None:
             "failure_class": _short_text(
                 row.get("failure_class"),
                 "validation_hung" if stalled else None,
+                "timeout" if timed_out and row.get("kind") is not None else None,
                 "timed_out" if timed_out else None,
             ),
             "tail": tail,
@@ -930,6 +936,9 @@ def first_failure_from_status(event: Any, card: Any) -> dict[str, Any] | None:
         if "timed_out" in source:
             failure["timed_out"] = bool(source.get("timed_out"))
             break
+    if failure["failure_class"] is None and failure.get("timed_out"):
+        # NF-2026-02549: a stored timeout is never an untyped failure.
+        failure["failure_class"] = "timeout"
     return failure
 
 

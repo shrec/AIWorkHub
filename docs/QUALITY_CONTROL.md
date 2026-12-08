@@ -173,6 +173,7 @@ The root is a JSON object with a `checks` array. Each entry is an object:
 | `paths` | no | Bounded non-empty array of repository-relative path patterns that scope the check to changed paths; a `!` prefix negates, at least one pattern must be non-negated, and absolute or `..` patterns are refused. |
 | `minimum_risk` | no | Lowest risk tier (`low`, `medium`, `high`, `critical`) at which the check is required. |
 | `report` | no | One bounded report artifact, see "Normalized command reports" above. |
+| `timeout_seconds` | no | Integer deadline for this check, 1 to 3600 seconds; the default is 300 s. |
 
 The top level may also carry `explicit_human_approval_required` (boolean) to
 require an owner-authenticated approval for high-risk work.
@@ -186,6 +187,26 @@ Minimal valid example:
       "id": "unit-tests",
       "kind": "test",
       "command": ["python", "-m", "pytest", "-q"]
+    }
+  ]
+}
+```
+
+Per-check timeout: every check runs under a 300 s deadline unless the entry
+sets `timeout_seconds`, an integer from 1 to 3600 (a non-integer, boolean or
+out-of-range value makes the whole config malformed). A check that hits its
+deadline is `failed` and typed: `timed_out` is `true`, `failure_class` is
+`timeout`, `error` is `timeout after <s>s (limit <n>s)`, and the first line of
+`summary` is that same timeout line, so truncation can never cut it away.
+
+```json
+{
+  "checks": [
+    {
+      "id": "slow-integration",
+      "kind": "test",
+      "command": ["python", "-m", "pytest", "-q", "tests/integration"],
+      "timeout_seconds": 900
     }
   ]
 }

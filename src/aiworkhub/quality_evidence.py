@@ -957,6 +957,11 @@ MAX_REVIEW_FINDINGS = 50
 CONFIG_RELATIVE_PATH = ".aiworkhub/quality.json"
 MAX_AFFECTED_PATHS = 200
 MAX_SUMMARY_CHARS = 2000
+# NF-2026-02549: a quality.json check may declare its own ``timeout_seconds``
+# within this inclusive range; a timed-out check carries this failure class.
+MIN_CHECK_TIMEOUT_SECONDS = 1
+MAX_CHECK_TIMEOUT_SECONDS = 3600
+FAILURE_CLASS_TIMEOUT = "timeout"
 DEFAULT_COMMAND_TIMEOUT_SECONDS = 300
 MAX_CHECK_PATH_PATTERNS = 64
 MAX_CHECK_PATH_PATTERN_BYTES = 256
@@ -1129,34 +1134,37 @@ def _failure_marker_block(
     return render(emitted)
 
 
-def _bounded_summary(text: str, *, status: str = "") -> str:
-    """Bound a summary to ``MAX_SUMMARY_CHARS``, always marking a real cut.
+def _bounded_summary(
+    text: str, *, status: str = "", limit: int = MAX_SUMMARY_CHARS
+) -> str:
+    """Bound a summary to ``limit`` (default ``MAX_SUMMARY_CHARS``), marking a real cut.
 
     A failing check keeps the lines that name a failure (with context when it
     fits) first, then the head and tail, so the line that says what broke
     survives; any truncated result carries :data:`SUMMARY_TRUNCATION_MARKER`,
     so a reader can never mistake cut output for short output. The elision note
-    only claims ``failure lines above`` when such a block was kept.
+    only claims ``failure lines above`` when a non-empty failure block was
+    really emitted ahead of it (NF-2026-02549).
     """
 
-    if len(text) <= MAX_SUMMARY_CHARS:
+    if len(text) <= limit:
         return text
     if status == STATUS_FAILED:
-        dropped = len(text) - MAX_SUMMARY_CHARS
+        dropped = len(text) - limit
         head_len = tail_len = 0
         note = ""
         block = ""
         block_head = f"[{SUMMARY_TRUNCATION_MARKER}: failure lines]\n"
         block_tail = "[end failure lines]\n"
         wrap = len(block_head) + len(block_tail)
-        # The total length is exactly ``MAX_SUMMARY_CHARS`` regardless of
-        # convergence; the loop only refines the reported ``dropped`` count.
+        # The total length is exactly ``limit`` regardless of convergence; the
+        # loop only refines the reported ``dropped`` count.
         for _ in range(4):
             note = (
                 f"\n[{SUMMARY_TRUNCATION_MARKER}: {dropped} characters elided from "
                 "head/tail window; failure lines above]\n"
             )
-            room = max(0, MAX_SUMMARY_CHARS - len(note))
+            room = max(0, limit - len(note))
             # The failure block may exceed half the room when its marker
             # lines need it, but head+tail always keep a floor of the room.
             hard = room - wrap - room // 5
@@ -1165,7 +1173,7 @@ def _bounded_summary(text: str, *, status: str = "") -> str:
                 inner = _failure_marker_block(
                     text, budget=hard, context_budget=max(0, room // 2 - wrap)
                 )
-            if inner:
+            if inner.strip():
                 block = block_head + inner + block_tail
             else:
                 block = ""
@@ -1173,7 +1181,7 @@ def _bounded_summary(text: str, *, status: str = "") -> str:
                     f"\n[{SUMMARY_TRUNCATION_MARKER}: {dropped} characters elided "
                     "from head/tail window; no diagnostic line recognised]\n"
                 )
-                room = max(0, MAX_SUMMARY_CHARS - len(note))
+                room = max(0, limit - len(note))
             available = max(0, room - len(block))
             head_len = available // 4
             tail_len = available - head_len
@@ -1184,7 +1192,7 @@ def _bounded_summary(text: str, *, status: str = "") -> str:
         tail = text[len(text) - tail_len:] if tail_len else ""
         return block + text[:head_len] + note + tail
     note = f"\n[{SUMMARY_TRUNCATION_MARKER}: head retained]"
-    available = max(0, MAX_SUMMARY_CHARS - len(note))
+    available = max(0, limit - len(note))
     return text[:available] + note
 
 # Repository-declared checks are intentionally broader than ordinary CI
@@ -1266,6 +1274,8 @@ class EvidenceCheck:
     summary: str = ""
     provenance: str = ""
     error: str = ""
+    timed_out: bool = False
+    failure_class: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in VALID_STATUSES:
@@ -1289,6 +1299,8 @@ class EvidenceCheck:
             "summary": _bounded_summary(self.summary, status=self.status),
             "provenance": _bounded_summary(self.provenance),
             "error": self.error,
+            "timed_out": self.timed_out,
+            "failure_class": self.failure_class,
         }
 
 
@@ -1342,13 +1354,19 @@ def _check_payload(check: EvidenceCheck | Mapping[str, Any]) -> dict[str, Any]:
         raise MalformedConfigError(f"quality check {check_id!r} missing kind")
     if status not in VALID_STATUSES:
         raise MalformedConfigError(f"quality check {check_id!r} has invalid status")
-    return {
+    payload = {
         "check_id": check_id,
         "kind": kind,
         "status": status,
         "summary": _bounded_summary(str(check.get("summary") or ""), status=str(status)),
         "provenance": _bounded_summary(str(check.get("provenance") or "")),
     }
+    if check.get("timed_out") is True:
+        # NF-2026-02549: a typed timeout survives the mapping path too.
+        payload["timed_out"] = True
+        payload["failure_class"] = str(check.get("failure_class") or FAILURE_CLASS_TIMEOUT)
+        payload["error"] = str(check.get("error") or "")
+    return payload
 
 
 # NF-2026-00663: the second (launcher-receipt) finding normaliser derives every
@@ -3284,6 +3302,18 @@ def _validate_declared_check(entry: Any) -> None:
         raise MalformedConfigError(
             f"declared check {check_id!r} has invalid 'minimum_risk': {minimum_risk!r}"
         )
+    if "timeout_seconds" in entry:
+        check_timeout = entry["timeout_seconds"]
+        if (
+            not isinstance(check_timeout, int)
+            or isinstance(check_timeout, bool)
+            or not MIN_CHECK_TIMEOUT_SECONDS <= check_timeout <= MAX_CHECK_TIMEOUT_SECONDS
+        ):
+            raise MalformedConfigError(
+                f"declared check {check_id!r} 'timeout_seconds' must be an integer "
+                f"from {MIN_CHECK_TIMEOUT_SECONDS} to {MAX_CHECK_TIMEOUT_SECONDS}: "
+                f"{check_timeout!r}"
+            )
     report = entry.get("report")
     if report is not None:
         if not isinstance(report, Mapping):
@@ -4019,6 +4049,9 @@ def _run_command_array(
         stderr_tail = _timeout_stream_tail(exc.stderr)
         marker = f"timeout after {elapsed:.1f}s (limit {timeout_seconds}s)"
         stderr_text = f"{stderr_tail}\n{marker}" if stderr_tail else marker
+        if execution_receipt is not None:
+            # NF-2026-02549: typed timeout signal for the declared-check caller.
+            execution_receipt["timeout_line"] = marker
         return STATUS_FAILED, stdout_tail, stderr_text, elapsed
     except OSError:
         return STATUS_NOT_AVAILABLE, "", "process_start_failed", time.monotonic() - start
@@ -4153,14 +4186,38 @@ def run_declared_checks(
                 "sparse_inputs_refused": sparse_fill.refused,
                 "sparse_inputs_fill_error": sparse_fill.error,
             }
+            # NF-2026-02549: an entry's own ``timeout_seconds`` (validated to
+            # 1..3600) replaces the call-level default for that check only.
+            entry_timeout = entry.get("timeout_seconds")
+            check_timeout = (
+                entry_timeout
+                if isinstance(entry_timeout, int) and not isinstance(entry_timeout, bool)
+                else timeout_seconds
+            )
             status, stdout, stderr, duration = _run_command_array(
                 command,
                 cwd=root,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=check_timeout,
                 execution_receipt=execution_receipt,
                 toolchain_root=command_toolchain_root,
             )
-            summary = f"stdout:\n{stdout}\nstderr:\n{stderr}"
+            timeout_line = str(execution_receipt.get("timeout_line") or "")
+            timed_out = bool(timeout_line) and status == STATUS_FAILED
+            summary = f"stdout:\n{stdout}\nstderr:\n{stderr}".strip()
+            if timed_out:
+                # The timeout line leads and the rest is bounded to what is
+                # left, so the later head/tail/failure-block bounding can never
+                # cut the line that names the cause away.
+                rest = summary.replace(timeout_line, "").rstrip()
+                summary = (
+                    timeout_line
+                    + "\n"
+                    + _bounded_summary(
+                        rest,
+                        status=STATUS_FAILED,
+                        limit=max(1, MAX_SUMMARY_CHARS - len(timeout_line) - 1),
+                    )
+                )
             results.append(
                 EvidenceCheck(
                     check_id=check_id,
@@ -4173,10 +4230,16 @@ def run_declared_checks(
                     ),
                     duration_seconds=duration,
                     affected_paths=affected,
-                    summary=summary.strip(),
+                    summary=summary,
                     provenance=(f"repo_config:{CONFIG_RELATIVE_PATH}:cwd={root}:"
                                 f"source_root={root / 'src'}{fill_provenance}"),
-                    error="" if status != STATUS_NOT_AVAILABLE else stderr,
+                    error=(
+                        timeout_line if timed_out
+                        else "" if status != STATUS_NOT_AVAILABLE
+                        else stderr
+                    ),
+                    timed_out=timed_out,
+                    failure_class=FAILURE_CLASS_TIMEOUT if timed_out else "",
                 )
             )
             if isinstance(entry.get("report"), Mapping):
