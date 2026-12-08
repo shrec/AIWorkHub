@@ -69,6 +69,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1917,6 +1918,10 @@ STOP_LISTED_TASKS_MAX = 10
 HEARTBEAT_STALE_FACTOR = 3.0
 _TASK_QUEUE_BUSY_SECONDS = 0.25
 _HEARTBEAT_MAX_BYTES = 4096
+# PermissionError retry for a heartbeat open racing the watcher's os.replace
+# (Windows sharing violation): at most 20 attempts, 10 ms apart (< 0.2 s).
+_HEARTBEAT_OPEN_ATTEMPTS = 20
+_HEARTBEAT_OPEN_RETRY_SECONDS = 0.01
 _HEARTBEAT_MAX_INTERVAL = 86400.0
 _CARD_JSON_MAX_CHARS = 1024 * 1024
 _SESSION_ID_MAX_CHARS = 128
@@ -2006,8 +2011,20 @@ def _heartbeat_live(path: Path | None, now: datetime) -> bool:
     if path is None:
         return False
     try:
-        with open(path, "rb") as handle:
-            raw = handle.read(_HEARTBEAT_MAX_BYTES + 1)
+        raw = b""
+        for attempt in range(_HEARTBEAT_OPEN_ATTEMPTS):
+            try:
+                with open(path, "rb") as handle:
+                    raw = handle.read(_HEARTBEAT_MAX_BYTES + 1)
+                break
+            except PermissionError:
+                # Windows: an open racing the watcher's os.replace swap is a
+                # transient sharing violation, not a dead watcher. Only this
+                # error is retried; once the bound is spent it falls through
+                # to the OSError handler below.
+                if attempt + 1 >= _HEARTBEAT_OPEN_ATTEMPTS:
+                    raise
+                time.sleep(_HEARTBEAT_OPEN_RETRY_SECONDS)
         if len(raw) > _HEARTBEAT_MAX_BYTES:
             return False
         data = json.loads(raw.decode("utf-8"))
