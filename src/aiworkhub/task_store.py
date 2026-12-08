@@ -2137,6 +2137,46 @@ _REVIEW_QUEUE_SQL = (
 )
 
 
+def list_infra_blocked_cards(root: str | Path, *, limit: int = 200) -> list[dict[str, Any]]:
+    """Bounded ``finalize_failed`` cards carrying ``infra_blocked`` (NF-2026-02496).
+
+    Projected in SQLite to the fields ``infra_blocked.retry_now_section``
+    reads, newest first; ``status`` is the canonical status. A row whose
+    record does not decode is skipped: it names nothing a retry could match.
+    """
+
+    _readiness, db_path = _require_ready(root)
+    bounded = max(1, min(int(limit), 1000))
+    conn = _connect(db_path, readonly=True)
+    try:
+        rows = conn.execute(
+            "SELECT task_id, runner, status, worker_status, claimed_by, archived_at, "
+            "completed_at, updated_at, "
+            "json_extract(card_json, '$.launch_request_id') AS launch_request_id, "
+            "json_extract(card_json, '$.terminal_substatus') AS terminal_substatus, "
+            "json_extract(card_json, '$.infra_blocked') AS infra_blocked_json "
+            "FROM tasks WHERE lower(worker_status) = 'finalize_failed' "
+            "AND json_extract(card_json, '$.infra_blocked') IS NOT NULL "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (bounded,),
+        ).fetchall()
+    finally:
+        conn.close()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        try:
+            blocked = json.loads(item.pop("infra_blocked_json") or "null")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(blocked, dict):
+            continue
+        item["infra_blocked"] = blocked
+        item["status"] = canonical_status(item)
+        result.append(item)
+    return result
+
+
 def list_review_queue_cards(root: str | Path, *, limit: int = 500) -> list[dict[str, Any]]:
     """Return bounded canonical review-status cards, filtered and projected in SQLite.
 
@@ -5640,6 +5680,13 @@ def mark_terminal_failure(
         return False, f"unsupported_terminal_failure:{substatus}"
     if claim_epoch is not None and not _is_bool_safe_int(claim_epoch):
         return False, "expected_claim_epoch_invalid"
+    # NF-2026-02496: an operational finalization block carries a matchable
+    # signature; anything else (a code/validation verdict) carries none.
+    # Classified from the caller's evidence BEFORE the writer lock is taken;
+    # ``request_id`` is the attached one whenever the transition succeeds.
+    from . import infra_blocked
+
+    infra = infra_blocked.record(substatus, evidence, request_id=request_id)
     _readiness, db_path = _require_ready(root)
     with _write_connection(db_path) as conn:
         _begin_immediate(conn)
@@ -5704,6 +5751,14 @@ def mark_terminal_failure(
             blocked_at=now,
             blocked_by=runner,
         )
+        if infra is not None:
+            card["infra_blocked"] = {
+                **infra,
+                "request_id": attached_request_id[:120],
+                "measured_at": now,
+            }
+        else:
+            card.pop("infra_blocked", None)
         cur = conn.execute(
             "UPDATE tasks SET status='blocked', worker_status=?, completed_at=?, "
             "updated_at=?, card_json=? WHERE task_id=? AND status='processing' "

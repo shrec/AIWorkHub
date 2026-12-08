@@ -5553,7 +5553,48 @@ def aiworkhub_task_health() -> dict[str, Any]:
             "ok": False,
             "last_error": f"learning_coverage_unavailable:{type(exc).__name__}",
         }
+    # NF-2026-02496: finalize_failed cards blocked on infrastructure, and the
+    # exact retry call for each one a resolved NeedFix in this runtime clears.
+    try:
+        from . import infra_blocked
+
+        result["infra_blocked"] = infra_blocked.retry_now_for(core.repo_root())
+    except Exception as exc:  # noqa: BLE001 -- health must never fail closed
+        result["infra_blocked"] = {
+            "ok": False,
+            "last_error": f"infra_blocked_unavailable:{type(exc).__name__}",
+        }
     return result
+
+
+def _with_infra_retry_now(reply: Any) -> Any:
+    """Attach ``retry_now`` to a callback-wait reply when a card is retryable (NF-2026-02496).
+
+    Rides the reply's ``liveness`` object when it has one, else the top level;
+    nothing is added while nothing is retryable, and a failed read never
+    breaks the wait it rides on.  The handles are repository-wide, so they ride
+    only a successful wait of a VERIFIED route: a refused reply (``ok`` not
+    true) and the unverified read-only watch (``ok: True`` but
+    ``mode == READ_ONLY_WATCH_MODE``) come back unchanged, before any store is
+    read.
+    """
+
+    if not isinstance(reply, dict) or reply.get("ok") is not True:
+        return reply
+    try:
+        from . import infra_blocked
+        from .callback_watch import READ_ONLY_WATCH_MODE
+
+        if reply.get("mode") == READ_ONLY_WATCH_MODE:
+            return reply
+        section = infra_blocked.retry_now_for(core.repo_root())
+        retry_now = section.get("retry_now") or []
+    except Exception:  # noqa: BLE001 -- the wait reply stays authoritative
+        return reply
+    if retry_now:
+        liveness = reply.get("liveness")
+        (liveness if isinstance(liveness, dict) else reply)["retry_now"] = retry_now
+    return reply
 
 
 @mcp.tool()
@@ -9405,13 +9446,14 @@ def aiworkhub_manager_callback_wait(
     # NF-2026-02499: the reply is assembled by the route's own wait; pending
     # provider quota events are claimed exactly once after it succeeds and ride
     # it as ``quota_events`` (callback_store.callback_wait_with_quota_events).
-    return core.callback_store.callback_wait_with_quota_events(
+    # NF-2026-02496: infra-blocked cards a live fix clears ride it as ``retry_now``.
+    return _with_infra_retry_now(core.callback_store.callback_wait_with_quota_events(
         core.manager_mailbox.manager_callback_wait,
         core._canonical_connect,
         timeout_seconds,
         ack_batch_id,
         ack_lease_id,
-    )
+    ))
 
 
 @mcp.tool()
@@ -9445,13 +9487,14 @@ def aiworkhub_claude_callback_wait(
     """
 
     # NF-2026-02499: pending provider quota events ride the reply as ``quota_events``.
-    return core.callback_store.callback_wait_with_quota_events(
+    # NF-2026-02496: infra-blocked cards a live fix clears ride it as ``retry_now``.
+    return _with_infra_retry_now(core.callback_store.callback_wait_with_quota_events(
         core.claude_callback_wait,
         core._canonical_connect,
         timeout_seconds,
         ack_batch_id,
         ack_lease_id,
-    )
+    ))
 
 
 @mcp.tool()
@@ -9946,6 +9989,13 @@ def main() -> None:
     # each of those spawns children, and a child that inherits the request pipe
     # is exactly what stalls this server on Windows.
     _detach_inheritable_stdin()
+    # NF-2026-02496: importing infra_blocked launches no process (read-only
+    # tools import it), so capture HERE, once, the commit this dev-checkout
+    # process serves before any commit can land (retry_now must not call a fix
+    # "live" that this process never loaded).
+    from . import infra_blocked as _infra_blocked
+
+    _infra_blocked.capture_serving_head()
     root = core.repo_root()
     # NF-2026-01780: the one registration point -- mark_done's accept hook
     # launches dependency-ready children through this server's real launcher.
@@ -10352,6 +10402,7 @@ def needfix_update(
     tags_remove: list[str] | None = None,
     scope_files_add: list[str] | None = None,
     scope_symbols_add: list[str] | None = None,
+    fixes_signature: str | None = None,
     expected_updated_at: str | None = None,
 ) -> dict:
     """Manager update of mutable NeedFix fields.
@@ -10391,6 +10442,7 @@ def needfix_update(
         scope_files_add: Repository file paths to append to scope_files when not already present.
         scope_symbols_add: Code symbols to append to scope_symbols when not already present.
         expected_updated_at: Optimistic concurrency guard: the updated_at timestamp you last read; the update is refused as needfix_update_stale when the stored value differs.
+        fixes_signature: The infra_blocked signature_class this NeedFix's fix clears (runtime_temp_permission, neighbour_tests_unrunnable or worker_mcp_connect_timeout); once it is resolved and the serving runtime contains its commit:/git: fix commits, cards blocked on that class are listed under retry_now. Empty string clears it; omit to keep it.
     """
     if not core.writes_allowed():
         return {"ok": False, "error": "write_gate_closed"}
@@ -10423,6 +10475,7 @@ def needfix_update(
         scope_files_add=scope_files_add,
         scope_symbols_add=scope_symbols_add,
         expected_updated_at=expected_updated_at,
+        fixes_signature=fixes_signature,
     )
     return _needfix_update_receipt(row, kind_normalized=kind_normalized)
 

@@ -652,6 +652,8 @@ def _migrate_needfix_schema(conn: sqlite3.Connection) -> None:
         ("conversion_claim_id", "TEXT"),
         ("caused_by_json", "TEXT"),
         ("attribution_json", "TEXT"),
+        # NF-2026-02496: the infra_blocked signature class this fix clears.
+        ("fixes_signature", "TEXT"),
     ):
         if _column_exists(conn, "needfix", column):
             continue
@@ -1000,6 +1002,11 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
             json.loads(row["attribution_json"])
             if "attribution_json" in row.keys() and row["attribution_json"]
             else None
+        ),
+        "fixes_signature": (
+            str(row["fixes_signature"] or "")
+            if "fixes_signature" in row.keys()
+            else ""
         ),
         "reopen_generation": row["reopen_generation"],
         "created_at": row["created_at"],
@@ -1493,22 +1500,90 @@ def _unreachable_commit_refs(repo_root: str | Path, evidence_refs: Sequence[str]
         if match is None:
             continue
         sha = match.group(1)
-        try:
-            result = subprocess.run(
-                ["git", "-C", root, "merge-base", "--is-ancestor", f"{sha}^{{commit}}", "HEAD"],
-                cwd=root,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=_GIT_ANCESTOR_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            unreachable.append(sha)
-            continue
-        if result.returncode != 0:
+        # One owner of the ancestry probe: commit_reachable_from_head.
+        if not commit_reachable_from_head(root, sha):
             unreachable.append(sha)
     return unreachable
+
+
+# ``commit:<sha>`` is the manager-verified ref (``_COMMIT_REF_RE``);
+# ``git:<sha>`` is what ``resolve_from_commit_trailer`` appends.
+_GIT_REF_RE = re.compile(r"^git:([0-9a-fA-F]{7,64})$")
+MAX_FIX_COMMITS = 16
+
+
+def fix_commit_shas(evidence_refs: Sequence[Any]) -> list[str]:
+    """Every fix commit sha a NeedFix names (``commit:``/``git:`` refs), bounded."""
+
+    shas: list[str] = []
+    for ref in list(evidence_refs or [])[:500]:
+        text = str(ref).strip()
+        match = _COMMIT_REF_RE.match(text) or _GIT_REF_RE.match(text)
+        if match is not None and match.group(1) not in shas:
+            shas.append(match.group(1))
+        if len(shas) >= MAX_FIX_COMMITS:
+            break
+    return shas
+
+
+def commit_reachable_from_head(repo_root: str | Path, sha: str, *, tip: str = "HEAD") -> bool:
+    """True only on a POSITIVE proof that ``sha`` is an ancestor of ``tip`` (HEAD).
+
+    ``sha`` must be a hex sha (``_COMMIT_REF_RE``; anything else -- ``HEAD``,
+    a ref name, an option-shaped string -- is never handed to git), and
+    ``git merge-base --is-ancestor <sha> <tip>`` must exit 0.  Exit 1 (not an
+    ancestor), any other exit (unknown sha, not a repository), a missing git
+    binary, a timeout or any other error is False: an absent proof is never
+    "contained".  ``tip`` is ``HEAD`` or another hex sha (NF-2026-02496: the
+    commit a running process serves); anything else is False.
+    """
+
+    text = str(sha or "").strip()
+    match = _COMMIT_REF_RE.match(f"commit:{text}")
+    if match is None:
+        return False
+    tip_text = str(tip or "").strip()
+    tip_match = None if tip_text == "HEAD" else _COMMIT_REF_RE.match(f"commit:{tip_text}")
+    if tip_text != "HEAD" and tip_match is None:
+        return False
+    tip_ref = "HEAD" if tip_match is None else f"{tip_match.group(1)}^{{commit}}"
+    root = str(Path(repo_root))
+    try:
+        result = subprocess.run(
+            ["git", "-C", root, "merge-base", "--is-ancestor", f"{match.group(1)}^{{commit}}", tip_ref],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_GIT_ANCESTOR_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001 -- no proof, so not reachable
+        return False
+    return result.returncode == 0
+
+
+def list_fix_signature_rows(repo_root: str | Path, *, limit: int = 200) -> list[dict[str, Any]]:
+    """Resolved NeedFix rows naming a ``fixes_signature`` (NF-2026-02496), newest first.
+
+    A store that predates the column has none, which is an empty list, not an
+    error: no NeedFix can have named a signature there.
+    """
+
+    bounded = max(1, min(int(limit), 1000))
+    conn = _connect(repo_root)
+    try:
+        if not _column_exists(conn, "needfix", "fixes_signature"):
+            return []
+        rows = conn.execute(
+            "SELECT * FROM needfix WHERE status = 'resolved' "
+            "AND fixes_signature IS NOT NULL AND fixes_signature != '' "
+            "ORDER BY resolved_at DESC LIMIT ?",
+            (bounded,),
+        ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 def _insert(
@@ -3155,6 +3230,7 @@ def update_needfix(
     attribution_json: Mapping[str, Any] | None = None,
     repository_id: str = "",
     verify_accepted_outcome: Callable[[Mapping[str, Any]], Mapping[str, Any] | None] | None = None,
+    fixes_signature: str | None = None,
 ) -> dict[str, Any]:
     """Update mutable fields. Blocked for transient/terminal statuses.
 
@@ -3201,9 +3277,21 @@ def update_needfix(
     verified_attribution: dict[str, Any] | None = None
     if attribution_json is not None:
         verified_attribution = validate_attribution_json(attribution_json)
+    verified_fixes_signature: str | None = None
+    if fixes_signature is not None:
+        from . import infra_blocked
+
+        try:
+            verified_fixes_signature = infra_blocked.validate_fixes_signature(fixes_signature)
+        except ValueError as exc:
+            raise NeedFixValidationError(str(exc)) from exc
     conn = _connect(repo_root)
     try:
-        if verified_cause is not None or verified_attribution is not None:
+        if (
+            verified_cause is not None
+            or verified_attribution is not None
+            or verified_fixes_signature is not None
+        ):
             # The same guarantee ``_insert`` gives before it writes a cause: the
             # column the schema migration adds has to actually exist first.
             _ensure_schema(conn)
@@ -3243,6 +3331,13 @@ def update_needfix(
                 f"needfix {needfix_id} already records a different attribution_json disposition; "
                 "refusing to rewrite attribution"
             )
+        stored_fixes_signature = (
+            str(row["fixes_signature"] or "") if "fixes_signature" in row.keys() else ""
+        )
+        fixes_signature_changed = (
+            verified_fixes_signature is not None
+            and verified_fixes_signature != stored_fixes_signature
+        )
         if kind is not None and kind not in KINDS:
             raise NeedFixValidationError(f"invalid kind: {kind!r}; valid: {KINDS}")
         if severity is not None and severity not in SEVERITIES:
@@ -3321,6 +3416,8 @@ def update_needfix(
             fields_changed.append("caused_by")
         if attribution_changed:
             fields_changed.append("attribution_json")
+        if fixes_signature_changed:
+            fields_changed.append("fixes_signature")
 
         def _sha(text: str) -> str:
             return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -3347,6 +3444,11 @@ def update_needfix(
             conn.execute(
                 "UPDATE needfix SET attribution_json = ? WHERE id = ?",
                 (json.dumps(verified_attribution, sort_keys=True), needfix_id),
+            )
+        if fixes_signature_changed:
+            conn.execute(
+                "UPDATE needfix SET fixes_signature = ? WHERE id = ?",
+                (verified_fixes_signature or None, needfix_id),
             )
         event_id = _record_event(
             conn,
