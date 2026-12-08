@@ -85,7 +85,8 @@ def _accept(monkeypatch: pytest.MonkeyPatch, card: dict[str, Any]) -> None:
     monkeypatch.setattr(
         task_engine,
         "_validate_accepted_outcome_receipt",
-        lambda root, dep, dep_id, request_id, receipt: ({"ok": True}, ""),
+        # NF-2026-02569: dependency readiness passes require_canonical_bytes=False.
+        lambda root, dep, dep_id, request_id, receipt, **_kw: ({"ok": True}, ""),
     )
 
 

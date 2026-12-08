@@ -1085,6 +1085,8 @@ def _validate_accepted_outcome_receipt(
     task_id: str,
     request_id: str,
     receipt: dict[str, Any] | None,
+    *,
+    require_canonical_bytes: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(receipt, dict):
         return None, "accepted_outcome_receipt_missing"
@@ -1178,14 +1180,24 @@ def _validate_accepted_outcome_receipt(
     if any(receipt.get(key) != value for key, value in expected.items()):
         return None, "accepted_outcome_receipt_identity_mismatch"
     canonical_hashes: dict[str, str | None] = {}
-    for relative in promoted_expected:
-        path = repo / relative
-        canonical_hashes[relative] = (
-            hashlib.sha256(path.read_bytes()).hexdigest()
-            if path.is_file() and not path.is_symlink() else None
-        )
-    if canonical_hashes != expected_hashes:
-        return None, "accepted_outcome_receipt_canonical_hash_mismatch"
+    if not require_canonical_bytes:
+        # NF-2026-02569: readiness of a dependency is a fact about ITS accept,
+        # sealed in its own evidence. Today's canonical bytes may legitimately
+        # differ once a later accepted card rewrote a promoted path, so the
+        # revision is recomputed from the receipt's own (identity-checked)
+        # hashes instead; every other binding below stays in force.
+        canonical_hashes = dict(receipt["changed_path_hashes"])
+        if sorted(canonical_hashes) != promoted_expected:
+            return None, "accepted_outcome_receipt_promoted_set_mismatch"
+    else:
+        for relative in promoted_expected:
+            path = repo / relative
+            canonical_hashes[relative] = (
+                hashlib.sha256(path.read_bytes()).hexdigest()
+                if path.is_file() and not path.is_symlink() else None
+            )
+        if canonical_hashes != expected_hashes:
+            return None, "accepted_outcome_receipt_canonical_hash_mismatch"
     revision = "sha256:" + _canonical_json_hash({
         "base_oid": expected["base_oid"], "changed_path_hashes": canonical_hashes,
     })
@@ -1196,6 +1208,42 @@ def _validate_accepted_outcome_receipt(
     if receipt_id != "sha256:" + _canonical_json_hash(unsigned):
         return None, "accepted_outcome_receipt_id_mismatch"
     return dict(receipt), ""
+
+
+def dependency_acceptance_refusal(
+    repo: Path, dependency_id: str, dependency: dict[str, Any] | None
+) -> str:
+    """Return ``""`` when ``dependency`` carries an accepted outcome, else the named reason.
+
+    The one dependency-readiness predicate (NF-2026-02569): the launch gate,
+    the collision scan and the retention archive fence all reach it through
+    ``core._card_dependencies_have_accepted_outcomes``. A bare ``finished``
+    projection is not acceptance; the receipt must validate against the
+    dependency's own sealed evidence. Live canonical bytes are NOT required to
+    still equal the promoted hashes -- a later accept may have rewritten them.
+    """
+    if not isinstance(dependency, dict):
+        return "dependency_unknown"
+    status = task_store.canonical_status(dependency)
+    if status != "finished":
+        return f"dependency_not_finished:{status}"
+    accept_evidence = dependency.get("accept_evidence")
+    receipt = (
+        accept_evidence.get("accepted_outcome_receipt")
+        if isinstance(accept_evidence, dict)
+        else None
+    )
+    request_id = (
+        str(receipt.get("request_id") or "").strip() if isinstance(receipt, dict) else ""
+    )
+    if not request_id:
+        return "accepted_outcome_receipt_missing"
+    validated, reason = _validate_accepted_outcome_receipt(
+        repo, dependency, dependency_id, request_id, receipt, require_canonical_bytes=False
+    )
+    if validated is None:
+        return reason or "accepted_outcome_receipt_invalid"
+    return ""
 
 
 def accept_review(

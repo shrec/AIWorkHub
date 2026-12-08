@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
-from . import core
+from . import core, task_engine
 
 MALFORMED_DEPENDS_ON = "<malformed_depends_on>"
 BLANK_DEPENDENCY_ID = "<blank_dependency_id>"
@@ -64,6 +64,8 @@ def refuse_unaccepted_dependency(
     which reads ``core.repo_root()`` rather than the launching repository.
     """
 
+    loaded_cards: dict[str, dict[str, Any]] = {}
+
     def load(dependency_id: str) -> dict[str, Any]:
         result = show_task(dependency_id)
         if not isinstance(result, dict) or result.get("returncode") != 0:
@@ -72,8 +74,38 @@ def refuse_unaccepted_dependency(
             loaded = json.loads(result.get("stdout", ""))
         except (TypeError, ValueError):
             return {}
-        return loaded if isinstance(loaded, dict) and loaded.get("task_id") == dependency_id else {}
+        if not isinstance(loaded, dict) or loaded.get("task_id") != dependency_id:
+            return {}
+        loaded_cards[dependency_id] = loaded
+        return loaded
 
     blocking = first_unaccepted(card, load)
     if blocking is not None:
-        raise reject(f"dependency_not_done:{blocking}")
+        exc = reject(f"dependency_not_done:{blocking}")
+        # NF-2026-02569: the refusal string stays exact; the inner reason rides
+        # beside it as the launch reply's ``diagnostic``.
+        setattr(exc, "diagnostic", {
+            **(getattr(exc, "diagnostic", None) or {}),
+            "dependency_id": blocking,
+            "dependency_refusal_reason": refusal_reason(blocking, loaded_cards.get(blocking)),
+        })
+        raise exc
+
+
+def refusal_reason(dependency_id: str, dependency: dict[str, Any] | None) -> str:
+    """Name why ``dependency_id`` (as returned by :func:`first_unaccepted`) is not accepted.
+
+    Placeholders and unreadable cards are named here; a readable card is judged
+    by the one predicate ``task_engine.dependency_acceptance_refusal`` that
+    ``core._card_dependencies_have_accepted_outcomes`` delegates to.
+    """
+    if dependency_id == MALFORMED_DEPENDS_ON:
+        return "malformed_depends_on"
+    if dependency_id == BLANK_DEPENDENCY_ID:
+        return "blank_dependency_id"
+    if not dependency:
+        return "dependency_unreadable"
+    reason = task_engine.dependency_acceptance_refusal(
+        core.repo_root(), dependency_id, dependency
+    )
+    return reason or "dependency_not_accepted"

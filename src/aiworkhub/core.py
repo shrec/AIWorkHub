@@ -11161,29 +11161,9 @@ def _card_dependencies_have_accepted_outcomes(
                 dependency = task_store.get_task(root, dependency_id)
             except task_store.TaskStoreError:
                 return False
-        if dependency is None or task_store.canonical_status(dependency) != "finished":
-            return False
-        accept_evidence = dependency.get("accept_evidence")
-        receipt = (
-            accept_evidence.get("accepted_outcome_receipt")
-            if isinstance(accept_evidence, dict)
-            else None
-        )
-        request_id = (
-            str(receipt.get("request_id") or "").strip()
-            if isinstance(receipt, dict)
-            else ""
-        )
-        if not request_id:
-            return False
-        validated, _reason = task_engine._validate_accepted_outcome_receipt(
-            root,
-            dependency,
-            dependency_id,
-            request_id,
-            receipt,
-        )
-        if validated is None:
+        # NF-2026-02569: one readiness predicate, judged on the dependency's own
+        # sealed evidence (a later accept may rewrite its promoted bytes).
+        if task_engine.dependency_acceptance_refusal(root, dependency_id, dependency):
             return False
     return True
 
