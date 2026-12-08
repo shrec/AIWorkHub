@@ -1108,6 +1108,26 @@ def _serialize_task_lifecycle_write(function: Any) -> Any:
     return wrapped
 
 
+# NF-2026-02570: launches serialize among themselves only.  Under the lifecycle
+# lock every launch queued behind an accept's validation (measured up to 15 min,
+# auto-accept lane included), so one card launched per accept.  The claim is an
+# atomic SQLite pending->processing transition, which stays the authority.
+# Lock order is lifecycle -> launch only (needfix_convert launch=true); nothing
+# that holds this lock takes the lifecycle lock, so the pair cannot deadlock.
+# ponytail: a launch may now overlap an amend of the same pending card; the
+# claim's state check decides which one wins.
+_TASK_LAUNCH_LOCK = threading.RLock()
+
+
+def _serialize_task_launch(function: Any) -> Any:
+    @wraps(function)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _TASK_LAUNCH_LOCK:
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
 _WRITE_GATE_SKIPPED: set[str] = set()
 
 
@@ -8297,7 +8317,7 @@ _VALIDATION_REPLAY_AUTO_RECOVERY_REASONS = frozenset(
 
 
 @mcp.tool()
-@_serialize_task_lifecycle_write
+@_serialize_task_launch
 def aiworkhub_agent_launch_task(
     task_id: str,
     runner: str | None = None,

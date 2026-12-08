@@ -253,13 +253,16 @@ def resolve_local_python_imports(
     # strings, bounded by the distinct candidates this closure probes.
     #
     # NF-2026-00630: inside ``shared_closure_probes`` (one launch preflight)
-    # the same five memos are shared by every call for this resolved repo, and
-    # dropped when the scope exits.  ``module_results`` and ``_fallback_cache``
-    # depend on ``roots``, which differ per seed set, so they stay per call.
+    # the same memos are shared by every call for this resolved repo, and
+    # dropped when the scope exits.  ``module_results`` depends on ``roots``,
+    # which differ per seed set, so its key carries the exact root set and a
+    # row whose roots equal an earlier row's replays that row's resolutions
+    # (launch latency: three rows resolved the same ~800 modules three times).
+    # ``_fallback_cache`` stays per call.
     scope = CLOSURE_PROBE_SCOPE.get()
     memos: tuple[Any, ...] | None = None if scope is None else scope.get(str(repo))
     if memos is None:
-        memos = ({}, {}, {}, {str(repo): repo}, {})
+        memos = ({}, {}, {}, {str(repo): repo}, {}, {})
         if scope is not None:
             scope[str(repo)] = memos
     init_states: dict[str, tuple[bool, bool]]
@@ -271,7 +274,18 @@ def resolve_local_python_imports(
     probes: dict[str, tuple[bool, bool]]
     resolved_paths: dict[str, Path]
     first_links: dict[str, Path | None]
-    init_states, candidate_verdicts, probes, resolved_paths, first_links = memos
+    module_results: dict[
+        tuple[tuple[str, ...], Path | None, frozenset[Path]],
+        tuple[Path, Path] | None | WorkspaceError,
+    ]
+    (
+        init_states,
+        candidate_verdicts,
+        probes,
+        resolved_paths,
+        first_links,
+        module_results,
+    ) = memos
 
     def init_state(package_init: Path) -> tuple[bool, bool]:
         key = str(package_init)
@@ -400,18 +414,20 @@ def resolve_local_python_imports(
             raise WorkspaceError(*verdict.args) from verdict
         return verdict
 
-    # ``roots`` only ever grows, so its size identifies its exact contents.
-    module_results: dict[
-        tuple[tuple[str, ...], Path | None, int],
-        tuple[Path, Path] | None | WorkspaceError,
-    ] = {}
+    # ``roots`` only ever grows within a call, so its size identifies its exact
+    # contents here; the frozen set is what makes a key valid across calls.
+    frozen_roots: dict[int, frozenset[Path]] = {}
 
     def module_file(
         parts: tuple[str, ...], preferred_root: Path | None = None
     ) -> tuple[Path, Path] | None:
         if not parts:
             return None
-        key = (parts, preferred_root, len(roots))
+        size = len(roots)
+        frozen = frozen_roots.get(size)
+        if frozen is None:
+            frozen = frozen_roots[size] = frozenset(roots)
+        key = (parts, preferred_root, frozen)
         if key in module_results:
             recorded = module_results[key]
             if isinstance(recorded, WorkspaceError):

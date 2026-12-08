@@ -2,7 +2,7 @@
 
 ``preflight_validation_capabilities`` runs the seed closure once per validation
 row; every run used to re-probe the same filesystem paths.  The scope below
-shares the five per-call path memos for the duration of one preflight and
+shares the six per-call path memos for the duration of one preflight and
 nothing longer.  No assertion uses wall-clock time: costs are counted syscalls.
 """
 
@@ -129,18 +129,36 @@ def test_memo_does_not_survive_the_scope(tmp_path: Path) -> None:
     assert CLOSURE_PROBE_SCOPE.get() is None
 
 
-def test_scope_holds_five_memos_per_resolved_repo(
+def test_scope_holds_six_memos_per_resolved_repo(
     tmp_path: Path,
 ) -> None:
     # The scope is only for one preflight; documenting that its entries are
-    # exactly the five memos, one entry per resolved repo.
+    # exactly the six memos, one entry per resolved repo.
     repo = _tree(tmp_path)
     with shared_closure_probes():
         _closure(repo)
         scope = CLOSURE_PROBE_SCOPE.get()
         assert scope is not None
         assert list(scope) == [str(repo.resolve())]
-        assert len(scope[str(repo.resolve())]) == 5
+        assert len(scope[str(repo.resolve())]) == 6
+
+
+def test_rows_with_equal_roots_replay_module_resolutions(tmp_path: Path) -> None:
+    # Launch latency: every validation row re-resolved the same modules.  A
+    # second call with the same roots must add no new resolution entries and
+    # return the identical closure.
+    repo = _tree(tmp_path)
+    outside = _closure(repo)
+    with shared_closure_probes():
+        first = _closure(repo)
+        scope = CLOSURE_PROBE_SCOPE.get()
+        assert scope is not None
+        module_results = scope[str(repo.resolve())][5]
+        resolved = dict(module_results)
+        assert resolved
+        second = _closure(repo)
+        assert module_results == resolved
+    assert outside == first == second
 
 
 def test_two_repos_in_one_scope_do_not_share_verdicts(tmp_path: Path) -> None:
