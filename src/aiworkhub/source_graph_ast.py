@@ -29,7 +29,9 @@ when the target is ambiguous.
 JavaScript/TypeScript, Rust, Go, Java, C# and Dart use the same donor-proven
 adapter model with language-specific declaration/import rules and conservative
 call syntax; Dart additionally masks raw, triple-quoted and interpolated
-strings with its own lexer. Every other language registered by Source Graph receives one truthful
+strings with its own lexer. SQL files (``source_graph_sql``) yield table, column,
+index, trigger and view entities with exact line spans, after unwrapping
+mysqldump conditional comments. Every other language registered by Source Graph receives one truthful
 *file-level* authority record -- a ``kind="file"`` entity carrying the exact
 language, path, byte size and content hash directly observed from disk
 (``FILE_EVIDENCE``) -- without inventing any function/class/call/import
@@ -47,11 +49,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import source_graph_languages as languages
+from . import source_graph_sql as sql_ddl
 
 EXTRACTOR_ID = "aiworkhub.source_graph_ast.python_stdlib_ast.v2"
 FILE_EVIDENCE_EXTRACTOR_ID = "aiworkhub.source_graph_ast.file_evidence.v1"
 PHP_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.php_lexical.v1"
 CPP_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.cpp_lexical.v1"
+SQL_LEXICAL_EXTRACTOR_ID = sql_ddl.EXTRACTOR_ID
 POLYGLOT_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.polyglot_lexical.v1"
 # v2: JSX component usage (<Header />) is recorded as ``calls`` edges.
 TREE_SITTER_JS_TS_EXTRACTOR_ID = (
@@ -66,6 +70,7 @@ FILE_EVIDENCE = "FILE_EVIDENCE"
 ENTITY_KINDS = (
     "module", "namespace", "class", "struct", "enum", "macro",
     "function", "method", "import", "file", "attribute", "decorator", "annotation",
+    "table", "column", "index", "trigger", "view",
 )
 EDGE_KINDS = (
     "imports", "calls", "defines", "inherits", "writes", "references",
@@ -75,9 +80,24 @@ EDGE_KINDS = (
 PYTHON_EXTENSIONS = tuple(languages.LANGUAGE_BY_ID["python"].extensions)
 PHP_EXTENSIONS = (".php", ".phtml", ".php3", ".php4", ".php5", ".php7", ".php8")
 CPP_EXTENSIONS = tuple(languages.LANGUAGE_BY_ID["cpp"].extensions)
+SQL_EXTENSIONS = tuple(languages.LANGUAGE_BY_ID["sql"].extensions)
 POLYGLOT_LEXICAL_LANGUAGES = frozenset({
     "javascript", "typescript", "rust", "go", "java", "csharp", "dart",
 })
+
+
+def _sql_within_scan_bound(file_path: Path) -> bool:
+    """True when a ``.sql`` file is small enough for the DDL scanner.
+
+    Larger files keep exact file evidence, so the expected extractor must match
+    that choice or incremental indexing would re-extract them on every pass.
+    An unreadable size is treated as in-bound; extraction then fails closed.
+    """
+
+    try:
+        return file_path.stat().st_size <= sql_ddl.MAX_SQL_BYTES
+    except OSError:
+        return True
 
 
 def expected_extractor_ids(file_path: Path) -> frozenset[str]:
@@ -95,6 +115,8 @@ def expected_extractor_ids(file_path: Path) -> frozenset[str]:
         return frozenset({PHP_LEXICAL_EXTRACTOR_ID})
     if suffix in CPP_EXTENSIONS:
         return frozenset({CPP_LEXICAL_EXTRACTOR_ID})
+    if suffix in SQL_EXTENSIONS and _sql_within_scan_bound(file_path):
+        return frozenset({SQL_LEXICAL_EXTRACTOR_ID})
     if language in {"javascript", "typescript"}:
         from . import source_graph_semantic
 
@@ -216,6 +238,16 @@ def extract_file_from_bytes(
                 source_hash=source_hash, error=str(exc),
             )
         return _extract_cpp_lexical(rel, text, source_hash, build_revision)
+
+    if suffix in SQL_EXTENSIONS and len(raw) <= sql_ddl.MAX_SQL_BYTES:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return FileExtraction(
+                file_path=rel, language="sql", status="decode_error_fail_closed",
+                source_hash=source_hash, error=str(exc),
+            )
+        return _extract_sql_ddl(rel, text, source_hash, build_revision)
 
     if language in POLYGLOT_LEXICAL_LANGUAGES:
         if language in {"javascript", "typescript"}:
@@ -1542,6 +1574,44 @@ def _extract_polyglot_lexical(
     return FileExtraction(
         file_path=rel, language=language, status="ok", source_hash=source_hash,
         entities=tuple(entities), edges=tuple(edges),
+    )
+
+
+def _extract_sql_ddl(
+    rel: str, text: str, source_hash: str, build_revision: str,
+) -> FileExtraction:
+    """Tables, columns, indexes, triggers and views of a SQL file with line spans.
+
+    The scanner lives in :mod:`source_graph_sql`; this adapter only maps its
+    plain rows onto ``Entity``/``Edge``. A trigger/index ``references`` edge is
+    ``EXTRACTED`` when its ``ON`` table is defined in the same file and
+    ``INFERRED`` (no ``dst_qualname``) otherwise.
+    """
+
+    parsed = sql_ddl.extract_sql_ddl(text, rel)
+    entities: list[Entity] = [Entity(
+        kind="module", name=rel, qualname=rel, file_path=rel,
+        line_start=1, line_end=max(1, text.count("\n") + 1), signature="",
+        evidence_label=EXTRACTED, extractor=SQL_LEXICAL_EXTRACTOR_ID,
+        confidence=1.0, source_hash=source_hash, build_revision=build_revision,
+    )]
+    entities.extend(Entity(
+        kind=row.kind, name=row.name, qualname=row.qualname, file_path=rel,
+        line_start=row.line_start, line_end=row.line_end, signature=row.signature,
+        evidence_label=EXTRACTED, extractor=SQL_LEXICAL_EXTRACTOR_ID,
+        confidence=1.0, source_hash=source_hash, build_revision=build_revision,
+    ) for row in parsed.entities)
+    edges = tuple(Edge(
+        kind=row.kind, src_qualname=row.src_qualname, dst_name=row.dst_name,
+        dst_qualname=row.dst_qualname, file_path=rel, line=row.line,
+        evidence_label=EXTRACTED if row.resolved else INFERRED,
+        extractor=SQL_LEXICAL_EXTRACTOR_ID,
+        confidence=1.0 if row.resolved else 0.7,
+        source_hash=source_hash, build_revision=build_revision,
+    ) for row in parsed.edges)
+    return FileExtraction(
+        file_path=rel, language="sql", status="ok", source_hash=source_hash,
+        entities=tuple(entities), edges=edges,
     )
 
 

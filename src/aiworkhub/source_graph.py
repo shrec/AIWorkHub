@@ -7994,7 +7994,8 @@ def struct(conn: sqlite3.Connection, name: str, *, limit: int = 24) -> list[dict
 
 
 _BODY_ENTITY_KINDS_SQL = (
-    "('function','method','class','struct','union','enum','namespace')"
+    "('function','method','class','struct','union','enum','namespace',"
+    "'table','column','index','trigger','view')"
 )
 _BODY_QUALIFIED_CANDIDATE_CAP = 4096
 
@@ -9911,7 +9912,10 @@ def _enforce_analytics_target_scope(
     return payload
 
 
-_ANALYTICS_SEMANTIC_SYMBOL_KINDS = frozenset({"annotation", "attribute", "decorator"})
+_ANALYTICS_SEMANTIC_SYMBOL_KINDS = frozenset({
+    "annotation", "attribute", "decorator",
+    "table", "column", "index", "trigger", "view",
+})
 
 
 def _include_semantic_symbols(
