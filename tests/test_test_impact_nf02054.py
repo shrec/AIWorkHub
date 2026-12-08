@@ -68,6 +68,7 @@ READER = "tests/test_reader.py::test_reader"
 PLAIN = "tests/test_plain.py::test_plain"
 CHILD = "tests/test_child.py::test_child"
 _MAP = Path(*tis.MAP_DIRECTORY_PARTS, tis.MAP_FILE_NAME)
+_GIT_DATE = "2026-01-01 00:00:00 +0000"
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -75,7 +76,10 @@ def _git(repo: Path, *args: str) -> str:
         "git", "-c", "user.name=impact", "-c", "user.email=impact@example.invalid",
         "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", *args,
     ]
-    return subprocess.run(argv, cwd=repo, check=True, capture_output=True, text=True).stdout
+    # A fixed date gives every rebuilt fixture tree the same commit oid, so the map's
+    # recorded_commit (NF-2026-02559) is byte-identical across recordings and every copy holds it.
+    env = dict(os.environ, GIT_AUTHOR_DATE=_GIT_DATE, GIT_COMMITTER_DATE=_GIT_DATE)
+    return subprocess.run(argv, cwd=repo, check=True, capture_output=True, text=True, env=env).stdout
 
 
 def _make_repo(repo: Path, files: dict[str, str] = _FILES) -> Path:
@@ -270,6 +274,15 @@ def test_unmapped_and_stale_tests_are_selected(repo: Path) -> None:
 def test_a_subprocess_opaque_test_is_selected_when_its_child_closure_changed(repo: Path) -> None:
     _edit(repo, "src/app/cli.py", "    return 0\n", "    return 0 + 0\n")
     assert _selected(repo) == {CHILD: ("subprocess:src/app/cli.py",)}
+
+
+def test_a_subprocess_opaque_test_is_selected_when_its_child_closure_drifted(repo: Path) -> None:
+    # NF-2026-02559: main runs only in the child, so no in-process rule names the test;
+    # drift in the child's closure must still select it, as file-level stale did.
+    _edit(repo, "src/app/cli.py", "    return 0\n", "    return 0 + 0\n")
+    _git(repo, "add", "--", "src/app/cli.py")
+    _git(repo, "commit", "-q", "-m", "after the recording")
+    assert _selected(repo) == {CHILD: ("drift:subprocess:src/app/cli.py",)}
 
 
 @pytest.mark.parametrize("path", ["tests/conftest.py", "pyproject.toml"])
@@ -473,7 +486,8 @@ def test_r1_a_stale_import_time_file_selects_its_importers(import_repo: Path) ->
     _edit(import_repo, "src/app/seed.py", "    return 1\n", "    return 1 + 0\n")
     _git(import_repo, "add", "--", "src/app/seed.py")
     _git(import_repo, "commit", "-q", "-m", "after the recording")
-    assert _selected(import_repo) == {EARLY: ("stale:src/app/seed.py",)}
+    # NF-2026-02559: the drift is classified like a change -- helper ran at import time.
+    assert _selected(import_repo) == {EARLY: ("drift:imports:src/app/seed.py",)}
 
 
 def test_r2_a_data_file_read_at_import_time_selects_the_importers(import_repo: Path) -> None:

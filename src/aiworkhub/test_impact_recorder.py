@@ -440,17 +440,20 @@ def merge_shards(
         target = Path(root) / path
         digests[path] = _select.content_digest(target.read_bytes() if target.is_file() else None)
     map_path = _select.map_directory(root) / _select.MAP_FILE_NAME
-    _write_json(
-        map_path,
-        {
-            "schema_id": _select.SCHEMA_ID,
-            "objects": objects,
-            "tests": tests,
-            "digests": digests,
-            "import_time": sorted(import_time),
-            "import_reads": {path: sorted(import_reads[path]) for path in sorted(import_reads)},
-        },
-    )
+    merged: dict[str, Any] = {
+        "schema_id": _select.SCHEMA_ID,
+        "objects": objects,
+        "tests": tests,
+        "digests": digests,
+        "import_time": sorted(import_time),
+        "import_reads": {path: sorted(import_reads[path]) for path in sorted(import_reads)},
+    }
+    # NF-2026-02559: where the selector finds the recorded content to classify drift since
+    # this recording; outside a git checkout it is omitted and the selector walks history.
+    commit = _select.head_commit(Path(root))
+    if commit is not None:
+        merged[_select.RECORDED_COMMIT_KEY] = commit
+    _write_json(map_path, merged)
     return MergeResult(map_path, None)
 
 

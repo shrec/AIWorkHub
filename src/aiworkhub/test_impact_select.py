@@ -32,6 +32,12 @@ whose *body* contains it, and the tests are selected by these rules:
   (``dynamic_import:<path>``); a literal target is also an import edge;
 * when the importers of a changed or stale file include a ``conftest.py``, every test
   file under that conftest's directory is selected (``conftest:<conftest>:<reason>``);
+* a stale Python source that is no test module nor conftest is classified like a change
+  when git still holds its recorded content -- at the map's ``recorded_commit`` or in
+  one of the last ``DRIFT_HISTORY_DEPTH`` commits touching it, matched by digest: the
+  recorded -> ``--base`` hunks go through the rules above as ``drift:executes:...`` /
+  ``drift:imports:...`` (NF-2026-02559). Unlocated, or on any git error, it stays
+  ``stale:<path>``;
 * a changed ``conftest.py``, ``pyproject.toml``, ``pytest.ini``, ``setup.cfg``,
   ``tox.ini``, ``test_impact_recorder.py`` or ``test_impact_select.py``, or a
   missing/unreadable/foreign map, sets ``full_suite_required`` with its reason instead
@@ -51,11 +57,13 @@ import ast
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tokenize
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -85,6 +93,15 @@ GLOBAL_INVALIDATORS = frozenset(
 # a change nor a dependency, and the recorder records nothing under it (NF-2026-01148).
 SCRATCH_DIRECTORY = ".scratch"
 _IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git"})
+# NF-2026-02559: the commit the recorder's tree had checked out; absent from older v2 maps.
+RECORDED_COMMIT_KEY = "recorded_commit"
+# How far back the drift classifier looks for a recorded digest when recorded_commit does
+# not hold it, and how many candidate blobs one cat-file reads at a time (bounded memory).
+DRIFT_HISTORY_DEPTH = 256
+_DRIFT_BLOB_CHUNK = 16
+_COMMIT_OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Explicit prefixes: diff.noprefix and diff.mnemonicPrefix would rewrite the headers parse_diff reads.
+_DIFF_ARGV = ("diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/")
 # pytest's default python_files (test_*.py, *_test.py) under the tests/ testpath.
 _TEST_MODULE = re.compile(r"tests/(?:[^/]+/)*(?:test_[^/]*|[^/]*_test)\.py")
 _DIFF_HEADER = re.compile(r"diff --git a/(.+) b/(.+)")
@@ -423,8 +440,7 @@ def collect_changes(
     root: Path, base: str, head: str | None = None, paths: Sequence[str] = ()
 ) -> list[ChangedFile]:
     """Changed files between ``base`` and ``head`` (default: working tree plus untracked)."""
-    # Explicit prefixes: diff.noprefix and diff.mnemonicPrefix would rewrite the headers parse_diff reads.
-    argv = ["diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", base]
+    argv = [*_DIFF_ARGV, base]
     if head is not None:
         argv.append(head)
     text = _git(root, [*argv, "--", *paths]).decode("utf-8", "surrogateescape")
@@ -435,29 +451,50 @@ def collect_changes(
     return [change for change in changes if not is_ignored(change.path)]
 
 
-def read_blobs(root: Path, rev: str, paths: Sequence[str]) -> dict[str, bytes | None]:
-    """Content of each path at ``rev`` through one ``git cat-file --batch``; None if absent."""
-    if not paths:
-        return {}
-    output = _git(root, ["cat-file", "--batch"], "".join(f"{rev}:{p}\n" for p in paths).encode())
-    blobs: dict[str, bytes | None] = {}
+def _cat_file_batch(root: Path, specs: Sequence[str]) -> list[bytes | None]:
+    """Content of each ``<rev>:<path>`` spec through one ``git cat-file --batch``; None if absent."""
+    if not specs:
+        return []
+    output = _git(root, ["cat-file", "--batch"], "".join(f"{spec}\n" for spec in specs).encode())
+    blobs: list[bytes | None] = []
     position = 0
-    for path in paths:
+    for _spec in specs:
         end = output.index(b"\n", position)
         header = output[position:end].split()
         position = end + 1
         if header[-1] == b"missing":  # "<rev>:<path> missing", and no payload follows
-            blobs[path] = None
+            blobs.append(None)
             continue
         if len(header) != 3 or header[1] != b"blob":
-            blobs[path] = None
+            blobs.append(None)
             if len(header) == 3:
                 position += int(header[2]) + 1
             continue
         size = int(header[2])
-        blobs[path] = output[position : position + size]
+        blobs.append(output[position : position + size])
         position += size + 1
     return blobs
+
+
+def read_blobs(root: Path, rev: str, paths: Sequence[str]) -> dict[str, bytes | None]:
+    """Content of each path at ``rev`` through one ``git cat-file --batch``; None if absent."""
+    return dict(zip(paths, _cat_file_batch(root, [f"{rev}:{path}" for path in paths]), strict=True))
+
+
+def head_commit(root: Path) -> str | None:
+    """The commit ``root`` has checked out (the map's ``recorded_commit``); None without one."""
+    try:
+        raw = _git(Path(root), ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+    except SelectionError:
+        return None
+    oid = raw.decode("ascii", "replace").strip()
+    return oid if _COMMIT_OID.fullmatch(oid) else None
+
+
+def _io_workers(jobs: int) -> int:
+    """Threads for ``jobs`` IO-bound git calls: derived from the core count, a quarter kept free."""
+    cores = os.cpu_count() or 1
+    return max(1, min(jobs, cores - cores // 4))
 
 
 @dataclass(frozen=True)
@@ -618,6 +655,9 @@ class _Selector:
                 incomplete=bool(row["incomplete"]),
             )
         self.digests: dict[str, str] = dict(payload["digests"])
+        # A v2 map without it (or with a malformed one) still drifts through the history walk.
+        commit = payload.get(RECORDED_COMMIT_KEY)
+        self.recorded_commit = commit if isinstance(commit, str) and _COMMIT_OID.fullmatch(commit) else None
         self.import_code = frozenset(payload["import_time"])
         self.import_code_files = frozenset(item.split("::", 1)[0] for item in self.import_code)
         self.import_reads: dict[str, frozenset[str]] = {
@@ -676,6 +716,8 @@ class _Selector:
             for p, digest in recorded.items()
             if (self._disk_digest(p) if p in on_disk else content_digest(base_blobs.get(p))) != digest
         }
+        # NF-2026-02559: drift git can still diff is classified function-level, like a change.
+        stale -= self._apply_drift(stale, base_blobs, on_disk, graph)
         for nodeid, test in self.tests.items():
             references = {test.file} | test.code_files | test.reads | test.children
             for path in sorted(references & stale):
@@ -719,20 +761,145 @@ class _Selector:
                 self._pick_importers(graph, self.import_reads[path], f"import_reads:{path}")
             return
         old = None if change.status == "added" else base_blobs.get(path)
-        result = classify_python_change(old, new_sources.get(path), change)
+        self._apply_python(change, old, new_sources.get(path), graph, "")
+
+    def _apply_python(
+        self, change: ChangedFile, old: bytes | None, new: bytes | None, graph: ImportGraph, prefix: str
+    ) -> None:
+        """The function-level rules for one Python file's hunks from ``old`` to ``new``.
+
+        A change passes ``prefix=""``; drift since recording passes ``"drift:"`` with the
+        recorded content as ``old`` and the base content as ``new`` (NF-2026-02559).
+        """
+        path = change.path
+        result = classify_python_change(old, new, change)
         for qualname in sorted(result.functions):
             target = f"{path}::{qualname}"
             for nodeid, test in self.tests.items():
                 if target in test.code:
-                    self._pick(nodeid, f"executes:{target}")
+                    self._pick(nodeid, f"{prefix}executes:{target}")
         if result.module_level or any(f"{path}::{q}" in self.import_code for q in result.functions):
-            self._pick_importers(graph, [path], f"imports:{path}")
+            self._pick_importers(graph, [path], f"{prefix}imports:{path}")
 
-    def _apply_children(self, graph: ImportGraph, changed_python: set[str], changed: set[str]) -> None:
+    def _apply_drift(
+        self,
+        stale: set[str],
+        base_blobs: Mapping[str, bytes | None],
+        on_disk: set[str],
+        graph: ImportGraph,
+    ) -> set[str]:
+        """Classify drift since recording like a change; return the stale paths it handled.
+
+        Only a tracked Python source that is no test module nor global invalidator and that
+        exists at ``--base`` qualifies: a stale test file is still picked whole and a data
+        file still selects its readers. Its recorded content is located by digest
+        (:meth:`_locate_recorded`) and its recorded -> base hunks run through
+        :meth:`_apply_python`. A path not located, or whose diff git does not give, stays
+        file-level stale (fail closed).
+        """
+        eligible = sorted(
+            path
+            for path in stale
+            if path.endswith(".py")
+            and not is_test_module(path)
+            and path.rsplit("/", 1)[-1] not in GLOBAL_INVALIDATORS
+            and path not in on_disk
+            and base_blobs.get(path) is not None
+        )
+        if not eligible:
+            return set()
+        located = self._locate_recorded(eligible)
+        hunks = self._drift_hunks(located)
+        for path in sorted(hunks):
+            self._apply_python(hunks[path], located[path][1], base_blobs[path], graph, "drift:")
+        # A child interpreter's run is opaque: drift in its import closure re-runs the test,
+        # as file-level stale did through the test's recorded children.
+        drifted = set(hunks)
+        self._apply_children(graph, drifted, drifted, prefix="drift:")
+        # A dynamic importer has no static edge to diff, so drift re-runs it as a change does.
+        self._apply_dynamic(graph, drifted)
+        return drifted
+
+    def _locate_recorded(self, paths: Sequence[str]) -> dict[str, tuple[str, bytes]]:
+        """(commit, content) whose content has the recorded digest, per path git still holds it.
+
+        The map's ``recorded_commit`` is tried first in one cat-file; each other path walks
+        its own last ``DRIFT_HISTORY_DEPTH`` commits, the walks run in parallel threads.
+        """
+        located: dict[str, tuple[str, bytes]] = {}
+        if self.recorded_commit is not None:
+            try:
+                blobs = read_blobs(self.root, self.recorded_commit, paths)
+            except SelectionError:
+                blobs = {}
+            for path in paths:
+                data = blobs.get(path)
+                if data is not None and content_digest(data) == self.digests[path]:
+                    located[path] = (self.recorded_commit, data)
+        rest = [path for path in paths if path not in located]
+        if rest:
+            with ThreadPoolExecutor(max_workers=_io_workers(len(rest))) as pool:
+                for path, hit in zip(rest, pool.map(self._walk_history, rest), strict=True):
+                    if hit is not None:
+                        located[path] = hit
+        return located
+
+    def _walk_history(self, path: str) -> tuple[str, bytes] | None:
+        """The newest recent commit touching ``path`` whose blob has the recorded digest.
+
+        One ``git log`` lists the commits, newest first; their blobs are read in bounded
+        cat-file batches until one matches. None when none does or git fails.
+        """
+        try:
+            raw = _git(self.root, ["log", f"-n{DRIFT_HISTORY_DEPTH}", "--format=%H", self.base, "--", path])
+            commits = [oid for oid in raw.decode("ascii", "replace").split() if _COMMIT_OID.fullmatch(oid)]
+            for start in range(0, len(commits), _DRIFT_BLOB_CHUNK):
+                chunk = commits[start : start + _DRIFT_BLOB_CHUNK]
+                blobs = _cat_file_batch(self.root, [f"{commit}:{path}" for commit in chunk])
+                for commit, data in zip(chunk, blobs, strict=True):
+                    if data is not None and content_digest(data) == self.digests[path]:
+                        return commit, data
+        except SelectionError:
+            return None
+        return None
+
+    def _drift_hunks(self, located: Mapping[str, tuple[str, bytes]]) -> dict[str, ChangedFile]:
+        """The ``-U0`` hunks of each located path from its recorded commit to ``--base``.
+
+        One ``git diff`` per distinct recorded commit (a single one when the map's
+        ``recorded_commit`` held every path), run in parallel threads; a failed diff
+        leaves its paths out, so they stay stale.
+        """
+        groups: dict[str, list[str]] = {}
+        for path, (commit, _data) in located.items():
+            groups.setdefault(commit, []).append(path)
+        if not groups:
+            return {}
+
+        def diff(commit: str) -> list[ChangedFile]:
+            try:
+                text = _git(self.root, [*_DIFF_ARGV, commit, self.base, "--", *sorted(groups[commit])])
+            except SelectionError:
+                return []
+            return parse_diff(text.decode("utf-8", "surrogateescape"))
+
+        commits = sorted(groups)
+        hunks: dict[str, ChangedFile] = {}
+        with ThreadPoolExecutor(max_workers=_io_workers(len(commits))) as pool:
+            for commit, changes in zip(commits, pool.map(diff, commits), strict=True):
+                for change in changes:
+                    if change.path in groups[commit] and change.status == "modified" and not change.binary:
+                        hunks[change.path] = change
+        return hunks
+
+    def _apply_children(
+        self, graph: ImportGraph, changed_python: set[str], changed: set[str], prefix: str = ""
+    ) -> None:
         """A child is opaque: re-run its test when the child's import closure changed.
 
         A child that could not be narrowed (``*``) or whose closure imports a target this
         selector cannot name can run anything, so any change at all re-runs the test.
+        Drift since recording passes ``prefix="drift:"`` with the drifted paths.
         """
         closures: dict[frozenset[str], set[str]] = {}
         for nodeid, test in self.tests.items():
@@ -746,7 +913,7 @@ class _Selector:
             else:
                 hits = closure & changed_python
             for path in sorted(hits):
-                self._pick(nodeid, f"subprocess:{path}")
+                self._pick(nodeid, f"{prefix}subprocess:{path}")
 
     def _apply_dynamic(self, graph: ImportGraph, changed: set[str]) -> None:
         """A test file that imports dynamically runs for any change (NF-2026-02219).
