@@ -4,11 +4,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from aiworkhub import source_graph as sg
 from aiworkhub.repository_state import bootstrap_repository
 
 NEEDLE = "NF01059_LATE_NEEDLE"
 PAGE_FILES = 64  # scan_file_cap for budget=1
+
+
+@pytest.fixture(autouse=True)
+def _full_scan_without_literal_index(monkeypatch):
+    # NF-2026-00863: these tests pin the capped full-scan walk; the persistent
+    # literal index (on by default) would prune the filler files.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
 
 
 def _repo(tmp_path: Path, filler: int) -> Path:

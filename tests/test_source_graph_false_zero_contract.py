@@ -37,6 +37,13 @@ from aiworkhub.repository_state import bootstrap_repository  # noqa: E402
 _TERM = "distinctivehaystackliteral"
 
 
+@pytest.fixture(autouse=True)
+def _full_scan_without_literal_index(monkeypatch):
+    # NF-2026-00863: the bodygrep cases here pin the capped full-scan walk; the
+    # persistent literal index (on by default) would prove the artifact absent.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
+
+
 def _find_graph() -> sqlite3.Connection:
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row

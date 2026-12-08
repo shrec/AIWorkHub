@@ -13,6 +13,17 @@ NEEDLE = "NF01851_LATE_NEEDLE"
 PAGE_FILES = 64  # scan_file_cap for budget=1
 
 
+@pytest.fixture(autouse=True)
+def _full_scan_without_literal_index(monkeypatch):
+    # NF-2026-00863: these tests pin the capped full-scan walk; the persistent
+    # literal index (on by default) would prune the filler files.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
+    # The page-count bound is under test, not the wall clock: a loaded host ran
+    # page one alone past the 2.5 s bound (pages_scanned == 1). The time-bound
+    # test sets its own 0.0 in its body, after this fixture.
+    monkeypatch.setattr(sg, "BODYGREP_EXTRA_PAGES_SECONDS", 600.0)
+
+
 def _repo(tmp_path: Path, filler: int) -> Path:
     root = tmp_path / "grep"
     root.mkdir()

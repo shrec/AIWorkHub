@@ -40,6 +40,13 @@ from aiworkhub.repository_state import bootstrap_repository
 from source_graph_content_helpers import content_payload
 
 
+@pytest.fixture(autouse=True)
+def _full_scan_without_literal_index(monkeypatch):
+    # NF-2026-00863: these tests pin the capped full-scan bodygrep walk; the
+    # persistent literal index (on by default) would prune their filler files.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
+
+
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------

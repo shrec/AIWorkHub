@@ -67,6 +67,7 @@ from . import source_graph_ast as sgast
 from . import source_graph_analytics as sganalytics
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
+from . import source_graph_literal_index as sgliteral
 from . import source_graph_lsp as sglsp
 from .sqlite_readonly import connect_readonly
 from .repository_state import HUB_DIRNAME, RepositoryStateError, inspect_repository
@@ -5830,6 +5831,10 @@ def build_index(repo_root: Path, *, db_path: Path | None = None, incremental: bo
     _lsp_enrich_after_publish(
         repo_root, restrict=None, languages=_lsp_configured_languages()
     )
+    # NF-2026-00863: bring the persistent literal index in line with the
+    # published generation (only changed digests are re-indexed). Like the
+    # enrichment pass it runs outside the writer lease and never fails the build.
+    _refresh_literal_index_after_publish(repo_root)
     return published
 
 
@@ -6019,17 +6024,103 @@ _BODYGREP_SKIP_ALL_LINES = 1 << 62
 _BODYGREP_MAX_CURSOR_LINE_DIGITS = len(str(_BODYGREP_SKIP_ALL_LINES))
 
 
-def _bodygrep_scan_tier(file_path: str) -> int:
-    """Return the bodygrep walk tier: 0 for first-party, 1 for vendored."""
-    return 1 if _is_vendored_path(str(file_path)) else 0
-
-
 # Directory names that conventionally hold build output (``bin/Debug/*.xml``,
 # ``obj/``). A repo-wide bodygrep never spends its cap there (NF-2026-02281);
 # a caller that targets such a tree explicitly still scans it.
 BODYGREP_BUILD_OUTPUT_DIR_NAMES = frozenset({"bin", "obj"})
 # Tier of a path a repo-wide bodygrep does not scan at all.
 BODYGREP_SCOPE_EXCLUDED_TIER = -1
+
+# NF-2026-00863: path classes, in the order a bodygrep walk visits them. A walk
+# ordered by path alone read ``aaa_artifacts/`` or ``bin/Debug/*.xml`` before
+# ``src/`` and stopped at its cap with 0 hits for a literal that lives in src/.
+BODYGREP_CLASS_CODE = 0
+BODYGREP_CLASS_TESTS = 1
+BODYGREP_CLASS_DOCS = 2
+BODYGREP_CLASS_CONFIG = 3
+BODYGREP_CLASS_OTHER = 4
+_BODYGREP_CLASS_COUNT = 5
+# Build/generated/artifact/data paths rank after every other class of every
+# base tier: ranked LAST, never dropped (dropping stays the job of
+# BODYGREP_BUILD_OUTPUT_DIR_NAMES in the git-scoped walk only).
+BODYGREP_ARTIFACT_RANK = 2 * _BODYGREP_CLASS_COUNT
+BODYGREP_ARTIFACT_DIR_NAMES = BODYGREP_BUILD_OUTPUT_DIR_NAMES | frozenset({
+    "debug", "release", "dist", "build", "out", "node_modules", "artifacts",
+    "__pycache__", "generated", "coverage", "htmlcov",
+})
+# Under these directories only code files keep their class; data is artifact.
+_BODYGREP_DATA_DIR_NAMES = frozenset({"fixtures", "testdata", "test_data", "data"})
+_BODYGREP_TEST_DIR_NAMES = frozenset({"test", "tests", "testing", "__tests__", "spec", "specs"})
+_BODYGREP_DOC_DIR_NAMES = frozenset({"doc", "docs", "documentation"})
+_BODYGREP_NON_CODE_LANGUAGES = frozenset({"json", "yaml", "toml", "xml", "documentation"})
+_BODYGREP_CODE_EXTENSIONS = frozenset(
+    extension
+    for spec in sglanguages.LANGUAGE_SPECS
+    if spec.id not in _BODYGREP_NON_CODE_LANGUAGES
+    for extension in spec.extensions
+)
+_BODYGREP_DATA_EXTENSIONS = frozenset({".jsonl", ".ndjson", ".csv", ".tsv", ".log", ".dat"})
+_BODYGREP_DOC_EXTENSIONS = frozenset(
+    sglanguages.LANGUAGE_BY_ID["documentation"].extensions
+) | frozenset({".rst", ".txt", ".adoc"})
+_BODYGREP_CONFIG_EXTENSIONS = frozenset(
+    extension
+    for language in ("json", "yaml", "toml", "xml")
+    for extension in sglanguages.LANGUAGE_BY_ID[language].extensions
+) - _BODYGREP_DATA_EXTENSIONS
+_BODYGREP_TEST_NAME_SUFFIXES = ("_test", "_tests", ".test", ".spec")
+
+
+def _bodygrep_path_class(file_path: str) -> int | None:
+    """Class of ``file_path`` for the walk order; None for an artifact path."""
+
+    parts = file_path.replace("\\", "/").casefold().split("/")
+    directories, name = parts[:-1], parts[-1]
+    if not BODYGREP_ARTIFACT_DIR_NAMES.isdisjoint(directories):
+        return None
+    dot = name.rfind(".")
+    extension = name[dot:] if dot > 0 else ""
+    if extension in _BODYGREP_DATA_EXTENSIONS:
+        return None
+    code = extension in _BODYGREP_CODE_EXTENSIONS
+    if not code and not _BODYGREP_DATA_DIR_NAMES.isdisjoint(directories):
+        return None
+    if code:
+        stem = name[:dot] if dot > 0 else name
+        if (
+            not _BODYGREP_TEST_DIR_NAMES.isdisjoint(directories)
+            or name.startswith("test_")
+            or name == "conftest.py"
+            or stem.endswith(_BODYGREP_TEST_NAME_SUFFIXES)
+        ):
+            return BODYGREP_CLASS_TESTS
+        if not _BODYGREP_DOC_DIR_NAMES.isdisjoint(directories):
+            return BODYGREP_CLASS_DOCS
+        return BODYGREP_CLASS_CODE
+    if extension in _BODYGREP_DOC_EXTENSIONS:
+        return BODYGREP_CLASS_DOCS
+    if extension in _BODYGREP_CONFIG_EXTENSIONS:
+        return BODYGREP_CLASS_CONFIG
+    return BODYGREP_CLASS_OTHER
+
+
+def _bodygrep_path_rank(file_path: str, base_tier: int) -> int:
+    """Walk rank of ``file_path`` in ``base_tier`` (0 first-party, 1 vendored/untracked).
+
+    A pure function of the path, so the cursor's own resume file re-derives the
+    rank it was minted at and paging over the ranked order stays resumable.
+    """
+
+    path_class = _bodygrep_path_class(file_path)
+    if path_class is None:
+        return BODYGREP_ARTIFACT_RANK + base_tier
+    return base_tier * _BODYGREP_CLASS_COUNT + path_class
+
+
+def _bodygrep_scan_tier(file_path: str) -> int:
+    """Walk rank: first-party before vendored, code first, artifacts last."""
+    path = str(file_path)
+    return _bodygrep_path_rank(path, 1 if _is_vendored_path(path) else 0)
 
 
 def _is_build_output_path(relative_path: str) -> bool:
@@ -6078,15 +6169,17 @@ def _bodygrep_repo_scope(repo_root: Path) -> tuple[Callable[[str], int], str]:
     include_roots = load_ignore_policy(repo_root).include_roots
 
     def tier(file_path: str) -> int:
+        # NF-2026-00863: the base tier is ranked by path class exactly as the
+        # indexed walk ranks it (_bodygrep_path_rank), artifacts last.
         path = str(file_path)
         vendored = _is_vendored_path(path)
         if path in tracked:
-            return 1 if vendored else 0
+            return _bodygrep_path_rank(path, 1 if vendored else 0)
         if include_roots and _under_include_root(path, include_roots):
-            return 1
+            return _bodygrep_path_rank(path, 1)
         if vendored or _is_build_output_path(path) or _gitignored_rel(path, ignored):
             return BODYGREP_SCOPE_EXCLUDED_TIER
-        return 1
+        return _bodygrep_path_rank(path, 1)
 
     return tier, "git_tracked_first"
 
@@ -6504,6 +6597,60 @@ def _bodygrep_target_on_disk(repo_root: Path, normalized_target: str) -> bool:
     return candidate.is_relative_to(root) and candidate.exists()
 
 
+# NF-2026-00863: a repo-wide literal bodygrep consults the persistent literal
+# index (source_graph_literal_index) to skip files that provably cannot hold the
+# literal; every other file is read and verified exactly as before. Set False
+# only to pin the full-scan fallback.
+BODYGREP_LITERAL_INDEX_ENABLED = True
+
+
+def bodygrep_literal_index_path(repo_root: Path) -> Path:
+    """The sidecar literal index beside this repository's Source Graph database."""
+
+    return sgliteral.index_db_path(resolve_db_path(repo_root))
+
+
+def refresh_bodygrep_literal_index(repo_root: Path) -> sgliteral.RefreshReport:
+    """Incrementally refresh the literal index over every indexed file.
+
+    Only files whose stat changed are read; only changed digests are re-indexed.
+    """
+
+    db_path = resolve_db_path(repo_root)
+    conn = connect(db_path, read_only=True)
+    try:
+        paths = [str(row[0]) for row in conn.execute("SELECT file_path FROM files")]
+    finally:
+        conn.close()
+    return sgliteral.refresh(sgliteral.index_db_path(db_path), repo_root, paths)
+
+
+def _refresh_literal_index_after_publish(repo_root: Path) -> None:
+    """Refresh the literal index after a build; never fails the build."""
+
+    import logging
+
+    logger = logging.getLogger(__name__)
+    try:
+        report = refresh_bodygrep_literal_index(repo_root)
+    except (OSError, sqlite3.Error, SourceGraphError) as exc:
+        logger.warning("bodygrep literal index refresh failed: %s: %s", type(exc).__name__, exc)
+        return
+    if not report.status.startswith(("refreshed", "rebuilt")):
+        # The index stays unused (bodygrep falls back to the full scan); say why.
+        logger.warning("bodygrep literal index unavailable: %s", report.status)
+
+
+def _bodygrep_literal_probe(repo_root: Path, needle: str) -> sgliteral.LiteralProbe:
+    if not BODYGREP_LITERAL_INDEX_ENABLED:
+        return sgliteral.LiteralProbe(sgliteral.STATUS_DISABLED)
+    try:
+        index_db = bodygrep_literal_index_path(repo_root)
+    except SourceGraphError:
+        return sgliteral.LiteralProbe(sgliteral.STATUS_UNAVAILABLE)
+    return sgliteral.probe(index_db, needle)
+
+
 
 
 def _iter_bodygrep_candidates(
@@ -6616,6 +6763,7 @@ def bodygrep_query(
     cache_hits = int(page.get("cache_hits") or 0)
     oversized_count = int(page.get("oversized_files_skipped") or 0)
     oversized_names = list(page.get("oversized_files") or [])
+    index_pruned = int(page.get("literal_index_pruned") or 0)
     while (
         not page.get("matches")
         and page.get("scan_truncated")
@@ -6633,6 +6781,7 @@ def bodygrep_query(
         cache_hits += int(page.get("cache_hits") or 0)
         oversized_count += int(page.get("oversized_files_skipped") or 0)
         oversized_names.extend(page.get("oversized_files") or [])
+        index_pruned += int(page.get("literal_index_pruned") or 0)
     page["cursor"] = cursor
     page["pages_scanned"] = pages_scanned
     page["files_scanned"] = files_scanned
@@ -6640,6 +6789,8 @@ def bodygrep_query(
     page["cache_hits"] = cache_hits
     page["oversized_files_skipped"] = oversized_count
     page["oversized_files"] = oversized_names[:8]
+    if "literal_index_pruned" in page:
+        page["literal_index_pruned"] = index_pruned
     # NF-2026-01059: name whether the scan covered the whole scope. A page whose
     # scan stopped at a cap (or skipped an oversized file) is "incomplete" -- a
     # zero hit_count there means "not found YET", never "does not exist".
@@ -6793,6 +6944,15 @@ def _bodygrep_query_page(
         # Pre-decode filter for the token kinds: a file that lacks the longest
         # token cannot hold every token, so the byte-level rejection stays sound.
         needle = max(tokens, key=len)
+    # NF-2026-00863: a repo-wide literal walk asks the persistent literal index
+    # which files provably cannot hold the needle. Such a file is skipped without
+    # a read and costs no file/byte cap; every other file -- unknown to the index,
+    # changed since it was indexed, or any file when the index is missing or
+    # corrupt -- is read and verified exactly as before (fail closed).
+    literal_probe: sgliteral.LiteralProbe | None = None
+    if not normalized_target and match_kind == "literal":
+        literal_probe = _bodygrep_literal_probe(repo_root, needle)
+    index_pruned = 0
     matches: list[dict[str, Any]] = []
     files_scanned = 0
     bytes_scanned = 0
@@ -6810,6 +6970,19 @@ def _bodygrep_query_page(
     stream_marks: dict[int, tuple[int, int]] = {}
     stream_degraded = False
     for file_path in candidates:
+        if literal_probe is not None and literal_probe.absent:
+            # Prove absence from the plain path's stat (the same stat the index
+            # recorded) before resolving: a pruned file is never opened, so it
+            # never pays the per-file resolve below.
+            try:
+                probe_stat = (repo_root / file_path).stat()
+            except OSError:
+                probe_stat = None
+            if probe_stat is not None and literal_probe.proves_absent(
+                file_path, probe_stat.st_mtime_ns, probe_stat.st_size,
+            ):
+                index_pruned += 1
+                continue
         candidate = (repo_root / file_path).resolve()
         if not candidate.is_relative_to(repo_root):
             continue
@@ -7064,6 +7237,11 @@ def _bodygrep_query_page(
         "next_cursor": next_cursor,
         "truncated": bool(output_truncated or scan_truncated or next_cursor is not None),
     }
+    if literal_probe is not None:
+        # Named, not silent: "used", or why the full scan ran instead
+        # (missing, corrupt, stale_schema, unavailable, not_applicable, disabled).
+        payload["literal_index"] = literal_probe.status
+        payload["literal_index_pruned"] = index_pruned
     if match_kind != "literal":
         payload["match_kind"] = match_kind
         payload["query_tokens"] = list(tokens)

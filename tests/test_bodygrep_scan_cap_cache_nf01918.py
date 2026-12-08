@@ -101,7 +101,12 @@ def test_target_naming_no_repository_path_is_refused_by_name(tmp_path: Path) -> 
         sg.bodygrep_query(repo, _TERM, budget=8, target="ORDER_NUMBER")
 
 
-def test_existing_file_and_directory_targets_still_scan(tmp_path: Path) -> None:
+def test_existing_file_and_directory_targets_still_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The directory walk continues past its empty capped page; the page count,
+    # not the wall clock, is under test (a loaded host ran past the 2.5 s bound).
+    monkeypatch.setattr(sg, "BODYGREP_EXTRA_PAGES_SECONDS", 600.0)
     repo = _build_repo(tmp_path)
     directory = sg.bodygrep_query(repo, _TERM, budget=8, target="src")
     assert [row["file_path"] for row in directory["matches"]] == [_HIT_FILE]

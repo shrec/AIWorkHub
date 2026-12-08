@@ -4272,8 +4272,10 @@ def test_bodygrep_match_output_byte_for_byte_parity(tmp_path):
     assert result["matches"] == expected
 
 
-def test_bodygrep_invalid_utf8_file_is_skipped_but_counted(tmp_path):
+def test_bodygrep_invalid_utf8_file_is_skipped_but_counted(tmp_path, monkeypatch):
     """Invalid UTF-8 still decodes-then-skips and is counted in files_scanned."""
+    # NF-2026-00863: pin the full scan; the literal index would prune bad.md.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
     repo = _new_repo(tmp_path, "bodygrep_invalid_utf8")
     _write(repo / "good.md", "needle present\n")
     (repo / "bad.md").write_bytes(b"needle here\nbad \xff\xfe bytes\n")
@@ -4285,7 +4287,7 @@ def test_bodygrep_invalid_utf8_file_is_skipped_but_counted(tmp_path):
     assert result["files_scanned"] == 2
 
 
-def test_bodygrep_oversized_file_cursor_advances_forward(tmp_path):
+def test_bodygrep_oversized_file_cursor_advances_forward(tmp_path, monkeypatch):
     """A file larger than the byte cap must never trap the scan behind it.
 
     The property is unchanged; the mechanism got stronger. A file bigger than
@@ -4299,6 +4301,9 @@ def test_bodygrep_oversized_file_cursor_advances_forward(tmp_path):
     artifact sits under data/, and a literal present in three files under src/
     came back as a confident zero at budget 20.
     """
+    # NF-2026-00863: pin the full scan; the literal index would prove the
+    # oversized file absent instead of skipping it.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
     repo = _new_repo(tmp_path, "bodygrep_oversized_cursor")
     (repo / "000-oversized.md").write_text("x" * (1024 * 1024 + 128), encoding="utf-8")
     _write(repo / "001-hit.md", "the needle is here\n")
@@ -4388,6 +4393,9 @@ import sys
 from pathlib import Path
 import aiworkhub.source_graph as sg
 
+# NF-2026-00863: measure the scan itself; the literal index would skip big.md.
+sg.BODYGREP_LITERAL_INDEX_ENABLED = False
+
 root = Path(sys.argv[1])
 size = (root / "big.md").stat().st_size
 peak = -1
@@ -4450,7 +4458,7 @@ print(f"{size} {peak} {rss_growth}")
         )
 
 
-def test_bodygrep_multi_file_no_match_peak_keeps_single_raw_buffer(tmp_path):
+def test_bodygrep_multi_file_no_match_peak_keeps_single_raw_buffer(tmp_path, monkeypatch):
     """The no-match byte filter must be copy-free and hold one raw buffer.
 
     Each file is rejected by the byte filter before decode; the prior
@@ -4461,6 +4469,8 @@ def test_bodygrep_multi_file_no_match_peak_keeps_single_raw_buffer(tmp_path):
     """
     import tracemalloc
 
+    # NF-2026-00863: measure the scan itself; the literal index would skip both.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
     repo = _new_repo(tmp_path, "bodygrep_multi_file_peak")
     line = "padding line\n"
     per_file = 2 * 1024 * 1024

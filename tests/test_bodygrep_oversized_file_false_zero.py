@@ -43,6 +43,13 @@ from aiworkhub.repository_state import bootstrap_repository  # noqa: E402
 _TERM = "distinctivehaystackliteral"
 
 
+@pytest.fixture(autouse=True)
+def _full_scan_without_literal_index(monkeypatch):
+    # NF-2026-00863: these tests pin the full-scan oversized-file handling; the
+    # persistent literal index (on by default) would prove the artifact absent.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
+
+
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")

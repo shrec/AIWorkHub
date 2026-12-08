@@ -139,12 +139,14 @@ def test_a_repository_git_cannot_describe_keeps_the_indexed_walk(tmp_path):
 def test_scope_tier_orders_tracked_before_untracked_and_excludes_the_rest(repo):
     tier, scope = sg._bodygrep_repo_scope(repo)
     assert scope == "git_tracked_first"
-    assert tier(TRACKED) == 0
-    # A git-tracked path is never excluded, even under bin/ or third_party/.
-    assert tier(TRACKED_BIN) == 0
-    assert tier(TRACKED_VENDORED) == 1
-    assert tier("src/new_untracked.py") == 1
     excluded = sg.BODYGREP_SCOPE_EXCLUDED_TIER
+    # NF-2026-00863: a tier is the path-class walk rank; tracked first-party code first.
+    assert tier(TRACKED) == sg._bodygrep_path_rank(TRACKED, 0) == 0
+    # A git-tracked path is never excluded, even under bin/ or third_party/.
+    assert tier(TRACKED_BIN) == sg._bodygrep_path_rank(TRACKED_BIN, 0) != excluded
+    assert tier(TRACKED_VENDORED) == sg._bodygrep_path_rank(TRACKED_VENDORED, 1) != excluded
+    untracked = "src/new_untracked.py"
+    assert tier(TRACKED) < tier(untracked) == sg._bodygrep_path_rank(untracked, 1)
     assert tier(VENDORED) == excluded
     assert tier("dump/client_0.py") == excluded
     assert tier("bin/Debug/doc_0.xml") == excluded
@@ -160,7 +162,9 @@ def test_gitignored_path_under_an_include_root_stays_scannable(repo, monkeypatch
     )
     tier, scope = sg._bodygrep_repo_scope(repo)
     assert scope == "git_tracked_first"
-    assert tier("dump/client_0.py") == 1
+    include_rooted = "dump/client_0.py"
+    assert tier(include_rooted) == sg._bodygrep_path_rank(include_rooted, 1)
+    assert tier(include_rooted) != sg.BODYGREP_SCOPE_EXCLUDED_TIER
     assert tier(TRACKED) == 0
     assert tier("bin/Debug/doc_0.xml") == sg.BODYGREP_SCOPE_EXCLUDED_TIER
 

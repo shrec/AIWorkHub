@@ -45,6 +45,9 @@ def _uncached_bodygrep(monkeypatch: pytest.MonkeyPatch) -> None:
     # The worker walk is under test, so the core never continues an empty
     # truncated page on its own (NF-2026-01851).
     monkeypatch.setattr(sg, "BODYGREP_EXTRA_PAGES", 0)
+    # The byte-capped walk is under test, so the persistent literal index
+    # (NF-2026-00863) never prunes the filler files.
+    monkeypatch.setattr(sg, "BODYGREP_LITERAL_INDEX_ENABLED", False)
 
 
 def _write(path: Path, text: str) -> None:
