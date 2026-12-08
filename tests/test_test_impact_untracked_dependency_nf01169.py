@@ -30,7 +30,9 @@ import test_test_impact_nf02054 as nf02054  # noqa: E402 -- the owner of the fix
 
 from aiworkhub import test_impact_select as tis  # noqa: E402
 
-ENTRY_POINTS = "src/app.egg-info/entry_points.txt"
+# An *.egg-info file is is_ignored (it derives from pyproject.toml, a global invalidator),
+# so the untracked dependency here is another ignored, generated file.
+ENTRY_POINTS = "src/app/_generated/entry_points.txt"
 TABLE = "src/app/table.txt"
 UNTRACKED_READER = "tests/test_entry.py::test_entry"
 TRACKED_READER = "tests/test_table.py::test_table"
@@ -38,7 +40,7 @@ PLAIN = "tests/test_plain.py::test_plain"
 ENTRY_TEXT = "[console_scripts]\napp = app.cli:main\n"
 _TREE = {
     "pytest.ini": "[pytest]\npythonpath = src\ntestpaths = tests\n",
-    ".gitignore": ".aiworkhub/\n__pycache__/\n*.egg-info/\n",
+    ".gitignore": ".aiworkhub/\n__pycache__/\n*.egg-info/\n_generated/\n",
     "src/app/__init__.py": "",
     TABLE: "x\n",
     "tests/test_entry.py": "def test_entry():\n    assert True\n",
