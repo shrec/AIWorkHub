@@ -754,14 +754,20 @@ class _Selector:
         if is_test_module(path) and change.status != "deleted":
             self._pick(path, "new_test" if change.status == "added" else "changed_test")
         if not path.endswith(".py"):
-            for nodeid, test in self.tests.items():
-                if path in test.reads:
-                    self._pick(nodeid, f"reads:{path}")
-            if path in self.import_reads:
-                self._pick_importers(graph, self.import_reads[path], f"import_reads:{path}")
+            self._apply_readers(path, graph, "")
             return
+        # NF-2026-02561: a recorded text read of a .py file selects on any change to it.
+        self._apply_readers(path, graph, "")
         old = None if change.status == "added" else base_blobs.get(path)
         self._apply_python(change, old, new_sources.get(path), graph, "")
+
+    def _apply_readers(self, path: str, graph: ImportGraph, prefix: str) -> None:
+        """The tests that opened ``path`` as data, and the importers of modules that did at import."""
+        for nodeid, test in self.tests.items():
+            if path in test.reads:
+                self._pick(nodeid, f"{prefix}reads:{path}")
+        if path in self.import_reads:
+            self._pick_importers(graph, self.import_reads[path], f"{prefix}import_reads:{path}")
 
     def _apply_python(
         self, change: ChangedFile, old: bytes | None, new: bytes | None, graph: ImportGraph, prefix: str
@@ -812,6 +818,8 @@ class _Selector:
         hunks = self._drift_hunks(located)
         for path in sorted(hunks):
             self._apply_python(hunks[path], located[path][1], base_blobs[path], graph, "drift:")
+            # NF-2026-02561: a text reader of the file depends on all of it, whatever the hunk.
+            self._apply_readers(path, graph, "drift:")
         # A child interpreter's run is opaque: drift in its import closure re-runs the test,
         # as file-level stale did through the test's recorded children.
         drifted = set(hunks)

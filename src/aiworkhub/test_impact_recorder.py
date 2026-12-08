@@ -80,8 +80,32 @@ _TOOL_IDS = (3, 4, 2, 5)
 _NOT_RECORDED_PARTS = frozenset(
     {".git", ".aiworkhub", "__pycache__", "site-packages", ".venv", "venv", ".tox", "node_modules"}
 )
-# Opening these is importing, not reading data.
-_CODE_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".pth"})
+# Opening these is importing, not reading data. A ``.py`` open is importing only while the
+# import machinery loads the module (NF-2026-02561): any other read of a source file is data.
+_NATIVE_CODE_SUFFIXES = frozenset({".pyc", ".pyo", ".pyd", ".so", ".dll", ".dylib", ".pth"})
+_SOURCE_SUFFIX = ".py"
+_PYTEST_REWRITE_HOOK = "/_pytest/assertion/rewrite.py"
+
+
+def _is_import_machinery_open(frame: Any) -> bool:
+    """Whether an open is the import system loading a module, judged from the opener's frames.
+
+    Walks up from the open until the first module body: a ``<frozen importlib...>`` frame
+    (SourceFileLoader.get_data) or pytest's assertion-rewrite hook between the open and that
+    body means the loader is reading the source it is about to execute. A frame that is none
+    of those is a plain read, so anything unrecognised is recorded rather than dropped.
+    """
+    while frame is not None:
+        code = frame.f_code
+        if code.co_name == "<module>":
+            return False
+        name = code.co_filename
+        if name.startswith("<frozen importlib") or name.replace("\\", "/").endswith(_PYTEST_REWRITE_HOOK):
+            return True
+        frame = frame.f_back
+    return False
+
+
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 _OPTIONS_WITH_VALUE = frozenset({"-W", "-X", "--check-hash-based-pycs"})
 _EXITS_BEFORE_RUNNING = frozenset({"-V", "-VV", "--version", "-h", "-?", "--help"})
@@ -634,10 +658,16 @@ class ImpactRecorder:
         if isinstance(path, int) or _writes(mode, flags):
             return
         text = os.fsdecode(path)
-        if os.path.splitext(text)[1].lower() in _CODE_SUFFIXES:
+        suffix = os.path.splitext(text)[1].lower()
+        if suffix in _NATIVE_CODE_SUFFIXES:
             return
         found = self._relative(text)
         if found is None or not os.path.isfile(text):
+            return
+        # NF-2026-02561: a .py open is a read unless the import system itself is loading the
+        # module (that is already an import edge). When in doubt it is recorded: over-selecting
+        # is safe, dropping a read is not.
+        if suffix == _SOURCE_SUFFIX and _is_import_machinery_open(sys._getframe(1)):
             return
         module = self._importing_module()
         if module is not None:
