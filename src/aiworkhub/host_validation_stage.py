@@ -109,6 +109,14 @@ BASE_DIGEST_SCHEMA = b"aiworkhub.host_stage_canonical_base.v1"
 # so a failed result never answers an accept carrying another correction.
 CORRECTION_DIGEST_FIELD = "manager_correction_digest"
 CORRECTION_MISMATCH_REFUSAL = "host_validation_stage_correction_digest_mismatch"
+# NF-2026-02557: a ``promotion_merge_conflict`` raised building the candidate
+# tree is a FINAL failure ``host_stage_merge_conflict:<path>``, stamped with a
+# digest of the canonical bytes of the candidate-changed paths: it re-runs only
+# when one of those changes, never on every accept like a transient error.
+MERGE_CONFLICT_CODE = "promotion_merge_conflict"
+MERGE_CONFLICT_DETAIL = "host_stage_merge_conflict"
+CHANGED_DIGEST_FIELD = "canonical_changed_paths_digest"
+CHANGED_DIGEST_SCHEMA = b"aiworkhub.host_stage_canonical_changed_paths.v1"
 MAX_BASE_INPUT_FILES = 20000
 _BASE_WALK_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
 TREE_FILE = "tree.json"
@@ -181,6 +189,9 @@ class TreeOps:
     # Removes a tree an earlier run left, from its persisted tree state; a
     # returned code (e.g. DISCARD_REFUSED) means it was skipped and is recorded.
     discard: Callable[[Mapping[str, Any]], str | None] | None = None
+    # NF-2026-02557: the sealed candidate-changed paths the candidate tree is
+    # built from; a merge-conflict failure is keyed on their canonical bytes.
+    candidate_paths: tuple[str, ...] = ()
 
 
 # --------------------------------------------------------------------------- spec
@@ -918,6 +929,11 @@ _PROCESS_RECORD_KEYS = (
 _PROCESS_TAIL_KEYS = ("stdout_tail", "stderr_tail", "output_tail")
 
 
+def _error_code(exc: BaseException) -> str:
+    """The stable error code of a raise: the text before the first ``:``."""
+    return (str(exc).split(":", 1)[0] or type(exc).__name__)[:200]
+
+
 def failing_step_record(step: str, exc: BaseException) -> dict[str, Any]:
     """The failing-step record kept in ``result.json`` when a stage step raised.
 
@@ -929,7 +945,7 @@ def failing_step_record(step: str, exc: BaseException) -> dict[str, Any]:
     message = f"{type(exc).__name__}:{exc}"[:500]
     record: dict[str, Any] = {
         "step": step,
-        "error_code": (str(exc).split(":", 1)[0] or type(exc).__name__)[:200],
+        "error_code": _error_code(exc),
         "error": message,
     }
     seen: set[int] = set()
@@ -1516,7 +1532,12 @@ def canonical_base_digest(repo_root: str | os.PathLike[str], spec: HostStageSpec
         entries = _base_input_entries(Path(repo_root), spec)
     except (OSError, _BaseInputsOverflow):
         return ""
-    digest = hashlib.sha256(BASE_DIGEST_SCHEMA)
+    return _entries_digest(BASE_DIGEST_SCHEMA, entries)
+
+
+def _entries_digest(schema: bytes, entries: Mapping[str, str]) -> str:
+    """The stage's one stamp digest: sha256 of ``schema`` then each sorted entry."""
+    digest = hashlib.sha256(schema)
     for relative in sorted(entries):
         digest.update(b"\0" + relative.encode("utf-8", "surrogateescape"))
         digest.update(b"\0" + entries[relative].encode("ascii"))
@@ -1532,8 +1553,65 @@ def card_canonical_base_digest(repo_root: str | os.PathLike[str], card: object) 
     return canonical_base_digest(repo_root, spec)
 
 
+def canonical_changed_paths_digest(
+    repo_root: str | os.PathLike[str], paths: Iterable[str]
+) -> str:
+    """sha256 over the canonical bytes of the candidate-changed ``paths`` (NF-2026-02557).
+
+    Read from ``repo_root``, the canonical working tree, on both sides: the stage
+    before building its tree, accept on every call. A missing file is a stable
+    ``absent`` entry. ``""`` (matches nothing, so the stage reruns -- fails
+    closed) for no paths, more than ``MAX_BASE_INPUT_FILES`` of them, a path
+    that is not a contained relative path, or a file that cannot be read.
+    """
+    selected = sorted({str(path) for path in paths})
+    if not selected or len(selected) > MAX_BASE_INPUT_FILES:
+        return ""
+    root = Path(repo_root)
+    try:
+        entries = {
+            relative: f"file:{_hash_path(_contained(root, relative)) or 'absent'}"
+            for relative in selected
+        }
+    except (OSError, HostStageError):
+        return ""
+    return _entries_digest(CHANGED_DIGEST_SCHEMA, entries)
+
+
+def _merge_conflict_path(step: str, exc: BaseException) -> str | None:
+    """The conflicting path of a ``promotion_merge_conflict`` raised building the tree.
+
+    Only a ``WorkspaceError`` whose stable code (``failing_step_record``'s:
+    the text before the first ``:``) is ``promotion_merge_conflict`` at step
+    ``tree_build``; ``None`` for anything else, which stays a transient error.
+    """
+    if step != "tree_build":
+        return None
+    from .worker_workspace import WorkspaceError
+
+    if not isinstance(exc, WorkspaceError):
+        return None
+    if _error_code(exc) != MERGE_CONFLICT_CODE:
+        return None
+    rest = str(exc).partition(":")[2]
+    # ``promotion_merge_conflict:<path>:conflicts=<n>`` plus conflict_detail().
+    path = rest.partition(":conflicts=")[0]
+    return path or None
+
+
+def _is_merge_conflict_result(result: Mapping[str, Any]) -> bool:
+    """A result recording the NF-2026-02557 merge-conflict failure."""
+    detail = result.get("detail")
+    return CHANGED_DIGEST_FIELD in result or (
+        isinstance(detail, str) and detail.startswith(MERGE_CONFLICT_DETAIL + ":")
+    )
+
+
 def _result_is_final(
-    result: Mapping[str, Any] | None, base_digest: str, correction_digest: str = ""
+    result: Mapping[str, Any] | None,
+    base_digest: str,
+    correction_digest: str = "",
+    changed_digest: str = "",
 ) -> bool:
     """A persisted result accept may judge: present, not a transient ``error``,
     stamped by this very stage implementation, computed on the canonical
@@ -1541,13 +1619,24 @@ def _result_is_final(
     ``correction_digest`` (NF-2026-01159; ``""`` for none, which is also what a
     result written before that field existed carries). A failure stamped with
     every current digest stays final (no rerun loop); a missing/old-format
-    implementation or base stamp is absent, and so is another correction's."""
+    implementation or base stamp is absent, and so is another correction's.
+    A merge-conflict failure (NF-2026-02557) is additionally final only while
+    its stamped ``changed_digest`` of the candidate-changed paths' canonical
+    bytes is non-empty and current."""
     if result is None or result.get("state") == "error":
         return False
     current = implementation_digest()
     stamped = result.get(DIGEST_FIELD)
     stamped_base = result.get(BASE_DIGEST_FIELD)
     stamped_correction = result.get(CORRECTION_DIGEST_FIELD, "")
+    if _is_merge_conflict_result(result):
+        stamped_changed = result.get(CHANGED_DIGEST_FIELD)
+        if not (
+            changed_digest
+            and isinstance(stamped_changed, str)
+            and stamped_changed == changed_digest
+        ):
+            return False
     return (
         bool(current)
         and isinstance(stamped, str)
@@ -1863,6 +1952,7 @@ def _run_host_stage_claimed(
         "started_at": _now(),
     }
     base_digest = ""
+    changed_digest = ""
     step = "resource_wait"
     try:
         with hub_resource_queue.held(
@@ -1881,6 +1971,14 @@ def _run_host_stage_claimed(
             # next accept (rerun) instead of being stamped onto an older tree.
             step = "canonical_base_digest"
             base_digest = canonical_base_digest(base_root, spec) if base_root is not None else ""
+            # NF-2026-02557: read before the build too, so a canonical change of a
+            # candidate-changed path landing mid-run re-runs a merge conflict.
+            step = "canonical_changed_digest"
+            changed_digest = (
+                canonical_changed_paths_digest(base_root, tree_ops.candidate_paths)
+                if base_root is not None
+                else ""
+            )
             step = "tree_build"
             try:
                 tree = tree_ops.build_candidate()
@@ -1962,8 +2060,18 @@ def _run_host_stage_claimed(
         result["detail"] = f"host_stage_correction_not_applicable:{exc}"[:500]
         result["failed_step"] = failing_step_record(step, exc)
     except Exception as exc:  # noqa: BLE001 -- recorded as a named error, never a pass
-        result["state"] = "error"
-        result["error"] = f"{type(exc).__name__}:{exc}"[:500]
+        conflict = _merge_conflict_path(step, exc)
+        if conflict is not None:
+            # NF-2026-02557: a promotion merge conflict building the candidate
+            # tree is a FINAL, named failure (no rerun on every accept), keyed on
+            # the canonical bytes of the candidate-changed paths: a canonical
+            # change of any of them re-runs the stage.
+            result["state"] = "failed"
+            result["detail"] = f"{MERGE_CONFLICT_DETAIL}:{conflict}"[:500]
+            result[CHANGED_DIGEST_FIELD] = changed_digest
+        else:
+            result["state"] = "error"
+            result["error"] = f"{type(exc).__name__}:{exc}"[:500]
         result["failed_step"] = failing_step_record(step, exc)
     result["finished_at"] = _now()
     result[DIGEST_FIELD] = implementation_digest()
@@ -2073,7 +2181,12 @@ def workspace_tree_ops(
             raise
         return handle
 
-    return TreeOps(build_candidate=build_candidate, build_base=build_base, discard=discard)
+    return TreeOps(
+        build_candidate=build_candidate,
+        build_base=build_base,
+        discard=discard,
+        candidate_paths=tuple(paths),
+    )
 
 
 def _sealed_paths(evidence: object) -> list[str]:
@@ -2141,7 +2254,10 @@ def accept_step(
     # Same card, same spec, same canonical tree as the stage reads: a match means
     # the persisted result was computed on today's canonical base.
     base_digest = card_canonical_base_digest(repo_root, card)
-    if _result_is_final(result, base_digest, correction_digest):
+    # NF-2026-02557: a merge-conflict failure is keyed on the canonical bytes of
+    # the sealed candidate paths, the very paths the stage's tree is built from.
+    changed_digest = canonical_changed_paths_digest(repo_root, _sealed_paths(evidence))
+    if _result_is_final(result, base_digest, correction_digest, changed_digest):
         return accept_gate(repo_root, card, request_id)
     try:
         spec = parse_host_spec(card)
@@ -2173,7 +2289,9 @@ def accept_step(
             return PENDING_REFUSAL
         try:
             # A stage that finished between the read above and the claim is final.
-            if _result_is_final(read_result(repo_root, request_id), base_digest, correction_digest):
+            if _result_is_final(
+                read_result(repo_root, request_id), base_digest, correction_digest, changed_digest
+            ):
                 release_running(directory, token)
                 return accept_gate(repo_root, card, request_id)
             _archive_superseded_result(directory)
@@ -2196,6 +2314,9 @@ def accept_gate(repo_root: Path, card: Mapping[str, Any], request_id: str) -> st
     if result.get("state") != "unreadable" and result.get("request_id") != request_id:
         return "host_validation_stage_identity_mismatch"
     state = str(result.get("state") or "unknown")
+    if state == "failed" and _is_merge_conflict_result(result):
+        # NF-2026-02557: the refusal names the conflict and its path.
+        return f"host_validation_stage_failed:{result.get('detail')}"[:200]
     return "" if state == "passed" else f"host_validation_stage_{state}"
 
 
@@ -2262,7 +2383,7 @@ def candidate_tree(repo_root: str | os.PathLike[str], request_id: str) -> dict[s
     status = str(state.get("state") or "unknown")
     if status == "ready" and not (isinstance(path, str) and Path(path).is_dir()):
         status = "missing_on_disk"
-    return {
+    view = {
         **base,
         "ok": status != "unreadable",
         "state": status,
@@ -2270,3 +2391,10 @@ def candidate_tree(repo_root: str | os.PathLike[str], request_id: str) -> dict[s
         "path": path,
         "updated_at": state.get("updated_at"),
     }
+    # NF-2026-02557: a failed stage names its cause here (e.g. the merge conflict).
+    result = read_result(repo_root, request_id)
+    if isinstance(result, Mapping) and result.get("state") == "failed":
+        view["stage_state"] = "failed"
+        view["detail"] = result.get("detail")
+        view["failed_step"] = result.get("failed_step")
+    return view
