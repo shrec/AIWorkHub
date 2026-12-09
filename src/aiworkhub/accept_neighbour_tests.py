@@ -152,6 +152,9 @@ _TESTS_DIR = "tests"
 _RATCHET_BINDING = r"_MAX_LINES[ \t]*(?::[^=\n]*)?=[ \t]*\d[\d_]*[ \t]*(?:#.*)?$"
 _REPARSE_POINT = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: a Windows symlink or junction
 NEIGHBOUR_FAILURE_PREFIX = "neighbour_tests_failed:"
+# NF-2026-02319/02547: evidence key of a green run's env-skipped items; the host
+# stage routes exactly these to the host (host_validation_stage).
+ENV_SKIPPED_KEY = "env_skipped"
 NEIGHBOUR_FAILURE_DETAIL_CHARS = 4000
 MAX_REPORTED_FAILURES = 20
 # NF-2026-01037: how many red nodes may still rerun serially and be compared on
@@ -2308,7 +2311,7 @@ def _run_selection(
     if rows and rerunnable and _env_skipped_only(rows):
         # NF-2026-02319: an env-skipped green row is evidence, not a refusal.
         evidence["validation"] = rows
-        evidence["env_skipped"] = [
+        evidence[ENV_SKIPPED_KEY] = [
             dict(item) for row in rows for item in row.get("env_skipped_tests") or ()
         ]
         return _with_unexecuted(evidence, selection, rows, tree)

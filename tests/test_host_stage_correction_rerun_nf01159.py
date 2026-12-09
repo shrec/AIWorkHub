@@ -330,6 +330,18 @@ def test_correction_anchors_on_the_sealed_candidate_and_merges_tree_drift(tmp_pa
         (root / NEW_TEST).write_bytes(head + RED)
     with pytest.raises(hvs.HostStageCorrectionError, match="patch_context_mismatch"):
         hvs.apply_correction_to_tree(tree, FIX)
+    # The merge half runs native ``git merge-file`` through its one owner; probe
+    # that owner (never a stub) and route the rest to the host when it cannot
+    # run here (AppContainer lane: git dies, ``_merge_file`` returns None).
+    from aiworkhub import promotion_merge
+
+    probe = tmp_path / "merge_probe"
+    probe.mkdir()
+    (probe / "ours").write_bytes(b"x\n")
+    (probe / "theirs").write_bytes(b"x\n")
+    code, _ = promotion_merge._merge_file(probe, probe / "ours", b"x\n", probe / "theirs")
+    if code is None:
+        pytest.skip("native git merge-file requires host: it cannot run in this sandbox lane")
     assert hvs.apply_correction_to_tree(tree, FIX, candidate) == [NEW_TEST]
     assert (tree / NEW_TEST).read_bytes() == drift + GREEN
     assert (candidate / NEW_TEST).read_bytes() == RED

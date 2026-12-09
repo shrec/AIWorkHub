@@ -170,6 +170,12 @@ class HostStageError(ValueError):
 # env-skip, the files that host run must no longer skip.
 HOST_ENV_SKIP_PATHS = "host_env_skip_paths"
 MAX_ENV_SKIP_ROUTES = 64
+# NF-2026-02547: the ``source`` tag of the one route minted from the finalization
+# neighbour run's env-skipped tests, where that run's record sits in terminal
+# evidence, and the result/section key listing the routed tests.
+NEIGHBOUR_ENV_SKIP_SOURCE = "finalization_neighbour"
+_NEIGHBOUR_RECORD_PATH = ("quality_gate", "full_validation_snapshot", "neighbour_tests")
+NEIGHBOUR_ENV_SKIP_RESULT_KEY = "neighbour_env_skip_paths"
 
 
 @dataclass(frozen=True)
@@ -178,6 +184,7 @@ class HostStageSpec:
     sweep_tests: tuple[str, ...]
     sweep_processes: int
     env_skip_paths: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
+    neighbour_env_skip_paths: tuple[str, ...] = ()
 
 
 @dataclass
@@ -369,6 +376,26 @@ def _env_skip_paths(raw: object) -> tuple[tuple[tuple[str, ...], tuple[str, ...]
     return tuple(routes)
 
 
+def _neighbour_env_skip_paths(raw: object) -> tuple[str, ...]:
+    """Sorted distinct files of the routes tagged :data:`NEIGHBOUR_ENV_SKIP_SOURCE`.
+
+    Read only after :func:`_env_skip_paths` validated *raw* (NF-2026-02547).
+    """
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        sorted(
+            {
+                path
+                for item in raw
+                if isinstance(item, Mapping) and item.get("source") == NEIGHBOUR_ENV_SKIP_SOURCE
+                for path in item.get("paths") or ()
+                if isinstance(path, str)
+            }
+        )
+    )
+
+
 def parse_host_spec(card: object) -> HostStageSpec | None:
     """The card's host-stage spec, ``None`` for a card that declares none."""
     if not card_requests_host_stage(card):
@@ -379,11 +406,13 @@ def parse_host_spec(card: object) -> HostStageSpec | None:
     tests, processes = ((), 0) if raw_sweep is None else _sweep(raw_sweep)
     if not commands and not tests:
         raise HostStageError("host_stage_empty")
+    raw_routes = card.get(HOST_ENV_SKIP_PATHS)
     return HostStageSpec(
         commands=commands,
         sweep_tests=tests,
         sweep_processes=processes,
-        env_skip_paths=_env_skip_paths(card.get(HOST_ENV_SKIP_PATHS)),
+        env_skip_paths=_env_skip_paths(raw_routes),
+        neighbour_env_skip_paths=_neighbour_env_skip_paths(raw_routes),
     )
 
 
@@ -481,7 +510,66 @@ def env_skip_host_commands(rows: Iterable[object], declared: object) -> list[lis
     return [argv for argv, _paths in _env_skip_routes(rows, declared)]
 
 
-def card_with_env_skip_host_commands(card: Any, rows: Iterable[object]) -> Any:
+def _evidence_neighbour_record(evidence: object) -> Mapping[str, Any] | None:
+    """The finalization neighbour record in terminal evidence, ``None`` when there is none.
+
+    It lives at ``quality_gate.full_validation_snapshot.neighbour_tests``, where
+    the finalizer persists it (NF-2026-02069) and accept reads it for reuse.
+    """
+    node: object = evidence
+    for key in _NEIGHBOUR_RECORD_PATH:
+        if not isinstance(node, Mapping):
+            return None
+        node = node.get(key)
+    return node if isinstance(node, Mapping) else None
+
+
+def _neighbour_env_skip_route(
+    record: object, tree: str | os.PathLike[str] | None
+) -> tuple[list[str], list[str]] | None:
+    """``(argv, files)`` running a neighbour record's env-skipped tests on the host.
+
+    NF-2026-02547: ``None`` when the record has no ``env_skipped`` entries.
+    Otherwise the argv is minted by the hub -- one
+    :func:`accept_neighbour_tests.neighbour_command` over the sorted distinct
+    files, pinned to ``tree`` -- and never taken from recorded command text.
+    Fail closed, never dropped: a non-list ``env_skipped``, a non-mapping item,
+    a location :func:`validation_skip_audit.skip_location_path` refuses, or a
+    command the validation parser cannot read becomes argv ``[""]``, so
+    ``parse_host_spec`` refuses it.
+    """
+    from . import accept_neighbour_tests, validation_skip_audit, worker_workspace
+
+    if not isinstance(record, Mapping):
+        return None
+    items = record.get(accept_neighbour_tests.ENV_SKIPPED_KEY)
+    if items is None or (isinstance(items, list) and not items):
+        return None
+    if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
+        return [""], []
+    paths = validation_skip_audit.environment_skip_paths([dict(item) for item in items])
+    if not paths:
+        return [""], []
+    files = sorted(set(paths))
+    if any(path.split() != [path] for path in files):
+        # Whitespace would split one path into extra argv tokens; fail closed.
+        return [""], files
+    try:
+        argv = worker_workspace.validation_argv(
+            accept_neighbour_tests.neighbour_command(files, tree=tree)
+        )
+    except worker_workspace.WorkspaceError:
+        return [""], files
+    return (argv or [""]), files
+
+
+def card_with_env_skip_host_commands(
+    card: Any,
+    rows: Iterable[object],
+    *,
+    evidence: object = None,
+    tree: str | os.PathLike[str] | None = None,
+) -> Any:
     """*card* with canonical env-skip commands joined to ``host_commands``.
 
     Each routed argv is bound to one of the card's declared ``validation``
@@ -489,21 +577,32 @@ def card_with_env_skip_host_commands(card: Any, rows: Iterable[object]) -> Any:
     host stage fails when it still skips them.  Returns *card* itself when no
     row needs the host stage, so a card without such rows behaves exactly as
     before.
+
+    NF-2026-02547: *evidence*'s finalization neighbour record adds one more
+    route for its env-skipped tests (:func:`_neighbour_env_skip_route`, argv
+    pinned to *tree*), recorded with ``source`` :data:`NEIGHBOUR_ENV_SKIP_SOURCE`;
+    a record without ``env_skipped`` entries adds nothing.
     """
     if not isinstance(card, Mapping):
         return card
     routes = _env_skip_routes(rows, card.get("validation"))
-    if not routes:
+    neighbour = _neighbour_env_skip_route(_evidence_neighbour_record(evidence), tree)
+    if not routes and neighbour is None:
         return card
     existing = card.get("host_commands")
     if existing is not None and not isinstance(existing, list):
         return card  # malformed: parse_host_spec refuses it unchanged
+    entries: list[dict[str, Any]] = [{"argv": argv, "paths": paths} for argv, paths in routes]
+    if neighbour is not None:
+        entries.append(
+            {"argv": neighbour[0], "paths": neighbour[1], "source": NEIGHBOUR_ENV_SKIP_SOURCE}
+        )
     merged = list(existing or [])
-    merged.extend(argv for argv, _paths in routes if argv not in merged)
+    merged.extend(entry["argv"] for entry in entries if entry["argv"] not in merged)
     return {
         **card,
         "host_commands": merged,
-        HOST_ENV_SKIP_PATHS: [{"argv": argv, "paths": paths} for argv, paths in routes],
+        HOST_ENV_SKIP_PATHS: entries,
     }
 
 
@@ -2070,6 +2169,9 @@ def _run_host_stage_claimed(
         "state": "error",
         "started_at": _now(),
     }
+    if spec.neighbour_env_skip_paths:
+        # NF-2026-02547: the env-skipped finalization-neighbour tests routed here.
+        result[NEIGHBOUR_ENV_SKIP_RESULT_KEY] = list(spec.neighbour_env_skip_paths)
     base_digest = ""
     changed_digest = ""
     step = "resource_wait"
@@ -2362,7 +2464,15 @@ def accept_step(
     bytes; a digest that is not the patch's own refuses by name.
     """
     # NF-2026-02371: a canonical-authored env-skip row routes its command here.
-    card = card_with_env_skip_host_commands(card, _evidence_validation_rows(evidence))
+    # NF-2026-02547: so do the finalization neighbour run's env-skipped tests,
+    # under one hub-minted argv pinned to the candidate root the stage uses.
+    where = getattr(workspace, "path", None)
+    card = card_with_env_skip_host_commands(
+        card,
+        _evidence_validation_rows(evidence),
+        evidence=evidence,
+        tree=where if isinstance(where, (str, os.PathLike)) else None,
+    )
     if not card_requests_host_stage(card):
         return ""
     if (correction_patch or correction_digest) and (
@@ -2503,14 +2613,24 @@ def task_card(repo_root: str | os.PathLike[str], task_id: str) -> Mapping[str, A
 def review_packet_section(
     repo_root: str | os.PathLike[str], request_id: str, card: object = None
 ) -> dict[str, Any] | None:
-    """Bounded review-packet section; ``None`` unless the card opted in and a stage ran."""
-    if not card_requests_host_stage(card):
-        return None
+    """Bounded review-packet section; ``None`` unless the card opted in and a stage ran.
+
+    NF-2026-02547: a stage that ran env-skipped finalization-neighbour tests the
+    hub routed to it shows the section (listing those tests) even for a stored
+    card that declares no host fields itself.
+    """
+    opted_in = card_requests_host_stage(card)
     result = read_result(repo_root, request_id)
     if result is None:
         return None
+    routed = result.get(NEIGHBOUR_ENV_SKIP_RESULT_KEY)
+    routed_paths = (
+        [str(path) for path in routed][:MAX_REPORTED_PATHS] if isinstance(routed, list) else []
+    )
+    if not opted_in and not routed_paths:
+        return None
     sweep = result.get("sweep") if isinstance(result.get("sweep"), dict) else None
-    return {
+    section = {
         "schema_id": SECTION_SCHEMA_ID,
         "state": str(result.get("state") or "unknown"),
         "error": result.get("error") or result.get("detail") or result.get("reason"),
@@ -2529,6 +2649,9 @@ def review_packet_section(
         "candidate_tree": candidate_tree(repo_root, request_id),
         "finished_at": result.get("finished_at"),
     }
+    if routed_paths:
+        section[NEIGHBOUR_ENV_SKIP_RESULT_KEY] = routed_paths
+    return section
 
 
 def candidate_tree(repo_root: str | os.PathLike[str], request_id: str) -> dict[str, Any]:
