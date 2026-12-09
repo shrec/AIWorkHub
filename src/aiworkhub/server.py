@@ -1098,15 +1098,76 @@ def _serialize_task_lifecycle_write(function: Any) -> Any:
     task lifecycle mutation and its result construction under one re-entrant
     lock prevents overlapping create/claim/review/finalize calls from racing
     on a shared stdio session.  SQLite transactions remain the cross-process
-    authority; this lock is the per-server ordering boundary.
+    authority; this lock is the per-server ordering boundary.  A write that
+    names a card this server is accepting is refused (NF-2026-02587).
     """
 
     @wraps(function)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         with _TASK_LIFECYCLE_WRITE_LOCK:
-            return function(*args, **kwargs)
+            return _accepting_card_refusal(kwargs) or function(*args, **kwargs)
 
     return wrapped
+
+
+# NF-2026-02587: accepts serialize on their own lock.  Under the lifecycle lock
+# every reject, create, convert, finding disposal and finalization retry queued
+# behind an accept's validation (py-spy: a reject parked 1801 s, to the MCP
+# timeout, while the auto-accept lane ran neighbour tests).  Accepts -- the tool
+# and the auto-accept lane -- still exclude each other: promotion and
+# ``git commit --only`` of the promoted paths on the one canonical tree.  The
+# card being accepted is registered under the lifecycle lock, so a write that
+# names it either committed before the accept began (and accept_review sees that
+# state) or is refused; it never interleaves with the accept.
+# Lock order is accept -> lifecycle -> launch; nothing holding the lifecycle
+# lock takes the accept lock.
+_TASK_ACCEPT_LOCK = threading.RLock()
+# task_id -> accepts of it running in this server.  Incremented under the
+# lifecycle lock, and every change is made holding the accept lock.
+_ACCEPTING_TASK_IDS: dict[str, int] = {}
+_ACCEPTING_TASK_ARGUMENTS = ("task_id", "target_task_id")
+
+
+def _accepting_card_refusal(kwargs: dict[str, Any]) -> dict[str, Any] | None:
+    """The refusal for a lifecycle write that names a card this server is accepting."""
+    for name in _ACCEPTING_TASK_ARGUMENTS:
+        task_id = kwargs.get(name)
+        if isinstance(task_id, str) and _ACCEPTING_TASK_IDS.get(task_id):
+            return {
+                "ok": False,
+                "error": "accept_in_progress_for_task",
+                "task_id": task_id,
+                "hint": "this card is being accepted; retry after that accept returns",
+            }
+    return None
+
+
+class _TaskAcceptScope:
+    """Hold the accept lock for one card and announce the card to lifecycle writes."""
+
+    def __init__(self, task_id: str) -> None:
+        self._task_id = str(task_id)
+
+    def __enter__(self) -> None:
+        _TASK_ACCEPT_LOCK.acquire()
+        try:
+            with _TASK_LIFECYCLE_WRITE_LOCK:
+                _ACCEPTING_TASK_IDS[self._task_id] = _ACCEPTING_TASK_IDS.get(self._task_id, 0) + 1
+        except BaseException:
+            _TASK_ACCEPT_LOCK.release()
+            raise
+
+    def __exit__(self, *exc_info: Any) -> None:
+        # Not under the lifecycle lock: a write that still reads the card as
+        # accepting is only refused, and an accept's reply never waits on one.
+        try:
+            remaining = _ACCEPTING_TASK_IDS.get(self._task_id, 1) - 1
+            if remaining > 0:
+                _ACCEPTING_TASK_IDS[self._task_id] = remaining
+            else:
+                _ACCEPTING_TASK_IDS.pop(self._task_id, None)
+        finally:
+            _TASK_ACCEPT_LOCK.release()
 
 
 # NF-2026-02570: launches serialize among themselves only.  Under the lifecycle
@@ -1152,7 +1213,7 @@ def _serialize_reject_then_relaunch(function: Any) -> Any:
     @wraps(function)
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         with _TASK_LIFECYCLE_WRITE_LOCK:
-            receipt = function(*args, **kwargs)
+            receipt = _accepting_card_refusal(kwargs) or function(*args, **kwargs)
         pending = (
             receipt.pop(_PENDING_RELAUNCH_KEY, None) if isinstance(receipt, dict) else None
         )
@@ -8965,7 +9026,7 @@ def aiworkhub_agent_accept_preview(
 
 
 # NF-2026-01626: heartbeats ``notifications/progress`` to a caller that sent a
-# progressToken, and takes the lifecycle lock inside -- after the in-flight
+# progressToken, and takes the accept lock (NF-2026-02587) inside -- after the in-flight
 # probe -- instead of around the whole call.
 @mcp.tool(report_progress=True)
 def aiworkhub_agent_accept_review(
@@ -9094,7 +9155,7 @@ def aiworkhub_agent_accept_review(
     if refusal is not None:
         return refusal
     manager = process_launcher.default_manager()
-    # NF-2026-01626: the lifecycle lock below is held for the whole of an
+    # NF-2026-01626: the accept lock below (NF-2026-02587) is held for the whole of an
     # accept -- measured at 15 minutes of validation -- so a duplicate queued on
     # it would learn what the in-flight marker already says only once the first
     # accept had ended. It is answered here, before that lock. This read is an
@@ -9109,7 +9170,7 @@ def aiworkhub_agent_accept_review(
     phase_key = process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY
     accept_phase = process_launcher_accept_review.accept_phase
     recorded_phases = process_launcher_accept_review.accept_phases_recorded()
-    with _TASK_LIFECYCLE_WRITE_LOCK, recorded_phases as phases:
+    with _TaskAcceptScope(task_id), recorded_phases as phases:
         with accept_phase("snapshot_before_accept"):
             pre_accept = accept_commit.snapshot_before_accept(
                 core.repo_root(), auto_commit=auto_commit

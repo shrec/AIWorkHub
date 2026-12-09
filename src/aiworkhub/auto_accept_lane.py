@@ -366,19 +366,21 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     return packet
 
 
-def _lifecycle_lock() -> Any:
-    """The server's accept lock when the MCP server is loaded in this process.
+def _accept_scope(task_id: str) -> Any:
+    """The server's accept scope for ``task_id`` when the MCP server is loaded here.
 
-    ``aiworkhub_agent_accept_review`` holds ``server._TASK_LIFECYCLE_WRITE_LOCK``
-    across accept and commit; a lane accept in the same process takes the same
-    lock so the two never interleave promotion and ``git commit`` on the one
-    canonical tree. It is looked up, never imported: importing the server
-    module would start nothing useful here and pull the whole MCP surface in.
+    ``aiworkhub_agent_accept_review`` holds ``server._TaskAcceptScope`` -- the
+    accept lock, NF-2026-02587 -- across accept and commit; a lane accept in the
+    same process takes the same scope, so the two never interleave promotion and
+    ``git commit`` on the one canonical tree, and a lifecycle write that names
+    the card is refused while it runs instead of queueing behind it. It is looked
+    up, never imported: importing the server module would start nothing useful
+    here and pull the whole MCP surface in.
     """
     server = sys.modules.get(f"{__package__}.server")
-    lock = getattr(server, "_TASK_LIFECYCLE_WRITE_LOCK", None)
-    if lock is not None and hasattr(lock, "__enter__") and hasattr(lock, "__exit__"):
-        return lock
+    scope = getattr(server, "_TaskAcceptScope", None)
+    if callable(scope):
+        return scope(task_id)
     return contextlib.nullcontext()
 
 
@@ -393,7 +395,7 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
     """
     from . import accept_commit, learning_commit_store, task_store
 
-    with _lifecycle_lock():
+    with _accept_scope(task_id):
         snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
         result = manager.accept_review(request_id, task_id)
         if not isinstance(result, dict) or result.get("ok") is not True:
