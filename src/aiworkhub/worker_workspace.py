@@ -57,7 +57,7 @@ if __package__:
     from .closure_probe_scope import shared_closure_probes
     from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
 else:
-    slotted = shared_closure_probes = lambda max_wait_seconds=0: lambda fn: fn
+    slotted = shared_closure_probes = lambda max_wait_seconds=0, **_options: lambda fn: fn
     try:  # script mode: the file's own dir is on sys.path unless loaded bare
         from validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
     except ImportError:  # bare Landlock wrapper: no validation backend runs there
@@ -13014,7 +13014,7 @@ def _run_appcontainer_validation(
                 pass
 
 
-@slotted(max_wait_seconds=MAX_VALIDATION_SECONDS)
+@slotted(max_wait_seconds=MAX_VALIDATION_SECONDS, commands_arg=(1, "commands"))  # NF-2026-02551
 def run_validations(
     workspace: WorkerWorkspace,
     commands: Iterable[str],

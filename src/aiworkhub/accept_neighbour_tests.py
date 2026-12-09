@@ -2225,8 +2225,10 @@ def run_neighbour_tests(
 
     NF-2026-02551: the run, its serial rerun and the base-red run each queued for
     a slot of their own (81% of one 6257s neighbour stage was queueing); now they
-    share one. The wait still counts in ``duration_seconds``, as it did when it
-    happened inside the first run.
+    share one thread-local hold, and the batches inside take no slot of their
+    own, so their rows report ``host_slot_wait_seconds`` 0.0 and time only their
+    commands. The stage's single wait still counts in the stage-level
+    ``duration_seconds``, as it did when it happened inside the first run.
     """
     if not selection.tests:
         return selection.evidence()

@@ -9,10 +9,11 @@ holder never leaks a slot.
 from __future__ import annotations
 
 import functools
+import ntpath
 import os
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -183,7 +184,80 @@ def hold(max_wait_seconds: float) -> Iterator[dict[str, Any] | None]:
             slot.release()
 
 
-def slotted(max_wait_seconds: float) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+def _light_segment(argv: list[str]) -> bool:
+    """True only for one argv segment known not to need a heavy slot.
+
+    Known light: ``cd``, ``git diff --check``, ``ruff`` and ``python -m ruff``.
+    Anything else -- pytest, ``node --test``, an unknown program -- is heavy.
+    """
+
+    from . import validation_runner
+
+    head = ntpath.basename(argv[0]).lower()
+    if head.endswith(".exe"):
+        head = head[: -len(".exe")]
+    if head == "cd":
+        return True
+    if head == "git":
+        return argv[1:2] == ["diff"] and "--check" in argv[2:]
+    if head == "ruff":
+        return True
+    if head.startswith("python"):
+        return validation_runner.dash_m_validator_modules(list(argv)) == ("ruff",)
+    return False
+
+
+def is_light_command(command: object) -> bool:
+    """True when ``command`` needs no heavy host slot (NF-2026-02551).
+
+    Fails closed: a non-string, a ``lane:`` row, an unlexable command or a
+    chain with any segment that is not known light is heavy.
+    """
+
+    if not isinstance(command, str) or command.startswith("lane:"):
+        return False
+    from . import validation_runner
+
+    segments = [segment for segment in validation_runner._command_segments(command) if segment]
+    return bool(segments) and all(_light_segment(segment) for segment in segments)
+
+
+def batch_needs_slot(commands: Iterable[object]) -> bool:
+    """True unless every command of the batch is light; an empty batch needs none."""
+
+    return not all(is_light_command(command) for command in commands)
+
+
+def _batch_commands(
+    args: tuple[Any, ...], kwargs: dict[str, Any], where: tuple[int, str]
+) -> tuple[tuple[Any, ...], dict[str, Any], list[Any] | None]:
+    """Materialize the batch's commands once, so a generator still reaches ``fn``."""
+
+    index, keyword = where
+    if keyword in kwargs:
+        commands = list(kwargs[keyword])
+        return args, {**kwargs, keyword: commands}, commands
+    if len(args) > index:
+        commands = list(args[index])
+        return (*args[:index], commands, *args[index + 1:]), kwargs, commands
+    return args, kwargs, None
+
+
+def _stamp(rows: object, note: dict[str, Any] | None, waited: float | None) -> None:
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if note is not None:
+            row["host_slot_wait"] = dict(note)
+        if waited is not None:
+            row["host_slot_wait_seconds"] = waited
+
+
+def slotted(
+    max_wait_seconds: float, *, commands_arg: tuple[int, str] | None = None
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Hold one host slot while the wrapped batch function runs.
 
     The wait is bounded by the call's ``timeout_seconds`` keyword (default
@@ -191,6 +265,14 @@ def slotted(max_wait_seconds: float) -> Callable[[Callable[..., Any]], Callable[
     ``host_slot_wait`` on every returned row; a timeout or unusable slots
     directory runs the batch unslotted. Under ``HELD_ENV`` no slot is taken;
     inside :func:`hold` the held slot and its wait note are used.
+
+    NF-2026-02551: ``commands_arg`` names the ``(position, keyword)`` of the
+    batch's commands; a batch whose commands are all light
+    (:func:`is_light_command`) runs without a slot and gets no wait fields.
+    Wherever ``host_slot_wait`` is recorded, the batch's own wait is recorded
+    beside it as ``host_slot_wait_seconds`` -- ``0.0`` inside :func:`hold`,
+    whose wait belongs to the stage -- and is never added to a row's
+    ``duration_seconds`` (rows time only their own command).
     """
 
     def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -198,31 +280,32 @@ def slotted(max_wait_seconds: float) -> Callable[[Callable[..., Any]], Callable[
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             if os.environ.get(HELD_ENV) == "1":
                 return fn(*args, **kwargs)
+            if commands_arg is not None:
+                args, kwargs, commands = _batch_commands(args, kwargs, commands_arg)
+                if commands is not None and not batch_needs_slot(commands):
+                    return fn(*args, **kwargs)
+            waited: float
             if getattr(_THREAD, "held", False):
-                slot, note = None, getattr(_THREAD, "note", None)
+                slot, note, waited = None, getattr(_THREAD, "note", None), 0.0
             else:
                 total = slot_count()
-                limit = kwargs.get("timeout_seconds", max_wait_seconds)
+                limit = kwargs.get("timeout_seconds")
+                limit = max_wait_seconds if limit is None else limit
                 slot, waited, reason = wait_acquire(max(0, limit), count=total)
                 note = None if reason == "acquired" else _wait_note(total, waited, slot, reason)
+            # An immediate acquire leaves the rows byte-identical (no wait to report).
+            seconds = None if note is None else round(waited, 3)
             try:
                 result = fn(*args, **kwargs)
             except Exception as exc:
                 # NF-2026-02488: a raised batch still names a slot-starved run on the
                 # rows the exception carries; the exception itself propagates unchanged.
-                rows = getattr(exc, "results", None)
-                if note is not None and isinstance(rows, list):
-                    for row in rows:
-                        if isinstance(row, dict):
-                            row["host_slot_wait"] = dict(note)
+                _stamp(getattr(exc, "results", None), note, seconds)
                 raise
             finally:
                 if slot is not None:
                     slot.release()
-            if note is not None and isinstance(result, list):
-                for row in result:
-                    if isinstance(row, dict):
-                        row["host_slot_wait"] = dict(note)
+            _stamp(result, note, seconds)
             return result
 
         return wrapper
