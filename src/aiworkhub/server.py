@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import hashlib
 import importlib.abc
 import importlib.machinery
@@ -1124,6 +1125,43 @@ def _serialize_task_launch(function: Any) -> Any:
     def wrapped(*args: Any, **kwargs: Any) -> Any:
         with _TASK_LAUNCH_LOCK:
             return function(*args, **kwargs)
+
+    return wrapped
+
+
+# NF-2026-02573: aiworkhub_task_reject_review(relaunch=true) blocked ~30 min to an
+# MCP timeout.  Root cause: the reject ran its relaunch inside the lifecycle lock
+# its decorator holds, so -- unlike aiworkhub_agent_launch_task since
+# NF-2026-02570 -- that launch was serialized behind every lifecycle write
+# (an accept's validation holds the lock up to 15 min) and in turn blocked them
+# all while manager.launch prepared the worktree and bundle.  The reject now
+# commits under the lock, the lock is released, and only then the relaunch runs,
+# with its reply bounded by this many seconds (the launch itself is never cut).
+_RELAUNCH_REPLY_BOUND_SECONDS = 20.0
+_PENDING_RELAUNCH_KEY = "_nf02573_pending_relaunch"
+
+
+def _serialize_reject_then_relaunch(function: Any) -> Any:
+    """Lifecycle-lock a reject, then run its recorded relaunch with the lock released.
+
+    The wrapped reject records ``(task_id, adapter_id)`` under
+    ``_PENDING_RELAUNCH_KEY`` instead of launching; it is popped here and
+    replaced by the bounded ``relaunch`` reply, so the private key never leaves.
+    """
+
+    @wraps(function)
+    def wrapped(*args: Any, **kwargs: Any) -> Any:
+        with _TASK_LIFECYCLE_WRITE_LOCK:
+            receipt = function(*args, **kwargs)
+        pending = (
+            receipt.pop(_PENDING_RELAUNCH_KEY, None) if isinstance(receipt, dict) else None
+        )
+        if pending is not None:
+            task_id, adapter_id = pending
+            receipt["relaunch"] = _bounded_relaunch_after_reject(
+                task_id, adapter_id=adapter_id
+            )
+        return receipt
 
     return wrapped
 
@@ -5910,7 +5948,7 @@ def aiworkhub_task_dependency_autolaunch_reconcile(capacity: int | None = None) 
 
 
 @mcp.tool()
-@_serialize_task_lifecycle_write
+@_serialize_reject_then_relaunch
 def aiworkhub_task_reject_review(
     task_id: str,
     reason: str,
@@ -6024,7 +6062,7 @@ def aiworkhub_task_reject_review(
         extra_evidence_ids: Additional evidence ids to cite with the lesson; only used together with lesson_candidate.
         no_new_lesson_reason: Instead of a lesson, record why none is owed: duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code; refused together with lesson_candidate.
         request_id: Optional identity assertion: the review request you are rejecting. It must equal the card's current review request, else the call is refused with request_id_mismatch (or request_id_unverifiable when the card names none) and nothing changes; omit to skip the check.
-        relaunch: Set true to launch the rework worker for this card in the same call, after the reject has landed (the same launch aiworkhub_agent_launch_task would do with the card's own runner and topic); only with to=pending (else refused with relaunch_requires_pending) and not with failure_category base_drift or validation_environment, which start their own automatic validation replay (refused with relaunch_conflicts_with_automatic_replay). At the reject depth cap the card is continued as aiworkhub_task_supersede(continue_capped=true) would, reusing this reason as the successor's feedback, and the successor is launched; relaunch then carries continued_capped {predecessor_task_id, successor_task_id, delta_digest}, or next_action naming that supersede call when the continuation is refused. Default false.
+        relaunch: Set true to launch the rework worker for this card in the same call, after the reject has landed (the same launch aiworkhub_agent_launch_task would do with the card's own runner and topic); only with to=pending (else refused with relaunch_requires_pending) and not with failure_category base_drift or validation_environment, which start their own automatic validation replay (refused with relaunch_conflicts_with_automatic_replay). At the reject depth cap the card is continued as aiworkhub_task_supersede(continue_capped=true) would, reusing this reason as the successor's feedback, and the successor is launched; relaunch then carries continued_capped {predecessor_task_id, successor_task_id, delta_digest}, or next_action naming that supersede call when the continuation is refused. A launch still running after 20 seconds is not waited for: relaunch is then {ok: null, state: dispatching, next_action: aiworkhub_agent_task_status(task_id=...)} and the launch finishes in the background (never launch again). Default false.
         relaunch_adapter_id: Adapter for the relaunch; empty (default) derives it from the card's runner. Only used with relaunch=true.
         validation_only: Set true to re-validate the same retained candidate after a canonical/base fix, without picking a failure_category: once the reject lands it starts the provider-free validation-only replay a base_drift or validation_environment reject starts, whatever the category, reported under automatic_validation_replay (with validation_only true on the receipt); only with to=pending (else refused with validation_only_requires_pending) and not with relaunch (refused with validation_only_conflicts_with_relaunch), both before anything changes. Default false.
     """
@@ -6136,10 +6174,10 @@ def aiworkhub_task_reject_review(
             _refresh_receipt_status(receipt, task_id=task_id, include_card=include_card)
         # NF-2026-02167: after the reject is committed; a failed launch never
         # undoes it, the failure is reported under ``relaunch``.
+        # NF-2026-02573: only recorded here; ``_serialize_reject_then_relaunch``
+        # launches once the lifecycle lock is released, with a bounded reply.
         if relaunch:
-            receipt["relaunch"] = _relaunch_after_reject(
-                task_id, adapter_id=relaunch_adapter_id
-            )
+            receipt[_PENDING_RELAUNCH_KEY] = (task_id, relaunch_adapter_id)
         elif to == "pending" and card is not None:
             # NF-2026-01111: without relaunch a reject that reached the cap
             # names the continuation instead of leaving it to the next launch.
@@ -6179,7 +6217,11 @@ def _relaunch_launch_reply(task_id: str, adapter_id: str | None) -> dict[str, An
     """One ``_launch_task_internal`` call as a ``relaunch`` reply; never raises."""
 
     try:
-        launched = _launch_task_internal(task_id=task_id, adapter_id=adapter_id)
+        # NF-2026-02573: serialized with every other launch, as
+        # aiworkhub_agent_launch_task is (NF-2026-02570), never under the
+        # lifecycle lock.
+        with _TASK_LAUNCH_LOCK:
+            launched = _launch_task_internal(task_id=task_id, adapter_id=adapter_id)
     except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
         return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
     if not isinstance(launched, dict):
@@ -6214,7 +6256,11 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
 
     next_action = completion_inbox.continue_capped_next_action(task_id)
     try:
-        outcome = core.continue_capped_task(task_id=task_id, reason="", by="")
+        # NF-2026-02573: the relaunch runs off the reject's lifecycle lock, so the
+        # continuation -- a lifecycle write -- takes it itself (never nested in
+        # the launch lock: the NF-2026-02570 order is lifecycle -> launch only).
+        with _TASK_LIFECYCLE_WRITE_LOCK:
+            outcome = core.continue_capped_task(task_id=task_id, reason="", by="")
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "next_action": next_action}
     except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
@@ -6262,6 +6308,52 @@ def _relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str, Any]:
     if not _reject_depth_cap_refusal(launched):
         return launched
     return _continue_capped_after_reject(task_id, adapter_id=adapter)
+
+
+def _relaunch_dispatching_reply(task_id: str) -> dict[str, Any]:
+    """NF-2026-02573: the ``relaunch`` reply for a launch still running past the bound."""
+
+    return {
+        "ok": None,
+        "state": "dispatching",
+        "next_action": f"aiworkhub_agent_task_status(task_id={task_id})",
+    }
+
+
+def _bounded_relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str, Any]:
+    """NF-2026-02573: ``_relaunch_after_reject`` with the reply bounded in time.
+
+    The launch runs once, in a daemon thread, and is never cancelled: past
+    ``_RELAUNCH_REPLY_BOUND_SECONDS`` the reply is ``dispatching`` and the launch
+    finishes in the background.  A launch that ends within the bound is
+    reported exactly as the synchronous relaunch reported it.  Called only
+    after the lifecycle lock is released, so the background launch (and the
+    capped continuation, which re-takes that lock) never waits on this thread.
+    """
+
+    outcome: dict[str, Any] = {}
+    context = contextvars.copy_context()
+
+    def run() -> None:
+        try:
+            outcome["reply"] = context.run(
+                _relaunch_after_reject, task_id, adapter_id=adapter_id
+            )
+        except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
+            outcome["reply"] = {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
+
+    worker = threading.Thread(
+        target=run, name=f"aiworkhub-reject-relaunch-{task_id}", daemon=True
+    )
+    worker.start()
+    worker.join(_RELAUNCH_REPLY_BOUND_SECONDS)
+    if worker.is_alive():
+        return _relaunch_dispatching_reply(task_id)
+    reply = outcome.get("reply")
+    if not isinstance(reply, dict):
+        # The thread ended without a reply: unknown is never reported as launched.
+        return {"ok": False, "error": "relaunch_reply_missing"}
+    return reply
 
 
 def _refresh_receipt_status(
