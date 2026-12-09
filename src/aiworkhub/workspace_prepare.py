@@ -345,3 +345,71 @@ def prepare_combined_tree(
     baseline = dict(tree.workspace_baseline)
     baseline.update({relative: hash_path(root / relative) for relative in created})
     return replace(tree, workspace_baseline=baseline), {**receipt, "baseline_paths": created}
+
+
+# NF-2026-02501: kept here, out of worker_workspace (module size ratchet).
+VALIDATION_TREE_COMMIT_MESSAGE = "aiworkhub: throwaway validation-tree commit (never promoted)"
+_VALIDATION_TREE_COMMIT_CONFIG = (
+    "-c", "user.name=aiworkhub", "-c", "user.email=aiworkhub@localhost",
+    # Ambient config is unscrubbed: never prompt to sign, never auto-gc the shared store.
+    "-c", "commit.gpgsign=false", "-c", "gc.auto=0",
+    # --no-verify skips only pre-commit/commit-msg; a hooks path holding no hooks also
+    # silences prepare-commit-msg, post-commit and reference-transaction.
+    "-c", f"core.hooksPath={os.devnull}",
+)
+
+
+def commit_validation_tree(
+    tree: Any,
+    overlaid_paths: Iterable[str],
+    *,
+    prefix: str,
+    failure: Callable[[str], Exception] | None = None,
+) -> str:
+    """One throwaway commit of a hub-owned validation tree's overlay (NF-2026-02501).
+
+    Detached HEAD must equal ``tree.base_oid``; exactly ``overlaid_paths`` are
+    staged; ``changed_paths`` keeps diffing against ``base_oid``.  Returns the oid.
+    """
+    # Lazy, like worker_workspace's own imports of this module; the git runner, HEAD
+    # reader and index sync are reached through it, so tests fake them there.
+    from . import worker_workspace as ww
+
+    failure = failure or ww.WorkspaceError
+    root = Path(tree.path)
+    try:
+        head = ww._isolated_worktree_base_oid(tree.repo, root)
+    except ww.WorkspaceError as exc:
+        raise failure(f"{prefix}validation_commit_refused:{exc}") from exc
+    if not tree.base_oid or head != tree.base_oid:
+        raise failure(f"{prefix}validation_commit_refused:head_not_base:{head}")
+    paths = sorted({ww._relative_repo_path(value) for value in overlaid_paths})
+    # Overlaid deletions leave the index here (``git add -A`` cannot name them).
+    ww.sync_candidate_index(tree, paths, prefix=prefix, failure=failure)
+    present = [relative for relative in paths if os.path.lexists(root / relative)]
+
+    def _git(argv: list[str], step: str, input_text: str | None = None) -> str:
+        return ww._validation_tree_git(
+            root, argv, step, phase="validation_tree_commit",
+            label=f"{prefix}validation_commit_failed", failure=failure,
+            input_text=input_text,
+        )
+
+    if present:
+        _git(
+            ["git", "--literal-pathspecs", "add", "-A",
+             "--pathspec-from-file=-", "--pathspec-file-nul"],
+            "add", input_text="\x00".join(present) + "\x00",
+        )
+    _git(
+        ["git", *_VALIDATION_TREE_COMMIT_CONFIG, "commit", "--no-verify", "--allow-empty",
+         "-q", "-m", VALIDATION_TREE_COMMIT_MESSAGE],
+        "commit",
+    )
+    try:
+        committed = ww._isolated_worktree_base_oid(tree.repo, root)
+    except ww.WorkspaceError as exc:
+        raise failure(f"{prefix}validation_commit_failed:head:{exc}") from exc
+    if committed == head:
+        raise failure(f"{prefix}validation_commit_failed:head_unmoved:{head}")
+    return committed

@@ -5744,6 +5744,11 @@ def create_combined_validation_workspace(
         combined, prepared = prepare_validation_tree(
             combined, candidate, prefix="combined_tree_"
         )
+        from .workspace_prepare import commit_validation_tree  # NF-2026-02501
+        # NF-2026-02501: one throwaway detached commit; scope still diffs vs base_oid.
+        commit_validation_tree(
+            combined, sorted(set(canonical_delta) | set(candidate)), prefix="combined_tree_"
+        )
         return combined, {
             "schema_id": "aiworkhub.combined_tree.v1",
             "candidate_paths": candidate,
@@ -5759,6 +5764,24 @@ def create_combined_validation_workspace(
 
 
 _INDEX_SYNC_GIT_TIMEOUT_SECONDS = 120.0
+
+
+def _validation_tree_git(
+    root: Path, argv: list[str], step: str, *, phase: str, label: str,
+    failure: Callable[[str], Exception], input_text: str | None = None,
+) -> str:
+    """One bounded git step in a validation tree; failure is ``label:step:...``."""
+    try:
+        result = _run(
+            argv, cwd=root, timeout=_INDEX_SYNC_GIT_TIMEOUT_SECONDS,
+            phase=phase, input_text=input_text,
+        )
+    except GitCommandTimeout as exc:
+        raise failure(f"{label}:{step}:timeout") from exc
+    if result.returncode != 0:
+        detail = str(result.stderr or "").strip()[-300:]
+        raise failure(f"{label}:{step}:rc={result.returncode}:{detail}")
+    return str(result.stdout or "")
 
 
 def sync_candidate_index(
@@ -5783,20 +5806,12 @@ def sync_candidate_index(
     if not paths:
         return {"added": [], "deleted": []}
     root = Path(tree.path)
-    phase = "validation_tree_index_sync"
 
     def _git(argv: list[str], step: str, input_text: str | None = None) -> str:
-        try:
-            result = _run(
-                argv, cwd=root, timeout=_INDEX_SYNC_GIT_TIMEOUT_SECONDS,
-                phase=phase, input_text=input_text,
-            )
-        except GitCommandTimeout as exc:
-            raise failure(f"{prefix}index_sync_failed:{step}:timeout") from exc
-        if result.returncode != 0:
-            detail = str(result.stderr or "").strip()[-300:]
-            raise failure(f"{prefix}index_sync_failed:{step}:rc={result.returncode}:{detail}")
-        return str(result.stdout or "")
+        return _validation_tree_git(
+            root, argv, step, phase="validation_tree_index_sync",
+            label=f"{prefix}index_sync_failed", failure=failure, input_text=input_text,
+        )
 
     tags: dict[str, str] = {}
     for item in _git(["git", "ls-files", "-z", "-t", "--cached"], "ls-files").split("\x00"):
