@@ -255,7 +255,7 @@ def test_summary_projection_keeps_status_and_topic_filters(repo) -> None:
 # -- golden tool replies -----------------------------------------------------
 
 
-def test_task_plan_snapshot_reply_is_identical_and_decodes_no_card(repo, monkeypatch) -> None:
+def test_task_plan_snapshot_reply_is_identical_and_decodes_only_finished_deps(repo, monkeypatch) -> None:
     from aiworkhub import server
 
     monkeypatch.setattr(core, "_summary_cards_for_plan", core._full_cards_for_plan)
@@ -271,7 +271,10 @@ def test_task_plan_snapshot_reply_is_identical_and_decodes_no_card(repo, monkeyp
     assert before[1]["dependencies"]["T-child"] == ["T-root"]
     assert before[1]["dependency_replacements"]["T-on-old"]["T-old"]["resolved_to"] == "T-new"
     assert "QR-1" not in before[1]["task_ids"]
-    assert spy.task_ids == []
+    # NF-2026-02550: the launch gate's accepted-outcome predicate needs the
+    # FULL card of a finished dependency of an active card -- only that one
+    # (T-new), once per snapshot (memoised per snapshot, not across them).
+    assert spy.task_ids == ["T-new", "T-new"]
 
 
 def test_task_health_and_task_list_replies_never_decode_cards(repo, monkeypatch) -> None:
