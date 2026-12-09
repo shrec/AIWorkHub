@@ -5085,6 +5085,8 @@ def run_review_ready_quality_gate(
     destructive_checks: list[EvidenceCheck] = []
     citation_drift_rows: list[dict[str, Any]] = []
     citation_frozen_docs: list[dict[str, Any]] = []
+    hidden_unicode_checks: list[EvidenceCheck] = []
+    hidden_unicode_error = ""
     if canonical_repo is not None and affected:
         try:
             destructive_checks = list(
@@ -5105,6 +5107,16 @@ def run_review_ready_quality_gate(
         except Exception:  # noqa: BLE001 -- advisory signal, never a gate failure
             citation_drift_rows = []
             citation_frozen_docs = []
+        # NF-2026-02473: hidden Unicode on added lines, recorded beside the
+        # destructive rows so the finding is visible before accept refuses it.
+        try:
+            from .hidden_unicode_gate import run_hidden_unicode_checks
+
+            hidden_unicode_checks = run_hidden_unicode_checks(
+                Path(canonical_repo), Path(candidate_root), changed_paths=affected
+            )
+        except Exception as exc:  # noqa: BLE001 -- a signal here; accept is the gate
+            hidden_unicode_error = f"{type(exc).__name__}:{exc}"[:300]
     observation = review_ready_risk_observation(
         card,
         affected,
@@ -5141,6 +5153,15 @@ def run_review_ready_quality_gate(
         for check in destructive_checks
         if check.status == STATUS_FAILED
     ]
+    gate["review_ready_hidden_unicode_checks"] = [
+        check.to_dict() for check in hidden_unicode_checks
+    ]
+    gate["review_ready_hidden_unicode_blockers"] = [
+        check.check_id
+        for check in hidden_unicode_checks
+        if check.status == STATUS_FAILED
+    ]
+    gate["review_ready_hidden_unicode_error"] = hidden_unicode_error
     # NF-2026-02370: a citing doc outside the card's allowed_writes is drift the
     # worker cannot fix; it is recorded apart and never counted as actionable.
     in_scope_rows, outside_scope_rows = partition_citation_drift_by_scope(

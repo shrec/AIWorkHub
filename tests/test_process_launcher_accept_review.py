@@ -1381,6 +1381,37 @@ def test_a_revalidation_failure_hands_its_rows_over_and_replies_without_them(
     assert recorded == [(manager, "R-1", "T-1", result["error"], rows)]
 
 
+def test_hidden_unicode_on_an_added_candidate_line_refuses_accept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """NF-2026-02473, through the real body: a U+202E on an added line blocks."""
+    manager, _packet = _supplemental_env(
+        tmp_path, monkeypatch,
+        [
+            {"task_id": "QR-C", "request_id": "rq-c", "lens": "correctness",
+             "findings": [], "packet": "sealed"},
+        ],
+    )
+    rlo = chr(0x202E)  # built from its code point: no literal hidden character
+    (tmp_path / "candidate" / "src" / "alpha.py").write_text(
+        f"def alpha_0():\n    return 'user{rlo} // admin'\n", encoding="utf-8"
+    )
+    promoted: list[list[str]] = []
+    monkeypatch.setattr(
+        manager, "_promote_accepted_candidate",
+        lambda workspace, changed, merged_hashes=None: promoted.append(list(changed))
+        or list(changed),
+    )
+
+    result = _accept(manager)
+
+    assert result["ok"] is False
+    assert result["error"].startswith("hidden_unicode_in_candidate:"), result["error"]
+    assert "builtin:hidden_unicode:src/alpha.py" in result["error"]
+    assert promoted == []
+    assert not result.get("promoted_paths")
+
+
 def test_every_workspace_error_return_hands_over_its_validation_rows():
     """The three ``revalidation_failed`` returns, including the two research paths."""
     handlers = [

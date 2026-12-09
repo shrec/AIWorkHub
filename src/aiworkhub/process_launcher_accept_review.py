@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 from . import __version__
 from . import accept_failure_cause
+from . import hidden_unicode_gate
 from . import manager_skill_tools
 from . import quality_evidence
 from . import reviewer_hub_inspection
@@ -4123,6 +4124,7 @@ def accept_phase(name: str) -> Iterator[None]:
 # list is exactly the drift it exists to catch.
 ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "accept_failure_cause",
+    "hidden_unicode_gate",
     "reviewer_hub_inspection",
     "_receipt_candidate_key",
     "_store_other_candidate_report_digests",
@@ -5289,6 +5291,22 @@ def accept_review(
                 workspace.path,
                 changed_paths=changed,
             )
+            # NF-2026-02473: hidden Unicode (bidi controls, zero-width runs, tag
+            # characters, variation-selector runs) on an ADDED candidate line is
+            # refused outright. No manager flag clears it: a legitimate need is a
+            # literal escape sequence in source, never the raw character.
+            hidden_unicode_blockers = [
+                check.check_id
+                for check in hidden_unicode_gate.run_hidden_unicode_checks(
+                    self.repo, workspace.path, changed_paths=changed
+                )
+                if check.status == quality_evidence.STATUS_FAILED
+            ]
+            if hidden_unicode_blockers:
+                raise WorkspaceError(
+                    hidden_unicode_gate.REFUSAL_PREFIX
+                    + ",".join(hidden_unicode_blockers)[:300]
+                )
             destructive_rows = [check.to_dict() for check in destructive_checks]
             destructive_blockers = [
                 check.check_id
@@ -6414,6 +6432,9 @@ def accept_review(
             }
         except WorkspaceError as exc:
             error_message = f"revalidation_failed:{exc}"
+            # NF-2026-02473: the hidden-Unicode refusal names itself first.
+            if str(exc).startswith(hidden_unicode_gate.REFUSAL_PREFIX):
+                error_message = str(exc)
             if correction_originals:
                 failed_restores = _restore_correction_originals(workspace, correction_originals)
                 if failed_restores:
