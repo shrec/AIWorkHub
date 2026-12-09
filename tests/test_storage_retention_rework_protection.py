@@ -68,9 +68,13 @@ def _git(cwd: Path, *args: str) -> None:
         text=True,
     )
     if result.returncode != 0:
+        # NF-2026-01046: chain the CalledProcessError so the conftest lane hook
+        # recognises the AppContainer native-git cwd block and skips the test.
         raise RuntimeError(
             f"git {' '.join(args)} failed with exit {result.returncode}: "
             f"stderr={result.stderr.strip()!r} stdout={result.stdout.strip()!r}"
+        ) from subprocess.CalledProcessError(
+            result.returncode, result.args, result.stdout, result.stderr
         )
 
 
