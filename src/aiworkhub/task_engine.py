@@ -1225,7 +1225,10 @@ def dependency_acceptance_refusal(
     if not isinstance(dependency, dict):
         return "dependency_unknown"
     status = task_store.canonical_status(dependency)
-    if status != "finished":
+    # NF-2026-02580: a card archived AFTER its accept (NF closure, retention) keeps its
+    # accepted outcome -- the receipt below decides; archived without accept stays refused.
+    archived_accept = status == "archived" and isinstance(dependency.get("accept_evidence"), dict)
+    if status != "finished" and not archived_accept:
         return f"dependency_not_finished:{status}"
     accept_evidence = dependency.get("accept_evidence")
     receipt = (

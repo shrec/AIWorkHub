@@ -144,6 +144,29 @@ def test_first_unaccepted_dependency_id_is_named(
     assert downstream == []
 
 
+def test_dependency_archived_after_its_accept_stays_accepted_nf02580(
+    tmp_path: Path, downstream: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NF-2026-02580: archiving an accepted card (NF closure) must not block its dependents."""
+    a = _card("A")
+    _accept(monkeypatch, a)
+    a["archived_at"] = "2026-12-09T00:00:00+00:00"
+    b = _card("B", depends_on=["A"])
+    mgr = _manager(tmp_path, _Store({"A": a, "B": b}))
+
+    with pytest.raises(_GateReached):
+        mgr._preflight_card("B", RUNNER, TOPIC, "adapter_x")
+    assert downstream == ["B"]
+
+    # Archived WITHOUT an accept stays refused by its lifecycle state.
+    del a["accept_evidence"]
+    with pytest.raises(process_launcher.LaunchRejected) as excinfo:
+        mgr._preflight_card("B", RUNNER, TOPIC, "adapter_x")
+    assert excinfo.value.diagnostic["dependency_refusal_reason"] == (
+        "dependency_not_finished:archived"
+    )
+
+
 def test_gate_reuses_core_predicate_for_the_failing_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
