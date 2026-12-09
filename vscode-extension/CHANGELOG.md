@@ -1,5 +1,14 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.32 — 2026-12-07
+
+### Fixed
+
+- Bundles runtime 0.13.32: accept selects neighbour tests by relevance instead of by count (anything uncertain still fails closed to the capped tier), and task detail never blocks on a cold `PRAGMA quick_check`.
+- Launch and finalization: preflight refuses unfinished dependencies before any claim or spend, recoverable provider quota refusals park the card until the reported reset, every validating workspace runs `workspace_prepare`, and failure summaries keep every diagnostic line.
+- Accept and review: promotion merge honours `.gitattributes` `merge=union`, `recover_blocked_rework` accepts glob-matched retained paths, a validation-only reject on a replay is refused up front, and reviewer packets keep a digest for every omitted data file.
+- Source Graph and memory: a lean `mode="lines"` read, BM25-ranked AI Memory search with a relevance floor, and a bootstrap hint that names only what is missing.
+
 ## 0.13.31 — 2026-12-06
 
 ### Fixed

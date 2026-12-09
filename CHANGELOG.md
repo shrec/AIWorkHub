@@ -6,6 +6,19 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.32] - 2026-12-07
+
+### Fixed
+
+- Accept selects neighbour tests by relevance, not by count: reach-tier node ids that name a change run uncapped, whole-file reach adds stay capped in testmap-score order, and the direct-importer tier keeps only testmap-related importers (`direct_unrelated:omitted=N`); a reach-cap overflow, an unknown changed name or an unanswered testmap fails closed to the capped tier (NF-2026-02540).
+- Task detail never blocks on a cold `PRAGMA quick_check` (NF-2026-02505).
+- Validation and finalization: every validating workspace runs `workspace_prepare` (NF-2026-02448), finalization reports `materializing` separately from `validating` (NF-2026-02479), and failure summaries keep every diagnostic line from doctest, ctest, pytest and compiler output (NF-2026-02529).
+- Launch: preflight refuses `dependency_not_done` before any claim or spend (NF-2026-02449); recoverable provider quota refusals park the card until the reported reset, read from the Claude CLI's structured weekly/session limit window (NF-2026-02499, NF-2026-02498).
+- Accept and rework: promotion merge honours `.gitattributes` `merge=union` (NF-2026-02452), `recover_blocked_rework` accepts retained candidate paths matched by a glob (NF-2026-02494), a validation-only reject on a replay request is refused before any state change (NF-2026-02491), and one `allowed_writes` selector grammar is shared by card creation, amendment and enforcement (NF-2026-02451).
+- Review: the reviewer packet keeps a digest for every omitted data file (NF-2026-02450), and a reviewer callback bound to a superseded worker request is labelled as such (NF-2026-02503).
+- Source Graph gains a lean `mode="lines"` read with numbered text and a minimal envelope (NF-2026-02509); the density-drop alarm skips file_evidence languages (NF-2026-02510).
+- AI Memory search ranks with BM25, applies a relevance floor and matches summaries (NF-2026-02511); the bootstrap hint names only what is missing and `.aiworkhub/quality.json` is documented (NF-2026-02504).
+
 ## [0.13.31] - 2026-12-06
 
 ### Fixed

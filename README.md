@@ -264,13 +264,13 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.31
+## What's new in 0.13.32
 
-- Worker supervisors detach from the MCP server process tree so live workers survive a VS Code window reload and are re-adopted on restart.
-- Validation rows track progress evidence rather than a fixed wall clock, with configurable per-repo stall/backstop windows and cooperative cancel on `validation_hung` so `retry_finalization` works without reloading the window.
-- Windows temp disposal clears read-only git object bits cleanly, combined-tree validation ignores submodule gitlinks, and concurrent neighbour xdist runs respect the per-run core budget.
-- Source Graph `bodygrep` stream-scans explicitly targeted oversized files, `symbols` binds rows to query tokens (or labels `scope=file_fallback`), and `focus` ranks first-party matches above equal-score vendored paths.
-- Cleaner failure diagnostics and dashboard layout: `manager_callback_watch --follow` rides out transient store hiccups, exit-0 no-write runs surface bounded findings, and the Tasks inspector no longer overlaps the task list.
+- Accept is much faster: neighbour tests are selected by relevance to the change instead of by count, and anything uncertain still runs.
+- Task detail opens without waiting on a cold integrity check of the task store.
+- Launch preflight refuses unfinished dependencies before any spend, and provider quota refusals park the card until the reported reset.
+- Accept and rework are sturdier: union merges honour `.gitattributes`, glob-matched retained paths recover, and validation-only replays are refused before any state change.
+- Source Graph gains a lean `mode="lines"` read, AI Memory search ranks by BM25 with a relevance floor, and failure summaries keep every diagnostic line.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
