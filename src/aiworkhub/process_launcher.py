@@ -48,6 +48,7 @@ from . import evidence_levels
 from . import kilo_auth
 from . import learning_commit
 from . import needfix_store
+from . import launch_phase_timing
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -2463,10 +2464,13 @@ def _launch_project_context(
 ) -> project_context.ProjectContextResult | None:
     """Skip the generic envelope when a reviewer already owns a bound packet."""
 
+    launch_phase_timing.lap("workforce_admission")  # NF-2026-02570: context starts
     if quality_review_binding is not None:
+        launch_phase_timing.lap("project_context")
         return None
     result = project_context.collect_project_context(repo, card)
     _remember_launch_context(card, result)
+    launch_phase_timing.lap("project_context")
     return result
 
 
@@ -3386,6 +3390,7 @@ def _committed_claim_card(
     claim_epoch = card.get("claim_epoch")
     if type(claim_epoch) is not int or claim_epoch < 1:
         raise LaunchRejected("claim_receipt_invalid:claim_epoch")
+    launch_phase_timing.mark_claim()  # NF-2026-02570: verified claim freezes the timings
     return card
 
 
@@ -3658,6 +3663,7 @@ def _provision_worker_mcp_runtime_for_authority(
     quality_review_packet_path: Path | None = None,
     rework_overlay_path: Path | None = None,
 ) -> worker_ai_tools_mcp.WorkerMcpRuntime:
+    launch_phase_timing.lap("workspace_creation")  # NF-2026-02570: runtime starts
     _apply_launch_expectation(workspace, request_id, authority_repo)
     kwargs: dict[str, Any] = {
         "request_id": request_id,
@@ -4133,6 +4139,7 @@ class ProcessManager:
         """
         deps = card.get("depends_on")
         if not isinstance(deps, list) or not deps:
+            launch_phase_timing.lap("dependency_inputs")  # NF-2026-02570
             return card
         existing = [str(p) for p in (card.get("immutable_inputs") or [])]
         own_writes = {str(p).strip() for p in (card.get("allowed_writes") or [])}
@@ -4152,6 +4159,7 @@ class ProcessManager:
                     if pattern and pattern not in have and pattern not in own_writes:
                         have.add(pattern)
                         added.append(pattern)
+        launch_phase_timing.lap("dependency_inputs")  # NF-2026-02570
         if not added:
             return card
         enriched = dict(card)
@@ -4196,6 +4204,7 @@ class ProcessManager:
         ProcessManager; the lock is released before the body runs.
         """
 
+        launch_phase_timing.lap("launch_preflight")  # NF-2026-02570: reservation starts
         reservation = {
             **event,
             "state": "starting",
@@ -4253,6 +4262,7 @@ class ProcessManager:
             # because a settlement failure must never displace the
             # ``LaunchRejected`` this block may be unwinding.
             self._settle_reviewer_terminal_intents_contained()
+        launch_phase_timing.lap("launch_reservation")  # NF-2026-02570
         yield
 
     @contextmanager
@@ -4325,6 +4335,7 @@ class ProcessManager:
     def _append_event(self, event: dict[str, Any]) -> dict[str, Any]:
         if finalize_retry_dispatch.active_finalizer_fenced(self, str(event.get("request_id") or "")):
             return {**event, "finalizer_fenced": True, "recorded": False}  # NF-2026-02275
+        event = launch_phase_timing.annotate_event(event)  # NF-2026-02570
         clean = {
             "schema_id": "aiworkhub.task_mcp.process_event.v1",
             "timestamp": _utcnow(),
@@ -5076,6 +5087,7 @@ class ProcessManager:
         return retired
 
     def _build_adapter(self, **kwargs: Any) -> Any:
+        launch_phase_timing.lap("worker_runtime_and_prompt")  # NF-2026-02570: plan starts
         if kwargs.get("executable_overrides") is None:
             # NF-2026-01250: the executable registry is repo-owned runtime
             # config, but an isolated launch builds its plan in the worktree,
@@ -5218,6 +5230,7 @@ class ProcessManager:
         adapter_id: str,
         reserved_request_id: str | None = None,
     ) -> dict[str, Any]:
+        launch_phase_timing.lap("launch_identity")  # NF-2026-02570
         for label, value in (("task_id", task_id), ("runner", runner), ("topic", topic)):
             reason = core._is_malformed_identity_token(value)
             if reason:
@@ -5257,19 +5270,23 @@ class ProcessManager:
                 )
         else:
             raise LaunchRejected(f"task_not_launchable:{lifecycle}")
+        launch_phase_timing.lap("card_read")
         # NF-2026-02449/02550: receipts are validated against THIS launching repo.
         launch_dependency_gate.refuse_unaccepted_dependency(
             card, self._show_task, LaunchRejected, repo=self.repo
         )
+        launch_phase_timing.lap("dependency_gate")
         _validate_scope(self.repo, card)
         _validate_required_outputs_contract(card)
         path_conflicts = core.task_card_path_conflicts(card)
         if path_conflicts:
             detail = json.dumps(path_conflicts, ensure_ascii=False, separators=(",", ":"))
             raise LaunchRejected("contradictory_task_path_contract:" + detail[:600])
+        launch_phase_timing.lap("scope_contract")
         policy_result = repo_policy.validate_launch(self.repo, card, adapter_id)
         if not policy_result.get("ok"):
             raise LaunchRejected(str(policy_result.get("reason") or "repo_policy_rejected"))
+        launch_phase_timing.lap("repo_policy")
         authority_snapshot = self._toolchain_authority.evaluate(card)
         self._toolchain_authority.repair(authority_snapshot)
         if not authority_snapshot.available:
@@ -5279,6 +5296,7 @@ class ProcessManager:
         card[_toolchain_authority.RECEIPT_CARD_KEY] = (
             _toolchain_authority.authority_receipt(authority_snapshot, card)
         )
+        launch_phase_timing.lap("toolchain_authority")
         # ``repo`` lets the guard read the durable terminal history in
         # ``task_events``.  It has to: ``reject_review`` erases the card's own
         # ``terminal_review`` on the transition back to ``pending``, so the
@@ -5288,7 +5306,9 @@ class ProcessManager:
         )
         if relaunch_refusal:
             raise LaunchRejected(relaunch_refusal)
+        launch_phase_timing.lap("relaunch_refusal")
         collision = self._collision_guard(task_id=task_id, print_json=True)
+        launch_phase_timing.lap("collision_guard")
         if collision.get("returncode") != 0:
             raise LaunchRejected("collision_guard_failed")
         return card
@@ -5601,6 +5621,7 @@ class ProcessManager:
             },
         }
 
+    @launch_phase_timing.timed_launch  # NF-2026-02570: reply + event carry phase timings
     def launch(
         self,
         *,

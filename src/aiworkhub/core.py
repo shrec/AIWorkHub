@@ -11278,7 +11278,8 @@ def launch_collision_guard(
     reserves scope here.  A processing/review card with no launch request
     edits the canonical tree in place (task_plan.writes_canonical_tree); it
     alone still owns its scope and blocks the launch, exactly as the plan
-    snapshot reserves it.
+    snapshot reserves it.  The verdict is computed, digest-memoised, by
+    ``launch_phase_timing.launch_collision_report`` (NF-2026-02570).
     """
     command = ["launch-collision-guard", task_id]
     if print_json:
@@ -11287,69 +11288,10 @@ def launch_collision_guard(
         cards = _active_cards_for_collision_guard()
     except task_store.TaskStoreError as exc:
         return _canonical_result(ok=False, returncode=1, stderr=str(exc), command=command)
+    from . import launch_phase_timing
 
-    by_id = {str(card.get("task_id") or ""): card for card in cards}
-    candidate = by_id.get(task_id)
-    if candidate is None:
-        return _canonical_result(
-            ok=False,
-            returncode=1,
-            stderr=f"collision_candidate_not_found:{task_id}",
-            command=command,
-        )
-    candidate_paths = [
-        normalized
-        for raw_path in candidate.get("allowed_writes") or []
-        if (normalized := _normalize_allowed_write_path(str(raw_path)))
-    ]
-    blockers: list[dict[str, Any]] = []
-    merge_risks: list[dict[str, Any]] = []
-    for other_id, other in by_id.items():
-        if other_id == task_id:
-            continue
-        other_paths = [
-            normalized
-            for raw_path in other.get("allowed_writes") or []
-            if (normalized := _normalize_allowed_write_path(str(raw_path)))
-        ]
-        overlaps = sorted(
-            {
-                left if left == right else f"{left} <-> {right}"
-                for left in candidate_paths
-                for right in other_paths
-                if _paths_overlap(left, right, glob_aware=False)
-            }
-        )
-        if not overlaps:
-            continue
-        lifecycle = task_store.canonical_status(other)
-        # A launched card runs in its own worktree and merges at promotion
-        # (NF-2026-01381); only an in-place canonical writer owns its scope.
-        owns_scope = task_plan.writes_canonical_tree(other, lifecycle)
-        if owns_scope:
-            blockers.append(
-                {"task_id": other_id, "lifecycle": lifecycle, "paths": overlaps}
-            )
-        elif lifecycle in ("processing", "review"):
-            merge_risks.append(
-                {"task_id": other_id, "lifecycle": lifecycle, "paths": overlaps}
-            )
-
-    merge_risks.sort(key=lambda risk: risk["task_id"])
-    result = {
-        "schema_id": "aiworkhub.task_launch_collision_report.v1",
-        "repo": str(repo_root()),
-        "task_id": task_id,
-        "collision_free": not blockers,
-        "blockers": blockers,
-        "merge_risks": merge_risks,
-    }
-    stdout = json.dumps(result, ensure_ascii=False, sort_keys=True) if print_json else ""
-    return _canonical_result(
-        ok=not blockers,
-        returncode=0 if not blockers else 1,
-        stdout=stdout,
-        command=command,
+    return launch_phase_timing.launch_collision_report(
+        cards, task_id=task_id, print_json=print_json, command=command
     )
 
 
