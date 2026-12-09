@@ -9859,12 +9859,20 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 os.environ["AIWORKHUB_MCP_STDIO_BACKEND"] = "stdlib"
 os.environ.setdefault("AIWORKHUB_MCP_SURFACE", "manager")
 INIT_TIMEOUT = 60.0
+# Shutdown (client EOF, e.g. VS Code deactivate): short stop, then kill.
 STOP_TIMEOUT = 10.0
+# NF-2026-02581: hot-swap retirement drain. A retired child keeps running
+# until it exits on its own; it is killed only past this deadline.
+RETIRE_DRAIN_TIMEOUT_DEFAULT = 600.0
+# Windows proc.wait(timeout) overflows past ~49 days; cap the env value far below it.
+RETIRE_DRAIN_TIMEOUT_MAX = 86400.0
+RETIRE_DRAIN_ENV = "AIWORKHUB_MCP_RETIRE_DRAIN_SECONDS"
 OUT_LOCK = threading.Lock()
 LIST_CHANGED = b'{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
 
@@ -9875,6 +9883,20 @@ def log(text):
         sys.stderr.flush()
     except (OSError, ValueError):
         pass
+
+
+def retire_drain_timeout():
+    raw = os.environ.get(RETIRE_DRAIN_ENV, "").strip()
+    if not raw:
+        return RETIRE_DRAIN_TIMEOUT_DEFAULT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not (0.0 < value <= RETIRE_DRAIN_TIMEOUT_MAX):
+        log("retire_drain_timeout_invalid %s=%r (need seconds in (0, %.0f]); using %.0fs" % (RETIRE_DRAIN_ENV, raw, RETIRE_DRAIN_TIMEOUT_MAX, RETIRE_DRAIN_TIMEOUT_DEFAULT))
+        return RETIRE_DRAIN_TIMEOUT_DEFAULT
+    return value
 
 
 def emit(line):
@@ -9964,16 +9986,38 @@ class Child:
         except (OSError, ValueError):
             pass
 
-    def stop(self):
+    def stop(self, timeout=STOP_TIMEOUT):
         self.retiring = True
         self.close_stdin()
         try:
-            code = self.proc.wait(timeout=STOP_TIMEOUT)
+            code = self.proc.wait(timeout=max(0.0, timeout))
         except subprocess.TimeoutExpired:
             self.proc.kill()
             code = self.proc.wait()
         self.pump.join(5)
         return code
+
+    def retire(self, drain_timeout):
+        # NF-2026-02581: hot-swap retirement. Closing stdin lets the served
+        # runtime exit on its own after finishing work it already
+        # acknowledged (a reviewer preparation joining at shutdown); only a
+        # child still running at the drain deadline is killed.
+        self.retiring = True
+        self.close_stdin()
+        self.drainer = threading.Thread(target=self._drain, args=(drain_timeout,), daemon=True)
+        self.drainer.start()
+
+    def _drain(self, drain_timeout):
+        try:
+            self.proc.wait(timeout=drain_timeout)
+        except subprocess.TimeoutExpired:
+            log("aiworkhub_mcp_child_drain_deadline_exceeded runtime=%s drain=%.1fs; killing" % (self.runtime_dir, drain_timeout))
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+            self.proc.wait()
+        self.pump.join(5)
 
     def kill(self):
         self.retiring = True
@@ -10030,6 +10074,8 @@ class Supervisor:
         self.initialized_line = None
         self.counter = 0
         self.current = None
+        self.retired = []
+        self.drain_timeout = retire_drain_timeout()
 
     def spawn(self, runtime_dir, replay):
         replay = replay and self.init_msg is not None
@@ -10057,7 +10103,12 @@ class Supervisor:
         old = self.current
         self.current = new
         if old is not None:
-            old.stop()
+            # NF-2026-02581: never block on the old child. It is retired --
+            # stdin closed, left to finish on its own within the drain
+            # deadline -- while the new child serves the next request now.
+            self.retired = [c for c in self.retired if c.proc.poll() is None]
+            old.retire(self.drain_timeout)
+            self.retired.append(old)
             if old.runtime_dir != new.runtime_dir:
                 emit(LIST_CHANGED)
 
@@ -10149,7 +10200,20 @@ class Supervisor:
         self.current = self.spawn(runtime_dir, False)
         for line in iter(sys.stdin.buffer.readline, b""):
             self.handle(line)
-        return self.current.stop()
+        return self.shutdown()
+
+    def shutdown(self):
+        # Client EOF (VS Code deactivate, client exit) keeps the short stop:
+        # the current child and every child still draining from a hot-swap
+        # share one STOP_TIMEOUT deadline, then are killed -- none is orphaned.
+        deadline = time.monotonic() + STOP_TIMEOUT
+        for old in self.retired:
+            old.close_stdin()
+        code = self.current.stop()
+        for old in self.retired:
+            old.stop(deadline - time.monotonic())
+        self.retired = []
+        return code
 
 
 def main():

@@ -823,6 +823,14 @@ def launch_quality_reviewer(
         return bound
     if reservation.get("already_reserved"):
         return reservation
+    # NF-2026-02581: the preparation owner is NOT a daemon thread. A server
+    # process that exits right after this deferred reply (stdin EOF on a
+    # runtime hot-swap) joins it at interpreter shutdown, so preparation runs
+    # to ``provider_spawn_committed`` instead of being killed mid-prep and
+    # terminalized as ``reservation_owner_dead``. The wait stays bounded: the
+    # owner returns once the provider is committed, or at its own pre-provider
+    # launch ceiling (``quality_review_launch_timeout``); a hard-killed owner
+    # is still retired by the existing reservation recovery.
     threading.Thread(
         target=self._launch_reserved_quality_reviewer,
         kwargs={
@@ -838,7 +846,7 @@ def launch_quality_reviewer(
             "timeout_seconds": timeout_seconds,
         },
         name=f"aiworkhub-reviewer-{request_id[:8]}",
-        daemon=True,
+        daemon=False,
     ).start()
     return {
         "ok": True,

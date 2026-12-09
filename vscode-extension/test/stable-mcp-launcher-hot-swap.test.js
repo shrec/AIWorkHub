@@ -51,12 +51,31 @@ if (probe.error || probe.status !== 0) {
   process.exit(0);
 }
 
-const fakeServer = (generation) => [
+// `lingerFile` makes the fake server keep working after stdin EOF (as a server
+// joining an in-flight reviewer preparation does): it heartbeats into that
+// file for 60 s and only then writes `<lingerFile>.clean` and exits.
+const fakeServer = (generation, lingerFile = "") => [
   "import json, os, sys, time",
   `GEN = ${JSON.stringify(generation)}`,
+  `LINGER = ${JSON.stringify(lingerFile)}`,
   "def reply(i, result):",
   "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': i, 'result': result}) + '\\n')",
   "    sys.stdout.flush()",
+  "def beat(eof):",
+  "    tmp = LINGER + '.tmp'",
+  "    try:",
+  "        with open(tmp, 'w', encoding='utf-8') as fh:",
+  "            json.dump({'pid': os.getpid(), 'eof': eof, 't': time.time()}, fh)",
+  "        os.replace(tmp, LINGER)",
+  "    except OSError:",
+  "        pass",
+  "def linger():",
+  "    eof = time.time()",
+  "    while time.time() - eof < 60:",
+  "        beat(eof)",
+  "        time.sleep(0.25)",
+  "    with open(LINGER + '.clean', 'w', encoding='utf-8') as fh:",
+  "        fh.write('clean')",
   "def main():",
   "    for line in sys.stdin:",
   "        line = line.strip()",
@@ -82,17 +101,19 @@ const fakeServer = (generation) => [
   "            reply(i, {'content': [{'type': 'text', 'text': GEN}]})",
   "        else:",
   "            reply(i, {})",
+  "    if LINGER:",
+  "        linger()",
   "    return 0",
   "",
 ].join("\n");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-hot-swap-"));
 const storage = path.join(root, "storage");
-const installGeneration = (name) => {
+const installGeneration = (name, lingerFile = "") => {
   const runtime = path.join(storage, "runtime", "generations", name, "runtime");
   fs.mkdirSync(path.join(runtime, "aiworkhub"), { recursive: true });
   fs.writeFileSync(path.join(runtime, "aiworkhub", "__init__.py"), "", "utf8");
-  fs.writeFileSync(path.join(runtime, "aiworkhub", "server.py"), fakeServer(name), "utf8");
+  fs.writeFileSync(path.join(runtime, "aiworkhub", "server.py"), fakeServer(name, lingerFile), "utf8");
   return runtime;
 };
 const point = (name, runtime) => {
@@ -128,7 +149,18 @@ def point(name):
         json.dump({"schema_id": "aiworkhub.stable_runtime.v1", "generation": name, "runtime_dir": runtime}, fh)
 
 
-proc = subprocess.Popen([sys.executable, launcher], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+DRAIN = 30.0
+KILL_TOKEN = "aiworkhub_mcp_child_drain_deadline_exceeded"
+env = dict(os.environ, AIWORKHUB_MCP_RETIRE_DRAIN_SECONDS=str(DRAIN))
+proc = subprocess.Popen([sys.executable, launcher], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
 
 
 def read_stdout():
@@ -249,6 +281,34 @@ def run():
     assert list_changed_count() == 3, "list_changed after the swap past a cancelled request"
     assert not any(m.get("id") == 9 for m in snapshot()), "the cancelled request was never answered"
 
+    # NF-2026-02581: a retired child that keeps working after stdin close is
+    # left to drain; it is killed only at the drain deadline, never at 10 s.
+    enter("f:drain")
+    linger_l = os.path.join(storage, "linger-L.json")
+    point("L")
+    send({"id": 11, "method": "tools/list"})
+    assert list_name(reply(11)) == "gen_L", "list from the lingering generation"
+    point("B")
+    swapped_at = time.time()
+    send({"id": 12, "method": "tools/list"})
+    assert list_name(reply(12)) == "gen_B", "list after swapping away from gen_L"
+    swap_seconds = time.time() - swapped_at
+    assert swap_seconds < 7.0, f"new child served only after {swap_seconds:.1f}s: the swap waited on the retiring child"
+    # The drain clock starts at retire (close_stdin); the child sees EOF later under load.
+    eof = wait_for(lambda: read_json(linger_l), "retired gen_L saw stdin EOF")["eof"]
+    while time.time() < eof + 15.5:
+        time.sleep(0.1)
+    alive = read_json(linger_l)
+    assert alive and alive["t"] >= eof + 15.0, f"retired child was killed before 15 s past stdin close: {alive}"
+    assert KILL_TOKEN not in stderr_text(), "no drain kill before the deadline"
+    wait_for(lambda: KILL_TOKEN in stderr_text(), "drain deadline kill", timeout=DRAIN + 15)
+    time.sleep(1.0)
+    final = read_json(linger_l)
+    time.sleep(1.0)
+    assert read_json(linger_l) == final, "retired child still running after the drain deadline kill"
+    assert final["t"] >= eof + DRAIN - 10.0, f"retired child killed before the drain deadline: {final}"
+    assert not os.path.exists(linger_l + ".clean"), "retired child was killed, not finished"
+
     enter("e:crash")
     send({"id": 7, "method": "tools/call", "params": {"name": "crash", "arguments": {"crash": True}}})
     crashed = reply(7)
@@ -257,10 +317,26 @@ def run():
     send({"id": 8, "method": "tools/list"})
     assert list_name(reply(8)) == "gen_B", "respawned child serves gen_B"
 
+    enter("g:retiring-at-shutdown")
+    linger_m = os.path.join(storage, "linger-M.json")
+    point("M")
+    send({"id": 13, "method": "tools/list"})
+    assert list_name(reply(13)) == "gen_M", "list from the second lingering generation"
+    point("B")
+    send({"id": 14, "method": "tools/list"})
+    assert list_name(reply(14)) == "gen_B", "list after swapping away from gen_M"
+    wait_for(lambda: read_json(linger_m), "retired gen_M saw stdin EOF")
+
     enter("e:eof")
+    closed_at = time.time()
     proc.stdin.close()
     code = proc.wait(timeout=15)
     assert code == 0, f"supervisor exit code {code}"
+    assert time.time() - closed_at < 15, "shutdown kept the short stop timeout"
+    final_m = read_json(linger_m)
+    time.sleep(1.0)
+    assert read_json(linger_m) == final_m, "a still-draining child outlived supervisor shutdown"
+    assert not os.path.exists(linger_m + ".clean"), "draining child was stopped at shutdown"
 
 
 exit_code = 1
@@ -278,12 +354,27 @@ sys.exit(exit_code)
 `;
 
 async function main() {
-  const runtimes = { A: installGeneration("A"), B: installGeneration("B"), C: installGeneration("C") };
+  const runtimes = {
+    A: installGeneration("A"),
+    B: installGeneration("B"),
+    C: installGeneration("C"),
+    L: installGeneration("L", path.join(storage, "linger-L.json")),
+    M: installGeneration("M", path.join(storage, "linger-M.json")),
+  };
   point("A", runtimes.A);
   const launcher = materializeStableMcpLauncher({
     globalStorageUri: { fsPath: storage },
     extensionUri: { fsPath: "/extension" },
   });
+  // NF-2026-02581: hot-swap retirement drains for 600 s by default, while
+  // shutdown (client EOF / deactivate) keeps the short 10 s stop.
+  const launcherText = fs.readFileSync(launcher, "utf8");
+  assert.ok(launcherText.includes("RETIRE_DRAIN_TIMEOUT_DEFAULT = 600.0"), "600 s default drain deadline");
+  assert.ok(launcherText.includes("RETIRE_DRAIN_TIMEOUT_MAX = 86400.0"), "env drain value capped below the Windows wait overflow");
+  assert.ok(launcherText.includes("if not (0.0 < value <= RETIRE_DRAIN_TIMEOUT_MAX):"), "values above the cap fall back to the default");
+  assert.ok(launcherText.includes("STOP_TIMEOUT = 10.0"), "short shutdown stop timeout kept");
+  assert.ok(launcherText.includes("deadline = time.monotonic() + STOP_TIMEOUT"), "shutdown uses STOP_TIMEOUT");
+  assert.ok(launcherText.includes("old.retire(self.drain_timeout)"), "hot-swap retires instead of stopping");
 
   const driverPath = path.join(root, "driver.py");
   fs.writeFileSync(driverPath, DRIVER, "utf8");
@@ -291,7 +382,7 @@ async function main() {
   const fd = fs.openSync(logPath, "w");
   let result;
   try {
-    result = childProcess.spawnSync(python, [driverPath, launcher, storage], { stdio: ["ignore", fd, fd], timeout: 120000 });
+    result = childProcess.spawnSync(python, [driverPath, launcher, storage], { stdio: ["ignore", fd, fd], timeout: 240000 });
   } finally {
     fs.closeSync(fd);
   }
