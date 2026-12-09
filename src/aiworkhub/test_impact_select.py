@@ -15,6 +15,14 @@ whose *body* contains it, and the tests are selected by these rules:
   that ran at import time is module-level and selects every test that imported the
   module (``imports:<path>``): the test file or a file whose code the test executed
   reaches it through the static import graph;
+* except a hunk that only adds complete top-level blocks, each an undecorated ``def``
+  with constant defaults and unevaluated annotations, or an import of files the same diff
+  adds, binding names the base module never mentions: it selects nothing by itself and
+  is recorded in the selection's ``notes`` (``added_function:<path>::<name>`` /
+  ``added_import:<path>::<name>``, NF-2026-02576); the added module follows the new-file
+  rule. It stays module-level when the base defines ``__getattr__``/``__dir__``, calls
+  ``globals()``/``vars()``/``dir()``, has a non-literal ``__all__``, or an importer names
+  a new name, star-imports, or enumerates an imported namespace;
 * a changed non-Python file selects the tests that opened it (``reads:<path>``) and the
   importers of the modules that opened it at import time (``import_reads:<path>``);
 * a changed or new test file is selected whole (``changed_test`` / ``new_test``), a
@@ -129,6 +137,13 @@ _MOCK_RECEIVERS = frozenset({"mock", "mocker", "monkeypatch", "patch"})
 _DOTTED = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+")
 _DOTTED_PIECE = re.compile(r"[\w.]*")
 _TARGET_KEYWORDS = frozenset({"name", "target", "mod_name", "in_dict"})
+# NF-2026-02576: what lets a module, or an importer of it, see a new top-level name.
+_NAMESPACE_HOOKS = frozenset({"__getattr__", "__dir__"})
+_NAMESPACE_CALLS = frozenset({"globals", "vars", "dir", "locals", "getmembers"})
+_REFLECTION_CALLS = frozenset({"dir", "vars", "getmembers"})
+# Cheap prefilter on importer bytes: only a match is parsed by _reflects_on_import.
+_REFLECTION_HINT = re.compile(rb"\b(?:dir|vars|getmembers)\s*\(|__dict__")
+_STAR_IMPORT = re.compile(rb"\bimport\s*\*")
 
 
 class SelectionError(Exception):
@@ -507,10 +522,16 @@ def _io_workers(jobs: int) -> int:
 
 @dataclass(frozen=True)
 class PythonChange:
-    """What a change to one Python file touched: function bodies, or module-level code."""
+    """What a change to one Python file touched: function bodies, or module-level code.
+
+    ``additions`` holds (kind, name) for each complete top-level block a hunk only added
+    that binds a name the base never mentions (NF-2026-02576): ``added_function`` for an
+    undecorated ``def``, ``added_import`` for an import of a file the same diff adds.
+    """
 
     functions: frozenset[str]
     module_level: bool
+    additions: frozenset[tuple[str, str]] = frozenset()
 
 
 def _header_end(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
@@ -561,15 +582,208 @@ def _innermost(scopes: Sequence[tuple[int, int, str]], line: int) -> str | None:
     return None if best is None else best[2]
 
 
+def _mentioned_names(tree: ast.AST) -> set[str]:
+    """Every identifier in ``tree`` and every string constant, with its dotted pieces."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        values: list[object] = [
+            getattr(node, attr, None) for attr in ("id", "name", "attr", "arg", "asname", "module", "rest")
+        ]
+        if isinstance(node, ast.Constant):
+            values.append(node.value)
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            values.extend(node.names)
+        for value in values:
+            if isinstance(value, str):
+                names.add(value)
+                names.update(value.split("."))
+    return names
+
+
+def _dynamic_namespace(tree: ast.Module, mentioned: set[str]) -> bool:
+    """Whether code of the module can observe a new top-level name in its own namespace.
+
+    A module ``__getattr__``/``__dir__``, a namespace call (``globals``, ``vars``, ``dir``,
+    ``locals``, ``getmembers``), ``sys.modules``, a frame's ``f_globals``/``f_locals``, or an
+    ``__all__`` other than one top-level literal list or tuple of strings can.
+    """
+    if mentioned & _NAMESPACE_HOOKS:
+        return True
+    literal_all = sum(
+        1
+        for statement in tree.body
+        if isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+        and statement.targets[0].id == "__all__"
+        and isinstance(statement.value, (ast.List, ast.Tuple))
+        and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in statement.value.elts)
+    )
+    all_names = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node.func) in _NAMESPACE_CALLS:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == "modules" and _call_name(node.value) == "sys":
+            return True
+        if isinstance(node, ast.Attribute) and node.attr in {"f_globals", "f_locals"}:
+            return True
+        if isinstance(node, ast.Name) and node.id == "__all__":
+            all_names += 1
+    return literal_all > 1 or all_names > literal_all
+
+
+def _ancestor_inits(origin: str) -> set[str]:
+    """The package ``__init__`` files importing ``origin`` as a package member already ran."""
+    parts = origin.split("/")[:-1]
+    return {"/".join([*parts[:index], "__init__.py"]) for index in range(len(parts) + 1)}
+
+
+def _constant_default(node: ast.expr | None) -> bool:
+    if node is None:  # a keyword-only parameter without a default
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        node = node.operand
+    return isinstance(node, ast.Constant)
+
+
+def _added_function_name(node: ast.stmt, lazy_annotations: bool) -> str | None:
+    """The name a top-level ``def`` binds when executing it does nothing else: undecorated,
+    without type parameters, with constant defaults and with no annotation evaluated."""
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.decorator_list:
+        return None
+    if getattr(node, "type_params", None):
+        return None
+    arguments = node.args
+    if not all(_constant_default(default) for default in [*arguments.defaults, *arguments.kw_defaults]):
+        return None
+    parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+    annotated = node.returns is not None or any(p is not None and p.annotation is not None for p in parameters)
+    if annotated and not lazy_annotations:
+        return None
+    return node.name
+
+
+def _added_import_names(
+    node: ast.stmt, origin: str, added_paths: frozenset[str], exists: Callable[[str], bool]
+) -> list[str] | None:
+    """The names an import binds when each alias imports a file the same diff adds and
+    nothing else runs but package ``__init__`` files importing ``origin`` already ran."""
+    if not isinstance(node, (ast.Import, ast.ImportFrom)):
+        return None
+    allowed = added_paths | _ancestor_inits(origin)
+    names: list[str] = []
+    for alias in node.names:
+        if alias.name == "*":
+            return None
+        if isinstance(node, ast.Import):
+            own = resolve_module(alias.name, exists, origin=origin)
+            files = set(own)
+            bound = alias.asname or alias.name.split(".")[0]
+        else:
+            module = node.module or ""
+            dotted = f"{module}.{alias.name}" if module else alias.name
+            own = resolve_module(dotted, exists, origin=origin, level=node.level)
+            files = {*own, *resolve_module(module, exists, origin=origin, level=node.level)}
+            bound = alias.asname or alias.name
+        if added_paths.isdisjoint(own) or not files <= allowed:
+            return None
+        names.append(bound)
+    return names
+
+
+def _pure_additions(
+    old: bytes,
+    new: bytes,
+    change: ChangedFile,
+    added_paths: frozenset[str],
+    exists: Callable[[str], bool] | None,
+) -> tuple[set[int], set[tuple[str, str]]]:
+    """New-side lines explained by complete top-level blocks that hunks only add, with the
+    (kind, name) each binds (NF-2026-02576).
+
+    A block qualifies when every line of it is added, it is an undecorated ``def``
+    (:func:`_added_function_name`) or an import of files the diff adds
+    (:func:`_added_import_names`, only when ``exists`` is given), and each name it binds
+    is no dunder, never mentioned by the base module, bound once and never declared
+    ``global``. A base whose namespace is dynamic (:func:`_dynamic_namespace`) explains
+    nothing. Any other overlapping block keeps its lines unexplained (module-level).
+    """
+    if len(change.old_ranges) != len(change.new_ranges):  # not hunk pairs: explain nothing
+        return set(), set()
+    pairs = zip(change.old_ranges, change.new_ranges, strict=True)
+    added = {line for (_s, old_count), (start, count) in pairs if old_count == 0 for line in range(start, start + count)}
+    if not added:
+        return set(), set()
+    try:
+        base, head = ast.parse(old), ast.parse(new)
+    except (SyntaxError, ValueError):
+        return set(), set()
+    mentioned = _mentioned_names(base)
+    if _dynamic_namespace(base, mentioned):
+        return set(), set()
+    declared_global = {name for node in ast.walk(head) if isinstance(node, ast.Global) for name in node.names}
+    lazy = any(
+        isinstance(statement, ast.ImportFrom)
+        and statement.module == "__future__"
+        and any(alias.name == "annotations" for alias in statement.names)
+        for statement in head.body
+    )
+    explained: set[int] = set()
+    blocked: set[int] = set()
+    additions: set[tuple[str, str]] = set()
+    bound: list[str] = []
+    for statement in head.body:
+        first = min([statement.lineno, *(d.lineno for d in getattr(statement, "decorator_list", ()))])
+        span = set(range(first, (statement.end_lineno or statement.lineno) + 1))
+        if added.isdisjoint(span):
+            continue
+        entries: list[tuple[str, str]] | None = None
+        if span <= added:
+            name = _added_function_name(statement, lazy)
+            if name is not None:
+                entries = [("added_function", name)]
+            elif exists is not None:
+                imported = _added_import_names(statement, change.path, added_paths, exists)
+                entries = None if imported is None else [("added_import", item) for item in imported]
+        if entries is None or any(
+            item in mentioned or item in declared_global or (item.startswith("__") and item.endswith("__"))
+            for _kind, item in entries
+        ):
+            blocked |= span
+            continue
+        explained |= span
+        additions.update(entries)
+        bound.extend(item for _kind, item in entries)
+    if len(bound) != len(set(bound)):  # a new name bound twice: the later binding rebinds it
+        return set(), set()
+    return explained - blocked, additions
+
+
 def classify_python_change(
-    old: bytes | None, new: bytes | None, change: ChangedFile
+    old: bytes | None,
+    new: bytes | None,
+    change: ChangedFile,
+    *,
+    added_paths: frozenset[str] = frozenset(),
+    exists: Callable[[str], bool] | None = None,
 ) -> PythonChange:
-    """Map the changed lines of both sides to function bodies or to module-level code."""
+    """Map the changed lines of both sides to function bodies or to module-level code.
+
+    Lines of complete top-level blocks a hunk only adds (:func:`_pure_additions`) are
+    neither: they are returned as ``additions``. ``added_paths`` are the Python files the
+    same diff adds and ``exists`` answers for the new tree; without ``exists`` an added
+    import stays module-level.
+    """
     if change.binary or old is None or new is None:
         return PythonChange(frozenset(), True)
+    explained, additions = _pure_additions(old, new, change, added_paths, exists)
     functions: set[str] = set()
     module_level = False
-    for source, ranges in ((old, change.old_ranges), (new, change.new_ranges)):
+    sides: tuple[tuple[bytes, list[tuple[int, int]], set[int]], ...] = (
+        (old, change.old_ranges, set()),
+        (new, change.new_ranges, explained),
+    )
+    for source, ranges, skip in sides:
         lines = [line for start, count in ranges for line in range(start, start + count)]
         if not lines:
             continue
@@ -580,14 +794,33 @@ def classify_python_change(
         scopes = function_scopes(tree)
         inert = _inert_lines(source)
         for line in lines:
-            if line in inert:
+            if line in inert or line in skip:
                 continue
             owner = _innermost(scopes, line)
             if owner is None:
                 module_level = True
             else:
                 functions.add(owner)
-    return PythonChange(frozenset(functions), module_level)
+    return PythonChange(frozenset(functions), module_level, frozenset(additions))
+
+
+def _reflects_on_import(source: bytes) -> bool:
+    """Whether ``source`` may enumerate the namespace of something it imported.
+
+    Any ``dir``/``vars``/``getmembers`` call with an argument, and any ``.__dict__``, does,
+    whatever its target: an alias, an importlib result or a fixture parameter can hold
+    the module, so an unknown target fails closed. So does source that does not parse.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return True
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node.func) in _REFLECTION_CALLS and node.args:
+            return True
+        if isinstance(node, ast.Attribute) and node.attr == "__dict__":
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -602,12 +835,17 @@ class _Recorded:
 
 @dataclass(frozen=True)
 class Selection:
-    """The selected tests with their reasons, or why the full suite is required."""
+    """The selected tests with their reasons, or why the full suite is required.
+
+    ``notes`` names each change that selected nothing by itself, such as
+    ``added_function:<path>::<name>`` (NF-2026-02576).
+    """
 
     full_suite_required: bool
     full_suite_reasons: tuple[str, ...]
     selected: dict[str, tuple[str, ...]]
     changed_paths: tuple[str, ...]
+    notes: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -620,6 +858,7 @@ class Selection:
                 {"test": test, "reasons": list(reasons)}
                 for test, reasons in sorted(self.selected.items())
             ],
+            "notes": list(self.notes),
         }
 
     def render(self) -> str:
@@ -672,7 +911,11 @@ class _Selector:
             path: frozenset(modules) for path, modules in payload["import_reads"].items()
         }
         self.new_sources: Mapping[str, bytes] = {}
+        self.added_paths: frozenset[str] = frozenset()
+        self.changed: frozenset[str] = frozenset()
         self.picked: dict[str, set[str]] = {}
+        # Reasons of changes that selected nothing by themselves (NF-2026-02576).
+        self.notes: set[str] = set()
 
     def _pick(self, test: str, reason: str) -> None:
         self.picked.setdefault(test, set()).add(reason)
@@ -699,6 +942,8 @@ class _Selector:
     def run(self, changes: Sequence[ChangedFile], changed_paths: tuple[str, ...]) -> Selection:
         new_sources = self._new_python_sources()
         self.new_sources = new_sources
+        self.added_paths = frozenset(c.path for c in changes if c.status == "added" and c.path.endswith(".py"))
+        self.changed = frozenset(changed_paths)
         graph = ImportGraph(new_sources, (c.path for c in changes if c.status == "deleted"))
         changed_python = {change.path for change in changes if change.path.endswith(".py")}
         # Only repository files are dependencies: a map recorded before NF-2026-01148 holds
@@ -738,7 +983,7 @@ class _Selector:
                 modules.add(path)
             if modules:
                 self._pick_importers(graph, modules, f"stale:{path}")
-        return Selection(False, (), self._collapsed(), changed_paths)
+        return Selection(False, (), self._collapsed(), changed_paths, tuple(sorted(self.notes)))
 
     def _pick_importers(self, graph: ImportGraph, modules: Iterable[str], reason: str) -> None:
         importers = graph.importers(modules)
@@ -786,14 +1031,46 @@ class _Selector:
         recorded content as ``old`` and the base content as ``new`` (NF-2026-02559).
         """
         path = change.path
-        result = classify_python_change(old, new, change)
+        # Drift has no diff-wide added set, so an added import there stays module-level.
+        result = classify_python_change(
+            old,
+            new,
+            change,
+            added_paths=frozenset() if prefix else self.added_paths,
+            exists=None if prefix else self.new_sources.__contains__,
+        )
         for qualname in sorted(result.functions):
             target = f"{path}::{qualname}"
             for nodeid, test in self.tests.items():
                 if target in test.code:
                     self._pick(nodeid, f"{prefix}executes:{target}")
-        if result.module_level or any(f"{path}::{q}" in self.import_code for q in result.functions):
+        module_level = result.module_level
+        names = {name for _kind, name in result.additions}
+        if not module_level and names and self._observes_namespace(graph, path, names):
+            module_level = True
+        if module_level or any(f"{path}::{q}" in self.import_code for q in result.functions):
             self._pick_importers(graph, [path], f"{prefix}imports:{path}")
+        if not module_level:
+            self.notes.update(f"{prefix}{kind}:{path}::{name}" for kind, name in result.additions)
+
+    def _observes_namespace(self, graph: ImportGraph, path: str, names: Iterable[str]) -> bool:
+        """Whether an importer of ``path`` can see new top-level ``names`` of it (NF-2026-02576).
+
+        It can when it names one of them, star-imports, or enumerates the namespace of an
+        imported name (:func:`_reflects_on_import`). The module itself, files the diff adds
+        (the new-file rule picks their importers) and changed test files (picked whole) are
+        judged by their own rules; an importer whose source is unknown observes it.
+        """
+        mention = re.compile(rb"\b(?:" + rb"|".join(re.escape(n.encode()) for n in sorted(names)) + rb")\b")
+        for importer in sorted(graph.importers([path]) - {path} - self.added_paths):
+            if importer in self.changed and is_test_module(importer):
+                continue
+            source = self.new_sources.get(importer)
+            if source is None or mention.search(source) or _STAR_IMPORT.search(source):
+                return True
+            if _REFLECTION_HINT.search(source) and _reflects_on_import(source):
+                return True
+        return False
 
     def _apply_drift(
         self,
