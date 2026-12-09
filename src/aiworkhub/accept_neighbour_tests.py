@@ -2018,6 +2018,11 @@ def _environment_suspects(
     return nodes, cause, tail, scope
 
 
+# NF-2026-02574: the cause keys ``_view_detail`` emits before everything else, so the
+# 500-char head of the stored error text always carries them.
+_DETAIL_HEAD_KEYS = ("failure_kind", "cause", "exit_code")
+
+
 def _fit_detail(detail: dict[str, Any]) -> str:
     """``detail`` as JSON within ``NEIGHBOUR_FAILURE_DETAIL_CHARS``, trimming the
     output tail first and then the test list, never the JSON structure."""
@@ -2629,10 +2634,18 @@ def _view_detail(view: Mapping[str, Any], **extra: Any) -> str:
     if view.get("base_red_refused"):
         named["base_red"] = bool(view.get("base_red"))
         named["base_red_refused"] = str(view["base_red_refused"])
-    return _fit_detail({
-        "tests": list(view["selected"]), "failed": list(view["failed"]),
-        "first_failure": str(view["first_failure"]), **named, **extra,
-    })
+    # NF-2026-02574: the error text is later stored as ``str(exc)[:500]``, which keeps
+    # only the head. The short cause fields therefore come FIRST and the (possibly
+    # ~1400-path) test list LAST; JSON consumers do not depend on key order.
+    head = {key: extra[key] for key in _DETAIL_HEAD_KEYS if key in extra}
+    detail: dict[str, Any] = {
+        **head,
+        "first_failure": str(view["first_failure"]), "failed": list(view["failed"]),
+        **named,
+        **{key: value for key, value in extra.items() if key not in head},
+        "tests": list(view["selected"]),
+    }
+    return _fit_detail(detail)
 
 
 def finalization_neighbour_refusal(

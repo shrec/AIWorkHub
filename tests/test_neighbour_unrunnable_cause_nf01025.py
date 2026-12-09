@@ -160,3 +160,40 @@ def test_candidate_with_relay_module_runs_neighbours(tmp_path: Path) -> None:
 def test_tree_without_the_package_is_not_refused(tmp_path: Path) -> None:
     assert neighbours.relay_missing_in_candidate(tmp_path) == ""
     assert neighbours.relay_missing_in_candidate(None) == ""
+
+
+def test_error_head_keeps_cause_with_2000_selected_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NF-2026-02574: ``str(exc)[:500]`` must carry the cause, not the test list."""
+    many = tuple(f"tests/test_generated_neighbour_{index:04d}.py" for index in range(2000))
+    selection = neighbours.NeighbourSelection(
+        tests=many, reason="", limit=len(many),
+        production_paths=("src/aiworkhub/engine.py",), related_count=len(many),
+    )
+    monkeypatch.setattr(neighbours, "select_neighbour_tests", lambda *a, **k: selection)
+
+    def run(ws: Any, authority: Any, meta: Any) -> list[dict[str, Any]]:
+        raise ValidationRunError(
+            "validation_failed:neighbour run produced no verdict",
+            [{"command": "neighbours", "returncode": 4, "timed_out": False,
+              "stdout_tail": _HEAD + "\n" + _CAUSE, "stderr_tail": ""}],
+        )
+
+    record = _finalize(tmp_path, run, None)
+    refusal = neighbours.finalization_neighbour_refusal(record, [])
+    assert type(refusal) is WorkspaceError
+    text = str(refusal)
+
+    head = text[:500]
+    assert head.startswith(neighbours.FINALIZATION_UNRUNNABLE_PREFIX)
+    assert f'"failure_kind": "{neighbours.FAILURE_KIND_UNRUNNABLE}"' in head
+    assert '"exit_code": 4' in head
+    # The whole text is still one bounded, parseable JSON detail with the cause intact.
+    assert len(text) <= len(neighbours.FINALIZATION_UNRUNNABLE_PREFIX) + (
+        neighbours.NEIGHBOUR_FAILURE_DETAIL_CHARS
+    )
+    detail = json.loads(text[len(neighbours.FINALIZATION_UNRUNNABLE_PREFIX):])
+    assert detail["exit_code"] == 4
+    assert detail["output_tail"].endswith(_CAUSE)
+    assert list(detail)[-1] == "tests"
