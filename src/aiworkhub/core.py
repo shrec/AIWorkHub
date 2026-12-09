@@ -5532,8 +5532,10 @@ def create_task(
         result["validation_normalization"] = validation_normalization
     if validation_head_warnings:
         result["validation_head_warnings"] = sorted(set(validation_head_warnings))
-    if title_warnings:
-        result["warnings"] = title_warnings
+    from .worker_materialize import checkout_create_warnings  # NF-2026-02553, advisory only
+
+    if create_warnings := [*title_warnings, *checkout_create_warnings(checkout2, repo_root())]:
+        result["warnings"] = create_warnings
     if contract_warnings:
         # Same vocabulary the launcher uses, so the manager reads one wording at
         # creation and at launch. Advisory: see the note at the check.

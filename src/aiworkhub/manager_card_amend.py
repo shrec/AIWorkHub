@@ -452,6 +452,8 @@ def amend_pending(
     cancel_live_launch: bool = False,
     objective: str | None = None,
     required_outputs: list[str] | None = None,
+    checkout: str | None = None,
+    materialize: list[str] | None = None,
 ) -> dict[str, Any]:
     """Amend one pending card with no live launch: add-only paths, replacement validation.
 
@@ -495,6 +497,14 @@ def amend_pending(
     They are written in their own compare-and-swap after the store's
     amendment of the other fields; a refusal there after that amendment
     landed names ``applied_fields``. The card id and its links are untouched.
+
+    ``checkout`` (``"sparse"``/``"full"``) and ``materialize`` (NF-2026-02553)
+    REPLACE the card's values under the same eligibility as the other fields
+    (a launched or claimed card refuses exactly as before). They are validated
+    with task_create's ``validate_card_checkout`` (refusal
+    ``checkout_invalid:...``/``materialize_invalid:...``) and the reply and
+    the ``card_amended_pending`` event carry ``checkout_before``/
+    ``checkout_after`` and ``materialize_before``/``materialize_after``.
     """
     from . import core, quality_evidence, task_templates
 
@@ -540,9 +550,33 @@ def amend_pending(
                 seen.add(key)
                 new_outputs.append(path)
     contract_requested = new_objective is not None or new_outputs is not None
+    new_checkout: str | None = None
+    new_materialize: list[str] | None = None
+    if checkout is not None or materialize is not None:
+        # NF-2026-02553: task_create's own validator; a stated "" is no value.
+        from .worker_materialize import (
+            CardCheckoutError,
+            card_checkout_fields,
+            validate_card_checkout,
+        )
+
+        try:
+            if checkout == "":
+                raise CardCheckoutError("checkout", "unknown_value", checkout)
+            globs, stated = validate_card_checkout(materialize, checkout)
+        except CardCheckoutError as exc:
+            return _refusal(str(exc), task_id=task_id)
+        if checkout is not None:
+            new_checkout = card_checkout_fields([], stated)["checkout"]
+        if materialize is not None:
+            new_materialize = card_checkout_fields(globs, "sparse").get("materialize", [])
+    checkout_requested = new_checkout is not None or new_materialize is not None
     if validation_roles is not None and not commands:
         return _refusal("validation_roles_require_validation")
-    if not (writes or reads or commands or requested_runner or contract_requested):
+    if not (
+        writes or reads or commands or requested_runner or contract_requested
+        or checkout_requested
+    ):
         return _refusal("task_amend_pending_empty")
     root = core.repo_root()
     card = task_store.get_task(root, task_id)
@@ -620,13 +654,15 @@ def amend_pending(
             validation=validation,
             validation_roles=validation_roles,
             runner=runner,
+            checkout=checkout,
+            materialize=materialize,
         )
         result["cancelled_request_id"] = cancelled_request_id
         return result
     actor = core._verified_manager_actor()
     detail: dict[str, Any] = {"fields": []}
     reason = "unchanged"
-    if writes or reads or commands or requested_runner:
+    if writes or reads or commands or requested_runner or checkout_requested:
         ok, reason, detail = task_store.amend_pending_card(
             root,
             task_id,
@@ -636,6 +672,8 @@ def amend_pending(
             validation=commands or None,
             validation_roles=roles,
             runner=folded_runner or None,
+            checkout=new_checkout,
+            materialize=new_materialize,
         )
         if not ok:
             return _refusal(f"task_amend_pending_refused:{reason}", task_id=task_id)

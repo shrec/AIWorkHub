@@ -8,8 +8,10 @@ widen what is present on disk -- never what it may write:
   absolute path, no ``..``, no ``.git``).  The repo may add a default list
   under ``worker_materialize`` in ``.aiworkhub/config/project.json``.
 * ``checkout``: ``"sparse"`` (default) or ``"full"`` (the whole ``HEAD`` tree).
-  A card that states no ``checkout`` in a Dart/Flutter repository
-  (``pubspec.yaml`` at the root) gets ``"full"`` (NF-2026-02251).
+  A card that states no ``checkout`` gets the repo default: the project
+  config's ``worker_checkout`` when set, else ``"full"`` in a Dart/Flutter
+  repository (``pubspec.yaml`` at the root, NF-2026-02251) or a non-Python
+  build repository (NF-2026-02553), else ``"sparse"``.
 
 Writes stay limited by ``allowed_writes``: materialized files are tracked
 paths outside it, so the existing scope gate still rejects a change to them.
@@ -41,6 +43,14 @@ CHECKOUT_MODES = ("sparse", "full")
 DEFAULT_CHECKOUT = "sparse"
 PROJECT_CONFIG_RELATIVE = (".aiworkhub", "config", "project.json")
 PROJECT_CONFIG_KEY = "worker_materialize"
+PROJECT_CHECKOUT_KEY = "worker_checkout"  # NF-2026-02553
+# Root manifests whose quality gate needs the whole tree (NF-2026-02553) ...
+NON_PYTHON_BUILD_MANIFESTS = (
+    "CMakeLists.txt", "CMakePresets.json", "meson.build", "Cargo.toml", "go.mod",
+    "pom.xml", "build.gradle", "build.gradle.kts", "package.json",
+)
+# ... unless a Python manifest says the sparse import closure applies.
+PYTHON_BUILD_MANIFESTS = ("pyproject.toml", "setup.py", "setup.cfg")
 MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
 EMPTY_SPARSE_PATTERN = "/__AIWORKHUB_EMPTY_SPARSE_WORKTREE__"
 _DETAIL_CHARS = 240
@@ -99,12 +109,12 @@ def validate_materialize(raw: Any, *, field: str = "materialize") -> list[str]:
     return list(dict.fromkeys(_check_glob(field, item) for item in raw))
 
 
-def validate_checkout(raw: Any) -> str:
+def validate_checkout(raw: Any, *, field: str = "checkout") -> str:
     """``"sparse"`` or ``"full"``; ``None``/empty is the sparse default."""
     if raw is None or raw == "":
         return DEFAULT_CHECKOUT
     if not isinstance(raw, str) or raw.strip().lower() not in CHECKOUT_MODES:
-        raise CardCheckoutError("checkout", "unknown_value", raw)
+        raise CardCheckoutError(field, "unknown_value", raw)
     return raw.strip().lower()
 
 
@@ -141,16 +151,15 @@ def card_checkout_fields(materialize: Sequence[str], checkout: str) -> dict[str,
     return fields
 
 
-def repo_default_materialize(repo: str | os.PathLike[str]) -> list[str]:
-    """``worker_materialize`` from the repo's project config; absent is ``[]``.
+def _project_config(repo: str | os.PathLike[str], field: str) -> dict[str, Any]:
+    """The repo's ``project.json`` object; absent is ``{}``.
 
-    An unreadable, oversized or malformed config refuses (fail closed): an
-    unknown default must not silently become "nothing extra".
+    An unreadable, oversized or malformed config refuses (fail closed) with a
+    :class:`CardCheckoutError` naming ``field``.
     """
     config = Path(repo).joinpath(*PROJECT_CONFIG_RELATIVE)
-    field = PROJECT_CONFIG_KEY
     if not config.exists():
-        return []
+        return {}
     if config.is_symlink() or not config.is_file():
         raise CardCheckoutError(field, "config_not_regular", config.name)
     try:
@@ -166,22 +175,73 @@ def repo_default_materialize(repo: str | os.PathLike[str]) -> list[str]:
         raise CardCheckoutError(field, "config_invalid_json", type(exc).__name__) from exc
     if not isinstance(data, dict):
         raise CardCheckoutError(field, "config_not_an_object", type(data).__name__)
-    return validate_materialize(data.get(field), field=field)
+    return data
+
+
+def repo_default_materialize(repo: str | os.PathLike[str]) -> list[str]:
+    """``worker_materialize`` from the repo's project config; absent is ``[]``.
+
+    An unreadable, oversized or malformed config refuses (fail closed): an
+    unknown default must not silently become "nothing extra".
+    """
+    field = PROJECT_CONFIG_KEY
+    return validate_materialize(_project_config(repo, field).get(field), field=field)
 
 
 def repo_default_checkout(repo: str | os.PathLike[str]) -> str:
-    """The checkout a card that states none gets in ``repo`` (NF-2026-02251).
+    """The checkout a card that states none gets in ``repo``.
 
-    ``"full"`` for a Dart/Flutter project (``pubspec.yaml`` at the root): the
-    sparse closure is Python-import driven and leaves ``flutter analyze``
-    without ``lib/``, ``test/``, ``pubspec.*`` or the package config.  Every
+    ``worker_checkout`` in the project config wins (NF-2026-02553); present, it
+    must be ``"sparse"`` or ``"full"`` -- anything else, ``""`` and ``null``
+    included, refuses (never silently sparse).  Else ``"full"`` for a
+    Dart/Flutter project (``pubspec.yaml``, NF-2026-02251) or for a repo whose
+    root holds a non-Python build manifest (CMake, Meson, Cargo, Go, Maven,
+    Gradle, npm) and no Python manifest: the sparse closure is Python-import
+    driven and leaves those quality gates without their build files.  Every
     other repository keeps the sparse default.  An unreadable root refuses.
     """
+    field = PROJECT_CHECKOUT_KEY
+    config = _project_config(repo, field)
+    if field in config:
+        configured = config[field]
+        if configured is None or configured == "":
+            raise CardCheckoutError(field, "unknown_value", configured)
+        return validate_checkout(configured, field=field)
     try:
-        dart = is_dart_project(repo)
+        if is_dart_project(repo):
+            return "full"
+        root = Path(repo)
+        if any(root.joinpath(name).is_file() for name in PYTHON_BUILD_MANIFESTS):
+            return DEFAULT_CHECKOUT
+        build = any(root.joinpath(name).is_file() for name in NON_PYTHON_BUILD_MANIFESTS)
     except OSError as exc:
         raise CardCheckoutError("checkout", "repo_probe_failed", type(exc).__name__) from exc
-    return "full" if dart else DEFAULT_CHECKOUT
+    return "full" if build else DEFAULT_CHECKOUT
+
+
+def checkout_create_warnings(checkout: Any, root: Path) -> list[dict[str, Any]]:
+    """Card-create advisory rows for the validated ``checkout`` (NF-2026-02553).
+
+    Non-blocking: a card that explicitly states ``"sparse"`` in a repo whose
+    default resolves to ``"full"`` (Dart or non-Python build repo) likely
+    starves its quality gate of the build files it needs.  Never raises: the
+    card is already committed, so an unreadable or malformed repo default is
+    reported as ``checkout_advisory_unavailable`` instead.
+    """
+    if not (isinstance(checkout, ExplicitCheckout) and checkout == "sparse"):
+        return []
+    try:
+        default = repo_default_checkout(root)
+    except CardCheckoutError as exc:
+        return [{"code": "checkout_advisory_unavailable", "field": exc.field, "error": str(exc)}]
+    if default != "full":
+        return []
+    return [{
+        "code": "checkout_sparse_on_non_python_build_repo",
+        "field": "checkout",
+        "stated": "sparse",
+        "repo_default": "full",
+    }]
 
 
 @dataclass(frozen=True)
@@ -259,10 +319,12 @@ def checkout_policy(
         card_globs, stated = validate_card_checkout(
             card.get("materialize"), card.get("checkout")
         )
+        # The materialize default first: a malformed project config keeps the
+        # worker_materialize refusal it always produced.
+        globs = tuple(dict.fromkeys([*repo_default_materialize(repo), *card_globs]))
         checkout = (
             str(stated) if isinstance(stated, ExplicitCheckout) else repo_default_checkout(repo)
         )
-        globs = tuple(dict.fromkeys([*repo_default_materialize(repo), *card_globs]))
         if len(globs) > 2 * MAX_MATERIALIZE:
             raise CardCheckoutError("materialize", "too_many", len(globs))
         if not globs and checkout == DEFAULT_CHECKOUT:

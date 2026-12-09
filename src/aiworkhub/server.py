@@ -5095,6 +5095,8 @@ def aiworkhub_task_amend_pending(
     cancel_live_launch: bool = False,
     objective: str | None = None,
     required_outputs: list[str] | None = None,
+    checkout: str | None = None,
+    materialize: list[str] | None = None,
 ) -> dict[str, Any]:
     """MANAGER WRITE: amend a pending card that no request was ever launched for.
 
@@ -5145,6 +5147,8 @@ def aiworkhub_task_amend_pending(
         cancel_live_launch: True to cancel a claimed/live launch to a terminal state and return the card to pending before amending; default false keeps every refusal unchanged.
         objective: Replacement objective (task_create's bound); only on a never-launched card, else amend_contract_after_launch. Omit to keep it.
         required_outputs: Replacement required_outputs list, each an exact allowed_writes entry; only on a never-launched card, else amend_contract_after_launch. Omit to keep it.
+        checkout: Replacement checkout, "sparse" or "full" (NF-2026-02553); reply carries checkout_before/checkout_after. Omit to keep it.
+        materialize: Replacement materialize glob list ([] clears it), validated like task_create. Omit to keep it.
     """
     result = manager_card_amend.amend_pending(
         task_id,
@@ -5156,6 +5160,8 @@ def aiworkhub_task_amend_pending(
         cancel_live_launch=bool(cancel_live_launch),
         objective=objective,
         required_outputs=required_outputs,
+        checkout=checkout,
+        materialize=materialize,
     )
     if isinstance(result, dict) and result.get("ok"):
         # Best effort: the amendment already committed, so an unreadable

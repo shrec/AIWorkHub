@@ -7621,6 +7621,8 @@ def amend_pending_card(
     validation: list[str] | None = None,
     validation_roles: list[str] | None = None,
     runner: str | None = None,
+    checkout: str | None = None,
+    materialize: list[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Amend one pending card with no live launch in place (NF-2026-02241/02283).
 
@@ -7630,6 +7632,9 @@ def amend_pending_card(
     including its work_kind role gate -- with ``validation_roles`` aligned.
     ``runner`` (NF-2026-02252, when given) replaces the card's runner and the
     row's ``runner`` column; the caller folds and route-checks it first.
+    ``checkout`` / ``materialize`` (NF-2026-02553, when given) replace the
+    card's values; the caller validates them with ``validate_card_checkout``.
+    Before/after values land in the reply, the history entry and the event.
     The eligibility check (``unlaunched_pending_refusal``) and the write run in
     one immediate transaction whose ``card_json`` compare-and-swap enforces
     it, so a launch that claims the card first makes this refuse instead of
@@ -7667,6 +7672,28 @@ def amend_pending_card(
         runner_changed = bool(new_runner) and new_runner != runner_before
         if runner_changed:
             card["runner"] = new_runner
+        # NF-2026-02553: checkout replaces the stated value (an absent key is
+        # the repo default, so absent -> "sparse" is a change); materialize
+        # replaces the list and [] drops the key, as card_checkout_fields would.
+        checkout_detail: dict[str, Any] = {}
+        checkout_changed = materialize_changed = False
+        if checkout is not None:
+            checkout_before = card.get("checkout")
+            checkout_changed = checkout != checkout_before
+            if checkout_changed:
+                card["checkout"] = checkout
+            checkout_detail.update(checkout_before=checkout_before, checkout_after=checkout)
+        if materialize is not None:
+            materialize_before = list(card.get("materialize") or [])
+            materialize_changed = list(materialize) != materialize_before
+            if materialize_changed:
+                if materialize:
+                    card["materialize"] = list(materialize)
+                else:
+                    card.pop("materialize", None)
+            checkout_detail.update(
+                materialize_before=materialize_before, materialize_after=list(materialize)
+            )
         fields = [
             name
             for name, applied in (
@@ -7674,6 +7701,8 @@ def amend_pending_card(
                 ("read_first", read_first_applied),
                 ("validation", validation_installed),
                 ("runner", runner_changed),
+                ("checkout", checkout_changed),
+                ("materialize", materialize_changed),
             )
             if applied
         ]
@@ -7689,6 +7718,7 @@ def amend_pending_card(
             else {}
         )
         detail.update(runner_detail)
+        detail.update(checkout_detail)
         if not fields:
             return True, "unchanged", detail
         now = datetime.now(timezone.utc).isoformat()
@@ -7696,7 +7726,7 @@ def amend_pending_card(
         history_list = list(history) if isinstance(history, list) else []
         history_list.append(
             {"event": CARD_AMENDED_PENDING_EVENT, "actor": actor, "at": now, "fields": fields,
-             **(runner_detail if runner_changed else {})}
+             **(runner_detail if runner_changed else {}), **checkout_detail}
         )
         card["history"] = history_list
         if runner_changed:
@@ -7707,7 +7737,8 @@ def amend_pending_card(
             conn, task_id, preimage=preimage, card=card, event=CARD_AMENDED_PENDING_EVENT,
             actor=actor, payload={"fields": fields, "allowed_writes_added": writes_applied,
                                   "read_first_added": read_first_applied,
-                                  **(runner_detail if runner_changed else {})}, now=now,
+                                  **(runner_detail if runner_changed else {}),
+                                  **checkout_detail}, now=now,
         ):
             return False, "card_changed", {}
         detail["card_content_sha256"] = card_content_identity(card)
