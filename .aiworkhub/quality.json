@@ -114,5 +114,16 @@
         "scripts/release_metadata.py"
       ]
     }
+  ],
+  "protected_paths": [
+    "src/aiworkhub/protected_paths_gate.py",
+    "src/aiworkhub/quality_evidence.py",
+    "src/aiworkhub/process_launcher_accept_review.py",
+    "src/aiworkhub/auto_accept_lane.py",
+    "src/aiworkhub/worker_workspace.py",
+    "src/aiworkhub/windows_appcontainer.py",
+    "src/aiworkhub/repo_policy.py",
+    "src/aiworkhub/tool_guard_hook.py",
+    "src/aiworkhub/provider_tool_guards.py"
   ]
 }

@@ -5300,12 +5300,37 @@ def accept_review(
                     "destructive_diff_requires_manager_confirmation:"
                     + ",".join(destructive_blockers)[:300]
                 )
+            # NF-2026-02474: a changed path on the protected list (built-in
+            # defaults plus the CANONICAL repository's own ``protected_paths``,
+            # never the candidate's copy) must be named literally in
+            # allowed_writes; a glob match alone is refused before anything is
+            # promoted, and every protected change floors the tier high.
+            from . import protected_paths_gate
+
+            try:
+                protected_patterns = protected_paths_gate.load_protected_patterns(
+                    self.repo
+                )
+            except quality_evidence.MalformedConfigError as exc:
+                raise WorkspaceError(
+                    "protected_paths_list_unreadable:" + str(exc)[:300]
+                ) from exc
+            glob_only_protected = protected_paths_gate.glob_only_protected(
+                card, changed, protected_patterns
+            )
+            if glob_only_protected:
+                raise WorkspaceError(
+                    "protected_path_requires_literal_allowed_writes:"
+                    + glob_only_protected[0][:300]
+                )
             effective_risk_signals = quality_evidence.derive_risk_signals(
                 card,
                 changed,
                 destructive_checks=destructive_checks,
             )
             effective_risk_signals.extend(risk_signals or [])
+            if protected_paths_gate.protected_changed_paths(changed, protected_patterns):
+                effective_risk_signals.append(quality_evidence.PROTECTED_PATH_SIGNAL)
             effective_risk_signals = sorted(dict.fromkeys(effective_risk_signals))
             # A candidate that empties or removes its own quality policy must
             # not thereby weaken its own acceptance. The weakening is an

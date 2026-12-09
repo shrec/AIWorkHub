@@ -92,14 +92,16 @@ def _create(**overrides):
 def test_risk_signal_triggers_are_transcribed_from_quality_evidence() -> None:
     """Every declarable risk signal exists upstream, and none is missing.
 
-    ``quality_policy_self_weakened`` is deliberately excluded: it is an
-    observation about a candidate diff and cannot be true when a card is
-    created, so it is not something a card may declare.
+    ``quality_policy_self_weakened`` and ``protected_path`` are deliberately
+    excluded: each is an observation about a candidate diff (derived from its
+    changed paths) and cannot be true when a card is created, so neither is
+    something a card may declare.
     """
     upstream = set(quality_evidence._RISK_SIGNAL_FLOORS)
     assert skill_registry.SKILL_RISK_SIGNAL_TRIGGERS <= upstream
     assert upstream - skill_registry.SKILL_RISK_SIGNAL_TRIGGERS == {
-        quality_evidence.QUALITY_POLICY_SELF_WEAKENED_SIGNAL
+        quality_evidence.QUALITY_POLICY_SELF_WEAKENED_SIGNAL,
+        quality_evidence.PROTECTED_PATH_SIGNAL,
     }
 
 

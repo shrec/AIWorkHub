@@ -27,6 +27,7 @@ from . import (
     msbuild_project_check,
     parallelism,
     platform_io,
+    protected_paths_gate,
     quality_review,
     quality_reviewer,
     runtime_temp,
@@ -203,6 +204,7 @@ RISK_HIGH = "high"
 RISK_CRITICAL = "critical"
 RISK_TIERS = (RISK_LOW, RISK_MEDIUM, RISK_HIGH, RISK_CRITICAL)
 _RISK_RANK = {tier: index for index, tier in enumerate(RISK_TIERS)}
+PROTECTED_PATH_SIGNAL = "protected_path"
 _RISK_SIGNAL_FLOORS = {
     "code_change": RISK_MEDIUM,
     "missing_validation": RISK_HIGH,
@@ -217,6 +219,10 @@ _RISK_SIGNAL_FLOORS = {
     # A candidate that weakens its own declared quality policy cannot thereby
     # lower its own acceptance bar: the observed weakening floors the tier high.
     "quality_policy_self_weakened": RISK_HIGH,
+    # NF-2026-02474: a change to the mechanical layer's own enforcement code,
+    # agent instructions or dependency manifests (protected_paths_gate) is
+    # reviewed by the high-risk lens pair, never by a cheaper tier.
+    PROTECTED_PATH_SIGNAL: RISK_HIGH,
 }
 
 QUALITY_POLICY_SELF_WEAKENED_SIGNAL = "quality_policy_self_weakened"
@@ -684,6 +690,13 @@ def derive_risk_signals(
         path.rsplit("/", 1)[-1] == "changelog.md" for path in production
     ):
         signals.add("release")
+    # NF-2026-02474: the built-in protected list only -- pure, no IO -- so the
+    # review_ready observation names the same high floor accept_review will.
+    # accept_review adds the canonical repository's own list on top.
+    if protected_paths_gate.protected_changed_paths(
+        paths, protected_paths_gate.DEFAULT_PROTECTED_PATTERNS
+    ):
+        signals.add(PROTECTED_PATH_SIGNAL)
 
     for check in destructive_checks:
         payload = check.to_dict() if isinstance(check, EvidenceCheck) else dict(check)

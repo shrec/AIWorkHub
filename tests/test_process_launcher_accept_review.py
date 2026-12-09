@@ -1597,3 +1597,109 @@ def test_accept_time_revalidation_uses_the_lane_recorded_on_the_latest_event(
     assert process_launcher._validation_route_kwargs(host_event)["backend"] == (
         launcher_validation.HOST_VALIDATION_LANE_BACKEND
     )
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02474: protected paths need a LITERAL allowed_writes entry.
+# ---------------------------------------------------------------------------
+
+_PROTECTED_REVIEWERS = [
+    {"task_id": "QR-C", "request_id": "rq-c", "lens": "correctness",
+     "findings": [], "packet": "sealed"},
+]
+
+
+def _protected_env(tmp_path, monkeypatch, *, canonical_config, allowed_writes):
+    manager, _packet = _supplemental_env(tmp_path, monkeypatch, _PROTECTED_REVIEWERS)
+    config = manager.repo / ".aiworkhub" / "quality.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(
+        canonical_config
+        if isinstance(canonical_config, str)
+        else json.dumps(canonical_config),
+        encoding="utf-8",
+    )
+    manager.cards["T-1"]["allowed_writes"] = list(allowed_writes)
+    promoted: list[list[str]] = []
+
+    def promote(workspace, changed, merged_hashes=None):
+        promoted.append(list(changed))
+        return list(changed)
+
+    manager._promote_accepted_candidate = promote
+    return manager, promoted
+
+
+def test_accept_refuses_a_protected_path_matched_only_by_a_glob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    manager, promoted = _protected_env(
+        tmp_path, monkeypatch,
+        canonical_config={"checks": [], "protected_paths": ["src/alpha.py"]},
+        allowed_writes=["src/*.py"],
+    )
+    # The candidate's own copy drops the entry; the canonical list still rules.
+    candidate_config = tmp_path / "candidate" / ".aiworkhub" / "quality.json"
+    candidate_config.parent.mkdir(parents=True, exist_ok=True)
+    candidate_config.write_text(
+        json.dumps({"checks": [], "protected_paths": []}), encoding="utf-8"
+    )
+
+    result = _accept(manager)
+
+    assert result["ok"] is False
+    assert (
+        "protected_path_requires_literal_allowed_writes:src/alpha.py"
+        in str(result.get("error"))
+    )
+    assert promoted == []
+    assert manager.reviewer_launches == []
+
+
+def test_accept_refuses_an_unreadable_protected_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    manager, promoted = _protected_env(
+        tmp_path, monkeypatch,
+        canonical_config={"checks": [], "protected_paths": "src/alpha.py"},
+        allowed_writes=["src/alpha.py", "src/beta.py"],
+    )
+
+    result = _accept(manager)
+
+    assert result["ok"] is False
+    assert "protected_paths_list_unreadable:" in str(result.get("error"))
+    assert promoted == []
+
+
+def test_accept_passes_the_gate_for_a_literal_entry_and_floors_high(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    manager, _promoted = _protected_env(
+        tmp_path, monkeypatch,
+        canonical_config={"checks": [], "protected_paths": ["src/alpha.py"]},
+        allowed_writes=["src/alpha.py", "src/*.py"],
+    )
+    profiles: list[dict] = []
+    real_resolve = quality_evidence.resolve_risk_profile
+
+    def recording_resolve(requested_tier, *, signals=()):
+        profile = real_resolve(requested_tier, signals=signals)
+        profiles.append(profile)
+        return profile
+
+    monkeypatch.setattr(quality_evidence, "resolve_risk_profile", recording_resolve)
+
+    result = _accept(manager)
+
+    assert "protected_path_requires_literal_allowed_writes" not in str(
+        result.get("error")
+    )
+    assert "protected_paths_list_unreadable" not in str(result.get("error"))
+    assert profiles, "accept_review never resolved the risk profile"
+    profile = profiles[0]
+    assert quality_evidence.PROTECTED_PATH_SIGNAL in profile["signals"]
+    assert profile["effective_tier"] == quality_evidence.RISK_HIGH
+    assert {
+        quality_evidence.LENS_CORRECTNESS, quality_evidence.LENS_SECURITY
+    } <= set(profile["required_reviewer_lenses"])
