@@ -103,6 +103,9 @@ SCRATCH_DIRECTORY = ".scratch"
 _IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git"})
 # NF-2026-02559: the commit the recorder's tree had checked out; absent from older v2 maps.
 RECORDED_COMMIT_KEY = "recorded_commit"
+# NF-2026-02560: a test row an accept-time merge re-recorded carries its own digest of each
+# path whose shared ``digests`` entry another row still depends on; the row is judged by it.
+ROW_DIGESTS_KEY = "digests"
 # How far back the drift classifier looks for a recorded digest when recorded_commit does
 # not hold it, and how many candidate blobs one cat-file reads at a time (bounded memory).
 DRIFT_HISTORY_DEPTH = 256
@@ -831,6 +834,20 @@ class _Recorded:
     reads: frozenset[str]
     children: frozenset[str]
     incomplete: bool
+    # NF-2026-02560: the row's own digests (``ROW_DIGESTS_KEY``), overriding the shared ones.
+    digests: Mapping[str, str] = field(default_factory=dict, compare=False)
+
+
+def row_digests(row: Mapping[str, Any]) -> dict[str, str]:
+    """The digests a merged row recorded itself (``ROW_DIGESTS_KEY``, NF-2026-02560).
+
+    A malformed entry is dropped, so its path is judged by the shared, older digest: stale,
+    never fresher (fail closed).
+    """
+    own = row.get(ROW_DIGESTS_KEY)
+    if not isinstance(own, Mapping):
+        return {}
+    return {path: digest for path, digest in own.items() if isinstance(path, str) and isinstance(digest, str)}
 
 
 @dataclass(frozen=True)
@@ -900,6 +917,7 @@ class _Selector:
                 reads=frozenset(row["reads"]),
                 children=frozenset(row["children"]),
                 incomplete=bool(row["incomplete"]),
+                digests=row_digests(row),
             )
         self.digests: dict[str, str] = dict(payload["digests"])
         # A v2 map without it (or with a malformed one) still drifts through the history walk.
@@ -939,6 +957,11 @@ class _Selector:
         except OSError:
             return content_digest(None)
 
+    @staticmethod
+    def _own_judged(test: _Recorded, drifted: str | None) -> bool:
+        """Whether ``test`` judges the drifted path by its own row digest (NF-2026-02560)."""
+        return drifted is not None and drifted in test.digests
+
     def run(self, changes: Sequence[ChangedFile], changed_paths: tuple[str, ...]) -> Selection:
         new_sources = self._new_python_sources()
         self.new_sources = new_sources
@@ -950,7 +973,9 @@ class _Selector:
         # tmp_path reads under .scratch/, pytest's in-repo basetemp, which no base has a blob
         # of, so each would be stale for ever and select its tests in every selection.
         recorded = {path: digest for path, digest in self.digests.items() if not is_ignored(path)}
-        wanted = sorted(set(recorded) | {c.path for c in changes if c.status != "added"})
+        # NF-2026-02560: the paths rows judge by their own digests are read at --base too.
+        own_paths = {path for test in self.tests.values() for path in test.digests if not is_ignored(path)}
+        wanted = sorted(set(recorded) | own_paths | {c.path for c in changes if c.status != "added"})
         base_blobs = read_blobs(self.root, self.base, wanted)
         for change in changes:
             self._apply_change(change, base_blobs, new_sources, graph)
@@ -961,20 +986,26 @@ class _Selector:
         # src/*.egg-info/entry_points.txt) has no blob at any base, so it would be stale in every
         # selection. It is judged by the working tree instead; a missing file or a different
         # digest stays stale. Tracked-ness is read once for the whole set, and only when needed.
-        blobless = [p for p in recorded if base_blobs.get(p) is None]
+        blobless = [p for p in sorted(set(recorded) | own_paths) if base_blobs.get(p) is None]
         tracked = set(_git_names(self.root, ["ls-files", "-z", "--cached"])) if blobless else set()
         on_disk = {p for p in blobless if p not in tracked}
-        stale = {
-            p
-            for p, digest in recorded.items()
-            if (self._disk_digest(p) if p in on_disk else content_digest(base_blobs.get(p))) != digest
-        }
+
+        def now(path: str) -> str:
+            """The digest ``path`` has where this selection judges it."""
+            return self._disk_digest(path) if path in on_disk else content_digest(base_blobs.get(path))
+
+        stale = {p for p, digest in recorded.items() if now(p) != digest}
         # NF-2026-02559: drift git can still diff is classified function-level, like a change.
         stale -= self._apply_drift(stale, base_blobs, on_disk, graph)
         for nodeid, test in self.tests.items():
             references = {test.file} | test.code_files | test.reads | test.children
             for path in sorted(references & stale):
-                self._pick(test.file if path == test.file else nodeid, f"stale:{path}")
+                if path not in test.digests:
+                    self._pick(test.file if path == test.file else nodeid, f"stale:{path}")
+            # NF-2026-02560: a path the row recorded itself is stale for that row alone.
+            for path in sorted(references & own_paths & set(test.digests)):
+                if now(path) != test.digests[path]:
+                    self._pick(test.file if path == test.file else nodeid, f"stale:{path}")
             if test.incomplete:
                 self._pick(nodeid, "incomplete_record")
         for path in sorted(stale):
@@ -985,9 +1016,13 @@ class _Selector:
                 self._pick_importers(graph, modules, f"stale:{path}")
         return Selection(False, (), self._collapsed(), changed_paths, tuple(sorted(self.notes)))
 
-    def _pick_importers(self, graph: ImportGraph, modules: Iterable[str], reason: str) -> None:
+    def _pick_importers(
+        self, graph: ImportGraph, modules: Iterable[str], reason: str, drifted: str | None = None
+    ) -> None:
         importers = graph.importers(modules)
         for nodeid, test in self.tests.items():
+            if self._own_judged(test, drifted):
+                continue
             if test.file in importers or not importers.isdisjoint(test.code_files):
                 self._pick(nodeid, reason)
         # A conftest runs before every test under its directory: if importing it can
@@ -1039,17 +1074,20 @@ class _Selector:
             added_paths=frozenset() if prefix else self.added_paths,
             exists=None if prefix else self.new_sources.__contains__,
         )
+        # NF-2026-02560: drift is relative to the shared digest; a row with its own digest
+        # of ``path`` is judged by that digest in :meth:`run`, not by this drift.
+        drifted = path if prefix else None
         for qualname in sorted(result.functions):
             target = f"{path}::{qualname}"
             for nodeid, test in self.tests.items():
-                if target in test.code:
+                if target in test.code and not self._own_judged(test, drifted):
                     self._pick(nodeid, f"{prefix}executes:{target}")
         module_level = result.module_level
         names = {name for _kind, name in result.additions}
         if not module_level and names and self._observes_namespace(graph, path, names):
             module_level = True
         if module_level or any(f"{path}::{q}" in self.import_code for q in result.functions):
-            self._pick_importers(graph, [path], f"{prefix}imports:{path}")
+            self._pick_importers(graph, [path], f"{prefix}imports:{path}", drifted)
         if not module_level:
             self.notes.update(f"{prefix}{kind}:{path}::{name}" for kind, name in result.additions)
 

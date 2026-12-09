@@ -70,6 +70,11 @@ from .worker_workspace import ValidationRunError, WorkspaceError
 # highest-scoring neighbour a smaller cap would also keep.
 MAX_NEIGHBOUR_TESTS = 12
 DEFAULT_NEIGHBOUR_LIMIT = MAX_NEIGHBOUR_TESTS
+# NF-2026-02560: the finalization neighbour run's first candidate attempt loads the
+# test-impact recorder; its rows refresh the canonical map incrementally at accept.
+IMPACT_RECORDER_ARG = "-paiworkhub.test_impact_recorder"
+IMPACT_RECORDED_KEY = "impact_recorded"
+IMPACT_SHARD_KEY = "impact_shard"
 # Repository-wide invariants no testmap links to one module; they run whenever
 # a src/ module changed and do not count against the neighbour cap.
 INVARIANT_TESTS = ("tests/test_module_size_ratchet.py", "tests/test_os_dependency_boundary.py")
@@ -1544,7 +1549,11 @@ def _neighbour_config_args(tree: str | os.PathLike[str] | None) -> str:
 
 
 def neighbour_command(
-    tests: Sequence[str], *, serial: bool = False, tree: str | os.PathLike[str] | None = None
+    tests: Sequence[str],
+    *,
+    serial: bool = False,
+    tree: str | os.PathLike[str] | None = None,
+    record_impact: bool = False,
 ) -> str:
     """One ``python -m pytest`` over ``tests`` with an explicit ``-n`` width.
 
@@ -1554,10 +1563,13 @@ def neighbour_command(
     The config pin (:func:`_neighbour_config_args`) ties rootdir and config to
     ``tree``, the tree the command runs in, never an enclosing checkout's
     (NF-2026-01001); candidate, rerun and base pass the same ``tree``.
+    ``record_impact`` loads the test-impact recorder (NF-2026-02560), as one
+    dash token so no argv parser takes the plugin name for a test path.
     """
     width = 0 if serial else neighbour_width(tests)
+    plugin = f" {IMPACT_RECORDER_ARG}" if record_impact else ""
     return (
-        f"python -m pytest -n {width} -rfE {_neighbour_config_args(tree)} "
+        f"python -m pytest -n {width} -rfE{plugin} {_neighbour_config_args(tree)} "
         + " ".join(tests)
         + " -q"
     )
@@ -2250,6 +2262,7 @@ def _run_selection(
     route_metadata: Mapping[str, Any],
     clock: Callable[[], float] = time.monotonic,
     base_workspace: Callable[[Any, Mapping[str, Any]], AbstractContextManager[Any]] | None = None,
+    record_impact: bool = False,
 ) -> dict[str, Any]:
     """Run the selection through ``run`` and return its evidence.
 
@@ -2265,16 +2278,29 @@ def _run_selection(
     :func:`base_commit_workspace`); when every one of them fails there too the
     failure is not the candidate's and is recorded as ``base_red`` instead of
     refusing. A base that cannot be built or judged refuses as before.
+    NF-2026-02560: ``record_impact`` loads the test-impact recorder in the first
+    candidate attempt only; a green one sets ``impact_recorded``. Any other result
+    may be the recorder's doing, so the plain command runs once more and decides
+    everything above exactly as without the recorder (``impact_recording_discarded``).
     """
     evidence = selection.evidence()
     if not selection.tests:
         return evidence
     # NF-2026-01001: candidate, rerun and base all pin the candidate tree's config.
     tree = _tree_root(workspace)
-    command = neighbour_command(selection.tests, tree=tree)
+    recorded = {"record_impact": True} if record_impact else {}
+    command = neighbour_command(selection.tests, tree=tree, **recorded)
     evidence["command"] = command
     started = clock()
     rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
+    if record_impact:
+        if rows and not error and not _red(rows):
+            evidence[IMPACT_RECORDED_KEY] = True
+        elif not (rows and rerunnable and _env_skipped_only(rows)):
+            evidence["impact_recording_discarded"] = "recorded_run_not_green"
+            command = neighbour_command(selection.tests, tree=tree)
+            evidence["command"] = command
+            rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
     evidence["duration_seconds"] = round(max(0.0, clock() - started), 3)
     if rows and not error and not _red(rows):
         evidence["validation"] = rows
@@ -2503,6 +2529,7 @@ def run_finalization_neighbours(
     route_metadata: Mapping[str, Any],
     clock: Callable[[], float] = time.monotonic,
     candidate_root: Path | str | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Select and run the neighbours once in the finalization snapshot.
 
@@ -2511,6 +2538,10 @@ def run_finalization_neighbours(
     ``error``, the failed node ids under ``failed``, the last candidate attempt's
     rows under ``validation`` and its ``failure_kind``; the caller routes it with
     :func:`finalization_neighbour_refusal` (NF-2026-02436).
+    NF-2026-02560: with ``request_id`` the first candidate attempt loads the
+    test-impact recorder, and a green recorded run's rows become that request's
+    shard under the canonical map directory (:func:`record_impact_shard`), merged
+    at accept. Recording never changes the verdict; its outcome is ``impact_shard``.
     """
     selection = select_neighbour_tests(
         repo_root, candidate_changed_paths, declared_commands, candidate_root=candidate_root
@@ -2553,6 +2584,8 @@ def run_finalization_neighbours(
         evidence = run_neighbour_tests(
             selection, card, run=candidate_run, workspace=workspace,
             route_metadata=route_metadata, clock=clock,
+            # Passed only when recording, so a stand-in runner keeps its old signature.
+            **({"record_impact": True} if request_id and _tree_root(workspace) else {}),
         )
     except Exception as exc:  # recorded, never raised here: the caller routes it
         failed = selection.evidence()
@@ -2589,9 +2622,77 @@ def run_finalization_neighbours(
             failed["exit_code"] = exit_code
         if rows:
             failed["validation"] = rows
+        if request_id is not None:  # a blocked candidate leaves no shard
+            discard_impact_shard(repo_root, request_id)
         return failed
     evidence["passed"] = True
+    if request_id is not None:
+        if evidence.pop(IMPACT_RECORDED_KEY, False):
+            evidence[IMPACT_SHARD_KEY] = record_impact_shard(
+                _tree_root(workspace), repo_root, request_id=request_id,
+                task_id=str(card.get("task_id") or ""),
+            )
+        else:
+            discard_impact_shard(repo_root, request_id)
+            reason = evidence.get("impact_recording_discarded") or "recorded_run_env_skipped"
+            evidence[IMPACT_SHARD_KEY] = _impact_result(None, f"not_recorded:{reason}")
     return evidence
+
+
+def _impact_result(path: Any, reason: str | None, tests: int = 0) -> dict[str, Any]:
+    return {"path": path, "reason": reason, "tests": tests}
+
+
+def _impact_failure(step: str, exc: BaseException) -> dict[str, Any]:
+    return _impact_result(None, f"{step}_failed:{type(exc).__name__}:{str(exc)[:200]}")
+
+
+def record_impact_shard(
+    tree: str | os.PathLike[str] | None, repo_root: Path | str, *, request_id: str, task_id: str = ""
+) -> dict[str, Any]:
+    """NF-2026-02560: the recorded neighbour run in ``tree`` as ``request_id``'s shard.
+
+    Written under ``repo_root``'s ``.aiworkhub/runtime/test_impact/shards/<request_id>/``,
+    keyed by the candidate tree digest (:func:`test_impact_recorder.write_request_shard`).
+    Never raises: any failure is the returned ``reason`` and no shard is left.
+    """
+    if tree is None:
+        return _impact_result(None, "no_candidate_tree")
+    try:
+        from . import test_impact_recorder as _recorder  # imports pytest: only when used
+
+        return _recorder.write_request_shard(
+            Path(tree), Path(repo_root), request_id=request_id, task_id=task_id
+        ).to_json()
+    except Exception as exc:  # noqa: BLE001 -- a failed recorder never fails finalization
+        discard_impact_shard(repo_root, request_id)
+        return _impact_failure("record", exc)
+
+
+def merge_accepted_impact_shard(repo_root: Path | str, request_id: str) -> dict[str, Any]:
+    """NF-2026-02560: merge the accepted request's shard into the canonical map.
+
+    Called once the accept landed; replaces only the rows the shard recorded, and only
+    when the accepted tree still holds every recorded digest. Never raises: a refusal
+    or failure leaves ``map.json`` byte-identical and is the returned ``reason``.
+    """
+    try:
+        from . import test_impact_recorder as _recorder
+
+        return _recorder.merge_request_shard(Path(repo_root), request_id).to_json()
+    except Exception as exc:  # noqa: BLE001 -- a failed merge never fails the accept
+        return _impact_failure("merge", exc)
+
+
+def discard_impact_shard(repo_root: Path | str, request_id: str) -> dict[str, Any]:
+    """NF-2026-02560: delete a rejected, blocked or superseded request's shard; never raises."""
+    try:
+        from . import test_impact_recorder as _recorder
+
+        removed = _recorder.discard_request_shard(Path(repo_root), request_id)
+    except Exception as exc:  # noqa: BLE001
+        return _impact_failure("discard", exc)
+    return _impact_result(None, None if removed else "no_request_shard")
 
 
 def red_neighbour_view(recorded: Any) -> dict[str, Any] | None:

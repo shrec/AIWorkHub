@@ -166,9 +166,10 @@ def test_green_finalization_records_neighbour_evidence_in_the_snapshot(
     evidence = record["neighbour_tests"]
     assert evidence["passed"] is True
     assert evidence["selected"] == list(_TESTS)
+    # NF-2026-02560: the finalization run records test impact (one dash token).
     assert evidence["command"] == (
-        "python -m pytest -n 2 -rfE --rootdir=. --config-file=pyproject.toml"
-        " tests/test_b.py tests/test_a.py -q"
+        "python -m pytest -n 2 -rfE -paiworkhub.test_impact_recorder"
+        " --rootdir=. --config-file=pyproject.toml tests/test_b.py tests/test_a.py -q"
     )
     assert isinstance(evidence["duration_seconds"], float)
     assert "neighbour_flaky_rerun" not in evidence

@@ -52,13 +52,16 @@ test in every selection (NF-2026-01148). A release cut's basetemp is
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
 import sysconfig
-from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import CodeType
@@ -67,7 +70,7 @@ from typing import Any, NamedTuple
 import pytest
 
 from . import test_impact_select as _select
-from .platform_io import is_windows
+from .platform_io import is_windows, lock_fd, lock_file_open_flags, unlock_fd
 
 SHARD_SCHEMA_ID = "aiworkhub.test_impact.shard.v3"
 TOOL_NAME = "aiworkhub.test_impact_recorder"
@@ -383,11 +386,20 @@ def narrowed_invocation(config: pytest.Config) -> list[str]:
     return gaps
 
 
+def _encode(payload: Any) -> bytes:
+    return (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode()
+
+
 def _write_json(path: Path, payload: Any) -> None:
+    """Stage beside ``path``, then replace it atomically: readers see the old or the new bytes."""
     path.parent.mkdir(parents=True, exist_ok=True)
     staged = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    staged.write_bytes((json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode())
-    os.replace(staged, path)
+    try:
+        staged.write_bytes(_encode(payload))
+        os.replace(staged, path)
+    except BaseException:
+        staged.unlink(missing_ok=True)  # the previous file is untouched
+        raise
 
 
 def shard_directory(root: Path) -> Path:
@@ -408,6 +420,76 @@ class MergeResult(NamedTuple):
     reason: str | None
 
 
+class _ShardRead(NamedTuple):
+    rows: dict[str, _Sink]
+    files: dict[str, str]
+    import_time: set[str]
+    import_reads: dict[str, set[str]]
+    gaps: set[str]
+
+
+def _read_shards(shards: Iterable[Path]) -> _ShardRead:
+    """The worker shards' rows (one per test id, absorbed across shards) and process-wide records."""
+    read = _ShardRead({}, {}, set(), {}, set())
+    for shard in shards:
+        payload = json.loads(shard.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or payload.get("schema_id") != SHARD_SCHEMA_ID:
+            raise RecorderError(f"shard_schema_mismatch:{shard.name}")
+        read.gaps.update(payload["gaps"])
+        for nodeid, row in payload["tests"].items():
+            read.files[nodeid] = row["file"]
+            sink = read.rows.setdefault(nodeid, _Sink())
+            sink.absorb(
+                _Sink(set(row["code"]), set(row["reads"]), set(row["children"]), int(row["incomplete"]))
+            )
+        read.import_time.update(payload["import_time"])
+        for data_path, modules in payload["import_reads"].items():
+            read.import_reads.setdefault(data_path, set()).update(modules)
+    return read
+
+
+def _references(row: Mapping[str, Any]) -> set[str]:
+    """The repository paths one decoded test row depends on: file, code files, reads, children."""
+    found = {str(row["file"])}
+    found.update(str(item).split("::", 1)[0] for item in row["code"])
+    found.update(str(path) for path in row["reads"])
+    found.update(str(path) for path in row["children"] if path != _select.WHOLE_REPOSITORY)
+    return found
+
+
+def _path_digests(root: Path, paths: Iterable[str]) -> dict[str, str]:
+    base = Path(root).resolve()
+    digests = {}
+    for path in sorted(paths):
+        target = (base / path).resolve()
+        # Shard paths are candidate-written; the recorder only stores repo-relative ones, so
+        # a rooted, '..' or symlinked path escaping the root is refused, never read.
+        if not target.is_relative_to(base):
+            raise RecorderError(f"shard_path_outside_root:{path[:200]}")
+        digests[path] = _select.content_digest(target.read_bytes() if target.is_file() else None)
+    return digests
+
+
+@contextmanager
+def map_lock(root: Path) -> Iterator[None]:
+    """Hold the map directory's exclusive advisory ``map.json.lock`` (NF-2026-02560).
+
+    Both map writers -- the full-suite merge below and :func:`merge_request_shard` -- hold
+    it around their write, so an incremental merge never interleaves with a full refresh.
+    """
+    directory = _select.map_directory(root)
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory / MAP_LOCK_NAME, lock_file_open_flags())
+    try:
+        lock_fd(fd, blocking=True)
+        try:
+            yield
+        finally:
+            unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
 def merge_shards(
     root: Path, gaps: Iterable[str] = (), reported: Iterable[str] | None = None
 ) -> MergeResult:
@@ -417,31 +499,16 @@ def merge_shards(
     worker's, and a ``reported`` test with no shard row (a crashed worker) is one too.
     A partial map would forget every test that did not run -- the selector would then
     see them as unmapped at best -- so the previous map is left untouched and the
-    reason returned.
+    reason returned. A complete session overwrites the whole map (the periodic full
+    refresh a release cut runs).
     """
     directory = shard_directory(root)
     shards = sorted(directory.glob("*.json")) if directory.is_dir() else []
     if not shards:
         return MergeResult(None, "no_shards")
-    rows: dict[str, _Sink] = {}
-    files: dict[str, str] = {}
-    import_time: set[str] = set()
-    import_reads: dict[str, set[str]] = {}
-    partial = set(gaps)
-    for shard in shards:
-        payload = json.loads(shard.read_text(encoding="utf-8"))
-        if not isinstance(payload, dict) or payload.get("schema_id") != SHARD_SCHEMA_ID:
-            raise RecorderError(f"shard_schema_mismatch:{shard.name}")
-        partial.update(payload["gaps"])
-        for nodeid, row in payload["tests"].items():
-            files[nodeid] = row["file"]
-            sink = rows.setdefault(nodeid, _Sink())
-            sink.absorb(
-                _Sink(set(row["code"]), set(row["reads"]), set(row["children"]), int(row["incomplete"]))
-            )
-        import_time.update(payload["import_time"])
-        for data_path, modules in payload["import_reads"].items():
-            import_reads.setdefault(data_path, set()).update(modules)
+    read = _read_shards(shards)
+    rows, files = read.rows, read.files
+    partial = set(gaps) | read.gaps
     unrecorded = set(reported or ()) - set(rows)
     if unrecorded:
         partial.add(f"unrecorded_tests:{len(unrecorded)}")
@@ -449,36 +516,291 @@ def merge_shards(
         return MergeResult(None, "partial_session:" + ",".join(sorted(partial)))
     objects = sorted({item for sink in rows.values() for item in sink.code})
     index = {item: position for position, item in enumerate(objects)}
-    referenced: set[str] = {item.split("::", 1)[0] for item in import_time} | set(import_reads)
+    referenced: set[str] = {item.split("::", 1)[0] for item in read.import_time} | set(read.import_reads)
     tests: dict[str, Any] = {}
     for nodeid in sorted(rows):
         row = rows[nodeid].row(files[nodeid])
+        referenced.update(_references(row))
         row["code"] = [index[item] for item in row["code"]]
         tests[nodeid] = row
-        referenced.add(files[nodeid])
-        referenced.update(item.split("::", 1)[0] for item in rows[nodeid].code)
-        referenced.update(rows[nodeid].reads)
-        referenced.update(rows[nodeid].children - {_select.WHOLE_REPOSITORY})
-    digests = {}
-    for path in sorted(referenced):
-        target = Path(root) / path
-        digests[path] = _select.content_digest(target.read_bytes() if target.is_file() else None)
+    digests = _path_digests(Path(root), referenced)
     map_path = _select.map_directory(root) / _select.MAP_FILE_NAME
     merged: dict[str, Any] = {
         "schema_id": _select.SCHEMA_ID,
         "objects": objects,
         "tests": tests,
         "digests": digests,
-        "import_time": sorted(import_time),
-        "import_reads": {path: sorted(import_reads[path]) for path in sorted(import_reads)},
+        "import_time": sorted(read.import_time),
+        "import_reads": {path: sorted(read.import_reads[path]) for path in sorted(read.import_reads)},
     }
     # NF-2026-02559: where the selector finds the recorded content to classify drift since
     # this recording; outside a git checkout it is omitted and the selector walks history.
     commit = _select.head_commit(Path(root))
     if commit is not None:
         merged[_select.RECORDED_COMMIT_KEY] = commit
-    _write_json(map_path, merged)
+    with map_lock(root):
+        _write_json(map_path, merged)
     return MergeResult(map_path, None)
+
+
+# -- NF-2026-02560: incremental refresh from finalization neighbour runs ------------------
+#
+# A finalization neighbour run loads this recorder on the candidate snapshot; its worker
+# shards are harvested into ``shards/<request_id>/<tree digest>.json`` of the canonical
+# checkout (:func:`write_request_shard`), and accept merges that one file into the map
+# (:func:`merge_request_shard`). Overhead measured before wiring, on one real neighbour
+# batch (tests/test_accept_neighbour_tests_nf01814.py, -n 0, best of two runs per arm on
+# the shared Windows host): 5.63 s plain vs 6.79 s recorded, +20.6% -- under the card's 25%
+# bar, so the neighbour stage records every test it runs, not only stale-row tests.
+
+REQUEST_SHARD_SCHEMA_ID = "aiworkhub.test_impact.request_shard.v1"
+MAP_LOCK_NAME = "map.json.lock"
+# Beside the shard in a request directory: the task it belongs to, so a later request of
+# the same task supersedes it.
+REQUEST_TASK_FILE = "task"
+# Request directories kept at once; on every write the oldest beyond it are evicted (a
+# rejected or abandoned request whose task never runs again is removed only this way).
+MAX_REQUEST_SHARDS = 64
+# A larger request shard is neither written nor merged.
+MAX_REQUEST_SHARD_BYTES = 64 * 1024 * 1024
+_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+class RefreshResult(NamedTuple):
+    """The file one refresh step wrote (with its test count), or the reason it wrote none."""
+
+    path: Path | None
+    reason: str | None
+    tests: int = 0
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "path": None if self.path is None else str(self.path),
+            "reason": self.reason,
+            "tests": self.tests,
+        }
+
+
+def request_shard_directory(root: Path, request_id: str) -> Path:
+    """``<map dir>/shards/<request_id>``; a request id that is no plain name is refused."""
+    if not isinstance(request_id, str) or not _REQUEST_ID.fullmatch(request_id):
+        raise RecorderError(f"request_id_invalid:{str(request_id)[:64]!r}")
+    return shard_directory(root) / request_id
+
+
+def tree_digest(digests: Mapping[str, str]) -> str:
+    """The tree as one shard recorded it: sha256 over its sorted ``path -> content digest``."""
+    text = "".join(f"{path}\0{digests[path]}\n" for path in sorted(digests))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def discard_request_shard(root: Path, request_id: str) -> bool:
+    """Delete one request's shard directory (reject, supersede, or after its merge)."""
+    directory = request_shard_directory(root, request_id)
+    if not directory.exists():
+        return False
+    shutil.rmtree(directory)
+    return True
+
+
+def _request_directories(root: Path) -> list[Path]:
+    parent = shard_directory(root)
+    return sorted(entry for entry in parent.iterdir() if entry.is_dir()) if parent.is_dir() else []
+
+
+def _supersede_task(root: Path, request_id: str, task_id: str) -> None:
+    """Delete the shards of the task's earlier requests: only its newest candidate can land."""
+    if not task_id:
+        return
+    for entry in _request_directories(root):
+        if entry.name == request_id:
+            continue
+        try:
+            owner = (entry / REQUEST_TASK_FILE).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if owner == task_id:
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def _evict_request_shards(root: Path, keep: str) -> None:
+    entries = _request_directories(root)
+    excess = len(entries) - MAX_REQUEST_SHARDS
+    if excess <= 0:
+        return
+
+    def age(entry: Path) -> float:
+        try:
+            return entry.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    oldest = sorted((e for e in entries if e.name != keep), key=lambda e: (age(e), e.name))
+    for entry in oldest[:excess]:
+        shutil.rmtree(entry, ignore_errors=True)
+
+
+def write_request_shard(
+    tree: Path, root: Path, *, request_id: str, task_id: str = ""
+) -> RefreshResult:
+    """Harvest a recorded neighbour run in ``tree`` into one request shard under ``root``.
+
+    ``tree`` is the candidate snapshot the run executed in, holding the run's worker shards;
+    ``root`` is the canonical checkout. Each recorded test's row is kept as recorded (code
+    by name), with the content digest in ``tree`` of every path the rows reference; the
+    file is named by :func:`tree_digest` of those digests. The run's session gaps are not
+    consulted: a row records what its own test ran whatever else ran, and only the rows a
+    shard holds are ever merged. The request's previous shard and its task's other
+    requests' shards are deleted first, then the directory count is bounded.
+    """
+    directory = request_shard_directory(root, request_id)
+    source = shard_directory(tree)
+    shards = sorted(source.glob("*.json")) if source.is_dir() else []
+    if not shards:
+        return RefreshResult(None, "no_worker_shards")
+    read = _read_shards(shards)
+    if not read.rows:
+        return RefreshResult(None, "no_recorded_tests")
+    tests = {nodeid: read.rows[nodeid].row(read.files[nodeid]) for nodeid in sorted(read.rows)}
+    digests = _path_digests(Path(tree), set().union(*(_references(row) for row in tests.values())))
+    key = tree_digest(digests)
+    data = _encode(
+        {
+            "schema_id": REQUEST_SHARD_SCHEMA_ID,
+            "request_id": request_id,
+            "task_id": task_id,
+            "tree_digest": key,
+            "tests": tests,
+            "digests": digests,
+        }
+    )
+    if len(data) > MAX_REQUEST_SHARD_BYTES:
+        return RefreshResult(None, f"request_shard_too_large:{len(data)}")
+    discard_request_shard(root, request_id)
+    _supersede_task(root, request_id, task_id)
+    directory.mkdir(parents=True)
+    (directory / REQUEST_TASK_FILE).write_text(task_id, encoding="utf-8")
+    target = directory / f"{key}.json"
+    staged = directory / f"{key}.json.{os.getpid()}.tmp"
+    staged.write_bytes(data)
+    os.replace(staged, target)
+    _evict_request_shards(root, keep=request_id)
+    return RefreshResult(target, None, len(tests))
+
+
+def _request_shard_body(
+    payload: Any, key: str
+) -> tuple[dict[str, Any], dict[str, str], str | None]:
+    """The shard's tests and digests, or the named reason it cannot be merged."""
+    if not isinstance(payload, dict) or payload.get("schema_id") != REQUEST_SHARD_SCHEMA_ID:
+        return {}, {}, "request_shard_schema_mismatch"
+    tests, digests = payload.get("tests"), payload.get("digests")
+    if not isinstance(tests, dict) or not tests or not isinstance(digests, dict):
+        return {}, {}, "request_shard_corrupt"
+    if payload.get("tree_digest") != key or tree_digest(digests) != key:
+        return {}, {}, "request_shard_digest_mismatch"
+    try:
+        needed = set().union(*(_references(row) for row in tests.values()))
+    except (KeyError, TypeError, AttributeError):
+        return {}, {}, "request_shard_corrupt"
+    if not needed <= set(digests):
+        return {}, {}, "request_shard_unverified_paths"
+    return tests, digests, None
+
+
+def merge_rows(
+    current: Mapping[str, Any], recorded: Mapping[str, Mapping[str, Any]], digests: Mapping[str, str]
+) -> dict[str, Any]:
+    """``current`` with the rows of ``recorded`` replaced (code by name) and nothing else.
+
+    Rows the shard did not record keep every field, and every shared ``digests`` entry
+    another row or an import-time record still depends on keeps its value: advancing it
+    would make that row look fresh for content it never ran. A recorded row's digest for
+    such a shared path goes on the row itself (``ROW_DIGESTS_KEY``); a path only recorded
+    rows reference is advanced in the shared table. ``objects`` is rebuilt from the rows.
+    """
+    objects = current["objects"]
+    rows: dict[str, dict[str, Any]] = {}
+    for nodeid, row in current["tests"].items():
+        if nodeid not in recorded:
+            rows[nodeid] = {**row, "code": [objects[index] for index in row["code"]]}
+    held: set[str] = {item.split("::", 1)[0] for item in current["import_time"]}
+    held.update(current["import_reads"])
+    for row in rows.values():
+        held.update(_references(row))
+    shared = dict(current["digests"])
+    shared.update({path: digest for path, digest in digests.items() if path not in held})
+    for nodeid, row in recorded.items():
+        entry: dict[str, Any] = {
+            "file": str(row["file"]),
+            "code": sorted(str(item) for item in row["code"]),
+            "reads": sorted(str(path) for path in row["reads"]),
+            "children": sorted(str(path) for path in row["children"]),
+            "incomplete": bool(row["incomplete"]),
+        }
+        own = {
+            path: digests[path]
+            for path in sorted(_references(entry))
+            if shared.get(path) != digests[path]
+        }
+        if own:
+            entry[_select.ROW_DIGESTS_KEY] = own
+        rows[nodeid] = entry
+    names = sorted({item for row in rows.values() for item in row["code"]})
+    index = {item: position for position, item in enumerate(names)}
+    tests = {
+        nodeid: {**rows[nodeid], "code": [index[item] for item in rows[nodeid]["code"]]}
+        for nodeid in sorted(rows)
+    }
+    ordered = {path: shared[path] for path in sorted(shared)}
+    return {**current, "objects": names, "tests": tests, "digests": ordered}
+
+
+def merge_request_shard(root: Path, request_id: str) -> RefreshResult:
+    """Merge an accepted request's shard into ``root``'s map, then delete the shard.
+
+    Fail closed: the shard is merged only when every path it recorded still has, in
+    ``root``'s working tree (the accepted tree), the digest it was recorded with -- the
+    tree digest then matches -- and the map loads; otherwise the map stays byte-identical
+    and the reason is returned. The read-modify-replace runs under :func:`map_lock`.
+    """
+    directory = request_shard_directory(root, request_id)
+    try:
+        return _merge_request_shard(Path(root), directory)
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _merge_request_shard(root: Path, directory: Path) -> RefreshResult:
+    shards = sorted(directory.glob("*.json")) if directory.is_dir() else []
+    if not shards:
+        return RefreshResult(None, "no_request_shard")
+    if len(shards) != 1:
+        return RefreshResult(None, f"request_shard_ambiguous:{len(shards)}")
+    shard = shards[0]
+    size = shard.stat().st_size
+    if size > MAX_REQUEST_SHARD_BYTES:
+        return RefreshResult(None, f"request_shard_too_large:{size}")
+    try:
+        payload = json.loads(shard.read_bytes())
+    except ValueError:
+        return RefreshResult(None, "request_shard_corrupt")
+    tests, digests, problem = _request_shard_body(payload, shard.stem)
+    if problem:
+        return RefreshResult(None, problem)
+    map_path = _select.map_directory(root) / _select.MAP_FILE_NAME
+    with map_lock(root):
+        accepted = _path_digests(root, digests)
+        moved = sorted(path for path in digests if accepted[path] != digests[path])
+        if moved:
+            return RefreshResult(
+                None, f"tree_digest_mismatch:{tree_digest(accepted)[:16]}:{len(moved)}:{moved[0]}"
+            )
+        current, problem = _select.load_map(map_path)
+        if current is None:
+            return RefreshResult(None, f"map_unavailable:{problem}")
+        _write_json(map_path, merge_rows(current, tests, digests))
+    return RefreshResult(map_path, None, len(tests))
 
 
 class ImpactRecorder:
