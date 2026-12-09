@@ -736,6 +736,7 @@ def build_review_packet(
     prior_findings: Mapping[str, Any] | None = None,
     manager_amendment: Mapping[str, Any] | None = None,
     development_rules: Mapping[str, Any] | None = None,
+    review_scope: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the only evidence packet an independent reviewer may receive.
 
@@ -899,6 +900,13 @@ def build_review_packet(
         candidate["delta"] = _candidate_delta_rows(
             candidate_delta, changed_paths={row["path"] for row in path_rows}
         )
+    if review_scope is not None:
+        # NF-2026-00893: per-path review_scope mode and reason.  ``None`` leaves
+        # the key absent, so the packet stays byte-identical to one built
+        # without it; build_lens_packet carries it to every lens unchanged.
+        candidate["review_scope"] = _review_scope_section(
+            review_scope, changed_paths={row["path"] for row in path_rows}
+        )
     contract_truncations: list[dict[str, Any]] = []
     body = {
         "schema_id": PACKET_SCHEMA_ID,
@@ -949,6 +957,105 @@ def build_review_packet(
     if contract_truncations:
         body["contract_truncation"] = contract_truncations
     return {**body, "packet_sha256": _canonical_digest(body)}
+
+
+def _review_scope_section(
+    review_scope: Mapping[str, Any], *, changed_paths: set[str]
+) -> dict[str, Any]:
+    """Validate the per-path review_scope records (NF-2026-00893), fail closed.
+
+    Exactly one record per changed path, a known mode and a named reason;
+    a projection additionally carries bounded ranges and impacted rows.
+    """
+
+    # Local import: quality_review_scope owns the vocabulary and imports
+    # this module lazily itself.
+    from .quality_review_scope import (
+        MAX_PROJECTION_IMPACT_ROWS,
+        MAX_PROJECTION_RANGES,
+        MAX_REVIEW_SCOPE_REASON_CHARS,
+        REVIEW_SCOPE_MODES,
+        REVIEW_SCOPE_PROJECTION,
+        REVIEW_SCOPE_SCHEMA_ID,
+    )
+
+    def positive_int(value: object) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ReviewerEvidenceError("invalid_review_scope")
+        return value
+
+    if not isinstance(review_scope, Mapping):
+        raise ReviewerEvidenceError("invalid_review_scope")
+    if review_scope.get("schema_id") != REVIEW_SCOPE_SCHEMA_ID:
+        raise ReviewerEvidenceError("invalid_review_scope")
+    paths = review_scope.get("paths")
+    if not isinstance(paths, Mapping) or set(paths) != changed_paths:
+        raise ReviewerEvidenceError("review_scope_path_mismatch")
+    rows: dict[str, Any] = {}
+    for path in sorted(paths):
+        row = paths[path]
+        if not isinstance(row, Mapping) or row.get("path") != path:
+            raise ReviewerEvidenceError("invalid_review_scope")
+        mode = row.get("review_scope")
+        reason = row.get("reason")
+        if mode not in REVIEW_SCOPE_MODES or not isinstance(reason, str) or not reason:
+            raise ReviewerEvidenceError("invalid_review_scope")
+        result: dict[str, Any] = {
+            "path": path,
+            "review_scope": mode,
+            "reason": reason[:MAX_REVIEW_SCOPE_REASON_CHARS],
+        }
+        if mode == REVIEW_SCOPE_PROJECTION:
+            ranges = row.get("ranges")
+            impacted = row.get("impacted")
+            if (
+                not isinstance(ranges, list)
+                or not ranges
+                or len(ranges) > MAX_PROJECTION_RANGES
+                or not isinstance(impacted, list)
+                or len(impacted) > MAX_PROJECTION_IMPACT_ROWS
+            ):
+                raise ReviewerEvidenceError("invalid_review_scope")
+            range_rows: list[dict[str, Any]] = []
+            for item in ranges:
+                if not isinstance(item, Mapping):
+                    raise ReviewerEvidenceError("invalid_review_scope")
+                start = positive_int(item.get("start_line"))
+                end = positive_int(item.get("end_line"))
+                symbols = item.get("symbols")
+                if start < 1 or end < start or not isinstance(symbols, list):
+                    raise ReviewerEvidenceError("invalid_review_scope")
+                range_rows.append(
+                    {
+                        "start_line": start,
+                        "end_line": end,
+                        "symbols": [str(name)[:512] for name in symbols[:MAX_PACKET_COMMANDS]],
+                    }
+                )
+            impacted_rows: list[dict[str, Any]] = []
+            for item in impacted:
+                if not isinstance(item, Mapping):
+                    raise ReviewerEvidenceError("invalid_review_scope")
+                impacted_rows.append(
+                    {
+                        "path": str(item.get("path") or "")[:1024],
+                        "line": positive_int(item.get("line")),
+                        "symbol": str(item.get("symbol") or "")[:512],
+                        "role": str(item.get("role") or "")[:32],
+                    }
+                )
+            result.update(
+                {
+                    "file_lines": positive_int(row.get("file_lines")),
+                    "projected_lines": positive_int(row.get("projected_lines")),
+                    "context_lines": positive_int(row.get("context_lines")),
+                    "ranges": range_rows,
+                    "impact_state": str(row.get("impact_state") or "")[:64],
+                    "impacted": impacted_rows,
+                }
+            )
+        rows[path] = result
+    return {"schema_id": REVIEW_SCOPE_SCHEMA_ID, "paths": rows}
 
 
 # NF-2026-01101: the one refusal code for a reviewer packet that names no

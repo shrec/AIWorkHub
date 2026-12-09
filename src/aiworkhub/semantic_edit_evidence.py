@@ -222,6 +222,151 @@ def semantic_edit_path_identifier(relative: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# The worker ledger retains at most this many apply receipts per attempt
+# (``worker_ai_tools_mcp.verify_audit_ledger``); a list AT the cap may have
+# dropped later applies, so it can never prove a path's receipt chain whole.
+_LEDGER_APPLY_RECEIPT_CAP = 128
+
+
+def _bounded_apply_receipts(verification: Any) -> list[dict[str, Any]]:
+    """The ledger's apply receipts, bounded and in ledger order."""
+    if not isinstance(verification, dict):
+        return []
+    receipts = verification.get("semantic_edit_apply_receipts")
+    if not isinstance(receipts, list):
+        return []
+    return [row for row in receipts[:_LEDGER_APPLY_RECEIPT_CAP] if isinstance(row, dict)]
+
+
+def _apply_receipts_by_path(
+    receipts: Iterable[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Group receipts by their opaque path identifier, keeping ledger order."""
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in receipts:
+        grouped.setdefault(str(row.get("path_sha256") or ""), []).append(row)
+    return grouped
+
+
+def _exception_declarations_by_digest(verification: Any) -> dict[str, dict[str, Any]]:
+    """The worker's authenticated semantic-edit exception declarations by path id."""
+    declarations: dict[str, dict[str, Any]] = {}
+    raw = verification.get("semantic_edit_exception_declarations") if isinstance(
+        verification, dict
+    ) else None
+    if isinstance(raw, list):
+        for row in raw[:_LEDGER_APPLY_RECEIPT_CAP]:
+            if not isinstance(row, dict):
+                continue
+            digest = str(row.get("path_sha256") or "")
+            if digest:
+                declarations[digest] = row
+    return declarations
+
+
+_RECEIPT_SIZE_FIELDS = ("file_bytes", "old_region_bytes", "replacement_bytes")
+
+
+def _receipt_sizes(row: dict[str, Any]) -> tuple[int, ...] | None:
+    """Its byte counts in ``_RECEIPT_SIZE_FIELDS`` order; None if any is not one."""
+    sizes = tuple(row.get(field) for field in _RECEIPT_SIZE_FIELDS)
+    if any(isinstance(size, bool) or not isinstance(size, int) or size < 0 for size in sizes):
+        return None
+    return sizes
+
+
+def _regular_file_size(path: Path) -> int | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.stat().st_size
+    except OSError:
+        return None
+
+
+def semantic_edit_review_joins(
+    changed_path_hashes: dict[str, str | None] | Any,
+    *,
+    candidate_root: Path | str,
+    baseline_root: Path | str,
+    worker_mcp_gate: dict[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Per changed path: do its authenticated apply receipts join the candidate bytes?
+
+    NF-2026-00893.  This is the same receipt-to-path join the per-attempt
+    coverage record measures (``semantic_edit_path_identifier`` over the
+    ledger's bounded receipts); here it decides, per path, whether a reviewer
+    may be shown a bounded projection instead of the whole-file evidence.  It
+    never admits or refuses a candidate: an unjoined path only keeps today's
+    whole-file review scope.
+
+    The ledger deliberately carries no path text, no line ranges and no
+    content hashes, only byte counts.  So the join is a BYTE CHAIN: the first
+    receipt's preimage size must equal the canonical baseline file's size,
+    every later receipt's preimage must equal the previous postimage
+    (``file_bytes - old_region_bytes + replacement_bytes``), and the last
+    postimage must equal the candidate file's size.  Any raw write before,
+    between or after the applies breaks the chain.  Every path that does not
+    join carries a named ``reason``; absence of evidence never joins.
+    """
+
+    paths = sorted(str(path) for path in (changed_path_hashes or {}))
+    verification = (
+        worker_mcp_gate.get("verification") if isinstance(worker_mcp_gate, dict) else None
+    )
+    if not isinstance(verification, dict) or verification.get("ok") is not True:
+        return {path: {"joined": False, "reason": "ledger_unverified"} for path in paths}
+    receipts = _bounded_apply_receipts(verification)
+    # Non-dict rows still consume ledger capacity: count the raw list.
+    raw_receipts = verification.get("semantic_edit_apply_receipts")
+    truncated = (
+        isinstance(raw_receipts, list) and len(raw_receipts) >= _LEDGER_APPLY_RECEIPT_CAP
+    )
+    by_path = _apply_receipts_by_path(receipts)
+    declarations = _exception_declarations_by_digest(verification)
+    candidate_base = Path(str(candidate_root))
+    baseline_base = Path(str(baseline_root))
+
+    def join(path: str) -> tuple[bool, str]:
+        if changed_path_hashes[path] is None:
+            return False, "deleted_file"
+        identifier = semantic_edit_path_identifier(path)
+        rows = by_path.get(identifier) or []
+        if not rows:
+            return False, "receipt_missing"
+        if truncated:
+            return False, "receipts_truncated_at_ledger_cap"
+        declaration = declarations.get(identifier)
+        if declaration is not None:
+            code = str(declaration.get("exception") or "unknown")[:64]
+            return False, f"declared_exception:{code}"
+        expected = _regular_file_size(baseline_base / path)
+        if expected is None:
+            return False, "new_file"
+        for row in rows:
+            sizes = _receipt_sizes(row)
+            if sizes is None:
+                return False, "receipt_malformed"
+            preimage, old_region, replacement = sizes
+            if preimage != expected:
+                return False, "receipt_chain_bytes_mismatch"
+            expected = preimage - old_region + replacement
+            if expected < 0:
+                return False, "receipt_malformed"
+        candidate_size = _regular_file_size(candidate_base / path)
+        if candidate_size is None:
+            return False, "candidate_unreadable"
+        if candidate_size != expected:
+            return False, "receipt_candidate_bytes_mismatch"
+        return True, "receipts_joined"
+
+    result: dict[str, dict[str, Any]] = {}
+    for path in paths:
+        joined, reason = join(path)
+        result[path] = {"joined": joined, "reason": reason}
+    return result
+
+
 def _semantic_edit_coverage(
     changed_paths: Iterable[str],
     *,
@@ -238,7 +383,9 @@ def _semantic_edit_coverage(
     has a durable numeric answer instead of an assertion.  This repository's
     own rule is never to bound what it cannot yet measure, so the measurement
     comes first and any threshold is a separate, later decision made against
-    the distribution this record produces.
+    the distribution this record produces.  The receipt join it measures is
+    shared with ``semantic_edit_review_joins`` (NF-2026-00893), which uses it
+    only to bound what reviewers are shown -- never to admit or refuse.
 
     Byte labels stay byte labels.  ``coverage_ratio`` is a ratio of BYTES of
     changed files, never of provider tokens and never of money;
@@ -305,14 +452,9 @@ def _semantic_edit_coverage(
         record["unmeasured_reason"] = "ledger_unverified"
         return record
 
-    receipts = verification.get("semantic_edit_apply_receipts")
-    receipts = [row for row in receipts[:128] if isinstance(row, dict)] if isinstance(
-        receipts, list
-    ) else []
+    receipts = _bounded_apply_receipts(verification)
     record["apply_receipts_total"] = len(receipts)
-    applied_digests = {
-        str(row.get("path_sha256") or "") for row in receipts
-    } - {""}
+    applied_digests = set(_apply_receipts_by_path(receipts)) - {""}
     if receipts and not applied_digests:
         # Every retained receipt predates the path identifier: the applies are
         # real but cannot be joined to a path, so coverage is unknown rather
@@ -412,15 +554,7 @@ def _semantic_edit_coverage(
         except OSError:
             return 0, False
 
-    declarations_by_digest: dict[str, dict[str, Any]] = {}
-    raw_declarations = verification.get("semantic_edit_exception_declarations")
-    if isinstance(raw_declarations, list):
-        for row in raw_declarations[:128]:
-            if not isinstance(row, dict):
-                continue
-            digest = str(row.get("path_sha256") or "")
-            if digest:
-                declarations_by_digest[digest] = row
+    declarations_by_digest = _exception_declarations_by_digest(verification)
 
     raw_only: list[str] = []
     new_files: list[str] = []

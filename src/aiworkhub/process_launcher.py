@@ -275,6 +275,7 @@ from .semantic_edit_evidence import (
     _semantic_edit_coverage as _semantic_edit_coverage,
     _semantic_edit_evidence_from_output as _semantic_edit_evidence_from_output,
     semantic_edit_path_identifier as semantic_edit_path_identifier,
+    semantic_edit_review_joins as semantic_edit_review_joins,
 )
 from . import vscode_lm_worker
 from . import worker_ai_tools_mcp
@@ -6319,6 +6320,24 @@ class ProcessManager:
             source_evidence = self._quality_review_source_evidence(
                 workspace, current_hashes
             )
+            # NF-2026-00893: the receipt join the coverage measurement uses now
+            # bounds what reviewers are shown.  A path whose authenticated
+            # applies join the candidate bytes is projected to its enclosing
+            # symbols; every other path keeps today's evidence (full_file) and
+            # names why.  Promotion and gate verdicts never read this.
+            edit_joins = semantic_edit_review_joins(
+                current_hashes,
+                candidate_root=workspace.path,
+                baseline_root=Path(self.repo),
+                worker_mcp_gate=evidence.get("worker_mcp_gate"),
+            )
+            review_evidence, review_scope = quality_review_scope.project_review_scope(
+                authority_repo=Path(self.repo),
+                candidate_repo=workspace.path,
+                changed_path_hashes=current_hashes,
+                source_evidence=source_evidence,
+                edit_joins=edit_joins,
+            )
             initial_gate = evidence.get("quality_gate") or {}
             mark("scope_audits_started")
             scoped_audits = quality_review_scope.build_scoped_audits(
@@ -6333,13 +6352,14 @@ class ProcessManager:
                     or target_request_id
                 ),
                 changed_path_hashes=current_hashes,
-                source_evidence=source_evidence,
+                source_evidence=review_evidence,
                 acceptance=card.get("acceptance") or [],
                 forbidden_changes=card.get("forbidden") or [],
                 required_outputs=card.get("required_outputs") or [],
                 validation=card.get("validation") or [],
                 terminal_validation=evidence.get("validation") or [],
                 lenses=quality_evidence.JUDGMENT_LENSES,
+                review_scope=review_scope,
             )
             mark("scope_audits_complete")
             caller_context = self._quality_review_caller_context(
@@ -6382,8 +6402,9 @@ class ProcessManager:
                 validation=card.get("validation") or [],
                 terminal_validation=evidence.get("validation") or [],
                 mechanical_checks=initial_gate.get("checks") or [],
-                source_evidence=source_evidence,
+                source_evidence=review_evidence,
                 scoped_audits=scoped_audits,
+                review_scope=review_scope,
                 caller_context=caller_context,
                 candidate_delta=candidate_delta,
                 prior_findings=prior_findings,

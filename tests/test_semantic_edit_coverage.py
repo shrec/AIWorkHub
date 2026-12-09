@@ -767,6 +767,21 @@ def test_the_launcher_only_builds_and_records_the_coverage_measurement() -> None
         for line in (launcher + "\n" + evidence).splitlines():
             if "semantic_edit_coverage" in line:
                 assert refusal not in line
+    # NF-2026-00893: the receipt join the measurement counts now DRIVES the
+    # review scope.  One shared definition of the bounded receipt list and
+    # its per-path grouping serves both the coverage record and the review
+    # join, and the launcher calls the join exactly once, to feed the
+    # projection that bounds what reviewers are shown -- never a gate.
+    assert evidence.count("def _bounded_apply_receipts(") == 1
+    assert evidence.count("def _apply_receipts_by_path(") == 1
+    assert evidence.count("def semantic_edit_review_joins(") == 1
+    assert evidence.count("_bounded_apply_receipts(verification)") == 2
+    assert launcher.count("semantic_edit_review_joins(") == 1
+    assert launcher.count("quality_review_scope.project_review_scope(") == 1
+    assert launcher.count("edit_joins=edit_joins") == 1
+    acceptance = (package / "process_launcher_acceptance.py")
+    if acceptance.is_file():
+        assert "semantic_edit_review_joins" not in acceptance.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
