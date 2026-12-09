@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import errno
 import functools
+import math
 import multiprocessing.connection
 import os
 import shlex
@@ -71,6 +72,52 @@ def pytest_xdist_auto_num_workers(config: pytest.Config) -> int | None:
     if cores < 4:
         return cores
     return cores - max(1, cores // 8)
+
+
+# NF-2026-02548: a raw constant wall-clock bound measures host load as much as
+# the property it names -- measured, such bounds failed under 12-16 xdist
+# workers or concurrent accepts and passed alone. A test whose property IS real
+# time (a deadline) multiplies its idle-serial bound by ``wall_clock_scale()``
+# and carries ``@pytest.mark.wall_clock_bound``;
+# tests/test_wall_clock_bounds_nf02548.py inventories the raw bounds left.
+WALL_CLOCK_BOUND_MARKER = "wall_clock_bound"
+WALL_CLOCK_SCALE_ENV = "AIWORKHUB_TEST_TIME_SCALE"
+XDIST_WORKER_COUNT_ENV = "PYTEST_XDIST_WORKER_COUNT"
+
+
+def wall_clock_scale() -> float:
+    """Factor (>= 1.0) by which a test scales a real-time deadline for host load.
+
+    ``AIWORKHUB_TEST_TIME_SCALE`` overrides it: a finite number above 0, and a
+    value below 1.0 counts as 1.0. Anything else raises ``ValueError`` naming
+    the variable instead of guessing a bound; empty counts as unset. Without
+    the override the factor is ``1 + workers / cores`` for an xdist run of
+    ``workers`` processes on ``observed_cores()`` -- every busy worker competes
+    with this test for the same cores -- so a serial run (no xdist) is exactly
+    1.0 and an idle serial run keeps its unscaled bound.
+    """
+
+    override = os.environ.get(WALL_CLOCK_SCALE_ENV, "").strip()
+    if override:
+        try:
+            scale = float(override)
+        except ValueError:
+            scale = math.nan
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError(
+                f"{WALL_CLOCK_SCALE_ENV}={override!r}: expected a finite number "
+                "above 0 (a value below 1.0 counts as 1.0)"
+            )
+        return max(1.0, scale)
+    workers_text = os.environ.get(XDIST_WORKER_COUNT_ENV, "").strip()
+    if not workers_text:
+        return 1.0
+    workers = int(workers_text) if workers_text.isdecimal() else -1
+    if workers < 0:
+        raise ValueError(
+            f"{XDIST_WORKER_COUNT_ENV}={workers_text!r}: expected a worker count >= 0"
+        )
+    return 1.0 + workers / observed_cores()
 
 
 @pytest.fixture(autouse=True)
@@ -526,6 +573,12 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "real_hub_mail_listener: exercise the real hub_mail_net.ensure_listener "
         "(binds 127.0.0.1 and must stop its listener) instead of the no-spawn stub",
+    )
+    config.addinivalue_line(
+        "markers",
+        f"{WALL_CLOCK_BOUND_MARKER}: asserts a real-time deadline scaled by "
+        "wall_clock_scale(); tests/test_wall_clock_bounds_nf02548.py inventories "
+        "the raw elapsed-time bounds left (NF-2026-02548)",
     )
 
 

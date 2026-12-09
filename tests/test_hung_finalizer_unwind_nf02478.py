@@ -30,6 +30,7 @@ from aiworkhub import (  # noqa: E402
     worker_workspace,
 )
 from aiworkhub.worker_workspace import MAX_VALIDATION_SECONDS  # noqa: E402
+from conftest import wall_clock_scale  # noqa: E402
 
 SUPERVISOR = (4201, 21)
 CHILD = (4202, 22)
@@ -37,7 +38,13 @@ CHILD = (4202, 22)
 FINALIZER = (os.getpid(), 23)
 RID, TID, RUNNER = "5d0c2e7a9b1f4c66a8e3d2b1c0f9e8d7", "hung-finalizer-unwind", "claude_a"
 HUNG_COMMAND = [sys.executable, "-c", "import time; time.sleep(600)"]
-UNWIND_SECONDS = 20.0
+# NF-2026-02548: real time IS the property here -- a fenced finalizer unwinds
+# within a deadline -- so the idle-serial 20 s bound is scaled for host load
+# instead of charging that load to the test: wall_clock_scale() is exactly 1.0
+# serially and grows with xdist workers per core (or AIWORKHUB_TEST_TIME_SCALE).
+# Every use below is such a deadline, _wait_for's default timeout included;
+# the tests that rely on it carry @pytest.mark.wall_clock_bound.
+UNWIND_SECONDS = 20.0 * wall_clock_scale()
 EPOCH = 7  # the finalizer claim epoch of the attempt under test
 
 
@@ -197,6 +204,7 @@ def terminal_calls(monkeypatch):
     return calls
 
 
+@pytest.mark.wall_clock_bound
 def test_hung_finalizer_is_cancelled_unwinds_and_a_fresh_retry_starts(
     tmp_path, monkeypatch, terminal_calls
 ):
@@ -311,6 +319,7 @@ def test_cancellable_validation_completes_normally_when_never_cancelled(tmp_path
     assert not frd.in_flight(RID)
 
 
+@pytest.mark.wall_clock_bound
 def test_cancellable_validation_keeps_the_wall_deadline(tmp_path):
     def body():
         try:
@@ -329,6 +338,7 @@ def test_cancellable_validation_keeps_the_wall_deadline(tmp_path):
     assert time.monotonic() - started < UNWIND_SECONDS
 
 
+@pytest.mark.wall_clock_bound
 def test_appcontainer_watchdog_fires_on_a_fenced_cancel():
     """The AppContainer backend's watchdog fires on cancel, so its job is terminated."""
     assert type(worker_workspace._validation_watchdog()) is validation_stall.StallWatchdog
@@ -435,6 +445,7 @@ def real_workspace(monkeypatch, tmp_path: Path):
     return workspace, pid_file
 
 
+@pytest.mark.wall_clock_bound
 def test_cancel_crosses_the_real_run_validations_path(real_workspace):
     """FinalizationCancelled reaches the caller of ``run_validations``; no handler eats it."""
     workspace, pid_file = real_workspace

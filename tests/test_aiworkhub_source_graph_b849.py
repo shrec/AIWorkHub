@@ -373,9 +373,40 @@ def test_python_module_rebind_invalidates_class_member_destination(
     assert call.evidence_label == sgast.INFERRED
 
 
-def test_python_many_predeclaration_member_accesses_stay_bounded(tmp_path):
+def _aiworkhub_lines_executed(call):
+    """Run ``call``; return the lines of ``aiworkhub`` code it executed, and its result.
+
+    NF-2026-02548: a work COUNT, not a time -- the same source executes the same
+    lines however loaded the host is, where a wall-clock budget measured the
+    host. Only this thread is traced, only ``aiworkhub`` frames get a line
+    tracer, and whatever tracer ran before (a coverage run's) is restored.
+    """
+
+    executed = 0
+
+    def count_lines(frame, event, arg):
+        nonlocal executed
+        if event == "line":
+            executed += 1
+        return count_lines
+
+    def trace_aiworkhub(frame, event, arg):
+        module = frame.f_globals.get("__name__") or ""
+        if module == "aiworkhub" or module.startswith("aiworkhub."):
+            return count_lines
+        return None
+
+    previous = sys.gettrace()
+    sys.settrace(trace_aiworkhub)
+    try:
+        result = call()
+    finally:
+        sys.settrace(previous)
+    return executed, result
+
+
+def test_python_many_predeclaration_member_accesses_stay_bounded(tmp_path, aiworkhub_metric):
     repo = _new_repo(tmp_path, "python_predeclaration_scaling")
-    clock = __import__("time").perf_counter
 
     def extract(count):
         target = repo / f"many_before_{count}.py"
@@ -386,21 +417,31 @@ def test_python_many_predeclaration_member_accesses_stay_bounded(tmp_path):
             "    def noinline(self):\n"
             "        return None\n",
         )
-        started = clock()
-        extraction = sgast.extract_file(repo, target, build_revision="nf590-predecl-scale")
-        return clock() - started, extraction
+        return _aiworkhub_lines_executed(
+            lambda: sgast.extract_file(repo, target, build_revision="nf590-predecl-scale")
+        )
 
-    small = min(extract(250)[0] for _ in range(2))
-    elapsed, extraction = extract(2000)
+    extract(1)  # one-time initialisation is charged to a third file, off the record
+    small, _ = extract(200)
+    large, extraction = extract(2000)
     calls = [
         edge for edge in extraction.edges
         if edge.kind == "calls" and edge.dst_name == "noinline"
     ]
     assert len(calls) == 2000
     assert all(edge.dst_qualname is None for edge in calls)
-    # 8x the accesses: linear costs ~8x the small file, quadratic ~64x. The
-    # ratio holds on a loaded host, where a wall-clock bound alone does not.
-    assert elapsed < max(2.0, 24 * small)
+    # NF-2026-02548: bounded WORK, counted rather than timed, so -n 0 and a host
+    # under 16 busy xdist workers count the same. 10x the accesses: linear
+    # resolution executes ~10x the lines, quadratic ~100x; 30x separates them.
+    aiworkhub_metric(
+        f"nf590 predeclaration work: 200 accesses -> {small} aiworkhub lines, "
+        f"2000 -> {large} ({large / max(small, 1):.1f}x, bound 30x)"
+    )
+    assert small > 0, "the line tracer saw no aiworkhub code; the count would pass vacuously"
+    assert large <= 30 * small, (
+        f"2000 pre-declaration accesses executed {large} aiworkhub lines, "
+        f"{large / small:.1f}x the {small} for 200 (linear ~10x, quadratic ~100x)"
+    )
 
 def test_db_path_requires_manifest_never_falls_back_to_cwd(tmp_path, monkeypatch):
     unmanaged = tmp_path / "no_manifest"
