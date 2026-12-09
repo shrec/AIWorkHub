@@ -18,7 +18,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Callable
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _GLOB_CHARS = frozenset("*?[")
@@ -703,12 +703,23 @@ def lifecycle_state(card: dict[str, Any]) -> str:
     return "pending"
 
 
-def build_snapshot(cards: list[dict[str, Any]]) -> dict[str, Any]:
+def build_snapshot(
+    cards: list[dict[str, Any]],
+    *,
+    dependency_refusal: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     """Build a read-time DAG snapshot from a list of full canonical cards.
 
     Each card is expected to carry (at least): ``task_id``, ``status``,
     ``worker_status``, ``allowed_writes`` and an optional ``depends_on``.
     Pure function: no IO, no mutation, deterministic given the same input.
+
+    ``dependency_refusal`` (NF-2026-02550) is the launch gate's own
+    accepted-dependency predicate, injected by the caller so this module
+    stays free of ``core``: ``None`` means accepted, a string names the
+    failing sub-check.  It is consulted only for a ``finished`` dependency
+    of an active card, so a finished-but-unaccepted predecessor blocks here
+    exactly as it blocks at launch.  Omitted, the lifecycle rule applies.
     """
     # Archived cards are audit history, not active Plan-DAG nodes.  Filter
     # them before constructing any derived structure so they cannot reappear
@@ -775,7 +786,13 @@ def build_snapshot(cards: list[dict[str, Any]]) -> dict[str, Any]:
         elif resolution_errors:
             blockers[tid] = resolution_errors
         else:
-            blockers[tid] = [d for d in deps if lifecycle.get(d) != "finished"]
+            refusal = dependency_refusal if lifecycle[tid] in ACTIVE_STATES else None
+            blockers[tid] = [
+                d
+                for d in deps
+                if lifecycle.get(d) != "finished"
+                or (refusal is not None and refusal(d) is not None)
+            ]
 
     retained_paths: set[str] = set()
     for tid, c in by_id.items():

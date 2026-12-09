@@ -91,16 +91,19 @@ def _accept(monkeypatch: pytest.MonkeyPatch, card: dict[str, Any]) -> None:
 
 
 @pytest.mark.parametrize(
-    "a_state",
+    ("a_state", "sub_check"),
     [
-        {"status": "pending", "worker_status": "unclaimed"},
-        {"status": "processing", "worker_status": "claimed"},
+        ({"status": "pending", "worker_status": "unclaimed"}, "dependency_not_finished:pending"),
+        (
+            {"status": "processing", "worker_status": "claimed"},
+            "dependency_not_finished:processing",
+        ),
         # Finished lifecycle projection alone is NOT acceptance authority.
-        {"status": "finished", "worker_status": "done"},
+        ({"status": "finished", "worker_status": "done"}, "accepted_outcome_receipt_missing"),
     ],
 )
 def test_unaccepted_dependency_is_refused_before_anything_else(
-    tmp_path: Path, downstream: list[str], a_state: dict[str, str]
+    tmp_path: Path, downstream: list[str], a_state: dict[str, str], sub_check: str
 ) -> None:
     a = _card("A", **a_state)
     b = _card("B", depends_on=["A"])
@@ -110,7 +113,13 @@ def test_unaccepted_dependency_is_refused_before_anything_else(
     with pytest.raises(process_launcher.LaunchRejected) as excinfo:
         mgr._preflight_card("B", RUNNER, TOPIC, "adapter_x")
 
+    # The refusal token stays exact (NF-2026-02569); NF-2026-02550 names the
+    # failing sub-check beside it.
     assert str(excinfo.value) == "dependency_not_done:A"
+    assert excinfo.value.diagnostic == {
+        "dependency_id": "A",
+        "dependency_refusal_reason": sub_check,
+    }
     assert downstream == []  # nothing after the gate ran
     assert b["status"] == "pending" and b["worker_status"] == "unclaimed"
     assert not (tmp_path / "proc").exists()  # no process dir / event / workspace
@@ -129,24 +138,29 @@ def test_first_unaccepted_dependency_id_is_named(
         mgr._preflight_card("B", RUNNER, TOPIC, "adapter_x")
 
     assert str(excinfo.value) == "dependency_not_done:C"
+    assert excinfo.value.diagnostic["dependency_refusal_reason"] == (
+        "dependency_not_finished:pending"
+    )
     assert downstream == []
 
 
-def test_gate_reuses_core_predicate_for_the_failing_id(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_gate_reuses_core_predicate_for_the_failing_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     a = _card("A")
     b = _card("B", depends_on=["A"])
-    assert launch_dependency_gate.first_unaccepted(b, {"A": a}.get) == "A"
+    assert launch_dependency_gate.first_unaccepted(b, {"A": a}.get, repo=tmp_path) == "A"
     assert core._card_dependencies_have_accepted_outcomes(b, {"A": a}) is False
     _accept(monkeypatch, a)
-    assert launch_dependency_gate.first_unaccepted(b, {"A": a}.get) is None
+    assert launch_dependency_gate.first_unaccepted(b, {"A": a}.get, repo=tmp_path) is None
     assert core._card_dependencies_have_accepted_outcomes(b, {"A": a}) is True
     # Malformed / blank entries fail closed under a named placeholder.
-    assert launch_dependency_gate.first_unaccepted({"depends_on": "A"}, {}.get) == (
-        launch_dependency_gate.MALFORMED_DEPENDS_ON
-    )
-    assert launch_dependency_gate.first_unaccepted({"depends_on": [" "]}, {}.get) == (
-        launch_dependency_gate.BLANK_DEPENDENCY_ID
-    )
+    assert launch_dependency_gate.first_unaccepted(
+        {"depends_on": "A"}, {}.get, repo=tmp_path
+    ) == (launch_dependency_gate.MALFORMED_DEPENDS_ON)
+    assert launch_dependency_gate.first_unaccepted(
+        {"depends_on": [" "]}, {}.get, repo=tmp_path
+    ) == (launch_dependency_gate.BLANK_DEPENDENCY_ID)
 
 
 def test_accepted_dependency_passes_the_gate(
@@ -199,23 +213,27 @@ def test_launch_entry_blocks_with_named_reason_and_never_spawns(
     assert result["ok"] is False
     assert result["state"] == "blocked"
     assert result["blocked_reason"] == "dependency_not_done:A"
+    assert result["diagnostic"]["dependency_refusal_reason"] == (
+        "dependency_not_finished:processing"
+    )
     assert downstream == []
     assert b["status"] == "pending"
 
 
 def test_unreadable_dependency_is_refused_even_when_core_would_pass(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # core's predicate falls back to repo_root()'s store for an id missing from
-    # ``known``; that store need not be the launching repo, so the gate itself
-    # must refuse a dependency it could not read.
-    monkeypatch.setattr(
-        core, "_card_dependencies_have_accepted_outcomes", lambda *a, **k: True
-    )
+    # The gate never asks the predicate to fall back to some store for an id it
+    # could not read through the launching repo's lookup: it refuses it by name.
+    monkeypatch.setattr(task_engine, "dependency_acceptance_refusal", lambda *a, **k: "")
     b = _card("B", depends_on=["GHOST"])
 
-    assert launch_dependency_gate.first_unaccepted(b, lambda _id: {}) == "GHOST"
-    with pytest.raises(RuntimeError, match="dependency_not_done:GHOST"):
+    assert launch_dependency_gate.first_unaccepted(b, lambda _id: {}, repo=tmp_path) == "GHOST"
+    with pytest.raises(RuntimeError, match="^dependency_not_done:GHOST$") as excinfo:
         launch_dependency_gate.refuse_unaccepted_dependency(
-            b, _Store({"B": b}), RuntimeError
+            b, _Store({"B": b}), RuntimeError, repo=tmp_path
         )
+    assert getattr(excinfo.value, "diagnostic") == {
+        "dependency_id": "GHOST",
+        "dependency_refusal_reason": "dependency_unreadable",
+    }

@@ -5257,7 +5257,10 @@ class ProcessManager:
                 )
         else:
             raise LaunchRejected(f"task_not_launchable:{lifecycle}")
-        launch_dependency_gate.refuse_unaccepted_dependency(card, self._show_task, LaunchRejected)  # NF-2026-02449
+        # NF-2026-02449/02550: receipts are validated against THIS launching repo.
+        launch_dependency_gate.refuse_unaccepted_dependency(
+            card, self._show_task, LaunchRejected, repo=self.repo
+        )
         _validate_scope(self.repo, card)
         _validate_required_outputs_contract(card)
         path_conflicts = core.task_card_path_conflicts(card)

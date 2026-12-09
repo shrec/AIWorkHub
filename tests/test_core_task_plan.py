@@ -12,7 +12,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import core, task_engine, task_store  # noqa: E402
+from aiworkhub import core, launch_dependency_gate, task_engine, task_store  # noqa: E402
 
 
 def _init_repo(tmp_path: Path) -> Path:
@@ -144,11 +144,35 @@ def test_task_plan_snapshot_uses_one_bounded_card_read(monkeypatch):
     assert snapshot["ready"] == ["t1"]
 
 
-def test_task_plan_snapshot_unblocks_after_dependency_finishes(tmp_path):
+def _accept_ids(monkeypatch, *accepted: str) -> None:
+    """Treat ``accepted`` ids as receipt-accepted; everything else keeps the real predicate.
+
+    These tests pin the unblock transition, not receipt validation
+    (NF-2026-02550 covers that in test_launch_dependency_repo_root_nf02550).
+    The plan snapshot reaches the one predicate through launch_dependency_gate.
+    """
+    real = task_engine.dependency_acceptance_refusal
+
+    def refusal(repo, dependency_id, dependency):
+        if dependency_id in accepted:
+            return ""
+        return real(repo, dependency_id, dependency)
+
+    assert callable(launch_dependency_gate.dependency_refusal_for_plan)
+    monkeypatch.setattr(task_engine, "dependency_acceptance_refusal", refusal)
+
+
+def test_task_plan_snapshot_unblocks_after_dependency_finishes(tmp_path, monkeypatch):
     repo = core.repo_root()
     _insert_card(repo, "t1", status="finished", worker_status="done", allowed_writes=["a.py"])
     _insert_card(repo, "t2", status="pending", allowed_writes=["b.py"], depends_on=["t1"])
 
+    # NF-2026-02550: finished WITHOUT accepted_outcome_receipt is not accepted.
+    receiptless = core.task_plan_snapshot()
+    assert receiptless["blockers"]["t2"] == ["t1"]
+    assert "t2" not in receiptless["ready"]
+
+    _accept_ids(monkeypatch, "t1")
     snapshot = core.task_plan_snapshot()
 
     assert "t2" not in snapshot["blockers"]
@@ -163,6 +187,7 @@ def test_supersede_task_persists_replacement_and_unblocks_successor(monkeypatch)
     )
     _insert_card(repo, "successor", depends_on=["old"])
     monkeypatch.setattr(core, "_canonical_write_gate", lambda *args, **kwargs: None)
+    _accept_ids(monkeypatch, "replacement")
 
     result = core.supersede_task(
         "old", reason="replaced by accepted implementation", by="replacement"

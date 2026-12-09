@@ -2515,8 +2515,16 @@ def _summary_cards_for_plan() -> list[dict[str, Any]]:
 def task_plan_snapshot() -> dict[str, Any]:
     """Read-only Plan-DAG snapshot: dependencies, blockers, write-scope
     overlaps, and the deterministic set of task_ids ready to be claimed."""
+    # Local import: launch_dependency_gate imports core at module level.
+    from . import launch_dependency_gate
+
     cards = _summary_cards_for_plan()
-    snapshot = task_plan.build_snapshot(cards)
+    # NF-2026-02550: a finished dependency blocks here exactly when the launch
+    # gate would refuse it -- same predicate, same bound repository.
+    snapshot = task_plan.build_snapshot(
+        cards,
+        dependency_refusal=launch_dependency_gate.dependency_refusal_for_plan(repo_root()),
+    )
     return {
         "ok": True,
         "schema_id": "aiworkhub.task_plan_snapshot.v1",
@@ -11135,7 +11143,10 @@ def _normalize_allowed_write_path(path: str) -> str:
 
 
 def _card_dependencies_have_accepted_outcomes(
-    card: dict[str, Any], by_id: dict[str, dict[str, Any]]
+    card: dict[str, Any],
+    by_id: dict[str, dict[str, Any]],
+    *,
+    root: Path | None = None,
 ) -> bool:
     """Return whether every dependency has a canonical accepted-outcome receipt.
 
@@ -11144,11 +11155,15 @@ def _card_dependencies_have_accepted_outcomes(
     predecessor do not own write scope yet and therefore must not create
     global collision noise. The launch preflight reuses this one predicate
     per dependency (``launch_dependency_gate``).
+
+    ``root`` (NF-2026-02550) binds the repository whose store and receipts are
+    judged; a hosted launch passes its own repo so nothing reads another one.
+    Omitted, it is ``repo_root()`` exactly as before.
     """
     dependencies = card.get("depends_on") or []
     if not isinstance(dependencies, list):
         return False
-    root = repo_root()
+    bound_root = repo_root() if root is None else root
     from . import task_engine
 
     for raw_dependency in dependencies:
@@ -11158,12 +11173,12 @@ def _card_dependencies_have_accepted_outcomes(
         dependency = by_id.get(dependency_id)
         if dependency is None:
             try:
-                dependency = task_store.get_task(root, dependency_id)
+                dependency = task_store.get_task(bound_root, dependency_id)
             except task_store.TaskStoreError:
                 return False
         # NF-2026-02569: one readiness predicate, judged on the dependency's own
         # sealed evidence (a later accept may rewrite its promoted bytes).
-        if task_engine.dependency_acceptance_refusal(root, dependency_id, dependency):
+        if task_engine.dependency_acceptance_refusal(bound_root, dependency_id, dependency):
             return False
     return True
 
