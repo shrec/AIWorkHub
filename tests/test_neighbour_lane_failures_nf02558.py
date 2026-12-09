@@ -194,7 +194,7 @@ def test_refusal_without_a_rerun_still_names_why_base_red_never_ran(tmp_path: Pa
         )
     detail = neighbours._refusal_detail(str(caught.value))
     assert detail["base_red"] is False
-    assert detail["base_red_refused"] == neighbours.RERUN_NOT_ATTEMPTED
+    assert detail["base_red_refused"] == neighbours.RERUN_NOT_ATTEMPTED + "not_rerunnable"
 
 
 @pytest.mark.usefixtures("_selected")

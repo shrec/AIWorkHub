@@ -167,7 +167,9 @@ _NODE_REASON_CHARS = 200
 _NODE_REASON_MIN_CHARS = 40
 # NF-2026-02558: the base_red rule could not run because the red run named no
 # rerunnable failed nodes; recorded so a refusal never leaves base_red unexplained.
-RERUN_NOT_ATTEMPTED = "rerun_not_attempted:no_rerunnable_failed_nodes"
+# NF-2026-02583: this is the prefix only; ``_rerun_plan`` appends the one reason
+# naming which early exit fired.
+RERUN_NOT_ATTEMPTED = "rerun_not_attempted:"
 # A selected path becomes one argv token of ``python -m pytest``; anything
 # needing quoting is not a test path this lane runs.
 _TEST_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py")
@@ -2202,35 +2204,49 @@ def _red_totals(rows: Sequence[Mapping[str, Any]]) -> int | None:
     return count
 
 
-def _rerun_nodes(
+def _rerun_plan(
     selection: NeighbourSelection, rows: Sequence[Mapping[str, Any]], rerunnable: bool
-) -> list[str]:
-    """The failed node ids of a red run worth one serial rerun, or ``[]`` to refuse.
+) -> tuple[list[str], str]:
+    """The failed node ids of a red run worth one serial rerun, and why not.
 
     NF-2026-01037: up to ``MAX_RERUN_NODES`` nodes rerun, independent of the
     ``MAX_REPORTED_FAILURES`` reporting cap. Above that reporting cap the parsed
     node count must equal the run's failed+errors totals (a truncated digest or
     tail refuses). A collection ``ERROR tests/x.py`` row is the file's own node.
+    NF-2026-02583: a refusal returns ``([], reason)`` with exactly one reason per
+    early exit: ``not_rerunnable``, ``no_rows``, ``clipped_node``, ``no_failed_nodes``,
+    ``truncated_node``, ``over_max_nodes:<n>``, ``totals_mismatch`` or
+    ``node_outside_selection:<node>``; a rerun returns ``(nodes, "")``.
     """
-    if not rerunnable or not rows:
-        return []
+    if not rerunnable:
+        return [], "not_rerunnable"
+    if not rows:
+        return [], "no_rows"
     # NF-2026-01166: a clipped node id is an identifier pytest cannot find; refuse
     # the whole rerun rather than hand a mangled id to argv.
     if _digest_has_clipped_test(rows):
-        return []
+        return [], "clipped_node"
     nodes, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
+    if not nodes:
+        return [], "no_failed_nodes"
     if any(node.endswith("...") for node in nodes):
-        return []
+        return [], "truncated_node"
     if len(nodes) > MAX_RERUN_NODES:
-        return []
+        return [], f"over_max_nodes:{len(nodes)}"
     if len(nodes) > MAX_REPORTED_FAILURES and _red_totals(rows) != len(nodes):
-        return []
+        return [], "totals_mismatch"
     selected = set(selection.tests)
-    if not all(
-        _NODE_ID.fullmatch(node) and node.split("::", 1)[0] in selected for node in nodes
-    ):
-        return []
-    return nodes
+    for node in nodes:
+        if not (_NODE_ID.fullmatch(node) and node.split("::", 1)[0] in selected):
+            return [], f"node_outside_selection:{node}"
+    return nodes, ""
+
+
+def _rerun_nodes(
+    selection: NeighbourSelection, rows: Sequence[Mapping[str, Any]], rerunnable: bool
+) -> list[str]:
+    """The failed node ids of a red run worth one serial rerun, or ``[]`` to refuse."""
+    return _rerun_plan(selection, rows, rerunnable)[0]
 
 
 def run_neighbour_tests(
@@ -2315,11 +2331,16 @@ def _run_selection(
             dict(item) for row in rows for item in row.get("env_skipped_tests") or ()
         ]
         return _with_unexecuted(evidence, selection, rows, tree)
-    nodes = _rerun_nodes(selection, rows, rerunnable and _red(rows))
+    nodes, no_rerun_reason = _rerun_plan(selection, rows, rerunnable and _red(rows))
     if not nodes:
         # NF-2026-02558: the base_red rule never ran -- say so instead of nothing.
+        # NF-2026-02583: and say which early exit of the rerun planner fired.
         raise _refusal(
-            selection.tests, rows, error, base_red_refused=RERUN_NOT_ATTEMPTED, tree=tree
+            selection.tests,
+            rows,
+            error,
+            base_red_refused=RERUN_NOT_ATTEMPTED + no_rerun_reason,
+            tree=tree,
         )
     rerun_command = neighbour_command(nodes, serial=True, tree=tree)
     started = clock()
