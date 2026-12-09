@@ -19,6 +19,7 @@ def slots_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory = tmp_path / "host-slots"
     monkeypatch.setattr(host_heavy_slots, "default_slots_dir", lambda: directory)
     monkeypatch.setattr(host_heavy_slots, "slot_count", lambda cpu_capacity=None: SLOTS)
+    monkeypatch.setattr(host_heavy_slots, "SHORT_BATCH_EXTRA_SLOTS", 0)  # NF-2026-02585 lane off: SLOTS is the whole pool
     monkeypatch.delenv(HELD_ENV, raising=False)
     return directory
 

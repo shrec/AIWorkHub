@@ -110,6 +110,12 @@ def try_acquire(
 
 HELD_ENV = "AIWORKHUB_HOST_HEAVY_SLOT_HELD"
 POLL_SECONDS = 2.0
+# NF-2026-02585: a ``slotted`` batch (declared/accept validation rows, ~1 min) may
+# also take this many slots beyond ``slot_count()``; ``hold`` (neighbour stages,
+# 5-40 min) and detached recipe runs never do. Measured: 60 s rows waited
+# 937-3278 s behind neighbour stages. ponytail: one static short lane; size it
+# from measured batch durations if short batches ever queue on each other.
+SHORT_BATCH_EXTRA_SLOTS = 1
 
 
 def wait_acquire(
@@ -288,7 +294,7 @@ def slotted(
             if getattr(_THREAD, "held", False):
                 slot, note, waited = None, getattr(_THREAD, "note", None), 0.0
             else:
-                total = slot_count()
+                total = slot_count() + SHORT_BATCH_EXTRA_SLOTS
                 limit = kwargs.get("timeout_seconds")
                 limit = max_wait_seconds if limit is None else limit
                 slot, waited, reason = wait_acquire(max(0, limit), count=total)

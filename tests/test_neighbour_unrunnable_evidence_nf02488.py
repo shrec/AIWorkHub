@@ -111,6 +111,7 @@ def test_unrunnable_refusal_carries_stamped_rows(
 def _starved(monkeypatch: pytest.MonkeyPatch, reason: str, slot: Any = None) -> None:
     monkeypatch.delenv(host_heavy_slots.HELD_ENV, raising=False)
     monkeypatch.setattr(host_heavy_slots, "slot_count", lambda: 3)
+    monkeypatch.setattr(host_heavy_slots, "SHORT_BATCH_EXTRA_SLOTS", 0)
     monkeypatch.setattr(host_heavy_slots, "wait_acquire", lambda limit, count: (slot, 1.25, reason))
 
 
