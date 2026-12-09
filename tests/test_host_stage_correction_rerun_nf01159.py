@@ -318,3 +318,22 @@ def test_apply_correction_to_tree_refuses_what_it_cannot_apply(tmp_path):
     with pytest.raises(hvs.HostStageCorrectionError, match="patch_target_missing"):
         hvs.apply_correction_to_tree(tree, FIX)
     assert not (tmp_path / "escape.py").exists() and list(tree.iterdir()) == []
+
+
+def test_correction_anchors_on_the_sealed_candidate_and_merges_tree_drift(tmp_path):
+    # NF-2026-02578: the stage tree merged canonical lines ABOVE the hunk; the
+    # patch is in the sealed-candidate frame accept validated it in.
+    drift = b"# canonical drift\n# two\n"
+    candidate, tree = tmp_path / "candidate", tmp_path / "tree"
+    for root, head in ((candidate, b""), (tree, drift)):
+        (root / "tests").mkdir(parents=True)
+        (root / NEW_TEST).write_bytes(head + RED)
+    with pytest.raises(hvs.HostStageCorrectionError, match="patch_context_mismatch"):
+        hvs.apply_correction_to_tree(tree, FIX)
+    assert hvs.apply_correction_to_tree(tree, FIX, candidate) == [NEW_TEST]
+    assert (tree / NEW_TEST).read_bytes() == drift + GREEN
+    assert (candidate / NEW_TEST).read_bytes() == RED
+    (tree / NEW_TEST).write_bytes(b"def test_n():\n    assert 2\n")
+    with pytest.raises(hvs.HostStageCorrectionError, match="patch_merge_conflict"):
+        hvs.apply_correction_to_tree(tree, FIX, candidate)
+    assert (tree / NEW_TEST).read_bytes() == b"def test_n():\n    assert 2\n"

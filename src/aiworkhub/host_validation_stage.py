@@ -1752,31 +1752,40 @@ class HostStageCorrectionError(HostStageError):
     """A manager correction that does not apply to the stage's candidate tree."""
 
 
-def apply_correction_to_tree(tree_root: Path, patch: str) -> list[str]:
+def apply_correction_to_tree(
+    tree_root: Path, patch: str, candidate_root: Path | None = None
+) -> list[str]:
     """Apply one manager correction to the stage's OWN candidate tree, strictly.
 
     The applier is ``manager_correction_patch``'s (no fuzz, no partial
-    application); this only supplies the preimages from ``tree_root`` and
-    writes the result back byte-exactly. Every named path must stay inside the
-    tree with no link on the way; a modified/deleted path must exist and a
-    created one must not. Anything else raises :class:`HostStageCorrectionError`
-    by name BEFORE any byte is written. Returns the sorted changed paths.
+    application); this only supplies the preimages and writes the result back
+    byte-exactly. Every named path must stay inside the tree with no link on
+    the way; a modified/deleted path must exist and a created one must not.
+    Anything else raises :class:`HostStageCorrectionError` by name BEFORE any
+    byte is written. Returns the sorted changed paths.
+
+    With ``candidate_root`` the hunks anchor on the SEALED candidate -- the
+    frame accept validated the patch in -- and the corrected delta is 3-way
+    merged (``git merge-file``, base = sealed bytes) onto a tree path whose
+    bytes differ, i.e. canonical drift merged into the stage tree: a canonical
+    change above a hunk no longer refuses ``patch_context_mismatch``, and an
+    overlapping one refuses ``patch_merge_conflict:<path>``.
     """
-    from . import manager_correction_patch
+    from . import manager_correction_patch, promotion_merge
 
     root = Path(tree_root)
-    resolved_root = root.resolve()
+    frame = Path(candidate_root) if candidate_root is not None else root
 
-    def _target(relative: str) -> Path:
-        target = root / relative
-        if target.is_symlink() or resolved_root not in target.resolve().parents:
+    def _target(relative: str, base: Path = root) -> Path:
+        target = base / relative
+        if target.is_symlink() or base.resolve() not in target.resolve().parents:
             raise manager_correction_patch.ManagerCorrectionError(
                 f"patch_target_outside_tree:{relative}"[:200]
             )
         return target
 
     def _read(relative: str) -> str:
-        target = _target(relative)
+        target = _target(relative, frame)
         if not target.is_file():
             raise manager_correction_patch.ManagerCorrectionError(
                 f"patch_target_missing:{relative}"[:200]
@@ -1795,16 +1804,36 @@ def apply_correction_to_tree(tree_root: Path, patch: str) -> list[str]:
             )
         return ""
 
+    def _onto_tree(relative: str, corrected: bytes) -> bytes:
+        sealed = _target(relative, frame).read_bytes()
+        current = _target(relative).read_bytes()
+        if current == sealed:
+            return corrected
+        with tempfile.TemporaryDirectory(dir=root.parent) as home:
+            theirs = Path(home) / "corrected"
+            theirs.write_bytes(corrected)
+            code, merged = promotion_merge._merge_file(
+                Path(home), _target(relative), sealed, theirs
+            )
+        if code != 0:
+            reason = "patch_merge_failed" if code is None else "patch_merge_conflict"
+            raise manager_correction_patch.ManagerCorrectionError(f"{reason}:{relative}"[:200])
+        return merged
+
     try:
         changes = manager_correction_patch.corrected_candidate_changes(
             patch, _read, read_created=_read_created
         )
+        data = {relative: text.encode("utf-8") for relative, text in changes.texts.items()}
+        if frame != root:
+            for relative in sorted(set(data) - set(changes.created)):
+                data[relative] = _onto_tree(relative, data[relative])
     except (manager_correction_patch.ManagerCorrectionError, OSError) as exc:
         raise HostStageCorrectionError(str(exc)[:200] or type(exc).__name__) from exc
-    for relative, text in changes.texts.items():
+    for relative, payload in data.items():
         target = root / relative
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(text.encode("utf-8"))
+        target.write_bytes(payload)
     for relative in changes.deleted:
         (root / relative).unlink()
     return sorted([*changes.texts, *changes.deleted])
@@ -2082,7 +2111,7 @@ def _run_host_stage_claimed(
                     step = "manager_correction"
                     result["manager_correction"] = {
                         "patch_sha256": correction_digest,
-                        "paths": apply_correction_to_tree(tree.path, correction_patch),
+                        "paths": apply_correction_to_tree(tree.path, correction_patch, candidate_root),
                     }
                 step = "host_commands"
                 tree_runner = runner or _handle_runner(tree)
