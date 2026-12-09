@@ -9693,10 +9693,25 @@ def _verified_retained_predecessor_receipt(
         r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_oid
     ):
         return None, "reroute_retained_candidate_base_oid_invalid"
+    # NF-2026-01033: an add-only allowed_writes amendment (reject_review
+    # --allowed-writes-amendment) appends after the predecessor's scope, so the
+    # card scope is the predecessor scope plus appended entries. Accept exactly
+    # that: the predecessor list must be an ordered, string-identical prefix.
+    # Any removal, reorder, replacement or shorter list still refuses. The
+    # retained paths are re-checked against the PREDECESSOR scope below.
     card_allowed = card.get("allowed_writes")
-    if not isinstance(card_allowed, list) or tuple(
-        str(item) for item in card_allowed
-    ) != workspace.allowed_writes:
+    if not isinstance(card_allowed, list):
+        return None, "reroute_retained_candidate_scope_mismatch"
+    card_scope = tuple(str(item) for item in card_allowed)
+    predecessor_scope = tuple(workspace.allowed_writes)
+    if (
+        not predecessor_scope and card_scope
+    ) or card_scope[: len(predecessor_scope)] != predecessor_scope:
+        return None, "reroute_retained_candidate_scope_mismatch"
+    scope_widened_by = list(card_scope[len(predecessor_scope):])
+    if scope_widened_by and _validate_allowed_writes_amendment_paths(
+        dict(card), scope_widened_by
+    ) is not None:
         return None, "reroute_retained_candidate_scope_mismatch"
     sealed_delta = worker_workspace.has_verified_rework_delta(
         predecessor, authority_repo=authority_repo
@@ -9833,6 +9848,7 @@ def _verified_retained_predecessor_receipt(
         "retained_base_oid": base_oid,
         "retained_claim_epoch": claim_epoch,
         "retained_changed_path_count": len(normalized_hashes),
+        "scope_widened_by": list(scope_widened_by),
     }, None
 
 
