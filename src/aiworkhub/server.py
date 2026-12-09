@@ -2442,7 +2442,7 @@ def aiworkhub_manager_bootstrap(
     if bool(include_diagnostics) or reply.get("contract_delivered"):
         full_reply = dict(reply)
         full_reply["repository_rules"] = repository_rules
-        return full_reply
+        return _with_bootstrap_provider_quota(full_reply)
     compact = dict(reply)
     if "task_hygiene" in compact:
         compact["task_hygiene"] = _bootstrap_diagnostics_folded(compact["task_hygiene"])
@@ -2454,7 +2454,26 @@ def aiworkhub_manager_bootstrap(
         "include_diagnostics": True,
     }
     compact["repository_rules"] = repository_rules
-    return compact
+    return _with_bootstrap_provider_quota(compact)
+
+
+def _with_bootstrap_provider_quota(reply: dict[str, Any]) -> dict[str, Any]:
+    """NF-2026-02537: attach ``provider_quota`` only while a provider is parked or refused.
+
+    Otherwise the bootstrap reply is byte-identical to the one without this
+    hook.  A gauge (or repo-root) failure attaches nothing and never fails
+    bootstrap; ``aiworkhub_manager_resource_status`` names that failure.
+    """
+
+    if reply.get("ok") is not True:
+        return reply
+    try:
+        summary = hub_resource_queue.bootstrap_quota_summary(core.repo_root())
+    except Exception:  # noqa: BLE001 -- a gauge failure never fails bootstrap
+        return reply
+    if summary is not None:
+        reply["provider_quota"] = summary
+    return reply
 
 
 @mcp.tool()
@@ -6704,14 +6723,43 @@ def aiworkhub_task_recover_blocked_rework(
         extra=extra,
     )
 
-@mcp.tool()
-@_serialize_task_lifecycle_write
-def aiworkhub_task_retry_terminal(
+
+def _retry_terminal_receipt(
+    *,
     task_id: str,
     request_id: str,
     terminal_substatus: str,
+    reason: str,
+    include_card: str,
+) -> Any:
+    """The single-card retry receipt; the batch runs it once per item."""
+
+    return _lifecycle_receipt(
+        core.retry_terminal_task(
+            task_id=task_id,
+            request_id=request_id,
+            terminal_substatus=terminal_substatus,
+            reason=reason,
+        ),
+        schema_id="aiworkhub.retry_terminal_receipt.v1",
+        task_id=task_id,
+        include_card=include_card,
+    )
+
+
+# NF-2026-02537: not wrapped in @_serialize_task_lifecycle_write.  The
+# single-card path takes that lock for its whole write exactly as the decorator
+# did; the batch takes it per item and releases it before any relaunch
+# (NF-2026-02573: a launch never runs under the lifecycle lock).
+@mcp.tool()
+def aiworkhub_task_retry_terminal(
+    task_id: str = "",
+    request_id: str = "",
+    terminal_substatus: str = "",
     reason: str = "",
     include_card: CardInclude = "none",
+    items: list[dict[str, Any]] | None = None,
+    relaunch: bool = False,
 ) -> dict[str, Any]:
     """COORDINATOR WRITE: retry one exact operational terminal episode.
 
@@ -6729,27 +6777,71 @@ def aiworkhub_task_retry_terminal(
     chars, review_feedback and rework_predecessor included (NF-2026-01447);
     ``include_card`` = none (default) | summary | full brings it back.
 
+    Batch (NF-2026-02537): pass ``items`` instead of the three single-card
+    arguments -- giving both, or neither, is refused by name.  Up to 25
+    distinct task ids; a bad shape (non-list, empty, over 25, duplicate task
+    id, missing or unknown field) is refused before any item runs.  Replies
+    ``aiworkhub.retry_terminal_batch.v1`` with ``items`` (one row per item in
+    input order: the single-card receipt, or ``{task_id, ok: false, error}``
+    carrying the single-card refusal, cut to 500 chars), ``count`` and ``ok_count``; one
+    bad item never fails the others.  ``relaunch=true`` then launches every
+    requeued item through the same path as ``aiworkhub_agent_launch_task``
+    with the derived launch identity (both launch gates still apply); each
+    row's ``launch`` carries the launch request_id or its refusal, and a
+    refused launch never undoes that item's requeue.
+
     Args:
-        task_id: Id of the blocked card to requeue.
-        request_id: Exact launch request id of the blocked episode being retried, at most 120 characters.
-        terminal_substatus: The card's current terminal substatus; one of cancelled, timed_out, output_budget_exceeded, launch_failed, worker_failed, finalize_failed, process_lost or liveness_lost.
-        reason: Why the episode is retried, cut to 500 characters; default empty.
+        task_id: Id of the blocked card to requeue; leave empty when passing items.
+        request_id: Exact launch request id of the blocked episode being retried, at most 120 characters; leave empty when passing items.
+        terminal_substatus: The card's current terminal substatus; one of cancelled, timed_out, output_budget_exceeded, launch_failed, worker_failed, finalize_failed, process_lost or liveness_lost; leave empty when passing items.
+        reason: Why the episode is retried, cut to 500 characters; default empty. Applies to every item of a batch.
         include_card: Card view to attach to the receipt: none (default), summary (baselines and evidence folded) or full (the exact post-transition card).
+        items: Batch form instead of task_id/request_id/terminal_substatus: 1 to 25 objects, each exactly {task_id, request_id, terminal_substatus}, with distinct task ids; omit for the single-card call.
+        relaunch: With items only: true launches every requeued item with the derived launch identity after all retries ran; default false.
     """
 
     refusal = _include_card_refusal(include_card)
     if refusal is not None:
         return refusal
-    return _lifecycle_receipt(
-        core.retry_terminal_task(
-            task_id=task_id,
-            request_id=request_id,
-            terminal_substatus=terminal_substatus,
-            reason=reason,
-        ),
-        schema_id="aiworkhub.retry_terminal_receipt.v1",
+    from . import retry_terminal_batch
+
+    refusal = retry_terminal_batch.target_refusal(
         task_id=task_id,
-        include_card=include_card,
+        request_id=request_id,
+        terminal_substatus=terminal_substatus,
+        items=items,
+        relaunch=relaunch,
+    )
+    if refusal is not None:
+        return refusal
+    if items is None:
+        with _TASK_LIFECYCLE_WRITE_LOCK:
+            return _retry_terminal_receipt(
+                task_id=task_id,
+                request_id=request_id,
+                terminal_substatus=terminal_substatus,
+                reason=reason,
+                include_card=include_card,
+            )
+
+    def retry_one(item: Mapping[str, Any]) -> Any:
+        return _retry_terminal_receipt(
+            task_id=str(item["task_id"]),
+            request_id=str(item["request_id"]),
+            terminal_substatus=str(item["terminal_substatus"]),
+            reason=reason,
+            include_card=include_card,
+        )
+
+    def launch_one(launch_task_id: str) -> dict[str, Any]:
+        # No runner/adapter/model: the launch identity is derived from the card.
+        return _relaunch_launch_reply(launch_task_id, None)
+
+    return retry_terminal_batch.run_batch(
+        items,
+        retry_one=retry_one,
+        lifecycle_lock=_TASK_LIFECYCLE_WRITE_LOCK,
+        launch_one=launch_one if bool(relaunch) else None,
     )
 
 

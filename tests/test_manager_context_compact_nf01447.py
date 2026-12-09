@@ -578,6 +578,8 @@ def test_manager_bootstrap_compacts_diagnostics_when_the_contract_is_suppressed(
     monkeypatch,
 ) -> None:
     reply = _bootstrap_reply(contract_delivered=False)
+    # NF-2026-02537: no parked/refused provider, so no provider_quota key.
+    monkeypatch.setattr(server.hub_resource_queue, "bootstrap_quota_summary", lambda _root: None)
     monkeypatch.setattr(
         server.core, "manager_bootstrap", lambda **_kwargs: json.loads(json.dumps(reply))
     )
@@ -607,6 +609,8 @@ def test_manager_bootstrap_keeps_diagnostics_on_request_and_with_the_contract(
     monkeypatch,
 ) -> None:
     suppressed = _bootstrap_reply(contract_delivered=False)
+    # NF-2026-02537: no parked/refused provider, so no provider_quota key.
+    monkeypatch.setattr(server.hub_resource_queue, "bootstrap_quota_summary", lambda _root: None)
     monkeypatch.setattr(
         server.core, "manager_bootstrap", lambda **_kwargs: json.loads(json.dumps(suppressed))
     )

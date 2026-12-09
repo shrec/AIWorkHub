@@ -356,3 +356,43 @@ def _provider_quota_gauge(path: Path) -> dict[str, Any]:
             "ok": False,
             "error": f"{type(exc).__name__}:{exc}"[:300],
         }
+
+
+BOOTSTRAP_QUOTA_SCHEMA_ID = "aiworkhub.bootstrap_provider_quota.v1"
+BOOTSTRAP_QUOTA_FIELDS: tuple[str, ...] = ("provider", "reset_at", "parked_count", "next_resume_at")
+
+
+def bootstrap_quota_summary(repo_root: str | os.PathLike[str]) -> dict[str, Any] | None:
+    """NF-2026-02537: the compact provider quota summary for manager bootstrap.
+
+    A projection of the NF-2026-02499 gauge (``provider_quota`` on
+    ``aiworkhub_manager_resource_status``), never a second computation: per
+    provider only provider, reset_at, parked_count and next_resume_at.
+    ``None`` -- the bootstrap reply then carries no key at all -- unless the
+    gauge reads ok and reports a parked card or a provider quota refusal.  A
+    gauge that cannot be read is also ``None``: it must never fail bootstrap,
+    and ``aiworkhub_manager_resource_status`` still names that failure.
+    """
+    try:
+        gauge = _provider_quota_gauge(default_db_path(repo_root))
+    except Exception:  # noqa: BLE001 -- a gauge failure never fails bootstrap
+        return None
+    if not isinstance(gauge, dict) or gauge.get("ok") is not True:
+        return None
+    providers = [row for row in gauge.get("providers") or () if isinstance(row, dict)]
+    parked_total = gauge.get("parked_total")
+    parked = type(parked_total) is int and parked_total > 0
+    refused = any(row.get("refusal_kind") or row.get("last_refusal_at") for row in providers)
+    if not parked and not refused:
+        return None
+    summary: dict[str, Any] = {
+        "schema_id": BOOTSTRAP_QUOTA_SCHEMA_ID,
+        "parked_total": parked_total if type(parked_total) is int else 0,
+        "providers": [
+            {field: row.get(field) for field in BOOTSTRAP_QUOTA_FIELDS} for row in providers
+        ],
+        "detail_request": {"tool": "aiworkhub_manager_resource_status"},
+    }
+    if gauge.get("truncated") is True:
+        summary["truncated"] = True
+    return summary
