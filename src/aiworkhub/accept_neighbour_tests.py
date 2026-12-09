@@ -36,6 +36,7 @@ from __future__ import annotations
 import ast
 import json
 import os
+import posixpath
 import re
 import stat
 import time
@@ -44,6 +45,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +55,7 @@ from . import card_contract_advice as _advice
 from . import host_heavy_slots
 from . import test_impact_select as _impact
 from . import worker_workspace as _workspace
+from .platform_io import is_windows
 from .sdlc_attribution import is_test_path
 from .task_templates import split_command_argv
 from .toolchain_authority import RECEIPT_CARD_KEY
@@ -2250,7 +2253,14 @@ def _rerun_nodes(
 
 
 def run_neighbour_tests(
-    selection: NeighbourSelection, card: Mapping[str, Any], **kwargs: Any
+    selection: NeighbourSelection,
+    card: Mapping[str, Any],
+    *,
+    finalization_reuse: Mapping[str, Any] | None = None,
+    combined_tree: Mapping[str, Any] | None = None,
+    request_id: str | None = None,
+    candidate_paths: Iterable[Any] | None = None,
+    **kwargs: Any,
 ) -> dict[str, Any]:
     """:func:`_run_selection` holding one host slot for the whole stage.
 
@@ -2260,15 +2270,41 @@ def run_neighbour_tests(
     own, so their rows report ``host_slot_wait_seconds`` 0.0 and time only their
     commands. The stage's single wait still counts in the stage-level
     ``duration_seconds``, as it did when it happened inside the first run.
+    NF-2026-02582: given the accept's ``combined_tree``, a green finalization
+    record of ``request_id`` whose candidate digests equal ``candidate_paths``'
+    in this tree narrows the run to the tests whose inputs changed since
+    finalization (:func:`_partial_reuse_plan`); any doubt runs them all and names
+    why under ``partial_reuse_declined``. A red subset refuses as usual.
     """
     if not selection.tests:
         return selection.evidence()
+    plan: dict[str, Any] | None = None
+    declined = ""
+    if combined_tree is not None:
+        try:
+            plan = _partial_reuse_plan(
+                selection, finalization_reuse, combined_tree,
+                workspace=kwargs.get("workspace"), request_id=request_id,
+                candidate_paths=candidate_paths,
+            )
+        except _PartialReuseDeclined as exc:
+            declined = str(exc)
+        if plan is not None and not plan["rerun"]:
+            return _partial_evidence(selection, plan, None)
+    subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
     with host_heavy_slots.hold(_workspace.MAX_VALIDATION_SECONDS) as slot_wait:
-        evidence = _run_selection(selection, card, **kwargs)
+        evidence = _run_selection(subset, card, **kwargs)
     if slot_wait is not None and "duration_seconds" in evidence:
         evidence["duration_seconds"] = round(
             evidence["duration_seconds"] + slot_wait["waited_seconds"], 3
         )
+    if plan is not None:
+        # A red subset raised inside _run_selection; one that returned is green --
+        # the rule run_finalization_neighbours stamps ``passed`` by, too.
+        evidence["passed"] = True
+        return _partial_evidence(selection, plan, evidence)
+    if declined:
+        evidence[PARTIAL_REUSE_DECLINED_KEY] = declined
     return evidence
 
 
@@ -2567,8 +2603,9 @@ def run_finalization_neighbours(
     shard under the canonical map directory (:func:`record_impact_shard`), merged
     at accept. Recording never changes the verdict; its outcome is ``impact_shard``.
     """
+    candidate = list(candidate_changed_paths)  # read twice: selection and digests
     selection = select_neighbour_tests(
-        repo_root, candidate_changed_paths, declared_commands, candidate_root=candidate_root
+        repo_root, candidate, declared_commands, candidate_root=candidate_root
     )
     if not selection.tests:
         return None
@@ -2603,6 +2640,9 @@ def run_finalization_neighbours(
         last.update(rows=[dict(row) for row in rows], exc=None)
         return rows
 
+    # NF-2026-02582: the candidate as this run saw it, before pytest touches the tree;
+    # accept's partial reuse requires the same digests for the same request.
+    candidate_digests_at_run = _recorded_candidate_digests(_tree_root(workspace), candidate)
     started = clock()
     try:
         evidence = run_neighbour_tests(
@@ -2650,6 +2690,8 @@ def run_finalization_neighbours(
             discard_impact_shard(repo_root, request_id)
         return failed
     evidence["passed"] = True
+    if candidate_digests_at_run is not None:  # absent means unknown: accept never reuses
+        evidence[CANDIDATE_DIGESTS_KEY] = candidate_digests_at_run
     if request_id is not None:
         if evidence.pop(IMPACT_RECORDED_KEY, False):
             evidence[IMPACT_SHARD_KEY] = record_impact_shard(
@@ -2904,3 +2946,446 @@ def refuse_recorded_red_neighbours(
     raise WorkspaceError(
         NEIGHBOUR_FAILURE_PREFIX + _view_detail(view, reused_from=FINALIZATION_REUSE_SOURCE)
     )
+
+
+# NF-2026-02582: every accept re-ran the whole selection (784/1328/1097/475 s) although
+# the finalizer had run it green, because canonical moves between finalization and
+# accept and the exact match above is all-or-nothing. Partial reuse diffs the
+# finalization snapshot's base against the accept union's base (plus both uncommitted
+# canonical overlays) and re-runs only the selected tests whose input closure -- the
+# test file, its conftest chain and the repository modules they import -- touches a
+# changed path, plus tests new to the accept selection; the rest keep the green verdict.
+PARTIAL_REUSE_SOURCE = "finalization_partial"
+PARTIAL_REUSE_DECLINED_KEY = "partial_reuse_declined"
+# The finalization record's content digest of every candidate path in the tree it ran
+# on; a candidate that changed under the same request_id is never reused.
+CANDIDATE_DIGESTS_KEY = "candidate_digests"
+# A change to any of these alters how every test collects: nothing is reused.
+_PARTIAL_CONFIG_NAMES = frozenset({"conftest.py", *_PYTEST_CONFIG_FILES})
+# Bounded work: above this many changed paths (or closure rows, or candidate paths)
+# nothing is computed (full run).
+MAX_PARTIAL_CHANGED_PATHS = 2000
+_PARTIAL_GIT_TIMEOUT_SECONDS = 120
+_PARTIAL_REPORTED_PATHS = 50
+# A full sha1 or sha256 object id; anything else never reaches git's argv.
+_FULL_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+# Windows paths compare case-insensitively; a module flag so both contracts are testable.
+_CASEFOLD_PATHS = is_windows()
+
+
+class _PartialReuseDeclined(Exception):
+    """Partial reuse is not sound here; the message names the cause (full run)."""
+
+
+def _canonical_path(path: Any) -> str | None:
+    """``path`` as a repo-relative posix path, ``None`` when it is not canonical.
+
+    After the backslash swap the path must already equal its own
+    ``posixpath.normpath`` (no ``./``, ``//``, ``..`` segment or trailing slash),
+    be relative, not start with ``..`` and carry no drive letter.
+    """
+    if isinstance(path, os.PathLike):
+        path = os.fspath(path)
+    if not isinstance(path, str) or not path:
+        return None
+    swapped = path.replace("\\", "/")
+    normal = posixpath.normpath(swapped)
+    if (
+        normal != swapped
+        or normal == "."
+        or normal.startswith("/")
+        or normal.startswith("..")
+        or (len(normal) > 1 and normal[1] == ":")
+    ):
+        return None
+    return normal
+
+
+def _path_key(path: str) -> str:
+    """The comparison key of a canonical path: casefolded on Windows."""
+    return path.casefold() if _CASEFOLD_PATHS else path
+
+
+def _node_key(entry: Any) -> str | None:
+    """A test entry's key: its canonical file part's key, the node suffix kept as is."""
+    if not isinstance(entry, str):
+        return None
+    file, sep, node = entry.partition("::")
+    canonical = _canonical_path(file)
+    return None if canonical is None else _path_key(canonical) + sep + node
+
+
+def _file_key(key: str) -> str:
+    return key.split("::", 1)[0]
+
+
+def _green_finalization_record(
+    finalization_reuse: Mapping[str, Any] | None, request_id: str | None
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """This request's finalization snapshot and its green neighbour record, else declined."""
+    snapshot = (
+        finalization_reuse.get("full_validation_snapshot")
+        if isinstance(finalization_reuse, Mapping) else None
+    )
+    recorded = snapshot.get("neighbour_tests") if isinstance(snapshot, Mapping) else None
+    if (
+        not isinstance(recorded, Mapping)
+        or recorded.get("passed") is not True
+        or not isinstance(recorded.get("selected"), list)
+    ):
+        raise _PartialReuseDeclined("no_green_finalization_record")
+    if not request_id or snapshot.get("request_id") != request_id:
+        raise _PartialReuseDeclined("finalization_record_of_another_request")
+    return snapshot, recorded
+
+
+def _proven_keys(recorded: Mapping[str, Any]) -> set[str]:
+    """The keys of the tests the green record selected (and so ran)."""
+    keys: set[str] = set()
+    for entry in recorded["selected"]:
+        key = _node_key(entry)
+        if key is None:
+            raise _PartialReuseDeclined("finalization_record_unreadable:non_canonical_entry")
+        keys.add(key)
+    return keys
+
+
+def _unproven_files(recorded: Mapping[str, Any]) -> set[str]:
+    """File keys the green record did not prove green: unexecuted, skipped or base-red."""
+    files: set[str] = set()
+    entries: list[Any] = []
+    for key in ("unexecuted", "unexecuted_unknown", "skipped_neighbours", "env_skipped"):
+        value = recorded.get(key)
+        if value is not None and not isinstance(value, list):
+            raise _PartialReuseDeclined(f"finalization_record_unreadable:{key}")
+        entries.extend(value or ())
+    base_red = recorded.get("base_red")
+    if base_red:
+        nodes = base_red.get("nodes") if isinstance(base_red, Mapping) else None
+        if not isinstance(nodes, list):
+            raise _PartialReuseDeclined("finalization_record_unreadable:base_red")
+        entries.extend(nodes)
+    for entry in entries:
+        path: Any = None
+        if isinstance(entry, str):
+            path = entry
+        elif isinstance(entry, Mapping):
+            path = entry.get("test") or skip_location_path(str(entry.get("location") or ""))
+        if not isinstance(path, str) or not path:
+            raise _PartialReuseDeclined("finalization_record_unreadable:unproven_entry")
+        key = _node_key(path)
+        if key is None:
+            raise _PartialReuseDeclined("finalization_record_unreadable:non_canonical_entry")
+        files.add(_file_key(key))
+    return files
+
+
+def candidate_digests(tree: Path | str | None, paths: Iterable[Any]) -> dict[str, str]:
+    """Each candidate path's sha256 in ``tree`` (``deleted`` when absent).
+
+    Raises :class:`_PartialReuseDeclined` when the tree is unknown, the paths are
+    over ``MAX_PARTIAL_CHANGED_PATHS``, none, non-canonical, or one is not a regular
+    file: an unknown candidate is never comparable.
+    """
+    from .process_launcher_validation import _file_sha256_or_deleted
+
+    if tree is None or not str(tree):
+        raise _PartialReuseDeclined("candidate_delta_unknown:tree")
+    listed = list(islice(paths, MAX_PARTIAL_CHANGED_PATHS + 1))
+    if len(listed) > MAX_PARTIAL_CHANGED_PATHS:
+        raise _PartialReuseDeclined(
+            f"candidate_delta_unknown:over_limit:{MAX_PARTIAL_CHANGED_PATHS}"
+        )
+    digests: dict[str, str] = {}
+    for raw in listed:
+        path = _canonical_path(raw)
+        if path is None:
+            raise _PartialReuseDeclined(f"non_canonical_path:{raw}")
+        try:
+            digests[path] = _file_sha256_or_deleted(Path(tree) / path)
+        except Exception as exc:  # unknown is never reusable
+            raise _PartialReuseDeclined(
+                f"candidate_delta_unknown:{path}:{type(exc).__name__}"
+            ) from exc
+    if not digests:
+        raise _PartialReuseDeclined("candidate_delta_unknown:empty")
+    return digests
+
+
+def _recorded_candidate_digests(
+    tree: Path | str | None, paths: Iterable[Any]
+) -> dict[str, str] | None:
+    """:func:`candidate_digests` for the finalization record; ``None`` when unknown."""
+    try:
+        return candidate_digests(tree, paths)
+    except _PartialReuseDeclined:
+        return None
+
+
+def _require_same_candidate(
+    recorded: Mapping[str, Any], tree: Path, candidate_paths: Iterable[Any] | None
+) -> None:
+    """Declined unless the accept-time candidate equals the one finalization ran.
+
+    A manager correction between finalization and accept changes the candidate under
+    the same request_id; its changed-path set and per-path digests must match, and a
+    missing record on either side declines.
+    """
+    finalization = recorded.get(CANDIDATE_DIGESTS_KEY)
+    if not isinstance(finalization, Mapping) or not finalization:
+        raise _PartialReuseDeclined("candidate_delta_changed:finalization_digests_missing")
+    if candidate_paths is None:
+        raise _PartialReuseDeclined("candidate_delta_changed:accept_paths_missing")
+    try:
+        accept = candidate_digests(tree, candidate_paths)
+    except _PartialReuseDeclined as exc:
+        raise _PartialReuseDeclined(f"candidate_delta_changed:accept_unknown:{exc}") from exc
+    expected: dict[str, str] = {}
+    for path, digest in finalization.items():
+        canonical = _canonical_path(path)
+        if canonical is None:
+            raise _PartialReuseDeclined("finalization_record_unreadable:non_canonical_entry")
+        if not isinstance(digest, str) or not digest:
+            raise _PartialReuseDeclined("finalization_record_unreadable:candidate_digests")
+        expected[_path_key(canonical)] = digest
+    if expected != {_path_key(path): digest for path, digest in accept.items()}:
+        raise _PartialReuseDeclined("candidate_delta_changed")
+
+
+def _resolved_commit(repo: Path, oid: Any, side: str) -> str:
+    if not isinstance(oid, str) or not oid:
+        raise _PartialReuseDeclined(f"base_oid_missing:{side}")
+    if not _FULL_OID.fullmatch(oid):
+        raise _PartialReuseDeclined(f"base_oid_unresolvable:{side}")
+    try:
+        result = _workspace._run(
+            ["git", "rev-parse", "--verify", "--quiet", oid + "^{commit}"],
+            cwd=repo, timeout=_PARTIAL_GIT_TIMEOUT_SECONDS, phase="neighbour_partial_reuse",
+        )
+    except Exception as exc:  # unknown is never reusable
+        raise _PartialReuseDeclined(f"base_oid_unresolvable:{side}:{type(exc).__name__}") from exc
+    resolved = str(result.stdout or "").strip()
+    if result.returncode != 0 or not _FULL_OID.fullmatch(resolved):
+        raise _PartialReuseDeclined(f"base_oid_unresolvable:{side}")
+    return resolved
+
+
+def _delta_paths(combined_tree: Any, side: str) -> list[str]:
+    paths = (
+        combined_tree.get("canonical_delta_paths") if isinstance(combined_tree, Mapping) else None
+    )
+    if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+        raise _PartialReuseDeclined(f"canonical_delta_unknown:{side}")
+    return paths
+
+
+def _changed_since_finalization(
+    repo: Path,
+    finalization_oid: str,
+    accept_oid: str,
+    deltas: Iterable[str],
+    tree: Path,
+) -> frozenset[str]:
+    """Every path (canonical form) that may differ between the finalization and accept trees.
+
+    Declined when a path is non-canonical or cannot be mapped to test inputs: a
+    pytest config file or ``conftest.py``, a non-``.py`` file, or one absent from
+    the accept tree (an absolute import of a deleted module would silently leave
+    every closure).
+    """
+    changed: set[str] = set()
+    deleted: set[str] = set()
+
+    def note(raw: str, *, removed: bool = False) -> None:
+        path = _canonical_path(raw)
+        if path is None:
+            raise _PartialReuseDeclined(f"non_canonical_path:{raw}")
+        changed.add(path)
+        if removed:
+            deleted.add(path)
+
+    for raw in deltas:
+        note(raw)
+    if finalization_oid != accept_oid:
+        try:
+            result = _workspace._run(
+                ["git", "diff", "--name-status", "-z", "--no-renames",
+                 finalization_oid, accept_oid],
+                cwd=repo, timeout=_PARTIAL_GIT_TIMEOUT_SECONDS, phase="neighbour_partial_reuse",
+            )
+        except Exception as exc:
+            raise _PartialReuseDeclined(f"base_diff_failed:{type(exc).__name__}") from exc
+        tokens = [token for token in str(result.stdout or "").split("\x00") if token]
+        if result.returncode != 0 or len(tokens) % 2:
+            raise _PartialReuseDeclined("base_diff_failed")
+        if len(tokens) // 2 > MAX_PARTIAL_CHANGED_PATHS:
+            raise _PartialReuseDeclined(
+                f"changed_paths_over_limit:{len(tokens) // 2}>{MAX_PARTIAL_CHANGED_PATHS}"
+            )
+        for status, raw in zip(tokens[::2], tokens[1::2]):
+            note(raw, removed=status.startswith("D"))
+    if len(changed) > MAX_PARTIAL_CHANGED_PATHS:
+        raise _PartialReuseDeclined(
+            f"changed_paths_over_limit:{len(changed)}>{MAX_PARTIAL_CHANGED_PATHS}"
+        )
+    ordered = sorted(changed)
+    config_keys = {_path_key(name) for name in _PARTIAL_CONFIG_NAMES}
+    for path in ordered:
+        if _path_key(path.rsplit("/", 1)[-1]) in config_keys:
+            raise _PartialReuseDeclined(f"config_changed:{path}")
+    for path in ordered:
+        if not _path_key(path).endswith(".py"):
+            raise _PartialReuseDeclined(f"unmapped_path:{path}")
+        if path in deleted or not (tree / path).is_file():
+            raise _PartialReuseDeclined(f"deleted_path:{path}")
+    return frozenset(ordered)
+
+
+def _test_input_closure(tree: Path, test_file: str) -> frozenset[str]:
+    """The test file, its conftest chain, the repo modules they import and their packages.
+
+    A fixpoint: every package ``__init__.py`` of a closure row joins the closure and
+    its own imports are resolved in turn, until nothing new is added; more than
+    ``MAX_PARTIAL_CHANGED_PATHS`` rows decline (``closure_over_limit``).
+    """
+    from .python_import_closure import resolve_local_python_imports
+    from .validation_skip_audit import conftest_chain
+
+    if not (tree / test_file).is_file():
+        raise _PartialReuseDeclined(f"closure_unavailable:{test_file}:missing")
+    closure: set[str] = set()
+    pending = [test_file, *(path for path in conftest_chain(test_file) if (tree / path).is_file())]
+    while pending:
+        try:
+            rows = resolve_local_python_imports(tree, pending)
+        except Exception as exc:  # an unresolvable closure is unknown, never "untouched"
+            raise _PartialReuseDeclined(
+                f"closure_unavailable:{test_file}:{type(exc).__name__}"
+            ) from exc
+        for row in (*pending, *rows):
+            path = _canonical_path(str(row))
+            if path is None:
+                raise _PartialReuseDeclined(f"closure_unavailable:{test_file}:non_canonical")
+            closure.add(path)
+        packages: set[str] = set()
+        for row in closure:
+            parts = row.split("/")[:-1]
+            for depth in range(1, len(parts) + 1):
+                init = "/".join((*parts[:depth], "__init__.py"))
+                if init not in closure and (tree / init).is_file():
+                    packages.add(init)
+        size = len(closure) + len(packages)
+        if size > MAX_PARTIAL_CHANGED_PATHS:
+            raise _PartialReuseDeclined(
+                f"closure_over_limit:{test_file}:{size}>{MAX_PARTIAL_CHANGED_PATHS}"
+            )
+        closure |= packages
+        pending = sorted(packages)
+    return frozenset(closure)
+
+
+def _partial_reuse_plan(
+    selection: NeighbourSelection,
+    finalization_reuse: Mapping[str, Any] | None,
+    combined_tree: Mapping[str, Any],
+    *,
+    workspace: Any,
+    request_id: str | None,
+    candidate_paths: Iterable[Any] | None = None,
+) -> dict[str, Any]:
+    """Which selected tests re-run and which reuse the finalization verdict.
+
+    Raises :class:`_PartialReuseDeclined` (a full run) on any doubt, including a
+    candidate that differs from the one finalization ran. Tests whose inputs are not
+    import-derived -- the invariant, contract-gate, contract-tier, referencing (text
+    references), reach and reach-folded (re-export or fake reach) tiers -- always
+    re-run, as does anything new or unproven in the record.
+    """
+    snapshot, recorded = _green_finalization_record(finalization_reuse, request_id)
+    proven = _proven_keys(recorded)
+    unproven = _unproven_files(recorded)
+    tree_root = _tree_root(workspace)
+    repo = getattr(workspace, "repo", None)
+    if tree_root is None or not isinstance(repo, (str, os.PathLike)) or not str(repo):
+        raise _PartialReuseDeclined("accept_tree_unknown")
+    tree = Path(tree_root)
+    _require_same_candidate(recorded, tree, candidate_paths)
+    finalization_oid = _resolved_commit(
+        Path(repo), snapshot.get("snapshot_base_oid"), "finalization"
+    )
+    accept_oid = _resolved_commit(Path(repo), getattr(workspace, "base_oid", None), "accept")
+    deltas = [
+        *_delta_paths(snapshot.get("combined_tree"), "finalization"),
+        *_delta_paths(combined_tree, "accept"),
+    ]
+    changed = _changed_since_finalization(Path(repo), finalization_oid, accept_oid, deltas, tree)
+    changed_keys = {_path_key(path) for path in changed}
+    forced: set[str] = set()
+    for entry in (
+        *selection.invariant, *selection.contract_gate, *selection.contract_tier,
+        *selection.referencing, *selection.reach, *selection.reach_folded,
+    ):
+        key = _node_key(entry)
+        if key is None:
+            raise _PartialReuseDeclined(f"non_canonical_path:{entry}")
+        forced.add(_file_key(key))
+    closures: dict[str, frozenset[str]] = {}
+    rerun: list[str] = []
+    reused: list[str] = []
+    from .closure_probe_scope import shared_closure_probes
+
+    with shared_closure_probes():
+        for test in selection.tests:
+            key = _node_key(test)
+            if key is None:
+                raise _PartialReuseDeclined(f"non_canonical_path:{test}")
+            file_key = _file_key(key)
+            if file_key in forced or key not in proven or file_key in unproven:
+                rerun.append(test)  # the original string: it becomes pytest argv
+                continue
+            if changed_keys:
+                # Canonical: _node_key accepted this very file part.
+                file = str(_canonical_path(test.partition("::")[0]))
+                if file not in closures:
+                    closures[file] = frozenset(
+                        _path_key(path) for path in _test_input_closure(tree, file)
+                    )
+                if closures[file] & changed_keys:
+                    rerun.append(test)
+                    continue
+            reused.append(test)
+    return {
+        "rerun": rerun,
+        "reused": reused,
+        "changed": sorted(changed),
+        "finalization_base_oid": finalization_oid,
+        "accept_base_oid": accept_oid,
+    }
+
+
+def _partial_evidence(
+    selection: NeighbourSelection, plan: Mapping[str, Any], ran: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The full selection's evidence: the subset run's rows plus which tests were reused.
+
+    ``passed`` is the subset's own verdict (``True`` only when it says so); with no
+    subset run every test reused a green record.
+    """
+    evidence: dict[str, Any] = {**dict(ran or {}), **selection.evidence()}
+    if ran is None:
+        evidence["duration_seconds"] = 0.0
+    elif "passed_neighbours" in ran:
+        held = set(ran["passed_neighbours"]) | set(plan["reused"])
+        evidence["passed_neighbours"] = [test for test in selection.tests if test in held]
+    changed = list(plan["changed"])
+    evidence.update(
+        passed=ran is None or ran.get("passed") is True,
+        reused_from=PARTIAL_REUSE_SOURCE,
+        reused_tests=list(plan["reused"]),
+        rerun_tests=list(plan["rerun"]),
+        finalization_base_oid=plan["finalization_base_oid"],
+        accept_base_oid=plan["accept_base_oid"],
+        changed_paths=changed[:_PARTIAL_REPORTED_PATHS],
+        changed_path_count=len(changed),
+    )
+    return evidence

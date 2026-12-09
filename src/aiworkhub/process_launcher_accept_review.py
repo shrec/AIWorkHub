@@ -5781,6 +5781,8 @@ def accept_review(
                     # ``neighbour_tests_failed:`` and the card stays in review.
                     # NF-2026-02069: green finalization evidence on this same
                     # reused tree and selection is reused instead.
+                    # NF-2026-02582: else, once canonical moved, only the tests whose
+                    # input closure touches a path changed since finalization re-run.
                     with accept_phase("neighbour_tests"):
                         neighbour_tests = accept_neighbour_tests.reused_finalization_neighbours(
                             validation_reuse, union_validation_reuse, neighbour_selection
@@ -5790,6 +5792,11 @@ def accept_review(
                             run=_run_declared_validations,
                             workspace=union_workspace,
                             route_metadata=latest,
+                            finalization_reuse=validation_reuse,
+                            combined_tree=combined_tree,
+                            request_id=getattr(workspace, "request_id", None),
+                            # Compared with the finalization record's candidate digests.
+                            candidate_paths=changed,
                         )
                     combined_tree["validation"] = union_validations
                     combined_tree["quality_gate"] = union_quality
