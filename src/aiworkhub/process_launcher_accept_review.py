@@ -1866,6 +1866,7 @@ def validate_manager_correction(
     amended_set = set(amended)
     in_candidate = set(changed)
     candidate_bytes: dict[str, bytes] = {}
+    crlf_paths: set[str] = set()
 
     def _read_candidate(relative: str) -> str:
         # Scope is decided BEFORE the file is opened: a path outside the card's
@@ -1899,9 +1900,18 @@ def validate_manager_correction(
                 f"patch_target_unreadable:{relative}"[:200]
             ) from exc
         if "\r\n" in text:
-            raise ManagerCorrectionError(
-                f"patch_target_line_endings_unsupported:{relative}"[:200]
-            )
+            # NF-2026-02572: a uniform-CRLF target (every "\n" preceded by
+            # "\r") is matched LF-normalized and re-encoded after the hunks
+            # apply; a file mixing endings has no single re-encoding, so it
+            # refuses by name.
+            if text.count("\r\n") != text.count("\n"):
+                raise ManagerCorrectionError(
+                    f"patch_target_line_endings_mixed:{relative}"[:200]
+                )
+            crlf_paths.add(relative)
+            # The exact preimage stays the raw CRLF bytes.
+            candidate_bytes[relative] = raw
+            return text.replace("\r\n", "\n")
         # The exact preimage the hunks were verified against, so the candidate
         # digest below cannot come from a second, later read of the same file.
         candidate_bytes[relative] = raw
@@ -1927,7 +1937,13 @@ def validate_manager_correction(
         )
     except ManagerCorrectionError as exc:
         return None, {}, str(exc)[:200]
-    corrected_texts = changes.texts
+    # The hunks matched LF-normalized text; a uniform-CRLF target is written
+    # back as the CRLF bytes it really has, so the digest below, the returned
+    # texts, promotion and hash verification all see the same bytes.
+    corrected_texts = {
+        relative: (text.replace("\n", "\r\n") if relative in crlf_paths else text)
+        for relative, text in changes.texts.items()
+    }
     created = set(changes.created)
     deleted = set(changes.deleted)
     for relative in changes.deleted:
