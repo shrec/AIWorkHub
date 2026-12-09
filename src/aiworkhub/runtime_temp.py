@@ -302,6 +302,154 @@ def pytest_basetemp_argv(argv: list[str], scratch: Path | None) -> list[str]:
     return list(argv)
 
 
+# NF-2026-02577: pytest reads ``@file`` (one argument per line) since 8.2.
+PYTEST_ARGFILE_MIN_VERSION = (8, 2)
+PYTEST_ARGFILE_PREFIX = "a"  # distinct from PYTEST_BASETEMP_PREFIX: pytest wipes basetemp
+# Spill once the Windows command line passes the CreateProcessW limit minus
+# this headroom, and only keep a spilled argv that is back under it.
+PYTEST_ARGFILE_HEADROOM = 1024
+_MAX_PYTEST_ARGFILES = 64
+# pytest options whose value is the NEXT token; it stays in argv beside them.
+# Every other ``-``-token is a flag or carries its value (``--x=y``, ``-n4``).
+PYTEST_SEPARATE_VALUE_OPTIONS = frozenset({
+    "-n", "-p", "-k", "-m", "-c", "-o", "-W", "-r",
+    "--basetemp", "--rootdir", "--config-file", "--deselect", "--ignore",
+    "--ignore-glob", "--tb", "--maxfail", "--confcutdir", "--durations",
+    "--junitxml", "--junit-xml", "--log-level", "--override-ini", "--import-mode",
+    "--capture", "--dist", "--numprocesses", "--maxprocesses", "--pythonwarnings",
+    "--color", "--cov", "--timeout",
+})
+_PYTEST_VERSION_RE = re.compile(r"(\d+)\.(\d+)")
+
+
+def pytest_supports_argfile(version: str) -> bool:
+    """True only for a pytest version string at or above 8.2.
+
+    Accepts ``9.1.1`` or a ``pytest 9.1.1`` banner; empty or unparseable input
+    is unknown and therefore False (fail closed).
+    """
+    match = _PYTEST_VERSION_RE.search(str(version or ""))
+    if match is None:
+        return False
+    return (int(match.group(1)), int(match.group(2))) >= PYTEST_ARGFILE_MIN_VERSION
+
+
+def _pytest_args_start(argv: list[str]) -> int | None:
+    """Index of pytest's first own argument: after ``-m pytest`` or a pytest head."""
+    for index in range(1, len(argv) - 1):
+        if argv[index] == "-m" and argv[index + 1] == "pytest":
+            return index + 2
+    if argv and Path(argv[0]).stem.lower() in {"pytest", "py.test"}:
+        return 1
+    return None
+
+
+def _pytest_positional_indexes(argv: list[str], start: int) -> list[int]:
+    """Indexes of the positional pytest args before any ``--``, in order."""
+    positional: list[int] = []
+    index = start
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            break  # everything after it stays where it is
+        if token.startswith("-") and token != "-":
+            index += 2 if token in PYTEST_SEPARATE_VALUE_OPTIONS else 1
+            continue
+        positional.append(index)
+        index += 1
+    return positional
+
+
+def _windows_command_line_length(argv: list[str]) -> int | None:
+    """Length of the CreateProcessW command line for ``argv``; None if unbuildable."""
+    try:
+        from .windows_appcontainer import build_command_line
+    except ImportError:  # direct-script entrypoint (see worker_supervisor)
+        from windows_appcontainer import build_command_line  # type: ignore[no-redef]
+    try:
+        return len(build_command_line(argv))
+    except ValueError as exc:
+        reason = str(exc)
+        if reason.startswith("command_line_too_long:"):
+            return int(reason.rsplit(":", 1)[1])
+        return None
+
+
+def _windows_command_line_limit() -> int:
+    try:
+        from .windows_appcontainer import _MAX_COMMAND_LINE_LENGTH
+    except ImportError:  # direct-script entrypoint (see worker_supervisor)
+        from windows_appcontainer import _MAX_COMMAND_LINE_LENGTH  # type: ignore[no-redef]
+    return int(_MAX_COMMAND_LINE_LENGTH)
+
+
+def pytest_argfile_argv(
+    argv: list[str],
+    scratch: Path | None,
+    *,
+    pytest_version: str | Callable[[], str] = "",
+) -> list[str]:
+    """``argv`` with its positional pytest args spilled to ``@<scratch>/a.args``.
+
+    Only when the Windows command line for ``argv`` exceeds the CreateProcessW
+    limit minus :data:`PYTEST_ARGFILE_HEADROOM`.  The positional (non-option)
+    pytest args before any ``--`` are written one per line, in order, to the
+    first unused ``<scratch>/a.args``, ``a1.args`` ... and replaced by one
+    ``@<absolute path>`` at the first one's position; options and their values
+    (:data:`PYTEST_SEPARATE_VALUE_OPTIONS`) stay in argv, in order.
+
+    Unchanged -- no file written -- when the row is under the limit, there is no
+    scratch, the pytest version (a string or a lazy callable, evaluated only for
+    an over-limit row) is below 8.2 or unknown, a moved arg cannot be one line
+    (newline/NUL) or begins with ``@``, or the spilled argv is still over the
+    limit: the downstream ``command_line_too_long`` refusal then stands.
+    """
+    original = list(argv)
+    if scratch is None:
+        return original
+    limit = _windows_command_line_limit() - PYTEST_ARGFILE_HEADROOM
+    length = _windows_command_line_length(original)
+    if length is None or length <= limit:
+        return original
+    start = _pytest_args_start(original)
+    if start is None:
+        return original
+    positional = _pytest_positional_indexes(original, start)
+    moved = [original[index] for index in positional]
+    if not moved or any(
+        "\n" in token or "\r" in token or "\x00" in token or token.startswith("@")
+        for token in moved
+    ):
+        return original
+    version = pytest_version() if callable(pytest_version) else pytest_version
+    if not pytest_supports_argfile(version):
+        return original
+    root = Path(os.path.abspath(scratch))
+    moved_set = set(positional)
+    for attempt in range(_MAX_PYTEST_ARGFILES):
+        path = root / f"{PYTEST_ARGFILE_PREFIX}{attempt if attempt else ''}.args"
+        if os.path.lexists(path):
+            continue
+        spilled = [
+            token
+            for index, token in enumerate(original)
+            if index not in moved_set or index == positional[0]
+        ]
+        spilled[positional[0]] = f"@{path}"
+        spilled_length = _windows_command_line_length(spilled)
+        if spilled_length is None or spilled_length > limit:
+            return original
+        try:
+            with open(path, "x", encoding="utf-8", newline="\n") as handle:
+                handle.write("".join(f"{token}\n" for token in moved))
+        except FileExistsError:
+            continue
+        except OSError:
+            return original
+        return spilled
+    return original
+
+
 def unhomed_child_temp(repo: Path | None) -> Path:
     """TMPDIR for a child given no private HOME (``sanitized_env``'s bubblewrap
     branch).  POSIX: the sandbox's own private ``/tmp``, never a host path.

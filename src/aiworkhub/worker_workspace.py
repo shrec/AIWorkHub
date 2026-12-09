@@ -17,6 +17,7 @@ import ctypes
 import errno
 import base64
 import fnmatch
+import functools
 import hashlib
 import hmac
 import importlib.util
@@ -12104,6 +12105,30 @@ def resolve_trusted_pytest_runtime_root() -> Path:
         )
 
 
+def _validation_pytest_version(
+    argv: list[str], env: Mapping[str, str], cwd: str | Path
+) -> str:
+    """Version of the pytest a validation row will import (NF-2026-02577).
+
+    The first ``PYTHONPATH`` entry holding a ``pytest`` package wins, as it does
+    for the child; its distribution metadata gives the version, and a package
+    with no metadata is unknown (``""``).  With none on ``PYTHONPATH`` the
+    interpreter's own ``-m pytest`` is probed.  ``""`` keeps the argv unchanged.
+    """
+    from importlib import metadata as importlib_metadata
+
+    for entry in str(env.get("PYTHONPATH") or "").split(os.pathsep):
+        if not entry:
+            continue
+        root = Path(entry) if Path(entry).is_absolute() else Path(cwd) / entry
+        if not (root / "pytest" / "__init__.py").is_file():
+            continue
+        for distribution in importlib_metadata.distributions(name="pytest", path=[str(root)]):
+            return str(distribution.version or "")
+        return ""
+    return trusted_validation_module_version(str(argv[0]), "pytest") if argv else ""
+
+
 def _validation_pythonpath_readonly_dirs(components: tuple[str, ...]) -> tuple[Path, ...]:
     rows: list[Path] = []
     for component in components:
@@ -13452,6 +13477,36 @@ def run_validations(
                     "variable": "TMPDIR",
                     "value": tmpdir_override,
                 }
+            pytest_argfile_receipt: dict[str, Any] | None = None
+            if (
+                execution_boundary == WINDOWS_APPCONTAINER_BACKEND
+                and _is_pytest_validation_command(tokens)
+            ):
+                # NF-2026-02577: a row past the CreateProcessW limit (e.g. a
+                # ~700-file neighbour selection) moves its positional test paths
+                # to ``@<row scratch>/a.args``; under the limit, without a row
+                # scratch or with pytest < 8.2 the argv is untouched and the
+                # ``command_line_too_long`` refusal stands.  The argv is final
+                # here, and the version probe runs only for an over-limit row.
+                spilled = runtime_temp.pytest_argfile_argv(
+                    wrapped,
+                    scratch_dir,
+                    pytest_version=functools.partial(
+                        _validation_pytest_version, list(wrapped), dict(env), subprocess_cwd
+                    ),
+                )
+                if spilled != wrapped:
+                    argfile_token = next(
+                        token for token in spilled
+                        if token.startswith("@") and token not in wrapped
+                    )
+                    argfile_bytes = Path(argfile_token[1:]).read_bytes()
+                    pytest_argfile_receipt = {
+                        "path": argfile_token[1:],
+                        "sha256": hashlib.sha256(argfile_bytes).hexdigest(),
+                        "entries": len(wrapped) - len(spilled) + 1,
+                    }
+                    wrapped = spilled
             base_record: dict[str, Any] = {
                 "command": command,
                 "argv": tokens,
@@ -13468,6 +13523,8 @@ def run_validations(
                 "toolchain_authority_receipt": tool_receipt,
                 **row_limits,  # NF-2026-02486: stall_seconds + max_row_seconds
             }
+            if pytest_argfile_receipt is not None:
+                base_record["pytest_argfile"] = pytest_argfile_receipt
             if row_env.applied:  # NF-2026-01108: applied names (+ allowlisted values)
                 base_record["row_env"] = row_env.receipt()
             metadata_broker_status.annotate_landlock_record(base_record, selected_backend)  # NF-2026-01031
