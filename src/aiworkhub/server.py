@@ -6545,6 +6545,95 @@ def _undo_infra_reject_replay(task_id: str, *, preimage: Mapping[str, Any]) -> d
     )
 
 
+# NF-2026-02590: the candidate refusals that mean the retained predecessor's
+# bytes are gone (retention collected them), as opposed to tampered.  Every
+# other refusal -- hash_mismatch, symlink_parent, not_regular_file, manifest,
+# identity, evidence, the one-shot cap -- keeps the fail-closed reply.
+_REPLAY_WORKSPACE_GONE_CANDIDATE_REFUSALS = frozenset(
+    {"read_failed", "absent_expected_present", "unreadable"}
+)
+_REPLAY_RECOVERY_FAILED_PREFIX = "recover_blocked_rework_failed:"
+_MISSING_WORKSPACE_REFUSAL_MAX_CHARS = 300
+
+
+def _replay_recovery_refusal(recovery: Mapping[str, Any]) -> str:
+    """The refusal text of one refused ``core.recover_blocked_rework`` reply."""
+    return str(recovery.get("reason") or recovery.get("stderr") or "")
+
+
+def _replay_workspace_gone(task_id: str, refused: str) -> bool:
+    """Whether a validation-only recovery refused only because the pinned
+    predecessor's worktree is gone (NF-2026-02590).
+
+    ``validation_only_replay_workspace_invalid`` counts only when the live
+    card's recorded predecessor workspace path is no longer a directory; an
+    unreadable card or an unrecorded path fails closed (False).
+    """
+    code = refused.strip().removeprefix(_REPLAY_RECOVERY_FAILED_PREFIX)
+    head, _sep, rest = code.partition(":")
+    if head == "validation_only_replay_candidate_invalid":
+        return rest.partition(":")[0] in _REPLAY_WORKSPACE_GONE_CANDIDATE_REFUSALS
+    if code != "validation_only_replay_workspace_invalid":
+        return False
+    try:
+        live = task_store.get_task(core.repo_root(), task_id)
+    except Exception:  # noqa: BLE001 -- unknown is never "gone"
+        return False
+    predecessor = live.get("rework_predecessor") if isinstance(live, dict) else None
+    workspace = predecessor.get("workspace") if isinstance(predecessor, dict) else None
+    recorded = str(workspace.get("path") or "").strip() if isinstance(workspace, dict) else ""
+    if not recorded:
+        return False
+    path = Path(recorded)
+    return path.is_absolute() and not path.is_symlink() and not path.is_dir()
+
+
+def _ordinary_relaunch_after_missing_workspace(
+    task_id: str, refusal: str, feedback: str
+) -> tuple[str, bool, str | None]:
+    """Relaunch normally once a replay's predecessor workspace is gone.
+
+    NF-2026-02590.  A blocked card is first recovered without replay; a
+    pending card is launched as it is.  Returns ``(reason, succeeded,
+    request_id)``.  Any refusal leaves the card where it is -- never failed
+    or archived -- and is reported as ``ordinary_relaunch_refused:<reason>``.
+    """
+    shown = refusal.strip().removeprefix(_REPLAY_RECOVERY_FAILED_PREFIX)[
+        :_MISSING_WORKSPACE_REFUSAL_MAX_CHARS
+    ]
+    try:
+        live = task_store.get_task(core.repo_root(), task_id)
+    except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
+        return f"ordinary_relaunch_refused:card_read_raised:{type(exc).__name__}", False, None
+    status = str((live or {}).get("status") or "").strip().lower()
+    if status == "blocked":
+        try:
+            recovered = core.recover_blocked_rework(
+                task_id,
+                feedback_reason=(
+                    f"{feedback}; validation_only_replay_workspace_missing:{shown}"
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
+            return f"ordinary_relaunch_refused:recovery_raised:{type(exc).__name__}", False, None
+        if recovered.get("ok") is not True:
+            refused = _replay_recovery_refusal(recovered)[:_MISSING_WORKSPACE_REFUSAL_MAX_CHARS]
+            return f"ordinary_relaunch_refused:{refused}", False, None
+    elif status != "pending":
+        return f"ordinary_relaunch_refused:not_relaunchable:current={status}", False, None
+    try:
+        core.scrub_coordinator_capability_from_environment()
+        launched = process_launcher.default_manager().launch(task_id=task_id)
+    except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
+        return f"ordinary_relaunch_refused:launch_raised:{type(exc).__name__}", False, None
+    request_id = str(launched.get("request_id") or "") or None
+    if launched.get("ok") is True and request_id:
+        return f"ordinary_relaunch_after_missing_workspace:{shown}", True, request_id
+    blocked_reason = str(launched.get("blocked_reason") or launched.get("stderr") or "")
+    shown_block = blocked_reason[:_MISSING_WORKSPACE_REFUSAL_MAX_CHARS]
+    return f"ordinary_relaunch_refused:launch_refused:{shown_block}", False, request_id
+
+
 def _automatic_validation_replay(
     task_id: str,
     category: str,
@@ -6594,19 +6683,47 @@ def _automatic_validation_replay(
         )
         if refusal is not None:
             return report(refusal, attempted=False)
+    replay_feedback = (
+        feedback_reason
+        or f"Automatic validation-only replay after infrastructure reject: {category}"
+    )
+
+    def validation_only_recovery(preimage_out: dict[str, Any]) -> dict[str, Any]:
+        return core.recover_blocked_rework(
+            task_id,
+            feedback_reason=replay_feedback,
+            validation_only_replay=True,
+            infra_reject_preimage_out=preimage_out,
+        )
+
     preimage: dict[str, Any] = {}
     try:
-        recovery = core.recover_blocked_rework(
-            task_id,
-            feedback_reason=feedback_reason
-            or f"Automatic validation-only replay after infrastructure reject: {category}",
-            validation_only_replay=True,
-            infra_reject_preimage_out=preimage,
-        )
+        recovery = validation_only_recovery(preimage)
     except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
         return report(f"recovery_raised:{type(exc).__name__}")
     if recovery.get("ok") is not True:
-        refused = str(recovery.get("reason") or recovery.get("stderr") or "")
+        first_refusal = _replay_recovery_refusal(recovery)
+        if _replay_workspace_gone(task_id, first_refusal):
+            # NF-2026-02590: retention collected the predecessor mid-replay.
+            # One retry with a fresh preimage picks up the NF-01655 sealed
+            # rebuild once the janitor has finished; a workspace still gone
+            # falls back to an ordinary relaunch.
+            preimage = {}
+            try:
+                recovery = validation_only_recovery(preimage)
+            except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
+                return report(f"recovery_raised:{type(exc).__name__}")
+            if recovery.get("ok") is not True and _replay_workspace_gone(
+                task_id, _replay_recovery_refusal(recovery)
+            ):
+                reason, succeeded, relaunch_request_id = (
+                    _ordinary_relaunch_after_missing_workspace(
+                        task_id, first_refusal, replay_feedback
+                    )
+                )
+                return report(reason, succeeded=succeeded, request_id=relaunch_request_id)
+    if recovery.get("ok") is not True:
+        refused = _replay_recovery_refusal(recovery)
         if validation_replay_policy.REPEATED_REFUSAL in refused:
             # NF-2026-02253: this candidate already had its one replay for
             # this exact environment failure; nothing was started.

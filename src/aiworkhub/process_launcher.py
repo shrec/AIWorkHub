@@ -9791,6 +9791,22 @@ class ProcessManager:
         # non-blocked tasks, so an archived card's pin protects a path nobody
         # can take. Measured: 30 of 153 retained worktrees were held that way.
         if pinned_request_id == request_id:
+            # NF-2026-02590: an infrastructure / validation_only reject's
+            # automatic replay authenticates these bytes on disk, so the
+            # predecessor is leased against retention while that replay is
+            # pending -- even with its delta sealed -- or the janitor races
+            # the replay's hash loop into read_failed.
+            # ponytail: the lease's ceiling is the card status; it ends by
+            # itself once the card leaves blocked/pending/processing.
+            if task_store._infra_reject_replay_refusal(card, canonical_status) is None:
+                return False, "infra_replay_pending"
+            grant = card.get("validation_only_replay_authorization")
+            if (
+                canonical_status in {"pending", "processing"}
+                and isinstance(grant, dict)
+                and str(grant.get("predecessor_request_id") or "").strip() == request_id
+            ):
+                return False, "infra_replay_pending"
             if repo is not None and _worker_workspace.has_verified_rework_delta(
                 predecessor, authority_repo=repo
             ):
