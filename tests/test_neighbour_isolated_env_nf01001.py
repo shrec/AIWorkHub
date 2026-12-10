@@ -43,7 +43,7 @@ SELECTION = neighbours.NeighbourSelection(tests=(TEST_FILE,), reason="", limit=1
 def test_neighbour_command_pins_rootdir_and_config_relative_to_the_tree(serial: bool) -> None:
     command = neighbours.neighbour_command([TEST_FILE, NODE_A], serial=serial)
     assert neighbours.NEIGHBOUR_CONFIG_ARGS == PIN
-    assert f" -rfE {PIN} " in command
+    assert f" -rfEs {PIN} " in command
     assert command.count(" -n ") == 1 and command.endswith(" -q")
     # Relative only: no host path, so candidate and base commands are byte-identical.
     assert "\\" not in PIN and ":" not in PIN and " /" not in PIN
@@ -298,7 +298,7 @@ def test_the_pin_names_the_first_config_file_the_tree_has(
 
     command = neighbours.neighbour_command([TEST_FILE], serial=True, tree=tmp_path)
 
-    assert f" -rfE {expected} {TEST_FILE} -q" in command
+    assert f" -rfEs {expected} {TEST_FILE} -q" in command
     if not files:
         assert "--config-file" not in command
     # Without a tree the historical pin stays byte-identical.

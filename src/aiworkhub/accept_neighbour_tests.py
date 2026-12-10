@@ -1566,8 +1566,10 @@ def neighbour_command(
     """One ``python -m pytest`` over ``tests`` with an explicit ``-n`` width.
 
     The width is always stated, so the repository's ``-n auto`` addopts never
-    decides it; ``serial`` is ``-n 0``. ``-rfE`` keeps the FAILED/ERROR summary
-    lines even when a consumer ``addopts`` sets a narrower ``-r`` (NF-2026-02435).
+    decides it; ``serial`` is ``-n 0``. ``-rfEs`` keeps the FAILED/ERROR summary
+    lines even when a consumer ``addopts`` sets a narrower ``-r`` (NF-2026-02435)
+    and the SKIPPED reasons the lane's env-skip audit reads: a command-line ``-r``
+    replaces the lane's ``-rs`` addopts, so it must ask for ``s`` (NF-2026-02598).
     The config pin (:func:`_neighbour_config_args`) ties rootdir and config to
     ``tree``, the tree the command runs in, never an enclosing checkout's
     (NF-2026-01001); candidate, rerun and base pass the same ``tree``.
@@ -1577,7 +1579,7 @@ def neighbour_command(
     width = 0 if serial else neighbour_width(tests)
     plugin = f" {IMPACT_RECORDER_ARG}" if record_impact else ""
     return (
-        f"python -m pytest -n {width} -rfE{plugin} {_neighbour_config_args(tree)} "
+        f"python -m pytest -n {width} -rfEs{plugin} {_neighbour_config_args(tree)} "
         + " ".join(tests)
         + " -q"
     )

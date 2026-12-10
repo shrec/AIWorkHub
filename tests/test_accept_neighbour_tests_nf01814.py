@@ -326,7 +326,7 @@ _SELECTION = neighbours.NeighbourSelection(
 # NF-2026-02069: the width is explicit; 16 cores leave 12, so two files run -n 2.
 # NF-2026-01001: rootdir and config are pinned to the tree the command runs in.
 _COMMAND = (
-    "python -m pytest -n 2 -rfE --rootdir=. --config-file=pyproject.toml "
+    "python -m pytest -n 2 -rfEs --rootdir=. --config-file=pyproject.toml "
     "tests/test_b.py tests/test_a.py -q"
 )
 

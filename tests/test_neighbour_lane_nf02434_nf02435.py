@@ -110,7 +110,7 @@ def test_neighbour_command_carries_rfe_and_one_width() -> None:
     tests = _files(3)
     for serial in (False, True):
         command = neighbours.neighbour_command(tests, serial=serial)
-        assert " -rfE " in command
+        assert " -rfEs " in command
         assert command.count(" -n ") == 1
         assert command.endswith(" -q")
 

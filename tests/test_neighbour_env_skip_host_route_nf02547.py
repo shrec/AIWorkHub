@@ -98,7 +98,7 @@ def test_env_skipped_neighbours_route_one_hub_minted_argv(tmp_path: Path) -> Non
     card = _routed(tmp_path)
     argv = _minted(_tree(tmp_path))
     # hub-minted: the neighbour command over exactly the sorted distinct files
-    assert "pytest" in argv and "-rfE" in argv and "--config-file=pyproject.toml" in argv
+    assert "pytest" in argv and "-rfEs" in argv and "--config-file=pyproject.toml" in argv
     assert argv[-len(FILES) - 1 : -1] == FILES and argv[-1] == "-q"
     assert card["host_commands"] == [argv]
     assert card[hvs.HOST_ENV_SKIP_PATHS] == [

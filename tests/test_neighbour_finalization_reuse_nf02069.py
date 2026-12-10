@@ -59,7 +59,7 @@ def test_width_is_slot_core_budget_capped_by_files(
     assert neighbours.neighbour_width(tests) == width
     command = neighbours.neighbour_command(tests)
     assert command == (
-        f"python -m pytest -n {width} -rfE --rootdir=. --config-file=pyproject.toml "
+        f"python -m pytest -n {width} -rfEs --rootdir=. --config-file=pyproject.toml "
         + " ".join(tests)
         + " -q"
     )
@@ -84,7 +84,7 @@ def test_serial_keeps_n_zero_and_no_second_width(monkeypatch: pytest.MonkeyPatch
     _cores(monkeypatch, 16)
     command = neighbours.neighbour_command(list(_TESTS), serial=True)
     assert command == (
-        "python -m pytest -n 0 -rfE --rootdir=. --config-file=pyproject.toml"
+        "python -m pytest -n 0 -rfEs --rootdir=. --config-file=pyproject.toml"
         " tests/test_b.py tests/test_a.py -q"
     )
     assert command.count("-n ") == 1
@@ -168,7 +168,7 @@ def test_green_finalization_records_neighbour_evidence_in_the_snapshot(
     assert evidence["selected"] == list(_TESTS)
     # NF-2026-02560: the finalization run records test impact (one dash token).
     assert evidence["command"] == (
-        "python -m pytest -n 2 -rfE -paiworkhub.test_impact_recorder"
+        "python -m pytest -n 2 -rfEs -paiworkhub.test_impact_recorder"
         " --rootdir=. --config-file=pyproject.toml tests/test_b.py tests/test_a.py -q"
     )
     assert isinstance(evidence["duration_seconds"], float)
