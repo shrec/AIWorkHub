@@ -11027,10 +11027,14 @@ class ProcessManager:
                 cleanup = False
                 if not ownership_lost:
                     retained_candidate: dict[str, Any] = {}
+                    # NF-2026-01071: a promotion conflict keeps the candidate C
+                    # the worker produced, so it is sealed from the same single
+                    # capture; a refused capture still leaves the truthful terminal.
                     if terminal_state in {
                         "validation_failed",
                         "worker_failed",
                         "finalize_failed",
+                        "promotion_conflict",
                     }:
                         try:
                             retained_candidate = _retained_candidate_seal_evidence(

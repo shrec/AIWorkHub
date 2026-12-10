@@ -15,8 +15,10 @@ from .tree_baseline_projection import card_workspace_metadata
 from .worker_workspace import WorkerWorkspace, WorkspaceError
 
 
+# NF-2026-01071: ``promotion_conflict`` retains candidate C exactly like a
+# validation failure -- its hashes and sealed delta are the rework authority.
 DELTA_RETAINING_TERMINAL_STATES = frozenset(
-    {"validation_failed", "timed_out", "worker_failed"}
+    {"validation_failed", "timed_out", "worker_failed", "promotion_conflict"}
 )
 
 
