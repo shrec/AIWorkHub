@@ -87,7 +87,7 @@ import hashlib
 import os
 import re
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -104,14 +104,20 @@ class Violation:
     path: str
     detail: str
     line: int = 0
+    # NF-2026-00598: the ``path:qualname`` definitions a duplication ratchet
+    # violation groups together, so a refusal names WHICH helper was copied.
+    members: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "invariant": self.invariant,
             "path": self.path,
             "detail": self.detail,
             "line": self.line,
         }
+        if self.members:
+            row["members"] = list(self.members)
+        return row
 
 
 def _python_sources(src_root: Path) -> list[Path]:
@@ -515,8 +521,18 @@ def collect_definitions(src_root: Path) -> list[_Definition]:
 
 
 def _duplicate_counts_from_definitions(
-    definitions: list[_Definition], thresholds: dict[str, int]
+    definitions: list[_Definition],
+    thresholds: dict[str, int],
+    members: dict[str, dict[str, list[str]]] | None = None,
 ) -> dict[str, dict[str, int]]:
+    """Count, per pattern and module, the definitions in a duplicate group.
+
+    ``members`` is an optional out-param (NF-2026-00598): when supplied it is
+    filled, per pattern and module, with the sorted ``path:qualname`` of every
+    definition sharing a counted group with that module -- from the same
+    grouping pass, so naming the members never re-derives the groups.
+    """
+
     by_exact: dict[str, list[_Definition]] = {}
     by_shape: dict[str, list[_Definition]] = {}
     for definition in definitions:
@@ -524,12 +540,23 @@ def _duplicate_counts_from_definitions(
         by_shape.setdefault(definition.shape, []).append(definition)
 
     counts: dict[str, dict[str, int]] = {"copied_helper": {}, "parallel_implementation": {}}
+
+    def record_members(pattern: str, group: list[_Definition]) -> None:
+        if members is None:
+            return
+        named = sorted(f"{d.path}:{d.qualname}" for d in group)
+        per_path = members.setdefault(pattern, {})
+        for definition in group:
+            known = per_path.setdefault(definition.path, [])
+            known.extend(name for name in named if name not in known)
+
     copied_minimum = thresholds["copied_helper"]
     for group in by_exact.values():
         if len(group) < 2 or group[0].nodes < copied_minimum:
             continue
         for definition in group:
             counts["copied_helper"][definition.path] = counts["copied_helper"].get(definition.path, 0) + 1
+        record_members("copied_helper", group)
     parallel_minimum = thresholds["parallel_implementation"]
     for group in by_shape.values():
         # A group with one exact digest is a copy, already counted above; two or
@@ -541,6 +568,7 @@ def _duplicate_counts_from_definitions(
         for definition in group:
             key = "parallel_implementation"
             counts[key][definition.path] = counts[key].get(definition.path, 0) + 1
+        record_members("parallel_implementation", group)
     return counts
 
 
@@ -553,9 +581,13 @@ def duplicate_definition_counts(
 
 
 def _duplicate_counts_from_scans(
-    scans: list[_ModuleScan], thresholds: dict[str, int]
+    scans: list[_ModuleScan],
+    thresholds: dict[str, int],
+    members: dict[str, dict[str, list[str]]] | None = None,
 ) -> dict[str, dict[str, int]]:
-    return _duplicate_counts_from_definitions(_definitions_from_scans(scans), thresholds)
+    return _duplicate_counts_from_definitions(
+        _definitions_from_scans(scans), thresholds, members
+    )
 
 
 def _ratchet_violations(
@@ -1569,8 +1601,9 @@ def check(
             baseline: dict[str, dict[str, int]] = {}
             for entry in boundary.baseline:
                 baseline.setdefault(entry.pattern, {})[entry.path] = entry.count
+            members: dict[str, dict[str, list[str]]] = {}
             try:
-                counts = _duplicate_counts_from_scans(get_scans(), thresholds)
+                counts = _duplicate_counts_from_scans(get_scans(), thresholds, members)
             except Exception as exc:  # noqa: BLE001 - an unreadable tree is not a clean tree
                 counts = None
                 for name, _ in _RATCHET_INVARIANTS:
@@ -1583,6 +1616,13 @@ def check(
                         if name == "copied_helpers_have_one_definition"
                         else "parallel_implementation"
                     )
+                    # NF-2026-00598: name the grouped definitions, bounded to 4,
+                    # so a refusal says which helper was copied, not just where.
+                    grouped = members.get(pattern, {})
+                    found = [
+                        replace(violation, members=tuple(grouped.get(violation.path, ())[:4]))
+                        for violation in found
+                    ]
                     evaluated(name, found, measurement={
                         "pattern": pattern,
                         "modules_scanned": modules,

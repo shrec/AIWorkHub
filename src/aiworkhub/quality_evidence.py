@@ -4737,6 +4737,194 @@ def _reachability_record(
     return record
 
 
+# NF-2026-00598: a failed or not_available check's complete output is written
+# to an attempt artifact, and its row carries a short digest of the lines that
+# name the violation, so a bounded refusal never has to cut the evidence.
+_FAILURE_ARTIFACT_STATUSES = frozenset({STATUS_FAILED, STATUS_NOT_AVAILABLE})
+MAX_FAILURE_VIOLATION_LINES = 5
+MAX_FAILURE_VIOLATION_LINE_CHARS = 400
+_FAILURE_ARTIFACT_NAME_MAX_CHARS = 100
+_FAILURE_ARTIFACT_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _failure_artifact_name(check_id: str) -> str:
+    """``<safe check_id>-<sha256(check_id)[:12]>.json``; the digest keeps it unique."""
+
+    digest = hashlib.sha256(check_id.encode("utf-8", "surrogatepass")).hexdigest()[:12]
+    safe = _FAILURE_ARTIFACT_UNSAFE_RE.sub("_", check_id)[:_FAILURE_ARTIFACT_NAME_MAX_CHARS]
+    return f"{safe}-{digest}.json"
+
+
+def _summary_stdout(summary: str) -> str:
+    """Recover a declared check's stdout from its ``stdout:/stderr:`` summary.
+
+    A summary without that shape (a timeout-led one, a builtin check's text) is
+    returned whole: it is the only output there is.
+    """
+
+    prefix = "stdout:\n"
+    if not summary.startswith(prefix):
+        return summary
+    text = summary[len(prefix):]
+    cut = text.find("\nstderr:")
+    return text if cut < 0 else text[:cut]
+
+
+def _failure_violation_lines(summary: str) -> list[str]:
+    """At most 5 lines, 400 chars each, naming what the failed check found.
+
+    A JSON report with a ``violations`` list (the declared-invariants shape)
+    yields ``<invariant> <path>[:<line>] members=<a,b>: <detail>`` rows; any
+    other output yields its failure-marker lines, without context.
+    """
+
+    stdout = _summary_stdout(summary)
+    try:
+        report = json.loads(stdout)
+    except (ValueError, RecursionError):
+        report = None
+    rows = report.get("violations") if isinstance(report, Mapping) else None
+    if isinstance(rows, list):
+        lines: list[str] = []
+        for row in rows:
+            if len(lines) >= MAX_FAILURE_VIOLATION_LINES:
+                break
+            if not isinstance(row, Mapping):
+                continue
+            where = str(row.get("path") or "")
+            line_no = row.get("line")
+            if isinstance(line_no, int) and not isinstance(line_no, bool) and line_no > 0:
+                where = f"{where}:{line_no}"
+            members = row.get("members")
+            named = (
+                " members=" + ",".join(str(member) for member in members)
+                if isinstance(members, list) and members
+                else ""
+            )
+            text = f"{row.get('invariant', '')} {where}{named}: {row.get('detail', '')}"
+            lines.append(text[:MAX_FAILURE_VIOLATION_LINE_CHARS])
+        return lines
+    # Each line is capped first: a marker line longer than the budget would be
+    # skipped by the block builder rather than shortened.
+    capped = "\n".join(
+        line[:MAX_FAILURE_VIOLATION_LINE_CHARS] for line in stdout.splitlines()
+    )
+    block = _failure_marker_block(
+        capped,
+        budget=MAX_FAILURE_VIOLATION_LINES * (MAX_FAILURE_VIOLATION_LINE_CHARS + 1),
+        context_budget=0,
+    )
+    return [line for line in block.splitlines() if line != "..."][
+        :MAX_FAILURE_VIOLATION_LINES
+    ]
+
+
+def _gate_check_row(check: EvidenceCheck, failure_artifact_dir: Path | None) -> dict[str, Any]:
+    """One gate ``checks`` row: ``to_dict()``, plus the failure artifact when asked.
+
+    Fail closed: an artifact that cannot be written is recorded as
+    ``{'error': 'artifact_write_failed:<Exc>'}`` and never raises, so it can
+    never change the check's status or the gate's verdict.
+    """
+
+    row = check.to_dict()
+    if failure_artifact_dir is None or check.status not in _FAILURE_ARTIFACT_STATUSES:
+        return row
+    try:
+        # Lazy: worker_workspace is a heavy module the gate otherwise never needs.
+        from .worker_workspace import write_json_0600
+
+        path = Path(failure_artifact_dir) / _failure_artifact_name(check.check_id)
+        write_json_0600(path, {
+            "check_id": check.check_id,
+            "status": check.status,
+            "command": list(check.command),
+            "summary": check.summary,
+            "error": check.error,
+        })
+        committed = path.read_bytes()
+        row["failure_artifact"] = {
+            "path": str(path),
+            "sha256": hashlib.sha256(committed).hexdigest(),
+            "bytes": len(committed),
+        }
+    except Exception as exc:  # noqa: BLE001 - a missing artifact never changes the verdict
+        row["failure_artifact"] = {"error": f"artifact_write_failed:{type(exc).__name__}"}
+    try:
+        row["violation_lines"] = _failure_violation_lines(check.summary)
+    except Exception:  # noqa: BLE001 - the digest is advisory; the artifact holds the truth
+        row["violation_lines"] = []
+    return row
+
+
+def bounded_failure_refusal(gate: Mapping[str, Any], *, limit: int) -> str:
+    """Return ASCII JSON naming a failed gate's blockers, never longer than ``limit``.
+
+    Shape: ``{blockers, failed_checks: [{check_id, status, artifact, sha256,
+    violation_lines, violation_lines_omitted[, artifact_error]}],
+    failed_checks_omitted, blockers_omitted}``. It shrinks by dropping violation
+    lines from the last check backwards, then whole checks from the end, then
+    blockers from the end, counting every drop -- it never slices the string, so
+    the result always parses. Raises ``ValueError`` when even the empty shape
+    cannot fit ``limit``.
+    """
+
+    raw_blockers = gate.get("blocking_checks")
+    all_blockers = (
+        [str(b) for b in raw_blockers] if isinstance(raw_blockers, (list, tuple)) else []
+    )
+    blockers = all_blockers[:MAX_AFFECTED_PATHS]
+    wanted = set(all_blockers)
+    failed: list[dict[str, Any]] = []
+    failed_omitted = 0
+    raw_rows = gate.get("checks")
+    for row in raw_rows if isinstance(raw_rows, (list, tuple)) else ():
+        if not isinstance(row, Mapping) or str(row.get("check_id")) not in wanted:
+            continue
+        if len(failed) >= MAX_AFFECTED_PATHS:
+            failed_omitted += 1
+            continue
+        artifact = row.get("failure_artifact")
+        artifact = artifact if isinstance(artifact, Mapping) else {}
+        raw_lines = row.get("violation_lines")
+        lines = (
+            [str(line) for line in raw_lines] if isinstance(raw_lines, (list, tuple)) else []
+        )
+        entry: dict[str, Any] = {
+            "check_id": str(row.get("check_id") or ""),
+            "status": str(row.get("status") or ""),
+            "artifact": str(artifact.get("path") or ""),
+            "sha256": str(artifact.get("sha256") or ""),
+            "violation_lines": lines[:MAX_FAILURE_VIOLATION_LINES],
+            "violation_lines_omitted": max(0, len(lines) - MAX_FAILURE_VIOLATION_LINES),
+        }
+        if artifact.get("error"):
+            entry["artifact_error"] = str(artifact["error"])
+        failed.append(entry)
+    payload: dict[str, Any] = {
+        "blockers": blockers,
+        "failed_checks": failed,
+        "failed_checks_omitted": failed_omitted,
+        "blockers_omitted": len(all_blockers) - len(blockers),
+    }
+    text = json.dumps(payload, ensure_ascii=True)
+    while len(text) > limit:
+        with_lines = [entry for entry in failed if entry["violation_lines"]]
+        if with_lines:
+            with_lines[-1]["violation_lines"].pop()
+            with_lines[-1]["violation_lines_omitted"] += 1
+        elif failed:
+            failed.pop()
+            payload["failed_checks_omitted"] += 1
+        elif blockers:
+            blockers.pop()
+            payload["blockers_omitted"] += 1
+        else:
+            raise ValueError(f"failure_refusal_limit_too_small:{limit}<{len(text)}")
+        text = json.dumps(payload, ensure_ascii=True)
+    return text
+
+
 def run_completion_quality_gate(
     repo_root: Path | str,
     *,
@@ -4760,6 +4948,7 @@ def run_completion_quality_gate(
     baseline_root: Path | str | None = None,
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+    failure_artifact_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the mandatory review-quality floor for one task delta.
 
@@ -4899,7 +5088,10 @@ def run_completion_quality_gate(
         "schema_id": "aiworkhub.completion_quality_gate.v1",
         "passed": bool(verdict["passed"]),
         "changed_paths": list(affected[:MAX_AFFECTED_PATHS]),
-        "checks": [check.to_dict() for check in all_checks],
+        # NF-2026-00598: with an artifact dir, each failed/not_available row
+        # also names where its complete output was written; without one the
+        # rows are exactly ``to_dict()``.
+        "checks": [_gate_check_row(check, failure_artifact_dir) for check in all_checks],
         "blocking_checks": blockers,
         "config_error": config_error,
         "optional_gates": optional,

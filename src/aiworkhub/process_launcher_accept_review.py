@@ -5742,15 +5742,22 @@ def accept_review(
                             # provider to read constant-report digests for.
                             candidate_changed_path_hashes=reviewer_binding_hashes,
                             other_candidate_digests={},
+                            # NF-2026-00598: each failed check's complete output
+                            # lands beside this attempt's other artifacts.
+                            failure_artifact_dir=(
+                                Path(self.process_dir) / "attempt-artifacts"
+                                / request_id / "combined-tree"
+                            ),
                         )
                     if not union_quality.get("passed"):
-                        union_blockers = union_quality.get("blocking_checks") or []
-                        failed_checks = [row for row in union_quality.get("checks") or []
-                                         if row.get("check_id") in union_blockers][:3]
+                        # A bounded, always-parseable digest: dropping whole
+                        # lines and checks, never slicing mid-JSON. 1900 leaves
+                        # room under accept_failure_cause's 2000-char record.
                         raise WorkspaceError(
                             "combined_tree_quality_failed:"
-                            + json.dumps({"blockers": union_blockers,
-                                          "failed_checks": failed_checks})[:4000]
+                            + quality_evidence.bounded_failure_refusal(
+                                union_quality, limit=1900
+                            )
                         )
                     combined_tree_checks = [
                         {

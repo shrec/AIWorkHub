@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -345,6 +346,20 @@ def test_acceptance_enforces_omitted_policy_in_union_before_promotion(
         assert len(failure["failed_checks"]) == 1
         assert failure["failed_checks"][0]["check_id"] == "canonical-policy-check"
         assert failure["failed_checks"][0]["status"] == "failed"
+        # NF-2026-00598: the refusal names the complete-output artifact, which
+        # exists under this attempt's combined-tree directory with that digest.
+        artifact_root = (
+            Path(manager.process_dir) / "attempt-artifacts" / request_id / "combined-tree"
+        )
+        artifact = Path(failure["failed_checks"][0]["artifact"])
+        assert artifact.is_file()
+        assert artifact.parent == artifact_root
+        assert failure["failed_checks"][0]["sha256"] == hashlib.sha256(
+            artifact.read_bytes()
+        ).hexdigest()
+        assert json.loads(artifact.read_text(encoding="utf-8"))["check_id"] == (
+            "canonical-policy-check"
+        )
         assert not promote_calls
         assert not accept_calls
     else:
