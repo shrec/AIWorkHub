@@ -4,6 +4,7 @@ import ast
 import fnmatch
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -3659,6 +3660,18 @@ _SPARSE_FILL_GIT_ENV_OVERRIDES = frozenset({
 _SPARSE_FILL_FILLED = "filled"
 _SPARSE_FILL_EXISTS = "exists"
 _SPARSE_FILL_REFUSED = "refused"
+# NF-2026-02589: one fill reads every byte from ONE resolved snapshot. A ref
+# that moves under the fill restarts it from the new commit, at most this many
+# times; after that the fill fails closed with SPARSE_FILL_HEAD_MOVED_ERROR.
+SPARSE_FILL_SNAPSHOT_ATTEMPTS = 3
+SPARSE_FILL_HEAD_MOVED_ERROR = (
+    f"sparse_fill_head_moved:attempts={SPARSE_FILL_SNAPSHOT_ATTEMPTS}"
+)
+# Regular blob modes only (value: executable); links and gitlinks are skipped.
+_SPARSE_FILL_REGULAR_MODES = {"100644": False, "100755": True}
+_SPARSE_SNAPSHOT_VALIDATION_HEAD = "validation_head"
+_SPARSE_SNAPSHOT_TOOLCHAIN_HEAD = "toolchain_head"
+_SPARSE_SNAPSHOT_TOOLCHAIN_INDEX = "toolchain_index"
 
 
 @dataclass(frozen=True)
@@ -3679,47 +3692,276 @@ class SparseFillResult:
     # created; with ``filled`` this is the exact set cleanup removes. Not part
     # of the receipt's identity.
     created_dirs: tuple[str, ...] = field(default=(), compare=False)
+    # NF-2026-02589: ``<source>:<oid>`` of the one snapshot every filled byte
+    # was read from. Not part of the receipt's identity.
+    snapshot: str = field(default="", compare=False)
 
 
-def _tracked_sparse_inputs(source_root: Path) -> tuple[list[str], str]:
-    """Tracked docs/assets/scripts/src/tests/vscode-extension canonical paths, or a named error.
+@dataclass(frozen=True)
+class _SparseBlob:
+    """One snapshot blob: its bytes and whether its git mode is 100755."""
 
-    Only ``git ls-files`` decides what is canonical: untracked or ignored host
-    files are never candidates, and a failed listing never falls back to a walk.
+    data: bytes
+    executable: bool = False
+
+
+@dataclass(frozen=True)
+class _SparseSnapshot:
+    """The one tree a fill reads: where it lives and what it lists.
+
+    ``oid`` is the commit for a HEAD source and the listing digest for the
+    unborn-HEAD index source; ``entries`` are ``(relative, blob_oid,
+    executable)`` regular files under ``SPARSE_TOOLCHAIN_INPUT_ROOTS``.
+    """
+
+    source: str
+    git_root: Path
+    oid: str
+    entries: tuple[tuple[str, str, bool], ...] = ()
+
+    @property
+    def label(self) -> str:
+        return f"{self.source}:{self.oid}"
+
+
+def _sparse_fill_git(
+    git_root: Path,
+    args: Sequence[str],
+    *,
+    label: str = "git_ls_files",
+    stdin_bytes: bytes | None = None,
+    extra_env: Mapping[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess[bytes] | None, str]:
+    """Run one bounded git command in ``git_root``, or name why it could not run.
+
+    Variables git honours over ``-C`` are scrubbed so another index is never
+    read; ``extra_env`` is applied after the scrub (the private index of a
+    checkout). The error strings keep the listing's historical ``label`` prefix.
     """
 
     env = {
         key: value for key, value in _process_environ.items()
         if key.upper() not in _SPARSE_FILL_GIT_ENV_OVERRIDES
     }
+    env.update(extra_env or {})
+    stdin_kwargs: dict[str, Any] = (
+        {"input": stdin_bytes} if stdin_bytes is not None
+        else {"stdin": subprocess.DEVNULL}
+    )
     try:
-        listing = subprocess.run(
-            ["git", "-C", str(source_root), "ls-files", "-z", "--",
-             *SPARSE_TOOLCHAIN_INPUT_ROOTS],
+        completed = subprocess.run(
+            ["git", "-C", str(git_root), *args],
             capture_output=True,
-            stdin=subprocess.DEVNULL,
             timeout=SPARSE_FILL_GIT_TIMEOUT_SECONDS,
             check=False,
             env=env,
+            **stdin_kwargs,
         )
     except subprocess.TimeoutExpired:
-        return [], f"git_ls_files_timeout:{SPARSE_FILL_GIT_TIMEOUT_SECONDS}s"
+        return None, f"{label}_timeout:{SPARSE_FILL_GIT_TIMEOUT_SECONDS}s"
     except (OSError, subprocess.SubprocessError) as exc:
-        return [], f"git_ls_files_unavailable:{type(exc).__name__}"
+        return None, f"{label}_unavailable:{type(exc).__name__}"
+    return completed, ""
+
+
+def _sparse_relative(name: str) -> str:
+    """A repo-relative posix path from a git listing, or '' when it escapes."""
+
+    relative = posixpath.normpath(name) if name else ""
+    if (
+        not relative
+        or relative == "."
+        or relative.startswith(("/", "../"))
+        or relative == ".."
+    ):
+        return ""
+    return relative
+
+
+def _sparse_head_oid(git_root: Path) -> tuple[str, str]:
+    """``HEAD^{commit}`` of ``git_root``; '' when unborn or not a repository."""
+
+    probe, error = _sparse_fill_git(
+        git_root, ("rev-parse", "--verify", "-q", "HEAD^{commit}")
+    )
+    if probe is None:
+        return "", error
+    if probe.returncode != 0:
+        return "", ""
+    return probe.stdout.decode("ascii", errors="replace").strip(), ""
+
+
+def _sparse_is_own_toplevel(validation_root: Path) -> tuple[bool, str]:
+    """True when ``git rev-parse --show-toplevel`` names ``validation_root`` itself."""
+
+    probe, error = _sparse_fill_git(validation_root, ("rev-parse", "--show-toplevel"))
+    if probe is None:
+        return False, error
+    if probe.returncode != 0:
+        return False, ""
+    top = probe.stdout.decode("utf-8", errors="replace").strip()
+    if not top:
+        return False, ""
+    try:
+        return os.path.normcase(str(Path(top).resolve())) == os.path.normcase(
+            str(validation_root.resolve())
+        ), ""
+    except OSError:
+        return False, ""
+
+
+def _sparse_snapshot_listing(
+    source: str, git_root: Path, oid: str
+) -> tuple[tuple[tuple[str, str, bool], ...], str, str]:
+    """``(entries, listing_digest, error)`` of one snapshot's regular files.
+
+    A commit is listed with ``git ls-tree -r -z --full-tree``; the unborn-HEAD
+    index with ``git ls-files -s -z`` (stage 0 only). Only modes 100644/100755
+    are kept. A failed listing never falls back to a working-tree walk.
+    """
+
+    from_index = source == _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX
+    args: tuple[str, ...] = (
+        ("ls-files", "-s", "-z", "--", *SPARSE_TOOLCHAIN_INPUT_ROOTS)
+        if from_index
+        else ("ls-tree", "-r", "-z", "--full-tree", oid, "--",
+              *SPARSE_TOOLCHAIN_INPUT_ROOTS)
+    )
+    listing, error = _sparse_fill_git(git_root, args)
+    if listing is None:
+        return (), "", error
     if listing.returncode != 0:
-        return [], f"git_ls_files_failed:returncode={listing.returncode}"
-    tracked: set[str] = set()
-    for name in listing.stdout.decode("utf-8", errors="replace").split("\0"):
-        relative = posixpath.normpath(name) if name else ""
-        if (
-            not relative
-            or relative == "."
-            or relative.startswith(("/", "../"))
-            or relative == ".."
-        ):
+        return (), "", f"git_ls_files_failed:returncode={listing.returncode}"
+    entries: dict[str, tuple[str, bool]] = {}
+    for record in listing.stdout.split(b"\0"):
+        meta, separator, raw_name = record.partition(b"\t")
+        if not separator:
             continue
-        tracked.add(relative)
-    return sorted(tracked), ""
+        fields_ = meta.decode("ascii", errors="replace").split()
+        if len(fields_) != 3:
+            continue
+        if from_index:
+            mode, blob_oid, stage = fields_
+            if stage != "0":
+                continue
+        else:
+            mode, kind, blob_oid = fields_
+            if kind != "blob":
+                continue
+        executable = _SPARSE_FILL_REGULAR_MODES.get(mode)
+        if executable is None:
+            continue
+        relative = _sparse_relative(raw_name.decode("utf-8", errors="replace"))
+        if relative:
+            entries[relative] = (blob_oid, executable)
+    digest = hashlib.sha256(listing.stdout).hexdigest()
+    return (
+        tuple(
+            (relative, entries[relative][0], entries[relative][1])
+            for relative in sorted(entries)
+        ),
+        digest,
+        "",
+    )
+
+
+def _resolve_sparse_snapshot(
+    validation_root: Path, toolchain_root: Path, *, with_entries: bool
+) -> tuple[_SparseSnapshot | None, str]:
+    """Resolve the ONE snapshot a fill reads, or name why it cannot.
+
+    (a) A validation tree that is its own git toplevel reads its own
+    ``HEAD^{commit}`` (a linked worktree shares the object store). (b)
+    Otherwise the toolchain root's ``HEAD^{commit}``. (c) An unborn toolchain
+    ``HEAD`` reads the toolchain index's staged blobs; its ``oid`` is the
+    listing digest, so that source is always listed.
+    """
+
+    own_tree, error = _sparse_is_own_toplevel(validation_root)
+    if error:
+        return None, error
+    source, git_root, oid = "", toolchain_root, ""
+    if own_tree:
+        oid, error = _sparse_head_oid(validation_root)
+        if error:
+            return None, error
+        if oid:
+            source, git_root = _SPARSE_SNAPSHOT_VALIDATION_HEAD, validation_root
+    if not source:
+        oid, error = _sparse_head_oid(toolchain_root)
+        if error:
+            return None, error
+        source = (
+            _SPARSE_SNAPSHOT_TOOLCHAIN_HEAD if oid else _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX
+        )
+    entries: tuple[tuple[str, str, bool], ...] = ()
+    if with_entries or source == _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX:
+        entries, digest, error = _sparse_snapshot_listing(source, git_root, oid)
+        if error:
+            return None, error
+        if source == _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX:
+            oid = digest
+    return _SparseSnapshot(source=source, git_root=git_root, oid=oid, entries=entries), ""
+
+
+def _checkout_sparse_blobs(
+    git_root: Path, temp_repo: Path, entries: Sequence[tuple[str, str, bool]]
+) -> tuple[dict[str, bytes], str]:
+    """Each wanted snapshot entry's checkout bytes, keyed by relative path.
+
+    The entries' blob oids are staged into a private index and written by ONE
+    ``git checkout-index`` into a request-scoped scratch directory, so git
+    applies the repository's own eol conversion and smudge filters: a filled
+    file is byte-identical to what a checkout of the snapshot writes (a raw
+    blob would drop an autocrlf CRLF). Nothing is read from a working tree and
+    the scratch is disposed before returning.
+    """
+
+    if not entries:
+        return {}, ""
+    try:
+        scratch = runtime_temp.short_temp_dir(temp_repo)
+    except (runtime_temp.RuntimeTempError, OSError) as exc:
+        return {}, f"git_checkout_index_unavailable:{type(exc).__name__}"
+    try:
+        index_env = {"GIT_INDEX_FILE": str(scratch / "index")}
+        staged, error = _sparse_fill_git(
+            git_root, ("update-index", "-z", "--index-info"), label="git_update_index",
+            stdin_bytes=b"".join(
+                f"{'100755' if exe else '100644'} {oid}\t{relative}\0".encode("utf-8")
+                for relative, oid, exe in entries
+            ),
+            extra_env=index_env,
+        )
+        if staged is None:
+            return {}, error
+        if staged.returncode != 0:
+            return {}, f"git_update_index_failed:returncode={staged.returncode}"
+        out = scratch / "out"
+        out.mkdir()
+        written, error = _sparse_fill_git(
+            git_root, ("checkout-index", "-z", "--stdin", f"--prefix={out.as_posix()}/"),
+            label="git_checkout_index",
+            stdin_bytes=b"".join(f"{relative}\0".encode("utf-8") for relative, _o, _e in entries),
+            extra_env=index_env,
+        )
+        if written is None:
+            return {}, error
+        if written.returncode != 0:
+            return {}, f"git_checkout_index_failed:returncode={written.returncode}"
+        blobs: dict[str, bytes] = {}
+        for relative, _oid, _exe in entries:
+            try:
+                blobs[relative] = (out / relative).read_bytes()
+            except OSError:
+                return {}, f"git_checkout_index_missing:{relative}"
+        return blobs, ""
+    finally:
+        try:
+            runtime_temp.dispose_request_temp(scratch, repo=temp_repo)
+        except (runtime_temp.RuntimeTempError, OSError):
+            # Owner-stamped: terminal_log_retention reclaims an orphan scratch.
+            pass
 
 
 def _sparse_destination_refused(validation_root: Path, relative: str) -> bool:
@@ -3749,13 +3991,14 @@ def _sparse_destination_refused(validation_root: Path, relative: str) -> bool:
     return False
 
 
-def _copy_sparse_input(source: Path, validation_root: Path, relative: str) -> str:
-    """Copy one file's bytes and mode; never overwrite, never write through links.
+def _copy_sparse_input(blob: _SparseBlob, validation_root: Path, relative: str) -> str:
+    """Write one snapshot blob's bytes; never overwrite, never write through links.
 
     Returns ``filled``, ``exists`` (the exclusive create lost) or ``refused``
     (a link/junction ancestor, or a parent resolving outside the validation
-    root). Any failure after the exclusive create removes the partial
-    destination and re-raises.
+    root). A 100755 blob gains execute bits wherever the created file has read
+    bits (POSIX only; a 100644 blob keeps the creation mode). Any failure after
+    the exclusive create removes the partial destination and re-raises.
     """
 
     destination = validation_root / relative
@@ -3766,24 +4009,100 @@ def _copy_sparse_input(source: Path, validation_root: Path, relative: str) -> st
         return _SPARSE_FILL_REFUSED
     if not destination.parent.resolve().is_relative_to(validation_root.resolve()):
         return _SPARSE_FILL_REFUSED
-    with source.open("rb") as reader:
+    try:
+        writer = destination.open("xb")
+    except FileExistsError:
+        return _SPARSE_FILL_EXISTS
+    try:
+        with writer:
+            shutil.copyfileobj(io.BytesIO(blob.data), writer)
+        if blob.executable and not platform_io.is_windows():
+            mode = stat.S_IMODE(os.stat(destination).st_mode)
+            wanted = mode | ((mode & 0o444) >> 2)
+            if wanted != mode:
+                os.chmod(destination, wanted)
+    except BaseException:
         try:
-            writer = destination.open("xb")
-        except FileExistsError:
-            return _SPARSE_FILL_EXISTS
-        try:
-            with writer:
-                shutil.copyfileobj(reader, writer)
-            source_mode = stat.S_IMODE(os.stat(source).st_mode)
-            if stat.S_IMODE(os.stat(destination).st_mode) != source_mode:
-                shutil.copymode(source, destination)
-        except BaseException:
-            try:
-                destination.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+            destination.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return _SPARSE_FILL_FILLED
+
+
+def _fill_sparse_snapshot(
+    root: Path, snapshot: _SparseSnapshot, changed: set[str], temp_repo: Path
+) -> SparseFillResult:
+    """One fill attempt: copy the snapshot's absent, unchanged entries into ``root``.
+
+    ``temp_repo`` owns the request-scoped checkout scratch (the toolchain root).
+    """
+
+    missing: list[tuple[str, str, bool]] = []
+    for relative, blob_oid, executable in snapshot.entries:
+        if relative in changed or _SPARSE_FILL_SKIPPED_DIRS.intersection(
+            relative.split("/")
+        ):
+            continue
+        destination = root / relative
+        if destination.exists() or destination.is_symlink():
+            continue
+        missing.append((relative, blob_oid, executable))
+    if not missing:
+        return SparseFillResult(snapshot=snapshot.label)
+    blobs, error = _checkout_sparse_blobs(snapshot.git_root, temp_repo, missing)
+    if error:
+        # Fail closed, as a copy failure always has: no check may run on a
+        # sparse tree missing its inputs. Nothing was written yet.
+        raise OSError(f"sparse_fill_blob_read_failed:{error}")
+    missing_paths = [relative for relative, _oid, _exe in missing]
+    # Directories the fill may create: every ancestor below the root that is
+    # absent now. Recorded before any copy so cleanup removes only these (and
+    # only while empty); a pre-existing directory is never listed.
+    absent_dirs: set[str] = set()
+    for relative in missing_paths:
+        parts = relative.split("/")[:-1]
+        for depth in range(1, len(parts) + 1):
+            directory = "/".join(parts[:depth])
+            if not os.path.lexists(root / directory):
+                absent_dirs.add(directory)
+    capacity = parallelism.get_cpu_capacity()
+    workers, _selection = parallelism.compute_worker_count(
+        candidate_count=len(missing), reserve=max(1, capacity // 4)
+    )
+    try:
+        with parallelism.worker_pool_scope(), ThreadPoolExecutor(
+            max_workers=max(1, workers)
+        ) as pool:
+            outcomes = list(pool.map(
+                lambda item: _copy_sparse_input(
+                    _SparseBlob(blobs[item[0]], item[2]), root, item[0]
+                ),
+                missing,
+            ))
+    except BaseException as fill_error:
+        # A copy failure propagates (fail closed). Every path in ``missing``
+        # was absent before the fill, so whatever regular file sits there now
+        # (a partial copy included) is fill residue and must not outlive it.
+        try:
+            _remove_sparse_fill(root, SparseFillResult(
+                filled=tuple(sorted(missing_paths)),
+                created_dirs=tuple(sorted(absent_dirs)),
+            ))
+        except OSError as cleanup_error:
+            # The copy failure (or interrupt) stays the raised exception; the
+            # cleanup leftover rides along as a note instead of replacing it.
+            fill_error.add_note(str(cleanup_error))
+        raise
+    return SparseFillResult(
+        filled=tuple(sorted(
+            relative for relative, outcome in zip(missing_paths, outcomes)
+            if outcome == _SPARSE_FILL_FILLED
+        )),
+        refused=sum(1 for outcome in outcomes if outcome == _SPARSE_FILL_REFUSED),
+        created_dirs=tuple(sorted(absent_dirs)),
+        snapshot=snapshot.label,
+    )
 
 
 def _fill_sparse_toolchain_inputs(
@@ -3793,14 +4112,21 @@ def _fill_sparse_toolchain_inputs(
 ) -> SparseFillResult:
     """Fill tracked canonical docs/assets/scripts/src/tests/vscode-extension files a sparse tree lacks.
 
-    Candidates are the canonical root's ``git ls-files`` entries under
+    NF-2026-02589: every filled byte comes from ONE resolved snapshot read
+    from the git object store, never from a working tree (see
+    ``_resolve_sparse_snapshot`` for the order: the validation tree's own
+    ``HEAD``, else the toolchain ``HEAD``, else the unborn-HEAD toolchain
+    index). Candidates are that snapshot's regular files under
     ``SPARSE_TOOLCHAIN_INPUT_ROOTS``; a listing failure fills nothing and names
-    the reason in ``SparseFillResult.error``. A tracked regular file is copied
-    only when it is absent from the validation tree AND its repo-relative posix
-    path is not in ``changed_paths``: a candidate deletion is a changed path,
-    so it stays deleted and the check fails honestly. An existing file is never
+    the reason in ``SparseFillResult.error``. A file is copied only when it is
+    absent from the validation tree AND its repo-relative posix path is not in
+    ``changed_paths``: a candidate deletion is a changed path, so it stays
+    deleted and the check fails honestly. An existing file is never
     overwritten, so the candidate's bytes are what every check sees, and a
     destination reached through a symlink or junction is refused and counted.
+    If the snapshot ref moved while copying, the fill is removed and restarts
+    from the new ref, at most ``SPARSE_FILL_SNAPSHOT_ATTEMPTS`` times; then it
+    returns ``SPARSE_FILL_HEAD_MOVED_ERROR`` with nothing left behind.
     ``toolchain_root=None`` (the full-tree path) or the validation tree itself
     fills nothing. A copy failure other than "already exists" propagates (fail
     closed) and leaves no partial destination.
@@ -3817,70 +4143,25 @@ def _fill_sparse_toolchain_inputs(
         for path in changed_paths
         if str(path).strip()
     }
-    tracked, error = _tracked_sparse_inputs(source_root)
-    if error:
-        return SparseFillResult(error=error)
-    missing: list[str] = []
-    for relative in tracked:
-        if relative in changed or _SPARSE_FILL_SKIPPED_DIRS.intersection(
-            relative.split("/")
-        ):
-            continue
-        candidate = source_root / relative
-        if candidate.is_symlink() or not candidate.is_file():
-            continue
-        destination = root / relative
-        if destination.exists() or destination.is_symlink():
-            continue
-        missing.append(relative)
-    if not missing:
-        return SparseFillResult()
-    # Directories the fill may create: every ancestor below the root that is
-    # absent now. Recorded before any copy so cleanup removes only these (and
-    # only while empty); a pre-existing directory is never listed.
-    absent_dirs: set[str] = set()
-    for relative in missing:
-        parts = relative.split("/")[:-1]
-        for depth in range(1, len(parts) + 1):
-            directory = "/".join(parts[:depth])
-            if not os.path.lexists(root / directory):
-                absent_dirs.add(directory)
-    capacity = parallelism.get_cpu_capacity()
-    workers, _selection = parallelism.compute_worker_count(
-        candidate_count=len(missing), reserve=max(1, capacity // 4)
-    )
-    try:
-        with parallelism.worker_pool_scope(), ThreadPoolExecutor(
-            max_workers=max(1, workers)
-        ) as pool:
-            outcomes = list(pool.map(
-                lambda relative: _copy_sparse_input(
-                    source_root / relative, root, relative
-                ),
-                missing,
-            ))
-    except BaseException as fill_error:
-        # A copy failure propagates (fail closed). Every path in ``missing``
-        # was absent before the fill, so whatever regular file sits there now
-        # (a partial copy included) is fill residue and must not outlive it.
-        try:
-            _remove_sparse_fill(root, SparseFillResult(
-                filled=tuple(sorted(missing)),
-                created_dirs=tuple(sorted(absent_dirs)),
-            ))
-        except OSError as cleanup_error:
-            # The copy failure (or interrupt) stays the raised exception; the
-            # cleanup leftover rides along as a note instead of replacing it.
-            fill_error.add_note(str(cleanup_error))
-        raise
-    return SparseFillResult(
-        filled=tuple(sorted(
-            relative for relative, outcome in zip(missing, outcomes)
-            if outcome == _SPARSE_FILL_FILLED
-        )),
-        refused=sum(1 for outcome in outcomes if outcome == _SPARSE_FILL_REFUSED),
-        created_dirs=tuple(sorted(absent_dirs)),
-    )
+    for _attempt in range(SPARSE_FILL_SNAPSHOT_ATTEMPTS):
+        snapshot, error = _resolve_sparse_snapshot(root, source_root, with_entries=True)
+        if snapshot is None:
+            return SparseFillResult(error=error)
+        result = _fill_sparse_snapshot(root, snapshot, changed, source_root)
+        if result.error or not result.filled:
+            # Nothing was written, so nothing can be torn.
+            return result
+        again, again_error = _resolve_sparse_snapshot(root, source_root, with_entries=False)
+        if again is not None and again.label == snapshot.label:
+            return result
+        # The ref moved (or can no longer be resolved) under the fill: undo
+        # it. A cleanup failure propagates.
+        _remove_sparse_fill(root, result)
+        if again is None:
+            # Name the real cause instead of reporting a HEAD move.
+            return SparseFillResult(error=again_error)
+        # The ref moved: restart from the current ref.
+    return SparseFillResult(error=SPARSE_FILL_HEAD_MOVED_ERROR)
 
 
 def _remove_sparse_fill(
@@ -4168,6 +4449,23 @@ def run_declared_checks(
         if toolchain_root is not None
         else ""
     )
+    if sparse_fill.error == SPARSE_FILL_HEAD_MOVED_ERROR:
+        # NF-2026-02589 fail closed: no single snapshot held still for a whole
+        # fill, so no check may run against a tree of unknown provenance. The
+        # fill already removed itself, leaving the validation tree unchanged.
+        return [EvidenceCheck(
+            check_id="builtin:sparse_fill_snapshot",
+            kind="build",
+            status=STATUS_FAILED,
+            command=(),
+            affected_paths=affected,
+            summary=(
+                "sparse fill snapshot moved during every fill attempt: "
+                f"{sparse_fill.error}"
+            ),
+            provenance=f"builtin:sparse_fill_snapshot:cwd={root}{fill_provenance}",
+            error=sparse_fill.error,
+        )]
     results: list[EvidenceCheck] = []
     cleanup_error: OSError | None = None
     # NF-2026-02294: the fill exists only for the checks' lifetime. The
@@ -4198,6 +4496,8 @@ def run_declared_checks(
                 "sparse_inputs_filled": len(sparse_fill.filled),
                 "sparse_inputs_refused": sparse_fill.refused,
                 "sparse_inputs_fill_error": sparse_fill.error,
+                # NF-2026-02589: '<source>:<oid>' every filled byte came from.
+                "sparse_inputs_snapshot": sparse_fill.snapshot,
             }
             # NF-2026-02549: an entry's own ``timeout_seconds`` (validated to
             # 1..3600) replaces the call-level default for that check only.

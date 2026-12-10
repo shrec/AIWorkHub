@@ -5657,6 +5657,7 @@ def create_combined_validation_workspace(
     source_workspace: WorkerWorkspace,
     card: Mapping[str, Any],
     candidate_changed_paths: Iterable[str],
+    *, head_before: str = "",
 ) -> tuple[WorkerWorkspace, dict[str, Any]]:
     """Materialize current canonical state plus one retained candidate delta.
 
@@ -5665,9 +5666,12 @@ def create_combined_validation_workspace(
     then overlays the exact candidate paths last.  Its baseline is reset after
     the canonical overlay, so later scope checks observe only the candidate
     delta while validations execute against the complete union.  The caller
-    owns cleanup through :func:`cleanup_workspace`.
+    owns cleanup through :func:`cleanup_workspace` (one HEAD: ``gate_tree_commit``).
     """
 
+    from . import gate_tree_commit, worker_materialize  # NF-2026-02589, NF-2026-02237
+    if not head_before:
+        return gate_tree_commit.restart_on_head_move(source_workspace, card, candidate_changed_paths)
     repo = source_workspace.repo.resolve()
     candidate = sorted({_relative_repo_path(value) for value in candidate_changed_paths})
     if not candidate:
@@ -5685,13 +5689,12 @@ def create_combined_validation_workspace(
     request_id = f"union2_{source_digest}_{uuid.uuid4().hex[:16]}"
     combined = create_workspace(repo, request_id, union_card, "validation")
     try:
+        gate_tree_commit.require_head(combined.base_oid, head_before)  # NF-2026-02589
         # ``create_workspace`` seeds only the sparse closure, so tracked modules the
         # repo-declared checks import are absent.  Expand to the full ``HEAD`` union
         # (``forbidden`` restricts writes only and never removes paths here,
         # NF-2026-01119) before the overlays below, which still take precedence.
         # Fail closed on error.
-        from . import worker_materialize
-
         worker_materialize.expand_full_tree(
             combined.path, union_card, repo, run=_run, timeout=WORKTREE_CREATE_TIMEOUT_SECONDS,
             failure=lambda d: WorkspaceError("combined_tree_full_union_failed:" + d),

@@ -1,0 +1,448 @@
+"""NF-2026-02589: the gate tree is built from ONE canonical commit.
+
+The sparse toolchain fill used to list the LIVE canonical index and copy bytes
+from the LIVE canonical working tree, so a canonical commit that changed an
+existing file and added a new file depending on it tore the gate tree: the new
+file was filled while the existing one kept its old version. The fill now reads
+every byte from one resolved snapshot in the git object store and restarts when
+that ref moves; the combined-tree materialization restarts when canonical HEAD
+moves under it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from aiworkhub import quality_evidence, worker_workspace
+from aiworkhub.worker_workspace import (
+    WorkspaceError,
+    cleanup_workspace,
+    create_combined_validation_workspace,
+    create_workspace,
+)
+
+CONFIG = ".aiworkhub/quality.json"
+API = "src/pkg/api.py"
+USE_API = "src/pkg/use_api.py"
+CHECK_ID = "use-api-matches-api"
+
+# Passes iff use_api.py exists exactly when api.py is the API = 2 version: a
+# torn tree (C2's new file next to C1's api.py) fails it.
+_CONSISTENT_TREE = (
+    "from pathlib import Path; "
+    f"api = Path({API!r}).read_text(); "
+    f"used = Path({USE_API!r}).exists(); "
+    "raise SystemExit(0 if used == ('API = 2' in api) else 1)"
+)
+
+_GIT = shutil.which("git")
+requires_git = pytest.mark.skipif(_GIT is None, reason="git executable unavailable")
+
+
+def _env() -> dict[str, str]:
+    return {key: value for key, value in os.environ.items()
+            if not key.upper().startswith("GIT_")}
+
+
+def _git(root: Path, *args: str) -> str:
+    completed = subprocess.run(
+        [str(_GIT), "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false",
+         "-C", str(root), *args],
+        check=True, capture_output=True, stdin=subprocess.DEVNULL,
+        timeout=60, env=_env(),
+    )
+    return completed.stdout.decode("utf-8", errors="replace").strip()
+
+
+def _write(root: Path, relative: str, text: str) -> None:
+    path = root / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+
+
+def _declare(root: Path) -> None:
+    _write(root, CONFIG, json.dumps({"checks": [
+        {"id": CHECK_ID, "kind": "test",
+         "command": [sys.executable, "-c", _CONSISTENT_TREE]},
+    ]}))
+
+
+def _init_repo(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "test@example.com")
+    _git(root, "config", "user.name", "AIWorkHub Test")
+    _git(root, "config", "core.autocrlf", "false")
+
+
+def _commit_all(root: Path, message: str) -> str:
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", message)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _tree_blob(root: Path, commit: str, relative: str) -> str:
+    return _git(root, "ls-tree", commit, "--", relative).split()[2]
+
+
+def _disk_blob(root: Path, path: Path) -> str:
+    return _git(root, "hash-object", "--no-filters", str(path))
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    """Every file (sha256) and directory under ``root``; pycache is ignored."""
+
+    seen: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        parts = path.relative_to(root).parts
+        if "__pycache__" in parts:
+            continue
+        seen["/".join(parts)] = (
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            if path.is_file() else "<dir>"
+        )
+    return seen
+
+
+def _c1_with_both_files(canonical: Path) -> str:
+    _init_repo(canonical)
+    _declare(canonical)
+    _write(canonical, "src/pkg/__init__.py", "")
+    _write(canonical, API, "API = 1\n")
+    _write(canonical, USE_API, "USES = 1\n")
+    return _commit_all(canonical, "C1")
+
+
+def _commit_c2_both_changed(canonical: Path) -> str:
+    _write(canonical, API, "API = 2\n")
+    _write(canonical, USE_API, "USES = 2\n")
+    return _commit_all(canonical, "C2")
+
+
+def _committing_copy(
+    monkeypatch: pytest.MonkeyPatch, commit: object, *, every_call: bool,
+) -> list[int]:
+    """Wrap ``_copy_sparse_input`` so canonical commits between the fill's reads."""
+
+    real_copy = quality_evidence._copy_sparse_input
+    lock = threading.Lock()
+    calls: list[int] = []
+
+    def _copy_then_commit(blob: object, root: Path, relative: str) -> str:
+        outcome = real_copy(blob, root, relative)
+        with lock:
+            calls.append(1)
+            if every_call or len(calls) == 1:
+                commit()  # type: ignore[operator]
+        return outcome
+
+    monkeypatch.setattr(quality_evidence, "_copy_sparse_input", _copy_then_commit)
+    return calls
+
+
+@requires_git
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
+def test_gate_tree_never_receives_a_newer_commits_dependent_file(tmp_path: Path) -> None:
+    """New test 1: a C1 validation worktree gets nothing from canonical C2."""
+
+    canonical = tmp_path / "canonical"
+    _init_repo(canonical)
+    _declare(canonical)
+    _write(canonical, "src/pkg/__init__.py", "")
+    _write(canonical, API, "API = 1\n")
+    c1 = _commit_all(canonical, "C1")
+    validation = tmp_path / "validation"
+    _git(canonical, "worktree", "add", "--detach", str(validation), c1)
+    _write(canonical, API, "API = 2\n")
+    _write(canonical, USE_API, "from pkg.api import API\nassert API == 2\n")
+    _commit_all(canonical, "C2")
+
+    gate = quality_evidence.run_completion_quality_gate(
+        validation,
+        changed_paths=[CONFIG],
+        combined_tree_scope=True,
+        policy_root=None,
+        baseline_root=canonical,
+    )
+
+    row = next(item for item in gate["checks"] if item["check_id"] == CHECK_ID)
+    assert row["status"] == "passed", row["summary"]
+    assert gate["passed"] is True, gate["blocking_checks"]
+    assert not (validation / USE_API).exists()
+    assert (validation / API).read_text(encoding="utf-8") == "API = 1\n"
+
+
+@requires_git
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
+def test_worktree_fill_reads_one_commit_while_canonical_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New test 2: both filled files come from one commit, never one of each."""
+
+    canonical = tmp_path / "canonical"
+    c1 = _c1_with_both_files(canonical)
+    validation = tmp_path / "validation"
+    _git(canonical, "worktree", "add", "--detach", str(validation), c1)
+    (validation / API).unlink()
+    (validation / USE_API).unlink()
+    c2_holder: list[str] = []
+    _committing_copy(
+        monkeypatch,
+        lambda: c2_holder.append(_commit_c2_both_changed(canonical)),
+        every_call=False,
+    )
+
+    result = quality_evidence._fill_sparse_toolchain_inputs(
+        validation, canonical, [CONFIG],
+    )
+    try:
+        assert result.error == ""
+        assert set(result.filled) == {API, USE_API}
+        assert c2_holder, "canonical never committed C2 between the reads"
+        c2 = c2_holder[0]
+        filled = {
+            relative: _disk_blob(canonical, validation / relative)
+            for relative in (API, USE_API)
+        }
+        from_c1 = {relative: _tree_blob(canonical, c1, relative) for relative in filled}
+        from_c2 = {relative: _tree_blob(canonical, c2, relative) for relative in filled}
+        assert from_c1 != from_c2
+        assert filled in (from_c1, from_c2)
+        # The validation tree's own HEAD is the snapshot; C2 never moves it.
+        assert filled == from_c1
+        assert result.snapshot == f"validation_head:{c1}"
+    finally:
+        quality_evidence._remove_sparse_fill(validation, result)
+
+
+@requires_git
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
+def test_plain_dir_fill_restarts_from_the_new_toolchain_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A moved toolchain HEAD discards the fill and refills from the new HEAD."""
+
+    canonical = tmp_path / "canonical"
+    c1 = _c1_with_both_files(canonical)
+    union = tmp_path / "union"
+    _declare(union)
+    c2_holder: list[str] = []
+    calls = _committing_copy(
+        monkeypatch,
+        lambda: c2_holder.append(_commit_c2_both_changed(canonical)),
+        every_call=False,
+    )
+
+    result = quality_evidence._fill_sparse_toolchain_inputs(union, canonical, [CONFIG])
+    try:
+        assert result.error == ""
+        c2 = c2_holder[0]
+        assert result.snapshot == f"toolchain_head:{c2}"
+        # The first attempt's copies were redone: one fill per snapshot.
+        assert len(calls) == 2 * len(result.filled)
+        for relative in (API, USE_API):
+            assert _disk_blob(canonical, union / relative) == _tree_blob(
+                canonical, c2, relative
+            ), relative
+        assert _tree_blob(canonical, c1, API) != _tree_blob(canonical, c2, API)
+    finally:
+        quality_evidence._remove_sparse_fill(union, result)
+
+
+@requires_git
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
+def test_head_moving_on_every_attempt_fails_closed_without_residue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New test 3: three moved snapshots -> failed builtin row, tree untouched."""
+
+    canonical = tmp_path / "canonical"
+    _c1_with_both_files(canonical)
+    union = tmp_path / "union"
+    _declare(union)
+    before = _snapshot(union)
+    _committing_copy(
+        monkeypatch,
+        lambda: _git(canonical, "commit", "-q", "--allow-empty", "-m", "moved"),
+        every_call=True,
+    )
+
+    results = quality_evidence.run_declared_checks(
+        union, changed_paths=[CONFIG], toolchain_root=canonical,
+    )
+
+    assert [item.check_id for item in results] == ["builtin:sparse_fill_snapshot"]
+    assert results[0].status == "failed"
+    assert results[0].error == "sparse_fill_head_moved:attempts=3"
+    assert results[0].error == quality_evidence.SPARSE_FILL_HEAD_MOVED_ERROR
+    assert _snapshot(union) == before
+
+    gate = quality_evidence.run_completion_quality_gate(
+        union,
+        changed_paths=[CONFIG],
+        combined_tree_scope=True,
+        policy_root=None,
+        baseline_root=canonical,
+    )
+    assert gate["passed"] is False
+    assert _snapshot(union) == before
+
+
+def _combined_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, dict, object]:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _write(repo, "base.txt", "base\n")
+    _commit_all(repo, "C1")
+    worktree_root = tmp_path / "worktrees"
+    monkeypatch.setenv("AIWORKHUB_WORKTREE_ROOT", str(worktree_root))
+    card = {
+        "allowed_writes": ["feature.txt"],
+        "read_first": [],
+        "immutable_inputs": [],
+        "required_outputs": [],
+    }
+    candidate = create_workspace(repo, "candidate_request", card, "validation")
+    (candidate.path / "feature.txt").write_text("new\n", encoding="utf-8")
+    return repo, worktree_root, card, candidate
+
+
+def _commit_c2_files(repo: Path) -> str:
+    _write(repo, "c2_api.txt", "API = 2\n")
+    _write(repo, "c2_use_api.txt", "uses API = 2\n")
+    return _commit_all(repo, "C2")
+
+
+@requires_git
+def test_combined_tree_restarts_from_the_moved_canonical_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New test 4a: a commit during materialization rebuilds the union at C2."""
+
+    repo, _root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    real_overlay = worker_workspace._overlay_regular_path
+    c2_holder: list[str] = []
+
+    def _overlay_then_commit(source: Path, target: Path, relative: str) -> None:
+        real_overlay(source, target, relative)
+        if not c2_holder:
+            c2_holder.append(_commit_c2_files(repo))
+
+    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_commit)
+    try:
+        combined, evidence = create_combined_validation_workspace(
+            candidate, card, ["feature.txt"],
+        )
+        try:
+            assert c2_holder
+            assert combined.base_oid == c2_holder[0]
+            assert (combined.path / "c2_api.txt").read_text(encoding="utf-8") == (
+                "API = 2\n"
+            )
+            assert (combined.path / "c2_use_api.txt").read_text(encoding="utf-8") == (
+                "uses API = 2\n"
+            )
+            assert (combined.path / "feature.txt").read_text(encoding="utf-8") == "new\n"
+            assert evidence["candidate_paths"] == ["feature.txt"]
+        finally:
+            cleanup_workspace(combined.repo, combined.path, combined.home)
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
+@requires_git
+def test_combined_tree_gives_up_when_head_moves_on_every_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """New test 4b: three moved attempts raise and leave no union worktree."""
+
+    repo, worktree_root, card, candidate = _combined_fixture(tmp_path, monkeypatch)
+    real_overlay = worker_workspace._overlay_regular_path
+    commits: list[int] = []
+
+    def _overlay_then_commit(source: Path, target: Path, relative: str) -> None:
+        real_overlay(source, target, relative)
+        commits.append(1)
+        _git(repo, "commit", "-q", "--allow-empty", "-m", f"moved {len(commits)}")
+
+    monkeypatch.setattr(worker_workspace, "_overlay_regular_path", _overlay_then_commit)
+    try:
+        with pytest.raises(WorkspaceError, match="combined_tree_head_moved:attempts=3"):
+            create_combined_validation_workspace(candidate, card, ["feature.txt"])
+        # Every one of the three attempts saw canonical HEAD move under it.
+        assert len(commits) >= 3
+        leftovers = [
+            path for path in worktree_root.glob("union2_*")
+            if (path / "worktree").exists() or (path / "home").exists()
+        ]
+        assert leftovers == []
+        registered = _git(repo, "worktree", "list", "--porcelain")
+        assert "union2_" not in registered
+    finally:
+        cleanup_workspace(candidate.repo, candidate.path, candidate.home)
+
+
+@requires_git
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
+def test_blob_read_failure_fails_closed_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A snapshot blob that cannot be read stops the fill: no check may run."""
+
+    canonical = tmp_path / "canonical"
+    c1 = _c1_with_both_files(canonical)
+    validation = tmp_path / "validation"
+    _git(canonical, "worktree", "add", "--detach", str(validation), c1)
+    (validation / API).unlink()
+    before = _snapshot(validation)
+    monkeypatch.setattr(
+        quality_evidence, "_checkout_sparse_blobs",
+        lambda *_a: ({}, "git_checkout_index_failed:returncode=128"),
+    )
+
+    with pytest.raises(OSError, match="sparse_fill_blob_read_failed:git_checkout_index_failed"):
+        quality_evidence._fill_sparse_toolchain_inputs(validation, canonical, [CONFIG])
+    assert _snapshot(validation) == before
+
+
+@requires_git
+@pytest.mark.usefixtures("native_git_cwd_or_skip")
+def test_unresolvable_snapshot_after_fill_names_the_real_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-resolve failure undoes the fill and names its cause, not a HEAD move."""
+
+    canonical = tmp_path / "canonical"
+    c1 = _c1_with_both_files(canonical)
+    validation = tmp_path / "validation"
+    _git(canonical, "worktree", "add", "--detach", str(validation), c1)
+    (validation / API).unlink()
+    before = _snapshot(validation)
+    real_resolve = quality_evidence._resolve_sparse_snapshot
+    calls: list[bool] = []
+
+    def _resolve(validation_root: Path, toolchain_root: Path, *, with_entries: bool):
+        calls.append(with_entries)
+        if not with_entries:
+            return None, "sparse_snapshot_unavailable:probe"
+        return real_resolve(validation_root, toolchain_root, with_entries=with_entries)
+
+    monkeypatch.setattr(quality_evidence, "_resolve_sparse_snapshot", _resolve)
+
+    result = quality_evidence._fill_sparse_toolchain_inputs(validation, canonical, [CONFIG])
+
+    assert result.error == "sparse_snapshot_unavailable:probe"
+    assert result.error != quality_evidence.SPARSE_FILL_HEAD_MOVED_ERROR
+    assert result.filled == ()
+    assert calls == [True, False]
+    assert _snapshot(validation) == before
