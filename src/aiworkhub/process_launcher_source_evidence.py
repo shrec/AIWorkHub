@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Mapping
@@ -54,6 +55,68 @@ def _enclosing_symbol_lead(spans: list[tuple[int, int]], new_start: int) -> int:
         if header < first_changed <= end and header > best:
             best = header
     return first_changed - best if best else 0
+
+
+# The one omission label for a drifted path whose recorded base is unreadable.
+RECORDED_BASE_UNAVAILABLE = "recorded_base_unavailable"
+
+
+def _recorded_base_bytes(
+    repo: Path, workspace: Any, path: str, canonical: Path
+) -> tuple[bytes, dict[str, Any]]:
+    """The baseline bytes a candidate path is diffed against, plus row labels.
+
+    NF-2026-02595: the reviewer diff must be the candidate's own delta against
+    the base it was launched from, resolved exactly as the accept 3-way merge
+    does (``promotion_merge.plan_merges``).  Diffing against the live canonical
+    tree made every change canonical gained after that base look like a
+    candidate deletion.
+
+    A path absent from ``parent_baseline`` (legacy metadata or a workspace
+    without one) keeps the canonical read.  A path whose canonical bytes still
+    match the recorded digest uses them unlabelled, so undrifted output is
+    byte-identical.  A drifted path uses the verified recorded blob and is
+    labelled ``base_drift``; when that blob is missing, malformed or does not
+    match the digest the baseline is empty and named -- canonical bytes are
+    never substituted for a drifted base.
+    """
+
+    parent_baseline = getattr(workspace, "parent_baseline", None) or {}
+    if path not in parent_baseline:
+        return (canonical.read_bytes() if canonical.is_file() else b""), {}
+    from . import promotion_merge  # lazy: keeps this module's import graph flat
+
+    recorded = parent_baseline.get(path)
+    if recorded is None:
+        # The path did not exist at base: everything in it is the candidate's.
+        drifted = canonical.exists() or canonical.is_symlink()
+        return b"", ({"base_drift": True} if drifted else {})
+    digest = (
+        promotion_merge._parent_digest(workspace, path)
+        if isinstance(recorded, str)
+        else None
+    )
+    if (
+        digest is not None
+        and canonical.is_file()
+        and not canonical.is_symlink()
+    ):
+        canonical_bytes = canonical.read_bytes()
+        if hashlib.sha256(canonical_bytes).hexdigest() == digest:
+            return canonical_bytes, {}
+    oid = (getattr(workspace, "parent_baseline_blob", None) or {}).get(path)
+    if (
+        digest is not None
+        and isinstance(oid, str)
+        and promotion_merge._OID_RE.fullmatch(oid)
+    ):
+        blob = promotion_merge._cat_blob(repo, oid)
+        if blob is not None and hashlib.sha256(blob).hexdigest() == digest:
+            return blob, {"base_drift": True}
+    return b"", {
+        "base_drift": True,
+        "baseline_omission_reason": RECORDED_BASE_UNAVAILABLE,
+    }
 
 
 def quality_review_source_evidence(
@@ -116,7 +179,10 @@ def quality_review_source_evidence(
                     f"quality_review_candidate_unreadable:{path}"
                 )
             candidate_bytes = candidate.read_bytes()
-            baseline_bytes = baseline.read_bytes() if baseline.is_file() else b""
+            baseline_bytes, base_labels = _recorded_base_bytes(
+                Path(self.repo), workspace, path, baseline
+            )
+            row.update(base_labels)
         except OSError as exc:
             raise WorkspaceError(
                 f"quality_review_candidate_unreadable:{path}"

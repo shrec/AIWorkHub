@@ -4560,6 +4560,10 @@ def _source_evidence_rows(
         )[:MAX_TEXT_CHARS]
         if baseline_omission:
             result["baseline_omission_reason"] = baseline_omission
+        # NF-2026-02595: canonical moved past this path's recorded base; the
+        # diff is against that base, and the drift is only ever this label.
+        if row.get("base_drift") is True:
+            result["base_drift"] = True
         return result
 
     rows: list[dict[str, Any]] = []

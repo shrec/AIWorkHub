@@ -1086,6 +1086,9 @@ def _project_path(
         or row.get("baseline_omission_reason")
         or row.get("truncated")
         or row.get("diff_complete") is not True
+        # NF-2026-02595: a drifted path's diff is against its recorded base;
+        # re-reading ``authority_repo / path`` would restore the canonical one.
+        or row.get("base_drift")
     ):
         raise _ProjectionFallback("source_evidence_incomplete")
     baseline_file = authority_repo / path
