@@ -2838,27 +2838,35 @@ def finalization_neighbour_refusal(
         if isinstance(row, Mapping)
     ]
     text = _view_detail(view, failure_kind=view["failure_kind"])
+    error: WorkspaceError
     if view["failure_kind"] == FAILURE_KIND_TEST:
-        return ValidationRunError("validation_failed:" + FINALIZATION_FAILURE_PREFIX + text, rows)
-    if view["failure_kind"] == FAILURE_KIND_ENVIRONMENT:
-        return _workspace.ValidationEnvironmentBlocked(
+        error = ValidationRunError(
+            "validation_failed:" + FINALIZATION_FAILURE_PREFIX + text, rows
+        )
+    elif view["failure_kind"] == FAILURE_KIND_ENVIRONMENT:
+        error = _workspace.ValidationEnvironmentBlocked(
             "validation_environment_blocked:" + FINALIZATION_FAILURE_PREFIX + text, rows,
             restriction=str(recorded.get("restriction") or "") or "finalization_neighbour_tests",
         )
-    # NF-2026-01025: no verdict still names its cause -- the named refusal reason,
-    # the exit code, the exact neighbour command and the tail of what it printed.
-    cause = {
-        key: recorded.get(key)
-        for key in ("cause", "exit_code", "command", "output_tail")
-        if recorded.get(key) not in (None, "")
-    }
-    error = WorkspaceError(
-        FINALIZATION_UNRUNNABLE_PREFIX
-        + _view_detail(view, failure_kind=view["failure_kind"], **cause)
-    )
-    # NF-2026-02488: the finalizer persists ``getattr(exc, "results", None)`` as the
-    # attempt's validation rows; carry them so the cause is not lost with the error text.
-    error.results = rows  # type: ignore[attr-defined]
+    else:
+        # NF-2026-01025: no verdict still names its cause -- the named refusal reason,
+        # the exit code, the exact neighbour command and the tail of what it printed.
+        cause = {
+            key: recorded.get(key)
+            for key in ("cause", "exit_code", "command", "output_tail")
+            if recorded.get(key) not in (None, "")
+        }
+        error = WorkspaceError(
+            FINALIZATION_UNRUNNABLE_PREFIX
+            + _view_detail(view, failure_kind=view["failure_kind"], **cause)
+        )
+        # NF-2026-02488: the finalizer persists ``getattr(exc, "results", None)`` as the
+        # attempt's validation rows; carry them so the cause is not lost with the error text.
+        error.results = rows  # type: ignore[attr-defined]
+    # NF-2026-02471: the error text is cut at ~500 chars by the store; the full record
+    # (cause, exit_code, full command, output_tail, rows, selected tests) rides on the
+    # refusal so the finalizer persists it uncut into the attempt artifact.
+    error.neighbour_record = dict(recorded)  # type: ignore[attr-defined]
     return error
 
 

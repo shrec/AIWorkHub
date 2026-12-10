@@ -2497,6 +2497,27 @@ def replay_terminal_state(
     return "finalize_failed"
 
 
+def refusal_attempt_evidence(
+    exc: BaseException,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """NF-2026-02471: the rows and full neighbour record a refusal carries, uncut.
+
+    A finalization-neighbour refusal attaches ``results`` (declared rows then the
+    ``finalization_neighbour`` rows) and ``neighbour_record`` (cause, exit_code,
+    full command, output_tail, per-row tails, selected tests). The error text is
+    cut by the store, so the finalizer seals these into the attempt artifact.
+    Anything that is not a sequence of mappings / a mapping yields nothing.
+    """
+    raw_rows = getattr(exc, "results", None)
+    rows = (
+        [dict(row) for row in raw_rows if isinstance(row, Mapping)]
+        if isinstance(raw_rows, (list, tuple))
+        else []
+    )
+    record = getattr(exc, "neighbour_record", None)
+    return rows, (dict(record) if isinstance(record, Mapping) else None)
+
+
 def validation_environment_evidence(
     terminal_state: str,
     metadata: Mapping[str, Any],

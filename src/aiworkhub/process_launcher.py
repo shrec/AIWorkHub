@@ -8696,6 +8696,7 @@ class ProcessManager:
         quality_gate: dict[str, Any] | None = None,
         worker_mcp_gate: dict[str, Any] | None = None,
         error: str = "",
+        neighbour_record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Seal one bounded, replay-verifiable bundle before task transition.
 
@@ -8748,6 +8749,12 @@ class ProcessManager:
                 "checks": validations or [],
                 "quality_gate": quality_gate,
                 "worker_mcp_gate": worker_mcp_gate,
+                # NF-2026-02471: the durable, uncut finalization-neighbour record.
+                **(
+                    {"finalization_neighbour": neighbour_record}
+                    if neighbour_record is not None
+                    else {}
+                ),
             },
             "usage": {
                 "schema_id": "aiworkhub.attempt_usage.v1",
@@ -10389,6 +10396,8 @@ class ProcessManager:
             residual_contract_result: list[dict[str, Any]] = []
             attempt_artifact_receipt: dict[str, Any] | None = None
             attempt_artifact_error = ""
+            attempt_refusal_rows: list[dict[str, Any]] = []
+            finalization_neighbour_record: dict[str, Any] | None = None
             outcome_evidence_record: dict[str, Any] | None = None
             review_automation: dict[str, Any] = {}
             cleanup = True
@@ -11024,6 +11033,11 @@ class ProcessManager:
             except WorkspaceError as exc:
                 if isinstance(exc, ValidationRunError):
                     validations = [dict(row) for row in exc.results]
+                # NF-2026-02471: the rows and full neighbour record a refusal carries go
+                # to the attempt artifact uncut (never into the size-bounded event).
+                attempt_refusal_rows, finalization_neighbour_record = (
+                    _launcher_validation.refusal_attempt_evidence(exc)
+                )
                 error, worker_final_text = terminal_failure_classification.provider_no_effect_finding(str(exc), exit_code, metadata.get("stdout_path"), _worker_result_line)
                 # A workspace error reads ``<constant>:<caller text>``: the
                 # prefix is a reason this repository mints, the tail is a path,
@@ -11159,7 +11173,9 @@ class ProcessManager:
                         changed_paths=changed,
                         changed_path_hashes=failure_hashes,
                         required_outputs=required_output_records,
-                        validations=validations,
+                        # NF-2026-02471: a no-verdict neighbour refusal is a plain
+                        # WorkspaceError; its rows and full record live only here.
+                        validations=validations or attempt_refusal_rows,
                         review={
                             "kind": "terminal_outcome",
                             "release_transition_ok": bool(
@@ -11169,6 +11185,7 @@ class ProcessManager:
                         quality_gate=quality_gate,
                         worker_mcp_gate=worker_mcp_gate,
                         error=error,
+                        neighbour_record=finalization_neighbour_record,
                     )
                 except Exception as exc:  # preserve the truthful terminal outcome
                     attempt_artifact_error = (
