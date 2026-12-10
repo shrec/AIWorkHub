@@ -926,6 +926,7 @@ def test_cohort_read_loads_payloads_only_for_acceptance_events(tmp_path):
     _seed_task_store(db_path, _numbered([
         ("T", "claim", {"blob": "x" * 50_000}),
         ("T", "review_ready", {"blob": "y" * 50_000}),
+        ("T", "auto_accept_declined", {"state": "declined", "reasons": ["reviewer_defect_findings:2"]}),
         ("T", "accept_review", _acceptance("T", "R", "a" * 64)),
     ]))
     conn = sdlc_outcome_metrics.connect_readonly(db_path)
@@ -933,9 +934,13 @@ def test_cohort_read_loads_payloads_only_for_acceptance_events(tmp_path):
         rows, cohort = sdlc_outcome_metrics.read_decided_task_cohort(conn, 50)
     finally:
         conn.close()
+    # The lane's refusal payload is loaded (NF-2026-02596); claim and review_ready stay unread.
     assert [(row["event"], row["payload_json"] is None) for row in rows] == [
-        ("claim", True), ("review_ready", True), ("accept_review", False)
+        ("claim", True), ("review_ready", True),
+        ("auto_accept_declined", False), ("accept_review", False),
     ]
+    declined = next(row for row in rows if row["event"] == "auto_accept_declined")
+    assert "reviewer_defect_findings:2" in declined["payload_json"]
     assert sum(len(row["payload_json"] or "") for row in rows) < 5_000
     assert cohort.complete == frozenset({"T"})
 

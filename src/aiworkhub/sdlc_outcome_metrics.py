@@ -20,7 +20,7 @@ from typing import Any, NamedTuple
 
 from . import needfix_store, process_event_ledger, runtime_adapters, task_store, vscode_lm_worker
 from . import provider_usage, sdlc_phase_timeline
-from .auto_accept_lane import EVENT_AUTO_ACCEPTED
+from .auto_accept_lane import EVENT_AUTO_ACCEPTED, EVENT_DECLINED
 from .sqlite_readonly import connect_readonly
 
 SCHEMA_ID = "aiworkhub.sdlc_outcome_metrics.v1"
@@ -128,10 +128,12 @@ _CARD_SQL = (
 )
 
 # CROSS JOIN keeps the newest-first accept scan outermost, so LIMIT can only cut the last history.
-# Only acceptance payloads are ever parsed, so no other event's payload is loaded.
+# Only acceptance and lane-refusal payloads (both bounded) are loaded; claim and review_ready
+# payloads stay unread.
 _DECIDED_COHORT_SQL = """
 SELECT e.event_id AS event_id, e.task_id AS task_id, e.event AS event,
-       CASE WHEN e.event = 'accept_review' THEN e.payload_json END AS payload_json,
+       CASE WHEN e.event IN ('accept_review', 'auto_accept_declined')
+            THEN e.payload_json END AS payload_json,
        e.created_at AS created_at
 FROM task_events AS a CROSS JOIN task_events AS e ON e.task_id = a.task_id
 WHERE a.event = 'accept_review' AND a.task_id <> ''
@@ -849,6 +851,50 @@ def _compare_matched_outcomes(
     }
 
 
+REFUSAL_NO_LANE_ATTEMPT = "no_lane_attempt"
+REFUSAL_REASONS_UNRECORDED = "reasons_unrecorded"
+
+
+def auto_accept_refusals(
+    per_task: Mapping[str, Sequence[Mapping[str, Any]]], task_ids: Sequence[str]
+) -> dict[str, Any]:
+    """Lane candidates without an ``auto_accepted`` event, counted by recorded refusal reason.
+
+    A candidate is a verified-accepted task the lane can reach (no reviewer card). Its newest
+    ``auto_accept_declined`` payload gives the reasons; each distinct reason prefix (before
+    ``:``) counts the candidate once. A declined event with no readable reason is
+    ``reasons_unrecorded`` and a refused candidate with no declined event is
+    ``no_lane_attempt``: neither is dropped nor guessed.
+    """
+
+    candidates = [t for t in task_ids if not sdlc_phase_timeline.is_reviewer_task(t)]
+    by_reason: Counter[str] = Counter()
+    refused = 0
+    for task_id in candidates:
+        history = per_task.get(task_id, ())
+        if any(str(event.get("event") or "") == EVENT_AUTO_ACCEPTED for event in history):
+            continue
+        refused += 1
+        declined = [e for e in history if str(e.get("event") or "") == EVENT_DECLINED]
+        if not declined:
+            by_reason[REFUSAL_NO_LANE_ATTEMPT] += 1
+            continue
+        reasons = _payload(declined[-1]).get("reasons")
+        prefixes = {
+            reason.split(":", 1)[0].strip()
+            for reason in (reasons if isinstance(reasons, list) else [])
+            if isinstance(reason, str) and reason.split(":", 1)[0].strip()
+        }
+        for prefix in prefixes or {REFUSAL_REASONS_UNRECORDED}:
+            by_reason[prefix] += 1
+    return {
+        "candidates": len(candidates),
+        "refused": refused,
+        "by_reason": dict(sorted(by_reason.items())),
+        "event": EVENT_DECLINED,
+    }
+
+
 def auto_accepted_count(
     per_task: Mapping[str, Sequence[Mapping[str, Any]]], task_ids: Sequence[str]
 ) -> int:
@@ -1141,6 +1187,9 @@ def aggregate(
             ),
             "event": EVENT_AUTO_ACCEPTED,
         },
+        # NF-2026-02596: why the lane refused the candidates it did not accept. A sibling of
+        # ``auto_accepted``, whose exact shape other tests pin; it only counts, never decides.
+        "auto_accept_refusals": auto_accept_refusals(per_task, tuple(accepted)),
         # The same verified-accepted, whole-history denominator, split by the advisor
         # decision the accepted attempt recorded at launch.
         "by_advisor_status": _advisor_outcomes(

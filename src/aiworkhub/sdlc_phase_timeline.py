@@ -508,6 +508,84 @@ def _with_ledger_timing(
     return merged
 
 
+def _stamp_interval(
+    record: Mapping[str, Any] | None, start: str, end: str
+) -> tuple[datetime, datetime] | None:
+    """``record[start]`` .. ``record[end]``, or None when either is missing, unparsable or inverted."""
+
+    if record is None or record.get("card_failure"):
+        return None
+    first, last = _instant(record.get(start)), _instant(record.get(end))
+    if first is None or last is None or last < first:
+        return None
+    return first, last
+
+
+def _merged_overlap_seconds(
+    window: tuple[datetime, datetime], others: Iterable[tuple[datetime, datetime]]
+) -> float:
+    """Seconds of ``window`` covered by the union of ``others`` (overlaps merged, not summed)."""
+
+    clipped = sorted(
+        (max(begin, window[0]), min(finish, window[1]))
+        for begin, finish in others
+        if max(begin, window[0]) < min(finish, window[1])
+    )
+    covered = 0.0
+    reach: datetime | None = None
+    for begin, finish in clipped:
+        if reach is None or begin > reach:
+            covered += (finish - begin).total_seconds()
+            reach = finish
+        elif finish > reach:
+            covered += (finish - reach).total_seconds()
+            reach = finish
+    return round(covered, 3)
+
+
+def _manager_wait_during_accept(
+    ids: Sequence[str],
+    records: Mapping[str, Mapping[str, Any] | None],
+    *,
+    available: bool,
+) -> dict[str, Any]:
+    """How much of each card's manager wait overlapped ANOTHER cohort card's accept.
+
+    The wait window is ``manager_ready_at`` -> ``accept_started_at`` and an accept interval is
+    ``accept_started_at`` -> ``accepted_at``, both read from the record the card phases came
+    from. A card with a missing, unparsable or inverted stamp is unknown, never zero overlap;
+    a reviewer card has no manager wait and is not counted either way.
+    """
+
+    waiters = [task_id for task_id in ids if not is_reviewer_task(task_id)]
+    overlaps: list[float] = []
+    if available:
+        accepts = {
+            task_id: _stamp_interval(records.get(task_id), "accept_started_at", "accepted_at")
+            for task_id in ids
+        }
+        for task_id in waiters:
+            window = _stamp_interval(records.get(task_id), "manager_ready_at", "accept_started_at")
+            if window is None:
+                continue
+            # ponytail: O(n^2) over the decided cohort (bounded by limit); sweep-line if the
+            # cohort cap grows; only cohort cards' accepts are visible
+            overlaps.append(
+                _merged_overlap_seconds(
+                    window,
+                    (span for other, span in accepts.items() if other != task_id and span),
+                )
+            )
+    return {
+        "available": available,
+        "cards_known": len(overlaps),
+        "cards_unknown": len(waiters) - len(overlaps),
+        "cards_waiting_during_accept": sum(1 for value in overlaps if value > 0),
+        "overlap_seconds_total": round(sum(overlaps), 3) if overlaps else None,
+        "median_overlap_seconds": _median(overlaps),
+    }
+
+
 def summarize(
     evidence: PhaseEvidence | None,
     task_ids: Sequence[str],
@@ -527,12 +605,13 @@ def summarize(
     with_unknown = 0
     with_not_applicable = 0
     ranked: list[tuple[float, str, dict[str, Any]]] = []
+    timed_records: dict[str, Mapping[str, Any] | None] = {}
     for task_id in ids:
         if evidence.available:
+            timed = _with_ledger_timing(evidence.records.get(task_id), task_id, ledger)
+            timed_records[task_id] = timed
             derived = derive_card_phases(
-                _with_ledger_timing(evidence.records.get(task_id), task_id, ledger),
-                evidence.reviewer_times.get(task_id, ()),
-                task_id=task_id,
+                timed, evidence.reviewer_times.get(task_id, ()), task_id=task_id
             )
         else:
             derived = derive_card_phases(None, task_id=task_id)
@@ -603,6 +682,9 @@ def summarize(
         "slowest_limit": cap,
         "slowest_truncated": len(ranked) > cap,
         "unranked_total_unknown": len(ids) - len(ranked),
+        "manager_wait_during_accept": _manager_wait_during_accept(
+            ids, timed_records, available=evidence.available
+        ),
     }
 
 
