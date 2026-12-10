@@ -8,6 +8,8 @@ import json
 import os
 import re
 import sys
+import subprocess
+import tempfile
 import time
 import uuid
 from collections import Counter
@@ -1223,18 +1225,27 @@ def run_full_snapshot_validations(
         # run does, so the finalizer work after it is judged as ``validating``.
         _finalize_dispatch.note_validating(len(commands))
         return reused
+    # NF-2026-02586: the rows a selector proof carried over are not executed.
+    proven, semantic_evidence = _semantic_proven_rows(reuse, commands)
     snapshot, combined_tree = create_snapshot(workspace, authority, candidate)
     materialize_ms = int((time.monotonic() - materialize_started) * 1000)
     try:
         _finalize_dispatch.note_validating(len(commands))
         commands_started = time.monotonic()
-        validations = run_declared_validations(
-            snapshot,
-            authority,
-            route_metadata,
-            run_validations=run_validations,
-            route_resolver=route_resolver,
-            baseline_comparer=baseline_comparer,
+
+        def run_all() -> list[dict[str, Any]]:
+            return run_declared_validations(
+                snapshot,
+                authority,
+                route_metadata,
+                run_validations=run_validations,
+                route_resolver=route_resolver,
+                baseline_comparer=baseline_comparer,
+            )
+
+        # No store inputs here: only the proven rows narrow this run.
+        validations = _run_declared_incrementally(
+            workspace, authority, route_metadata, commands, None, run_all, proven
         )
         commands_ms = int((time.monotonic() - commands_started) * 1000)
         all_passed = not any(validation_runner._is_failing_row(row) for row in validations)
@@ -1251,6 +1262,7 @@ def run_full_snapshot_validations(
             # NF-2026-02479: where the finalization time went.
             "materialize_ms": materialize_ms,
             "commands_ms": commands_ms,
+            **({SEMANTIC_EVIDENCE_KEY: semantic_evidence} if semantic_evidence else {}),
         }
         if all_passed:  # NF-2026-02069: neighbours on this sealed tree
             from . import accept_neighbour_tests
@@ -1300,7 +1312,13 @@ ACCEPT_VALIDATION_REUSE_DIRNAME = "accept_validation_reuse"
 # One small JSON per task.  A record over this bound is never written (and an
 # oversized one is never read), so the next accept falls back to running all.
 ACCEPT_VALIDATION_REUSE_MAX_BYTES = 512 * 1024
-_REUSE_ROW_MARKERS = ("reused", "reused_from_digest")
+_REUSE_ROW_MARKERS = (
+    "reused",
+    "reused_from_digest",
+    # NF-2026-02586: a row a selector proof carried over is stored as a plain row.
+    "semantic_reuse",
+    "semantic_selector_digest",
+)
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 # Set only around the accept's own ``run_declared`` call and consumed by the
 # first ``run_declared_validations`` it reaches; ``(index, command)`` pairs
@@ -1635,20 +1653,30 @@ def _run_declared_incrementally(
     commands: list[str],
     inputs: Mapping[str, Any] | None,
     run_declared: Callable[[], list[dict[str, Any]]],
+    proven: Mapping[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run only the declared commands without a reusable passing row (NF-2026-01043)."""
+    """Run only the declared commands without a reusable passing row (NF-2026-01043).
+
+    ``proven`` (NF-2026-02586) adds the rows a selector proof carried over, through
+    the same narrowing; a row whose exact digest is recorded passing keeps that
+    record first.  Without ``inputs`` nothing is read from or written to the store.
+    """
 
     del authority  # every authority input is already folded into ``inputs``
-    if inputs is None:
+    if inputs is None and not proven:
         return run_declared()
-    digests = [_accept_row_digest(command, inputs) for command in commands]
-    location = _accept_reuse_location(workspace, route_metadata)
+    digests = [_accept_row_digest(command, inputs or {}) for command in commands]
+    location = (
+        _accept_reuse_location(workspace, route_metadata) if inputs is not None else None
+    )
     stored = _load_accept_reuse_rows(location)
     reused: dict[int, dict[str, Any]] = {}
     for index, (command, digest) in enumerate(zip(commands, digests, strict=True)):
         row = stored.get(digest)
         if row is not None and row.get("command", command) == command:
             reused[index] = {**row, "reused": True, "reused_from_digest": digest}
+    for index, row in (proven or {}).items():
+        reused.setdefault(index, dict(row))
     pending = [index for index in range(len(commands)) if index not in reused]
     if not pending:
         return [reused[index] for index in range(len(commands))]
@@ -1729,6 +1757,8 @@ def run_union_validations_once(
         }
     # NF-2026-01043: incremental by default -- a retried accept re-executes only
     # the rows whose recorded digest is unknown, changed, or failed.
+    # NF-2026-02586: and none whose earlier pass a selector proof carried over.
+    proven, semantic_evidence = _semantic_proven_rows(reuse, commands)
     rows = _run_declared_incrementally(
         workspace,
         authority,
@@ -1744,6 +1774,7 @@ def run_union_validations_once(
             route_resolver=route_resolver,
         ),
         run_declared,
+        proven,
     )
     if identity is None:
         return rows, None
@@ -1759,12 +1790,631 @@ def run_union_validations_once(
         "validations_all_passed": not any(
             validation_runner._is_failing_row(row) for row in rows
         ),
+        **({SEMANTIC_EVIDENCE_KEY: semantic_evidence} if semantic_evidence else {}),
     }
     return rows, {
         "full_validation_snapshot": snapshot,
         "validations": rows,
         "reused_from": ACCEPT_UNION_REUSE_SOURCE,
     }
+
+
+# --- NF-2026-02586: function-level accept re-validation ----------------------
+#
+# A canonical HEAD that moved during accept, or a manager correction, used to
+# re-run every declared row.  Each row that is a plain pytest run is now judged
+# by ``test_impact_select.select_tests`` over exactly the changed lines: a row
+# none of whose test files the selector picks keeps its earlier passing result,
+# every other row runs again.  Whatever the selector cannot prove -- a
+# full-suite answer, a missing map, an unmapped or non-Python path, a row that
+# is no plain pytest run, any exception -- runs the row exactly as before.
+SEMANTIC_ROW_REUSE_KEY = "semantic_row_reuse"
+SEMANTIC_EVIDENCE_KEY = "semantic_revalidation"
+SEMANTIC_REVALIDATION_SCHEMA_ID = "aiworkhub.accept_semantic_revalidation.v1"
+SEMANTIC_DECISION_REUSED = "reused"
+SEMANTIC_DECISION_RERUN = "rerun"
+SEMANTIC_TRIGGER_HEAD_MOVE = "head_move"
+SEMANTIC_TRIGGER_MANAGER_CORRECTION = "manager_correction"
+# Beyond this many paths the selector is not consulted and every row runs: it
+# bounds the selector's argv and the synthetic commits' git calls.
+SEMANTIC_PATH_LIMIT = 512
+_SEMANTIC_REASON_CHARS = 300
+_PYTHON_LAUNCHER = re.compile(r"python(?:3(?:\.\d+)?)?(?:\.exe)?", re.IGNORECASE)
+# A fixed identity and date keep the synthetic correction commits reproducible
+# and independent of the host's git configuration.
+_SEMANTIC_COMMIT_ENV = {
+    "GIT_AUTHOR_NAME": "aiworkhub",
+    "GIT_AUTHOR_EMAIL": "aiworkhub@localhost",
+    "GIT_AUTHOR_DATE": "1700000000 +0000",
+    "GIT_COMMITTER_NAME": "aiworkhub",
+    "GIT_COMMITTER_EMAIL": "aiworkhub@localhost",
+    "GIT_COMMITTER_DATE": "1700000000 +0000",
+}
+
+
+def semantic_row_targets(command: Any) -> tuple[str, ...] | None:
+    """The test paths a plain ``[python -m] pytest`` row collects whole, else ``None``.
+
+    A named subset of ``accept_neighbour_tests._pytest_whole_files``: the command
+    must also start with the runner itself and name only paths under ``tests/``,
+    so an option value, ``--pyargs`` or a wrapper script never passes for a test.
+    """
+    from . import accept_neighbour_tests
+    from . import test_impact_select as _impact
+    from .task_templates import split_command_argv
+
+    if not isinstance(command, str):
+        return None
+    try:
+        tokens = [token.strip("\"'") for token in split_command_argv(command)]
+    except (TypeError, ValueError):
+        return None
+    launcher = tokens[0].replace("\\", "/").rsplit("/", 1)[-1] if tokens else ""
+    if launcher != "pytest" and not (
+        _PYTHON_LAUNCHER.fullmatch(launcher) and tokens[1:3] == ["-m", "pytest"]
+    ):
+        return None
+    targets = tuple(accept_neighbour_tests._pytest_whole_files([command]))
+    if not targets:
+        return None
+    for target in targets:
+        directory = target == "tests" or (
+            target.startswith("tests/") and not target.endswith(".py")
+        )
+        if not (directory or _impact.is_test_module(target)):
+            return None
+    return targets
+
+
+def _semantic_digest(subject: Mapping[str, Any]) -> str:
+    blob = json.dumps(subject, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _unproven(subject: Mapping[str, Any], reason: str) -> dict[str, Any]:
+    reason = reason[:_SEMANTIC_REASON_CHARS]
+    return {
+        "ok": False,
+        "reason": reason,
+        "selected": [],
+        "changed_paths": [],
+        "selector_digest": _semantic_digest({**subject, "refused": reason}),
+    }
+
+
+def semantic_selection_proof(
+    root: Path,
+    base: str,
+    *,
+    head: str | None = None,
+    paths: Iterable[str] = (),
+    map_path: Path | None = None,
+) -> dict[str, Any]:
+    """One ``select_tests`` answer for ``base..head`` over ``paths``, or why it proves nothing.
+
+    ``ok`` only when the recorded map is readable, every requested path is a
+    Python file the diff shows, and every changed path is mapped (a new test
+    module excepted: the selector picks it whole).
+    """
+    from . import test_impact_select as _impact
+
+    requested = sorted({str(path).replace("\\", "/") for path in paths})
+    subject: dict[str, Any] = {"base": str(base or ""), "head": head, "paths": requested}
+    try:
+        if not base:
+            return _unproven(subject, "selector_base_unknown")
+        if not requested:
+            return _unproven(subject, "no_changed_paths")
+        if len(requested) > SEMANTIC_PATH_LIMIT:
+            return _unproven(subject, f"changed_paths_over_limit:{len(requested)}")
+        for path in requested:
+            if not path.endswith(".py"):
+                return _unproven(subject, f"non_python_changed_path:{path}")
+        map_file = (
+            Path(map_path)
+            if map_path is not None
+            else _impact.map_directory(Path(root)) / _impact.MAP_FILE_NAME
+        )
+        payload, problem = _impact.load_map(map_file)
+        digests = payload.get("digests") if payload is not None else None
+        tests = payload.get("tests") if payload is not None else None
+        if (
+            problem is not None
+            or not isinstance(digests, Mapping)
+            or not isinstance(tests, Mapping)
+        ):
+            return _unproven(
+                subject, f"recorder_map_unavailable:{problem or 'map_schema_mismatch'}"
+            )
+        recorded_tests = sorted(
+            {
+                str(
+                    row.get("file")
+                    if isinstance(row, Mapping) and row.get("file")
+                    else str(nodeid).split("::", 1)[0]
+                ).replace("\\", "/")
+                for nodeid, row in tests.items()
+            }
+        )
+        subject["map_sha256"] = hashlib.sha256(map_file.read_bytes()).hexdigest()
+        result = _impact.select_tests(
+            Path(root), str(base), head=head, paths=requested, map_path=map_file
+        )
+        subject["selection"] = result.to_json()
+        if result.full_suite_required:
+            return _unproven(
+                subject, "full_suite_required:" + ";".join(result.full_suite_reasons)
+            )
+        changed = sorted(str(path) for path in result.changed_paths)
+        for path in changed:
+            if not path.endswith(".py"):
+                return _unproven(subject, f"non_python_changed_path:{path}")
+            if path not in digests and not _impact.is_test_module(path):
+                return _unproven(subject, f"unmapped_changed_path:{path}")
+        unseen = [path for path in requested if path not in changed]
+        if unseen:
+            # A path the validated tree held differently, which the diff no longer
+            # shows (reverted, ignored by the selector): nothing is proven about it.
+            return _unproven(subject, f"changed_path_not_in_diff:{unseen[0]}")
+        return {
+            "ok": True,
+            "reason": "selector_proved",
+            "selected": sorted(str(test) for test in result.selected),
+            "changed_paths": changed,
+            # Test files the map holds recordings for: a row naming any other one
+            # is unproven, since the selector can never pick what it never saw.
+            "recorded_tests": recorded_tests,
+            "selector_digest": _semantic_digest(subject),
+        }
+    except Exception as exc:  # noqa: BLE001 -- any doubt runs every row
+        return _unproven(subject, f"selector_error:{type(exc).__name__}")
+
+
+def _semantic_prior_passed(row: Any, command: str) -> bool:
+    return (
+        isinstance(row, Mapping)
+        and row.get("command", command) == command
+        and not isinstance(row.get("returncode"), bool)
+        and _accept_row_passed(row)
+    )
+
+
+def semantic_row_decisions(
+    commands: Iterable[str], prior_rows: Any, proof: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """``reused`` or ``rerun`` with its reason and the selector digest, per declared row.
+
+    A row is reused only when the proof holds, its earlier row passed for the
+    same command, it is a plain pytest run, no changed path is one of its test
+    paths, no selected test sits in its test paths, and the recorder map holds
+    a recording for every test path it names.
+    """
+    from . import card_contract_advice as _advice
+
+    command_list = [str(command) for command in commands]
+    proved = isinstance(proof, Mapping) and proof.get("ok") is True
+    digest = str(proof.get("selector_digest") or "") if isinstance(proof, Mapping) else ""
+    refusal = (
+        str(proof.get("reason") or "") if isinstance(proof, Mapping) else ""
+    ) or "selector_unproven"
+
+    def entry(index: int, verdict: str, reason: str) -> dict[str, Any]:
+        return {
+            "index": index,
+            "command": command_list[index],
+            "decision": verdict,
+            "reason": reason[:_SEMANTIC_REASON_CHARS],
+            "selector_digest": digest,
+        }
+
+    try:
+        rows = list(prior_rows) if isinstance(prior_rows, (list, tuple)) else None
+        recorded_raw = proof.get("recorded_tests") if isinstance(proof, Mapping) else None
+        recorded = (
+            frozenset(str(test) for test in recorded_raw)
+            if isinstance(recorded_raw, (list, tuple, set, frozenset))
+            else None
+        )
+        decisions: list[dict[str, Any]] = []
+        for index, command in enumerate(command_list):
+            if not proved:
+                reason = refusal
+            elif rows is None or len(rows) != len(command_list):
+                reason = "prior_rows_misaligned"
+            elif not _semantic_prior_passed(rows[index], command):
+                reason = "no_passing_prior_row"
+            elif (targets := semantic_row_targets(command)) is None:
+                reason = "not_plain_pytest"
+            else:
+                touched = [
+                    path for path in proof["changed_paths"] if _advice._covers(targets, path)
+                ]
+                hits = [
+                    test
+                    for test in proof["selected"]
+                    if _advice._covers(targets, str(test).split("::", 1)[0])
+                ]
+                # A test file the map never recorded can never be selected, so an
+                # empty selection says nothing about it: such a row runs again.
+                # A directory target never counts as recorded: it may also collect
+                # a test file the map never recorded, which no selection can name.
+                unrecorded = (
+                    None
+                    if recorded is None
+                    else [
+                        target
+                        for target in targets
+                        if not target.endswith(".py")
+                        or not any(_advice._covers((target,), test) for test in recorded)
+                    ]
+                )
+                if touched:
+                    reason = f"row_test_path_changed:{touched[0]}"
+                elif hits:
+                    reason = f"selected_tests_in_row:{len(hits)}:{hits[0]}"
+                elif unrecorded is None:
+                    reason = "recorded_tests_unknown"
+                elif unrecorded:
+                    reason = f"row_test_unrecorded:{unrecorded[0]}"
+                else:
+                    decisions.append(
+                        entry(index, SEMANTIC_DECISION_REUSED, "no_selected_test_in_row")
+                    )
+                    continue
+            decisions.append(entry(index, SEMANTIC_DECISION_RERUN, reason))
+        return decisions
+    except Exception as exc:  # noqa: BLE001 -- any doubt runs every row
+        return [
+            entry(index, SEMANTIC_DECISION_RERUN, f"decision_error:{type(exc).__name__}")
+            for index in range(len(command_list))
+        ]
+
+
+def semantic_row_reuse(
+    commands: Iterable[str],
+    prior_rows: Any,
+    proof: Mapping[str, Any],
+    *,
+    trigger: str,
+) -> dict[str, Any]:
+    """The ``reuse`` mapping that carries per-row decisions into the next run.
+
+    It holds no ``full_validation_snapshot``, so neither the finalizer reuse nor
+    the neighbour-test reuse can mistake it for a whole-tree record.
+    """
+    command_list = [str(command) for command in commands]
+    decisions = semantic_row_decisions(command_list, prior_rows, proof)
+    rows = [
+        dict(prior_rows[item["index"]])
+        if item["decision"] == SEMANTIC_DECISION_REUSED
+        else None
+        for item in decisions
+    ]
+    return {
+        SEMANTIC_ROW_REUSE_KEY: {
+            "schema_id": SEMANTIC_REVALIDATION_SCHEMA_ID,
+            "trigger": trigger,
+            "decisions": decisions,
+            "rows": rows,
+        }
+    }
+
+
+def _semantic_proven_rows(
+    reuse: Mapping[str, Any] | None, commands: list[str]
+) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | None]:
+    """``(index -> carried-over row, evidence)``; ``({}, None)`` without a semantic block."""
+
+    block = reuse.get(SEMANTIC_ROW_REUSE_KEY) if isinstance(reuse, Mapping) else None
+    if not isinstance(block, Mapping):
+        return {}, None
+    evidence: dict[str, Any] = {
+        "schema_id": SEMANTIC_REVALIDATION_SCHEMA_ID,
+        "trigger": str(block.get("trigger") or ""),
+    }
+    decisions, rows = block.get("decisions"), block.get("rows")
+    if not (
+        isinstance(decisions, list)
+        and isinstance(rows, list)
+        and len(decisions) == len(rows) == len(commands)
+    ):
+        evidence["decisions"] = [
+            {
+                "index": index,
+                "command": command,
+                "decision": SEMANTIC_DECISION_RERUN,
+                "reason": "semantic_reuse_misaligned",
+                "selector_digest": "",
+            }
+            for index, command in enumerate(commands)
+        ]
+        return {}, evidence
+    proven: dict[int, dict[str, Any]] = {}
+    recorded: list[dict[str, Any]] = []
+    for index, (item, row) in enumerate(zip(decisions, rows, strict=True)):
+        item = dict(item) if isinstance(item, Mapping) else {}
+        if item.get("decision") == SEMANTIC_DECISION_REUSED and (
+            item.get("command") != commands[index]
+            or not _semantic_prior_passed(row, commands[index])
+        ):
+            item.update(decision=SEMANTIC_DECISION_RERUN, reason="semantic_reuse_misaligned")
+        if item.get("decision") == SEMANTIC_DECISION_REUSED:
+            proven[index] = {
+                **dict(row),
+                "reused": True,
+                "semantic_reuse": True,
+                "semantic_selector_digest": str(item.get("selector_digest") or ""),
+            }
+        else:
+            item["decision"] = SEMANTIC_DECISION_RERUN
+        recorded.append({**item, "index": index, "command": commands[index]})
+    evidence["decisions"] = recorded
+    return proven, evidence
+
+
+def head_move_semantic_reuse(
+    repo: Path,
+    authority: Mapping[str, Any],
+    prior_rows: Any,
+    *,
+    pinned_head: str | None,
+    drift: Iterable[str],
+    workspace: WorkerWorkspace,
+    changed: Iterable[str],
+) -> dict[str, Any]:
+    """Per-row decisions after canonical moved from ``pinned_head`` during accept.
+
+    The rows were measured on canonical plus the candidate, so the proof diffs
+    ``pinned_head`` against a synthetic commit of the moved canonical checkout
+    (held still by the promotion lock, an uncommitted peer promotion counting
+    exactly like a commit) with the candidate's ``changed`` bytes laid over it,
+    over the drifted and the candidate paths together.  Any failure to build
+    that tree leaves the proof unproven, so every row runs again.
+    """
+    proof = _head_move_proof(
+        workspace, Path(repo), str(pinned_head or ""), drift, changed
+    )
+    return semantic_row_reuse(
+        declared_validation_commands(authority),
+        prior_rows,
+        proof,
+        trigger=SEMANTIC_TRIGGER_HEAD_MOVE,
+    )
+
+
+def _semantic_commit(
+    repo: Path, base: str, entries: Mapping[str, bytes | None], scratch: Path
+) -> str:
+    """A dangling commit of ``base`` with ``entries`` written, or removed for ``None``.
+
+    A private index under ``scratch`` leaves the repository's index and every
+    ref alone; only unreachable objects are added, which git's gc collects.
+    """
+    env = {
+        **os.environ,
+        **_SEMANTIC_COMMIT_ENV,
+        "GIT_INDEX_FILE": str(Path(scratch).resolve() / f"index-{uuid.uuid4().hex}"),
+    }
+
+    def git(*args: str, data: bytes | None = None) -> str:
+        completed = subprocess.run(
+            ["git", "-c", "core.quotePath=false", *args],
+            cwd=repo,
+            input=data,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        if completed.returncode != 0:
+            raise WorkspaceError(f"semantic_commit_failed:{args[0]}:{completed.returncode}")
+        return completed.stdout.decode("utf-8", "replace").strip()
+
+    git("read-tree", base)
+    blobs: dict[str, str] = {}
+    records: list[bytes] = []
+    for relative, data in sorted(entries.items()):
+        if data is None:
+            records.append(b"0 " + b"0" * len(base) + b"\t" + relative.encode("utf-8"))
+            continue
+        key = hashlib.sha256(data).hexdigest()
+        if key not in blobs:
+            blobs[key] = git("hash-object", "-w", "--no-filters", "--stdin", data=data)
+        records.append(f"100644 {blobs[key]}\t{relative}".encode("utf-8"))
+    if records:
+        git("update-index", "-z", "--index-info", data=b"\0".join(records) + b"\0")
+    tree = git("write-tree")
+    return git("commit-tree", tree, "-p", base, "-m", "aiworkhub semantic revalidation")
+
+
+def _correction_proof(
+    workspace: WorkerWorkspace,
+    repo: Path,
+    candidate: list[str],
+    paths: list[str],
+    originals: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The selector's answer for exactly a correction's lines, on complete trees.
+
+    Two synthetic commits of canonical ``HEAD`` (plus its uncommitted delta) hold
+    the validated candidate and the corrected one, so the diff is only the
+    correction and the import graph is the whole tree, never the sparse worktree.
+    """
+    from .promotion_merge import plan_merges
+
+    subject: dict[str, Any] = {
+        "trigger": SEMANTIC_TRIGGER_MANAGER_CORRECTION,
+        "candidate": candidate,
+        "paths": paths,
+    }
+    if not paths:
+        return _unproven(subject, "no_changed_paths")
+    if plan_merges(workspace, candidate):
+        return _unproven(subject, "candidate_merge_present")
+    head = _worker_workspace._run(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=repo)
+    if head.returncode != 0:
+        return _unproven(subject, "canonical_head_unknown")
+    base = head.stdout.strip()
+    worktree, canonical = Path(workspace.path).resolve(), Path(repo).resolve()
+    candidate_set, corrected = set(candidate), set(paths)
+    delta = [
+        relative
+        for relative in _worker_workspace._canonical_worktree_delta_paths(repo)
+        if relative not in candidate_set and relative not in corrected
+    ]
+    if len(candidate_set | corrected) + len(delta) > SEMANTIC_PATH_LIMIT:
+        return _unproven(subject, "changed_paths_over_limit")
+
+    read = _semantic_read
+
+    shared = {relative: read(canonical, relative) for relative in delta}
+    before = {
+        **shared,
+        # A corrected path outside the candidate held canonical bytes when validated.
+        **{relative: read(canonical, relative) for relative in corrected - candidate_set},
+        **{
+            relative: (
+                bytes(originals[relative]) if relative in originals else read(worktree, relative)
+            )
+            for relative in candidate_set
+        },
+    }
+    after = {
+        **shared,
+        **{relative: read(worktree, relative) for relative in candidate_set | corrected},
+    }
+    pre, post = _semantic_commits(repo, base, (before, after), request_id=workspace.request_id)
+    return semantic_selection_proof(repo, pre, head=post, paths=paths)
+
+
+def _semantic_read(root: Path, relative: str) -> bytes | None:
+    """``relative``'s bytes under ``root``; ``None`` when absent; refused when unconfined."""
+    target = _confined_candidate_path(root, relative)
+    if target is None:
+        raise WorkspaceError(f"semantic_path_unconfined:{relative[:200]}")
+    return target.read_bytes() if target.is_file() else None
+
+
+def _semantic_commits(
+    repo: Path,
+    base: str,
+    trees: Iterable[Mapping[str, bytes | None]],
+    *,
+    request_id: Any,
+) -> list[str]:
+    """One synthetic commit of ``base`` per entry mapping, in order."""
+    # Request-scoped scratch inside the repository runtime, never system temp.
+    scratch_root = Path(repo).resolve() / ".aiworkhub" / "runtime" / "tmp"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix=f"semantic-{str(request_id)[:64]}-", dir=scratch_root
+    ) as scratch:
+        return [_semantic_commit(repo, base, entries, Path(scratch)) for entries in trees]
+
+
+def _head_move_proof(
+    workspace: WorkerWorkspace,
+    repo: Path,
+    pinned_head: str,
+    drift: Iterable[str],
+    candidate: Iterable[str],
+) -> dict[str, Any]:
+    """The selector's answer for a HEAD move, measured on the combined tree.
+
+    The validated rows ran on canonical plus the candidate, so the selector must
+    see both: ``head`` is a synthetic commit of the moved canonical ``HEAD``, its
+    uncommitted delta and the candidate's bytes, diffed from ``pinned_head`` over
+    the drifted and the candidate paths.  A test reaching a candidate-changed
+    function (which may now call drifted code the recorder never saw it reach) is
+    therefore selected exactly like one reaching a drifted function.
+    """
+    from .promotion_merge import plan_merges
+
+    drifted = sorted({str(path).replace("\\", "/") for path in drift})
+    candidate_list = sorted({str(path).replace("\\", "/") for path in candidate})
+    subject: dict[str, Any] = {
+        "trigger": SEMANTIC_TRIGGER_HEAD_MOVE,
+        "pinned_head": pinned_head,
+        "drift": drifted,
+        "candidate": candidate_list,
+    }
+    try:
+        if not pinned_head:
+            return _unproven(subject, "selector_base_unknown")
+        if not drifted:
+            return _unproven(subject, "no_changed_paths")
+        candidate_set = set(candidate_list)
+        overlap = sorted(candidate_set.intersection(drifted))
+        if overlap:
+            # The combined tree is a merge the worktree bytes do not hold.
+            return _unproven(subject, f"candidate_path_drifted:{overlap[0]}")
+        if candidate_list and plan_merges(workspace, candidate_list):
+            return _unproven(subject, "candidate_merge_present")
+        head = _worker_workspace._run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=repo
+        )
+        if head.returncode != 0:
+            return _unproven(subject, "canonical_head_unknown")
+        delta = [
+            relative
+            for relative in _worker_workspace._canonical_worktree_delta_paths(repo)
+            if relative not in candidate_set
+        ]
+        if len(candidate_set) + len(delta) > SEMANTIC_PATH_LIMIT:
+            return _unproven(subject, "changed_paths_over_limit")
+        worktree, canonical = Path(workspace.path).resolve(), Path(repo).resolve()
+        entries = {
+            **{relative: _semantic_read(canonical, relative) for relative in delta},
+            **{relative: _semantic_read(worktree, relative) for relative in candidate_list},
+        }
+        (combined,) = _semantic_commits(
+            repo, head.stdout.strip(), (entries,), request_id=workspace.request_id
+        )
+    except Exception as exc:  # noqa: BLE001 -- no combined tree, no proof
+        return _unproven(subject, f"combined_tree_unavailable:{type(exc).__name__}")
+    return semantic_selection_proof(
+        Path(repo), pinned_head, head=combined, paths=sorted(candidate_set.union(drifted))
+    )
+
+
+def correction_semantic_reuse(
+    workspace: WorkerWorkspace,
+    authority: Mapping[str, Any],
+    finalizer: Mapping[str, Any] | None,
+    *,
+    identity: Any,
+    candidate: Iterable[str],
+    correction_paths: Iterable[str],
+    originals: Mapping[str, Any],
+    canonical_root: Path,
+) -> dict[str, Any] | None:
+    """Per-row decisions for a manager correction over the finalizer's passing rows.
+
+    ``None`` -- today's full run -- unless the finalizer record is the exact tree
+    the correction started from: ``identity`` is the combined-tree identity taken
+    before the corrected bytes were written.
+    """
+    commands = declared_validation_commands(authority)
+    if not commands or identity is None:
+        return None
+    matched = _reusable_finalizer_rows(
+        finalizer, identity=identity, workspace=workspace, command_count=len(commands)
+    )
+    if matched is None:
+        return None
+    candidate_list = sorted({str(value) for value in candidate})
+    paths = sorted({str(value) for value in correction_paths})
+    try:
+        proof = _correction_proof(
+            workspace, Path(canonical_root), candidate_list, paths, originals
+        )
+    except Exception as exc:  # noqa: BLE001 -- any doubt runs every row
+        proof = _unproven(
+            {"trigger": SEMANTIC_TRIGGER_MANAGER_CORRECTION, "paths": paths},
+            f"selector_error:{type(exc).__name__}",
+        )
+    return semantic_row_reuse(
+        commands, matched[0], proof, trigger=SEMANTIC_TRIGGER_MANAGER_CORRECTION
+    )
 
 
 def enforce_behavioral_gate(

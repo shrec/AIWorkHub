@@ -2284,13 +2284,54 @@ def _finalizer_validation_reuse(
     terminal_review: Mapping[str, Any],
     *,
     correction_record: Mapping[str, Any] | None,
+    workspace: Any = None,
+    card: Mapping[str, Any] | None = None,
+    changed: Sequence[str] | None = None,
+    pre_correction_identity: Any = None,
+    correction_originals: Mapping[str, Any] | None = None,
+    canonical_root: Any = None,
 ) -> dict[str, Any] | None:
     """The finalizer's recorded combined-tree run, or ``None`` when unusable.
 
-    A manager correction changes the validated bytes, so it never reuses.
+    A manager correction changes the validated bytes, so the whole record never
+    stands in for it.  NF-2026-02586: given the combined-tree identity measured
+    before the corrected bytes were written, a correction instead yields the
+    per-row ``semantic_row_reuse`` mapping, which keeps exactly the finalizer
+    rows the test-impact selector proves the correction's lines cannot reach.
+    Without those inputs, or on any doubt, it is ``None`` as before.
     """
     if correction_record is not None:
-        return None
+        if (
+            workspace is None
+            or card is None
+            or changed is None
+            or pre_correction_identity is None
+            or correction_originals is None
+            or canonical_root is None
+        ):
+            return None
+        recorded = _finalizer_validation_reuse(terminal_review, correction_record=None)
+        if recorded is None:
+            return None
+        from . import process_launcher_validation as _validation
+
+        try:
+            return _validation.correction_semantic_reuse(
+                workspace,
+                card,
+                recorded,
+                identity=pre_correction_identity,
+                candidate=changed,
+                correction_paths={
+                    *(correction_record.get("paths") or ()),
+                    *(correction_record.get(CREATED_PATHS_KEY) or ()),
+                    *(correction_record.get(DELETED_PATHS_KEY) or ()),
+                },
+                originals=correction_originals,
+                canonical_root=canonical_root,
+            )
+        except Exception:  # noqa: BLE001 -- any doubt runs every row
+            return None
     evidence = terminal_review.get("evidence")
     if not isinstance(evidence, Mapping):
         return None
@@ -5576,6 +5617,20 @@ def accept_review(
                     "requested_risk_tier": effective_requested_tier,
                     "combined_tree_materialized": False,
                 }
+            # NF-2026-02586: the identity of the exact tree the finalizer
+            # validated, measured before any corrected byte lands, so a
+            # correction keeps the finalizer rows its lines provably miss.
+            pre_correction_identity = None
+            if correction_record is not None:
+                from . import process_launcher_validation as _semantic_validation
+
+                pre_correction_identity = _semantic_validation.combined_tree_identity(
+                    workspace,
+                    card,
+                    latest,
+                    changed,
+                    route_resolver=_pl._validation_route_kwargs,
+                )
             # Nothing cheap refuses any more, so the manager's already-validated
             # bytes go onto the accept tree HERE -- before the combined tree is
             # materialized, before the declared validations run and before the
@@ -5651,10 +5706,19 @@ def accept_review(
             combined_tree: dict[str, Any] | None = None
             combined_tree_checks: list[dict[str, Any]] = []
             # One identity decision per accept: the finalizer receipt (never
-            # across a manager correction) and, once the union below has run
-            # the declared commands, that run -- so they execute at most once.
+            # whole across a manager correction) and, once the union below has
+            # run the declared commands, that run -- so they execute at most
+            # once.  NF-2026-02586: across a correction, the finalizer rows the
+            # selector proves the corrected lines cannot reach are kept per row.
             validation_reuse = _finalizer_validation_reuse(
-                terminal_review, correction_record=correction_record
+                terminal_review,
+                correction_record=correction_record,
+                workspace=workspace,
+                card=card,
+                changed=changed,
+                pre_correction_identity=pre_correction_identity,
+                correction_originals=correction_originals,
+                canonical_root=self.repo,
             )
             union_validation_reuse: dict[str, Any] | None = None
             inherited_policy = (
@@ -6409,9 +6473,25 @@ def accept_review(
             ):
                 # Today's serial behaviour, confined to this rare case: the moved
                 # canonical tree is validated again while the lock keeps it still.
-                # Nothing recorded before the move may stand in for this run.
+                # Nothing recorded before the move may stand in for this run as a
+                # whole.  NF-2026-02586: when only drifted paths moved, the
+                # declared rows the selector proves the moved lines cannot reach
+                # keep the passing result measured just before the move; every
+                # other row (and any doubt) runs again.
                 validation_reuse = None
                 union_validation_reuse = None
+                if not inputs_moved and canonical_drift is not None:
+                    from . import process_launcher_validation as _semantic_validation
+
+                    validation_reuse = _semantic_validation.head_move_semantic_reuse(
+                        self.repo,
+                        card,
+                        validations,
+                        pinned_head=pinned_head,
+                        drift=canonical_drift,
+                        workspace=workspace,
+                        changed=changed,
+                    )
                 combined_tree = None
                 combined_tree_checks = []
                 neighbour_selection = _select_neighbour_tests()
@@ -6419,11 +6499,12 @@ def accept_review(
                 if _combined_tree_required():
                     _validate_combined_tree()
                 in_flight.advance("revalidating")
+                revalidation_reuse = union_validation_reuse or validation_reuse
                 with accept_phase("declared_validation"):
                     validations, full_validation_snapshot = (
                         _run_full_snapshot_validations(
                             workspace, card, latest, changed,
-                            **({"reuse": union_validation_reuse} if union_validation_reuse else {}),
+                            **({"reuse": revalidation_reuse} if revalidation_reuse else {}),
                         )
                     )
                 quality_gate["combined_tree"] = combined_tree
