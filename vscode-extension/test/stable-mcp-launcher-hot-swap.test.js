@@ -256,20 +256,32 @@ def run():
     assert changed_at < index_of(third), "list_changed precedes the response from the new generation"
     assert list_changed_count() == 1, "exactly one list_changed after first flip"
 
+    # NF-2026-02588: in-flight requests never pin the old generation. B holds
+    # one slow call and one call it never answers; the swap to C is immediate.
     enter("c:in-flight")
-    send({"id": 4, "method": "tools/call", "params": {"name": "slow", "arguments": {"slow": 2}}})
+    send({"id": 4, "method": "tools/call", "params": {"name": "slow", "arguments": {"slow": 4}}})
+    send({"id": 15, "method": "tools/call", "params": {"name": "silent", "arguments": {"silent": True}}})
     time.sleep(0.3)
     point("C")
     send({"id": 5, "method": "tools/list"})
-    assert call_text(reply(4)) == "B", "slow call answered by B"
-    assert list_name(reply(5)) == "gen_B", "an in-flight child keeps serving until idle"
-    assert list_changed_count() == 1, "no swap while a request was in flight"
-    send({"id": 6, "method": "tools/list"})
-    sixth = reply(6)
-    assert list_name(sixth) == "gen_C", "list after idle from gen_C"
-    assert list_changed_count() == 2, "second list_changed after the idle swap"
+    fifth = reply(5)
+    assert list_name(fifth) == "gen_C", "swap to gen_C despite requests in flight on B"
+    assert list_changed_count() == 2, "second list_changed straight away, not after B goes idle"
     second_at = next(i for i, m in enumerate(snapshot()) if i > changed_at and is_list_changed(m))
-    assert second_at < index_of(sixth), "second list_changed precedes the gen_C response"
+    assert second_at < index_of(fifth), "second list_changed precedes the gen_C response"
+    assert call_text(reply(4)) == "B", "late slow reply from the retired B child still delivered"
+    silent = reply(15)
+    assert silent["error"]["code"] == -32603, "abandoned request on B ends with an error code"
+    assert silent["error"]["message"] == "aiworkhub_mcp_child_exited", "abandoned request ends when B exits"
+    def adopted_generation(ln):
+        adopted = ln.split("adopted=", 1)[1].split(" retired=", 1)[0]
+        return adopted.replace("\\", "/").split("/")
+
+    swap_line = wait_for(lambda: next((ln for ln in stderr_text().splitlines() if "aiworkhub_mcp_hot_swap adopted=" in ln and "C" in adopted_generation(ln)), None), "hot-swap adopted log naming the C runtime")
+    assert "inflight=2" in swap_line, f"adopted log counts the in-flight requests: {swap_line}"
+    send({"id": 6, "method": "tools/list"})
+    assert list_name(reply(6)) == "gen_C", "abandoned B request does not pin gen_C"
+    assert list_changed_count() == 2, "no extra list_changed after B drained"
 
     enter("d:cancelled")
     send({"id": 9, "method": "tools/call", "params": {"name": "silent", "arguments": {"silent": True}}})

@@ -9850,8 +9850,9 @@ function materializeStableMcpLauncher(context) {
   const binDir = path.join(storageRoot, "bin");
   const launcher = path.join(binDir, "aiworkhub-mcp-server.py");
   // NF-2026-01546: the launcher is a stdio supervisor. It serves the generation
-  // current.json names, and swaps to a newer one between requests, so a running
-  // client picks up an upgrade without a restart. `--serve-runtime <dir>` is the
+  // current.json names, and swaps to a newer one at the next request (even with
+  // requests in flight, NF-2026-02588: the retired child drains their replies),
+  // so a running client picks up an upgrade without a restart. `--serve-runtime <dir>` is the
   // child mode: the in-process boot for one runtime directory.
   const script = String.raw`#!/usr/bin/env python3
 import json
@@ -10129,15 +10130,19 @@ class Supervisor:
             return
         if target == child.runtime_dir:
             return
+        # NF-2026-02588: swap even while requests are in flight. The retired
+        # child keeps routing late replies until it exits (bounded by the
+        # drain deadline); keys it never answers get child_exited errors, so
+        # an abandoned request cannot pin an old generation.
         with child.lock:
-            if child.inflight:
-                return
+            busy = len(child.inflight)
         try:
             new = self.spawn(target, True)
         except Exception as exc:
             log("runtime %s not adopted, still serving %s: %s" % (target, child.runtime_dir, exc))
             return
         self.install(new)
+        log("aiworkhub_mcp_hot_swap adopted=%s retired=%s inflight=%d" % (new.runtime_dir, child.runtime_dir, busy))
 
     def send(self, line, request_id, method, has_id):
         key = json.dumps(request_id) if has_id else None
