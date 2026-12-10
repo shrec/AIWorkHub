@@ -232,6 +232,10 @@ def test_measured_reproduction_selects_the_direct_importers_of_accept_review(
     assert (REPO_ROOT / ACCEPT_REVIEW).is_file()
     assert "tests/test_accept_single_validation_nf01317.py" in must
     _fake_graph(monkeypatch, {})
+    # The repo outgrew DIRECT_IMPORTER_CAP (68 importers of accept_review on 9e28c036, cap 64):
+    # with the fake graph the overflow cut is path order, so any new importer sorting earlier
+    # pushed nf01800 out. This test pins "the tier finds them"; the cap has its own tests.
+    monkeypatch.setattr(direct_mod, "DIRECT_IMPORTER_CAP", 10_000)
     selection = neighbours.select_neighbour_tests(REPO_ROOT, [ACCEPT_REVIEW], [])
     for path in must:
         assert path in selection.direct
