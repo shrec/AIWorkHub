@@ -84,6 +84,15 @@ _ABSENT_SIBLINGS = (
 def _ensure_aiworkhub_sibling_stubs() -> None:
     pkg = sys.modules.get("aiworkhub")
     if pkg is None:
+        # Prefer the real package: a synthetic one has no __version__, and any
+        # module collected after this one in the same process then fails to
+        # import process_launcher_accept_review. Stub only a tree that cannot
+        # import the package at all.
+        try:
+            pkg = importlib.import_module("aiworkhub")
+        except Exception:
+            pkg = None
+    if pkg is None:
         pkg = types.ModuleType("aiworkhub")
         pkg.__path__ = [str(_SRC / "aiworkhub")]  # type: ignore[attr-defined]
         pkg.COORDINATOR_TOKEN_ENV = "AIWORKHUB_COORDINATOR_TOKEN"
