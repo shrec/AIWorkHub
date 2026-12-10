@@ -524,6 +524,23 @@ def _evidence_neighbour_record(evidence: object) -> Mapping[str, Any] | None:
     return node if isinstance(node, Mapping) else None
 
 
+NEIGHBOUR_ENV_SKIPS_UNREADABLE = "neighbour_env_skips_unreadable"
+NEIGHBOUR_ENV_SKIPS_UNREADABLE_REMEDY = (
+    "re-finalize the candidate (aiworkhub_agent_retry_finalization) on a runtime "
+    "whose neighbour command reports skip reasons"
+)
+
+
+def _is_unreadable_skip_placeholder(item: Mapping[str, Any]) -> bool:
+    """True for the ``validation_skip_audit`` placeholder: no location, reasons unreadable."""
+    from . import validation_skip_audit
+
+    return (
+        not str(item.get("location") or "").strip()
+        and item.get("reason") == validation_skip_audit.SKIP_REASONS_UNREADABLE
+    )
+
+
 def _neighbour_env_skip_route(
     record: object, tree: str | os.PathLike[str] | None
 ) -> tuple[list[str], list[str]] | None:
@@ -537,6 +554,13 @@ def _neighbour_env_skip_route(
     a location :func:`validation_skip_audit.skip_location_path` refuses, or a
     command the validation parser cannot read becomes argv ``[""]``, so
     ``parse_host_spec`` refuses it.
+
+    NF-2026-02599: the ``skip_reasons_unreadable`` placeholder (pytest printed
+    no SKIPPED reason lines) names no test path. Beside readable entries it is
+    dropped from the argv; when it is all the record holds, no runnable path
+    exists and the route raises :class:`HostStageError` -- this module's
+    refusal -- naming ``neighbour_env_skips_unreadable``, the unreadable count
+    and the re-finalize remedy, instead of minting the opaque argv ``[""]``.
     """
     from . import accept_neighbour_tests, validation_skip_audit, worker_workspace
 
@@ -547,6 +571,14 @@ def _neighbour_env_skip_route(
         return None
     if not isinstance(items, list) or not all(isinstance(item, Mapping) for item in items):
         return [""], []
+    unreadable = [item for item in items if _is_unreadable_skip_placeholder(item)]
+    if unreadable:
+        items = [item for item in items if not _is_unreadable_skip_placeholder(item)]
+        if not items:
+            raise HostStageError(
+                f"{NEIGHBOUR_ENV_SKIPS_UNREADABLE}:{len(unreadable)}; "
+                f"{NEIGHBOUR_ENV_SKIPS_UNREADABLE_REMEDY}"
+            )
     paths = validation_skip_audit.environment_skip_paths([dict(item) for item in items])
     if not paths:
         return [""], []
@@ -2467,12 +2499,16 @@ def accept_step(
     # NF-2026-02547: so do the finalization neighbour run's env-skipped tests,
     # under one hub-minted argv pinned to the candidate root the stage uses.
     where = getattr(workspace, "path", None)
-    card = card_with_env_skip_host_commands(
-        card,
-        _evidence_validation_rows(evidence),
-        evidence=evidence,
-        tree=where if isinstance(where, (str, os.PathLike)) else None,
-    )
+    try:
+        card = card_with_env_skip_host_commands(
+            card,
+            _evidence_validation_rows(evidence),
+            evidence=evidence,
+            tree=where if isinstance(where, (str, os.PathLike)) else None,
+        )
+    except HostStageError as exc:
+        # NF-2026-02599: a named route refusal (e.g. neighbour_env_skips_unreadable).
+        return str(exc)[:200]
     if not card_requests_host_stage(card):
         return ""
     if (correction_patch or correction_digest) and (

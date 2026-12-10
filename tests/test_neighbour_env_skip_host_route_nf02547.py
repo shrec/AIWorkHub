@@ -322,3 +322,42 @@ def test_accept_step_routes_from_terminal_evidence(tmp_path: Path) -> None:
         tmp_path, card, REQUEST, TASK, workspace, _evidence([{"location": "/abs/x.py"}])
     )
     assert refused.startswith("host_validation_stage_spec_invalid:host_command_invalid:0:argv")
+
+
+# ------------------------------------------- NF-2026-02599: unreadable placeholder
+
+
+def test_unreadable_placeholder_only_record_names_its_cause_and_remedy(tmp_path: Path) -> None:
+    placeholder = {"location": "", "reason": audit.SKIP_REASONS_UNREADABLE}
+    workspace = SimpleNamespace(path=str(_tree(tmp_path)))
+    for entries, count in (([dict(placeholder)], 1), ([dict(placeholder), dict(placeholder)], 2)):
+        evidence = _evidence(entries)
+        record = evidence["quality_gate"]["full_validation_snapshot"]["neighbour_tests"]
+        with pytest.raises(hvs.HostStageError, match="neighbour_env_skips_unreadable") as raised:
+            hvs._neighbour_env_skip_route(record, _tree(tmp_path))
+        assert f"neighbour_env_skips_unreadable:{count};" in str(raised.value)
+        assert "aiworkhub_agent_retry_finalization" in str(raised.value)
+        refused = hvs.accept_step(tmp_path, {"task_id": TASK}, REQUEST, TASK, workspace, evidence)
+        assert refused.startswith(f"neighbour_env_skips_unreadable:{count};")
+        assert "re-finalize the candidate (aiworkhub_agent_retry_finalization)" in refused
+        assert "host_command_invalid" not in refused
+
+
+def test_mixed_record_keeps_the_readable_path_only(tmp_path: Path) -> None:
+    placeholder = {"location": "", "reason": audit.SKIP_REASONS_UNREADABLE}
+    readable = {"location": "tests/test_native_git.py:41", "reason": "host only"}
+    card = hvs.card_with_env_skip_host_commands(
+        {"task_id": TASK},
+        [],
+        evidence=_evidence([dict(placeholder), dict(readable)]),
+        tree=_tree(tmp_path),
+    )
+    argv = worker_workspace.validation_argv(
+        accept_neighbour_tests.neighbour_command(["tests/test_native_git.py"], tree=_tree(tmp_path))
+    )
+    assert card["host_commands"] == [argv]
+    assert card[hvs.HOST_ENV_SKIP_PATHS] == [
+        {"argv": argv, "paths": ["tests/test_native_git.py"], "source": hvs.NEIGHBOUR_ENV_SKIP_SOURCE}
+    ]
+    assert "" not in argv
+    assert hvs.parse_host_spec(card) is not None
