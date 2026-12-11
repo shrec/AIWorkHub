@@ -103,6 +103,25 @@ def in_flight(request_id: str) -> bool:
         return request_id in _IN_FLIGHT
 
 
+def wait_idle(timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for every dispatched finalization here to settle.
+
+    ``True`` once none is in flight. Never cancels or abandons one: a caller
+    that owns a scope (a test's monkeypatches, an orderly shutdown) uses it so
+    no detached finalization (NF-2026-02608) outlives that scope.
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while True:
+        with _GUARD:
+            pending = list(_IN_FLIGHT.values())
+        if not pending:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        pending[0].done.wait(remaining)
+
+
 def cancel_in_flight(request_id: str, reason: str, *, claim_epoch: int | None) -> bool:
     """Ask the dispatched retry of ``request_id`` judged at ``claim_epoch`` to stop.
 
@@ -213,10 +232,11 @@ def dispatch(request_id: str, task_id: str, run: Callable[[], dict[str, Any]]) -
     with _GUARD:
         live = _IN_FLIGHT.get(request_id)
         if live is not None:
-            if live.task_id != task_id:
+            if live.task_id and task_id and live.task_id != task_id:
                 # A request belongs to exactly one task: a duplicate naming a
                 # different task is refused, never answered with a receipt
-                # that mislabels the live retry.
+                # that mislabels the live retry. An empty task_id (an after-exit
+                # event that carried none) is unknown, not different: it joins.
                 return {
                     "ok": False,
                     "request_id": request_id,
@@ -514,11 +534,13 @@ def fenced_transition_refusal(manager: Any, request_id: str) -> dict[str, Any] |
             "callback_enqueued": False}
 
 
-def reconcile_pending_finalization(manager: Any, request_id: str, state: Any) -> int:
+def reconcile_pending_finalization(manager: Any, request_id: str, state: Any, task_id: str = "") -> int:
     """``1`` when this reconcile pass settled the pending request terminal, else ``0``.
 
     A finalizer that is provably dead, or whose validation outlived every
-    enforced timeout, ends explicitly; anything else finalizes as before.
+    enforced timeout, ends explicitly; anything else finalizes as before --
+    detached (NF-2026-02608), so a finalize still running after the settle
+    grace counts as not finalized for this pass and is seen terminal later.
     """
     from . import core  # lazy, like process_launcher: keeps this module import-light
     from . import process_launcher as pl  # lazy: process_launcher imports this module
@@ -532,8 +554,62 @@ def reconcile_pending_finalization(manager: Any, request_id: str, state: Any) ->
         latest = _pending_latest(manager, request_id)
         if latest and dead_finalizer_reason(latest):
             return 0
-    event = ended or manager._finalize_after_process_exit(request_id)
+    event = ended
+    if event is None:
+        event, _deferred = dispatch_after_exit_finalization(manager, request_id, task_id)
     return int(event is not None and event.get("state") in pl.TERMINAL_PROCESS_STATES)
+
+
+# NF-2026-02608: the deferral a caller reports when it handed a finalization
+# to the detached dispatcher (or found one already in flight) instead of
+# running it on its own thread.
+FINALIZATION_DISPATCHED = "finalization_dispatched"
+_AFTER_EXIT_EVENT_KEY = "after_exit_event"
+
+
+def dispatch_after_exit_finalization(
+    manager: Any, request_id: str, task_id: str = "", *, lock_blocking: bool = True
+) -> tuple[dict[str, Any] | None, str]:
+    """Run ``manager._finalize_after_process_exit`` detached (NF-2026-02608).
+
+    The reconciler scan thread and the read-only status surface must stay
+    responsive, but a finalize waits for a host heavy slot and then runs the
+    declared validations. It therefore goes through ``dispatch`` and its
+    per-request ``_IN_FLIGHT`` registry: a second caller for the same request
+    (another scan, a status poll, a manager retry) observes the live thread
+    and never starts another. The finalize has no admission phase, so it is
+    admitted at once and the caller waits at most ``SETTLE_GRACE_SECONDS``.
+
+    Answers ``(event, deferred)``. A finalize that settles inside the grace
+    answers exactly what the inline call returned and ``deferred`` is its own
+    deferral, if any (``request_lock_busy`` for a non-blocking lock that is
+    held, as the inline status call reported). One still running -- or
+    already in flight -- answers ``(None, FINALIZATION_DISPATCHED)``; a
+    refused dispatch answers ``(None, <its named error>)``.
+    """
+
+    def _run() -> dict[str, Any]:
+        mark_admitted(request_id)
+        try:
+            if lock_blocking:
+                event = manager._finalize_after_process_exit(request_id)
+            else:
+                event = manager._finalize_after_process_exit(request_id, lock_blocking=False)
+        except OSError:
+            if lock_blocking:
+                raise
+            # A concurrent finalizer owns the exact request lock; it stays
+            # the only writer and this attempt changes nothing.
+            return {"ok": True, _AFTER_EXIT_EVENT_KEY: None, "reconciliation_deferred": "request_lock_busy"}
+        deferred = str(event.get("reconciliation_deferred") or "") if isinstance(event, dict) else ""
+        return {"ok": True, _AFTER_EXIT_EVENT_KEY: event, "reconciliation_deferred": deferred}
+
+    result = dispatch(request_id, task_id, _run)
+    if _AFTER_EXIT_EVENT_KEY in result:
+        return result[_AFTER_EXIT_EVENT_KEY], str(result.get("reconciliation_deferred") or "")
+    if result.get("schema_id") == RECEIPT_SCHEMA_ID:
+        return None, FINALIZATION_DISPATCHED
+    return None, str(result.get("error") or "finalization_dispatch_failed")[:_ERROR_MAX_CHARS]
 
 
 def drop_closed_writers(repo: Any, risks: list[Any]) -> list[Any]:

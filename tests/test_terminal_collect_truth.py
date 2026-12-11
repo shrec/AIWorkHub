@@ -8,9 +8,24 @@ from pathlib import Path
 
 import pytest
 
+from aiworkhub import finalize_retry_dispatch
 from aiworkhub import process_launcher as pl
 from aiworkhub import terminal_failure_classification
 from aiworkhub.process_launcher import ProcessManager
+
+# Test-side bound on draining detached finalizations; never a product deadline.
+_DETACHED_FINALIZE_DRAIN_SECONDS = 60.0
+
+
+@pytest.fixture(autouse=True)
+def _detached_finalizations_settle_inside_their_test(monkeypatch: pytest.MonkeyPatch):
+    """NF-2026-02608: ``collect`` -> ``status`` finalizes detached; a slow
+    finalization must settle before this test's monkeypatches are undone, never
+    run on into another test."""
+    yield
+    assert finalize_retry_dispatch.wait_idle(_DETACHED_FINALIZE_DRAIN_SECONDS), (
+        "a detached finalization outlived its test"
+    )
 
 
 def test_collect_rehydrates_request_truth_after_bounded_gc_event(tmp_path: Path) -> None:

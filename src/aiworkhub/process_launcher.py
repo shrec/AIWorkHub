@@ -9709,7 +9709,9 @@ class ProcessManager:
         for request_id, event in candidates.items():
             state = event.get("state")
             if state in FINALIZATION_PENDING_STATES:
-                finalized += finalize_retry_dispatch.reconcile_pending_finalization(self, request_id, state)
+                finalized += finalize_retry_dispatch.reconcile_pending_finalization(
+                    self, request_id, state, str(event.get("task_id") or "")
+                )
                 continue
 
             pid, pid_ambiguous = _parse_durable_pid(event.get("pid"))
@@ -9762,7 +9764,10 @@ class ProcessManager:
                 thread.start()
                 watched += 1
             else:
-                finalized_event = self._finalize_after_process_exit(request_id)
+                # NF-2026-02608: detached, so the scan never waits on a slot.
+                finalized_event, _deferred = finalize_retry_dispatch.dispatch_after_exit_finalization(
+                    self, request_id, str(event.get("task_id") or "")
+                )
                 if (
                     finalized_event is not None
                     and finalized_event.get("state") in TERMINAL_PROCESS_STATES
@@ -11683,16 +11688,17 @@ class ProcessManager:
                 identity.verdict is PidIdentityVerdict.MISMATCH
                 or terminal_status_artifact
             ):
-                try:
-                    self._finalize_after_process_exit(
-                        request_id, lock_blocking=False
-                    )
-                except OSError:
-                    # Status is a read surface. A concurrent finalizer owns
-                    # the exact request lock, so report the current durable
-                    # snapshot instead of waiting 20 seconds or surfacing a
-                    # transport failure. The owner remains the only writer.
-                    latest["reconciliation_deferred"] = "request_lock_busy"
+                # Status is a read surface (NF-2026-02608): the finalization
+                # runs detached and this call never waits on a host slot. A
+                # finalize still running after the settle grace (or already in
+                # flight) reports ``finalization_dispatched``; a concurrent
+                # finalizer owning the request lock reports ``request_lock_busy``.
+                # Either way the current durable snapshot is answered.
+                settled_event, deferred = finalize_retry_dispatch.dispatch_after_exit_finalization(
+                    self, request_id, str(latest.get("task_id") or ""), lock_blocking=False
+                )
+                if settled_event is None and deferred:
+                    latest["reconciliation_deferred"] = deferred
                 events = self._request_events(request_id)
                 lineage = self._event_identity(events)
                 latest = {**lineage, **stated_lifecycle_tail(events)[0], **{

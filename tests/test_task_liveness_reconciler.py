@@ -68,7 +68,23 @@ def _ensure_deepseek_credentials_stub() -> None:
 _ensure_deepseek_credentials_stub()
 
 from aiworkhub import process_launcher, task_reconciler, worker_supervisor  # noqa: E402
-from aiworkhub import worker_workspace  # noqa: E402
+from aiworkhub import finalize_retry_dispatch, worker_workspace  # noqa: E402
+
+# Test-side bound on draining detached finalizations; never a product deadline.
+_DETACHED_FINALIZE_DRAIN_SECONDS = 60.0
+
+
+@pytest.fixture(autouse=True)
+def _detached_finalizations_settle_inside_their_test(monkeypatch: pytest.MonkeyPatch):
+    """NF-2026-02608: status/scan finalize detached, so a slow one could outlive
+    this test's monkeypatches and release the next test's card (the shared
+    ``TASK_B412``) through its patched ``task_engine``. Depending on
+    ``monkeypatch`` makes this teardown run first: every dispatched
+    finalization settles while the patches it was started under still hold."""
+    yield
+    assert finalize_retry_dispatch.wait_idle(_DETACHED_FINALIZE_DRAIN_SECONDS), (
+        "a detached finalization outlived its test"
+    )
 
 
 def _chmod_blocked_by_sandbox() -> bool:
