@@ -158,6 +158,43 @@ def map_directory(root: Path) -> Path:
     return Path(root).joinpath(*MAP_DIRECTORY_PARTS)
 
 
+def is_global_invalidator(path: str) -> bool:
+    """Whether a change to repository ``path`` reconfigures every test (``GLOBAL_INVALIDATORS``)."""
+    return str(path).rsplit("/", 1)[-1] in GLOBAL_INVALIDATORS
+
+
+# NF-2026-02619: a sandboxed run may hold its tree read-only (the Windows AppContainer
+# grants the request directories read_execute), so a recording run writes its worker
+# shards to ``<HOME or temp>/FALLBACK_SHARD_PARENT/<shard_root_key(tree)>/shards`` instead and
+# prints one ``SHARD_REPORT_PREFIX`` line naming where it wrote. The harvest reads that
+# line from the run's output; any tool can print and read it, so nothing here is pytest's.
+SHARD_REPORT_PREFIX = "aiworkhub-test-impact-shards: "
+FALLBACK_SHARD_PARENT = "aiworkhub-test-impact"
+_SHARD_REPORT_MAX_CHARS = 64 * 1024
+
+
+def shard_root_key(root: str | os.PathLike[str]) -> str:
+    """The tree's key in a fallback shard path: sha256 of its normcased real path."""
+    text = os.path.normcase(os.path.realpath(os.path.abspath(os.fspath(root))))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()[:32]
+
+
+def shard_report(text: str) -> dict[str, Any] | None:
+    """The last well-formed ``SHARD_REPORT_PREFIX`` line in a run's ``text``, decoded."""
+    found: dict[str, Any] | None = None
+    for line in str(text).splitlines():
+        line = line.strip()
+        if not line.startswith(SHARD_REPORT_PREFIX) or len(line) > _SHARD_REPORT_MAX_CHARS:
+            continue
+        try:
+            payload = json.loads(line[len(SHARD_REPORT_PREFIX):])
+        except ValueError:
+            continue
+        if isinstance(payload, dict):
+            found = payload
+    return found
+
+
 def content_digest(data: bytes | None) -> str:
     """Line-ending independent digest of file content; ``missing`` for an absent file."""
     if data is None:
@@ -1131,7 +1168,7 @@ class _Selector:
             for path in stale
             if path.endswith(".py")
             and not is_test_module(path)
-            and path.rsplit("/", 1)[-1] not in GLOBAL_INVALIDATORS
+            and not is_global_invalidator(path)
             and path not in on_disk
             and base_blobs.get(path) is not None
         )
@@ -1308,11 +1345,7 @@ def select_tests(
     _git(root, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     changes = collect_changes(root, base, head, paths)
     changed_paths = tuple(sorted({change.path for change in changes}))
-    reasons = [
-        f"global_invalidator:{path}"
-        for path in changed_paths
-        if path.rsplit("/", 1)[-1] in GLOBAL_INVALIDATORS
-    ]
+    reasons = [f"global_invalidator:{path}" for path in changed_paths if is_global_invalidator(path)]
     payload, problem = load_map(map_path or map_directory(root) / MAP_FILE_NAME)
     if problem is not None:
         reasons.append(problem)

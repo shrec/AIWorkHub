@@ -299,14 +299,62 @@ def test_a_stale_changed_path_falls_back_unchanged(
 
 
 @pytest.mark.parametrize("extra", ["docs/notes.md", "src/pkg/new.py"])
-def test_an_unmapped_changed_path_falls_back_unchanged(
+def test_an_unmapped_changed_path_falls_back_alone(
     trees: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, extra: str
 ) -> None:
+    """NF-2026-02619: the mapped path keeps the selector's tests; only ``extra`` goes structural."""
     root, candidate = trees
     changed = (MOD, extra)
     selection = _select(root, candidate, changed)
+    assert selection.lane == neighbours.LANE_IMPACT_MAP
+    assert selection.tests[:2] == (NODE_F, RATCHET)
+    assert selection.lane_reason.startswith(
+        f"impact_map_fresh:1;structural_for_unmapped:1:impact_map_unmapped:{extra}:"
+    )
+    # Only every changed path unmapped still sends the whole lane to the structural one;
+    # a documentation-only change has no production path, so the impact lane skips it.
+    alone = (
+        "impact_map_skipped:no_changed_production_python"
+        if extra.endswith(".md") else f"impact_map_unmapped:{extra}"
+    )
     _assert_structural(
-        monkeypatch, selection, f"impact_map_unmapped:{extra}", root, candidate, changed=changed
+        monkeypatch, _select(root, candidate, (extra,)), alone,
+        root, candidate, changed=(extra,),
+    )
+
+
+def test_an_unanswered_unmapped_fallback_sends_the_whole_lane_structural(
+    trees: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NF-2026-02619: a structural fallback that refused (testmap/freshness) fails closed."""
+    root, candidate = trees
+    extra = "src/pkg/new.py"
+    refused = lambda *_a, **_k: neighbours._empty("testmap_not_answered", _a[3])  # noqa: E731
+    monkeypatch.setattr(neighbours, "_select", refused)
+    selection = _select(root, candidate, (MOD, extra))
+    assert selection.lane == neighbours.LANE_STRUCTURAL
+    assert selection.lane_reason == f"impact_map_unmapped:{extra}"
+    # An answered fallback keeps the impact lane and carries its unavailable paths.
+    row = {"path": extra, "state": "stale"}
+    answered = lambda *_a, **_k: neighbours._empty(  # noqa: E731
+        "no_related_tests", _a[3], unavailable_paths=(row,)
+    )
+    monkeypatch.setattr(neighbours, "_select", answered)
+    kept = _select(root, candidate, (MOD, extra))
+    assert kept.lane == neighbours.LANE_IMPACT_MAP
+    assert kept.evidence()["unavailable_paths"] == [row]
+
+
+@pytest.mark.parametrize("invalidator", ["pyproject.toml", "setup.cfg"])
+def test_an_unmapped_global_invalidator_still_sends_the_whole_lane_structural(
+    trees: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, invalidator: str
+) -> None:
+    """NF-2026-02619: per-path fallback never hides a change that reconfigures every test."""
+    root, candidate = trees
+    changed = (MOD, invalidator)
+    _assert_structural(
+        monkeypatch, _select(root, candidate, changed), f"impact_map_unmapped:{invalidator}",
+        root, candidate, changed=changed,
     )
 
 

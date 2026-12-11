@@ -544,10 +544,17 @@ def _impact_lane(
     if not isinstance(digests, Mapping):
         return None, f"impact_map_unavailable:{problem or 'map_schema_mismatch'}"
     changed = sorted({path for path in map(_advice._normalize_path, changed_paths) if path})
-    for path in changed:
-        state = _map_state(root, digests, path)
-        if state:
-            return None, f"impact_map_{state}:{path}"
+    # NF-2026-02619: a changed path the map does not record as ``root`` holds it now
+    # (digest-keyed) falls back on its own: the structural lane selects for it alone and
+    # the selector decides for the rest. The whole lane falls back when no changed path
+    # maps, or when an unmapped one reconfigures every test (a global invalidator the
+    # selector would answer with the full suite, had it been shown the path).
+    unmapped = {path: state for path in changed if (state := _map_state(root, digests, path))}
+    mapped = [path for path in changed if path not in unmapped]
+    invalidating = [path for path in unmapped if _impact.is_global_invalidator(path)]
+    if invalidating or not mapped:
+        first = (invalidating or changed)[0]
+        return None, f"impact_map_{unmapped[first]}:{first}"
     if candidate_root is None:
         return None, "impact_map_skipped:no_candidate_tree"
     candidate = Path(candidate_root)
@@ -569,23 +576,44 @@ def _impact_lane(
     for path in sorted(set(digests) - set(changed) - set(collected)):
         if _map_state(root, digests, path):
             return None, f"impact_map_stale_dependency:{path}"
-    result = _impact.select_tests(candidate, "HEAD", paths=changed, map_path=map_path)
+    result = _impact.select_tests(candidate, "HEAD", paths=mapped, map_path=map_path)
     if result.full_suite_required:
         return None, "impact_map_full_suite:" + ";".join(result.full_suite_reasons)
-    unseen = [path for path in changed if path not in result.changed_paths]
+    unseen = [path for path in mapped if path not in result.changed_paths]
     if unseen:
         return None, f"impact_map_diff_missing:{unseen[0]}"
     tests, problem = _impact_tests(candidate, {**result.selected, **kept}, declared_commands)
     if problem:
         return None, problem
-    lane_reason = f"impact_map_fresh:{len(changed)}"
+    lane_reason = f"impact_map_fresh:{len(mapped)}"
     if kept:
         lane_reason += f";map_stale_tests_kept:{len(kept)}"
+    unavailable: tuple[Any, ...] = ()
+    if unmapped:
+        fallback = _select(root, tuple(unmapped), declared_commands, limit, candidate_root)
+        first = next(iter(unmapped))
+        # Fail closed: a structural answer that is not one (testmap or freshness refused)
+        # sends the whole lane structural, exactly as before NF-2026-02619.
+        if fallback.reason not in _UNMAPPED_FALLBACK_ANSWERED:
+            return None, f"impact_map_{unmapped[first]}:{first}"
+        unavailable = tuple(fallback.unavailable_paths)
+        tests = _absorbed([*tests, *fallback.tests])
+        lane_reason += (
+            f";structural_for_unmapped:{len(unmapped)}:impact_map_{unmapped[first]}:{first}"
+            f":{len(fallback.tests)}"
+        )
     return NeighbourSelection(
         tests=tests, reason="" if tests else "no_impacted_tests", limit=limit,
         production_paths=(*production, *non_python), related_count=len(tests),
-        lane=LANE_IMPACT_MAP, lane_reason=lane_reason,
+        lane=LANE_IMPACT_MAP, lane_reason=lane_reason, unavailable_paths=unavailable,
     ), ""
+
+
+# NF-2026-02619: the structural reasons that still answer for an unmapped path (a
+# selection, or a proven-empty one); any other reason fails the impact lane closed.
+_UNMAPPED_FALLBACK_ANSWERED = frozenset(
+    {"", "no_related_tests", "no_changed_production_python", "neighbour_limit_zero"}
+)
 
 
 def _map_state(root: Path, digests: Mapping[str, Any], path: str) -> str:
@@ -2818,7 +2846,7 @@ def run_finalization_neighbours(
         if evidence.pop(IMPACT_RECORDED_KEY, False):
             evidence[IMPACT_SHARD_KEY] = record_impact_shard(
                 _tree_root(workspace), repo_root, request_id=request_id,
-                task_id=str(card.get("task_id") or ""),
+                task_id=str(card.get("task_id") or ""), rows=evidence.get("validation"),
             )
         else:
             discard_impact_shard(repo_root, request_id)
@@ -2835,14 +2863,34 @@ def _impact_failure(step: str, exc: BaseException) -> dict[str, Any]:
     return _impact_result(None, f"{step}_failed:{type(exc).__name__}:{str(exc)[:200]}")
 
 
+_SHARD_REPORT_FIELDS = ("stdout_tail", "stderr_tail", "stdout", "stderr", "output_tail")
+
+
+def impact_shard_report(rows: Iterable[Mapping[str, Any]] | None) -> dict[str, Any] | None:
+    """NF-2026-02619: the recorder's own report of where the run's shards went, if printed."""
+    found: dict[str, Any] | None = None
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            continue
+        for field in _SHARD_REPORT_FIELDS:
+            text = row.get(field)
+            report = _impact.shard_report(text) if isinstance(text, str) and text else None
+            if report is not None:
+                found = report
+    return found
+
+
 def record_impact_shard(
-    tree: str | os.PathLike[str] | None, repo_root: Path | str, *, request_id: str, task_id: str = ""
+    tree: str | os.PathLike[str] | None, repo_root: Path | str, *, request_id: str, task_id: str = "",
+    rows: Iterable[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """NF-2026-02560: the recorded neighbour run in ``tree`` as ``request_id``'s shard.
 
     Written under ``repo_root``'s ``.aiworkhub/runtime/test_impact/shards/<request_id>/``,
     keyed by the candidate tree digest (:func:`test_impact_recorder.write_request_shard`).
-    Never raises: any failure is the returned ``reason`` and no shard is left.
+    NF-2026-02619: ``rows`` are the recorded run's validation rows; the recorder's report
+    line in them says where the worker shards went (a read-only tree sends them to the
+    run's temp). Never raises: any failure is the returned ``reason`` and no shard is left.
     """
     if tree is None:
         return _impact_result(None, "no_candidate_tree")
@@ -2850,7 +2898,8 @@ def record_impact_shard(
         from . import test_impact_recorder as _recorder  # imports pytest: only when used
 
         return _recorder.write_request_shard(
-            Path(tree), Path(repo_root), request_id=request_id, task_id=task_id
+            Path(tree), Path(repo_root), request_id=request_id, task_id=task_id,
+            report=impact_shard_report(rows),
         ).to_json()
     except Exception as exc:  # noqa: BLE001 -- a failed recorder never fails finalization
         discard_impact_shard(repo_root, request_id)

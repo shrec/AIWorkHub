@@ -38,7 +38,10 @@ xdist workers each write a shard; the controller -- the only process under ``-n 
 session that ran the whole configured suite: a deselected, path-narrowed, stopped,
 interrupted or collection-erroring session leaves the previous map untouched and the
 terminal summary says why. Everything is written under
-``.aiworkhub/runtime/test_impact/`` of the pytest rootdir and nowhere else.
+``.aiworkhub/runtime/test_impact/`` of the pytest rootdir, except the worker shards of a
+run whose tree cannot hold them (a sandbox granting it read-only, NF-2026-02619): those go
+to ``<HOME or temp>/aiworkhub-test-impact/<tree key>/shards``, and the controller's last output
+line (``SHARD_REPORT_PREFIX``) names the directory and every process's write outcome.
 
 Nothing under ``.git``, ``.aiworkhub``, ``.venv`` and the like is recorded, wherever they
 sit in the path, nor anything under the top-level untracked ``.scratch/`` (a nested
@@ -60,6 +63,7 @@ import shlex
 import shutil
 import sys
 import sysconfig
+import tempfile
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -406,8 +410,51 @@ def shard_directory(root: Path) -> Path:
     return _select.map_directory(root) / _select.SHARD_DIRECTORY_NAME
 
 
-def clear_shards(root: Path) -> None:
-    directory = shard_directory(root)
+# NF-2026-02619: xdist ``workerinput`` / ``workeroutput`` keys -- the controller's shard
+# directory going to each worker, and each worker's write outcome coming back.
+SHARD_DIRECTORY_INPUT = "aiworkhub_test_impact_shard_directory"
+SHARD_OUTCOME_OUTPUT = "aiworkhub_test_impact_shard_outcome"
+_MAX_REPORTED_SHARD_ERRORS = 8
+
+
+def fallback_shard_directory(root: Path, base: str | os.PathLike[str] | None = None) -> Path:
+    """``<base>/FALLBACK_SHARD_PARENT/<shard_root_key(root)>/shards``.
+
+    ``base`` defaults to the run's ``HOME``, else ``USERPROFILE`` (Windows hosts that
+    set no ``HOME``), else the system temp. Not ``TMP``: a
+    validation runner hands each run a private temp it removes when the command exits,
+    before the shards are harvested, while the request's HOME (granted writable to the
+    sandboxed run) lives until the workspace is cleaned up.
+    """
+    if base is None:
+        base = os.environ.get("HOME") or os.environ.get("USERPROFILE") or tempfile.gettempdir()
+    return Path(base) / _select.FALLBACK_SHARD_PARENT / _select.shard_root_key(root) / _select.SHARD_DIRECTORY_NAME
+
+
+def writable_shard_directory(root: Path) -> tuple[Path | None, tuple[str, ...]]:
+    """The first of ``root``'s own and its fallback shard directory this process can write.
+
+    Probed by creating the directory and one file in it, so a read-only tree (the
+    Windows AppContainer grants the request directories read_execute) moves the run's
+    shards to :func:`fallback_shard_directory` instead of failing each worker's write.
+    Returns the directory, or None, and every refused place with its error type.
+    """
+    refused: list[str] = []
+    for directory in (shard_directory(root), fallback_shard_directory(root)):
+        probe = directory / f".probe.{os.getpid()}.tmp"
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError as exc:
+            refused.append(f"{directory}:{type(exc).__name__}")
+            continue
+        return directory, tuple(refused)
+    return None, tuple(refused)
+
+
+def clear_shards(root: Path, *, directory: Path | None = None) -> None:
+    directory = shard_directory(root) if directory is None else Path(directory)
     if directory.is_dir():
         for shard in directory.glob("*.json"):
             shard.unlink()
@@ -491,7 +538,8 @@ def map_lock(root: Path) -> Iterator[None]:
 
 
 def merge_shards(
-    root: Path, gaps: Iterable[str] = (), reported: Iterable[str] | None = None
+    root: Path, gaps: Iterable[str] = (), reported: Iterable[str] | None = None,
+    *, directory: Path | None = None,
 ) -> MergeResult:
     """Merge every shard into the map, but only from a session that ran the whole suite.
 
@@ -500,9 +548,10 @@ def merge_shards(
     A partial map would forget every test that did not run -- the selector would then
     see them as unmapped at best -- so the previous map is left untouched and the
     reason returned. A complete session overwrites the whole map (the periodic full
-    refresh a release cut runs).
+    refresh a release cut runs). ``directory`` is where the session wrote its shards
+    (:func:`writable_shard_directory`); the map itself is always ``root``'s.
     """
-    directory = shard_directory(root)
+    directory = shard_directory(root) if directory is None else Path(directory)
     shards = sorted(directory.glob("*.json")) if directory.is_dir() else []
     if not shards:
         return MergeResult(None, "no_shards")
@@ -640,24 +689,87 @@ def _evict_request_shards(root: Path, keep: str) -> None:
         shutil.rmtree(entry, ignore_errors=True)
 
 
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
+
+
+def harvest_directory(
+    tree: Path, report: Mapping[str, Any] | None
+) -> tuple[Path, bool, str | None]:
+    """NF-2026-02619: where a recorded run in ``tree`` left its worker shards.
+
+    ``report`` is the run's decoded ``SHARD_REPORT_PREFIX`` line. Without one it is the
+    tree's own shard directory. A reported directory is taken only when it is that one or
+    ``tree``'s :func:`fallback_shard_directory` under some temp root (absolute, the
+    ``FALLBACK_SHARD_PARENT/<shard_root_key(tree)>/shards`` tail); anything else is the
+    named reason. Returns ``(directory, is_fallback, reason)``.
+    """
+    own = shard_directory(tree)
+    named = report.get("directory") if isinstance(report, Mapping) else None
+    if not named:
+        return own, False, None
+    reported = Path(str(named))
+    if _same_path(reported, own):
+        return own, False, None
+    if (
+        reported.is_absolute()
+        and reported.name == _select.SHARD_DIRECTORY_NAME
+        and reported.parent.name == _select.shard_root_key(tree)
+        and reported.parent.parent.name == _select.FALLBACK_SHARD_PARENT
+    ):
+        return reported, True, None
+    return own, False, f"shard_directory_unverified:{str(named)[:200]}"
+
+
+def _report_summary(report: Mapping[str, Any] | None) -> str:
+    """Whether and where the recorder said it wrote, for a missing-shard reason."""
+    if not isinstance(report, Mapping):
+        return "no_report"
+    errors = ";".join(str(error) for error in report.get("errors") or ())
+    refused = ";".join(str(place) for place in report.get("refused") or ())
+    return (
+        f"written={report.get('written')}:failed={report.get('failed')}"
+        f":errors={errors[:300]}:refused={refused[:300]}"
+    )
+
+
 def write_request_shard(
-    tree: Path, root: Path, *, request_id: str, task_id: str = ""
+    tree: Path, root: Path, *, request_id: str, task_id: str = "",
+    report: Mapping[str, Any] | None = None,
 ) -> RefreshResult:
     """Harvest a recorded neighbour run in ``tree`` into one request shard under ``root``.
 
-    ``tree`` is the candidate snapshot the run executed in, holding the run's worker shards;
-    ``root`` is the canonical checkout. Each recorded test's row is kept as recorded (code
+    ``tree`` is the candidate snapshot the run executed in; its worker shards are where
+    the run's ``report`` says (:func:`harvest_directory`, NF-2026-02619). ``root`` is the
+    canonical checkout. Each recorded test's row is kept as recorded (code
     by name), with the content digest in ``tree`` of every path the rows reference; the
     file is named by :func:`tree_digest` of those digests. The run's session gaps are not
     consulted: a row records what its own test ran whatever else ran, and only the rows a
     shard holds are ever merged. The request's previous shard and its task's other
-    requests' shards are deleted first, then the directory count is bounded.
+    requests' shards are deleted first, then the directory count is bounded. No shard
+    names the directory searched and what the recorder reported; a temp fallback
+    directory is removed once read.
     """
     directory = request_shard_directory(root, request_id)
-    source = shard_directory(tree)
+    source, fallback, problem = harvest_directory(Path(tree), report)
+    if problem:
+        return RefreshResult(None, problem)
+    try:
+        return _write_request_shard(Path(tree), root, directory, source, report, request_id, task_id)
+    finally:
+        if fallback:
+            shutil.rmtree(source.parent, ignore_errors=True)
+
+
+def _write_request_shard(
+    tree: Path, root: Path, directory: Path, source: Path,
+    report: Mapping[str, Any] | None, request_id: str, task_id: str,
+) -> RefreshResult:
     shards = sorted(source.glob("*.json")) if source.is_dir() else []
     if not shards:
-        return RefreshResult(None, "no_worker_shards")
+        return RefreshResult(
+            None, f"no_worker_shards:searched={source}:plugin={_report_summary(report)}"
+        )
     read = _read_shards(shards)
     if not read.rows:
         return RefreshResult(None, "no_recorded_tests")
@@ -833,6 +945,11 @@ class ImpactRecorder:
         self._collection_errors = 0
         self._reported: set[str] = set()
         self.merge_result: MergeResult | None = None
+        # NF-2026-02619: the directory every shard of this run goes to (None: none writable),
+        # the places refused before it, and each process's write outcome (controller).
+        self.shard_dir: Path | None = None
+        self._shard_refused: tuple[str, ...] = ()
+        self._shard_outcomes: list[dict[str, Any]] = []
 
     # -- monitoring -------------------------------------------------------------------
 
@@ -1158,22 +1275,85 @@ class ImpactRecorder:
             gaps.extend(narrowed_invocation(session.config))
         return gaps
 
+    # -- NF-2026-02619: where this run's shards go, and whether each one got there ---------
+
+    def choose_shard_directory(self) -> None:
+        """Controller: the first writable shard directory (:func:`writable_shard_directory`), cleared."""
+        self.shard_dir, self._shard_refused = writable_shard_directory(self.root)
+        if self.shard_dir is not None:
+            clear_shards(self.root, directory=self.shard_dir)
+
+    def adopt_shard_directory(self, named: object) -> None:
+        """xdist worker: the controller's directory; ``""`` means it found none writable."""
+        if named is None:  # a controller that never handed one over: resolve it here
+            self.shard_dir, self._shard_refused = writable_shard_directory(self.root)
+        else:
+            self.shard_dir = Path(str(named)) if named else None
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_configure_node(self, node: Any) -> None:
+        """xdist controller: every worker writes into the directory this controller merges."""
+        node.workerinput[SHARD_DIRECTORY_INPUT] = "" if self.shard_dir is None else str(self.shard_dir)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: object) -> None:
+        """xdist controller: a worker's shard outcome; a worker that sent none is a failure."""
+        output = getattr(node, "workeroutput", None)
+        outcome = output.get(SHARD_OUTCOME_OUTPUT) if isinstance(output, Mapping) else None
+        if not isinstance(outcome, Mapping):
+            name = str(getattr(getattr(node, "gateway", None), "id", "") or "worker")
+            outcome = {"shard": f"{name}.json", "written": False, "error": "no_worker_report"}
+        self._shard_outcomes.append(dict(outcome))
+
+    def _write_shard(self, gaps: list[str]) -> dict[str, Any]:
+        """Write this process's shard; a failure is the returned outcome, never a raise."""
+        name = f"{self.worker_id or 'controller'}.json"
+        if self.shard_dir is None:
+            return {"shard": name, "written": False, "error": "no_writable_shard_directory"}
+        payload = {
+            "schema_id": SHARD_SCHEMA_ID,
+            "tests": self._tests,
+            "gaps": gaps,
+            "import_time": sorted(self._import_code),
+            "import_reads": {k: sorted(v) for k, v in self._import_reads.items()},
+        }
+        try:
+            _write_json(self.shard_dir / name, payload)
+        except OSError as exc:
+            return {"shard": name, "written": False, "error": f"{type(exc).__name__}:{str(exc)[:200]}"}
+        return {"shard": name, "written": True, "tests": len(self._tests)}
+
+    def shard_report(self) -> dict[str, Any]:
+        """The controller's ``SHARD_REPORT_PREFIX`` payload: the directory and every outcome."""
+        failed = [outcome for outcome in self._shard_outcomes if not outcome.get("written")]
+        errors = sorted({f"{o.get('shard')}:{o.get('error')}" for o in failed})
+        return {
+            "directory": None if self.shard_dir is None else str(self.shard_dir),
+            "refused": list(self._shard_refused),
+            "written": len(self._shard_outcomes) - len(failed),
+            "failed": len(failed),
+            "errors": errors[:_MAX_REPORTED_SHARD_ERRORS],
+        }
+
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         self.stop()
         gaps = self._session_gaps(session, int(exitstatus))
         if self._tests or self.worker_id is not None:  # a worker's gaps must reach the merge
-            shard = shard_directory(self.root) / f"{self.worker_id or 'controller'}.json"
-            payload = {
-                "schema_id": SHARD_SCHEMA_ID,
-                "tests": self._tests,
-                "gaps": gaps,
-                "import_time": sorted(self._import_code),
-                "import_reads": {k: sorted(v) for k, v in self._import_reads.items()},
-            }
-            _write_json(shard, payload)
+            outcome = self._write_shard(gaps)
+            # xdist sends ``workeroutput`` with ``workerfinished`` after this hook, so a
+            # worker's failed write reaches the controller's report instead of vanishing.
+            output = getattr(session.config, "workeroutput", None)
+            if self.worker_id is not None and isinstance(output, dict):
+                output[SHARD_OUTCOME_OUTPUT] = outcome
+            else:
+                self._shard_outcomes.append(outcome)
         if self.worker_id is None:
-            self.merge_result = merge_shards(self.root, gaps, self._reported)
+            self.merge_result = (
+                merge_shards(self.root, gaps, self._reported, directory=self.shard_dir)
+                if self.shard_dir is not None
+                else MergeResult(None, "no_writable_shard_directory")
+            )
 
     def pytest_terminal_summary(self, terminalreporter: Any) -> None:
         result = self.merge_result
@@ -1222,10 +1402,14 @@ def pytest_load_initial_conftests(early_config: pytest.Config) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     workerinput = getattr(config, "workerinput", None)
     worker_id = str(workerinput["workerid"]) if workerinput else None
-    if worker_id is None:
-        clear_shards(config.rootpath)
     recorder = _started_recorder(config)
     recorder.worker_id = worker_id
+    if worker_id is None:
+        # NF-2026-02619: the controller picks the one directory every process of this run
+        # writes (handed to xdist workers in pytest_configure_node) and clears it.
+        recorder.choose_shard_directory()
+    else:
+        recorder.adopt_shard_directory(workerinput.get(SHARD_DIRECTORY_INPUT))
     recorder.skip_basetemp(config)
 
 
@@ -1233,3 +1417,9 @@ def pytest_unconfigure(config: pytest.Config) -> None:
     recorder = config.pluginmanager.get_plugin(_PLUGIN_NAME)
     if isinstance(recorder, ImpactRecorder):
         recorder.stop()
+        # NF-2026-02619: the controller's last output line names where the shards went and
+        # what every process wrote -- after the short summary, so a bounded tail keeps it.
+        reporter = config.pluginmanager.get_plugin("terminalreporter")
+        if recorder.worker_id is None and recorder.merge_result is not None and reporter is not None:
+            report = json.dumps(recorder.shard_report(), sort_keys=True, separators=(",", ":"))
+            reporter.write_line(_select.SHARD_REPORT_PREFIX + report)
