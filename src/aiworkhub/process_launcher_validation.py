@@ -1267,6 +1267,13 @@ def run_full_snapshot_validations(
         if all_passed:  # NF-2026-02069: neighbours on this sealed tree
             from . import accept_neighbour_tests
 
+            # NF-2026-02607: a replay of this candidate resumes the neighbour stage from
+            # its prior red record, found in ``reuse`` as the proven rows above are;
+            # passed only when there is one, so a stand-in runner keeps its signature.
+            prior = accept_neighbour_tests.prior_neighbour_reuse(reuse)
+            resume = (
+                {"prior": prior, "combined_tree": combined_tree} if prior is not None else {}
+            )
             neighbours = accept_neighbour_tests.run_finalization_neighbours(
                 workspace.repo, candidate, authority, commands, workspace=snapshot,
                 candidate_root=snapshot.path,
@@ -1277,6 +1284,7 @@ def run_full_snapshot_validations(
                         route_resolver=route_resolver, baseline_comparer=baseline_comparer,
                     )
                 ),
+                **resume,
             )
             if neighbours is not None:
                 # NF-2026-02062: under the closure key accept may reuse this evidence

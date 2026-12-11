@@ -2247,10 +2247,9 @@ def _rerun_plan(
         return [], f"over_max_nodes:{len(nodes)}"
     if len(nodes) > MAX_REPORTED_FAILURES and _red_totals(rows) != len(nodes):
         return [], "totals_mismatch"
-    selected = set(selection.tests)
-    for node in nodes:
-        if not (_NODE_ID.fullmatch(node) and node.split("::", 1)[0] in selected):
-            return [], f"node_outside_selection:{node}"
+    outside = _node_outside_selection(nodes, selection.tests)
+    if outside:
+        return [], f"node_outside_selection:{outside}"
     return nodes, ""
 
 
@@ -2269,6 +2268,7 @@ def run_neighbour_tests(
     combined_tree: Mapping[str, Any] | None = None,
     request_id: str | None = None,
     candidate_paths: Iterable[Any] | None = None,
+    red_resume: Mapping[str, Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """:func:`_run_selection` holding one host slot for the whole stage.
@@ -2284,25 +2284,52 @@ def run_neighbour_tests(
     in this tree narrows the run to the tests whose inputs changed since
     finalization (:func:`_partial_reuse_plan`); any doubt runs them all and names
     why under ``partial_reuse_declined``. A red subset refuses as usual.
+    NF-2026-02607: ``red_resume`` (a finalization replay's prior reuse) narrows the
+    run the same way from a prior red record (:func:`_red_resume_plan`) and never
+    from a green one. A narrowed run records no impact shard, and a red run's
+    exception carries the resume fields under :data:`NEIGHBOUR_RESUME_ATTR`.
     """
     if not selection.tests:
         return selection.evidence()
     plan: dict[str, Any] | None = None
     declined = ""
-    if combined_tree is not None:
+    if red_resume is not None or combined_tree is not None:
         try:
-            plan = _partial_reuse_plan(
-                selection, finalization_reuse, combined_tree,
-                workspace=kwargs.get("workspace"), request_id=request_id,
-                candidate_paths=candidate_paths,
-            )
+            if red_resume is not None:
+                plan = _red_resume_plan(
+                    selection, red_resume, combined_tree,
+                    workspace=kwargs.get("workspace"), request_id=request_id,
+                    candidate_paths=candidate_paths,
+                )
+            else:
+                plan = _partial_reuse_plan(
+                    selection, finalization_reuse, combined_tree or {},
+                    workspace=kwargs.get("workspace"), request_id=request_id,
+                    candidate_paths=candidate_paths,
+                )
         except _PartialReuseDeclined as exc:
             declined = str(exc)
-        if plan is not None and not plan["rerun"]:
-            return _partial_evidence(selection, plan, None)
+    discarded: dict[str, Any] = {}
+    if plan is not None and kwargs.pop("record_impact", False):
+        # A subset run would record a partial impact shard: none is recorded.
+        discarded["impact_recording_discarded"] = "partial_neighbour_run"
+    if plan is not None and not plan["rerun"]:
+        return {**_partial_evidence(selection, plan, None), **discarded}
     subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
-    with host_heavy_slots.hold(_workspace.MAX_VALIDATION_SECONDS) as slot_wait:
-        evidence = _run_selection(subset, card, **kwargs)
+    try:
+        with host_heavy_slots.hold(_workspace.MAX_VALIDATION_SECONDS) as slot_wait:
+            evidence = _run_selection(subset, card, **kwargs)
+    except Exception as exc:
+        note = (
+            _plan_fields(plan) if plan is not None
+            else {PARTIAL_REUSE_DECLINED_KEY: declined} if declined else {}
+        )
+        if note:
+            try:
+                setattr(exc, NEIGHBOUR_RESUME_ATTR, note)
+            except AttributeError:  # an exception without a __dict__ keeps its text
+                pass
+        raise
     if slot_wait is not None and "duration_seconds" in evidence:
         evidence["duration_seconds"] = round(
             evidence["duration_seconds"] + slot_wait["waited_seconds"], 3
@@ -2311,7 +2338,7 @@ def run_neighbour_tests(
         # A red subset raised inside _run_selection; one that returned is green --
         # the rule run_finalization_neighbours stamps ``passed`` by, too.
         evidence["passed"] = True
-        return _partial_evidence(selection, plan, evidence)
+        return {**_partial_evidence(selection, plan, evidence), **discarded}
     if declined:
         evidence[PARTIAL_REUSE_DECLINED_KEY] = declined
     return evidence
@@ -2599,6 +2626,8 @@ def run_finalization_neighbours(
     clock: Callable[[], float] = time.monotonic,
     candidate_root: Path | str | None = None,
     request_id: str | None = None,
+    prior: Mapping[str, Any] | None = None,
+    combined_tree: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Select and run the neighbours once in the finalization snapshot.
 
@@ -2611,6 +2640,11 @@ def run_finalization_neighbours(
     test-impact recorder, and a green recorded run's rows become that request's
     shard under the canonical map directory (:func:`record_impact_shard`), merged
     at accept. Recording never changes the verdict; its outcome is ``impact_shard``.
+    NF-2026-02607: ``prior`` -- the replay's finalization reuse carrying the prior
+    neighbour record -- and this snapshot's ``combined_tree`` resume a red record
+    (:func:`_red_resume_plan`); any doubt runs the full selection and names why
+    under ``partial_reuse_declined``. A red record stores ``failed_count`` and the
+    candidate digests, which a later resume requires.
     """
     candidate = list(candidate_changed_paths)  # read twice: selection and digests
     selection = select_neighbour_tests(
@@ -2634,6 +2668,9 @@ def run_finalization_neighbours(
         )
         return refused
     last: dict[str, Any] = {}
+    # NF-2026-02607: every candidate attempt's rows, so a red record can say whether
+    # its verdict names every red node (_red_resume_basis).
+    attempts: list[list[dict[str, Any]]] = []
 
     def candidate_run(ws: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> Any:
         # Only the candidate snapshot's attempts decide the failure kind; a
@@ -2645,13 +2682,22 @@ def run_finalization_neighbours(
             rows = run(ws, authority, meta)
         except BaseException as exc:
             last.update(rows=[dict(row) for row in getattr(exc, "results", None) or []], exc=exc)
+            attempts.append(list(last["rows"]))
             raise
         last.update(rows=[dict(row) for row in rows], exc=None)
+        attempts.append(list(last["rows"]))
         return rows
 
     # NF-2026-02582: the candidate as this run saw it, before pytest touches the tree;
     # accept's partial reuse requires the same digests for the same request.
     candidate_digests_at_run = _recorded_candidate_digests(_tree_root(workspace), candidate)
+    # NF-2026-02607: a replay resumes from the prior red record. Passed only then, so
+    # a stand-in runner keeps its old signature; impact recording is dropped there
+    # only if the resume runs a subset (run_neighbour_tests).
+    resume = {
+        "red_resume": prior, "combined_tree": combined_tree,
+        "request_id": request_id, "candidate_paths": candidate,
+    } if prior is not None else {}
     started = clock()
     try:
         evidence = run_neighbour_tests(
@@ -2659,6 +2705,7 @@ def run_finalization_neighbours(
             route_metadata=route_metadata, clock=clock,
             # Passed only when recording, so a stand-in runner keeps its old signature.
             **({"record_impact": True} if request_id and _tree_root(workspace) else {}),
+            **resume,
         )
     except Exception as exc:  # recorded, never raised here: the caller routes it
         failed = selection.evidence()
@@ -2674,6 +2721,11 @@ def run_finalization_neighbours(
             [str(name) for name in names][:MAX_REPORTED_FAILURES]
             if isinstance(names, list) else _failed_tests(rows)[0]
         )
+        # NF-2026-02607: the uncapped red count, so a resume can tell a complete
+        # ``failed`` list from a capped one; absent means unknown (never resumed).
+        count = detail.get("failed_count")
+        if isinstance(count, int) and not isinstance(count, bool):
+            failed["failed_count"] = count
         failed["first_failure"] = str(
             detail.get("first_failure") or failed["error"]
         )[:_FIRST_FAILURE_CHARS]
@@ -2695,6 +2747,17 @@ def run_finalization_neighbours(
             failed["exit_code"] = exit_code
         if rows:
             failed["validation"] = rows
+        # NF-2026-02607: the candidate this red verdict is about, so a replay of the
+        # same candidate can resume from it, and what this run resumed (or why not).
+        if candidate_digests_at_run is not None:
+            failed[CANDIDATE_DIGESTS_KEY] = candidate_digests_at_run
+        note = getattr(exc, NEIGHBOUR_RESUME_ATTR, None)
+        if isinstance(note, Mapping):
+            failed.update(note)
+        # A resumed run executed only its subset: that is what its attempts cover.
+        ran = note.get("rerun_tests") if isinstance(note, Mapping) else None
+        scope = replace(selection, tests=tuple(ran)) if ran else selection
+        failed[RED_RESUME_BASIS_KEY] = _red_resume_basis(scope, attempts, _tree_root(workspace))
         if request_id is not None:  # a blocked candidate leaves no shard
             discard_impact_shard(repo_root, request_id)
         return failed
@@ -3067,11 +3130,15 @@ def _proven_keys(recorded: Mapping[str, Any]) -> set[str]:
     return keys
 
 
+# A neighbour record's lists of selected files it did not prove green.
+_UNPROVEN_KEYS = ("unexecuted", "unexecuted_unknown", "skipped_neighbours", ENV_SKIPPED_KEY)
+
+
 def _unproven_files(recorded: Mapping[str, Any]) -> set[str]:
     """File keys the green record did not prove green: unexecuted, skipped or base-red."""
     files: set[str] = set()
     entries: list[Any] = []
-    for key in ("unexecuted", "unexecuted_unknown", "skipped_neighbours", "env_skipped"):
+    for key in _UNPROVEN_KEYS:
         value = recorded.get(key)
         if value is not None and not isinstance(value, list):
             raise _PartialReuseDeclined(f"finalization_record_unreadable:{key}")
@@ -3095,6 +3162,123 @@ def _unproven_files(recorded: Mapping[str, Any]) -> set[str]:
             raise _PartialReuseDeclined("finalization_record_unreadable:non_canonical_entry")
         files.add(_file_key(key))
     return files
+
+
+# NF-2026-02607: a validation-only replay / finalization retry of the same candidate
+# re-ran the whole selection (1600 tests, ~46 min) when 3 nodes were red. It now
+# resumes from the prior red record: only the failed nodes plus the tests whose
+# inputs changed since that record re-run; any doubt runs the full selection.
+RED_RESUME_SOURCE = "finalization_red_resume"
+# The attribute a red run's exception carries its resume fields on, so the red
+# record still names what it resumed (or why it did not).
+NEIGHBOUR_RESUME_ATTR = "neighbour_resume"
+# A red record's own account of what a resume may trust (:func:`_red_resume_basis`).
+RED_RESUME_BASIS_KEY = "resume_basis"
+
+
+def prior_neighbour_reuse(reuse: Mapping[str, Any] | None) -> Mapping[str, Any] | None:
+    """NF-2026-02607: ``reuse`` when its finalization snapshot carries a neighbour record.
+
+    The record is looked up in the same ``reuse`` mapping the declared-validation
+    proven rows come from; ``None`` when there is none to resume from.
+    """
+    snapshot = reuse.get("full_validation_snapshot") if isinstance(reuse, Mapping) else None
+    recorded = snapshot.get("neighbour_tests") if isinstance(snapshot, Mapping) else None
+    return reuse if isinstance(recorded, Mapping) else None
+
+
+def _red_finalization_record(
+    prior: Mapping[str, Any] | None, request_id: str | None
+) -> tuple[Mapping[str, Any], Mapping[str, Any], list[str]]:
+    """This request's prior snapshot, its red neighbour record and every failed node.
+
+    Declined unless the record is a test verdict (never unrunnable or
+    environment-blocked) whose ``failed`` list is complete -- its stored
+    ``failed_count`` equals the list's length, so the reporting cap dropped
+    nothing -- every node parses, and no recorded row timed out.
+    """
+    snapshot = prior.get("full_validation_snapshot") if isinstance(prior, Mapping) else None
+    recorded = snapshot.get("neighbour_tests") if isinstance(snapshot, Mapping) else None
+    if not isinstance(recorded, Mapping):
+        raise _PartialReuseDeclined("no_prior_neighbour_record")
+    if recorded.get("passed") is not False:
+        raise _PartialReuseDeclined("prior_record_not_red")
+    if not isinstance(recorded.get("selected"), list):
+        raise _PartialReuseDeclined("finalization_record_unreadable:selected")
+    if not request_id or snapshot.get("request_id") != request_id:
+        raise _PartialReuseDeclined("finalization_record_of_another_request")
+    kind = recorded.get("failure_kind")
+    if kind != FAILURE_KIND_TEST:
+        raise _PartialReuseDeclined(f"prior_red_not_a_test_verdict:{kind or 'unknown'}")
+    names = recorded.get("failed")
+    if not isinstance(names, list) or not names:
+        raise _PartialReuseDeclined("prior_red_names_no_failed_node")
+    count = recorded.get("failed_count")
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise _PartialReuseDeclined("prior_red_failed_count_missing")
+    failed: list[str] = []
+    for name in names:
+        if not isinstance(name, str) or not _NODE_ID.fullmatch(name) or name.endswith("..."):
+            raise _PartialReuseDeclined(f"failed_node_unparseable:{str(name)[:200]}")
+        if name not in failed:
+            failed.append(name)
+    if count != len(failed):
+        raise _PartialReuseDeclined(f"prior_red_failed_truncated:{len(failed)}/{count}")
+    rows = recorded.get("validation")
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, Mapping) for row in rows):
+        raise _PartialReuseDeclined("prior_red_rows_missing")
+    if any(row.get("timed_out") for row in rows):
+        raise _PartialReuseDeclined("prior_red_timed_out")
+    basis = recorded.get(RED_RESUME_BASIS_KEY)
+    if not isinstance(basis, Mapping) or basis.get("complete") is not True:
+        # A legacy record, or a run some attempt of which timed out or reported
+        # fewer failed nodes than its pytest totals: an unnamed node may be red.
+        raise _PartialReuseDeclined("prior_red_incomplete")
+    # The files the red run never proved green are unproven, as in a green record.
+    unproven = {key: basis[key] for key in _UNPROVEN_KEYS if key in basis}
+    return snapshot, {**recorded, **unproven}, failed
+
+
+def _red_resume_basis(
+    selection: NeighbourSelection,
+    attempts: Sequence[Sequence[Mapping[str, Any]]],
+    tree: str | None,
+) -> dict[str, Any]:
+    """NF-2026-02607: what a later resume may trust of a red finalization run.
+
+    ``complete`` only when every candidate attempt returned rows, none timed out, and
+    each red attempt's parsed failed nodes number exactly its pytest red totals -- so
+    a node the record does not name as failed really ran green. The first (full)
+    attempt's unexecuted and environment-skipped files are kept too
+    (:func:`_with_unexecuted`); a resume re-runs those whole.
+    """
+    complete = bool(attempts)
+    for rows in attempts:
+        if not rows or any(row.get("timed_out") for row in rows):
+            complete = False
+            break
+        if _red(rows):
+            totals = _red_totals(rows)
+            if totals is None or totals != len(_failed_tests(rows, MAX_RERUN_NODES + 1)[0]):
+                complete = False
+                break
+    basis: dict[str, Any] = {"complete": complete}
+    if complete:
+        scanned = _with_unexecuted({}, selection, attempts[0], tree)
+        basis.update({key: scanned[key] for key in _UNPROVEN_KEYS if key in scanned})
+    return basis
+
+
+def _node_outside_selection(nodes: Iterable[str], tests: Iterable[str]) -> str:
+    """The first of ``nodes`` that is no selected test nor a node of one, else ``""``."""
+    selected = set(tests)
+    for node in nodes:
+        if not (
+            _NODE_ID.fullmatch(node)
+            and (node in selected or node.split("::", 1)[0] in selected)
+        ):
+            return node
+    return ""
 
 
 def candidate_digests(tree: Path | str | None, paths: Iterable[Any]) -> dict[str, str]:
@@ -3319,29 +3503,96 @@ def _partial_reuse_plan(
     re-run, as does anything new or unproven in the record.
     """
     snapshot, recorded = _green_finalization_record(finalization_reuse, request_id)
+    return _input_reuse_plan(
+        selection, snapshot, recorded, combined_tree,
+        workspace=workspace, candidate_paths=candidate_paths,
+    )
+
+
+def _red_resume_plan(
+    selection: NeighbourSelection,
+    prior: Mapping[str, Any] | None,
+    combined_tree: Mapping[str, Any] | None,
+    *,
+    workspace: Any,
+    request_id: str | None,
+    candidate_paths: Iterable[Any] | None = None,
+) -> dict[str, Any]:
+    """NF-2026-02607: resume a finalization neighbour stage from its prior red record.
+
+    The same input-digest plan as :func:`_partial_reuse_plan`, on a red record that
+    named every failed node (:func:`_red_finalization_record`): the previously failed
+    nodes re-run, plus every test whose inputs changed since that record, plus
+    anything new or unproven; the record's other nodes keep their green verdict.
+    Any doubt raises :class:`_PartialReuseDeclined` (a full run).
+    """
+    snapshot, recorded, failed = _red_finalization_record(prior, request_id)
+    outside = _node_outside_selection(failed, selection.tests)
+    if outside:
+        raise _PartialReuseDeclined(f"failed_node_outside_selection:{outside}")
+    plan = _input_reuse_plan(
+        selection, snapshot, recorded, combined_tree,
+        workspace=workspace, candidate_paths=candidate_paths, failed=failed,
+        sides=("prior_red", "finalization"),
+    )
+    plan.update(source=RED_RESUME_SOURCE, resumed_failed=list(failed))
+    return plan
+
+
+def _input_reuse_plan(
+    selection: NeighbourSelection,
+    snapshot: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+    combined_tree: Mapping[str, Any] | None,
+    *,
+    workspace: Any,
+    candidate_paths: Iterable[Any] | None,
+    failed: Sequence[str] = (),
+    sides: tuple[str, str] = ("finalization", "accept"),
+) -> dict[str, Any]:
+    """The NF-2026-02582 input-digest plan of ``recorded`` (run in ``snapshot``).
+
+    ``failed`` (NF-2026-02607) names the nodes a red record charged: a selected test
+    whose inputs did not change re-runs only those of its nodes. With such nodes the
+    non-import-derived tiers re-run only when some path changed: an unchanged tree
+    leaves their inputs unchanged as well. ``sides`` names the recorded and the
+    current tree in every declined reason.
+    """
+    recorded_side, current_side = sides
     proven = _proven_keys(recorded)
     unproven = _unproven_files(recorded)
     tree_root = _tree_root(workspace)
     repo = getattr(workspace, "repo", None)
     if tree_root is None or not isinstance(repo, (str, os.PathLike)) or not str(repo):
-        raise _PartialReuseDeclined("accept_tree_unknown")
+        raise _PartialReuseDeclined(f"{current_side}_tree_unknown")
     tree = Path(tree_root)
     _require_same_candidate(recorded, tree, candidate_paths)
     finalization_oid = _resolved_commit(
-        Path(repo), snapshot.get("snapshot_base_oid"), "finalization"
+        Path(repo), snapshot.get("snapshot_base_oid"), recorded_side
     )
-    accept_oid = _resolved_commit(Path(repo), getattr(workspace, "base_oid", None), "accept")
+    accept_oid = _resolved_commit(Path(repo), getattr(workspace, "base_oid", None), current_side)
     deltas = [
-        *_delta_paths(snapshot.get("combined_tree"), "finalization"),
-        *_delta_paths(combined_tree, "accept"),
+        *_delta_paths(snapshot.get("combined_tree"), recorded_side),
+        *_delta_paths(combined_tree, current_side),
     ]
     changed = _changed_since_finalization(Path(repo), finalization_oid, accept_oid, deltas, tree)
     changed_keys = {_path_key(path) for path in changed}
+    # Each failed node is charged to the selected entry that names it: itself, or its file.
+    selected_keys = {_node_key(test) for test in selection.tests}
+    charged: dict[str, list[str]] = {}
+    for node in failed:
+        node_key = _node_key(node)
+        if node_key is None:
+            raise _PartialReuseDeclined(f"non_canonical_path:{node}")
+        owner = node_key if node_key in selected_keys else _file_key(node_key)
+        if owner not in selected_keys:
+            raise _PartialReuseDeclined(f"failed_node_outside_selection:{node}")
+        charged.setdefault(owner, []).append(node)
     forced: set[str] = set()
     for entry in (
         *selection.invariant, *selection.contract_gate, *selection.contract_tier,
         *selection.referencing, *selection.reach, *selection.reach_folded,
-    ):
+    ) if changed_keys or not charged else ():
         key = _node_key(entry)
         if key is None:
             raise _PartialReuseDeclined(f"non_canonical_path:{entry}")
@@ -3370,6 +3621,9 @@ def _partial_reuse_plan(
                 if closures[file] & changed_keys:
                     rerun.append(test)
                     continue
+            if key in charged:
+                rerun.extend(charged[key])  # only its red nodes: the rest stayed green
+                continue
             reused.append(test)
     return {
         "rerun": rerun,
@@ -3378,6 +3632,29 @@ def _partial_reuse_plan(
         "finalization_base_oid": finalization_oid,
         "accept_base_oid": accept_oid,
     }
+
+
+def _plan_fields(plan: Mapping[str, Any]) -> dict[str, Any]:
+    """The stage-evidence fields of a reuse plan: what was reused, re-run and why.
+
+    NF-2026-02607: also the reused/re-run counts and, for a red resume, the
+    previously failed nodes it re-ran (``resumed_failed``).
+    """
+    changed = list(plan["changed"])
+    fields: dict[str, Any] = {
+        "reused_from": plan.get("source", PARTIAL_REUSE_SOURCE),
+        "reused_tests": list(plan["reused"]),
+        "rerun_tests": list(plan["rerun"]),
+        "reused_count": len(plan["reused"]),
+        "rerun_count": len(plan["rerun"]),
+        "finalization_base_oid": plan["finalization_base_oid"],
+        "accept_base_oid": plan["accept_base_oid"],
+        "changed_paths": changed[:_PARTIAL_REPORTED_PATHS],
+        "changed_path_count": len(changed),
+    }
+    if "resumed_failed" in plan:
+        fields["resumed_failed"] = list(plan["resumed_failed"])
+    return fields
 
 
 def _partial_evidence(
@@ -3394,15 +3671,5 @@ def _partial_evidence(
     elif "passed_neighbours" in ran:
         held = set(ran["passed_neighbours"]) | set(plan["reused"])
         evidence["passed_neighbours"] = [test for test in selection.tests if test in held]
-    changed = list(plan["changed"])
-    evidence.update(
-        passed=ran is None or ran.get("passed") is True,
-        reused_from=PARTIAL_REUSE_SOURCE,
-        reused_tests=list(plan["reused"]),
-        rerun_tests=list(plan["rerun"]),
-        finalization_base_oid=plan["finalization_base_oid"],
-        accept_base_oid=plan["accept_base_oid"],
-        changed_paths=changed[:_PARTIAL_REPORTED_PATHS],
-        changed_path_count=len(changed),
-    )
+    evidence.update(passed=ran is None or ran.get("passed") is True, **_plan_fields(plan))
     return evidence
