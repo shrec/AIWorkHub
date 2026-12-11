@@ -662,9 +662,34 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
             pass
 
 
+def _task_queue_template_key() -> tuple[str, tuple[Any, ...]] | None:
+    return _schema_template_key(
+        "task_queue",
+        (SCHEMA, review_lifecycle.SCHEMA, EVENT_INDEX_SCHEMA, TASK_STATUS_INDEX_SCHEMA, WORKER_STATUS_INDEX_SCHEMA),
+        (
+            sqlite3.connect,
+            ensure_event_indexes,
+            ensure_task_status_index,
+            ensure_task_worker_status_index,
+            _ensure_column_index,
+            quick_check,
+            _schema_probe,
+            _schema_ok,
+            os.replace,
+        ),
+    )
+
+
 def _atomic_init_schema(path: Path) -> None:
-    """Create a fresh, schema-only canonical DB. Never touches an existing file."""
+    """Create a fresh, schema-only canonical DB. Never touches an existing file.
+
+    NF-2026-02610: the first DDL-built, verified file of a process becomes the
+    template for its schema digest; later fresh stores are a byte copy of it.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
+    key = _task_queue_template_key()
+    if key is not None and _copy_schema_template("task_queue", key, path):
+        return
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.fresh.", suffix=".tmp", dir=str(path.parent))
     os.close(fd)
     tmp = Path(tmp_name)
@@ -683,6 +708,8 @@ def _atomic_init_schema(path: Path) -> None:
         qc = quick_check(tmp)
         if qc != "ok" or not _schema_ok(tmp):
             raise TaskStoreError(f"fresh_schema_init_failed:quick_check={qc}")
+        if key is not None:
+            _capture_schema_template("task_queue", key, tmp)
         os.replace(tmp, path)
     finally:
         try:
@@ -711,6 +738,61 @@ def _sqlite_backup(source: Path, destination: Path) -> None:
 
 
 def _initialize_auxiliary_schema(db_id: str, path: Path) -> None:
+    """Create or idempotently repair one auxiliary store's schema.
+
+    A store that does not exist yet is created from the per-process template
+    (NF-2026-02610); an existing one -- the repair path -- always runs the DDL.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() and _fresh_auxiliary_from_template(db_id, path):
+        return
+    _auxiliary_schema_ddl(db_id, path)
+
+
+def _auxiliary_template_key(db_id: str) -> tuple[str, tuple[Any, ...]] | None:
+    texts: tuple[Any, ...] = ()
+    if db_id == "source_graph":
+        from . import source_graph
+
+        texts = (source_graph.SCHEMA,)
+    elif db_id == "transcript":
+        from . import context_graph
+
+        texts = (context_graph.SCHEMA,)
+    return _schema_template_key(f"auxiliary:{db_id}", (db_id, *texts), (sqlite3.connect, _auxiliary_schema_ddl))
+
+
+def _fresh_auxiliary_from_template(db_id: str, path: Path) -> bool:
+    """Copy (building once if needed) a fresh auxiliary store; False runs the DDL."""
+    if not _SETUP_FAST_PATHS or _SCHEMA_TEMPLATE_COPY_FAILED:
+        return False
+    key = _auxiliary_template_key(db_id)
+    if key is None:
+        return False
+    kind = f"auxiliary:{db_id}"
+    if _copy_schema_template(kind, key, path):
+        return True
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.fresh.", suffix=".tmp", dir=str(path.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        try:
+            _auxiliary_schema_ddl(db_id, tmp)
+            verified = quick_check(tmp) == "ok"
+        except (sqlite3.Error, OSError):
+            return False  # the DDL on the real path names the failure
+        if not verified or not _capture_schema_template(kind, key, tmp):
+            return False
+    finally:
+        for suffix in ("", "-wal", "-journal", "-shm"):
+            try:
+                os.unlink(tmp_name + suffix)
+            except FileNotFoundError:
+                pass
+    return _copy_schema_template(kind, key, path)
+
+
+def _auxiliary_schema_ddl(db_id: str, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     try:
@@ -916,6 +998,178 @@ _READINESS_MEMO_LOCK = threading.Lock()
 _READINESS_MEMO: "OrderedDict[str, tuple[float, tuple[str, ...], tuple[Any, ...], StorageReadiness]]" = OrderedDict()
 _READINESS_PATHS: "OrderedDict[str, tuple[str, ...]]" = OrderedDict()
 _READINESS_MEMO_GENERATION = 0
+
+# NF-2026-02610: py-spy on slot-holding pytest workers showed per-test setup,
+# not test logic, dominating the main thread: the readiness walk (up to ~50%,
+# because the memo only stored after two identical fingerprinted checks and
+# nearly every test builds a fresh repository) and SQLite schema DDL per fresh
+# database (~20%). Two fast paths, both fail closed to the original work:
+#
+# * ``initialize_repository`` names the readiness inputs it just wrote
+#   (``_seed_readiness_inputs``) before its own readiness check, so that check
+#   is bracketed by the same stat fingerprint as any other and memoized; the
+#   caller's next open of the unchanged store is a memo hit. A changed,
+#   missing or unstattable input is still a miss and a full check.
+# * a fresh database is a byte copy of a per-process template built by the
+#   DDL once per schema digest (``_copy_schema_template``); a digest, builder
+#   or content-hash mismatch, or a failed copy, runs the DDL instead.
+#
+# ``_SETUP_FAST_PATHS`` exists only so a measurement test can run the pre-fix
+# behaviour (both paths bypassed) against the same workload.
+_SETUP_FAST_PATHS = True
+
+
+def _record_readiness_inputs(key: str, inputs: tuple[str, ...]) -> None:
+    """Remember the files a ready check of ``key`` reads. Caller holds the lock."""
+    _READINESS_PATHS[key] = inputs
+    _READINESS_PATHS.move_to_end(key)
+    while len(_READINESS_PATHS) > _READINESS_MEMO_MAX_ENTRIES:
+        _READINESS_PATHS.popitem(last=False)
+
+
+def _seed_readiness_inputs(root: str | Path, inputs: tuple[str, ...]) -> None:
+    """Name a root's readiness inputs before its first check (NF-2026-02610).
+
+    Only the paths are recorded, never a verdict: the next check still runs in
+    full and is memoized only if its before/after fingerprints of exactly these
+    paths are equal and its own inputs are these paths.
+    """
+    if not _SETUP_FAST_PATHS:
+        return
+    key = _readiness_memo_key(root)
+    if key is None:
+        return
+    with _READINESS_MEMO_LOCK:
+        _record_readiness_inputs(key, inputs)
+
+
+# Template databases, one per kind (``task_queue``, ``auxiliary:<id>``):
+# (schema digest, builder callables, bytes, sha256 of bytes). The digest covers
+# the DDL text and the SQLite library version; the builders are compared by
+# identity so a monkeypatched DDL helper never serves or captures a template.
+_SCHEMA_TEMPLATE_MAX_ENTRIES = 16
+_SCHEMA_TEMPLATE_MAX_BYTES = 4 * 1024 * 1024
+_SCHEMA_TEMPLATE_LOCK = threading.Lock()
+_SCHEMA_TEMPLATES: "OrderedDict[str, tuple[str, tuple[Any, ...], bytes, str]]" = OrderedDict()
+_SCHEMA_TEMPLATE_STATS: dict[str, int] = {"hits": 0, "misses": 0, "builds": 0, "fallbacks": 0}
+# Set by the first copy that fails for any reason but an existing target.
+_SCHEMA_TEMPLATE_COPY_FAILED = False
+
+
+def schema_template_stats() -> dict[str, int]:
+    """Hit/miss/build/fallback counts of the schema template cache."""
+    with _SCHEMA_TEMPLATE_LOCK:
+        return dict(_SCHEMA_TEMPLATE_STATS)
+
+
+def reset_schema_templates() -> None:
+    """Drop every schema template, zero the counters and re-enable copies."""
+    global _SCHEMA_TEMPLATE_COPY_FAILED
+    with _SCHEMA_TEMPLATE_LOCK:
+        _SCHEMA_TEMPLATES.clear()
+        _SCHEMA_TEMPLATE_COPY_FAILED = False
+        for name in _SCHEMA_TEMPLATE_STATS:
+            _SCHEMA_TEMPLATE_STATS[name] = 0
+
+
+def _schema_template_key(
+    kind: str, texts: Sequence[Any], builders: tuple[Any, ...]
+) -> tuple[str, tuple[Any, ...]] | None:
+    """(digest, builders) of the schema a template must match; None = unknown."""
+    digest = hashlib.sha256()
+    for part in (SCHEMA_ID, kind, sqlite3.sqlite_version, *texts):
+        if not isinstance(part, str):
+            return None
+        encoded = part.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest(), builders
+
+
+def _schema_template_count(name: str) -> None:
+    with _SCHEMA_TEMPLATE_LOCK:
+        _SCHEMA_TEMPLATE_STATS[name] += 1
+
+
+def _capture_schema_template(kind: str, key: tuple[str, tuple[Any, ...]], built: Path) -> bool:
+    """Keep the bytes of a verified, closed, DDL-built database as ``kind``'s template."""
+    if not _SETUP_FAST_PATHS:
+        return False
+    for suffix in ("-wal", "-journal", "-shm"):
+        if os.path.lexists(str(built) + suffix):
+            return False  # not a self-contained file: never a template
+    try:
+        data = built.read_bytes()
+    except OSError:
+        return False
+    if not data or len(data) > _SCHEMA_TEMPLATE_MAX_BYTES:
+        return False
+    entry = (key[0], key[1], data, hashlib.sha256(data).hexdigest())
+    with _SCHEMA_TEMPLATE_LOCK:
+        _SCHEMA_TEMPLATES[kind] = entry
+        _SCHEMA_TEMPLATES.move_to_end(kind)
+        while len(_SCHEMA_TEMPLATES) > _SCHEMA_TEMPLATE_MAX_ENTRIES:
+            _SCHEMA_TEMPLATES.popitem(last=False)
+        _SCHEMA_TEMPLATE_STATS["builds"] += 1
+    return True
+
+
+def _copy_schema_template(kind: str, key: tuple[str, tuple[Any, ...]], path: Path) -> bool:
+    """Create ``path`` as a copy of ``kind``'s template; False means run the DDL."""
+    global _SCHEMA_TEMPLATE_COPY_FAILED
+    if not _SETUP_FAST_PATHS or _SCHEMA_TEMPLATE_COPY_FAILED:
+        return False
+    with _SCHEMA_TEMPLATE_LOCK:
+        entry = _SCHEMA_TEMPLATES.get(kind)
+    digest, builders = key
+    if (
+        entry is None
+        or entry[0] != digest
+        or len(entry[1]) != len(builders)
+        or any(have is not want for have, want in zip(entry[1], builders))
+    ):
+        _schema_template_count("misses")
+        return False
+    data = entry[2]
+    if hashlib.sha256(data).hexdigest() != entry[3]:
+        with _SCHEMA_TEMPLATE_LOCK:
+            if _SCHEMA_TEMPLATES.get(kind) is entry:
+                del _SCHEMA_TEMPLATES[kind]
+            _SCHEMA_TEMPLATE_STATS["fallbacks"] += 1
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_name = ""
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.template.", suffix=".tmp", dir=str(path.parent)
+        )
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Hard link, not replace: publish without clobbering a store another
+        # opener created meanwhile (FileExistsError falls back to the DDL).
+        os.link(tmp_name, path)
+    except FileExistsError:
+        _schema_template_count("fallbacks")
+        return False
+    except OSError:
+        # No hard links on this filesystem (or the write failed): every later
+        # copy would pay a full write+fsync and fail the same way, so this
+        # process stops building and serving templates and runs the DDL.
+        _SCHEMA_TEMPLATE_COPY_FAILED = True
+        _schema_template_count("fallbacks")
+        return False
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+    _schema_template_count("hits")
+    return True
 
 
 def reset_storage_readiness_cache() -> None:
@@ -1395,10 +1649,7 @@ def storage_readiness(root: str | Path, *, integrity_check: bool = True) -> Stor
     with _READINESS_MEMO_LOCK:
         if generation != _READINESS_MEMO_GENERATION:
             return readiness
-        _READINESS_PATHS[key] = inputs
-        _READINESS_PATHS.move_to_end(key)
-        while len(_READINESS_PATHS) > _READINESS_MEMO_MAX_ENTRIES:
-            _READINESS_PATHS.popitem(last=False)
+        _record_readiness_inputs(key, inputs)
         if prior == inputs and before is not None and after is not None and after == before:
             _READINESS_MEMO[key] = (started_at, inputs, after, readiness)
             _READINESS_MEMO.move_to_end(key)
@@ -11753,6 +12004,13 @@ def initialize_repository(
     # read never reports a false missing-table error.
     needfix_storage = ensure_needfix_storage(repo.root)
 
+    # NF-2026-02610: this process just wrote every readiness input, so name
+    # them before the check below; it is then bracketed and memoized, and the
+    # caller's next open of the unchanged store skips the full readiness walk.
+    _seed_readiness_inputs(
+        repo.root,
+        (str(repo.manifest_path), str(registry.registry_path), str(canonical_db)),
+    )
     readiness = storage_readiness(repo.root)
     return {
         "ok": readiness.ready,
