@@ -59,10 +59,72 @@ def _enclosing_symbol_lead(spans: list[tuple[int, int]], new_start: int) -> int:
 
 # The one omission label for a drifted path whose recorded base is unreadable.
 RECORDED_BASE_UNAVAILABLE = "recorded_base_unavailable"
+# A base_oid blob over the Source Graph diff size bound is never read.
+RECORDED_BASE_OVERSIZED = "recorded_base_oversized"
+
+
+def _base_oid_blobs(
+    workspace: Any, changed_hashes: Mapping[str, str | None]
+) -> dict[str, Any] | None:
+    """Every changed path's blob at ``workspace.base_oid``, read in one batch.
+
+    NF-2026-02544: a path with no ``parent_baseline`` entry is diffed against
+    the commit the candidate was launched from, not the canonical working
+    tree.  ``None`` means the workspace has no ``base_oid`` (legacy metadata,
+    in-place workspaces, test doubles) and the canonical read is kept.  A git
+    failure fails closed: the canonical tree is never substituted.
+    """
+
+    base_oid = getattr(workspace, "base_oid", None)
+    if not base_oid:
+        return None
+    parent_baseline = getattr(workspace, "parent_baseline", None) or {}
+    pending = [path for path in sorted(changed_hashes) if path not in parent_baseline]
+    if not pending:
+        return {}
+    from . import source_graph_diff  # lazy: keeps this module's import graph flat
+
+    try:
+        return source_graph_diff._base_blobs(Path(workspace.path), str(base_oid), pending)
+    except source_graph_diff.SourceGraphDiffError as exc:
+        raise WorkspaceError(
+            f"quality_review_base_unreadable:{pending[0]}:{exc}"
+        ) from exc
+
+
+def _base_oid_bytes(
+    path: str, canonical: Path, blob: Any
+) -> tuple[bytes, dict[str, Any]]:
+    """Baseline bytes and row labels for ``path`` from its ``base_oid`` blob.
+
+    Canonical bytes equal to the base blob (line endings folded as git's
+    ``text`` filter does) are used unlabelled, so undrifted output is
+    byte-identical to the canonical read.  A path absent at the base diffs
+    against an empty baseline.
+    """
+
+    from . import source_graph_diff  # lazy: keeps this module's import graph flat
+
+    if blob is None:
+        drifted = canonical.exists() or canonical.is_symlink()
+        return b"", ({"base_drift": True} if drifted else {})
+    if blob is source_graph_diff.OVERSIZED:
+        return b"", {"baseline_omission_reason": RECORDED_BASE_OVERSIZED}
+    if not isinstance(blob, bytes):
+        raise WorkspaceError(f"quality_review_base_unreadable:{path}")
+    if canonical.is_file():
+        canonical_bytes = canonical.read_bytes()
+        if source_graph_diff._normalize(canonical_bytes) == source_graph_diff._normalize(blob):
+            return canonical_bytes, {}
+    return blob, {"base_drift": True}
 
 
 def _recorded_base_bytes(
-    repo: Path, workspace: Any, path: str, canonical: Path
+    repo: Path,
+    workspace: Any,
+    path: str,
+    canonical: Path,
+    base_blobs: Mapping[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """The baseline bytes a candidate path is diffed against, plus row labels.
 
@@ -72,8 +134,10 @@ def _recorded_base_bytes(
     tree made every change canonical gained after that base look like a
     candidate deletion.
 
-    A path absent from ``parent_baseline`` (legacy metadata or a workspace
-    without one) keeps the canonical read.  A path whose canonical bytes still
+    A path absent from ``parent_baseline`` uses its ``base_blobs`` entry (the
+    blob at ``workspace.base_oid``, NF-2026-02544) when one was read, else
+    keeps the canonical read (legacy metadata or a workspace without a
+    base).  A path whose canonical bytes still
     match the recorded digest uses them unlabelled, so undrifted output is
     byte-identical.  A drifted path uses the verified recorded blob and is
     labelled ``base_drift``; when that blob is missing, malformed or does not
@@ -83,6 +147,8 @@ def _recorded_base_bytes(
 
     parent_baseline = getattr(workspace, "parent_baseline", None) or {}
     if path not in parent_baseline:
+        if base_blobs is not None and path in base_blobs:
+            return _base_oid_bytes(path, canonical, base_blobs[path])
         return (canonical.read_bytes() if canonical.is_file() else b""), {}
     from . import promotion_merge  # lazy: keeps this module's import graph flat
 
@@ -153,6 +219,8 @@ def quality_review_source_evidence(
     # plan its hunks, measuring the bytes its complete excerpt needs.
     plans: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     needs: dict[str, int] = {}
+    # NF-2026-02544: one batched read of every baseline at base_oid.
+    base_blobs = _base_oid_blobs(workspace, changed_hashes)
     for path in sorted(changed_hashes):
         candidate = Path(workspace.path) / path
         baseline = Path(self.repo) / path
@@ -180,7 +248,7 @@ def quality_review_source_evidence(
                 )
             candidate_bytes = candidate.read_bytes()
             baseline_bytes, base_labels = _recorded_base_bytes(
-                Path(self.repo), workspace, path, baseline
+                Path(self.repo), workspace, path, baseline, base_blobs
             )
             row.update(base_labels)
         except OSError as exc:
