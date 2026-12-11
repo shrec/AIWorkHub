@@ -607,7 +607,7 @@ def launch_isolated(
             card, task_id
         )
         if replay_authorization is not None:
-            return self._launch_validation_only_replay(
+            replay_receipt = self._launch_validation_only_replay(
                 task_id=task_id,
                 runner=runner,
                 topic=topic,
@@ -618,6 +618,46 @@ def launch_isolated(
                 authorization=replay_authorization,
                 request_id=request_id,
             )
+            conflict_paths = replay_receipt.get("replay_base_conflict_paths")
+            if replay_receipt.get("state") != "replay_base_conflict" or not conflict_paths:
+                return replay_receipt
+            # NF-2026-02623: the replay rebase hit a regular-file content conflict
+            # with canonical, so it can never validate.  Drop the grant (audited as
+            # replay_base_conflict:<paths>) and run the ordinary provider rework on
+            # the same card in this call; its launch carries the NF-02165 notice.
+            # With the grant gone from the persisted card this cannot re-enter here.
+            from .promotion_merge import drop_replay_grant_for_base_conflict
+
+            dropped, drop_reason = drop_replay_grant_for_base_conflict(
+                self.repo, task_id, list(conflict_paths), actor=runner
+            )
+            if not dropped:
+                return self._blocked(
+                    task_id, runner, topic, adapter_id, drop_reason,
+                    request_id=request_id,
+                    diagnostic={
+                        "execution_mode": "validation_only_replay",
+                        "provider_launched": "false",
+                    },
+                )
+            provider_receipt = self._launch_isolated(
+                task_id=task_id,
+                runner=runner,
+                topic=topic,
+                adapter_id=adapter_id,
+                model=model,
+                owner_prompt=owner_prompt,
+                timeout_seconds=timeout_seconds,
+                quality_review_binding=quality_review_binding,
+                reserved_request_id=reserved_request_id,
+                prewarm_progress=prewarm_progress,
+            )
+            return {
+                **provider_receipt,
+                "replay_fallback": "provider_rework",
+                "replay_base_conflict_paths": list(conflict_paths),
+                "replay_grant_dropped": drop_reason,
+            }
         model = validate_workforce_identity(
             runner,
             adapter_id,

@@ -6142,6 +6142,20 @@ class ProcessManager:
                     cleanup_workspace(workspace.repo, workspace.path, workspace.home)
                 except WorkspaceError:
                     pass
+            # NF-2026-02623: a regular-file content conflict against canonical
+            # (typed by promotion_merge, never parsed from the message) can never
+            # replay clean.  Nothing was claimed, so hand the launch back to
+            # ``launch_isolated`` to drop the grant and run a provider rework.
+            conflict_paths = getattr(exc, "content_conflict_paths", None)
+            if conflict_paths and not claimed:
+                return {
+                    "ok": False,
+                    "state": "replay_base_conflict",
+                    "task_id": task_id,
+                    "request_id": request_id,
+                    "replay_base_conflict_paths": [str(path) for path in conflict_paths],
+                    "provider_launched": False,
+                }
             return self._blocked(
                 task_id,
                 runner,

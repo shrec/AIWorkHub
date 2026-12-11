@@ -474,6 +474,7 @@ def rework_base_drift_rebase(
         merged: dict[str, bytes | None] = {}
         hard_conflicts: list[str] = []
         conflicts: dict[str, str] = {}
+        content_conflicts: set[str] = set()
         # The sparse worktree holds no .gitattributes and git 2.47 then
         # converts nothing, so both EOL filters read S0's attributes.
         attr_source = f"--attr-source={successor}"
@@ -531,7 +532,8 @@ def rework_base_drift_rebase(
                     three_way = merge.stdout if merge.returncode == 0 else None
                     # Exit 1..127 is the conflict count; <0, 255 (binary refusal)
                     # or any other failure stays a hard refusal.
-                    if notice_home is not None and 1 <= merge.returncode <= 127:
+                    content_conflict = 1 <= merge.returncode <= 127
+                    if notice_home is not None and content_conflict:
                         # A regular-file content conflict: provision CURRENT canonical
                         # bytes and keep the predecessor's own diff for the worker.
                         conflicts[relative] = _predecessor_diff(
@@ -539,6 +541,8 @@ def rework_base_drift_rebase(
                         )
                         result = ours
                     else:
+                        if content_conflict:
+                            content_conflicts.add(relative)
                         sides[2].write_bytes(three_way or b"")
                         result = "" if three_way is None else os.fsdecode(git(failed, *clean)).strip()
                 if result == "":
@@ -565,7 +569,13 @@ def rework_base_drift_rebase(
                         rendered = result and git(failed, *raw_eol, *checkout)
                         merged[relative] = rendered and _eol_styled(rendered, reference)
         if hard_conflicts:
-            raise WorkspaceError(f"rework_base_drift:{','.join(sorted(hard_conflicts))}")
+            refusal = WorkspaceError(f"rework_base_drift:{','.join(sorted(hard_conflicts))}")
+            # NF-2026-02623: the message is unchanged; the typed attribute is set
+            # only when EVERY refused path is a regular-file content conflict, so a
+            # symlink/gitlink/delete-modify/binary refusal in the mix stays final.
+            if set(hard_conflicts) <= content_conflicts:
+                refusal.content_conflict_paths = tuple(sorted(hard_conflicts))  # type: ignore[attr-defined]
+            raise refusal
         if conflicts and notice_home is not None:
             write_rework_conflict_notice(notice_home, conflicts)
         return merged
@@ -704,3 +714,75 @@ def rework_pinned_parent_baseline(
             repo, worktree, source, unpinned, rebased_hashes=rebased_hashes
         )
     return baseline, blobs
+
+
+def drop_replay_grant_for_base_conflict(
+    repo: Path, task_id: str, paths: "list[str] | tuple[str, ...]", *, actor: str
+) -> tuple[bool, str]:
+    """Drop a pending card's validation-only replay grant, audited (NF-2026-02623).
+
+    A replay whose base-drift rebase hits a regular-file content conflict can
+    never validate; the grant is consumed under ``replay_base_conflict:<paths>``
+    so the same launch can fall through to a provider rework.  Same card-CAS and
+    ``task_events`` row shape as the stale-grant consumption in ``task_store``;
+    any store trouble or a card that is no longer the pending one fails closed.
+    """
+    import sqlite3
+    from datetime import datetime, timezone
+
+    from . import task_store
+
+    reason = "replay_base_conflict:" + ",".join(sorted(str(path) for path in paths))
+    try:
+        _readiness, db_path = task_store._require_ready(repo)
+        conn = task_store._connect(db_path)
+    except (task_store.TaskStoreError, task_store.StorageNotReadyError, sqlite3.Error, OSError) as exc:
+        return False, f"replay_base_conflict_store_unavailable:{exc}"[:300]
+    try:
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=? AND status='pending'", (task_id,)
+        ).fetchone()
+        if row is None:
+            return False, "replay_base_conflict_card_not_pending"
+        preimage = row["card_json"]
+        card = json.loads(preimage)
+        grant = card.get("validation_only_replay_authorization") if isinstance(card, dict) else None
+        if not isinstance(grant, dict):
+            return False, "replay_base_conflict_grant_absent"
+        card.pop("validation_only_replay_authorization", None)
+        now = datetime.now(timezone.utc).isoformat()
+        cur = conn.execute(
+            "UPDATE tasks SET card_json=?, updated_at=? WHERE task_id=? "
+            "AND status='pending' AND card_json=?",
+            (json.dumps(card, ensure_ascii=False, sort_keys=True), now, task_id, preimage),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return False, "replay_base_conflict_card_changed"
+        conn.execute(
+            "INSERT INTO task_events (task_id, event, runner, payload_json, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (
+                task_id,
+                "replay_base_conflict",
+                actor[:120],
+                json.dumps(
+                    {
+                        "reason": reason,
+                        "claim_epoch": card.get("claim_epoch"),
+                        "consumed_authorization": grant,
+                        "recorded_at": now,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                now,
+            ),
+        )
+        conn.commit()
+        return True, reason
+    except (sqlite3.Error, ValueError) as exc:
+        conn.rollback()
+        return False, f"replay_base_conflict_store_failed:{exc}"[:300]
+    finally:
+        conn.close()
