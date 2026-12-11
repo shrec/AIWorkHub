@@ -49,7 +49,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -451,6 +451,31 @@ def _evidence_validation_rows(evidence: object) -> list[Mapping[str, Any]]:
     return rows
 
 
+def _routed_argv(command: object, allowed: Collection[str]) -> list[str]:
+    """Host argv of one routed row's ``host_stage_command``; ``[""]`` when it cannot route.
+
+    The one mapping from a declared validation command to its host argv, shared
+    by :func:`_env_skip_routes` and the NF-2026-02620 behavioral host fold.  A
+    command that is not exactly one of *allowed* (the card's declared
+    ``validation``) or that the validation parser cannot read becomes ``[""]``,
+    so ``parse_host_spec`` refuses it.
+    """
+    from . import worker_workspace
+
+    text = command if isinstance(command, str) else ""
+    if text not in allowed:
+        return [""]
+    try:
+        # NF-2026-01108: the row's allowlisted assignments travel with
+        # the routed argv, so the host run gets the same row env.
+        rest, _components, _tmpdir, _cd, row_env = (
+            worker_workspace._parse_validation_command_with_env(text)
+        )
+    except worker_workspace.WorkspaceError:
+        return [""]
+    return [*row_env.tokens(), *rest]
+
+
 def _env_skip_routes(
     rows: Iterable[object], declared: object
 ) -> list[tuple[list[str], list[str]]]:
@@ -462,7 +487,7 @@ def _env_skip_routes(
     ``parse_host_spec`` refuses it.  (NF-2026-02400: a whitespace split is no
     longer refused once ``_commands`` admits spaced tokens, so it is not used.)
     """
-    from . import validation_skip_audit, worker_workspace
+    from . import validation_skip_audit
 
     items = declared if isinstance(declared, list) else []
     allowed = {item for item in items if isinstance(item, str)}
@@ -478,20 +503,8 @@ def _env_skip_routes(
         if not skipped:
             continue
         command = row.get(validation_skip_audit.HOST_STAGE_COMMAND)
-        text = command if isinstance(command, str) else ""
         paths_ok = isinstance(skipped, list) and all(isinstance(path, str) for path in skipped)
-        if text not in allowed or not paths_ok:
-            argv = [""]
-        else:
-            try:
-                # NF-2026-01108: the row's allowlisted assignments travel with
-                # the routed argv, so the host run gets the same row env.
-                rest, _components, _tmpdir, _cd, row_env = (
-                    worker_workspace._parse_validation_command_with_env(text)
-                )
-                argv = [*row_env.tokens(), *rest]
-            except worker_workspace.WorkspaceError:
-                argv = [""]
+        argv = _routed_argv(command, allowed) if paths_ok else [""]
         paths = list(skipped) if paths_ok else []
         for route_argv, route_paths in routes:
             if route_argv == argv:
@@ -2733,7 +2746,9 @@ def accept_step(
         # NF-2026-02599: a named route refusal (e.g. neighbour_env_skips_unreadable).
         return str(exc)[:200]
     if not card_requests_host_stage(card):
-        return ""
+        # NF-2026-02620: a role still pending a host measurement that was never
+        # routed here is refused by name, never accepted unmeasured.
+        return behavioral_host_refusal(card, evidence, None)
     if (correction_patch or correction_digest) and (
         not correction_patch or correction_digest != manager_correction_digest(correction_patch)
     ):
@@ -2746,7 +2761,7 @@ def accept_step(
     # the sealed candidate paths, the very paths the stage's tree is built from.
     changed_digest = canonical_changed_paths_digest(repo_root, _sealed_paths(evidence))
     if _result_is_final(result, base_digest, correction_digest, changed_digest):
-        return accept_gate(repo_root, card, request_id)
+        return _final_accept(repo_root, card, request_id, evidence)
     try:
         spec = parse_host_spec(card)
     except HostStageError as exc:
@@ -2781,7 +2796,7 @@ def accept_step(
                 read_result(repo_root, request_id), base_digest, correction_digest, changed_digest
             ):
                 release_running(directory, token)
-                return accept_gate(repo_root, card, request_id)
+                return _final_accept(repo_root, card, request_id, evidence)
             _archive_superseded_result(directory)
         except BaseException:
             release_running(directory, token)
@@ -2806,6 +2821,75 @@ def accept_gate(repo_root: Path, card: Mapping[str, Any], request_id: str) -> st
         # NF-2026-02557: the refusal names the conflict and its path.
         return f"host_validation_stage_failed:{result.get('detail')}"[:200]
     return "" if state == "passed" else f"host_validation_stage_{state}"
+
+
+BEHAVIORAL_HOST_REFUSAL_PREFIX = "behavioral_gate_failed:"
+
+
+def _evidence_behavioral_gate(evidence: object) -> Mapping[str, Any] | None:
+    """The review_ready behavioral gate the finalizer stored in *evidence*'s ``quality_gate``."""
+    gate: object = evidence
+    for key in ("quality_gate", "behavioral_gate"):
+        gate = gate.get(key) if isinstance(gate, Mapping) else None
+    return gate if isinstance(gate, Mapping) else None
+
+
+def behavioral_host_refusal(card: object, evidence: object, result: object) -> str:
+    """``""`` unless *evidence*'s behavioral gate still has a role the host stage did not satisfy.
+
+    NF-2026-02620: a role row deferred at review_ready
+    (``pending_host_measurement``) is decided here by the host stage's own row
+    for its routed ``host_stage_command``: the check's command maps through the
+    same routing as :func:`card_with_env_skip_host_commands` to its position in
+    the routed *card*'s ``host_commands`` and so to the stage *result*'s row.
+    Only a ``passed`` *result* supplies rows; without one (none, failed, not
+    routed) every pending role stays unmeasured and the refusal names it.
+    """
+    from . import quality_evidence
+
+    gate = _evidence_behavioral_gate(evidence)
+    if not quality_evidence.behavioral_gate_awaits_host(gate):
+        return ""
+    assert gate is not None
+    try:
+        spec = parse_host_spec(card)
+    except HostStageError:
+        spec = None
+    commands = list(spec.commands) if spec is not None else []
+    listed = (
+        result.get("host_commands")
+        if isinstance(result, Mapping) and result.get("state") == "passed"
+        else None
+    )
+    stage_rows = listed if isinstance(listed, list) else []
+    declared = card.get("validation") if isinstance(card, Mapping) else None
+    allowed = {item for item in declared if isinstance(item, str)} if isinstance(declared, list) else set()
+    rows: dict[int, Mapping[str, Any]] = {}
+    for check in gate.get("checks") or []:
+        if not isinstance(check, Mapping) or not isinstance(check.get("index"), int):
+            continue
+        if quality_evidence.BEHAVIORAL_PENDING_HOST_MEASUREMENT not in check:
+            continue
+        argv = tuple(_routed_argv(check.get("command"), allowed))
+        if argv not in commands:
+            continue
+        position = commands.index(argv)
+        if position < len(stage_rows) and isinstance(stage_rows[position], Mapping):
+            rows[check["index"]] = stage_rows[position]
+    folded = quality_evidence.fold_host_behavioral_measurement(gate, rows)
+    if folded.get("passed") is True:
+        return ""
+    return f"{BEHAVIORAL_HOST_REFUSAL_PREFIX}{folded.get('reason') or 'unknown'}"[:200]
+
+
+def _final_accept(
+    repo_root: Path, card: Mapping[str, Any], request_id: str, evidence: object
+) -> str:
+    """:func:`accept_gate`, then the behavioral host fold over the same persisted result."""
+    refusal = accept_gate(repo_root, card, request_id)
+    if refusal:
+        return refusal
+    return behavioral_host_refusal(card, evidence, read_result(repo_root, request_id))
 
 
 def refusal_detail(repo_root: str | os.PathLike[str], request_id: str) -> dict[str, Any]:

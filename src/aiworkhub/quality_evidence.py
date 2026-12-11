@@ -32,6 +32,7 @@ from . import (
     quality_review,
     quality_reviewer,
     runtime_temp,
+    validation_skip_audit,
 )
 
 # ---------------------------------------------------------------------------
@@ -49,6 +50,11 @@ from . import (
 SCHEMA_ID = "aiworkhub.quality_evidence.v1"
 VERDICT_SCHEMA_ID = "aiworkhub.quality_verdict.v2"
 BEHAVIORAL_GATE_SCHEMA_ID = "aiworkhub.behavioral_quality_gate.v1"
+# NF-2026-02620: a role row deferred to the host stage, the gate reason while
+# any role still waits for it, and the reason once the host measured it red.
+BEHAVIORAL_PENDING_HOST_MEASUREMENT = "pending_host_measurement"
+BEHAVIORAL_PENDING_REASON_PREFIX = "behavioral_evidence_pending_host_measurement:"
+BEHAVIORAL_HOST_FAILED_REASON_PREFIX = "behavioral_evidence_host_failed:"
 
 STATUS_PASSED = "passed"
 STATUS_FAILED = "failed"
@@ -516,8 +522,19 @@ def evaluate_behavioral_gate(
             tally = _pytest_tally(receipt)
             if tally is not None and tally["passed"] + tally.get("xpassed", 0) == 0:
                 check["passed"] = False
-                check["unmeasured"] = "no_tests_passed"
                 check["pytest_tally"] = tally
+                # NF-2026-02620: a 0-passed row fully explained by env-skips
+                # already routed to the host stage waits for its measurement.
+                if kind != WORK_KIND_PERFORMANCE and validation_skip_audit.routed_env_skip_explains(
+                    receipt, tally
+                ):
+                    check[BEHAVIORAL_PENDING_HOST_MEASUREMENT] = {
+                        "host_stage_command": str(
+                            receipt.get(validation_skip_audit.HOST_STAGE_COMMAND)
+                        ),
+                    }
+                else:
+                    check["unmeasured"] = "no_tests_passed"
         checks.append(check)
         for part in role_parts:
             by_role.setdefault(part, []).append(receipt)
@@ -539,7 +556,9 @@ def evaluate_behavioral_gate(
     failed = [
         check["role"]
         for check in checks
-        if not check["passed"] and "unmeasured" not in check
+        if not check["passed"]
+        and "unmeasured" not in check
+        and BEHAVIORAL_PENDING_HOST_MEASUREMENT not in check
     ]
     unmeasured = [check["role"] for check in checks if "unmeasured" in check]
     if missing or failed or unmeasured:
@@ -557,6 +576,23 @@ def evaluate_behavioral_gate(
             "passed": False,
             "work_kind": kind,
             "reason": reason,
+            "required_roles": required,
+            "observed_roles": sorted(by_role),
+            "checks": checks,
+        }
+    pending = sorted(
+        {check["role"] for check in checks if BEHAVIORAL_PENDING_HOST_MEASUREMENT in check}
+    )
+    if pending:
+        # NF-2026-02620: never passed by the deferral alone; the host stage's
+        # measurement decides (fold_host_behavioral_measurement).
+        return {
+            "schema_id": BEHAVIORAL_GATE_SCHEMA_ID,
+            "applicable": True,
+            "passed": False,
+            "work_kind": kind,
+            "reason": BEHAVIORAL_PENDING_REASON_PREFIX + ",".join(pending),
+            BEHAVIORAL_PENDING_HOST_MEASUREMENT: pending,
             "required_roles": required,
             "observed_roles": sorted(by_role),
             "checks": checks,
@@ -644,6 +680,87 @@ def evaluate_behavioral_gate(
     if measurements is not None:
         result["measurements"] = measurements
     return result
+
+
+def behavioral_gate_awaits_host(gate: object) -> bool:
+    """True for a gate whose only open roles wait for the host stage (NF-2026-02620).
+
+    Such a gate is still ``passed: False``; review_ready records it instead of
+    failing, and accept stays refused until
+    :func:`fold_host_behavioral_measurement` satisfies every pending role.
+    """
+    if not isinstance(gate, Mapping):
+        return False
+    pending = gate.get(BEHAVIORAL_PENDING_HOST_MEASUREMENT)
+    return (
+        gate.get("applicable") is True
+        and gate.get("passed") is False
+        and str(gate.get("reason") or "").startswith(BEHAVIORAL_PENDING_REASON_PREFIX)
+        and isinstance(pending, list)
+        and bool(pending)
+    )
+
+
+def _host_measurement(check: Mapping[str, Any], row: object) -> dict[str, Any]:
+    """The host stage's verdict on one pending role check; a missing/unread row fails."""
+    if not isinstance(row, Mapping):
+        return {"satisfied": False, "reason": "host_row_missing"}
+    returncode = row.get("returncode")
+    if row.get("timed_out") or row.get("stalled") or returncode != 0:
+        return {"satisfied": False, "reason": "host_red", "returncode": returncode}
+    tally = _pytest_tally(
+        {"command": str(check.get("command") or ""), "stdout_tail": row.get("stdout_tail")}
+    )
+    if tally is None:
+        return {"satisfied": False, "reason": "host_no_summary", "returncode": returncode}
+    measured = {"returncode": returncode, "pytest_tally": tally}
+    if tally["passed"] + tally.get("xpassed", 0) == 0:
+        return {"satisfied": False, "reason": "host_no_tests_passed", **measured}
+    return {"satisfied": True, "reason": "", **measured}
+
+
+def fold_host_behavioral_measurement(
+    gate: Mapping[str, Any], host_rows: Mapping[int, Mapping[str, Any]]
+) -> dict[str, Any]:
+    """*gate* after the host stage measured its pending roles (NF-2026-02620).
+
+    *host_rows* maps a pending check's ``index`` to the host-stage row that ran
+    its ``host_stage_command`` on the combined tree. A green row with at least
+    one passed test satisfies the role; a red, missing or summary-less row, or
+    one that again passed nothing, fails it with that measured reason. The
+    deferral alone never passes: the gate passes only when every pending role
+    was measured green. A gate that awaits nothing is returned unchanged.
+    """
+    if not behavioral_gate_awaits_host(gate):
+        return dict(gate) if isinstance(gate, Mapping) else {}
+    checks = [dict(check) for check in gate.get("checks") or [] if isinstance(check, Mapping)]
+    failures: list[str] = []
+    measured_roles: list[str] = []
+    for check in checks:
+        if BEHAVIORAL_PENDING_HOST_MEASUREMENT not in check:
+            continue
+        index = check.get("index")
+        row = host_rows.get(index) if isinstance(index, int) else None
+        verdict = _host_measurement(check, row)
+        check["host_measurement"] = verdict
+        role = str(check.get("role") or "")
+        if verdict["satisfied"]:
+            check["passed"] = True
+            measured_roles.append(role)
+        else:
+            failures.append(f"{role}:{verdict['reason']}")
+    if not measured_roles and not failures:
+        failures.append("pending_checks_missing")  # a pending list with no pending check
+    folded = {**gate, "checks": checks}
+    if failures:
+        folded["passed"] = False
+        folded["reason"] = BEHAVIORAL_HOST_FAILED_REASON_PREFIX + ",".join(sorted(failures))
+        return folded
+    folded["passed"] = all(bool(check.get("passed")) for check in checks)
+    folded["reason"] = "" if folded["passed"] else "behavioral_evidence_failed:host_fold"
+    folded[BEHAVIORAL_PENDING_HOST_MEASUREMENT] = []
+    folded["host_measured_roles"] = sorted(set(measured_roles))
+    return folded
 
 
 def derive_risk_signals(

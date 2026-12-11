@@ -416,3 +416,53 @@ def apply_env_skip_audit(
             fields = {**env_skip_row_fields(skips), ENV_SKIP_ROUTE_WITHHELD_REASON: reason}
         updated.update(fields)
     return updated
+
+
+# NF-2026-02620: tally outcomes a routed env-skip can never explain.
+_UNEXPLAINED_OUTCOMES: tuple[str, ...] = ("failed", "error", "xfailed")
+
+
+def routed_env_skip_explains(row: Mapping[str, Any], tally: Mapping[str, int]) -> bool:
+    """True when a green row's 0-passed *tally* is fully explained by its routed env-skips.
+
+    NF-2026-02620: the one predicate deciding whether a behavioural role row
+    that passed no test waits for the host stage instead of failing as
+    unmeasured.  It holds only when the row was routed (a non-empty
+    :data:`ENV_SKIP_ROUTED_KEYS` path list and a ``host_stage_command`` equal
+    to its declared command), every ``env_skipped_tests`` entry names a
+    readable environment reason, a parseable location inside the routed paths
+    and a positive count, those counts add up to the tally's ``skipped``, and
+    the tally holds no failed/error/xfailed outcome.  Anything else -- a
+    non-environment skip, an unreadable reason, a capped entry list -- is
+    False, so the row stays unmeasured (fail closed).  *tally* is the
+    runner-neutral outcome count map the caller parsed.
+    """
+    command = row.get("declared_command") or row.get("command")
+    host_command = row.get(HOST_STAGE_COMMAND)
+    if not isinstance(host_command, str) or not host_command.strip() or host_command != command:
+        return False
+    routed = next((row.get(key) for key in ENV_SKIP_ROUTED_KEYS if row.get(key)), None)
+    if not isinstance(routed, list) or not all(isinstance(path, str) and path for path in routed):
+        return False
+    entries = row.get("env_skipped_tests")
+    if not isinstance(entries, list) or not entries:
+        return False
+    total = 0
+    for item in entries:
+        if not isinstance(item, Mapping):
+            return False
+        reason, count = item.get("reason"), item.get("count")
+        if (
+            not isinstance(reason, str)
+            or reason == SKIP_REASONS_UNREADABLE
+            or not is_environment_reason(reason)
+            or skip_location_path(str(item.get("location") or "")) not in routed
+            or isinstance(count, bool)
+            or not isinstance(count, int)
+            or count < 1
+        ):
+            return False
+        total += count
+    if any(tally.get(outcome) for outcome in _UNEXPLAINED_OUTCOMES):
+        return False
+    return tally.get("passed") == 0 and tally.get("skipped") == total

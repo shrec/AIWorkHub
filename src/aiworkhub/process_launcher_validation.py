@@ -2531,7 +2531,13 @@ def enforce_behavioral_gate(
 ) -> dict[str, Any]:
     gate = quality_evidence.evaluate_behavioral_gate(authority, validations)
     quality_gate["behavioral_gate"] = gate
-    if gate.get("applicable") and not gate.get("passed"):
+    # NF-2026-02620: roles waiting only for the host stage's measurement are
+    # recorded (still not passed); the accept-time host fold decides them.
+    if (
+        gate.get("applicable")
+        and not gate.get("passed")
+        and not quality_evidence.behavioral_gate_awaits_host(gate)
+    ):
         raise WorkspaceError(
             "behavioral_gate_failed:" + str(gate.get("reason") or "unknown")[:300]
         )
