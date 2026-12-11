@@ -212,6 +212,57 @@ def _combined_role_hint(kind: str, required: tuple[str, ...]) -> str:
 
 
 _PERFORMANCE_METRIC_PREFIX = "AIWORKHUB_METRIC:"
+_PERFORMANCE_METRIC_MAX_PAYLOAD_BYTES = 2048
+_PERFORMANCE_METRIC_MAX_NAME_BYTES = 128
+_PERFORMANCE_METRIC_MAX_UNIT_BYTES = 64
+
+# NF-2026-02525: the one description of the performance receipt. Every
+# performance_metric_* refusal of a read metric line (all but the bare
+# stdout_truncated token) and the performance worker prompt render it;
+# nothing restates it. Kept compact so a refusal carrying it still fits the
+# 300-char window of ``behavioral_gate_failed:<reason>``.
+PERFORMANCE_METRIC_RECEIPT_SCHEMA = (
+    f"1 stdout line {_PERFORMANCE_METRIC_PREFIX} "
+    f'{{"metric":str<={_PERFORMANCE_METRIC_MAX_NAME_BYTES}B'
+    f',"unit":str<={_PERFORMANCE_METRIC_MAX_UNIT_BYTES}B'
+    ',"value":finite>=0'
+    ',"direction":"lower"|"higher"(delta)'
+    ',"max_regression_percent":0-100(delta,opt)}'
+    f" per baseline/delta command, <={_PERFORMANCE_METRIC_MAX_PAYLOAD_BYTES}B, pytest -s"
+)
+
+
+def _performance_metric_refusal(reason: str, role: str, **details: object) -> ValueError:
+    """A performance refusal: the stable reason token first, then role, details, schema."""
+
+    detail = "".join(f":{key}={value}" for key, value in details.items())
+    return ValueError(
+        f"{reason}:role={role or 'unknown'}{detail}"
+        f":expected={PERFORMANCE_METRIC_RECEIPT_SCHEMA}"
+    )
+
+
+def _work_kind_token(work_kind: Any) -> str:
+    """The one spelling rule for a declared work_kind (validated by the caller)."""
+
+    return str(work_kind or WORK_KIND_GENERIC).strip().lower()
+
+
+def render_performance_metric_receipt_block(work_kind: Any) -> str:
+    """The worker-prompt block for a work_kind=performance card, else ``""``.
+
+    The caller renders it after TASK_CONTRACT_JSON, never inside the stable
+    task-independent prefix, so the provider prefix cache is not split.
+    """
+
+    if _work_kind_token(work_kind) != WORK_KIND_PERFORMANCE:
+        return ""
+    return (
+        "\n\nPERFORMANCE_METRIC_RECEIPT (work_kind performance; the behavioral "
+        "gate refuses validation without it): each of the baseline and delta "
+        "validation commands must itself print "
+        + PERFORMANCE_METRIC_RECEIPT_SCHEMA
+    )
 
 RISK_LOW = "low"
 RISK_MEDIUM = "medium"
@@ -281,7 +332,7 @@ def normalize_behavioral_contract(
     ``performance_metric_role_duplicate`` check.
     """
 
-    kind = str(work_kind or WORK_KIND_GENERIC).strip().lower()
+    kind = _work_kind_token(work_kind)
     if kind not in WORK_KINDS:
         raise ValueError("invalid_work_kind")
     commands = list(validation_commands)
@@ -362,8 +413,14 @@ def _merge_stdout_windows(head: str, tail: str) -> str:
     return head + "\n" + tail
 
 
-def _performance_metric(receipt: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract one bounded machine-readable metric from validation stdout."""
+def _performance_metric(receipt: Mapping[str, Any], role: str = "") -> dict[str, Any]:
+    """Extract one bounded machine-readable metric from validation stdout.
+
+    Each refusal of a read metric line keeps its stable reason token first and
+    then names the validation ``role``, the count or field at fault, and the
+    receipt schema. ``performance_metric_stdout_truncated`` stays a bare token:
+    no metric line was read, and callers pin that exact reason.
+    """
 
     if receipt.get("stdout_truncated"):
         raise ValueError("performance_metric_stdout_truncated")
@@ -375,26 +432,36 @@ def _performance_metric(receipt: Mapping[str, Any]) -> dict[str, Any]:
         line = raw_line.strip()
         if line.startswith(_PERFORMANCE_METRIC_PREFIX):
             candidates.append(line[len(_PERFORMANCE_METRIC_PREFIX):].strip())
-    if len(candidates) != 1 or len(candidates[0].encode("utf-8")) > 2048:
-        raise ValueError("performance_metric_receipt_invalid")
+    if len(candidates) != 1:
+        raise _performance_metric_refusal(
+            "performance_metric_receipt_invalid", role, found=len(candidates)
+        )
+    payload_bytes = len(candidates[0].encode("utf-8"))
+    if payload_bytes > _PERFORMANCE_METRIC_MAX_PAYLOAD_BYTES:
+        raise _performance_metric_refusal(
+            "performance_metric_receipt_invalid",
+            role,
+            found=1,
+            payload_bytes=payload_bytes,
+        )
     try:
         payload = json.loads(candidates[0])
     except json.JSONDecodeError as exc:
-        raise ValueError("performance_metric_json_invalid") from exc
+        raise _performance_metric_refusal("performance_metric_json_invalid", role) from exc
     if not isinstance(payload, dict):
-        raise ValueError("performance_metric_object_required")
+        raise _performance_metric_refusal("performance_metric_object_required", role)
     metric = str(payload.get("metric") or "").strip()
     unit = str(payload.get("unit") or "").strip()
     value = payload.get("value")
-    if not metric or len(metric.encode("utf-8")) > 128:
-        raise ValueError("performance_metric_name_invalid")
-    if not unit or len(unit.encode("utf-8")) > 64:
-        raise ValueError("performance_metric_unit_invalid")
+    if not metric or len(metric.encode("utf-8")) > _PERFORMANCE_METRIC_MAX_NAME_BYTES:
+        raise _performance_metric_refusal("performance_metric_name_invalid", role, field="metric")
+    if not unit or len(unit.encode("utf-8")) > _PERFORMANCE_METRIC_MAX_UNIT_BYTES:
+        raise _performance_metric_refusal("performance_metric_unit_invalid", role, field="unit")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError("performance_metric_value_invalid")
+        raise _performance_metric_refusal("performance_metric_value_invalid", role, field="value")
     numeric = float(value)
     if not math.isfinite(numeric) or numeric < 0:
-        raise ValueError("performance_metric_value_invalid")
+        raise _performance_metric_refusal("performance_metric_value_invalid", role, field="value")
     return {**payload, "metric": metric, "unit": unit, "value": numeric}
 
 
@@ -618,19 +685,40 @@ def evaluate_behavioral_gate(
                 "checks": checks,
             }
         try:
-            baseline = _performance_metric(by_role[VALIDATION_ROLE_BASELINE][0])
-            candidate = _performance_metric(by_role[VALIDATION_ROLE_DELTA][0])
-            if baseline["metric"] != candidate["metric"] or baseline["unit"] != candidate["unit"]:
-                raise ValueError("performance_metric_identity_mismatch")
+            baseline = _performance_metric(
+                by_role[VALIDATION_ROLE_BASELINE][0], VALIDATION_ROLE_BASELINE
+            )
+            candidate = _performance_metric(
+                by_role[VALIDATION_ROLE_DELTA][0], VALIDATION_ROLE_DELTA
+            )
+            for identity_field in ("metric", "unit"):
+                if baseline[identity_field] != candidate[identity_field]:
+                    raise _performance_metric_refusal(
+                        "performance_metric_identity_mismatch",
+                        VALIDATION_ROLE_DELTA,
+                        field=identity_field,
+                    )
             direction = str(candidate.get("direction") or "").strip().lower()
             if direction not in {"lower", "higher"}:
-                raise ValueError("performance_metric_direction_invalid")
+                raise _performance_metric_refusal(
+                    "performance_metric_direction_invalid",
+                    VALIDATION_ROLE_DELTA,
+                    field="direction",
+                )
             tolerance = candidate.get("max_regression_percent", 0)
             if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)):
-                raise ValueError("performance_metric_tolerance_invalid")
+                raise _performance_metric_refusal(
+                    "performance_metric_tolerance_invalid",
+                    VALIDATION_ROLE_DELTA,
+                    field="max_regression_percent",
+                )
             tolerance = float(tolerance)
             if not math.isfinite(tolerance) or not 0 <= tolerance <= 100:
-                raise ValueError("performance_metric_tolerance_invalid")
+                raise _performance_metric_refusal(
+                    "performance_metric_tolerance_invalid",
+                    VALIDATION_ROLE_DELTA,
+                    field="max_regression_percent",
+                )
             baseline_value = float(baseline["value"])
             candidate_value = float(candidate["value"])
             threshold = (

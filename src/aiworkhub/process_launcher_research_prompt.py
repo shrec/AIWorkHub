@@ -428,11 +428,19 @@ def build_worker_prompt(
     # This keeps the prefix stable: it varies per adapter, and a provider prefix
     # cache is per provider already, so no cache is split by task.
     stable_prefix = runtime_adapters.render_adapter_worker_runtime_policy(adapter_id, card=card)
+    # NF-2026-02525: the performance receipt block is task-specific, so it
+    # follows the contract and never enters the stable prefix.
+    from . import quality_evidence  # deferred: keeps this module's import graph light
+
+    performance_block = quality_evidence.render_performance_metric_receipt_block(
+        card.get("work_kind") if card is not None else None
+    )
     prompt = (
         stable_prefix
         + "\n\nTASK_CONTRACT_JSON:\n"
         + contract_json
         + "\nEND_TASK_CONTRACT_JSON"
+        + performance_block
         + runtime_adapters.render_adapter_tool_names(adapter_id, context_block)
         + runtime_adapters.render_adapter_tool_names(adapter_id, retry_block)
         + suffix
