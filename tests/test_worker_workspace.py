@@ -9682,11 +9682,18 @@ def test_canonical_validation_keeps_its_own_unshaped_addopts() -> None:
     ]
     assert assigned, "run_validations no longer sets PYTEST_ADDOPTS"
     for value in assigned:
-        # A literal, never a reference to the worker constant.
-        assert isinstance(value, ast.Constant) and isinstance(value.value, str)
+        # A literal or its own module constant (NF-2026-02466 shares it with the xdist
+        # row key), never a reference to the worker constant.
+        if isinstance(value, ast.Name):
+            assert value.id != "_WORKER_PYTEST_ADDOPTS"
+            text = getattr(worker_workspace, value.id)
+        else:
+            assert isinstance(value, ast.Constant)
+            text = value.value
+        assert isinstance(text, str)
         # NF-2026-02307: ``-rs`` feeds the environment-skip audit.
-        assert value.value == "-p no:cacheprovider -rs"
-        assert "--tb" not in value.value
+        assert text == "-p no:cacheprovider -rs"
+        assert "--tb" not in text
     assert worker_workspace._WORKER_PYTEST_ADDOPTS != "-p no:cacheprovider"
 
 
