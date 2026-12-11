@@ -1364,7 +1364,14 @@ def refresh_drifted_receipt(
 
     NF-2026-01349: only ``retry_finalization`` -- an explicit, audited manager
     action -- may call this. The first finalization keeps the receipt as the
-    TOCTOU binding between launch preflight and validation. A missing or
+    TOCTOU binding between launch preflight and validation, with one narrow
+    exception (NF-2026-02546): ``reverify_cache_identity_drift`` lets the
+    first finalization re-mint a receipt whose ONLY failure is
+    ``cache_identity``. That hash folds in the canonical repository's
+    ``.git/index`` mtime/size, which any parallel accept/commit moves between
+    launch and finalization, while every executable, PATH, registry,
+    metadata, card-identity and MAC fact is still verified before the
+    re-mint. Every other drift still needs this function. A missing or
     cleanly verifying receipt returns ``(None, "")``; a drifted one is replaced
     by the host preflight ``_preflight_card`` runs, returning the fresh receipt
     and the drift code. Raises ``ValueError`` before anything is written:
@@ -1394,14 +1401,94 @@ def refresh_drifted_receipt(
     return authority_receipt(snapshot, card), code
 
 
+# NF-2026-02546: the one drift the FIRST finalization may re-mint itself.
+RECEIPT_CACHE_IDENTITY_DRIFT_CODE = "validation_toolchain_authority_receipt_cache_identity_mismatch"
+# Drift codes that still refuse at first finalization but are recoverable by
+# ``retry_finalization`` (``refresh_drifted_receipt``); raised with this prefix
+# so the terminal classification reads them as a receipt refresh, not as a
+# candidate failure. ``executable_identity_drift`` keeps its bare literal: a
+# changed interpreter is a toolchain fact, never a bookkeeping refresh.
+RECEIPT_REFRESH_REQUIRED_PREFIX = "receipt_refresh_required"
+RECEIPT_REFRESH_REQUIRED_CODES = RECEIPT_DRIFT_CODES - {
+    RECEIPT_CACHE_IDENTITY_DRIFT_CODE,
+    "validation_toolchain_authority_executable_identity_drift",
+}
+
+
+def reverify_cache_identity_drift(
+    receipt: Mapping[str, Any] | None, repo: Path, card: Mapping[str, Any]
+) -> tuple[dict[str, object] | None, dict[str, str]]:
+    """Verify ``receipt``; re-mint it when ONLY ``cache_identity`` drifted.
+
+    NF-2026-02546: ``cache_identity`` hashes the canonical ``.git/index``
+    mtime/size, which parallel accepts move between launch preflight and
+    finalization although nothing the receipt attests changed. The scalars are
+    checked in order (repository, path, registry, metadata, request_id,
+    card_identity, cache_identity), so a receipt failing ONLY there already
+    matched every earlier fact. It is then held to the tamper check on its own
+    fields, and to the full MAC/digest/executable verification with its stored
+    ``cache_identity`` accepted, before being re-minted like
+    ``rebind_authority_receipt``. Returns ``(receipt, {})`` when it verifies,
+    ``(fresh, fact)`` after a re-mint. Fail closed: a tamper code or an
+    executable drift is raised unchanged; another refreshable drift is raised
+    as ``receipt_refresh_required:<code>``; anything else unchanged.
+    """
+    if receipt is None:
+        return None, {}
+    try:
+        _verified_receipt_snapshot(receipt, repo, card)
+        return dict(receipt), {}
+    except ValueError as exc:
+        code = str(exc)
+    if code != RECEIPT_CACHE_IDENTITY_DRIFT_CODE:
+        if code in RECEIPT_REFRESH_REQUIRED_CODES and not _receipt_tamper_code(
+            receipt, repo, card
+        ):
+            raise ValueError(f"{RECEIPT_REFRESH_REQUIRED_PREFIX}:{code}")
+        raise ValueError(code)
+    tamper = _receipt_tamper_code(receipt, repo, card)
+    if tamper:
+        raise ValueError(tamper)
+    snapshot = _verified_receipt_snapshot(
+        receipt, repo, card, _accept_stored_cache_identity=True
+    )
+    authority = ToolchainAuthority(repo)
+    cache_identity, _metadata, _path = authority._cache_identity(
+        _load_project_registry(authority.repo), card
+    )
+    rebound = replace(snapshot, cache_identity=cache_identity)
+    fresh = authority_receipt(
+        replace(rebound, digest=authority._payload_digest(rebound)), card
+    )
+    return fresh, {
+        "refreshed_code": code,
+        "previous_cache_identity": str(receipt.get("cache_identity") or ""),
+        "cache_identity": cache_identity,
+    }
+
+
 def _verified_receipt_snapshot(
-    receipt: Mapping[str, Any], repo: Path, card: Mapping[str, Any]
+    receipt: Mapping[str, Any],
+    repo: Path,
+    card: Mapping[str, Any],
+    *,
+    _accept_stored_cache_identity: bool = False,
 ) -> AuthoritySnapshot:
+    """Full receipt verification; raises ``ValueError(<code>)`` on any failure.
+
+    ``_accept_stored_cache_identity`` (NF-2026-02546, used only by
+    ``reverify_cache_identity_drift``) skips ONLY the ``cache_identity``
+    scalar compare and rebuilds the snapshot with the receipt's own stored
+    value; every other scalar, the MAC, the digest and the executable
+    identities are still verified.
+    """
     if receipt.get("schema_id") != RECEIPT_SCHEMA_ID:
         raise ValueError("validation_toolchain_authority_receipt_schema")
     authority = ToolchainAuthority(repo)
     registry = _load_project_registry(authority.repo)
     cache_identity, metadata, path_fingerprint = authority._cache_identity(registry, card)
+    if _accept_stored_cache_identity:
+        cache_identity = str(receipt.get("cache_identity") or "")
     expected_scalars = {
         "repository": str(authority.repo),
         "path": path_fingerprint,

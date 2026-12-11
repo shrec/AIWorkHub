@@ -4608,15 +4608,14 @@ def _verify_authority_receipt(
     receipt: Mapping[str, Any] | None,
     repo: Path,
     card: Mapping[str, Any],
-) -> Mapping[str, Any] | None:
-    if receipt is None:
-        return None
-    try:
-        from . import toolchain_authority
+) -> tuple[Mapping[str, Any] | None, dict[str, object]]:  # NF-2026-02546: + re-mint evidence
+    from . import toolchain_authority  # lazy: kept off the MCP first tools/list path
 
-        return toolchain_authority.verify_authority_receipt(receipt, repo, card)
+    try:
+        fresh, fact = toolchain_authority.reverify_cache_identity_drift(receipt, repo, card)
     except ValueError as exc:
         raise WorkspaceError(str(exc)) from exc
+    return fresh, ({"toolchain_authority_receipt_refresh": fact} if fact else {})
 
 
 def _authority_receipt_file_fingerprint(path: Path) -> str:
@@ -13080,7 +13079,7 @@ def run_validations(
         raise WorkspaceError(
             f"vscode_lm_in_process_validation_adapter_forbidden:{adapter_id}"
         )
-    verified_toolchain_authority_receipt = _verify_authority_receipt(
+    verified_toolchain_authority_receipt, receipt_refresh = _verify_authority_receipt(
         toolchain_authority_receipt,
         workspace.repo,
         toolchain_authority_card or {"validation": rows},
@@ -13166,7 +13165,7 @@ def run_validations(
                 break
             if command.startswith("lane:"):
                 from .build_lane import run_lane_validation
-                results.append(run_lane_validation(workspace, command))
+                results.append({**run_lane_validation(workspace, command), **receipt_refresh})
                 continue
             row_read_roots = validation_row_env.lane_read_roots(workspace, toolchain_authority_card)
             tokens, pythonpath_components, tmpdir_override, cd_relative, row_env = (
@@ -13541,6 +13540,7 @@ def run_validations(
                 "interpreter_authority": interpreter_authority,
                 "toolchain_authority_receipt": tool_receipt,
                 **row_limits,  # NF-2026-02486: stall_seconds + max_row_seconds
+                **receipt_refresh,  # NF-2026-02546: first-finalization re-mint evidence
             }
             if pytest_argfile_receipt is not None:
                 base_record["pytest_argfile"] = pytest_argfile_receipt

@@ -539,6 +539,13 @@ _CONTROL_PLANE_REASONS: tuple[str, ...] = (
     # No ``_SIGNATURES`` entry matches them, so a replay refused here was filed
     # ``finalize_failed:unclassified:exit_code=0`` with the reason visible only
     # in the attempt evidence.
+    #
+    # NF-2026-02546: ``toolchain_authority.reverify_cache_identity_drift``
+    # wraps a path/registry/metadata/card-identity receipt drift seen at first
+    # finalization as ``receipt_refresh_required:<code>`` -- a
+    # ``retry_finalization`` case, not a candidate failure. It precedes the
+    # bare codes so the wrapped code it carries cannot win first.
+    "receipt_refresh_required",
     "validation_toolchain_authority_secret_unavailable",
     "validation_toolchain_authority_receipt_schema",
     "validation_toolchain_authority_receipt_repository_mismatch",
