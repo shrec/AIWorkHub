@@ -1543,15 +1543,20 @@ def failed_validation_rows(terminal_review: Mapping[str, Any]) -> frozenset[int]
 
 
 def quality_gate_only_failure(terminal_review: Any) -> bool:
-    """NF-2026-01160: a validation_failed candidate whose ONLY red is the gate.
+    """NF-2026-01160 / NF-2026-02624: a validation_failed candidate whose ONLY red is a gate.
 
     True exactly when the sealed evidence names at least one declared
     validation row, EVERY row measurably passed (``returncode`` the integer 0
-    and not timed out -- an unrun ``None`` row is not a pass), and the sealed
-    completion quality gate measurably failed (``passed is False``). Such a
-    candidate has no ``validation:<index>`` row a correction could name, so a
-    manager-measured correction (``manager_measured`` or ``manager:`` evidence)
-    is what repairs it. Absent or unreadable evidence is never this case.
+    and not timed out -- an unrun ``None`` row is not a pass), and EITHER the
+    sealed completion quality gate measurably failed (``passed is False``) OR
+    its recorded behavioral gate is applicable, not passed and not merely
+    awaiting the host stage (``enforce_behavioral_gate`` records that gate
+    without flipping ``quality_gate.passed``). Such a candidate has no
+    ``validation:<index>`` row a correction could name, so a manager-measured
+    correction (``manager_measured`` or ``manager:`` evidence) is what repairs
+    it; accept re-runs the behavioral gate on the corrected validations, so a
+    correction that does not fix the gate still refuses. Absent or unreadable
+    evidence is never this case.
     """
     if not isinstance(terminal_review, Mapping) or (
         str(terminal_review.get("substatus") or "") != "validation_failed"
@@ -1562,6 +1567,15 @@ def quality_gate_only_failure(terminal_review: Any) -> bool:
         return False
     rows = evidence.get("validation")
     gate = evidence.get("quality_gate")
+    if not isinstance(gate, Mapping):
+        return False
+    behavioral = gate.get("behavioral_gate")
+    behavioral_red = (
+        isinstance(behavioral, Mapping)
+        and behavioral.get("applicable") is True
+        and behavioral.get("passed") is False
+        and not quality_evidence.behavioral_gate_awaits_host(behavioral)
+    )
     return (
         isinstance(rows, (list, tuple))
         and bool(rows)
@@ -1572,8 +1586,7 @@ def quality_gate_only_failure(terminal_review: Any) -> bool:
             and row.get("returncode") == 0
             for row in rows
         )
-        and isinstance(gate, Mapping)
-        and gate.get("passed") is False
+        and (gate.get("passed") is False or behavioral_red)
     )
 
 
