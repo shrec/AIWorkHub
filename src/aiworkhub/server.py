@@ -8517,11 +8517,12 @@ def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[st
             # counts fall back to the pre-review verdict and are not live.
             packet["reviewer_reports_unavailable"] = True
         # NF-2026-02240: the host validation stage is its own section, only for an
-        # opted-in card whose stage ran.
+        # opted-in card whose stage ran. NF-2026-02492: the card is the stored one
+        # joined with its review_ready evidence's env-skip routes, as accept sees it.
         host_section = host_validation_stage.review_packet_section(
             core.repo_root(),
             request_id,
-            host_validation_stage.task_card(core.repo_root(), resolved_task_id),
+            host_validation_stage.review_packet_card(core.repo_root(), resolved_task_id, request_id),
         )
         if host_section is not None:
             packet["host_validation"] = host_section

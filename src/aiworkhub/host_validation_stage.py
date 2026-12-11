@@ -2702,6 +2702,335 @@ def _start_background(
         raise
 
 
+def _stage_spec_and_paths(
+    card: Mapping[str, Any], evidence: object
+) -> tuple[HostStageSpec | None, list[str], str]:
+    """``(spec, sealed paths, "")``, or ``(None, [], refusal)`` naming why no stage can run."""
+    try:
+        spec = parse_host_spec(card)
+    except HostStageError as exc:
+        return None, [], f"host_validation_stage_spec_invalid:{exc}"[:200]
+    paths = _sealed_paths(evidence)
+    if spec is None or not paths:
+        return None, [], "host_validation_stage_candidate_empty"
+    return spec, paths, ""
+
+
+def _stage_kwargs(
+    repo_root: Path,
+    request_id: str,
+    task_id: str,
+    workspace: Any,
+    card: Mapping[str, Any],
+    spec: HostStageSpec,
+    paths: list[str],
+    directory: Path,
+    *,
+    correction_patch: str = "",
+    correction_digest: str = "",
+) -> dict[str, Any]:
+    """The one :func:`run_host_stage` keyword set accept and the pre-review run share."""
+    stage_kwargs: dict[str, Any] = {
+        "repo_root": repo_root,
+        "request_id": request_id,
+        "task_id": task_id,
+        "spec": spec,
+        "tree_ops": workspace_tree_ops(workspace, card, paths, state_dir=directory),
+        "base_oid": str(workspace.base_oid or ""),
+        "candidate_root": Path(workspace.path),
+        "allowed_writes": tuple(workspace.allowed_writes),
+        "db_path": hub_resource_queue.default_db_path(repo_root),
+    }
+    if correction_patch:
+        stage_kwargs["correction_patch"] = correction_patch
+        stage_kwargs["correction_digest"] = correction_digest
+    return stage_kwargs
+
+
+# NF-2026-02492: declared env-skipped validation rows run on the host stage
+# BEFORE review_ready, so the reviewer packet carries the proof instead of a
+# skip.  The compact record lives under this key in the review_ready evidence,
+# its quality_gate and the reviewer packet.
+ENV_SKIP_RUN_KEY = "host_env_skip_run"
+ENV_SKIP_RUN_SCHEMA_ID = "aiworkhub.host_env_skip_run.v1"
+# ``ValidationRunError`` prefix of a red pre-review host run.
+ENV_SKIP_RUN_FAILED = "validation_host_env_skip_failed"
+_FINAL_STATES = frozenset({"passed", "failed"})
+
+
+def _routed_env_skip_card(card: Any, evidence: object) -> Any:
+    """*card* joined with *evidence*'s declared env-skip rows only (no neighbour route)."""
+    return card_with_env_skip_host_commands(card, _evidence_validation_rows(evidence))
+
+
+def evidence_has_env_skip_routes(evidence: object) -> bool:
+    """Whether *evidence* holds a routed env-skip row; pure, so a card without one pays nothing."""
+    return bool(_env_skip_routes(_evidence_validation_rows(evidence), None))
+
+
+def run_env_skip_stage_before_review(
+    repo_root: str | os.PathLike[str],
+    card: Any,
+    request_id: str,
+    task_id: str,
+    workspace: Any,
+    evidence: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Run the host stage for *evidence*'s routed env-skip rows synchronously; its final result.
+
+    ``None`` when no declared env-skip row routes (the card is then untouched,
+    explicit ``host_commands`` included: those still run at accept only).
+    Otherwise the stage runs exactly like the accept-time one -- the same
+    augmented card, spec, sealed paths and :func:`_stage_kwargs`, so the
+    persisted result carries the digests :func:`accept_step` reuses -- under the
+    claimed running marker. Fail closed: an unparseable route, marker
+    contention, a stage ``error``, an unreadable result or a generated-file join
+    (there is no seal to join into yet) raises :class:`HostStageError` by name;
+    only a ``passed``/``failed`` result is returned.
+    """
+    if not isinstance(card, Mapping):
+        return None
+    routed = _routed_env_skip_card(card, evidence)
+    if routed is card or not card_requests_host_stage(routed):
+        return None
+    spec, paths, refusal = _stage_spec_and_paths(routed, evidence)
+    if spec is None:
+        raise HostStageError(refusal)
+    root = Path(repo_root)
+    directory = stage_dir(root, request_id)
+    stage_kwargs = _stage_kwargs(root, request_id, task_id, workspace, routed, spec, paths, directory)
+    token = claim_running(directory)
+    if token is None:
+        raise HostStageError(f"{ERROR_REFUSAL}:{PENDING_REFUSAL}")
+    try:
+        _archive_superseded_result(directory)
+        run_host_stage(**stage_kwargs, marker_token=token)
+    finally:
+        release_running(directory, token)
+    result = read_result(root, request_id)
+    state = str((result or {}).get("state") or "unreadable")
+    if result is None or state not in _FINAL_STATES:
+        detail = (result or {}).get("error") or (result or {}).get("detail") or ""
+        raise HostStageError(f"{ERROR_REFUSAL}:{state}:{detail}"[:300])
+    generated = result.get("generated")
+    if isinstance(generated, Mapping) and generated.get("joined"):
+        raise HostStageError(f"{ERROR_REFUSAL}:pre_review_generated_join")
+    return result
+
+
+# The finalizer heartbeat phase while a pre-review host stage runs. Neither
+# ``validating`` (judged by the validation-stall watchdog's progress stamp, which
+# the host runner never advances) nor ``materializing``: the plain heartbeat
+# alone proves this finalizer is alive.
+FINALIZER_HOST_STAGE_PHASE = "host_validating"
+
+
+def env_skip_host_stage_before_review(
+    launcher: Any,
+    metadata: Mapping[str, Any],
+    request_id: str,
+    workspace: Any,
+    validations: list[dict[str, Any]],
+    changed_path_hashes: Mapping[str, Any],
+    heartbeat: Any,
+) -> dict[str, Any] | None:
+    """Run the finalizer's declared env-skipped rows on the host stage before review_ready.
+
+    ``None`` -- no import, no card load, no stage, no heartbeat note, no event --
+    unless a green row routes an env-skip (``validation_skip_audit.ENV_SKIP_ROUTED_KEYS``).
+    Otherwise the compact ``host_env_skip_run`` record of a ``passed`` stage. A
+    ``failed`` stage raises ``ValidationRunError`` naming the failing node ids
+    (its host rows appended beside the declared ones); an unreadable card, a
+    stage error, marker contention or an unroutable row raises a
+    ``host_validation_error`` ``WorkspaceError``: never review_ready unproven.
+    """
+    # No sealed candidate (read-only research, a validation-only replay): no
+    # tree to run on, so today's path is kept -- accept refuses candidate_empty.
+    if not changed_path_hashes or not validations:
+        return None
+    evidence = {"validation": list(validations), "changed_path_hashes": dict(changed_path_hashes)}
+    if not evidence_has_env_skip_routes(evidence):
+        return None
+    # Resolved at call time: ``process_launcher._parse_card`` stays its monkeypatch seam.
+    from . import process_launcher
+    from .worker_workspace import ValidationRunError, WorkspaceError
+
+    task_id = str(metadata["task_id"])
+    try:
+        card = process_launcher._parse_card(launcher._show_task(task_id), task_id)
+    except Exception as exc:  # noqa: BLE001 -- a named refusal, never a silent skip
+        raise WorkspaceError(f"{ERROR_REFUSAL}:card_unreadable:{type(exc).__name__}"[:300]) from exc
+    heartbeat.note(FINALIZER_HOST_STAGE_PHASE, len(validations))
+    try:
+        result = run_env_skip_stage_before_review(
+            launcher.repo, card, request_id, task_id, workspace, evidence
+        )
+    except HostStageError as exc:
+        text = str(exc)
+        named = text if text.startswith(ERROR_REFUSAL) else f"{ERROR_REFUSAL}:{text}"
+        raise WorkspaceError(named[:300]) from exc
+    except Exception as exc:  # noqa: BLE001 -- recorded by name, never a pass
+        raise WorkspaceError(f"{ERROR_REFUSAL}:{type(exc).__name__}:{exc}"[:300]) from exc
+    finally:
+        heartbeat.note()
+    if result is None:
+        raise WorkspaceError(f"{ERROR_REFUSAL}:env_skip_route_unrouted")
+    record = env_skip_run_record(card, evidence, result)
+    if record["state"] != "passed":
+        named = ",".join(record["failed"]) or str(record.get("detail") or record["state"])
+        raise ValidationRunError(
+            f"{ENV_SKIP_RUN_FAILED}:{named}"[:500],
+            [*validations, *env_skip_failure_rows(card, evidence, result)],
+        )
+    return record
+
+
+def env_skip_gate_before_review(
+    launcher: Any,
+    metadata: Mapping[str, Any],
+    request_id: str,
+    workspace: Any,
+    validations: list[dict[str, Any]],
+    changed_path_hashes: Mapping[str, Any],
+    heartbeat: Any,
+    quality_gate: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any], float]:
+    """The finalizer's one call: ``(record, quality_gate, host wall ms)``.
+
+    Without a routed env-skip row it returns ``(None, quality_gate, 0.0)`` with
+    *quality_gate* the very same object, so such a card's gate, evidence and
+    validation wall time are byte-for-byte unchanged.
+    """
+    started = time.monotonic()
+    record = env_skip_host_stage_before_review(
+        launcher, metadata, request_id, workspace, validations, changed_path_hashes, heartbeat
+    )
+    if record is None:
+        return None, quality_gate, 0.0
+    elapsed_ms = (time.monotonic() - started) * 1000.0
+    return record, {**quality_gate, ENV_SKIP_RUN_KEY: record}, elapsed_ms
+
+
+def env_skip_evidence(record: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The review_ready evidence entry for *record*: empty when no pre-review host run happened."""
+    return {} if record is None else {ENV_SKIP_RUN_KEY: dict(record)}
+
+
+def _failed_node_ids(row: Mapping[str, Any]) -> list[str]:
+    """Failing pytest node ids a host row's bounded tails name (``validation_runner``'s parser)."""
+    from . import validation_runner
+
+    output = f"{row.get('stdout_tail') or ''}\n{row.get('stderr_tail') or ''}"
+    digest = validation_runner.pytest_validation_evidence(output, 1).get("pytest_failure_digest")
+    failures = digest.get("failures") if isinstance(digest, Mapping) else None
+    return [
+        str(item["test"])
+        for item in failures or ()
+        if isinstance(item, Mapping) and isinstance(item.get("test"), str) and item["test"]
+    ]
+
+
+def _judged_rows(
+    card: Any, evidence: object, result: Mapping[str, Any]
+) -> tuple[HostStageSpec | None, list[tuple[tuple[str, ...], Mapping[str, Any], bool]]]:
+    """``(spec, [(argv, row summary, failed)])`` of a pre-review result, in command order."""
+    try:
+        spec = parse_host_spec(_routed_env_skip_card(card, evidence))
+    except HostStageError:
+        return None, []
+    raw = result.get("host_commands")
+    rows = [row for row in raw if isinstance(row, Mapping)] if isinstance(raw, list) else []
+    if spec is None:
+        return None, []
+    passed = result.get("state") == "passed"
+    return spec, [
+        (argv, row, not passed and host_command_failed(spec, argv, row))
+        for argv, row in zip(spec.commands, rows)
+    ]
+
+
+def env_skip_run_record(
+    card: Any, evidence: object, result: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The compact ``host_env_skip_run`` record of one pre-review stage result.
+
+    ``passed`` lists the routed files whose host command ran them without an
+    env skip (pytest ``-q -rs`` prints no passing node ids, and
+    :func:`host_command_failed` already proved no routed file still skipped);
+    ``failed`` lists the failing node ids the host output names, else the
+    routed files (or the argv) of the command that failed.
+    """
+    spec, judged = _judged_rows(card, evidence, result)
+    routes = list(spec.env_skip_paths) if spec is not None else []
+    passed: list[str] = []
+    failed: list[str] = []
+    for argv, row, row_failed in judged:
+        routed_paths = sorted(_routed_paths(spec, argv)) if spec is not None else []
+        if not row_failed:
+            passed.extend(path for path in routed_paths if path not in passed)
+            continue
+        ids = _failed_node_ids(row) or routed_paths or [" ".join(argv)]
+        failed.extend(item for item in ids if item not in failed)
+    state = str(result.get("state") or "unknown")
+    record: dict[str, Any] = {
+        "schema_id": ENV_SKIP_RUN_SCHEMA_ID,
+        "state": state,
+        "argv": [list(argv) for argv, _paths in routes][:MAX_REPORTED_PATHS],
+        "paths": sorted({path for _argv, paths in routes for path in paths})[:MAX_REPORTED_PATHS],
+        "passed": passed[:MAX_REPORTED_PATHS],
+        "failed": failed[:MAX_REPORTED_PATHS],
+        "finished_at": result.get("finished_at"),
+    }
+    detail = result.get("detail") or result.get("error")
+    if state != "passed" and detail:
+        record["detail"] = str(detail)[:500]
+    return record
+
+
+def env_skip_failure_rows(
+    card: Any, evidence: object, result: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Validation-evidence rows for each failed host command of a red pre-review run.
+
+    Appended beside (never over) the declared rows, so ``validation_failed_packet``
+    names the failing node ids; ``returncode`` is the host stage's verdict (``1``
+    for an exit-0 run that still env-skipped a routed file), ``host_returncode``
+    what the process returned.
+    """
+    from . import validation_skip_audit
+
+    _spec, judged = _judged_rows(card, evidence, result)
+    # The row names the card's OWN declared validation text it was routed from,
+    # never a re-joined argv, so nothing downstream reads an undeclared command.
+    declared = card.get("validation") if isinstance(card, Mapping) else None
+    allowed = {item for item in declared if isinstance(item, str)} if isinstance(declared, list) else set()
+    texts: dict[tuple[str, ...], str] = {}
+    for env_row in _evidence_validation_rows(evidence):
+        text = env_row.get(validation_skip_audit.HOST_STAGE_COMMAND)
+        if isinstance(text, str) and text in allowed:
+            texts.setdefault(tuple(_routed_argv(text, allowed)), text)
+    out: list[dict[str, Any]] = []
+    for argv, row, row_failed in judged:
+        if not row_failed:
+            continue
+        code = row.get("returncode")
+        command = texts.get(tuple(argv), " ".join(argv))
+        out.append(
+            {
+                "command": command,
+                "declared_command": command,
+                "argv": list(argv),
+                "returncode": code if type(code) is int and code != 0 else 1,
+                "host_returncode": code,
+                "timed_out": bool(row.get("timed_out")),
+                "stdout_tail": str(row.get("stdout_tail") or ""),
+                "stderr_tail": str(row.get("stderr_tail") or ""),
+                "lane": ENV_SKIP_RUN_KEY,
+            }
+        )
+    return out
+
+
 def accept_step(
     repo_root: Path,
     card: Mapping[str, Any],
@@ -2762,31 +3091,25 @@ def accept_step(
     changed_digest = canonical_changed_paths_digest(repo_root, _sealed_paths(evidence))
     if _result_is_final(result, base_digest, correction_digest, changed_digest):
         return _final_accept(repo_root, card, request_id, evidence)
-    try:
-        spec = parse_host_spec(card)
-    except HostStageError as exc:
-        return f"host_validation_stage_spec_invalid:{exc}"[:200]
-    paths = _sealed_paths(evidence)
-    if spec is None or not paths:
-        return "host_validation_stage_candidate_empty"
+    spec, paths, refusal = _stage_spec_and_paths(card, evidence)
+    if spec is None:
+        return refusal
     try:
         directory = stage_dir(repo_root, request_id)
         if running_marker_live(directory):
             return PENDING_REFUSAL
-        stage_kwargs: dict[str, Any] = {
-            "repo_root": repo_root,
-            "request_id": request_id,
-            "task_id": task_id,
-            "spec": spec,
-            "tree_ops": workspace_tree_ops(workspace, card, paths, state_dir=directory),
-            "base_oid": str(workspace.base_oid or ""),
-            "candidate_root": Path(workspace.path),
-            "allowed_writes": tuple(workspace.allowed_writes),
-            "db_path": hub_resource_queue.default_db_path(repo_root),
-        }
-        if correction_patch:
-            stage_kwargs["correction_patch"] = correction_patch
-            stage_kwargs["correction_digest"] = correction_digest
+        stage_kwargs = _stage_kwargs(
+            repo_root,
+            request_id,
+            task_id,
+            workspace,
+            card,
+            spec,
+            paths,
+            directory,
+            correction_patch=correction_patch,
+            correction_digest=correction_digest,
+        )
         token = claim_running(directory)
         if token is None:
             return PENDING_REFUSAL
@@ -2994,7 +3317,66 @@ def review_packet_section(
     }
     if routed_paths:
         section[NEIGHBOUR_ENV_SKIP_RESULT_KEY] = routed_paths
+    # NF-2026-02492: the declared env-skipped files the stage was routed to run.
+    env_skip_paths = _declared_env_skip_paths(card)
+    if env_skip_paths:
+        section[HOST_ENV_SKIP_PATHS] = env_skip_paths
     return section
+
+
+def _declared_env_skip_paths(card: object) -> list[str]:
+    """Bounded sorted files of *card*'s declared (non-neighbour) env-skip routes."""
+    entries = card.get(HOST_ENV_SKIP_PATHS) if isinstance(card, Mapping) else None
+    if not isinstance(entries, list):
+        return []
+    paths = {
+        path
+        for entry in entries
+        if isinstance(entry, Mapping) and entry.get("source") != NEIGHBOUR_ENV_SKIP_SOURCE
+        and isinstance(entry.get("paths"), list)
+        for path in entry["paths"]
+        if isinstance(path, str)
+    }
+    return sorted(paths)[:MAX_REPORTED_PATHS]
+
+
+def _review_ready_evidence(
+    repo_root: str | os.PathLike[str], task_id: str, request_id: str
+) -> Mapping[str, Any] | None:
+    """The stored review_ready evidence of exactly *request_id*; ``None`` when absent."""
+    from . import task_store
+
+    try:
+        detail = task_store.get_task(repo_root, task_id)
+    except Exception:  # noqa: BLE001 -- no evidence, no routes; accept still gates
+        return None
+    if not isinstance(detail, Mapping):
+        return None
+    for holder in (detail, detail.get("card")):
+        terminal = holder.get("terminal_review") if isinstance(holder, Mapping) else None
+        evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+        identity = evidence.get("request_identity") if isinstance(evidence, Mapping) else None
+        if isinstance(identity, Mapping) and str(identity.get("request_id") or "") == request_id:
+            return evidence
+    return None
+
+
+def review_packet_card(
+    repo_root: str | os.PathLike[str], task_id: str, request_id: str
+) -> Mapping[str, Any] | None:
+    """NF-2026-02492: the stored card joined with its review_ready evidence's env-skip routes.
+
+    What ``aiworkhub_review_packet`` hands :func:`review_packet_section`: an
+    env-skip-only card opts in exactly as accept sees it. Without such rows (or
+    without evidence for *request_id*) the stored :func:`task_card` itself.
+    """
+    stored = task_card(repo_root, task_id)
+    if stored is None:
+        return None
+    evidence = _review_ready_evidence(repo_root, task_id, request_id)
+    if evidence is None:
+        return stored
+    return _routed_env_skip_card(stored, evidence)
 
 
 def candidate_tree(repo_root: str | os.PathLike[str], request_id: str) -> dict[str, Any]:

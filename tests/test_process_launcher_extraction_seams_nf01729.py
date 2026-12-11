@@ -56,7 +56,10 @@ from aiworkhub import process_launcher_research_prompt as research_prompt
 # 13753 -> 13253 (2026-11-23): NF-2026-02379 moved the quality-reviewer cluster
 # into process_launcher_quality_reviewer, measured at 12997 lines.
 # 13252 -> 12876 (2026-12-05): NF-2026-02469 moved the read-only research evidence helpers and build_worker_prompt into process_launcher_research_prompt, measured; cap kept for headroom.
-PROCESS_LAUNCHER_MAX_LINES = 13253
+# 13253 -> 13273 (2026-12-11): NF-2026-02492 env-skip host stage hook (+12) and
+# NF-2026-02615 toolchain receipt auto-refresh hook (+10), reviewed in the same wave
+# after NF-2026-02623 (+14) used the headroom; measured, extraction owed (NF-2026-02626).
+PROCESS_LAUNCHER_MAX_LINES = 13273
 
 # (module, function, seam tuple attribute, ProcessManager method)
 EXTRACTIONS: tuple[tuple[ModuleType, str, str, str], ...] = (

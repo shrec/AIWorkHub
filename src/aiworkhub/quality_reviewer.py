@@ -335,6 +335,40 @@ INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION = (
     "process_limit finding naming the paths you could not inspect, so the "
     "candidate is split across reviewers instead of being left partially read.\n"
 )
+# NF-2026-02492: the coordinator runs the declared tests the sandbox lane
+# env-skipped on the host stage BEFORE review_ready and seals the result into the
+# packet under this key (``host_validation_stage.ENV_SKIP_RUN_KEY``; identity is
+# asserted by test).  Two correctness reviewers once returned could_not_inspect
+# for exactly those tests because the packet showed only the skip.
+HOST_ENV_SKIP_RUN_SECTION = "host_env_skip_run"
+HOST_ENV_SKIP_RUN_PROMPT_LINE = (
+    "host_env_skip_run in the packet is the host validation stage's run of the "
+    "declared tests the sandbox lane env-skipped: a test it lists under passed "
+    "ran and passed on the host, so it is inspected evidence, never a "
+    "process_limit observation; judge the code it covers like any other path.\n"
+)
+
+
+def _host_env_skip_run_section(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Bounded copy of one ``host_env_skip_run`` record; mechanical facts only."""
+    if not isinstance(record, Mapping):
+        raise ReviewerEvidenceError("invalid_host_env_skip_run")
+
+    def strings(value: object) -> list[str]:
+        items = value if isinstance(value, list) else []
+        return [str(item)[:MAX_TEXT_CHARS] for item in items[:MAX_PACKET_COMMANDS]]
+
+    argv = record.get("argv")
+    return {
+        "state": str(record.get("state") or "unknown")[:100],
+        "argv": [
+            strings(item) for item in (argv if isinstance(argv, list) else [])[:MAX_PACKET_COMMANDS]
+        ],
+        "paths": strings(record.get("paths")),
+        "passed": strings(record.get("passed")),
+        "failed": strings(record.get("failed")),
+        "finished_at": str(record.get("finished_at") or "")[:100],
+    }
 # A rework round whose predecessor's sealed delta authenticated carries the
 # predecessor->candidate diff in candidate.delta, so what the predecessor round
 # already reviewed is not review surface again and the whole surface is in the
@@ -737,6 +771,7 @@ def build_review_packet(
     manager_amendment: Mapping[str, Any] | None = None,
     development_rules: Mapping[str, Any] | None = None,
     review_scope: Mapping[str, Any] | None = None,
+    host_env_skip_run: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the only evidence packet an independent reviewer may receive.
 
@@ -954,6 +989,10 @@ def build_review_packet(
     # absent, so the packet stays byte-identical to one built without it.
     if development_rules is not None:
         body["development_rules"] = copy.deepcopy(dict(development_rules))
+    # NF-2026-02492: the pre-review host run of the declared env-skipped tests.
+    # Mechanical facts the coordinator measured; ``None`` leaves the key absent.
+    if host_env_skip_run is not None:
+        body[HOST_ENV_SKIP_RUN_SECTION] = _host_env_skip_run_section(host_env_skip_run)
     if contract_truncations:
         body["contract_truncation"] = contract_truncations
     return {**body, "packet_sha256": _canonical_digest(body)}
@@ -1994,6 +2033,14 @@ def build_review_prompt(
         if _development_rules_selected(packet.get("development_rules"))
         else ""
     )
+    # NF-2026-02492: only a packet that carries a pre-review host run gets the
+    # line naming its passed tests as inspected evidence; every other prompt is
+    # byte-identical to the one built before that section existed.
+    host_run_instruction = (
+        HOST_ENV_SKIP_RUN_PROMPT_LINE
+        if isinstance(packet.get(HOST_ENV_SKIP_RUN_SECTION), Mapping)
+        else ""
+    )
     use_file_transport = uses_packet_file_transport(packet_file, packet_root)
     if use_file_transport and packet_file is not None:
         _write_review_packet_file(Path(packet_file), encoded, packet_root=packet_root)
@@ -2055,6 +2102,7 @@ def build_review_prompt(
         f"{development_rules_instruction}"
         f"{HUNK_REVIEW_SURFACE_INSTRUCTION}"
         f"{INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION}"
+        f"{host_run_instruction}"
         f"{rework_instruction}"
         f"{scope_instruction}"
         f"{overlay_instruction}"

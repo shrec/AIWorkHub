@@ -996,6 +996,7 @@ def _terminal_state_for_workspace_error(exc: WorkspaceError) -> str:
         return "worker_failed"
     return _launcher_validation.terminal_state_for_workspace_error(exc)
 
+
 # A worker worktree is deleted only when its card is finished, archived or
 # superseded (or its NeedFix is terminal).  A dead worker (restart, power loss,
 # network drop, token expiry, rate limit, transient_retry, dead-process
@@ -6535,6 +6536,7 @@ class ProcessManager:
                 prior_findings=prior_findings,
                 manager_amendment=card.get("review_feedback"),
                 development_rules=quality_reviewer.development_rules_for(self.repo, card, workspace.path),
+                host_env_skip_run=evidence.get(quality_reviewer.HOST_ENV_SKIP_RUN_SECTION),
             )
             # Bind immutable inputs and the launch's sandbox_visibility receipt
             # into the sealed packet contract, then refresh its canonical digest.
@@ -11060,6 +11062,15 @@ class ProcessManager:
                         successful_candidate_paths, changed_path_hashes, rework_delta = (
                             successful_candidate_evidence(workspace, metadata, request_id, changed)
                         )
+                        from . import host_validation_stage as _host_stage  # NF-2026-02492
+
+                        host_env_skip_run, quality_gate, host_stage_ms = (
+                            _host_stage.env_skip_gate_before_review(
+                                self, metadata, request_id, workspace, validations,
+                                changed_path_hashes, heartbeat, quality_gate,
+                            )
+                        )
+                        validation_wall_duration_ms += host_stage_ms
                         attempt_artifact_receipt = phase_clock.call(
                             "attempt_artifacts", self._persist_attempt_artifacts,
                             request_id,
@@ -11118,6 +11129,7 @@ class ProcessManager:
                                 "validation": validations,
                                 "worker_mcp_gate": worker_mcp_gate,
                                 "quality_gate": quality_gate,
+                                **_host_stage.env_skip_evidence(host_env_skip_run),
                                 "research_result": research_result,
                                 "claim_state": claim_state,
                                 "immutable_inputs": metadata.get("immutable_inputs") or [],
