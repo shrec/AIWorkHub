@@ -40,6 +40,8 @@ RATCHET_TEST_PATH = "tests/test_module_size_ratchet.py"
 RATCHET_CEILING_NAME = "MAX_AIWORKHUB_MODULE_LINES"
 AIWORKHUB_PACKAGE_PREFIX = "src/aiworkhub/"
 TESTMAP_BUDGET = 40
+MAX_VALIDATION_PATHS = 64
+_PARTS = ("testmap", "ratchet", "validation_paths")
 MAX_PRODUCTION_PATHS = 16
 MAX_SUGGESTED_TESTS = 10
 APPLY_CONTRACT_ADVICE_KEY = "apply_contract_advice"
@@ -57,7 +59,14 @@ _FRESHNESS_REASONS = {
 
 
 def contract_advice(repo_root: Path | str, task_plan: Mapping[str, Any]) -> dict[str, Any]:
-    """Advisory report for one plan; each part is ok, partial, unavailable or not_applicable."""
+    """Advisory report for one plan; each part is ok, partial, unavailable or not_applicable.
+
+    ``findings`` (NF-2026-02520) flattens the parts into sorted, deduplicated
+    ``{code, path, detail}`` rows; ``unavailable_parts`` (present only when
+    non-empty) names the parts whose rows could not be computed, so an empty
+    ``findings`` next to it is not an all-clear. A non-mapping plan keeps the
+    original all-unavailable shape and carries no ``findings``.
+    """
     if not isinstance(task_plan, Mapping):
         return {
             "advisory": True,
@@ -68,11 +77,26 @@ def contract_advice(repo_root: Path | str, task_plan: Mapping[str, Any]) -> dict
         path for path in map(_normalize_path, _items(task_plan.get("allowed_writes"))) if path
     ]
     commands = [item for item in _items(task_plan.get("validation")) if isinstance(item, str)]
-    return {
+    advice: dict[str, Any] = {
         "advisory": True,
         "testmap": _guarded("testmap", _testmap_part, repo_root, allowed, commands),
         "ratchet": _guarded("ratchet", _ratchet_part, repo_root, allowed),
+        "validation_paths": _guarded(
+            "validation_paths", _validation_paths_part, repo_root, allowed, commands
+        ),
     }
+    unavailable = [
+        name for name in _PARTS if advice[name].get("status") == "unavailable"
+    ]
+    try:
+        advice["findings"] = _parts_findings(advice)
+    except Exception as exc:  # advisory: a malformed part result must not raise
+        advice["findings"] = []
+        advice["findings_reason"] = f"findings_failed:{type(exc).__name__}"
+        unavailable.append("findings")
+    if unavailable:
+        advice["unavailable_parts"] = unavailable
+    return advice
 
 
 def _unavailable(reason: str) -> dict[str, Any]:
@@ -141,15 +165,39 @@ def _scoped_paths(allowed: Iterable[str], prefix: str) -> tuple[list[str], list[
     return sorted(files), sorted(unexpanded)
 
 
+def _command_tokens(commands: Iterable[str]) -> Iterable[tuple[str, int, str]]:
+    """``(command, position, token)`` as the runner splits it, quotes and ``::`` suffix removed."""
+    for command in commands:
+        for position, token in enumerate(split_command_argv(command)):
+            yield command, position, token.strip("\"'").split("::", 1)[0].replace("\\", "/")
+
+
 def _command_names(commands: Iterable[str]) -> list[str]:
     """Paths the validation commands name, tokenised exactly as the runner splits them."""
     names: list[str] = []
-    for command in commands:
-        for token in split_command_argv(command):
-            name = _normalize_path(token.strip("\"'").split("::", 1)[0])
-            if name:
-                names.append(name)
+    for _command, _position, token in _command_tokens(commands):
+        name = _normalize_path(token)
+        if name:
+            names.append(name)
     return names
+
+
+def _command_path_tokens(commands: Iterable[str]) -> list[tuple[str, str]]:
+    """``(command, path)`` for tokens that look like files: a ``/`` or a ``.py`` suffix.
+
+    Options (``-q``) and the interpreter/tool word in first position are not paths;
+    an option's separate value (``--junitxml out/r.xml``) is not told apart and
+    may be reported, which is why the finding stays advisory.
+    """
+    tokens: list[tuple[str, str]] = []
+    for command, position, token in _command_tokens(commands):
+        if not token or token.startswith("-"):
+            continue
+        if position == 0 and not token.endswith((".py", ".sh", ".ps1")):
+            continue
+        if "/" in token or token.endswith(".py"):
+            tokens.append((command, token))
+    return tokens
 
 
 def _freshness_states(root: Path, paths: Sequence[str]) -> dict[str, str]:
@@ -342,6 +390,119 @@ def _ratchet_part(repo_root: Path | str, allowed: Sequence[str]) -> dict[str, An
     }
     part.update({key: value for key, value in extras.items() if value})
     return part
+
+
+def _is_absolute_token(path: str) -> bool:
+    """POSIX-rooted, ``~``-rooted, UNC or Windows drive-rooted, whatever the host OS."""
+    drive = len(path) >= 3 and path[0].isalpha() and path[1] == ":" and path[2] == "/"
+    return path.startswith(("/", "~")) or drive
+
+
+def _validation_path_class(root: Path, allowed: Sequence[str], path: str) -> str:
+    """``outside``, ``missing`` or ``ok`` for one raw (slash-normalised) validation path token."""
+    if _is_absolute_token(path) or ".." in path.split("/"):
+        return "outside"
+    path = path[2:] if path.startswith("./") else path
+    if not path or _covers(allowed, path):
+        return "ok"
+    if _has_glob(path):
+        return "ok" if next(iter(root.glob(path)), None) is not None else "missing"
+    # A directory argument (``pytest tests/``) exists, so it is not a guaranteed failure.
+    return "ok" if (root / path).exists() else "missing"
+
+
+def _validation_paths_part(
+    repo_root: Path | str, allowed: Sequence[str], commands: Sequence[str]
+) -> dict[str, Any]:
+    """Validation path tokens that neither exist on disk nor are writable by the card.
+
+    Such a path makes its command fail no matter what the worker writes, so it
+    is reported as ``validation_path_missing`` (``validation_path_outside_repo``
+    for ``..``/absolute tokens, which are never resolved). Tokens are
+    heuristic (see ``_command_path_tokens``); the part is advisory only.
+    """
+    if not commands:
+        return _not_applicable("no_validation_commands", ())
+    root = Path(repo_root)
+    seen: set[str] = set()
+    missing: list[dict[str, str]] = []
+    outside: list[dict[str, str]] = []
+    omitted = 0
+    for command, path in _command_path_tokens(commands):
+        if path in seen:
+            continue
+        if len(seen) >= MAX_VALIDATION_PATHS:
+            omitted += 1
+            continue
+        seen.add(path)
+        verdict = _validation_path_class(root, allowed, path)
+        if verdict != "ok":
+            (outside if verdict == "outside" else missing).append(
+                {"path": path, "command": command}
+            )
+    part: dict[str, Any] = {
+        "status": "partial" if omitted else "ok",
+        "paths_checked": len(seen),
+        "missing": missing,
+        "outside_repo": outside,
+    }
+    if omitted:
+        part.update({"reason": "validation_paths_over_cap", "omitted_paths": omitted})
+    return part
+
+
+def _finding(code: str, path: str, detail: str) -> dict[str, str]:
+    return {"code": code, "path": path, "detail": detail}
+
+
+def _parts_findings(advice: Mapping[str, Any]) -> list[dict[str, str]]:
+    """One flat, sorted, deduplicated ``{code, path, detail}`` list over the parts' results."""
+    found: list[dict[str, str]] = []
+    paths = advice.get("validation_paths")
+    if isinstance(paths, Mapping):
+        for key, code, why in (
+            ("missing", "validation_path_missing", "is not on disk and not writable"),
+            ("outside_repo", "validation_path_outside_repo", "escapes the repository"),
+        ):
+            for entry in _items(paths.get(key)):
+                found.append(
+                    _finding(code, entry["path"], f"{entry['command']!r} names a path that {why}")
+                )
+        if paths.get("status") == "partial":
+            found.append(
+                _finding(
+                    "validation_paths_over_cap",
+                    "",
+                    f"{paths.get('omitted_paths', '?')} validation paths were not checked"
+                    f" (cap {MAX_VALIDATION_PATHS})",
+                )
+            )
+    testmap = advice.get("testmap")
+    if isinstance(testmap, Mapping):
+        production = {
+            row["test"]: row["production_path"]
+            for row in _items(testmap.get("suggested_validation_tests"))
+        }
+        for test in _items(testmap.get("allowed_writes_missing_tests")):
+            found.append(
+                _finding(
+                    "testmap_test_not_writable",
+                    test,
+                    f"related to {production.get(test, '?')} by testmap but not in allowed_writes",
+                )
+            )
+    ratchet = advice.get("ratchet")
+    if isinstance(ratchet, Mapping):
+        for row in _items(ratchet.get("ratchet_headroom_warnings")):
+            found.append(
+                _finding(
+                    "ratchet_headroom",
+                    row["path"],
+                    f"{row['lines']} lines of {row['ceiling']} (headroom {row['headroom']})",
+                )
+            )
+    unique = {(item["code"], item["path"], item["detail"]): item for item in found}
+    return [unique[key] for key in sorted(unique)]
 
 
 def preview_convert_applying_advice(

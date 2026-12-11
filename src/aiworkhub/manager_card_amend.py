@@ -701,11 +701,40 @@ def amend_pending(
         "actor": actor,
         **detail,
     }
+    reply["contract_advice"] = _amended_contract_advice(root, task_id)
     reply["stdout"] = json.dumps(
         {key: reply[key] for key in ("task_id", "state", "fields")}, sort_keys=True
     )
     reply["stderr"] = ""
     return reply
+
+
+def _amended_contract_advice(root: Any, task_id: str) -> dict[str, Any]:
+    """``contract_advice`` of the card as the store holds it AFTER the amendment (NF-2026-02520).
+
+    Advisory: any failure to read the card back or to compute the advice is
+    reported as the module's own unavailable shape, never raised, so an
+    amendment that already landed is not turned into a failure and a gap that
+    could not be checked never reads as clean.
+    """
+    from . import card_contract_advice, task_store
+
+    try:
+        amended = task_store.get_task(root, task_id)
+        if not isinstance(amended, dict):
+            raise LookupError("amended_card_not_readable")
+        return card_contract_advice.contract_advice(root, amended)
+    except Exception as exc:
+        reason = f"contract_advice_failed:{type(exc).__name__}"
+        return {
+            "advisory": True,
+            "status": "unavailable",
+            "reason": reason,
+            "testmap": {"status": "unavailable", "reason": reason},
+            "ratchet": {"status": "unavailable", "reason": reason},
+            "validation_paths": {"status": "unavailable", "reason": reason},
+            "unavailable_parts": ["testmap", "ratchet", "validation_paths"],
+        }
 
 
 # ------------------------------------- accept-time allowed_writes amendment

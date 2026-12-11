@@ -993,8 +993,12 @@ def test_server_preview_receipt_passes_the_small_advice_through(
 
     assert receipt["task_plan"]["summarized"] is True
     advice = receipt["contract_advice"]
-    assert set(advice) == {"advisory", "testmap", "ratchet"}
-    assert len(json.dumps(advice)) < 600
+    # NF-2026-02520 adds validation_paths, findings and (when a part is unavailable)
+    # unavailable_parts; every original key is unchanged.
+    assert set(advice) - {"unavailable_parts"} == {
+        "advisory", "testmap", "ratchet", "validation_paths", "findings",
+    }
+    assert len(json.dumps(advice)) < 1200
 
 
 # --- create wiring -----------------------------------------------------------------------
