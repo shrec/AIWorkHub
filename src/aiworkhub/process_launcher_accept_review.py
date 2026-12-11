@@ -5721,6 +5721,8 @@ def accept_review(
                 canonical_root=self.repo,
             )
             union_validation_reuse: dict[str, Any] | None = None
+            # NF-2026-02517: the latest combined tree's select_revalidation record.
+            revalidation_decision: dict[str, Any] | None = None
             inherited_policy = (
                 policy_authority.get("candidate_policy_source") == "canonical_unchanged"
                 and (
@@ -5763,7 +5765,7 @@ def accept_review(
                 and ``neighbour_selection`` as the caller last left them.
                 """
                 nonlocal combined_tree, combined_tree_checks
-                nonlocal neighbour_tests, union_validation_reuse
+                nonlocal neighbour_tests, union_validation_reuse, revalidation_decision
                 in_flight.advance("combined_tree_gate")
                 with accept_phase("combined_tree_preparation"):
                     union_workspace, combined_tree = create_combined_validation_workspace(
@@ -5771,6 +5773,24 @@ def accept_review(
                         card,
                         changed,
                     )
+                from . import accept_revalidation
+
+                # NF-2026-02517: one decision per combined tree, bound to the HEAD and
+                # the uncommitted canonical delta it saw, so the locked re-validation
+                # re-selects against today's delta. In reuse_receipt mode a green
+                # finalizer receipt stands for the declared run (and, through the
+                # reused record, the neighbour reuse paths); a revalidate selection
+                # is shadow evidence and today's full set runs.
+                revalidation_decision = accept_revalidation.accept_decision(
+                    self.repo,
+                    request_id=request_id,
+                    base=getattr(workspace, "base_oid", None),
+                    canonical_head=union_workspace.base_oid,
+                    process_dir=self.process_dir,
+                    authority=card,
+                    candidate_paths=changed,
+                )
+                combined_tree[accept_revalidation.EVIDENCE_KEY] = dict(revalidation_decision)
                 try:
                     with accept_phase("declared_validation"):
                         union_validations, union_validation_reuse = (
@@ -5784,7 +5804,13 @@ def accept_review(
                                 run_declared=lambda: _run_declared_validations(
                                     union_workspace, card, latest
                                 ),
-                                reuse=validation_reuse,
+                                reuse=accept_revalidation.receipt_reuse(
+                                    validation_reuse,
+                                    revalidation_decision,
+                                    request_id=request_id,
+                                    canonical_head=union_workspace.base_oid,
+                                    corrected=correction_record is not None,
+                                ),
                             )
                         )
                     # NF-2026-02436: a red finalization record on this exact tree and

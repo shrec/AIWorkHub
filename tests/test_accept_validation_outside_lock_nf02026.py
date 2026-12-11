@@ -312,6 +312,76 @@ def test_commit_on_a_neighbour_test_rebuilds_the_combined_tree_under_the_lock(
     assert held == [False, True]
 
 
+def test_accept_selects_revalidation_once_and_records_it_per_combined_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NF-2026-02517: one select_revalidation per combined tree, each recording its own.
+
+    A ``revalidate`` selection is shadow evidence only: the same runs happen as
+    in the test above (both combined trees, both full-snapshot runs).
+    """
+    from aiworkhub import accept_revalidation
+
+    manager = _env(tmp_path, monkeypatch)
+    built = _install_combined_tree(manager, monkeypatch)
+    held = _install_validation(
+        manager, monkeypatch,
+        during_first_run=lambda: _commit(manager.repo, NEIGHBOUR_TEST, "peer\n"),
+    )
+    calls: list[str] = []
+
+    def _select(repo, request_id, canonical_head, **_kwargs):
+        calls.append(canonical_head)
+        return "revalidate", ("tests/test_guard.py",)
+
+    monkeypatch.setattr(accept_revalidation, "select_revalidation", _select)
+    recorded: list[dict] = []
+    real_union = process_launcher_accept_review._union_validations_once
+
+    def _spy_union(workspace, card, latest, changed, **kwargs):
+        recorded.append(dict(kwargs["combined_tree"][accept_revalidation.EVIDENCE_KEY]))
+        assert accept_revalidation.DECISION_KEY not in (kwargs.get("reuse") or {})
+        return real_union(workspace, card, latest, changed, **kwargs)
+
+    monkeypatch.setattr(process_launcher_accept_review, "_union_validations_once", _spy_union)
+
+    result = _accept(manager)
+
+    assert result["ok"] is True, result.get("error")
+    assert built == [False, True]
+    assert held == [False, True]
+    assert len(calls) == 2
+    assert len(recorded) == 2
+    for evidence, head in zip(recorded, calls):
+        assert set(evidence) == {"mode", "tests", "base", "head"}
+        assert evidence["mode"] == "revalidate"
+        assert evidence["tests"] == ["tests/test_guard.py"]
+        assert evidence["head"] == head
+
+
+def test_receipt_reuse_drops_a_carried_decision_on_every_refusal() -> None:
+    """NF-2026-02517: a refused decision never forwards one the reuse already carried."""
+    from aiworkhub import accept_revalidation as ar
+
+    head = "a" * 40
+    stale = {"mode": ar.MODE_REUSE_RECEIPT, "head": "b" * 40}
+    reuse = {"full_validation_snapshot": {}, ar.DECISION_KEY: stale}
+    fresh = {"mode": ar.MODE_REUSE_RECEIPT, "head": head}
+    for decision, corrected in (
+        (fresh, True),
+        ({"mode": ar.MODE_REVALIDATE, "head": head}, False),
+        ({"mode": ar.MODE_REUSE_RECEIPT, "head": "c" * 40}, False),
+        (None, False),
+    ):
+        out = ar.receipt_reuse(
+            reuse, decision, request_id="r1", canonical_head=head, corrected=corrected
+        )
+        assert ar.DECISION_KEY not in out
+        assert out["full_validation_snapshot"] == {}
+    out = ar.receipt_reuse(reuse, fresh, request_id="r1", canonical_head=head, corrected=False)
+    assert out[ar.DECISION_KEY] == {**fresh, "request_id": "r1"}
+
+
 @pytest.mark.parametrize(
     "move",
     [

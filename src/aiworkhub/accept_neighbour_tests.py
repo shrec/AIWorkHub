@@ -892,6 +892,41 @@ def _is_added_test(root: Path, path: str, candidate_root: Path | str | None) -> 
     return candidate_root is None or os.path.lexists(Path(candidate_root) / path)
 
 
+def contract_tier_drift(
+    changed_paths: Iterable[Any], added_paths: Iterable[Any] = ()
+) -> dict[str, tuple[str, ...]]:
+    """NF-2026-02517: rule name -> the paths of ``changed_paths`` inside that rule's inputs.
+
+    For canonical drift between two commits there is no candidate tree to compare,
+    so this is the fail-closed superset of :func:`_tier_trigger` over
+    ``CONTRACT_TIER_RULES``: a path in a rule's ``paths`` or ``tests`` triggers it
+    whatever changed (a ``new_relative_import`` rule included), and an
+    ``added_test`` rule fires on every ``tests/**.py`` path in ``added_paths``.
+    """
+    changed = sorted({_advice._normalize_path(path) for path in changed_paths} - {""})
+    added = {_advice._normalize_path(path) for path in added_paths}
+    hits: dict[str, tuple[str, ...]] = {}
+    for rule in CONTRACT_TIER_RULES:
+        if rule.trigger in (TIER_TRIGGER_CHANGED, TIER_TRIGGER_NEW_RELATIVE_IMPORT):
+            touched = [path for path in changed if path in rule.paths or path in rule.tests]
+        elif rule.trigger == TIER_TRIGGER_ADDED_TEST:
+            touched = [
+                path
+                for path in changed
+                if path in rule.tests
+                or (
+                    path in added
+                    and path.startswith(f"{_TESTS_DIR}/")
+                    and path.endswith(".py")
+                )
+            ]
+        else:  # an unknown trigger is a table defect: name it rather than skip the rule
+            raise ValueError(f"unknown contract tier trigger: {rule.trigger}")
+        if touched:
+            hits[rule.rule] = tuple(touched)
+    return hits
+
+
 def _added_importer_stems(
     root: Path, candidate_root: Path | str | None, changed_paths: Iterable[Any]
 ) -> set[str]:

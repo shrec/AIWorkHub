@@ -924,6 +924,9 @@ class TreeIdentity(str):
     key: str = EXACT_HEAD_KEY
     head_oid: str | None = None
     closure: frozenset[str] = frozenset()
+    # NF-2026-02517: the digest of every identity input except the uncommitted
+    # canonical delta; a receipt-reuse decision may waive only that one input.
+    stable: str | None = None
 
     def __new__(
         cls,
@@ -932,12 +935,34 @@ class TreeIdentity(str):
         key: str,
         head_oid: str | None,
         closure: Iterable[str] = (),
+        stable: str | None = None,
     ) -> "TreeIdentity":
         self = super().__new__(cls, digest)
         self.key = key
         self.head_oid = head_oid
         self.closure = frozenset(closure)
+        self.stable = stable
         return self
+
+
+def validation_closure_paths(
+    repo: Path, authority: Mapping[str, Any], allowed_writes: Iterable[str]
+) -> frozenset[str] | None:
+    """Every path the validation closure names, or ``None`` when underivable.
+
+    The path set comes only from ``worker_workspace._declared_workspace_seed_closure``.
+    An error or an empty closure is ``None``. NF-2026-02517: shared by the
+    closure-content identity below and ``accept_revalidation``.
+    """
+
+    try:
+        _live, _support, seeded = _worker_workspace._declared_workspace_seed_closure(
+            Path(repo), authority, tuple(allowed_writes)
+        )
+        paths = frozenset(str(relative) for relative in seeded)
+    except Exception:  # noqa: BLE001 -- an underivable closure is None, never empty
+        return None
+    return paths or None
 
 
 def _validation_closure_content(
@@ -947,18 +972,15 @@ def _validation_closure_content(
 ) -> dict[str, str] | None:
     """Content digest of every path the validation closure names, or ``None``.
 
-    The path set comes only from ``worker_workspace._declared_workspace_seed_closure``.
-    Anything underivable (an error, an empty closure, a non-regular file) is
-    ``None``, which the caller answers with the exact-HEAD identity.
+    The path set is :func:`validation_closure_paths`. Anything underivable (an
+    error, an empty closure, a non-regular file) is ``None``, which the caller
+    answers with the exact-HEAD identity.
     """
 
     try:
         repo = workspace.repo
-        _live, _support, seeded = _worker_workspace._declared_workspace_seed_closure(
-            repo, authority, tuple(workspace.allowed_writes)
-        )
-        paths = sorted({str(relative) for relative in seeded})
-        if not paths:
+        paths = validation_closure_paths(repo, authority, workspace.allowed_writes)
+        if paths is None:
             return None
         return {
             relative: (
@@ -966,7 +988,7 @@ def _validation_closure_content(
                 if relative in candidate_hashes
                 else _file_sha256_or_deleted(repo / relative)
             )
-            for relative in paths
+            for relative in sorted(paths)
         }
     except Exception:  # noqa: BLE001 -- an underivable closure falls back to exact_head
         return None
@@ -984,11 +1006,47 @@ def _identity_record_fields(identity: Any) -> dict[str, Any]:
             "tree_identity_head_oid": None,
             "moved_paths_outside_closure": None,
         }
+    stable = getattr(identity, "stable", None)
     return {
         "tree_identity_key": getattr(identity, "key", EXACT_HEAD_KEY),
         "tree_identity_head_oid": getattr(identity, "head_oid", None),
         "moved_paths_outside_closure": 0,
+        # NF-2026-02517: only a snapshot carrying this may be reused by decision.
+        **({"tree_identity_stable_sha256": stable} if isinstance(stable, str) else {}),
     }
+
+
+def committed_delta_paths(
+    repo: Path, from_oid: Any, to_oid: Any, *, added_only: bool = False
+) -> frozenset[str] | None:
+    """Repo-relative paths that differ between two commits; ``None`` if unknown.
+
+    Both oids must be full hex object names: a persisted non-hex value must never
+    reach git's argv as an option. ``added_only`` keeps the paths ``to_oid`` added.
+    NF-2026-02517: the one ``git diff`` both this module and ``accept_revalidation`` use.
+    """
+
+    if not (
+        isinstance(from_oid, str)
+        and isinstance(to_oid, str)
+        and _OID.fullmatch(from_oid)
+        and _OID.fullmatch(to_oid)
+    ):
+        return None
+    argv = ["git", "diff", "--name-only", "--no-renames", "-z"]
+    if added_only:
+        argv.append("--diff-filter=A")
+    try:
+        result = _worker_workspace._run([*argv, from_oid, to_oid], cwd=repo)
+        if result.returncode != 0:
+            return None
+        return frozenset(
+            _worker_workspace._relative_repo_path(value)
+            for value in result.stdout.split("\x00")
+            if value
+        )
+    except Exception:  # noqa: BLE001 -- unknown is None, never an empty delta
+        return None
 
 
 def _moved_outside_closure(
@@ -996,28 +1054,8 @@ def _moved_outside_closure(
 ) -> int | None:
     """Paths that differ between two HEADs and are not in the closure; ``None`` if unknown."""
 
-    if not (
-        isinstance(recorded_head, str)
-        and isinstance(current_head, str)
-        and _OID.fullmatch(recorded_head)
-        and _OID.fullmatch(current_head)
-    ):
-        return None  # a persisted non-hex value must never reach git's argv as an option
-    try:
-        result = _worker_workspace._run(
-            ["git", "diff", "--name-only", "--no-renames", "-z", recorded_head, current_head],
-            cwd=repo,
-        )
-        if result.returncode != 0:
-            return None
-        moved = {
-            _worker_workspace._relative_repo_path(value)
-            for value in result.stdout.split("\x00")
-            if value
-        }
-        return len(moved - closure)
-    except Exception:  # noqa: BLE001 -- the count is evidence, never a reuse gate
-        return None
+    moved = committed_delta_paths(repo, recorded_head, current_head)
+    return None if moved is None else len(moved - closure)
 
 
 def _reuse_key_receipt(
@@ -1126,11 +1164,22 @@ def combined_tree_identity(
         blob = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), default=str
         )
+        # NF-2026-02517: every input but the uncommitted canonical delta, and only
+        # under the closure key (an exact-HEAD anchor moves with any drift).
+        stable_blob = json.dumps(
+            {name: value for name, value in payload.items() if name != "canonical_delta"},
+            sort_keys=True, separators=(",", ":"), default=str,
+        )
         return TreeIdentity(
             hashlib.sha256(blob.encode("utf-8")).hexdigest(),
             key=key,
             head_oid=head_oid,
             closure=closure_content or (),
+            stable=(
+                hashlib.sha256(stable_blob.encode("utf-8")).hexdigest()
+                if key == CLOSURE_KEY
+                else None
+            ),
         )
     except Exception:  # noqa: BLE001 -- any doubt means "run the validations"
         return None
@@ -1150,11 +1199,13 @@ def _reusable_finalizer_rows(
     if not isinstance(recorded, Mapping) or not isinstance(rows, (list, tuple)):
         return None
     if (
-        recorded.get("tree_identity_sha256") != identity
-        or recorded.get("request_id") != workspace.request_id
+        recorded.get("request_id") != workspace.request_id
         or recorded.get("source_base_oid") != workspace.base_oid
         or recorded.get("validations_all_passed") is not True
     ):
+        return None
+    decided = recorded.get("tree_identity_sha256") != identity
+    if decided and not _receipt_decision_covers(reuse, recorded, identity, workspace):
         return None
     if not rows or len(rows) != command_count:
         return None
@@ -1169,12 +1220,54 @@ def _reusable_finalizer_rows(
     named = source if source in _NAMED_REUSE_SOURCES else "finalization"
     # Rows the worker produced say so in terminal evidence and the review packet.
     stamp = {"reused_from": named} if named == WORKER_VALIDATION_RUN_REUSE_SOURCE else {}
+    receipt = _reuse_key_receipt(identity, recorded, workspace)
+    if decided and receipt.get("tree_identity_head_moved") is not True:
+        # NF-2026-02517: the decision waived the uncommitted canonical delta, so the
+        # tree did move: never "head not moved", which would let accept reuse the
+        # finalizer's neighbour record whole instead of the closure/partial checks.
+        receipt["tree_identity_head_moved"] = None
     return [{**dict(row), **stamp} for row in rows], {
         **recorded,
         "reused": True,
         "reused_from": named,
-        **_reuse_key_receipt(identity, recorded, workspace),
+        **receipt,
+        **({"revalidation_reuse": True} if decided else {}),
     }
+
+
+def _receipt_decision_covers(
+    reuse: Mapping[str, Any],
+    recorded: Mapping[str, Any],
+    identity: Any,
+    workspace: WorkerWorkspace,
+) -> bool:
+    """NF-2026-02517: may an accept ``reuse_receipt`` decision stand in for the digest?
+
+    Only the uncommitted canonical delta may differ: the decision must name this
+    request, its base and the very HEAD ``identity`` was measured at, both sides
+    must be closure-keyed, and the drift-independent digest must match exactly.
+    A snapshot recorded without that digest is never covered.
+    """
+
+    from .accept_revalidation import DECISION_KEY, MODE_REUSE_RECEIPT
+
+    decision = reuse.get(DECISION_KEY)
+    if not isinstance(decision, Mapping):
+        return False
+    head = getattr(identity, "head_oid", None)
+    stable = getattr(identity, "stable", None)
+    return bool(
+        decision.get("mode") == MODE_REUSE_RECEIPT
+        and decision.get("request_id") == workspace.request_id
+        and decision.get("base") == workspace.base_oid
+        and isinstance(head, str)
+        and _OID.fullmatch(head)
+        and decision.get("head") == head
+        and getattr(identity, "key", None) == CLOSURE_KEY
+        and recorded.get("tree_identity_key") == CLOSURE_KEY
+        and isinstance(stable, str)
+        and recorded.get("tree_identity_stable_sha256") == stable
+    )
 
 
 def run_full_snapshot_validations(
