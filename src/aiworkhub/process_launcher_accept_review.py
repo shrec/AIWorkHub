@@ -5735,7 +5735,7 @@ def accept_review(
             # combined tree, so a card cannot break a contract only the full
             # suite sees. No selection (index unavailable, nothing related)
             # is recorded with its reason and refuses nothing.
-            from . import accept_neighbour_tests
+            from . import accept_neighbour_tests, host_heavy_slots
 
             def _select_neighbour_tests():
                 return accept_neighbour_tests.select_neighbour_tests(
@@ -5757,6 +5757,10 @@ def accept_review(
                     or neighbour_selection.tests
                 )
 
+            # NF-2026-02541: the manager waits on this accept, so every host slot
+            # it waits for (declared rows and the neighbour stage hold, both call
+            # sites) is served before reruns and worker finalization.
+            @host_heavy_slots.slot_priority(host_heavy_slots.ACCEPT)
             def _validate_combined_tree():
                 """Validate the combined tree; return the ``HEAD`` it was built on.
 

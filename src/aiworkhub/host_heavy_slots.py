@@ -8,15 +8,19 @@ holder never leaks a slot.
 
 from __future__ import annotations
 
+import contextvars
 import functools
+import itertools
 import ntpath
 import os
+import secrets
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # parallelism and platform_io are imported per call: worker_workspace imports this
 # module before _load_runtime_temp has checked platform_io and its private
@@ -56,6 +60,73 @@ def slot_count(cpu_capacity: int | None = None) -> int:
     return max(1, capacity // per_run - 1)
 
 
+# NF-2026-02541: slots are served by class, then first-come within a class. One
+# measured finalization's 40 s flaky rerun waited 1765 s behind other cards'
+# finalization suites. A waiter takes no slot a live waiter ahead of it may take:
+# one of a strictly higher class, or of its own class that queued earlier. Waiters
+# see each other through ticket files in TICKETS_DIRNAME, each locked by its live
+# owner (the slot-lock primitive); an acquirable ticket is a dead waiter's and is
+# removed. Any ticket error degrades to first-come; what runs never changes.
+ACCEPT = "accept"
+RERUN = "rerun"
+FINALIZATION = "finalization"
+PRIORITY_CLASSES = (ACCEPT, RERUN, FINALIZATION)  # service order
+_RANK = {name: rank for rank, name in enumerate(PRIORITY_CLASSES)}
+TICKETS_DIRNAME = "tickets"
+TICKET_SUFFIX = ".ticket"
+# A ticket is created, then locked: an unlocked one this close to its stamp may be
+# a live waiter between the two steps, so it is not probed.
+TICKET_GRACE_SECONDS = 5.0
+MAX_TICKETS_SCANNED = 4096
+_TICKET_KINDS = ("wait", "hold", "elastic")
+_HOLDER_KINDS = {"slot": "hold", "elastic": "elastic"}  # slot-lock prefix -> holder ticket kind
+_PRIORITY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "aiworkhub_host_slot_priority", default=FINALIZATION
+)
+
+
+def current_priority() -> str:
+    """The slot class of this context (``finalization`` unless raised)."""
+
+    return _PRIORITY.get()
+
+
+@contextmanager
+def slot_priority(priority_class: str) -> Iterator[str]:
+    """Raise this context's slot class for the block; usable as a decorator.
+
+    The class only rises: inside an ``accept`` block a ``rerun`` block stays
+    ``accept``. Yields the effective class; an unknown class raises
+    ``ValueError("host_slot_priority_unknown:...")``.
+    """
+
+    if priority_class not in _RANK:
+        raise ValueError(f"host_slot_priority_unknown:{str(priority_class)[:64]}")
+    effective = min(_PRIORITY.get(), priority_class, key=_RANK.__getitem__)
+    token = _PRIORITY.set(effective)
+    try:
+        yield effective
+    finally:
+        _PRIORITY.reset(token)
+
+
+def bind_priority(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Return ``fn`` bound to the caller's current class.
+
+    A thread-pool worker starts from its own context, so a submitted call would
+    otherwise wait at ``finalization``; submit ``bind_priority(fn)`` instead.
+    """
+
+    priority = _PRIORITY.get()
+
+    @functools.wraps(fn)
+    def bound(*args: Any, **kwargs: Any) -> Any:
+        with slot_priority(priority):
+            return fn(*args, **kwargs)
+
+    return bound
+
+
 class HostSlot:
     """One held slot; ``release`` is idempotent.
 
@@ -66,6 +137,7 @@ class HostSlot:
 
     kind = "fixed"
     cpu_busy: float | None = None
+    _ticket: _Ticket | None = None  # NF-2026-02541: the holder ticket, closed on release
 
     def __init__(self, index: int, fd: int) -> None:
         self.index = index
@@ -85,6 +157,9 @@ class HostSlot:
             os.close(fd)
         except OSError:
             pass
+        ticket, self._ticket = self._ticket, None
+        if ticket is not None:
+            ticket.close()
 
     def __enter__(self) -> HostSlot:
         return self
@@ -94,16 +169,25 @@ class HostSlot:
 
 
 def try_acquire(
-    slots_dir: Path | None = None, count: int | None = None, *, prefix: str = "slot"
+    slots_dir: Path | None = None,
+    count: int | None = None,
+    *,
+    prefix: str = "slot",
+    start: int = 0,
 ) -> HostSlot | None:
-    """Take the first free ``{prefix}-{i}`` slot without blocking; ``None`` when all are held."""
+    """Take the first free ``{prefix}-{i}`` slot, ``start <= i < count``, without blocking.
+
+    ``None`` when all are held. NF-2026-02541: the holder also locks a ``hold``
+    (or ``elastic``) ticket naming its class for :func:`status`; a ticket that
+    cannot be made never costs the slot.
+    """
 
     from . import platform_io
 
     directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
     total = slot_count() if count is None else count
     directory.mkdir(parents=True, exist_ok=True)
-    for index in range(total):
+    for index in range(max(0, start), total):
         fd = platform_io.open_lock_file(directory / f"{prefix}-{index}.lock")
         try:
             platform_io.lock_fd(fd, blocking=False)
@@ -113,7 +197,11 @@ def try_acquire(
         except BaseException:
             os.close(fd)
             raise
-        return HostSlot(index, fd)
+        slot = HostSlot(index, fd)
+        kind = _HOLDER_KINDS.get(prefix)
+        if kind is not None:
+            slot._ticket = _open_ticket(directory, kind, current_priority(), index)
+        return slot
     return None
 
 
@@ -287,6 +375,183 @@ def _try_elastic(slots_dir: Path | None, busy: float | None) -> HostSlot | None:
         os.close(gate)
 
 
+class TicketInfo(NamedTuple):
+    """One ticket file's parsed name: ``{kind}-{priority}-{number}-{ns}-{pid}-{token}``.
+
+    ``number`` is a waiter's eligible slot count, or a holder's slot index.
+    """
+
+    kind: str
+    priority: str
+    number: int
+    started_ns: int
+    pid: int
+    token: str
+    name: str
+
+    @property
+    def key(self) -> tuple[int, int, int, str]:
+        """Service order: class first, then first-come (wall-clock stamp)."""
+
+        return (_RANK[self.priority], self.started_ns, self.pid, self.token)
+
+
+class _Ticket:
+    """One ticket this process holds locked; ``close`` is idempotent and removes it."""
+
+    def __init__(self, path: Path, fd: int, info: TicketInfo) -> None:
+        self.path, self.info = path, info
+        self._fd: int | None = fd
+
+    def close(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        from . import platform_io
+
+        with suppress(OSError):
+            platform_io.unlock_fd(fd)
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            self.path.unlink()
+
+
+def _parse_ticket(name: str) -> TicketInfo | None:
+    if not name.endswith(TICKET_SUFFIX):
+        return None
+    parts = name[: -len(TICKET_SUFFIX)].split("-")
+    if len(parts) != 6:
+        return None
+    kind, priority, number, started, pid, token = parts
+    if kind not in _TICKET_KINDS or priority not in _RANK or not token.isalnum():
+        return None
+    if not (number.isdigit() and started.isdigit() and pid.isdigit()):
+        return None
+    try:
+        return TicketInfo(kind, priority, int(number), int(started), int(pid), token, name)
+    except ValueError:
+        return None
+
+
+def _open_ticket(
+    slots_dir: Path,
+    kind: str,
+    priority: str,
+    number: int,
+    *,
+    started_ns: int | None = None,
+    token: str | None = None,
+) -> _Ticket | None:
+    """Create and lock one ticket; ``None`` when the ticket dir is unusable (first-come)."""
+
+    from . import platform_io
+
+    if kind not in _TICKET_KINDS or priority not in _RANK:
+        raise ValueError(f"host_slot_ticket_invalid:{kind[:16]}:{priority[:32]}")
+    stamp = time.time_ns() if started_ns is None else started_ns
+    tag = secrets.token_hex(4) if token is None else token
+    name = f"{kind}-{priority}-{int(number)}-{stamp}-{os.getpid()}-{tag}{TICKET_SUFFIX}"
+    info = _parse_ticket(name)
+    if info is None:
+        return None
+    path = Path(slots_dir) / TICKETS_DIRNAME / name
+    try:
+        fd = platform_io.open_lock_file(path)
+    except OSError:
+        return None
+    try:
+        platform_io.lock_fd(fd, blocking=False)
+    except OSError:
+        os.close(fd)
+        with suppress(OSError):
+            path.unlink()
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return _Ticket(path, fd, info)
+
+
+def _ticket_alive(path: Path, info: TicketInfo, now_ns: int) -> bool:
+    """True while the ticket's owner holds its lock; a dead owner's ticket is removed.
+
+    An unlocked ticket within TICKET_GRACE_SECONDS of its stamp may be a live
+    waiter between creating and locking it, so it is not probed.
+    """
+
+    from . import platform_io
+
+    # abs(): a ticket stamped in the future (a backward clock step, a stray name)
+    # must not keep the grace window forever and pin a phantom waiter ahead.
+    if abs(now_ns - info.started_ns) < TICKET_GRACE_SECONDS * 1_000_000_000:
+        return True
+    try:
+        fd = platform_io.open_lock_file(path)
+    except OSError:
+        return False  # being removed, or unreadable: it holds nobody back
+    try:
+        platform_io.lock_fd(fd, blocking=False)
+    except OSError:
+        os.close(fd)
+        return True
+    except BaseException:
+        os.close(fd)
+        raise
+    with suppress(OSError):
+        platform_io.unlock_fd(fd)
+    os.close(fd)
+    with suppress(OSError):
+        path.unlink()
+    return False
+
+
+def live_tickets(
+    slots_dir: Path | None = None,
+    *,
+    kinds: tuple[str, ...] = _TICKET_KINDS,
+    exclude: str = "",
+) -> list[TicketInfo]:
+    """Live tickets of ``kinds`` in service order; dead ones are removed on the way.
+
+    At most MAX_TICKETS_SCANNED names are read. A missing ticket dir has none;
+    any other listing error raises ``OSError`` (callers degrade to first-come).
+    """
+
+    directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
+    folder = directory / TICKETS_DIRNAME
+    try:
+        with os.scandir(folder) as entries:
+            names = [entry.name for entry in itertools.islice(entries, MAX_TICKETS_SCANNED)]
+    except FileNotFoundError:
+        return []
+    now_ns = time.time_ns()
+    live: list[TicketInfo] = []
+    for name in names:
+        info = _parse_ticket(name)
+        if info is None or info.kind not in kinds or name == exclude:
+            continue
+        if _ticket_alive(folder / name, info, now_ns):
+            live.append(info)
+    live.sort(key=lambda item: item.key)
+    return live
+
+
+def _reserved_width(directory: Path, key: tuple[int, int, int, str], own: str) -> int | None:
+    """Widest eligible range of the live waiters ahead of ``key``; ``None`` when none.
+
+    Slots below it are theirs to take first. A ticket-dir error reports none, so
+    the waiter degrades to first-come instead of stalling.
+    """
+
+    try:
+        ahead = [info.number for info in live_tickets(directory, kinds=("wait",), exclude=own)
+                 if info.key < key]
+    except OSError:
+        return None
+    return max(ahead) if ahead else None
+
+
 def wait_acquire(
     max_wait_seconds: float,
     *,
@@ -303,30 +568,57 @@ def wait_acquire(
     ``slots_dir_unusable`` (fail open: the caller runs unslotted). While every
     fixed slot is held, measured host load may admit an elastic slot
     (NF-2026-02613, ``slot.kind == "elastic"``).
+
+    NF-2026-02541: the waiter runs at :func:`current_priority` and, once its first
+    try fails, holds a ``wait`` ticket until it returns. It takes no slot below
+    the eligible range of a live waiter ahead of it (a strictly higher class, or
+    its own class queued earlier) and no elastic slot while one exists.
     """
 
     started = clock()
     first_try = True
     window: list[float] | None = None
-    while True:
-        try:
-            slot = try_acquire(slots_dir, count)
-        except OSError:
-            return None, max(0.0, clock() - started), "slots_dir_unusable"
-        if slot is None:
-            busy, window = _cpu_busy(window)
+    directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
+    total = slot_count() if count is None else count
+    priority = current_priority()
+    started_ns, token = time.time_ns(), secrets.token_hex(4)
+    key = (_RANK[priority], started_ns, os.getpid(), token)
+    ticket: _Ticket | None = None
+    try:
+        while True:
+            reserved = _reserved_width(directory, key, "" if ticket is None else ticket.info.name)
             try:
-                slot = _try_elastic(slots_dir, busy)
+                if reserved is None:
+                    slot = try_acquire(slots_dir, count)
+                else:
+                    slot = try_acquire(slots_dir, count, start=reserved)
             except OSError:
-                slot = None  # elastic only adds to the fixed floor; failing it keeps the floor
-        waited = max(0.0, clock() - started)
-        if slot is not None:
-            return slot, waited, "acquired" if first_try else "acquired_after_wait"
-        remaining = max_wait_seconds - waited
-        if remaining <= 0:
-            return None, waited, "wait_timeout"
-        first_try = False
-        sleep(min(poll_seconds, remaining))
+                return None, max(0.0, clock() - started), "slots_dir_unusable"
+            if slot is None:
+                busy, window = _cpu_busy(window)
+                if reserved is None:
+                    try:
+                        slot = _try_elastic(slots_dir, busy)
+                    except OSError:
+                        slot = None  # elastic only adds to the fixed floor; failing keeps it
+            waited = max(0.0, clock() - started)
+            if slot is not None:
+                return slot, waited, "acquired" if first_try else "acquired_after_wait"
+            remaining = max_wait_seconds - waited
+            if remaining <= 0:
+                return None, waited, "wait_timeout"
+            if ticket is None:
+                try:
+                    ticket = _open_ticket(
+                        directory, "wait", priority, total, started_ns=started_ns, token=token
+                    )
+                except OSError:
+                    ticket = None
+            first_try = False
+            sleep(min(poll_seconds, remaining))
+    finally:
+        if ticket is not None:
+            ticket.close()
 
 
 def _wait_note(total: int, waited: float, slot: HostSlot | None, reason: str) -> dict[str, Any]:
@@ -335,6 +627,7 @@ def _wait_note(total: int, waited: float, slot: HostSlot | None, reason: str) ->
         "waited_seconds": round(waited, 3),
         "acquired": slot is not None,
         "reason": reason,
+        "priority": current_priority(),  # NF-2026-02541: the class the wait was served at
     }
     if getattr(slot, "kind", "fixed") == "elastic":
         note["slot"], note["cpu_busy"] = "elastic", getattr(slot, "cpu_busy", None)
@@ -369,6 +662,57 @@ def hold(max_wait_seconds: float) -> Iterator[dict[str, Any] | None]:
         _THREAD.held, _THREAD.note = False, None
         if slot is not None:
             slot.release()
+
+
+def _iso_utc(started_ns: int) -> str | None:
+    try:
+        return datetime.fromtimestamp(started_ns / 1e9, tz=timezone.utc).isoformat(
+            timespec="seconds"
+        )
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+def status(slots_dir: Path | None = None) -> dict[str, Any]:
+    """Host slot holders and queued waiters, waiters in service order (NF-2026-02541).
+
+    Read-only apart from removing dead tickets. An unusable slots dir is a named
+    refusal (``ok`` False, ``error`` ``slots_dir_unusable:...``), never an empty pass.
+    """
+
+    directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
+    holders: list[dict[str, Any]] = []
+    waiters: list[dict[str, Any]] = []
+    reply: dict[str, Any] = {
+        "slots_dir": str(directory),
+        "service_order": list(PRIORITY_CLASSES),
+        "holders": holders,
+        "waiters": waiters,
+    }
+    try:
+        if directory.exists() and not directory.is_dir():
+            raise NotADirectoryError(f"not a directory: {directory}")
+        tickets = live_tickets(directory)
+    except OSError as exc:
+        error = f"slots_dir_unusable:{type(exc).__name__}:{exc}"[:300]
+        return {**reply, "ok": False, "error": error}
+    now_ns = time.time_ns()
+    for info in tickets:
+        since = _iso_utc(info.started_ns)
+        seconds = round(max(0.0, (now_ns - info.started_ns) / 1e9), 3)
+        if info.kind == "wait":
+            waiters.append({
+                "priority": info.priority, "pid": info.pid, "eligible_slots": info.number,
+                "wait_started_at": since, "waited_seconds": seconds,
+            })
+        else:
+            holders.append({
+                "slot": info.number, "kind": "fixed" if info.kind == "hold" else "elastic",
+                "priority": info.priority, "pid": info.pid,
+                "held_since": since, "held_seconds": seconds,
+            })
+    holders.sort(key=lambda row: (row["kind"], row["slot"]))
+    return {**reply, "ok": True}
 
 
 def _light_segment(argv: list[str]) -> bool:

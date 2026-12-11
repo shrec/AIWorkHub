@@ -1301,7 +1301,8 @@ def _project_attempt_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-_SLOT_NOTE_BATCH_FIELDS = ("waited_seconds", "slots", "acquired", "reason")
+# NF-2026-02541: ``priority`` is part of a batch's identity (absent on older notes).
+_SLOT_NOTE_BATCH_FIELDS = ("waited_seconds", "slots", "acquired", "reason", "priority")
 
 
 def _declared_slot_wait_seconds(validations: Any) -> float | None:

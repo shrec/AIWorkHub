@@ -129,6 +129,7 @@ def test_slotted_raise_after_waiting_notes_rows_and_propagates(
         batch()
     assert caught.value.results[0]["host_slot_wait"] == {
         "slots": 3, "waited_seconds": 1.25, "acquired": False, "reason": "timeout",
+        "priority": "finalization",
     }
 
     class Plain(Exception):

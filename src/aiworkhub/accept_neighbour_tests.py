@@ -2351,8 +2351,17 @@ def run_neighbour_tests(
     if plan is not None and not plan["rerun"]:
         return {**_partial_evidence(selection, plan, None), **discarded}
     subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
+    # NF-2026-02541: a red-resumed stage reruns only the failed nodes, so it waits
+    # under the rerun class; every other stage (partial reuse too) stays finalization.
+    # The class only rises: inside an accept it is the accept class either way.
+    stage_class = (
+        host_heavy_slots.RERUN if plan is not None and red_resume is not None
+        else host_heavy_slots.FINALIZATION
+    )
     try:
-        with host_heavy_slots.hold(_workspace.MAX_VALIDATION_SECONDS) as slot_wait:
+        with host_heavy_slots.slot_priority(stage_class), host_heavy_slots.hold(
+            _workspace.MAX_VALIDATION_SECONDS
+        ) as slot_wait:
             evidence = _run_selection(subset, card, **kwargs)
     except Exception as exc:
         note = (
@@ -2451,9 +2460,11 @@ def _run_selection(
         )
     rerun_command = neighbour_command(nodes, serial=True, tree=tree)
     started = clock()
-    rerun_rows, rerun_error, rerun_verdict = _attempt(
-        run, workspace, card, rerun_command, route_metadata
-    )
+    # NF-2026-02541: a few failed nodes outrank whole finalization suites for a slot.
+    with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
+        rerun_rows, rerun_error, rerun_verdict = _attempt(
+            run, workspace, card, rerun_command, route_metadata
+        )
     rerun = {
         "nodes": nodes,
         "command": rerun_command,
@@ -2465,10 +2476,14 @@ def _run_selection(
         evidence["neighbour_flaky_rerun"] = rerun
         return _with_unexecuted(evidence, selection, rows, tree)
     still_red = _rerun_nodes(selection, rerun_rows, rerun_verdict and _red(rerun_rows))
-    base_red, refused = _base_red(
-        still_red, card, run=run, workspace=workspace, route_metadata=route_metadata,
-        clock=clock, base_workspace=base_workspace or base_commit_workspace,
-    ) if still_red else (None, "rerun_not_a_parseable_test_verdict")
+    if still_red:
+        with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
+            base_red, refused = _base_red(
+                still_red, card, run=run, workspace=workspace, route_metadata=route_metadata,
+                clock=clock, base_workspace=base_workspace or base_commit_workspace,
+            )
+    else:
+        base_red, refused = None, "rerun_not_a_parseable_test_verdict"
     if not base_red:
         raise _refusal(
             selection.tests, rerun_rows, rerun_error, default_failed=nodes,

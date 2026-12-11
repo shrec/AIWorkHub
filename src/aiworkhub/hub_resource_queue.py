@@ -88,7 +88,12 @@ def status_reply(repo_root: str | os.PathLike[str], resource: str = "") -> dict[
 
     NF-2026-02499: the reply also carries ``provider_quota`` -- per provider the
     last quota refusal, its kind, reset_at and the parked card count.
+    NF-2026-02541: and ``host_slots`` -- the host heavy-slot holders and queued
+    waiters with their priority class and wait start (``host_heavy_slots.status``),
+    which needs no runtime database, so a refusal carries it too.
     """
+    from . import host_heavy_slots
+
     try:
         db_path = default_db_path(repo_root)
         reply = status(db_path, resource)
@@ -98,8 +103,10 @@ def status_reply(repo_root: str | os.PathLike[str], resource: str = "") -> dict[
             "ok": False,
             "readonly": True,
             "error": f"{type(exc).__name__}:{exc}"[:300],
+            "host_slots": host_heavy_slots.status(),
         }
     reply["provider_quota"] = _provider_quota_gauge(db_path)
+    reply["host_slots"] = host_heavy_slots.status()
     return reply
 
 

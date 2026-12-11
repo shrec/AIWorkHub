@@ -78,7 +78,8 @@ def test_wait_acquire_takes_elastic_when_fixed_slots_are_full(tmp_path, roomy_ho
 def test_fixed_slot_note_is_unchanged(tmp_path):
     with hs.try_acquire(tmp_path, 1) as slot:
         assert hs._wait_note(1, 1.0, slot, "acquired_after_wait") == {
-            "slots": 1, "waited_seconds": 1.0, "acquired": True, "reason": "acquired_after_wait"
+            "slots": 1, "waited_seconds": 1.0, "acquired": True, "reason": "acquired_after_wait",
+            "priority": "finalization",
         }
 
 

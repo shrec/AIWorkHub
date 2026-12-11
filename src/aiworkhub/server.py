@@ -2595,7 +2595,9 @@ def aiworkhub_manager_resource_status(resource: str = "") -> dict[str, Any]:
     """MANAGER READ: queue of a hub-managed resource such as cpu_heavy.
 
     Returns the holder, the waiters in the order they will be served, and each
-    entry's priority and wait time, from the runtime database.
+    entry's priority and wait time, from the runtime database; ``host_slots``
+    adds the host heavy-slot holders and queued waiters with their priority
+    class (accept > rerun > finalization) and wait start.
 
     Args:
         resource: Hub resource name, e.g. cpu_heavy; empty returns every known resource.
