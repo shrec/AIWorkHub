@@ -900,6 +900,43 @@ class CorrectionOriginals(dict):
                 self.pop(key, None)
         return failed
 
+    def save_canonical_preimages(
+        self, record: Mapping[str, Any], root: Path, repo: Path
+    ) -> None:
+        """Record each pre-existing amended outside path's CANONICAL bytes as its original.
+
+        NF-2026-02543: a retained worktree may already hold an amended path the
+        sealed candidate never changed (a materialized sparse path, or bytes an
+        earlier accept left behind). Its pre-correction bytes are the canonical
+        bytes the patch was validated against, never whatever the worktree
+        holds, so every restore returns it to canonical. A path seeding created
+        is skipped (``remove_seeded`` deletes it). A canonical file that no
+        longer hashes to the recorded preimage raises
+        ``AmendedPathCanonicalChanged`` and records nothing for it.
+        """
+        recorded = record.get(CANONICAL_PREIMAGE_KEY)
+        recorded = recorded if isinstance(recorded, Mapping) else {}
+        base = Path(root)
+        for relative in (str(path) for path in (record.get("paths_outside_candidate") or ())):
+            if self.is_seeded(base / relative):
+                continue
+            canonical = Path(repo) / relative
+            try:
+                raw = (
+                    canonical.read_bytes()
+                    if canonical.is_file() and not canonical.is_symlink()
+                    else None
+                )
+            except OSError:
+                raw = None
+            if raw is None or hashlib.sha256(raw).hexdigest() != str(
+                recorded.get(relative) or ""
+            ):
+                raise AmendedPathCanonicalChanged(
+                    f"amended_path_canonical_changed:{relative}"[:200]
+                )
+            self[relative] = raw
+
 
 def remove_created_paths(created: list[Path]) -> list[str]:
     """Delete ``created`` newest first (files unlinked, directories rmdir'd).

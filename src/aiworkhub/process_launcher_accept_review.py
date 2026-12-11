@@ -21,6 +21,7 @@ import json
 import os
 import posixpath
 import re
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -2171,6 +2172,70 @@ def _reply_with_correction_restored(
     return reply
 
 
+class _CorrectionRestoreGuard:
+    """The ONE restore of a manager correction on a non-promoting accept exit.
+
+    NF-2026-02543: ``accept_review`` holds it as the innermost item of its
+    lock ``with``, arms it with the retained workspace and the
+    ``CorrectionOriginals`` before anything is seeded or written, and disarms it
+    only once the accept landed. Every other exit -- a typed refusal, a gate
+    refusal, ``promotion_busy`` or any exception -- unwinds through
+    ``__exit__``, which runs :func:`_restore_correction_originals` while the
+    request and promotion locks are still held. The restore is idempotent, so
+    the per-exit calls that name ``correction_restore_failed`` in a reply stay
+    correct; paths this final restore could not write are kept in ``failed``
+    and never dropped silently: they ride a propagating exception as a note,
+    else go to stderr. It never suppresses an exception.
+    """
+
+    def __init__(self) -> None:
+        self._workspace: Any = None
+        self._originals: Mapping[str, bytes] | None = None
+        self.failed: list[str] = []
+
+    def arm(self, workspace: Any, originals: Mapping[str, bytes]) -> None:
+        self._workspace = workspace
+        self._originals = originals
+
+    def disarm(self) -> None:
+        self._originals = None
+
+    def __enter__(self) -> _CorrectionRestoreGuard:
+        return self
+
+    def __exit__(self, _exc_type: object, exc: object, _tb: object) -> None:
+        originals, self._originals = self._originals, None
+        if originals and self._workspace is not None:
+            self.failed = _restore_correction_originals(self._workspace, originals)
+            if self.failed:
+                note = "correction_restore_failed:" + ",".join(sorted(self.failed))[:200]
+                if isinstance(exc, BaseException):
+                    exc.add_note(note)
+                else:
+                    print(f"aiworkhub accept_review: {note}", file=sys.stderr)
+
+
+def sealed_correction_candidate(evidence: Mapping[str, Any]) -> list[str]:
+    """THE sealed candidate set a manager correction is decided against.
+
+    NF-2026-02543: the finalizer's sealed ``changed_paths`` together with the
+    keys of its ``changed_path_hashes`` -- never live ``enforce_scope`` output,
+    which a retained worktree left holding an amended path's bytes would widen.
+    ``accept_preview`` and ``accept_review`` both pass this, so the same patch
+    gets the same verdict on both surfaces. An absent or malformed field adds
+    nothing, so every path outside the set still needs an amendment or a create.
+    """
+    raw_paths = evidence.get("changed_paths")
+    paths = {
+        str(value)
+        for value in (raw_paths if isinstance(raw_paths, (list, tuple)) else ())
+    }
+    hashes = evidence.get("changed_path_hashes")
+    if isinstance(hashes, Mapping):
+        paths.update(str(key) for key in hashes)
+    return sorted(paths)
+
+
 # NF-2026-02026: how many bounded promotion-lock waits an accept makes once its
 # validation has finished. Each wait is one advisory-lock bound (20 s), so this
 # is about ten minutes: long enough to outlast a holder re-validating under the
@@ -3832,7 +3897,8 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             card=card,
             request_id=request_id,
             evidence=evidence,
-            changed=changed,
+            # NF-2026-02543: the one sealed set accept_review decides on too.
+            changed=sealed_correction_candidate(evidence),
             reviewers=preview_reviewers,
             reviewer_request_ids=overrides.get("reviewer_request_ids"),
             finding_dispositions=preview_dispositions,
@@ -4178,6 +4244,9 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_finalizer_validation_reuse",
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
     "_reply_with_correction_restored",
+    # NF-2026-02543: the one restore guard and the sealed correction set.
+    "_CorrectionRestoreGuard",
+    "sealed_correction_candidate",
     "_validation_neighbourhood_touched",
     "_accept_manager_identity",
     "_restore_correction_originals",
@@ -4440,11 +4509,14 @@ def accept_review(
     # NF-2026-01515: the writable path must also hold the per-request lock so
     # retention GC (_gc_finalized_workspace) cannot quarantine this workspace
     # mid-correction; the read-only path already holds that lock alone.
+    # NF-2026-02543: ``correction_restore`` is the innermost item, so its exit
+    # restores the retained worktree before either lock is released.
+    correction_restore = _CorrectionRestoreGuard()
     with held, (
         contextlib.nullcontext()
         if readonly_lock_path
         else self._request_lock(request_id)
-    ):
+    ), correction_restore:
         if reviewer_reports:
             return {
                 "ok": False,
@@ -5284,6 +5356,11 @@ def accept_review(
         from . import manager_card_amend
 
         correction_originals = manager_card_amend.CorrectionOriginals()
+        # NF-2026-02543: the ONE guarantee. The innermost item of the ``with``
+        # above restores these on every exit that does not reach the disarm
+        # after the accept landed, while both locks are still held; the per-exit
+        # calls below remain only to name ``correction_restore_failed``.
+        correction_restore.arm(workspace, correction_originals)
         try:
             changed = enforce_scope(
                 workspace,
@@ -5490,7 +5567,9 @@ def accept_review(
                         manager_correction,
                         card=card,
                         workspace=workspace,
-                        changed=changed,
+                        # NF-2026-02543: the SEALED set preview passes too; live
+                        # ``changed`` stays the promotion scope only.
+                        changed=sealed_correction_candidate(evidence),
                         reviewers=reviewers,
                         reviewer_request_ids=reviewer_request_ids,
                         finding_dispositions=sealed_finding_dispositions,
@@ -5649,15 +5728,25 @@ def accept_review(
                         self.repo,
                         seeded=correction_originals.created,
                     )
+                    # NF-2026-02543: a pre-existing outside path restores to
+                    # canonical, so no retry ever reads leftover corrected bytes.
+                    correction_originals.save_canonical_preimages(
+                        correction_record, workspace.path, self.repo
+                    )
                 except manager_card_amend.AmendedPathRefused as exc:
-                    # Nothing was seeded or corrected yet: refuse by name.
-                    return {
-                        "ok": False,
-                        "error": str(exc)[:500],
-                        "request_id": request_id,
-                        "task_id": task_id,
-                        "promoted_paths": [],
-                    }
+                    # Nothing was corrected yet: refuse by name, after removing
+                    # anything seeding created (NF-2026-02543).
+                    return _reply_with_correction_restored(
+                        workspace,
+                        correction_originals,
+                        {
+                            "ok": False,
+                            "error": str(exc)[:500],
+                            "request_id": request_id,
+                            "task_id": task_id,
+                            "promoted_paths": [],
+                        },
+                    )
                 # NF-2026-01104: created and deleted paths are written by
                 # ``write_corrected_candidate`` below; a modified path keeps
                 # this original overwrite loop.
@@ -5669,7 +5758,10 @@ def accept_review(
                     if relative in not_modified:
                         continue
                     target_path = workspace.path / relative
-                    correction_originals[relative] = target_path.read_bytes()
+                    # NF-2026-02543: an amended outside path already holds its
+                    # verified CANONICAL bytes here; never the worktree's copy.
+                    if relative not in correction_originals:
+                        correction_originals[relative] = target_path.read_bytes()
                     target_path.write_bytes(
                         corrected_texts[relative].encode("utf-8")
                     )
@@ -6836,6 +6928,9 @@ def accept_review(
                 _restore_correction_originals(workspace, correction_originals)
             raise
 
+        # NF-2026-02543: the accept landed, so the retained worktree keeps the
+        # promoted corrected bytes; every exit before this line restored them.
+        correction_restore.disarm()
         # NF-2026-02241: a correction's allowed_writes amendment lands on the
         # card only now, add-only, so a refused accept amends nothing.
         from . import manager_card_amend
