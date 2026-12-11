@@ -6741,7 +6741,22 @@ def _automatic_validation_replay(
             return report(
                 f"{validation_replay_policy.SKIP_REASON}:{category}", attempted=False
             )
-        return report(f"recovery_refused:{refused}")
+        refused_report = report(f"recovery_refused:{refused}")
+        if task_store.REPLAY_CANDIDATE_READ_FAILED_REFUSAL in refused:
+            # NF-2026-02515: the retained candidate could not be read (its OS
+            # error is named in ``reason``), so a validation-only replay cannot
+            # prove it; the manager's next step is a relaunch.
+            refused_report["next_action"] = "relaunch_required"
+            refused_report["advisory"] = {
+                "kind": "replay_candidate_read_failed",
+                "next_action": "relaunch_required",
+                "detail": (
+                    "The retained replay candidate could not be read; see the "
+                    "read_failed OS error in reason. Relaunch the task, or "
+                    "reject again once a transient sharing lock clears."
+                ),
+            }
+        return refused_report
 
     launch_request_id: str | None = None
     try:

@@ -2006,7 +2006,8 @@ def test_validation_replay_binds_exact_reviewer_transport_event(
             validation_only_replay=True,
         ) == (
             False,
-            "validation_only_replay_candidate_invalid:read_failed:src/result.py",
+            "validation_only_replay_candidate_invalid:read_failed:"
+            "OSError:errno=None:src/result.py",
         )
         blocked_card = _get_card(repo, task_id)
         assert blocked_card["status"] == "blocked"

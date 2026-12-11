@@ -144,9 +144,13 @@ def test_replay_candidate_hash_is_single_open_bounded_and_single_linked(tmp_path
         None,
         "bytes_invalid",
     )
-    assert task_store._replay_candidate_sha256(tmp_path / "missing.py") == (
-        None,
-        "read_failed",
+    # NF-2026-02515: the missing-file refusal names its OS error.
+    missing_digest, missing_reason = task_store._replay_candidate_sha256(
+        tmp_path / "missing.py"
+    )
+    assert missing_digest is None
+    assert missing_reason.startswith(
+        f"read_failed:FileNotFoundError:errno={errno.ENOENT}"
     )
 
     _hard_link_or_skip(candidate, tmp_path / "alias.py")

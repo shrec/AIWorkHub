@@ -7836,6 +7836,50 @@ def _replay_path_has_symlink_parent(
 # its read is bounded; anything larger is refused, never partially trusted.
 REPLAY_CANDIDATE_MAX_BYTES = 256 * 1024 * 1024
 _REPLAY_CANDIDATE_CHUNK_BYTES = 1024 * 1024
+# NF-2026-02515: a ``read_failed`` refusal names its OS error, and a Windows
+# sharing/lock violation (ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33:
+# an antivirus scanner, indexer or a still-open handle) is retried with a short
+# backoff before refusing.  The backoff sum stays far below one second because
+# the read runs under the DB writer lease.  Access denied is not transient and
+# is refused at once.
+REPLAY_CANDIDATE_READ_FAILED = "read_failed"
+REPLAY_CANDIDATE_READ_FAILED_REFUSAL = (
+    f"validation_only_replay_candidate_invalid:{REPLAY_CANDIDATE_READ_FAILED}"
+)
+_REPLAY_CANDIDATE_SHARING_WINERRORS = frozenset({32, 33})
+_REPLAY_CANDIDATE_ACCESS_DENIED_WINERROR = 5
+_REPLAY_CANDIDATE_RETRY_BACKOFF_SECONDS = (0.05, 0.1)
+
+
+def _replay_candidate_os_error_detail(exc: OSError) -> str:
+    """``<OSErrorClass>:errno=<n>[:winerror=<n>]`` for one candidate read error."""
+    detail = f"{type(exc).__name__}:errno={exc.errno}"
+    winerror = getattr(exc, "winerror", None)
+    if winerror is not None:
+        detail += f":winerror={winerror}"
+    return detail
+
+
+def _replay_candidate_sharing_violation(exc: OSError) -> bool:
+    """True for a transient Windows sharing/lock violation on the candidate."""
+    return getattr(exc, "winerror", None) in _REPLAY_CANDIDATE_SHARING_WINERRORS
+
+
+def _replay_candidate_read_refusal(exc: OSError) -> str:
+    """The typed ``read_failed`` refusal naming the OS error ``exc``.
+
+    A Windows sharing violation also carries errno EACCES, so it is never
+    classified as ``access_denied``; its ``winerror`` names it instead.
+    """
+    import errno as errno_module
+
+    detail = _replay_candidate_os_error_detail(exc)
+    if not _replay_candidate_sharing_violation(exc) and (
+        getattr(exc, "winerror", None) == _REPLAY_CANDIDATE_ACCESS_DENIED_WINERROR
+        or exc.errno == errno_module.EACCES
+    ):
+        return f"{REPLAY_CANDIDATE_READ_FAILED}:access_denied:{detail}"
+    return f"{REPLAY_CANDIDATE_READ_FAILED}:{detail}"
 
 
 def _replay_candidate_sha256(
@@ -7844,18 +7888,39 @@ def _replay_candidate_sha256(
     """Hash a retained replay candidate through ONE no-follow open.
 
     Returns ``(sha256_hex, "")`` or ``(None, reason)`` where ``reason`` is
-    ``read_failed``, ``not_regular_file`` (link, non-regular, multi-linked or
-    swapped between the lstat and the open) or ``bytes_invalid`` (larger than
-    ``max_bytes``).  The opened descriptor -- not the pathname -- is what gets
-    checked and streamed, so a swap after the check cannot redirect the read.
+    ``read_failed:[access_denied:]<OSErrorClass>:errno=<n>[:winerror=<n>]``,
+    ``not_regular_file`` (link, non-regular, multi-linked or swapped between
+    the lstat and the open) or ``bytes_invalid`` (larger than ``max_bytes``).
+    The opened descriptor -- not the pathname -- is what gets checked and
+    streamed, so a swap after the check cannot redirect the read.
+
+    NF-2026-02515: a Windows sharing/lock violation is retried a bounded
+    number of times; every attempt re-runs the lstat, the no-follow open and
+    the full descriptor identity checks.  Any other or persistent error
+    refuses.
     """
+
+    attempt = 0
+    while True:
+        try:
+            return _replay_candidate_sha256_once(candidate, max_bytes=max_bytes)
+        except OSError as exc:
+            if attempt >= len(
+                _REPLAY_CANDIDATE_RETRY_BACKOFF_SECONDS
+            ) or not _replay_candidate_sharing_violation(exc):
+                return None, _replay_candidate_read_refusal(exc)
+            time.sleep(_REPLAY_CANDIDATE_RETRY_BACKOFF_SECONDS[attempt])
+            attempt += 1
+
+
+def _replay_candidate_sha256_once(
+    candidate: Path, *, max_bytes: int
+) -> tuple[str | None, str]:
+    """One attempt of :func:`_replay_candidate_sha256`; OS errors propagate."""
 
     import stat as stat_module
 
-    try:
-        before = os.lstat(candidate)
-    except OSError:
-        return None, "read_failed"
+    before = os.lstat(candidate)
     if not stat_module.S_ISREG(before.st_mode):
         return None, "not_regular_file"
     flags = (
@@ -7864,10 +7929,7 @@ def _replay_candidate_sha256(
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    try:
-        fd = os.open(candidate, flags)
-    except OSError:
-        return None, "read_failed"
+    fd = os.open(candidate, flags)
     try:
         opened = os.fstat(fd)
         if (
@@ -7889,8 +7951,6 @@ def _replay_candidate_sha256(
                 return None, "bytes_invalid"
             digest.update(chunk)
         return digest.hexdigest(), ""
-    except OSError:
-        return None, "read_failed"
     finally:
         os.close(fd)
 
