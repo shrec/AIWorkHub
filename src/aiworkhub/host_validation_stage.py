@@ -1532,17 +1532,33 @@ def detect_generated(
     return generated
 
 
+SEALED_REWRITE_REFUSAL = "sealed_candidate_path_rewritten"
+SEALED_MUTATED_DETAIL = "sealed_candidate_mutated"
+
+
 def partition_generated(
-    generated: Mapping[str, str | None], allowed_writes: Iterable[str]
+    generated: Mapping[str, str | None],
+    allowed_writes: Iterable[str],
+    *,
+    sealed: Iterable[str] = (),
 ) -> tuple[dict[str, str], list[str], dict[str, str]]:
-    """``(joinable, outside_allowed_writes, refused)``; only regular in-scope files join."""
+    """``(joinable, outside_allowed_writes, refused)``; only regular in-scope files join.
+
+    NF-2026-02523: a path in ``sealed`` (a sealed candidate output) is never
+    joinable even inside ``allowed_writes``: its sealed bytes are what review
+    saw and what the evidence audit's required-output record pins, so a host
+    command rewriting it is refused as :data:`SEALED_REWRITE_REFUSAL`.
+    """
     allowed = set(allowed_writes)
+    sealed_set = set(sealed)
     joinable: dict[str, str] = {}
     outside: list[str] = []
     refused: dict[str, str] = {}
     for relative, digest in sorted(generated.items()):
         if relative not in allowed:
             outside.append(relative)
+        elif relative in sealed_set:
+            refused[relative] = SEALED_REWRITE_REFUSAL
         elif digest is None:
             refused[relative] = "deletion_not_joined"
         elif digest == "not_regular_file":
@@ -1550,6 +1566,21 @@ def partition_generated(
         else:
             joinable[relative] = digest
     return joinable, outside, refused
+
+
+def sealed_candidate_snapshot(candidate_root: Path, sealed: Iterable[str]) -> dict[str, str | None]:
+    """The sealed candidate's own bytes (sha256, ``None`` = absent) for each sealed path."""
+    return {relative: _hash_path(_contained(candidate_root, relative)) for relative in sorted(set(sealed))}
+
+
+def sealed_candidate_mutation(
+    candidate_root: Path, sealed_hashes: Mapping[str, str | None]
+) -> str | None:
+    """``sealed_candidate_mutated:<path>`` for the first sealed path whose bytes moved, else ``None``."""
+    for relative, digest in sorted(sealed_hashes.items()):
+        if _hash_path(_contained(candidate_root, relative)) != digest:
+            return f"{SEALED_MUTATED_DETAIL}:{relative}"[:200]
+    return None
 
 
 def _contained(root: Path, relative: str) -> Path:
@@ -2420,6 +2451,18 @@ def _run_host_stage_claimed(
                 _write_tree_state(directory, request_id, "running", tree)
                 result["tree"] = {"path": str(tree.path), "record": tree.record}
                 before = snapshot(tree.path, tree.changed())
+                # NF-2026-02523: the sealed candidate paths (the evidence's
+                # changed_path_hashes keys, the tree's own delta and any
+                # correction path) are never joined back, and their bytes in
+                # the sealed candidate_root must survive the stage unchanged.
+                sealed = (
+                    set(tree_ops.candidate_paths)
+                    | set(before)
+                    | set((result.get("manager_correction") or {}).get("paths") or ())
+                )
+                step = "sealed_snapshot"
+                sealed_hashes = sealed_candidate_snapshot(candidate_root, sealed)
+                step = "host_commands"
                 command_rows: list[Row] = []
                 for argv in spec.commands:
                     command_rows.append(tree_runner(host_command_argv(spec, argv), tree.path))
@@ -2431,9 +2474,14 @@ def _run_host_stage_claimed(
                 )
                 result["host_commands"] = [_row_summary(row) for row in command_rows]
                 generated = detect_generated(before, tree.path, tree.changed()) if spec.commands else {}
-                joinable, outside, refused = partition_generated(generated, allowed_writes)
+                joinable, outside, refused = partition_generated(
+                    generated, allowed_writes, sealed=sealed
+                )
+                # Fail closed BEFORE any reseal: a sealed path whose candidate
+                # bytes moved is never resealed over, and the stage never passes.
+                mutated = sealed_candidate_mutation(candidate_root, sealed_hashes)
                 joined: dict[str, str] = {}
-                if joinable and commands_ok:
+                if joinable and commands_ok and mutated is None:
                     joined, result["reseal"] = join_and_reseal(
                         candidate_root,
                         tree.path,
@@ -2447,10 +2495,10 @@ def _run_host_stage_claimed(
                     "outside_allowed_writes": outside[:MAX_REPORTED_PATHS],
                     "outside_count": len(outside),
                     "refused": refused,
-                    "not_joined": sorted(joinable) if joinable and not commands_ok else [],
+                    "not_joined": sorted(joinable) if joinable and not joined else [],
                 }
                 sweep = None
-                if spec.sweep_tests and commands_ok:
+                if spec.sweep_tests and commands_ok and mutated is None:
                     step = "sweep"
                     sweep = run_sweep(
                         tree.path,
@@ -2466,7 +2514,14 @@ def _run_host_stage_claimed(
                 result["sweep"] = sweep
                 if sweep is not None and sweep.get("detail"):
                     result["detail"] = sweep["detail"]
-                passed = commands_ok and (sweep is None or bool(sweep["passed"]))
+                step = "sealed_verify"
+                mutated = mutated or sealed_candidate_mutation(candidate_root, sealed_hashes)
+                if mutated is not None:
+                    result["detail"] = mutated
+                    result["sealed_candidate_mutated"] = mutated.split(":", 1)[1]
+                passed = (
+                    commands_ok and mutated is None and (sweep is None or bool(sweep["passed"]))
+                )
                 result["state"] = "passed" if passed else "failed"
             except BaseException:
                 _write_tree_state(directory, request_id, "failed", tree)
