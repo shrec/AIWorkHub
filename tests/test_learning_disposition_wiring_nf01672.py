@@ -583,6 +583,8 @@ def test_a_plain_reject_reply_is_exactly_what_it_was(decisions):
         "claim_epoch",
         "prior_episode",
         "predecessor_changed_paths_count",
+        "predecessor_workspace_reused",
+        "rework_delta_reuse_error",
         "residual_identities_count",
         "include_card",
     }

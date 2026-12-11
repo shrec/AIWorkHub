@@ -1917,6 +1917,15 @@ def _reject_review_receipt_fields(
             else event.get("prior_episode")
         ),
         "predecessor_changed_paths_count": len(feedback.get("predecessor_changed_paths") or []),
+        # NF-2026-02564: the predecessor-resolution outcome next to the count.
+        # Feedback written before the outcome was recorded (or by a retired
+        # card's reject) reports no reuse and no named error.
+        "predecessor_workspace_reused": feedback.get("predecessor_workspace_reused") is True,
+        "rework_delta_reuse_error": (
+            feedback.get("rework_delta_reuse_error")
+            if isinstance(feedback.get("rework_delta_reuse_error"), str)
+            else None
+        ),
         "residual_identities_count": len(feedback.get("residual_identities") or []),
     }
 

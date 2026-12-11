@@ -48,6 +48,7 @@ from . import dependency_autolaunch
 from . import learning_commit
 from . import terminal_failure_classification
 from . import tree_baseline_projection
+from .rework_retained_delta import rebuilt_retained_rework_delta as _rebuilt_retained_rework_delta
 from .manager_operator_recipes import OPERATOR_RECIPES_CONTRACT
 from .learning_commit import FailureCategory, classify_failure_category
 from .route_identity import MANAGER_PROVIDERS
@@ -7329,6 +7330,7 @@ def reject_review(
     # initial baseline.  Legacy/malformed review evidence is left unpinned so
     # old cards remain rejectable; a new launch then follows the historical
     # clean-HEAD behavior rather than trusting incomplete evidence.
+    predecessor_workspace_reused = False
     if disposition in ("pending", "blocked"):
         terminal_review = card.get("terminal_review")
         evidence = (
@@ -7380,8 +7382,31 @@ def reject_review(
                 and isinstance(terminal_review, dict)
                 and terminal_review.get("substatus") == "validation_failed"
             ):
-                pred_rework_delta = None
-                delta_error = "rework_delta_descriptor_missing"
+                # NF-2026-02564: a validation_failed candidate is sealed without a
+                # descriptor.  Its retained worktree, when every changed path still
+                # hashes to the sealed map, rebuilds the delta through the same
+                # builder and validator a review_ready candidate uses; otherwise
+                # the reset to HEAD below names this code instead of being silent.
+                rebuilt_delta = _rebuilt_retained_rework_delta(
+                    card,
+                    task_id=task_id,
+                    request_id=pred_request_id,
+                    claim_epoch=terminal_epoch,
+                    identity=identity,
+                    workspace=pred_workspace,
+                    changed_hashes=pred_changed_hashes,
+                )
+                if rebuilt_delta is None:
+                    pred_rework_delta = None
+                    delta_error = "rework_delta_descriptor_missing"
+                else:
+                    pred_rework_delta, delta_error = _validated_rework_delta(
+                        rebuilt_delta,
+                        expected_request_id=pred_request_id,
+                        expected_claim_epoch=(
+                            terminal_epoch if type(terminal_epoch) is int else None
+                        ),
+                    )
             else:
                 pred_rework_delta, delta_error = _validated_rework_delta(
                     raw_delta,
@@ -7413,6 +7438,7 @@ def reject_review(
                 and str(identity.get("request_id") or "").strip() == pred_request_id
                 else (resolved_predecessor or {}).get("claim_epoch")
             )
+            predecessor_workspace_reused = True
             card["rework_predecessor"] = {
                 "schema_id": "aiworkhub.rework_predecessor.v1",
                 "request_id": pred_request_id,
@@ -7473,6 +7499,10 @@ def reject_review(
                 str(path) for path in (pred_changed_hashes or {})
             )[:256],
             "residual_identities": normalized_residuals,
+            # NF-2026-02564: the predecessor-resolution outcome travels with the
+            # count, so a reset to HEAD is never reported as an empty diff.
+            "predecessor_workspace_reused": predecessor_workspace_reused,
+            "rework_delta_reuse_error": rework_delta_reuse_error,
         }
         # The review feedback is now the latest instruction.
         card.pop("recovery_feedback", None)

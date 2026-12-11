@@ -248,6 +248,8 @@ def test_reject_to_pending_pins_exact_review_workspace(coord):
         "residual_identities": [
             {"path": "out/result.txt", "pointer": "/rows/3"}
         ],
+        "predecessor_workspace_reused": True,
+        "rework_delta_reuse_error": None,
     }
     assert "terminal_review" not in card
 
