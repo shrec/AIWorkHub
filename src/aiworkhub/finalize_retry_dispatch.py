@@ -197,7 +197,12 @@ def receipt(request_id: str, task_id: str, *, admitted: bool, already_in_flight:
 def _run_detached(retry: _Retry, run: Callable[[], dict[str, Any]]) -> None:
     _CURRENT.retry = retry
     try:
-        result = run()
+        from . import host_heavy_slots
+
+        # NF-2026-02567: set once at entry, so every slotted stage of this retry
+        # queues for a host slot with its start time, not each stage's arrival.
+        with host_heavy_slots.priority(time.time()):
+            result = run()
     except Exception as exc:  # noqa: BLE001 -- the owned thread must always settle
         _LOG.exception("finalization retry crashed request_id=%s", retry.request_id)
         result = {
@@ -371,11 +376,28 @@ def _active_heartbeat() -> Any:
 
 
 def note_materializing(total: int) -> None:
-    """Enter the materializing phase on this thread's finalizer (no-op without one)."""
+    """Enter the materializing phase on this thread's finalizer (no-op without one).
+
+    NF-2026-02567: the first call also fixes the finalization's host-slot priority
+    epoch (:func:`finalization_slot_epoch`), so every slotted stage after it --
+    declared rows, the neighbour hold, the host stage -- queues with one epoch.
+    """
     heartbeat = _active_heartbeat()
     if heartbeat is not None:
         heartbeat.materialize_progress_at = time.time()
+        if getattr(heartbeat, "slot_epoch", None) is None:
+            heartbeat.slot_epoch = heartbeat.materialize_progress_at
         heartbeat.note(FINALIZER_MATERIALIZING_PHASE, total)
+
+
+def finalization_slot_epoch() -> float | None:
+    """This thread's finalization start as a host-slot priority epoch, else ``None``.
+
+    Read by ``host_heavy_slots.current_epoch`` when no explicit ``priority`` block
+    is open; it lives exactly as long as the finalizer heartbeat.
+    """
+    epoch = getattr(_active_heartbeat(), "slot_epoch", None)
+    return epoch if type(epoch) is float else None
 
 
 def note_validating(total: int) -> None:

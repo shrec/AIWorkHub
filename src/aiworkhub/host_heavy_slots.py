@@ -11,9 +11,11 @@ from __future__ import annotations
 import contextvars
 import functools
 import itertools
+import math
 import ntpath
 import os
 import secrets
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -111,20 +113,79 @@ def slot_priority(priority_class: str) -> Iterator[str]:
 
 
 def bind_priority(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """Return ``fn`` bound to the caller's current class.
+    """Return ``fn`` bound to the caller's current class and priority epoch.
 
     A thread-pool worker starts from its own context, so a submitted call would
-    otherwise wait at ``finalization``; submit ``bind_priority(fn)`` instead.
+    otherwise wait at ``finalization`` and at its own arrival time; submit
+    ``bind_priority(fn)`` instead.
     """
 
-    priority = _PRIORITY.get()
+    priority_class = _PRIORITY.get()
+    epoch = current_epoch()
 
     @functools.wraps(fn)
     def bound(*args: Any, **kwargs: Any) -> Any:
-        with slot_priority(priority):
-            return fn(*args, **kwargs)
+        with slot_priority(priority_class):
+            if epoch is None:
+                return fn(*args, **kwargs)
+            with priority(epoch):
+                return fn(*args, **kwargs)
 
     return bound
+
+
+# NF-2026-02567: within a class, waiters are served oldest priority epoch first.
+# Polling first-come let later finalizations overtake cards that had waited hours
+# (one 412 s run waited 5804 s), because every slotted stage of a finalization
+# re-entered the queue at the back. A finalization sets its start time once
+# (``priority``) so all its stages queue with that one epoch; outside one, the
+# epoch is the wait's own start, i.e. first-come by arrival.
+_EPOCH = threading.local()
+
+
+def _valid_epoch(epoch: object) -> float | None:
+    # sdlc_phase_timeline owns "finite, non-negative seconds"; imported per call (NF-00841).
+    from .sdlc_phase_timeline import _seconds
+
+    return _seconds(epoch)
+
+
+@contextmanager
+def priority(epoch: float) -> Iterator[float]:
+    """Queue every :func:`wait_acquire` on this thread at priority ``epoch`` (Unix seconds).
+
+    Nested blocks keep the older epoch, as :func:`slot_priority` keeps the higher
+    class, so an inner entry never pushes an outer finalization back. Yields the
+    effective epoch; a non-numeric, non-finite or negative ``epoch`` raises
+    ``ValueError("host_slot_priority_epoch_invalid:...")``.
+    """
+
+    value = _valid_epoch(epoch)
+    if value is None:
+        raise ValueError(f"host_slot_priority_epoch_invalid:{str(epoch)[:64]}")
+    outer = getattr(_EPOCH, "value", None)
+    effective = value if outer is None else min(outer, value)
+    _EPOCH.value = effective
+    try:
+        yield effective
+    finally:
+        _EPOCH.value = outer
+
+
+def current_epoch() -> float | None:
+    """This thread's priority epoch: :func:`priority`'s, else its finalization's start.
+
+    The finalization fallback is ``finalize_retry_dispatch.finalization_slot_epoch``,
+    read from ``sys.modules`` and never imported here, so a sparse validation
+    worktree does not pull in the launcher. ``None`` means the wait's own start.
+    """
+
+    epoch = getattr(_EPOCH, "value", None)
+    if epoch is not None:
+        return float(epoch)
+    dispatch = sys.modules.get(f"{__package__}.finalize_retry_dispatch") if __package__ else None
+    resolve = getattr(dispatch, "finalization_slot_epoch", None)
+    return _valid_epoch(resolve()) if callable(resolve) else None
 
 
 class HostSlot:
@@ -376,9 +437,13 @@ def _try_elastic(slots_dir: Path | None, busy: float | None) -> HostSlot | None:
 
 
 class TicketInfo(NamedTuple):
-    """One ticket file's parsed name: ``{kind}-{priority}-{number}-{ns}-{pid}-{token}``.
+    """One ticket file's parsed name.
 
-    ``number`` is a waiter's eligible slot count, or a holder's slot index.
+    ``{kind}-{priority}-{number}-{ns}-{pid}-{token}-{epoch_ns}-{thread}``; the
+    6-field NF-2026-02541 form (no epoch, no thread) still parses, its epoch being
+    its stamp. ``number`` is a waiter's eligible slot count, or a holder's slot
+    index; ``started_ns`` is when the ticket was made, ``epoch_ns`` its priority
+    epoch (NF-2026-02567).
     """
 
     kind: str
@@ -388,12 +453,14 @@ class TicketInfo(NamedTuple):
     pid: int
     token: str
     name: str
+    epoch_ns: int = 0
+    thread: int = 0
 
     @property
-    def key(self) -> tuple[int, int, int, str]:
-        """Service order: class first, then first-come (wall-clock stamp)."""
+    def key(self) -> tuple[int, int, str]:
+        """Service order: class first, then oldest priority epoch; ties by name order."""
 
-        return (_RANK[self.priority], self.started_ns, self.pid, self.token)
+        return (_RANK[self.priority], self.epoch_ns, self.name)
 
 
 class _Ticket:
@@ -421,17 +488,34 @@ def _parse_ticket(name: str) -> TicketInfo | None:
     if not name.endswith(TICKET_SUFFIX):
         return None
     parts = name[: -len(TICKET_SUFFIX)].split("-")
-    if len(parts) != 6:
+    if len(parts) == 6:  # NF-2026-02541 form: its stamp is its epoch
+        parts += [parts[3], "0"]
+    if len(parts) != 8:
         return None
-    kind, priority, number, started, pid, token = parts
+    kind, priority, number, started, pid, token, epoch, thread = parts
     if kind not in _TICKET_KINDS or priority not in _RANK or not token.isalnum():
         return None
-    if not (number.isdigit() and started.isdigit() and pid.isdigit()):
+    if not all(field.isdigit() for field in (number, started, pid, epoch, thread)):
         return None
     try:
-        return TicketInfo(kind, priority, int(number), int(started), int(pid), token, name)
+        return TicketInfo(
+            kind, priority, int(number), int(started), int(pid), token, name,
+            int(epoch), int(thread),
+        )
     except ValueError:
         return None
+
+
+def _ticket_name(
+    kind: str, priority: str, number: int, started_ns: int, pid: int, token: str,
+    epoch_ns: int, thread: int,
+) -> str:
+    """The one ticket name format: priority epoch, pid, thread id and nonce (NF-2026-02567)."""
+
+    return (
+        f"{kind}-{priority}-{int(number)}-{int(started_ns)}-{int(pid)}-{token}"
+        f"-{int(epoch_ns)}-{int(thread)}{TICKET_SUFFIX}"
+    )
 
 
 def _open_ticket(
@@ -442,8 +526,12 @@ def _open_ticket(
     *,
     started_ns: int | None = None,
     token: str | None = None,
+    epoch_ns: int | None = None,
 ) -> _Ticket | None:
-    """Create and lock one ticket; ``None`` when the ticket dir is unusable (first-come)."""
+    """Create and lock one ticket; ``None`` when the ticket dir is unusable (first-come).
+
+    ``epoch_ns`` defaults to the stamp ``started_ns``, i.e. first-come.
+    """
 
     from . import platform_io
 
@@ -451,7 +539,10 @@ def _open_ticket(
         raise ValueError(f"host_slot_ticket_invalid:{kind[:16]}:{priority[:32]}")
     stamp = time.time_ns() if started_ns is None else started_ns
     tag = secrets.token_hex(4) if token is None else token
-    name = f"{kind}-{priority}-{int(number)}-{stamp}-{os.getpid()}-{tag}{TICKET_SUFFIX}"
+    epoch = stamp if epoch_ns is None else epoch_ns
+    name = _ticket_name(
+        kind, priority, number, stamp, os.getpid(), tag, epoch, threading.get_ident()
+    )
     info = _parse_ticket(name)
     if info is None:
         return None
@@ -473,11 +564,25 @@ def _open_ticket(
     return _Ticket(path, fd, info)
 
 
+def _owner_gone(pid: int) -> bool:
+    """True only when ``pid`` is proven dead; this process and any doubt read as alive."""
+
+    from . import platform_io
+
+    if pid == os.getpid():
+        return False
+    try:
+        return not platform_io.process_is_alive(pid)
+    except (OSError, ValueError):
+        return False
+
+
 def _ticket_alive(path: Path, info: TicketInfo, now_ns: int) -> bool:
     """True while the ticket's owner holds its lock; a dead owner's ticket is removed.
 
     An unlocked ticket within TICKET_GRACE_SECONDS of its stamp may be a live
-    waiter between creating and locking it, so it is not probed.
+    waiter between creating and locking it, so it is not probed -- unless its
+    pid is proven dead (NF-2026-02567), which no live waiter's is.
     """
 
     from . import platform_io
@@ -485,7 +590,11 @@ def _ticket_alive(path: Path, info: TicketInfo, now_ns: int) -> bool:
     # abs(): a ticket stamped in the future (a backward clock step, a stray name)
     # must not keep the grace window forever and pin a phantom waiter ahead.
     if abs(now_ns - info.started_ns) < TICKET_GRACE_SECONDS * 1_000_000_000:
-        return True
+        if not _owner_gone(info.pid):
+            return True
+        with suppress(OSError):
+            path.unlink()
+        return False
     try:
         fd = platform_io.open_lock_file(path)
     except OSError:
@@ -537,19 +646,57 @@ def live_tickets(
     return live
 
 
-def _reserved_width(directory: Path, key: tuple[int, int, int, str], own: str) -> int | None:
-    """Widest eligible range of the live waiters ahead of ``key``; ``None`` when none.
+def _waiters_ahead(directory: Path, key: tuple[int, int, str], own: str) -> list[int] | None:
+    """Eligible widths of the live waiters served before ``key``, in service order.
 
-    Slots below it are theirs to take first. A ticket-dir error reports none, so
-    the waiter degrades to first-come instead of stalling.
+    ``None`` on a ticket-dir error, so the waiter degrades to first-come instead
+    of stalling.
     """
 
     try:
-        ahead = [info.number for info in live_tickets(directory, kinds=("wait",), exclude=own)
-                 if info.key < key]
+        return [info.number for info in live_tickets(directory, kinds=("wait",), exclude=own)
+                if info.key < key]
     except OSError:
         return None
-    return max(ahead) if ahead else None
+
+
+def _take_in_turn(slots_dir: Path | None, count: int, ahead: Sequence[int]) -> HostSlot | None:
+    """Take a free fixed slot only while this waiter is among the k oldest (NF-2026-02567).
+
+    ``k`` is the number of free fixed slots this waiter can see. Each waiter ahead
+    is fitted, narrowest range first, to the lowest free slot its eligible range
+    reaches, so a narrower waiter never blocks a slot above its range. Free slots are found
+    by taking them (at most ``count``); every one not kept is released at once.
+    A waiter that could not be among the k oldest however many slots were free
+    touches no slot lock, so deep in the queue it never delays the head's poll.
+    """
+
+    if ahead and all(
+        count - low <= sum(1 for width in ahead if width > low) for low in range(count)
+    ):
+        return None
+    taken: list[HostSlot] = []
+    try:
+        while True:
+            start = taken[-1].index + 1 if taken else 0
+            slot = try_acquire(slots_dir, count, start=start)
+            if slot is None:
+                return None
+            taken.append(slot)
+            # Each rival takes the lowest free slot its range reaches, narrowest
+            # first; a slot none of them can use is this waiter's.
+            fitted = 0
+            for width in sorted(ahead):
+                if fitted < len(taken) and taken[fitted].index < width:
+                    fitted += 1
+            if len(taken) > fitted:
+                return taken.pop()  # the highest: the lower ones fit the rivals
+    finally:
+        for slot in taken:
+            slot.release()
+
+
+_QUEUE = threading.local()  # the last wait's queue fields, read by hold/slotted
 
 
 def wait_acquire(
@@ -570,9 +717,14 @@ def wait_acquire(
     (NF-2026-02613, ``slot.kind == "elastic"``).
 
     NF-2026-02541: the waiter runs at :func:`current_priority` and, once its first
-    try fails, holds a ``wait`` ticket until it returns. It takes no slot below
-    the eligible range of a live waiter ahead of it (a strictly higher class, or
-    its own class queued earlier) and no elastic slot while one exists.
+    try fails, holds a ``wait`` ticket until it returns (``finally``: no timeout
+    or exception leaves one behind).
+
+    NF-2026-02567: within a class, waiters are ordered by :func:`current_epoch`
+    (else this wait's start). Polling stays at ``poll_seconds``, but a free fixed
+    slot goes only to a waiter among the k oldest live waiters, k being the free
+    slots it can see, and an elastic slot only to the oldest. The queue position
+    at the first try and the epoch are left for :func:`hold`/:func:`slotted`.
     """
 
     started = clock()
@@ -580,23 +732,31 @@ def wait_acquire(
     window: list[float] | None = None
     directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
     total = slot_count() if count is None else count
-    priority = current_priority()
+    priority_class = current_priority()
     started_ns, token = time.time_ns(), secrets.token_hex(4)
-    key = (_RANK[priority], started_ns, os.getpid(), token)
+    epoch = current_epoch()
+    epoch_ns = started_ns if epoch is None else int(epoch * 1_000_000_000)
+    own = _ticket_name(
+        "wait", priority_class, total, started_ns, os.getpid(), token, epoch_ns,
+        threading.get_ident(),
+    )
+    key = (_RANK[priority_class], epoch_ns, own)
     ticket: _Ticket | None = None
     try:
         while True:
-            reserved = _reserved_width(directory, key, "" if ticket is None else ticket.info.name)
+            ahead = _waiters_ahead(directory, key, own)
+            if first_try:
+                _QUEUE.fields = {
+                    "queue_position_at_start": None if ahead is None else len(ahead),
+                    "priority_epoch": round(epoch_ns / 1e9, 3),
+                }
             try:
-                if reserved is None:
-                    slot = try_acquire(slots_dir, count)
-                else:
-                    slot = try_acquire(slots_dir, count, start=reserved)
+                slot = _take_in_turn(slots_dir, total, ahead or ())
             except OSError:
                 return None, max(0.0, clock() - started), "slots_dir_unusable"
             if slot is None:
                 busy, window = _cpu_busy(window)
-                if reserved is None:
+                if not ahead:  # the queue head (or first-come on a ticket-dir error)
                     try:
                         slot = _try_elastic(slots_dir, busy)
                     except OSError:
@@ -610,7 +770,8 @@ def wait_acquire(
             if ticket is None:
                 try:
                     ticket = _open_ticket(
-                        directory, "wait", priority, total, started_ns=started_ns, token=token
+                        directory, "wait", priority_class, total,
+                        started_ns=started_ns, token=token, epoch_ns=epoch_ns,
                     )
                 except OSError:
                     ticket = None
@@ -634,6 +795,24 @@ def _wait_note(total: int, waited: float, slot: HostSlot | None, reason: str) ->
     return note
 
 
+def _queued_wait(
+    max_wait_seconds: float, total: int
+) -> tuple[HostSlot | None, float, dict[str, Any] | None]:
+    """One ``wait_acquire`` for :func:`hold`/:func:`slotted`: ``(slot, waited, note)``.
+
+    The note is ``None`` for an immediate acquire; otherwise it also carries
+    ``queue_position_at_start`` and ``priority_epoch`` (NF-2026-02567) when the
+    wait measured them.
+    """
+
+    _QUEUE.fields = None
+    slot, waited, reason = wait_acquire(max(0, max_wait_seconds), count=total)
+    if reason == "acquired":
+        return slot, waited, None
+    queue = getattr(_QUEUE, "fields", None)
+    return slot, waited, {**_wait_note(total, waited, slot, reason), **(queue or {})}
+
+
 _THREAD = threading.local()
 
 
@@ -653,8 +832,7 @@ def hold(max_wait_seconds: float) -> Iterator[dict[str, Any] | None]:
         yield None
         return
     total = slot_count()
-    slot, waited, reason = wait_acquire(max(0, max_wait_seconds), count=total)
-    note = None if reason == "acquired" else _wait_note(total, waited, slot, reason)
+    slot, _waited, note = _queued_wait(max_wait_seconds, total)
     _THREAD.held, _THREAD.note = True, note
     try:
         yield note
@@ -822,8 +1000,7 @@ def slotted(
                 total = slot_count() + SHORT_BATCH_EXTRA_SLOTS
                 limit = kwargs.get("timeout_seconds")
                 limit = max_wait_seconds if limit is None else limit
-                slot, waited, reason = wait_acquire(max(0, limit), count=total)
-                note = None if reason == "acquired" else _wait_note(total, waited, slot, reason)
+                slot, waited, note = _queued_wait(limit, total)
             # An immediate acquire leaves the rows byte-identical (no wait to report).
             seconds = None if note is None else round(waited, 3)
             try:
