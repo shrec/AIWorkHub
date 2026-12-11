@@ -8033,7 +8033,8 @@ def resolve_worker_validation_argv(
         workspace, tokens
     )
     if _is_pytest_validation_command(tokens):
-        tokens = _normalize_pytest_validation_argv(tokens)
+        xdist_row = (workspace.path, cd_relative, _WORKER_PYTEST_ADDOPTS)  # NF-2026-02466
+        tokens = _normalize_pytest_validation_argv(tokens, *xdist_row)
     if _is_python_validation_command(tokens):
         components = _candidate_pythonpath_components(workspace, components)
     # NF-2026-02554: this process has no canonical-root env binding and runs
@@ -8110,6 +8111,7 @@ CANONICAL_MYPY_ENV = "AIWORKHUB_CANONICAL_MYPY"
 # ``task_fsm.evidence_verdict`` consumes only those machine-produced records
 # -- never free-text worker output.
 _WORKER_PYTEST_ADDOPTS = "-p no:cacheprovider --tb=short"
+_RUN_VALIDATIONS_PYTEST_ADDOPTS = "-p no:cacheprovider -rs"  # run_validations' (see its use)
 
 
 def _sandbox_visible_repo_path(
@@ -11898,7 +11900,7 @@ def _is_python_validation_command(argv: list[str]) -> bool:
     return bool(argv) and ntpath.basename(argv[0]).startswith("python")
 
 
-def _normalize_pytest_validation_argv(argv: list[str]) -> list[str]:
+def _normalize_pytest_validation_argv(argv: list[str], *row: Any) -> list[str]:
     """Make the console-script spelling independent of the sanitized PATH.
 
     The validation sandbox intentionally excludes the user's ``~/.local/bin``.
@@ -11912,7 +11914,7 @@ def _normalize_pytest_validation_argv(argv: list[str]) -> list[str]:
     from . import validation_runner
     if argv and ntpath.basename(argv[0]) == "pytest":
         argv = [sys.executable, "-m", "pytest", *argv[1:]]
-    return validation_runner.cap_pytest_xdist_argv(list(argv))  # NF-2026-02369 -n cap
+    return validation_runner.cap_pytest_xdist_row_argv(list(argv), *row)  # NF-2026-02369/02466
 
 
 def _is_candidate_pytest_wrapper_command(argv: list[str]) -> bool:
@@ -13201,8 +13203,9 @@ def run_validations(
                 # byte-equivalent to before.
                 pytest_root = resolve_trusted_pytest_runtime_root()
                 effective_components = (str(pytest_root),) + pythonpath_components
+                xdist_row = (workspace.path, cd_relative, _RUN_VALIDATIONS_PYTEST_ADDOPTS)
                 tokens = runtime_temp.pytest_basetemp_argv(  # NF-2026-02004: short basetemp
-                    _normalize_pytest_validation_argv(tokens),
+                    _normalize_pytest_validation_argv(tokens, *xdist_row),
                     scratch_dir if selected_backend == WINDOWS_APPCONTAINER_BACKEND else None,
                 )
             if _is_python_validation_command(tokens):
@@ -13373,10 +13376,8 @@ def run_validations(
             if candidate_authority["digest"]:
                 env[PYTHON_CANDIDATE_AUTHORITY_ENV] = candidate_authority["digest"]
             if _is_pytest_validation_command(tokens):
-                # Read-only workspaces: pytest's cache provider would write
-                # ``.pytest_cache`` (false validation_failed); disable only it.
-                # NF-2026-02307: ``-rs`` (pytest only) feeds the skip audit.
-                env["PYTEST_ADDOPTS"] = "-p no:cacheprovider -rs"
+                # No ``.pytest_cache`` (read-only workspaces); ``-rs``: NF-2026-02307.
+                env["PYTEST_ADDOPTS"] = _RUN_VALIDATIONS_PYTEST_ADDOPTS
             env_override_evidence: dict[str, Any] | None = None
             if effective_components:
                 resolved_pythonpath = resolve_validation_pythonpath(

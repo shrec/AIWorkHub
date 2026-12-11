@@ -1187,20 +1187,38 @@ def bounded_xdist_workers(requested: int | None = None) -> int:
     return bound
 
 
-def _capped_xdist_value(value: str) -> str | None:
-    """Replacement text for one ``-n`` value, or ``None`` to keep it as-is."""
+def _xdist_count(text: str) -> int | None:
+    """Bounded worker count one ``-n`` value runs today; ``0`` disables, ``None`` is malformed."""
 
-    text = value.strip()
     if text.lower() in _XDIST_AUTO_VALUES:
-        return str(bounded_xdist_workers())
+        return bounded_xdist_workers()
     try:
         requested = int(text)
     except ValueError:
         return None  # pytest-xdist itself rejects a malformed count
     if requested <= 0:
-        return None  # ``-n 0`` disables distribution: leave byte-identical
-    capped = bounded_xdist_workers(requested)
-    return None if capped == requested else str(capped)
+        return 0
+    return bounded_xdist_workers(requested)
+
+
+def _file_capped_count(count: int, file_cap: int) -> int:
+    """NF-2026-02466: ``min(count, file_cap)`` workers; one file runs ``-n 0``."""
+
+    return 0 if file_cap == 1 else min(count, file_cap)
+
+
+def _capped_xdist_value(value: str, file_cap: int | None = None) -> str | None:
+    """Replacement text for one ``-n`` value, or ``None`` to keep it as-is."""
+
+    text = value.strip()
+    count = _xdist_count(text)
+    if not count:
+        return None  # malformed, or ``-n 0`` disables distribution: byte-identical
+    if file_cap is not None:
+        count = _file_capped_count(count, file_cap)
+    if text.lower() not in _XDIST_AUTO_VALUES and count == int(text):
+        return None
+    return str(count)
 
 
 XDIST_AUTO_NUM_WORKERS_ENV = "PYTEST_XDIST_AUTO_NUM_WORKERS"
@@ -1223,16 +1241,230 @@ def xdist_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     return {XDIST_AUTO_NUM_WORKERS_ENV: str(bounded_xdist_workers())}
 
 
-def _cap_attached_xdist(head: str, raw: str) -> str | None:
+def _cap_attached_xdist(head: str, raw: str, file_cap: int | None = None) -> str | None:
     """Capped ``head + value`` for an attached ``-n`` value, else ``None``."""
 
     if raw.startswith("="):
         head, raw = head + "=", raw[1:]
-    replacement = _capped_xdist_value(raw)
+    replacement = _capped_xdist_value(raw, file_cap)
     return None if replacement is None else head + replacement
 
 
-def cap_pytest_xdist_argv(argv: list[str]) -> list[str]:
+# ---- NF-2026-02466: cap xdist at the explicit test-file count under loadfile --
+# Under ``--dist loadfile`` a worker beyond the number of test files never
+# receives work, so a row naming F files gets ``min(bound, F)`` workers and one
+# file runs ``-n 0``. Every input this cannot model is unknown, and unknown keeps
+# today's argv byte-for-byte.
+# Options whose presence makes the effective config or targets unmodelled.
+_XDIST_FILE_CAP_UNKNOWN_OPTIONS = frozenset(
+    {
+        "--pyargs", "-c", "--config-file", "--inifile", "--rootdir",
+        "-o", "--override-ini", "--tx", "-d",
+    }
+)
+# pytest's rootdir config candidates per directory, in its lookup order. The
+# ``.toml`` pair is pytest 9's native format, which is not modelled (unknown).
+_PYTEST_CONFIG_FILE_NAMES = (
+    "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini",
+    "pyproject.toml", "tox.ini", "setup.cfg",
+)
+_PYTEST_INI_SECTIONS = {
+    "pytest.ini": "pytest", ".pytest.ini": "pytest",
+    "tox.ini": "pytest", "setup.cfg": "tool:pytest",
+}
+# A config file larger than this is not read; the row is unknown instead.
+PYTEST_CONFIG_MAX_BYTES = 1 << 20
+_GLOB_CHARS = frozenset("*?[")
+
+
+def _explicit_test_files(args: list[str]) -> frozenset[str] | None:
+    """Deduplicated ``path.py`` targets, or ``None`` when any target is not one."""
+
+    files: set[str] = set()
+    for kind, token, _value in _iter_pytest_args(args):
+        if kind != "positional":
+            continue
+        path = token.split("::", 1)[0].replace("\\", "/")
+        if not path.endswith(".py") or _GLOB_CHARS & set(path):
+            return None
+        files.add(PurePosixPath(path).as_posix())
+    return frozenset(files) or None
+
+
+def _addopts_tokens(value: object) -> list[str] | None:
+    """``addopts`` as argv tokens (string or list form), ``None`` when unreadable."""
+
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            return shlex.split(value)
+        except ValueError:
+            return None
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
+def _parse_pytest_config(name: str, text: str) -> tuple[bool, list[str] | None]:
+    """``(selected, addopts)`` for one config candidate; addopts ``None`` = unknown."""
+
+    if name.endswith(".toml"):
+        if name != "pyproject.toml":
+            return True, None
+        try:
+            import tomllib
+
+            data = tomllib.loads(text)
+        except (ImportError, ValueError):
+            return True, None
+        tool = data.get("tool")
+        table = tool.get("pytest") if isinstance(tool, dict) else None
+        if table is None:
+            return False, []
+        ini = table.get("ini_options") if isinstance(table, dict) else None
+        if not isinstance(ini, dict) or set(table) != {"ini_options"}:
+            return True, None
+        return True, _addopts_tokens(ini.get("addopts"))
+    import configparser
+
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return True, None
+    section = _PYTEST_INI_SECTIONS[name]
+    if not parser.has_section(section):
+        return name == "pytest.ini", []  # only pytest.ini is selected without a section
+    return True, _addopts_tokens(parser.get(section, "addopts", fallback=None))
+
+
+def pytest_config_addopts(
+    cwd: str | os.PathLike[str], files: Iterable[str], root: str | os.PathLike[str] | None = None
+) -> list[str] | None:
+    """The rootdir config ``addopts`` pytest would read for ``files`` run in ``cwd``.
+
+    Walks up from the targets' common ancestor (pytest's own start point) to
+    ``root`` inclusive, else to the filesystem root. ``[]`` when no config
+    exists and no ``root`` bounds the walk; ``None`` (unknown) for an unreadable,
+    oversized or unparseable config, an unmodelled format, a target outside
+    ``root``, or no config found beneath ``root``.
+    """
+
+    base = os.path.abspath(os.fspath(cwd))
+    try:
+        ancestor = os.path.commonpath(
+            [os.path.dirname(os.path.normpath(os.path.join(base, f))) for f in files]
+        )
+        stop = None if root is None else os.path.normcase(os.path.abspath(os.fspath(root)))
+        if stop is not None and os.path.commonpath([os.path.normcase(ancestor), stop]) != stop:
+            return None
+    except ValueError:
+        return None
+    directory = Path(ancestor)
+    for _ in range(len(directory.parts) + 1):
+        for name in _PYTEST_CONFIG_FILE_NAMES:
+            candidate = directory / name
+            try:
+                if not candidate.is_file():
+                    continue
+                if candidate.stat().st_size > PYTEST_CONFIG_MAX_BYTES:
+                    return None
+                text = candidate.read_bytes().decode("utf-8")
+            except (OSError, UnicodeDecodeError):
+                return None
+            selected, addopts = _parse_pytest_config(name, text)
+            if selected:
+                return addopts
+        if stop is not None and os.path.normcase(str(directory)) == stop:
+            return None
+        if directory.parent == directory:
+            break
+        directory = directory.parent
+    return None if stop is not None else []
+
+
+def _xdist_layer_settings(
+    tokens: list[str], *, targets_allowed: bool
+) -> tuple[str | None, str | None] | None:
+    """Last ``(-n value, --dist value)`` one layer sets, or ``None`` when unmodelled."""
+
+    numprocesses: str | None = None
+    dist: str | None = None
+    for kind, name, value in _iter_pytest_args(tokens):
+        if kind != "option":
+            if not targets_allowed:
+                return None  # an addopts positional adds a target
+            continue
+        if name in _XDIST_FILE_CAP_UNKNOWN_OPTIONS:
+            return None
+        if name == "-p" and (value or "").strip() == "no:xdist":
+            return None
+        bundle = _XDIST_BUNDLED_SHORT.fullmatch(name) if value is None else None
+        if name == _PYTEST_XDIST_SHORT or name in _PYTEST_XDIST_LONG or bundle is not None:
+            raw = bundle.group(1) if bundle is not None else value
+            if not raw:
+                return None
+            numprocesses = raw[1:] if raw.startswith("=") else raw
+        elif name == "--dist":
+            if value is None:
+                return None
+            dist = value.strip()
+        elif value is None and not name.startswith("--") and "d" in name[1:]:
+            return None  # bundled ``-d`` (``--dist=load``)
+    return numprocesses, dist
+
+
+def _xdist_file_cap_plan(
+    args: list[str],
+    *,
+    cwd: str | os.PathLike[str] | None,
+    root: str | os.PathLike[str] | None,
+    env: Mapping[str, str] | None,
+) -> tuple[int, str | None] | None:
+    """``(file_count, inherited -n value)`` when the cap applies, else ``None``.
+
+    The inherited value is set when the effective ``-n`` comes from
+    ``PYTEST_ADDOPTS`` or config addopts (to append), ``None`` when argv itself
+    carries it (to rewrite in place). Layers compose as pytest splices them:
+    config addopts, then ``PYTEST_ADDOPTS``, then argv; the last value wins.
+    """
+
+    if cwd is None:
+        return None
+    files = _explicit_test_files(args)
+    if files is None:
+        return None
+    config = pytest_config_addopts(cwd, files, root)
+    if config is None:
+        return None
+    try:
+        env_opts = shlex.split((env or {}).get("PYTEST_ADDOPTS", ""))
+    except ValueError:
+        return None
+    numprocesses: str | None = None
+    dist: str | None = None
+    from_argv = False
+    for tokens, is_argv in ((config, False), (env_opts, False), (args, True)):
+        settings = _xdist_layer_settings(tokens, targets_allowed=is_argv)
+        if settings is None:
+            return None
+        if settings[0] is not None:
+            numprocesses, from_argv = settings[0], is_argv
+        if settings[1] is not None:
+            dist = settings[1]
+    if dist != "loadfile" or numprocesses is None or not _xdist_count(numprocesses.strip()):
+        return None
+    return len(files), (None if from_argv else numprocesses.strip())
+
+
+def cap_pytest_xdist_argv(
+    argv: list[str],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    root: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
     """Rewrite every xdist ``-n`` spelling in a pytest argv to the host bound.
 
     Handles ``-n N``, ``-nN``, ``-n=N``, ``--numprocesses N`` and
@@ -1240,6 +1472,14 @@ def cap_pytest_xdist_argv(argv: list[str]) -> list[str]:
     cluster (``-qn20``, ``-xn 20``, ``-vsn32``). Non-pytest argv, an argv
     without ``-n``, ``-n 0`` and a count already within the bound are returned
     unchanged (as a new list); every other token stays byte-identical.
+
+    NF-2026-02466: given the row's ``cwd`` (and the tree ``root`` bounding the
+    config walk, and the row ``env`` whose ``PYTEST_ADDOPTS`` it runs with),
+    a row whose targets are all explicit test files under an effective
+    ``--dist loadfile`` with a nonzero ``-n`` runs ``min(count, F)`` workers,
+    one file ``-n 0``: argv's own ``-n`` is rewritten in place, else ``-n K``
+    is appended (the command line overrides addopts). Without ``cwd`` or for
+    anything unmodelled the behaviour above is unchanged.
     """
 
     result = list(argv)
@@ -1249,13 +1489,17 @@ def cap_pytest_xdist_argv(argv: list[str]) -> list[str]:
     offset = len(result) - len(args)
     if offset < 0 or result[offset:] != args:
         return result
+    plan = _xdist_file_cap_plan(args, cwd=cwd, root=root, env=env)
+    file_cap = None if plan is None else plan[0]
     index = offset
     for kind, name, value in _iter_pytest_args(args):
         token = result[index]
         if kind != "option" or value is None:
             bundle = _XDIST_BUNDLED_SHORT.fullmatch(token) if kind == "option" else None
             if bundle is not None and bundle.group(1):
-                capped = _cap_attached_xdist(token[: bundle.start(1)], bundle.group(1))
+                capped = _cap_attached_xdist(
+                    token[: bundle.start(1)], bundle.group(1), file_cap
+                )
                 if capped is not None:
                     result[index] = capped
             elif bundle is not None and index + 1 < len(result):
@@ -1269,15 +1513,53 @@ def cap_pytest_xdist_argv(argv: list[str]) -> list[str]:
         is_xdist = name == _PYTEST_XDIST_SHORT or name in _PYTEST_XDIST_LONG
         if is_xdist:
             if attached:
-                capped = _cap_attached_xdist(token[: len(token) - len(value)], value)
+                capped = _cap_attached_xdist(
+                    token[: len(token) - len(value)], value, file_cap
+                )
                 if capped is not None:
                     result[index] = capped
             else:
-                replacement = _capped_xdist_value(value)
+                replacement = _capped_xdist_value(value, file_cap)
                 if replacement is not None:
                     result[index + 1] = replacement
         index += 1 if attached else 2
+    if plan is not None and plan[1] is not None:
+        count = _file_capped_count(_xdist_count(plan[1]) or 0, plan[0])
+        result.extend([_PYTEST_XDIST_SHORT, str(count)])
     return result
+
+
+def pytest_xdist_row_context(
+    root: str | os.PathLike[str], cd_relative: str | None, pytest_addopts: str
+) -> dict[str, Any]:
+    """NF-2026-02466: the row cwd, config-walk root and ``PYTEST_ADDOPTS`` it runs with.
+
+    Lexical only: the caller's own cwd resolution still decides (and refuses)
+    the real cwd later, so its error order is unchanged.
+    """
+
+    base = Path(root)
+    cwd = base.joinpath(*PurePosixPath(cd_relative).parts) if cd_relative else base
+    return {"cwd": cwd, "root": base, "env": {"PYTEST_ADDOPTS": pytest_addopts}}
+
+
+def cap_pytest_xdist_row_argv(
+    argv: list[str],
+    root: str | os.PathLike[str] | None = None,
+    cd_relative: str | None = None,
+    pytest_addopts: str = "",
+) -> list[str]:
+    """``cap_pytest_xdist_argv`` for one validation row (NF-2026-02369/02466).
+
+    ``root`` is the tree the row runs in, ``cd_relative`` its declared ``cd``
+    and ``pytest_addopts`` the ``PYTEST_ADDOPTS`` it runs with. Without a
+    ``root`` only the host-bound cap applies (no file-count cap).
+    """
+
+    if root is None:
+        return cap_pytest_xdist_argv(argv)
+    context = pytest_xdist_row_context(root, cd_relative, pytest_addopts)
+    return cap_pytest_xdist_argv(argv, **context)
 
 
 def _segment_unrunnable_reason(args: list[str]) -> str | None:
