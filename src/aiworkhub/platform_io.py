@@ -653,6 +653,44 @@ def total_memory_bytes(platform_name: str | None = None) -> int | None:
         return None
 
 
+def system_cpu_times(platform_name: str | None = None) -> tuple[int, int] | None:
+    """Return cumulative host CPU ``(busy, total)`` ticks, or ``None`` when unmeasured.
+
+    Two samples give the busy fraction ``delta busy / delta total`` over their
+    interval (NF-2026-02613). Linux reads the first line of ``/proc/stat``
+    (idle counts idle + iowait); Windows calls ``GetSystemTimes``, whose kernel
+    time includes idle time. Any other host is unmeasured.
+    """
+
+    if is_linux(platform_name):
+        try:
+            with open("/proc/stat", encoding="ascii") as handle:
+                fields = handle.readline().split()
+            if fields[:1] != ["cpu"] or len(fields) < 9:
+                return None
+            ticks = [int(value) for value in fields[1:9]]
+        except (OSError, UnicodeError, ValueError):
+            return None
+        total = sum(ticks)
+        return total - ticks[3] - ticks[4], total
+    if not is_windows(platform_name):
+        return None
+    try:
+        idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+        get_system_times = ctypes.windll.kernel32.GetSystemTimes  # type: ignore[attr-defined]
+        get_system_times.argtypes = (ctypes.POINTER(wintypes.FILETIME),) * 3
+        get_system_times.restype = ctypes.c_int
+        if not get_system_times(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            return None
+    except (AttributeError, OSError, ValueError):
+        return None
+    idle_t, kernel_t, user_t = (
+        (value.dwHighDateTime << 32) | value.dwLowDateTime for value in (idle, kernel, user)
+    )
+    total = kernel_t + user_t
+    return total - idle_t, total
+
+
 def _linux_meminfo_bytes(key: str) -> int | None:
     try:
         with open("/proc/meminfo", encoding="ascii") as handle:

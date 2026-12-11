@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +56,15 @@ def slot_count(cpu_capacity: int | None = None) -> int:
 
 
 class HostSlot:
-    """One held slot; ``release`` is idempotent."""
+    """One held slot; ``release`` is idempotent.
+
+    ``kind`` is ``fixed`` for a ``slot-{i}`` lock and ``elastic`` for an
+    ``elastic-{j}`` lock admitted by measured host load (NF-2026-02613), which
+    also carries the ``cpu_busy`` fraction that admitted it.
+    """
+
+    kind = "fixed"
+    cpu_busy: float | None = None
 
     def __init__(self, index: int, fd: int) -> None:
         self.index = index
@@ -85,9 +93,9 @@ class HostSlot:
 
 
 def try_acquire(
-    slots_dir: Path | None = None, count: int | None = None
+    slots_dir: Path | None = None, count: int | None = None, *, prefix: str = "slot"
 ) -> HostSlot | None:
-    """Take the first free slot without blocking; ``None`` when all are held."""
+    """Take the first free ``{prefix}-{i}`` slot without blocking; ``None`` when all are held."""
 
     from . import platform_io
 
@@ -95,7 +103,7 @@ def try_acquire(
     total = slot_count() if count is None else count
     directory.mkdir(parents=True, exist_ok=True)
     for index in range(total):
-        fd = platform_io.open_lock_file(directory / f"slot-{index}.lock")
+        fd = platform_io.open_lock_file(directory / f"{prefix}-{index}.lock")
         try:
             platform_io.lock_fd(fd, blocking=False)
         except OSError:
@@ -116,6 +124,92 @@ POLL_SECONDS = 2.0
 # 937-3278 s behind neighbour stages. ponytail: one static short lane; size it
 # from measured batch durations if short batches ever queue on each other.
 SHORT_BATCH_EXTRA_SLOTS = 1
+# NF-2026-02613: ``slot_count`` assumes a heavy run keeps ``per_run_cores`` busy.
+# Measured holders were I/O-bound (~1/3 core per test process), so a 16-core host
+# sat at 30-40% CPU while 8 of 12 finalizations queued (a 412 s run waited
+# 5804 s). Past the fixed floor a waiter may take an elastic slot -- up to
+# ``capacity // 2`` heavy runs in all -- when host CPU measured over at least
+# ELASTIC_WINDOW_SECONDS of its own wait stayed under ELASTIC_CPU_BUSY_MAX, memory
+# in use is under ELASTIC_MEMORY_LOAD_MAX, and no elastic admission happened
+# host-wide within ELASTIC_COOLDOWN_SECONDS, so each admission's load is measured
+# before the next. Any unmeasured figure fails closed to the fixed floor.
+ELASTIC_CPU_BUSY_MAX = 0.70
+ELASTIC_MEMORY_LOAD_MAX = 0.85
+ELASTIC_WINDOW_SECONDS = 10.0
+ELASTIC_COOLDOWN_SECONDS = 30.0
+
+
+def elastic_slot_count(cpu_capacity: int | None = None) -> int:
+    """Return how many elastic slots may exist beyond ``slot_count``."""
+
+    from . import parallelism
+
+    capacity = parallelism.get_cpu_capacity() if cpu_capacity is None else cpu_capacity
+    return max(0, capacity // 2 - slot_count(capacity))
+
+
+def _cpu_busy(window: list[float] | None) -> tuple[float | None, list[float] | None]:
+    """Advance one waiter's CPU window ``[monotonic, busy, total]``.
+
+    Returns the host busy fraction once the window spans
+    ``ELASTIC_WINDOW_SECONDS`` of real time (then the window restarts), else
+    ``None``. Real time, not the waiter's injectable clock: a wait shorter than
+    the window never measures, so it never admits an elastic slot.
+    """
+
+    from . import platform_io
+
+    now = time.monotonic()
+    if window is not None and now - window[0] < ELASTIC_WINDOW_SECONDS:
+        return None, window
+    times = platform_io.system_cpu_times()
+    if times is None:
+        return None, None
+    fresh = [now, float(times[0]), float(times[1])]
+    if window is None:
+        return None, fresh
+    total = fresh[2] - window[2]
+    return ((fresh[1] - window[1]) / total if total > 0 else None), fresh
+
+
+def _try_elastic(slots_dir: Path | None, busy: float | None) -> HostSlot | None:
+    """Take an elastic slot when measured load leaves room; ``None`` otherwise."""
+
+    from . import platform_io
+
+    if busy is None or busy >= ELASTIC_CPU_BUSY_MAX:
+        return None
+    total = platform_io.total_memory_bytes()
+    available = platform_io.available_memory_bytes()
+    if not total or available is None or 1 - available / total >= ELASTIC_MEMORY_LOAD_MAX:
+        return None
+    extra = elastic_slot_count()
+    if extra <= 0:
+        return None
+    directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
+    stamp = directory / "elastic-admit.stamp"
+    gate = platform_io.open_lock_file(directory / "elastic-admit.lock")
+    try:
+        platform_io.lock_fd(gate, blocking=False)
+    except OSError:
+        os.close(gate)
+        return None
+    try:
+        try:
+            if time.time() - stamp.stat().st_mtime < ELASTIC_COOLDOWN_SECONDS:
+                return None
+        except FileNotFoundError:
+            pass
+        slot = try_acquire(directory, extra, prefix="elastic")
+        if slot is not None:
+            slot.kind, slot.cpu_busy = "elastic", round(busy, 3)
+            with suppress(OSError):
+                stamp.touch()
+        return slot
+    finally:
+        with suppress(OSError):
+            platform_io.unlock_fd(gate)
+        os.close(gate)
 
 
 def wait_acquire(
@@ -131,16 +225,25 @@ def wait_acquire(
 
     Returns ``(slot_or_None, waited_seconds, reason)`` where reason is
     ``acquired`` (first try), ``acquired_after_wait``, ``wait_timeout`` or
-    ``slots_dir_unusable`` (fail open: the caller runs unslotted).
+    ``slots_dir_unusable`` (fail open: the caller runs unslotted). While every
+    fixed slot is held, measured host load may admit an elastic slot
+    (NF-2026-02613, ``slot.kind == "elastic"``).
     """
 
     started = clock()
     first_try = True
+    window: list[float] | None = None
     while True:
         try:
             slot = try_acquire(slots_dir, count)
         except OSError:
             return None, max(0.0, clock() - started), "slots_dir_unusable"
+        if slot is None:
+            busy, window = _cpu_busy(window)
+            try:
+                slot = _try_elastic(slots_dir, busy)
+            except OSError:
+                slot = None  # elastic only adds to the fixed floor; failing it keeps the floor
         waited = max(0.0, clock() - started)
         if slot is not None:
             return slot, waited, "acquired" if first_try else "acquired_after_wait"
@@ -152,12 +255,15 @@ def wait_acquire(
 
 
 def _wait_note(total: int, waited: float, slot: HostSlot | None, reason: str) -> dict[str, Any]:
-    return {
+    note: dict[str, Any] = {
         "slots": total,
         "waited_seconds": round(waited, 3),
         "acquired": slot is not None,
         "reason": reason,
     }
+    if getattr(slot, "kind", "fixed") == "elastic":
+        note["slot"], note["cpu_busy"] = "elastic", getattr(slot, "cpu_busy", None)
+    return note
 
 
 _THREAD = threading.local()
