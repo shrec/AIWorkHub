@@ -2390,7 +2390,7 @@ def test_run_declared_validations_preserves_environment_blocked_subtype(monkeypa
     monkeypatch.setattr(
         process_launcher.quality_evidence,
         "normalize_behavioral_contract",
-        lambda work_kind, commands, roles: ("code", ["gate"]),
+        lambda work_kind, commands, roles, **_kwargs: ("code", ["gate"]),
     )
     monkeypatch.setattr(process_launcher, "_validation_route_kwargs", lambda meta: {})
 
@@ -2460,7 +2460,7 @@ def test_run_declared_validations_replays_authenticated_structural_denial_once(
     monkeypatch.setattr(
         process_launcher.quality_evidence,
         "normalize_behavioral_contract",
-        lambda work_kind, commands, roles: ("code", ["gate"]),
+        lambda work_kind, commands, roles, **_kwargs: ("code", ["gate"]),
     )
     monkeypatch.setattr(
         process_launcher,
@@ -2532,7 +2532,7 @@ def test_validation_capability_replay_rejects_workspace_identity_mismatch(
     monkeypatch.setattr(
         process_launcher.quality_evidence,
         "normalize_behavioral_contract",
-        lambda work_kind, commands, roles: ("code", ["gate"]),
+        lambda work_kind, commands, roles, **_kwargs: ("code", ["gate"]),
     )
     monkeypatch.setattr(
         process_launcher,
@@ -2583,7 +2583,7 @@ def test_run_declared_validations_keeps_genuine_failure_as_validation_run_error(
     monkeypatch.setattr(
         process_launcher.quality_evidence,
         "normalize_behavioral_contract",
-        lambda work_kind, commands, roles: ("code", ["gate"]),
+        lambda work_kind, commands, roles, **_kwargs: ("code", ["gate"]),
     )
     monkeypatch.setattr(process_launcher, "_validation_route_kwargs", lambda meta: {})
 
@@ -13343,7 +13343,7 @@ def test_process_manager_finalization_uses_complete_toolchain_receipt_identity(
     monkeypatch.setattr(
         process_launcher.quality_evidence,
         "normalize_behavioral_contract",
-        lambda work_kind, commands, roles: ("code", ["generic"]),
+        lambda work_kind, commands, roles, **_kwargs: ("code", ["generic"]),
     )
     monkeypatch.setattr(
         process_launcher,

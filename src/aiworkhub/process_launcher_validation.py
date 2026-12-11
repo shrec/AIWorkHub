@@ -760,8 +760,14 @@ def run_declared_validations(
     if not commands:
         return []
     try:
+        # NF-2026-02616: the one-baseline/one-delta performance rule guards
+        # create, convert and amend; a card persisted before it still runs its
+        # declared contract here, as the finalize gate does.
         _work_kind, roles = quality_evidence.normalize_behavioral_contract(
-            authority.get("work_kind"), commands, authority.get("validation_roles")
+            authority.get("work_kind"),
+            commands,
+            authority.get("validation_roles"),
+            enforce_performance_roles=False,
         )
     except ValueError as exc:
         raise WorkspaceError(str(exc)) from exc

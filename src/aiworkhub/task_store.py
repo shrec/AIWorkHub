@@ -7309,10 +7309,15 @@ def apply_validation_amendment_mode(
             new_roles = None
         else:
             new_roles = list(roles)
-            if len(new_roles) != len(commands) or any(
-                role not in quality_evidence.VALIDATION_ROLES for role in new_roles
-            ):
+            if len(new_roles) != len(commands):
                 raise ValueError("validation_amendment_roles_invalid")
+            # The same role parser task_create uses, so every (possibly
+            # combined) role create accepts for the work_kind is accepted here.
+            for role in new_roles:
+                try:
+                    quality_evidence.validation_role_parts(role)
+                except ValueError:
+                    raise ValueError("validation_amendment_roles_invalid") from None
         after = list(commands)
         changed = list(commands)
     else:  # remove

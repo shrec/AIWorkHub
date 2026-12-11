@@ -184,16 +184,24 @@ def validation_role_parts(role: Any) -> tuple[str, ...]:
     return parts
 
 
-def _combined_role_hint(required: tuple[str, ...]) -> str:
-    """The refusal suffix naming the one combined role a command may declare.
+def _combined_role_hint(kind: str, required: tuple[str, ...]) -> str:
+    """The refusal suffix naming the fix shape for the work_kind's contract.
 
-    Only a contract that requires more than one role gets a hint; the combined
-    form ``reproduction+regression`` is the spelling ``validation_role_parts``
-    already accepts, so the hint names exactly what would satisfy the contract.
+    A contract requiring more than one role gets a hint. Where one command may
+    serve both roles, the combined form ``reproduction+regression`` is the
+    spelling ``validation_role_parts`` already accepts. A performance contract
+    can never be combined -- a baseline+delta command would measure itself
+    against itself -- so its hint names two commands, each printing exactly one
+    ``AIWORKHUB_METRIC`` line, run with ``-s`` so pytest does not capture it.
     """
 
     if len(required) <= 1:
         return ""
+    if kind == WORK_KIND_PERFORMANCE:
+        return (
+            ":hint=declare_two_commands=baseline,delta"
+            ":each_prints_one=AIWORKHUB_METRIC_line:run_with=-s"
+        )
     return ":hint=one_command_may_declare=" + VALIDATION_ROLE_SEPARATOR.join(required)
 
 
@@ -246,6 +254,8 @@ def normalize_behavioral_contract(
     work_kind: Any,
     validation_commands: Iterable[Any],
     validation_roles: Iterable[Any] | None,
+    *,
+    enforce_performance_roles: bool = True,
 ) -> tuple[str, list[str]]:
     """Validate the manager-declared behavioral evidence contract.
 
@@ -254,6 +264,15 @@ def normalize_behavioral_contract(
     with the already-authorized validation commands.  This lets task creation
     fail before provider spend and keeps the eventual completion verdict tied
     to deterministic command receipts rather than a model's self-assessment.
+
+    This is the one role rule task_create, needfix_convert (and its preview)
+    and the validation amendment replace path all share. For
+    ``work_kind=performance`` it also refuses, with
+    ``performance_validation_roles_combined``, a command whose role combines
+    baseline and delta and any contract without exactly one baseline-role and
+    one delta-role command (NF-2026-02616); the finalize gate passes
+    ``enforce_performance_roles=False`` and keeps its own
+    ``performance_metric_role_duplicate`` check.
     """
 
     kind = str(work_kind or WORK_KIND_GENERIC).strip().lower()
@@ -270,7 +289,7 @@ def normalize_behavioral_contract(
                 "validation_roles_length_mismatch:"
                 f"expected={len(commands)}:supplied={len(raw_roles)}:"
                 f"required={','.join(required) or 'none'}"
-                + _combined_role_hint(required)
+                + _combined_role_hint(kind, required)
             )
         roles = [
             VALIDATION_ROLE_SEPARATOR.join(validation_role_parts(value))
@@ -283,8 +302,24 @@ def normalize_behavioral_contract(
         raise ValueError(
             "behavioral_validation_roles_missing:"
             + ",".join(missing)
-            + _combined_role_hint(required)
+            + _combined_role_hint(kind, required)
         )
+    if enforce_performance_roles and kind == WORK_KIND_PERFORMANCE:
+        role_parts = [validation_role_parts(role) for role in roles]
+        baselines = sum(VALIDATION_ROLE_BASELINE in parts for parts in role_parts)
+        deltas = sum(VALIDATION_ROLE_DELTA in parts for parts in role_parts)
+        if (
+            any(
+                VALIDATION_ROLE_BASELINE in parts and VALIDATION_ROLE_DELTA in parts
+                for parts in role_parts
+            )
+            or baselines != 1
+            or deltas != 1
+        ):
+            raise ValueError(
+                "performance_validation_roles_combined"
+                + _combined_role_hint(kind, required)
+            )
     return kind, roles
 
 
@@ -418,10 +453,13 @@ def evaluate_behavioral_gate(
 
     commands = list(authority.get("validation") or [])
     try:
+        # Finalize keeps its own performance_metric_role_duplicate check below,
+        # so the create-time performance role rule is not applied here.
         kind, declared_roles = normalize_behavioral_contract(
             authority.get("work_kind"),
             commands,
             authority.get("validation_roles"),
+            enforce_performance_roles=False,
         )
     except ValueError as exc:
         return {
