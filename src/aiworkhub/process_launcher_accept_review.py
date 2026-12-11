@@ -100,23 +100,46 @@ _REVIEWER_USABLE_STATES = ("review_ready", "accepted")
 # Janitor rows a late finalize can append after a reviewer request already
 # succeeded; they never void that success (NF-2026-01680).
 _LATE_FINALIZE_STATES = ("finalize_abandoned", "finalize_failed")
+# Reported for a request none of whose ledger rows carries a ``state``: the
+# latest-by-request projection REPLACES the row per request, so a stateless
+# trailing row (progress/audit/bookkeeping) would otherwise read as ``""``
+# (NF-2026-01177). Unknown, never success and never "missing".
+REVIEWER_STATE_UNKNOWN = "state_unknown"
+REVIEWER_NO_STATEFUL_ROW_CAUSE = "no_stateful_ledger_row"
+
+
+def _reviewer_row_needs_walk_back(event: Mapping[str, Any]) -> bool:
+    """True when this newest row cannot decide a reviewer request by itself.
+
+    A late finalize row (NF-2026-01680) or a row carrying no ``state`` at all
+    (NF-2026-01177) never voids an earlier decision; the request's ledger is
+    walked back to its last stateful, non-late row instead.
+    """
+    state = str(event.get("state") or "")
+    return not state or state in _LATE_FINALIZE_STATES
 
 
 def _reviewer_decided_event(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Return a reviewer request's deciding row.
 
-    Walk back from the newest event skipping only late finalize rows; the
-    first other row decides when it is a ``review_ready``/``accepted``
-    success. Otherwise (a cancel/failure voided the success, or the request
-    only ever failed) the newest (unusable) row is returned.
+    Walk back from the newest event skipping late finalize rows and stateless
+    rows; the first other row decides when it is a ``review_ready``/
+    ``accepted`` success. Otherwise (a cancel/failure voided the success, or
+    the request only ever failed) the newest STATEFUL (unusable) row is
+    returned; a request with no stateful row at all returns its newest row,
+    whose missing state the caller reports as ``state_unknown``.
     """
     latest = events[-1]
+    newest_stateful = next(
+        (event for event in reversed(events) if str(event.get("state") or "")),
+        latest,
+    )
     for event in reversed(events):
-        state = str(event.get("state") or "")
-        if state in _LATE_FINALIZE_STATES:
+        if _reviewer_row_needs_walk_back(event):
             continue
-        return event if state in _REVIEWER_USABLE_STATES else latest
-    return latest
+        state = str(event.get("state") or "")
+        return event if state in _REVIEWER_USABLE_STATES else newest_stateful
+    return newest_stateful
 
 ACCEPT_PREVIEW_SCHEMA_ID = "aiworkhub.accept_preview.v1"
 
@@ -489,6 +512,10 @@ def reviewer_evidence(
                 "task_id": live_task_id, "lens": str(attempt.get("lens") or ""),
                 "packet_sha256": "", "terminal_substatus": "", "receipt": None,
             })
+    # Every reviewer this call reports -- bound or live-only -- has its ledger
+    # walked when its newest row cannot decide, so ``state_unknown`` is only
+    # ever said after the request's rows were actually read (NF-2026-01177).
+    reported_task_ids = {row["task_id"] for row in rows}
     attempts: dict[str, list[dict[str, Any]]] = {}
     for request_id, event in latest.items():
         if not isinstance(event, dict):
@@ -497,21 +524,29 @@ def reviewer_evidence(
         if not reviewer_task_id:
             continue
         decided = event
-        if (
-            str(event.get("state") or "") in _LATE_FINALIZE_STATES
-            and reviewer_task_id in bound_task_ids
-        ):
-            # NF-2026-01680: a late finalize row never voids an earlier success.
+        unknown_cause = ""
+        if _reviewer_row_needs_walk_back(event) and reviewer_task_id in reported_task_ids:
+            # NF-2026-01680: a late finalize row never voids an earlier success;
+            # NF-2026-01177: neither does a trailing row that carries no state.
             try:
                 events = self._request_events(str(request_id)) or [event]
                 decided = _reviewer_decided_event(events)
-            except Exception:  # noqa: BLE001 -- unreadable ledger keeps the failed state (fail closed)
+            except Exception as exc:  # noqa: BLE001 -- unreadable ledger keeps the failed state (fail closed)
                 decided = event
+                unknown_cause = f"ledger_unreadable:{type(exc).__name__}"[:80]
+        decided_state = str(decided.get("state") or "")
+        if not decided_state:
+            # No row of this request carries a state: unknown, never "".
+            decided_state = REVIEWER_STATE_UNKNOWN
+            unknown_cause = unknown_cause or REVIEWER_NO_STATEFUL_ROW_CAUSE
         attempts.setdefault(reviewer_task_id, []).append(
             {
                 "request_id": str(request_id),
-                "state": str(decided.get("state") or ""),
+                "state": decided_state,
                 "finished_at": str(decided.get("finished_at") or ""),
+                "state_unknown_cause": (
+                    unknown_cause if decided_state == REVIEWER_STATE_UNKNOWN else ""
+                ),
             }
         )
     resolved: list[dict[str, Any]] = []
@@ -563,8 +598,18 @@ def reviewer_evidence(
                 "attempt_count": len(candidates),
                 "running": running is not None,
                 "running_request_id": running[0] if running else "",
-                "state_unknown": False,
-                "state_unknown_cause": "",
+                # NF-2026-01177: an attempt none of whose rows carries a state
+                # is unknown (fail closed), with its cause -- never "".
+                "state_unknown": bool(
+                    chosen is not None
+                    and chosen.get("state") == REVIEWER_STATE_UNKNOWN
+                ),
+                "state_unknown_cause": (
+                    str(chosen.get("state_unknown_cause") or "")
+                    if chosen is not None
+                    and chosen.get("state") == REVIEWER_STATE_UNKNOWN
+                    else ""
+                ),
                 # NF-2026-02308: present only when the reviewer's OWN
                 # authenticated MCP audit ledger proves it never read the
                 # candidate; never derived from its report.
