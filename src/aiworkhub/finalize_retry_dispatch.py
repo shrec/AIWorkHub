@@ -700,6 +700,79 @@ def _pending_latest(manager: Any, request_id: str) -> dict[str, Any]:
     return {**manager._event_identity(events), **pl.split_lifecycle_tail(events)[0]}
 
 
+def finalization_stall_report(
+    latest: Mapping[str, Any], *, now_epoch: float | None = None
+) -> dict[str, Any] | None:
+    """A ``finalizing`` request whose finalizer stopped progressing, else ``None``.
+
+    NF-2026-02526: unlike :func:`dead_finalizer_reason` this asks nothing of
+    the supervisor state or of any pid -- a live in-MCP finalizer or a host
+    validation phase still qualifies.  The finalizer section's
+    ``progress_at_epoch`` (the stall watchdog's last observed progress) is
+    judged against its ``stall_seconds`` through :func:`_section_limits`; the
+    request is reported once that stamp is older than the window plus
+    :data:`VALIDATION_DEADLINE_GRACE_SECONDS`.  No stamp, a fresh stamp, or any
+    unreadable/malformed input answers ``None``.  Pure: never writes.
+    """
+    from . import process_launcher as pl  # lazy: process_launcher imports this module
+
+    try:
+        if not isinstance(latest, Mapping) or latest.get("state") != "finalizing":
+            return None
+        raw_path = str(latest.get("supervisor_status_path") or "")
+        if raw_path in {"", "."}:
+            return None
+        status_now = pl.read_supervisor_status(Path(raw_path))
+        section = status_now.get(pl.FINALIZER_STATUS_SECTION) if isinstance(status_now, dict) else None
+        if not isinstance(section, dict):
+            return None
+        now = time.time() if now_epoch is None else float(now_epoch)
+        limits = _section_limits(section, now)
+    except Exception:  # noqa: BLE001 -- unreadable evidence reports nothing, never a verdict
+        return None
+    if limits is None:
+        return None
+    progress_at, stall, _max_row = limits
+    if progress_at is None:
+        return None
+    if now <= progress_at + stall + VALIDATION_DEADLINE_GRACE_SECONDS:
+        return None
+    return {
+        "request_id": str(latest.get("request_id") or ""),
+        "task_id": str(latest.get("task_id") or ""),
+        "phase": str(section.get("phase") or ""),
+        "stall_seconds": stall,
+        "progress_at_epoch": progress_at,
+        "stalled_for_seconds": round(now - progress_at, 3),
+    }
+
+
+MAX_STALLED_FINALIZATION_SCAN = 512
+
+
+def stalled_finalizations(manager: Any, *, now_epoch: float | None = None) -> list[dict[str, Any]]:
+    """:func:`finalization_stall_report` over the ``finalizing`` requests (read-only).
+
+    The same rows the reconcile path enumerates (``_latest_by_request`` in
+    state ``finalizing``), in request-id order, at most
+    :data:`MAX_STALLED_FINALIZATION_SCAN` of them.  A ledger that cannot be
+    read raises; the caller fails closed.
+    """
+    finalizing = sorted(
+        request_id
+        for request_id, event in manager._latest_by_request().items()
+        if isinstance(event, Mapping) and event.get("state") == "finalizing"
+    )[:MAX_STALLED_FINALIZATION_SCAN]
+    reports: list[dict[str, Any]] = []
+    for request_id in finalizing:
+        report = finalization_stall_report(
+            _pending_latest(manager, request_id), now_epoch=now_epoch
+        )
+        if report is not None:
+            reports.append(report)
+    return reports
+
+
 def end_if_finalizer_dead(manager: Any, request_id: str) -> dict[str, Any] | None:
     """End a ``finalizing`` row whose finalizer cannot settle it, else ``None``.
 

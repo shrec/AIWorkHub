@@ -141,18 +141,47 @@ def classify_stale_row(row: dict[str, Any], open_entries: list[dict[str, Any]]) 
     }
 
 
+def _finalizing_manager() -> Any:
+    """The process manager whose ``finalizing`` rows the live recommendation reads."""
+    return process_launcher.default_manager()
+
+
+def _stalled_finalizations(manager: Any) -> tuple[list[dict[str, Any]], str]:
+    """``(reports, error)`` of finalizations past their stall window (NF-2026-02526).
+
+    Read-only.  A ledger or manager that cannot be read answers ``([], cause)``
+    so the caller reports an unreadable count rather than zero.
+    """
+    from aiworkhub import finalize_retry_dispatch
+
+    try:
+        return finalize_retry_dispatch.stalled_finalizations(manager), ""
+    except Exception as exc:  # noqa: BLE001 -- named cause, never a silent zero
+        return [], f"{type(exc).__name__}:{exc}"[:300]
+
+
 def build_recovery_actions(
     *,
     inbox: dict[str, Any] | None = None,
     launch_log: dict[str, Any] | None = None,
     topic: str | None = None,
     limit: int = 200,
+    manager: Any | None = None,
 ) -> dict[str, Any]:
     """Read-only stale recovery recommendations.
 
     No taskctl write commands are issued here. When ``inbox``/``launch_log``
     are omitted, this reads the existing completion inbox and launch audit log.
+
+    NF-2026-02526: ``stalled_finalizations`` lists every ``finalizing`` request
+    whose finalizer progress stamp is older than its stall window
+    (``finalize_retry_dispatch.finalization_stall_report``), whatever its
+    supervisor state.  The rows come from ``manager``; without one they come
+    from the live process manager only when the inbox and launch log are read
+    live too -- an injected snapshot reads no live ledger.  An unreadable
+    ledger answers ``counts.stalled_finalizations = None`` with the cause.
     """
+    live = inbox is None and launch_log is None
     inbox = inbox if inbox is not None else completion_inbox.build_completion_inbox(topic=topic, limit=limit)
     launch_log = launch_log if launch_log is not None else launch_queue_persist.read_persisted_log(max_entries=limit)
     open_by_task = _open_entries_by_task(launch_log)
@@ -162,12 +191,22 @@ def build_recovery_actions(
         for row in stale_rows
     ]
     actions.sort(key=lambda row: (row["rank"], row.get("task_id") or ""))
-    return {
+    stalled: list[dict[str, Any]] = []
+    stalled_error = ""
+    if manager is None and live:
+        try:
+            manager = _finalizing_manager()
+        except Exception as exc:  # noqa: BLE001 -- named cause, never a silent zero
+            stalled_error = f"{type(exc).__name__}:{exc}"[:300]
+    if manager is not None:
+        stalled, stalled_error = _stalled_finalizations(manager)
+    reply: dict[str, Any] = {
         "tool": "aiworkhub_task_stale_recovery_recommend",
         "contract": "B287_v1_readonly_recommendations",
         "readonly": True,
         "topic": topic,
         "recovery_actions": actions,
+        "stalled_finalizations": stalled,
         "counts": {
             "stale_processing": len(stale_rows),
             "recovery_actions": len(actions),
@@ -175,9 +214,13 @@ def build_recovery_actions(
                 action: sum(1 for row in actions if row["action_type"] == action)
                 for action in ACTION_RANK
             },
+            "stalled_finalizations": None if stalled_error else len(stalled),
         },
         "authority_flags": _authority_flags(),
     }
+    if stalled_error:
+        reply["stalled_finalizations_error"] = stalled_error
+    return reply
 
 
 def _authority_flags() -> dict[str, bool]:

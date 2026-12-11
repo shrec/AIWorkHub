@@ -763,17 +763,36 @@ def failure_summary_lines(*paths: Path) -> list[str]:
     return found
 
 
-def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
-    from . import platform_io
+TREE_EXIT_WAIT_SECONDS = 3.0
+TASKKILL_TIMEOUT_SECONDS = 10.0
 
+
+def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
+    """Kill ``proc`` and its whole process tree; never leaves a descendant behind.
+
+    NF-2026-02526: the owner ``validation_stall.kill_process_tree`` runs first
+    -- it lists every descendant (with its creation stamp) before anything
+    dies, so a grandchild is killed even where ``taskkill`` cannot run or the
+    root is a launcher whose real interpreter is its child -- and waits up to
+    :data:`TREE_EXIT_WAIT_SECONDS` for those descendants to be gone, so none
+    still holds the row's output files.  The platform tree kill below stays as
+    the second line, bounded and never raising.
+    """
+    from . import platform_io, validation_stall
+
+    validation_stall.kill_process_tree(proc, wait_seconds=TREE_EXIT_WAIT_SECONDS)
     if platform_io.is_windows():
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=TASKKILL_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     else:
         try:
             platform_io.signal_process_group(proc.pid, graceful=False)
@@ -820,6 +839,111 @@ def _persist_logs(log_dir: Path, stdout: str, stderr: str) -> dict[str, str]:
         return {"log_error": f"{type(exc).__name__}:{exc}"[:200]}
 
 
+STALL_REASON_PREFIX = "stalled_after"
+
+
+def _stall_window(stall_seconds: float | None) -> float:
+    """The row's stall window (NF-2026-02526).
+
+    An explicit positive ``stall_seconds`` within the policy ceiling wins;
+    anything else -- absent, bool, non-numeric, non-positive, above the
+    ceiling -- uses :func:`validation_stall.stall_seconds` (the limits bound
+    for this thread, else the env override, else the default), and a value
+    from there that is itself unusable answers the default window.
+    """
+    from . import validation_stall
+
+    for candidate in (stall_seconds, validation_stall.stall_seconds()):
+        if isinstance(candidate, bool) or not isinstance(candidate, (int, float)):
+            continue
+        value = float(candidate)
+        if math.isfinite(value) and 0 < value <= validation_stall.LIMIT_CEILING_SECONDS:
+            return value
+    return float(validation_stall.STALL_SECONDS)
+
+
+def _wait_watched(
+    proc: subprocess.Popen[bytes],
+    watchdog: Any,
+    paths: Sequence[Path],
+    timeout_seconds: float,
+) -> tuple[int | None, bool]:
+    """``(returncode, timed_out)`` of ``proc`` under the stall watchdog and the wall timeout.
+
+    A bounded poll loop: every ``watchdog.poll_seconds`` the growth of the
+    stdout/stderr files is credited as output progress; once neither output
+    nor tree CPU advanced for its window the watchdog thread only raises a
+    flag, and THIS thread -- the owner of ``proc`` and of its output files --
+    kills the whole tree and waits for it, so no descendant still holds an
+    output file when the caller closes and removes it.  The wall timeout still
+    kills it at ``timeout_seconds``.
+    """
+    deadline = time.monotonic() + float(timeout_seconds)
+    seen = [0] * len(paths)
+    stall = threading.Event()
+
+    def _note_growth() -> None:
+        for index, path in enumerate(paths):
+            try:
+                size = path.stat().st_size
+            except OSError:
+                continue
+            if size > seen[index]:
+                watchdog.note_output(size - seen[index])
+                seen[index] = size
+
+    with watchdog.monitor(on_stall=stall.set):
+        while True:
+            _note_growth()
+            if stall.is_set():
+                _terminate_tree(proc)
+                return proc.wait(), False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_tree(proc)
+                return proc.wait(), True
+            try:
+                returncode = proc.wait(timeout=min(watchdog.poll_seconds, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            if stall.is_set():
+                # The flag rose while the root was exiting: still reap its tree.
+                _terminate_tree(proc)
+            return returncode, False
+
+
+SCRATCH_CLEANUP_SECONDS = 5.0
+SCRATCH_CLEANUP_POLL_SECONDS = 0.1
+
+
+@contextmanager
+def _scratch_dir(row: Row) -> Iterator[Path]:
+    """A request-scoped scratch directory for one row's output files, removed on exit.
+
+    NF-2026-02526: on Windows a just-killed descendant can still hold an
+    inherited output handle for a moment, so removal is retried for at most
+    :data:`SCRATCH_CLEANUP_SECONDS`; a directory that still cannot be removed
+    is named on the row as ``scratch_cleanup_error`` (with its path) instead
+    of turning the row's verdict into an exception.
+    """
+    path = Path(tempfile.mkdtemp(prefix="aiwh-host-stage-"))
+    try:
+        yield path
+    finally:
+        deadline = time.monotonic() + SCRATCH_CLEANUP_SECONDS
+        while True:
+            try:
+                shutil.rmtree(path)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    row["scratch_cleanup_error"] = f"{type(exc).__name__}:{path}:{exc}"[:300]
+                    break
+                time.sleep(SCRATCH_CLEANUP_POLL_SECONDS)
+
+
 def run_argv(
     argv: Sequence[str],
     cwd: Path,
@@ -827,16 +951,24 @@ def run_argv(
     env: Mapping[str, str] | None = None,
     timeout_seconds: float = DEFAULT_COMMAND_TIMEOUT_SECONDS,
     log_dir: Path | None = None,
+    stall_seconds: float | None = None,
 ) -> Row:
     """Run one argv headless in its own process group; output kept as bounded tails.
 
     The process is owned by a ``with`` block and its whole tree is terminated
-    on timeout or interruption; ``env`` is the lane-built environment. With
-    ``log_dir`` the bounded stdout/stderr are also persisted there (outside
-    the candidate tree) and the row carries the paths; the row always names
-    the ``executable`` (``argv[0]``) and the ``env_path`` it ran with.
+    on timeout, stall or interruption; ``env`` is the lane-built environment.
+    With ``log_dir`` the bounded stdout/stderr are also persisted there
+    (outside the candidate tree) and the row carries the paths; the row always
+    names the ``executable`` (``argv[0]``) and the ``env_path`` it ran with.
+
+    NF-2026-02526: the row runs under :class:`validation_stall.StallWatchdog`
+    (window :func:`_stall_window`); a row whose output and process-tree CPU did
+    not advance for the window is killed with its tree and carries
+    ``stalled=True`` and ``stall_reason="stalled_after:<window>"`` (its tails
+    and ``failed_tests`` kept, ``timed_out`` False).  While it runs its
+    progress is published through :func:`validation_stall.last_progress_epoch`.
     """
-    from . import platform_io
+    from . import platform_io, validation_stall
 
     started = time.monotonic()
     row: Row = {
@@ -846,7 +978,9 @@ def run_argv(
         "executable": str(argv[0]) if argv else "",
         "env_path": _env_path(env),
     }
-    with tempfile.TemporaryDirectory(prefix="aiwh-host-stage-") as scratch:
+    window = _stall_window(stall_seconds)
+    stalled = False
+    with _scratch_dir(row) as scratch:
         out_path, err_path = Path(scratch) / "stdout", Path(scratch) / "stderr"
         timed_out = False
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
@@ -865,16 +999,17 @@ def run_argv(
                 row["duration_seconds"] = round(time.monotonic() - started, 3)
                 return row
             with proc:
+                watchdog = validation_stall.StallWatchdog(window)
+                watchdog.track_pid(proc.pid)
                 try:
-                    returncode: int | None = proc.wait(timeout=timeout_seconds)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _terminate_tree(proc)
-                    returncode = proc.wait()
+                    returncode, timed_out = _wait_watched(
+                        proc, watchdog, (out_path, err_path), timeout_seconds
+                    )
                 except BaseException:
                     _terminate_tree(proc)
                     proc.wait()
                     raise
+                stalled = bool(watchdog.fired) and not timed_out
         stdout_tail, stdout_truncated = _tail(out_path)
         stderr_tail, stderr_truncated = _tail(err_path)
         failed_tests = failure_summary_lines(out_path, err_path)
@@ -888,6 +1023,8 @@ def run_argv(
         failed_tests=failed_tests,
         duration_seconds=round(time.monotonic() - started, 3),
     )
+    if stalled:
+        row.update(stalled=True, stall_reason=f"{STALL_REASON_PREFIX}:{int(window)}")
     if log_dir is not None:
         row.update(_persist_logs(log_dir, stdout_tail, stderr_tail))
     return row
@@ -1045,7 +1182,7 @@ class HostRunner:
                 "timed_out": False,
                 "argv_error": f"{type(exc).__name__}:{exc}"[:300],
             }
-        row = run_argv(built, cwd, env=env, log_dir=self.log_dir)
+        row = self._run_bound(built, cwd, env)
         row["declared_argv"] = list(argv)
         from .validation_row_env import split_leading_assignments
 
@@ -1053,6 +1190,32 @@ class HostRunner:
         row_env_receipt = split_leading_assignments(argv)[0].receipt()
         if row_env_receipt is not None:
             row["row_env"] = row_env_receipt
+        return row
+
+    def _run_bound(self, built: Sequence[str], cwd: Path, env: Mapping[str, str]) -> Row:
+        """:func:`run_argv` under the repository's row limits (NF-2026-02526).
+
+        The limits are bound for this thread so the row's stall window is the
+        repository's ``validation.stall_seconds`` and cleared afterwards; a
+        limit that cannot be read leaves the default window in force and the
+        row names why (``stall_limits_error``).
+        """
+        from . import validation_stall
+
+        limits_error = ""
+        bound = False
+        try:
+            validation_stall.bind_row_limits(Path(self.workspace.repo), None)
+            bound = True
+        except Exception as exc:  # noqa: BLE001 -- unreadable limit: the default window applies
+            limits_error = f"{type(exc).__name__}:{exc}"[:300]
+        try:
+            row = run_argv(built, cwd, env=env, log_dir=self.log_dir)
+        finally:
+            if bound:
+                validation_stall.clear_row_limits()
+        if limits_error:
+            row["stall_limits_error"] = limits_error
         return row
 
 
@@ -1069,7 +1232,12 @@ def _handle_runner(tree: TreeHandle) -> Runner:
 
 
 def _row_failed(row: Mapping[str, Any]) -> bool:
-    return bool(row.get("timed_out")) or row.get("returncode") != 0
+    """A row failed: timed out, stalled (NF-2026-02526) or a non-zero/absent returncode."""
+    return (
+        bool(row.get("timed_out"))
+        or bool(row.get("stalled"))
+        or row.get("returncode") != 0
+    )
 
 
 def _routed_paths(spec: HostStageSpec, argv: Sequence[str]) -> set[str]:
@@ -1117,7 +1285,7 @@ def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[s
 _SUMMARY_KEYS = (
     "argv", "declared_argv", "returncode", "timed_out", "duration_seconds", "spawn_error",
     "argv_error", "failed_tests", "executable", "env_path", "stdout_log", "stderr_log",
-    "log_error",
+    "log_error", "stalled", "stall_reason", "stall_limits_error",
 )
 
 

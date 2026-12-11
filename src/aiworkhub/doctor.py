@@ -133,14 +133,36 @@ def stale_processing_result(recovery: Mapping[str, Any]) -> dict[str, Any]:
 
     ``ok:false`` with ``stale_processing:<n>`` when a card sits ``processing`` with
     a dead worker; a reply whose count cannot be read fails closed, never ok.
+
+    NF-2026-02526: also ``ok:false`` with ``stalled_finalization:<n>`` when a
+    finalization sits past its stall window.  A reply that carries no
+    ``stalled_finalizations`` count (an older reply shape) reports none; a
+    present count that cannot be read (``None``, bool, negative) fails closed
+    as ``stalled_finalization_unreadable``.
     """
     counts = recovery.get("counts")
-    stale = counts.get("stale_processing") if isinstance(counts, Mapping) else None
+    if not isinstance(counts, Mapping):
+        return {"ok": False, "error": "stale_processing_unreadable"}
+    stale = counts.get("stale_processing")
     if isinstance(stale, bool) or not isinstance(stale, int) or stale < 0:
         return {"ok": False, "error": "stale_processing_unreadable"}
+    stalled = counts.get("stalled_finalizations", 0)
+    if isinstance(stalled, bool) or not isinstance(stalled, int) or stalled < 0:
+        return {
+            "ok": False,
+            "error": "stalled_finalization_unreadable",
+            "stale_processing": stale,
+        }
+    result: dict[str, Any] = {"ok": True, "stale_processing": stale}
+    errors: list[str] = []
     if stale > 0:
-        return {"ok": False, "error": f"stale_processing:{stale}", "stale_processing": stale}
-    return {"ok": True, "stale_processing": 0}
+        errors.append(f"stale_processing:{stale}")
+    if stalled > 0:
+        errors.append(f"stalled_finalization:{stalled}")
+        result["stalled_finalizations"] = stalled
+    if errors:
+        result.update(ok=False, error=",".join(errors))
+    return result
 
 
 def _entry(name: str, state: str, summary: str) -> dict[str, Any]:

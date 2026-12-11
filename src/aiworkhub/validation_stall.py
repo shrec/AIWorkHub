@@ -697,7 +697,7 @@ def _terminate_pid(pid: int, stamp: int) -> None:
         k32.CloseHandle(handle)
 
 
-def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+def kill_process_tree(proc: subprocess.Popen[bytes], *, wait_seconds: float = 0.0) -> None:
     """Kill ``proc`` and every live descendant; never raises.
 
     The tree is listed before anything dies (a dead parent orphans its
@@ -705,8 +705,14 @@ def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
     immediately before it is killed: a vanished process or a reused pid (a
     different creation stamp) is skipped.  The root is killed last through its
     owned :class:`subprocess.Popen` handle.
+
+    NF-2026-02526: with ``wait_seconds > 0`` the call also waits, at most that
+    long, until every listed descendant is gone (termination is asynchronous
+    on Windows, so a descendant can still hold an inherited handle after the
+    root exited).  The default ``0`` keeps the call exactly as before.
     """
 
+    descendants: list[tuple[int, int]] = []
     with contextlib.suppress(Exception):
         windows = platform_io.is_windows()
         # A reaped POSIX root's pid may be reused, so its tree is listed only
@@ -727,6 +733,42 @@ def kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 _terminate_pid(pid, stamp)
     with contextlib.suppress(OSError):
         proc.kill()
+    if wait_seconds > 0:
+        _await_gone(descendants, float(wait_seconds), root=proc)
+
+
+def _await_gone(
+    identities: Sequence[tuple[int, int]],
+    wait_seconds: float,
+    *,
+    root: subprocess.Popen[bytes] | None = None,
+) -> None:
+    """Poll until no ``(pid, stamp)`` in ``identities`` is still that process, or the bound passes.
+
+    NF-2026-02526: with ``root`` on Windows each poll also re-lists the tree
+    under the root's pid (pinned by its owned Popen handle even after it
+    died) and kills any descendant the first listing missed -- a launcher
+    whose real interpreter was spawned while the tree was being killed -- so
+    it cannot outlive the kill holding the row's inherited output handles.
+    """
+
+    deadline = time.monotonic() + wait_seconds
+    pending = list(identities)
+    resweep = root is not None and platform_io.is_windows()
+    with contextlib.suppress(Exception):
+        while True:
+            if resweep and root is not None:
+                known = set(pending)
+                for pid, stamp in _tree_identities(root.pid):
+                    if pid == root.pid or (pid, stamp) in known:
+                        continue
+                    with contextlib.suppress(OSError):
+                        _terminate_pid(pid, stamp)
+                    pending.append((pid, stamp))
+            pending = [(pid, stamp) for pid, stamp in pending if _creation_stamp(pid) == stamp]
+            if not pending or time.monotonic() >= deadline:
+                return
+            time.sleep(_MIN_POLL_SECONDS)
 
 
 def _drain(stream: IO[bytes], sink: list[bytes], watchdog: StallWatchdog) -> None:

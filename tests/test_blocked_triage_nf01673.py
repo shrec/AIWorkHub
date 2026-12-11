@@ -461,6 +461,12 @@ def test_default_scope_is_unchanged_from_build_recovery_actions(tool, monkeypatc
     monkeypatch.setattr(completion_inbox, "build_completion_inbox", fake_inbox)
     monkeypatch.setattr(launch_queue_persist, "read_persisted_log", fake_log)
 
+    class _NoFinalizing:  # NF-2026-02526: the live finalizing rows, none here
+        def _latest_by_request(self):
+            return {}
+
+    monkeypatch.setattr(stale_recovery, "_finalizing_manager", _NoFinalizing)
+
     direct = stale_recovery.build_recovery_actions(topic="alpha", limit=50)
     by_default = tool(topic="alpha", limit=50)
     explicit = tool(topic="alpha", limit=50, scope="processing", sample=3)
@@ -468,8 +474,10 @@ def test_default_scope_is_unchanged_from_build_recovery_actions(tool, monkeypatc
     assert json.dumps(by_default) == json.dumps(direct) == json.dumps(explicit)
     assert calls[:2] == [("inbox", {"topic": "alpha", "limit": 50}), ("log", {"max_entries": 50})]
     assert list(direct) == [
-        "tool", "contract", "readonly", "topic", "recovery_actions", "counts", "authority_flags",
+        "tool", "contract", "readonly", "topic", "recovery_actions", "stalled_finalizations",
+        "counts", "authority_flags",
     ]
+    assert direct["stalled_finalizations"] == [] and direct["counts"]["stalled_finalizations"] == 0
     assert direct["contract"] == "B287_v1_readonly_recommendations"
     assert [
         (a["task_id"], a["action_type"], a["confidence"], a["rank"])
@@ -484,6 +492,7 @@ def test_default_scope_is_unchanged_from_build_recovery_actions(tool, monkeypatc
         "stale_processing": 4,
         "recovery_actions": 4,
         "by_action": {"kill_zombie": 1, "requeue": 1, "mark_done": 1, "escalate": 1},
+        "stalled_finalizations": 0,
     }
     assert direct["authority_flags"] == AUTHORITY_FLAGS
     assert list(direct["authority_flags"]) == list(AUTHORITY_FLAGS)
