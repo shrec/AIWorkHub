@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from aiworkhub import accept_neighbour_tests as neighbours
-from aiworkhub import parallelism, platform_io
+from aiworkhub import host_heavy_slots, parallelism, platform_io
 from aiworkhub import validation_runner as vr
 
 GIB = 1 << 30
@@ -16,6 +16,8 @@ def _host(monkeypatch: pytest.MonkeyPatch, cores: int, memory: int | None) -> No
     monkeypatch.setattr(neighbours.os, "cpu_count", lambda: cores)
     monkeypatch.setattr(parallelism, "get_cpu_capacity", lambda: cores)
     monkeypatch.setattr(platform_io, "available_memory_bytes", lambda *a, **k: memory)
+    # NF-2026-02617: unmeasured host CPU keeps the fixed per-run width.
+    monkeypatch.setattr(host_heavy_slots, "run_cpu_busy", lambda *a, **k: None)
     monkeypatch.delenv(ENV, raising=False)
 
 

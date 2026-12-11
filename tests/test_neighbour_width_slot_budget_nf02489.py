@@ -15,19 +15,25 @@ def _host(monkeypatch: pytest.MonkeyPatch, cores: int, memory: int | None = AMPL
     monkeypatch.setattr(neighbours.os, "cpu_count", lambda: cores)
     monkeypatch.setattr(parallelism, "get_cpu_capacity", lambda: cores)
     monkeypatch.setattr(platform_io, "available_memory_bytes", lambda *a, **k: memory)
+    # NF-2026-02617: a loaded host (90% CPU busy) keeps the fixed per-run budget.
+    monkeypatch.setattr(host_heavy_slots, "run_cpu_busy", lambda *a, **k: LOADED_BUSY)
     monkeypatch.delenv(ENV, raising=False)
+
+
+LOADED_BUSY = 0.9
 
 
 def _files(count: int) -> list[str]:
     return [f"tests/test_n{index:03d}.py" for index in range(count)]
 
 
-def test_sixteen_cores_use_the_per_run_budget_not_cores_minus_headroom(
+def test_sixteen_cores_loaded_host_falls_back_to_the_per_run_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _host(monkeypatch, 16)
     tests = _files(20)
-    assert neighbours.neighbour_width(tests) == 4
+    assert neighbours.neighbour_width(tests) == host_heavy_slots.per_run_cores(16) == 4
+    assert host_heavy_slots.elastic_run_cores(16) == 4
     assert " -n 4 " in neighbours.neighbour_command(tests)
 
 

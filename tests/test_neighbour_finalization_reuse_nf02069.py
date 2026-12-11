@@ -27,13 +27,15 @@ _RED = {"returncode": 1, "timed_out": False, "stdout_tail": "boom"}
 
 
 def _cores(monkeypatch: pytest.MonkeyPatch, count: int | None) -> None:
-    from aiworkhub import parallelism, platform_io
+    from aiworkhub import host_heavy_slots, parallelism, platform_io
 
     monkeypatch.setattr(neighbours.os, "cpu_count", lambda: count)
     # NF-2026-02434: the width is also bounded by the host's cores and memory;
     # pin both so the result does not depend on the machine running the test.
     monkeypatch.setattr(parallelism, "get_cpu_capacity", lambda: count or 1)
     monkeypatch.setattr(platform_io, "available_memory_bytes", lambda *a, **k: 1 << 40)
+    # NF-2026-02617: unmeasured host CPU keeps the fixed per-run width.
+    monkeypatch.setattr(host_heavy_slots, "run_cpu_busy", lambda *a, **k: None)
 
 
 # --- the explicit width ---------------------------------------------------------------

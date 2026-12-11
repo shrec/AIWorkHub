@@ -13,7 +13,7 @@ import ntpath
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -31,7 +31,8 @@ def per_run_cores(cpu_capacity: int | None = None) -> int:
     """Return the core budget of one heavy run: ``max(2, capacity // 4)``.
 
     ``capacity`` defaults to ``parallelism.get_cpu_capacity()``. ``slot_count``
-    and the neighbour xdist width (NF-2026-02489) both use this one budget.
+    uses this one budget; the neighbour xdist width (NF-2026-02489) uses it as the
+    floor of ``elastic_run_cores`` and on a busy or unmeasured host (NF-2026-02617).
     """
 
     from . import parallelism
@@ -168,8 +169,82 @@ def _cpu_busy(window: list[float] | None) -> tuple[float | None, list[float] | N
     fresh = [now, float(times[0]), float(times[1])]
     if window is None:
         return None, fresh
-    total = fresh[2] - window[2]
-    return ((fresh[1] - window[1]) / total if total > 0 else None), fresh
+    return _busy_fraction(window, fresh), fresh
+
+
+def _busy_fraction(before: Sequence[float], after: Sequence[float]) -> float | None:
+    """``delta busy / delta total`` of two ``(..., busy, total)`` CPU samples.
+
+    The one busy measurement of this module: ``_cpu_busy`` (elastic slots) and
+    ``run_cpu_busy`` (elastic run width) both use it. ``None`` when no CPU time
+    passed between the samples.
+    """
+
+    total = after[-1] - before[-1]
+    return (after[-2] - before[-2]) / total if total > 0 else None
+
+
+# NF-2026-02617: ``per_run_cores`` sizes a run as if ``slot_count`` runs kept their
+# cores busy, so every neighbour run used -n 4 on a 16-core host: a ~3700-test
+# closure took 48 min at finalization and 58 at accept while CPU sat at 30-40%.
+# A run may widen to the cores measured idle just before it starts, less
+# ``validation_runner.XDIST_HEADROOM_FRACTION`` of capacity kept free for the
+# interactive MCP server. The sample spans ELASTIC_RUN_SAMPLE_SECONDS; a measured
+# value is reused for ELASTIC_RUN_SAMPLE_TTL_SECONDS (one entry, so a run's command
+# and its record agree), an unmeasured one is never kept.
+ELASTIC_RUN_SAMPLE_SECONDS = 1.0
+ELASTIC_RUN_SAMPLE_TTL_SECONDS = ELASTIC_WINDOW_SECONDS
+_RUN_BUSY_LOCK = threading.Lock()
+_RUN_BUSY: list[float] = []  # [monotonic, busy] of the last measured sample, or empty
+
+
+def run_cpu_busy(sleep: Callable[[float], object] = time.sleep) -> float | None:
+    """Host CPU busy fraction over ELASTIC_RUN_SAMPLE_SECONDS; ``None`` when unmeasured.
+
+    Two ``platform_io.system_cpu_times`` samples through ``_busy_fraction``, the
+    measurement ``_cpu_busy`` uses. An unreadable sample returns ``None`` at once,
+    without sleeping; a fraction outside ``[0, 1]`` is unmeasured too.
+    """
+
+    from . import platform_io
+
+    with _RUN_BUSY_LOCK:
+        if _RUN_BUSY and time.monotonic() - _RUN_BUSY[0] < ELASTIC_RUN_SAMPLE_TTL_SECONDS:
+            return _RUN_BUSY[1]
+        before = platform_io.system_cpu_times()
+        if before is None:
+            return None
+        sleep(ELASTIC_RUN_SAMPLE_SECONDS)
+        after = platform_io.system_cpu_times()
+        busy = None if after is None else _busy_fraction(before, after)
+        if busy is None or not 0.0 <= busy <= 1.0:
+            return None
+        _RUN_BUSY[:] = [time.monotonic(), busy]
+        return busy
+
+
+def elastic_run_cores(cpu_capacity: int | None = None, busy: float | None = None) -> int:
+    """Return one heavy run's core budget from measured idle cores (NF-2026-02617).
+
+    ``max(per_run_cores(cap), floor(cap * (1 - busy)) - headroom)`` with
+    ``headroom = ceil(cap * validation_runner.XDIST_HEADROOM_FRACTION)``, so the
+    measured part never takes every core. ``cap`` defaults to
+    ``parallelism.get_cpu_capacity()`` and ``busy`` to ``run_cpu_busy()``. An
+    unmeasured, NaN or out-of-range ``busy`` fails closed to ``per_run_cores(cap)``,
+    the fixed width; a busy host lands there too.
+    """
+
+    import math
+
+    from . import parallelism, validation_runner
+
+    capacity = parallelism.get_cpu_capacity() if cpu_capacity is None else cpu_capacity
+    fixed = per_run_cores(capacity)
+    measured = run_cpu_busy() if busy is None else busy
+    if measured is None or not 0.0 <= measured <= 1.0:
+        return fixed
+    headroom = math.ceil(capacity * validation_runner.XDIST_HEADROOM_FRACTION)
+    return max(fixed, math.floor(capacity * (1.0 - measured)) - headroom)
 
 
 def _try_elastic(slots_dir: Path | None, busy: float | None) -> HostSlot | None:
