@@ -3672,6 +3672,8 @@ _SPARSE_FILL_REGULAR_MODES = {"100644": False, "100755": True}
 _SPARSE_SNAPSHOT_VALIDATION_HEAD = "validation_head"
 _SPARSE_SNAPSHOT_TOOLCHAIN_HEAD = "toolchain_head"
 _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX = "toolchain_index"
+# Git's own per-directory attribute file name: staged so checkout honours eol/text.
+_SPARSE_ATTRIBUTES_BASENAME = ".gitattributes"
 
 
 @dataclass(frozen=True)
@@ -3712,12 +3714,15 @@ class _SparseSnapshot:
     ``oid`` is the commit for a HEAD source and the listing digest for the
     unborn-HEAD index source; ``entries`` are ``(relative, blob_oid,
     executable)`` regular files under ``SPARSE_TOOLCHAIN_INPUT_ROOTS``.
+    ``attribute_entries`` are the same snapshot's ``.gitattributes`` files
+    (root and nested): staged for conversion only, never filled by themselves.
     """
 
     source: str
     git_root: Path
     oid: str
     entries: tuple[tuple[str, str, bool], ...] = ()
+    attribute_entries: tuple[tuple[str, str, bool], ...] = ()
 
     @property
     def label(self) -> str:
@@ -3811,21 +3816,28 @@ def _sparse_is_own_toplevel(validation_root: Path) -> tuple[bool, str]:
 
 
 def _sparse_snapshot_listing(
-    source: str, git_root: Path, oid: str
+    source: str,
+    git_root: Path,
+    oid: str,
+    *,
+    paths: Sequence[str] = SPARSE_TOOLCHAIN_INPUT_ROOTS,
+    basename: str = "",
 ) -> tuple[tuple[tuple[str, str, bool], ...], str, str]:
     """``(entries, listing_digest, error)`` of one snapshot's regular files.
 
     A commit is listed with ``git ls-tree -r -z --full-tree``; the unborn-HEAD
     index with ``git ls-files -s -z`` (stage 0 only). Only modes 100644/100755
     are kept. A failed listing never falls back to a working-tree walk.
+    ``paths`` limits the listing (default: the toolchain input roots; empty
+    lists the whole snapshot) and ``basename`` keeps only entries with that
+    file name.
     """
 
     from_index = source == _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX
     args: tuple[str, ...] = (
-        ("ls-files", "-s", "-z", "--", *SPARSE_TOOLCHAIN_INPUT_ROOTS)
+        ("ls-files", "-s", "-z", "--", *paths)
         if from_index
-        else ("ls-tree", "-r", "-z", "--full-tree", oid, "--",
-              *SPARSE_TOOLCHAIN_INPUT_ROOTS)
+        else ("ls-tree", "-r", "-z", "--full-tree", oid, "--", *paths)
     )
     listing, error = _sparse_fill_git(git_root, args)
     if listing is None:
@@ -3852,7 +3864,7 @@ def _sparse_snapshot_listing(
         if executable is None:
             continue
         relative = _sparse_relative(raw_name.decode("utf-8", errors="replace"))
-        if relative:
+        if relative and (not basename or posixpath.basename(relative) == basename):
             entries[relative] = (blob_oid, executable)
     digest = hashlib.sha256(listing.stdout).hexdigest()
     return (
@@ -3895,17 +3907,34 @@ def _resolve_sparse_snapshot(
             _SPARSE_SNAPSHOT_TOOLCHAIN_HEAD if oid else _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX
         )
     entries: tuple[tuple[str, str, bool], ...] = ()
+    attribute_entries: tuple[tuple[str, str, bool], ...] = ()
     if with_entries or source == _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX:
         entries, digest, error = _sparse_snapshot_listing(source, git_root, oid)
         if error:
             return None, error
         if source == _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX:
             oid = digest
-    return _SparseSnapshot(source=source, git_root=git_root, oid=oid, entries=entries), ""
+    if with_entries:
+        # Every .gitattributes of the SAME snapshot, wherever it lives: the
+        # fill stages them so git applies the repository's text/eol rules.
+        attribute_entries, _digest, error = _sparse_snapshot_listing(
+            source, git_root, oid if source != _SPARSE_SNAPSHOT_TOOLCHAIN_INDEX else "",
+            paths=(), basename=_SPARSE_ATTRIBUTES_BASENAME,
+        )
+        if error:
+            return None, error
+    return _SparseSnapshot(
+        source=source, git_root=git_root, oid=oid, entries=entries,
+        attribute_entries=attribute_entries,
+    ), ""
 
 
 def _checkout_sparse_blobs(
-    git_root: Path, temp_repo: Path, entries: Sequence[tuple[str, str, bool]]
+    git_root: Path,
+    temp_repo: Path,
+    entries: Sequence[tuple[str, str, bool]],
+    *,
+    attribute_entries: Sequence[tuple[str, str, bool]] = (),
 ) -> tuple[dict[str, bytes], str]:
     """Each wanted snapshot entry's checkout bytes, keyed by relative path.
 
@@ -3913,8 +3942,11 @@ def _checkout_sparse_blobs(
     ``git checkout-index`` into a request-scoped scratch directory, so git
     applies the repository's own eol conversion and smudge filters: a filled
     file is byte-identical to what a checkout of the snapshot writes (a raw
-    blob would drop an autocrlf CRLF). Nothing is read from a working tree and
-    the scratch is disposed before returning.
+    blob would drop an autocrlf CRLF). ``attribute_entries`` (the snapshot's
+    ``.gitattributes`` files, root and nested) are staged into the same private
+    index so git resolves text/eol attributes exactly as a real checkout does,
+    but only ``entries`` are written out. Nothing is read from a working tree
+    and the scratch is disposed before returning.
     """
 
     if not entries:
@@ -3925,11 +3957,13 @@ def _checkout_sparse_blobs(
         return {}, f"git_checkout_index_unavailable:{type(exc).__name__}"
     try:
         index_env = {"GIT_INDEX_FILE": str(scratch / "index")}
+        staged_entries = {relative: (oid, exe) for relative, oid, exe in attribute_entries}
+        staged_entries.update({relative: (oid, exe) for relative, oid, exe in entries})
         staged, error = _sparse_fill_git(
             git_root, ("update-index", "-z", "--index-info"), label="git_update_index",
             stdin_bytes=b"".join(
                 f"{'100755' if exe else '100644'} {oid}\t{relative}\0".encode("utf-8")
-                for relative, oid, exe in entries
+                for relative, (oid, exe) in sorted(staged_entries.items())
             ),
             extra_env=index_env,
         )
@@ -4050,7 +4084,10 @@ def _fill_sparse_snapshot(
         missing.append((relative, blob_oid, executable))
     if not missing:
         return SparseFillResult(snapshot=snapshot.label)
-    blobs, error = _checkout_sparse_blobs(snapshot.git_root, temp_repo, missing)
+    blobs, error = _checkout_sparse_blobs(
+        snapshot.git_root, temp_repo, missing,
+        attribute_entries=snapshot.attribute_entries,
+    )
     if error:
         # Fail closed, as a copy failure always has: no check may run on a
         # sparse tree missing its inputs. Nothing was written yet.
