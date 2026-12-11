@@ -42,7 +42,9 @@ def _completed(
 
 
 def _wait_for(capture: manager_transcript_capture.ManagerTranscriptCapture, key: str) -> dict:
-    deadline = time.monotonic() + 2
+    # Returns as soon as the status flips; a 2 s deadline flaked under
+    # neighbour-stage host load (NF-2026-02612), so the bound is generous.
+    deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         status = capture.status()
         if status[key]:
