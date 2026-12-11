@@ -1359,6 +1359,8 @@ def refresh_drifted_receipt(
     repo: Path,
     card: Mapping[str, Any],
     authority: ToolchainAuthority,
+    *,
+    require_drift: bool = False,
 ) -> tuple[dict[str, object] | None, str]:
     """Re-mint a launch receipt that fails ONLY with a drift code.
 
@@ -1377,15 +1379,20 @@ def refresh_drifted_receipt(
     and the drift code. Raises ``ValueError`` before anything is written:
     ``finalization_retry_toolchain_receipt_invalid:<code>`` for a tamper or
     corruption failure, ``finalization_retry_toolchain_unavailable:<missing>``
-    when the fresh preflight is not available.
+    when the fresh preflight is not available. NF-2026-02615:
+    ``require_drift`` (the automatic re-entry) also refuses a missing or
+    verifying receipt with ``toolchain_receipt_auto_refresh_refused:receipt_not_drifted``.
     """
-    if not isinstance(receipt, Mapping):
+    code = ""
+    if isinstance(receipt, Mapping):
+        try:
+            _verified_receipt_snapshot(receipt, repo, card)
+        except ValueError as exc:
+            code = str(exc) or "receipt_verification_failed"
+    if not code or not isinstance(receipt, Mapping):
+        if require_drift:
+            raise ValueError(f"{AUTO_REFRESH_REFUSED_PREFIX}:receipt_not_drifted")
         return None, ""
-    try:
-        _verified_receipt_snapshot(receipt, repo, card)
-        return None, ""
-    except ValueError as exc:
-        code = str(exc)
     tamper = _receipt_tamper_code(receipt, repo, card)
     if tamper or code not in RECEIPT_DRIFT_CODES:
         raise ValueError(f"finalization_retry_toolchain_receipt_invalid:{tamper or code}")
@@ -1465,6 +1472,124 @@ def reverify_cache_identity_drift(
         "previous_cache_identity": str(receipt.get("cache_identity") or ""),
         "cache_identity": cache_identity,
     }
+
+
+# NF-2026-02615: an honest drift at finalization re-enters it through
+# ``retry_finalization`` once per request, attributed to this system actor.
+AUTO_RECEIPT_REFRESH_ACTOR = "aiworkhub_toolchain_receipt_auto_refresh"
+AUTO_REFRESH_LIMIT = 1
+AUTO_REFRESH_REFUSED_PREFIX = "toolchain_receipt_auto_refresh_refused"
+AUTO_REFRESH_RESULT_KEY = "toolchain_authority_receipt_auto_refresh_result"
+AUTO_REFRESH_ERROR_KEY = "toolchain_authority_receipt_auto_refresh_error"
+RECEIPT_REFRESH_EVENT_KEY = "toolchain_authority_receipt_refresh_audit"
+# The bare code, or the classifier's ``finalize_failed:<code>:exit_code=<n>``,
+# optionally wrapped as ``receipt_refresh_required:<code>``; nothing chained.
+_TERMINAL_DIAGNOSTIC_RE = re.compile(
+    r"(?:finalize_failed:)?(?:" + re.escape(RECEIPT_REFRESH_REQUIRED_PREFIX) + r":)?"
+    r"(?P<code>[a-z0-9_]+)(?::exit_code=-?\d+)?"
+)
+
+
+def finalization_receipt_drift_code(event: object) -> str:
+    """The drift code a ``finalize_failed`` event failed with ONLY, else ``""``.
+
+    A ``receipt_refresh_required:`` wrapper is stripped before the membership
+    check; the classifier's diagnostic, which keeps only that prefix, returns
+    the prefix itself (``reverify_cache_identity_drift`` mints it only for a
+    tamper-free drift). Tamper, corruption and chained errors never match.
+    """
+    if not isinstance(event, Mapping) or event.get("state") != "finalize_failed":
+        return ""
+    match = _TERMINAL_DIAGNOSTIC_RE.fullmatch(str(event.get("error") or ""))
+    code = match.group("code") if match else ""
+    if code in RECEIPT_DRIFT_CODES or code == RECEIPT_REFRESH_REQUIRED_PREFIX:
+        return code
+    return ""
+
+
+def receipt_digest(receipt: object) -> str:
+    """Canonical sha256 of a receipt mapping; ``""`` when there is none."""
+    if not isinstance(receipt, Mapping):
+        return ""
+    canonical = json.dumps(
+        receipt, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def adopt_refreshed_receipt(
+    metadata: dict[str, Any],
+    drift_code: str,
+    refreshed_receipt: Mapping[str, Any] | None,
+    automatic: bool,
+    at: str,
+) -> dict[str, Any]:
+    """Swap in a re-minted receipt; return the audit fields for the event."""
+    if refreshed_receipt is None:
+        return {}
+    previous = receipt_digest(metadata.get(RECEIPT_CARD_KEY))
+    metadata[RECEIPT_CARD_KEY] = refreshed_receipt
+    if not drift_code:
+        return {}
+    return {
+        RECEIPT_REFRESH_EVENT_KEY: {
+            "drift_code": drift_code,
+            "previous_receipt_sha256": previous,
+            "refreshed_receipt_sha256": receipt_digest(refreshed_receipt),
+            "automatic": bool(automatic),
+            "at": at,
+        }
+    }
+
+
+def automatic_receipt_refreshes(events: Iterable[Mapping[str, Any]]) -> int:
+    """How many automatic receipt refreshes the request's events record."""
+    return sum(
+        1
+        for event in events
+        if isinstance(record := event.get(RECEIPT_REFRESH_EVENT_KEY), Mapping)
+        and record.get("automatic") is True
+    )
+
+
+def auto_refresh_refusal(latest: Mapping[str, Any], events: Iterable[Mapping[str, Any]]) -> str:
+    """Why the automatic re-entry may not run for ``latest``; ``""`` when it may."""
+    if not finalization_receipt_drift_code(latest):
+        return f"{AUTO_REFRESH_REFUSED_PREFIX}:not_receipt_drift"
+    if automatic_receipt_refreshes(events) >= AUTO_REFRESH_LIMIT:
+        return f"{AUTO_REFRESH_REFUSED_PREFIX}:limit_reached"
+    return ""
+
+
+def auto_refresh_drifted_receipt(manager: Any, event: Any) -> Any:
+    """Re-enter a drift-only ``finalize_failed`` once via ``retry_finalization``.
+
+    The first finalization already verified the launch receipt (the TOCTOU
+    binding); only its drift outcome is retried, and ``retry_finalization``
+    re-judges the refusal under the request lock and re-mints through
+    ``refresh_drifted_receipt``, which still refuses any tamper code. Any other
+    event, or one past ``AUTO_REFRESH_LIMIT``, is returned unchanged; else the
+    retry's answer is attached under ``AUTO_REFRESH_RESULT_KEY``. A raising
+    attempt is reported under AUTO_REFRESH_ERROR_KEY, never re-raised.
+    """
+    if not finalization_receipt_drift_code(event):
+        return event
+    request_id = str(event.get("request_id") or "")
+    try:
+        if auto_refresh_refusal(event, manager._request_events(request_id)):
+            return event
+        result = manager.retry_finalization(
+            request_id, str(event.get("task_id") or ""), auto_receipt_refresh=True
+        )
+    except Exception as exc:  # noqa: BLE001 - the finalization already ended
+        return {**event, AUTO_REFRESH_ERROR_KEY: f"{type(exc).__name__}:{exc}"[:500]}
+    return {**event, AUTO_REFRESH_RESULT_KEY: result}
+
+
+def finalize_validation_replay(manager: Any, request_id: str, supervisor_returncode: int) -> Any:
+    """The validation-only replay finalizer thread, with the one automatic refresh."""
+    event = manager._finalize_isolated_request(request_id, supervisor_returncode)
+    return auto_refresh_drifted_receipt(manager, event)
 
 
 def _verified_receipt_snapshot(

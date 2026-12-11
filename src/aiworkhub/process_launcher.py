@@ -6102,8 +6102,8 @@ class ProcessManager:
                 # and metadata: a server restart can reconcile the same
                 # request without a provider rerun or a replacement task.
                 thread = threading.Thread(
-                    target=self._finalize_isolated_request,
-                    args=(request_id, 0),
+                    target=_toolchain_authority.finalize_validation_replay,  # NF-2026-02615
+                    args=(self, request_id, 0),
                     name=f"aiworkhub-validation-replay-{request_id[:8]}",
                     daemon=True,
                 )
@@ -9601,7 +9601,7 @@ class ProcessManager:
                 if event is not None:
                     # NF-2026-01922: request lock released; a planned auto-return runs now.
                     validation_auto_rework.after_finalize(self, event)
-                    return event
+                    return _toolchain_authority.auto_refresh_drifted_receipt(self, event)
                 deferred = self._request_events(request_id)
                 if deferred:
                     latest = deferred[-1]
@@ -12373,10 +12373,12 @@ class ProcessManager:
         )
 
     def retry_finalization(
-        self, request_id: str, task_id: str, *, validation_lane: str = ""
+        self, request_id: str, task_id: str, *,
+        validation_lane: str = "", auto_receipt_refresh: bool = False,
     ) -> dict[str, Any]:
         """Retry retained deterministic finalization without a provider call.
 
+        NF-2026-02615: ``auto_receipt_refresh`` -- toolchain_authority.auto_refresh_drifted_receipt.
         ``validation_lane`` is the manager's explicit opt-in. Empty keeps
         today's behaviour byte for byte; ``"manager_host"`` additionally makes
         a ``validation_failed``/``finalize_failed`` request with a verifying
@@ -12397,7 +12399,8 @@ class ProcessManager:
 
         def _run() -> dict[str, Any]:
             with _FinalizerHeartbeat(request_id) as heartbeat:
-                result = self._retry_finalization(request_id, task_id, validation_lane, heartbeat)
+                result = self._retry_finalization(request_id, task_id, validation_lane, heartbeat,
+                    **({"auto_receipt_refresh": True} if auto_receipt_refresh else {}))
             # NF-2026-01922: the retried finalize released its lock; a planned
             # auto-return runs now -- unless the finalize was deferred, which
             # (as in ``_finalize_after_process_exit``) settles nothing.
@@ -12412,7 +12415,7 @@ class ProcessManager:
         request_id: str,
         task_id: str,
         validation_lane: str,
-        heartbeat: _FinalizerHeartbeat,
+        heartbeat: _FinalizerHeartbeat, *, auto_receipt_refresh: bool = False,
     ) -> dict[str, Any]:
         if not core.writes_allowed():
             return {
@@ -12473,6 +12476,9 @@ class ProcessManager:
                     "task_id": task_id,
                     "error": "request_task_identity_mismatch",
                 }
+            refusal = auto_receipt_refresh and _toolchain_authority.auto_refresh_refusal(latest, events)
+            if refusal:  # NF-2026-02615: the automatic re-entry, re-judged under the request lock
+                return {"ok": False, "request_id": request_id, "task_id": task_id, "error": refusal}
             # NF-2026-01645: the host lane forces the editor-hosted backend,
             # which ``run_validations`` refuses for every adapter outside its own
             # allowlist so a native CLI route never sheds its OS sandbox. That
@@ -12651,6 +12657,7 @@ class ProcessManager:
                 refreshed_receipt, receipt_drift = _toolchain_authority.refresh_drifted_receipt(
                     metadata.get(_toolchain_authority.RECEIPT_CARD_KEY),
                     self.repo, metadata, self._toolchain_authority,
+                    require_drift=auto_receipt_refresh,  # NF-2026-02615: re-mint only
                 )
             except ValueError as exc:
                 return {"ok": False, "request_id": request_id, "task_id": task_id, "error": str(exc)[:500]}
@@ -12661,9 +12668,10 @@ class ProcessManager:
                     runner,
                     request_id,
                     # NF-2026-01394: provenance names the verified calling
-                    # manager, never a hardcoded Codex default.
+                    # manager, never a hardcoded Codex default (NF-2026-02615: or itself).
                     actor=str(
-                        _calling_manager_identity(core).get("provider")
+                        auto_receipt_refresh and _toolchain_authority.AUTO_RECEIPT_REFRESH_ACTOR
+                        or _calling_manager_identity(core).get("provider")
                         or core._current_chat_provider()
                     ),
                     host_lane=host_lane,
@@ -12686,8 +12694,9 @@ class ProcessManager:
                 metadata.update(
                     _launcher_validation.host_lane_request_metadata(latest, metadata)
                 )
-            if refreshed_receipt is not None:
-                metadata[_toolchain_authority.RECEIPT_CARD_KEY] = refreshed_receipt
+            receipt_refresh = _toolchain_authority.adopt_refreshed_receipt(
+                metadata, receipt_drift, refreshed_receipt, auto_receipt_refresh, _utcnow()
+            )
             if refreshed_receipt is not None or host_lane:
                 write_json_0600(metadata_path, metadata)
             # The retry owns the finalizer heartbeat from the moment the request
@@ -12713,6 +12722,7 @@ class ProcessManager:
                 "finalization_retry_provider_launched": False,
                 "finalization_started_at": _utcnow(),
                 **({"toolchain_authority_receipt_refreshed": receipt_drift} if receipt_drift else {}),
+                **receipt_refresh,  # NF-2026-02615: drift code, both receipt digests, at
                 **({"finalization_retry_reclaimed_abandoned": True} if retryable_abandoned else {}),
             })
             finalize_retry_dispatch.mark_admitted(request_id, heartbeat.claim_epoch)  # NF-2026-02099/02478
