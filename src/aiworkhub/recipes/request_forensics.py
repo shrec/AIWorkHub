@@ -172,6 +172,20 @@ def _one_request(request_id: str) -> int:
         reason, detail = _reason(tail)
         return common.fail(SCHEMA_ID, reason, detail)
     supervisor = tail.get("supervisor") if isinstance(tail.get("supervisor"), dict) else {}
+    # NF-2026-02606: a launch that failed before its provider spawned has no
+    # supervisor; the owner's durable pre-provider record names its cause.
+    pre_provider = (
+        tail.get("pre_provider_failure")
+        if isinstance(tail.get("pre_provider_failure"), dict)
+        else None
+    )
+    if pre_provider is not None and not supervisor:
+        supervisor = {
+            "state": pre_provider.get("state"),
+            "error": pre_provider.get("reason"),
+            "last_meaningful_phase": pre_provider.get("launch_phase"),
+            "finished_at_epoch": pre_provider.get("recorded_at_epoch"),
+        }
 
     code, live = _ask(process_liveness.main, ["--request-id", request_id])
     processes = live.get("processes") if code == 0 else None
@@ -186,6 +200,7 @@ def _one_request(request_id: str) -> int:
             "state": supervisor.get("state"),
             "exit_code": supervisor.get("exit_code"),
             "error": str(supervisor.get("error") or "")[:MAX_TEXT_CHARS],
+            "pre_provider_failure": pre_provider,
             "phase": supervisor.get("last_meaningful_phase"),
             "started_at_epoch": supervisor.get("started_at_epoch"),
             "finished_at_epoch": supervisor.get("finished_at_epoch"),

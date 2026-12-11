@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from . import _common as common
+from . import request_log_tail
 
 SCHEMA_ID = "aiworkhub.recipe.process_liveness.v1"
 
@@ -131,9 +132,33 @@ def main(argv: list[str] | None = None) -> int:
         path = common.PROCESS_LOGS_DIR / f"{request_id}.supervisor.json"
         entry = _entry(path) if path.is_file() else None
         if entry is None:
-            return common.fail(
-                SCHEMA_ID, "request_not_found", f"no supervisor file at {path}"
+            # NF-2026-02606: a launch that failed before its provider spawned
+            # has no supervisor file; its durable record is the answer, and a
+            # process that never existed is measured not alive.
+            record = request_log_tail.load_pre_provider_failure(
+                common.PROCESS_LOGS_DIR, request_id
             )
+            if record is None:
+                return common.fail(
+                    SCHEMA_ID, "request_not_found", f"no supervisor file at {path}"
+                )
+            entry = {
+                "request_id": request_id,
+                "claimed_state": record["state"],
+                "exit_code": None,
+                "error": str(record.get("reason") or "")[:200],
+                "child_pid": None,
+                "child_alive": False,
+                "supervisor_pid": None,
+                "supervisor_alive": False,
+                "started_at_epoch": None,
+                "finished_at_epoch": record.get("recorded_at_epoch"),
+                "heartbeat_at_epoch": None,
+                "timeout_seconds": None,
+                "timeout_enforced": None,
+                "status_mtime_epoch": None,
+                "pre_provider_failure": record,
+            }
         return common.emit(
             {
                 "schema_id": SCHEMA_ID,

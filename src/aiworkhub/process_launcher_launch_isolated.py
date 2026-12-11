@@ -194,6 +194,7 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "provision_opencode_worker_config",
     "quality_review",
     "recheck_reviewer_target",
+    "record_pre_provider_launch_failure",
     "relaunch_input_paths",
     "reviewer_prewarm_capacity",
     "reviewer_prewarm_refusal",
@@ -473,6 +474,7 @@ def launch_isolated(
     project_context = _pl.project_context
     provision_opencode_worker_config = _pl.provision_opencode_worker_config
     quality_review = _pl.quality_review
+    record_pre_provider_launch_failure = _pl.record_pre_provider_launch_failure
     reviewer_prewarm_capacity = _pl.reviewer_prewarm_capacity
     runtime_adapters = _pl.runtime_adapters
     sandbox_argv = _pl.sandbox_argv
@@ -514,10 +516,12 @@ def launch_isolated(
         # and return a bounded non-ok receipt WITHOUT appending any event,
         # so terminalization stays exactly-once and a live/terminalized
         # reservation is never stolen.
+        # NF-2026-02606: this runs from the launch-failure handler, so a
+        # cleanup or claim-cancel exception never raises out of it.
         if workspace is not None:
             try:
                 cleanup_workspace(workspace.repo, workspace.path, workspace.home)
-            except WorkspaceError:
+            except Exception:  # noqa: BLE001 - failure handler never raises
                 pass
         if spec_path is not None:
             # NF-2026-01354: a launch that never went live leaves no relaunch inputs.
@@ -526,7 +530,10 @@ def launch_isolated(
         if authority_path is not None:
             unlink_if_regular(authority_path)
         if bridge_request is not None:
-            vscode_lm_bridge.cancel_request(bridge_request)
+            try:
+                vscode_lm_bridge.cancel_request(bridge_request)
+            except Exception:  # noqa: BLE001 - failure handler never raises
+                pass
         claimed_task_transition = "not_claimed"
         if claimed:
             # The reservation is somebody else's to terminalize, but the
@@ -2004,12 +2011,15 @@ def launch_isolated(
         # Cancel the VS Code LM claim BEFORE deleting the request workspace
         # it refers to, so a claim never outlives its workspace.
         # NF-2026-01007: a reviewer's retained live candidate is not a failure.
-        for release_error in launch_release_failures(
+        # NF-2026-02606: the release never raises, and its errors are appended
+        # AFTER the original launch cause already at the head of ``reason``.
+        release_errors = launch_release_failures(
             _release_launch_request_resources(
                 bridge_request=bridge_request, workspace=workspace
             ),
             reviewer=quality_review_binding is not None,
-        ):
+        )
+        for release_error in release_errors:
             reason += ":" + release_error
         if spec_path is not None:
             # NF-2026-01354: a launch that never went live leaves no relaunch inputs.
@@ -2019,6 +2029,28 @@ def launch_isolated(
             unlink_if_regular(authority_path)
         if admission_receipt is not None:
             return admission_receipt
+
+        # NF-2026-02606: a request that never spawned a provider leaves no
+        # supervisor file or log, so record its cause durably under the id the
+        # caller will query (minted here when the launch never assigned one).
+        # The writer never raises and is a no-op once a supervisor file exists.
+        minted_request_id = (
+            None if (request_id or reserved_request_id) else uuid.uuid4().hex
+        )
+        record_error = record_pre_provider_launch_failure(
+            getattr(self, "process_dir", None),
+            request_id=str(request_id or reserved_request_id or minted_request_id),
+            task_id=task_id,
+            runner=runner,
+            topic=topic,
+            adapter_id=adapter_id,
+            reason=reason,
+            launch_phase=launch_phase,
+            exception_type=type(exc).__name__,
+            release_errors=release_errors,
+        )
+        if record_error:
+            reason += ":" + record_error
         if claim_release_retained:
             return {
                 "ok": False,
@@ -2045,7 +2077,7 @@ def launch_isolated(
             topic,
             adapter_id,
             reason,
-            request_id=request_id,
+            request_id=request_id or minted_request_id,
             state="launch_failed" if claimed else "blocked",
             diagnostic=diagnostic,
         )

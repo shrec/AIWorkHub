@@ -3626,6 +3626,13 @@ def _release_launch_request_resources(
     cancelled BEFORE that workspace is deleted -- otherwise the claim outlives
     the workspace it names.  Returns the ordered release errors (empty when
     clean); a claim-cancel failure never prevents the workspace cleanup.
+
+    NF-2026-02606: this runs inside a launch-failure handler, so it never
+    raises.  An unexpected cancel/cleanup exception becomes a bounded
+    ``bridge_release_failed:<ExcType>:<msg>`` / ``cleanup_failed:<ExcType>:<msg>``
+    entry, which the caller appends AFTER the original launch cause instead of
+    letting it replace that cause.  The two typed errors keep their historical
+    text, which ``LIVE_CANDIDATE_RETAINED`` prefix-matches.
     """
 
     errors: list[str] = []
@@ -3633,13 +3640,117 @@ def _release_launch_request_resources(
         try:
             cancel(bridge_request)
         except vscode_lm_bridge.BridgeError as exc:
-            errors.append(f"bridge_cancel_failed:{exc}")
+            errors.append(f"bridge_cancel_failed:{exc}"[:_RELEASE_ERROR_MAX_CHARS])
+        except Exception as exc:  # noqa: BLE001 - failure handler never raises
+            errors.append(_bounded_release_error("bridge_release_failed", exc))
     if workspace is not None:
         try:
             cleanup(workspace.repo, workspace.path, workspace.home)
         except WorkspaceError as exc:
-            errors.append(f"cleanup_failed:{exc}")
+            errors.append(f"cleanup_failed:{exc}"[:_RELEASE_ERROR_MAX_CHARS])
+        except Exception as exc:  # noqa: BLE001 - failure handler never raises
+            errors.append(_bounded_release_error("cleanup_failed", exc))
     return errors
+
+
+_RELEASE_ERROR_MAX_CHARS = 400
+_RELEASE_ERROR_DETAIL_CHARS = 200
+
+
+def _bounded_release_error(kind: str, exc: BaseException) -> str:
+    """``<kind>:<ExcType>:<msg>`` with the message bounded (NF-2026-02606)."""
+
+    detail = " ".join(str(exc).split())[:_RELEASE_ERROR_DETAIL_CHARS]
+    return f"{kind}:{type(exc).__name__}:{detail}"[:_RELEASE_ERROR_MAX_CHARS]
+
+
+def record_pre_provider_launch_failure(
+    process_dir: Path | None,
+    *,
+    request_id: str,
+    task_id: str,
+    runner: str,
+    topic: str,
+    adapter_id: str,
+    reason: str,
+    launch_phase: str = "",
+    exception_type: str = "",
+    release_errors: Iterable[str] = (),
+    overwrite: bool = True,
+) -> str:
+    """Durably record why ``request_id`` failed before its provider spawned.
+
+    NF-2026-02606: such a launch leaves no supervisor file and no log, so
+    request_log_tail, process_liveness and the finalization-retry path all
+    answered ``request_not_found`` and the cause was lost.  The record's name,
+    schema and reader are owned by ``recipes.request_log_tail``; this is its one
+    writer.  A request whose supervisor file exists spawned a provider and is
+    left to that file.  ``overwrite=False`` keeps the first recorded cause.
+
+    Never raises: returns ``""`` when recorded or not applicable (no process
+    directory, or not a launcher request id), otherwise a bounded
+    ``pre_provider_record_failed:<ExcType>:<msg>`` entry the caller appends
+    after the original cause.
+    """
+
+    if process_dir is None:
+        return ""
+    tmp_path: Path | None = None
+    try:
+        from .recipes import _common as _recipe_common
+        from .recipes import request_log_tail as _log_tail
+
+        if not _recipe_common.is_request_id(str(request_id or "")):
+            return ""
+        directory = Path(process_dir)
+        if (directory / f"{request_id}.supervisor.json").exists():
+            return ""
+        path = _log_tail.pre_provider_failure_path(directory, request_id)
+        if not overwrite and path.exists():
+            return ""
+        limit = _log_tail.PRE_PROVIDER_FAILURE_MAX_TEXT
+        payload = {
+            "schema_id": _log_tail.PRE_PROVIDER_FAILURE_SCHEMA_ID,
+            "state": _log_tail.PRE_PROVIDER_FAILURE_STATE,
+            "provider_spawned": False,
+            "request_id": request_id,
+            "task_id": str(task_id or "")[:limit],
+            "runner": str(runner or "")[:limit],
+            "topic": str(topic or "")[:limit],
+            "adapter_id": str(adapter_id or "")[:limit],
+            "launch_phase": str(launch_phase or "")[:limit],
+            "exception_type": str(exception_type or "")[:limit],
+            "reason": str(reason or "")[:limit],
+            "release_errors": [
+                str(error)[:limit] for error in release_errors
+            ][: _log_tail.PRE_PROVIDER_FAILURE_MAX_ERRORS],
+            "recorded_at_epoch": time.time(),
+        }
+        directory.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(
+            f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        tmp_path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+        atomic_replace(tmp_path, path)
+        tmp_path = None
+    except Exception as exc:  # noqa: BLE001 - failure handler never raises
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return _bounded_release_error("pre_provider_record_failed", exc)
+    return ""
+
+
+def load_pre_provider_launch_failure(
+    process_dir: Path, request_id: str
+) -> dict[str, Any] | None:
+    """The owner reader of the pre-provider failure record (NF-2026-02606)."""
+
+    from .recipes import request_log_tail as _log_tail
+
+    return _log_tail.load_pre_provider_failure(Path(process_dir), str(request_id or ""))
 
 
 def _task_authority_repo(repo: Path, card: dict[str, Any]) -> Path:
@@ -7475,6 +7586,21 @@ class ProcessManager:
         """
 
         def _fail(reason: str) -> None:
+            # NF-2026-02606: a reviewer that never spawned leaves no supervisor
+            # file, so record its cause durably first (never raises, keeps a
+            # cause launch_isolated already recorded, and skips a request whose
+            # provider did spawn).
+            record_pre_provider_launch_failure(
+                getattr(self, "process_dir", None),
+                request_id=request_id,
+                task_id=reviewer_task_id,
+                runner=runner,
+                topic="quality_review",
+                adapter_id=adapter_id,
+                reason=reason,
+                launch_phase="reviewer_launch_owner",
+                overwrite=False,
+            )
             self._terminalize_reviewer_attempt(
                 request_id, reviewer_task_id, runner, adapter_id, reason=reason
             )
@@ -12222,6 +12348,23 @@ class ProcessManager:
         with admission:
             events = self._request_events(request_id)
             if not events:
+                # NF-2026-02606: a launch that failed before its provider
+                # spawned may have no lifecycle event; its durable record
+                # names the cause instead of a bare not-found.
+                pre_provider = load_pre_provider_launch_failure(
+                    self.process_dir, request_id
+                )
+                if pre_provider is not None and str(
+                    pre_provider.get("task_id") or ""
+                ) == str(task_id or ""):
+                    return {
+                        "ok": False,
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "error": "request_failed_pre_provider",
+                        "reason": pre_provider.get("reason"),
+                        "pre_provider_failure": pre_provider,
+                    }
                 return {
                     "ok": False,
                     "request_id": request_id,
@@ -12292,7 +12435,7 @@ class ProcessManager:
                 and not retryable_host_lane
                 and not retryable_abandoned
             ):
-                return {
+                refusal: dict[str, Any] = {
                     "ok": False,
                     "request_id": request_id,
                     "task_id": task_id,
@@ -12301,6 +12444,15 @@ class ProcessManager:
                         + (latest_state or "missing")
                     ),
                 }
+                # NF-2026-02606: a launch_failed/blocked request that never
+                # spawned a provider carries its durable cause with the refusal.
+                pre_provider = load_pre_provider_launch_failure(
+                    self.process_dir, request_id
+                )
+                if pre_provider is not None:
+                    refusal["reason"] = pre_provider.get("reason")
+                    refusal["pre_provider_failure"] = pre_provider
+                return refusal
             metadata_path = self._metadata_from_events(events)
             if (
                 metadata_path is None

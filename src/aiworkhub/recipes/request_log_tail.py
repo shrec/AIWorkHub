@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
+from typing import Any
 
 from . import _common as common
 
@@ -54,6 +56,69 @@ _SUPERVISOR_FIELDS = (
     "capture_errors",
 )
 
+# NF-2026-02606: a launch that fails before its provider spawns leaves no
+# supervisor file and no log, so every forensic reader answered
+# ``request_not_found`` and the launch's real cause was lost.  The launcher
+# writes one bounded record beside where the supervisor file would have been.
+# This module owns its name, schema and reader, so the writer
+# (``process_launcher``), the recipes and the finalization-retry path share one
+# definition.  The suffix matches neither ``*.supervisor.json`` nor
+# ``*.request.json``, so no supervisor scan mistakes it for a process.
+PRE_PROVIDER_FAILURE_SCHEMA_ID = "aiworkhub.launch.pre_provider_failure.v1"
+PRE_PROVIDER_FAILURE_SUFFIX = ".pre_provider_failure.json"
+PRE_PROVIDER_FAILURE_STATE = "launch_failed_pre_provider"
+PRE_PROVIDER_FAILURE_MAX_TEXT = 2000
+PRE_PROVIDER_FAILURE_MAX_ERRORS = 16
+_PRE_PROVIDER_FIELDS = (
+    "request_id",
+    "task_id",
+    "runner",
+    "topic",
+    "adapter_id",
+    "launch_phase",
+    "exception_type",
+    "reason",
+    "recorded_at_epoch",
+)
+
+
+def pre_provider_failure_path(process_dir: Path, request_id: str) -> Path:
+    """Where the pre-provider failure record of ``request_id`` lives."""
+    return Path(process_dir) / f"{request_id}{PRE_PROVIDER_FAILURE_SUFFIX}"
+
+
+def load_pre_provider_failure(
+    process_dir: Path, request_id: str
+) -> dict[str, Any] | None:
+    """The bounded pre-provider failure record of ``request_id``, or ``None``.
+
+    A malformed request id, an unreadable file or a foreign schema is ``None``:
+    absent evidence, never a synthesized cause.
+    """
+    if not common.is_request_id(request_id):
+        return None
+    raw = common.load_json(pre_provider_failure_path(process_dir, request_id))
+    if not isinstance(raw, dict) or raw.get("schema_id") != PRE_PROVIDER_FAILURE_SCHEMA_ID:
+        return None
+    record: dict[str, Any] = {
+        "schema_id": PRE_PROVIDER_FAILURE_SCHEMA_ID,
+        "state": PRE_PROVIDER_FAILURE_STATE,
+        "provider_spawned": False,
+    }
+    for key in _PRE_PROVIDER_FIELDS:
+        value = raw.get(key)
+        record[key] = (
+            value[:PRE_PROVIDER_FAILURE_MAX_TEXT] if isinstance(value, str) else value
+        )
+    errors = raw.get("release_errors")
+    record["release_errors"] = [
+        str(error)[:PRE_PROVIDER_FAILURE_MAX_TEXT]
+        for error in (errors if isinstance(errors, list) else [])[
+            :PRE_PROVIDER_FAILURE_MAX_ERRORS
+        ]
+    ]
+    return record
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -73,12 +138,21 @@ def main(argv: list[str] | None = None) -> int:
 
     log_path = common.PROCESS_LOGS_DIR / f"{request_id}.{args.stream}.log"
     supervisor_path = common.PROCESS_LOGS_DIR / f"{request_id}.supervisor.json"
-    if not log_path.exists() and not supervisor_path.exists():
-        return common.fail(
-            SCHEMA_ID,
-            "request_not_found",
-            f"no process log or supervisor file for {request_id}",
+    pre_provider_failure = None
+    if not supervisor_path.exists():
+        # A launch that failed before its provider spawned has no supervisor
+        # file (its log may exist, touched empty before the spawn); its durable
+        # record still names the cause.  The writer skips spawned requests, so
+        # a present record always means the provider never started.
+        pre_provider_failure = load_pre_provider_failure(
+            common.PROCESS_LOGS_DIR, request_id
         )
+        if pre_provider_failure is None and not log_path.exists():
+            return common.fail(
+                SCHEMA_ID,
+                "request_not_found",
+                f"no process log, supervisor file or pre-provider failure record for {request_id}",
+            )
 
     tail = ""
     log_bytes = 0
@@ -145,6 +219,7 @@ def main(argv: list[str] | None = None) -> int:
             "tail": tail,
             "supervisor": supervisor,
             "request": request,
+            "pre_provider_failure": pre_provider_failure,
         }
     )
 
