@@ -33,7 +33,7 @@ from . import (
 from . import accept_failure_cause
 from . import base_drift_proof as base_drift_proof_module
 from . import manager_console_identity, manager_mailbox, manager_reroute_identity, manager_route_probe
-from . import platform_io, repo_git_exclude, repository_state
+from . import platform_io, repo_git_exclude, repository_state, reviewer_launch_refusal as _rlr
 from . import runtime_generation
 from . import shared_router
 from . import sqlite_readonly
@@ -1815,6 +1815,8 @@ def _check_card_scoped_write_authority(
             # claim-start path; task_engine then compare-and-swaps the concrete
             # launch_request_id and rejects concurrent/different requests.
             return {"allowed": True, "reason": "card_scoped_launch_attach_allowed"}
+        if lifecycle == "blocked" and topic == "quality_review" and not _rlr.reviewer_auth_relaunch_refusal(card):
+            return {"allowed": True, "reason": _rlr.REVIEWER_AUTH_RELAUNCH_ALLOWED_REASON}  # NF-2026-02622
         return {"allowed": False, "reason": f"card_scoped_claim_start_ineligible:{lifecycle}"}
     if claimed_by != card_runner:
         return {"allowed": False, "reason": f"card_scoped_claimed_by_mismatch:{claimed_by}"}

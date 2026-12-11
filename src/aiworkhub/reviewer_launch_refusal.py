@@ -10,7 +10,7 @@ unchanged under the ``process_launcher`` module size ratchet (NF-2026-02036);
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from . import vscode_lm_activity
@@ -86,6 +86,114 @@ def claim_failure_reason(claim: Mapping[str, Any]) -> str:
     return "quality_review_claim_failed:" + str(
         claim.get("stderr") or claim.get("stdout") or ""
     )[:DETAIL_LIMIT]
+
+
+def auth_relaunch_requeue_refusal(
+    created: Mapping[str, Any],
+    *,
+    reviewer_task_id: str,
+    read_card: Callable[[str], object],
+    read_errors: tuple[type[BaseException], ...],
+    ineligible: Callable[[Mapping[str, Any]], str],
+    requeue: Callable[[str], Mapping[str, Any]],
+) -> str:
+    """NF-2026-02622: requeue an auth-failed reviewer card under its own id.
+
+    ``""`` means there is nothing to refuse: the create did not collide with
+    this exact card, the card is not the one eligible lifecycle (``ineligible``
+    names why not and the existing disposition path then names its own reason),
+    or the card was requeued to ``pending`` and relaunches as any requeued card
+    does.  A requeue the task store declined is the named refusal returned.
+    """
+
+    if str(created.get("stderr") or "").strip() != f"task_already_exists:{reviewer_task_id}":
+        return ""
+    try:
+        card = read_card(reviewer_task_id)
+    except read_errors:
+        return ""
+    if not isinstance(card, Mapping) or ineligible(card):
+        return ""
+    reply = requeue(reviewer_task_id)
+    if reply.get("ok") is True:
+        return ""
+    return ("quality_review_auth_relaunch_failed:" + reply_detail(reply))[:DETAIL_LIMIT]
+
+
+REVIEWER_AUTH_RELAUNCH_ALLOWED_REASON = "card_scoped_reviewer_auth_relaunch_allowed"
+
+
+def reviewer_auth_relaunch_refusal(card: Mapping[str, Any]) -> str:
+    """Why this card may NOT be relaunched under its own id, else ``""``.
+
+    NF-2026-02622: the one blocked lifecycle a reviewer relaunch accepts is a
+    ``quality_review`` card that ended ``launch_failed`` with a reason from
+    ``claude_auth.TYPED_AUTH_FAILURE_REASONS`` (the single auth vocabulary).
+    Every other blocked card keeps its refusal, and each refusal is named.
+    ``core`` is imported lazily: it imports this module at load time.
+    """
+
+    from . import claude_auth, core
+
+    if str(card.get("topic") or "") != "quality_review":
+        return "reviewer_auth_relaunch_not_quality_review"
+    lifecycle = core._lifecycle_state(dict(card))
+    if lifecycle != "blocked":
+        return f"reviewer_auth_relaunch_not_blocked:{lifecycle}"
+    worker_status = str(card.get("worker_status") or "")
+    substatus = str(card.get("terminal_substatus") or worker_status)
+    if worker_status != "launch_failed" or substatus != "launch_failed":
+        return f"reviewer_auth_relaunch_not_launch_failed:{substatus[:60]}"
+    reason = str(card.get("blocker_reason") or card.get("launch_error") or "").strip()
+    if reason not in claude_auth.TYPED_AUTH_FAILURE_REASONS:
+        return "reviewer_auth_relaunch_not_auth_classified"
+    claimed_by = str(card.get("claimed_by") or "")
+    if claimed_by and claimed_by != str(card.get("runner") or ""):
+        return "reviewer_auth_relaunch_claimed_by_other_runner"
+    return ""
+
+
+def relaunch_auth_failed_reviewer_card(task_id: str) -> dict[str, Any]:
+    """Requeue an auth-failed reviewer card under the SAME task id.
+
+    The canonical claim compare-and-swap only takes a ``pending`` card, so the
+    one eligible blocked episode is first returned to ``pending`` through
+    ``core.retry_terminal_task`` (same id, durable ``retry_terminal`` event).
+    Anything the predicate refuses is returned with its named reason.
+    """
+
+    from . import core
+
+    card, error = core._live_card(task_id)
+    if error:
+        return error
+    assert card is not None
+    refusal_reason = reviewer_auth_relaunch_refusal(card)
+    if refusal_reason:
+        return core._lifecycle_error(refusal_reason)
+    terminal_failure = card.get("terminal_failure")
+    evidence = (
+        terminal_failure.get("evidence") if isinstance(terminal_failure, Mapping) else None
+    )
+    request_id = str(
+        (evidence.get("request_id") if isinstance(evidence, Mapping) else "")
+        or card.get("launch_request_id")
+        or ""
+    ).strip()
+    if not request_id:
+        return core._lifecycle_error("reviewer_auth_relaunch_request_id_missing")
+    # Not ``automatic``: the credential class is exactly what an unattended
+    # retry refuses, and this relaunch is bounded by the predicate above. The
+    # reason names the same field the predicate classified (blocker_reason,
+    # else launch_error), never a missing one.
+    auth_reason = str(card.get("blocker_reason") or card.get("launch_error") or "").strip()
+    return core.retry_terminal_task(
+        task_id,
+        request_id,
+        "launch_failed",
+        reason=f"reviewer_auth_relaunch:{auth_reason}"[:500],
+        topic="quality_review",
+    )
 
 
 def binding_failure_reason(exc: BaseException) -> str:

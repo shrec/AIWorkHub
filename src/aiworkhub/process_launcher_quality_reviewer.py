@@ -504,6 +504,22 @@ def ensure_quality_reviewer_card_bound(
             )
         return _refusal.refusal(ident, reason)
 
+    if not create_ok and not create_structured:
+        # NF-2026-02622: a reviewer card that ended launch_failed with an auth
+        # classification is requeued under the SAME id; any other blocked card
+        # falls through to the disposition below, which names its own reason.
+        auth_refusal = _refusal.auth_relaunch_requeue_refusal(
+            created,
+            reviewer_task_id=reviewer_task_id,
+            read_card=lambda t: _parse_card(self._show_task(t), t),
+            read_errors=(LaunchRejected,),
+            ineligible=_refusal.reviewer_auth_relaunch_refusal,
+            requeue=_refusal.relaunch_auth_failed_reviewer_card,
+        )
+        if auth_refusal:
+            failed = _fail(auth_refusal)
+            core.release_review_wake(target_task_id, failed["error"])
+            return failed
     if not create_ok and not create_structured:  # NF-2026-02234: relaunch a requeued card
         failed = quality_reviewer.existing_reviewer_card_failure(
             created, create_detail, _fail, lambda t: _parse_card(self._show_task(t), t),

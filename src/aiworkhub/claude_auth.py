@@ -8,6 +8,7 @@ launch before task claim when the subscription session is not usable.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -906,13 +907,114 @@ class PolledProbe:
         return status, float("inf")
 
 
+# NF-2026-02622: a host probe a minute after a failed launch succeeded, so one
+# not-launchable answer is not yet a verdict.  The refresh re-probes with a
+# bounded backoff (at most REFRESH_REPROBE_MAX_PROBES probes, none started once
+# the next wait would pass REFRESH_REPROBE_DEADLINE_SECONDS) and concurrent
+# refreshes take turns on one lock file under ``<repo>/.aiworkhub/runtime`` so
+# parallel launches never race the same refresh token.
+REFRESH_REPROBE_MAX_PROBES = 3
+REFRESH_REPROBE_BACKOFF_SECONDS = (5.0, 15.0)
+REFRESH_REPROBE_DEADLINE_SECONDS = 60.0
+REFRESH_LOCK_FILENAME = "claude_auth_refresh.lock"
+REFRESH_LOCK_TIMEOUT_REASON = "claude_auth_refresh_lock_timeout"
+REFRESH_LOCK_UNAVAILABLE_REASON = "claude_auth_refresh_lock_unavailable"
+# No repository known: only this process can be serialized; named, never silent.
+REFRESH_LOCK_PROCESS_LOCAL = "process_local_no_repo"
+REFRESH_LOCK_REPO = "repo_runtime_lock"
+_refresh_thread_lock = threading.Lock()
+
+
+class _RefreshLockDeclined(Exception):
+    """The refresh lock could not be taken; ``reason`` is the named cause."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@contextlib.contextmanager
+def _refresh_serialized(repo: Path | None) -> Iterator[str]:
+    """Serialize one refresh against every other launch of this repository.
+
+    With a repository known the lock is ``<repo>/.aiworkhub/runtime/
+    claude_auth_refresh.lock`` (never outside the repository); without one only
+    threads of this process take turns.  A lock that cannot be taken in the
+    shared bounded wait declines with a named reason instead of refreshing
+    unserialized.
+    """
+
+    if repo is None:
+        with _refresh_thread_lock:
+            yield REFRESH_LOCK_PROCESS_LOCAL
+        return
+    from . import platform_io, runtime_temp
+
+    fd: int | None = None
+    try:
+        lock_dir = runtime_temp.repo_runtime_dir(repo)
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            str(lock_dir / REFRESH_LOCK_FILENAME),
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0),
+            0o600,
+        )
+        platform_io.lock_fd(fd, blocking=True)
+    except platform_io.AdvisoryLockTimeout as exc:
+        if fd is not None:
+            os.close(fd)
+        raise _RefreshLockDeclined(REFRESH_LOCK_TIMEOUT_REASON) from exc
+    except (OSError, runtime_temp.RuntimeTempError) as exc:
+        if fd is not None:
+            os.close(fd)
+        raise _RefreshLockDeclined(
+            f"{REFRESH_LOCK_UNAVAILABLE_REASON}:{type(exc).__name__}"
+        ) from exc
+    try:
+        yield REFRESH_LOCK_REPO
+    finally:
+        try:
+            platform_io.unlock_fd(fd)
+        finally:
+            os.close(fd)
+
+
+def _reprobe_until_launchable(
+    path: str,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float],
+) -> dict[str, Any]:
+    """Probe, and re-probe a not-launchable answer within the bounded budget."""
+
+    started = clock()
+    attempts = 0
+    while True:
+        result = _probe_auth_status(path)
+        attempts += 1
+        if result.get("launchable") is True or attempts >= REFRESH_REPROBE_MAX_PROBES:
+            break
+        wait = REFRESH_REPROBE_BACKOFF_SECONDS[
+            min(attempts - 1, len(REFRESH_REPROBE_BACKOFF_SECONDS) - 1)
+        ]
+        if clock() - started + wait >= REFRESH_REPROBE_DEADLINE_SECONDS:
+            break
+        sleep(wait)
+    return {**result, "probe_attempts": attempts}
+
+
 def refresh_subscription_session_for_retry(
     executable: str | None = None,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> dict[str, Any]:
     """Ask the host CLI to refresh OAuth before copying credentials to a worker.
 
     This deliberately bypasses cached/persisted failure circuits, but it does
     not clear them. Only a successful retried provider request may do that.
+    A not-launchable probe is re-probed with a bounded backoff (``sleep`` and
+    ``clock`` are injectable and resolved at call time), and the whole refresh
+    holds one in-repo lock so concurrent launches serialize.
     """
 
     resolved = executable or shutil.which("claude") or ""
@@ -942,7 +1044,25 @@ def refresh_subscription_session_for_retry(
             "status": "not_installed",
             "blocker_reason": "claude_executable_is_editor_launcher",
         }
-    return _probe_auth_status(path)
+    # Lazy: this module stays stdlib-only at import time.
+    from . import runtime_temp
+
+    try:
+        with _refresh_serialized(runtime_temp.known_repository()) as lock_state:
+            result = _reprobe_until_launchable(
+                path,
+                sleep if sleep is not None else time.sleep,
+                clock if clock is not None else time.monotonic,
+            )
+    except _RefreshLockDeclined as declined:
+        return {
+            "ok": False,
+            "authenticated": False,
+            "launchable": False,
+            "status": "refresh_lock_declined",
+            "blocker_reason": declined.reason,
+        }
+    return {**result, "refresh_lock": lock_state}
 
 
 def record_runtime_auth_failure(
