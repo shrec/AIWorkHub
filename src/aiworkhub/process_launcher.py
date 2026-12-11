@@ -11138,27 +11138,11 @@ class ProcessManager:
                             review_automation = dict(
                                 state="skipped", reason="no_repository_change")
                         else:
-                            registration: dict[str, str] = {}
-                            try:
-                                registration = review_orchestrator.candidate_registration(
-                                    metadata=metadata, artifact_receipt=attempt_artifact_receipt,
-                                    changed_path_hashes=changed_path_hashes,
-                                    quality_gate=quality_gate)
-                                review_db = review_orchestrator.canonical_review_db(self)
-                                if review_db is None:
-                                    raise RuntimeError("review_lifecycle_store_not_ready")
-                                chain = phase_clock.call(
-                                    "review_registration",
-                                    review_orchestrator.register_candidate,
-                                    self, db_path=review_db, registration=registration)
-                            except Exception as exc:
-                                review_automation = dict(
-                                    state="pending", registration=registration,
-                                    error=f"{type(exc).__name__}:{exc}"[:300])
-                            else:
-                                review_automation = dict(
-                                    state="seeded", registration=registration,
-                                    chain_identity_sha256=chain.chain_identity_sha256)
+                            review_automation = review_orchestrator.seed_review_automation(
+                                self, metadata=metadata,
+                                artifact_receipt=attempt_artifact_receipt,
+                                changed_path_hashes=changed_path_hashes,
+                                quality_gate=quality_gate, call=phase_clock.call)
             except _QualityReviewFinalized:
                 pass
             except WorkspaceError as exc:
@@ -11209,6 +11193,49 @@ class ProcessManager:
                             # Keep the truthful failure even when these bytes
                             # cannot be safely bound for residual rework.
                             retained_candidate = {}
+                    # NF-2026-02539: a declared validation failed before the
+                    # quality gate ran. For a sealed candidate on the review
+                    # path, run that gate now so "every other gate is green" is
+                    # measured, never assumed, and the tier decides the lenses.
+                    # Any failure records a failed gate: no automatic reviewer.
+                    _retained_delta = retained_candidate.get("rework_delta")
+                    if (
+                        terminal_state == "validation_failed"
+                        and quality_gate is None
+                        and not _is_operational_validation_failure(terminal_state, error)
+                        and isinstance(_retained_delta, Mapping)
+                        and _retained_delta.get("sealed") is True
+                        and retained_candidate.get("changed_path_hashes")
+                    ):
+                        try:
+                            gate_card: dict[str, Any] = _parse_card(
+                                self._show_task(str(metadata["task_id"])),
+                                str(metadata["task_id"]),
+                            )
+                        except Exception:  # noqa: BLE001 -- description never fails a candidate
+                            gate_card = dict(metadata)
+                        try:
+                            quality_gate = quality_evidence.run_review_ready_quality_gate(
+                                workspace.path,
+                                card=gate_card,
+                                changed_paths=changed,
+                                canonical_repo=self.repo,
+                                reachability_inputs=self._candidate_reachability_inputs(
+                                    workspace, changed
+                                ),
+                            )
+                        except Exception as gate_exc:  # noqa: BLE001 -- fail closed
+                            quality_gate = {
+                                "schema_id": "aiworkhub.completion_quality_gate.v1",
+                                "applicable": True,
+                                "passed": False,
+                                "reason": (
+                                    "quality_gate_unavailable:" + type(gate_exc).__name__
+                                )[:200],
+                                "changed_paths": list(changed),
+                                "checks": [],
+                                "blocking_checks": ["quality_gate_unavailable"],
+                            }
                     terminal_evidence = {
                         "request_id": request_id,
                         "changed_paths": changed,
@@ -11334,6 +11361,41 @@ class ProcessManager:
                     level=evidence_levels.EvidenceLevel.INCONCLUSIVE,
                     message=(error or f"Attempt ended in {terminal_state}.")[:1000],
                 )
+
+            # NF-2026-02539: a reviewable validation_failed candidate seeds the
+            # same lens chain a review_ready one does, so a manager_correction
+            # needs no hand-launched reviewer. The PERSISTED card decides it
+            # through the one shared predicate, bound to THIS request; an
+            # unreadable card, a refused predicate or a missing artifact
+            # receipt seeds nothing (the event stays exactly as before).
+            if (
+                terminal_state == "validation_failed"
+                and not review_automation
+                and attempt_artifact_receipt is not None
+                and release_result is not None
+                and release_result.get("ok")
+            ):
+                try:
+                    finalized_card: dict[str, Any] | None = _parse_card(
+                        self._show_task(str(metadata["task_id"])),
+                        str(metadata["task_id"]),
+                    )
+                except Exception:  # noqa: BLE001 -- unreadable never seeds
+                    finalized_card = None
+                if (
+                    isinstance(finalized_card, dict)
+                    and review_orchestrator.reviewable_validation_failed(finalized_card)
+                    and quality_review.target_current_review_request_id(finalized_card)
+                    == request_id
+                ):
+                    finalized_evidence = finalized_card["terminal_review"]["evidence"]
+                    review_automation = review_orchestrator.seed_review_automation(
+                        self, metadata=metadata,
+                        artifact_receipt=attempt_artifact_receipt,
+                        changed_path_hashes=finalized_evidence["changed_path_hashes"],
+                        quality_gate=finalized_evidence["quality_gate"],
+                        call=phase_clock.call,
+                    )
 
             stdout_path = Path(str(metadata["stdout_path"]))
             usage: dict[str, Any] = {}

@@ -1672,8 +1672,12 @@ def _with_timeout_fallback(
 # "it passed", the exact inversion this project's fail-closed doctrine
 # forbids, and a defect let through unreviewed costs far more than the tokens
 # this saves.
+# The one mechanical count a reviewable validation_failed candidate is known
+# for: its failing declared validation (NF-2026-02539). Every other positive
+# count still returns the candidate mechanically.
+VALIDATION_FAILURE_COUNT_FIELD = "failed_validation_count"
 MECHANICAL_FAILURE_COUNT_FIELDS = (
-    "failed_validation_count",
+    VALIDATION_FAILURE_COUNT_FIELD,
     "missing_required_output_count",
 )
 
@@ -1700,8 +1704,22 @@ def mechanical_failure_reason(card: Any, claim_epoch: str) -> str:
     different claim is STALE evidence about a previous attempt and must never
     decide this one.
     """
-    if not isinstance(card, Mapping):
+    counts = mechanical_failure_counts(card, claim_epoch)
+    if not any(counts.values()):
         return ""
+    detail = ",".join(f"{key}={counts[key]}" for key in MECHANICAL_FAILURE_COUNT_FIELDS)
+    return "mechanically_failing_candidate:" + detail
+
+
+def mechanical_failure_counts(card: Any, claim_epoch: str) -> dict[str, int]:
+    """The measured in-epoch count for each ``MECHANICAL_FAILURE_COUNT_FIELDS``.
+
+    The one reading ``mechanical_failure_reason`` renders; every field is 0
+    for anything that is not an explicit, measured, in-epoch failure.
+    """
+    none = {key: 0 for key in MECHANICAL_FAILURE_COUNT_FIELDS}
+    if not isinstance(card, Mapping):
+        return none
     # Same precedence core.py:3939-3941 uses when it gates mark-done on this
     # verdict: the terminal_review copy is the one bound to the outcome, and
     # the hoisted top-level copy is the fallback.
@@ -1710,29 +1728,26 @@ def mechanical_failure_reason(card: Any, claim_epoch: str) -> str:
     if not isinstance(verdict, Mapping):
         verdict = card.get("deterministic_verification")
     if not isinstance(verdict, Mapping):
-        return ""
+        return none
     # `is True` / `is False`, never truthiness: a missing key, None, 0 or ""
     # must read as "no verdict", not as a verdict that failed.
     if verdict.get("applicable") is not True or verdict.get("pass") is not False:
-        return ""
+        return none
     if str(verdict.get("claim_epoch") or "") != str(claim_epoch or ""):
-        return ""
+        return none
     evidence = verdict.get("evidence_verdict")
     if not isinstance(evidence, Mapping):
-        return ""
+        return none
     # "Nothing measured" is not "nothing wrong" -- task_fsm.evidence_verdict
     # exists precisely to keep those apart. An unmeasured candidate is the
     # one that most needs a reviewer, so it always gets one.
     if evidence.get("nothing_measured") is not False:
-        return ""
+        return none
     # The decisive requirement: a POSITIVE measured count. `pass: False` alone
     # is an assertion; a non-zero failed/missing count is a measurement. Only
     # a measurement may spend a card's review.
-    counts = {key: _positive_count(evidence, key) for key in MECHANICAL_FAILURE_COUNT_FIELDS}
-    if not any(counts.values()):
-        return ""
-    detail = ",".join(f"{key}={counts[key]}" for key in MECHANICAL_FAILURE_COUNT_FIELDS)
-    return "mechanically_failing_candidate:" + detail
+    return {key: _positive_count(evidence, key) for key in MECHANICAL_FAILURE_COUNT_FIELDS}
+
 
 def register_finalized_candidate(
     manager: Manager,
@@ -1755,6 +1770,51 @@ def register_finalized_candidate(
         quality_gate=quality_gate,
     )
     return register_candidate(manager, db_path=db_path, registration=registration)
+
+
+def seed_review_automation(
+    manager: Manager,
+    *,
+    metadata: Mapping[str, Any],
+    artifact_receipt: Mapping[str, Any],
+    changed_path_hashes: Mapping[str, Any],
+    quality_gate: Mapping[str, Any] | None = None,
+    call: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Seed the automatic lens chain at finalize; the event's ``review_automation``.
+
+    The one registration step both finalize branches share -- ``review_ready``
+    and, since NF-2026-02539, a reviewable ``validation_failed`` candidate.
+    ``seeded`` carries the chain identity; any failure is ``pending`` with the
+    exact registration preimage, which ``retry_pending_registrations`` replays
+    and ``target_identity_from_registration`` reads. ``call`` lets the
+    finalizer time the registration under its own phase clock.
+    """
+    registration: dict[str, Any] = {}
+    try:
+        registration = candidate_registration(
+            metadata=metadata, artifact_receipt=artifact_receipt,
+            changed_path_hashes=changed_path_hashes, quality_gate=quality_gate,
+        )
+        review_db = canonical_review_db(manager)
+        if review_db is None:
+            raise RuntimeError("review_lifecycle_store_not_ready")
+        if call is None:
+            chain = register_candidate(manager, db_path=review_db, registration=registration)
+        else:
+            chain = call(
+                "review_registration", register_candidate,
+                manager, db_path=review_db, registration=registration,
+            )
+    except Exception as exc:  # noqa: BLE001 -- durable pending receipt, retried later
+        return dict(
+            state="pending", registration=registration,
+            error=f"{type(exc).__name__}:{exc}"[:300],
+        )
+    return dict(
+        state="seeded", registration=registration,
+        chain_identity_sha256=chain.chain_identity_sha256,
+    )
 
 
 def candidate_digest(changed_path_hashes: Mapping[str, Any]) -> str:
@@ -2725,15 +2785,133 @@ def _card_request_id(card: Mapping[str, Any]) -> str:
     return ""
 
 
+def _declared_required_output_paths(card: Mapping[str, Any]) -> frozenset[str] | None:
+    """The card's declared required-output paths; ``None`` when unreadable."""
+    declared = card.get("required_outputs")
+    if declared is None:
+        return frozenset()
+    if not isinstance(declared, (list, tuple)):
+        return None
+    paths: set[str] = set()
+    for item in declared:
+        path = item.get("path") if isinstance(item, Mapping) else item
+        if not isinstance(path, str) or not path.strip():
+            return None
+        paths.add(path.strip())
+    return frozenset(paths)
+
+
+def validation_failed_review_refusal(card: Any) -> str:
+    """Why ``card`` is NOT a reviewable validation_failed candidate, or ``""``.
+
+    NF-2026-02539: the ONE definition every automatic-review gate reads --
+    finalize registration, ``recover_review_ready_targets``, the orchestrator's
+    readiness checks and the NF-2026-01845 reviewer-launch exemption. A
+    candidate qualifies only when its validation failed while every OTHER gate
+    is green and its bytes are sealed: the card sits in review at
+    ``validation_failed``; its quality gate passed; its worker MCP gate is not
+    failing; every declared required output has a validated record; it carries
+    sealed ``changed_path_hashes`` AND a sealed ``rework_delta``;
+    ``validation_auto_rework`` recorded a decision and it is not an automatic
+    return; and it is not a blind / annotation card. Fail closed: every
+    unreadable or absent value names a refusal. Qualifying never accepts
+    anything -- the accept bar (required lenses + manager_correction) is
+    unchanged.
+    """
+    if not isinstance(card, Mapping):
+        return "card_unreadable"
+    if (
+        str(card.get("status") or "") != "review"
+        or str(card.get("worker_status") or "") != "review"
+        or str(card.get("terminal_substatus") or "") != "validation_failed"
+    ):
+        return "not_validation_failed_review"
+    blind = reviewer_blind_card_reason(card)
+    if blind:
+        return blind
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    if not isinstance(evidence, Mapping):
+        return "terminal_evidence_unreadable"
+    gate = evidence.get("quality_gate")
+    if not isinstance(gate, Mapping) or gate.get("passed") is not True:
+        return "quality_gate_not_passed"
+    mcp_gate = evidence.get("worker_mcp_gate")
+    # ``gated`` must be a bool the gate itself wrote: an absent or non-bool
+    # value is unknown, never "not gated". A gated card must be satisfied.
+    gated = mcp_gate.get("gated") if isinstance(mcp_gate, Mapping) else None
+    if not isinstance(gated, bool) or (gated and mcp_gate.get("satisfied") is not True):
+        return "worker_mcp_gate_not_passed"
+    declared = _declared_required_output_paths(card)
+    if declared is None:
+        return "required_outputs_unreadable"
+    records = evidence.get("required_outputs")
+    if not isinstance(records, (list, tuple)):
+        return "required_outputs_unreadable"
+    # A record covers a declaration only when it shows the output PRESENT:
+    # ``validate_required_outputs`` appends a record only after reading the
+    # file, so a satisfied record carries its ``sha256`` and its byte count
+    # (0 is legal under allow_empty). A record that merely names a path is not
+    # evidence of anything. It names the declared ``pattern`` it satisfied (a
+    # glob may resolve to any filename) and the concrete ``path``; either
+    # covers the declaration.
+    recorded = {
+        str(rec.get(key) or "").strip()
+        for rec in records if _required_output_record_present(rec)
+        for key in ("pattern", "path")
+    }
+    if not declared <= recorded:
+        return "required_outputs_missing"
+    if _sealed_hashes(card) is None:
+        return "candidate_hashes_unsealed"
+    delta = evidence.get("rework_delta")
+    if not isinstance(delta, Mapping) or delta.get("sealed") is not True:
+        return "rework_delta_unsealed"
+    from . import validation_auto_rework  # local: keeps the import graph acyclic
+
+    plan = evidence.get("validation_auto_rework")
+    decision = str(plan.get("decision") or "") if isinstance(plan, Mapping) else ""
+    if not decision:
+        return "validation_auto_rework_unreadable"
+    if decision == validation_auto_rework.DECISION_AUTO_RETURN:
+        return "validation_auto_rework_scheduled"
+    # Allowlist, never a denylist: only a decision that leaves the call to the
+    # manager qualifies; any other (future or forged) decision is refused.
+    if decision not in (validation_auto_rework.DECISION_MANAGER,):
+        return "validation_auto_rework_unrecognised:" + decision[:80]
+    return ""
+
+
+def _required_output_record_present(record: Any) -> bool:
+    """True when ``record`` is a satisfied ``validate_required_outputs`` record."""
+    if not isinstance(record, Mapping):
+        return False
+    sha256 = record.get("sha256")
+    size = record.get("bytes")
+    return (
+        isinstance(sha256, str) and bool(sha256.strip())
+        and isinstance(size, int) and not isinstance(size, bool) and size >= 0
+    )
+
+
+def reviewable_validation_failed(card: Any) -> bool:
+    """Whether ``card`` is a reviewable validation_failed candidate (NF-2026-02539)."""
+    return validation_failed_review_refusal(card) == ""
+
+
 def _status_review_ready(status: Any) -> bool:
     if not isinstance(status, Mapping):
         return False
+    card = status.get("task_card")
     state = str(status.get("state") or "")
     if state == "review_ready":
         return True
+    # NF-2026-02539: a sealed validation_failed candidate whose other gates are
+    # green is reviewable too; the card, never the process state, decides it.
+    if reviewable_validation_failed(card):
+        return True
     if state:
         return False
-    card = status.get("task_card")
     return isinstance(card, Mapping) and _review_substatus(card) == "review_ready"
 
 
@@ -3436,7 +3614,10 @@ def recover_review_ready_targets(
             continue
         if str(card.get("topic") or "") == "quality_review":
             continue
-        if _review_substatus(card) != "review_ready":
+        # NF-2026-02539: a validation_failed row passes this cheap prefilter;
+        # ``_status_review_ready`` below applies the authoritative predicate to
+        # the canonical status card, never to this queue row.
+        if _review_substatus(card) not in {"review_ready", "validation_failed"}:
             continue
         scanned += 1
         request_id = _card_request_id(card)
@@ -3686,6 +3867,8 @@ def _target_status_review_ready(status: Any) -> bool:
 
     The one readiness predicate a launch is gated on: ``_launch_readiness``
     before a first launch and ``_target_not_review_ready`` around every launch.
+    NF-2026-02539: a card matching ``reviewable_validation_failed`` is
+    reviewable as well -- the same single predicate, never a restatement.
     """
     if not isinstance(status, Mapping):
         return False
@@ -3697,7 +3880,7 @@ def _target_status_review_ready(status: Any) -> bool:
         and str(card.get("status") or "") == "review"
         and str(card.get("worker_status") or "") == "review"
         and str(card.get("terminal_substatus") or "") == "review_ready"
-    )
+    ) or reviewable_validation_failed(card)
 
 
 def _identity_superseded_reason(
@@ -6838,7 +7021,20 @@ class ReviewOrchestrator:
         # get a REVIEWER started, and a mechanically failing candidate is not
         # going to be reviewed, so waiting on a Source Graph partition it will
         # never use would defer it forever instead of returning it for rework.
-        mechanical = mechanical_failure_reason(card, str(identity["claim_epoch"]))
+        # NF-2026-02539: a reviewable validation_failed candidate already had its
+        # rework decision made by ``validation_auto_rework`` (manager, not an
+        # automatic return); the failing validation it is known for must not
+        # be turned into a mechanical rejection the manager never asked for.
+        # Only THAT count is excused: any other positive mechanical count (a
+        # missing required output, or one added later) still returns it.
+        epoch = str(identity["claim_epoch"])
+        mechanical = mechanical_failure_reason(card, epoch)
+        if mechanical and reviewable_validation_failed(card):
+            positive = {
+                key for key, count in mechanical_failure_counts(card, epoch).items() if count
+            }
+            if positive == {VALIDATION_FAILURE_COUNT_FIELD}:
+                mechanical = ""
         if mechanical:
             return self._readiness_receipt(action, "mechanical_rework", mechanical)
         workspace = str(resolved["workspace_identity"] or "")

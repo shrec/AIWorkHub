@@ -693,16 +693,25 @@ def launch_quality_reviewer(
     _target_verdict = quality_review.assess_reviewer_launch_target(
         target_card=_target_card
     )
-    # NF-2026-01845: only the explicit manager launch (the tool passes
+    # NF-2026-01845: the explicit manager launch (the tool passes
     # ``refuse_live_lens=True``; the orchestrator's automatic launch never
     # does) may review a validation_failed candidate, so a correction can
-    # be judged. Automatic launches keep requiring ``review_ready``.
+    # be judged. NF-2026-02539: an automatic launch may too, but ONLY for a
+    # target matching the one shared predicate
+    # (``review_orchestrator.reviewable_validation_failed``): sealed, every
+    # other gate green, no automatic rework scheduled. Every other automatic
+    # launch keeps requiring ``review_ready``.
+    from . import review_orchestrator as _review_orchestrator
+
     if (
-        refuse_live_lens
-        and isinstance(_target_card, Mapping)
+        isinstance(_target_card, Mapping)
         and str(_target_card.get("status") or "") == "review"
         and str(_target_card.get("worker_status") or "") == "review"
         and str(_target_card.get("terminal_substatus") or "") == "validation_failed"
+        and (
+            refuse_live_lens
+            or _review_orchestrator.reviewable_validation_failed(_target_card)
+        )
     ):
         _target_verdict = {
             **_target_verdict,
@@ -784,7 +793,7 @@ def launch_quality_reviewer(
     # explicit manager launch (``refuse_live_lens``) always evaluates afresh;
     # automatic scheduling reuses a sealed reviewer only for byte-identical
     # bytes; a digest only one side can prove ("" here) reuses none.
-    from . import review_orchestrator as _review_orchestrator
+    # (``_review_orchestrator`` is bound once above, at the target gate.)
 
     target_candidate_sha256 = _review_orchestrator.target_candidate_digest(_target_card)
     reservation = self._reserve_quality_reviewer_attempt(
