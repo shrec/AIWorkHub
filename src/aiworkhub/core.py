@@ -7751,8 +7751,10 @@ def reject_review(
     # taking every unconverted finding with it. Draft them here, while they are
     # still in hand -- mechanically, from the card's own evidence. The manager
     # files one with needfix_add; the DESCRIPTION stays the manager's.
-    result["needfix_candidates"] = _needfix_store.draft_from_review_evidence(
-        judged_card, request_id=str(pred_request_id or "")
+    result["needfix_candidates"] = _needfix_store.fold_draft_for_receipt(
+        _needfix_store.draft_from_review_evidence(
+            judged_card, request_id=str(pred_request_id or "")
+        )
     )
     # Measured 2026-09-08: 3,383 decisions produced 130 session documents and
     # the injected bundle's session section read evidence_count 0 in 743 of 743

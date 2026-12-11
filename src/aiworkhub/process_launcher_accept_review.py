@@ -6898,25 +6898,27 @@ def accept_review(
         # from the reports this accept actually verified; the manager files one
         # with needfix_add, or lets it land through capture_proposal as
         # captured/unverified. The DESCRIPTION stays the manager's.
-        surviving_findings = _needfix_store.draft_from_review_evidence(
-            {
-                "task_id": task_id,
-                "terminal_review": {
-                    "evidence": {
-                        "request_identity": {
-                            "request_id": request_id, "task_id": task_id,
-                        },
-                        "changed_paths": list(promoted),
-                        "attempt_artifact_manifest": attempt_artifact_receipt,
-                        "quality_gate": {
-                            "quality_verdict": {
-                                "reviewer_reports": verified_reviewer_reports,
+        surviving_findings = _needfix_store.fold_draft_for_receipt(
+            _needfix_store.draft_from_review_evidence(
+                {
+                    "task_id": task_id,
+                    "terminal_review": {
+                        "evidence": {
+                            "request_identity": {
+                                "request_id": request_id, "task_id": task_id,
+                            },
+                            "changed_paths": list(promoted),
+                            "attempt_artifact_manifest": attempt_artifact_receipt,
+                            "quality_gate": {
+                                "quality_verdict": {
+                                    "reviewer_reports": verified_reviewer_reports,
+                                },
                             },
                         },
                     },
                 },
-            },
-            request_id=request_id,
+                request_id=request_id,
+            )
         )
         # Measured 2026-09-08: 3,383 accept/reject decisions produced 130
         # session documents, and the injected bundle's session section read

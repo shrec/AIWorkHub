@@ -2147,6 +2147,58 @@ def draft_from_review_evidence(
     return result
 
 
+_FOLD_FIRST_N = 8
+
+
+def _fold_scope_files(files: list[Any]) -> dict[str, Any]:
+    try:
+        ordered = sorted(files)
+    except TypeError:
+        ordered = sorted(files, key=str)
+    canonical = json.dumps(
+        ordered, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return {
+        "count": len(files),
+        "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "first_n": ordered[:_FOLD_FIRST_N],
+    }
+
+
+def fold_draft_for_receipt(draft: Any) -> Any:
+    """Return ``draft`` with each candidate's ``scope_files`` folded.
+
+    Pure and total: never raises, never mutates ``draft``. A list becomes
+    ``{count, sha256, first_n}`` (the same canonical form as
+    ``core._evidence_identity``, over the sorted list) and the draft gains
+    ``scope_files_folded``. A non-Mapping draft, a draft whose ``candidates``
+    is not a list, a non-Mapping candidate, or a ``scope_files`` that is not a
+    list passes through unchanged. ``draft_from_review_evidence`` itself keeps
+    returning the full lists.
+    """
+
+    try:
+        if not isinstance(draft, Mapping):
+            return draft
+        candidates = draft.get("candidates")
+        if not isinstance(candidates, list):
+            return draft
+        folded: list[Any] = []
+        for candidate in candidates:
+            files = (
+                candidate.get("scope_files")
+                if isinstance(candidate, Mapping)
+                else None
+            )
+            if isinstance(files, list):
+                folded.append({**candidate, "scope_files": _fold_scope_files(files)})
+            else:
+                folded.append(candidate)
+        return {**draft, "candidates": folded, "scope_files_folded": True}
+    except Exception:  # noqa: BLE001 - receipt shaping must never raise
+        return draft
+
+
 def get_needfix(repo_root: str | Path, needfix_id: str) -> dict[str, Any]:
     conn = _connect(repo_root)
     try:
