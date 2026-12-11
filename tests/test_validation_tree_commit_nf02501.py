@@ -204,7 +204,8 @@ def test_host_stage_candidate_tree_is_committed_and_base_tree_is_not(
 BASE_OID = "b" * 40
 NEW_OID = "c" * 40
 ADD_ALL = [
-    "git", "--literal-pathspecs", "add", "-A",
+    # -f: the hub's overlay list outranks ignore rules (NF-2026-02605).
+    "git", "--literal-pathspecs", "add", "-A", "-f",
     "--pathspec-from-file=-", "--pathspec-file-nul",
 ]
 COMMIT_CONFIG = [
@@ -342,3 +343,53 @@ def test_commit_git_failure_is_named_and_head_not_reread(tmp_path: Path, monkeyp
     ):
         wsp.commit_validation_tree(tree, CANDIDATE, prefix="combined_tree_")
     assert len(fake.head_reads) == 1
+
+
+# --- NF-2026-02605: the overlay list outranks ignore rules ---------------------
+# A candidate .gitignore that newly ignores a directory holding canonical
+# untracked files must not fail the throwaway commit: the hub, not git ignore
+# rules, decides what the validation tree holds.  Real git, no fakes.
+
+
+def test_commit_stages_overlaid_paths_a_candidate_gitignore_ignores(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    repo = root / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "AIWorkHub Test")
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / ".gitignore").write_bytes(b".aiworkhub/\n")
+    (repo / "base.txt").write_bytes(b"base\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    base_oid = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    tree_path = root / "tree"
+    _git(repo, "worktree", "add", "-q", "--detach", str(tree_path), base_oid)
+    try:
+        # Canonical untracked owner data under a directory, overlaid as delta ...
+        (tree_path / "owner_data").mkdir()
+        (tree_path / "owner_data" / "state.json").write_bytes(b"{}\n")
+        # ... and the candidate's .gitignore that newly ignores that directory.
+        (tree_path / ".gitignore").write_bytes(b".aiworkhub/\nowner_data/\n")
+        assert _git(
+            tree_path, "check-ignore", "-q", "owner_data/state.json", check=False
+        ).returncode == 0
+        tree = SimpleNamespace(repo=repo, path=tree_path, base_oid=base_oid)
+
+        committed = wsp.commit_validation_tree(
+            tree, [".gitignore", "owner_data/state.json"], prefix="combined_tree_"
+        )
+
+        assert committed != base_oid
+        assert _git(tree_path, "rev-parse", "HEAD").stdout.strip() == committed
+        assert _git(tree_path, "rev-parse", "HEAD^").stdout.strip() == base_oid
+        listed = _git(tree_path, "ls-tree", "-r", "--name-only", committed).stdout.split()
+        assert "owner_data/state.json" in listed
+        assert _git(tree_path, "show", f"{committed}:.gitignore").stdout == (
+            ".aiworkhub/\nowner_data/\n"
+        )
+        # The canonical checkout is never committed: its HEAD stays the base.
+        assert _git(repo, "rev-parse", "HEAD").stdout.strip() == base_oid
+    finally:
+        _git(repo, "worktree", "remove", "--force", str(tree_path), check=False)

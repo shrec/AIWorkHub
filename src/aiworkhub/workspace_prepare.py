@@ -396,8 +396,11 @@ def commit_validation_tree(
         )
 
     if present:
+        # -f (NF-2026-02605): the overlay list is hub-authoritative, so ignore
+        # rules (e.g. a candidate .gitignore over canonical untracked files) must
+        # not drop a path from it -- same reason sync_candidate_index uses add -N -f.
         _git(
-            ["git", "--literal-pathspecs", "add", "-A",
+            ["git", "--literal-pathspecs", "add", "-A", "-f",
              "--pathspec-from-file=-", "--pathspec-file-nul"],
             "add", input_text="\x00".join(present) + "\x00",
         )
