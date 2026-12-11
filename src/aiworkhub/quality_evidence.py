@@ -5704,7 +5704,14 @@ def run_destructive_diff_checks(
         for path in changed
     )
     checks: list[EvidenceCheck] = []
+    # NF-2026-02602: an EOL-only style flip is flagged for every text path,
+    # independent of DESTRUCTIVE_SOURCE_SUFFIXES; kept apart so the
+    # destructive rows keep their order.
+    eol_checks: list[EvidenceCheck] = []
     for relative in changed[:MAX_AFFECTED_PATHS]:
+        eol_check = _eol_style_check(baseline, candidate, relative)
+        if eol_check is not None:
+            eol_checks.append(eol_check)
         # NF-2026-01125: an extensionless baseline maps through its shebang.
         suffix = Path(relative).suffix.lower() or destructive_shebang_suffix(
             baseline / relative
@@ -5763,7 +5770,67 @@ def run_destructive_diff_checks(
                 if blocking else ""
             ),
         ))
-    return checks
+    return checks + eol_checks
+
+
+def _eol_style_check(baseline: Path, candidate: Path, relative: str) -> EvidenceCheck | None:
+    """A failed row for an LF<->CRLF style flip of one text path (NF-2026-02602).
+
+    Only a path that is decodable UTF-8 text without NUL bytes on both sides
+    is compared; an unchanged style, a missing side or a non-text side emits
+    nothing. Counts come from raw bytes because universal-newline text reads
+    drop every CR.
+    """
+    from .promotion_merge import crlf_dominant, line_ending_counts
+
+    before_path = baseline / relative
+    after_path = candidate / relative
+    if not before_path.is_file() or not after_path.is_file():
+        return None
+    try:
+        before = before_path.read_bytes()
+        after = after_path.read_bytes()
+    except OSError as exc:
+        # Fail closed: a path is_file() just saw but cannot read is not an
+        # unchanged style; the manager confirms it like a flip.
+        return EvidenceCheck(
+            check_id=f"builtin:eol_style:{relative}",
+            kind="static_analysis",
+            status=STATUS_FAILED,
+            affected_paths=(relative,),
+            summary=f"unreadable={type(exc).__name__}",
+            provenance="builtin:manager_accept_destructive_diff",
+            error=(
+                "line-ending style check could not read the path; "
+                "requires explicit manager confirmation"
+            ),
+        )
+    try:
+        before.decode("utf-8")
+        after.decode("utf-8")
+    except UnicodeError:
+        return None
+    if b"\0" in before or b"\0" in after:
+        return None
+    before_crlf, before_lf = line_ending_counts(before)
+    after_crlf, after_lf = line_ending_counts(after)
+    lf_to_crlf = before_crlf == 0 and before_lf > 0 and crlf_dominant(after)
+    crlf_to_lf = crlf_dominant(before) and after_crlf == 0 and after_lf > 0
+    if not (lf_to_crlf or crlf_to_lf):
+        return None
+    return EvidenceCheck(
+        check_id=f"builtin:eol_style:{relative}",
+        kind="static_analysis",
+        status=STATUS_FAILED,
+        affected_paths=(relative,),
+        summary=(
+            f"baseline_crlf_lines={before_crlf}; baseline_lf_lines={before_lf}; "
+            f"candidate_crlf_lines={after_crlf}; candidate_lf_lines={after_lf}; "
+            f"flip={'lf_to_crlf' if lf_to_crlf else 'crlf_to_lf'}"
+        ),
+        provenance="builtin:manager_accept_destructive_diff",
+        error="line-ending style flipped (eol-only rewrite) requires explicit manager confirmation",
+    )
 
 
 CITATION_DRIFT_MAX_DOCS = 2000

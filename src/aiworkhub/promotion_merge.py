@@ -50,6 +50,41 @@ def _regular_file(path: Path) -> bool:
     return path.is_file() and not path.is_symlink()
 
 
+def line_ending_counts(data: bytes) -> tuple[int, int]:
+    """``(crlf, lone_lf)`` line-ending counts of ``data`` (NF-2026-02602)."""
+
+    crlf = data.count(b"\r\n")
+    return crlf, data.count(b"\n") - crlf
+
+
+def crlf_dominant(data: bytes) -> bool:
+    """True when CRLF line endings outnumber lone-LF ones in non-binary ``data``."""
+
+    if b"\0" in data:
+        return False
+    crlf, lone_lf = line_ending_counts(data)
+    return crlf > lone_lf
+
+
+def _eol_normalised(data: bytes) -> bytes:
+    """``data`` with CRLF folded to LF; binary bytes are returned unchanged."""
+
+    return data if b"\0" in data else data.replace(b"\r\n", b"\n")
+
+
+def _eol_styled(data: bytes, reference: bytes) -> bytes:
+    """Give ``data`` the reference's line-ending style (NF-2026-02602).
+
+    Only LF->CRLF is ever applied, and only when the reference is
+    CRLF-dominant text; CRLF is never rewritten to LF and binary bytes on
+    either side are returned unchanged.
+    """
+
+    if b"\0" in data or not crlf_dominant(reference):
+        return data
+    return re.sub(rb"(?<!\r)\n", b"\r\n", data)
+
+
 def record_base_blobs(root: Path, baseline: dict[str, str | None]) -> dict[str, str]:
     """Write one blob per regular baseline file and map path -> OID.
 
@@ -510,7 +545,25 @@ def rework_base_drift_rebase(
                     hard_conflicts.append(relative)
                 else:
                     checkout = (attr_source, "cat-file", "--filters", f"--path={relative}", str(result))
-                    merged[relative] = result and git(failed, *checkout)
+                    # NF-2026-02602: keep the path's real line-ending style --
+                    # canonical's on-disk bytes, else the predecessor's -- instead
+                    # of whatever core.autocrlf would render. Smudge/filter
+                    # attributes still apply; only the EOL decision moves here.
+                    canonical_path = repo / relative
+                    reference = theirs
+                    if _regular_file(canonical_path):
+                        try:
+                            reference = canonical_path.read_bytes()
+                        except OSError:
+                            pass
+                    # A NUL-bearing reference (a working-tree-encoding path such
+                    # as UTF-16) keeps git's own rendering: its style is unreadable.
+                    if reference is None or b"\0" in reference:
+                        merged[relative] = result and git(failed, *checkout)
+                    else:
+                        raw_eol = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
+                        rendered = result and git(failed, *raw_eol, *checkout)
+                        merged[relative] = rendered and _eol_styled(rendered, reference)
         if hard_conflicts:
             raise WorkspaceError(f"rework_base_drift:{','.join(sorted(hard_conflicts))}")
         if conflicts and notice_home is not None:
@@ -575,11 +628,24 @@ def _merge_drifted_seed(
                 digest is None or hashlib.sha256(base).hexdigest() != digest
             ):
                 raise WorkspaceError(f"rework_canonical_drift_conflict:{rel}")
+            # NF-2026-02602: the committed ancestor is normalised while the
+            # canonical and seeded bytes are raw, so mixed EOL sides would
+            # conflict on line endings alone. Merge all three as LF and give the
+            # result canonical's on-disk style.
+            try:
+                canonical = parent_path.read_bytes()
+                seeded = candidate_path.read_bytes()
+            except OSError:
+                raise WorkspaceError(f"rework_canonical_drift_conflict:{rel}") from None
+            lf_sides = (Path(scratch, "canonical"), Path(scratch, "candidate"))
+            lf_sides[0].write_bytes(_eol_normalised(canonical))
+            lf_sides[1].write_bytes(_eol_normalised(seeded))
             returncode, merged = _merge_file(
-                Path(scratch), parent_path, base, candidate_path
+                Path(scratch), lf_sides[0], _eol_normalised(base), lf_sides[1]
             )
             if returncode != 0:  # ``None`` is merge-file itself failing.
                 raise WorkspaceError(f"rework_canonical_drift_conflict:{rel}")
+            merged = _eol_styled(merged, canonical)
             candidate_path.write_bytes(merged)
             if rebased_hashes is not None:
                 rebased_hashes[rel] = hashlib.sha256(merged).hexdigest()
