@@ -435,6 +435,8 @@ def test_crossing_the_threshold_rotates_into_a_rehydrated_successor(make) -> Non
     harness = make(brief_bytes=1024, context_window_bytes=2200, rotate_fraction=0.5)
     first = harness.orch.start("fake", "model-a")
     assert harness.orch.rotate_at_bytes == 1100
+    # The fake backend echoes its prompt; a short scripted handoff keeps the successor under the threshold.
+    harness.backends[0].script.extend([None, None, _short_handoff()])
 
     below = harness.orch.send("short")
 
@@ -510,11 +512,19 @@ def _measured(fill: Any) -> list[dict[str, Any]]:
     return _used(input=1, cache_read=0, cache_write=0, output=1, context_window=200000, context_fill=fill)
 
 
+def _short_handoff() -> list[dict[str, Any]]:
+    """A scripted handoff reply: the fake backend would otherwise echo the whole handoff prompt."""
+    return [
+        {"type": "assistant_text", "payload": {"text": "done:\n- x\nopen:\n- y\nnext:\n- z"}},
+        {"type": "turn_end", "payload": {}},
+    ]
+
+
 def test_a_reported_context_fill_decides_rotation_over_the_byte_estimate(make) -> None:
     # NF-2026-01238 (a): the provider's measured fill wins in both directions.
     harness = make(brief_bytes=1024, context_window_bytes=2200, rotate_fraction=0.5)
     harness.orch.start("fake", "model-a")
-    harness.backends[0].script.extend([_measured(0.1), _measured(0.5)])
+    harness.backends[0].script.extend([_measured(0.1), _measured(0.5), _short_handoff()])
 
     under = harness.orch.send("x" * 1000)
 
@@ -854,6 +864,7 @@ def test_restore_of_a_rotated_selection_attaches_its_successor_read_only(make, t
 def test_rotate_moves_the_selection_to_its_successor_or_clears_it(make) -> None:
     harness = make(brief_bytes=1024, context_window_bytes=2200, rotate_fraction=0.5)
     first = harness.orch.start("fake", "model-a")
+    harness.backends[0].script.extend([None, _short_handoff()])
     harness.store.write_selection(first.session_id)
 
     successor = harness.orch.send("x" * 1000)["rotation"]["successor"]

@@ -89,8 +89,16 @@ _USAGE_CONTEXT_FIELDS = frozenset({"context_window", "context_fill"})
 NO_HANDOFF = "(none: this is the first session)"
 HANDOFF_PROMPT = (
     "Session rotation ({reason}). Write the handoff your successor session starts from, "
-    "in exactly three sections: 'done:' what this session finished, 'open:' what is still "
-    "in flight, 'next:' the first actions to take. Reply with the handoff only."
+    "in exactly five sections, in this order. "
+    "'decisions:' one line per decision still in force, formatted "
+    "`D-<n>: <decision> — why: <clause> [ev:<id>]`, optionally ending `(supersedes D-<m>)` "
+    "when it replaces an earlier decision; carry earlier decisions forward under their number. "
+    "'open:' what is still in flight. "
+    "'next:' the first actions to take. "
+    "'done:' only what this session finished. "
+    "'archive:' one line per closed topic, formatted "
+    "`<topic> — <outcome> [ev:<first>..<last>]`, so the successor can fetch its events "
+    "instead of carrying them. Reply with the handoff only."
 )
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$")
 _FILE_SUFFIXES = {"sessions": ".json", "events": ".jsonl", "handoffs": ".md"}
@@ -722,6 +730,7 @@ def _manager_rules() -> str:
             # NF-2026-01873: in-turn polling held turns open for the whole turn timeout.
             "- Launched workers survive the end of your turn and their callbacks wake this session: after launching, or while waiting on workers, end the turn; never poll or sleep inside a turn.",
             *(f"- {rule}" for rule in rules),
+            "Anything listed under archive: is not in your context. Before acting on it, call aiworkhub_manager_context_graph_range with its event ids.",
         ]
     )
 
@@ -794,6 +803,170 @@ def _render(source: Source) -> str:
     return value if isinstance(value, str) else _json(value)
 
 
+# Handoff ledger: a handoff that carries a ``decisions:`` or ``archive:`` section is cut by
+# section, so a long archive never costs a decision. Anything else (the old done/open/next
+# layout, free text) is not a ledger and keeps today's single-block clip.
+_LEDGER_CUT_ORDER = ("archive", "done", "next", "open", "decisions")
+_LEDGER_HEADER_RE = re.compile(r"^[#*\s]*(decisions|open|next|done|archive):[*\s]*(.*)$", re.IGNORECASE)
+_LEDGER_DECISION_RE = re.compile(r"^[\s*-]*D-(\d+)\s*:")
+_LEDGER_SUPERSEDES_RE = re.compile(r"\(\s*supersedes\s+([^)]*)\)", re.IGNORECASE)
+_LEDGER_REF_RE = re.compile(r"D-(\d+)")
+
+
+@dataclasses.dataclass(frozen=True)
+class _Ledger:
+    """A handoff split into its preamble and its sections, each a list of units.
+
+    A unit is one line, except that an indented line under ``decisions:`` continues the
+    decision above it. ``indices`` are the unit's line numbers in the source text.
+    """
+
+    lines: tuple[str, ...]
+    head: tuple[str, ...]
+    order: tuple[str, ...]
+    units: Mapping[str, tuple[tuple[str, tuple[int, ...]], ...]]
+
+
+def _parse_ledger(text: str) -> _Ledger | None:
+    """Split ``text`` into ledger sections, or None when it is not a ledger handoff.
+
+    Pure and total on strings. A repeated header (a mechanical handoff followed by the
+    predecessor's) merges into the section's first occurrence, in reading order.
+    """
+    lines = text.split("\n")
+    head: list[str] = []
+    order: list[str] = []
+    units: dict[str, list[tuple[str, tuple[int, ...]]]] = {}
+    current = ""
+    ledger = False
+    for index, line in enumerate(lines):
+        match = _LEDGER_HEADER_RE.match(line)
+        if match:
+            current = match.group(1).lower()
+            ledger = ledger or current in ("decisions", "archive")
+            if current not in units:
+                order.append(current)
+                units[current] = []
+            rest = match.group(2).strip()
+            if rest:
+                units[current].append((rest, (index,)))
+            continue
+        if not current:
+            head.append(line)
+        elif line.strip():
+            body = units[current]
+            if current == "decisions" and body and line[:1] in (" ", "\t") and not _LEDGER_DECISION_RE.match(line):
+                last_text, last_indices = body[-1]
+                body[-1] = (f"{last_text}\n{line}", (*last_indices, index))
+            else:
+                body.append((line, (index,)))
+    if not ledger:
+        return None
+    return _Ledger(
+        lines=tuple(lines),
+        head=tuple(head),
+        order=tuple(order),
+        units={name: tuple(items) for name, items in units.items()},
+    )
+
+
+def _ledger_superseded(ledger: _Ledger) -> frozenset[int]:
+    """Line numbers of decisions that a ``(supersedes D-<m>)`` mark in the same handoff replaces."""
+    decisions = ledger.units.get("decisions", ())
+    replaced: set[int] = set()
+    for unit_text, _ in decisions:
+        own = _LEDGER_DECISION_RE.match(unit_text)
+        for mark in _LEDGER_SUPERSEDES_RE.findall(unit_text):
+            refs = {int(ref) for ref in _LEDGER_REF_RE.findall(mark)}
+            if own:
+                refs.discard(int(own.group(1)))
+            replaced |= refs
+    return frozenset(
+        index
+        for unit_text, indices in decisions
+        for own in [_LEDGER_DECISION_RE.match(unit_text)]
+        if own and int(own.group(1)) in replaced
+        for index in indices
+    )
+
+
+def _ledger_supersede(text: str, ledger: _Ledger) -> str:
+    """``text`` without the decision lines that a later decision supersedes.
+
+    A decision written on its header's line drops to the bare header, so the section stays.
+    """
+    dropped = _ledger_superseded(ledger)
+    if not dropped:
+        return text
+    kept: list[str] = []
+    for index, line in enumerate(ledger.lines):
+        if index not in dropped:
+            kept.append(line)
+        elif header := _LEDGER_HEADER_RE.match(line):
+            kept.append(f"{header.group(1)}:")
+    return "\n".join(kept)
+
+
+def _ledger_render(ledger: _Ledger, keep: Mapping[str, int]) -> str:
+    """The ledger with ``keep[name]`` units per section; a cut section ends in ``[truncated]``."""
+    head = list(ledger.head)
+    while head and not head[-1].strip():
+        head.pop()
+    out = head
+    for name in ledger.order:
+        items = ledger.units[name]
+        kept = keep[name]
+        if items and kept == 0:
+            continue
+        out.append(f"{name}:")
+        out.extend(unit_text for unit_text, _ in items[:kept])
+        if kept < len(items):
+            out.append("[truncated]")
+    return "\n".join(out)
+
+
+def _ledger_cut(ledger: _Ledger, limit: int) -> str:
+    """Cut ledger lines from the tail of archive, then done, next, open and decisions."""
+    keep = {name: len(ledger.units[name]) for name in ledger.order}
+
+    def fits() -> bool:
+        return len(_ledger_render(ledger, keep).encode("utf-8")) <= limit
+
+    for name in _LEDGER_CUT_ORDER:
+        if fits():
+            break
+        total = len(ledger.units.get(name, ()))
+        if not total:
+            continue
+        best, low, high = 0, 1, total - 1
+        while low <= high:
+            middle = (low + high) // 2
+            keep[name] = middle
+            if fits():
+                best, low = middle, middle + 1
+            else:
+                high = middle - 1
+        keep[name] = best
+    return _clip(_ledger_render(ledger, keep), limit)
+
+
+def _fit_handoff(text: str, limit: int) -> str:
+    """``text`` within ``limit`` UTF-8 bytes, cutting a ledger handoff section by section.
+
+    Never raises: any failure falls back to the single-block clip.
+    """
+    try:
+        ledger = _parse_ledger(text)
+        if ledger is None:
+            return _clip(text, limit)
+        settled = _ledger_supersede(text, ledger)
+        if len(settled.encode("utf-8")) <= limit:
+            return settled
+        return _ledger_cut(_parse_ledger(settled) or ledger, limit)
+    except Exception:  # noqa: BLE001 - a handoff that cannot be parsed is clipped as before
+        return _clip(text, limit)
+
+
 class BriefBuilder:
     """The bounded, deterministic brief a new manager session is rehydrated from.
 
@@ -844,7 +1017,9 @@ class BriefBuilder:
             room = remaining - len(heading.encode("utf-8")) - 1
             if room <= len(_CLIP_MARK):
                 break
-            block = f"{heading}{_clip(_render(source), room)}\n"
+            # The handoff is cut section by section (see _fit_handoff); every other source is one block.
+            fit = _fit_handoff if title == "handoff" else _clip
+            block = f"{heading}{fit(_render(source), room)}\n"
             parts.append(block)
             remaining -= len(block.encode("utf-8"))
         return "".join(parts)
@@ -1941,7 +2116,7 @@ class ManagerOrchestrator:
         self, session: ManagerSession, handoff: str, reason: str, *, mechanical: bool
     ) -> tuple[ManagerSession, dict[str, Any]]:
         """Persist the handoff locally and through the session writer, then close."""
-        text = _clip(handoff, MAX_HANDOFF_BYTES)
+        text = _fit_handoff(handoff, MAX_HANDOFF_BYTES)
         self.store.save_handoff(session.session_id, text)
         written = self._call(
             self._session_writer,
