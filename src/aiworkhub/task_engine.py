@@ -38,6 +38,7 @@ from typing import Any
 from . import callback_store
 from . import core
 from . import db_writer
+from . import dependency_successor
 from . import task_store
 
 
@@ -1228,6 +1229,11 @@ def dependency_acceptance_refusal(
     # NF-2026-02580: a card archived AFTER its accept (NF closure, retention) keeps its
     # accepted outcome -- the receipt below decides; archived without accept stays refused.
     archived_accept = status == "archived" and isinstance(dependency.get("accept_evidence"), dict)
+    # NF-2026-02633: archived by a supersede (no accept of its own) -> its successor decides.
+    if dependency_successor.successor_id(dependency):
+        return dependency_successor.successor_refusal(
+            repo, dependency_id, dependency, dependency_acceptance_refusal
+        )
     if status != "finished" and not archived_accept:
         return f"dependency_not_finished:{status}"
     accept_evidence = dependency.get("accept_evidence")
