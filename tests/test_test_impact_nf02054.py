@@ -218,23 +218,39 @@ def test_a_function_body_only_change_selects_only_the_tests_that_executed_it(
     assert all(reason.startswith(f"executes:{path}::") for r in selected.values() for reason in r)
 
 
+_IMPORTS_CORE = "imports:src/app/core.py"
+
+
 @pytest.mark.parametrize(
-    ("old", "new"),
+    ("old", "new", "expected"),
     [
-        ("def beta():", "def beta(unused=None):"),
-        ("def alpha():", "LIMIT = 3\n\n\ndef alpha():"),
+        (
+            "def beta():",
+            "def beta(unused=None):",
+            {ALPHA: (_IMPORTS_CORE,), BETA: ("binding:src/app/core.py", _IMPORTS_CORE)},
+        ),
+        ("def alpha():", "LIMIT = 3\n\n\ndef alpha():", {ALPHA: (_IMPORTS_CORE,), BETA: (_IMPORTS_CORE,)}),
     ],
+    ids=["def_line", "module_constant"],
 )
-def test_a_def_line_or_module_level_change_selects_every_importer(
-    repo: Path, old: str, new: str
+def test_a_def_line_or_binding_change_selects_its_readers_and_direct_importers(
+    repo: Path, old: str, new: str, expected: dict[str, tuple[str, ...]]
 ) -> None:
+    # NF-2026-02542: the change only rebinds a name of core, so the tests that ran or read
+    # it (binding:) and the tests importing core directly run -- not every test under
+    # tests/conftest.py, which imports core only through app.other and never reads it.
     _edit(repo, "src/app/core.py", old, new)
+    assert _selected(repo) == expected
+
+
+def test_a_module_level_statement_that_is_no_binding_selects_every_importer(repo: Path) -> None:
+    _edit(repo, "src/app/core.py", "def alpha():", "print('loaded')\n\n\ndef alpha():")
     # tests/conftest.py imports app.other, which imports core: every test under tests/
     # depends on core at import time (NF-2026-02219); alpha and beta also import it.
     via = "conftest:tests/conftest.py:imports:src/app/core.py"
     assert _selected(repo) == {
-        "tests/test_alpha.py": (via, "imports:src/app/core.py"),
-        "tests/test_beta.py": (via, "imports:src/app/core.py"),
+        "tests/test_alpha.py": (via, _IMPORTS_CORE),
+        "tests/test_beta.py": (via, _IMPORTS_CORE),
         "tests/test_child.py": (via,),
         "tests/test_plain.py": (via,),
         "tests/test_reader.py": (via,),

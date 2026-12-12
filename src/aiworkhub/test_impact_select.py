@@ -23,6 +23,16 @@ whose *body* contains it, and the tests are selected by these rules:
   rule. It stays module-level when the base defines ``__getattr__``/``__dir__``, calls
   ``globals()``/``vars()``/``dir()``, has a non-literal ``__all__``, or an importer names
   a new name, star-imports, or enumerates an imported namespace;
+* and except a module-level change that only rebinds names -- an import, an assignment
+  of names to a value no call but a builtin constructor builds, a docstring, a ``def`` or
+  ``class`` header without a changed decorator -- in a module that still parses: it
+  selects the tests that executed a changed header's code or a function, here or in any
+  importer, that can read a changed name (``binding:<path>``), plus the tests whose own
+  file imports the module directly (``imports:<path>``), and does not fan out through a
+  ``conftest.py`` (NF-2026-02542). Another module-level mention of a name, a dynamic
+  namespace, a removed top-level name, a changed set of imported repository files, a
+  module-level read in a non-test importer, a read at import time, an empty result, or
+  drift keeps the importer rule above;
 * a changed non-Python file selects the tests that opened it (``reads:<path>``) and the
   importers of the modules that opened it at import time (``import_reads:<path>``);
 * a changed or new test file is selected whole (``changed_test`` / ``new_test``), a
@@ -103,6 +113,24 @@ SCRATCH_DIRECTORY = ".scratch"
 _IGNORED_TOP_LEVEL = frozenset({".aiworkhub", ".git"})
 # NF-2026-02559: the commit the recorder's tree had checked out; absent from older v2 maps.
 RECORDED_COMMIT_KEY = "recorded_commit"
+# NF-2026-02542: that commit again, written only when every recorded path the commit can
+# hold had there the content the map records (verified_head): the map then describes the
+# commit itself, so a diff from it is every change since recording (the accept lane's base).
+RECORDED_HEAD_KEY = "recorded_head"
+# NF-2026-02542: an incomplete row's reasons, ``<phase or audit event>:<exception type>`` ->
+# count; explain_incomplete sums them over the map. A row recorded before has none.
+INCOMPLETE_REASONS_KEY = "incomplete_reasons"
+UNEXPLAINED_INCOMPLETE = "unexplained"
+# NF-2026-02542: builtins whose call on pure arguments only builds a value, so a module
+# binding assigned one stays a pure binding (_pure_expression).
+_PURE_CONSTRUCTORS = frozenset({"frozenset", "set", "tuple", "list", "dict"})
+_DYNAMIC_ATTRIBUTE_CALLS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
+_PURE_NODES = (
+    ast.Constant, ast.Name, ast.Attribute, ast.Tuple, ast.List, ast.Set, ast.Dict, ast.UnaryOp,
+    ast.BinOp, ast.BoolOp, ast.Compare, ast.Subscript, ast.Slice, ast.IfExp, ast.Starred,
+    ast.JoinedStr, ast.FormattedValue, ast.expr_context, ast.operator, ast.unaryop, ast.boolop,
+    ast.cmpop, ast.keyword,
+)
 # NF-2026-02560: a test row an accept-time merge re-recorded carries its own digest of each
 # path whose shared ``digests`` entry another row still depends on; the row is judged by it.
 ROW_DIGESTS_KEY = "digests"
@@ -399,6 +427,10 @@ class ImportGraph:
         """``targets`` and every file that imports one of them, transitively."""
         return _reach(targets, self._reverse)
 
+    def direct_importers(self, target: str) -> set[str]:
+        """The files whose own import statements name ``target`` (NF-2026-02542)."""
+        return set(self._reverse.get(target, ()))
+
     def closure(self, starts: Iterable[str]) -> set[str]:
         """``starts`` and every file they import, transitively."""
         return _reach(starts, self._edges)
@@ -554,10 +586,91 @@ def head_commit(root: Path) -> str | None:
     return oid if _COMMIT_OID.fullmatch(oid) else None
 
 
+def verified_head(root: Path, commit: str | None, digests: Mapping[str, str]) -> str | None:
+    """``commit`` when the recorded tree was that commit (NF-2026-02542), else None.
+
+    Every recorded path the selector does not ignore (:func:`is_ignored`) must have at
+    ``commit`` the content digest the map records; a path ``commit`` lacks matches only
+    when git does not track it either (an untracked dependency is judged by the working
+    tree, NF-2026-01169). A worktree change to any other recorded path, a ``root`` that is
+    not the top of its git checkout (its paths would all look untracked in an enclosing
+    repository), or any git error gives None: a map without ``recorded_head`` is selected
+    from as before.
+    """
+    if commit is None or not _COMMIT_OID.fullmatch(commit):
+        return None
+    paths = sorted(path for path in digests if not is_ignored(path))
+    try:
+        if _git(Path(root), ["rev-parse", "--show-prefix"]).strip():
+            return None
+        blobs = read_blobs(Path(root), commit, paths)
+        absent = [path for path in paths if blobs[path] is None]
+        tracked = set(_git_names(Path(root), ["ls-files", "-z", "--cached"])) if absent else set()
+    except SelectionError:
+        return None
+    for path in paths:
+        blob = blobs[path]
+        if blob is None and path in tracked:
+            return None
+        if blob is not None and content_digest(blob) != digests[path]:
+            return None
+    return commit
+
+
+def recorded_head(payload: Mapping[str, Any]) -> str | None:
+    """The map's ``RECORDED_HEAD_KEY`` when it is a commit id; None for any other value."""
+    value = payload.get(RECORDED_HEAD_KEY)
+    return value if isinstance(value, str) and _COMMIT_OID.fullmatch(value) else None
+
+
+def is_ancestor(root: Path, commit: str, head: str = "HEAD") -> bool:
+    """Whether ``commit`` is ``head`` or an ancestor of it in ``root``; False on any git error."""
+    if not _COMMIT_OID.fullmatch(commit):
+        return False
+    try:
+        _git(Path(root), ["merge-base", "--is-ancestor", commit, head])
+    except SelectionError:  # exit 1 is "not an ancestor"; any other failure is unknown
+        return False
+    return True
+
+
+def explain_incomplete(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """How many recorded tests are incomplete, and how many carry each reason (NF-2026-02542).
+
+    A test counts once per distinct reason its row names (``INCOMPLETE_REASONS_KEY``); an
+    incomplete row without reasons (recorded before them) counts as ``UNEXPLAINED_INCOMPLETE``.
+    """
+    rows = payload["tests"]
+    counts: dict[str, int] = {}
+    incomplete = 0
+    for row in rows.values():
+        if not row["incomplete"]:
+            continue
+        incomplete += 1
+        reasons = row.get(INCOMPLETE_REASONS_KEY)
+        named = sorted(reason for reason in reasons if isinstance(reason, str)) if isinstance(reasons, Mapping) else []
+        for reason in named or [UNEXPLAINED_INCOMPLETE]:
+            counts[reason] = counts.get(reason, 0) + 1
+    return {"tests": len(rows), "incomplete": incomplete, "reasons": dict(sorted(counts.items()))}
+
+
 def _io_workers(jobs: int) -> int:
     """Threads for ``jobs`` IO-bound git calls: derived from the core count, a quarter kept free."""
     cores = os.cpu_count() or 1
     return max(1, min(jobs, cores - cores // 4))
+
+
+@dataclass(frozen=True)
+class Bindings:
+    """A module-level change that only rebinds names (NF-2026-02542, :func:`_binding_change`).
+
+    ``names`` are the names the changed statements bind on either side (a class body's
+    change adds its class names); ``targets`` the qualnames whose definition header
+    changed, a trailing ``.`` standing for every qualname of that class.
+    """
+
+    names: frozenset[str]
+    targets: frozenset[str]
 
 
 @dataclass(frozen=True)
@@ -567,11 +680,13 @@ class PythonChange:
     ``additions`` holds (kind, name) for each complete top-level block a hunk only added
     that binds a name the base never mentions (NF-2026-02576): ``added_function`` for an
     undecorated ``def``, ``added_import`` for an import of a file the same diff adds.
+    ``bindings`` is set only for a module-level change made of pure bindings alone.
     """
 
     functions: frozenset[str]
     module_level: bool
     additions: frozenset[tuple[str, str]] = frozenset()
+    bindings: Bindings | None = None
 
 
 def _header_end(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
@@ -762,12 +877,7 @@ def _pure_additions(
     if _dynamic_namespace(base, mentioned):
         return set(), set()
     declared_global = {name for node in ast.walk(head) if isinstance(node, ast.Global) for name in node.names}
-    lazy = any(
-        isinstance(statement, ast.ImportFrom)
-        and statement.module == "__future__"
-        and any(alias.name == "annotations" for alias in statement.names)
-        for statement in head.body
-    )
+    lazy = _lazy_annotations(head)
     explained: set[int] = set()
     blocked: set[int] = set()
     additions: set[tuple[str, str]] = set()
@@ -799,6 +909,330 @@ def _pure_additions(
     return explained - blocked, additions
 
 
+def _lazy_annotations(tree: ast.Module) -> bool:
+    """Whether ``from __future__ import annotations`` leaves the module's annotations unevaluated."""
+    return any(
+        isinstance(statement, ast.ImportFrom)
+        and statement.module == "__future__"
+        and any(alias.name == "annotations" for alias in statement.names)
+        for statement in tree.body
+    )
+
+
+def _lazy_annotation_nodes(tree: ast.AST) -> set[int]:
+    """ids of every node inside a parameter, return or variable annotation of ``tree``."""
+    found: set[int] = set()
+    for node in ast.walk(tree):
+        roots: list[ast.expr] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+            roots = [p.annotation for p in parameters if p is not None and p.annotation is not None]
+            if node.returns is not None:
+                roots.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            roots = [node.annotation]
+        for root in roots:
+            found.update(id(part) for part in ast.walk(root))
+    return found
+
+
+def _pure_expression(node: ast.AST | None) -> bool:
+    """Whether evaluating ``node`` only builds a value (NF-2026-02542).
+
+    No call but one of ``_PURE_CONSTRUCTORS`` by name, and no lambda, comprehension,
+    await, yield or assignment expression: anything else may run code at import time.
+    """
+    if node is None:
+        return True
+    for part in ast.walk(node):
+        if isinstance(part, ast.Call):
+            if not (isinstance(part.func, ast.Name) and part.func.id in _PURE_CONSTRUCTORS):
+                return False
+        elif not isinstance(part, _PURE_NODES):
+            return False
+    return True
+
+
+def _header_pure(node: ast.FunctionDef | ast.AsyncFunctionDef, lazy: bool) -> bool:
+    """Whether executing a ``def`` statement only binds it: pure defaults, and pure or
+    unevaluated annotations, without type parameters. Decorators are judged by the caller."""
+    if getattr(node, "type_params", None):
+        return False
+    arguments = node.args
+    if not all(_pure_expression(default) for default in [*arguments.defaults, *arguments.kw_defaults]):
+        return False
+    parameters = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
+    annotations = [p.annotation for p in parameters if p is not None and p.annotation is not None]
+    return lazy or all(_pure_expression(annotation) for annotation in [*annotations, node.returns])
+
+
+def _import_binding(node: ast.Import | ast.ImportFrom, alias: ast.alias) -> str:
+    """The name one import alias binds: ``import a.b`` binds ``a``."""
+    if alias.asname:
+        return alias.asname
+    return alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name
+
+
+def _assigned_names(targets: Sequence[ast.expr]) -> set[str] | None:
+    """The names plain assignment targets bind; None when one is an attribute, subscript or so."""
+    names: set[str] = set()
+    for target in targets:
+        for part in ast.walk(target):
+            if isinstance(part, ast.Name):
+                names.add(part.id)
+            elif not isinstance(part, (ast.Tuple, ast.List, ast.Starred, ast.expr_context)):
+                return None
+    return names
+
+
+_BindingStatement = tuple[ast.stmt, tuple[ast.ClassDef, ...], frozenset[str], frozenset[str]]
+
+
+def _binding_statement(body: Sequence[ast.stmt], line: int, prefix: str, lazy: bool) -> _BindingStatement | None:
+    """The statement of ``body`` holding module-level ``line`` when it is a pure binding.
+
+    Returns (statement, enclosing classes, names it binds, header qualnames). A pure
+    binding is an import (not ``*``, not ``__future__``), an assignment of names to a
+    pure value (:func:`_pure_expression`), a constant expression (a docstring), a ``def``
+    header (:func:`_header_pure`), or one of those in a class body. A ``class`` header
+    line (bases, keywords, metaclass: class creation runs code at import), a decorator
+    line and every other statement are None.
+    """
+    for node in body:
+        decorators = getattr(node, "decorator_list", ())
+        first = min([node.lineno, *(decorator.lineno for decorator in decorators)])
+        if not first <= line <= (node.end_lineno or node.lineno):
+            continue
+        if line < node.lineno:  # a decorator runs a call at import time
+            return None
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                return None
+            if any(alias.name == "*" for alias in node.names):
+                return None
+            bound = frozenset(_import_binding(node, alias) for alias in node.names)
+            return node, (), bound, frozenset()
+        if isinstance(node, ast.Assign):
+            names = _assigned_names(node.targets)
+            if names is None or not _pure_expression(node.value):
+                return None
+            return node, (), frozenset(names), frozenset()
+        if isinstance(node, ast.AnnAssign):
+            if not isinstance(node.target, ast.Name) or not _pure_expression(node.value):
+                return None
+            if not (lazy or _pure_expression(node.annotation)):
+                return None
+            return node, (), frozenset({node.target.id}), frozenset()
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
+            return node, (), frozenset(), frozenset()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not _header_pure(node, lazy):
+                return None
+            return node, (), frozenset({node.name}), frozenset({prefix + node.name})
+        if isinstance(node, ast.ClassDef):
+            parts = [*node.bases, *node.keywords]
+            header = max([node.lineno, *(part.end_lineno or part.lineno for part in parts)])
+            if line <= header:
+                # Creating the class runs the bases' __init_subclass__, the metaclass and
+                # __set_name__ at import: a changed class header is never a pure binding.
+                return None
+            found = _binding_statement(node.body, line, f"{prefix}{node.name}.", lazy)
+            if found is None:
+                return None
+            statement, classes, names, targets = found
+            return statement, (node, *classes), names | {node.name}, targets
+        return None
+    return None
+
+
+def _top_level_names(tree: ast.Module) -> set[str]:
+    """The names the module's own top-level code binds (not function or class bodies)."""
+    names: set[str] = set()
+    pending: list[ast.AST] = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(_import_binding(node, alias) for alias in node.names)
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        if not isinstance(node, ast.Lambda):
+            pending.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _reads_binding(node: ast.AST, names: frozenset[str] | set[str], local: set[str]) -> bool:
+    """Whether ``node`` can read one of ``names`` (NF-2026-02542).
+
+    A bare name bound to one (``local``), an attribute, import alias or ``global`` of one,
+    a string naming one (a ``getattr`` or ``mock.patch`` target), and any dynamic attribute
+    or namespace access (``getattr`` with a computed name, ``vars``, ``__dict__``, frames,
+    ``sys.modules``), which can name anything.
+    """
+    if isinstance(node, ast.Name):
+        return node.id in local
+    if isinstance(node, ast.Attribute):
+        if node.attr in names or node.attr in {"__dict__", "f_globals", "f_locals"}:
+            return True
+        return node.attr == "modules" and _call_name(node.value) == "sys"
+    if isinstance(node, ast.alias):
+        return node.name.rsplit(".", 1)[-1] in names or (node.asname or "") in local
+    if isinstance(node, ast.Constant):
+        value = node.value
+        return isinstance(value, str) and (value in names or value.rsplit(".", 1)[-1] in names)
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return not local.isdisjoint(node.names)
+    if isinstance(node, ast.Call):
+        name = _call_name(node.func)
+        if name in _DYNAMIC_ATTRIBUTE_CALLS:
+            return len(node.args) < 2 or not isinstance(node.args[1], ast.Constant)
+        return name in _NAMESPACE_CALLS
+    return False
+
+
+def _mentions_outside(
+    tree: ast.Module, names: set[str], changed: set[int], enclosing: set[int], lazy: bool
+) -> bool:
+    """Whether module-level code other than the ``changed`` statements can read ``names``.
+
+    Function bodies run later and are judged by the tests that execute them; decorators,
+    defaults and evaluated annotations are module-level. A ``def``/``class`` binding one
+    of the names rebinds it, unless it is a class enclosing a changed statement.
+    """
+    skipped = _lazy_annotation_nodes(tree) if lazy else set()
+    pending: list[ast.AST] = [tree]
+    while pending:
+        node = pending.pop()
+        if id(node) in changed or id(node) in skipped:
+            continue
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in names:
+                return True
+            pending.extend([*node.decorator_list, node.args, *([node.returns] if node.returns else [])])
+            continue
+        if isinstance(node, ast.ClassDef):
+            if node.name in names and id(node) not in enclosing:
+                return True
+            pending.extend([*node.decorator_list, *node.bases, *node.keywords, *node.body])
+            continue
+        if _reads_binding(node, names, names):
+            return True
+        pending.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _binding_change(
+    path: str,
+    old: bytes,
+    new: bytes,
+    outside: Mapping[str, set[int]],
+    exists: Callable[[str], bool] | None,
+) -> Bindings | None:
+    """What a module-level change rebinds, when rebinding is all it does (NF-2026-02542).
+
+    ``outside`` holds the changed module-level lines of each side (``"old"``/``"new"``).
+    Each must lie in a pure binding statement (:func:`_binding_statement`). Then neither
+    side may reach its own namespace dynamically (:func:`_dynamic_namespace`) nor mention
+    a bound name in other module-level code (:func:`_mentions_outside`), no dunder but a
+    docstring may change, every top-level name bound must still be bound by the new
+    module (a removed one breaks the importers naming it), and a changed import needs
+    ``exists`` and must leave the files the module imports unchanged (a new repository
+    import runs that module). Any miss is None: the change stays module-level.
+    """
+    try:
+        trees = {"old": ast.parse(old), "new": ast.parse(new)}
+    except (SyntaxError, ValueError):
+        return None
+    names: set[str] = set()
+    targets: set[str] = set()
+    top: set[str] = set()
+    changed: dict[str, set[int]] = {}
+    enclosing: dict[str, set[int]] = {}
+    imports = False
+    for side, tree in trees.items():
+        if _dynamic_namespace(tree, _mentioned_names(tree)):
+            return None
+        lazy = _lazy_annotations(tree)
+        changed[side], enclosing[side] = set(), set()
+        for line in sorted(outside.get(side, ())):
+            found = _binding_statement(tree.body, line, "", lazy)
+            if found is None:
+                return None
+            statement, classes, bound, header = found
+            changed[side].add(id(statement))
+            enclosing[side].update(id(node) for node in classes)
+            names |= bound
+            targets |= header
+            top |= {classes[0].name} if classes else bound
+            imports = imports or isinstance(statement, (ast.Import, ast.ImportFrom))
+    if any(name.startswith("__") and name.endswith("__") for name in names):
+        return None
+    if not top <= _top_level_names(trees["new"]):
+        return None
+    if imports:
+        if exists is None:
+            return None
+        scans = [scan_imports(source, exists, origin=path) for source in (old, new)]
+        if scans[0] is None or scans[0] != scans[1]:
+            return None
+    for side, tree in trees.items():
+        if _mentions_outside(tree, names, changed[side], enclosing[side], _lazy_annotations(tree)):
+            return None
+    return Bindings(frozenset(names), frozenset(targets))
+
+
+def _binding_uses(
+    source: bytes,
+    origin: str,
+    names: frozenset[str],
+    *,
+    own: bool,
+    sources: set[str],
+    exists: Callable[[str], bool],
+) -> tuple[set[str], bool] | None:
+    """Where ``origin`` can read one of ``names`` (NF-2026-02542): (the qualnames of the
+    functions whose body can, whether its module-level code can); None if it does not parse.
+
+    In the module that binds them (``own``) a bare name is one; elsewhere only a name an
+    ``import`` from one of ``sources`` (the module and its importers, which can re-export
+    it) bound, or a ``*`` import of one. An import alias at module level only binds.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    local = set(names) if own else set()
+    if not own:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            files = resolve_module(node.module or "", exists, origin=origin, level=node.level)
+            if sources.isdisjoint(files):
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    local |= names
+                elif alias.name in names:
+                    local.add(alias.asname or alias.name)
+    skipped = _lazy_annotation_nodes(tree) if _lazy_annotations(tree) else set()
+    scopes = function_scopes(tree)
+    functions: set[str] = set()
+    module_level = False
+    for node in ast.walk(tree):
+        if id(node) in skipped or not _reads_binding(node, names, local):
+            continue
+        owner = _innermost(scopes, getattr(node, "lineno", 0))
+        if owner is not None:
+            functions.add(owner)
+        elif not isinstance(node, ast.alias):
+            module_level = True
+    return functions, module_level
+
+
 def classify_python_change(
     old: bytes | None,
     new: bytes | None,
@@ -812,18 +1246,20 @@ def classify_python_change(
     Lines of complete top-level blocks a hunk only adds (:func:`_pure_additions`) are
     neither: they are returned as ``additions``. ``added_paths`` are the Python files the
     same diff adds and ``exists`` answers for the new tree; without ``exists`` an added
-    import stays module-level.
+    import stays module-level. A module-level change made of pure bindings alone also
+    carries them as ``bindings`` (:func:`_binding_change`, NF-2026-02542).
     """
     if change.binary or old is None or new is None:
         return PythonChange(frozenset(), True)
     explained, additions = _pure_additions(old, new, change, added_paths, exists)
     functions: set[str] = set()
     module_level = False
-    sides: tuple[tuple[bytes, list[tuple[int, int]], set[int]], ...] = (
-        (old, change.old_ranges, set()),
-        (new, change.new_ranges, explained),
+    outside: dict[str, set[int]] = {}
+    sides: tuple[tuple[str, bytes, list[tuple[int, int]], set[int]], ...] = (
+        ("old", old, change.old_ranges, set()),
+        ("new", new, change.new_ranges, explained),
     )
-    for source, ranges, skip in sides:
+    for side, source, ranges, skip in sides:
         lines = [line for start, count in ranges for line in range(start, start + count)]
         if not lines:
             continue
@@ -839,9 +1275,11 @@ def classify_python_change(
             owner = _innermost(scopes, line)
             if owner is None:
                 module_level = True
+                outside.setdefault(side, set()).add(line)
             else:
                 functions.add(owner)
-    return PythonChange(frozenset(functions), module_level, frozenset(additions))
+    bindings = _binding_change(change.path, old, new, outside, exists) if module_level else None
+    return PythonChange(frozenset(functions), module_level, frozenset(additions), bindings)
 
 
 def _reflects_on_import(source: bytes) -> bool:
@@ -972,8 +1410,9 @@ class _Selector:
         # Reasons of changes that selected nothing by themselves (NF-2026-02576).
         self.notes: set[str] = set()
 
-    def _pick(self, test: str, reason: str) -> None:
-        self.picked.setdefault(test, set()).add(reason)
+    def _pick(self, test: str, reason: str, into: dict[str, set[str]] | None = None) -> None:
+        """Select ``test`` for ``reason``; ``into`` stages the pick instead (NF-2026-02542)."""
+        (self.picked if into is None else into).setdefault(test, set()).add(reason)
 
     def _new_python_sources(self) -> dict[str, bytes]:
         if self.head is not None:
@@ -1121,12 +1560,79 @@ class _Selector:
                     self._pick(nodeid, f"{prefix}executes:{target}")
         module_level = result.module_level
         names = {name for _kind, name in result.additions}
-        if not module_level and names and self._observes_namespace(graph, path, names):
+        # NF-2026-02576: an importer that can see a new top-level name (it names one, star-
+        # imports, reflects on the namespace) keeps the importer rule. The same check runs
+        # when the diff also rebinds names, so the binding rule never narrows past it.
+        observed = bool(names) and self._observes_namespace(graph, path, names)
+        if observed:
             module_level = True
-        if module_level or any(f"{path}::{q}" in self.import_code for q in result.functions):
+        import_time = any(f"{path}::{q}" in self.import_code for q in result.functions)
+        # NF-2026-02542: a change that only rebinds names selects their readers and the
+        # direct test importers; drift keeps the importer rule (its base is not the tree).
+        narrowed = (
+            module_level
+            and not observed
+            and not import_time
+            and not prefix
+            and result.bindings is not None
+            and self._apply_bindings(graph, path, result.bindings)
+        )
+        if (module_level or import_time) and not narrowed:
             self._pick_importers(graph, [path], f"{prefix}imports:{path}", drifted)
         if not module_level:
             self.notes.update(f"{prefix}{kind}:{path}::{name}" for kind, name in result.additions)
+
+    def _apply_bindings(self, graph: ImportGraph, path: str, bindings: Bindings) -> bool:
+        """Select for a change that only rebinds names of ``path`` (NF-2026-02542).
+
+        Picks every test that executed a changed ``def``/``class`` header's code or a
+        function that can read one of the names (:func:`_binding_uses`) -- in ``path`` or
+        in any importer of it -- as ``binding:<path>``, and every test whose own file
+        imports ``path`` directly as ``imports:<path>``: those import the module at
+        collection, so an import-time break of it still fails the selected run. A test
+        module reading a name at module level is picked whole. Returns False, picking
+        nothing, so that every importer is selected as before, when an importer's source
+        is unknown or does not parse, a non-test importer can read a name at module level,
+        a read ran at import time, or nothing would be selected.
+        """
+        importers = graph.importers([path])
+        exists = self.new_sources.__contains__
+        staged: dict[str, set[str]] = {}
+        reads: set[str] = set()
+        for importer in sorted(importers):
+            source = self.new_sources.get(importer)
+            if source is None:
+                return False
+            uses = _binding_uses(
+                source, importer, bindings.names, own=importer == path, sources=importers, exists=exists
+            )
+            if uses is None:
+                return False
+            functions, module_level = uses
+            if module_level and importer != path:  # the module's own were judged by classify
+                if not is_test_module(importer):
+                    return False
+                self._pick(importer, f"imports:{path}", staged)
+            reads.update(f"{importer}::{qualname}" for qualname in functions)
+        exact = reads | {f"{path}::{target}" for target in bindings.targets if not target.endswith(".")}
+        prefixes = tuple(f"{path}::{target}" for target in bindings.targets if target.endswith("."))
+
+        def hit(code: frozenset[str]) -> bool:
+            return not exact.isdisjoint(code) or bool(prefixes) and any(item.startswith(prefixes) for item in code)
+
+        if hit(self.import_code):
+            return False
+        direct = graph.direct_importers(path)
+        for nodeid, test in self.tests.items():
+            if hit(test.code):
+                self._pick(nodeid, f"binding:{path}", staged)
+            if test.file in direct and is_test_module(test.file):
+                self._pick(nodeid, f"imports:{path}", staged)
+        if not staged:
+            return False
+        for test, reasons in staged.items():
+            self.picked.setdefault(test, set()).update(reasons)
+        return True
 
     def _observes_namespace(self, graph: ImportGraph, path: str, names: Iterable[str]) -> bool:
         """Whether an importer of ``path`` can see new top-level ``names`` of it (NF-2026-02576).
@@ -1358,24 +1864,58 @@ def select_tests(
     return selector.run(changes, changed_paths)
 
 
+def _explain_main(map_path: Path, as_json: bool) -> int:
+    """``--explain-incomplete``: the map's incomplete records counted per reason (NF-2026-02542)."""
+    payload, problem = load_map(map_path)
+    explained: dict[str, Any] | None = None
+    if payload is not None:
+        try:
+            explained = explain_incomplete(payload)
+        except (KeyError, TypeError, AttributeError):
+            problem = "map_schema_mismatch"
+    if explained is None:
+        print(f"test_impact_select: {problem or 'map_schema_mismatch'}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(explained, indent=2, sort_keys=True))
+        return 0
+    for reason, count in explained["reasons"].items():
+        print(f"{reason}\t{count}")
+    print(f"incomplete {explained['incomplete']} of {explained['tests']} recorded test(s)")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m aiworkhub.test_impact_select",
         description="Select the tests a change can affect from the recorded test impact map.",
     )
-    parser.add_argument("--base", required=True, help="revision the change is measured from")
+    parser.add_argument(
+        "--base", default=None, help="revision the change is measured from (required unless --explain-incomplete)"
+    )
     parser.add_argument("--head", default=None, help="compare against this revision, not the working tree")
     parser.add_argument("--paths", nargs="*", default=[], help="limit the diff to these paths")
     parser.add_argument("--json", action="store_true", help="print the selection as JSON")
     parser.add_argument("--root", default=None, help="repository root (default: git toplevel)")
     parser.add_argument("--map", default=None, help="map file (default: the recorder's location)")
+    parser.add_argument(
+        "--explain-incomplete",
+        action="store_true",
+        help="print how many recorded tests are incomplete per reason instead of selecting",
+    )
     args = parser.parse_args(argv)
+    if args.base is None and not args.explain_incomplete:
+        parser.error("--base is required")
     try:
+        if args.explain_incomplete and args.map:
+            return _explain_main(Path(args.map), args.json)
         if args.root is not None:
             root = Path(args.root)
         else:
             toplevel = _git(Path.cwd(), ["rev-parse", "--show-toplevel"])
             root = Path(toplevel.decode("utf-8", "surrogateescape").strip())
+        if args.explain_incomplete:
+            return _explain_main(map_directory(root) / MAP_FILE_NAME, args.json)
         selection = select_tests(
             root,
             args.base,

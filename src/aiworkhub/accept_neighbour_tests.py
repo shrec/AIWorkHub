@@ -531,6 +531,11 @@ def _impact_lane(
     diff of ``candidate_root`` against its ``HEAD`` must show every changed path.
     Any miss, a full-suite answer or an unrunnable selected test is the named
     reason, and the caller decides through the structural lane instead.
+
+    NF-2026-02542: when the map carries ``recorded_head`` and the candidate's ``HEAD``
+    descends from it, the selector diffs the candidate against that commit instead, over
+    every path: a changed path or recorded dependency whose content moved since
+    recording is then part of the change set, not a stale refusal.
     """
     if limit == 0:
         return None, "impact_map_skipped:neighbour_limit_zero"
@@ -544,12 +549,28 @@ def _impact_lane(
     if not isinstance(digests, Mapping):
         return None, f"impact_map_unavailable:{problem or 'map_schema_mismatch'}"
     changed = sorted({path for path in map(_advice._normalize_path, changed_paths) if path})
+    # NF-2026-02542: a map recorded at a commit (recorded_head) the candidate's HEAD
+    # descends from is selected from that commit, so every change since recording is in
+    # the selector's diff: a path whose content moved since then is no refusal. Without
+    # the key, or not an ancestor, or on a git error, ``since`` is None: as before.
+    head = _impact.recorded_head(payload or {})
+    since = (
+        head
+        if head is not None
+        and candidate_root is not None
+        and _impact.is_ancestor(Path(candidate_root), head)
+        else None
+    )
     # NF-2026-02619: a changed path the map does not record as ``root`` holds it now
     # (digest-keyed) falls back on its own: the structural lane selects for it alone and
     # the selector decides for the rest. The whole lane falls back when no changed path
     # maps, or when an unmapped one reconfigures every test (a global invalidator the
     # selector would answer with the full suite, had it been shown the path).
-    unmapped = {path: state for path in changed if (state := _map_state(root, digests, path))}
+    unmapped = {
+        path: state
+        for path in changed
+        if (state := _map_state(root, digests, path)) and not (since and state == "stale")
+    }
     mapped = [path for path in changed if path not in unmapped]
     invalidating = [path for path in unmapped if _impact.is_global_invalidator(path)]
     if invalidating or not mapped:
@@ -572,11 +593,15 @@ def _impact_lane(
     }
     # Any other recorded path (conftest.py, a test helper, an unchanged production
     # module) whose content moved since recording leaves the selector's edges unknown,
-    # so the structural lane decides.
-    for path in sorted(set(digests) - set(changed) - set(collected)):
-        if _map_state(root, digests, path):
-            return None, f"impact_map_stale_dependency:{path}"
-    result = _impact.select_tests(candidate, "HEAD", paths=mapped, map_path=map_path)
+    # so the structural lane decides -- unless the diff runs from the recorded head
+    # (NF-2026-02542): then that move is in the diff and goes through the selector's rules.
+    if since is None:
+        for path in sorted(set(digests) - set(changed) - set(collected)):
+            if _map_state(root, digests, path):
+                return None, f"impact_map_stale_dependency:{path}"
+    result = _impact.select_tests(
+        candidate, since or "HEAD", paths=() if since else mapped, map_path=map_path
+    )
     if result.full_suite_required:
         return None, "impact_map_full_suite:" + ";".join(result.full_suite_reasons)
     unseen = [path for path in mapped if path not in result.changed_paths]
@@ -586,6 +611,11 @@ def _impact_lane(
     if problem:
         return None, problem
     lane_reason = f"impact_map_fresh:{len(mapped)}"
+    if since is not None:
+        lane_reason = (
+            f"impact_map_since_recorded_head:{len(mapped)}:changes_since_recording:"
+            f"{len(result.changed_paths)}"
+        )
     if kept:
         lane_reason += f";map_stale_tests_kept:{len(kept)}"
     unavailable: tuple[Any, ...] = ()

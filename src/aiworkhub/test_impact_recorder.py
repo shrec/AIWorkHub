@@ -162,21 +162,45 @@ class _Sink:
     reads: set[str] = field(default_factory=set)
     children: set[str] = field(default_factory=set)
     errors: int = 0
+    # NF-2026-02542: why ``errors`` counted, ``<phase or audit event>:<exception type>`` -> count.
+    reasons: dict[str, int] = field(default_factory=dict)
+
+    def fail(self, reason: str) -> None:
+        """Count one error that makes the record incomplete, with its named reason."""
+        self.errors += 1
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
 
     def absorb(self, other: _Sink) -> None:
         self.code |= other.code
         self.reads |= other.reads
         self.children |= other.children
         self.errors += other.errors
+        for reason, count in other.reasons.items():
+            self.reasons[reason] = self.reasons.get(reason, 0) + count
 
     def row(self, test_file: str) -> dict[str, Any]:
-        return {
+        row: dict[str, Any] = {
             "file": test_file,
             "code": sorted(self.code),
             "reads": sorted(self.reads),
             "children": sorted(self.children),
             "incomplete": self.errors > 0,
         }
+        if self.errors > 0 and self.reasons:
+            row[_select.INCOMPLETE_REASONS_KEY] = {reason: self.reasons[reason] for reason in sorted(self.reasons)}
+        return row
+
+
+def incomplete_reasons(row: Mapping[str, Any]) -> dict[str, int]:
+    """The well-formed ``INCOMPLETE_REASONS_KEY`` counts of a decoded row; {} without them."""
+    found = row.get(_select.INCOMPLETE_REASONS_KEY)
+    if not isinstance(found, Mapping):
+        return {}
+    return {
+        reason: count
+        for reason, count in found.items()
+        if isinstance(reason, str) and isinstance(count, int) and not isinstance(count, bool) and count > 0
+    }
 
 
 def function_qualname(qualname: str) -> str:
@@ -487,7 +511,10 @@ def _read_shards(shards: Iterable[Path]) -> _ShardRead:
             read.files[nodeid] = row["file"]
             sink = read.rows.setdefault(nodeid, _Sink())
             sink.absorb(
-                _Sink(set(row["code"]), set(row["reads"]), set(row["children"]), int(row["incomplete"]))
+                _Sink(
+                    set(row["code"]), set(row["reads"]), set(row["children"]), int(row["incomplete"]),
+                    incomplete_reasons(row),
+                )
             )
         read.import_time.update(payload["import_time"])
         for data_path, modules in payload["import_reads"].items():
@@ -587,6 +614,11 @@ def merge_shards(
     commit = _select.head_commit(Path(root))
     if commit is not None:
         merged[_select.RECORDED_COMMIT_KEY] = commit
+    # NF-2026-02542: the same commit, only when the recorded tree was exactly it, so the
+    # accept lane can select from it: every change since recording is then in its diff.
+    head = _select.verified_head(Path(root), commit, digests)
+    if head is not None:
+        merged[_select.RECORDED_HEAD_KEY] = head
     with map_lock(root):
         _write_json(map_path, merged)
     return MergeResult(map_path, None)
@@ -850,6 +882,9 @@ def merge_rows(
             "children": sorted(str(path) for path in row["children"]),
             "incomplete": bool(row["incomplete"]),
         }
+        reasons = incomplete_reasons(row) if entry["incomplete"] else {}
+        if reasons:  # NF-2026-02542: an incomplete row keeps why it is
+            entry[_select.INCOMPLETE_REASONS_KEY] = {reason: reasons[reason] for reason in sorted(reasons)}
         own = {
             path: digests[path]
             for path in sorted(_references(entry))
@@ -1086,9 +1121,9 @@ class ImpactRecorder:
                 self._on_popen(sink, args)
             elif sink is not None and not _inside_subprocess():
                 sink.children.add(_select.WHOLE_REPOSITORY)  # os.spawn*, os.system, fork, ...
-        except Exception:  # noqa: BLE001 -- raising here would fail the audited call itself
-            if sink is not None:
-                sink.errors += 1  # the test is then recorded incomplete and always selected
+        except Exception as exc:  # noqa: BLE001 -- raising here would fail the audited call itself
+            if sink is not None:  # the test is then recorded incomplete and always selected
+                sink.fail(f"audit:{event}:{type(exc).__name__}")
         finally:
             self._in_hook = False
 
@@ -1219,7 +1254,8 @@ class ImpactRecorder:
         self, item: pytest.Item, call: pytest.CallInfo[None]
     ) -> Generator[None, object, object]:
         if call.excinfo is not None and item.nodeid in self._open_tests:
-            self._open_tests[item.nodeid].errors += 1  # it stopped before its tail ran
+            # it stopped before its tail ran; the phase and exception name why (NF-2026-02542)
+            self._open_tests[item.nodeid].fail(f"{call.when}:{call.excinfo.typename}")
         return (yield)
 
     @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -1230,8 +1266,9 @@ class ImpactRecorder:
         self._enter(sink)
         try:
             return (yield)
-        except BaseException:
-            sink.errors += 1  # makereport for this phase runs after the row is written
+        except BaseException as exc:
+            # makereport for this phase runs after the row is written
+            sink.fail(f"teardown:{type(exc).__name__}")
             raise
         finally:
             self._leave()
