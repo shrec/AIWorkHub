@@ -711,6 +711,10 @@ def _commit_validation_worker_package(repo: Path) -> None:
         # ...which imports the candidate-XML pre-restore seed from this sibling,
         # so the declared seed closure resolves it too (NF-2026-01366 follow-up).
         "worker_workspace_appcontainer_dotnet_restore.py",
+        # ...and its AppContainer CMake build-output lane (NF-2026-02516).
+        "worker_workspace_appcontainer_cmake.py",
+        # ...and its candidate-tree prepare hook, imported lazily (NF-2026-02448).
+        "workspace_prepare.py",
         # ...and its AppContainer C/C++ build environment (NF-2026-01337).
         "windows_build_env.py",
         # ...and the import-closure resolver, imported lazily by _resolve_local_python_imports.
@@ -726,6 +730,7 @@ def _commit_validation_worker_package(repo: Path) -> None:
         "build_lane.py",
         # ...and its host heavy-run slot gate plus that gate's core count (NF-2026-01904).
         "host_heavy_slots.py",
+        "sdlc_phase_timeline.py",
         "parallelism.py",
         # ...and its live-seeded .gitignore hiding step (NF-2026-01889).
         "worker_workspace_ignore_seed.py",
