@@ -873,6 +873,7 @@ def __getattr__(name: str) -> Any:
 
 from . import dependency_autolaunch
 from . import quality_evidence
+from . import toolchain_registry
 from . import quality_calibration
 from . import mcp_summary_folds
 from . import evidence_paging
@@ -2345,6 +2346,34 @@ def _bootstrap_rules_reason(prefix: str, exc: BaseException) -> str:
     return f"{prefix}{type(exc).__name__}: {exc}"[:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
 
 
+_BOOTSTRAP_TOOLCHAIN_ROWS_MAX = 8
+
+
+def _bootstrap_toolchain_registry_entry(repo_root: Path) -> dict[str, Any]:
+    """Compact fold of :func:`toolchain_registry.registry_status` (NF-2026-02513)."""
+
+    status = toolchain_registry.registry_status(repo_root)
+    entry: dict[str, Any] = {key: status[key] for key in ("state", "path", "schema") if key in status}
+    for key in ("reason", "hint"):
+        if isinstance(status.get(key), str):
+            entry[key] = status[key][:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
+    rows = status.get("toolchains")
+    if isinstance(rows, list):
+        entry["toolchain_count"] = len(rows)
+        entry["toolchains"] = [
+            {
+                "name": str(row.get("name") or "")[:64],
+                "reachable": row.get("reachable") is True,
+                "reason": str(row.get("reason") or "")[:_BOOTSTRAP_RULES_REASON_MAX_CHARS],
+            }
+            for row in rows[:_BOOTSTRAP_TOOLCHAIN_ROWS_MAX]
+            if isinstance(row, Mapping)
+        ]
+        if len(rows) > _BOOTSTRAP_TOOLCHAIN_ROWS_MAX:
+            entry["toolchains_truncated"] = True
+    return entry
+
+
 def _bootstrap_development_rules_entry(repo_root: Any) -> dict[str, Any]:
     """Fold the development rules report to state, count, digest or reason."""
 
@@ -2378,6 +2407,7 @@ def _bootstrap_repository_rules() -> dict[str, Any]:
         return {
             "development_rules": development_rules,
             "quality_checks": quality_checks,
+            "toolchain_registry": {"state": "unknown", "reason": reason},
             "hint": _bootstrap_rules_hint(development_rules, quality_checks),
         }
     try:
@@ -2398,9 +2428,14 @@ def _bootstrap_repository_rules() -> dict[str, Any]:
         quality_checks = {"status": "unknown", "reason": _bootstrap_rules_reason("", exc)}
     if isinstance(quality_checks.get("reason"), str):
         quality_checks["reason"] = quality_checks["reason"][:_BOOTSTRAP_RULES_REASON_MAX_CHARS]
+    try:
+        toolchains = _bootstrap_toolchain_registry_entry(repo_root)
+    except Exception as exc:
+        toolchains = {"state": "unknown", "reason": _bootstrap_rules_reason("", exc)}
     block: dict[str, Any] = {
         "development_rules": development_rules,
         "quality_checks": quality_checks,
+        "toolchain_registry": toolchains,
     }
     hint = _bootstrap_rules_hint(development_rules, quality_checks)
     if hint:

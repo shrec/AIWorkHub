@@ -68,6 +68,45 @@ Running Init Repo again on an already-initialized repository is a no-op
 that reports what already exists; it never overwrites a manifest with a
 mismatched `repo_id`.
 
+### Toolchain registry
+
+Validation commands run inside the worker sandbox, which only reaches
+compilers in system trees. To let validation use a compiler installed
+anywhere else (an SDK, a vendored LLVM, a CUDA toolkit), register it in the
+canonical repository's `.aiworkhub/config/toolchains.json` with schema
+`aiworkhub.toolchains.v1`. Init Repo does not create this file; an absent
+registry is normal and simply means no extra toolchains. Each entry names
+the bare `executables` it provides and the absolute `roots` they live
+under (outside the repository); `path_prepend` (absolute directories put
+in front of `PATH` for that command only) and `env` (extra variables;
+`{request_temp}` expands to the request's temp directory) are optional.
+A minimal valid document:
+
+```json
+{
+  "schema_id": "aiworkhub.toolchains.v1",
+  "toolchains": {
+    "llvm": {
+      "executables": ["clang", "clang++"],
+      "roots": ["C:/Tools/LLVM"],
+      "path_prepend": ["C:/Tools/LLVM/bin"],
+      "env": {"LLVM_HOME": "C:/Tools/LLVM"}
+    }
+  }
+}
+```
+
+`aiworkhub_manager_bootstrap` (`repository_rules.toolchain_registry`) and
+`aiworkhub_environment_preflight` (`toolchain_registry`) report whether the
+file is absent, valid (with per-toolchain reachability from a stat-only
+probe) or invalid (with the refusal reason, e.g.
+`toolchain_registry_invalid:schema_id_mismatch`).
+
+This file is not the root `aiworkhub.toolchain.json`: that one is a
+toolchain *requirements* declaration, and it is the file recipe seeding's
+`declares_toolchain` reads, so `declares_toolchain` can be false while
+`.aiworkhub/config/toolchains.json` exists and is valid.
+
 ## 3. Multi-repository isolation
 
 Every opened repository gets its own `.aiworkhub/` state and its own MCP

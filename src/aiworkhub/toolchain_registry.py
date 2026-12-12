@@ -272,6 +272,20 @@ def registry_consulted(root: Path | None = None) -> dict[str, Any]:
     return {"path": str(path), "found": found}
 
 
+def _read_registry_bytes(root: Path) -> bytes | None:
+    """The bounded registry bytes under ``root``; ``None`` when absent, refusal otherwise."""
+    try:
+        with (root / REGISTRY_RELATIVE_PATH).open("rb") as handle:
+            raw = handle.read(MAX_REGISTRY_BYTES + 1)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise _refusal(f"toolchain_registry_unreadable:{type(exc).__name__}") from exc
+    if len(raw) > MAX_REGISTRY_BYTES:
+        raise _invalid("too_large")
+    return raw
+
+
 def load_registry(root: Path | None = None) -> ToolchainRegistry:
     """Read ONLY the canonical registry; absent means empty, malformed refuses.
 
@@ -281,16 +295,72 @@ def load_registry(root: Path | None = None) -> ToolchainRegistry:
     root = _registry_root(root)
     if root is None:
         return _EMPTY_REGISTRY
-    try:
-        with (root / REGISTRY_RELATIVE_PATH).open("rb") as handle:
-            raw = handle.read(MAX_REGISTRY_BYTES + 1)
-    except (FileNotFoundError, NotADirectoryError):
+    raw = _read_registry_bytes(root)
+    if raw is None:
         return _EMPTY_REGISTRY
-    except OSError as exc:
-        raise _refusal(f"toolchain_registry_unreadable:{type(exc).__name__}") from exc
-    if len(raw) > MAX_REGISTRY_BYTES:
-        raise _invalid("too_large")
     return parse_registry(raw, root)
+
+
+REGISTRY_DOC_RELPATH = "docs/GETTING_STARTED.md#toolchain-registry"
+REGISTRY_ABSENT_HINT = (  # <= 160 chars: the bootstrap block caps hint/reason text there
+    f"Register compilers outside system trees in {REGISTRY_RELATIVE_PATH.as_posix()} "
+    f"(schema {REGISTRY_SCHEMA_ID}); see {REGISTRY_DOC_RELPATH}."
+)
+
+
+def _toolchain_reachability(toolchain: Toolchain) -> dict[str, Any]:
+    """Stat/exec-bit probe only: never spawns a process."""
+    missing_roots = [root for root in toolchain.roots if not Path(root).is_dir()]
+    if missing_roots:
+        return {"reachable": False, "reason": f"root_missing:{missing_roots[0]}"}
+    directories = (*toolchain.path_prepend, *toolchain.roots)
+    # A directory part keeps shutil.which off PATH and, on Windows, off
+    # os.curdir, which it searches even ahead of an explicit path=.
+    missing = [
+        name
+        for name in toolchain.executables
+        if not any(shutil.which(os.path.join(directory, name)) for directory in directories)
+    ]
+    if missing:
+        return {"reachable": False, "reason": f"executable_not_found:{','.join(missing)}"}
+    return {"reachable": True, "reason": "ok"}
+
+
+def registry_status(repo_root: Path) -> dict[str, Any]:
+    """Discoverable state of ``<repo_root>/.aiworkhub/config/toolchains.json``; never raises.
+
+    ``state`` is ``absent`` (with a hint naming the file, schema and doc),
+    ``valid`` (one row per toolchain with a stat-only reachability probe) or
+    ``invalid`` (the :func:`parse_registry` refusal reason, or the error type).
+    """
+    status: dict[str, Any] = {
+        "state": "invalid",
+        "path": REGISTRY_RELATIVE_PATH.as_posix(),
+        "schema": REGISTRY_SCHEMA_ID,
+    }
+    try:
+        root = Path(repo_root)
+        from .worker_workspace import WorkspaceError
+
+        try:
+            raw = _read_registry_bytes(root)
+            if raw is None:
+                status.update(state="absent", hint=REGISTRY_ABSENT_HINT)
+                return status
+            registry = parse_registry(raw, root)
+        except WorkspaceError as exc:  # the same refusal text load_registry raises
+            status["reason"] = str(exc)
+            return status
+        status["state"] = "valid"
+        status["toolchains"] = [
+            {"name": toolchain.id, **_toolchain_reachability(toolchain)}
+            for toolchain in registry.toolchains
+        ]
+    except Exception as exc:  # never raises: an unknown failure is invalid, never valid
+        status["state"] = "invalid"
+        status.pop("toolchains", None)
+        status["reason"] = f"toolchain_registry_status_failed:{type(exc).__name__}"
+    return status
 
 
 def registered_toolchain(name: str, registry_root: Path | None = None) -> Toolchain | None:

@@ -79,6 +79,10 @@ def test_absent_manifest_and_config_report_absent_with_hint(tmp_path):
     assert block["quality_checks"]["config_present"] is False
     assert block["quality_checks"]["declared_check_count"] == 0
     assert block["hint"] == _HINT
+    # NF-2026-02513: the toolchain registry is named on first contact too.
+    assert block["toolchain_registry"]["state"] == "absent"
+    assert block["toolchain_registry"]["path"] == ".aiworkhub/config/toolchains.json"
+    assert "docs/GETTING_STARTED.md" in block["toolchain_registry"]["hint"]
     assert "example_manifest" not in json.dumps(block)
     assert _size(block) < 1024
 

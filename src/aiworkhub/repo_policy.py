@@ -35,6 +35,7 @@ from . import (
     runtime_adapters,
     source_graph_daemon,
     task_store,
+    toolchain_registry,
     validation_stall,
     worker_workspace,
     workspace_hygiene,
@@ -3095,6 +3096,10 @@ def build_preflight(repo_root: Path | str, adapter_id: str | None = None) -> dic
             },
         },
         "selected_adapter": selected,
+        # Informational (NF-2026-02513): the canonical compiler registry the
+        # validation lane reads.  An absent registry is normal, so this never
+        # adds to ``errors``; it only makes the file discoverable.
+        "toolchain_registry": toolchain_registry.registry_status(root),
     }
     # NF-2026-00... (OpenCode model discovery never reached settings):
     # ``workforce_catalog.cached_preflight_snapshot`` / ``_settings_preflight_

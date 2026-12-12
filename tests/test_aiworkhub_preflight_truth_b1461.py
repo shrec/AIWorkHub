@@ -140,34 +140,7 @@ def test_ready_vscode_lm_route_does_not_require_subprocess_sandbox(monkeypatch, 
 
 def test_windows_platform_exclusions_do_not_degrade_ready_editor_routes(monkeypatch, tmp_path):
     root = _root(tmp_path)
-    _common(monkeypatch, graph=_ready_graph())
-    monkeypatch.setattr(repo_policy, "_is_windows_host", lambda: True)
-    monkeypatch.setattr(
-        repo_policy.worker_workspace,
-        "select_sandbox_backend",
-        lambda: (_ for _ in ()).throw(
-            worker_workspace.WorkspaceError("windows_appcontainer_sandbox_unavailable")
-        ),
-    )
-    monkeypatch.setattr(
-        repo_policy.runtime_adapters,
-        "resolve_executable",
-        lambda adapter_id: runtime_adapters.ExecutableResolution(
-            adapter_id, "/bin/x", True, ""
-        ),
-    )
-    monkeypatch.setattr(
-        repo_policy.vscode_lm_bridge,
-        "bridge_readiness",
-        lambda *args, **kwargs: {
-            "launchable": True,
-            "blocker_reason": "",
-            "access_observed": True,
-            "consent_required": False,
-        },
-    )
-
-    report = repo_policy.build_preflight(root)
+    report = _ready_editor_preflight(monkeypatch, root)
     summary = report["provider_summary"]
 
     assert report["ok"] is True
@@ -650,3 +623,53 @@ def test_a_shared_selection_family_reads_the_same_on_windows_and_off_it(
         posix_row["sandbox_blocker_code"]
         == repo_policy.SANDBOX_BLOCKER_ENFORCEABLE_SANDBOX_UNAVAILABLE
     )
+
+
+def _ready_editor_preflight(monkeypatch, root: Path) -> dict:
+    _common(monkeypatch, graph=_ready_graph())
+    monkeypatch.setattr(repo_policy, "_is_windows_host", lambda: True)
+    monkeypatch.setattr(
+        repo_policy.worker_workspace,
+        "select_sandbox_backend",
+        lambda: (_ for _ in ()).throw(
+            worker_workspace.WorkspaceError("windows_appcontainer_sandbox_unavailable")
+        ),
+    )
+    monkeypatch.setattr(
+        repo_policy.runtime_adapters,
+        "resolve_executable",
+        lambda adapter_id: runtime_adapters.ExecutableResolution(
+            adapter_id, "/bin/x", True, ""
+        ),
+    )
+    monkeypatch.setattr(
+        repo_policy.vscode_lm_bridge,
+        "bridge_readiness",
+        lambda *args, **kwargs: {
+            "launchable": True,
+            "blocker_reason": "",
+            "access_observed": True,
+            "consent_required": False,
+        },
+    )
+    return repo_policy.build_preflight(root)
+
+
+def test_preflight_reports_toolchain_registry_without_adding_errors(monkeypatch, tmp_path):
+    """NF-2026-02513: the registry block is informational, absent or invalid."""
+
+    root = _root(tmp_path)
+    absent = _ready_editor_preflight(monkeypatch, root)
+    assert absent["toolchain_registry"]["state"] == "absent"
+    assert absent["toolchain_registry"]["path"] == ".aiworkhub/config/toolchains.json"
+    assert absent["toolchain_registry"]["schema"] == "aiworkhub.toolchains.v1"
+    assert absent["ok"] is True and absent["status"] == "ready"
+
+    (root / ".aiworkhub/config/toolchains.json").write_text(
+        json.dumps({"schema_id": "wrong", "toolchains": {}}), encoding="utf-8"
+    )
+    invalid = _ready_editor_preflight(monkeypatch, root)
+    assert invalid["toolchain_registry"]["state"] == "invalid"
+    assert invalid["toolchain_registry"]["reason"] == "toolchain_registry_invalid:schema_id_mismatch"
+    assert invalid["ok"] is True and invalid["status"] == "ready"
+    assert invalid["errors"] == absent["errors"]
