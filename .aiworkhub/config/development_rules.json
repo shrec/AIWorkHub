@@ -1193,11 +1193,6 @@
         "count": 1
       },
       {
-        "path": "src/aiworkhub/source_graph.py",
-        "pattern": "parallel_implementation",
-        "count": 4
-      },
-      {
         "path": "src/aiworkhub/source_graph_ast.py",
         "pattern": "parallel_implementation",
         "count": 2
@@ -1291,8 +1286,8 @@
     "measurement": {
       "reference_commit": "a86934dbfcca6389595c5e0fa5cbbf74e9537fb4",
       "reference_total": 119,
-      "current_total": 102,
-      "accepted_predecessor_delta": -17
+      "current_total": 98,
+      "accepted_predecessor_delta": -21
     }
   }
 }
