@@ -1333,7 +1333,7 @@ def test_policy_files_are_pinned_to_lf_via_gitattributes() -> None:
     # any other git failure fails here, so it cannot silence the LF-pin check.
     if work_tree.stdout.strip() == "false" or "not a git repository" in work_tree.stderr:
         pytest.skip(f"{REPO_ROOT} is not a git work tree in this environment: {work_tree.stderr.strip()}")
-    assert work_tree.stdout.strip() == "true", (work_tree.returncode, work_tree.stdout, work_tree.stderr)
+    assert work_tree.stdout.strip() == "true", work_tree
 
     for relative_path in (policy_sync.POLICY_SOURCE, *policy_sync.HOST_FILES):
         git_path = str(relative_path).replace(os.sep, "/")
