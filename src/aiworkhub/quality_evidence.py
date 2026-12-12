@@ -29,11 +29,9 @@ from . import (
     msbuild_project_check,
     parallelism,
     platform_io,
-    protected_paths_gate,
     quality_review,
     quality_reviewer,
     runtime_temp,
-    validation_skip_audit,
 )
 
 # ---------------------------------------------------------------------------
@@ -676,6 +674,8 @@ def evaluate_behavioral_gate(
                 check["pytest_tally"] = tally
                 # NF-2026-02620: a 0-passed row fully explained by env-skips
                 # already routed to the host stage waits for its measurement.
+                from . import validation_skip_audit  # NF-2026-02638: lazy import
+
                 if kind != WORK_KIND_PERFORMANCE and validation_skip_audit.routed_env_skip_explains(
                     receipt, tally
                 ):
@@ -1021,6 +1021,8 @@ def derive_risk_signals(
     # NF-2026-02474: the built-in protected list only -- pure, no IO -- so the
     # review_ready observation names the same high floor accept_review will.
     # accept_review adds the canonical repository's own list on top.
+    from . import protected_paths_gate  # NF-2026-02638: lazy, off the MCP startup path
+
     if protected_paths_gate.protected_changed_paths(
         paths, protected_paths_gate.DEFAULT_PROTECTED_PATTERNS
     ):

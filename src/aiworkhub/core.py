@@ -48,7 +48,6 @@ from . import dependency_autolaunch
 from . import learning_commit
 from . import terminal_failure_classification
 from . import tree_baseline_projection
-from .rework_retained_delta import rebuilt_retained_rework_delta as _rebuilt_retained_rework_delta
 from .manager_operator_recipes import OPERATOR_RECIPES_CONTRACT
 from .learning_commit import FailureCategory, classify_failure_category
 from .route_identity import MANAGER_PROVIDERS
@@ -7389,7 +7388,9 @@ def reject_review(
                 # hashes to the sealed map, rebuilds the delta through the same
                 # builder and validator a review_ready candidate uses; otherwise
                 # the reset to HEAD below names this code instead of being silent.
-                rebuilt_delta = _rebuilt_retained_rework_delta(
+                from .rework_retained_delta import rebuilt_retained_rework_delta
+
+                rebuilt_delta = rebuilt_retained_rework_delta(
                     card,
                     task_id=task_id,
                     request_id=pred_request_id,

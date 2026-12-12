@@ -1737,14 +1737,12 @@ def _validated_validation_token(token: str) -> None:
 _EMBEDDED_PATH_TOKEN_CHARS = 200
 
 
-def _embedded_path_prepare_remedy() -> str:
-    """Where tree preparation belongs instead of a path-laden check (NF-2026-02448)."""
-    from .workspace_prepare import CONFIG_KEY, CONFIG_RELATIVE_PATH
-
-    return f"tree preparation belongs in {'/'.join(CONFIG_RELATIVE_PATH)} {CONFIG_KEY}"
-
-
-EMBEDDED_PATH_PREPARE_REMEDY = _embedded_path_prepare_remedy()
+# NF-2026-02448: where tree preparation belongs instead of a path-laden check.
+# NF-2026-02638: a literal (no workspace_prepare import at module load); the
+# test suite pins it against workspace_prepare.CONFIG_RELATIVE_PATH/CONFIG_KEY.
+EMBEDDED_PATH_PREPARE_REMEDY = (
+    "tree preparation belongs in .aiworkhub/config/project.json workspace_prepare"
+)
 
 
 def _embedded_path_refusal(

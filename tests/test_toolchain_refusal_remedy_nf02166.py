@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub import task_templates, toolchain_authority
+from aiworkhub import task_templates, toolchain_authority, workspace_prepare
 from aiworkhub.toolchain_authority import MissingRequirement
 from aiworkhub.toolchain_registry import REGISTRY_RELATIVE_PATH
 from aiworkhub.validation_spawn_diagnosis import registry_entry_remedy
@@ -163,4 +163,9 @@ def test_embedded_path_prepare_remedy_names_the_workspace_prepare_hook() -> None
     """NF-2026-02448: tree preparation is the repo hook, not a validation command."""
     assert task_templates.EMBEDDED_PATH_PREPARE_REMEDY == (
         "tree preparation belongs in .aiworkhub/config/project.json workspace_prepare"
+    )
+    # NF-2026-02638: the literal must not drift from the workspace_prepare owner.
+    assert task_templates.EMBEDDED_PATH_PREPARE_REMEDY == (
+        "tree preparation belongs in "
+        f"{'/'.join(workspace_prepare.CONFIG_RELATIVE_PATH)} {workspace_prepare.CONFIG_KEY}"
     )
