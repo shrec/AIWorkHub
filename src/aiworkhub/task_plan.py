@@ -358,6 +358,10 @@ def resolve_superseded_dependency(
             return current, chain, None
         if lifecycle_state(card) != "archived":
             return current, chain, None
+        if archived_dependency_satisfied(card):
+            # NF-2026-02632: archived AFTER its work landed (e.g. an accepted
+            # continuation later closed): the walk stops here, resolved.
+            return current, chain, None
         if current in seen:
             return None, chain, f"__superseded_replacement_cycle__:{current}"
         seen.add(current)
@@ -751,6 +755,7 @@ def build_snapshot(
         original_dependencies[tid] = raw_dependencies
         deps: list[str] = []
         resolution_errors: list[str] = []
+        landed_successors: list[str] = []
         for dependency_id in raw_dependencies:
             if dependency_id in excluded_ids:
                 continue
@@ -771,6 +776,19 @@ def build_snapshot(
                     "chain": chain,
                     "resolved_to": resolved,
                 }
+            resolved_card = all_by_id.get(resolved)
+            if (
+                chain
+                and resolved_card is not None
+                and archived_dependency_satisfied(resolved_card)
+            ):
+                # NF-2026-02632: the successor was archived after its work
+                # landed. No DAG edge (archived cards are not plan nodes), but
+                # the injected launch predicate still judges it below so the
+                # plan and the launch gate keep agreeing.
+                if resolved not in landed_successors:
+                    landed_successors.append(resolved)
+                continue
             if resolved not in deps:
                 deps.append(resolved)
         if resolution_errors:
@@ -792,6 +810,10 @@ def build_snapshot(
                 for d in deps
                 if lifecycle.get(d) != "finished"
                 or (refusal is not None and refusal(d) is not None)
+            ] + [
+                d
+                for d in landed_successors
+                if refusal is not None and refusal(d) is not None
             ]
 
     retained_paths: set[str] = set()

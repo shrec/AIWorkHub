@@ -25,7 +25,7 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
-from . import core, task_engine, task_store
+from . import core, task_engine, task_plan, task_store
 
 MALFORMED_DEPENDS_ON = "<malformed_depends_on>"
 BLANK_DEPENDENCY_ID = "<blank_dependency_id>"
@@ -37,42 +37,85 @@ def _bound_root(repo: Path | None) -> Path:
     return core.repo_root() if repo is None else repo
 
 
+class _LazyCards(dict):  # type: ignore[type-arg]
+    """``task_plan.resolve_superseded_dependency``'s ``cards``, filled on lookup.
+
+    Only ids the resolver actually visits on a chain are loaded (bounded by the
+    chain length); a load miss stays a miss, so the resolver fails closed with
+    ``__superseded_replacement_not_found__`` inside a chain.
+    """
+
+    def __init__(self, load_dependency: Callable[[str], dict[str, Any]]) -> None:
+        super().__init__()
+        self._load = load_dependency
+        self._missing: set[str] = set()
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        if key not in self and key not in self._missing:
+            loaded = self._load(key)
+            if loaded:
+                self[key] = loaded
+            else:
+                self._missing.add(key)
+        return super().get(key, default)
+
+
+def _first_unaccepted_resolution(
+    card: dict[str, Any],
+    load_dependency: Callable[[str], dict[str, Any]],
+    *,
+    repo: Path | None = None,
+) -> tuple[str, str | None, list[str], str | None, dict[str, Any]] | None:
+    """``(raw_id, resolved_id, chain, error, cards)`` of the first unaccepted dependency.
+
+    NF-2026-02632: each raw id is resolved through the plan's own
+    ``task_plan.resolve_superseded_dependency`` (one resolver, both judges);
+    the RESOLVED card is then judged by the unchanged core predicate.
+    """
+    dependencies = card.get("depends_on")
+    if not dependencies:
+        return None
+    if not isinstance(dependencies, list):
+        return MALFORMED_DEPENDS_ON, None, [], None, {}
+    root = _bound_root(repo)
+    for raw_dependency in dependencies:
+        dependency_id = str(raw_dependency or "").strip()
+        if not dependency_id:
+            return BLANK_DEPENDENCY_ID, None, [], None, {}
+        cards = _LazyCards(load_dependency)
+        resolved, chain, error = task_plan.resolve_superseded_dependency(dependency_id, cards)
+        if error is not None or resolved is None:
+            return dependency_id, None, chain, error or "__dependency_resolution_failed__", cards
+        loaded = cards.get(resolved)
+        if not loaded:
+            # Unreadable or unknown: never accepted, and never re-looked-up by
+            # core's store fallback behind the launching repo's own lookup.
+            return dependency_id, resolved, chain, None, cards
+        if not core._card_dependencies_have_accepted_outcomes(
+            {"depends_on": [resolved]}, {resolved: loaded}, root=root
+        ):
+            return dependency_id, resolved, chain, None, cards
+    return None
+
+
 def first_unaccepted(
     card: dict[str, Any],
     load_dependency: Callable[[str], dict[str, Any]],
     *,
     repo: Path | None = None,
 ) -> str | None:
-    """Return the first ``depends_on`` id that is not accepted, else ``None``.
+    """Return the first RAW ``depends_on`` id that is not accepted, else ``None``.
 
     ``load_dependency`` maps an id to its FULL stored card (``{}`` when
-    unknown); it is only called for cards that actually declare dependencies.
+    unknown); it is only called for cards that actually declare dependencies,
+    and only for ids on the dependency's superseded chain (NF-2026-02632).
     ``repo`` is the launching repository the predicate is bound to. A
     malformed ``depends_on`` or a blank entry fails closed under a named
-    placeholder.
+    placeholder; a broken chain (cycle, missing/invalid replacement, archived
+    without landing) refuses the raw id.
     """
-    dependencies = card.get("depends_on")
-    if not dependencies:
-        return None
-    if not isinstance(dependencies, list):
-        return MALFORMED_DEPENDS_ON
-    root = _bound_root(repo)
-    known: dict[str, dict[str, Any]] = {}
-    for raw_dependency in dependencies:
-        dependency_id = str(raw_dependency or "").strip()
-        if not dependency_id:
-            return BLANK_DEPENDENCY_ID
-        loaded = load_dependency(dependency_id)
-        if not loaded:
-            # Unreadable or unknown: never accepted, and never re-looked-up by
-            # core's store fallback behind the launching repo's own lookup.
-            return dependency_id
-        known[dependency_id] = loaded
-        if not core._card_dependencies_have_accepted_outcomes(
-            {"depends_on": [dependency_id]}, known, root=root
-        ):
-            return dependency_id
-    return None
+    found = _first_unaccepted_resolution(card, load_dependency, repo=repo)
+    return None if found is None else found[0]
 
 
 def refuse_unaccepted_dependency(
@@ -91,8 +134,6 @@ def refuse_unaccepted_dependency(
     unreadable dependency maps to ``{}`` and is refused by name (fail closed).
     """
 
-    loaded_cards: dict[str, dict[str, Any]] = {}
-
     def load(dependency_id: str) -> dict[str, Any]:
         result = show_task(dependency_id)
         if not isinstance(result, dict) or result.get("returncode") != 0:
@@ -103,21 +144,30 @@ def refuse_unaccepted_dependency(
             return {}
         if not isinstance(loaded, dict) or loaded.get("task_id") != dependency_id:
             return {}
-        loaded_cards[dependency_id] = loaded
         return loaded
 
-    blocking = first_unaccepted(card, load, repo=repo)
-    if blocking is not None:
+    found = _first_unaccepted_resolution(card, load, repo=repo)
+    if found is not None:
+        blocking, resolved, chain, error, cards = found
         exc = reject(f"dependency_not_done:{blocking}")
+        if error is not None:
+            reason = error.split(":", 1)[0]
+        else:
+            judged = resolved if resolved is not None else blocking
+            reason = refusal_reason(judged, cards.get(judged), repo=repo)
+        diagnostic: dict[str, Any] = {
+            "dependency_id": blocking,
+            "dependency_refusal_reason": reason,
+        }
+        if chain:
+            diagnostic["resolved_dependency_id"] = resolved
+            diagnostic["superseded_chain"] = list(chain)
         # NF-2026-02569: the refusal string stays exact (it is the transient
         # autolaunch reason token); the failing sub-check is named beside it
         # as the launch reply's ``diagnostic`` (NF-2026-02550).
         setattr(exc, "diagnostic", {
             **(getattr(exc, "diagnostic", None) or {}),
-            "dependency_id": blocking,
-            "dependency_refusal_reason": refusal_reason(
-                blocking, loaded_cards.get(blocking), repo=repo
-            ),
+            **diagnostic,
         })
         raise exc
 
