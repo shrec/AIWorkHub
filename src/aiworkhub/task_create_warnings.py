@@ -14,6 +14,7 @@ live here.
 """
 from __future__ import annotations
 
+import re
 import threading
 from pathlib import Path
 from typing import Collection
@@ -59,3 +60,49 @@ def objective_path_is_scope_noise(
         return not (repo_root / declared).is_file()
     except OSError:
         return False
+
+
+# NF-2026-02514: workers have no network access and no arbitrary shell, so an
+# objective that needs a download stalls a paid session. Only objective and
+# acceptance prose is scanned (never read_first/evidence), and a verb inside a
+# path-like token (``docs/fetch_policy.md``, ``src/aiworkhub/fetch.py``) is not
+# a request to fetch anything.
+OBJECTIVE_NETWORK_ADVISORY_CODE = "objective_requires_network"
+OBJECTIVE_NETWORK_EVIDENCE_MAX = 120
+_NETWORK_PATTERN = re.compile(
+    r"https?://[^\s<>\"'`)\]]+"
+    r"|(?<![\w./\\-])(?:download|fetch|curl|wget)(?![\w/\\-]|\.\w)"
+    r"|(?<![\w./\\-])obtain\b[^\n]{0,80}?\bfrom\b"
+    r"|\b(?:pip|npm)\s+install\b",
+    re.IGNORECASE,
+)
+
+
+def _network_evidence(text: object) -> str:
+    """The first network-requiring span of one prose string, else ``""``."""
+    if not isinstance(text, str):
+        return ""
+    found = _NETWORK_PATTERN.search(text)
+    return found.group(0)[:OBJECTIVE_NETWORK_EVIDENCE_MAX] if found else ""
+
+
+def objective_network_advisories(objective: object, acceptance: object) -> list[dict[str, str]]:
+    """Advisory rows for an objective/acceptance that needs network access.
+
+    Pure and advisory: at most one ``{"code", "evidence"}`` row, naming the first
+    matched span (<=120 chars) of the objective, then of each acceptance item.
+    An acceptance given as one string counts as a one-item list; anything that
+    is not a string is ignored.
+    """
+    items = [acceptance] if isinstance(acceptance, str) else acceptance
+    prose = [objective, *(items if isinstance(items, (list, tuple)) else [])]
+    for text in prose:
+        if evidence := _network_evidence(text):
+            return [{"code": OBJECTIVE_NETWORK_ADVISORY_CODE, "evidence": evidence}]
+    return []
+
+
+def objective_network_advisory_fields(objective: object, acceptance: object) -> dict[str, list]:
+    """``{"advisories": [...]}`` when a row exists, else ``{}`` so a clean plan has no key."""
+    rows = objective_network_advisories(objective, acceptance)
+    return {"advisories": rows} if rows else {}

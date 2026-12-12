@@ -2860,9 +2860,9 @@ MCP_MANAGER_CONTRACT_BANNER = (
     "but only the current verified manager may inspect evidence and accept or "
     "reject it. Never invent task/status/callback IDs, infer state from prose, "
     "or recreate a task after a lost acknowledgement—reconcile the same ID. "
-    "Tasks are uncapped by default; never infer or auto-assign a token cap "
-    "unless the owner supplies an exact budget or repository policy "
-    "pre-registers one."
+    "Tasks are uncapped by default; never infer or auto-assign a token cap unless the owner supplies "
+    "an exact budget or repository policy pre-registers one. Workers have no network access and no "
+    "arbitrary shell; vendor third-party files into the repo before launch."
 )
 
 
@@ -5529,8 +5529,8 @@ def create_task(
     result.update(card_test_scope_warnings(card))
     # Advisory Source Graph/ratchet evidence; fails closed per part and never blocks creation.
     from . import card_contract_advice
-
     result["contract_advice"] = card_contract_advice.contract_advice(repo_root(), card)
+    result.update(_task_create_warnings.objective_network_advisory_fields(objective, acceptance))  # NF-2026-02514
     if validation_normalization:
         result["validation_normalization"] = validation_normalization
     if validation_head_warnings:

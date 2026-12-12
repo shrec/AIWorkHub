@@ -11215,13 +11215,14 @@ def needfix_preview_convert(
     """
     task_plan, evidence = manager_card_amend.split_plan_evidence(task_plan)
     plan, normalizations, filled_from = _normalize_needfix_task_plan(needfix_id, task_plan)
+    preview = core.needfix_preview_convert(needfix_id, task_plan=plan)
     reply = _needfix_plan_receipt(
-        manager_card_amend.bind_preview_evidence(
-            core.needfix_preview_convert(needfix_id, task_plan=plan), evidence
-        ),
+        manager_card_amend.bind_preview_evidence(preview, evidence),
         include_plan=bool(include_plan),
         tool="needfix_preview_convert",
     )
+    if isinstance(reply, dict) and (advisories := _plan_network_advisory_fields(preview)):
+        reply = {**reply, **advisories}
     if isinstance(reply, dict) and (normalizations or filled_from):
         reply = dict(reply)
         reply["plan_normalizations"] = normalizations
@@ -11302,6 +11303,19 @@ def needfix_convert(
     )
 
 
+def _plan_network_advisory_fields(preview: Any) -> dict[str, list]:
+    """NF-2026-02514: ``{"advisories": [...]}`` when the plan a NeedFix preview signed needs the
+    network in its objective/acceptance, else ``{}``. It reads the preview's normalized
+    ``task_plan``, so an objective or acceptance defaulted from the NeedFix row is scanned too.
+    Advisory only; the same detector ``core.create_task`` uses."""
+    from .task_create_warnings import objective_network_advisory_fields
+
+    plan = preview.get("task_plan") if isinstance(preview, dict) else None
+    if not isinstance(plan, dict):
+        return {}
+    return objective_network_advisory_fields(plan.get("objective"), plan.get("acceptance"))
+
+
 def _needfix_one_call_convert(
     needfix_id: str,
     plan: Any,
@@ -11358,6 +11372,7 @@ def _needfix_one_call_convert(
     if promoted:
         reply["auto_promoted"] = True
     reply["plan_normalizations"] = normalizations
+    reply.update(_plan_network_advisory_fields(preview))
     if filled_from:
         reply["filled_from"] = filled_from
     warnings = [item["warning"] for item in normalizations if item.get("warning")]
