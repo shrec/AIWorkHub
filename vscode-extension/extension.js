@@ -16701,6 +16701,77 @@ function reviveDashboardPanel(webviewPanel, extensionUri, context) {
   runBackgroundTask("revived dashboard snapshot", () => pushSnapshot(view));
 }
 
+// NF-2026-02628: recovery for a dashboard orphaned by an extension-host restart
+// without a window reload (measured: host 7924 exited, the new host 15160 never
+// ran deserializeWebviewPanel, so the webview kept running with no listener).
+// What VS Code's public API (engines.vscode ^1.93) allows -- read from the API
+// surface, not exercised live in a restarting host here:
+// * A host obtains a WebviewPanel handle only by creating a new panel or from the
+//   serializer's deserializeWebviewPanel. There is no API to enumerate or adopt a
+//   panel a previous host created, so the surviving panel cannot be rebound.
+// * Messages the surviving webview posts are routed to the dead host's panel
+//   handle, so a webview-initiated hello/rebind never reaches this host's
+//   handleInboundMessage; that path is not available.
+// * vscode.window.tabGroups does expose the tab (TabInputWebview carries only its
+//   viewType) and can close it.
+// So: once this host has no dashboard panel and a dashboard tab is the active tab
+// of its group past a grace bound, close that tab and open a fresh panel through
+// openDashboardCommand, which re-creates the ViewState wiring and pushes a
+// snapshot. A tab restored lazily after a window reload is deserialized as soon as
+// it is shown, which sets `panel` well inside the bound, so it is never touched;
+// background tabs are ignored until they become active.
+const ORPHANED_DASHBOARD_GRACE_MS = 5000;
+
+function isDashboardWebviewTab(tab) {
+  const input = tab && tab.input;
+  if (!input || !(input instanceof vscode.TabInputWebview)) return false;
+  // The reported viewType may carry VS Code's "mainThreadWebview-" prefix.
+  const viewType = String(input.viewType || "");
+  return viewType === PANEL_VIEW_TYPE || viewType.endsWith(`-${PANEL_VIEW_TYPE}`);
+}
+
+function startOrphanedDashboardRecovery(context) {
+  const tabGroups = vscode.window.tabGroups;
+  if (!tabGroups || typeof tabGroups.onDidChangeTabs !== "function" || typeof vscode.TabInputWebview !== "function") {
+    debugTrace("activation.orphaned_dashboard_recovery.unsupported");
+    return { dispose() {} };
+  }
+  let timer = null;
+  let recovering = false;
+  const check = () => {
+    timer = null;
+    if (panel || recovering) return;
+    const orphans = [];
+    for (const group of tabGroups.all) {
+      for (const tab of group.tabs) {
+        if (tab.isActive && isDashboardWebviewTab(tab)) orphans.push(tab);
+      }
+    }
+    if (orphans.length === 0) return;
+    recovering = true;
+    recordSystemLog(`[webview] reopening ${orphans.length} dashboard tab(s) orphaned by an extension-host restart`);
+    Promise.resolve(tabGroups.close(orphans))
+      .then(() => (panel ? undefined : openDashboardCommand(context.extensionUri)))
+      .catch((err) => recordSystemLog(`[webview] orphaned dashboard recovery failed ${sanitizeErrorMessage(err)}`))
+      .finally(() => { recovering = false; });
+  };
+  const schedule = () => {
+    if (panel || timer !== null) return;
+    timer = setTimeout(check, ORPHANED_DASHBOARD_GRACE_MS);
+  };
+  const subscription = tabGroups.onDidChangeTabs(schedule);
+  schedule();
+  return {
+    dispose() {
+      subscription.dispose();
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
 function refreshDashboardCommand() {
   if (panel && panel.__aiworkhubViewState) {
     runBackgroundTask("dashboard command refresh", () => pushSnapshot(panel.__aiworkhubViewState));
@@ -16950,6 +17021,8 @@ async function activate(context) {
     vscode.commands.registerCommand(`${EXT_ID}.selectRepository`, () => selectRepositoryCommand())
   );
   debugTrace("activation.providers_registered");
+  // After the serializer: a dashboard tab this host never revived is orphaned.
+  context.subscriptions.push(startOrphanedDashboardRecovery(context));
   context.subscriptions.push(startHubMailRequestWatcher());
 
   // NF-2026-00643: this bridge start used to sit ABOVE the registration block

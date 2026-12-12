@@ -1054,6 +1054,7 @@ function buildRefreshSandbox() {
     },
     window: { setTimeout() {}, addEventListener(type, handler) { listeners[type] = handler; } },
     stopReadyRetry() {},
+    noteHostMessage() {},
     vscode: { postMessage(message) { messages.push(message); } },
     elements,
     state,

@@ -29,6 +29,15 @@ const LIVE_OUTPUT_POLL_MS = 4000;
 const LIVE_OUTPUT_CATCHUP_POLL_MS = 150;
 const READY_RETRY_MS = 1000;
 const READY_MAX_ATTEMPTS = 30;
+// Above the host's 60 s TASK_DETAIL_REQUEST_TIMEOUT_MS (extension.js pushTaskDetail),
+// so a live host always replies before this fires (NF-2026-02628).
+const TASK_DETAIL_WATCHDOG_MS = 75000;
+// The default <option> of #refresh-interval; silence for this many refresh
+// intervals with auto refresh on raises the stale/disconnected banner.
+const DEFAULT_REFRESH_INTERVAL_MS = 30000;
+const HOST_SILENCE_REFRESH_MULTIPLE = 3;
+const HOST_UNRESPONSIVE_HINT =
+  "the AIWorkHub extension host is not responding. Run 'AIWorkHub: Open Dashboard' to reopen the dashboard, or 'Developer: Reload Window'.";
 // Bounded poll cadence for the Manager transcript while a session is active --
 // independent of the dashboard-wide snapshot refresh. Polling follows the
 // session, including while the sidebar is collapsed.
@@ -123,6 +132,11 @@ const state = {
 let readyRetryTimer = null;
 let readyAttempts = 0;
 let hostConnected = false;
+// NF-2026-02628 orphaned-webview guards (armTaskDetailWatchdog / noteHostMessage).
+let taskDetailWatchdogTimer = null;
+let hostSilenceTimer = null;
+let hostSilenceBanner = null;
+let lastHostMessageAt = Date.now();
 // The worker Live Output chat's own render state (workerChatViewState), reset with the panel.
 let liveOutputChatState = null;
 
@@ -5776,10 +5790,14 @@ if (typeof globalThis !== "undefined") {
     clearTaskDetail,
     applyTaskDetail,
     renderTaskDetail,
+    noteHostMessage,
+    hostSilenceBoundMs,
+    TASK_DETAIL_WATCHDOG_MS,
   };
 }
 
 function clearTaskDetail() {
+  cancelTaskDetailWatchdog();
   state.selectedTaskId = null;
   state.detailRequest += 1;
   persistState();
@@ -5810,8 +5828,88 @@ function requestTaskDetail(taskId) {
   elements.detailContent.hidden = true;
   elements.detailError.hidden = true;
   elements.detailLoading.hidden = false;
+  armTaskDetailWatchdog(taskId, state.detailRequest);
   vscode.postMessage({ type: "selectTask", taskId });
   startLiveOutputPolling(taskId);
+}
+
+// NF-2026-02628: only a taskDetail reply clears Loading, and a webview orphaned
+// by an extension-host restart gets none. The watchdog bound sits above the
+// host's own 60 s TASK_DETAIL_REQUEST_TIMEOUT_MS so a live host always answers
+// first (ok or ok:false). It is keyed by the request generation, so a watchdog
+// from an earlier selection can never paint over a newer one even if its timer
+// was not cancelled. It never clears the selection: a late reply still renders.
+function cancelTaskDetailWatchdog() {
+  if (taskDetailWatchdogTimer !== null) {
+    window.clearTimeout(taskDetailWatchdogTimer);
+    taskDetailWatchdogTimer = null;
+  }
+}
+
+function armTaskDetailWatchdog(taskId, request) {
+  cancelTaskDetailWatchdog();
+  taskDetailWatchdogTimer = window.setTimeout(() => {
+    taskDetailWatchdogTimer = null;
+    if (state.selectedTaskId !== taskId || state.detailRequest !== request || elements.detailLoading.hidden) {
+      return;
+    }
+    elements.detailLoading.hidden = true;
+    elements.detailError.textContent =
+      `No reply for task ${taskId} after ${Math.round(TASK_DETAIL_WATCHDOG_MS / 1000)} s: ${HOST_UNRESPONSIVE_HINT}`;
+    elements.detailError.hidden = false;
+  }, TASK_DETAIL_WATCHDOG_MS);
+}
+
+// Any host message proves a live listener. With auto refresh on, the host
+// pushes at least one snapshot per refresh interval while the panel is visible
+// (a hidden panel is refreshed on reveal, which clears the banner), so silence for
+// HOST_SILENCE_REFRESH_MULTIPLE intervals means the data on screen is stale.
+// With auto refresh off the host legitimately stays silent, so no banner.
+// A one-shot timer re-armed per message: it never reschedules itself.
+function hostSilenceBoundMs() {
+  const interval = Number(elements.refreshInterval.value);
+  // The <select> (built by extension.js, validated host-side) owns the choices;
+  // an unreadable value falls back to its default option.
+  const refreshMs = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_REFRESH_INTERVAL_MS;
+  return refreshMs * HOST_SILENCE_REFRESH_MULTIPLE;
+}
+
+function showHostSilenceBanner() {
+  hostSilenceTimer = null;
+  if (hostSilenceBanner || !elements.autoRefresh.checked) {
+    return;
+  }
+  hostSilenceBanner = {
+    connectionClass: elements.connectionState.className,
+    connectionLabel: elements.connectionLabel.textContent,
+    alertHidden: elements.offlineAlert.hidden,
+    alertTitle: elements.offlineAlertTitle.textContent,
+    alertMessage: elements.offlineAlertMessage.textContent,
+  };
+  elements.offlineAlert.hidden = false;
+  elements.offlineAlertTitle.textContent = "Dashboard disconnected - data is stale";
+  const seconds = Math.round((Date.now() - lastHostMessageAt) / 1000);
+  elements.offlineAlertMessage.textContent =
+    `No update from the extension host for ${seconds} s: ${HOST_UNRESPONSIVE_HINT}`;
+  setConnection("offline", "Disconnected");
+}
+
+function noteHostMessage() {
+  lastHostMessageAt = Date.now();
+  if (hostSilenceBanner) {
+    // Restore what the shared alert showed before this watchdog took it over;
+    // the message itself may then raise or clear a host alert.
+    elements.offlineAlert.hidden = hostSilenceBanner.alertHidden;
+    elements.offlineAlertTitle.textContent = hostSilenceBanner.alertTitle;
+    elements.offlineAlertMessage.textContent = hostSilenceBanner.alertMessage;
+    elements.connectionState.className = hostSilenceBanner.connectionClass;
+    elements.connectionLabel.textContent = hostSilenceBanner.connectionLabel;
+    hostSilenceBanner = null;
+  }
+  if (hostSilenceTimer !== null) {
+    window.clearTimeout(hostSilenceTimer);
+  }
+  hostSilenceTimer = window.setTimeout(showHostSilenceBanner, hostSilenceBoundMs());
 }
 
 // Route a taskDetail reply, dropping any that lost its race. state.selectedTaskId
@@ -5831,6 +5929,9 @@ function applyTaskDetail(payload) {
   if (!state.selectedTaskId || (replyTaskId !== "" && replyTaskId !== state.selectedTaskId)) {
     return;
   }
+  // The reply for the selected task arrived (possibly after the watchdog
+  // already fired -- it still renders): the watchdog has nothing left to guard.
+  cancelTaskDetailWatchdog();
   if (data.ok === false) {
     elements.detailLoading.hidden = true;
     elements.detailError.textContent = data.error || "Task detail unavailable";
@@ -8680,6 +8781,7 @@ window.addEventListener("message", (event) => {
   if (!message || typeof message !== "object") {
     return;
   }
+  noteHostMessage();
   stopReadyRetry();
   switch (message.type) {
     case "snapshotSummary":
@@ -8804,10 +8906,15 @@ window.addEventListener("message", (event) => {
   }
 });
 
-// A fresh panel may not have user-mutated state yet. Persist immediately so
-// VS Code can deserialize and rebind it after an extension-host restart.
-// Retry the ready handshake until the first host response so a listener
-// registration race cannot leave the panel permanently on Connecting.
+// A fresh panel may not have user-mutated state yet. Persist immediately so a
+// window reload can deserialize the panel with this state. VS Code does NOT
+// always deserialize after an extension-host restart: when the host restarts
+// without a window reload this webview survives in the renderer while the new
+// host never calls deserializeWebviewPanel (measured in NF-2026-02628), so its
+// messages reach no listener. The task-detail watchdog and the host-silence
+// banner below make that state visible; extension.js recovers the tab on
+// activation. Retry the ready handshake until the first host response so a
+// listener registration race cannot leave the panel permanently on Connecting.
 persistState();
 signalReady();
 
@@ -8835,6 +8942,11 @@ elements.initializeButton.addEventListener("click", () => {
 
 elements.autoRefresh.addEventListener("change", () => {
   vscode.postMessage({ type: "setAutoRefresh", enabled: Boolean(elements.autoRefresh.checked) });
+  // The silence watchdog is dormant while auto refresh is off; enabling it
+  // re-arms the bound so a host that never answers still raises the banner.
+  if (elements.autoRefresh.checked && hostSilenceTimer === null && !hostSilenceBanner) {
+    hostSilenceTimer = window.setTimeout(showHostSilenceBanner, hostSilenceBoundMs());
+  }
 });
 
 elements.refreshInterval.addEventListener("change", () => {
