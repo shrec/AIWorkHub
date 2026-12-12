@@ -9415,10 +9415,26 @@ def aiworkhub_agent_accept_preview(
     return _with_request_id_source(result, resolved, source)
 
 
+# NF-2026-02530: the accept docstring names which confirmed findings a
+# manager_correction may lift by RENDERING quality_evidence's one policy table
+# into this sentinel, never by restating it. Applied below ``@mcp.tool`` so the
+# registered description already carries the rendered text.
+_MANAGER_CORRECTION_LENS_POLICY_SENTINEL = "@@MANAGER_CORRECTION_LENS_POLICY@@"
+
+
+def _render_manager_correction_lens_policy(func: Any) -> Any:
+    func.__doc__ = (func.__doc__ or "").replace(
+        _MANAGER_CORRECTION_LENS_POLICY_SENTINEL,
+        quality_evidence.manager_correction_policy_text(),
+    )
+    return func
+
+
 # NF-2026-01626: heartbeats ``notifications/progress`` to a caller that sent a
 # progressToken, and takes the accept lock (NF-2026-02587) inside -- after the in-flight
 # probe -- instead of around the whole call.
 @mcp.tool(report_progress=True)
+@_render_manager_correction_lens_policy
 def aiworkhub_agent_accept_review(
     request_id: str,
     task_id: str,
@@ -9478,7 +9494,13 @@ def aiworkhub_agent_accept_review(
     patch does not apply to the sealed candidate bytes, a touched path is
     outside the card's ``allowed_writes`` or not part of the candidate, no
     finding is named and no ``manager_measured`` is given, or a named finding is
-    unconfirmed or blocking. The declared validations and the mechanical gate
+    unconfirmed, critical (``finding_blocking_severity``) or not correctable.
+    Correctable confirmed reviewer findings, by lens and severity:
+    @@MANAGER_CORRECTION_LENS_POLICY@@.
+    Any other pair refuses
+    ``finding_lens_not_correctable:<id>:lens=<lens>:severity=<severity>:policy=<id>``,
+    plus ``:requires=confirm_high_risk`` when only that confirmation is missing.
+    The declared validations and the mechanical gate
     then run on the CORRECTED bytes, those are the bytes promoted, and the
     accepted-outcome receipt binds the patch digest with the candidate and
     corrected hashes.

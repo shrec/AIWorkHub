@@ -1738,6 +1738,34 @@ def _verified_manager_identity(self: Any, core: Any, path_cls: Any) -> tuple[str
     return f"{provider}:{session_id}", ""
 
 
+# NF-2026-02530: the reason cap every validate_manager_correction refusal
+# keeps, and the per-field cap of the lens refusal below (chosen so lens,
+# severity, policy id and requirement always fit with room for the id).
+_CORRECTION_REASON_CHARS = 200
+_LENS_REFUSAL_FIELD_CHARS = 24
+
+
+def _lens_not_correctable_reason(
+    finding_id: str, lens: str, severity: str, requirement: str | None
+) -> str:
+    """The ``finding_lens_not_correctable`` refusal, naming lens, severity and policy.
+
+    Formats only -- ``validate_manager_correction`` decides. The finding id is
+    the part shortened to fit ``_CORRECTION_REASON_CHARS``, so the lens, the
+    severity, the policy id and any owed confirmation are always named.
+    """
+    suffix = (
+        f":lens={lens[:_LENS_REFUSAL_FIELD_CHARS]}"
+        f":severity={severity[:_LENS_REFUSAL_FIELD_CHARS]}"
+        f":policy={quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES_ID}"
+    )
+    if requirement:
+        suffix += f":requires={requirement[:_LENS_REFUSAL_FIELD_CHARS]}"
+    prefix = "finding_lens_not_correctable:"
+    room = max(0, _CORRECTION_REASON_CHARS - len(prefix) - len(suffix))
+    return f"{prefix}{finding_id[:room]}{suffix}"
+
+
 def validate_manager_correction(
     self: Any,
     correction: Any,
@@ -1751,6 +1779,7 @@ def validate_manager_correction(
     core: Any,
     path_cls: Any,
     confirm_destructive_change: bool = False,
+    confirm_high_risk: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, str], str]:
     """Decide one manager correction BEFORE any promotion or state change.
 
@@ -1767,13 +1796,17 @@ def validate_manager_correction(
     ``accepted_outcome_receipt`` binds; ``schema_id`` and ``actor`` stay here,
     on the accept path, and are not part of the receipt identity.
 
-    Each named reviewer finding must be unique, ``confirmed``, on the
-    correctness or security lens, and of a correctable severity. NF-2026-01105:
-    a HIGH finding is correctable -- a correction admitted here is what lets
-    ``_refinement_blockers`` lift that confirmed HIGH finding and lets
-    ``record_accept_system_dispositions`` record it ``fixed_by_correction`` --
-    while a CRITICAL one (``NON_DISMISSABLE_SEVERITIES``) is still refused with
-    ``finding_blocking_severity``.
+    Each named reviewer finding must be unique, ``confirmed``, and correctable
+    under ``quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES`` (NF-2026-02530),
+    the one lens/severity policy this function alone enforces; a pair the table
+    marks ``confirm_high_risk`` is admitted only when ``confirm_high_risk`` is
+    True, and every other refusal is ``finding_lens_not_correctable:<id>:lens=
+    <lens>:severity=<severity>:policy=<table id>[:requires=<argument>]``.
+    NF-2026-01105: a HIGH correctness finding is correctable -- a correction
+    admitted here is what lets ``_refinement_blockers`` lift that confirmed HIGH
+    finding and lets ``record_accept_system_dispositions`` record it
+    ``fixed_by_correction`` -- while a CRITICAL one (``NON_DISMISSABLE_SEVERITIES``)
+    is still refused with ``finding_blocking_severity``.
     """
     if not isinstance(correction, Mapping):
         return None, {}, "not_an_object"
@@ -1909,11 +1942,26 @@ def validate_manager_correction(
         # NF-2026-01105: a confirmed HIGH finding is correctable; CRITICAL never.
         if finding["severity"] in quality_evidence.NON_DISMISSABLE_SEVERITIES:
             return None, {}, f"finding_blocking_severity:{finding_id}"[:200]
-        if finding["lens"] not in {
-            quality_evidence.LENS_CORRECTNESS,
-            quality_evidence.LENS_SECURITY,
-        }:
-            return None, {}, f"finding_lens_not_correctable:{finding_id}"[:200]
+        # NF-2026-02530: THE lens/severity policy, read here and only here. A
+        # lens or severity the table lacks, an unknown requirement or a missing
+        # confirm_high_risk all refuse by name.
+        requirement = quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES.get(
+            finding["lens"], {}
+        ).get(finding["severity"])
+        if not (
+            requirement == quality_evidence.CORRECTION_REQUIRES_NOTHING
+            or (
+                requirement == quality_evidence.CORRECTION_REQUIRES_CONFIRM_HIGH_RISK
+                and confirm_high_risk is True
+            )
+        ):
+            return (
+                None,
+                {},
+                _lens_not_correctable_reason(
+                    finding_id, finding["lens"], finding["severity"], requirement
+                ),
+            )
         if (finding["reviewer_request_id"], finding_id) not in confirmed:
             return None, {}, f"finding_not_confirmed:{finding_id}"[:200]
 
@@ -2140,6 +2188,7 @@ def preview_manager_correction(
     reviewer_request_ids: list[str] | None,
     finding_dispositions: list[Mapping[str, Any]],
     confirm_destructive_change: bool = False,
+    confirm_high_risk: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read-only: the verdict ``accept_review`` reaches on ``correction``.
 
@@ -2149,6 +2198,8 @@ def preview_manager_correction(
     is paid for. Returns ``(report, record)``; ``record`` is the validated
     correction for the preview fold, ``None`` when refused. Nothing is written
     and the corrected texts are never returned. Never raises.
+    ``confirm_high_risk`` is the preview caller's own, handed on unchanged so
+    the lens/severity policy (NF-2026-02530) decides exactly as accept would.
     """
     from . import process_launcher as _pl
 
@@ -2177,6 +2228,7 @@ def preview_manager_correction(
             core=_pl.core,
             path_cls=_pl.Path,
             confirm_destructive_change=confirm_destructive_change,
+            confirm_high_risk=confirm_high_risk,
         )
     except Exception as exc:  # noqa: BLE001 -- a preview never raises at a manager
         unevaluated = f"manager_correction_unevaluated:{type(exc).__name__}"
@@ -3961,6 +4013,7 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             reviewer_request_ids=overrides.get("reviewer_request_ids"),
             finding_dispositions=preview_dispositions,
             confirm_destructive_change=bool(overrides.get("confirm_destructive_change")),
+            confirm_high_risk=bool(overrides.get("confirm_high_risk")),
         )
     # The CANONICAL repository's policy, as accept_review reads it; a repo the
     # preview cannot read fails closed to requiring the owner.
@@ -5644,6 +5697,9 @@ def accept_review(
                         core=core,
                         path_cls=Path,
                         confirm_destructive_change=confirm_destructive_change,
+                        # NF-2026-02530: the manager's own confirmation, which
+                        # the lens/severity policy may require.
+                        confirm_high_risk=bool(confirm_high_risk),
                     )
                 )
                 if correction_record is None:

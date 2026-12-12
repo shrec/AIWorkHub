@@ -1580,6 +1580,20 @@ def _packet_decision(packet: dict[str, Any], preview: dict[str, Any]) -> dict[st
             if "confirm_high_risk" in accept_args and approval_blockers
             else ""
         ),
+        # NF-2026-02530: name (never restate) THE policy table that decides
+        # which confirmed findings accept_call's manager_correction may lift;
+        # its rows live in the accept_review docstring and every refusal. Only
+        # a packet carrying reviewer findings names it, so a findings-free
+        # packet stays byte-identical and the bound is not spent on it.
+        **(
+            {
+                "manager_correction_policy": (
+                    quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES_ID
+                ),
+            }
+            if dispose_calls or any(isinstance(row, dict) for row in findings)
+            else {}
+        ),
         "disposition_chosen": False,
         "verdict_chosen": False,
     }

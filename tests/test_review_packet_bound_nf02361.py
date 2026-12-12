@@ -33,7 +33,8 @@ _STUB_CI = {"state": "unavailable", "reason": "stubbed", "warnings": []}
 # The earlier pin was computed on the pre-section packet and did not reproduce here.
 # NF-2026-01111 added the reject_depth section (reject_count unavailable under
 # the pinned root) and decision.reject_call.reject_depth, so the pin moved.
-SMALL_PACKET_SHA256 = "3c6554ed1487207d1a1ef916fb945d0c6d8f4c119097b8a5300314c36d325c98"
+# NF-2026-02530: its 2 findings add decision.manager_correction_policy (the id).
+SMALL_PACKET_SHA256 = "ec3942a22cb68f947cc79c4f29ce471ed5426fcca9ced4d92a536476ae8c2840"
 
 
 def _card() -> dict:

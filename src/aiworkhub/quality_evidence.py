@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from os import environ as _process_environ, pathsep as _pathsep
 from pathlib import Path, PureWindowsPath
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import (
@@ -103,6 +104,89 @@ VALID_SEVERITIES = frozenset(
 )
 BLOCKING_SEVERITIES = frozenset({SEVERITY_CRITICAL, SEVERITY_HIGH})
 NON_DISMISSABLE_SEVERITIES = frozenset({SEVERITY_CRITICAL})
+# NF-2026-02530: THE policy for which CONFIRMED reviewer finding a
+# ``manager_correction`` may lift, by lens and then severity. Each correctable
+# severity maps to the extra manager confirmation it needs:
+# ``CORRECTION_REQUIRES_NOTHING`` or ``CORRECTION_REQUIRES_CONFIRM_HIGH_RISK``
+# (the accept's own ``confirm_high_risk``). Fail closed: a lens or a severity
+# absent here -- CRITICAL on every lens, any lens not listed -- is never
+# correctable, and an unknown requirement value is never satisfied.
+# ``process_launcher_accept_review.validate_manager_correction`` is the only
+# enforcer and reads only this table; the accept_review docstring and the
+# review packet's ``decision`` render it through
+# :func:`manager_correction_policy_rows` / :func:`manager_correction_policy_text`.
+# The table's id as refusals, the accept_review docstring and every
+# findings-bearing review_packet.decision name it. Kept short on purpose: the
+# decision is never dropped, so each byte here is paid by every bounded packet.
+MANAGER_CORRECTABLE_LENS_SEVERITIES_ID = "correctable_lenses"
+CORRECTION_REQUIRES_NOTHING = ""
+CORRECTION_REQUIRES_CONFIRM_HIGH_RISK = "confirm_high_risk"
+MANAGER_CORRECTABLE_LENS_SEVERITIES: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        LENS_CORRECTNESS: MappingProxyType(
+            {
+                SEVERITY_LOW: CORRECTION_REQUIRES_NOTHING,
+                SEVERITY_MEDIUM: CORRECTION_REQUIRES_NOTHING,
+                # NF-2026-01105: a confirmed HIGH correctness finding.
+                SEVERITY_HIGH: CORRECTION_REQUIRES_NOTHING,
+            }
+        ),
+        LENS_SECURITY: MappingProxyType(
+            {
+                SEVERITY_LOW: CORRECTION_REQUIRES_NOTHING,
+                SEVERITY_MEDIUM: CORRECTION_REQUIRES_NOTHING,
+                SEVERITY_HIGH: CORRECTION_REQUIRES_CONFIRM_HIGH_RISK,
+            }
+        ),
+        LENS_CODE_QUALITY: MappingProxyType(
+            {
+                SEVERITY_LOW: CORRECTION_REQUIRES_NOTHING,
+                SEVERITY_MEDIUM: CORRECTION_REQUIRES_NOTHING,
+            }
+        ),
+    }
+)
+
+
+def manager_correction_policy_rows() -> list[dict[str, Any]]:
+    """``MANAGER_CORRECTABLE_LENS_SEVERITIES`` as JSON-ready rows, one per lens.
+
+    Each row is ``{"lens", "severities", "requires"}``: the correctable
+    severities in table order and, for each one needing a confirmation, the
+    accept argument that supplies it. Rendered, never restated.
+    """
+    return [
+        {
+            "lens": lens,
+            "severities": list(severities),
+            "requires": {
+                severity: requirement
+                for severity, requirement in severities.items()
+                if requirement != CORRECTION_REQUIRES_NOTHING
+            },
+        }
+        for lens, severities in MANAGER_CORRECTABLE_LENS_SEVERITIES.items()
+    ]
+
+
+def manager_correction_policy_text() -> str:
+    """One prose line of :func:`manager_correction_policy_rows` for docstrings."""
+    parts = []
+    for row in manager_correction_policy_rows():
+        labels = [
+            f"{severity} (only with {row['requires'][severity]}=true)"
+            if severity in row["requires"]
+            else severity
+            for severity in row["severities"]
+        ]
+        parts.append(f"{row['lens']}: {', '.join(labels)}")
+    return (
+        "; ".join(parts)
+        + "; any other lens or severity (critical included): never"
+        + f" (policy {MANAGER_CORRECTABLE_LENS_SEVERITIES_ID})"
+    )
+
+
 FINDING_DISPOSITION_DEFECT = "defect"
 FINDING_DISPOSITION_OBSERVATION = "observation"
 FINDING_DISPOSITION_PROCESS_LIMIT = "process_limit"
