@@ -364,6 +364,8 @@ MANAGER_LEAN_LISTED: frozenset[str] = frozenset({
     "aiworkhub_claude_callback_ack",
     "aiworkhub_review_packet",
     "aiworkhub_agent_accept_review",
+    # NF-2026-02518: one call accepts a green card or names its red items.
+    "aiworkhub_manager_close_card",
     "aiworkhub_task_reject_review",
     "aiworkhub_task_show",
     "aiworkhub_task_list",
@@ -591,6 +593,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_review_finding_dispose": _MANAGER,
     "aiworkhub_agent_accept_preview": _MANAGER,
     "aiworkhub_agent_accept_review": _MANAGER,
+    # NF-2026-02518: listed; it folds the review packet, preview and accept calls.
+    "aiworkhub_manager_close_card": _MANAGER,
     "aiworkhub_agent_list_processes": _MANAGER,
     "aiworkhub_dispatcher_ensure_started": _MANAGER_DASHBOARD,
     "aiworkhub_dispatcher_health": _MANAGER_DASHBOARD,
@@ -728,7 +732,10 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # candidates that stay listed carry their reason in MCP_FOLD_KEPT_REASONS.
 # NF-2026-02500: 116 -> 119, the three listed host job manager tools
 # (aiworkhub_manager_host_job_start/_status/_cancel) the card registers as _MANAGER.
-MANAGER_LISTED_CEILING = 119
+# NF-2026-02518: 119 -> 120, aiworkhub_manager_close_card is listed: it replaces the
+# aiworkhub_review_packet + aiworkhub_agent_accept_preview + aiworkhub_agent_accept_review
+# call chain (measured ~12.8 hub calls per accepted card) with one call per green card.
+MANAGER_LISTED_CEILING = 120
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.

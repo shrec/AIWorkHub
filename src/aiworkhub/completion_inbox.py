@@ -66,7 +66,15 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from aiworkhub import ci_status, core, review_finding_context, task_plan, task_store, validation_runner
+from aiworkhub import (
+    ci_status,
+    core,
+    quality_evidence,
+    review_finding_context,
+    task_plan,
+    task_store,
+    validation_runner,
+)
 
 READONLY: bool = True
 LAUNCH_IMPLEMENTED: bool = False
@@ -1575,6 +1583,249 @@ def _packet_decision(packet: dict[str, Any], preview: dict[str, Any]) -> dict[st
         "disposition_chosen": False,
         "verdict_chosen": False,
     }
+
+
+# NF-2026-02518: the red-item fold of aiworkhub_manager_close_card. It reads only
+# the packet review_packet built (decision section included) and the caller's
+# own confirmation; a missing, unreadable or truncated fact is a red row of its
+# own, never a pass.
+CLOSE_CARD_SCHEMA_ID = "aiworkhub.manager_close_card.v1"
+_CLOSE_CARD_REVIEW_READY = "review_ready"
+# The lifecycle state (core._lifecycle_state, the one classifier) of a card whose
+# accept already landed: close_card hands it straight to the accept tool, which
+# answers ``already_accepted`` itself (process_launcher_acceptance keys on it too).
+_CLOSE_CARD_FINISHED_STATE = "finished"
+_CLOSE_CARD_ID_CHARS = 160
+_CLOSE_CARD_REASON_CHARS = 200
+
+
+def _close_card_red(item_id: Any, kind: str, reason: Any) -> dict[str, str]:
+    return {
+        "id": _packet_text(item_id, _CLOSE_CARD_ID_CHARS) or kind,
+        "kind": kind,
+        "reason": _packet_text(reason, _CLOSE_CARD_REASON_CHARS) or kind,
+    }
+
+
+def _close_card_tier_needs_confirmation(tier: str) -> bool | None:
+    """Whether ``tier`` requires ``confirm_high_risk``; None for a tier no profile names.
+
+    Read from the accept fold's own risk profiles, never restated here.
+    """
+    profiles = quality_evidence.quality_verdict_contract().get("profiles")
+    profile = profiles.get(tier) if isinstance(profiles, dict) else None
+    if not isinstance(profile, dict):
+        return None
+    return bool(profile.get("explicit_human_approval_required"))
+
+
+def _close_card_next_calls(decision: dict[str, Any]) -> list[dict[str, Any]]:
+    """The decision's own prefilled calls, unchanged: dispose first, then accept, then reject."""
+    calls: list[dict[str, Any]] = []
+    dispose_calls = decision.get("dispose_calls")
+    if isinstance(dispose_calls, list):
+        calls.extend(dict(call) for call in dispose_calls if isinstance(call, dict))
+    elif isinstance(dispose_calls, dict):
+        # NF-2026-02361: a compacted decision folds the dispose calls into one template.
+        calls.append({"tool": _DECISION_DISPOSE_TOOL, "compacted": dict(dispose_calls)})
+    for key in ("accept_call", "reject_call"):
+        call = decision.get(key)
+        if isinstance(call, dict):
+            calls.append(dict(call))
+    return calls
+
+
+def _close_card_finding_reds(dispose_calls: Any) -> list[dict[str, str]]:
+    """One red row per undisposed finding the decision still prefills a dispose call for."""
+    if isinstance(dispose_calls, list):
+        reds = []
+        for call in dispose_calls:
+            if not isinstance(call, dict):
+                reds.append(_close_card_red("decision.dispose_calls", "decision_unreadable", "dispose call is not an object"))
+                continue
+            arguments = call.get("arguments")
+            arguments = arguments if isinstance(arguments, dict) else {}
+            reds.append(
+                _close_card_red(
+                    arguments.get("finding_id") or "finding",
+                    "undisposed_finding",
+                    " ".join(
+                        part
+                        for part in (
+                            str(call.get("severity") or ""),
+                            str(call.get("lens") or ""),
+                            str(call.get("summary") or ""),
+                        )
+                        if part
+                    )
+                    or "reviewer finding without a disposition",
+                )
+            )
+        return reds
+    if isinstance(dispose_calls, dict):
+        finding_ids = dispose_calls.get("finding_ids")
+        finding_ids = finding_ids if isinstance(finding_ids, list) else []
+        reds = [
+            _close_card_red(finding_id, "undisposed_finding", "reviewer finding without a disposition")
+            for finding_id in finding_ids
+        ]
+        count = dispose_calls.get("count")
+        omitted = dispose_calls.get("omitted_finding_id_count")
+        unnamed = max(
+            count - len(finding_ids) if task_store.is_bool_safe_int(count) else 0,
+            omitted if task_store.is_bool_safe_int(omitted) else 0,
+        )
+        if unnamed > 0 or not reds:
+            reds.append(
+                _close_card_red(
+                    "decision.dispose_calls",
+                    "undisposed_finding",
+                    f"{unnamed} compacted finding(s) without a disposition"
+                    if unnamed > 0
+                    else "compacted dispose calls name no finding",
+                )
+            )
+        return reds
+    return [_close_card_red("decision.dispose_calls", "decision_unreadable", "dispose calls missing")]
+
+
+def _close_card_validation_reds(packet: dict[str, Any]) -> list[dict[str, str]]:
+    """Red rows for declared validation: any non-zero/unknown return code, none, or unreadable."""
+    truncation = packet.get("truncation")
+    dropped = truncation.get("dropped_sections") if isinstance(truncation, dict) else None
+    gates = packet.get("gates")
+    rows = gates.get("validation") if isinstance(gates, dict) else None
+    if not isinstance(dropped, list) or "validation" in dropped or not isinstance(rows, list):
+        return [_close_card_red("gates.validation", "validation_unreadable", "validation rows absent or dropped from the packet")]
+    if not rows:
+        return [_close_card_red("gates.validation", "validation_absent", "no validation row was recorded")]
+    reds = []
+    for index, row in enumerate(rows):
+        returncode = row.get("returncode") if isinstance(row, dict) else None
+        if task_store.is_bool_safe_int(returncode) and returncode == 0:
+            continue
+        command = row.get("declared_command") if isinstance(row, dict) else ""
+        reds.append(
+            _close_card_red(
+                f"validation:{index}",
+                "validation_red",
+                f"returncode={returncode if returncode is not None else 'unknown'} {command or ''}".strip(),
+            )
+        )
+    return reds
+
+
+def close_card_red_items(
+    packet: Any,
+    *,
+    request_id: str,
+    task_id: str,
+    confirm_high_risk: bool,
+) -> dict[str, Any]:
+    """Red items, prefilled next calls and the close verdict for one card (NF-2026-02518).
+
+    Pure and read-only. ``packet`` is the review packet of ``request_id``;
+    ``confirm_high_risk`` is the CALLER's value -- the decision prefill's
+    ``confirm_high_risk`` is never read as approval. Red when: the packet is
+    unreadable or not ok; its identity differs from the request; the card is
+    not ``review_ready``; the effective tier is unknown, or needs confirmation
+    the caller did not give; the live preview owes approval the caller did not
+    give, was not evaluated, or keeps any blocker no disposition answers; a
+    reviewer finding or process_limit observation is undisposed; a validation
+    row is not green, missing or dropped. ``green`` is True only when ``red``
+    is empty. ``already_closed`` is True for a card already done: its accept
+    is the accept tool's own idempotent answer, never this fold's.
+    """
+    result: dict[str, Any] = {
+        "schema_id": CLOSE_CARD_SCHEMA_ID,
+        "green": False,
+        "already_closed": False,
+        "status": "",
+        "red": [],
+        "next_calls": [],
+    }
+    if not isinstance(packet, dict):
+        result["red"] = [_close_card_red("review_packet", "packet_unreadable", type(packet).__name__)]
+        return result
+    if not packet.get("ok"):
+        result["red"] = [
+            _close_card_red("review_packet", "packet_error", packet.get("error") or "packet_not_ok")
+        ]
+        return result
+    decision = packet.get("decision")
+    if not isinstance(decision, dict):
+        result["red"] = [_close_card_red("decision", "decision_unreadable", "packet carries no decision section")]
+        return result
+    result["next_calls"] = _close_card_next_calls(decision)
+    status = packet.get("status")
+    status = status if isinstance(status, dict) else {}
+    canonical_status = str(status.get("canonical_status") or "")
+    substatus = str(status.get("terminal_substatus") or "")
+    result["status"] = _packet_text(canonical_status, 40)
+    accept_call = decision.get("accept_call")
+    accept_args = accept_call.get("arguments") if isinstance(accept_call, dict) else None
+    accept_args = accept_args if isinstance(accept_args, dict) else {}
+    red: list[dict[str, str]] = []
+    if (
+        str(accept_args.get("request_id") or "") != str(request_id)
+        or str(accept_args.get("task_id") or "") != str(task_id)
+    ):
+        red.append(
+            _close_card_red(
+                "decision.accept_call",
+                "identity_mismatch",
+                "decision accept call does not name this request and task",
+            )
+        )
+    if core._lifecycle_state({"status": canonical_status}) == _CLOSE_CARD_FINISHED_STATE and not red:
+        result["already_closed"] = True
+        return result
+    if substatus != _CLOSE_CARD_REVIEW_READY:
+        red.append(
+            _close_card_red(
+                "status.terminal_substatus",
+                "not_review_ready",
+                f"terminal_substatus={substatus or 'unknown'} status={canonical_status or 'unknown'}",
+            )
+        )
+    tier = str(decision.get("effective_tier") or "").strip().lower()
+    needs_confirmation = _close_card_tier_needs_confirmation(tier)
+    if needs_confirmation is None:
+        red.append(_close_card_red("risk.effective_tier", "tier_unknown", f"effective_tier={tier or 'missing'}"))
+    elif needs_confirmation and not confirm_high_risk:
+        red.append(
+            _close_card_red(
+                "confirm_high_risk",
+                "high_risk_confirmation_missing",
+                f"{tier} tier: pass confirm_high_risk=true to give the explicit approval",
+            )
+        )
+    if not confirm_high_risk and not any(
+        row["kind"] == "high_risk_confirmation_missing" for row in red
+    ):
+        for row in _packet_rows(decision.get("high_risk_approval_blockers")):
+            red.append(
+                _close_card_red(
+                    "confirm_high_risk",
+                    "high_risk_confirmation_missing",
+                    row.get("error") or row.get("kind"),
+                )
+            )
+            break
+    if not decision.get("blockers_after_dispositions_evaluated"):
+        red.append(_close_card_red("accept_preview", "preview_unevaluated", "the accept preview was not evaluated"))
+    for row in _packet_rows(decision.get("blockers_after_dispositions")):
+        red.append(_close_card_red(row.get("kind") or "blocker", "preview_blocker", row.get("error") or row.get("kind")))
+    red.extend(_close_card_finding_reds(decision.get("dispose_calls")))
+    red.extend(_close_card_validation_reds(packet))
+    result["red"] = red
+    result["green"] = not red
+    return result
+
+
+def close_card_accept_refused(tool: str, error: Any) -> dict[str, str]:
+    """The one red row of a green card whose accept still refused (its own ``error``)."""
+    return _close_card_red(tool, "accept_refused", error or "accept_refused")
 
 
 # NF-2026-02361: the one decision field review_packet may shrink, named under

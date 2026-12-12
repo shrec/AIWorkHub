@@ -46,6 +46,7 @@ _EXPECTED_LEAN_LISTED = frozenset({
     "aiworkhub_claude_callback_ack",
     "aiworkhub_review_packet",
     "aiworkhub_agent_accept_review",
+    "aiworkhub_manager_close_card",  # NF-2026-02518
     "aiworkhub_task_reject_review",
     "aiworkhub_task_show",
     "aiworkhub_task_list",
@@ -250,8 +251,9 @@ def test_router_row_is_manager_callable_only_and_the_manager_ceiling_is_unchange
     assert server.mcp_tool_listed(_ROUTER, _LEAN)
     for surface in ("worker", "dashboard"):
         assert not server.mcp_tool_callable(_ROUTER, surface), surface
-    # The router adds no manager-listed row: the ceiling stays the measured manager count.
-    assert len(_manager_listed_rows()) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 119
+    # The router adds no manager-listed row: the ceiling stays the measured manager count
+    # (NF-2026-02518 lists aiworkhub_manager_close_card: 119 -> 120).
+    assert len(_manager_listed_rows()) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 120
 
 
 # --- live stdio surfaces ----------------------------------------------------------

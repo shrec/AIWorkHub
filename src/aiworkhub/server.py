@@ -9612,6 +9612,124 @@ def aiworkhub_agent_accept_review(
         )
 
 
+# NF-2026-02518: the packet bound close_card builds its own decision under. It
+# never leaves the process, so it is sized for no gate evidence section to be
+# dropped before the red fold reads it; a drop that still happens reads as red.
+_CLOSE_CARD_TOOL = "aiworkhub_manager_close_card"
+_CLOSE_CARD_PACKET_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _close_card_receipt(reply: dict[str, Any]) -> dict[str, Any]:
+    """The compact fields of one accept receipt that close_card returns by default."""
+    commit = reply.get("commit")
+    promoted = reply.get("promoted_paths")
+    compact: dict[str, Any] = {
+        "status": reply.get("status"),
+        "promoted_path_count": len(promoted) if isinstance(promoted, list) else 0,
+        "commit_sha": commit.get("sha") if isinstance(commit, dict) else None,
+        "needfix_closure": reply.get("needfix_closure"),
+    }
+    if reply.get("already_accepted"):
+        compact["already_accepted"] = True
+    return compact
+
+
+# NF-2026-02518: report_progress like the accept tool it may run; the accept
+# itself takes the in-flight probe and the per-task accept scope, so this tool
+# holds no lock of its own while it reads the packet.
+@mcp.tool(report_progress=True)
+def aiworkhub_manager_close_card(
+    task_id: str,
+    request_id: str = "",
+    confirm_high_risk: bool = False,
+    no_new_lesson_reason: str = "",
+    lesson_candidate: str = "",
+    include_receipt: bool = False,
+) -> dict[str, Any]:
+    """COORDINATOR/WRITE-GATED: accept one green ``review_ready`` candidate in ONE call, or name what is red.
+
+    Folds aiworkhub_review_packet, aiworkhub_agent_accept_preview and
+    aiworkhub_agent_accept_review into one call. It builds the review packet,
+    reads its decision section and injected preview, and computes red items
+    from those facts only: preview blockers, undisposed reviewer findings and
+    process_limit observations, validation rows that are not green, missing or
+    dropped, a card that is not ``review_ready``, an unknown risk tier, and a
+    high/critical tier without ``confirm_high_risk=true``. Any red item: nothing
+    changes; the reply is ``closed: false``, ``red`` (id, kind, one-line reason
+    each) and ``next_calls`` -- the packet's prefilled
+    aiworkhub_manager_review_finding_dispose, aiworkhub_agent_accept_review and
+    aiworkhub_task_reject_review calls. No red item: it runs
+    aiworkhub_agent_accept_review once, with ``confirm_high_risk`` taken only
+    from this caller (the packet prefill is ignored), never a manager
+    correction and never a finding disposition; accept still re-runs its full
+    fold, and its refusal comes back as ``closed: false`` with its own
+    ``error``. A card already done is passed straight to that accept, which
+    answers ``already_accepted``.
+
+    The accepted reply is ``closed: true`` with task_id, request_id, status,
+    promoted_path_count, commit_sha and needfix_closure; ``include_receipt``
+    adds the full accept receipt under ``receipt``.
+
+    Args:
+        task_id: Id of the task card to close; required.
+        request_id: Id of the worker request to accept; omit to resolve the card's current review request (the reply's request_id_source says which).
+        confirm_high_risk: Set true to give the explicit human approval that high or critical risk tiers require; default false. Never inferred from the packet.
+        no_new_lesson_reason: Optional: why no lesson is owed for this decision (duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code); recorded after the accept lands. Refused together with lesson_candidate.
+        lesson_candidate: Optional lesson text to commit for this decision after the accept lands.
+        include_receipt: Set true to add the full accept receipt under receipt; default false.
+    """
+
+    resolved, source, refusal = _request_id_for_tool(
+        request_id, task_id, prefer="review", tool=_CLOSE_CARD_TOOL, require_task_id=True,
+    )
+    if refusal is not None:
+        return {**refusal, "closed": False}
+    identity = {
+        "tool": _CLOSE_CARD_TOOL,
+        "task_id": task_id,
+        "request_id": resolved,
+        "request_id_source": source,
+    }
+    try:
+        packet: Any = _review_packet_one(resolved, task_id, _CLOSE_CARD_PACKET_MAX_BYTES)
+    except Exception as exc:  # noqa: BLE001 -- an unreadable packet is red, never a pass
+        packet = {"ok": False, "error": f"review_packet_raised:{type(exc).__name__}"}
+    fold = completion_inbox.close_card_red_items(
+        packet, request_id=resolved, task_id=task_id, confirm_high_risk=bool(confirm_high_risk),
+    )
+    if not fold["green"] and not fold["already_closed"]:
+        return {
+            "ok": True,
+            "closed": False,
+            **identity,
+            "status": fold["status"],
+            "red": fold["red"],
+            "next_calls": fold["next_calls"],
+        }
+    reply = aiworkhub_agent_accept_review(
+        request_id=resolved,
+        task_id=task_id,
+        confirm_high_risk=bool(confirm_high_risk),
+        lesson_candidate=lesson_candidate or None,
+        no_new_lesson_reason=no_new_lesson_reason or None,
+    )
+    if not isinstance(reply, dict) or not reply.get("ok"):
+        error = reply.get("error") if isinstance(reply, dict) else "accept_reply_unreadable"
+        return {
+            "ok": False,
+            "closed": False,
+            **identity,
+            "error": error,
+            "status": fold["status"],
+            "red": [completion_inbox.close_card_accept_refused(_CLOSE_CARD_TOOL, error)],
+            "next_calls": fold["next_calls"],
+        }
+    closed: dict[str, Any] = {"ok": True, "closed": True, **identity, **_close_card_receipt(reply)}
+    if include_receipt:
+        closed["receipt"] = reply
+    return closed
+
+
 def _accept_in_flight_refusal(
     manager: Any, request_id: str, task_id: str
 ) -> dict[str, Any] | None:
