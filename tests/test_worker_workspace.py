@@ -2785,9 +2785,10 @@ def test_rework_overlay_merges_in_checkout_form_under_crlf_attributes(
     successor = _seed_rebased_rework(repo, tmp_path, candidate, canonical, sealed=sealed)
     try:
         merged = _rebase_bytes(line1="predecessor-1\n", line8="canonical-8\n")
-        assert (successor.path / "out" / "result.txt").read_bytes() == merged.replace(
-            b"\n", b"\r\n"
-        )
+        # NF-2026-02602: canonical's on-disk style (LF here) beats core.autocrlf;
+        # an eol=crlf attribute still renders CRLF.
+        expected = merged if eol == "autocrlf" else merged.replace(b"\n", b"\r\n")
+        assert (successor.path / "out" / "result.txt").read_bytes() == expected
         assert successor.inherited_rework_paths == ("out/result.txt",)
     finally:
         worker_workspace.cleanup_workspace(repo, successor.path, successor.home)
