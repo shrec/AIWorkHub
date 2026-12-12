@@ -1,0 +1,859 @@
+"""NF-2026-02621: accept trusts the finalizer's green neighbour record; drift is swept later.
+
+Measured over 14 days, 306 accepts spent 52.7 h in the accept-time neighbour stage
+(median 359 s) with at most 4 catches. The finalizer already runs the same
+neighbour selection on the sealed candidate bytes and stops a red candidate
+(NF-2026-02436), so re-running it at accept only re-proves canonical drift.
+
+At accept (:func:`accept_neighbour_stage`): exact reuse is unchanged; otherwise a
+GREEN finalization record of this request whose candidate digests equal the
+accept's candidate bytes is reused even though canonical HEAD moved, and the tests
+exact reuse could not cover (the NF-2026-02582 partial-reuse remainder, or the
+whole selection when that plan declines) are written atomically to a durable
+queue under ``.aiworkhub/runtime/``. After promotion (:func:`after_promotion`) ONE
+coalesced background sweep (:func:`run_sweep`, single-flight) drains every queued
+entry, runs the deduped union once against canonical HEAD through the existing
+neighbour runner (:func:`neighbour_executor`), and on red writes NeedFix-shaped
+evidence plus an auto-accept hold that :func:`hold_state` reports and only a green
+sweep clears.
+
+Fail closed: no green record, a red or unparsed record, a candidate digest
+mismatch, a high/critical (or unknown) risk tier, or a queue write failure all run
+the neighbours inline exactly as before. Nothing here assumes a language or a
+runner: entries hold opaque test ids and the sweep runs them with whatever command
+the neighbour runner builds for the project.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from . import accept_neighbour_tests, platform_io, quality_evidence
+from . import worker_workspace as _workspace
+
+# --- the accept-side contract ------------------------------------------------------
+PATH_KEY = "neighbour_stage_path"
+PATH_EXACT = "reused_finalization_exact"
+PATH_DEFERRED = "reused_finalization_green_deferred_sweep"
+PATH_INLINE = "inline"
+QUEUED_COUNT_KEY = "queued_test_count"
+QUEUED_TESTS_KEY = "queued_tests"
+DEFERRAL_DECLINED_KEY = "deferral_declined"
+# ``accept_phase_seconds`` gains ``neighbour_tests.<path>`` beside ``neighbour_tests``.
+PHASE_PREFIX = "neighbour_tests."
+DEFERRABLE_RISK_TIERS = frozenset({quality_evidence.RISK_LOW, quality_evidence.RISK_MEDIUM})
+# Partial-plan refusals that doubt the record or the candidate, never only the drift.
+_RECORD_DOUBT_CAUSES = ("finalization_record_unreadable", "candidate_delta_changed")
+
+# --- durable state ------------------------------------------------------------------
+RUNTIME_RELATIVE = Path(".aiworkhub") / "runtime" / "post_accept_neighbour_sweep"
+QUEUE_ENTRY_SCHEMA_ID = "aiworkhub.post_accept_neighbour_sweep.entry.v1"
+SWEEP_EVIDENCE_SCHEMA_ID = "aiworkhub.post_accept_neighbour_sweep.evidence.v1"
+HOLD_SCHEMA_ID = "aiworkhub.post_accept_neighbour_sweep.hold.v1"
+# The accept-preview blocker kind the auto-accept lane reads (``preview_blocked:<kind>``).
+HOLD_BLOCKER_KIND = "post_accept_neighbour_sweep_hold"
+# A red sweep re-queues its failing tests under this id so the next sweep re-checks them.
+RECHECK_REQUEST_ID = "post-accept-neighbour-sweep-recheck"
+SWEEP_REASON = "post_accept_neighbour_sweep"
+
+STATUS_GREEN = "green"
+STATUS_RED = "red"
+STATUS_UNRUNNABLE = "unrunnable"
+
+# Bounded work: an entry over this many tests is not deferred (inline run); one sweep
+# drains at most this many entries (the rest stay queued for the next pass); reports
+# and retained evidence files are capped.
+MAX_ENTRY_TESTS = 5000
+MAX_SWEEP_ENTRIES = 256
+MAX_REPORTED = 200
+MAX_EVIDENCE_FILES = 64
+# A lock file older than this lease belongs to a sweep that cannot still be running.
+LOCK_LEASE_SECONDS = 4 * _workspace.MAX_VALIDATION_SECONDS
+# An entry still unpromoted after this long is swept anyway: any promotion of it has
+# long landed on canonical HEAD, and an abandoned accept must not pin the queue.
+UNPROMOTED_GRACE_SECONDS = LOCK_LEASE_SECONDS
+_OID_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+# Repositories with a sweep running in this process (bounded by concurrent sweeps).
+_ACTIVE_GUARD = threading.Lock()
+_ACTIVE_REPOS: set[str] = set()
+
+
+def runtime_dir(repo: Any) -> Path:
+    return Path(repo) / RUNTIME_RELATIVE
+
+
+def _queue_dir(repo: Any) -> Path:
+    return runtime_dir(repo) / "queue"
+
+
+def _lock_path(repo: Any) -> Path:
+    return runtime_dir(repo) / "sweep.lock"
+
+
+def hold_path(repo: Any) -> Path:
+    return runtime_dir(repo) / "auto_accept_hold.json"
+
+
+def _evidence_dir(repo: Any) -> Path:
+    return runtime_dir(repo) / "evidence"
+
+
+def _entry_path(repo: Any, request_id: str) -> Path:
+    digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:32]
+    return _queue_dir(repo) / f"{digest}.json"
+
+
+def _write_json_replace(path: Path, payload: Mapping[str, Any]) -> None:
+    """Write ``payload`` to a sibling temp file, then publish it with the shared replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, sort_keys=True, indent=1).encode("utf-8")
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        # No fsync: readers only ever see a whole file (atomic replace); a file torn by
+        # a power loss reads as unreadable, which the sweep treats as red (fail closed).
+        with open(temp, "wb") as handle:
+            handle.write(data)
+        platform_io.atomic_replace(temp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            temp.unlink()
+
+
+def _head_oid(repo: Any) -> str | None:
+    try:
+        oid = _workspace._repository_head_oid(Path(repo))
+    except Exception:  # noqa: BLE001 -- an unknown HEAD is recorded as unknown
+        return None
+    return _oid(oid)
+
+
+# --- accept -------------------------------------------------------------------------
+
+
+def accept_neighbour_stage(
+    selection: accept_neighbour_tests.NeighbourSelection,
+    finalizer_reuse: Mapping[str, Any] | None,
+    union_reuse: Mapping[str, Any] | None,
+    *,
+    inline: Callable[[], Mapping[str, Any]],
+    combined_tree: Mapping[str, Any] | None,
+    workspace: Any,
+    request_id: str | None,
+    task_id: str | None,
+    candidate_paths: Iterable[Any] | None,
+    risk_tier: Any,
+    repo: Any,
+    phases: MutableMapping[str, float] | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """The accept's neighbour evidence: exact reuse, green-deferred, else ``inline()``.
+
+    The evidence names the path under :data:`PATH_KEY` and the queued count under
+    :data:`QUEUED_COUNT_KEY`; an inline run names why deferral was declined under
+    :data:`DEFERRAL_DECLINED_KEY`. ``phases`` (the accept's phase recorder) gains
+    the stage's seconds under ``neighbour_tests.<path>``.
+    """
+    started = clock()
+    path = PATH_INLINE
+    try:
+        exact = accept_neighbour_tests.reused_finalization_neighbours(
+            finalizer_reuse, union_reuse, selection
+        )
+        if exact is not None:
+            path = PATH_EXACT
+            return {**dict(exact), PATH_KEY: path, QUEUED_COUNT_KEY: 0}
+        deferred, declined = _deferred_evidence(
+            selection, finalizer_reuse, combined_tree, workspace=workspace,
+            request_id=request_id, task_id=task_id, candidate_paths=candidate_paths,
+            risk_tier=risk_tier, repo=repo,
+        )
+        if deferred is not None:
+            path = PATH_DEFERRED
+            return {**deferred, PATH_KEY: path}
+        evidence = dict(inline())
+        evidence[PATH_KEY] = path
+        evidence.setdefault(QUEUED_COUNT_KEY, 0)
+        if declined:
+            evidence[DEFERRAL_DECLINED_KEY] = declined
+        return evidence
+    finally:
+        if phases is not None:
+            key = PHASE_PREFIX + path
+            phases[key] = phases.get(key, 0.0) + max(0.0, clock() - started)
+
+
+def _deferred_evidence(
+    selection: accept_neighbour_tests.NeighbourSelection,
+    finalizer_reuse: Mapping[str, Any] | None,
+    combined_tree: Mapping[str, Any] | None,
+    *,
+    workspace: Any,
+    request_id: str | None,
+    task_id: str | None,
+    candidate_paths: Iterable[Any] | None,
+    risk_tier: Any,
+    repo: Any,
+) -> tuple[dict[str, Any] | None, str]:
+    """``(evidence, "")`` when the green record is reused and the remainder queued.
+
+    Else ``(None, cause)``: the caller runs the neighbours inline.
+    """
+    if not selection.tests:
+        return None, "no_selection"
+    tier = str(risk_tier or "").strip().lower()
+    if tier not in DEFERRABLE_RISK_TIERS:
+        return None, f"risk_tier:{tier or 'unknown'}"
+    if repo is None or not str(repo):
+        return None, "repo_unknown"
+    owner = accept_neighbour_tests
+    candidates = list(candidate_paths or ())
+    try:
+        # A green record of THIS request (never red, unparsed or another request's) ...
+        _snapshot, recorded = owner._green_finalization_record(finalizer_reuse, request_id)
+        tree = owner._tree_root(workspace)
+        if tree is None:
+            raise owner._PartialReuseDeclined("accept_tree_unknown")
+        # ... for exactly these candidate bytes.
+        owner._require_same_candidate(recorded, Path(tree), candidates)
+    except owner._PartialReuseDeclined as exc:
+        return None, str(exc) or "finalization_record_declined"
+    plan: Mapping[str, Any] | None = None
+    plan_declined = ""
+    try:
+        plan = owner._partial_reuse_plan(
+            selection, finalizer_reuse, combined_tree or {}, workspace=workspace,
+            request_id=request_id, candidate_paths=candidates,
+        )
+    except owner._PartialReuseDeclined as exc:
+        # The drift cannot be narrowed (e.g. a non-import-mapped path): the sweep
+        # re-checks the whole selection, which keeps this language-general.
+        plan_declined = str(exc) or "partial_reuse_declined"
+        # ... but an unparsed record or a changed candidate proves nothing: inline run.
+        if plan_declined.startswith(_RECORD_DOUBT_CAUSES):
+            return None, plan_declined
+    queued = list(selection.tests) if plan is None else [str(test) for test in plan["rerun"]]
+    if len(queued) > MAX_ENTRY_TESTS:
+        return None, f"queue_entry_over_limit:{len(queued)}>{MAX_ENTRY_TESTS}"
+    if queued:
+        try:
+            enqueue(
+                repo, request_id=str(request_id or ""), task_id=task_id,
+                canonical_head=getattr(workspace, "base_oid", None),
+                changed_paths=candidates, tests=queued,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            return None, f"queue_write_failed:{type(exc).__name__}"
+    if plan is not None:
+        evidence = owner._partial_evidence(selection, plan, None)
+    else:
+        evidence = {
+            **selection.evidence(),
+            "passed": True,
+            "duration_seconds": 0.0,
+            "reused_from": owner.FINALIZATION_REUSE_SOURCE,
+            owner.PARTIAL_REUSE_DECLINED_KEY: plan_declined,
+        }
+    evidence.update({
+        QUEUED_TESTS_KEY: queued[:MAX_REPORTED],
+        QUEUED_COUNT_KEY: len(queued),
+        "deferred_to": SWEEP_REASON if queued else None,
+        "rerun_deferred": bool(queued),
+    })
+    return evidence, ""
+
+
+def enqueue(
+    repo: Any,
+    *,
+    request_id: str,
+    task_id: str | None,
+    canonical_head: Any,
+    changed_paths: Iterable[Any],
+    tests: Sequence[Any],
+    caused_by: Sequence[Mapping[str, Any]] = (),
+    promoted_commit: str | None = None,
+) -> Path:
+    """Atomically write one queue entry; one file per request, so a re-run rewrites it.
+
+    An accept enqueues before its promotion (``promoted_commit`` unset); a sweep
+    drains the entry only once :func:`after_promotion` stamped the commit and the
+    swept HEAD contains it. A re-check entry is born promoted onto its sweep's HEAD.
+    """
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("request_id_missing")
+    commit = _oid(promoted_commit)
+    entry = {
+        "schema_id": QUEUE_ENTRY_SCHEMA_ID,
+        "request_id": request_id,
+        "task_id": str(task_id or ""),
+        "canonical_head": canonical_head if isinstance(canonical_head, str) else None,
+        # Stamped by :func:`after_promotion`: the canonical commit the promotion landed on.
+        "promoted_commit": commit,
+        "promoted": commit is not None,
+        "changed_paths": sorted(dict.fromkeys(str(path) for path in changed_paths)),
+        "tests": list(dict.fromkeys(str(test) for test in tests)),
+        "caused_by": [dict(row) for row in caused_by][:MAX_REPORTED],
+        "queued_at": time.time(),
+    }
+    path = _entry_path(repo, request_id)
+    _write_json_replace(path, entry)
+    return path
+
+
+def queued_entries(repo: Any) -> list[dict[str, Any]]:
+    """Every readable queued entry (read-only), in file-name order."""
+    return [entry for _path, _raw, entry in _snapshot(repo)[0]]
+
+
+def _snapshot(repo: Any) -> tuple[list[tuple[Path, bytes, dict[str, Any]]], list[str]]:
+    """The first :data:`MAX_SWEEP_ENTRIES` entries with their exact bytes, plus unreadable names."""
+    try:
+        names = sorted(path for path in _queue_dir(repo).glob("*.json") if path.is_file())
+    except OSError:
+        return [], []
+    entries: list[tuple[Path, bytes, dict[str, Any]]] = []
+    unreadable: list[str] = []
+    for path in names[:MAX_SWEEP_ENTRIES]:
+        try:
+            raw = path.read_bytes()
+            entry = json.loads(raw)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            unreadable.append(path.name)
+            continue
+        tests = entry.get("tests") if isinstance(entry, dict) else None
+        if not isinstance(tests, list) or not all(isinstance(test, str) for test in tests):
+            unreadable.append(path.name)
+            continue
+        entries.append((path, raw, entry))
+    return entries, unreadable
+
+
+# --- promotion and the sweep --------------------------------------------------------
+
+
+def after_promotion(
+    repo: Any,
+    request_id: str,
+    *,
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    start: Callable[[Callable[[], Any]], Any] | None = None,
+) -> dict[str, Any] | None:
+    """Stamp this request's entry with the promoted commit and schedule one sweep.
+
+    ``None`` when nothing is queued, so an accept that deferred nothing replies as before.
+    """
+    entries, unreadable = _snapshot(repo)
+    if not entries and not unreadable:
+        return None
+    stamped = False
+    path = _entry_path(repo, request_id) if request_id else None
+    if path is not None and path.is_file():
+        try:
+            entry = json.loads(path.read_bytes())
+            entry.update(promoted=True, promoted_commit=_head_oid(repo))
+            _write_json_replace(path, entry)
+            stamped = True
+        except (OSError, ValueError, AttributeError):
+            stamped = False
+    return {"queued_entry_promoted": stamped, **schedule_sweep(repo, execute, start=start)}
+
+
+def schedule_sweep(
+    repo: Any,
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    *,
+    start: Callable[[Callable[[], Any]], Any] | None = None,
+) -> dict[str, Any]:
+    """Start one background :func:`run_sweep`; ``start`` is injectable for tests."""
+    try:
+        (start or _start_thread)(lambda: run_sweep(repo, execute=execute))
+    except Exception as exc:  # noqa: BLE001 -- the entries stay queued for the next pass
+        return {"sweep_scheduled": False, "reason": f"start_failed:{type(exc).__name__}"}
+    return {"sweep_scheduled": True}
+
+
+def _start_thread(target: Callable[[], Any]) -> None:
+    def guarded() -> None:
+        with contextlib.suppress(Exception):
+            target()
+
+    threading.Thread(target=guarded, name="aiworkhub-post-accept-neighbour-sweep", daemon=True).start()
+
+
+def neighbour_executor(
+    repo: Any,
+    card: Mapping[str, Any],
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    route_metadata: Mapping[str, Any],
+) -> Callable[[tuple[str, ...]], Mapping[str, Any]]:
+    """The production sweep: the existing neighbour runner on a checkout of canonical HEAD.
+
+    :func:`accept_neighbour_tests.run_neighbour_tests` keeps its host slot (width
+    budget), its serial rerun of failed nodes and its command building. Its base-red
+    comparison is pointed at the same HEAD tree, so a node red there is reported as
+    ``base_red``, which :func:`run_sweep` counts as a failure.
+    """
+    owner = accept_neighbour_tests
+
+    def execute(tests: tuple[str, ...]) -> Mapping[str, Any]:
+        anchor = SimpleNamespace(repo=Path(repo), allowed_writes=())
+        with owner.base_commit_workspace(anchor, card) as base:
+            selection = owner.NeighbourSelection(
+                tests=tuple(tests), reason=SWEEP_REASON, limit=len(tests)
+            )
+            evidence = dict(owner.run_neighbour_tests(
+                selection, card, run=run, workspace=base, route_metadata=route_metadata,
+                base_workspace=lambda _ws, _card: contextlib.nullcontext(base),
+            ))
+            evidence.setdefault("sweep_head", getattr(base, "base_oid", None))
+            return evidence
+
+    return execute
+
+
+def _repo_key(repo: Any) -> str:
+    path = Path(repo)
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path.absolute())
+
+
+@contextlib.contextmanager
+def _single_flight(repo: Any) -> Iterator[bool]:
+    """``True`` while this caller owns the sweep of ``repo``; ``False`` when one already runs.
+
+    In-process ownership is keyed by the resolved repository path, so a sweep of one
+    repository never reports another as running; the lock file fences other processes.
+    """
+    key = _repo_key(repo)
+    with _ACTIVE_GUARD:
+        busy = key in _ACTIVE_REPOS
+        if not busy:
+            _ACTIVE_REPOS.add(key)
+    if busy:
+        yield False
+        return
+    try:
+        lock = _lock_path(repo)
+        token = uuid.uuid4().hex
+        owned = _take_lock_file(lock, token)
+        try:
+            yield owned
+        finally:
+            if owned:
+                _release_lock_file(lock, token)
+    finally:
+        with _ACTIVE_GUARD:
+            _ACTIVE_REPOS.discard(key)
+
+
+def _take_lock_file(lock: Path, token: str) -> bool:
+    try:
+        lock.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    payload = json.dumps({"pid": os.getpid(), "token": token, "acquired_at": time.time()})
+    for attempt in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            if attempt == 0 and _lock_expired(lock):
+                with contextlib.suppress(FileNotFoundError):
+                    lock.unlink()
+                continue
+            return False
+        except OSError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        return True
+    return False
+
+
+def _lock_expired(lock: Path) -> bool:
+    try:
+        return time.time() - lock.stat().st_mtime > LOCK_LEASE_SECONDS
+    except OSError:
+        return False
+
+
+def _release_lock_file(lock: Path, token: str) -> None:
+    try:
+        held = json.loads(lock.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(held, dict) and held.get("token") == token:
+        with contextlib.suppress(FileNotFoundError):
+            lock.unlink()
+
+
+def run_sweep(
+    repo: Any,
+    *,
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    clock: Callable[[], float] = time.monotonic,
+    contains: Callable[[Any, str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """Drain the queue into ONE run of the deduped union; never raises.
+
+    Single-flight per repository: while a sweep runs, a second call returns
+    ``already_running`` and leaves every entry queued. Only an entry whose promoted
+    commit the swept HEAD contains (``contains``, default :func:`commit_contains`)
+    is drained; every other entry stays queued for a later pass. Green drains and
+    clears the hold only when it drained what the hold requires. Red writes
+    NeedFix-shaped evidence, sets the hold, re-queues the failing tests and only
+    then drains; when the hold or the re-queue cannot be written nothing is drained
+    and the sweep reports unrunnable. An unrunnable sweep holds and keeps every entry.
+    """
+    with _single_flight(repo) as owned:
+        if not owned:
+            return {"ran": False, "reason": "already_running"}
+        entries, unreadable = _snapshot(repo)
+        if not entries and not unreadable:
+            return {"ran": False, "reason": "queue_empty"}
+        now = time.time()
+        eligible = [row for row in entries if _eligible(row[2], now)]
+        if not eligible and not unreadable:
+            return {"ran": False, "reason": "nothing_promoted", "kept_count": len(entries)}
+        # Read before the run: the runner checks out this HEAD or a later one.
+        head_before = _head_oid(repo)
+        tests = sorted({test for _path, _raw, entry in eligible for test in entry["tests"]})
+        started = clock()
+        status, failed, cause, evidence = _execute(execute, tuple(tests))
+        if unreadable and status == STATUS_GREEN:
+            status, cause = STATUS_RED, "unreadable_queue_entry"
+        duration = round(max(0.0, clock() - started), 3)
+        sweep_head = _oid((evidence or {}).get("sweep_head")) or head_before
+        check = contains or commit_contains
+        covered = [row for row in eligible if _covered(repo, row[2], sweep_head, now, check)]
+        caused_by = _caused_by(entry for _path, _raw, entry in eligible)
+        swept_ids = [str(entry.get("request_id") or "") for _path, _raw, entry in eligible]
+        sweep_id = f"{int(now * 1000):015d}-{uuid.uuid4().hex[:8]}"
+        evidence_file = _evidence_dir(repo) / f"{sweep_id}.json"
+        evidence_path = evidence_file.relative_to(Path(repo)).as_posix()
+        result: dict[str, Any] = {}
+        hold_error = ""
+        drain = status == STATUS_GREEN
+        if status == STATUS_RED:
+            # Hold, then re-queue, then drain: the failing tests never leave the queue
+            # while auto-accept is open, and a hold the re-queue could not back still
+            # requires the kept entries to drain before it clears.
+            recheck_id = f"{RECHECK_REQUEST_ID}:{sweep_id}"
+            hold_error = _write_hold(
+                repo, status, sweep_id, evidence_path, failed, caused_by,
+                clear_requires=[recheck_id, *swept_ids],
+            )
+            if hold_error:
+                status, cause = STATUS_UNRUNNABLE, f"hold_write_failed:{hold_error}"
+            else:
+                try:
+                    enqueue(
+                        repo, request_id=recheck_id, task_id="", canonical_head=sweep_head,
+                        promoted_commit=sweep_head, changed_paths=(), tests=failed or tests,
+                        caused_by=caused_by,
+                    )
+                    drain = True
+                except (OSError, TypeError, ValueError) as exc:
+                    status, cause = STATUS_UNRUNNABLE, f"recheck_enqueue_failed:{type(exc).__name__}"
+        elif status == STATUS_UNRUNNABLE:
+            hold_error = _write_hold(
+                repo, status, sweep_id, evidence_path, failed, caused_by,
+                clear_requires=swept_ids,
+            )
+        drained = _drain(covered) if drain else set()
+        record = {
+            "schema_id": SWEEP_EVIDENCE_SCHEMA_ID,
+            "sweep_id": sweep_id,
+            "status": status,
+            "cause": cause,
+            "sweep_head": sweep_head,
+            "entry_count": len(eligible),
+            "drained_count": len(drained),
+            "kept_count": len(entries) - len(drained),
+            "unreadable_entries": unreadable[:MAX_REPORTED],
+            "test_count": len(tests),
+            "tests": tests[:MAX_REPORTED],
+            "duration_seconds": duration,
+            "finished_at": time.time(),
+        }
+        if status != STATUS_GREEN:
+            record["needfix"] = {
+                "title": f"Post-accept neighbour sweep {status}: {len(failed)} failing test(s)",
+                "category": "regression",
+                "failing_tests": failed[:MAX_REPORTED],
+                "failed_count": len(failed),
+                "caused_by": caused_by,
+                "cause": cause,
+            }
+        result.update({
+            "ran": True, "status": status, "sweep_id": sweep_id, "test_count": len(tests),
+            "entry_count": len(eligible), "drained_count": len(drained),
+            "kept_count": len(entries) - len(drained), "failed_count": len(failed),
+            "duration_seconds": duration,
+        })
+        try:
+            _write_json_replace(evidence_file, record)
+            result["evidence_path"] = evidence_path
+            _prune_evidence(repo)
+        except OSError as exc:
+            result["evidence_write_failed"] = type(exc).__name__
+        if status == STATUS_GREEN:
+            result["hold"] = _release_hold(repo, drained)
+            return result
+        result["hold"] = not hold_error
+        if hold_error:
+            result["hold_write_failed"] = hold_error
+        return result
+
+
+def _oid(value: Any) -> str | None:
+    """A full hex object id, else ``None`` (never an argv flag or a ref name)."""
+    return value if isinstance(value, str) and _OID_PATTERN.fullmatch(value) else None
+
+
+def commit_contains(repo: Any, ancestor: str, head: str) -> bool:
+    """``True`` when ``head`` is ``ancestor`` or descends from it; unprovable is ``False``."""
+    if _oid(ancestor) is None or _oid(head) is None:
+        return False
+    if ancestor == head:
+        return True
+    try:
+        done = _workspace._run(
+            ["git", "merge-base", "--is-ancestor", ancestor, head],
+            cwd=Path(repo), timeout=60, phase="post_accept_neighbour_sweep",
+        )
+    except Exception:  # noqa: BLE001 -- an unprovable ancestry keeps the entry queued
+        return False
+    return done.returncode == 0
+
+
+def _stale(entry: Mapping[str, Any], now: float) -> bool:
+    """Queued so long ago that any promotion of it has landed on canonical HEAD."""
+    queued = entry.get("queued_at")
+    if isinstance(queued, bool) or not isinstance(queued, (int, float)):
+        return False
+    return now - float(queued) > UNPROMOTED_GRACE_SECONDS
+
+
+def _eligible(entry: Mapping[str, Any], now: float) -> bool:
+    """Promoted onto a known commit, or stale; a fresh unpromoted entry waits."""
+    if entry.get("promoted") is True and _oid(entry.get("promoted_commit")):
+        return True
+    return _stale(entry, now)
+
+
+def _covered(
+    repo: Any,
+    entry: Mapping[str, Any],
+    sweep_head: str | None,
+    now: float,
+    contains: Callable[[Any, str, str], bool],
+) -> bool:
+    """Whether the swept HEAD contains this entry's promoted change."""
+    commit = _oid(entry.get("promoted_commit")) if entry.get("promoted") is True else None
+    if commit is None:
+        return _stale(entry, now)
+    if sweep_head is None:
+        return False
+    try:
+        return contains(repo, commit, sweep_head) is True
+    except Exception:  # noqa: BLE001 -- unprovable containment keeps the entry queued
+        return False
+
+
+def _write_hold(
+    repo: Any,
+    status: str,
+    sweep_id: str,
+    evidence_path: str,
+    failed: Sequence[str],
+    caused_by: Sequence[Mapping[str, Any]],
+    *,
+    clear_requires: Sequence[str],
+) -> str:
+    """Set (or extend) the auto-accept hold; ``""`` on success, else the error type.
+
+    ``clear_requires`` names the queue entries a green sweep must drain before the
+    hold clears; a still-queued requirement of an earlier hold is carried over. A
+    hold this module cannot parse is left in place (it stays held).
+    """
+    required = [request_id for request_id in clear_requires if request_id]
+    previous = hold_state(repo)
+    if previous is not None:
+        earlier = previous.get("clear_requires")
+        if not isinstance(earlier, list):
+            return ""
+        required.extend(
+            request_id for request_id in earlier
+            if isinstance(request_id, str) and request_id
+            and _entry_path(repo, request_id).exists()
+        )
+    try:
+        _write_json_replace(hold_path(repo), {
+            "schema_id": HOLD_SCHEMA_ID,
+            "held": True,
+            "reason": f"post_accept_neighbour_sweep_{status}",
+            "sweep_id": sweep_id,
+            "evidence_path": evidence_path,
+            "failing_tests": list(failed[:20]),
+            "caused_by_request_ids": [str(row.get("request_id") or "") for row in caused_by][:20],
+            "clear_requires": sorted(dict.fromkeys(required)),
+            "set_at": time.time(),
+        })
+    except OSError as exc:
+        return type(exc).__name__
+    return ""
+
+
+def _release_hold(repo: Any, drained: set[str]) -> bool:
+    """Clear the hold when this green sweep drained what it requires; ``True`` if still held."""
+    hold = hold_state(repo)
+    if hold is None:
+        return False
+    required = hold.get("clear_requires")
+    if (
+        not isinstance(required, list)
+        or not required
+        or not all(isinstance(request_id, str) and request_id for request_id in required)
+    ):
+        return True
+    if drained.isdisjoint(required):
+        return True
+    if any(_entry_path(repo, request_id).exists() for request_id in required):
+        return True
+    try:
+        hold_path(repo).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _execute(
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
+) -> tuple[str, list[str], str, Mapping[str, Any] | None]:
+    """``(status, failed tests, cause, evidence)``: only an explicit green is green."""
+    if not tests:
+        return STATUS_GREEN, [], "", None
+    prefix = accept_neighbour_tests.NEIGHBOUR_FAILURE_PREFIX
+    try:
+        evidence = execute(tests)
+    except Exception as exc:  # noqa: BLE001 -- every failure is named, none is a pass
+        text = str(exc)
+        if text.startswith(prefix):
+            failed = _failed_from_text(text[len(prefix):])
+            return STATUS_RED, failed, "neighbour_tests_failed" if failed else "failures_unparsed", None
+        # Only the type: the text can carry host paths or user names, and this cause
+        # lands in evidence that can become a NeedFix in a public repository.
+        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None
+    if not isinstance(evidence, Mapping):
+        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None
+    base_red = evidence.get("base_red")
+    if base_red:
+        nodes = base_red.get("nodes") if isinstance(base_red, Mapping) else None
+        failed = _test_ids(nodes)
+        return STATUS_RED, failed, "red_on_canonical_head" if failed else "failures_unparsed", evidence
+    if evidence.get("passed") is not True:
+        failed = _test_ids(evidence.get("failed"))
+        return STATUS_RED, failed, "neighbour_tests_failed" if failed else "failures_unparsed", evidence
+    return STATUS_GREEN, [], "", evidence
+
+
+def _failed_from_text(text: str) -> list[str]:
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return []
+    return _test_ids(payload.get("failed")) if isinstance(payload, Mapping) else []
+
+
+def _test_ids(rows: Any) -> list[str]:
+    if not isinstance(rows, list):
+        return []
+    ids: list[str] = []
+    for row in rows:
+        if isinstance(row, Mapping):
+            row = row.get("test") or row.get("nodeid") or row.get("node")
+        if isinstance(row, str) and row:
+            ids.append(row)
+    return sorted(dict.fromkeys(ids))
+
+
+def _caused_by(entries: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for entry in entries:
+        if str(entry.get("request_id") or "").startswith(RECHECK_REQUEST_ID):
+            rows.extend(dict(row) for row in entry.get("caused_by") or () if isinstance(row, Mapping))
+            continue
+        rows.append({
+            "request_id": str(entry.get("request_id") or ""),
+            "task_id": str(entry.get("task_id") or ""),
+            "promoted": entry.get("promoted") is True,
+            "promoted_commit": entry.get("promoted_commit"),
+            "canonical_head": entry.get("canonical_head"),
+            "changed_paths": list(entry.get("changed_paths") or ())[:50],
+        })
+    unique: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        unique.setdefault(str(row.get("request_id") or ""), row)
+    return list(unique.values())[:MAX_REPORTED]
+
+
+def _drain(entries: Sequence[tuple[Path, bytes, Mapping[str, Any]]]) -> set[str]:
+    """Remove exactly the swept entries; one rewritten meanwhile stays for the next pass.
+
+    Returns the request ids whose entry this call removed.
+    """
+    drained: set[str] = set()
+    for path, raw, entry in entries:
+        try:
+            if path.read_bytes() == raw:
+                path.unlink()
+                drained.add(str(entry.get("request_id") or ""))
+        except OSError:
+            continue
+    drained.discard("")
+    return drained
+
+
+def _prune_evidence(repo: Any) -> None:
+    files = sorted(_evidence_dir(repo).glob("*.json"))
+    for stale in files[:-MAX_EVIDENCE_FILES]:
+        with contextlib.suppress(OSError):
+            stale.unlink()
+
+
+# --- the auto-accept hold -----------------------------------------------------------
+
+
+def hold_state(repo: Any) -> dict[str, Any] | None:
+    """The hold a red sweep set, else ``None``; an unreadable hold is held (fail closed)."""
+    try:
+        raw = hold_path(repo).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return {"held": True, "reason": f"hold_unreadable:{type(exc).__name__}"}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {"held": True, "reason": "hold_unparsed"}
+    if not isinstance(data, dict):
+        return {"held": True, "reason": "hold_unparsed"}
+    return {**data, "held": True}

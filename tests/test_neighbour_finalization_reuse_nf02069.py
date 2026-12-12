@@ -369,20 +369,27 @@ def test_empty_accept_selection_never_reuses() -> None:
 
 
 def test_accept_site_tries_reuse_before_running() -> None:
+    # NF-2026-02621: the accept site hands both reuse records and the selection to
+    # ``accept_neighbour_stage`` (exact reuse first, then the green-deferred path) and
+    # keeps today's ``run_neighbour_tests`` call as its inline fallback.
     tree = ast.parse(Path(accept_review.__file__).read_text(encoding="utf-8"))
     fn = next(
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "accept_review"
     )
-    [lane] = [
+    [stage] = [
         node for node in ast.walk(fn)
-        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)
-        and "run_neighbour_tests" in ast.unparse(node)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).endswith("accept_neighbour_stage")
     ]
-    first, second = lane.values
-    assert isinstance(first, ast.Call) and isinstance(second, ast.Call)
-    assert ast.unparse(first.func).endswith("reused_finalization_neighbours")
-    assert [ast.unparse(arg) for arg in first.args] == [
-        "validation_reuse", "union_validation_reuse", "neighbour_selection",
+    assert [ast.unparse(arg) for arg in stage.args] == [
+        "neighbour_selection", "validation_reuse", "union_validation_reuse",
     ]
-    assert ast.unparse(second.func).endswith("run_neighbour_tests")
+    [inline] = [keyword.value for keyword in stage.keywords if keyword.arg == "inline"]
+    assert isinstance(inline, ast.Lambda) and isinstance(inline.body, ast.Call)
+    assert ast.unparse(inline.body.func).endswith("run_neighbour_tests")
+    from aiworkhub import post_accept_neighbour_sweep as sweep
+
+    source = Path(sweep.__file__).read_text(encoding="utf-8")
+    exact = source.index("accept_neighbour_tests.reused_finalization_neighbours(")
+    assert exact < source.index("_deferred_evidence(\n") < source.index("dict(inline())")

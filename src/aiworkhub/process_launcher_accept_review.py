@@ -4030,6 +4030,14 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             ",".join(red_neighbours["failed"]) or red_neighbours["first_failure"],
             finalization_neighbour_tests=red_neighbours,
         ))
+    # NF-2026-02621: a red post-accept neighbour sweep routes auto-accept to the manager.
+    from . import post_accept_neighbour_sweep as _sweep
+
+    sweep_hold = _sweep.hold_state(self.repo)
+    if sweep_hold is not None:
+        preview_blockers.append(_blocker(
+            _sweep.HOLD_BLOCKER_KIND, str(sweep_hold.get("reason") or ""), auto_accept_hold=sweep_hold
+        ))
     if correction_report is not None and not correction_report["ok"]:
         preview_blockers.append({
             **_blocker("manager_correction_invalid", correction_report["reason"]),
@@ -4301,6 +4309,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_dirty_at_seed_refusal",
     "_finalizer_validation_reuse",
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
+    # NF-2026-02621: the accept's phase recorder, read by the neighbour stage.
+    "_ACCEPT_PHASE_RECORDER",
     "_reply_with_correction_restored",
     # NF-2026-02543: the one restore guard and the sealed correction set.
     "_CorrectionRestoreGuard",
@@ -6034,20 +6044,30 @@ def accept_review(
                     # reused tree and selection is reused instead.
                     # NF-2026-02582: else, once canonical moved, only the tests whose
                     # input closure touches a path changed since finalization re-run.
+                    # NF-2026-02621: a green record of these exact candidate bytes is
+                    # reused across a moved HEAD; that remainder goes to the post-accept sweep.
+                    from . import post_accept_neighbour_sweep as _sweep
+
                     with accept_phase("neighbour_tests"):
-                        neighbour_tests = accept_neighbour_tests.reused_finalization_neighbours(
-                            validation_reuse, union_validation_reuse, neighbour_selection
-                        ) or accept_neighbour_tests.run_neighbour_tests(
-                            neighbour_selection,
-                            card,
-                            run=_run_declared_validations,
-                            workspace=union_workspace,
-                            route_metadata=latest,
-                            finalization_reuse=validation_reuse,
-                            combined_tree=combined_tree,
+                        neighbour_tests = _sweep.accept_neighbour_stage(
+                            neighbour_selection, validation_reuse, union_validation_reuse,
+                            inline=lambda: accept_neighbour_tests.run_neighbour_tests(
+                                neighbour_selection,
+                                card,
+                                run=_run_declared_validations,
+                                workspace=union_workspace,
+                                route_metadata=latest,
+                                finalization_reuse=validation_reuse,
+                                combined_tree=combined_tree,
+                                request_id=getattr(workspace, "request_id", None),
+                                # Compared with the finalization record's candidate digests.
+                                candidate_paths=changed,
+                            ),
+                            combined_tree=combined_tree, workspace=union_workspace,
                             request_id=getattr(workspace, "request_id", None),
-                            # Compared with the finalization record's candidate digests.
-                            candidate_paths=changed,
+                            task_id=task_id, candidate_paths=changed,
+                            risk_tier=risk_profile.get("effective_tier"), repo=self.repo,
+                            phases=_ACCEPT_PHASE_RECORDER.get(),
                         )
                     combined_tree["validation"] = union_validations
                     combined_tree["quality_gate"] = union_quality
@@ -7118,9 +7138,16 @@ def accept_review(
             changed_paths=list(promoted),
             failure_category="",
         )
+        # NF-2026-02621: one coalesced background sweep of the queued drift remainders.
+        from . import post_accept_neighbour_sweep as _sweep
+
+        neighbour_sweep = _sweep.after_promotion(self.repo, request_id, execute=(
+            _sweep.neighbour_executor(self.repo, card, _run_declared_validations, latest)
+        ))
         accepted_reply = {
             "ok": True, "request_id": request_id, "task_id": task_id,
             "promoted_paths": promoted,
+            **({"post_accept_neighbour_sweep": neighbour_sweep} if neighbour_sweep else {}),
             "reviewer_finalization": reviewer_finalization,
             "acceptance_evidence_record": acceptance_evidence_record,
             "accepted_outcome_receipt": accepted_outcome_receipt,

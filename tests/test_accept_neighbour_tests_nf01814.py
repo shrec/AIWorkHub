@@ -366,7 +366,17 @@ def _run(runner: _Runner, selection: Any = _SELECTION) -> dict[str, Any]:
     )
 
 
-def test_passing_neighbours_record_the_selection_command_and_duration() -> None:
+def test_passing_neighbours_record_the_selection_command_and_duration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    # The duration is the fake clock's; a real host-slot wait (parallel workers on
+    # one host) would be added to it, so the slot is not taken here.
+    monkeypatch.setattr(
+        neighbours.host_heavy_slots, "hold",
+        lambda *_args, **_kwargs: contextlib.nullcontext(None),
+    )
     rows = [{"command": _COMMAND, "returncode": 0, "timed_out": False}]
     runner = _Runner(rows)
     evidence = _run(runner)
