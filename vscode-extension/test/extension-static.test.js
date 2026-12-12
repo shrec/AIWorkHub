@@ -363,7 +363,7 @@ for (const heading of [
 ]) {
   assert.ok(readme.includes(heading), `README missing section: ${heading}`);
 }
-assert.ok(readme.includes("exactly 34 language/file families"));
+assert.ok(readme.includes("exactly 35 language/file families"));
 assert.ok(readme.includes("exactly 37 currently exposed bounded Source Graph query modes"));
 assert.ok(readme.includes("GLM 5.3"));
 for (const runner of ["Codex", "Claude", "Copilot-hosted models", "DeepSeek", "GLM 5.3", "Grok"]) {

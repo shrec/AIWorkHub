@@ -21,9 +21,13 @@ class LanguageSpec:
     label: str
     extensions: tuple[str, ...]
     capability: str = "file_evidence"
+    # Exact, case-sensitive basenames (``CMakeLists.txt``) that belong to this
+    # family whatever their suffix. A basename match wins over the suffix rule
+    # (NF-2026-02527), so ``CMakeLists.txt`` is CMake while other ``.txt`` is not.
+    filenames: tuple[str, ...] = ()
 
 
-# Exactly 34 repository language/file families.  Families keep the dashboard
+# Exactly 35 repository language/file families.  Families keep the dashboard
 # usable (for example one C/C++ switch) while covering the extensions users
 # expect from a polyglot repository, including structured JSON/XML inputs and
 # the Markdown documents that carry repository contracts and roadmaps.
@@ -56,6 +60,9 @@ LANGUAGE_SPECS: tuple[LanguageSpec, ...] = (
     LanguageSpec("shell", "Shell", (".sh", ".bash", ".zsh", ".fish")),
     LanguageSpec("powershell", "PowerShell", (".ps1", ".psm1", ".psd1")),
     LanguageSpec("sql", "SQL", (".sql",), "semantic_lexical"),
+    # CMake build code: ``*.cmake`` modules plus every ``CMakeLists.txt``
+    # (exact basename; CMake itself only reads that spelling).
+    LanguageSpec("cmake", "CMake", (".cmake",), "semantic_lexical", filenames=("CMakeLists.txt",)),
     LanguageSpec(
         "json",
         "JSON / JSON Lines",
@@ -116,17 +123,30 @@ LANGUAGE_BY_EXTENSION: dict[str, str] = {
     for extension in spec.extensions
 }
 INDEXED_EXTENSIONS: tuple[str, ...] = tuple(sorted(LANGUAGE_BY_EXTENSION))
+LANGUAGE_BY_FILENAME: dict[str, str] = {
+    filename: spec.id
+    for spec in LANGUAGE_SPECS
+    for filename in spec.filenames
+}
+INDEXED_FILENAMES: tuple[str, ...] = tuple(sorted(LANGUAGE_BY_FILENAME))
 LANGUAGE_CAPABILITIES: dict[str, str] = {
     spec.id: spec.capability for spec in LANGUAGE_SPECS
 }
 
-if len(LANGUAGE_BY_ID) != 34:  # pragma: no cover - import-time invariant
-    raise RuntimeError("source_graph_language_registry_must_have_34_families")
+if len(LANGUAGE_BY_ID) != 35:  # pragma: no cover - import-time invariant
+    raise RuntimeError("source_graph_language_registry_must_have_35_families")
 if len(LANGUAGE_BY_EXTENSION) != sum(len(spec.extensions) for spec in LANGUAGE_SPECS):
     raise RuntimeError("source_graph_language_extension_collision")
+if len(LANGUAGE_BY_FILENAME) != sum(len(spec.filenames) for spec in LANGUAGE_SPECS):
+    raise RuntimeError("source_graph_language_filename_collision")
 
 
 def language_for_path(path: Path) -> str | None:
+    """The family of ``path``: an exact basename match wins over the suffix."""
+
+    by_name = LANGUAGE_BY_FILENAME.get(path.name)
+    if by_name is not None:
+        return by_name
     return LANGUAGE_BY_EXTENSION.get(path.suffix.lower())
 
 
@@ -142,6 +162,8 @@ def public_registry(*, disabled_languages: frozenset[str] = frozenset()) -> list
             "capability": spec.capability,
             "enabled": spec.id not in disabled_languages,
         }
+        if spec.filenames:
+            row["filenames"] = list(spec.filenames)
         if spec.id in source_graph_semantic.SUPPORTED_LANGUAGES:
             semantic = source_graph_semantic.parser_capability(spec.id)
             row["active_capability"] = (
@@ -156,7 +178,9 @@ def public_registry(*, disabled_languages: frozenset[str] = frozenset()) -> list
 
 __all__ = [
     "INDEXED_EXTENSIONS",
+    "INDEXED_FILENAMES",
     "LANGUAGE_BY_EXTENSION",
+    "LANGUAGE_BY_FILENAME",
     "LANGUAGE_BY_ID",
     "LANGUAGE_CAPABILITIES",
     "LANGUAGE_SPECS",

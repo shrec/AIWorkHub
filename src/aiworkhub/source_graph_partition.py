@@ -180,7 +180,12 @@ def _admits(
     """
 
     posix = Path(relative).as_posix()
-    if Path(relative).suffix.casefold() not in policy.indexed_extensions:
+    # An exact indexed basename (``CMakeLists.txt``) wins over its suffix,
+    # exactly as ``tool_guard_hook.index_admits`` decides for the base walk.
+    if (
+        posix.rpartition("/")[2] not in policy.indexed_filenames
+        and Path(relative).suffix.casefold() not in policy.indexed_extensions
+    ):
         return False
     parts = posix.split("/")
     for depth, name in enumerate(parts[:-1]):

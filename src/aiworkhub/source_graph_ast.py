@@ -57,6 +57,8 @@ PHP_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.php_lexical.v1"
 CPP_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.cpp_lexical.v1"
 SQL_LEXICAL_EXTRACTOR_ID = sql_ddl.EXTRACTOR_ID
 POLYGLOT_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.polyglot_lexical.v1"
+# CMake has its own id so only CMake files re-extract when it changes (NF-2026-02527).
+CMAKE_LEXICAL_EXTRACTOR_ID = "aiworkhub.source_graph_ast.cmake_lexical.v1"
 # v2: JSX component usage (<Header />) is recorded as ``calls`` edges.
 TREE_SITTER_JS_TS_EXTRACTOR_ID = (
     "aiworkhub.source_graph.tree_sitter.javascript_typescript.v2"
@@ -111,6 +113,8 @@ def expected_extractor_ids(file_path: Path) -> frozenset[str]:
 
     suffix = file_path.suffix.casefold()
     language = languages.language_for_path(file_path)
+    if language == "cmake":
+        return frozenset({CMAKE_LEXICAL_EXTRACTOR_ID})
     if suffix in PHP_EXTENSIONS:
         return frozenset({PHP_LEXICAL_EXTRACTOR_ID})
     if suffix in CPP_EXTENSIONS:
@@ -218,6 +222,18 @@ def extract_file_from_bytes(
 
     suffix = file_path.suffix.lower()
     language = languages.language_for_path(file_path)
+
+    # CMake is chosen by language (``CMakeLists.txt`` has a ``.txt`` suffix)
+    # and never reaches the C++ lexical or Tree-sitter path.
+    if language == "cmake":
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return FileExtraction(
+                file_path=rel, language="cmake", status="decode_error_fail_closed",
+                source_hash=source_hash, error=str(exc),
+            )
+        return _extract_cmake_lexical(rel, text, source_hash, build_revision)
 
     if suffix in PHP_EXTENSIONS:
         try:
@@ -1636,6 +1652,163 @@ def _extract_file_evidence(
     return FileExtraction(
         file_path=rel, language=language, status="file_evidence_only",
         source_hash=source_hash, entities=(entity,), edges=(),
+    )
+
+
+_CMAKE_BRACKET_OPEN = re.compile(r"\[(=*)\[")
+# A CMake command invocation starts its own line (after optional blanks).
+_CMAKE_COMMAND = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(", re.MULTILINE)
+_CMAKE_PARENS = re.compile(r"[()]")
+_CMAKE_BLOCK_OPEN = {"function": "function", "macro": "macro"}
+_CMAKE_BLOCK_CLOSE = {"endfunction": "function", "endmacro": "macro"}
+_CMAKE_TARGET_COMMANDS = frozenset({"add_executable", "add_library"})
+_CMAKE_SIGNATURE_MAX_CHARS = 500
+
+
+def _mask_cmake_non_code(text: str) -> str:
+    """Blank CMake comments, quoted and bracket arguments, keeping offsets/newlines.
+
+    Line comments (``# ...``), bracket comments (``#[=[ ... ]=]``), quoted
+    arguments and bracket arguments (``[[ ... ]]``) cannot open or close a
+    command, so masking them first keeps paren matching lexical and exact.
+    """
+
+    chars = list(text)
+    size = len(text)
+
+    def blank(start: int, end: int) -> None:
+        for at in range(start, end):
+            if chars[at] != "\n":
+                chars[at] = " "
+
+    i = 0
+    while i < size:
+        ch = text[i]
+        # A bracket argument only opens at the start of an argument; an
+        # unquoted element may carry "[" mid-token (``set(X a[[b)``).
+        if ch == "#" or (ch == "[" and (i == 0 or text[i - 1] in " \t\r\n(")):
+            bracket = _CMAKE_BRACKET_OPEN.match(text, i + 1 if ch == "#" else i)
+            if bracket is not None:
+                close = "]" + bracket.group(1) + "]"
+                end = text.find(close, bracket.end())
+                end = size if end < 0 else end + len(close)
+            elif ch == "#":
+                end = text.find("\n", i)
+                end = size if end < 0 else end
+            else:
+                i += 1
+                continue
+            blank(i, end)
+            i = end
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < size and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            end = min(size, j + 1)
+            blank(i, end)
+            i = end
+            continue
+        i += 1
+    return "".join(chars)
+
+
+def _extract_cmake_lexical(
+    rel: str, text: str, source_hash: str, build_revision: str,
+) -> FileExtraction:
+    """``function()``/``macro()`` blocks and ``add_executable``/``add_library`` targets.
+
+    One linear lexical pass over a comment/string-masked copy: every command
+    invocation is matched to its closing parenthesis, ``function``/``macro``
+    blocks span to their ``endfunction``/``endmacro`` (an unterminated block
+    spans to the last line), and each target is a ``module`` entity whose
+    signature is the command text. Command names are case-insensitive, as in
+    CMake. Nothing else inside the file is claimed.
+    """
+
+    masked = _mask_cmake_non_code(text)
+    size = len(masked)
+    line_starts = [0]
+    line_starts.extend(match.end() for match in re.finditer("\n", text))
+    last_line = max(1, text.count("\n") + (0 if text.endswith("\n") else 1))
+
+    def line_of(offset: int) -> int:
+        return bisect.bisect_right(line_starts, offset)
+
+    def signature(start: int, end: int) -> str:
+        return " ".join(text[start:end].split())[:_CMAKE_SIGNATURE_MAX_CHARS]
+
+    seen: dict[str, int] = {}
+
+    def unique(qualname: str) -> str:
+        count = seen.get(qualname, 0)
+        seen[qualname] = count + 1
+        return qualname if count == 0 else f"{qualname}~{count}"
+
+    def entity(kind: str, name: str, qualname: str, start: int, end: int, sig: str) -> Entity:
+        return Entity(
+            kind=kind, name=name, qualname=qualname, file_path=rel,
+            line_start=start, line_end=max(start, end), signature=sig,
+            evidence_label=EXTRACTED, extractor=CMAKE_LEXICAL_EXTRACTOR_ID,
+            confidence=1.0, source_hash=source_hash, build_revision=build_revision,
+        )
+
+    entities: list[Entity] = [
+        entity("module", rel, rel, 1, last_line, ""),
+    ]
+    open_blocks: list[tuple[str, str, int, str]] = []
+    pos = 0
+    while pos < size:
+        command = _CMAKE_COMMAND.search(masked, pos)
+        if command is None:
+            break
+        depth = 1
+        close = size
+        for paren in _CMAKE_PARENS.finditer(masked, command.end()):
+            depth += 1 if paren.group(0) == "(" else -1
+            if depth == 0:
+                close = paren.start()
+                break
+        pos = close + 1
+        name_lower = command.group(1).lower()
+        start_line = line_of(command.start(1))
+        end_line = line_of(min(close, size - 1)) if size else start_line
+        tokens = masked[command.end():close].split()
+        target = tokens[0] if tokens else ""
+        if name_lower in _CMAKE_BLOCK_OPEN and target:
+            open_blocks.append((
+                _CMAKE_BLOCK_OPEN[name_lower], target, start_line,
+                signature(command.start(1), close + 1),
+            ))
+        elif name_lower in _CMAKE_BLOCK_CLOSE:
+            kind = _CMAKE_BLOCK_CLOSE[name_lower]
+            for at in range(len(open_blocks) - 1, -1, -1):
+                if open_blocks[at][0] == kind:
+                    _, block_name, block_start, block_sig = open_blocks.pop(at)
+                    entities.append(entity(
+                        kind, block_name, unique(f"{rel}::{block_name}"),
+                        block_start, end_line, block_sig,
+                    ))
+                    break
+        elif name_lower in _CMAKE_TARGET_COMMANDS and target:
+            entities.append(entity(
+                "module", target, unique(f"{rel}::target::{target}"),
+                start_line, end_line, signature(command.start(1), close + 1),
+            ))
+    for kind, block_name, block_start, block_sig in open_blocks:
+        entities.append(entity(
+            kind, block_name, unique(f"{rel}::{block_name}"),
+            block_start, last_line, block_sig,
+        ))
+    edges = tuple(Edge(
+        kind="defines", src_qualname=rel, dst_name=row.name, dst_qualname=row.qualname,
+        file_path=rel, line=row.line_start, evidence_label=EXTRACTED,
+        extractor=CMAKE_LEXICAL_EXTRACTOR_ID, confidence=1.0,
+        source_hash=source_hash, build_revision=build_revision,
+    ) for row in entities[1:])
+    return FileExtraction(
+        file_path=rel, language="cmake", status="ok", source_hash=source_hash,
+        entities=tuple(entities), edges=edges,
     )
 
 

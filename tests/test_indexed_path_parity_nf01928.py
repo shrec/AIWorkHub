@@ -112,6 +112,7 @@ def _assert_same_policy(root: Path) -> None:
     assert guard_policy.exclude_globs == sg_policy.exclude_globs
     assert guard_policy.include_roots == sg_policy.include_roots
     assert guard_policy.indexed_extensions == sg_policy.indexed_extensions
+    assert guard_policy.indexed_filenames == sg_policy.indexed_filenames
 
 
 def test_both_sides_load_the_same_policy(tmp_path: Path) -> None:
@@ -127,6 +128,8 @@ def test_both_sides_load_the_same_policy(tmp_path: Path) -> None:
         disabled_languages=["xml", "documentation"],
     )
     _assert_same_policy(root)
+    _write_policy(root, revision=4, disabled_languages=["cmake"])
+    _assert_same_policy(root)
 
 
 def test_the_language_table_mirrors_source_graph() -> None:
@@ -134,6 +137,12 @@ def test_the_language_table_mirrors_source_graph() -> None:
         spec.id: tuple(spec.extensions) for spec in source_graph_languages.LANGUAGE_SPECS
     }
     assert tool_guard_hook.INDEXED_SUFFIXES == frozenset(source_graph_languages.INDEXED_EXTENSIONS)
+    assert tool_guard_hook.LANGUAGE_FILENAMES == {
+        spec.id: tuple(spec.filenames)
+        for spec in source_graph_languages.LANGUAGE_SPECS
+        if spec.filenames
+    }
+    assert tool_guard_hook.INDEXED_FILENAMES == frozenset(source_graph_languages.INDEXED_FILENAMES)
 
 
 _JSON_LANGUAGE = next(spec.id for spec in source_graph_languages.LANGUAGE_SPECS if ".json" in spec.extensions)

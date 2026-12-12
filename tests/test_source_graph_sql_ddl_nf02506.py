@@ -173,7 +173,8 @@ def test_mysqldump_view_wrappers_parse(tmp_path: Path) -> None:
 def test_registry_reports_symbol_level_sql_and_keeps_34_families(tmp_path: Path) -> None:
     rows = {row["id"]: row for row in languages.public_registry()}
 
-    assert len(rows) == 34
+    # NF-2026-02527 added the 35th family (cmake); the node id keeps "34" because the card validation names it.
+    assert len(rows) == 35
     assert rows["sql"]["capability"] == "semantic_lexical"
     assert rows["sql"]["active_capability"] == "semantic_lexical"
     assert sgast.expected_extractor_ids(tmp_path / "x.sql") == frozenset({

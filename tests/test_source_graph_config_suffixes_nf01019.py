@@ -67,11 +67,13 @@ def test_file_mode_serves_indexed_service_file(repo):
     assert "ExecStart=/usr/bin/example-daemon" in context["source_preview"]
 
 
-def test_registry_keeps_34_families_without_collision():
-    assert len(sglanguages.LANGUAGE_SPECS) == 34
-    assert len(sglanguages.LANGUAGE_BY_ID) == 34
+def test_registry_keeps_35_families_without_collision():
+    assert len(sglanguages.LANGUAGE_SPECS) == 35
+    assert len(sglanguages.LANGUAGE_BY_ID) == 35
     all_extensions = [ext for spec in sglanguages.LANGUAGE_SPECS for ext in spec.extensions]
     assert len(all_extensions) == len(set(all_extensions))
+    all_filenames = [name for spec in sglanguages.LANGUAGE_SPECS for name in spec.filenames]
+    assert len(all_filenames) == len(set(all_filenames))
 
 
 def test_toml_family_keeps_id_and_widens_suffixes():
@@ -88,6 +90,9 @@ def test_toml_family_keeps_id_and_widens_suffixes():
 def test_tool_guard_mirror_matches_registry():
     expected = {spec.id: spec.extensions for spec in sglanguages.LANGUAGE_SPECS}
     assert tool_guard_hook.LANGUAGE_EXTENSIONS == expected
+    assert tool_guard_hook.LANGUAGE_FILENAMES == {
+        spec.id: spec.filenames for spec in sglanguages.LANGUAGE_SPECS if spec.filenames
+    }
     for suffix in CONFIG_SUFFIXES:
         assert suffix in tool_guard_hook.INDEXED_SUFFIXES
     assert ".env" not in tool_guard_hook.INDEXED_SUFFIXES

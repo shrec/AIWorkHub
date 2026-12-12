@@ -63,6 +63,7 @@ VALIDATION_EXECUTABLES_BY_LANGUAGE: dict[str, frozenset[str]] = {
     "shell": frozenset({"bash"}),
     "powershell": frozenset({"pwsh"}),
     "sql": frozenset({"sqlite3"}),
+    "cmake": CMAKE_FAMILY_SYSTEM_EXECUTABLES,
     "json": PYTHON_VALIDATION_EXECUTABLES,
     "yaml": PYTHON_VALIDATION_EXECUTABLES,
     "toml": PYTHON_VALIDATION_EXECUTABLES,

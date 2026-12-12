@@ -70,7 +70,7 @@ later chains.
 - **Multi-provider workforce routing.** Cards go to models by cost and observed
   outcome, not by habit.
 - **Source Graph.** A repository-local code index (including Dart) covering
-  exactly 34 language/file families, with
+  exactly 35 language/file families, with
   exactly 37 currently exposed bounded Source Graph query modes.
   Workers change hash-verified line ranges through semantic edit instead of
   rewriting whole files.

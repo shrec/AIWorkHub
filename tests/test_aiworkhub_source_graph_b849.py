@@ -568,8 +568,8 @@ def test_unregistered_language_is_explicit_fail_closed_not_regex_approximated(tm
     assert extraction.edges == ()
 
 
-def test_language_registry_exposes_all_34_families() -> None:
-    assert len(sg.LANGUAGE_CAPABILITIES) == 34
+def test_language_registry_exposes_all_35_families() -> None:
+    assert len(sg.LANGUAGE_CAPABILITIES) == 35
     assert {"cpp", "json", "xml", "documentation"}.issubset(sg.LANGUAGE_CAPABILITIES)
     assert sg.LANGUAGE_CAPABILITIES["cpp"] == "semantic_lexical"
 
@@ -1475,7 +1475,7 @@ def test_repo_language_policy_disables_and_reenables_cpp_incrementally(tmp_path)
         language_changes={"cpp": False},
         expected_revision=initial["revision"],
     )
-    assert disabled["enabled_count"] == 33
+    assert disabled["enabled_count"] == 34
     second = sg.build_index(repo, incremental=True)
     assert second.files_seen == 1
     assert second.files_removed == 1
@@ -1485,7 +1485,7 @@ def test_repo_language_policy_disables_and_reenables_cpp_incrementally(tmp_path)
         language_changes={"cpp": True},
         expected_revision=disabled["revision"],
     )
-    assert enabled["enabled_count"] == 34
+    assert enabled["enabled_count"] == 35
     third = sg.build_index(repo, incremental=True)
     assert third.files_seen == 2
     assert third.files_changed == 1

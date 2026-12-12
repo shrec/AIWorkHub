@@ -162,6 +162,7 @@ LANGUAGE_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "shell": (".sh", ".bash", ".zsh", ".fish"),
     "powershell": (".ps1", ".psm1", ".psd1"),
     "sql": (".sql",),
+    "cmake": (".cmake",),
     "json": (".json", ".jsonc", ".json5", ".geojson", ".jsonl", ".ndjson"),
     "yaml": (".yaml", ".yml"),
     "toml": (
@@ -177,6 +178,16 @@ LANGUAGE_EXTENSIONS: dict[str, tuple[str, ...]] = {
 }
 INDEXED_SUFFIXES = frozenset(
     extension for extensions in LANGUAGE_EXTENSIONS.values() for extension in extensions
+)
+# Language id -> exact, case-sensitive basenames indexed whatever their suffix,
+# mirroring ``LanguageSpec.filenames`` (a test asserts equality). A basename
+# match wins over the suffix rule: ``CMakeLists.txt`` is indexed, ``notes.txt``
+# is not (NF-2026-02527).
+LANGUAGE_FILENAMES: dict[str, tuple[str, ...]] = {
+    "cmake": ("CMakeLists.txt",),
+}
+INDEXED_FILENAMES = frozenset(
+    filename for filenames in LANGUAGE_FILENAMES.values() for filename in filenames
 )
 _EDIT_EXEMPT_DIRS = frozenset({".git", ".aiworkhub"})
 # The one repo-local scratch root: seats keep scratch in ``.scratch/<session_id>/``.
@@ -762,7 +773,9 @@ def _git_ignored(path: Path, root: Path) -> bool:
 class IndexPolicy:
     """The Source Graph policy fields that decide whether a path is indexed."""
 
-    __slots__ = ("exclude_dirs", "exclude_globs", "include_roots", "indexed_extensions")
+    __slots__ = (
+        "exclude_dirs", "exclude_globs", "include_roots", "indexed_extensions", "indexed_filenames",
+    )
 
     def __init__(
         self,
@@ -770,11 +783,14 @@ class IndexPolicy:
         exclude_globs: tuple[str, ...],
         include_roots: tuple[str, ...],
         indexed_extensions: frozenset[str],
+        indexed_filenames: frozenset[str] = frozenset(),
     ) -> None:
         self.exclude_dirs = exclude_dirs
         self.exclude_globs = exclude_globs
         self.include_roots = include_roots
         self.indexed_extensions = indexed_extensions
+        # Exact basenames indexed whatever their suffix; empty admits none.
+        self.indexed_filenames = indexed_filenames
 
 
 def glob_ignored(relative_path: str, patterns: tuple[str, ...], *, is_dir: bool = False) -> bool:
@@ -815,11 +831,14 @@ def index_admits(policy: IndexPolicy, rel: str, *, is_dir: bool, ignored: bool) 
         if glob_ignored(rel, policy.exclude_globs, is_dir=True):
             return False
     else:
-        # ``PurePath.suffix``, without building a path per walked file.
-        dot = name.rfind(".")
-        suffix = name[dot:] if 0 < dot < len(name) - 1 else ""
-        if suffix.lower() not in policy.indexed_extensions:
-            return False
+        # An exact indexed basename (``CMakeLists.txt``) wins over its suffix;
+        # globs, excluded ancestors and gitignore below still apply to it.
+        if name not in policy.indexed_filenames:
+            # ``PurePath.suffix``, without building a path per walked file.
+            dot = name.rfind(".")
+            suffix = name[dot:] if 0 < dot < len(name) - 1 else ""
+            if suffix.lower() not in policy.indexed_extensions:
+                return False
         if glob_ignored(rel, policy.exclude_globs):
             return False
     if not ignored or under_include_root(rel, policy.include_roots):
@@ -835,7 +854,7 @@ def load_index_policy(root: Path) -> IndexPolicy:
     malformed file leaves the default policy guarded.
     """
 
-    default = IndexPolicy(EXCLUDED_DIRS, DEFAULT_EXCLUDE_GLOBS, (), INDEXED_SUFFIXES)
+    default = IndexPolicy(EXCLUDED_DIRS, DEFAULT_EXCLUDE_GLOBS, (), INDEXED_SUFFIXES, INDEXED_FILENAMES)
     try:
         path = root.joinpath(*_POLICY_PARTS)
         if not path.is_file() or path.stat().st_size > _POLICY_MAX_BYTES:
@@ -864,6 +883,13 @@ def load_index_policy(root: Path) -> IndexPolicy:
             for language, extensions in LANGUAGE_EXTENSIONS.items()
             if language not in disabled
             for extension in extensions
+        ),
+        # A disabled language drops its basenames exactly like its suffixes.
+        frozenset(
+            filename
+            for language, filenames in LANGUAGE_FILENAMES.items()
+            if language not in disabled
+            for filename in filenames
         ),
     )
 
@@ -1102,7 +1128,9 @@ class _Context:
         excluded = self.policy.exclude_dirs
         if base is None or rel is None or any(part in excluded for part in tail):
             return None
-        suffix = _SUFFIX.search(tail[-1])
+        # An exact indexed basename (``*/CMakeLists.txt``) wins over its suffix,
+        # exactly as in ``index_admits``.
+        suffix = None if tail[-1] in self.policy.indexed_filenames else _SUFFIX.search(tail[-1])
         if suffix is not None:
             if "." + suffix.group(1).lower() not in self.policy.indexed_extensions:
                 return None
@@ -2420,6 +2448,7 @@ __all__ = [
     "DEFAULT_EXCLUDE_GLOBS",
     "EXCLUDED_DIRS",
     "HEARTBEAT_STALE_FACTOR",
+    "INDEXED_FILENAMES",
     "INDEXED_SUFFIXES",
     "IndexPolicy",
     "MANAGER_WATCH_PARTS",

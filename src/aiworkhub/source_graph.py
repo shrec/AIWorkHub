@@ -154,6 +154,8 @@ _PYTHON_DOTTED_CALL_RE = re.compile(
 _INDEXED_EXTENSION_SET = frozenset(
     suffix.casefold() for suffix in sglanguages.INDEXED_EXTENSIONS
 )
+# Exact, case-sensitive basenames indexed whatever their suffix (NF-2026-02527).
+_INDEXED_FILENAME_SET = frozenset(sglanguages.INDEXED_FILENAMES)
 
 # ``DEFAULT_EXCLUDE_DIR_NAMES`` and ``DEFAULT_CONFIG_EXCLUDE_GLOBS`` (imported
 # above) are owned by the stdlib-only ``tool_guard_hook``, so the PreToolUse
@@ -1182,6 +1184,7 @@ def malformed_write_backstop(conn: sqlite3.Connection, *, operation_name: str):
 # ---------------------------------------------------------------------------
 
 INDEXED_EXTENSIONS: tuple[str, ...] = sglanguages.INDEXED_EXTENSIONS
+INDEXED_FILENAMES: tuple[str, ...] = sglanguages.INDEXED_FILENAMES
 LANGUAGE_CAPABILITIES: dict[str, str] = dict(sglanguages.LANGUAGE_CAPABILITIES)
 MAX_INCLUDE_ROOTS = 64
 
@@ -1216,6 +1219,16 @@ class SourceGraphIgnorePolicy:
             extension
             for language in self.enabled_languages
             for extension in sglanguages.LANGUAGE_BY_ID[language].extensions
+        )
+
+    @property
+    def indexed_filenames(self) -> frozenset[str]:
+        """Exact basenames of enabled languages, indexed whatever their suffix."""
+
+        return frozenset(
+            filename
+            for language in self.enabled_languages
+            for filename in sglanguages.LANGUAGE_BY_ID[language].filenames
         )
 
 
@@ -1877,6 +1890,7 @@ def iter_source_files(
     # The tool guard decides "indexed" with this same predicate and policy.
     index_policy = IndexPolicy(
         policy.exclude_dirs, policy.exclude_globs, policy.include_roots, policy.indexed_extensions,
+        policy.indexed_filenames,
     )
 
     def capture_traversal_error(exc: OSError) -> None:
@@ -5120,7 +5134,11 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
                 file_size = -1
                 mtime_ns = -1
             prior = existing.get(rel)
-            capability_key = path.suffix.casefold()
+            # An exact indexed basename keys its own extractor choice, never
+            # its suffix's (``CMakeLists.txt`` is CMake, not ``.txt``).
+            capability_key = (
+                path.name if path.name in _INDEXED_FILENAME_SET else path.suffix.casefold()
+            )
             expected_extractors = expected_extractors_by_suffix.get(capability_key)
             if expected_extractors is None:
                 expected_extractors = sgast.expected_extractor_ids(path)
@@ -8038,11 +8056,14 @@ def _policy_exclusion(
 ) -> tuple[str, str] | None:
     """``(rule_kind, rule)`` of the first discovery rule rejecting ``relative``, else None."""
 
+    name = relative.rpartition("/")[2]
     suffix = Path(relative).suffix.casefold()
-    if suffix not in policy.indexed_extensions:
+    # An exact indexed basename (``CMakeLists.txt``) wins over its suffix; the
+    # directory and glob rules below still apply to it.
+    if name not in policy.indexed_filenames and suffix not in policy.indexed_extensions:
         for language in sorted(policy.disabled_languages):
             spec = sglanguages.LANGUAGE_BY_ID.get(language)
-            if spec is not None and suffix in spec.extensions:
+            if spec is not None and (name in spec.filenames or suffix in spec.extensions):
                 return ("language", language)
         return ("suffix", suffix or "<none>")
     parts = relative.split("/")
@@ -8397,6 +8418,13 @@ _BODY_ENTITY_KINDS_SQL = (
     "('function','method','class','struct','union','enum','namespace',"
     "'table','column','index','trigger','view')"
 )
+# A CMake ``macro()`` block spans to its ``endmacro()`` exactly like a
+# function, so body mode serves it; C ``#define`` macros keep their prior
+# (non-body) treatment because the clause is scoped to the CMake extractor.
+_BODY_ENTITY_FILTER_SQL = (
+    "(kind IN " + _BODY_ENTITY_KINDS_SQL
+    + " OR (kind = 'macro' AND extractor = '" + sgast.CMAKE_LEXICAL_EXTRACTOR_ID + "'))"
+)
 _BODY_QUALIFIED_CANDIDATE_CAP = 4096
 
 
@@ -8419,7 +8447,7 @@ def _cpp_qualified_body_row(
         return None
     rows = conn.execute(
         "SELECT file_path, kind, name, qualname, line_start, line_end, signature "
-        "FROM entities WHERE kind IN " + _BODY_ENTITY_KINDS_SQL + " "
+        "FROM entities WHERE " + _BODY_ENTITY_FILTER_SQL + " "
         "AND name = ? ORDER BY confidence DESC, file_path, line_start LIMIT ?",
         (parts[-1], _BODY_QUALIFIED_CANDIDATE_CAP),
     ).fetchall()
@@ -8476,7 +8504,7 @@ def _body_candidate_rows(
     last = name.rsplit(".", 1)[-1] if "." in name else name
     rows = conn.execute(
         "SELECT file_path, kind, name, qualname, line_start, line_end, signature "
-        "FROM entities WHERE kind IN " + _BODY_ENTITY_KINDS_SQL + " "
+        "FROM entities WHERE " + _BODY_ENTITY_FILTER_SQL + " "
         "AND (name = ? OR qualname = ?) "
         "ORDER BY CASE WHEN qualname=? THEN 0 ELSE 1 END, "
         "confidence DESC, file_path, line_start LIMIT ?",
@@ -13532,9 +13560,10 @@ def index_file(
         ):
             raise SourceGraphError(f"source_graph_single_file_gitignored:{rel}")
 
-    # Reject unsupported extensions (no LanguageSpec entry).
+    # Reject unsupported extensions (no LanguageSpec entry). An exact indexed
+    # basename (``CMakeLists.txt``) wins over its suffix, as in discovery.
     suffix = resolved.suffix.casefold()
-    if suffix not in _INDEXED_EXTENSION_SET:
+    if resolved.name not in _INDEXED_FILENAME_SET and suffix not in _INDEXED_EXTENSION_SET:
         raise SourceGraphError(
             f"source_graph_single_file_unsupported_extension:{suffix}"
         )
@@ -13786,6 +13815,7 @@ if __name__ == "__main__":
 __all__ = [
     "BUILD_REVISION",
     "INDEXED_EXTENSIONS",
+    "INDEXED_FILENAMES",
     "LANGUAGE_CAPABILITIES",
     "LSP_ENRICHMENT_SCHEMA_ID",
     "LSP_HEALTH_META_KEY",
