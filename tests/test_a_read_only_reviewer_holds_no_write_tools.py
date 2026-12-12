@@ -202,6 +202,7 @@ def test_the_argv_a_read_only_reviewer_actually_receives(tmp_path):
     assert plan.argv, plan.validation_reason
     allowed = plan.argv[plan.argv.index("--allowedTools") + 1:]
     allowed = allowed[: allowed.index("--no-session-persistence")]
+    assert "--resume" not in plan.argv
     assert "Write" not in allowed
     assert "Edit" not in allowed
     assert not any("semantic_edit" in tool for tool in allowed)
@@ -213,7 +214,10 @@ def test_the_argv_a_build_worker_actually_receives(tmp_path):
     plan = _plan(tmp_path, read_only=False)
     assert plan.argv, plan.validation_reason
     allowed = plan.argv[plan.argv.index("--allowedTools") + 1:]
-    allowed = allowed[: allowed.index("--no-session-persistence")]
+    # NF-2026-02519: a write-capable worker persists its session (no
+    # --no-session-persistence), so the allowed list ends at --disallowedTools.
+    assert "--no-session-persistence" not in plan.argv
+    allowed = allowed[: allowed.index("--disallowedTools")]
     assert "Write" in allowed
     assert any("semantic_edit_apply" in tool for tool in allowed)
     assert not any("quality_review_submit" in tool for tool in allowed)
@@ -231,7 +235,7 @@ def test_the_default_is_the_writing_role(tmp_path):
     )
     if plan.argv:
         allowed = plan.argv[plan.argv.index("--allowedTools") + 1:]
-        assert "Write" in allowed[: allowed.index("--no-session-persistence")]
+        assert "Write" in allowed[: allowed.index("--disallowedTools")]
 
 
 def test_the_default_shell_is_bash_and_byte_identical():

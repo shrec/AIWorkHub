@@ -1072,6 +1072,8 @@ def launch_isolated(
                         + reason[:300]
                     )
             launch_phase = "prompt_and_adapter_plan"
+            resume_session_id: str | None = None
+            resume_record: dict[str, Any] | None = None
             if quality_review_binding is not None:
                 private_tool_name = "aiworkhub_worker_quality_review_submit"
                 prompt = quality_review.assemble_reviewer_prompt(
@@ -1106,7 +1108,24 @@ def launch_isolated(
                 }
             else:
                 prompt_budget = {}
-                prompt = build_worker_prompt(
+                # NF-2026-02519: an eligible claude_cli rework resumes its own
+                # predecessor session with a findings-only prompt; any doubt
+                # (a new worktree is cwd_changed) runs the fresh full prompt.
+                # A local import: pure, never monkeypatched, and no new seam.
+                from . import rework_session_resume as _rework_session_resume
+
+                resume_prompt, resume_session_id, resume_record = (
+                    _rework_session_resume.plan_rework_launch(
+                        card,
+                        task_id=task_id,
+                        request_id=request_id,
+                        adapter_id=adapter_id,
+                        model=model,
+                        cwd=_worker_launch_cwd(workspace.path),
+                        load_predecessor_events=getattr(self, "_request_events", None),
+                    )
+                )
+                prompt = resume_prompt or build_worker_prompt(
                     task_id=task_id,
                     runner=runner,
                     topic=topic,
@@ -1222,6 +1241,11 @@ def launch_isolated(
                     read_only=bool(card.get("read_only")),
                     reasoning_decision=reasoning_decision,
                     context_capacity=context_capacity,
+                    **(
+                        {"resume_session_id": resume_session_id}
+                        if resume_session_id
+                        else {}
+                    ),
                 )
             if not getattr(plan, "launchable", False):
                 reason = getattr(plan, "reason", "adapter_not_launchable")
@@ -1527,6 +1551,8 @@ def launch_isolated(
                 "cancel_path": str(cancel_path),
                 "metadata_path": str(metadata_path),
                 "prompt_sha256": prompt_hash,
+                # NF-2026-02519: resumed session or the named fallback reason.
+                "rework_session_resume": resume_record,
                 "stdin_payload_sha256": (
                     hashlib.sha256(stdin_payload).hexdigest()
                     if stdin_payload is not None
@@ -1861,6 +1887,10 @@ def launch_isolated(
                 "metadata_path": str(metadata_path),
                 "supervisor_status_path": str(status_path),
                 "prompt_sha256": prompt_hash,
+                # NF-2026-02519: the real worker cwd and the resume decision on
+                # the request ledger, so a later rework compares against them.
+                "worker_cwd": launch_cwd,
+                "rework_session_resume": resume_record,
                 "prompt_budget": prompt_budget,
                 "project_context": (
                     context_result.metadata if context_result is not None else None

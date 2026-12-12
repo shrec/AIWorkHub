@@ -105,6 +105,8 @@ _PACKAGE_FILES = (
     # accepted non-repo scope, through runtime_generation.
     "runtime_generation.py",
     "cli_model_discovery.py",
+    # runtime_adapters imports the rework session-resume helpers (NF-2026-02519).
+    "rework_session_resume.py",
 )
 
 

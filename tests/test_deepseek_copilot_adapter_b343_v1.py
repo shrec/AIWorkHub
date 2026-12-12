@@ -266,7 +266,11 @@ def test_claude_and_codex_argv_unchanged(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime_adapters.shutil, "which", lambda _: str(exe))
     claude = runtime_adapters.build_runtime_command("claude_cli", "p", repo)
     assert claude.argv[:2] == [str(exe), "-p"]
-    assert "--no-session-persistence" in claude.argv
+    # NF-2026-02519: a write-capable worker persists its session for resume;
+    # a read-only plan still runs ephemeral.
+    assert "--no-session-persistence" not in claude.argv
+    reviewer = runtime_adapters.build_runtime_command("claude_cli", "p", repo, read_only=True)
+    assert "--no-session-persistence" in reviewer.argv
     codex = runtime_adapters.build_runtime_command("codex_cli", "p", repo)
     assert codex.argv[1] == "exec"
     # The prompt travels on stdin (NF-2026-00042); ``-`` tells codex to read it.

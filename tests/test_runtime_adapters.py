@@ -62,7 +62,7 @@ def test_claude_argv_is_current_noninteractive_shape(monkeypatch, tmp_path):
         "--disable-slash-commands",
         "--allowedTools",
         *runtime_adapters.claude_allowed_tools(read_only=False),
-        "--no-session-persistence",
+        # NF-2026-02519: a write worker persists its session for rework resume.
         "--disallowedTools",
         *runtime_adapters.claude_disallowed_tools(read_only=False),
         "--model",
@@ -112,7 +112,14 @@ def test_claude_cli_argv_uses_the_pinned_opus_and_sonnet_ids(monkeypatch, tmp_pa
 
 
 def _claude_tool_lists(argv: list[str]) -> tuple[list[str], list[str]]:
-    allowed = argv[argv.index("--allowedTools") + 1: argv.index("--no-session-persistence")]
+    # NF-2026-02519: read-only plans end the allowed list with
+    # --no-session-persistence; write workers persist and go straight on.
+    end = (
+        "--no-session-persistence"
+        if "--no-session-persistence" in argv
+        else "--disallowedTools"
+    )
+    allowed = argv[argv.index("--allowedTools") + 1: argv.index(end)]
     rest = argv[argv.index("--disallowedTools") + 1:]
     denied = rest[: rest.index("--model")] if "--model" in rest else rest
     return allowed, denied
@@ -282,7 +289,7 @@ def test_claude_omits_model_when_not_requested(monkeypatch, tmp_path):
         "--disable-slash-commands",
         "--allowedTools",
         *runtime_adapters.claude_allowed_tools(read_only=False),
-        "--no-session-persistence",
+        # NF-2026-02519: a write worker persists its session for rework resume.
         "--disallowedTools",
         *runtime_adapters.claude_disallowed_tools(read_only=False),
     ]

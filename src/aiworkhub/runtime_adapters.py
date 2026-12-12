@@ -31,6 +31,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import cli_model_discovery, platform_io, reasoning_policy, runtime_executable_registry
+from . import rework_session_resume as _rework_session_resume
 
 
 SUPPORTED_ADAPTERS: tuple[str, ...] = (
@@ -2671,6 +2672,7 @@ def build_runtime_command(
     reasoning_decision: reasoning_policy.ReasoningDecision | None = None,
     context_capacity: int | None = None,
     canonical_repo: PathValue | None = None,
+    resume_session_id: str | None = None,
     _manager_host: bool = False,
 ) -> RuntimeAdapterPlan:
     """Build a validated argv/cwd plan for one supported adapter.
@@ -2685,6 +2687,12 @@ def build_runtime_command(
     coordinator already holds: a claude_cli worker plan reads the owner's
     advisor setting only from there -- never from ``repo`` (the worker
     worktree) -- and without it the advisor is off.
+
+    Only a write-capable claude_cli worker plan persists its provider session
+    (so a rework can resume it); read-only and manager-host plans keep
+    ``--no-session-persistence``.  ``resume_session_id`` (NF-2026-02519) adds
+    ``--resume <id>``; it is valid only for a write-capable claude_cli worker
+    plan with a uuid-shaped id, and anything else is an invalid plan.
     """
 
     if not isinstance(adapter_id, str) or adapter_id not in SUPPORTED_ADAPTERS:
@@ -2701,6 +2709,14 @@ def build_runtime_command(
             return _invalid_plan(adapter_id, "model must be a nonempty string when provided")
         if "\x00" in model:
             return _invalid_plan(adapter_id, "model contains a NUL character")
+
+    if resume_session_id is not None:
+        if adapter_id != _rework_session_resume.RESUME_ADAPTER_ID:
+            return _invalid_plan(adapter_id, "resume_session_id_unsupported_adapter")
+        if read_only or _manager_host:
+            return _invalid_plan(adapter_id, "resume_session_id_requires_write_worker")
+        if _rework_session_resume.valid_session_id(resume_session_id) is None:
+            return _invalid_plan(adapter_id, "resume_session_id_malformed")
 
     cwd, repo_error = _resolve_repo(repo)
     if repo_error:
@@ -2834,7 +2850,18 @@ def build_runtime_command(
                 if _manager_host
                 else worker_allowed_tools
             ),
-            "--no-session-persistence",
+            # NF-2026-02519: only a write-capable worker persists its session
+            # so a rework can ``--resume`` it; reviewers and the manager loop
+            # stay ephemeral.
+            *(
+                ("--no-session-persistence",)
+                if read_only or _manager_host
+                else (
+                    ("--resume", resume_session_id)
+                    if resume_session_id is not None
+                    else ()
+                )
+            ),
             "--disallowedTools",
             *(
                 CLAUDE_MANAGER_DISALLOWED_TOOLS
@@ -3117,6 +3144,7 @@ def build_adapter_command(
     reasoning_decision: reasoning_policy.ReasoningDecision | None = None,
     context_capacity: int | None = None,
     canonical_repo: PathValue | None = None,
+    resume_session_id: str | None = None,
 ) -> RuntimeAdapterPlan:
     """Compatibility name for callers that describe commands by adapter."""
 
@@ -3133,6 +3161,7 @@ def build_adapter_command(
         reasoning_decision=reasoning_decision,
         context_capacity=context_capacity,
         canonical_repo=canonical_repo,
+        resume_session_id=resume_session_id,
     )
 
 

@@ -13,6 +13,11 @@ import json
 from pathlib import Path
 from typing import Any
 
+try:
+    from .rework_session_resume import valid_session_id
+except ImportError:  # loaded as a sibling script module by worker_supervisor
+    from rework_session_resume import valid_session_id  # type: ignore[no-redef]
+
 
 DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 MAX_JSON_EVENTS = 8192
@@ -229,6 +234,11 @@ def _claude_init_summary(event: dict[str, Any]) -> dict[str, Any]:
             if len(names) == MAX_INIT_PLUGIN_NAMES:
                 break
         summary["plugins"] = names
+    # NF-2026-02519: keep the provider session id so a rework can resume it;
+    # only an exact uuid-shaped id is kept, anything else records nothing.
+    session_id = valid_session_id(event.get("session_id"))
+    if session_id is not None:
+        summary["session_id"] = session_id
     return summary
 
 
