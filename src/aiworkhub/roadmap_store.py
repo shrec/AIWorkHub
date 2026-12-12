@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from . import platform_io, sqlite_readonly
+from . import platform_io, private_names, sqlite_readonly
 
 SCHEMA_ID = "aiworkhub.roadmap_store.v1"
 ROADMAP_DB_REL = (".aiworkhub", "tasking", "roadmap.sqlite")
@@ -64,6 +64,15 @@ class RoadmapValidationError(RoadmapError):
 
 class RoadmapConflictError(RoadmapError):
     pass
+
+
+def _refuse_private_names(refusal: str | None) -> None:
+    """Refuse a write naming a hosted project in the tracked store (NF-2026-02512).
+
+    ``private_names`` owns the rule and its message, which names table and column only.
+    """
+    if refusal is not None:
+        raise RoadmapValidationError(refusal)
 
 
 def _utcnow() -> str:
@@ -330,6 +339,9 @@ def _event(
     event: str,
     detail: Mapping[str, Any] | None = None,
 ) -> None:
+    _refuse_private_names(
+        private_names.connection_refusal(conn, "roadmap_events", {"detail_json": detail})
+    )
     conn.execute(
         "INSERT INTO roadmap_events (roadmap_id,event,detail_json,created_at) "
         "VALUES (?,?,?,?)",
@@ -423,6 +435,15 @@ def add_item(
         "depends_on", depends_on, pattern=ROADMAP_ID_RE
     )
     normalized_refs = _bounded_strings("evidence_refs", evidence_refs, limit=200)
+    # Refused before the store is opened, so a refused add writes no row (NF-2026-02512).
+    _refuse_private_names(private_names.refusal(repo_root, "roadmap_items", {
+        "title": title,
+        "outcome": outcome,
+        "milestone": str(milestone or "")[:500],
+        "acceptance_json": normalized_acceptance,
+        "provenance_json": dict(provenance or {}),
+        "evidence_refs_json": normalized_refs,
+    }))
     conn = _connect(repo_root)
     try:
         conn.executescript(_SCHEMA_SQL)
@@ -564,6 +585,10 @@ def transition_item(
         raise RoadmapValidationError("bounded transition reason is required")
     if target_status not in STATUSES:
         raise RoadmapValidationError(f"invalid status: {target_status!r}")
+    # Refused before the store is opened: the reason and evidence land in an event row.
+    _refuse_private_names(private_names.refusal(
+        repo_root, "roadmap_events", {"detail_json": {"reason": reason, "evidence": evidence}}
+    ))
     conn = _connect(repo_root)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1528,6 +1553,15 @@ def open_wave(
             "wave_goals": wave_goals,
             "wave_open": {"digest": digest, "supersedes": supersedes or None},
         }
+        # Refused before the row is written; the enclosing handler rolls back (NF-2026-02512).
+        _refuse_private_names(private_names.refusal(repo_root, "roadmap_items", {
+            "title": title,
+            "outcome": outcome,
+            "milestone": milestone,
+            "acceptance_json": criteria,
+            "task_ids_json": history,
+            "provenance_json": provenance,
+        }))
         conn.execute(
             "INSERT INTO roadmap_items "
             "(id,title,outcome,status,priority,milestone,acceptance_json,"

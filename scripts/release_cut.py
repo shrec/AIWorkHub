@@ -37,6 +37,11 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
                   row counts to .aiworkhub/runtime/store_snapshots/; a store that
                   already lost rows since the last snapshot fails the step.
                   --dry-run copies nothing and only checks
+  private_names   aiworkhub.private_names scans every TEXT column of the git-tracked
+                  .aiworkhub/**/*.sqlite against the local deny list
+                  .aiworkhub/local/private_names.json; a hit fails the step naming
+                  store, table, column and row count, never the name; no list
+                  skips the step
 
 The cut:
 
@@ -457,6 +462,7 @@ PREFLIGHT_STEPS: tuple[str, ...] = (
     "tag_free",
     "wsl",
     "store_snapshot",
+    "private_names",
 )
 CUT_STEPS: tuple[str, ...] = (
     "bump",
@@ -1698,6 +1704,7 @@ class ReleaseCut:
             "tag_free": self._step_tag_free,
             "wsl": self._step_wsl,
             "store_snapshot": self._step_store_snapshot,
+            "private_names": self._step_private_names,
             "bump": self._step_bump,
             "metadata_check": self._step_metadata_check,
             "host_tests": self._step_host_tests,
@@ -2105,6 +2112,8 @@ class ReleaseCut:
             "store_snapshot": "aiworkhub.shared_store_guard.snapshot copies the four tracked "
             "stores (backup API) and their sentinel to .aiworkhub/runtime/store_snapshots/; "
             "--dry-run only checks them against the newest sentinel",
+            "private_names": "aiworkhub.private_names.scan of every TEXT column of the "
+            "git-tracked .aiworkhub/**/*.sqlite against the local deny list; skipped without one",
             "store_check": "aiworkhub.shared_store_guard.check against this cut's snapshot; a "
             "store that lost rows is restored from it (backup API, never git) and the cut "
             "fails naming the store and its counts",
@@ -3252,6 +3261,35 @@ class ReleaseCut:
             f"{copied} of {len(guard.SHARED_STORES)} shared stores copied to "
             f"{guard.SNAPSHOT_ROOT_PARTS[-1]}/{done['snapshot']} (floor {done['floor_source']})"
         )
+
+    def _step_private_names(self) -> str:
+        """No git-tracked .aiworkhub store may name a hosted project (NF-2026-02512).
+
+        aiworkhub.private_names owns the deny list, the scan and its failure text, which
+        names store, table, column and row count only, never a listed name. With no
+        list there is nothing to check against, so the step is skipped, not ok.
+        """
+
+        names = _src_module("aiworkhub.private_names")
+        try:
+            deny = names.load(self.root)
+        except names.PrivateNamesError as exc:
+            raise StepFailed(str(exc)) from None
+        if deny is None:
+            raise StepSkipped(f"no private-name list at {names.LIST_RELATIVE}")
+        listed = self._git("ls-files", "-z", "--", names.TRACKED_STORE_PATHSPEC)
+        if listed.returncode != 0:
+            raise StepFailed(
+                f"{names.TRACKED_UNAVAILABLE_PREFIX}:git_exit_{listed.returncode}"
+            )
+        stores = names.parse_tracked_stores(listed.stdout)
+        try:
+            hits = names.scan(self.root, stores, deny)
+        except names.PrivateNamesError as exc:
+            raise StepFailed(str(exc)) from None
+        if hits:
+            raise StepFailed(names.scan_failure(hits))
+        return f"{len(stores)} tracked stores name none of the {deny.count} listed names"
 
     def _step_store_check(self) -> str:
         """After the commit and the tag: no shared store may be behind this cut's snapshot.

@@ -61,7 +61,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from . import shared_store_guard, task_plan
+from . import private_names, shared_store_guard, task_plan
 
 SCHEMA_ID = "aiworkhub.needfix_store.v4"
 CAUSED_BY_SCHEMA_ID = "aiworkhub.accepted_outcome_identity.v1"
@@ -958,12 +958,24 @@ def validate_attribution_json(attribution: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _refuse_private_names(refusal: str | None) -> None:
+    """Refuse a write naming a hosted project in the tracked store (NF-2026-02512).
+
+    ``private_names`` owns the rule and its message, which names table and column only.
+    """
+    if refusal is not None:
+        raise NeedFixValidationError(refusal)
+
+
 def _record_event(
     conn: sqlite3.Connection,
     needfix_id: str,
     event: str,
     detail: Mapping[str, Any] | None = None,
 ) -> int:
+    _refuse_private_names(
+        private_names.connection_refusal(conn, "needfix_events", {"detail_json": detail})
+    )
     cursor = conn.execute(
         "INSERT INTO needfix_events (needfix_id, event, detail_json, created_at) VALUES (?, ?, ?, ?)",
         (needfix_id, event, json.dumps(detail or {}), _utcnow_iso()),
@@ -1627,6 +1639,18 @@ def _insert(
             repository_id=repository_id,
             verify_accepted_outcome=verify_accepted_outcome,
         )
+    # Refused before the store is opened: a refused capture writes no row and no event.
+    _refuse_private_names(private_names.refusal(repo_root, "needfix", {
+        "title": title,
+        "description": description,
+        "scope": scope,
+        "tags_json": list(tags or []),
+        "scope_files_json": list(scope_files or []),
+        "scope_symbols_json": list(scope_symbols or []),
+        "provenance_json": dict(provenance or {}),
+        "evidence_json": dict(evidence or {}),
+        "evidence_refs_json": list(evidence_refs or []),
+    }))
     dedupe_key = _dedupe_key(title, description, scope)
     conn = _connect(repo_root)
     try:
@@ -3457,13 +3481,29 @@ def update_needfix(
             if not column.endswith("_json"):
                 return value != row[column]
             empty = "{}" if column == "evidence_json" else "[]"
-            return json.loads(value) != json.loads(row[column] or empty)
+            new = json.loads(value) if isinstance(value, str) else value
+            return new != json.loads(row[column] or empty)
+
+        def _judged(value: Any) -> Any:
+            # A str is judged as written. Anything else (a list or dict a caller passed
+            # where text or a *_json column was expected) is judged on its own strings
+            # AND on its serialized JSON text, the form such a column would store.
+            if isinstance(value, str):
+                return value
+            return (value, json.dumps(value, default=str))
 
         fields_changed = [
             public_name.get(column, column)
             for column, value in new_values.items()
             if _stored_changed(column, value)
         ]
+        # Refused before the row is written (NF-2026-02512). Only the columns this call
+        # changes are judged, so an unrelated update of a not-yet-scrubbed row still lands.
+        _refuse_private_names(private_names.refusal(repo_root, "needfix", {
+            column: _judged(value)
+            for column, value in new_values.items()
+            if value is not None and _stored_changed(column, value)
+        }))
         if cause_changed:
             fields_changed.append("caused_by")
         if attribution_changed:

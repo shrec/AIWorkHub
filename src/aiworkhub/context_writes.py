@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from . import context_graph, feature_settings, storage_registry, transcript_store
+from . import context_graph, feature_settings, private_names, storage_registry, transcript_store
 from .repository_state import RepositoryStateError
 
 
@@ -35,6 +35,16 @@ _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,191}$")
 
 class ContextWriteError(RuntimeError):
     pass
+
+
+def _refuse_private_names(*refusals: str | None) -> None:
+    """Refuse a write that would name a hosted project in a tracked store (NF-2026-02512).
+
+    Each refusal comes from ``private_names``, which names the table and column only.
+    """
+    for refusal in refusals:
+        if refusal is not None:
+            raise ContextWriteError(refusal)
 
 
 def _bounded(value: Any, *, field: str, max_bytes: int, required: bool = True) -> str:
@@ -386,6 +396,22 @@ def _kb_fts_needs_rebuild(con: sqlite3.Connection) -> list[str] | None:
     return None if canonical and not triggers else triggers
 
 
+def _rebuild_kb_fts(con: sqlite3.Connection, triggers: list[str]) -> None:
+    """Drop ``triggers`` and recreate ``entries_fts`` canonically, backfilled rowid=id.
+
+    The one definition of the KB index rebuild, shared by ``_normalize_kb_schema`` and the
+    private-name scrub (``private_names``); the caller owns the transaction.
+    """
+    for name in triggers:
+        con.execute('DROP TRIGGER IF EXISTS "' + name.replace('"', '""') + '"')
+    con.execute("DROP TABLE IF EXISTS entries_fts")
+    con.execute("CREATE VIRTUAL TABLE entries_fts USING fts5(key,title,body,category,tags)")
+    con.execute(
+        "INSERT INTO entries_fts(rowid,key,title,body,category,tags) "
+        "SELECT id,key,title,body,category,tags FROM entries"
+    )
+
+
 def _normalize_kb_schema(con: sqlite3.Connection) -> None:
     """Rebuild a legacy AITools ``entries_fts`` into the canonical shape (NF-2026-01356).
 
@@ -412,17 +438,8 @@ def _normalize_kb_schema(con: sqlite3.Connection) -> None:
         if triggers is None:
             con.rollback()
             return
-        step = "drop_fts_triggers"
-        for name in triggers:
-            con.execute('DROP TRIGGER IF EXISTS "' + name.replace('"', '""') + '"')
-        step = "drop_entries_fts"
-        con.execute("DROP TABLE IF EXISTS entries_fts")
-        step = "create_entries_fts"
-        con.execute("CREATE VIRTUAL TABLE entries_fts USING fts5(key,title,body,category,tags)")
-        con.execute(
-            "INSERT INTO entries_fts(rowid,key,title,body,category,tags) "
-            "SELECT id,key,title,body,category,tags FROM entries"
-        )
+        step = "rebuild_entries_fts"
+        _rebuild_kb_fts(con, triggers)
         step = "commit"
         con.commit()
     except Exception as exc:
@@ -769,6 +786,9 @@ def _timestamp_update_extra(columns: frozenset[str], now: str) -> tuple[str, tup
 def _memory_insert_row(
     con: sqlite3.Connection, *, key: str, value: str, tags: str, scope: str, now: str,
 ) -> int:
+    _refuse_private_names(private_names.connection_refusal(
+        con, "memories", {"key": key, "value": value, "tags": tags, "scope": scope}
+    ))
     col_extra, ph_extra, val_extra = _timestamp_insert_extra(_legacy_timestamp_columns(con, "memories"), now)
     cur = con.execute(
         f"INSERT INTO memories(key,value,tags,scope{col_extra}) VALUES(?,?,?,?{ph_extra})",
@@ -782,6 +802,9 @@ def _memory_insert_row(
 def _memory_update_row(
     con: sqlite3.Connection, entity_id: int, *, key: str, value: str, tags: str, scope: str, now: str,
 ) -> None:
+    _refuse_private_names(private_names.connection_refusal(
+        con, "memories", {"value": value, "tags": tags, "scope": scope}
+    ))
     set_extra, val_extra = _timestamp_update_extra(_legacy_timestamp_columns(con, "memories"), now)
     con.execute(
         f"UPDATE memories SET value=?,tags=?,scope=?{set_extra} WHERE id=?",
@@ -795,6 +818,10 @@ def _kb_insert_row(
     con: sqlite3.Connection, *, key: str, title: str, body: str, category: str, tags: str,
     source_refs: str, now: str,
 ) -> int:
+    _refuse_private_names(private_names.connection_refusal(con, "entries", {
+        "key": key, "title": title, "body": body, "category": category, "tags": tags,
+        "source_refs": source_refs,
+    }))
     col_extra, ph_extra, val_extra = _timestamp_insert_extra(_legacy_timestamp_columns(con, "entries"), now)
     cur = con.execute(
         f"INSERT INTO entries(key,title,body,category,tags,source_refs{col_extra}) "
@@ -810,6 +837,10 @@ def _kb_update_row(
     con: sqlite3.Connection, entity_id: int, *, key: str, title: str, body: str, category: str,
     tags: str, source_refs: str, now: str,
 ) -> None:
+    _refuse_private_names(private_names.connection_refusal(con, "entries", {
+        "title": title, "body": body, "category": category, "tags": tags,
+        "source_refs": source_refs,
+    }))
     set_extra, val_extra = _timestamp_update_extra(_legacy_timestamp_columns(con, "entries"), now)
     con.execute(
         f"UPDATE entries SET title=?,body=?,category=?,tags=?,source_refs=?{set_extra} WHERE id=?",
@@ -867,6 +898,13 @@ def memory_write(
     tags = _bounded(tags, field="tags", max_bytes=MAX_TAGS_BYTES, required=False)
     scope = _bounded(scope, field="scope", max_bytes=64)
     provenance = _bounded(provenance, field="provenance", max_bytes=MAX_PROVENANCE_BYTES)
+    # Refused before the store is opened, so a refused write changes nothing (NF-2026-02512).
+    _refuse_private_names(
+        None if action == "archive" else private_names.refusal(
+            repo, "memories", {"key": key, "value": value, "tags": tags, "scope": scope}
+        ),
+        private_names.refusal(repo, "context_mutations", {"provenance": provenance}),
+    )
     sync_import = _import_before_write(repo, "memory")
     con = _open(repo, "memory")
     try:
@@ -935,6 +973,17 @@ def kb_write(
     tags = _bounded(tags, field="tags", max_bytes=MAX_TAGS_BYTES, required=False)
     source_refs = _bounded(source_refs, field="source_refs", max_bytes=MAX_PROVENANCE_BYTES, required=False)
     provenance = _bounded(provenance, field="provenance", max_bytes=MAX_PROVENANCE_BYTES)
+    # Refused before the store is opened, so a refused write changes nothing (NF-2026-02512).
+    _refuse_private_names(
+        None if action == "archive" else private_names.refusal(repo, "entries", {
+            "key": key, "title": title, "body": body, "category": category, "tags": tags,
+            "source_refs": source_refs,
+        }),
+        None if action != "supersede" else private_names.refusal(
+            repo, "entries", {"key": replacement_key}
+        ),
+        private_names.refusal(repo, "context_mutations", {"provenance": provenance}),
+    )
     sync_import = _import_before_write(repo, "kb")
     con = _open(repo, "kb")
     try:

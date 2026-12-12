@@ -86,6 +86,7 @@ STEP_ORDER = [
     "tag_free",
     "wsl",
     "store_snapshot",
+    "private_names",
     "bump",
     "metadata_check",
     "host_tests",
@@ -99,6 +100,19 @@ STEP_ORDER = [
 ]
 PREFLIGHT = STEP_ORDER[: STEP_ORDER.index("bump")]
 CUT = STEP_ORDER[len(PREFLIGHT) :]
+# The fixture repositories carry no private-name list (NF-2026-02512), so that preflight
+# step reports skipped, never ok, and is not among the completed steps.
+NO_LIST_STEP = "private_names"
+
+
+def _passed(steps: Sequence[str]) -> dict[str, str]:
+    """The status of each of ``steps`` in a cut that passed them all."""
+
+    return {name: "skipped" if name == NO_LIST_STEP else "ok" for name in steps}
+
+
+def _completed(steps: Sequence[str]) -> list[str]:
+    return [name for name in steps if name != NO_LIST_STEP]
 # Every command of a full cut, in order (see ``label``).
 FULL_CUT = [
     "git status",
@@ -374,10 +388,10 @@ def test_a_cut_runs_every_step_in_order_through_the_injected_runner(tmp_path: Pa
     assert code == 0, summary["reason"]
     assert runner.labels == FULL_CUT
     assert [step["name"] for step in summary["steps"]] == STEP_ORDER
-    assert set(_statuses(summary).values()) == {"ok"}
+    assert _statuses(summary) == _passed(STEP_ORDER)
     assert summary["ok"] is True and summary["failed_step"] is None
     assert summary["current_version"] == CURRENT and summary["tag"] == TAG
-    assert summary["completed_steps"] == STEP_ORDER and summary["recovery"] is None
+    assert summary["completed_steps"] == _completed(STEP_ORDER) and summary["recovery"] is None
     assert all(call.cwd == root for call in runner.calls)
     # The bump ran for real: the canonical version and every projection moved.
     assert release_metadata.canonical_version(root) == VERSION
@@ -426,7 +440,7 @@ def test_the_first_failing_step_stops_the_cut_and_the_summary_names_it(
     assert summary["ok"] is False and summary["failed_step"] == step
     statuses = _statuses(summary)
     index = STEP_ORDER.index(step)
-    assert [statuses[name] for name in STEP_ORDER[:index]] == ["ok"] * index
+    assert {name: statuses[name] for name in STEP_ORDER[:index]} == _passed(STEP_ORDER[:index])
     assert statuses[step] == "failed"
     assert {statuses[name] for name in STEP_ORDER[index + 1 :]} <= {"not_run"}
     # Nothing ran after the failing command but the WSL tree's own cleanup and the one
@@ -439,7 +453,7 @@ def test_the_first_failing_step_stops_the_cut_and_the_summary_names_it(
     assert runner.labels == expected
     reason = summary["reason"]
     assert reason and "\n" not in reason
-    assert summary["completed_steps"] == STEP_ORDER[:index]
+    assert summary["completed_steps"] == _completed(STEP_ORDER[:index])
     # A failure in the cut also names what it already changed; a preflight one has nothing.
     recovery = summary["recovery"]
     assert (recovery is None) == (step in PREFLIGHT)
@@ -467,7 +481,7 @@ def test_a_failure_after_the_bump_names_what_changed_in_one_recovery_line(
     code, summary, lines, _ = _cut(root, runner=FakeRunner(root, {"pytest": failing}))
 
     assert code == 1 and summary["failed_step"] == "host_tests"
-    assert summary["completed_steps"] == STEP_ORDER[: STEP_ORDER.index("host_tests")]
+    assert summary["completed_steps"] == _completed(STEP_ORDER[: STEP_ORDER.index("host_tests")])
     assert "bump" in summary["completed_steps"]
     recovery = summary["recovery"]
     assert lines[-2] == f"recovery: {recovery}"
@@ -1389,7 +1403,8 @@ def test_dry_run_prints_the_plan_and_runs_no_mutating_step(tmp_path: Path) -> No
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
     assert not (root / ".scratch").exists()
     statuses = _statuses(summary)
-    assert [statuses[name] for name in PREFLIGHT] == ["ok"] * len(PREFLIGHT)
+    assert {name: statuses[name] for name in PREFLIGHT} == _passed(PREFLIGHT)
+    assert statuses[NO_LIST_STEP] == "skipped"
     assert [statuses[name] for name in CUT] == ["planned"] * len(CUT)
     plan = [line for line in lines if line.startswith("plan ")]
     assert [line.split()[1].rstrip(":") for line in plan] == STEP_ORDER
@@ -1518,7 +1533,7 @@ def test_a_failing_prune_is_reported_and_never_changes_the_cuts_result(tmp_path:
 
     assert code == 0, summary["reason"]
     assert summary["ok"] is True and summary["failed_step"] is None
-    assert set(_statuses(summary).values()) == {"ok"} and runner.labels == FULL_CUT
+    assert _statuses(summary) == _passed(STEP_ORDER) and runner.labels == FULL_CUT
     assert summary["pruned_basetemps"] == {
         "state": "done",
         "removed": [],
