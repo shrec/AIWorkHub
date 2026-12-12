@@ -223,6 +223,91 @@ check are declared. The hint names only what is missing: when valid development
 rules exist but no quality checks do, it states the rule count and points at
 this page; when neither is declared it keeps the generic text.
 
+## Development rules manifest
+
+A repository declares the rules workers and reviewers receive in
+`.aiworkhub/config/development_rules.json`. Like `quality.json` it is
+non-executable data and fails closed: unknown keys, wrong types and malformed
+identifiers are refused with a typed reason rather than ignored. The manager
+reads it, and an absent-manifest example, through `aiworkhub_manager_development_rules`
+(`src/aiworkhub/development_rules.py` owns the parser).
+
+The root is a JSON object: `schema` (`aiworkhub.development_rules_manifest`),
+`schema_version` (`1.0.0`), `languages` (identifiers that `applicability.languages`
+may reference) and `rules` (array). Minimal valid example:
+
+```json
+{
+  "schema": "aiworkhub.development_rules_manifest",
+  "schema_version": "1.0.0",
+  "languages": ["python"],
+  "rules": [
+    {
+      "id": "example_rule",
+      "kind": "coding_convention",
+      "payload": {"guideline_ids": ["example_guideline"], "severity": "error"}
+    }
+  ]
+}
+```
+
+Each entry of `rules` is an object with these keys:
+
+| Key | Required | Meaning |
+| --- | --- | --- |
+| `id` | yes | Identifier of the rule, unique in the manifest. |
+| `topic` | no | Identifier grouping the rule; defaults to `id`. |
+| `kind` | yes | One of the rule kinds below; it selects the `payload` shape. |
+| `applicability` | no | Object with optional `languages` (declared language identifiers), `paths` (path selectors), `tasks` (identifiers) and `risk_levels` (`low`, `medium`, `high`, `critical`). |
+| `allow` | no | Array of identifiers the rule allows. |
+| `forbid` | no | Array of identifiers the rule forbids; an identifier may not be in both `allow` and `forbid`. |
+| `payload` | yes | Object with exactly the fields of the rule's kind; every field listed is required and no other key is accepted. |
+
+Identifiers (`id`, `topic`, every entry of `allow`, `forbid`, `tasks` and every
+`*_id`/`*_ids` payload field) match the pattern `^[a-z][a-z0-9]*(_[a-z0-9]+)*$`
+(lowercase words joined by single underscores, starting with a letter) and are
+at most 64 characters long. A refusal names the field path, the pattern and the
+limit, for example `rules[0].id: malformed identifier ... (pattern ..., max 64 chars)`,
+with reason code `malformed_identifier`. Identifier arrays hold no duplicates.
+
+### Rule kinds
+
+#### `coding_convention`
+
+- `guideline_ids`: non-empty array of identifiers.
+- `severity`: `warning` or `error`.
+
+#### `forbidden_pattern`
+
+- `severity`: `warning` or `error`.
+- `rationale_id`: identifier.
+
+#### `performance`
+
+- `max_allocations_per_iteration`: integer from 0 to 1000000.
+- `max_time_complexity`: one of `o_1`, `o_log_n`, `o_n`, `o_n_log_n`, `o_n2`, `o_n3`.
+- `max_space_complexity`: one of the same complexity values.
+- `min_concurrency_headroom_fraction`: number greater than 0 and at most 1.
+- `measurement_required`: boolean.
+- `measurement_evidence_id`: identifier.
+
+#### `ownership_lifetime`
+
+- `requires_raii`: boolean.
+- `requires_context_manager`: boolean.
+- `requires_explicit_cleanup`: boolean.
+- `forbidden_raw_ownership_patterns`: array of identifiers, which may be empty.
+
+#### `concurrency`
+
+- `model`: `threads_io_bound`, `processes_cpu_bound` or `sequential`.
+- `min_headroom_fraction`: number greater than 0 and at most 1.
+
+#### `evidence`
+
+- `required_evidence_types`: non-empty array of identifiers.
+- `min_count`: integer from 1 to 1000.
+
 ## What we adopt from kimi-atlas
 
 The useful transferable mechanisms are its falsifiable named lenses, pure

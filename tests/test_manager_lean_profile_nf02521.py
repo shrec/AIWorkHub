@@ -252,8 +252,9 @@ def test_router_row_is_manager_callable_only_and_the_manager_ceiling_is_unchange
     for surface in ("worker", "dashboard"):
         assert not server.mcp_tool_callable(_ROUTER, surface), surface
     # The router adds no manager-listed row: the ceiling stays the measured manager count
-    # (NF-2026-02518 lists aiworkhub_manager_close_card: 119 -> 120).
-    assert len(_manager_listed_rows()) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 120
+    # (NF-2026-02518 lists aiworkhub_manager_close_card: 119 -> 120; NF-2026-02533 lists
+    # aiworkhub_manager_development_rules as the 121st listed row).
+    assert len(_manager_listed_rows()) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 121
 
 
 # --- live stdio surfaces ----------------------------------------------------------

@@ -341,7 +341,11 @@ def _validate_identifier(value: object, *, path: str) -> str:
     if not isinstance(value, str):
         raise ManifestValidationError(ReasonCode.WRONG_TYPE, f"{path}: expected str identifier, got {type(value).__name__}")
     if len(value) > _MAX_IDENTIFIER_LENGTH or not _IDENTIFIER_RE.match(value):
-        raise ManifestValidationError(ReasonCode.MALFORMED_IDENTIFIER, f"{path}: malformed identifier {value!r}")
+        raise ManifestValidationError(
+            ReasonCode.MALFORMED_IDENTIFIER,
+            f"{path}: malformed identifier {value!r} "
+            f"(pattern {_IDENTIFIER_RE.pattern}, max {_MAX_IDENTIFIER_LENGTH} chars)",
+        )
     return value
 
 

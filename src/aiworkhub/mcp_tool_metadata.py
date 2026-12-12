@@ -477,7 +477,9 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_host_job_status": _MANAGER,
     "aiworkhub_manager_host_job_cancel": _MANAGER,
     "aiworkhub_manager_candidate_tree": _MANAGER,
-    "aiworkhub_manager_development_rules": _MANAGER_CALLABLE,
+    # NF-2026-02533: listed; the bootstrap hint tells the manager to call it, and clients that
+    # expose only tools/list could not reach a callable-only row.
+    "aiworkhub_manager_development_rules": _MANAGER,
     "aiworkhub_manager_worker_steer": _MANAGER_CALLABLE,
     "aiworkhub_task_amend_pending": _MANAGER,
     "aiworkhub_manager_hub_mail_send": _MANAGER_CALLABLE,
@@ -735,7 +737,9 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # NF-2026-02518: 119 -> 120, aiworkhub_manager_close_card is listed: it replaces the
 # aiworkhub_review_packet + aiworkhub_agent_accept_preview + aiworkhub_agent_accept_review
 # call chain (measured ~12.8 hub calls per accepted card) with one call per green card.
-MANAGER_LISTED_CEILING = 120
+# NF-2026-02533: 120 -> 121, aiworkhub_manager_development_rules is listed: the bootstrap
+# hint names it, and a client that exposes only tools/list cannot reach a callable-only tool.
+MANAGER_LISTED_CEILING = 121
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.

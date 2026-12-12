@@ -181,7 +181,8 @@ def test_manager_ceiling_is_the_measured_listed_count() -> None:
         if entry.get("manager") == mcp_tool_metadata.MCP_VISIBILITY_LISTED
     ]
     # NF-2026-02518: 119 -> 120, aiworkhub_manager_close_card is listed.
-    assert len(listed) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 120
+    # NF-2026-02533: 120 -> 121, aiworkhub_manager_development_rules is listed.
+    assert len(listed) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 121
 
 
 def test_no_listed_manager_docstring_names_a_folded_alias() -> None:

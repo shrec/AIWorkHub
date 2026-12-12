@@ -540,7 +540,7 @@ def test_close_card_is_listed_on_manager_and_manager_lean() -> None:
     assert _TOOL in mcp_tool_metadata.MANAGER_LEAN_LISTED
     assert server.mcp_tool_listed(_TOOL, "manager") is True
     assert server.mcp_tool_listed(_TOOL, "manager_lean") is True
-    assert mcp_tool_metadata.MANAGER_LISTED_CEILING == 120
+    assert mcp_tool_metadata.MANAGER_LISTED_CEILING == 121
 
 
 def test_docstring_names_only_manager_listed_tools() -> None:

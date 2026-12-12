@@ -60,9 +60,9 @@ def repo(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_tool_is_registered_callable_on_the_manager_profile():
+def test_tool_is_registered_listed_on_the_manager_profile():
     entry = mcp_tool_metadata.MCP_TOOL_PROFILES[_TOOL]
-    assert entry == {mcp_tool_metadata.MCP_PROFILE_MANAGER: mcp_tool_metadata.MCP_VISIBILITY_CALLABLE}
+    assert entry == {mcp_tool_metadata.MCP_PROFILE_MANAGER: mcp_tool_metadata.MCP_VISIBILITY_LISTED}
     assert server.aiworkhub_manager_development_rules.__name__ == _TOOL
     assert server.aiworkhub_manager_development_rules.__doc__.startswith("MANAGER READ:")
 
