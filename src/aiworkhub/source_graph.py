@@ -7848,7 +7848,9 @@ def file_query(
     }, payload_cap)
 
 
-def function_query(repo_root: Path, name: str, budget: int = 64) -> dict[str, Any]:
+def function_query(
+    repo_root: Path, name: str, budget: int = 64, path_prefix: str | None = None,
+) -> dict[str, Any]:
     """Return exact function/method authorities, including bounded bodies."""
 
     budget = max(1, min(int(budget), MAX_BUDGET_ROWS))
@@ -7856,7 +7858,7 @@ def function_query(repo_root: Path, name: str, budget: int = 64) -> dict[str, An
     file_freshness: dict[str, dict[str, Any]] = {}
     disk_cache: dict[str, Any] = {}
     try:
-        matches = func(conn, name, limit=budget)
+        matches = func(conn, name, limit=budget, path_prefix=path_prefix)
         for match in matches:
             file_path = str(match.get("file_path") or "")
             fresh = file_freshness.get(file_path)
@@ -7971,14 +7973,28 @@ def deps_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, Any]:
         conn.close()
 
 
-def func(conn: sqlite3.Connection, name: str, *, limit: int = 24) -> list[dict[str, Any]]:
+def func(
+    conn: sqlite3.Connection,
+    name: str,
+    *,
+    limit: int = 24,
+    path_prefix: str | None = None,
+) -> list[dict[str, Any]]:
     limit = max(1, min(int(limit), MAX_BUDGET_ROWS))
-    rows = conn.execute(
+    sql = (
         "SELECT file_path, kind, name, qualname, line_start, line_end, signature, "
         "evidence_label, confidence FROM entities WHERE kind IN ('function','method') "
-        "AND name = ? LIMIT ?",
-        (name, limit),
-    ).fetchall()
+        "AND name = ? "
+    )
+    params: tuple[Any, ...] = (name,)
+    # The path scope filters BEFORE the limit (same exact-file-or-directory
+    # rule as ``body_query``), so a name defined in many files still reaches
+    # the scoped file's definition.
+    scope = (path_prefix or "").replace("\\", "/").strip("/")
+    if scope:
+        sql += "AND (file_path = ? OR substr(file_path, 1, ?) = ?) "
+        params += (scope, len(scope) + 1, scope + "/")
+    rows = conn.execute(sql + "LIMIT ?", params + (limit,)).fetchall()
     return [dict(row) for row in rows]
 
 

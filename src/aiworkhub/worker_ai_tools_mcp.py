@@ -3354,36 +3354,137 @@ def _filter_by_scopes(value: Any, scopes: Sequence[str]) -> Any:
     return value
 
 
-def _selector_forms(selector: str) -> list[str]:
+_RESOLUTION_NOTE_MODES = frozenset({"body", "function", "slice"})
+
+
+def _normalized_scope_path(scope: str) -> str:
+    return scope.replace("\\", "/").strip().strip("/")
+
+
+def _scope_is_existing_file(repo, scope: str) -> bool:
+    """True when ``scope`` is an on-disk file inside ``repo`` or an indexed file.
+
+    Reuses Source Graph's own exact file lookup (``file_query``); no new index.
+    """
+
+    from . import source_graph as _sg
+
+    relative = _normalized_scope_path(scope)
+    if not relative:
+        return False
+    try:
+        root = Path(repo).resolve()
+        candidate = (root / relative).resolve()
+        candidate.relative_to(root)
+        if candidate.is_file():
+            return True
+    except (OSError, ValueError):
+        pass
+    try:
+        return _json_hit_count(_sg.file_query(repo, relative, 1)) > 0
+    except (_sg.SourceGraphError, OSError, ValueError):
+        return False
+
+
+def _scope_has_indexed_extension(scope: str) -> bool:
+    from pathlib import PurePosixPath
+
+    from .source_graph_languages import LANGUAGE_BY_EXTENSION
+
+    return PurePosixPath(_normalized_scope_path(scope)).suffix.lower() in LANGUAGE_BY_EXTENSION
+
+
+def _selector_prefix_is_symbolic(prefix: str) -> bool:
+    return bool(prefix) and all(part.isidentifier() for part in prefix.split("."))
+
+
+def _selector_forms(selector: str, repo=None) -> list[str]:
     """Exact engine-resolvable forms of a symbol selector.
 
     ``source_graph.body`` resolves a bare name OR a qualname; ``source_graph.func``
-    resolves the bare name only.  Offering the ``<file>.<symbol>`` qualname and
-    its bare tail lets one selector resolve through either resolver without the
-    wrapper hard-coding which resolver matches which form.  A file-path target
-    (whose tail is a bare extension like ``py``) names no symbol under either
-    form, so it falls through to the path-scope branch untouched.
+    resolves the bare name only.  The bare tail is offered ONLY when the part
+    before the last dot is itself an existing file (``<file>.<symbol>``) or a
+    dotted symbol/module prefix; a file-path target (``scripts/x.py``, tail
+    ``py``) is never tail-split into a bogus symbol.
     """
 
     forms = [selector]
-    tail = selector.rsplit(".", 1)[-1]
-    if tail and tail != selector:
+    prefix, dot, tail = selector.rpartition(".")
+    if not (dot and prefix and tail):
+        return forms
+    if _selector_prefix_is_symbolic(prefix) or (
+        repo is not None and _scope_is_existing_file(repo, prefix)
+    ):
         forms.append(tail)
     return forms
+
+
+def _selector_names_match(selector: str, match: dict[str, Any]) -> bool:
+    """True when ``match`` is the symbol the dotted ``selector`` spells."""
+
+    from pathlib import PurePosixPath
+
+    file_path = str(match.get("file_path") or "")
+    qualname = str(match.get("qualname") or match.get("name") or "")
+    symbol = (
+        qualname[len(file_path) + 1:]
+        if file_path and qualname.startswith(file_path + ".")
+        else qualname
+    )
+    if symbol == selector or symbol.endswith("." + selector):
+        return True
+    path = PurePosixPath(file_path)
+    for lead in (path.with_suffix("").as_posix().replace("/", "."), path.stem):
+        if lead and selector.startswith(lead + ".") and symbol == selector[len(lead) + 1:]:
+            return True
+    return False
+
+
+def _keep_tail_matches(payload: dict[str, Any], repo, selector: str) -> dict[str, Any]:
+    """Restrict a bare-tail result to the symbol the full selector names."""
+
+    matches = payload.get("matches") if isinstance(payload, dict) else None
+    if not isinstance(matches, list) or not matches:
+        return payload
+    prefix = selector.rpartition(".")[0]
+    prefix_file = (
+        _normalized_scope_path(prefix) if _scope_is_existing_file(repo, prefix) else None
+    )
+    kept = [
+        match for match in matches
+        if isinstance(match, dict) and (
+            str(match.get("file_path") or "") == prefix_file
+            if prefix_file is not None
+            else _selector_names_match(selector, match)
+        )
+    ]
+    if len(kept) == len(matches):
+        return payload
+    narrowed = {**payload, "matches": kept}
+    narrowed.pop("ambiguous_count", None)
+    narrowed.pop("ambiguous_truncated", None)
+    narrowed["candidate_files"] = sorted({
+        str(match.get("file_path") or "") for match in kept if match.get("file_path")
+    })
+    return narrowed
 
 
 def _resolve_symbol_selector(engine_fn, repo, selector: str, budget: int) -> dict[str, Any]:
     """Resolve an exact symbol selector, returning the first non-empty payload.
 
-    Returns the last (honestly empty) payload when the selector names no indexed
-    symbol; the caller then treats ``target`` as a path scope instead.
+    Returns the honestly empty full-selector payload when the selector names no
+    indexed symbol; the caller then treats ``target`` as a path scope instead.
     """
 
     payload: dict[str, Any] = {}
-    for candidate in _selector_forms(selector):
-        payload = engine_fn(repo, candidate, budget)
-        if _json_hit_count(payload) > 0:
-            return payload
+    for index, candidate in enumerate(_selector_forms(selector, repo)):
+        found = engine_fn(repo, candidate, budget)
+        if index > 0:
+            found = _keep_tail_matches(found, repo, selector)
+        if _json_hit_count(found) > 0:
+            return found
+        if index == 0:
+            payload = found
     return payload
 
 
@@ -3393,16 +3494,33 @@ def _selector_scoped_payload(
 ) -> tuple[dict[str, Any], bool]:
     """Selector-first resolution for a symbol-selector mode.
 
-    Returns ``(payload, selector_resolved)``.  When ``scope`` names an indexed
-    symbol the resolved payload is returned and the path-prefix filter is
-    skipped downstream; otherwise ``scope`` is a path scope, the free-text query
-    is searched, and the existing prefix filter/rescue applies to the result.
+    Returns ``(payload, selector_resolved)``.  A ``scope`` that is a file path
+    (an existing file, or one ending in an indexed source extension) is a FILE
+    SCOPE: ``bounded_query`` is looked up inside that file and no selector
+    resolution runs, so the path's tail (``py`` of ``x.py``) can never resolve
+    to an unrelated symbol (NF-2026-02456).  Otherwise, when ``scope`` names an
+    indexed symbol the resolved payload is returned and the path-prefix filter
+    is skipped downstream; else ``scope`` is a path scope, the free-text query is
+    searched, and the existing prefix filter/rescue applies to the result.
     ``path_scoped_fn(repo, query, budget, scope)`` lets an engine filter its
     candidates by path prefix before limiting, so a path ``target`` still
     reaches that file's definition when the name is defined in several files.
     """
 
     if scope is None:
+        return engine_fn(repo, bounded_query, budget), False
+    existing_file = _scope_is_existing_file(repo, scope)
+    if existing_file or _scope_has_indexed_extension(scope):
+        if path_scoped_fn is not None:
+            path_scoped = path_scoped_fn(repo, bounded_query, budget, scope)
+            if _json_hit_count(path_scoped) > 0:
+                return path_scoped, False
+        if not existing_file:
+            # An extension-shaped target that is no file may still be an exact
+            # qualname; only the full selector is tried, never its tail.
+            exact = engine_fn(repo, scope, budget)
+            if _json_hit_count(exact) > 0:
+                return exact, True
         return engine_fn(repo, bounded_query, budget), False
     resolved = _resolve_symbol_selector(engine_fn, repo, scope, budget)
     if _json_hit_count(resolved) > 0:
@@ -3412,6 +3530,78 @@ def _selector_scoped_payload(
         if _json_hit_count(path_scoped) > 0:
             return path_scoped, False
     return engine_fn(repo, bounded_query, budget), False
+
+
+def _slice_scoped_payload(
+    sg_mod, repo, scope: str | None, bounded_query: str, budget: int,
+) -> dict[str, Any]:
+    """``slice`` honouring a file-path target as a file scope for ``query``.
+
+    ``slice_`` ranks its ``target`` as the lookup text and ignores ``query``,
+    so a file path ranked arbitrary symbols.  For a file scope the symbol named
+    by ``query`` is resolved inside that file, then sliced by its exact
+    qualname; a result that is not that file's symbol is zero hits.
+    """
+
+    if scope is None or not (
+        _scope_is_existing_file(repo, scope) or _scope_has_indexed_extension(scope)
+    ):
+        return sg_mod.slice_(repo, bounded_query, budget, target=scope)
+    prefix = _normalized_scope_path(scope)
+
+    def _in_scope(match: Any) -> bool:
+        file_path = str(match.get("file_path") or "") if isinstance(match, dict) else ""
+        return file_path == prefix or file_path.startswith(prefix + "/")
+
+    located = sg_mod.body_query(repo, bounded_query, 1, path_prefix=scope).get("matches")
+    first = located[0] if isinstance(located, list) and located else None
+    if isinstance(first, dict) and first.get("qualname"):
+        payload = sg_mod.slice_(repo, bounded_query, budget, target=str(first["qualname"]))
+        matches = payload.get("matches")
+        if isinstance(matches, list) and matches and _in_scope(matches[0]):
+            return payload
+    else:
+        payload = sg_mod.slice_(repo, bounded_query, budget, target=scope)
+        matches = payload.get("matches")
+        if isinstance(matches, list) and matches and all(_in_scope(m) for m in matches):
+            return payload
+    return {
+        "mode": "slice", "query": bounded_query, "budget": budget,
+        "matches": [], "candidate_files": [], "truncated": False,
+        "target": scope, "query_tokens": sg_mod._query_tokens(bounded_query),
+        "query_tokens_source": "query",
+    }
+
+
+def _symbol_resolution_note(
+    query: str, payload: Any, *, via: str,
+) -> dict[str, str] | None:
+    """Name both the caller's ``query`` and the symbol served when they differ."""
+
+    matches = payload.get("matches") if isinstance(payload, dict) else None
+    first = matches[0] if isinstance(matches, list) and matches else None
+    if not isinstance(first, dict):
+        return None
+    resolved = str(first.get("name") or "")
+    if not resolved or resolved in {query, query.rsplit(".", 1)[-1]}:
+        return None
+    return {"requested": query, "resolved": resolved, "via": via}
+
+
+def _split_file_query_range(query: str) -> tuple[str, str] | None:
+    """Split ``"<path> START-END"`` into ``(path, "START-END")``, else ``None``."""
+
+    from . import source_graph as _sg
+
+    parts = query.rsplit(None, 1)
+    if len(parts) != 2:
+        return None
+    head, tail = parts[0].strip(), parts[1]
+    if not head or any(ch.isspace() for ch in head) or _sg.parse_file_line_range(tail) is None:
+        return None
+    if not any(sep in head for sep in ("/", "\\", ".")):
+        return None
+    return head, tail
 
 
 def _selector_match_in_scope(file_path: str, targets: Any) -> bool:
@@ -6714,6 +6904,23 @@ def source_graph_query(
     bounded_query = _bounded_query(query)
     if bounded_query is None:
         return _violation(ctx, tool, "invalid_query")
+    # NF-2026-02456: ``query="<path> START-END"`` without a target is the same
+    # request as ``query="START-END", target="<path>"``; split it once here so
+    # both spellings take the identical exact-path + line_range read.  The
+    # caller's own query stays in ``requested_query`` and a resolution_note
+    # names the split, so the rewrite is never silent.
+    requested_query = bounded_query
+    resolution_note: dict[str, Any] | None = None
+    if mode == "file" and target is None:
+        split = _split_file_query_range(bounded_query)
+        if split is not None:
+            target, bounded_query = split
+            resolution_note = {
+                "requested": requested_query,
+                "resolved": bounded_query,
+                "target": target,
+                "via": "query_path_range_split",
+            }
     query_sha256 = hashlib.sha256(bounded_query.encode("utf-8")).hexdigest()
     target_sha256 = audit_target_sha256(target)
     try:
@@ -6860,7 +7067,7 @@ def source_graph_query(
         request_id=ctx.request_id,
         repo=query_repo,
         mode=mode,
-        query=bounded_query,
+        query=requested_query,
         target=scope,
         cursor=cursor,
         budget=budget,
@@ -6968,8 +7175,8 @@ def source_graph_query(
             if mode == "bundle":
                 payload = _source_graph_mod.bundle(query_repo, bundle_type, bounded_query, budget)
             elif mode == "slice":
-                payload = _source_graph_mod.slice_(
-                    query_repo, bounded_query, budget, target=scope,
+                payload = _slice_scoped_payload(
+                    _source_graph_mod, query_repo, scope, bounded_query, budget,
                 )
             elif mode == "context":
                 payload = _source_graph_mod.context_query(query_repo, bounded_query, budget)
@@ -7042,6 +7249,9 @@ def source_graph_query(
             elif mode == "function":
                 payload, selector_resolved = _selector_scoped_payload(
                     _source_graph_mod.function_query, query_repo, scope, bounded_query, budget,
+                    path_scoped_fn=lambda repo, query, limit, prefix: (
+                        _source_graph_mod.function_query(repo, query, limit, path_prefix=prefix)
+                    ),
                 )
             elif mode == "class":
                 payload = _source_graph_mod.class_query(query_repo, bounded_query, budget)
@@ -7284,6 +7494,11 @@ def source_graph_query(
         payload, read_gate_filtered = _apply_source_graph_read_gate(ctx, payload)
         if read_gate_filtered:
             payload["read_gate_filtered"] = read_gate_filtered
+    if resolution_note is None and not fallback_step and mode in _RESOLUTION_NOTE_MODES:
+        resolution_note = _symbol_resolution_note(
+            bounded_query, payload,
+            via="target_selector" if selector_resolved else "path_scope",
+        )
 
     hit_payload = (
         {key: value for key, value in payload.items() if key != "overlay"}
@@ -7382,7 +7597,7 @@ def source_graph_query(
         "mode": mode,
         "workflow_stage": effective_stage,
         "workflow_stage_source": stage_source,
-        "query": bounded_query,
+        "query": requested_query,
         "target": scope,
         "hit_count": hit_count,
         "cache_hit": False,
@@ -7391,6 +7606,11 @@ def source_graph_query(
         "index_revision": index_identity["build_revision"],
         "receipt_id": receipt_id,
     }
+    if resolution_note is not None:
+        # NF-2026-02456: the envelope (not only ``content``) names both the
+        # caller's request and what was served, so a rewrite is never silent
+        # and survives the cache replay and continuation pages.
+        meta["resolution_note"] = resolution_note
     if fallback_step:
         meta["retrieval_reason"] = f"{SOURCE_GRAPH_FALLBACK_REASON_PREFIX}{fallback_step}"
         meta["fallback_hit_count"] = fallback_hit_count
