@@ -1079,6 +1079,8 @@ function loadWebviewSlice() {
     elements,
     persistState,
     MANAGER_CHAT_POLL_MS: 1500,
+    // A webview global: the transcript checkpoint (NF-2026-02522) sizes events with liveOutputUtf8.
+    TextEncoder,
     // Reads at once, so a test sees the attached image right after the event.
     FileReader: class {
       readAsDataURL(file) {
@@ -2255,10 +2257,19 @@ test("partial-only provider responses render without persisting or announcing de
   assert.equal(harness.state.managerChatPartial, null);
 });
 
+// Transcript nodes outside the kept checkpoint blocks (NF-2026-02522): the live session's rows.
+function liveTranscriptNodes(node, out = []) {
+  if (node.className === "mc-checkpoint") return out;
+  out.push(node);
+  for (const child of node.children || []) liveTranscriptNodes(child, out);
+  return out;
+}
+
 test("session resets clear partial, render limit and announcements through actual call sites", () => {
+  const oldSession = "mls-" + "a".repeat(32);
   for (const reset of ["status-switch", "status-close", "action-switch", "sidebar"]) {
     const harness = loadWebviewSlice();
-    harness.state.managerChatSession = "mls-" + "a".repeat(32);
+    harness.state.managerChatSession = oldSession;
     harness.state.managerChatPartial = { session_id: harness.state.managerChatSession, turn: 9, text: "old" };
     harness.state.managerChatEvents = [{ seq: 999, turn: 9, type: "assistant_text", payload: { text: "old" } }];
     harness.state.managerChatRenderLimit = 800;
@@ -2268,13 +2279,29 @@ test("session resets clear partial, render limit and announcements through actua
     if (reset === "sidebar") harness.api.startManagerChatSidebar();
     else if (reset === "action-switch") harness.api.renderManagerChatAction("new", { ok: true, session_id: "mls-" + "b".repeat(32) });
     else harness.api.renderManagerChatStatus({ ok: true, running: false, session: reset === "status-close" ? null : { session_id: "mls-" + "b".repeat(32) } });
+    const box = harness.elements.managerChatTranscript;
+    const blocks = flattenNodes(box, []).filter((node) => node.className === "mc-checkpoint");
+    assert.ok(String(harness.elements.managerChatNotice.textContent || "").length > 0, reset + " shows a notice");
+    if (reset === "status-close") {
+      // NF-2026-02522: a status naming no session is not a reset; the binding and transcript stay.
+      assert.equal(harness.state.managerChatSession, oldSession, reset);
+      assert.equal(harness.state.managerChatEvents.length, 1, reset);
+      assert.equal(blocks.length, 0, reset);
+      assert.ok(liveTranscriptNodes(box).some((node) => node.textContent === "old"), reset + " keeps the transcript visible");
+      assert.notEqual(harness.state.managerChatPollTimer, null, reset + " keeps polling");
+      continue;
+    }
     assert.equal(harness.state.managerChatPartial, null, reset);
     assert.equal(harness.state.managerChatEvents.length, 0, reset);
     assert.equal(harness.state.managerChatRenderLimit, 400, reset);
     assert.equal(harness.state.managerChatAnnouncedSeq, 0, reset);
     assert.equal(harness.elements.managerChatAnnouncer.textContent, "", reset);
     assert.equal(harness.elements.managerChatLatest.hidden, true, reset);
-    assert.ok(!flattenNodes(harness.elements.managerChatTranscript, []).some((node) => node.textContent === "old"), reset + " clears the old transcript immediately");
+    assert.ok(!liveTranscriptNodes(box).some((node) => node.textContent === "old"), reset + " clears the old transcript from the live rows immediately");
+    // NF-2026-02522: the old transcript is kept as one block labelled with the session it came from.
+    assert.equal(blocks.length, 1, reset + " keeps the old transcript as a checkpoint block");
+    assert.ok(flattenNodes(blocks[0], []).some((node) => node.textContent === "old"), reset + " block holds the old transcript");
+    assert.ok(flattenNodes(blocks[0], []).some((node) => String(node.textContent || "").includes(oldSession)), reset + " block names the old session");
   }
 });
 

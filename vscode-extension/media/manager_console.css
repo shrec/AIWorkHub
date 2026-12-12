@@ -228,6 +228,10 @@ ol.mc-list { padding-left: 4ch; }
 .mc-activity-group.has-failed { border-color: var(--blocked); }
 .mc-activity-group > summary { padding: 6px 9px; color: var(--ink-soft); font-size: var(--fs-2xs); cursor: pointer; overflow-wrap: anywhere; }
 .mc-activity-group.has-failed > summary { color: var(--blocked-ink); }
+/* NF-2026-02522: a transcript kept across a session switch, log restart or New session. */
+.mc-checkpoint { margin: 0 0 8px; border: 1px dashed var(--line); border-radius: 4px; background: var(--surface-subtle); }
+.mc-checkpoint > summary { padding: 6px 9px; color: var(--ink-soft); font-size: var(--fs-2xs); cursor: pointer; overflow-wrap: anywhere; }
+.mc-checkpoint-body { padding: 0 9px 6px; opacity: 0.85; }
 .mc-activity-body { padding: 0 9px 8px; }
 .mc-thinking { color: var(--ink-soft); }
 .mc-thinking-text { padding: 0 9px 8px; color: var(--muted); font-size: var(--fs-2xs); white-space: pre-wrap; overflow-wrap: anywhere; }

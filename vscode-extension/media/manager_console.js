@@ -738,6 +738,7 @@ function managerConsoleRenderSignature(events, limit) {
   return [
     state.managerChatSession || "", events.length, first ? first.seq : "", last ? last.seq : "", last ? last.type : "", lastText,
     partialKey, state.managerChatRunning ? 1 : 0, state.managerChatThinkingSince ? 1 : 0, state.managerChatLastThoughtMs || 0, limit,
+    managerConsoleCheckpointSignature(),
   ].join("|");
 }
 
@@ -815,6 +816,41 @@ function managerConsoleLoadEarlierRow() {
       return earlier;
     },
   };
+}
+
+// NF-2026-02522: transcripts a session switch, a log restart or a New session moved out of the live
+// log (state.managerChatArchive, oldest first, bounded by app.js). Each renders as one collapsible
+// block above the live rows, labelled with the session it came from, its rows built like a finished
+// worker chat (renderWorkerChatEvents) so nothing in them reads the live session's index or seq.
+function managerConsoleCheckpointBlocks() {
+  const blocks = Array.isArray(state.managerChatArchive) ? state.managerChatArchive : [];
+  return blocks.filter((block) => block && typeof block === "object" && Array.isArray(block.events) && block.events.length > 0);
+}
+
+function managerConsoleCheckpointSignature() {
+  return managerConsoleCheckpointBlocks().map((block) => `${String(block.session_id || "")}:${block.events.length}`).join(",");
+}
+
+function managerConsoleCheckpointRows() {
+  return managerConsoleCheckpointBlocks().map((block, index) => {
+    const sessionId = String(block.session_id || "") || "unknown session";
+    const events = block.events.filter((event) => event && typeof event === "object");
+    const label = `Earlier transcript · ${sessionId} · ${managerConsoleCountLabel(events.length, "event")}`;
+    const lastSeq = events.length ? numberValue(events[events.length - 1].seq) : 0;
+    return {
+      key: `checkpoint:${index}:${sessionId}`,
+      signature: JSON.stringify([label, lastSeq, Boolean(block.collapsed)]),
+      build: () => {
+        const details = createElement("details", "mc-checkpoint");
+        details.open = !block.collapsed;
+        details.appendChild(createElement("summary", "mc-checkpoint-summary", label));
+        const body = createElement("div", "mc-checkpoint-body");
+        renderWorkerChatEvents(body, events, { finished: true, label: "Manager", limit: MANAGER_CONSOLE_BLOCK_LIMIT });
+        details.appendChild(body);
+        return details;
+      },
+    };
+  });
 }
 
 function managerConsoleRowKey(event) {
@@ -1169,6 +1205,8 @@ function renderManagerChatEvents() {
     const descriptors = managerConsoleGroupRuns(managerConsoleEventRows(merged, visible));
     descriptors.push(...extras);
     if (hasEarlier) descriptors.unshift(managerConsoleLoadEarlierRow());
+    // Kept transcripts sit above everything the live session renders (NF-2026-02522).
+    descriptors.unshift(...managerConsoleCheckpointRows());
     if (descriptors.length === 0) {
       managerConsoleForgetRows();
       managerConsoleStaleChildren = true;

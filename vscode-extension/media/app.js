@@ -127,6 +127,10 @@ const state = {
   managerChatTrimmedTurn: 0,
   managerChatQueuePayload: null,
   managerChatDraft: String(persisted.managerChatDraft || ""),
+  // NF-2026-02522: the bound session's checkpoint and the kept transcripts, from webview state only.
+  // Read as saved; managerChatCheckpointFor and the kept-block renderer validate them where used.
+  managerChatCheckpoint: persisted.managerChatCheckpoint || null,
+  managerChatArchive: Array.isArray(persisted.managerChatArchive) ? persisted.managerChatArchive : [],
 };
 
 let readyRetryTimer = null;
@@ -148,6 +152,7 @@ function persistState() {
     planScope: state.planScope,
     managerChatCollapsed: Boolean(state.managerChatCollapsed),
     managerChatDraft: state.managerChatDraft || "",
+    ...managerChatPersistedState(),
   });
 }
 
@@ -8392,11 +8397,23 @@ function renderManagerChatStatus(payload) {
   managerChatConnectionRestored();
   const session = payload.session && typeof payload.session === "object" ? payload.session : null;
   const nextSessionId = session ? String(session.session_id || "") || null : null;
-  const sessionChanged = nextSessionId !== state.managerChatSession;
-  state.managerChatSession = nextSessionId;
-  state.managerChatBackend = session ? String(session.backend_id || "") : null;
-  state.managerChatModel = session ? String(session.model || "") : null;
-  state.managerChatTitle = session ? String(session.title || "").trim() : "";
+  const previousSessionId = state.managerChatSession;
+  // A reloaded webview binds nothing yet: the saved checkpoint names the session it was showing.
+  const saved = state.managerChatCheckpoint;
+  const savedSessionId = saved && typeof saved === "object" && typeof saved.session_id === "string" ? saved.session_id : null;
+  const savedCheckpoint = managerChatCheckpointFor(previousSessionId || savedSessionId);
+  const keptSessionId = previousSessionId || (savedCheckpoint && savedCheckpoint.events.length > 0 ? savedSessionId : null);
+  // NF-2026-02522: a status naming no session while one is bound (a backend restart, a compaction
+  // rotating the session) is not a reset. The binding and transcript stay, the poll keeps pulling
+  // status (backing off through the usual error paths), and a notice says what happened.
+  const unavailable = !nextSessionId && Boolean(keptSessionId);
+  const sessionChanged = !unavailable && nextSessionId !== previousSessionId;
+  if (!unavailable) {
+    state.managerChatSession = nextSessionId;
+    state.managerChatBackend = session ? String(session.backend_id || "") : null;
+    state.managerChatModel = session ? String(session.model || "") : null;
+    state.managerChatTitle = session ? String(session.title || "").trim() : "";
+  }
   state.managerChatRunning = Boolean(payload.running);
   state.managerChatRunningOptimistic = false;
   state.managerChatStatusAgeMs = 0;
@@ -8407,12 +8424,39 @@ function renderManagerChatStatus(payload) {
   // Latest successful status is authoritative: an empty or missing send_queue drains the list.
   renderManagerChatSendQueue(payload);
   renderManagerChatProviderBanner(payload);
+  if (unavailable) {
+    // An empty live view (a reload) renders the kept session's checkpoint through the adopt path,
+    // which also resumes the cursor from its last_seq; a live transcript stays as it is.
+    const live = managerChatSettledEvents(state.managerChatEvents, MANAGER_CHAT_CHECKPOINT_BYTES);
+    if (live.length === 0 && savedCheckpoint && savedCheckpoint.events.length > 0) {
+      managerChatAdoptSession(keptSessionId, { leaving: null });
+      applyManagerChatSessionUi();
+    }
+    state.managerChatSessionUnavailable = true;
+    showManagerChatNotice(MANAGER_CHAT_UNAVAILABLE_NOTICE);
+    managerConsoleScheduleRender();
+    scheduleManagerChatPoll();
+    return;
+  }
+  if (state.managerChatSessionUnavailable) {
+    state.managerChatSessionUnavailable = false;
+    showManagerChatNotice(null);
+  }
   if (!state.managerChatSession) {
     stopManagerChatPolling();
     managerChatAdoptSession(null);
     return;
   }
-  if (sessionChanged) managerChatAdoptSession(nextSessionId);
+  if (sessionChanged) {
+    // A reload that finds the backend on another session: render the saved session's checkpoint
+    // first, so the switch below keeps it as a block with the notice instead of overwriting it.
+    let leaving = previousSessionId;
+    if (!previousSessionId && keptSessionId && keptSessionId !== nextSessionId) {
+      managerChatAdoptSession(keptSessionId, { leaving: null });
+      leaving = keptSessionId;
+    }
+    managerChatAdoptSession(nextSessionId, { leaving });
+  }
   requestManagerChatEvents();
   scheduleManagerChatPoll();
 }
@@ -8448,17 +8492,148 @@ function managerChatPendingEchoes(sessionId) {
   );
 }
 
-// Binds the panel to `sessionId` with a fresh log: only that session's pending echoes carry over,
-// the cursor restarts at 0 (which fetches the log again) and every per-session marker resets with it.
-function managerChatAdoptSession(sessionId) {
+// NF-2026-02522: the manager console never silently empties. The bound session's settled events are
+// checkpointed, and a transcript the panel moves out of the live log is kept as a block above it.
+// Both live only in webview state (vscode.setState via persistState), never in a repository file,
+// and each is bounded by MANAGER_CHAT_EVENT_LOG_LIMIT events and by UTF-8 bytes (oldest leave first).
+const MANAGER_CHAT_CHECKPOINT_BYTES = 256 * 1024;
+const MANAGER_CHAT_ARCHIVE_BYTES = 256 * 1024;
+const MANAGER_CHAT_ARCHIVE_BLOCKS = 3;
+// A checkpoint write is at most this frequent; a dirty one is written by the next reply after it.
+const MANAGER_CHAT_CHECKPOINT_WRITE_MS = 1000;
+const MANAGER_CHAT_UNAVAILABLE_NOTICE = "Manager session unavailable - transcript kept.";
+const MANAGER_CHAT_SWITCH_NOTICE = "Manager session changed - previous transcript kept above.";
+const MANAGER_CHAT_RESTART_NOTICE = "Manager log restarted - previous transcript kept above.";
+const MANAGER_CHAT_NEW_SESSION_NOTICE = "Session cleared - previous transcript kept above.";
+
+// Weakly keyed: an event no log holds any more takes its size with it.
+const managerChatEventByteCache = new WeakMap();
+
+// UTF-8 length of the event's JSON, which is what webview state stores (liveOutputUtf8 encodes).
+function managerChatEventBytes(event) {
+  const cached = managerChatEventByteCache.get(event);
+  if (cached !== undefined) return cached;
+  const bytes = liveOutputUtf8(JSON.stringify(event) || "").length;
+  managerChatEventByteCache.set(event, bytes);
+  return bytes;
+}
+
+// The newest settled (polled, never local) events of `events` within the event and byte caps, oldest first.
+function managerChatSettledEvents(events, byteCap) {
+  const list = asArray(events);
+  const kept = [];
+  let bytes = 0;
+  for (let index = list.length - 1; index >= 0 && kept.length < MANAGER_CHAT_EVENT_LOG_LIMIT; index -= 1) {
+    const event = list[index];
+    if (!event || typeof event !== "object" || Array.isArray(event) || event.local || numberValue(event.seq) <= 0) continue;
+    const size = managerChatEventBytes(event);
+    // One event larger than the whole cap can never be kept; skip it rather than end the walk.
+    if (size > byteCap) continue;
+    bytes += size;
+    if (bytes > byteCap) break;
+    kept.push(event);
+  }
+  return kept.reverse();
+}
+
+// The saved checkpoint of `sessionId`, or null when there is none, it names another session, or it is malformed.
+function managerChatCheckpointFor(sessionId) {
+  const saved = state.managerChatCheckpoint;
+  if (!sessionId || !saved || typeof saved !== "object" || Array.isArray(saved) || saved.session_id !== sessionId) return null;
+  if (!Number.isInteger(saved.last_seq) || saved.last_seq < 0 || !Array.isArray(saved.events)) return null;
+  const events = managerChatSettledEvents(saved.events, MANAGER_CHAT_CHECKPOINT_BYTES);
+  const newest = events.reduce((max, event) => Math.max(max, numberValue(event.seq)), 0);
+  return { session_id: sessionId, last_seq: Math.max(saved.last_seq, newest), events };
+}
+
+// Checkpoints the bound session's settled log and cursor, then persists it with the kept blocks.
+function managerChatWriteCheckpoint() {
+  state.managerChatCheckpointDirty = false;
+  if (state.managerChatSession) {
+    state.managerChatCheckpoint = {
+      session_id: state.managerChatSession,
+      last_seq: numberValue(state.managerChatLastSeq),
+      events: managerChatSettledEvents(state.managerChatEvents, MANAGER_CHAT_CHECKPOINT_BYTES),
+    };
+  }
+  persistState();
+}
+
+// Throttled checkpoint write: a page that moved the cursor marks it dirty; it is written at once when
+// the last throttled write is MANAGER_CHAT_CHECKPOINT_WRITE_MS old, else by a later reply.
+function managerChatMaybeWriteCheckpoint() {
+  if (!state.managerChatCheckpointDirty) return;
+  const now = Date.now();
+  if (now - numberValue(state.managerChatCheckpointAt) < MANAGER_CHAT_CHECKPOINT_WRITE_MS) return;
+  state.managerChatCheckpointAt = now;
+  managerChatWriteCheckpoint();
+}
+
+// Webview state the manager console owns (persistState writes it next to the draft).
+function managerChatPersistedState() {
+  return {
+    managerChatCheckpoint: state.managerChatCheckpoint || null,
+    managerChatArchive: asArray(state.managerChatArchive),
+  };
+}
+
+// Moves the settled events of `sessionId` out of the live log into a kept block (the newest
+// MANAGER_CHAT_ARCHIVE_BLOCKS within MANAGER_CHAT_ARCHIVE_BYTES stay) and returns how many it kept.
+// Pending echoes never move: they stay bound to the session they were typed in.
+function managerChatKeepTranscript(sessionId, collapsed) {
+  if (!sessionId) return 0;
+  const events = managerChatSettledEvents(state.managerChatEvents, MANAGER_CHAT_ARCHIVE_BYTES);
+  if (events.length === 0) return 0;
+  const blocks = asArray(state.managerChatArchive).concat([{ session_id: sessionId, collapsed: Boolean(collapsed), events }]);
+  const kept = [];
+  let budget = MANAGER_CHAT_ARCHIVE_BYTES;
+  for (let index = blocks.length - 1; index >= 0 && kept.length < MANAGER_CHAT_ARCHIVE_BLOCKS; index -= 1) {
+    const block = blocks[index];
+    if (!block || typeof block !== "object" || typeof block.session_id !== "string") continue;
+    const blockEvents = managerChatSettledEvents(block.events, budget);
+    if (blockEvents.length === 0) break;
+    budget -= blockEvents.reduce((sum, event) => sum + managerChatEventBytes(event), 0);
+    kept.push({ session_id: block.session_id, collapsed: Boolean(block.collapsed), events: blockEvents });
+  }
+  state.managerChatArchive = kept.reverse();
+  state.managerChatArchiveCount = numberValue(state.managerChatArchiveCount) + 1;
+  return events.length;
+}
+
+// Binds the panel to `sessionId`. Nothing visible goes silently: the settled transcript of the
+// session being left (`options.leaving`, default the bound one) becomes a kept block with
+// `options.notice`. A checkpoint saved for `sessionId` (a webview reload) renders at once and the
+// cursor resumes from its last_seq; otherwise the cursor restarts at 0, which fetches the log again.
+// `options.fresh` skips the checkpoint (the backend's log went backwards past its cursor). Only that
+// session's pending echoes carry over, and every per-session marker resets with the log.
+function managerChatAdoptSession(sessionId, options = {}) {
+  const leaving = options.leaving !== undefined ? options.leaving : state.managerChatSession;
+  const pending = sessionId ? managerChatPendingEchoes(sessionId) : [];
+  const kept = managerChatKeepTranscript(leaving, options.collapse);
+  // The left session's transcript now lives in its kept block; its checkpoint goes in the same step,
+  // so adopting that session again later cannot render the transcript twice.
+  const saved = state.managerChatCheckpoint;
+  const dropped = Boolean(leaving) && Boolean(saved) && typeof saved === "object" && saved.session_id === leaving;
+  if (dropped) state.managerChatCheckpoint = null;
+  const checkpoint = options.fresh ? null : managerChatCheckpointFor(sessionId);
+  const restored = checkpoint ? checkpoint.events : [];
   state.managerChatSession = sessionId || null;
-  state.managerChatEvents = sessionId ? managerChatPendingEchoes(sessionId) : [];
-  state.managerChatLastSeq = 0;
-  state.managerChatHighestSeenTurn = 0;
-  state.managerChatTrimmedTurn = 0;
+  state.managerChatEvents = restored.concat(pending);
+  state.managerChatLastSeq = checkpoint ? checkpoint.last_seq : 0;
+  state.managerChatHighestSeenTurn = restored.reduce((max, event) => Math.max(max, numberValue(event.turn)), 0);
+  // A checkpoint that does not start at seq 1 may hold only the tail of its first turn.
+  const first = restored[0];
+  state.managerChatTrimmedTurn = first && numberValue(first.seq) > 1 && Number.isInteger(first.turn) ? first.turn : 0;
   state.managerChatNotFoundStreak = 0;
   managerConsoleReset();
+  // Restored history was already announced before the reload.
+  state.managerChatAnnouncedSeq = state.managerChatLastSeq;
+  if (sessionId || kept > 0 || dropped) managerChatWriteCheckpoint();
   renderManagerChatEvents();
+  // The unavailable marker belongs to the session just replaced; its notice goes with it.
+  if (state.managerChatSessionUnavailable) showManagerChatNotice(null);
+  state.managerChatSessionUnavailable = false;
+  if (kept > 0) showManagerChatNotice(options.notice || MANAGER_CHAT_SWITCH_NOTICE);
 }
 
 // Whether a polled user_message answers `echo`: by client id when the backend echoes one, else by exact text.
@@ -8606,10 +8781,12 @@ function renderManagerChatEventsResponse(payload) {
   }
   state.managerChatNotFoundStreak = 0;
   managerChatConnectionRestored();
-  // Backend cursor went backwards (e.g. a rotation): reset and re-request.
+  // Backend cursor went backwards (e.g. a rotation or compaction truncated the log): the transcript
+  // so far is kept as a block above (NF-2026-02522), and the log is fetched again from 0 without the
+  // checkpoint, whose cursor the backend no longer has.
   const backendLastSeq = numberValue(payload.last_seq);
   if (backendLastSeq > 0 && backendLastSeq < state.managerChatLastSeq) {
-    managerChatAdoptSession(state.managerChatSession);
+    managerChatAdoptSession(state.managerChatSession, { fresh: true, notice: MANAGER_CHAT_RESTART_NOTICE });
     requestManagerChatEvents();
     return;
   }
@@ -8621,6 +8798,7 @@ function renderManagerChatEventsResponse(payload) {
   if (events.length > 0) {
     state.managerChatEvents = managerChatMergeEvents(managerChatWithThinkingNotes(events));
     state.managerChatLastSeq = events.reduce((max, event) => Math.max(max, numberValue(event.seq)), state.managerChatLastSeq);
+    state.managerChatCheckpointDirty = true;
     if (state.managerChatRunning) applyManagerChatSessionUi();
     // Failed turns carry `error` with no `turn_end`; a rotation ends the
     // session with `session_close`; a stopped turn carries `turn_stopped`.
@@ -8663,6 +8841,7 @@ function renderManagerChatEventsResponse(payload) {
       if (maxTurn > state.managerChatHighestSeenTurn) state.managerChatHighestSeenTurn = maxTurn;
     }
   }
+  managerChatMaybeWriteCheckpoint();
   state.managerChatPartial = managerConsolePartialIsCurrent(payload.partial) ? payload.partial : null;
   managerConsoleScheduleRender();
   if (payload.has_more) {
@@ -8699,12 +8878,13 @@ function managerChatReplyRunning(sources) {
 // An action reply names its session flat ({ ok, session_id, running }) or nested
 // ({ ok, session: { session_id, state } }, the continue_session shape). Either binds the panel to it;
 // running follows only what the reply says, never the mere fact that an action was answered.
-function managerChatBindReply(payload) {
+// `adopt` carries the notice/collapse a kept transcript gets when the reply switches sessions.
+function managerChatBindReply(payload, adopt = {}) {
   if (!payload || typeof payload !== "object") return false;
   const nested = payload.session && typeof payload.session === "object" && !Array.isArray(payload.session) ? payload.session : null;
   const sessionId = String(payload.session_id || (nested && nested.session_id) || "");
   if (!MANAGER_CHAT_SESSION_ID_RE.test(sessionId)) return false;
-  if (state.managerChatSession !== sessionId) managerChatAdoptSession(sessionId);
+  if (state.managerChatSession !== sessionId) managerChatAdoptSession(sessionId, adopt);
   const running = managerChatReplyRunning([payload, nested]);
   if (running !== null) {
     state.managerChatRunning = running;
@@ -8770,8 +8950,11 @@ function managerChatApplyActionReply(action, payload) {
     resetManagerChatSession();
     return;
   }
-  managerChatBindReply(payload);
+  const archives = numberValue(state.managerChatArchiveCount);
+  managerChatBindReply(payload, action === "new" ? { notice: MANAGER_CHAT_NEW_SESSION_NOTICE, collapse: true } : {});
   if (action === "rotate") requestManagerChatEvents();
+  // A kept transcript's notice outlives the reply that moved it (NF-2026-02522).
+  if (numberValue(state.managerChatArchiveCount) !== archives) return;
   showManagerChatNotice(null);
 }
 
@@ -9356,7 +9539,10 @@ function toggleManagerChatSidebar() {
 
 function resetManagerChatSession() {
   // The no-session switch: every per-session marker resets with the log (managerChatAdoptSession).
-  managerChatAdoptSession(null);
+  // NF-2026-02522: the cleared transcript stays recoverable as a collapsed kept block, with a notice.
+  managerChatAdoptSession(null, { notice: MANAGER_CHAT_NEW_SESSION_NOTICE, collapse: true });
+  // The owner chose to leave; a later status must not clear a notice for an outage that is over.
+  state.managerChatSessionUnavailable = false;
   state.managerChatRunning = false;
   state.managerChatRunningOptimistic = false;
   applyManagerChatSessionUi();
