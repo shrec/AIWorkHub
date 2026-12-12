@@ -399,14 +399,19 @@ def append_event(
         event_uid = hashlib.sha256(f"{repo_id}\0{idempotency_key}".encode()).hexdigest()
         con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
-            "SELECT event_id,event_uid,occurred_at FROM conversation_events WHERE event_uid=?",
+            "SELECT event_id,event_uid,occurred_at,content_sha256 FROM conversation_events WHERE event_uid=?",
             (event_uid,),
         ).fetchone()
         if existing is not None:
             con.rollback()
+            # NF-2026-02532: a known key never overwrites its row, but a retry carrying other
+            # content is named, so the caller does not mistake the old row for its own write.
+            existing_sha = str(existing["content_sha256"])
             return {
                 "ok": True,
                 "idempotent": True,
+                "content_conflict": existing_sha != content_sha,
+                "existing_content_sha256": existing_sha,
                 "event_id": int(existing["event_id"]),
                 "event_uid": str(existing["event_uid"]),
                 "occurred_at": str(existing["occurred_at"]),
@@ -685,6 +690,43 @@ def get_range(
         con.close()
 
 
+MAX_COUNT_THREADS = 50
+
+
+def thread_event_counts(
+    repo: Path | str, thread_ids: list[str], *, event_type: str
+) -> dict[str, int]:
+    """Rows of ``event_type`` per thread, from ONE read-only ``GROUP BY`` over at most 50 threads.
+
+    NF-2026-02532: a thread with no row is absent from the result; a missing ledger table
+    is an empty one. Every other storage failure raises :class:`ContextGraphError`.
+    """
+    if len(thread_ids) > MAX_COUNT_THREADS:
+        raise ContextGraphError("too_many_threads")
+    threads = [_token(thread_id, "thread_id") for thread_id in thread_ids]
+    event_type = _token(event_type, "event_type")
+    if not threads:
+        return {}
+    con, _repo_id = _connect(repo, read_only=True)
+    try:
+        table = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_events'"
+        ).fetchone()
+        if table is None:
+            return {}
+        marks = ",".join("?" for _ in threads)
+        rows = con.execute(
+            "SELECT thread_id, COUNT(*) AS rows_found FROM conversation_events "
+            f"WHERE event_type=? AND thread_id IN ({marks}) GROUP BY thread_id",
+            (event_type, *threads),
+        ).fetchall()
+        return {str(row["thread_id"]): int(row["rows_found"]) for row in rows}
+    except sqlite3.Error as exc:
+        raise ContextGraphError(f"context_graph_counts_failed:{type(exc).__name__}") from exc
+    finally:
+        con.close()
+
+
 def related(repo: Path | str, *, node_id: str, limit: int = 20) -> dict[str, Any]:
     if not feature_settings.enabled(repo, "context_graph"):
         return feature_settings.disabled_result("context_graph")
@@ -709,4 +751,5 @@ __all__ = [
     "ContextGraphError", "SCHEMA", "SCHEMA_ID", "append_event",
     "append_session_document_in_transaction", "ensure_schema", "get_range",
     "is_valid_token", "rebuild_projection", "related", "search", "status",
+    "thread_event_counts",
 ]

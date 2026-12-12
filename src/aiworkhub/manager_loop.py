@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -78,6 +79,8 @@ KEEP_CLOSED_SESSIONS = 20
 SESSION_TOPIC = "management"
 CONTEXT_QUERY = "manager_loop"
 TURN_EVENT_TYPE = "manager_loop_turn"
+# NF-2026-02532: the turn was not indexed because the manager tools resolve another repository.
+MANAGER_AUTHORITY_SKIPPED_ERROR = "manager_authority_mismatch_skipped"
 # The panel's per-send id that the user_message and queue_dropped events echo back.
 CLIENT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 TURN_TERMINAL_TYPES = frozenset({"turn_end", "error", "turn_stopped"})
@@ -224,6 +227,11 @@ def _clip(text: str, limit: int) -> str:
         return text
     keep = limit - len(_CLIP_MARK)
     return data[:keep].decode("utf-8", "ignore") + _CLIP_MARK if keep > 0 else ""
+
+
+def _content_tag(text: str) -> str:
+    """The first 12 hex of ``text``'s sha256: an idempotency-key suffix naming the content."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
 
 def _bounded_field(value: object, limit: int) -> tuple[object, int]:
@@ -749,8 +757,9 @@ def _manager_event_write(*, repo: Path | None = None, **fields: Any) -> Mapping[
         authority = _manager_authority(repo)
     except ManagerLoopError as exc:
         if str(exc) == "manager_authority_mismatch":
-            # Another repository's store is never written; a skipped log write is not a failed turn.
-            return {"ok": True, "skipped": str(exc)}
+            # Another repository's store is never written, and the turn is not indexed
+            # here either (NF-2026-02532): the skip is named, not reported as a write.
+            return {"ok": False, "error": MANAGER_AUTHORITY_SKIPPED_ERROR}
         return {"ok": False, "error": str(exc)}
     thread_id = str(fields.pop("thread_id", "") or "")
     session_id = str(fields.pop("session_id", "") or "") or thread_id
@@ -767,11 +776,14 @@ def _manager_event_write(*, repo: Path | None = None, **fields: Any) -> Mapping[
         return written
     turn_key = str(fields.get("idempotency_key") or thread_id)
     pairs = (("user", user_text), ("assistant", assistant_text))
+    chat_errors: list[str] = []
     for role, text in pairs:
         if not text.strip():
             continue
+        # A reply over the Context Graph bound is stored clipped, never dropped.
+        text = _clip(text, context_graph.MAX_CONTENT_BYTES)
         try:
-            context_graph.append_event(
+            chat = context_graph.append_event(
                 authority,
                 thread_id=thread_id,
                 session_id=session_id,
@@ -780,12 +792,18 @@ def _manager_event_write(*, repo: Path | None = None, **fields: Any) -> Mapping[
                 event_type="chat_message",
                 content=text,
                 source_ref=f"manager_chat:{thread_id}:{role}",
-                idempotency_key=f"{turn_key}-{role}",
+                idempotency_key=f"{turn_key}-{role}-{_content_tag(text)}",
                 metadata={"manager_only": True, "surface": "manager_chat"},
             )
-        except (context_graph.ContextGraphError, OSError):
+        except (context_graph.ContextGraphError, OSError, sqlite3.Error) as exc:
+            chat_errors.append(f"{role}:{exc}"[:240])
             continue
-    return written
+        if not isinstance(chat, Mapping) or not chat.get("ok"):
+            error = chat.get("error") if isinstance(chat, Mapping) else None
+            chat_errors.append(f"{role}:{error or 'not_ok'}"[:240])
+        elif chat.get("content_conflict"):
+            chat_errors.append(f"{role}:context_graph_content_conflict")
+    return {**written, "chat_message_errors": chat_errors} if chat_errors else written
 
 
 def _manager_session_write(**fields: Any) -> Mapping[str, Any]:
@@ -1808,6 +1826,10 @@ class ManagerOrchestrator:
         consumed = dataclasses.replace(session, turn_count=max(session.turn_count, turn))
         if self._session is not None and self._session.session_id == session.session_id:
             self._session = consumed
+        # NF-2026-02532: leave a ledger event so the Context Graph health check can tell a
+        # consumed turn number (no manager_loop_turn row) from a dropped write.
+        with contextlib.suppress(Exception):
+            self._record(session, turn, "turn_consumed", {})
         with contextlib.suppress(Exception):
             self.store.save(consumed)
 
@@ -1840,13 +1862,16 @@ class ManagerOrchestrator:
             # NF-2026-02318: a turn that died in the event log still used its number.
             self._consume_turn(session, turn)
             raise
+        turn_content = _clip(f"{message}\n\n{reply}", MAX_TURN_EVENT_BYTES)
         written = self._call(
             self._event_writer,
             role="manager",
             event_type=TURN_EVENT_TYPE,
-            content=_clip(f"{message}\n\n{reply}", MAX_TURN_EVENT_BYTES),
+            content=turn_content,
             source_ref=f"manager_loop:{session.session_id}:turn:{turn}",
-            idempotency_key=f"manager-loop-{session.session_id}-turn-{turn}",
+            # NF-2026-02532: a turn number reused after a restore carries other content, so the
+            # key names the content too; the same content retried stays one idempotent row.
+            idempotency_key=f"manager-loop-{session.session_id}-turn-{turn}-{_content_tag(turn_content)}",
             task_id=task_id,
             thread_id=session.session_id,
             session_id=session.session_id,
@@ -1857,6 +1882,15 @@ class ManagerOrchestrator:
         )
         if not written.get("ok"):
             events.append(self._record(session, turn, "error", _not_ok("context_graph_event_write", written)))
+            errors.append(events[-1]["payload"])
+        elif written.get("content_conflict"):
+            conflict = {"source": "context_graph_event_write", "error": "context_graph_content_conflict"}
+            events.append(self._record(session, turn, "error", conflict))
+            errors.append(events[-1]["payload"])
+        for failed in written.get("chat_message_errors") or ():
+            # A chat_message row that did not land is a failed write, never a silent skip.
+            chat = {"source": "context_graph_chat_message", "error": str(failed)[:240]}
+            events.append(self._record(session, turn, "error", chat))
             errors.append(events[-1]["payload"])
         grown += len(message.encode("utf-8"))
         tokens = _measured_tokens(events)

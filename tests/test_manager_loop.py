@@ -922,9 +922,12 @@ def test_a_send_that_cannot_rebind_still_logs_the_owner_text(make) -> None:
         again.orch.send("are you there")
 
     logged = again.store.events(pinned.session_id)
-    assert [(event["type"], event["turn"]) for event in logged[-2:]] == [("user_message", 1), ("error", 1)]
-    assert logged[-2]["payload"] == {"text": "are you there"}
-    assert logged[-1]["payload"] == {"source": "route_bind", "error": "RuntimeError: provider offline"}
+    # NF-2026-02532: the consumed turn number leaves a marker the Context Graph health subtracts.
+    assert [(event["type"], event["turn"]) for event in logged[-3:]] == [
+        ("user_message", 1), ("error", 1), ("turn_consumed", 1),
+    ]
+    assert logged[-3]["payload"] == {"text": "are you there"}
+    assert logged[-2]["payload"] == {"source": "route_bind", "error": "RuntimeError: provider offline"}
     (saved,) = again.store.sessions()
     assert saved.turn_count == 1
 
@@ -945,8 +948,8 @@ def test_a_route_refused_send_logs_its_client_id_and_a_plain_send_logs_none(make
         again.orch.send("are you there", client_id="echo-9")
 
     logged = again.store.events(pinned.session_id)
-    assert logged[-2]["type"] == "user_message"
-    assert logged[-2]["payload"] == {"text": "are you there", "client_id": "echo-9"}
+    assert logged[-3]["type"] == "user_message"
+    assert logged[-3]["payload"] == {"text": "are you there", "client_id": "echo-9"}
 
 
 def test_record_queue_dropped_adds_client_ids_only_when_given(make) -> None:
@@ -1400,7 +1403,12 @@ def _production_stubs(
     monkeypatch.setattr(
         manager_ai_tools, "session_write", recorder("session", {"ok": True, "document_id": 7})
     )
-    monkeypatch.setattr(context_graph, "append_event", lambda repo, **_fields: appended.append(Path(repo)))
+    # NF-2026-02532: the writer reads the result, so an unanswered stub is a failed write.
+    monkeypatch.setattr(
+        context_graph,
+        "append_event",
+        lambda repo, **_fields: appended.append(Path(repo)) or {"ok": True, "idempotent": False},
+    )
     monkeypatch.setattr(
         task_store,
         "list_tasks",
@@ -1462,8 +1470,11 @@ def test_a_session_outside_the_manager_authority_writes_nothing_there(
     assert calls == [] and appended == []
     assert list(canonical.iterdir()) == []
     assert "manager_authority_mismatch" in backends[0].briefs[0]
-    # A skipped log write is not a failed turn: a wake would otherwise never ack its callback.
-    assert (result["reply"], result["ok"], result["errors"]) == ("ack: hello", True, [])
+    # NF-2026-02532: the skipped write is a recorded turn error, never an ok result; the reply stays.
+    assert result["reply"] == "ack: hello" and result["ok"] is False
+    assert result["errors"] == [
+        {"source": "context_graph_event_write", "error": "manager_authority_mismatch_skipped"}
+    ]
 
 
 def test_the_default_event_writer_refuses_without_a_bound_repository(monkeypatch) -> None:

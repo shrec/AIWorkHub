@@ -37,9 +37,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .manager_loop import CLIENT_ID_RE, ManagerLoopError, ManagerOrchestrator, ManagerSession
+from .manager_loop import (
+    CLIENT_ID_RE, TURN_EVENT_TYPE, ManagerLoopError, ManagerOrchestrator, ManagerSession,
+)
 from .manager_loop_backends import MANAGER_BACKEND_IDS, _opencode_discovered_models, cli_discovers_model, manager_backend_factory
-from . import callback_store, manager_loop_wake, model_settings, platform_io, workforce_catalog
+from . import callback_store, context_graph, feature_settings, manager_loop_wake, model_settings, platform_io, workforce_catalog
 
 _REGISTRY_LOCK = threading.Lock()
 _ENTRIES: dict[str, "_Entry"] = {}
@@ -856,6 +858,67 @@ def _session_catalog(store: Any) -> list[dict[str, Any]]:
     return catalog
 
 
+CONTEXT_GRAPH_HEALTH_SESSIONS = 50
+# Ledger events that consume a turn number without producing a manager_loop_turn row.
+NON_TURN_EVENT_TYPES = frozenset({"handoff_request", "turn_consumed"})
+
+
+def _transcript_turns(store: Any, item: Any, indexed: int) -> int:
+    """Turns of ``item`` that should carry a manager_loop_turn row.
+
+    A rotation's handoff request, or a turn that raised or was refused, takes a turn number but
+    leaves no row; each such turn number is subtracted once, whatever events it left. Events are
+    read only when the indexed rows do not already cover the counter.
+    """
+    if indexed >= item.turn_count:
+        return item.turn_count
+    unrowed = {
+        event.get("turn")
+        for event in store.events(item.session_id)
+        if event.get("type") in NON_TURN_EVENT_TYPES
+    }
+    return max(0, item.turn_count - len(unrowed))
+
+
+def _context_graph_health(repo: str | Path, store: Any) -> dict[str, Any]:
+    """Per newest-50 session, the transcript's turns against the Context Graph's indexed turn rows.
+
+    NF-2026-02532: a thread whose ``manager_loop_turn`` rows lag its turn counter lost writes
+    silently. One read-only ``GROUP BY`` answers for every checked session; any failure is
+    reported as ``{"ok": False, "error": ...}`` and never fails ``status``.
+    """
+    try:
+        if not feature_settings.enabled(repo, "context_graph"):
+            return {"enabled": False}
+        sessions = store.sessions()[-CONTEXT_GRAPH_HEALTH_SESSIONS:]
+        counts = context_graph.thread_event_counts(
+            repo, [item.session_id for item in sessions], event_type=TURN_EVENT_TYPE
+        )
+        # A session whose indexed rows already cover its counter cannot be lagging: it reads no events.
+        transcript = {
+            item.session_id: _transcript_turns(store, item, counts.get(item.session_id, 0))
+            for item in sessions
+        }
+        lagging = [
+            {
+                "thread_id": item.session_id,
+                "transcript_turns": transcript[item.session_id],
+                "indexed_turns": counts.get(item.session_id, 0),
+            }
+            for item in reversed(sessions)
+            if counts.get(item.session_id, 0) < transcript[item.session_id]
+        ]
+    except Exception as exc:  # noqa: BLE001 - named in the result; a health probe never fails status
+        return {"ok": False, "error": f"context_graph_health_failed:{type(exc).__name__}:{exc}"[:240]}
+    return {
+        "enabled": True,
+        "ok": True,
+        "checked": len(sessions),
+        "lagging_count": len(lagging),
+        "lagging": lagging,
+    }
+
+
 def status(repo: str | Path) -> dict[str, Any]:
     """The active session, whether a turn is running, the owner's queued sends and the last turn's outcome."""
 
@@ -885,6 +948,7 @@ def status(repo: str | Path) -> dict[str, Any]:
         "provider_failure": _provider_failure(last_turn),
         "thinking_display": entry.orchestrator.thinking_display,
         "wake": _wake_status(entry),
+        "context_graph_health": _context_graph_health(repo, entry.orchestrator.store),
     }
 
 
