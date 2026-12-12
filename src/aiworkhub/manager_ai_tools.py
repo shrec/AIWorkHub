@@ -29,6 +29,7 @@ from . import context_graph
 from . import feature_settings
 from . import learning_commit_store
 from . import needfix_ingest
+from . import manager_config_edit
 from . import repository_state
 from . import semantic_edit
 from . import storage_registry
@@ -1751,21 +1752,30 @@ MANAGER_SEMANTIC_EDIT_TOPIC = "semantic_edit"
 # and has no card, so a copy of the worker's rule would authorize nothing.
 #
 # The boundary implemented here is: every existing UTF-8 file in the verified
-# repository working tree, EXCEPT AIWorkHub's own ``.aiworkhub`` state.  Three
+# repository working tree, EXCEPT AIWorkHub's own ``.aiworkhub`` STATE.  Three
 # of the four refusals are already enforced by the shared primitives and are
 # inherited rather than restated -- ``normalize_relative_path`` refuses an
 # absolute path, a ``..`` escape and ``.git``; ``resolve_existing_file``
 # refuses a symlink at any path component and any target that does not resolve
 # under the root; ``read_utf8_file`` refuses a non-UTF-8 or oversized file.
 #
-# The one refusal this seat adds is ``.aiworkhub/**``.  That subtree is not
-# source the manager corrects: it is the storage registry, the canonical
-# databases, the credential and worktree runtime state, and the audit ledgers
-# -- including THIS surface's own ledger -- that the manager's review reads as
-# evidence.  A line-range edit there is never a correction; it is a rewrite of
-# the evidence a decision is measured against.  It also makes
+# The one refusal this seat adds is ``.aiworkhub`` state.  That subtree is
+# mostly not source the manager corrects: it is the storage registry, the
+# canonical databases, the credential and worktree runtime state, and the audit
+# ledgers -- including THIS surface's own ledger -- that the manager's review
+# reads as evidence.  A line-range edit there is never a correction; it is a
+# rewrite of the evidence a decision is measured against.  It also makes
 # "never edit a candidate worktree in place" mechanical, because candidate
 # worktrees live under ``.aiworkhub/runtime/worktrees``.
+#
+# The exception is project CONFIG (NF-2026-02534): ``.aiworkhub/quality.json``
+# and the direct children ``.aiworkhub/config/*.json``
+# (``manager_config_edit.is_editable_config``).  Those are inside the scope,
+# but an edit to one is kept only if that file's own loader still accepts the
+# result; otherwise the preimage bytes are restored and the edit is refused
+# with ``manager_semantic_edit_config_invalid``.  Everything else under
+# ``.aiworkhub`` (``runtime/**``, ``config/routing/**``, ledgers, databases)
+# stays refused with ``manager_semantic_edit_path_is_aiworkhub_state``.
 #
 # No narrower rule than that is implemented, deliberately.  The manager already
 # writes to the canonical tree through ``scripts/manager_semantic_edit.py`` and
@@ -1785,7 +1795,18 @@ _MANAGER_EDIT_SESSIONS: dict[
     tuple[str, str, str], worker_tools.WorkerSemanticEditSession
 ] = {}
 _MANAGER_EDIT_LOCK = threading.Lock()
+# NF-2026-02534: serialises read-preimage / apply / validate / restore of one
+# config edit.  Separate from ``_MANAGER_EDIT_LOCK`` because the rollback cache
+# is written under that one while this one is still being released.
+_MANAGER_CONFIG_APPLY_LOCK = threading.Lock()
 _MAX_MANAGER_EDIT_SESSIONS = 16
+# NF-2026-02534: prepared targets that name project config (target_id ->
+# repo-relative path), and the refusals of edits rolled back because the
+# config's own loader rejected them (idempotency_key -> refusal).  Both are
+# guarded by ``_MANAGER_EDIT_LOCK`` and bounded, oldest first.
+_MANAGER_CONFIG_TARGETS: dict[str, str] = {}
+_MANAGER_CONFIG_ROLLBACKS: dict[str, dict[str, Any]] = {}
+_MAX_MANAGER_CONFIG_TARGETS = 256
 _MANAGER_SEMANTIC_EDIT_RUNTIME_REL = (
     Path(repository_state.HUB_DIRNAME) / "runtime" / "manager_semantic_edit"
 )
@@ -1814,10 +1835,18 @@ def semantic_edit_policy_exceptions() -> tuple[str, ...]:
 
 
 def _manager_edit_scope_refusal(relative: str) -> str:
-    """``""`` when ``relative`` is inside the manager seat's scope."""
+    """``""`` when ``relative`` is inside the manager seat's scope.
+
+    Project config (``.aiworkhub/quality.json`` and direct children
+    ``.aiworkhub/config/*.json``) is inside the scope; every other path under
+    ``.aiworkhub`` is state and stays refused.
+    """
 
     parts = PurePosixPath(relative).parts
-    if parts and parts[0] == repository_state.HUB_DIRNAME:
+    if (
+        parts and parts[0] == repository_state.HUB_DIRNAME
+        and not manager_config_edit.is_editable_config(relative)
+    ):
         return f"manager_semantic_edit_path_is_aiworkhub_state:{relative}"
     return ""
 
@@ -1944,17 +1973,159 @@ def semantic_edit_prepare(
         return _manager_edit_result(
             {"ok": False, "tool": tool, "reason": refusal}, manager
         )
-    return _manager_edit_result(
-        session.prepare(
-            file_path=relative,
-            start_line=start_line,
-            end_line=end_line,
-            include_fragment=include_fragment,
-            expected_first_line=expected_first_line,
-            expected_last_line=expected_last_line,
-        ),
-        manager,
+    prepared = session.prepare(
+        file_path=relative,
+        start_line=start_line,
+        end_line=end_line,
+        include_fragment=include_fragment,
+        expected_first_line=expected_first_line,
+        expected_last_line=expected_last_line,
     )
+    if (
+        prepared.get("ok") is True
+        and prepared.get("target_id")
+        and manager_config_edit.is_editable_config(relative)
+    ):
+        # Remembered here, in the manager layer, so apply knows to validate the
+        # result with the config's own loader without reading session state.
+        with _MANAGER_EDIT_LOCK:
+            _MANAGER_CONFIG_TARGETS[str(prepared["target_id"])] = relative
+            while len(_MANAGER_CONFIG_TARGETS) > _MAX_MANAGER_CONFIG_TARGETS:
+                _MANAGER_CONFIG_TARGETS.pop(next(iter(_MANAGER_CONFIG_TARGETS)))
+    return _manager_edit_result(prepared, manager)
+
+
+def _config_apply_refusal(
+    *, relative: str, target_id: str, reason: str, rolled_back: bool,
+    **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "tool": "semantic_edit_apply",
+        "reason": reason,
+        "path": relative,
+        "target_id": target_id,
+        "rolled_back": rolled_back,
+        **extra,
+    }
+
+
+def _record_config_rollback(
+    session: worker_tools.WorkerSemanticEditSession,
+    *, relative: str, target_id: str, idempotency_key: str, reason: str,
+    applied: dict[str, Any], preimage: bytes,
+) -> bool:
+    """Compensate the apply's ``ok=True`` ledger record after a rollback.
+
+    ``session.apply`` appended an authenticated record claiming the edit;
+    ``process_launcher`` counts that record as semantic-edit runtime evidence,
+    so a config put back to its preimage must not leave the ledger asserting an
+    edit the file no longer contains.  Returns ``False`` only when a ledger is
+    bound and the record could not be written (fail closed); a ctx with no
+    ledger has audit intentionally disabled and is not a durability failure.
+    """
+
+    payload = {
+        "target_id": target_id,
+        "path": relative,
+        "idempotency_key": idempotency_key,
+        "rolled_back": True,
+        "reason": reason,
+        "before_sha256": str(applied.get("after_sha256") or ""),
+        "after_sha256": hashlib.sha256(preimage).hexdigest(),
+    }
+    ctx = session.ctx
+    audit_configured = (
+        ctx.audit_ledger_path is not None and ctx.audit_hmac_key_path is not None
+    )
+    appended = worker_tools._append_audit(
+        ctx,
+        tool="semantic_edit_apply",
+        ok=False,
+        cache_hit=False,
+        hit_count=1,
+        bytes_returned=len(json.dumps(payload, sort_keys=True).encode("utf-8")),
+        authority_source="worker_workspace",
+        authority_state="config_rollback",
+        payload=payload,
+    )
+    return bool(appended) or not audit_configured
+
+
+def _apply_config_target(
+    session: worker_tools.WorkerSemanticEditSession,
+    *, relative: str, target_id: str, new: str, idempotency_key: str,
+    allow_escape_level_change: bool,
+) -> dict[str, Any]:
+    """Apply an edit to project config, keeping it only if its loader accepts it.
+
+    The preimage bytes are held across the apply; a config its own loader
+    rejects is put back byte-for-byte (atomically) and the edit is refused with
+    the loader's error.  The session already recorded the apply receipt, so a
+    replay of the same idempotency key is answered from ``_MANAGER_CONFIG_ROLLBACKS``
+    rather than by the session's cached success, and a compensating
+    ``config_rollback`` ledger record withdraws the apply's claim.  The whole
+    read-preimage / apply / validate / restore sequence runs under
+    ``_MANAGER_CONFIG_APPLY_LOCK`` so a concurrent apply to the same config can
+    never be overwritten by a stale restore.
+    """
+
+    new_sha256 = hashlib.sha256(new.encode("utf-8")).hexdigest()
+    root = session.ctx.repo
+    with _MANAGER_CONFIG_APPLY_LOCK:
+        with _MANAGER_EDIT_LOCK:
+            previous = _MANAGER_CONFIG_ROLLBACKS.get(idempotency_key)
+        if (
+            previous is not None
+            and previous["target_id"] == target_id
+            and previous["new_sha256"] == new_sha256
+        ):
+            return {**previous["result"], "idempotent_replay": True}
+        try:
+            preimage = semantic_edit.resolve_existing_file(root, relative).read_bytes()
+        except (OSError, semantic_edit.SemanticEditError) as exc:
+            return _config_apply_refusal(
+                relative=relative, target_id=target_id, rolled_back=False,
+                reason=f"manager_semantic_edit_config_preimage_unreadable:{relative}:"
+                f"{str(exc)[:160]}",
+            )
+        applied = session.apply(
+            target_id=target_id, new=new, idempotency_key=idempotency_key,
+            allow_escape_level_change=allow_escape_level_change,
+        )
+        if applied.get("ok") is not True or applied.get("idempotent_replay"):
+            return applied
+        error = manager_config_edit.validate_config(root, relative)
+        if not error:
+            return applied
+        reason = manager_config_edit.refusal_reason(relative, error)
+        try:
+            manager_config_edit.restore_preimage(root, relative, preimage)
+        except (OSError, semantic_edit.SemanticEditError) as exc:
+            result = _config_apply_refusal(
+                relative=relative, target_id=target_id, rolled_back=False,
+                reason=reason, restore_error=str(exc)[:160],
+            )
+        else:
+            if not _record_config_rollback(
+                session, relative=relative, target_id=target_id,
+                idempotency_key=idempotency_key, reason=reason,
+                applied=applied, preimage=preimage,
+            ):
+                reason = f"manager_semantic_edit_config_rollback_not_durable:{relative}"
+            result = _config_apply_refusal(
+                relative=relative, target_id=target_id, rolled_back=True, reason=reason,
+            )
+        # The session already holds this key's apply receipt, so every refusal
+        # past the apply is cached: a same-key retry must replay the refusal,
+        # never the session's cached success.
+        with _MANAGER_EDIT_LOCK:
+            _MANAGER_CONFIG_ROLLBACKS[idempotency_key] = {
+                "target_id": target_id, "new_sha256": new_sha256, "result": result,
+            }
+            while len(_MANAGER_CONFIG_ROLLBACKS) > _MAX_MANAGER_CONFIG_TARGETS:
+                _MANAGER_CONFIG_ROLLBACKS.pop(next(iter(_MANAGER_CONFIG_ROLLBACKS)))
+        return result
 
 
 def semantic_edit_apply(
@@ -1977,6 +2148,17 @@ def semantic_edit_apply(
             "surface": "manager_mcp",
             "manager": manager,
         }
+    with _MANAGER_EDIT_LOCK:
+        config_path = _MANAGER_CONFIG_TARGETS.get(target_id)
+    if config_path is not None:
+        return _manager_edit_result(
+            _apply_config_target(
+                session, relative=config_path, target_id=target_id, new=new,
+                idempotency_key=idempotency_key,
+                allow_escape_level_change=allow_escape_level_change,
+            ),
+            manager,
+        )
     return _manager_edit_result(
         session.apply(
             target_id=target_id, new=new, idempotency_key=idempotency_key,

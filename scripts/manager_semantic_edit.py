@@ -36,7 +36,34 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if _SRC.is_dir() and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import semantic_edit, semantic_edit_applier  # noqa: E402
+from aiworkhub import manager_config_edit, semantic_edit, semantic_edit_applier  # noqa: E402
+
+
+def _refuse_invalid_config(
+    root: Path, relative: str, error: str, *, preimage: bytes | None
+) -> int:
+    """NF-2026-02534: undo an edit its config loader rejects, then refuse it.
+
+    ``preimage`` is the file's bytes before the edit; ``None`` means the edit
+    created the file, so rolling back removes it.
+    """
+
+    refusal: dict[str, object] = {
+        "ok": False,
+        "reason": manager_config_edit.refusal_reason(relative, error),
+        "path": relative,
+        "rolled_back": True,
+    }
+    try:
+        if preimage is None:
+            manager_config_edit.remove_created(root, relative)
+        else:
+            manager_config_edit.restore_preimage(root, relative, preimage)
+    except (OSError, semantic_edit.SemanticEditError) as exc:
+        refusal["rolled_back"] = False
+        refusal["restore_error"] = str(exc)[:160]
+    print(json.dumps(refusal), file=sys.stderr)
+    return 1
 
 
 def _create(root: Path, path: str, new_file: str | None) -> int:
@@ -71,6 +98,10 @@ def _create(root: Path, path: str, new_file: str | None) -> int:
         print(json.dumps({"ok": False, "reason": str(exc), **getattr(exc, "detail", {})}),
               file=sys.stderr)
         return 1
+    if manager_config_edit.is_editable_config(relative):
+        error = manager_config_edit.validate_config(root, relative)
+        if error:
+            return _refuse_invalid_config(root, relative, error, preimage=None)
     receipt = {
         "ok": True,
         "schema_id": "aiworkhub.manager_semantic_edit_receipt.v1",
@@ -161,15 +192,18 @@ def main(argv: list[str] | None = None) -> int:
                 expected_first_line=args.expected_first_line,
                 expected_last_line=args.expected_last_line,
             )
-            preimage_sha256 = hashlib.sha256(
-                semantic_edit.resolve_existing_file(root, target.path).read_bytes()
-            ).hexdigest()
+            preimage = semantic_edit.resolve_existing_file(root, target.path).read_bytes()
+            preimage_sha256 = hashlib.sha256(preimage).hexdigest()
             next_text, metrics = semantic_edit_applier.replace_prepared_range(
                 root, target, new, allowed_writes=[args.path]
             )
     except (OSError, semantic_edit.SemanticEditError) as exc:
         print(json.dumps({"ok": False, "reason": str(exc), **getattr(exc, "detail", {})}), file=sys.stderr)
         return 1
+    if manager_config_edit.is_editable_config(target.path):
+        error = manager_config_edit.validate_config(root, target.path)
+        if error:
+            return _refuse_invalid_config(root, target.path, error, preimage=preimage)
 
     receipt = {
         "ok": True,

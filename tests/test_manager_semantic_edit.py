@@ -412,21 +412,22 @@ def test_a_symlink_is_refused(tmp_path, monkeypatch):
 
 
 def test_aiworkhub_state_is_outside_the_manager_scope(tmp_path, monkeypatch):
-    """The seat writes source, never the evidence its own review reads."""
+    """The seat writes source and project config, never the evidence its own
+    review reads (NF-2026-02534: config under ``.aiworkhub`` is now in scope)."""
     root = _repo(tmp_path)
-    rules = root / ".aiworkhub" / "config" / "development_rules.json"
-    rules.parent.mkdir(parents=True, exist_ok=True)
-    rules.write_text("{\n  \"rules\": []\n}\n", encoding="utf-8")
+    state = root / ".aiworkhub" / "runtime" / "state.json"
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("{\n  \"rules\": []\n}\n", encoding="utf-8")
     _seat(monkeypatch, root)
 
     refused = manager_ai_tools.semantic_edit_prepare(
-        file_path=".aiworkhub/config/development_rules.json",
+        file_path=".aiworkhub/runtime/state.json",
         start_line=1, end_line=1,
     )
     assert refused["ok"] is False
     assert refused["reason"].startswith("manager_semantic_edit_path_is_aiworkhub_state")
     assert refused["scope"] == manager_ai_tools.MANAGER_SEMANTIC_EDIT_SCOPE
-    assert rules.read_text(encoding="utf-8") == "{\n  \"rules\": []\n}\n"
+    assert state.read_text(encoding="utf-8") == "{\n  \"rules\": []\n}\n"
 
 
 def test_the_actor_is_derived_from_the_route_and_unforgeable_from_arguments(
