@@ -38,6 +38,7 @@ import io
 import json
 import multiprocessing
 import os
+import posixpath
 import functools
 import re
 import secrets
@@ -1202,6 +1203,8 @@ class SourceGraphIgnorePolicy:
     revision: int = 0
     configured: bool = False
     include_roots: tuple[str, ...] = ()
+    # NF-2026-02502: tracked paths no Source Graph read may ever open.
+    deny_read: tuple[str, ...] = ()
 
     @property
     def enabled_languages(self) -> frozenset[str]:
@@ -1252,6 +1255,321 @@ def _string_list(value: Any, *, field: str, config_path: Path) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
         raise SourceGraphError(f"source_graph_ignore_invalid:{config_path}:{field}_must_be_string_list")
     return [item.strip().replace("\\", "/") for item in value]
+
+
+# NF-2026-02502: ``deny_read`` globs in the repository policy name tracked paths
+# (a blind-gold evaluation set) that no Source Graph read may ever open. One
+# predicate -- ``denied_rule`` -- decides it, and every read path asks it BEFORE
+# touching the file. An empty or missing list changes nothing.
+DENY_READ_ERROR_PREFIX = "source_graph_deny_read"
+DENY_READ_OUTSIDE_ROOT_RULE = "<outside_repository>"
+DENY_READ_STATE = "denied"
+# Bound on the files one ``denied_paths_skipped`` count may visit.
+DENY_READ_COUNT_FILE_CAP = 20_000
+_DENY_READ_DRIVE = re.compile(r"^[A-Za-z]:")
+
+
+def _parse_deny_read(value: Any, *, config_path: Path) -> tuple[str, ...]:
+    """Validate ``deny_read``: plain repository-relative POSIX globs only."""
+
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(item, str) and item.strip() for item in value):
+        raise SourceGraphError(f"source_graph_ignore_invalid:{config_path}:deny_read_must_be_string_list")
+    globs: list[str] = []
+    for original in value:
+        item = original.strip()
+        trimmed = item.rstrip("/")
+        if (
+            "\\" in item
+            or "\x00" in item
+            or item.startswith("/")
+            or _DENY_READ_DRIVE.match(item)
+            or any(part in ("", ".", "..") for part in trimmed.split("/"))
+        ):
+            raise SourceGraphError(f"source_graph_ignore_invalid:{config_path}:deny_read_must_be_relative")
+        globs.append(trimmed)
+    return tuple(dict.fromkeys(globs))
+
+
+def _deny_read_globs(repo_root: Path) -> tuple[str, ...]:
+    """The repository's ``deny_read`` globs; an unreadable policy fails closed."""
+
+    path = ignore_config_path(repo_root)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return ()
+    except OSError as exc:
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:{exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:regular_file_required")
+    if info.st_size > MAX_POLICY_BYTES:
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:too_large")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:{exc}") from exc
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:{exc}") from exc
+    if not isinstance(payload, dict):
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:schema_id")
+    globs = _parse_deny_read(payload.get("deny_read"), config_path=path)
+    return globs
+
+
+def _deny_lexical_rule(
+    relative: str, globs: tuple[str, ...], *, is_dir: bool = False,
+) -> str | None:
+    """First glob denying ``relative`` or one of its ancestor directories.
+
+    Pure string work, never a filesystem call. Case-folded on every host, so a
+    case-insensitive filesystem cannot reach a denied file by another spelling.
+    """
+
+    if not globs:
+        return None
+    folded = relative.strip().replace("\\", "/").strip("/").casefold()
+    if not folded:
+        return None
+    parts = folded.split("/")
+    for glob in globs:
+        pattern = (glob.casefold(),)
+        if _glob_ignored(folded, pattern, is_dir=is_dir):
+            return glob
+        for depth in range(1, len(parts)):
+            if _glob_ignored("/".join(parts[:depth]), pattern, is_dir=True):
+                return glob
+    return None
+
+
+def _denied_rule_for_globs(
+    repo_root: Path, target: Any, globs: tuple[str, ...],
+) -> str | None:
+    """``denied_rule`` against already-loaded globs (one policy read per query)."""
+
+    if not globs:
+        return None
+    raw = os.fspath(target) if isinstance(target, os.PathLike) else str(target or "")
+    raw = raw.strip()
+    text = raw.replace("\\", "/")
+    if not text:
+        return None
+    root = repo_root.resolve()
+    relative: str | None = None
+    if text.startswith("/") or _DENY_READ_DRIVE.match(text):
+        absolute = Path(os.path.normpath(raw))
+        for base in (root, Path(repo_root)):
+            try:
+                relative = absolute.relative_to(base).as_posix()
+                break
+            except ValueError:
+                continue
+        if relative is None:
+            try:
+                relative = absolute.resolve().relative_to(root).as_posix()
+            except (OSError, ValueError):
+                return DENY_READ_OUTSIDE_ROOT_RULE
+    else:
+        relative = posixpath.normpath(text)
+    if relative in ("", "."):
+        return None
+    if relative == ".." or relative.startswith("../"):
+        return DENY_READ_OUTSIDE_ROOT_RULE
+    candidates = [relative]
+    suffix = _FILE_TARGET_LINE_SUFFIX.fullmatch(relative)
+    if suffix is not None:
+        candidates.append(suffix.group(1))
+    for candidate in candidates:
+        rule = _deny_lexical_rule(candidate, globs)
+        if rule is not None:
+            return rule
+    # A symlink is judged on the file it reaches, never only on its own name.
+    for candidate in candidates:
+        try:
+            real = (root / candidate).resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if not real.is_relative_to(root):
+            return DENY_READ_OUTSIDE_ROOT_RULE
+        real_relative = real.relative_to(root).as_posix()
+        if real_relative != candidate:
+            rule = _deny_lexical_rule(real_relative, globs)
+            if rule is not None:
+                return rule
+    return None
+
+
+def denied_rule(repo_root: Path, relpath: Any) -> str | None:
+    """The ``deny_read`` rule forbidding a read of ``relpath``, or None.
+
+    ``relpath`` may be repository-relative (``./`` and ``..`` are normalized
+    first), absolute, or carry a ``:START-END`` window. A path that resolves
+    outside the repository answers ``DENY_READ_OUTSIDE_ROOT_RULE``. With no
+    ``deny_read`` globs configured nothing is ever denied.
+    """
+
+    return _denied_rule_for_globs(repo_root, relpath, _deny_read_globs(repo_root))
+
+
+def is_denied(repo_root: Path, relpath: Any) -> bool:
+    """True when a ``deny_read`` glob forbids reading ``relpath``."""
+
+    return denied_rule(repo_root, relpath) is not None
+
+
+def _read_denied(
+    repo_root: Path, relpath: Any, deny_globs: tuple[str, ...] | None,
+) -> bool:
+    """``is_denied`` for a low-level reader.
+
+    A caller that already loaded the policy for this query passes its globs, so
+    the reader costs no second policy read (an empty tuple costs nothing at
+    all); ``None`` loads the policy here.
+    """
+
+    globs = _deny_read_globs(repo_root) if deny_globs is None else deny_globs
+    return _denied_rule_for_globs(repo_root, relpath, globs) is not None
+
+
+def _refuse_denied(repo_root: Path, target: Any, globs: tuple[str, ...]) -> None:
+    """Raise the refusal naming the rule when ``target`` is a denied path."""
+
+    rule = _denied_rule_for_globs(repo_root, target, globs)
+    if rule is not None:
+        raise SourceGraphError(f"{DENY_READ_ERROR_PREFIX}:{rule}")
+
+
+def _refuse_denied_query(repo_root: Path, query: Any, globs: tuple[str, ...]) -> None:
+    """Refuse a free-text lookup only when it names a denied repository path.
+
+    Unlike a file target, a query term that merely looks absolute (``/health``)
+    is not a read of anything outside the repository, so it is never refused.
+    """
+
+    rule = _denied_rule_for_globs(repo_root, query, globs)
+    if rule is not None and rule != DENY_READ_OUTSIDE_ROOT_RULE:
+        raise SourceGraphError(f"{DENY_READ_ERROR_PREFIX}:{rule}")
+
+
+def _deny_qualname_rule(qualname: str, globs: tuple[str, ...]) -> str | None:
+    """First glob denying the file a symbol qualname names, or None.
+
+    Qualnames are not plain paths: the Python indexer writes
+    ``<file_path>.<dotted symbol>`` (``src/m.py.Gold.answer``, pinned by
+    ``test_real_indexed_qualnames_resolve_to_their_file``), C++ rows
+    ``<file_path>::<spelling>`` (``_cpp_qualified_body_row``) and line anchors
+    ``<file_path>:<line>``. After the ``::`` / ``:line`` suffix is cut, each
+    ``.``-prefix of the last path component is a candidate file; a candidate
+    that is not the real file can only over-deny, never leak.
+    """
+
+    if not globs:
+        return None
+    text = qualname.split("::", 1)[0]
+    anchored = _FILE_TARGET_LINE_SUFFIX.fullmatch(text)
+    if anchored is not None:
+        text = anchored.group(1)
+    rule = _deny_lexical_rule(text, globs)
+    if rule is not None:
+        return rule
+    head, _, leaf = text.rpartition("/")
+    prefix = f"{head}/" if head else ""
+    end = leaf.find(".")
+    while end > 0:
+        rule = _deny_lexical_rule(prefix + leaf[:end], globs)
+        if rule is not None:
+            return rule
+        end = leaf.find(".", end + 1)
+    return None
+
+
+def _deny_row_denied(row: dict[str, Any], globs: tuple[str, ...]) -> bool:
+    # One owner for "which row keys name a file": the include-root row filter's tuple.
+    for key in _INCLUDE_ROOT_ROW_PATH_KEYS:
+        value = row.get(key)
+        if not isinstance(value, str):
+            continue
+        if key.endswith("qualname"):
+            rule = _deny_qualname_rule(value, globs)
+        else:
+            rule = _deny_lexical_rule(value, globs)
+        if rule is not None:
+            return True
+    nested = row.get("file")
+    return isinstance(nested, dict) and _deny_row_denied(nested, globs)
+
+
+def _drop_denied_rows(rows: list[Any], globs: tuple[str, ...]) -> list[Any]:
+    """``rows`` without any row read from a denied path (identity when no globs)."""
+
+    if not globs:
+        return rows
+    return [row for row in rows if not (isinstance(row, dict) and _deny_row_denied(row, globs))]
+
+
+def _deny_scrub_payload(value: Any, globs: tuple[str, ...]) -> Any:
+    """Drop every reply row, path string or path key naming a denied path.
+
+    The read paths already refuse denied files; this keeps a row indexed before
+    the deny list existed (or an edge pointing at one) out of the reply.
+    """
+
+    if not globs:
+        return value
+    if isinstance(value, dict):
+        # A denied path may sit in a key ({"secret/x": ...}) or in a value
+        # ({"target": "secret/x"}); only strings that look like paths are tested.
+        return {
+            key: _deny_scrub_payload(item, globs)
+            for key, item in value.items()
+            if not (isinstance(key, str) and "/" in key and _deny_qualname_rule(key, globs))
+            and not (
+                isinstance(item, str) and "/" in item
+                and _deny_qualname_rule(item, globs)
+            )
+        }
+    if isinstance(value, list):
+        kept: list[Any] = []
+        for item in value:
+            if isinstance(item, dict) and _deny_row_denied(item, globs):
+                continue
+            if isinstance(item, str) and _deny_qualname_rule(item, globs) is not None:
+                continue
+            kept.append(_deny_scrub_payload(item, globs))
+        return kept
+    return value
+
+
+def _count_denied_paths(
+    repo_root: Path, globs: tuple[str, ...], prefix: str = "",
+) -> tuple[int, bool]:
+    """``(denied files under prefix, capped)``: a count, never a name or a byte.
+
+    Only directory entries are listed; no denied file is opened or stat'ed. The
+    walk visits at most ``DENY_READ_COUNT_FILE_CAP`` files.
+    """
+
+    if not globs:
+        return 0, False
+    root = repo_root.resolve()
+    start = root / prefix if prefix else root
+    count = 0
+    visited = 0
+    for current, dirnames, filenames in os.walk(start, followlinks=False):
+        current_path = Path(current)
+        current_rel = "" if current_path == root else current_path.relative_to(root).as_posix()
+        dirnames[:] = sorted(name for name in dirnames if name not in DEFAULT_EXCLUDE_DIR_NAMES)
+        for filename in sorted(filenames):
+            visited += 1
+            if visited > DENY_READ_COUNT_FILE_CAP:
+                return count, True
+            rel = f"{current_rel}/{filename}" if current_rel else filename
+            if _deny_lexical_rule(rel, globs) is not None:
+                count += 1
+    return count, False
 
 
 def load_ignore_policy(repo_root: Path) -> SourceGraphIgnorePolicy:
@@ -1317,6 +1635,7 @@ def load_ignore_policy(repo_root: Path) -> SourceGraphIgnorePolicy:
         revision,
         True,
         tuple(dict.fromkeys(include_roots)),
+        _parse_deny_read(payload.get("deny_read"), config_path=path),
     )
 
 
@@ -1325,7 +1644,7 @@ def source_graph_policy_view(repo_root: Path) -> dict[str, Any]:
 
     policy = load_ignore_policy(repo_root)
     languages = sglanguages.public_registry(disabled_languages=policy.disabled_languages)
-    return {
+    view: dict[str, Any] = {
         "ok": True,
         "schema_id": POLICY_SCHEMA_ID,
         "revision": policy.revision,
@@ -1337,6 +1656,9 @@ def source_graph_policy_view(repo_root: Path) -> dict[str, Any]:
         "exclude_globs": list(policy.exclude_globs),
         "include_roots": list(policy.include_roots),
     }
+    if policy.deny_read:
+        view["deny_read"] = list(policy.deny_read)
+    return view
 
 
 def update_language_policy(
@@ -1379,6 +1701,9 @@ def update_language_policy(
     }
     if current.include_roots:
         payload["include_roots"] = list(current.include_roots)
+    if current.deny_read:
+        # A language switch must never silently drop the repository's deny list.
+        payload["deny_read"] = list(current.deny_read)
     path = ignore_config_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.is_symlink():
@@ -1521,6 +1846,24 @@ def _gitignored_rel(rel: str, scan: _GitIgnoreScan) -> bool:
     return rel in scan.ignored_files
 
 
+def _indexed_file_denied(
+    repo_root: Path, path: Path, rel: str, deny_read: tuple[str, ...],
+) -> bool:
+    """True when the walked file ``rel`` -- or the file a symlink reaches -- is denied."""
+
+    if _deny_lexical_rule(rel, deny_read) is not None:
+        return True
+    if not path.is_symlink():
+        return False
+    try:
+        real = path.resolve()
+    except (OSError, RuntimeError):
+        return True
+    if not real.is_relative_to(repo_root):
+        return False
+    return _deny_lexical_rule(real.relative_to(repo_root).as_posix(), deny_read) is not None
+
+
 def iter_source_files(
     repo_root: Path, *, gitignore_scan: _GitIgnoreScan | None = None,
 ) -> list[Path]:
@@ -1547,6 +1890,7 @@ def iter_source_files(
         traversal_errors.append(f"{location}: {detail or type(exc).__name__}")
 
     include_roots = policy.include_roots
+    deny_read = policy.deny_read
     covered: set[str] = set()
     for current, dirnames, filenames in os.walk(
         repo_root,
@@ -1563,6 +1907,9 @@ def iter_source_files(
             ignored = current_covered or (gitignore.applied and rel in gitignore.ignored_dirs)
             if not index_admits(index_policy, rel, is_dir=True, ignored=ignored):
                 continue
+            if deny_read and _deny_lexical_rule(rel, deny_read, is_dir=True) is not None:
+                # NF-2026-02502: a denied tree is never walked, so never indexed.
+                continue
             if _is_nested_linked_worktree_dir(repo_root, candidate):
                 continue
             if ignored and not _under_include_root(rel, include_roots):
@@ -1574,6 +1921,8 @@ def iter_source_files(
             rel = f"{current_rel}/{filename}" if current_rel else filename
             ignored = current_covered or (gitignore.applied and rel in gitignore.ignored_files)
             if not index_admits(index_policy, rel, is_dir=False, ignored=ignored):
+                continue
+            if deny_read and _indexed_file_denied(repo_root, current_path / filename, rel, deny_read):
                 continue
             out.append(current_path / filename)
     if traversal_errors:
@@ -6798,6 +7147,16 @@ def bodygrep_query(
         page.get("scan_truncated") or page.get("next_cursor") or oversized_count
     )
     page["result_state"] = "incomplete" if incomplete else "complete"
+    if cursor is None:
+        # NF-2026-02502: name how many denied files the scope holds -- a count,
+        # never a path or a byte -- once per query, never per continuation page.
+        deny_globs = _deny_read_globs(repo_root)
+        if deny_globs:
+            prefix = str(target or "").strip().replace("\\", "/").strip("/")
+            denied_count, denied_capped = _count_denied_paths(repo_root, deny_globs, prefix)
+            page["denied_paths_skipped"] = denied_count
+            if denied_capped:
+                page["denied_paths_skipped_capped"] = True
     if not page.get("matches") and incomplete:
         files_total = _bodygrep_indexed_file_count(repo_root)
         if not page.get("target"):
@@ -6896,6 +7255,11 @@ def _bodygrep_query_page(
             or ".." in target_parts
         ):
             raise SourceGraphError("bodygrep_target_invalid")
+    # NF-2026-02502: one policy read per page; a denied target is refused by
+    # rule, and every denied candidate below is skipped before it is touched.
+    deny_globs = _deny_read_globs(repo_root)
+    if normalized_target:
+        _refuse_denied(repo_root, normalized_target, deny_globs)
 
     # The walk is ORDER BY (scan tier, file_path): first-party files before
     # vendored ones. ``AIWorkhubCli/third_party/`` sorts before ``src/``, so a
@@ -6970,6 +7334,9 @@ def _bodygrep_query_page(
     stream_marks: dict[int, tuple[int, int]] = {}
     stream_degraded = False
     for file_path in candidates:
+        if deny_globs and _deny_lexical_rule(file_path, deny_globs) is not None:
+            # Decided on the indexed path alone: no stat, cache probe or open.
+            continue
         if literal_probe is not None and literal_probe.absent:
             # Prove absence from the plain path's stat (the same stat the index
             # recorded) before resolving: a pruned file is never opened, so it
@@ -6985,6 +7352,11 @@ def _bodygrep_query_page(
                 continue
         candidate = (repo_root / file_path).resolve()
         if not candidate.is_relative_to(repo_root):
+            continue
+        if deny_globs and _deny_lexical_rule(
+            candidate.relative_to(repo_root).as_posix(), deny_globs,
+        ) is not None:
+            # A symlink reaching a denied file is judged on what it reaches.
             continue
         # Decide on SIZE before paying for the read. Reading first meant an
         # 8.68 MB data artifact was fully loaded only to be rejected, and the
@@ -7389,9 +7761,12 @@ def next_file_window_fields(file_path: str, context: dict[str, Any]) -> dict[str
 
 def _bounded_file_preview(
     repo_root: Path, file_path: str, *, max_bytes: int,
+    deny_globs: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Read one exact repository file without exposing an unbounded body."""
 
+    if _read_denied(repo_root, file_path, deny_globs):
+        return {}
     try:
         root = repo_root.resolve()
         target = (root / file_path).resolve()
@@ -7475,9 +7850,12 @@ def ranged_text_preview(text: str, line_range: tuple[int, int]) -> dict[str, Any
 
 def _ranged_file_preview(
     repo_root: Path, file_path: str, line_range: tuple[int, int],
+    deny_globs: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Read one exact line window from a repository file."""
 
+    if _read_denied(repo_root, file_path, deny_globs):
+        return {}
     try:
         root = repo_root.resolve()
         target = (root / file_path).resolve()
@@ -7736,7 +8114,12 @@ def file_query(
 
     budget = max(1, min(int(budget), MAX_BUDGET_ROWS))
     requested_path = file_path
+    # NF-2026-02502: a denied target is refused by rule before any lookup or read.
+    deny_globs = _deny_read_globs(repo_root)
+    _refuse_denied(repo_root, requested_path, deny_globs)
     file_path = _normalize_file_target(repo_root, file_path)
+    if deny_globs:
+        _refuse_denied(repo_root, file_path, deny_globs)
     conn = connect(resolve_db_path(repo_root), read_only=True)
     file_freshness: dict[str, Any] | None = None
     try:
@@ -7773,7 +8156,7 @@ def file_query(
                     )
                 file_path, line_range, payload = base, (start, end), base_payload
         if payload.get("found"):
-            file_freshness = _file_freshness_state(conn, repo_root, file_path)
+            file_freshness = _file_freshness_state(conn, repo_root, file_path, deny_globs)
     finally:
         conn.close()
     if file_freshness is not None:
@@ -7808,10 +8191,11 @@ def file_query(
             payload.update(_bounded_file_preview(
                 repo_root, file_path,
                 max_bytes=min(4096, max(1024, budget * 128)),
+                deny_globs=deny_globs,
             ))
             payload.update(next_file_window_fields(file_path, payload))
         else:
-            ranged_fields = _ranged_file_preview(repo_root, file_path, line_range)
+            ranged_fields = _ranged_file_preview(repo_root, file_path, line_range, deny_globs)
             payload.update(ranged_fields)
         file_match = {
             **dict(payload.get("file") or {}),
@@ -8116,15 +8500,25 @@ def _body_candidate_rows(
 def _body_materialize(
     conn: sqlite3.Connection, repo_root: Path, row: sqlite3.Row,
     include_roots: tuple[str, ...] | None = None,
+    deny_globs: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     result = dict(row)
+    if deny_globs is None:
+        deny_globs = _deny_read_globs(repo_root)
+    if _read_denied(repo_root, str(result["file_path"]), deny_globs):
+        # NF-2026-02502: decided before any freshness hash or read of the file.
+        result["freshness"] = {"state": DENY_READ_STATE}
+        result["source"] = ""
+        return result
     if include_roots is None:
         include_roots = load_ignore_policy(repo_root).include_roots
     if include_roots and _under_include_root(str(result["file_path"]), include_roots):
         scan = _scan_git_ignored_paths(repo_root.resolve())
         if scan.applied and _gitignored_rel(str(result["file_path"]), scan):
             result["untracked"] = True
-    freshness = _file_freshness_state(conn, repo_root, str(result["file_path"]))
+    freshness = _file_freshness_state(
+        conn, repo_root, str(result["file_path"]), deny_globs,
+    )
     result["freshness"] = freshness
     # Only a file whose on-disk sha256 still matches the indexed source_hash may
     # be sliced with its stored line numbers. A stale file is re-parsed in
@@ -8236,14 +8630,25 @@ def _body_matches_counted(
 ) -> tuple[list[dict[str, Any]], int, int]:
     """``(materialized matches, total kept, include-root rows omitted)``."""
 
-    include_roots = load_ignore_policy(repo_root).include_roots
+    policy = load_ignore_policy(repo_root)
+    include_roots = policy.include_roots
+    deny_globs = policy.deny_read
+    if deny_globs and path_prefix:
+        _refuse_denied(repo_root, path_prefix, deny_globs)
+    candidates = _body_candidate_rows(conn, name, path_prefix)
+    if deny_globs:
+        # NF-2026-02502: a row indexed before the deny list is dropped unread.
+        candidates = [
+            row for row in candidates
+            if _deny_lexical_rule(str(row["file_path"]), deny_globs) is None
+        ]
     rows, omitted = _split_include_root_rows(
-        _body_candidate_rows(conn, name, path_prefix),
+        candidates,
         _discovery_omit_roots(repo_root, path_prefix, include_roots),
     )
     return (
         [
-            _body_materialize(conn, repo_root, row, include_roots)
+            _body_materialize(conn, repo_root, row, include_roots, deny_globs)
             for row in rows[:max(1, limit)]
         ],
         len(rows),
@@ -8696,9 +9101,13 @@ def _call_edges_for_files(
     return sginsights.call_edges(conn, files, limit=limit)
 
 
-def _disk_source_hash(repo_root: Path, file_path: str) -> str | None:
+def _disk_source_hash(
+    repo_root: Path, file_path: str, deny_globs: tuple[str, ...] | None = None,
+) -> str | None:
     """sha256 of one repository file on disk, or None if unreadable/out of tree."""
 
+    if _read_denied(repo_root, file_path, deny_globs):
+        return None
     try:
         root = repo_root.resolve()
         target = (root / str(file_path)).resolve()
@@ -8711,6 +9120,7 @@ def _disk_source_hash(repo_root: Path, file_path: str) -> str | None:
 
 def _file_freshness_state(
     conn: sqlite3.Connection, repo_root: Path, file_path: str,
+    deny_globs: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Compare the indexed ``source_hash`` against the file on disk.
 
@@ -8722,13 +9132,18 @@ def _file_freshness_state(
     line numbers can still be trusted to slice the live file.
     """
 
+    if deny_globs is None:
+        deny_globs = _deny_read_globs(repo_root)
+    if _read_denied(repo_root, file_path, deny_globs):
+        # NF-2026-02502: a denied file is never hashed, never nudged as stale.
+        return {"state": DENY_READ_STATE, "indexed_source_hash": None, "disk_source_hash": None}
     row = conn.execute(
         "SELECT source_hash FROM files WHERE file_path=?", (file_path,),
     ).fetchone()
     stored = None
     if row is not None and row["source_hash"] is not None:
         stored = str(row["source_hash"])
-    disk = _disk_source_hash(repo_root, file_path)
+    disk = _disk_source_hash(repo_root, file_path, deny_globs)
     if disk is None:
         state = "missing"
     elif stored is None:
@@ -8823,6 +9238,7 @@ _DISK_EXTRACT_OK = frozenset({"ok", "file_evidence_only"})
 
 def _disk_extraction(
     repo_root: Path, file_path: str, cache: dict[str, Any] | None = None,
+    deny_globs: tuple[str, ...] | None = None,
 ) -> tuple[Any, list[str]] | None:
     """Parse one file's current on-disk bytes in memory, never writing the index.
 
@@ -8832,6 +9248,8 @@ def _disk_extraction(
     extractor refused it; the caller then keeps its explicit stale/missing state.
     """
 
+    if _read_denied(repo_root, file_path, deny_globs):
+        return None
     if cache is not None and file_path in cache:
         return cache[file_path]
     found: tuple[Any, list[str]] | None = None
@@ -8912,6 +9330,7 @@ def _serve_stale_row_from_disk(
 
 def _source_snippet(
     repo_root: Path, row: dict[str, Any], *, max_chars: int = 4000, fresh: bool = True,
+    deny_globs: tuple[str, ...] | None = None,
 ) -> str:
     # A caller that cannot prove the indexed ``source_hash`` still matches the
     # file on disk must never receive lines sliced with the prior generation's
@@ -8919,7 +9338,13 @@ def _source_snippet(
     if not fresh:
         return ""
     try:
-        target = (repo_root / str(row["file_path"])).resolve()
+        file_path = str(row["file_path"])
+    except (KeyError, IndexError, TypeError):
+        return ""
+    if _read_denied(repo_root, file_path, deny_globs):
+        return ""
+    try:
+        target = (repo_root / file_path).resolve()
         if not target.is_relative_to(repo_root.resolve()):
             return ""
         lines = target.read_text(encoding="utf-8").splitlines()
@@ -8975,6 +9400,10 @@ def _query_payload(
 ) -> dict[str, Any]:
     budget = max(1, min(int(budget), MAX_BUDGET_ROWS))
     byte_cap = max(512, budget * 512)
+    deny_globs = _deny_read_globs(repo_root)
+    _refuse_denied_query(repo_root, query, deny_globs)
+    if target:
+        _refuse_denied_query(repo_root, target, deny_globs)
     db_path = resolve_db_path(repo_root)
     conn = connect(db_path, read_only=True)
     try:
@@ -8995,7 +9424,9 @@ def _query_payload(
             )
         except SourceGraphCorruptIndexError as exc:
             return _corrupt_query_payload(mode, query, budget, target, exc)
-        matches, find_omitted = _split_include_root_rows(matches, omit_roots)
+        matches, find_omitted = _split_include_root_rows(
+            _drop_denied_rows(matches, deny_globs), omit_roots,
+        )
         matches, truncated = _bounded_rows(matches[:budget], budget, byte_cap)
         files = _candidate_files(matches, limit=min(budget, 16))
         payload: dict[str, Any] = {
@@ -9024,7 +9455,7 @@ def _query_payload(
                 conn, top["qualname"], depth=1, limit=min(budget, 50)
             )["neighbors"]
         payload = _omit_include_root_rows(payload, omit_roots, find_omitted)
-        return _fit_payload_bytes(payload, byte_cap)
+        return _fit_payload_bytes(_deny_scrub_payload(payload, deny_globs), byte_cap)
     finally:
         conn.close()
 
@@ -9213,6 +9644,8 @@ def context_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, An
     """
 
     budget = max(1, min(int(budget), MAX_BUDGET_ROWS))
+    deny_globs = _deny_read_globs(repo_root)
+    _refuse_denied_query(repo_root, query, deny_globs)
     db_path = resolve_db_path(repo_root)
     conn = connect(db_path, read_only=True)
     file_freshness: dict[str, dict[str, Any]] = {}
@@ -9220,12 +9653,13 @@ def context_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, An
         exact = conn.execute("SELECT 1 FROM files WHERE file_path=?", (query,)).fetchone()
         line_target = None if exact else _parse_line_target(conn, query)
         if line_target is not None:
+            _refuse_denied_query(repo_root, line_target[0], deny_globs)
             focused = _line_target_context(conn, repo_root, query, budget, *line_target)
             if focused is not None:
-                return focused
+                return _deny_scrub_payload(focused, deny_globs)
         # With no definition at or before the line, the file itself answers.
         lookup = line_target[0] if line_target is not None else query
-        matches = find(conn, lookup, limit=budget)
+        matches = _drop_denied_rows(find(conn, lookup, limit=budget), deny_globs)
         files = (
             [lookup] if exact or line_target is not None
             else _candidate_files(matches, limit=min(8, budget))
@@ -9234,7 +9668,7 @@ def context_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, An
         remaining = budget
         for path in files[:4]:
             item = context(conn, path)
-            fresh = _file_freshness_state(conn, repo_root, path)
+            fresh = _file_freshness_state(conn, repo_root, path, deny_globs)
             file_freshness[path] = fresh
             item["freshness"] = fresh
             per_file = max(1, min(8, remaining))
@@ -9244,7 +9678,7 @@ def context_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, An
                 if entity.get("kind") in {"function", "method", "class", "struct"}:
                     entity["source"] = _source_snippet(
                         repo_root, {**entity, "file_path": path}, max_chars=800,
-                        fresh=fresh["state"] == "fresh",
+                        fresh=fresh["state"] == "fresh", deny_globs=deny_globs,
                     )
             contexts.append(item)
             remaining -= len(item["entities"]) + len(item["edges"])
@@ -9266,7 +9700,9 @@ def context_query(repo_root: Path, query: str, budget: int = 64) -> dict[str, An
             # No definition sits at or before the line, so the file itself answered.
             payload["line_target"] = {"file_path": lookup, "line": line_target[1]}
             payload["line_resolution"] = "none"
-        return _fit_payload_bytes(payload, max(4096, budget * 768))
+        return _fit_payload_bytes(
+            _deny_scrub_payload(payload, deny_globs), max(4096, budget * 768),
+        )
     finally:
         conn.close()
 
@@ -10674,10 +11110,12 @@ def bundle(repo_root: Path, bundle_type: str, query: str, max_lines: int = 64) -
         raise SourceGraphError(f"invalid_bundle_type:{bundle_type}")
     budget = max(1, min(int(max_lines), MAX_BUDGET_ROWS))
     byte_cap = max(512, budget * 512)
+    deny_globs = _deny_read_globs(repo_root)
+    _refuse_denied_query(repo_root, query, deny_globs)
     db_path = resolve_db_path(repo_root)
     conn = connect(db_path, read_only=True)
     try:
-        matches = find(conn, query, limit=budget)
+        matches = _drop_denied_rows(find(conn, query, limit=budget), deny_globs)
         sections: list[dict[str, Any]] = []
         remaining = budget
         seen_files: set[str] = set()
@@ -10689,7 +11127,7 @@ def bundle(repo_root: Path, bundle_type: str, query: str, max_lines: int = 64) -
                 continue
             seen_files.add(match["file_path"])
             ctx = context(conn, match["file_path"])
-            fresh = _file_freshness_state(conn, repo_root, match["file_path"])
+            fresh = _file_freshness_state(conn, repo_root, match["file_path"], deny_globs)
             file_freshness[match["file_path"]] = fresh
             ctx["freshness"] = fresh
             ctx["entities"] = ctx["entities"][: max(1, remaining)]
@@ -10697,7 +11135,7 @@ def bundle(repo_root: Path, bundle_type: str, query: str, max_lines: int = 64) -
                 if entity.get("kind") in {"function", "method", "class", "struct"}:
                     entity["source"] = _source_snippet(
                         repo_root, {**entity, "file_path": match["file_path"]}, max_chars=2400,
-                        fresh=fresh["state"] == "fresh",
+                        fresh=fresh["state"] == "fresh", deny_globs=deny_globs,
                     )
             sections.append(ctx)
             remaining -= len(ctx["entities"])
@@ -10728,7 +11166,7 @@ def bundle(repo_root: Path, bundle_type: str, query: str, max_lines: int = 64) -
             task_evidence["impact"] = sginsights.impact_insights(
                 conn, repo_root, matches, budget=min(budget, 24),
             )
-        return _fit_payload_bytes({
+        return _fit_payload_bytes(_deny_scrub_payload({
             "mode": "bundle", "bundle_type": bundle_type, "query": query,
             "budget": budget, "sections": sections,
             "outgoing_calls": outgoing, "incoming_calls": incoming,
@@ -10736,7 +11174,7 @@ def bundle(repo_root: Path, bundle_type: str, query: str, max_lines: int = 64) -
             "task_evidence": task_evidence,
             "freshness": _overall_freshness(file_freshness),
             "truncated": truncated,
-        }, byte_cap)
+        }, deny_globs), byte_cap)
     finally:
         conn.close()
 
@@ -13076,6 +13514,11 @@ def index_file(
     repo_root = repo_root.resolve()
     resolved = _validate_single_file_path(repo_root, path)
     rel = Path(path).as_posix()
+    # NF-2026-02502: a denied file is never read into the index, one path at a
+    # time or otherwise; refused by rule before the authenticated snapshot.
+    deny_globs = _deny_read_globs(repo_root)
+    if deny_globs:
+        _refuse_denied(repo_root, rel, deny_globs)
 
     # A path git's own ignore rules exclude is refused the same way an
     # excluded-dir/glob path already is above: fail closed rather than
