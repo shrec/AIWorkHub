@@ -1,0 +1,132 @@
+# Validation lane: what a validation command may write
+
+A card's `validation` rows run **inside the sandbox** (on Windows, the
+request's own AppContainer, offline, no capability SIDs). This page lists
+exactly which paths such a row can write, and when a build has to move to the
+host lane instead.
+
+## The writable set
+
+| Path | Access | Notes |
+| --- | --- | --- |
+| Worktree root (the request directory) | `read_execute` | Never writable, whatever `allowed_writes` says. |
+| Request `HOME` (`HOME`, `USERPROFILE`) | `modify` | Revoked when the launch closes. |
+| Request temp (`TMP`, `TEMP`) | `modify` | Revoked when the launch closes. Only request-scoped paths inside a sandbox root are granted (`windows_appcontainer.request_scoped_grants`). |
+| dotnet `obj`/`bin` | via `HOME` | `dotnet build/test/restore/publish/run` is rewritten to `--artifacts-path <HOME>/dotnet-artifacts`, and NuGet/APPDATA state goes to `HOME` too (`worker_workspace_appcontainer_dotnet`). |
+| One CMake/Ninja build dir | `modify`, revocable | Only when every condition below holds (NF-2026-02516). |
+
+Nothing else gains write access. In particular, **`allowed_writes` alone does
+not grant validation-time writes.** `allowed_writes` is the scope the *worker*
+may change and promote. It does not grant the validation command anything.
+
+## The CMake build-dir grant
+
+For a validation row of the form
+
+- `cmake -B <dir> ...` / `cmake -S <src> -B <dir> ...`
+- `cmake --build <dir> ...`
+- `cmake --preset <name>`, `cmake --build --preset <name>`,
+  `cmake --workflow --preset <name>` (the configure preset's `binaryDir`,
+  read from `CMakePresets.json` / `CMakeUserPresets.json` and their
+  `include`s, with `inherits` followed and `${sourceDir}` / `${presetName}`
+  expanded)
+- `ninja -C <dir> ...`
+
+the lane resolves that row's build output directory
+(`worker_workspace_appcontainer_cmake.resolve_build_output_dir`) and grants it
+`modify` **only when all of these hold**:
+
+1. it resolves **strictly under the worktree**. The worktree root itself is
+   refused, and so is any path that escapes the tree. `.git` is refused under
+   every name Windows reads as `.git`: `.git.`, `.git `, `.GIT`,
+   `.git::$INDEX_ALLOCATION` and an 8.3 `GIT~1`;
+2. an `allowed_writes` **glob covers what lands beneath it** (e.g. `out/**`).
+   A bare directory entry such as `out/gnu` covers nothing beneath it, and the
+   grant is refused;
+3. it is **gitignored** in the worktree (`git check-ignore` from the host,
+   with system/global config and fsmonitor off), **and git tracks nothing at
+   or beneath it** (`git ls-files` with a literal, case-folded pathspec is
+   empty). An ignore rule says nothing about files already tracked there;
+4. **no component** between the worktree and the dir is a symlink, junction or
+   other reparse point.
+
+Preset files are read by the host, so they are confined too. Each `include`
+resolves against the including file's directory. An include that is absolute
+or drive-qualified (`/x.json`, `C:x.json`, `\\server\share\x.json`), any
+preset file whose symlink-resolved path leaves the source tree (e.g.
+`../outside.json`), an include cycle, and nesting more than 8 includes deep
+are all refused as `preset_include_refused`. They are never skipped.
+
+The host then pre-creates the directory and checks every component again
+before granting it. The grant is revoked when the launch closes, like `HOME`
+and temp. Because the directory is gitignored and holds no tracked file,
+nothing written there is part of the candidate's changed-file set or its
+promotion.
+
+If any condition fails, or the build dir cannot be resolved (a missing or
+malformed preset file, an unknown macro such as `$env{...}`, an in-source
+configure, a missing `binaryDir`), **no grant is added**. The row's validation
+record then carries
+`validation_output_dir: {"path": ..., "granted": false, "reason":
+"validation_output_dir_not_granted:<reason>"}`. Here `<reason>` is one of:
+
+| `<reason>` | Meaning | `path` |
+| --- | --- | --- |
+| `unresolved` | no build dir could be pinned down | `null` |
+| `preset_include_refused` | a preset include broke the confinement above | `null` |
+| `outside_worktree` | the dir escapes the worktree (or is on another drive) | `null` |
+| `worktree_root` | the dir is the worktree root itself | `null` |
+| `git_metadata` | the dir is `.git` or beneath it, under any alias | `null` |
+| `link_component` | a component is a symlink, junction or reparse point | the dir |
+| `not_in_allowed_writes` | no `allowed_writes` glob covers beneath it | the dir |
+| `not_gitignored` | git does not ignore it | the dir |
+| `tracked_files` | git tracks a file at or beneath it | the dir |
+| `gitignore_unverifiable` | host git could not answer | the dir |
+| `create_failed` | the host could not pre-create it (lane only) | the dir |
+
+A granted dir is recorded with `"granted": true` and `"reason": null`.
+
+Commands other than these cmake/ninja forms (`cmake -E`, `cmake -P`,
+`cmake --version`, `ninja` without `-C`, every non-cmake command) are
+unchanged: they get no extra grant and no receipt field. `ninja` keeps only
+its **last** `-C`, relative to the command's working directory, so
+`ninja -C out -C n` builds in `n`.
+
+## Preflight
+
+`python -m aiworkhub.recipes.preflight_card_winnability --task-id ID` asks the
+same owner, against the canonical tree. A cmake or `ninja -C` row whose output
+dir fails a condition above becomes exactly one blocker
+(`OutputDirDecision.blocker()`):
+
+- `validation_output_denied:<path>` (e.g. `validation_output_denied:out/gnu`)
+  when the dir was pinned inside the tree. This covers `link_component`,
+  `not_in_allowed_writes`, `not_gitignored`, `tracked_files` and
+  `gitignore_unverifiable`;
+- `validation_output_denied:<reason>` when it was not:
+  `validation_output_denied:unresolved`,
+  `validation_output_denied:preset_include_refused`,
+  `validation_output_denied:outside_worktree`,
+  `validation_output_denied:worktree_root` or
+  `validation_output_denied:git_metadata`.
+
+A crash of the check itself is `validation_outputs_unverifiable:<ExceptionName>`.
+Each denied row's entry in `validation_outputs_denied` carries `path`, `reason`
+and a hint naming this page and the host lane. To make such a card winnable,
+either
+
+- put the build dir under a covering `allowed_writes` glob **and** in
+  `.gitignore` (for the hosted case: `out/**` and `out/`), with nothing tracked
+  beneath it, or
+- move the build to the host lane (below).
+
+## When to use `host_commands`
+
+Use the host lane (the card's `host_commands`: argv lists run by the host
+validation stage, outside the AppContainer) for build-heavy cards, e.g.
+C++/Qt (CMake configure + build of a large tree, toolchains that need named
+pipes or system-wide state) or C# solutions beyond what the dotnet rewrite
+covers. Also use it whenever the build writes somewhere other than one
+gitignored build dir: the source tree, an in-source configure, a
+`$env{}`-based `binaryDir`. Keep the sandboxed `validation` rows for checks
+that only read the tree and write to `HOME`/temp.

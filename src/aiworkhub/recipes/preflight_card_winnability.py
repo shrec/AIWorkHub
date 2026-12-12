@@ -13,6 +13,14 @@ named by ``--task-id`` it reports
   that git does not track so the worker's worktree cannot have them;
 * the validation roles the card's ``work_kind`` requires against the roles it
   declares, when the card stores them;
+* every cmake (``-B`` / ``--build`` / ``--preset`` / ``--workflow``) or
+  ``ninja -C`` validation row whose build output dir the validation lane may
+  not write -- not strictly inside the tree, not covered beneath by an
+  ``allowed_writes`` glob, not gitignored or holding tracked files, behind a
+  link, reached through a refused preset include, or unresolvable --
+  decided by ``worker_workspace_appcontainer_cmake``, the same owner the
+  AppContainer lane grants from (see ``docs/VALIDATION_LANE.md``; build-heavy
+  steps belong in the host lane, ``host_commands``);
 * every ``processing`` and ``review`` card whose ``allowed_writes`` overlap this
   card's, with the task ids and the overlapping path pairs.
 
@@ -30,13 +38,15 @@ Blockers are ``<kind>:<detail>`` strings: task_not_pending, card_unreadable,
 allowed_writes_malformed, required_outputs_malformed, validation_malformed,
 allowed_write_invalid, required_output_not_covered, validation_input_missing,
 validation_input_untracked, validation_input_unavailable,
-validation_inputs_unverifiable, validation_roles_invalid, write_overlap,
+validation_inputs_unverifiable, validation_roles_invalid,
+validation_output_denied, validation_outputs_unverifiable, write_overlap,
 peer_write_scope_unknown.
 
 Output keys: ``schema_id task_id topic status winnable blockers allowed_writes
 required_outputs required_outputs_not_covered validation_inputs_missing
-validation_roles write_overlaps write_overlap_count peers_unreadable
-peers_unreadable_count``. Unknown id, absent queue and owner failures exit 2.
+validation_outputs_denied validation_roles write_overlaps write_overlap_count
+peers_unreadable peers_unreadable_count``. Unknown id, absent queue and owner
+failures exit 2.
 """
 
 from __future__ import annotations
@@ -77,6 +87,48 @@ def input_blocker_kinds() -> dict[str, str]:
             "toolchain_authority", "WORKER_WORKTREE_ABSENT"
         ): "validation_input_untracked",
     }
+
+
+def validation_output_denials(
+    commands: list[str], scope: list[str]
+) -> tuple[list[dict[str, Any]], str | None]:
+    """``(denials, error)``: build rows whose output dir the lane may not write.
+
+    The verdict is the AppContainer lane's own (``worker_workspace_appcontainer_cmake``),
+    asked against the canonical tree: commands are parsed by the owner parser,
+    so a leading ``cd`` moves the working directory exactly as at launch. A
+    command the owner cannot parse is no build row anyone can run; a crash of
+    the check itself is reported, never read as a pass.
+    """
+    parse = common.owner_attr("worker_workspace", "_parse_validation_command_detailed")
+    decide = common.owner_attr(
+        "worker_workspace_appcontainer_cmake", "validation_output_dir_decision"
+    )
+    hint = common.owner_attr("worker_workspace_appcontainer_cmake", "HINT")
+    root = common.REPO_ROOT
+    denials: list[dict[str, Any]] = []
+    try:
+        for command in commands:
+            try:
+                tokens, _components, _tmpdir, cd_relative = parse(command)
+            except Exception:  # noqa: BLE001 - the owner parses arbitrary command text
+                continue
+            cwd = root / cd_relative if cd_relative else root
+            decision = decide(tokens, root=root, cwd=cwd, allowed_writes=scope)
+            if decision is None or decision.granted:
+                continue
+            denials.append(
+                {
+                    "command": command[:200],
+                    "path": decision.relative,
+                    "reason": decision.reason,
+                    "blocker": decision.blocker(),
+                    "hint": hint,
+                }
+            )
+    except Exception as exc:  # noqa: BLE001 - an undecidable row is a blocker, not a pass
+        return denials, type(exc).__name__
+    return denials, None
 
 
 def role_contract(card: dict[str, Any], commands: list[str]) -> dict[str, Any]:
@@ -208,6 +260,13 @@ def preflight(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         if inputs_error is not None:
             blockers.append(f"validation_inputs_unverifiable:{inputs_error}")
 
+    output_denials: list[dict[str, Any]] = []
+    if commands_ok:
+        output_denials, outputs_error = validation_output_denials(commands, scope)
+        blockers.extend(item["blocker"] for item in output_denials)
+        if outputs_error is not None:
+            blockers.append(f"validation_outputs_unverifiable:{outputs_error}")
+
     roles = role_contract(card, commands)
     if commands_ok and roles["error"] is not None:
         blockers.append(f"validation_roles_invalid:{roles['error']}")
@@ -235,6 +294,7 @@ def preflight(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "required_outputs": outputs,
         "required_outputs_not_covered": uncovered,
         "validation_inputs_missing": inputs,
+        "validation_outputs_denied": output_denials,
         "validation_roles": roles,
         "write_overlaps": overlaps,
         "write_overlap_count": overlap_count,

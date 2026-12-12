@@ -12842,10 +12842,9 @@ def _run_appcontainer_validation(
         if fanned_out is not None:
             return fanned_out
         effective_argv = _appcontainer_node_validation_argv(effective_argv, node_version)
-    from .worker_workspace_appcontainer_dotnet import (
-        _appcontainer_dotnet_validation_command,
-        _is_appcontainer_dotnet_executable,
-    )
+    from .worker_workspace_appcontainer_cmake import appcontainer_output_dir_lane
+    from .worker_workspace_appcontainer_dotnet import _appcontainer_dotnet_validation_command
+    from .worker_workspace_appcontainer_dotnet import _is_appcontainer_dotnet_executable
     if _is_appcontainer_dotnet_executable(executable):
         # NF-2026-01366: node reuse and the VBCSCompiler need AppContainer-denied
         # global named pipes; obj/bin and the NuGet/APPDATA state must leave the
@@ -12853,6 +12852,7 @@ def _run_appcontainer_validation(
         effective_argv, env = _appcontainer_dotnet_validation_command(
             effective_argv, workspace=workspace, cwd=cwd, env=env
         )
+    output_dir = appcontainer_output_dir_lane(effective_argv, workspace=workspace, cwd=cwd)
     from .windows_build_env import build_tool_env
     if is_windows():
         # NF-2026-01337: every command, python scripts included -- EntryLink
@@ -12903,7 +12903,7 @@ def _run_appcontainer_validation(
                 and os.path.normcase(os.path.normpath(grant.path)) == request_root_key
             )
         ),
-        ContainerGrant(str(request_root), "read_execute"),
+        *output_dir.grants, ContainerGrant(str(request_root), "read_execute"),
         # NF-2026-01042: the host-owned grammar mirror, read-only, if forwarded.
         *mirror_read_grants(workspace.repo, env),
     ]
@@ -13008,12 +13008,12 @@ def _run_appcontainer_validation(
 
         for thread in drains:
             thread.join(_APPCONTAINER_DRAIN_JOIN_SECONDS)
-        return subprocess.CompletedProcess(
+        return output_dir.attach(subprocess.CompletedProcess(
             list(effective_argv),
             outcome.exit_code if outcome.exit_code is not None else 1,
             captured["stdout"].decode("utf-8", errors="replace"),
             captured["stderr"].decode("utf-8", errors="replace"),
-        )
+        ))
     finally:
         if write_ends_open:
             for fd in (stdout_write, stderr_write):
@@ -13667,7 +13667,7 @@ def run_validations(
             stdout = result.stdout or ""
             stderr = result.stderr or ""
             record = {
-                **base_record,
+                **base_record, **getattr(result, "appcontainer_record_fields", {}),
                 "returncode": result.returncode,
                 "timeout_seconds": bounded_timeout,
                 "duration_seconds": round(time.monotonic() - started, 6),
