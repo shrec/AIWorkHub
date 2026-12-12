@@ -314,7 +314,7 @@ def test_every_catalogue_argv_is_execve_shaped_and_shell_free():
     for recipe in mrt.CANONICAL_RECIPES:
         head = recipe.argv[0]
         assert isinstance(head, tr.ArgvLiteral), recipe.id
-        assert head.text in {"git", "python", "node"}, recipe.id
+        assert head.text in {"git", "python", "node", "ctest"}, recipe.id
         for token in recipe.argv:
             if isinstance(token, tr.ArgvLiteral):
                 assert " " not in token.text, (recipe.id, token.text)
@@ -469,6 +469,9 @@ def test_seed_canonical_installs_what_the_project_has_and_is_idempotent(manager)
     ``validation.package_gate_pytest`` is withheld with a measured reason
     rather than registered as a manifest that could only fail.
     """
+    # A Python marker, so the package gate is withheld for its PATH reason and
+    # not for the language one (an empty repository has no language at all).
+    (manager / "pyproject.toml").write_text("", encoding="utf-8")
     plan = mrt.seeding_plan(manager)
     expected = len(plan["selected"])
 
@@ -1451,7 +1454,11 @@ def test_a_project_without_node_is_not_seeded_the_node_recipe(tmp_path, monkeypa
     from it is how a Python-only repository ends up owning a Node recipe it
     will never run.
     """
-    root = _project(tmp_path / "no_node", baseline=("python", "ruff"))
+    root = _project(
+        tmp_path / "no_node",
+        baseline=("python", "ruff"),
+        tests=("pyproject.toml", "package.json"),
+    )
     monkeypatch.setattr(
         mrt,
         "_project_evidence",
@@ -1484,7 +1491,11 @@ def test_a_declared_toolchain_this_host_lacks_is_still_withheld(tmp_path, monkey
     argv, so its absence reads as ``module_absent`` rather than a missing
     executable -- the distinction the reason strings exist to keep.
     """
-    root = _project(tmp_path / "declared_absent", baseline=("python", "ruff"))
+    root = _project(
+        tmp_path / "declared_absent",
+        baseline=("python", "ruff"),
+        tests=("pyproject.toml",),
+    )
     monkeypatch.setattr(
         mrt,
         "_project_evidence",
@@ -1509,7 +1520,11 @@ def test_an_unmeasurable_toolchain_withholds_every_conditional_recipe(
 ):
     """Fail closed: an unseeded recipe is a missing affordance, a wrongly
     seeded one is a manifest that lies."""
-    root = _project(tmp_path / "unmeasurable", baseline=("python",))
+    root = _project(
+        tmp_path / "unmeasurable",
+        baseline=("python",),
+        tests=("pyproject.toml", "package.json", "CMakeLists.txt", "CMakePresets.json"),
+    )
     monkeypatch.setattr(
         mrt,
         "_project_evidence",
@@ -1542,7 +1557,11 @@ def test_an_unmeasurable_toolchain_withholds_every_conditional_recipe(
 
 def test_a_project_that_declares_node_is_seeded_the_node_recipe(tmp_path, monkeypatch):
     """The same decision in the other direction, so it is not vacuous."""
-    root = _project(tmp_path / "with_node", baseline=("python", "ruff", "node"))
+    root = _project(
+        tmp_path / "with_node",
+        baseline=("python", "ruff", "node"),
+        tests=("pyproject.toml", "package.json"),
+    )
     monkeypatch.setattr(
         mrt,
         "_project_evidence",
@@ -1575,9 +1594,13 @@ def test_the_package_gate_is_withheld_when_the_tests_it_names_are_absent(
         for requirement in mrt.CONDITIONAL_REQUIREMENTS
         if requirement.recipe_id == "aiworkhub.validation.package_gate_pytest"
     )
-    absent = _project(tmp_path / "absent", baseline=("python",))
+    absent = _project(
+        tmp_path / "absent", baseline=("python",), tests=("pyproject.toml",)
+    )
     present = _project(
-        tmp_path / "present", baseline=("python",), tests=gate_paths
+        tmp_path / "present",
+        baseline=("python",),
+        tests=("pyproject.toml", *gate_paths),
     )
     monkeypatch.setattr(
         mrt,
@@ -1864,6 +1887,10 @@ def _library_tool(root: Path, body: str = "print('hi')\n") -> Path:
 
 def test_seeding_registers_library_tools_once_and_a_changed_tool_as_a_new_version(manager):
     """The project's tools/ library is seeded; reseeding is a no-op; an edit is a new version."""
+    # A bare .py file is not a Python marker, so the library tool does not make
+    # the project Python; declare Python up front so the baseline already
+    # carries the Python recipes and the tool is the only new registration.
+    (manager / "pyproject.toml").write_text("", encoding="utf-8")
     baseline = mrt.seed_canonical()
     assert baseline["ok"] is True
     stored = len(store.list_recipes(manager))

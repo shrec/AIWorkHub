@@ -17,8 +17,10 @@ This module closes that gap from both ends:
 
 **No execution, at all.** ``tool_recipes`` states that it "deliberately contains
 no execution engine ... it never runs anything", and giving it a registration
-surface and real content does not add one. Nothing here spawns a subprocess,
-opens a socket, or renders an argv vector for execution: a manifest DESCRIBES an
+surface and real content does not add one. No recipe is run here (the one
+subprocess is the bounded ``git ls-files`` that lists a project's files for
+language markers during seeding), nothing opens a socket, and no argv vector is
+rendered for execution: a manifest DESCRIBES an
 invocation the launcher independently performs elsewhere. Every ``argv[0]``
 below is a literal token, every literal is shell-safe by the module's own
 construction-time check, and every fail-closed reason code is surfaced verbatim.
@@ -39,8 +41,11 @@ it is invalid.
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import sqlite3
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -827,6 +832,29 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
         risk_class=tr.RiskClass.MEDIUM,
         cache_policy=tr.CachePolicy.NEVER,
         argv=(tr.lit("node"), tr.lit("--test"), tr.slot("test_paths")),
+    ),
+    # `ctest --preset <preset>` -- the CMake counterpart of the two entries
+    #   above, for a project that carries CMakePresets.json. Seeded only when
+    #   the repository has CMakeLists.txt AND a presets file and ``ctest``
+    #   resolves (see CONDITIONAL_REQUIREMENTS).
+    tr.Recipe(
+        id="aiworkhub.validation.ctest",
+        version="1.0.0",
+        purpose=(
+            "Run a CMake project's tests through a named CMake preset with "
+            "ctest. Seeded only for repositories that carry CMakeLists.txt "
+            "and CMakePresets.json (or CMakeUserPresets.json); gated by "
+            "CONDITIONAL_REQUIREMENTS in src/aiworkhub/manager_recipe_tools.py."
+        ),
+        task_kind=tr.TaskKind.TEST,
+        parameters=(
+            tr.ParamSpec(name="preset", type=tr.ParamType.STR, required=True),
+        ),
+        outputs=(_STDOUT_REPORT,),
+        capabilities=(tr.CAPABILITY_WRITE,),
+        risk_class=tr.RiskClass.MEDIUM,
+        cache_policy=tr.CachePolicy.NEVER,
+        argv=(tr.lit("ctest"), tr.lit("--preset"), tr.slot("preset")),
     ),
     # `DIFF_CHECK_COMMAND = "git diff --check"`
     #   -- src/aiworkhub/task_templates.py:95, appended by
@@ -1701,6 +1729,13 @@ class RecipeRequirement:
     ``toolchain_authority`` -- the head of the exact argv the recipe renders,
     without the caller-supplied paths, so the probe measures the toolchain and
     never a parameter nobody has supplied yet.
+
+    ``markers`` is the language condition: file-name patterns (``fnmatch``,
+    matched against a file's own name anywhere in the tracked tree) of which at
+    least one must exist, else the recipe is withheld as
+    ``language_absent:<language>`` before any host fact is consulted.
+    ``and_markers`` is a second any-of group that must ALSO match. Empty
+    ``markers`` means the recipe is not language-gated.
     """
 
     recipe_id: str
@@ -1708,6 +1743,9 @@ class RecipeRequirement:
     modules: tuple[str, ...] = ()
     executables: tuple[str, ...] = ()
     paths: tuple[str, ...] = ()
+    language: str = ""
+    markers: tuple[str, ...] = ()
+    and_markers: tuple[str, ...] = ()
 
 
 # The files the package gate's pytest targets live in: a node id
@@ -1718,21 +1756,49 @@ _PACKAGE_GATE_PATHS: tuple[str, ...] = tuple(
     )
 )
 
+# Explicit project markers only: a bare ``*.py`` would count a C++ project's own
+# ``tools/`` library as Python and seed pytest, ruff and the package gate.
+_PYTHON_MARKERS: tuple[str, ...] = (
+    "pyproject.toml",
+    "setup.py",
+    "setup.cfg",
+    "requirements*.txt",
+)
+_NODE_MARKERS: tuple[str, ...] = ("package.json",)
+_CMAKE_MARKERS: tuple[str, ...] = ("CMakeLists.txt",)
+_CMAKE_PRESET_MARKERS: tuple[str, ...] = ("CMakePresets.json", "CMakeUserPresets.json")
+
 CONDITIONAL_REQUIREMENTS: tuple[RecipeRequirement, ...] = (
     RecipeRequirement(
         recipe_id="aiworkhub.validation.pytest",
         probe_command="python -m pytest -q",
         modules=("pytest",),
+        language="python",
+        markers=_PYTHON_MARKERS,
     ),
     RecipeRequirement(
         recipe_id="aiworkhub.validation.ruff_check",
         probe_command="python -m ruff check",
         modules=("ruff",),
+        language="python",
+        markers=_PYTHON_MARKERS,
     ),
     RecipeRequirement(
         recipe_id="aiworkhub.validation.node_test",
         probe_command="node --test",
         executables=("node",),
+        language="node",
+        markers=_NODE_MARKERS,
+    ),
+    # CMake presets drive ctest: without both files ``ctest --preset`` has no
+    # preset to resolve and could only fail.
+    RecipeRequirement(
+        recipe_id="aiworkhub.validation.ctest",
+        probe_command="ctest --preset",
+        executables=("ctest",),
+        language="cmake",
+        markers=_CMAKE_MARKERS,
+        and_markers=_CMAKE_PRESET_MARKERS,
     ),
     # The one entry whose argv names files rather than a toolchain. Its
     # literals are this repository's own gates; a project that does not have
@@ -1744,6 +1810,8 @@ CONDITIONAL_REQUIREMENTS: tuple[RecipeRequirement, ...] = (
         ),
         modules=("pytest",),
         paths=_PACKAGE_GATE_PATHS,
+        language="python",
+        markers=_PYTHON_MARKERS,
     ),
 )
 
@@ -1822,10 +1890,144 @@ def _project_evidence(root: Path) -> dict[str, Any]:
     return evidence
 
 
+# A listing is bounded so a pathological tree can only withhold a recipe (the
+# fail-closed direction), never stall seeding.
+_REPOSITORY_FILE_LIMIT = 200_000
+_GIT_LISTING_TIMEOUT_SECONDS = 15.0
+# Why a listing is not the whole tree. Reported in place of ``language_absent``
+# when no marker was found, because a marker missing from a partial listing is
+# not evidence that the language is absent.
+LISTING_TRUNCATED = "listing_truncated"
+LISTING_UNAVAILABLE = "listing_unavailable"
+# Directories whose contents are never the project's own source: dependency and
+# build output. Only the non-git fallback walk needs them; ``git ls-files``
+# already honours the repository's ignore rules.
+_WALK_PRUNED_DIRECTORIES = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".aiworkhub",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".tox",
+        "build",
+        "dist",
+        "out",
+        "target",
+        "vendor",
+    }
+)
+
+
+@dataclass(frozen=True)
+class _Listing:
+    """A bounded file listing and, when it is partial, the reason it is."""
+
+    files: tuple[str, ...] = ()
+    problem: str = ""
+
+
+def _git_listing(root: Path) -> _Listing | None:
+    """Tracked plus untracked-not-ignored paths, or ``None`` when git cannot say."""
+    try:
+        completed = subprocess.run(
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            cwd=str(root),
+            capture_output=True,
+            check=False,
+            timeout=_GIT_LISTING_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    names = [name for name in completed.stdout.decode("utf-8", "replace").split("\0") if name]
+    if len(names) > _REPOSITORY_FILE_LIMIT:
+        return _Listing(tuple(names[:_REPOSITORY_FILE_LIMIT]), LISTING_TRUNCATED)
+    return _Listing(tuple(names))
+
+
+def _walk_listing(root: Path) -> _Listing:
+    """Bounded top-down walk of a tree that is not a git repository root."""
+    found: list[str] = []
+    unreadable: list[OSError] = []
+    for current, directories, names in os.walk(root, onerror=unreadable.append):
+        directories[:] = sorted(
+            name for name in directories if name not in _WALK_PRUNED_DIRECTORIES
+        )
+        relative = Path(os.path.relpath(current, root)).as_posix()
+        prefix = "" if relative == "." else f"{relative}/"
+        for name in sorted(names):
+            if len(found) >= _REPOSITORY_FILE_LIMIT:
+                return _Listing(tuple(found), LISTING_TRUNCATED)
+            found.append(f"{prefix}{name}")
+    return _Listing(tuple(found), LISTING_UNAVAILABLE if unreadable else "")
+
+
+def _repository_files(root: Path) -> _Listing:
+    """Repo-relative POSIX paths of the project's files, bounded.
+
+    ``git ls-files`` when ``root`` is a git repository root (no Source Graph, so
+    seeding works without the graph); a bounded directory walk otherwise.
+    Never raises: a truncated or unreadable tree carries its own ``problem`` so
+    the caller can name that cause instead of claiming a language is absent.
+    """
+    if (root / ".git").exists():
+        listed = _git_listing(root)
+        if listed is not None:
+            return listed
+    try:
+        return _walk_listing(root)
+    except OSError:
+        return _Listing((), LISTING_UNAVAILABLE)
+
+
+def _has_marker(files: Sequence[str], patterns: tuple[str, ...]) -> bool:
+    return any(
+        fnmatch.fnmatchcase(path.rsplit("/", 1)[-1], pattern)
+        for path in files
+        for pattern in patterns
+    )
+
+
+def _language_absent(requirement: RecipeRequirement, files: Sequence[str]) -> bool:
+    """True when the requirement names markers and the tree shows them not all met.
+
+    Markers match a file's own name at any depth: a repository whose only
+    ``package.json`` is in a subdirectory still has Node.
+    """
+    groups = tuple(group for group in (requirement.markers, requirement.and_markers) if group)
+    return bool(groups) and not all(_has_marker(files, group) for group in groups)
+
+
 def _requirement_verdict(
-    root: Path, requirement: RecipeRequirement, evidence: Mapping[str, Any]
+    root: Path,
+    requirement: RecipeRequirement,
+    evidence: Mapping[str, Any],
+    files: Sequence[str] | None = None,
+    listing_problem: str = "",
 ) -> tuple[bool, list[str]]:
-    """Decide one conditional recipe, returning ``(seed, reasons_not_to)``."""
+    """Decide one conditional recipe, returning ``(seed, reasons_not_to)``.
+
+    ``listing_problem`` is the reason the supplied ``files`` is not the whole
+    tree (``listing_truncated`` / ``listing_unavailable``). Markers that ARE
+    found in a partial listing still count; a marker missing from one is not
+    evidence the language is absent, so the listing's own reason is reported
+    instead of ``language_absent``.
+    """
+    if files is None:
+        listing = _repository_files(root)
+        files, listing_problem = listing.files, listing.problem
+    # Language first, before any host-availability fact: python, pytest and node
+    # resolving on the operator's machine says nothing about this repository.
+    if _language_absent(requirement, files):
+        return False, [listing_problem or f"language_absent:{requirement.language}"]
     if not evidence["available"]:
         return False, [f"toolchain_unmeasurable:{evidence['error'] or 'unknown'}"]
     reasons: list[str] = []
@@ -1876,9 +2078,17 @@ def seeding_plan(root: str | Path) -> dict[str, Any]:
         )
     withheld: list[dict[str, Any]] = []
     by_id = {recipe.id: recipe for recipe in CANONICAL_RECIPES}
+    # One bounded listing of the tree for every language-marker check.
+    listing = _repository_files(target)
     for requirement in CONDITIONAL_REQUIREMENTS:
         recipe = by_id[requirement.recipe_id]
-        seed, reasons = _requirement_verdict(target, requirement, evidence)
+        seed, reasons = _requirement_verdict(
+            target,
+            requirement,
+            evidence,
+            files=listing.files,
+            listing_problem=listing.problem,
+        )
         entry = {"recipe_id": recipe.id, "version": recipe.version}
         if seed:
             selected.append(recipe)
