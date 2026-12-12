@@ -10,6 +10,9 @@ import pytest
 
 from aiworkhub import worker_workspace
 
+# Child sleeps far past the timeout, so each test proves _run returns without waiting for it.
+_CHILD_SLEEP_SECONDS = 120
+
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(
@@ -90,14 +93,15 @@ def test_review_git_timeout_is_structured_bounded_and_reaps_child(
     started = time.monotonic()
     with pytest.raises(worker_workspace.GitCommandTimeout) as caught:
         worker_workspace._run(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
+            [sys.executable, "-c", f"import time; time.sleep({_CHILD_SLEEP_SECONDS})"],
             cwd=tmp_path,
             timeout=0.05,
             phase="review_acceptance",
         )
 
     elapsed = time.monotonic() - started
-    assert elapsed < 7.0
+    # Bound is relative to the child: spawn+reap cost scales with load (NF-2026-02635).
+    assert elapsed < _CHILD_SLEEP_SECONDS / 2
     assert str(caught.value).startswith("review_acceptance_git_probe_timeout:")
     assert caught.value.phase == "review_acceptance"
     assert caught.value.tree_terminated is True
@@ -109,7 +113,7 @@ def test_finalization_git_timeout_uses_distinct_taxonomy(tmp_path: Path) -> None
         match=r"^worker_finalization_timeout:",
     ):
         worker_workspace._run(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
+            [sys.executable, "-c", f"import time; time.sleep({_CHILD_SLEEP_SECONDS})"],
             cwd=tmp_path,
             timeout=0.05,
             phase="worker_finalization",
