@@ -356,6 +356,7 @@ test("the owner's explicit New session clears the live view but keeps the prior 
 
   // The New-session action reply binds the new session and keeps its notice too.
   harness.api.renderManagerChatAction("new", { ok: true, session_id: SESSION_2 });
+  assert.match(harness.elements.managerChatNotice.textContent, /Session cleared - previous transcript kept above/);
   page(harness, SESSION_2, [said(1, "fresh start")]);
   harness.api.renderManagerChatAction("new", { ok: true, session_id: SESSION_3 });
   assert.equal(harness.state.managerChatSession, SESSION_3);

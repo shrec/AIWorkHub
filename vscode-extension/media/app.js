@@ -8953,8 +8953,9 @@ function managerChatApplyActionReply(action, payload) {
   const archives = numberValue(state.managerChatArchiveCount);
   managerChatBindReply(payload, action === "new" ? { notice: MANAGER_CHAT_NEW_SESSION_NOTICE, collapse: true } : {});
   if (action === "rotate") requestManagerChatEvents();
-  // A kept transcript's notice outlives the reply that moved it (NF-2026-02522).
-  if (numberValue(state.managerChatArchiveCount) !== archives) return;
+  // A kept transcript's notice outlives the reply that moved it, and the New-session reply keeps
+  // the reset notice even when its bind archives nothing new (NF-2026-02522).
+  if (action === "new" || numberValue(state.managerChatArchiveCount) !== archives) return;
   showManagerChatNotice(null);
 }
 
