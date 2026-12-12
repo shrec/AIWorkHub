@@ -409,6 +409,52 @@ def note_validating(total: int) -> None:
         heartbeat.note(pl.FINALIZER_VALIDATING_PHASE, total)
 
 
+# NF-2026-02604: an optional sub-stage published NEXT TO ``phase``, never as a
+# ``phase`` value, so the hung/stall judgment (keyed on ``phase``) is unchanged.
+FINALIZER_STAGE_NEIGHBOURS_WAITING_SLOT = "neighbours_waiting_slot"
+FINALIZER_STAGE_NEIGHBOURS_RUNNING = "neighbours_running"
+FINALIZER_STAGE_BASE_RED_RERUN = "base_red_rerun"
+FINALIZER_STAGES = frozenset({
+    FINALIZER_STAGE_NEIGHBOURS_WAITING_SLOT,
+    FINALIZER_STAGE_NEIGHBOURS_RUNNING,
+    FINALIZER_STAGE_BASE_RED_RERUN,
+})
+
+
+def note_stage(
+    stage: str,
+    total: int = 0,
+    *,
+    slots_held: int | None = None,
+    slot_wait_seconds: float | None = None,
+) -> None:
+    """Publish this thread's finalizer sub-stage (no-op without a heartbeat).
+
+    ``""`` clears it. Never touches the phase, its total or its start, so the
+    deadline ``dead_finalizer_reason`` derives is the one it derived before.
+    """
+    heartbeat = _active_heartbeat()
+    if heartbeat is not None:
+        heartbeat.note_stage(
+            stage, total, slots_held=slots_held, slot_wait_seconds=slot_wait_seconds
+        )
+
+
+def slot_wait_stage_callback() -> Callable[[int], None] | None:
+    """``on_wait`` for ``host_heavy_slots.hold``: once every one of ``total`` slots
+    is found held, publish ``neighbours_waiting_slot`` with ``total/total`` held.
+
+    ``None`` without an active heartbeat, so a caller passes nothing at all.
+    """
+    if _active_heartbeat() is None:
+        return None
+
+    def on_wait(total: int) -> None:
+        note_stage(FINALIZER_STAGE_NEIGHBOURS_WAITING_SLOT, total, slots_held=total)
+
+    return on_wait
+
+
 def note_materialization_progress() -> None:
     """Stamp progress of this thread's materializing finalizer (no-op otherwise)."""
     heartbeat = _active_heartbeat()

@@ -52,6 +52,7 @@ from typing import Any
 from . import accept_neighbour_direct as _direct
 from . import accept_neighbour_nodes as _nodes
 from . import card_contract_advice as _advice
+from . import finalize_retry_dispatch as _finalizer
 from . import host_heavy_slots
 from . import test_impact_select as _impact
 from . import worker_workspace as _workspace
@@ -2416,10 +2417,21 @@ def run_neighbour_tests(
         host_heavy_slots.RERUN if plan is not None and red_resume is not None
         else host_heavy_slots.FINALIZATION
     )
+    # NF-2026-02604: a finalizer publishes that it queues for a host slot (and, via
+    # on_wait, that every slot was held), then that it runs; no-ops off a finalizer,
+    # where hold is called exactly as before.
+    on_wait = _finalizer.slot_wait_stage_callback()
+    hold_kwargs: dict[str, Any] = {} if on_wait is None else {"on_wait": on_wait}
+    _finalizer.note_stage(_finalizer.FINALIZER_STAGE_NEIGHBOURS_WAITING_SLOT)
     try:
         with host_heavy_slots.slot_priority(stage_class), host_heavy_slots.hold(
-            _workspace.MAX_VALIDATION_SECONDS
+            _workspace.MAX_VALIDATION_SECONDS, **hold_kwargs
         ) as slot_wait:
+            _finalizer.note_stage(
+                _finalizer.FINALIZER_STAGE_NEIGHBOURS_RUNNING,
+                len(subset.tests),
+                slot_wait_seconds=0.0 if slot_wait is None else slot_wait["waited_seconds"],
+            )
             evidence = _run_selection(subset, card, **kwargs)
     except Exception as exc:
         note = (
@@ -2432,6 +2444,8 @@ def run_neighbour_tests(
             except AttributeError:  # an exception without a __dict__ keeps its text
                 pass
         raise
+    finally:
+        _finalizer.note_stage("")
     if slot_wait is not None and "duration_seconds" in evidence:
         evidence["duration_seconds"] = round(
             evidence["duration_seconds"] + slot_wait["waited_seconds"], 3
@@ -2613,6 +2627,8 @@ def _base_red(
     """
     # The candidate tree's pin, so the base command is byte-identical to the rerun's.
     command = neighbour_command(nodes, serial=True, tree=_tree_root(workspace))
+    # NF-2026-02604: a PROCESSING card says it is rerunning on the base (no-op off a finalizer).
+    _finalizer.note_stage(_finalizer.FINALIZER_STAGE_BASE_RED_RERUN, len(nodes))
     try:
         with base_workspace(workspace, card) as base:
             # Timed once the base exists: an unbuildable base reads no clock.
@@ -2621,6 +2637,8 @@ def _base_red(
             seconds = round(max(0.0, clock() - started), 3)
     except Exception as exc:  # an unbuildable base is unknown, and unknown never excuses a failure
         return None, f"base_unavailable:{type(exc).__name__}:{exc}"
+    finally:
+        _finalizer.note_stage("")  # the base rerun is over: its stage must not outlive it
     if not verdict:
         return None, f"base_not_a_test_verdict:{error or 'no_rows'}"
     failed, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)

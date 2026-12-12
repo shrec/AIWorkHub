@@ -202,6 +202,26 @@ function makeElement(tag) {
   return element;
 }
 
+// NF-2026-02604: renderTaskTable calls the task-row sub-state helpers
+// (renderTaskSignals, taskActivityTimestamp, ...), so the harness evaluates the
+// real block, never stubs. app.js marks it; the dashboard.js mirror sits
+// immediately before renderTaskTable.
+const SUBSTATE_BLOCKS = [
+  ["// ═══ TASK_ROW_SUBSTATE_BEGIN", "// ═══ TASK_ROW_SUBSTATE_END"],
+  ["const TASK_SUBSTATE_MAX_CHARS", "function renderTaskTable()"],
+];
+
+function substateBlock(script) {
+  for (const [startMarker, endMarker] of SUBSTATE_BLOCKS) {
+    const start = script.indexOf(startMarker);
+    if (start < 0) continue;
+    const end = script.indexOf(endMarker, start);
+    assert.ok(end > start, `script must declare ${endMarker} after ${startMarker}`);
+    return script.slice(start, end);
+  }
+  return assert.fail("script must declare the task-row sub-state helpers");
+}
+
 function renderRows(script, tasks) {
   const tableBody = makeElement("tbody");
   const sandbox = {
@@ -225,7 +245,11 @@ function renderRows(script, tasks) {
   };
   vm.createContext(sandbox);
   vm.runInContext(
-    `${extractFunction(script, "createElement")}\n${extractFunction(script, "renderTaskTable")}`,
+    [
+      extractFunction(script, "createElement"),
+      substateBlock(script),
+      extractFunction(script, "renderTaskTable"),
+    ].join("\n"),
     sandbox,
   );
   sandbox.renderTaskTable();

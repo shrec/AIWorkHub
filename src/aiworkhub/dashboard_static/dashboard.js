@@ -421,6 +421,48 @@ function validationClass(value) {
   return "";
 }
 
+// NF-2026-02604: mirror of vscode-extension/media/app.js TASK_ROW_SUBSTATE
+// (taskLiveSubstate / taskActivityTimestamp); the JS test there pins both.
+// "lost" is the resting state of an exited process and adds no badge; an
+// unrecognised state is shown verbatim, never guessed into "running".
+const TASK_SUBSTATE_MAX_CHARS = 160;
+const TASK_LIVENESS_BADGES = new Map([
+  ["alive", ["worker running", "live"]],
+  ["quiet", ["worker quiet", "live"]],
+  ["unresponsive", ["worker unresponsive", "stale"]],
+]);
+
+function boundedSubstateText(value) {
+  const text = String(value || "").replace(/\s+/g, " ").trim();
+  return text.length > TASK_SUBSTATE_MAX_CHARS ? `${text.slice(0, TASK_SUBSTATE_MAX_CHARS - 1)}…` : text;
+}
+
+function taskLiveSubstate(task) {
+  const liveness = boundedSubstateText(task && task.liveness_state).toLowerCase();
+  const progress = boundedSubstateText(task && task.validation_progress);
+  if (liveness === "finalizing" || (!liveness && progress)) {
+    return { text: boundedSubstateText(progress ? `finalizing · ${progress}` : "finalizing"), tone: "live" };
+  }
+  if (!liveness || liveness === "lost") return null;
+  const known = TASK_LIVENESS_BADGES.get(liveness);
+  if (known) return { text: known[0], tone: known[1] };
+  return { text: `worker ${liveness}`, tone: "" };
+}
+
+function taskActivityTimestamp(task) {
+  let newest = null;
+  let newestTime = -Infinity;
+  for (const value of [task.updated_at, task.last_activity_at]) {
+    if (!value) continue;
+    const time = new Date(value).getTime();
+    if (Number.isFinite(time) && time > newestTime) {
+      newest = value;
+      newestTime = time;
+    }
+  }
+  return newest !== null ? newest : (task.updated_at || task.last_activity_at || null);
+}
+
 function renderTaskTable() {
   const tasks = filteredTasks();
   const fragment = document.createDocumentFragment();
@@ -484,8 +526,9 @@ function renderTaskTable() {
     effortCell.appendChild(effort);
     row.appendChild(effortCell);
 
-    const activityCell = createElement("td", "activity-cell", formatRelativeTime(task.updated_at || task.last_activity_at));
-    activityCell.title = String(task.updated_at || task.last_activity_at || "Unknown");
+    const activityAt = taskActivityTimestamp(task);
+    const activityCell = createElement("td", "activity-cell", formatRelativeTime(activityAt));
+    activityCell.title = String(activityAt || "Unknown");
     row.appendChild(activityCell);
 
     const signalCell = document.createElement("td");
@@ -504,6 +547,12 @@ function renderTaskTable() {
         .filter(Boolean)
         .join(" | ");
       signalStack.appendChild(terminalBadge);
+    }
+    const live = taskLiveSubstate(task);
+    if (live) {
+      const liveBadge = createElement("span", `signal-badge substate ${live.tone}`.trim(), live.text);
+      liveBadge.title = live.text;
+      signalStack.appendChild(liveBadge);
     }
     if (!signalStack.childNodes.length) {
       signalStack.appendChild(createElement("span", "cell-secondary", "None"));

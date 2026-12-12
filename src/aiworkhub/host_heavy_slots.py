@@ -707,6 +707,7 @@ def wait_acquire(
     count: int | None = None,
     sleep: Callable[[float], object] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    on_wait: Callable[[int], object] | None = None,
 ) -> tuple[HostSlot | None, float, str]:
     """Wait at most ``max_wait_seconds`` for a slot; never raises ``OSError``.
 
@@ -775,6 +776,8 @@ def wait_acquire(
                     )
                 except OSError:
                     ticket = None
+            if first_try and on_wait is not None:
+                on_wait(total)  # NF-2026-02604: every slot this waiter may take is held
             first_try = False
             sleep(min(poll_seconds, remaining))
     finally:
@@ -796,7 +799,7 @@ def _wait_note(total: int, waited: float, slot: HostSlot | None, reason: str) ->
 
 
 def _queued_wait(
-    max_wait_seconds: float, total: int
+    max_wait_seconds: float, total: int, *, on_wait: Callable[[int], object] | None = None
 ) -> tuple[HostSlot | None, float, dict[str, Any] | None]:
     """One ``wait_acquire`` for :func:`hold`/:func:`slotted`: ``(slot, waited, note)``.
 
@@ -806,7 +809,10 @@ def _queued_wait(
     """
 
     _QUEUE.fields = None
-    slot, waited, reason = wait_acquire(max(0, max_wait_seconds), count=total)
+    # Only a caller with a callback passes it, so a wait_acquire stand-in sees
+    # exactly the call it saw before NF-2026-02604.
+    extra: dict[str, Any] = {} if on_wait is None else {"on_wait": on_wait}
+    slot, waited, reason = wait_acquire(max(0, max_wait_seconds), count=total, **extra)
     if reason == "acquired":
         return slot, waited, None
     queue = getattr(_QUEUE, "fields", None)
@@ -817,7 +823,9 @@ _THREAD = threading.local()
 
 
 @contextmanager
-def hold(max_wait_seconds: float) -> Iterator[dict[str, Any] | None]:
+def hold(
+    max_wait_seconds: float, *, on_wait: Callable[[int], object] | None = None
+) -> Iterator[dict[str, Any] | None]:
     """Hold one slot on this thread; ``slotted`` batches inside it take no other.
 
     NF-2026-02551: a stage of several batches (neighbour run, serial rerun,
@@ -826,13 +834,16 @@ def hold(max_wait_seconds: float) -> Iterator[dict[str, Any] | None]:
     note -- ``None`` for an immediate acquire or a slot already held -- which
     ``slotted`` copies onto the rows of every batch inside. A timeout or an
     unusable directory runs the stage unslotted, as ``slotted`` does.
+
+    NF-2026-02604: ``on_wait(total)`` is called once, when the first try finds
+    every slot held and the wait begins; polling is unchanged.
     """
 
     if os.environ.get(HELD_ENV) == "1" or getattr(_THREAD, "held", False):
         yield None
         return
     total = slot_count()
-    slot, _waited, note = _queued_wait(max_wait_seconds, total)
+    slot, _waited, note = _queued_wait(max_wait_seconds, total, on_wait=on_wait)
     _THREAD.held, _THREAD.note = True, note
     try:
         yield note

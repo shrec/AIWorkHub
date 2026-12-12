@@ -1220,11 +1220,9 @@ _SUPERVISOR_STATUS_WRITE_LOCK = threading.Lock()
 FINALIZER_STATUS_SECTION = "finalizer"
 FINALIZING_LIVENESS_STATE = "finalizing"
 FINALIZER_HEARTBEAT_INTERVAL_SECONDS = 5.0
-FINALIZER_COMMAND_MAX_CHARS = 200
 FINALIZER_CLOCK_SKEW_SECONDS = 30.0
 FINALIZER_VALIDATING_PHASE = "validating"
-FINALIZER_PROGRESS_MAX_TOTAL = 10_000
-FINALIZER_PROGRESS_MAX_SECONDS = 10_000_000.0
+from .finalizer_stage import FINALIZER_COMMAND_MAX_CHARS, FINALIZER_PROGRESS_MAX_SECONDS, FINALIZER_PROGRESS_MAX_TOTAL, StageState, _bounded_finalization_progress, _bounded_finalization_stage, _format_finalization_stage, _format_stage_seconds, format_finalization_progress  # noqa: E402,F401,E501  # NF-2026-02604
 
 
 def finalize_supervisor_record(
@@ -1277,33 +1275,6 @@ def write_finalizer_heartbeat(path: Path, section: dict[str, Any] | None) -> boo
     return True
 
 
-def _bounded_finalization_progress(raw: Any) -> dict[str, Any]:
-    """Whitelisted, size-bounded copy of a finalizer progress record, else ``{}``."""
-    if not isinstance(raw, dict):
-        return {}
-    phase, total, elapsed = (raw.get(key) for key in ("phase", "total", "elapsed_seconds"))
-    if (
-        not isinstance(phase, str)
-        or type(total) is not int or not 0 <= total <= FINALIZER_PROGRESS_MAX_TOTAL
-        or type(elapsed) not in (int, float)
-        or not 0 <= elapsed <= FINALIZER_PROGRESS_MAX_SECONDS
-    ):
-        return {}
-    kept: list[str] = []
-    for char in phase:
-        if char.isprintable():
-            kept.append(char)
-            if len(kept) == FINALIZER_COMMAND_MAX_CHARS:
-                break
-    if not kept:
-        return {}
-    return {
-        "phase": "".join(kept),
-        "total": total,
-        "elapsed_seconds": round(elapsed, 1) + 0,
-    }
-
-
 def finalizer_liveness(
     latest: dict[str, Any],
     supervisor_status: dict[str, Any],
@@ -1348,14 +1319,6 @@ def finalizer_liveness(
     }
 
 
-def format_finalization_progress(progress: Any) -> str:
-    """``validating N command(s), Ts`` for a finalization progress record, else ``""``."""
-    bounded = _bounded_finalization_progress(progress)
-    if not bounded:
-        return ""
-    return f"{bounded['phase']} {bounded['total']} command(s), {bounded['elapsed_seconds']}s"
-
-
 class _FinalizerHeartbeat:
     """The finalizer's own heartbeat, published in the supervisor status record."""
 
@@ -1370,6 +1333,7 @@ class _FinalizerHeartbeat:
         self._phase = ""
         self._total = 0
         self._phase_started = time.monotonic()
+        self._stage = StageState()  # NF-2026-02604: optional sub-stage, published only while set
         self._stopped = threading.Event()
         self._thread: threading.Thread | None = None
         self._enclosing: "_FinalizerHeartbeat | None" = None
@@ -1408,18 +1372,20 @@ class _FinalizerHeartbeat:
         with self._guard:
             if self._path is None:
                 return
+            now = time.monotonic()
             write_finalizer_heartbeat(self._path, {
                 **self._identity,
                 "heartbeat_at_epoch": time.time(),
                 "phase": self._phase,
                 "total": self._total,
-                "elapsed_seconds": round(time.monotonic() - self._phase_started, 1),
+                "elapsed_seconds": round(now - self._phase_started, 1),
                 # NF-2026-02486: the watchdog's progress stamp and the row limits
                 # the reconciler decides "hung" from; never a bare clock.
                 # NF-2026-02479: a materializer publishes its own progress stamp.
                 **(validation_stall.liveness_fields()
                    if self._phase == FINALIZER_VALIDATING_PHASE
                    else finalize_retry_dispatch.materializing_liveness_fields(self)),
+                **self._stage.fields(now),
             })
 
     def note(self, phase: str = "", total: int = 0) -> None:
@@ -1427,6 +1393,18 @@ class _FinalizerHeartbeat:
             self._phase = phase
             self._total = total
             self._phase_started = time.monotonic()
+            self._stage.clear()  # a new phase starts without a sub-stage
+        self.beat()
+
+    def note_stage(
+        self, stage: str = "", total: int = 0, *,
+        slots_held: int | None = None, slot_wait_seconds: float | None = None,
+    ) -> None:
+        """Set (``""`` clears) the sub-stage; phase, total and phase start are untouched."""
+        if stage and stage not in finalize_retry_dispatch.FINALIZER_STAGES:
+            raise ValueError(f"unknown finalizer stage: {stage!r}")
+        with self._guard:
+            self._stage.set(stage, total, slots_held=slots_held, slot_wait_seconds=slot_wait_seconds)
         self.beat()
 
     def _run(self) -> None:

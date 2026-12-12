@@ -1939,6 +1939,9 @@ tbody tr.is-selected td:first-child {
 
 .signal-badge.fail { color: var(--blocked-ink); background: var(--blocked-soft); border-color: var(--blocked); }
 .signal-badge.pass { color: var(--review-ink); background: var(--review-soft); border-color: var(--review); }
+/* NF-2026-02604: a live sub-state reads as a sentence; the full text is in the tooltip. */
+.signal-badge.substate { text-transform: none; }
+.signal-badge.live { color: var(--processing-ink); background: var(--processing-soft); border-color: var(--processing); }
 
 .table-empty,
 .table-loading {
