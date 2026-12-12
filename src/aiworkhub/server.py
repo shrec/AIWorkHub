@@ -197,6 +197,14 @@ def mcp_unknown_tool_message(name: Any, tools: Mapping[str, Any], surface: str) 
     return unknown_tool_message(name, listed)
 
 
+# NF-2026-02521: the one name -> original function registry of every tool this
+# process registered (so callable on its surface). The stdlib decorator and the
+# SDK decorator both fill it after their mcp_tool_callable gate; a write-gated
+# tool skipped at registration never enters it. aiworkhub_manager_call
+# dispatches only through it.
+_MCP_TOOL_FUNCTIONS: dict[str, Any] = {}
+
+
 _MCP_SDK_AVAILABLE = True
 try:
     if os.environ.get("AIWORKHUB_MCP_STDIO_BACKEND", "").strip().lower() == "stdlib":
@@ -793,6 +801,10 @@ except ModuleNotFoundError:
                 if not mcp_tool_callable(tool_name):
                     return func
                 self._tools[tool_name] = func
+                # Only the module's own server fills the shared registry, never a
+                # FastMCP a test or embedder builds beside it.
+                if self is globals().get("mcp"):
+                    _MCP_TOOL_FUNCTIONS[tool_name] = func
                 if kwargs.get("report_progress"):
                     self._report_progress_tools.add(tool_name)
                 else:
@@ -1042,6 +1054,8 @@ if _MCP_SDK_AVAILABLE:
                 function, decorator_args, decorator_kwargs
             )
             register = _sdk_tool_decorator(*tool_args, **tool_kwargs)
+            # NF-2026-02521: the original sync function, as the stdlib path holds it.
+            _MCP_TOOL_FUNCTIONS[str(tool_name)] = function
 
             # NF-2026-02407: every SDK tool call reports its high-water growth
             # and schedules the coalesced heap trim, like the stdlib transport.
@@ -2483,9 +2497,11 @@ def aiworkhub_manager_bootstrap(
     # Built here, never in core.manager_bootstrap: that function is the route
     # gate behind most manager tools and must stay free of extra file reads.
     repository_rules = _bootstrap_repository_rules()
+    tool_profile = _bootstrap_tool_profile()
     if bool(include_diagnostics) or reply.get("contract_delivered"):
         full_reply = dict(reply)
         full_reply["repository_rules"] = repository_rules
+        full_reply["tool_profile"] = tool_profile
         return _with_bootstrap_provider_quota(full_reply)
     compact = dict(reply)
     if "task_hygiene" in compact:
@@ -2498,7 +2514,110 @@ def aiworkhub_manager_bootstrap(
         "include_diagnostics": True,
     }
     compact["repository_rules"] = repository_rules
+    compact["tool_profile"] = tool_profile
     return _with_bootstrap_provider_quota(compact)
+
+
+def _bootstrap_tool_profile() -> dict[str, Any]:
+    """NF-2026-02521: the active MCP profile, how many registered tools it lists, and the router."""
+    surface = mcp_surface()
+    return {
+        "active": surface,
+        "listed_count": sum(1 for name in tuple(_MCP_TOOL_FUNCTIONS) if mcp_tool_listed(name, surface)),
+        "router": _tool_metadata.MANAGER_ROUTER_TOOL,
+    }
+
+
+# NF-2026-02521: stable refusal reasons of aiworkhub_manager_call; every one is
+# decided before the target runs, so a refused call has no side effect.
+MANAGER_CALL_REFUSAL_REASONS = (
+    "tool_not_string",
+    "router_recursion",
+    "write_gate_closed",
+    "not_manager_callable",
+    "unknown_tool",
+    "arguments_not_object",
+    "unexpected_arguments",
+    "missing_required_arguments",
+)
+
+
+def _manager_call_refusal(reason: str, tool: Any, detail: str) -> dict[str, Any]:
+    if reason not in MANAGER_CALL_REFUSAL_REASONS:
+        raise ValueError(f"unregistered manager_call refusal reason {reason!r}")
+    return {
+        "ok": False,
+        "error": "manager_call_refused",
+        "reason": reason,
+        "tool": tool[:128] if isinstance(tool, str) else None,
+        "detail": detail,
+    }
+
+
+def manager_call_dispatch(tool: Any, arguments: Any = None) -> Any:
+    """Forward one call to a tool the manager profile can call, through the shared call gate.
+
+    The gate is the stdlib tools/call one: the manager profile's
+    ``mcp_tool_callable`` (manager, never the active surface, so manager_lean
+    reaches exactly what manager reaches), then ``resolve_tool_arguments`` and
+    ``missing_required_refusal`` against the target's own signature, then
+    ``function(**arguments)``. The target's reply is returned unchanged, so a
+    routed call and a direct call answer byte for byte alike; a target's
+    exception propagates to the transport exactly as on a direct call.
+    """
+    router = _tool_metadata.MANAGER_ROUTER_TOOL
+    if not isinstance(tool, str):
+        return _manager_call_refusal(
+            "tool_not_string", tool, mcp_unknown_tool_message(tool, _MCP_TOOL_FUNCTIONS, MCP_SURFACE_MANAGER)
+        )
+    if tool == router:
+        return _manager_call_refusal("router_recursion", tool, f"{router} cannot route to itself")
+    if tool in _WRITE_GATE_SKIPPED:
+        return _manager_call_refusal(
+            "write_gate_closed", tool, mcp_unknown_tool_message(tool, _MCP_TOOL_FUNCTIONS, MCP_SURFACE_MANAGER)
+        )
+    if not mcp_tool_callable(tool, MCP_SURFACE_MANAGER):
+        return _manager_call_refusal(
+            "not_manager_callable", tool, mcp_unknown_tool_message(tool, _MCP_TOOL_FUNCTIONS, MCP_SURFACE_MANAGER)
+        )
+    function = _MCP_TOOL_FUNCTIONS.get(tool)
+    if function is None:
+        return _manager_call_refusal(
+            "unknown_tool", tool, mcp_unknown_tool_message(tool, _MCP_TOOL_FUNCTIONS, MCP_SURFACE_MANAGER)
+        )
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return _manager_call_refusal(
+            "arguments_not_object", tool, f"arguments must be an object, got {type(arguments).__name__}"
+        )
+    resolved, problem = resolve_tool_arguments(function, arguments)
+    if problem:
+        return _manager_call_refusal("unexpected_arguments", tool, problem)
+    missing = missing_required_refusal(function, resolved, arguments)
+    if missing:
+        return _manager_call_refusal("missing_required_arguments", tool, missing)
+    return function(**resolved)
+
+
+@mcp.tool(report_progress=True)
+def aiworkhub_manager_call(tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Call any tool the manager profile can call, by its exact name, with its own arguments.
+
+    Use it when the tool you need is callable on this server but absent from
+    tools/list (the lean manager profile lists only a short core set). The reply
+    is the named tool's own reply, unchanged. Refused, with ok=false, a stable
+    reason and nothing run: a name that is not a string, unknown, worker-only,
+    dashboard-only or switched off because writes are disabled; this router's
+    own name; arguments that are not an object, that the tool does not accept, or
+    that omit one it requires.
+
+    Args:
+        tool: Exact registered name of the tool to call, as written in its own description.
+        arguments: Object of that tool's own parameters by name; omit or pass an empty object when it needs none.
+    """
+
+    return manager_call_dispatch(tool, arguments)
 
 
 def _with_bootstrap_provider_quota(reply: dict[str, Any]) -> dict[str, Any]:

@@ -9,6 +9,12 @@ import re
 from collections.abc import Iterable
 from typing import Any
 
+from .mcp_tool_metadata import (
+    MANAGER_ROUTER_TOOL,
+    MCP_PROFILE_MANAGER,
+    MCP_PROFILE_MANAGER_LEAN,
+)
+
 
 MAX_REQUESTED_CHARS = 128
 MAX_SUGGESTIONS = 3
@@ -77,11 +83,20 @@ def unknown_tool_message(
         payload["reason"] = "not_in_active_profile"
         payload["active_profile"] = active
         payload["exposed_in"] = exposed
-        payload["recovery"] = (
-            f"{name} is not exposed on the {active} profile; profiles exposing it: "
-            f"{', '.join(exposed)}. Select one with AIWORKHUB_MCP_SURFACE, or call "
-            f"tools/list and retry with one exact name the {active} profile lists"
-        )
+        if active == MCP_PROFILE_MANAGER_LEAN and MCP_PROFILE_MANAGER in exposed:
+            # NF-2026-02521: the lean profile reaches every manager-callable tool
+            # through the router; switching AIWORKHUB_MCP_SURFACE is not needed.
+            payload["router"] = MANAGER_ROUTER_TOOL
+            payload["recovery"] = (
+                f"{name} is not listed on the {active} profile; call {MANAGER_ROUTER_TOOL} "
+                f"with tool={name} and its arguments object"
+            )
+        else:
+            payload["recovery"] = (
+                f"{name} is not exposed on the {active} profile; profiles exposing it: "
+                f"{', '.join(exposed)}. Select one with AIWORKHUB_MCP_SURFACE, or call "
+                f"tools/list and retry with one exact name the {active} profile lists"
+            )
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 

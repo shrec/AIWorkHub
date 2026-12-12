@@ -617,6 +617,8 @@ def test_manager_bootstrap_keeps_diagnostics_on_request_and_with_the_contract(
     reply = server.aiworkhub_manager_bootstrap(include_diagnostics=True)
     assert "repository_rules" in reply
     reply.pop("repository_rules")
+    # NF-2026-02521: both reply shapes carry the active tool profile.
+    assert set(reply.pop("tool_profile")) == {"active", "listed_count", "router"}
     assert reply == suppressed
 
     delivered = _bootstrap_reply(contract_delivered=True)
@@ -626,6 +628,7 @@ def test_manager_bootstrap_keeps_diagnostics_on_request_and_with_the_contract(
     reply = server.aiworkhub_manager_bootstrap()
     assert "repository_rules" in reply
     reply.pop("repository_rules")
+    assert set(reply.pop("tool_profile")) == {"active", "listed_count", "router"}
     assert reply == delivered
 
 

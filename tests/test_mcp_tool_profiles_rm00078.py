@@ -56,8 +56,9 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # aiworkhub_manager_runtime_publish (NF-2026-02495) is the 262nd; it is manager-callable (unlisted) and
 # not registration-gated: manager_ai_tools._write_invoke refuses it with write_gate_closed instead.
 # NF-2026-02500: + aiworkhub_manager_host_job_start/_status/_cancel (not write-gated): 265 / 261.
-_PRE_TABLE_ALL_COUNT = 265
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 261
+# NF-2026-02521: + aiworkhub_manager_call, the manager router (not write-gated): 266 / 262.
+_PRE_TABLE_ALL_COUNT = 266
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 262
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
@@ -355,7 +356,7 @@ def test_profile_table_is_one_literal_and_the_module_scans_nothing() -> None:
     for name, entry in mcp_tool_metadata.MCP_TOOL_PROFILES.items():
         assert entry and set(entry) <= set(mcp_tool_metadata.MCP_PROFILES), name
         assert set(entry.values()) <= set(mcp_tool_metadata.MCP_VISIBILITIES), name
-    assert mcp_tool_metadata.MCP_SURFACES == ("all", "manager", "worker", "dashboard")
+    assert mcp_tool_metadata.MCP_SURFACES == ("all", "manager", "worker", "dashboard", "manager_lean")
     assert server.MCP_SURFACES is mcp_tool_metadata.MCP_SURFACES
     assert server.MCP_DASHBOARD_TOOL_PREFIX == mcp_tool_metadata.MCP_DASHBOARD_TOOL_PREFIX == _DASHBOARD
 
@@ -431,7 +432,7 @@ def test_unknown_surface_value_writes_exactly_one_stderr_line_in_process(monkeyp
     assert captured.out == ""
     assert captured.err.splitlines() == [
         "aiworkhub.mcp_surface: unknown AIWORKHUB_MCP_SURFACE='bogus-profile'; using 'manager' "
-        "(accepted: all, dashboard, manager, worker)"
+        "(accepted: all, dashboard, manager, manager_lean, worker)"
     ]
     for value, expected in (
         (None, "manager"), ("", "manager"), ("ALL", "all"), ("worker", "worker"), ("dashboard", "dashboard"),
@@ -548,7 +549,8 @@ def test_off_profile_calls_name_the_active_and_exposing_profiles(runs: dict) -> 
     for label in ("worker", "dashboard"):
         run = runs[label]
         refusal = json.loads(_error(run["probes"][_MANAGER_PROBE])["message"])
-        assert refusal["active_profile"] == label and refusal["exposed_in"] == ["manager", "all"], label
+        # NF-2026-02521: manager_lean calls whatever manager calls, so it exposes the probe too.
+        assert refusal["active_profile"] == label and refusal["exposed_in"] == ["manager", "manager_lean", "all"], label
         assert refusal["reason"] == "not_in_active_profile" and refusal["requested"] == _MANAGER_PROBE
 
 
@@ -578,7 +580,9 @@ def test_write_gate_skipped_tool_gets_the_generic_refusal(monkeypatch) -> None:
         listed = [candidate for candidate in tools if server.mcp_tool_listed(candidate, surface)]
         assert server.mcp_unknown_tool_message(name, tools, surface) == unknown_tool_message(name, listed)
     monkeypatch.setattr(server, "_WRITE_GATE_SKIPPED", set())
-    assert json.loads(server.mcp_unknown_tool_message(name, tools, "dashboard"))["exposed_in"] == ["manager", "all"]
+    assert json.loads(server.mcp_unknown_tool_message(name, tools, "dashboard"))["exposed_in"] == [
+        "manager", "manager_lean", "all",
+    ]
 
 
 def test_manager_call_to_a_worker_only_tool_gets_the_generic_refusal(runs: dict) -> None:

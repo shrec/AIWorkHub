@@ -34,6 +34,9 @@ __all__ = [
     "MCP_ALIAS_RECORD_KEYS",
     "MCP_ALIAS_REPLY_KEY",
     "MANAGER_LISTED_CEILING",
+    "MCP_PROFILE_MANAGER_LEAN",
+    "MANAGER_LEAN_LISTED",
+    "MANAGER_ROUTER_TOOL",
     "alias_canonical",
     "canonical_tool_name",
     "MCP_DEPRECATED_FACET_ALIASES",
@@ -337,8 +340,41 @@ MCP_PROFILE_ALL = "all"
 MCP_PROFILE_MANAGER = "manager"
 MCP_PROFILE_WORKER = "worker"
 MCP_PROFILE_DASHBOARD = "dashboard"
-MCP_PROFILES = (MCP_PROFILE_MANAGER, MCP_PROFILE_WORKER, MCP_PROFILE_DASHBOARD)
+# NF-2026-02521: the lean manager profile has no MCP_TOOL_PROFILES rows of its own;
+# tool_profile_visibility derives it from the manager row (see MANAGER_LEAN_LISTED).
+MCP_PROFILE_MANAGER_LEAN = "manager_lean"
+MCP_PROFILES = (MCP_PROFILE_MANAGER, MCP_PROFILE_WORKER, MCP_PROFILE_DASHBOARD, MCP_PROFILE_MANAGER_LEAN)
 MCP_SURFACES = (MCP_PROFILE_ALL, *MCP_PROFILES)
+
+# NF-2026-02521: the one router tool. It forwards a call to any tool the manager
+# profile can call, so a client that can only call listed tools reaches every
+# manager-callable tool while manager_lean lists only MANAGER_LEAN_LISTED.
+MANAGER_ROUTER_TOOL = "aiworkhub_manager_call"
+
+# NF-2026-02521: the only tools manager_lean publishes in tools/list (each must also
+# be manager-callable); every other manager-callable tool stays callable by exact
+# name and through MANAGER_ROUTER_TOOL. Measured: one hosted manager session made
+# 693 ToolSearch calls reloading deferred schemas of the full manager listing.
+MANAGER_LEAN_LISTED: frozenset[str] = frozenset({
+    "aiworkhub_manager_bootstrap",
+    "aiworkhub_manager_source_graph_query",
+    "aiworkhub_task_create",
+    "aiworkhub_agent_launch_task",
+    "aiworkhub_claude_callback_wait",
+    "aiworkhub_claude_callback_ack",
+    "aiworkhub_review_packet",
+    "aiworkhub_agent_accept_review",
+    "aiworkhub_task_reject_review",
+    "aiworkhub_task_show",
+    "aiworkhub_task_list",
+    "aiworkhub_needfix_add",
+    "aiworkhub_manager_semantic_edit_prepare",
+    "aiworkhub_manager_semantic_edit_apply",
+    "aiworkhub_manager_session_write",
+    "aiworkhub_manager_kb_search",
+    "aiworkhub_manager_ai_memory_search",
+    MANAGER_ROUTER_TOOL,
+})
 
 MCP_VISIBILITY_LISTED = "listed"
 MCP_VISIBILITY_CALLABLE = "callable"
@@ -368,6 +404,10 @@ _WORKER = MappingProxyType({MCP_PROFILE_WORKER: MCP_VISIBILITY_LISTED})
 # pins every one of those sources against this table.
 MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_bootstrap": _MANAGER,
+    # NF-2026-02521: MANAGER_ROUTER_TOOL (a literal key: this table stays one literal).
+    # Callable-only on manager so MANAGER_LISTED_CEILING does not rise; manager_lean
+    # lists it through MANAGER_LEAN_LISTED.
+    "aiworkhub_manager_call": _MANAGER_CALLABLE,
     "aiworkhub_manager_semantic_edit_prepare": _MANAGER,
     "aiworkhub_manager_semantic_edit_apply": _MANAGER,
     "aiworkhub_manager_source_graph_query": _MANAGER,
@@ -875,9 +915,17 @@ def tool_profile_visibility(name: Any, profile: str) -> str | None:
     ``dashboard`` expose only what the table names. A non-string name, which can
     be neither registered nor called, stays exposed on ``manager`` as before.
     An unknown profile exposes nothing.
+
+    ``manager_lean`` (NF-2026-02521) has no rows: it can call exactly what
+    ``manager`` can call, and lists only the MANAGER_LEAN_LISTED names among
+    them. A non-string name is not exposed on it.
     """
     if profile == MCP_PROFILE_ALL:
         return MCP_VISIBILITY_LISTED
+    if profile == MCP_PROFILE_MANAGER_LEAN:
+        if not isinstance(name, str) or tool_profile_visibility(name, MCP_PROFILE_MANAGER) is None:
+            return None
+        return MCP_VISIBILITY_LISTED if name in MANAGER_LEAN_LISTED else MCP_VISIBILITY_CALLABLE
     if not isinstance(name, str):
         return MCP_VISIBILITY_LISTED if profile == MCP_PROFILE_MANAGER else None
     entry = MCP_TOOL_PROFILES.get(name)

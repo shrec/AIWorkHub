@@ -268,9 +268,11 @@ def test_inventory_script_lists_every_registered_tool(tmp_path: Path) -> None:
     assert rows["needfix_count"]["deprecated_alias_of"] == "aiworkhub_needfix_list"
     assert rows["aiworkhub_task_codex_handoff_markdown"]["deprecated_alias_of"] == "aiworkhub_task_codex_handoff"
     assert rows["aiworkhub_dashboard_snapshot"]["fold_kept_reason"]
-    assert rows["aiworkhub_needfix_list"]["role"] == {"manager": "listed"}
-    assert rows["needfix_list"]["role"] == {"manager": "callable"}
-    assert rows["needfix_count"]["role"] == {"manager": "callable"}
+    # NF-2026-02521: manager_lean calls what manager calls and lists only MANAGER_LEAN_LISTED.
+    assert rows["aiworkhub_needfix_list"]["role"] == {"manager": "listed", "manager_lean": "callable"}
+    assert rows["needfix_list"]["role"] == {"manager": "callable", "manager_lean": "callable"}
+    assert rows["needfix_count"]["role"] == {"manager": "callable", "manager_lean": "callable"}
+    assert rows["aiworkhub_task_list"]["role"] == {"manager": "listed", "manager_lean": "listed"}
     assert rows["aiworkhub_needfix_list"]["subsystem"] == "aiworkhub_needfix"
     assert rows["aiworkhub_task_codex_handoff"]["subsystem"] == "aiworkhub_task"
 
@@ -278,3 +280,5 @@ def test_inventory_script_lists_every_registered_tool(tmp_path: Path) -> None:
     manager_listed = [row for row in rows.values() if row["role"].get("manager") == "listed"]
     assert manager["tool_count"] == len(manager_listed)
     assert manager["schema_bytes"] == sum(row["schema_bytes"] for row in manager_listed)
+    lean_listed = [row for row in rows.values() if row["role"].get("manager_lean") == "listed"]
+    assert report["totals"]["manager_lean"]["tool_count"] == len(lean_listed) <= 20
