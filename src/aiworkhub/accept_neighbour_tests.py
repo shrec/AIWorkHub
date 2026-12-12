@@ -2695,6 +2695,50 @@ def _failure_kind(cause: BaseException | None, failed_names: Sequence[str]) -> s
     return FAILURE_KIND_UNRUNNABLE
 
 
+# NF-2026-02637: pytest's "no tests were collected" exit code.
+ZERO_COLLECTION_EXIT = 5
+ZERO_COLLECTION_RETRIED_KEY = "zero_collection_retried"
+
+
+def _zero_collection_row(
+    exc: BaseException | None, rows: Sequence[Mapping[str, Any]], selection: NeighbourSelection
+) -> dict[str, Any] | None:
+    """The red row of a non-empty selection that collected zero items, else ``None``.
+
+    Only the first red row decides, as in :func:`_unrunnable_cause`: pytest exit 5
+    with "no tests ran" or "collected 0 items" in its tail, no failed node named,
+    not timed out, not an environment block. Every other case returns ``None`` and
+    is never retried (NF-2026-02637).
+    """
+    from .validation_runner import _parse_pytest_summary_line  # the owner's parser
+
+    if not selection.tests or isinstance(exc, _workspace.ValidationEnvironmentBlocked):
+        return None
+    if _failed_tests(rows)[0]:
+        return None
+    for row in rows:
+        if row.get("returncode") == 0 and not row.get("timed_out"):
+            continue
+        code = row.get("returncode")
+        if (
+            row.get("timed_out")
+            or not isinstance(code, int)
+            or isinstance(code, bool)
+            or code != ZERO_COLLECTION_EXIT
+        ):
+            return None
+        tail = "\n".join(
+            _strip_ansi(text)
+            for text in (row.get("stdout_tail"), row.get("stderr_tail"))
+            if isinstance(text, str) and text
+        )
+        zero = "collected 0 items" in tail or any(
+            _parse_pytest_summary_line(line) == {} for line in tail.splitlines()
+        )
+        return dict(row) if zero else None
+    return None
+
+
 def _unrunnable_cause(rows: Sequence[Mapping[str, Any]], error: str) -> tuple[str, int | None]:
     """NF-2026-01025: the TAIL of a no-verdict run's output and its exit code.
 
@@ -2798,14 +2842,18 @@ def run_finalization_neighbours(
     # its verdict names every red node (_red_resume_basis).
     attempts: list[list[dict[str, Any]]] = []
 
-    def candidate_run(ws: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> Any:
-        # Only the candidate snapshot's attempts decide the failure kind; a
-        # base_red run on canonical HEAD is judged inside run_neighbour_tests.
-        if ws is not workspace:
-            return run(ws, authority, meta)
-        last.clear()
+    # NF-2026-02637: one serial retry of a zero-collection red row, decided by the
+    # candidate attempt itself, so it runs in the slot _run_selection already holds.
+    retry_state: dict[str, Any] = {"retried": False, "record": {}}
+    # NF-2026-02637: the full selection's own command, with or without the recorder.
+    full_commands = {
+        neighbour_command(selection.tests, tree=_tree_root(workspace)),
+        neighbour_command(selection.tests, tree=_tree_root(workspace), record_impact=True),
+    }
+
+    def candidate_attempt(authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
         try:
-            rows = run(ws, authority, meta)
+            rows = run(workspace, authority, meta)
         except BaseException as exc:
             last.update(rows=[dict(row) for row in getattr(exc, "results", None) or []], exc=exc)
             attempts.append(list(last["rows"]))
@@ -2813,6 +2861,40 @@ def run_finalization_neighbours(
         last.update(rows=[dict(row) for row in rows], exc=None)
         attempts.append(list(last["rows"]))
         return rows
+
+    def candidate_run(ws: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> Any:
+        # Only the candidate snapshot's attempts decide the failure kind; a
+        # base_red run on canonical HEAD is judged inside run_neighbour_tests.
+        if ws is not workspace:
+            return run(ws, authority, meta)
+        last.clear()
+        cause: BaseException | None = None
+        try:
+            rows = candidate_attempt(authority, meta)
+        except ValidationRunError as exc:  # a red verdict raised by the runner
+            rows, cause = last["rows"], exc
+        # Only the full selection's own command is retried (a red-resume or partial
+        # subset, and a node rerun, keep their verdict as they were).
+        ran = list(authority.get("validation") or ())
+        full = len(ran) == 1 and ran[0] in full_commands and not retry_state["retried"]
+        zero = _zero_collection_row(cause, rows, selection) if full else None
+        if zero is None:
+            if cause is not None:
+                raise cause
+            return rows
+        # The glitched attempt is not part of the verdict; the retry replaces it.
+        attempts.pop()
+        retry_command = neighbour_command(selection.tests, serial=True, tree=_tree_root(workspace))
+        retry_state.update(
+            retried=True,
+            record={
+                "first_exit_code": zero["returncode"],
+                "command": retry_command,
+                "tests": len(selection.tests),
+            },
+        )
+        last.clear()
+        return candidate_attempt(neighbour_authority(card, retry_command), meta)
 
     # NF-2026-02582: the candidate as this run saw it, before pytest touches the tree;
     # accept's partial reuse requires the same digests for the same request.
@@ -2888,6 +2970,12 @@ def run_finalization_neighbours(
             discard_impact_shard(repo_root, request_id)
         return failed
     evidence["passed"] = True
+    if retry_state["retried"]:
+        # NF-2026-02637: a green serial retry of a zero-collection row. It ran without
+        # the impact recorder, so no shard is recorded for it.
+        evidence.pop(IMPACT_RECORDED_KEY, None)
+        evidence["impact_recording_discarded"] = "zero_collection_retried"
+        evidence[ZERO_COLLECTION_RETRIED_KEY] = dict(retry_state["record"])
     if candidate_digests_at_run is not None:  # absent means unknown: accept never reuses
         evidence[CANDIDATE_DIGESTS_KEY] = candidate_digests_at_run
     if request_id is not None:
