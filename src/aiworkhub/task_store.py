@@ -9354,6 +9354,32 @@ def _infra_replay_cap(
     return key, False
 
 
+# NF-2026-02597: a replay-of-a-replay whose identity-matching terminal row is
+# ``finalize_failed`` refuses with ``<reason>:<request_id>``; the remedy is
+# ``aiworkhub_agent_retry_finalization`` on that request, not another replay.
+REPLAY_PREDECESSOR_FINALIZE_FAILED_REASON = (
+    "validation_only_replay_predecessor_finalize_failed"
+)
+
+
+def replay_finalize_failed_next_action(state: object) -> dict[str, Any]:
+    """Return the ``next_action`` entry for a finalize_failed refusal, else {}.
+
+    retry_finalization re-enters finalization for the named replay request
+    without relaunching the provider; any other refusal state adds nothing.
+    """
+    prefix = f"{REPLAY_PREDECESSOR_FINALIZE_FAILED_REASON}:"
+    text = str(state)
+    if not text.startswith(prefix):
+        return {}
+    return {
+        "next_action": {
+            "tool": "aiworkhub_agent_retry_finalization",
+            "request_id": text[len(prefix):],
+        }
+    }
+
+
 @_os_failure_names_its_operation
 def recover_blocked_rework(
     root: str | Path,
@@ -10530,6 +10556,7 @@ def recover_blocked_rework(
                 ).fetchall()
                 predecessor_claim_epoch = retained_predecessor.get("claim_epoch")
                 current_claim_epoch = card.get("claim_epoch")
+                finalize_failed_request_id: str | None = None
                 for candidate_row in failure_rows:
                     try:
                         candidate_event = json.loads(
@@ -10598,9 +10625,8 @@ def recover_blocked_rework(
                             and predecessor_claim_epoch == top_level_claim_epoch
                         )
                     )
-                    if (
-                        event_substatus == "validation_failed"
-                        and request_ids_match
+                    identity_matches = (
+                        request_ids_match
                         and task_ids_match
                         and candidate_identity.get("repo") == str(expected_repo)
                         and candidate_workspace.get("repo") == str(expected_repo)
@@ -10614,10 +10640,25 @@ def recover_blocked_rework(
                         and optional_claim_epochs_match
                         and top_level_claim_epoch == current_claim_epoch
                         and predecessor_epoch_matches
-                    ):
+                    )
+                    if identity_matches and event_substatus == "validation_failed":
                         terminal_row = candidate_row
                         break
+                    if (
+                        identity_matches
+                        and event_substatus == "finalize_failed"
+                        and finalize_failed_request_id is None
+                    ):
+                        # An infra-class replay failure: not admissible as a
+                        # predecessor (option a is out of scope), but named so
+                        # the refusal can point at retry_finalization.
+                        finalize_failed_request_id = str(predecessor_request_id)
                 if terminal_row is None:
+                    if finalize_failed_request_id is not None:
+                        return False, (
+                            f"{REPLAY_PREDECESSOR_FINALIZE_FAILED_REASON}:"
+                            f"{finalize_failed_request_id}"
+                        )
                     return False, "validation_only_replay_terminal_review_mismatch"
         if terminal_row is None:
             return False, "no_retained_predecessor_evidence"

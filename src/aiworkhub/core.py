@@ -7997,12 +7997,14 @@ def recover_blocked_rework(
     except task_store.TaskStoreError as exc:
         return _canonical_result(ok=False, returncode=1, stderr=str(exc), command=command)
     if not ok:
-        return _canonical_result(
+        failed = _canonical_result(
             ok=False,
             returncode=1,
             stderr=f"recover_blocked_rework_failed:{state}",
             command=command,
         )
+        failed.update(task_store.replay_finalize_failed_next_action(state))
+        return failed
     card2 = task_store.get_task(repo_root(), task_id)
     stdout = json.dumps(card2, ensure_ascii=False, default=str) if card2 else ""
     result = _reconcile_retained_workspaces(

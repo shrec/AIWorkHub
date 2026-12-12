@@ -2250,6 +2250,106 @@ def test_validation_only_replay_rejects_terminal_failure_claim_epoch_mismatch(
     assert "validation_only_replay_authorization" not in card
 
 
+@pytest.mark.parametrize(
+    ("hash_matches", "expected_state"),
+    [
+        (True, "validation_only_replay_predecessor_finalize_failed:{request_id}"),
+        (False, "validation_only_replay_terminal_review_mismatch"),
+    ],
+    ids=["identity-matching-finalize-failed", "hash-mismatch-keeps-mismatch"],
+)
+def test_nf2597_replay_of_replay_finalize_failed_names_retry_finalization(
+    nf1112_coord: Path,
+    hash_matches: bool,
+    expected_state: str,
+) -> None:
+    """NF-2026-02597: a replay that ended finalize_failed (an infra class) is not
+    a replay predecessor, but the refusal names the remedy instead of reading
+    like a hash/identity problem."""
+    from aiworkhub import core
+
+    repo = nf1112_coord
+    task_id = "NF2597_REPLAY_FINALIZE_FAILED"
+    request_id = "e" * 32
+    claim_epoch = 7
+    workspace = repo / ".aiworkhub" / "runtime" / "worktrees" / request_id / "worktree"
+    candidate = workspace / "src" / "result.py"
+    candidate.parent.mkdir(parents=True)
+    candidate.write_bytes(b"retained candidate\n")
+    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    workspace_evidence = {
+        "request_id": request_id,
+        "repo": str(repo),
+        "path": str(workspace),
+    }
+    predecessor = {
+        "request_id": request_id,
+        "task_id": task_id,
+        "changed_path_hashes": {"src/result.py": digest},
+        "workspace": workspace_evidence,
+    }
+    _insert_blocked_task(
+        repo,
+        task_id,
+        reject_review_reason="rerun retained validation",
+        extra_card={"claim_epoch": claim_epoch, "rework_predecessor": predecessor},
+    )
+    failure = {
+        "task_id": task_id,
+        "request_id": request_id,
+        "substatus": "finalize_failed",
+        "claim_epoch": claim_epoch,
+        "evidence": {
+            "request_id": request_id,
+            "changed_path_hashes": {
+                "src/result.py": digest if hash_matches else "0" * 64
+            },
+            "request_identity": {
+                "request_id": request_id,
+                "task_id": task_id,
+                "repo": str(repo),
+                "claim_epoch": claim_epoch,
+            },
+            "workspace": workspace_evidence,
+        },
+    }
+    _readiness, db_path = task_store._require_ready(repo)
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "DELETE FROM task_events WHERE task_id=? AND event='terminal_review'",
+            (task_id,),
+        )
+        conn.execute(
+            "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) "
+            "VALUES (?, 'terminal_failure', 'codex_worker_test', ?, ?)",
+            (task_id, json.dumps(failure), "2026-08-06T00:00:01+00:00"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    state = expected_state.format(request_id=request_id)
+    result = core.recover_blocked_rework(
+        task_id,
+        feedback_reason="rerun retained validation",
+        validation_only_replay=True,
+    )
+
+    assert result["ok"] is False, result
+    assert result["stderr"] == f"recover_blocked_rework_failed:{state}"
+    if hash_matches:
+        assert result["next_action"] == {
+            "tool": "aiworkhub_agent_retry_finalization",
+            "request_id": request_id,
+        }
+    else:
+        assert "next_action" not in result
+    card = _get_card(repo, task_id)
+    assert card["status"] == "blocked"
+    assert "validation_only_replay_authorization" not in card
+
+
 _NF780_TASK_ID = "NF780_RETAINED_REWORK_REROUTE_RECOVERY"
 _NF780_PREDECESSOR_REQUEST = "a" * 32
 _NF780_LATEST_REQUEST = "f" * 32
