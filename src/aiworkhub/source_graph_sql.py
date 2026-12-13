@@ -462,3 +462,59 @@ def extract_sql_ddl(text: str, module_qualname: str) -> SqlExtraction:
             start = lo + len(piece) - len(stripped)
             builder.statement(start, lo + len(piece.rstrip()))
     return builder.finish()
+
+
+# NF-2026-02507: table references of one DML/query string (a JSON query array
+# element). Only the statement heads below are read; no SQL is executed or
+# fully parsed. ``REPLACE`` must be followed by whitespace and a name, so the
+# ``REPLACE(col, 'a', 'b')`` string function never reads as a write.
+MAX_DML_CHARS = 1024 * 1024
+_DML_WRITE = re.compile(
+    r"\b(?:(?:INSERT|REPLACE)\s+(?:(?:LOW_PRIORITY|DELAYED|HIGH_PRIORITY|IGNORE)\s+)*"
+    r"(?:INTO\s+)?"
+    r"|(?P<update>UPDATE)\s+(?:(?:LOW_PRIORITY|IGNORE|ONLY)\s+)*"
+    r"|DELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+(?:ONLY\s+)?)"
+    r"(?P<name>" + _QNAME + r")",
+    _FLAGS,
+)
+_DML_READ = re.compile(r"\b(?:FROM|JOIN)\s+(?P<name>" + _QNAME + r")", _FLAGS)
+# ``ON DUPLICATE KEY UPDATE``, ``FOR UPDATE`` and ``ON UPDATE CASCADE`` are
+# clauses, not an ``UPDATE <table>`` statement head.
+_NOT_UPDATE_HEAD = frozenset({"KEY", "FOR", "ON"})
+_PREVIOUS_WORD = re.compile(r"(\w+)\s*$")
+
+
+def extract_sql_table_refs(text: str) -> tuple[tuple[str, str], ...]:
+    """``(("read" | "write", table), ...)`` named by one SQL string, in order.
+
+    INSERT/REPLACE/UPDATE/DELETE targets are writes; FROM/JOIN operands are
+    reads. Names lose backticks/quotes and any schema prefix (``_unquote``).
+    Quoted values and comments are blanked first, so a literal never names a
+    table. Inputs longer than ``MAX_DML_CHARS`` are not scanned.
+    """
+
+    if not text or len(text) > MAX_DML_CHARS:
+        return ()
+    code, _bounds = _lex(text)
+    code = _STR_SQ.sub(lambda match: _blank(match.group()), code)
+    refs: list[tuple[str, str]] = []
+    write_spans: list[tuple[int, int]] = []
+    for match in _DML_WRITE.finditer(code):
+        if match["update"] is not None:
+            # A bounded look-behind window keeps the scan linear in the input.
+            previous = _PREVIOUS_WORD.search(
+                code, max(0, match.start() - 64), match.start(),
+            )
+            if previous is not None and previous.group(1).upper() in _NOT_UPDATE_HEAD:
+                continue
+        write_spans.append((match.start(), match.end()))
+        name = _unquote(match["name"])
+        if name:
+            refs.append(("write", name))
+    for match in _DML_READ.finditer(code):
+        if any(start <= match.start() < end for start, end in write_spans):
+            continue
+        name = _unquote(match["name"])
+        if name:
+            refs.append(("read", name))
+    return tuple(dict.fromkeys(refs))

@@ -72,6 +72,7 @@ from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
 from . import source_graph_literal_index as sgliteral
 from . import source_graph_lsp as sglsp
+from . import source_graph_xlang as sgxlang
 from .sqlite_readonly import connect_readonly
 from .repository_state import HUB_DIRNAME, RepositoryStateError, inspect_repository
 from .tool_guard_hook import (
@@ -1210,6 +1211,7 @@ class SourceGraphIgnorePolicy:
     include_roots: tuple[str, ...] = ()
     # NF-2026-02502: tracked paths no Source Graph read may ever open.
     deny_read: tuple[str, ...] = ()
+    cross_language_rules: tuple[sgxlang.CrossLanguageRule, ...] = ()  # NF-2026-02507
 
     @property
     def enabled_languages(self) -> frozenset[str]:
@@ -1635,14 +1637,16 @@ def load_ignore_policy(repo_root: Path) -> SourceGraphIgnorePolicy:
     include_roots: list[str] = []
     for original, item in zip(payload.get("include_roots", []), raw_roots):
         item = item.rstrip("/")
-        if (
-            "\\" in original
-            or item.startswith("/")
-            or any(part in ("", ".", "..") for part in item.split("/"))
-            or re.match(r"^[A-Za-z]:", item)
-        ):
+        if sgxlang.unsafe_relative_path(original, item):
             raise SourceGraphError(f"source_graph_ignore_invalid:{path}:include_roots_must_be_relative")
         include_roots.append(item)
+    try:
+        cross_language_rules = sgxlang.parse_rules(
+            payload.get("cross_language_rules"), known_languages=frozenset(sglanguages.LANGUAGE_BY_ID),
+            string_list=lambda value, field: _string_list(value, field=field, config_path=path),
+        )
+    except sgxlang.RuleConfigError as exc:
+        raise SourceGraphError(f"source_graph_ignore_invalid:{path}:{exc}") from exc
     return SourceGraphIgnorePolicy(
         frozenset((*DEFAULT_EXCLUDE_DIR_NAMES, *extra_dirs)),
         tuple(dict.fromkeys(extra_globs)),
@@ -1651,6 +1655,7 @@ def load_ignore_policy(repo_root: Path) -> SourceGraphIgnorePolicy:
         True,
         tuple(dict.fromkeys(include_roots)),
         _parse_deny_read(payload.get("deny_read"), config_path=path),
+        cross_language_rules,
     )
 
 
@@ -1673,6 +1678,8 @@ def source_graph_policy_view(repo_root: Path) -> dict[str, Any]:
     }
     if policy.deny_read:
         view["deny_read"] = list(policy.deny_read)
+    if policy.cross_language_rules:
+        view["cross_language_rules"] = sgxlang.rules_payload(policy.cross_language_rules)
     return view
 
 
@@ -1716,6 +1723,8 @@ def update_language_policy(
     }
     if current.include_roots:
         payload["include_roots"] = list(current.include_roots)
+    if current.cross_language_rules:  # NF-2026-02507: a language switch keeps them.
+        payload["cross_language_rules"] = sgxlang.rules_payload(current.cross_language_rules)
     if current.deny_read:
         # A language switch must never silently drop the repository's deny list.
         payload["deny_read"] = list(current.deny_read)
@@ -2317,8 +2326,10 @@ def _index_quality_scorecard(
         "JOIN files sf ON sf.file_path=e.file_path "
         "JOIN entities d ON d.qualname=e.dst_qualname "
         "JOIN files df ON df.file_path=d.file_path "
-        "WHERE sf.language != df.language"
+        "WHERE sf.language != df.language "
+        f"AND e.extractor NOT IN {sgxlang.extractor_sql_list()}"
     ).fetchone()[0])
+    cross_language_rule_edges = sgxlang.count_rule_edges(conn)  # NF-2026-02507: kept apart
     junk_destination_edges = int(conn.execute(
         "SELECT COUNT(*) FROM edges WHERE "
         "dst_name LIKE '../%' OR dst_name LIKE './%' OR "
@@ -2540,6 +2551,7 @@ def _index_quality_scorecard(
                 if resolved_ratio_best is not None else None
             ),
             "cross_language": cross_language_edges,
+            "cross_language_rule_links": cross_language_rule_edges,
             "junk_destination": junk_destination_edges,
         },
         "artifacts": {
@@ -4921,6 +4933,19 @@ def _resolve_scoped_edges(
             if scope is not None and js_names is not None else None
         ),
     )
+    rule_scope = changed_paths if scope is not None else None
+    _resolve_cross_language_rule_edges(conn, repo_root, changed_paths=rule_scope)
+
+
+def _resolve_cross_language_rule_edges(
+    conn: sqlite3.Connection, repo_root: Path, *, changed_paths: set[str] | None,
+) -> dict[str, Any]:
+    """NF-2026-02507 rule edges; ``sgxlang.resolve_configured_rule_edges`` owns them."""
+    return sgxlang.resolve_configured_rule_edges(
+        conn, repo_root, load_ignore_policy(repo_root).cross_language_rules,
+        changed_paths=changed_paths, deny_read_globs=_deny_read_globs,
+        read_denied=_read_denied, bootstrap_busy=_spawn_bootstrap_in_progress,
+    )
 
 
 def _mcp_tool_refresh_needed(repo_root: Path, changed_files: set[str]) -> bool:
@@ -5113,9 +5138,10 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
             )
         }
         existing_extractors: dict[str, set[str]] = {}
-        for row in conn.execute(
+        for row in conn.execute(  # rule edges come from resolution, not extraction
             "SELECT file_path, extractor FROM entities "
-            "UNION SELECT file_path, extractor FROM edges"
+            "UNION SELECT file_path, extractor FROM edges "
+            f"WHERE extractor NOT IN {sgxlang.extractor_sql_list()}"
         ):
             existing_extractors.setdefault(str(row["file_path"]), set()).add(
                 str(row["extractor"])
@@ -5542,6 +5568,8 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
                     ),
                     changed_paths=resolver_changed_paths if incremental else None,
                 )
+            else:  # NF-2026-02507: a rule-config edit alone still re-checks the digest.
+                _resolve_cross_language_rule_edges(conn, repo_root, changed_paths=set())
             # Task 3: revoke LSP evidence for every changed/deleted source or
             # target, and re-attach bindings re-extraction or a resolver
             # dropped, inside this merge -- plain SQL, so it holds even when no
@@ -9159,7 +9187,7 @@ def _candidate_files(matches: list[dict[str, Any]], *, limit: int) -> list[str]:
 def _call_edges_for_files(
     conn: sqlite3.Connection, files: list[str], *, limit: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    return sginsights.call_edges(conn, files, limit=limit)
+    return sgxlang.call_edges_for_files(conn, files, limit=limit, select=_CALLS_EDGE_SELECT)
 
 
 def _disk_source_hash(
@@ -9587,7 +9615,7 @@ def _entity_at_line(
     else:
         condition, params = "line_start <= ? AND line_end >= ?", (line, line)
         order_by = "line_end - line_start, line_start DESC, LENGTH(qualname) DESC, qualname"
-    kinds = sorted(_CALLS_DEFINITION_KINDS)
+    kinds = sorted(_CALLS_CODE_DEFINITION_KINDS)
     placeholders = ",".join("?" for _ in kinds)
     row = conn.execute(
         "SELECT file_path, kind, name, qualname, line_start, line_end, signature, "
@@ -9665,7 +9693,7 @@ def _line_target_context(
     lead = {**marked, "source": source}
     entities = [lead, *neighbours[: per_file - 1]]
     for entity in entities[1:4]:
-        if entity.get("kind") in _CALLS_DEFINITION_KINDS:
+        if entity.get("kind") in _CALLS_CODE_DEFINITION_KINDS:
             entity["source"] = _source_snippet(repo_root, entity, max_chars=800, fresh=is_fresh)
     # ``context()`` supplies only the file header; its position-ordered rows are replaced.
     item = context(conn, file_path)
@@ -10475,9 +10503,13 @@ def _include_semantic_symbols(
 _CALLS_EDGE_SELECT = (
     "SELECT DISTINCT e.src_qualname AS caller_symbol, e.file_path AS caller_file, "
     "e.dst_name AS callee_symbol, e.dst_qualname, t.file_path AS callee_file, "
-    "e.line, e.evidence_label, e.confidence FROM edges e "
+    "e.line, e.evidence_label, e.confidence, "  # link_kind: NULL but on rule edges
+    + sgxlang.link_kind_sql("e.extractor") + " AS link_kind FROM edges e "
     "LEFT JOIN entities t ON t.qualname=e.dst_qualname "
 )
+_calls_edge_rows = sgxlang.calls_edge_rows
+_calls_edge_key = sgxlang.calls_edge_key
+_calls_definition_files = sgxlang.calls_definition_files
 
 _CALLS_QUERY_SYMBOL_CANDIDATE_CAP = 8
 
@@ -10486,30 +10518,9 @@ _CALLS_QUERY_SYMBOL_CANDIDATE_CAP = 8
 # ``annotation``/``attribute``/``decorator`` row only mentions one, so none of
 # them can make a callable name ambiguous -- treating them as rival symbols
 # would turn every imported function into an unanswerable ambiguous lookup.
-_CALLS_DEFINITION_KINDS: frozenset[str] = frozenset(
-    {"function", "method", "class", "struct"}
-)
-
-
-def _calls_edge_key(row: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        row.get("caller_symbol"), row.get("caller_file"),
-        row.get("callee_symbol"), row.get("dst_qualname"), row.get("line"),
-    )
-
-
-def _calls_definition_files(conn: sqlite3.Connection, name: str) -> dict[str, str]:
-    """Every *definition* owning ``name``, as ``{qualname: file_path}``."""
-
-    placeholders = ",".join("?" for _ in _CALLS_DEFINITION_KINDS)
-    return {
-        str(qualname or ""): str(file_path or "")
-        for qualname, file_path in conn.execute(
-            "SELECT DISTINCT qualname, file_path FROM entities "
-            f"WHERE name = ? AND kind IN ({placeholders}) ORDER BY qualname",
-            (name, *sorted(_CALLS_DEFINITION_KINDS)),
-        )
-    }
+# Code subset for name/enclosing lookups; a table/view also takes rule edges.
+_CALLS_CODE_DEFINITION_KINDS = sgxlang.CALLS_CODE_DEFINITION_KINDS
+_CALLS_DEFINITION_KINDS = _CALLS_CODE_DEFINITION_KINDS | frozenset({"table", "view"})
 
 
 def _definition_name_is_unique(conn: sqlite3.Connection, name: str) -> bool:
@@ -10581,11 +10592,13 @@ def _resolve_calls_query_symbol(
         row for row in candidates
         if str(row.get("kind") or "") in _CALLS_DEFINITION_KINDS
     ]
+    code_definitions = [r for r in definitions if r.get("kind") in _CALLS_CODE_DEFINITION_KINDS]
     # A definition outranks a mention of it: an unscoped query naming an
     # imported function matched both the function and every ``import`` row
     # binding it, which read as ambiguity where there was exactly one symbol.
-    # Only when nothing in range is a definition does the wider set decide.
-    candidates = definitions or candidates
+    # Only when nothing in range is a definition does the wider set decide;
+    # a code definition outranks a same-named SQL table/view (NF-2026-02507).
+    candidates = code_definitions or definitions or candidates
     if not candidates:
         return [], "no_exact_symbol_in_scope"
     if len(candidates) > 1:
@@ -10624,20 +10637,20 @@ def _calls_edges_and_unattributed_count(
     cap = max(1, int(limit))
     qualname = str(symbol.get("qualname") or "")
     name = str(symbol.get("name") or "")
-    outgoing = [dict(row) for row in conn.execute(
+    outgoing = list(_calls_edge_rows(conn.execute(
         _CALLS_EDGE_SELECT
         + "WHERE e.kind='calls' AND e.src_qualname = ? "
         "ORDER BY e.confidence DESC, e.file_path, e.line LIMIT ?",
         (qualname, cap),
-    )]
+    )))
     if not include_incoming:
         return outgoing[:cap], [], 0
-    incoming = [dict(row) for row in conn.execute(
+    incoming = list(_calls_edge_rows(conn.execute(
         _CALLS_EDGE_SELECT
         + "WHERE e.kind='calls' AND e.dst_qualname = ? "
         "ORDER BY e.confidence DESC, e.file_path, e.line LIMIT ?",
         (qualname, cap),
-    )]
+    )))
     if not name:
         return outgoing[:cap], incoming[:cap], 0
     # An unresolved call edge records its callee's NAME but not the owner that
@@ -10670,13 +10683,12 @@ def _calls_edges_and_unattributed_count(
             unattributed += int(count)
     if attributable_files and len(incoming) < cap:
         seen = {_calls_edge_key(row) for row in incoming}
-        for row in conn.execute(
+        for edge in _calls_edge_rows(conn.execute(
             _CALLS_EDGE_SELECT
             + "WHERE e.kind='calls' AND e.dst_qualname IS NULL AND e.dst_name = ? "
             "ORDER BY e.confidence DESC, e.file_path, e.line",
             (name,),
-        ):
-            edge = dict(row)
+        )):
             if str(edge.get("caller_file") or "") not in attributable_files:
                 continue
             if _calls_edge_key(edge) in seen:
@@ -13800,6 +13812,8 @@ def remove_file(repo_root: Path, path: str) -> dict[str, Any]:
                     "SELECT COUNT(*) FROM entities WHERE file_path=?", (rel,)
                 ).fetchone()[0]
                 _invalidate_file(conn, rel)
+                # NF-2026-02507: drop the rule edges other files aimed at ``rel``.
+                _resolve_cross_language_rule_edges(conn, repo_root, changed_paths={rel})
                 # A deleted source revokes its own receipt and, in this same
                 # generation, every caller binding that named it as a target.
                 # Waiting for each caller to be re-indexed would leave those
