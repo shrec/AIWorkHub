@@ -78,8 +78,21 @@ prevents an old conversation from silently becoming current project policy.
 ## Capture support and controls
 
 - Scope: manager only, repository local, opt-in.
-- Current passive adapter: completed Codex user/assistant messages.
-- Claude/Copilot passive capture: not configured and not claimed as shipped.
+- Current passive adapters: completed Codex user/assistant messages, and
+  completed Claude Code user/assistant messages.
+- Claude passive capture ships through the Claude Code Stop hook
+  (`tool_guard_hook --stop`), which runs `aiworkhub.claude_stop_capture` as a
+  bounded child before its decision. It has the same exclusions as the Codex
+  adapter: no reasoning or thinking, tool calls, tool output, commands,
+  approvals or streaming deltas, and no sidechain (sub-agent) or meta records.
+  Secret-shaped content is redacted before it is appended. A transcript whose
+  records belong to another repository root is refused and writes nothing.
+  Each run is bounded by a message count and wall-clock limit; a per-session
+  uuid cursor under `.aiworkhub/runtime/context_capture/claude/` resumes the
+  next Stop, and idempotency keys make a replay capture nothing twice. A
+  capture failure never changes the Stop decision; it is logged once per
+  session in that same directory.
+- Copilot passive capture: not shipped.
 - Storage: the canonical transcript database inside that repository's
   `.aiworkhub/` storage registry.
 - Settings: repository-local enable/disable control; disabling capture does not

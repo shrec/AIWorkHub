@@ -14,9 +14,9 @@ meta bookkeeping records, and it fails closed on any malformed record.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from . import capture_adapters, context_graph, feature_settings
 
@@ -72,7 +72,8 @@ def extract_claude_completed_message(record: dict[str, Any]) -> ClaudeChatMessag
     role = _token(message.get("role"), 64)
     if role not in ("user", "assistant"):
         return None
-    content = _message_text(message.get("content"))
+    # A lone surrogate (text cut inside an emoji) cannot be stored as UTF-8.
+    content = _message_text(message.get("content")).encode("utf-8", "replace").decode("utf-8")
     session_id = _token(record.get("sessionId"))
     item_id = _token(record.get("uuid"))
     if not session_id or not item_id or not content or "\x00" in content:
@@ -119,7 +120,10 @@ MAX_REJECTED_DETAIL = 64
 
 
 def capture_claude_records(
-    repo: Path | str, records: Iterable[dict[str, Any]]
+    repo: Path | str,
+    records: Iterable[dict[str, Any]],
+    *,
+    redact: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Project a stream of Claude transcript records; return bounded capture counts.
 
@@ -130,6 +134,10 @@ def capture_claude_records(
     the batch is still captured, so one malformed id can no longer raise
     mid-batch and discard every good record alongside it.  A visible ``rejected``
     count lets an operator tell a quiet repository from a rejected batch.
+
+    ``redact`` (the Stop-hook capture passes a secret redactor) rewrites each
+    projected message's content before it is appended; a message it empties or
+    grows past the content bound is skipped, never appended unredacted.
     """
     counts = {"seen": 0, "captured": 0, "idempotent": 0, "skipped": 0, "rejected": 0}
     rejected_records: list[dict[str, str]] = []
@@ -157,6 +165,12 @@ def capture_claude_records(
         if message is None:
             counts["skipped"] += 1
             continue
+        if redact is not None:
+            content = redact(message.content).strip()
+            if not content or len(content.encode("utf-8")) > MAX_CAPTURE_CONTENT_BYTES:
+                counts["skipped"] += 1
+                continue
+            message = replace(message, content=content)
         if not context_graph.is_valid_token(message.session_id):
             # Fail closed on the charset case: the strict token rule
             # append_event applies would raise and abort the whole batch, so

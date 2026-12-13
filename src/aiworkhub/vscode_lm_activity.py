@@ -22,8 +22,10 @@ MAX_ROW_BYTES = 16 * 1024
 MAX_PREVIEW_BYTES = 4096
 _SECRET = r"authorization|api[_-]?key|token|secret|password|credential|cookie|prompt|model_context"
 _KEY = re.compile(_SECRET, re.I)
+# Tried only at the start of a key run: one try per keyword made a long unbroken
+# run quadratic.
 _ASSIGNMENT = re.compile(
-    rf"((?:{_SECRET})[\w-]*[\"']?\s*[:=]\s*)"
+    rf"(?<![\w-])((?=[\w-]*?(?:{_SECRET}))[\w-]+[\"']?\s*[:=]\s*)"
     r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,}]+)''', re.I
 )
 _ALLOWED = {
@@ -49,6 +51,19 @@ def _redact_json(value: Any, depth: int = 0) -> Any:
     return redact_text(value, parse_json=False) if isinstance(value, str) else value
 
 
+def redact_spans(text: str) -> str:
+    """Recognized secrets in the whole of ``text``: linear time, never truncated."""
+    text = re.sub(r"\b(?:Bearer|Basic)\s+[^\s\"']+", "Bearer [redacted]", text, flags=re.I)
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted]", text)
+    text = re.sub(r"(?<=[A-Za-z0-9+.-])://[^/\s@]+@", "://[redacted]@", text)
+    text = re.sub(
+        r'''(--(?:authorization|api[_-]?key|token|secret|password|credential|cookie)(?:\s+|=))'''
+        r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)''',
+        r"\1[redacted]", text, flags=re.I,
+    )
+    return _ASSIGNMENT.sub(lambda match: match[1] + "[redacted]", text)
+
+
 def redact_text(value: str, *, parse_json: bool = True) -> str:
     """Recognized secrets only, before stdout; preserve valid bounded Unicode."""
     text = str(value)
@@ -57,16 +72,8 @@ def redact_text(value: str, *, parse_json: bool = True) -> str:
             text = json.dumps(_redact_json(json.loads(text)), ensure_ascii=False)
         except (ValueError, RecursionError):
             pass
-    text = re.sub(r"\b(?:Bearer|Basic)\s+[^\s\"']+", "Bearer [redacted]", text, flags=re.I)
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted]", text)
-    text = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@", r"\1[redacted]@", text)
-    text = re.sub(
-        r'''(--(?:authorization|api[_-]?key|token|secret|password|credential|cookie)(?:\s+|=))'''
-        r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)''',
-        r"\1[redacted]", text, flags=re.I,
-    )
-    text = _ASSIGNMENT.sub(lambda match: match[1] + "[redacted]", text)
-    return text.encode("utf-8", errors="replace")[:MAX_PREVIEW_BYTES].decode("utf-8", errors="ignore")
+    bounded = redact_spans(text).encode("utf-8", errors="replace")[:MAX_PREVIEW_BYTES]
+    return bounded.decode("utf-8", errors="ignore")
 
 
 class ActivityReader:

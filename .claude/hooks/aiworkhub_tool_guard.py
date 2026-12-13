@@ -54,8 +54,11 @@ object, exit 0 -- while a card this session dispatched (its
 ``origin_thread_id`` is the hook's ``session_id``) awaits a review decision, or
 is processing with no live ``manager_callback_watch`` heartbeat for the
 session. It fails open: ``stop_hook_active``, a missing or foreign database and
-any error all allow the stop. ``--reminder`` prints the post-compaction
-reminder.
+any error all allow the stop. Before deciding, ``--stop`` runs the Claude
+passive Context Graph capture (``aiworkhub.claude_stop_capture``) as a bounded
+child process; that child never touches this hook's output, and its failures
+are logged once per session under ``.aiworkhub/runtime/context_capture/claude``.
+``--reminder`` prints the post-compaction reminder.
 """
 
 from __future__ import annotations
@@ -72,6 +75,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 REASON_MAX_CHARS = 400
 REMINDER_MAX_BYTES = 1200
@@ -1939,6 +1943,15 @@ def _record_denial(root: str, rule: str, tool: object, target: str, session_id: 
 
 TASK_QUEUE_DB_PARTS = (".aiworkhub", "tasking", "task_queue.sqlite")
 MANAGER_WATCH_PARTS = (".aiworkhub", "runtime", "manager_watch")
+# Claude passive Context Graph capture: ``--stop`` runs CLAUDE_CAPTURE_MODULE as a
+# bounded child before its decision. The child stops itself after
+# CLAUDE_CAPTURE_RUN_SECONDS; CLAUDE_CAPTURE_TIMEOUT_SECONDS is the kill
+# backstop. Both, plus the task-queue busy wait, stay well under the 10 s hook
+# budget. Cursors and once-per-session failure logs live in CLAUDE_CAPTURE_PARTS.
+CLAUDE_CAPTURE_PARTS = (".aiworkhub", "runtime", "context_capture", "claude")
+CLAUDE_CAPTURE_MODULE = "aiworkhub.claude_stop_capture"
+CLAUDE_CAPTURE_RUN_SECONDS = 3.0
+CLAUDE_CAPTURE_TIMEOUT_SECONDS = 6.0
 STOP_REVIEW_STATUSES = ("review", "review_ready")
 STOP_PROCESSING_STATUSES = ("processing",)
 STOP_REASON_MAX_CHARS = 1200
@@ -2183,8 +2196,10 @@ def _aiworkhub_package_parent(root: str | Path | None) -> str:
     return ""
 
 
-def watcher_launcher(root: str | Path | None = None) -> tuple[list[str], dict[str, str]]:
-    """``(argv_prefix, env)`` that start the callback watcher module.
+def module_launcher(
+    module: str, root: str | Path | None = None
+) -> tuple[list[str], dict[str, str]]:
+    """``(argv_prefix, env)`` that run ``python -m <module>`` of the aiworkhub package.
 
     Always the running server's interpreter plus a PYTHONPATH naming the
     package parent: a bare ``python`` is not guaranteed to see ``aiworkhub``.
@@ -2192,7 +2207,13 @@ def watcher_launcher(root: str | Path | None = None) -> tuple[list[str], dict[st
 
     python = Path(sys.executable).as_posix() if sys.executable else "python"
     parent = _aiworkhub_package_parent(root)
-    return [python, "-m", WATCHER_MODULE], ({"PYTHONPATH": parent} if parent else {})
+    return [python, "-m", module], ({"PYTHONPATH": parent} if parent else {})
+
+
+def watcher_launcher(root: str | Path | None = None) -> tuple[list[str], dict[str, str]]:
+    """``(argv_prefix, env)`` that start the callback watcher module."""
+
+    return module_launcher(WATCHER_MODULE, root)
 
 
 def manager_watch_command(
@@ -2308,6 +2329,143 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
     return _clip(reason, STOP_REASON_MAX_CHARS)
 
 
+def claude_capture_dir(root: str | Path) -> Path:
+    """The one directory holding Claude capture cursors and fail-open logs."""
+
+    return Path(root).joinpath(*CLAUDE_CAPTURE_PARTS)
+
+
+def claude_capture_session_name(session_id: object) -> str:
+    """``session_id`` as a cursor/log file stem, or ``""`` when it is malformed.
+
+    Unlike the heartbeat path this never rewrites the id: one that would need
+    sanitising is malformed for capture and refused, so two sessions can never
+    share a cursor.
+    """
+
+    if not isinstance(session_id, str) or len(session_id) > _SESSION_ID_MAX_CHARS:
+        return ""
+    if _SESSION_ID_UNSAFE.search(session_id) or not session_id.strip("."):
+        return ""
+    return session_id
+
+
+def record_claude_capture_failure(root: str | Path, session_id: object, cause: str) -> bool:
+    """Log one fail-open capture failure, at most once per session.
+
+    Written only beneath an already existing ``<root>/.aiworkhub`` (never user
+    temp, never a fresh runtime root); exclusive create makes every later
+    failure of the same session a no-op. Returns whether a line was written.
+    """
+
+    name = claude_capture_session_name(session_id)
+    if not name or not Path(root, ".aiworkhub").is_dir():
+        return False
+    directory = claude_capture_dir(root)
+    row = {
+        "cause": str(cause)[:200],
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "session_id": name,
+    }
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / f"{name}.log", "x", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def _run_hook_child(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    """The hook's one child spawn: stdin closed, no console window, never raises on exit code.
+
+    ``subprocess.run`` owns the child: on timeout it kills and reaps it before
+    ``TimeoutExpired`` propagates. Every caller passes its own timeout, env and
+    output disposition; the hook imports nothing from aiworkhub, so it cannot
+    reach platform_io for the window flag.
+    """
+
+    return subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        **kwargs,
+    )
+
+
+def _module_child_env(package_parent: str) -> dict[str, str]:
+    """The environment of an ``-m aiworkhub...`` child of this hook."""
+
+    # The package parent goes first; an inherited PYTHONPATH (the host's own
+    # site hooks) is kept after it rather than dropped.
+    inherited = os.environ.get("PYTHONPATH", "")
+    return {
+        **os.environ,
+        "PYTHONPATH": os.pathsep.join(part for part in (package_parent, inherited) if part),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        # Under ``-m`` the cwd (the hosted project) would be sys.path[0], ahead
+        # of PYTHONPATH, so a project with its own top-level ``aiworkhub``
+        # package would shadow ours. 3.11+ drops that entry; older ignore it.
+        "PYTHONSAFEPATH": "1",
+    }
+
+
+def run_claude_stop_capture(payload: object, root: str | Path) -> str:
+    """Run the bounded Claude Context Graph capture child; return its outcome name.
+
+    Runs before the Stop decision and never raises or writes to stdout, so the
+    hook's own output is byte-identical whatever the child does. Nothing runs
+    without a string ``transcript_path``, a well-formed ``session_id`` and an
+    existing ``<root>/.aiworkhub``. An unimportable package, a timeout and a
+    nonzero exit are logged once per session (``record_claude_capture_failure``).
+    The child bounds itself at ``CLAUDE_CAPTURE_RUN_SECONDS``; the timeout here
+    is only the backstop that kills and reaps it.
+    """
+
+    try:
+        if not isinstance(payload, dict):
+            return "skipped"
+        session_id = payload.get("session_id")
+        transcript = payload.get("transcript_path")
+        if not isinstance(transcript, str) or not transcript.strip():
+            return "skipped"
+        if not claude_capture_session_name(session_id) or not Path(root, ".aiworkhub").is_dir():
+            return "skipped"
+        argv, env = module_launcher(CLAUDE_CAPTURE_MODULE, root)
+        if "PYTHONPATH" not in env:
+            record_claude_capture_failure(root, session_id, "package_not_importable")
+            return "package_not_importable"
+        # ``--x=value``: a value that starts with a dash stays a value.
+        argv = [
+            *argv,
+            f"--repo={Path(root).as_posix()}",
+            f"--transcript={transcript}",
+            f"--session-id={session_id}",
+        ]
+        try:
+            completed = _run_hook_child(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_module_child_env(env["PYTHONPATH"]),
+                timeout=CLAUDE_CAPTURE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            record_claude_capture_failure(root, session_id, "timeout")
+            return "timeout"
+        except OSError as exc:
+            record_claude_capture_failure(root, session_id, f"spawn_failed:{type(exc).__name__}")
+            return "spawn_failed"
+        if completed.returncode != 0:
+            record_claude_capture_failure(root, session_id, f"exit_{completed.returncode}")
+            return "failed"
+        return "ran"
+    except Exception:
+        return "error"
+
+
 def _stop_main() -> int:
     """``--stop``: print one Stop-hook block decision or nothing; always 0."""
 
@@ -2315,6 +2473,7 @@ def _stop_main() -> int:
         payload = _read_payload()
         cwd = payload.get("cwd") if isinstance(payload, dict) else None
         root = os.environ.get("CLAUDE_PROJECT_DIR") or (cwd if isinstance(cwd, str) else "")
+        run_claude_stop_capture(payload, root or os.getcwd())
         reason = stop_decision(payload, root or os.getcwd())
         if reason is None:
             return 0
@@ -2363,31 +2522,14 @@ def rehydrate_brief(root: str | Path) -> str | None:
     if "PYTHONPATH" not in extra:
         return None
     argv = [launcher[0], "-m", REHYDRATE_MODULE, "--repo", str(root), "--max-bytes", str(budget)]
-    # The package parent goes first; an inherited PYTHONPATH (the host's own
-    # site hooks) is kept after it rather than dropped.
-    inherited = os.environ.get("PYTHONPATH", "")
-    pythonpath = os.pathsep.join(part for part in (extra["PYTHONPATH"], inherited) if part)
-    env = {
-        **os.environ,
-        "PYTHONPATH": pythonpath,
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONIOENCODING": "utf-8",
-        # Under ``-m`` the cwd (the hosted project) would be sys.path[0], ahead
-        # of PYTHONPATH, so a project with its own top-level ``aiworkhub``
-        # package would shadow ours. 3.11+ drops that entry; older ignore it.
-        "PYTHONSAFEPATH": "1",
-    }
     try:
-        # subprocess.run owns the child: on timeout it kills and reaps it.
-        proc = subprocess.run(
+        # _run_hook_child (subprocess.run) owns the child: on timeout it kills and reaps it.
+        proc = _run_hook_child(
             argv,
-            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=REHYDRATE_TIMEOUT_SECONDS,
-            env=env,
+            env=_module_child_env(extra["PYTHONPATH"]),
             cwd=str(root),
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
