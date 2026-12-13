@@ -94,8 +94,9 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.33
+## What's new in 0.13.34
 
+- Workers waste fewer runs: they learn before they exit that a neighbour test is red or a module is over its line limit, and a broken card is reported in one call instead of worked around.
 - Accept is faster again: results whose inputs did not change are reused, only affected neighbour tests re-run, and heavy runs are admitted by measured host load and priority.
 - Long manager chats stay lean: rotate with explicit keep and drop notes, close finished topics, and get a bounded brief back after a compaction.
 - Source Graph indexes CMake, links SQL in JSON templates and call literals across languages, and searches bodies with a bounded regular expression.

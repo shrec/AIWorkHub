@@ -264,8 +264,9 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.33
+## What's new in 0.13.34
 
+- Workers waste fewer runs: they learn before they exit that a neighbour test is red or a module is over its line limit, and a broken card is reported in one call instead of worked around.
 - Accept is faster again: results whose inputs did not change are reused, only affected neighbour tests re-run, and heavy runs are admitted by measured host load and priority.
 - Long manager chats stay lean: rotate with explicit keep and drop notes, close finished topics, and get a bounded brief back after a compaction.
 - Source Graph indexes CMake, links SQL in JSON templates and call literals across languages, and searches bodies with a bounded regular expression.

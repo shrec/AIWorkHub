@@ -6,6 +6,25 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.34] - 2026-12-13
+
+0.13.33 was tagged but never published: CI failed on its tagged commit, and the Release workflow only publishes a commit whose CI run passed. This release ships everything listed under 0.13.33 below.
+
+### Added
+
+- `aiworkhub_worker_blocker_report`: a worker that finds its card, write scope or environment broken reports it in one call (kind, reason, paths). The run ends as blocked with the report in front of the manager. A report never makes a run pass, skips a check or widens the write scope (NF-2026-02655).
+
+### Changed
+
+- The worker prompt states each rule once, plainly and with its reason, instead of repeating it with emphasis (NF-2026-02653).
+
+### Fixed
+
+- The worker learns before it exits that a module it changed is over its line limit, instead of from a refused finalization, and the prompt states the limit that really applies to `process_launcher.py` (NF-2026-02648).
+- Worker `validation_run` no longer answers `all_passed` when the full-snapshot run refused the candidate; it names the red neighbour tests (NF-2026-02652).
+- A reviewer on a rework round is no longer told to skip the one candidate read that submitting its report requires (NF-2026-02654).
+- The Stop-capture budget test no longer depends on the speed of the host. On a fast machine the last capture run finds nothing left and only reports completion; the test read that as a stall. The capture hook itself did not change.
+
 ## [0.13.33] - 2026-12-13
 
 0.13.32 was prepared but never tagged, so this is the first published release since 0.13.31 and it also ships everything listed under 0.13.32.

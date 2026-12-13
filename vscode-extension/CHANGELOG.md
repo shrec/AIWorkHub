@@ -1,5 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.34 — 2026-12-13
+
+### Added
+
+- Bundles runtime 0.13.34: a worker that finds its card, write scope or environment broken reports it in one call, and the run ends as blocked with the report in front of the manager.
+
+### Fixed
+
+- Workers learn before they exit that a module is over its line limit or that a neighbour test is red, their prompt states each rule once and with its reason, and a reviewer on a rework round is no longer told to skip a read its report requires.
+- 0.13.33 was tagged but never published, because CI failed on a timing test; everything listed under 0.13.33 below ships with this release.
+
 ## 0.13.33 — 2026-12-13
 
 ### Added
