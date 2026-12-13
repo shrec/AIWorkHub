@@ -2,11 +2,11 @@
 
 A peer card accepted into canonical ``HEAD`` while this card sat in review.
 The completion quality gate's sparse toolchain fill
-(``quality_evidence._fill_sparse_toolchain_inputs``, NF-2026-02284) copies
-tracked canonical ``scripts/``/``src/``/``tests/`` files the candidate root
-lacks from ``baseline_root``; with the retained worktree as that root, the
-peer's new file appears there untracked, and a peer's newer bytes for a file
-the pinned base tracks appear tracked-modified; both are byte-identical to
+(``quality_evidence._fill_sparse_toolchain_inputs``, NF-2026-02284) used to
+copy tracked canonical ``scripts/``/``src/``/``tests/`` files the candidate
+root lacked from ``baseline_root``; with the retained worktree as that root, the
+peer's new file appeared there untracked, and a peer's newer bytes for a file
+the pinned base tracks appeared tracked-modified; both are byte-identical to
 canonical HEAD, and ``accept_review`` failed ``revalidation_failed:scope_violation:<path>``.
 
 Accept-time scope (``enforce_scope(git_phase="review_acceptance")``) now drops
@@ -87,16 +87,17 @@ def _leak(workspace: worker_workspace.WorkerWorkspace, relative: str, data: byte
     target.write_bytes(data)
 
 
-def test_quality_gate_fill_leak_no_longer_fails_accept_scope(retained) -> None:
+def test_leaked_canonical_bytes_no_longer_fail_accept_scope(retained) -> None:
     repo, workspace = retained
     _commit_peer(repo)
 
-    # The materializing step: the gate's sparse fill writes into the retained
-    # worktree whenever it is handed that worktree as the candidate root.
+    # The gate's fill reads the validation tree's own commit, so it no longer
+    # brings the peer's later file in; the shape is put there by hand.
     fill = quality_evidence._fill_sparse_toolchain_inputs(
         workspace.path, repo, ["source.py"]
     )
-    assert PEER in fill.filled
+    assert PEER not in fill.filled
+    _leak(workspace, PEER, PEER_BYTES)
     assert (workspace.path / PEER).read_bytes() == PEER_BYTES
 
     # Reproduction: the leaked path is a candidate-visible delta outside scope.

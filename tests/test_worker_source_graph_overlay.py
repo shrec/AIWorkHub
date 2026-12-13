@@ -315,7 +315,7 @@ def test_overlay_unsupported_fail_closed_is_digest_only_evidence_nf1369(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """NF-1369: an inherited CMakeLists.txt delta (unsupported_fail_closed)
+    """NF-1369: an inherited meson.build delta (unsupported_fail_closed)
     must not raise rework_overlay_extract_failed; it is digest-only evidence
     alongside the .py file's symbols.
     """
@@ -326,13 +326,13 @@ def test_overlay_unsupported_fail_closed_is_digest_only_evidence_nf1369(
     bootstrap_repository(authority, repo_name="authority")
     bootstrap_repository(workspace, repo_name="workspace")
     _write(authority / "src/changed.py", "def canonical_symbol():\n    return 'old'\n")
-    _write(authority / "CMakeLists.txt", "add_executable(old old.cpp)\n")
+    _write(authority / "meson.build", "executable('old', 'old.cpp')\n")
     source_graph.build_index(authority, incremental=False)
 
     changed = b"def worktree_symbol():\n    return 'new'\n"
-    cmake = b"add_executable(app app.cpp)\n"
+    meson = b"executable('app', 'app.cpp')\n"
     _write(workspace / "src/changed.py", changed.decode("utf-8"))
-    _write(workspace / "CMakeLists.txt", cmake.decode("utf-8"))
+    _write(workspace / "meson.build", meson.decode("utf-8"))
     packet = _packet(authority, [
         {
             "path": "src/changed.py",
@@ -340,9 +340,9 @@ def test_overlay_unsupported_fail_closed_is_digest_only_evidence_nf1369(
             "content_base64": base64.b64encode(changed).decode("ascii"),
         },
         {
-            "path": "CMakeLists.txt",
-            "sha256": hashlib.sha256(cmake).hexdigest(),
-            "content_base64": base64.b64encode(cmake).decode("ascii"),
+            "path": "meson.build",
+            "sha256": hashlib.sha256(meson).hexdigest(),
+            "content_base64": base64.b64encode(meson).decode("ascii"),
         },
     ])
     ctx = WorkerToolContext(
@@ -352,8 +352,8 @@ def test_overlay_unsupported_fail_closed_is_digest_only_evidence_nf1369(
         request_id="successor-request",
         repo=workspace,
         authority_repo=authority,
-        source_graph_targets=("src/changed.py", "CMakeLists.txt"),
-        allowed_writes=("src/changed.py", "CMakeLists.txt"),
+        source_graph_targets=("src/changed.py", "meson.build"),
+        allowed_writes=("src/changed.py", "meson.build"),
         session_topic="source_graph_reliability",
         audit_ledger_path=None,
         audit_hmac_key_path=None,
@@ -368,21 +368,21 @@ def test_overlay_unsupported_fail_closed_is_digest_only_evidence_nf1369(
     assert body["authority_source"] == "rework_overlay"
 
     focus = source_graph_query(
-        ctx, mode="focus", query="CMakeLists", target=None,
+        ctx, mode="focus", query="meson", target=None,
         workflow_stage="rework", compact_replay=False,
     )
     assert focus["ok"] is True
     focus_payload = content_payload(focus)
-    cmake_rows = [
+    meson_rows = [
         row for row in focus_payload["matches"]
-        if row.get("file_path") == "CMakeLists.txt"
+        if row.get("file_path") == "meson.build"
     ]
-    assert cmake_rows
-    for row in cmake_rows:
+    assert meson_rows
+    for row in meson_rows:
         assert row["kind"] == "file"
         assert "entities" not in row
         assert row["status"] == "file_evidence_only"
-        assert row["source_hash"] == hashlib.sha256(cmake).hexdigest()
+        assert row["source_hash"] == hashlib.sha256(meson).hexdigest()
 
 
 def test_overlay_unknown_extraction_status_still_raises(

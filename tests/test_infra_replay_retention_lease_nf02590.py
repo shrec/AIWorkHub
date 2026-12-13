@@ -405,5 +405,8 @@ def test_the_retry_picks_up_the_rebuild_once_the_janitor_finished(
     replay = server._automatic_validation_replay(TASK_ID, "validation_environment", card)
 
     assert len(calls) == 2
-    assert f"validation_only_replay_candidate_invalid:read_failed:{OUTPUT}" in calls[0]
+    assert (
+        f"validation_only_replay_candidate_invalid:read_failed:OSError:errno=None:{OUTPUT}"
+        in calls[0]
+    )
     _assert_replay_started(repo, fake, replay)

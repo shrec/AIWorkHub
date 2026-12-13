@@ -25,6 +25,7 @@ from aiworkhub import claude_stop_capture as capture
 from aiworkhub import context_graph, feature_settings, task_store
 from aiworkhub import tool_guard_hook as hook
 from aiworkhub.vscode_lm_activity import redact_spans
+from conftest import wall_clock_scale
 
 SESSION = "0b7c1d2e-3f40-4a51-8b62-c7d8e9f0a1b2"
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -179,6 +180,7 @@ def test_missing_or_garbled_cursor_restarts_without_duplicates(tmp_path: Path) -
     assert _events(repo) == 2
 
 
+@pytest.mark.wall_clock_bound
 def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _set_context_graph(repo, True)
@@ -199,7 +201,7 @@ def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path) -> N
         # Either the run finished well inside the 10 s hook budget, or it
         # stopped at a named per-run bound and the next run resumes from it.
         bounded = result["reason"] in ("time_bound", "message_bound")
-        assert elapsed < 10.0 or bounded, (elapsed, result)
+        assert elapsed < 10.0 * wall_clock_scale() or bounded, (elapsed, result)
         assert 1 <= result["captured"] <= capture.MAX_MESSAGES_PER_RUN, result
         total += result["captured"]
         if result["captured"]:
@@ -310,6 +312,7 @@ def test_exclusions_and_secret_redaction(tmp_path: Path) -> None:
     assert len(long_text) > len(long_tail) - 64
 
 
+@pytest.mark.wall_clock_bound
 def test_redaction_covers_the_whole_message_in_linear_time() -> None:
     plain = "line one\nline two\n" * 500
     assert redact_spans(plain) == plain
@@ -320,7 +323,7 @@ def test_redaction_covers_the_whole_message_in_linear_time() -> None:
     started = time.monotonic()
     for blob in ("x" * 65536, "token" * 13107):
         assert redact_spans(blob) == blob
-    assert time.monotonic() - started < 5.0
+    assert time.monotonic() - started < 5.0 * wall_clock_scale()
 
 
 def test_scan_window_without_a_message_still_moves_the_cursor(

@@ -221,7 +221,11 @@ def test_diff_is_an_advertised_mode_of_both_tools() -> None:
     assert "diff" in typing.get_args(w.SourceGraphMode)
     assert tuple(typing.get_args(w.SourceGraphMode)) == w.SOURCE_GRAPH_MODES
     assert "diff" not in w.SOURCE_GRAPH_ANALYTIC_MODES
-    assert w.SOURCE_GRAPH_MODES == source_graph.SOURCE_GRAPH_MODES
+    # "lines" (NF-2026-02509) is a lean read served by the MCP tool layer alone.
+    assert (
+        tuple(mode for mode in w.SOURCE_GRAPH_MODES if mode != "lines")
+        == source_graph.SOURCE_GRAPH_MODES
+    )
     assert project_context.SOURCE_GRAPH_MODES == source_graph.SOURCE_GRAPH_MODES
 
     worker_mode = typing.get_type_hints(w.source_graph_query)["mode"]

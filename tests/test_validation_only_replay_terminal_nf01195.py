@@ -318,9 +318,6 @@ def test_replay_toolchain_receipt_refusal_is_the_typed_top_level_diagnostic(
         },
     )
     assert event["state"] == "finalize_failed"
-    assert event["diagnostic"] == (
-        "finalize_failed:validation_toolchain_authority_receipt_card_identity_mismatch"
-        ":exit_code=0"
-    )
+    assert event["diagnostic"] == "finalize_failed:receipt_refresh_required:exit_code=0"
     assert event["validation"] == []
     assert terminal_calls == [("failure", "finalize_failed")]

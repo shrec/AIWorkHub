@@ -32,6 +32,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+from aiworkhub import host_validation_stage  # noqa: E402
 from aiworkhub import process_launcher as pl  # noqa: E402
 from aiworkhub import process_launcher_evidence as evidence  # noqa: E402
 from aiworkhub.process_launcher_acceptance import changed_path_hashes  # noqa: E402
@@ -133,8 +134,14 @@ def _evaluate_review_ready_unpacks(rework_outcome: dict) -> dict:
     ]
     expression = ast.Expression(body=ast.Dict(keys=[None] * len(unpacks), values=unpacks))
     ast.fix_missing_locations(expression)
+    # A run the environment skip never touched has no evidence for it.
     return eval(  # noqa: S307
-        compile(expression, pl.__file__, "eval"), {"rework_outcome": rework_outcome}
+        compile(expression, pl.__file__, "eval"),
+        {
+            "rework_outcome": rework_outcome,
+            "_host_stage": host_validation_stage,
+            "host_env_skip_run": None,
+        },
     )
 
 

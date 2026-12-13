@@ -407,7 +407,7 @@ def test_blob_read_failure_fails_closed_and_writes_nothing(
     before = _snapshot(validation)
     monkeypatch.setattr(
         quality_evidence, "_checkout_sparse_blobs",
-        lambda *_a: ({}, "git_checkout_index_failed:returncode=128"),
+        lambda *_a, **_k: ({}, "git_checkout_index_failed:returncode=128"),
     )
 
     with pytest.raises(OSError, match="sparse_fill_blob_read_failed:git_checkout_index_failed"):

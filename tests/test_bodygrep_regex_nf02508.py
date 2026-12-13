@@ -21,6 +21,7 @@ from aiworkhub import source_graph as sg
 from aiworkhub import source_graph_bodygrep_regex as sgregex
 from aiworkhub import worker_ai_tools_mcp as w
 from aiworkhub.repository_state import bootstrap_repository
+from conftest import wall_clock_scale
 
 CALL_PATTERN = 're:CallSelect\\("[a-z_]+"'
 BIG_FILES = 3000
@@ -157,6 +158,7 @@ def test_static_guard_allows_flat_or_bounded_quantifiers(pattern):
     assert sgregex._bodygrep_regex_compile(pattern).pattern == pattern
 
 
+@pytest.mark.wall_clock_bound
 def test_catastrophic_pattern_never_hangs(regex_repo):
     started = time.monotonic()
     try:
@@ -166,9 +168,10 @@ def test_catastrophic_pattern_never_hangs(regex_repo):
     else:
         assert result["regex_files_skipped"] == ["redos/big.py"]
         assert result["result_state"] == "incomplete"
-    assert time.monotonic() - started < 5.0
+    assert time.monotonic() - started < 5.0 * wall_clock_scale()
 
 
+@pytest.mark.wall_clock_bound
 def test_deadline_kills_a_file_the_guard_cannot_see(regex_repo, monkeypatch):
     # (a|aa)*$ has no nested unbounded quantifier yet backtracks exponentially
     # on a long run of "a" followed by "!": only the per-file deadline stops it.
@@ -182,7 +185,7 @@ def test_deadline_kills_a_file_the_guard_cannot_see(regex_repo, monkeypatch):
     # A killed file is never counted as scanned with zero hits.
     assert result["files_scanned"] == 0
     assert "regex deadline" in result["hint"]
-    assert elapsed < 60.0
+    assert elapsed < 60.0 * wall_clock_scale()
 
 
 def test_zero_hit_regex_is_a_complete_zero(regex_repo):

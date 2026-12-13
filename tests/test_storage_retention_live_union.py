@@ -146,7 +146,9 @@ def test_combined_workspace_name_binds_full_source_id(
     source = SimpleNamespace(repo=tmp_path, request_id=source_id, allowed_writes=("x.py",))
 
     with pytest.raises(RuntimeError, match="request_id_captured"):
-        worker_workspace.create_combined_validation_workspace(source, {}, ["x.py"])
+        worker_workspace.create_combined_validation_workspace(
+            source, {}, ["x.py"], head_before="f" * 40
+        )
 
     assert len(captured) == 1
     assert captured[0].startswith(

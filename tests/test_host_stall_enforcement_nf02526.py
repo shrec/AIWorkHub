@@ -35,6 +35,7 @@ from aiworkhub import (  # noqa: E402
     stale_recovery,
     validation_stall,
 )
+from conftest import wall_clock_scale  # noqa: E402
 
 WINDOW = 2
 POLL = validation_stall.StallWatchdog(WINDOW).poll_seconds
@@ -79,6 +80,7 @@ def _wait_gone(pid: int, seconds: float = 15.0) -> bool:
 # run_argv: the stall watchdog.
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.wall_clock_bound
 def test_silent_row_is_killed_at_the_stall_window(tmp_path: Path) -> None:
     argv = _python("import time; time.sleep(60)")
     started = time.monotonic()
@@ -91,7 +93,7 @@ def test_silent_row_is_killed_at_the_stall_window(tmp_path: Path) -> None:
     assert row["returncode"] != 0
     assert "failed_tests" in row and "stdout_tail" in row and "stderr_tail" in row
     assert WINDOW <= row["duration_seconds"] <= WINDOW + 2 * POLL + LAUNCH_SLACK_SECONDS, row
-    assert elapsed < 60
+    assert elapsed < 60 * wall_clock_scale()
     assert hvs.host_command_failed(SPEC, argv, row) is True
     summary = hvs._row_summary(row)
     assert summary["stalled"] is True and summary["stall_reason"] == "stalled_after:2"

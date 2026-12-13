@@ -179,7 +179,8 @@ def test_a_git_error_while_locating_falls_back_to_stale(
 def test_a_real_change_keeps_its_change_reasons(drift_repo: Path) -> None:
     _edit(drift_repo, _MOD, "    return 1\n", "    return 1 + 0\n")
     assert _selected(drift_repo) == {USED: (f"executes:{_MOD}::used",)}
-    _edit(drift_repo, _MOD, "VALUE = boot()\n", "LIMIT = 9\nVALUE = boot()\n")
+    # A bare call is no plain rebinding (NF-2026-02542), so every importer is selected.
+    _edit(drift_repo, _MOD, "VALUE = boot()\n", "boot()\nVALUE = boot()\n")
     assert _selected(drift_repo) == _whole_directory(f"imports:{_MOD}") | {
         "tests/test_used.py": (
             f"conftest:tests/conftest.py:imports:{_MOD}",

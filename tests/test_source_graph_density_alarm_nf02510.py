@@ -1,6 +1,6 @@
 """NF-2026-02510: the entity-density alarm must not fire for file_evidence languages.
 
-A file_evidence language (sql, json, documentation, ...) yields one entity per
+A file_evidence language (json, yaml, documentation, ...) yields one entity per
 file, so entities/kloc falls whenever one large file is added -- a function of
 file size, not parser health. Symbol-level languages keep the alarm.
 """
@@ -28,7 +28,7 @@ def _connection() -> sqlite3.Connection:
     )
     conn.execute(
         "CREATE TABLE edges (id INTEGER PRIMARY KEY, file_path TEXT, kind TEXT, "
-        "dst_qualname TEXT, dst_name TEXT)"
+        "dst_qualname TEXT, dst_name TEXT, extractor TEXT)"
     )
     return conn
 
@@ -63,7 +63,7 @@ def _scorecard(
 
 
 def test_premise_registry_capabilities() -> None:
-    assert sg.LANGUAGE_CAPABILITIES["sql"] == "file_evidence"
+    assert sg.LANGUAGE_CAPABILITIES["json"] == "file_evidence"
     assert sg.LANGUAGE_CAPABILITIES["python"] not in {
         "file_evidence",
         "file_evidence_only",
@@ -71,7 +71,7 @@ def test_premise_registry_capabilities() -> None:
 
 
 def test_large_file_in_file_evidence_language_is_not_degraded(tmp_path: Path) -> None:
-    card = _scorecard(tmp_path, "sql", "db/schema.sql", previous_density=100.0)
+    card = _scorecard(tmp_path, "json", "config/rows.json", previous_density=100.0)
     assert _REASON not in card["degraded_reasons"]
     assert card["degraded_reasons"] == []
     assert card["degraded"] is False

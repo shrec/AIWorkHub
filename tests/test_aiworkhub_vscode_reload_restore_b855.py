@@ -9,7 +9,7 @@ source level, that:
     ``PANEL_VIEW_TYPE``;
   * its ``deserializeWebviewPanel`` calls ``reviveDashboardPanel``, and
     ``reviveDashboardPanel`` itself calls ``applyWebviewOptions``,
-    ``getHtmlForWebview``, and ``getMcpClient``, then ends with a
+    ``getHtmlForWebview``, and ``getDashboardClient``, then ends with a
     ``pushSnapshot`` call so a deserialized tab reaches Live without the user
     closing/reopening it;
   * a stale controller (the previous panel's ``ViewState``) is disposed
@@ -52,7 +52,7 @@ def test_revive_dashboard_panel_rewires_full_controller() -> None:
     revive_block = _function_body(_EXT_SOURCE, r"function reviveDashboardPanel\(")
     assert "applyWebviewOptions(" in revive_block
     assert "getHtmlForWebview(" in revive_block
-    assert "getMcpClient(" in revive_block
+    assert "getDashboardClient(" in revive_block
     assert "pushSnapshot(" in revive_block
     # A fresh ViewState/McpStdioClient binding is created for the revived
     # panel -- never reused from a possibly-stale prior controller.
