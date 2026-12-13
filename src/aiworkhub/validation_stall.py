@@ -124,6 +124,12 @@ def lower_background_priority(pid: int | None) -> None:
 
 STALL_SECONDS = 600.0
 STALL_SECONDS_ENV = "AIWORKHUB_VALIDATION_STALL_SECONDS"
+# NF-2026-02660: CPU-only progress is credited for at most this many stall
+# windows of output silence (env overrides, in seconds).
+OUTPUT_SILENCE_SECONDS_ENV = "AIWORKHUB_VALIDATION_OUTPUT_SILENCE_SECONDS"
+OUTPUT_SILENCE_FACTOR = 3.0
+STALL_REASON_NO_PROGRESS = "no_progress"
+STALL_REASON_CPU_BUSY = "output_silent_cpu_busy"
 HUNG_REASON_PREFIX = "validation_hung"
 BACKSTOP_REASON_PREFIX = "validation_backstop"
 # NF-2026-02486: the policy bound for ``validation.stall_seconds`` and
@@ -184,6 +190,21 @@ def stall_seconds() -> float:
         return bound[0]
     override = _env_stall_seconds()
     return STALL_SECONDS if override is None else override
+
+
+def output_silence_cap_seconds(window: float) -> float:
+    """The output-silence cap (NF-2026-02660): the env override when it names a
+    positive number, else ``OUTPUT_SILENCE_FACTOR`` stall windows."""
+
+    raw = os.environ.get(OUTPUT_SILENCE_SECONDS_ENV, "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except ValueError:
+            value = 0.0
+        if value > 0:
+            return value
+    return float(window) * OUTPUT_SILENCE_FACTOR
 
 
 def resolve_limits(repo_root: Path | str) -> tuple[float, int]:
@@ -263,8 +284,10 @@ def format_stall_seconds(value: float) -> str:
     return f"{value:g}"
 
 
-def hung_reason(command: str, window: float) -> str:
-    return f"{HUNG_REASON_PREFIX}:{command}:{format_stall_seconds(window)}"
+def hung_reason(command: str, window: float, reason: str = STALL_REASON_NO_PROGRESS) -> str:
+    base = f"{HUNG_REASON_PREFIX}:{command}:{format_stall_seconds(window)}"
+    # NF-2026-02660: the no-progress form is unchanged; the CPU-busy one is suffixed.
+    return base if reason == STALL_REASON_NO_PROGRESS else f"{base}:{reason}"
 
 
 def backstop_reason(command: str, seconds: float) -> str:
@@ -272,7 +295,11 @@ def backstop_reason(command: str, seconds: float) -> str:
 
 
 class ValidationStalled(subprocess.TimeoutExpired):
-    """A validation command made no output or CPU progress for ``stall_seconds``."""
+    """A validation command made no output or CPU progress for ``stall_seconds``.
+
+    NF-2026-02660: ``reason`` is ``output_silent_cpu_busy`` when only CPU
+    advanced and ``stall_seconds`` is then the output-silence cap that fired.
+    """
 
     def __init__(
         self,
@@ -280,11 +307,19 @@ class ValidationStalled(subprocess.TimeoutExpired):
         stall_seconds: float,
         output: str | bytes | None = None,
         stderr: str | bytes | None = None,
+        reason: str = STALL_REASON_NO_PROGRESS,
     ) -> None:
         super().__init__(cmd, stall_seconds, output=output, stderr=stderr)
         self.stall_seconds = float(stall_seconds)
+        self.reason = reason
 
     def __str__(self) -> str:
+        if self.reason == STALL_REASON_CPU_BUSY:
+            return (
+                f"{HUNG_REASON_PREFIX}: command {self.cmd!r} wrote no output for "
+                f"{format_stall_seconds(self.stall_seconds)} seconds while only CPU "
+                f"advanced ({STALL_REASON_CPU_BUSY})"
+            )
         return (
             f"{HUNG_REASON_PREFIX}: command {self.cmd!r} made no output or CPU "
             f"progress for {format_stall_seconds(self.stall_seconds)} seconds"
@@ -492,7 +527,14 @@ def process_tree_cpu_seconds(pid: int | None) -> float | None:
 
 
 class StallWatchdog:
-    """Fires when neither output bytes nor CPU time advanced for ``window`` seconds."""
+    """Fires when neither output bytes nor CPU time advanced for ``window`` seconds.
+
+    NF-2026-02660: CPU-only progress is credited only while output silence is
+    below ``silence_cap`` (default ``OUTPUT_SILENCE_FACTOR`` windows).  Past
+    it, a tree whose CPU still rises but that wrote nothing fires with
+    ``stall_reason == STALL_REASON_CPU_BUSY`` (a leaked busy-polling thread
+    must not hold a finished command until the backstop).
+    """
 
     def __init__(
         self,
@@ -501,10 +543,16 @@ class StallWatchdog:
         cpu_probe: Callable[[], float | None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        silence_cap: float | None = None,
     ) -> None:
         self.window = float(window if window is not None else stall_seconds())
         if self.window <= 0:
             raise ValueError(f"stall_window_not_positive:{self.window}")
+        self.silence_cap = float(
+            silence_cap if silence_cap is not None else output_silence_cap_seconds(self.window)
+        )
+        if self.silence_cap <= 0:
+            raise ValueError(f"output_silence_cap_not_positive:{self.silence_cap}")
         self._cpu_probe = cpu_probe
         self._clock = clock
         self._wall_clock = wall_clock
@@ -516,11 +564,20 @@ class StallWatchdog:
         self._seen_bytes = 0
         self._seen_cpu: float | None = None
         self._last_progress = clock()
+        self._last_output = self._last_progress
+        self._cpu_rose_since_output = False
+        self.stall_reason: str = STALL_REASON_NO_PROGRESS
         self.fired = False
 
     @property
     def poll_seconds(self) -> float:
         return max(_MIN_POLL_SECONDS, min(_MAX_POLL_SECONDS, self.window / 10))
+
+    @property
+    def fired_seconds(self) -> float:
+        """The limit that fired: the silence cap for ``output_silent_cpu_busy``, else the window."""
+
+        return self.silence_cap if self.stall_reason == STALL_REASON_CPU_BUSY else self.window
 
     @property
     def output_bytes(self) -> int:
@@ -542,44 +599,65 @@ class StallWatchdog:
 
         A watchdog built before its command launched (the AppContainer path
         constructs it ahead of setup) restarts here, so launch/setup time never
-        counts toward the window.  Output already counted is the new baseline.
+        counts toward the window or the output-silence cap.  Output already
+        counted is the new baseline.
         """
 
         with self._lock:
             self._seen_bytes = self._bytes
             self._seen_cpu = None
             self._last_progress = self._clock()
+            self._last_output = self._last_progress
+            self._cpu_rose_since_output = False
+            self.stall_reason = STALL_REASON_NO_PROGRESS
             self.fired = False
 
     def check(self) -> bool:
-        """Sample progress once; ``True`` when the stall window has elapsed.
+        """Sample progress once; ``True`` when the stall window or silence cap has elapsed.
 
-        While :meth:`monitor` runs, every advance is also published as this
-        watchdog's wall-clock progress epoch (:func:`last_progress_epoch`,
-        NF-2026-02486).
+        While :meth:`monitor` runs, every credited advance is also published as
+        this watchdog's wall-clock progress epoch (:func:`last_progress_epoch`,
+        NF-2026-02486).  On ``True``, :attr:`stall_reason` names which limit fired.
         """
 
         now = self._clock()
         progressed = False
+        cpu_rose = False
         with self._lock:
             observed = self._bytes
-        if observed != self._seen_bytes:
+        output_seen = observed != self._seen_bytes
+        if output_seen:
             self._seen_bytes = observed
             progressed = True
+            self._last_output = now
+            self._cpu_rose_since_output = False
         cpu = self._cpu_probe() if self._cpu_probe is not None else None
         if cpu is not None:
             # Compare with the PREVIOUS sample, never a peak: when a CPU-heavy
             # child exits the tree total drops, and a new busy child must be
             # credited from that lower baseline.  A drop itself is not progress.
-            if self._seen_cpu is None or cpu > self._seen_cpu + _CPU_EPSILON_SECONDS:
-                progressed = True
+            cpu_rose = self._seen_cpu is not None and cpu > self._seen_cpu + _CPU_EPSILON_SECONDS
+            if cpu_rose or self._seen_cpu is None:
+                # NF-2026-02660: CPU alone keeps the watchdog alive only while
+                # the output silence is below the cap.
+                if output_seen or now - self._last_output < self.silence_cap:
+                    progressed = True
+            if cpu_rose and not output_seen:
+                self._cpu_rose_since_output = True
             self._seen_cpu = cpu
         if progressed:
             self._last_progress = now
             with _LIVENESS_LOCK:
                 if self._monitored:
                     _PROGRESS_EPOCHS[id(self)] = self._wall_clock()
-        return now - self._last_progress >= self.window
+        silent_busy = self._cpu_rose_since_output and now - self._last_output >= self.silence_cap
+        if silent_busy and cpu_rose:
+            self.stall_reason = STALL_REASON_CPU_BUSY
+            return True
+        if now - self._last_progress >= self.window:
+            self.stall_reason = STALL_REASON_NO_PROGRESS
+            return True
+        return False
 
     def forget_progress(self) -> None:
         """Stop publishing and withdraw this watchdog's progress epoch."""
@@ -951,7 +1029,13 @@ def _run_popen(
         if cancelled:
             raise ValidationCancelled(argv, output=stdout, stderr=stderr)
         if watchdog.fired:
-            raise ValidationStalled(argv, watchdog.window, output=stdout, stderr=stderr)
+            raise ValidationStalled(
+                argv,
+                watchdog.fired_seconds,
+                output=stdout,
+                stderr=stderr,
+                reason=watchdog.stall_reason,
+            )
         if timed_out:
             raise ValidationBackstop(argv, timeout, output=stdout, stderr=stderr)
         returncode = proc.wait()
@@ -998,9 +1082,10 @@ def wait_appcontainer_watched(
             thread.join(join_seconds)
         raise ValidationStalled(
             list(argv),
-            watchdog.window,
+            watchdog.fired_seconds,
             output=captured["stdout"].decode("utf-8", errors="replace"),
             stderr=captured["stderr"].decode("utf-8", errors="replace"),
+            reason=watchdog.stall_reason,
         )
     return outcome
 
@@ -1013,7 +1098,8 @@ def annotate_stalled(record: dict[str, Any], exc: BaseException, command: str) -
     if isinstance(exc, ValidationStalled):
         record["stalled"] = True
         record["stall_seconds"] = exc.stall_seconds
-        record["failure_reason"] = hung_reason(command, exc.stall_seconds)
+        record["stall_reason"] = exc.reason
+        record["failure_reason"] = hung_reason(command, exc.stall_seconds, exc.reason)
     elif isinstance(exc, ValidationBackstop):
         record["backstop"] = True
         record["failure_reason"] = backstop_reason(command, float(exc.timeout))

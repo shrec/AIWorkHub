@@ -342,7 +342,10 @@ def test_kill_tree_does_not_list_descendants_of_a_reaped_posix_root(
 def test_cpu_drop_after_a_heavy_child_exits_is_a_new_baseline_not_a_stall() -> None:
     now = [0.0]
     cpu = [10.0]
-    dog = validation_stall.StallWatchdog(10, cpu_probe=lambda: cpu[0], clock=lambda: now[0])
+    # NF-2026-02660: a wide silence cap keeps this about the CPU baseline, not the cap.
+    dog = validation_stall.StallWatchdog(
+        10, cpu_probe=lambda: cpu[0], clock=lambda: now[0], silence_cap=1_000
+    )
     assert dog.check() is False  # first sample: 10 s of CPU
     for t, value in ((5.0, 2.0), (9.0, 3.0), (18.0, 4.0), (27.0, 5.0), (36.0, 6.0)):
         now[0], cpu[0] = t, value  # the heavy child exited (10 -> 2); a new one keeps working
