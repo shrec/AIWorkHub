@@ -398,8 +398,8 @@ def test_prepare_is_an_edit_step_not_a_reader() -> None:
     assert "prepare is an edit step, not a reader" in canonical
     assert "read with body/file preview" in canonical
     policy = instr.render_worker_runtime_policy()
-    assert "prepare is an EDIT step, not a reader" in policy
-    assert "Never prepare a range you are not\n  about to change" in policy
+    assert "prepare is an edit step, not a reader" in policy
+    assert "prepare only a range you are about to change" in policy
     # The server already answers a re-prepare of a delivered range hash-only;
     # the policy must describe that behaviour, not contradict it.
     assert "hash-only (fragment_omitted)" in policy
@@ -441,15 +441,23 @@ def test_the_canonical_has_room_for_the_vocabulary_it_is_derived_from() -> None:
     assert len(instr.render_canonical().encode("utf-8")) <= instr.CANONICAL_MAX_BYTES
 
 
-def test_worker_prompt_mandates_the_semantic_editor_with_named_exceptions() -> None:
+def test_worker_prompt_requires_the_semantic_editor_with_named_exceptions() -> None:
     policy = instr.render_worker_runtime_policy()
-    assert "SEMANTIC_EDIT_IS_MANDATORY:" in policy
-    assert "A whole-file rewrite of an existing file is not an editing strategy" in policy
-    assert "raw apply_patch, Edit or Write" in policy
+    # The rule, without a pressure heading: the forbidden surface names the
+    # replacement pair, and the reason is the applier's guarantee below.
+    assert "SEMANTIC_EDIT_IS_MANDATORY" not in policy
+    assert (
+        "- a whole-file rewrite, or a raw apply_patch/Edit/Write over a range"
+        " these tools can take -> aiworkhub_worker_semantic_edit_prepare on the"
+        " smallest Source Graph line range, then aiworkhub_worker_semantic_edit_apply"
+        " with replacement code only."
+    ) in policy
+    assert "create=true) and no anchors" in policy
+    assert "built-in Write is denied for Claude CLI workers" in policy
     assert "creating a NEW file" in policy
-    assert "genuinely\n  spans most of a file" in policy
-    assert "does not expose these two\n  tools" in policy
-    assert "smallest possible bounded edit and say which\n  exception applied" in policy
+    assert "genuinely spans most of a file" in policy
+    assert "does not expose these two tools" in policy
+    assert "smallest possible bounded edit and say which exception applied" in policy
     # The applier's guarantee is still stated.
     assert "full-file preimage and fragment hash" in policy
     # The clause names the contract-consistency gate reads must survive.
@@ -537,7 +545,7 @@ def test_worker_policy_states_resolved_toolchain_and_bounded_output() -> None:
         "never stub a denied call",
         "coordinator-side supervisor will",
         "Never install, download, unpack, vendor, or bootstrap",
-        "MANDATORY_AIWORKHUB_TOOLS:",
+        "AIWORKHUB_TOOLS:",
         "HMAC-authenticated MCP audit ledger",
     ):
         assert kept in policy, kept
@@ -562,7 +570,7 @@ def test_worker_policy_batches_independent_tool_calls_once_for_every_adapter() -
         assert policy.count(instr.PARALLEL_TOOL_CALLS_INSTRUCTION) == 1, adapter_id
     policy = instr.render_worker_runtime_policy()
     assert (
-        policy.index("MANDATORY_AIWORKHUB_TOOLS:")
+        policy.index("AIWORKHUB_TOOLS:")
         < policy.index(instr.PARALLEL_TOOL_CALLS_INSTRUCTION)
         < policy.index("Your final message must be at most 12 lines")
     )
@@ -652,7 +660,7 @@ def test_the_substitution_table_names_a_replacement_for_every_forbidden_surface(
         assert native in block, native
     for surface, tool in instr.WORKER_SUBSTITUTIONS:
         assert surface.strip() and tool.strip()
-        assert f"{surface} -> {tool}." in block
+        assert f"- {surface} -> {tool}" in block
     # The third column: what to do when the named tool is genuinely unavailable.
     assert "genuinely unavailable" in block
     assert "A fallback nobody named is an unrecorded one." in block
@@ -734,3 +742,86 @@ def test_the_contract_clauses_still_hold_in_both_carriers() -> None:
     for clause, alternatives in instr.CONTRACT_CLAUSES.items():
         assert any(value in canonical for value in alternatives), clause
         assert any(value in worker for value in alternatives), clause
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02653: the worker prefix states each rule once, plainly, with its
+# reason, and gives one answer for a target Source Graph does not index.
+# ---------------------------------------------------------------------------
+
+# Measured on the pre-NF-2026-02653 render (four rules written twice, two
+# pressure headings, a stop-or-fallback contradiction). The rewrite is for
+# clarity, so it must also be smaller; a returning second copy grows it back.
+_PRE_NF02653_PREFIX_BYTES = {None: 7617, "claude_cli": 8254, "codex_cli": 8003}
+
+
+def test_each_formerly_duplicated_rule_is_stated_exactly_once() -> None:
+    """Raw search, semantic edit, validation and bounded reads/exit preflight
+    were each written twice (table row plus prose). A second copy fails here."""
+    policy = instr.render_worker_runtime_policy()
+    # Raw search: the derived deny list and the discovery tool, once each.
+    assert policy.count(instr.RAW_DISCOVERY_COMMANDS) == 1
+    assert policy.count(instr.RAW_DISCOVERY_NATIVE_TOOLS) == 1
+    assert policy.count("aiworkhub_worker_source_graph_query") == 1
+    assert policy.count("again whenever") == 1
+    # The "first" of source_graph_first survives the merge, stated once.
+    assert policy.count("first for any code discovery") == 1
+    # Semantic edit: one statement of the pair, its guarantee and exceptions.
+    assert policy.count("aiworkhub_worker_semantic_edit_prepare") == 1
+    assert policy.count("aiworkhub_worker_semantic_edit_apply") == 1
+    assert policy.count("full-file preimage and fragment hash") == 1
+    assert policy.count("creating a NEW file") == 1
+    # Validation: one rule, the one the read-only seat swaps.
+    assert policy.count(instr._WORKER_VALIDATION_RULE) == 1
+    assert policy.count("aiworkhub_worker_validation_run") == 1
+    assert policy.count("Never retype a validation command") == 1
+    # Bounded reads and the exit preflight.
+    assert policy.count("bounded range") == 1
+    assert policy.count("prepare is an edit step, not a reader") == 1
+    assert policy.count("aiworkhub_worker_exit_preflight") == 1
+    assert policy.count("never marks anything satisfied") == 1
+    assert policy.count("finding_count 0") == 1
+    # Every row sits in the one tool section, and nothing outside restates it.
+    block = instr.WORKER_SUBSTITUTION_BLOCK
+    outside = policy.replace(block, "", 1)
+    for surface, _tool in instr.WORKER_SUBSTITUTIONS:
+        assert policy.count(surface) == 1, surface
+        assert surface not in outside, surface
+
+
+def test_pressure_headings_are_gone_and_rules_carry_their_reason() -> None:
+    policy = instr.render_worker_runtime_policy()
+    assert "MANDATORY" not in policy
+    assert "ONLY through" not in policy
+    assert "SEMANTIC_EDIT_IS_MANDATORY" not in policy
+    assert policy.count("AIWORKHUB_TOOLS:") == 1
+    for surface, tool in instr.WORKER_SUBSTITUTIONS:
+        assert "Why:" in tool, surface
+    assert "because either is an\nunreceipted run the supervisor cannot read" in policy
+
+
+def test_an_unindexed_target_has_one_answer_and_it_is_the_owner_rule() -> None:
+    """The owner's policy: 'A bounded exact-target fallback is allowed only
+    after Source Graph reports that target unsupported or unindexed; record
+    that reason.' The prefix used to also say 'stop and report that target'."""
+    canonical = instr.render_canonical()
+    assert (
+        "A bounded exact-target fallback is allowed only after Source Graph"
+        " reports that target unsupported or unindexed; record that reason."
+    ) in canonical
+    policy = instr.render_worker_runtime_policy()
+    assert "stop and\n  report that target" not in policy
+    assert "stop and report that target" not in policy
+    assert policy.count("unsupported or") == 1
+    assert policy.count("unindexed") == 1
+    assert "one bounded read of that exact path is allowed" in policy
+    assert "name the target or tool and the reason in the final message" in policy
+    # Discovery is still fenced: only a new card authorizes raw search for it.
+    assert "Raw discovery (search, listing) still needs a new coordinator-authorized" in policy
+    assert policy.count("fallback card") == 1
+
+
+def test_the_rewritten_prefix_is_smaller_than_before() -> None:
+    for adapter_id, before in _PRE_NF02653_PREFIX_BYTES.items():
+        after = len(instr.render_worker_runtime_policy(adapter_id).encode("utf-8"))
+        assert after < before, (adapter_id, after, before)

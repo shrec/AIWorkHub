@@ -181,7 +181,8 @@ def test_worker_prompt_explains_runtime_enforcement() -> None:
     prompt = process_launcher.build_worker_prompt(
         task_id="T1", runner="claude_worker", topic="coding", card={}
     )
-    assert "MANDATORY_AIWORKHUB_TOOLS" in prompt
+    assert "AIWORKHUB_TOOLS:" in prompt
+    assert "MANDATORY_AIWORKHUB_TOOLS" not in prompt
     assert "HMAC-authenticated MCP audit ledger" in prompt
     assert "new coordinator-authorized fallback card" in prompt
     assert "trusted injected bundle are already canonical queries" in prompt

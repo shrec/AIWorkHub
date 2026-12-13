@@ -3425,8 +3425,8 @@ def test_worker_prompt_places_invariant_policy_before_task_specific_bytes():
     )
 
     marker = "TASK_CONTRACT_JSON:\n"
-    assert first.index("MANDATORY_AIWORKHUB_TOOLS:") < first.index(marker)
-    assert second.index("MANDATORY_AIWORKHUB_TOOLS:") < second.index(marker)
+    assert first.index("AIWORKHUB_TOOLS:") < first.index(marker)
+    assert second.index("AIWORKHUB_TOOLS:") < second.index(marker)
     common_prefix_bytes = len(os.path.commonprefix([first, second]).encode("utf-8"))
     assert common_prefix_bytes >= first_budget["stable_prefix_bytes"]
     assert first_budget["stable_prefix_precedes_task_contract"] is True

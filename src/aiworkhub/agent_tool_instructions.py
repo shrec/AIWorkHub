@@ -477,42 +477,66 @@ _WORKER_TOOL: dict[str, str] = {
     name[len("aiworkhub_worker_"):]: name for name in WORKER_MCP_TOOL_NAMES
 }
 
+# NF-2026-02653: every worker rule is written once. A row names the forbidden
+# surface, the tool that does that job and the reason the rule exists, and the
+# prose of WORKER_RUNTIME_POLICY never restates a row. Validation is not a row:
+# it is _WORKER_VALIDATION_RULE, the one unit the read-only seat swaps whole.
+# The exit-preflight exception names the validation runner, so it is its own
+# constant too and the read-only seat drops it with the rule it depends on.
+_EXIT_PREFLIGHT_AUTO_ATTACH = (
+    " A separate call is unnecessary when validation_run(index='all') already"
+    " returned an exit_preflight with finding_count 0."
+)
+
 WORKER_SUBSTITUTIONS: tuple[tuple[str, str], ...] = (
     (
         f"raw search ({RAW_DISCOVERY_NATIVE_TOOLS}, {RAW_DISCOVERY_COMMANDS},"
         " broad cat/sed, recursive listing)",
-        f"{_WORKER_TOOL['source_graph_query']} -- focus/slice to locate, then"
-        " body for an exact symbol or bodygrep for indexed literal text",
+        f"{_WORKER_TOOL['source_graph_query']}, first for any code discovery:"
+        " focus/slice to locate, then"
+        " body for an exact symbol or bodygrep for indexed literal text; query"
+        " it again whenever you need a new symbol, dependency, call path,"
+        " control flow, configuration or file target. Injected context is"
+        " startup material, not a substitute. Why: the coordinator verifies an"
+        " HMAC-authenticated MCP audit ledger and rejects completion when a"
+        " fresh live Source Graph call is missing; an injected receipt or text"
+        " claim cannot satisfy it.",
     ),
     (
         "a whole-file rewrite, or a raw apply_patch/Edit/Write over a range"
         " these tools can take",
-        f"{_WORKER_TOOL['semantic_edit_prepare']} then"
-        f" {_WORKER_TOOL['semantic_edit_apply']}",
+        f"{_WORKER_TOOL['semantic_edit_prepare']} on the smallest Source Graph"
+        f" line range, then {_WORKER_TOOL['semantic_edit_apply']} with"
+        " replacement code only. Why: the applier verifies the full-file"
+        " preimage and fragment hash before it changes the worktree. Create a"
+        " NEW file (or fill a 0-byte placeholder) with prepare(file_path=<path>,"
+        " start_line=0, end_line=0, create=true) and no anchors, then apply"
+        " with the full content; built-in Write is denied for Claude CLI"
+        " workers. The only exceptions are creating a NEW file, a change that"
+        " genuinely spans most of a file, and an adapter that does not expose"
+        " these two tools: then make the smallest possible bounded edit and say"
+        " which exception applied in the final message.",
     ),
     (
-        "retyping or re-deriving a validation command, or typing pytest/ruff/"
-        "mypy into Bash",
-        _WORKER_TOOL["validation_run"],
-    ),
-    (
-        "an unbounded file read, or rereading an unchanged range",
-        "one Source Graph body/file preview, then one bounded range you reuse",
+        "an unbounded file read, rereading an unchanged range, or a prepare"
+        " used as a reader",
+        "one Source Graph body/file preview; if an exact provider file read is"
+        " still necessary, one bounded range that you reuse. prepare is an edit"
+        " step, not a reader: prepare only a range you are about to change; a"
+        " range this server already delivered comes back hash-only"
+        " (fragment_omitted), the hashes apply needs and no text to read. Why:"
+        " a reread re-sends bytes you already hold.",
     ),
     (
         "calling your own work finished",
-        _WORKER_TOOL["exit_preflight"],
+        f"{_WORKER_TOOL['exit_preflight']}, once, before your final message. It"
+        " re-runs the coordinator's own required-output, residual-contract and"
+        " live MCP-call checks read-only and names each failure it would"
+        " otherwise produce after you exit. Why: it shows you now what the"
+        " coordinator would reject later. It never marks anything satisfied, so"
+        " repair what it lists rather than reporting it."
+        f"{_EXIT_PREFLIGHT_AUTO_ATTACH}",
     ),
-)
-
-WORKER_SUBSTITUTION_BLOCK = "\n".join(
-    [
-        "USE_THE_AIWORKHUB_TOOL_INSTEAD (forbidden surface -> the tool that does that job):",
-        *[f"- {surface} -> {tool}." for surface, tool in WORKER_SUBSTITUTIONS],
-        "- When the named tool is genuinely unavailable, say which one and why in"
-        " the final message, then make the smallest bounded fallback. A fallback"
-        " nobody named is an unrecorded one.",
-    ]
 )
 
 
@@ -549,20 +573,50 @@ PARALLEL_TOOL_CALLS_INSTRUCTION = (
 )
 
 
-# NF-2026-01570: the validation sentence block is a named constant so the
-# read-only seat can swap exactly that sentence for one matching its tool list
-# while every other render stays byte-identical. The block is interpolated back
-# at the same place it used to sit inline.
+# The one tool section of the worker prompt: the rows above, then the rules
+# that have no forbidden surface of their own. The fallback line is the single
+# answer for a target Source Graph does not index, and it is the owner's policy
+# rule ("A bounded exact-target fallback is allowed only after Source Graph
+# reports that target unsupported or unindexed; record that reason."): one
+# bounded read of that exact path, named in the final message; raw discovery
+# for it still needs a new coordinator-authorized fallback card.
+WORKER_SUBSTITUTION_BLOCK = "\n".join(
+    [
+        "AIWORKHUB_TOOLS: each forbidden surface -> the tool that does that job, and why.",
+        *[f"- {surface} -> {tool}" for surface, tool in WORKER_SUBSTITUTIONS],
+        "- Source Graph `target` is an optional exact path filter, never a copy"
+        " of the semantic `query`. Omit `target` unless the task contract or"
+        " worker MCP receipt explicitly declares that exact path as an allowed"
+        " source target.",
+        "- Fallbacks: when Source Graph reports an exact target unsupported or"
+        " unindexed, one bounded read of that exact path is allowed; when a"
+        " named tool is genuinely unavailable, make the smallest bounded"
+        " fallback. Either way name the target or tool and the reason in the"
+        " final message. A fallback nobody named is an unrecorded one. Raw"
+        " discovery (search, listing) still needs a new coordinator-authorized"
+        " fallback card.",
+        f"- {PARALLEL_TOOL_CALLS_INSTRUCTION}",
+        "- Executed, non-degraded Session Manager, AI Memory and KB sections in"
+        " the trusted injected bundle are already canonical queries. Acknowledge"
+        " and reuse them; call the corresponding live tool only when its section"
+        " is absent or degraded, or when a new unresolved fact makes another"
+        " query relevant. Never repeat an unchanged zero-hit query as ceremony.",
+    ]
+)
+
+
+# NF-2026-01570: the validation rule is a named constant so the read-only seat
+# can swap exactly that rule for one matching its tool list while every other
+# render keeps it. It is the only place the prompt states the validation rule.
 _WORKER_VALIDATION_RULE = (
-    "run validation ONLY through aiworkhub_worker_validation_run: it resolves the\n"
-    "card's own declared command for you, executes it in this sandbox and returns the\n"
+    f"run validation through {_WORKER_TOOL['validation_run']}: it resolves the\n"
+    "card's own declared command, executes it in this sandbox and returns the\n"
     "returncode, failure class, pytest short-summary lines and a bounded tail with\n"
     "the full log addressable by sha256. Never retype a validation command and never\n"
-    "type pytest, ruff or mypy into Bash. On some transports Bash refuses those\n"
-    "outright; on the rest nothing stops you, and typing one anyway produces an\n"
-    "unreceipted run the supervisor cannot read -- so the result does not count\n"
-    "either way. Re-running the tool on unchanged bytes returns the cached receipt;\n"
-    "pass force=true to re-execute."
+    "type pytest, ruff or mypy into Bash, because either is an\n"
+    "unreceipted run the supervisor cannot read: its result does not count, whether\n"
+    "or not your transport refuses it. Re-running the tool on unchanged bytes returns\n"
+    "the cached receipt; pass force=true to re-execute."
 )
 
 _READ_ONLY_VALIDATION_RULE = (
@@ -571,9 +625,7 @@ _READ_ONLY_VALIDATION_RULE = (
     "you exit. Never type pytest, ruff or mypy into Bash."
 )
 
-# A read-only seat holds no validation tool in the substitution table or the
-# Claude schema preload either, so those two rendered names go with the sentence.
-_READ_ONLY_VALIDATION_TARGET = "nothing: this seat holds no validation tool"
+# A read-only seat holds no validation tool in the Claude schema preload either.
 _VALIDATION_TOOL_SCHEMA_SELECT = (
     f"mcp__{WORKER_MCP_SERVER_NAME}__{_WORKER_TOOL['validation_run']},"
 )
@@ -616,57 +668,6 @@ beneath your TMPDIR are brokered, so build native code (cmake -B, ninja, link)
 under $TMPDIR, never into the worktree; utime stays denied.
 
 {WORKER_SUBSTITUTION_BLOCK}
-
-MANDATORY_AIWORKHUB_TOOLS:
-- For code discovery call aiworkhub_worker_source_graph_query first and call it
-  again whenever you need a new symbol, dependency, call path, control-flow,
-  configuration, or file target. Initial injected context is startup material,
-  not a substitute for live Source Graph use. Raw {RAW_DISCOVERY_NATIVE_TOOLS},
-  {RAW_DISCOVERY_COMMANDS} and recursive-listing discovery are denied for this
-  run; the line above names what to call instead.
-- Source Graph `target` is an optional exact path filter, never a copy of the
-  semantic `query`. Omit `target` unless the task contract or worker MCP
-  receipt explicitly declares that exact path as an allowed source target.
-- Prefer Source Graph body/file previews after discovery. If an exact provider
-  file read is still necessary, request one bounded range and reuse it instead
-  of rereading an unchanged identical range.
-- {PARALLEL_TOOL_CALLS_INSTRUCTION}
-- SEMANTIC_EDIT_IS_MANDATORY: change an existing file with
-  aiworkhub_worker_semantic_edit_prepare on the smallest Source Graph line
-  range, then aiworkhub_worker_semantic_edit_apply with replacement code only.
-  A whole-file rewrite of an existing file is not an editing strategy, and
-  neither is a raw apply_patch, Edit or Write over a range these tools can
-  take. The only exceptions are creating a NEW file, a change that genuinely
-  spans most of a file, and a provider whose adapter does not expose these two
-  tools; in those cases make the smallest possible bounded edit and say which
-  exception applied in the final message. Create a NEW file (or fill a 0-byte
-  placeholder) with aiworkhub_worker_semantic_edit_prepare(file_path=<path>,
-  start_line=0, end_line=0, create=true) and no anchors, then
-  aiworkhub_worker_semantic_edit_apply with the full new content; built-in
-  Write is denied for Claude CLI workers. The local applier verifies the
-  full-file preimage and fragment hash before mutating the isolated worktree.
-- prepare is an EDIT step, not a reader. Never prepare a range you are not
-  about to change: read code with Source Graph body/file. A prepare for a range
-  this server already delivered comes back hash-only (fragment_omitted) -- the
-  hashes apply needs, and no text to read.
-- Executed, non-degraded Session Manager, AI Memory and KB sections in the
-  trusted injected bundle are already canonical queries. Acknowledge and reuse
-  them; call the corresponding live tool only when its section is absent or
-  degraded, or when a new unresolved fact makes another query relevant.
-  Never repeat an unchanged zero-hit query as ceremony.
-- The coordinator verifies an HMAC-authenticated MCP audit ledger and rejects
-  completion when a fresh live Source Graph call is missing. An injected
-  receipt or text claim cannot satisfy this execution-time requirement.
-- If Source Graph reports an exact target unsupported/unindexed, stop and
-  report that target. Only a new coordinator-authorized fallback card may use
-  raw discovery for it.
-- Before your final message call aiworkhub_worker_exit_preflight once. It
-  re-runs the coordinator's own required-output, residual-contract and live
-  MCP-call checks read-only and names each failure it would otherwise produce
-  after you exit. It never marks anything satisfied, so repair what it lists
-  rather than reporting it. A separate call is unnecessary when
-  validation_run(index='all') already returned an exit_preflight with
-  finding_count 0.
 
 Your final message must be at most 12 lines: what changed and why, plus any
 blocked or missing validator. The coordinator computes changed paths and reruns
@@ -724,8 +725,9 @@ def render_worker_runtime_policy(
     The parameter is optional so every existing caller keeps working unchanged;
     a caller that knows the adapter should pass it.
     ``read_only`` (or a ``card`` carrying ``read_only: true``) swaps the
-    validation rule for the read-only seat's stop sentence and drops that absent
-    tool from the substitution table and the Claude schema preload.
+    validation rule for the read-only seat's stop sentence and drops the two
+    other places that name the absent tool: the exit-preflight exception that
+    depends on it and the Claude schema preload.
     """
 
     policy = WORKER_RUNTIME_POLICY
@@ -733,10 +735,8 @@ def render_worker_runtime_policy(
         policy = f"{policy}\n\n{_CLAUDE_TOOL_SCHEMA_BLOCK}"
     if read_only or (card is not None and card.get("read_only")):
         policy = policy.replace(_WORKER_VALIDATION_RULE, _READ_ONLY_VALIDATION_RULE)
+        policy = policy.replace(_EXIT_PREFLIGHT_AUTO_ATTACH, "")
         policy = policy.replace(_VALIDATION_TOOL_SCHEMA_SELECT, "")
-        policy = policy.replace(
-            _WORKER_TOOL["validation_run"], _READ_ONLY_VALIDATION_TARGET
-        )
     if adapter_id is None:
         return policy
     enforcement = raw_discovery_enforcement(adapter_id)
