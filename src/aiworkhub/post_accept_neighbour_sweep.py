@@ -71,6 +71,23 @@ STATUS_GREEN = "green"
 STATUS_RED = "red"
 STATUS_UNRUNNABLE = "unrunnable"
 
+# NF-2026-02643: a red sweep is rerun once, alone and serially (``-n 0``), before it
+# holds; an explicit green rerun is green under this cause, and drains like any green.
+CAUSE_LOAD_FLAKE_RERUN_GREEN = "load_flake_rerun_green"
+# The attribute :func:`neighbour_executor` sets on its executor: the same run with the
+# owner's serial command (``accept_neighbour_tests.neighbour_command(serial=True)``).
+SERIAL_VARIANT_ATTR = "serial_variant"
+# The variant's report of its last run: ``{"serial": bool, "reason": str}``. ``serial`` is
+# ``True`` only when a command was really replaced by a different serial one; a variant
+# without this report is never recorded as serial.
+SERIAL_STATE_ATTR = "serial_state"
+# The failed node ids pytest's ``lastfailed`` cache named for a red run (an exception attr).
+LASTFAILED_ATTR = "post_accept_sweep_lastfailed"
+# Why the ``lastfailed`` enrichment of a refusal failed (an exception attr); the refusal stays.
+ENRICHMENT_ERROR_ATTR = "enrichment_error"
+# A ``lastfailed`` cache larger than this is not read (bounded work).
+MAX_LASTFAILED_BYTES = 1 << 20
+
 # Bounded work: an entry over this many tests is not deferred (inline run); one sweep
 # drains at most this many entries (the rest stay queued for the next pass); reports
 # and retained evidence files are capped.
@@ -405,24 +422,149 @@ def neighbour_executor(
     :func:`accept_neighbour_tests.run_neighbour_tests` keeps its host slot (width
     budget), its serial rerun of failed nodes and its command building. Its base-red
     comparison is pointed at the same HEAD tree, so a node red there is reported as
-    ``base_red``, which :func:`run_sweep` counts as a failure.
+    ``base_red``, which :func:`run_sweep` counts as a failure. The executor carries
+    the same run under :data:`SERIAL_VARIANT_ATTR`, its selection command built by the
+    owner with ``serial=True`` (:func:`_serial_run`); that variant reports under
+    :data:`SERIAL_STATE_ATTR` whether its last run really ran a serial command.
     """
+    execute = _neighbour_execute(repo, card, run, route_metadata)
+    setattr(
+        execute, SERIAL_VARIANT_ATTR, _neighbour_execute(repo, card, run, route_metadata, serial=True)
+    )
+    return execute
+
+
+def _neighbour_execute(
+    repo: Any,
+    card: Mapping[str, Any],
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    route_metadata: Mapping[str, Any],
+    *,
+    serial: bool = False,
+) -> Callable[[tuple[str, ...]], Mapping[str, Any]]:
     owner = accept_neighbour_tests
+    state: dict[str, Any] = {"serial": False, "reason": "not_run"}
 
     def execute(tests: tuple[str, ...]) -> Mapping[str, Any]:
+        # Every call starts unproven: a run that fails before its command is built
+        # never inherits an earlier call's ``serial``.
+        state.update(serial=False, reason="not_run")
         anchor = SimpleNamespace(repo=Path(repo), allowed_writes=())
         with owner.base_commit_workspace(anchor, card) as base:
             selection = owner.NeighbourSelection(
                 tests=tuple(tests), reason=SWEEP_REASON, limit=len(tests)
             )
-            evidence = dict(owner.run_neighbour_tests(
-                selection, card, run=run, workspace=base, route_metadata=route_metadata,
-                base_workspace=lambda _ws, _card: contextlib.nullcontext(base),
-            ))
+            runner = _serial_run(run, tuple(tests), base, state) if serial else run
+            try:
+                evidence = dict(owner.run_neighbour_tests(
+                    selection, card, run=runner, workspace=base, route_metadata=route_metadata,
+                    base_workspace=lambda _ws, _card: contextlib.nullcontext(base),
+                ))
+            except Exception as exc:
+                # Read while the checkout exists: pytest's own record of the red nodes.
+                _attach_lastfailed(exc, base, tests)
+                raise
+            # run_finalization_neighbours' rule: a red run raises, a returned one is
+            # green. Unstamped, every green sweep read as an unparsed red.
+            evidence.setdefault("passed", True)
             evidence.setdefault("sweep_head", getattr(base, "base_oid", None))
             return evidence
 
+    if serial:
+        setattr(execute, SERIAL_STATE_ATTR, state)
     return execute
+
+
+def _attach_lastfailed(exc: BaseException, base: Any, tests: Sequence[str]) -> None:
+    """Name ``exc``'s red nodes from ``lastfailed``; a failing enrichment never replaces ``exc``.
+
+    The enrichment has its own guard: when it raises, the original refusal is kept
+    and only gains :data:`ENRICHMENT_ERROR_ATTR` naming the enrichment's error.
+    """
+    try:
+        names = _lastfailed(accept_neighbour_tests._tree_root(base), tests)
+    except Exception as error:  # noqa: BLE001 -- the refusal, not the enrichment, is the result
+        with contextlib.suppress(AttributeError):
+            setattr(exc, ENRICHMENT_ERROR_ATTR, f"{type(error).__name__}: {error}"[:MAX_REPORTED])
+        return
+    if names:
+        with contextlib.suppress(AttributeError):
+            setattr(exc, LASTFAILED_ATTR, names)
+
+
+def _serial_run(
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    tests: tuple[str, ...],
+    base: Any,
+    state: MutableMapping[str, Any],
+) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]]:
+    """``run`` with the selection's own command replaced by the owner's serial command.
+
+    No command string is rewritten: both the parallel command and its serial
+    replacement come from :func:`accept_neighbour_tests.neighbour_command` (the
+    builder the owner's own serial reruns use with ``serial=True``) for ``tests`` on
+    ``base``'s tree, with and without the impact recorder. Any other command runs
+    unchanged. ``state`` says ``serial`` only when a run's command really changed;
+    otherwise it keeps a ``reason`` and never claims a serial run.
+    """
+    owner = accept_neighbour_tests
+    state.update(serial=False, reason="no_owner_built_command")
+    replacements: dict[str, str] = {}
+    try:
+        tree = owner._tree_root(base)
+        for record_impact in (False, True):
+            parallel = owner.neighbour_command(tests, tree=tree, record_impact=record_impact)
+            replacements[parallel] = owner.neighbour_command(
+                tests, serial=True, tree=tree, record_impact=record_impact
+            )
+    except Exception as exc:  # noqa: BLE001 -- unbuildable: run unchanged, never claim serial
+        replacements.clear()
+        state.update(reason=f"serial_command_unbuildable:{type(exc).__name__}")
+
+    def serial(workspace: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
+        commands = authority.get("validation")
+        if isinstance(commands, (list, tuple)):
+            built = [
+                replacements.get(command, command) if isinstance(command, str) else command
+                for command in commands
+            ]
+            if built != list(commands):
+                state.update(serial=True, reason="")
+            elif state.get("serial") is not True and any(
+                isinstance(command, str) and command in replacements for command in commands
+            ):
+                state.update(reason="serial_command_identical")
+            authority = {**authority, "validation": built}
+        return run(workspace, authority, meta)
+
+    return serial
+
+
+def _lastfailed(tree: Any, tests: Sequence[str]) -> list[str]:
+    """The selected node ids pytest's ``lastfailed`` cache in ``tree`` names; ``[]`` if none.
+
+    Names only: a missing, oversized or unparsed cache names nothing and never makes a
+    result green. Keys outside the selection (a stale node of an unselected file) are dropped.
+    """
+    if tree is None:
+        return []
+    path = Path(tree) / ".pytest_cache" / "v" / "cache" / "lastfailed"
+    try:
+        if path.stat().st_size > MAX_LASTFAILED_BYTES:
+            return []
+        data = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, dict):
+        return []
+    selected = set(tests)
+    whole = {test for test in tests if "::" not in test}
+    names = [
+        key for key in data
+        if isinstance(key, str) and "::" in key
+        and (key in selected or key.split("::", 1)[0] in whole)
+    ]
+    return sorted(names)[:MAX_REPORTED]
 
 
 def _repo_key(repo: Any) -> str:
@@ -519,6 +661,8 @@ def run_sweep(
     NeedFix-shaped evidence, sets the hold, re-queues the failing tests and only
     then drains; when the hold or the re-queue cannot be written nothing is drained
     and the sweep reports unrunnable. An unrunnable sweep holds and keeps every entry.
+    NF-2026-02643: a red is first rerun once, alone and serially
+    (:func:`_execute_with_rerun`); only a red that survives it holds.
     """
     with _single_flight(repo) as owned:
         if not owned:
@@ -534,7 +678,10 @@ def run_sweep(
         head_before = _head_oid(repo)
         tests = sorted({test for _path, _raw, entry in eligible for test in entry["tests"]})
         started = clock()
-        status, failed, cause, evidence = _execute(execute, tuple(tests))
+        status, failed, cause, evidence, attempts = _execute_with_rerun(
+            execute, tuple(tests), clock
+        )
+        # After the rerun: a green rerun never excuses an entry the sweep could not read.
         if unreadable and status == STATUS_GREEN:
             status, cause = STATUS_RED, "unreadable_queue_entry"
         duration = round(max(0.0, clock() - started), 3)
@@ -589,6 +736,8 @@ def run_sweep(
             "test_count": len(tests),
             "tests": tests[:MAX_REPORTED],
             "duration_seconds": duration,
+            # Every run of this sweep: the first and, after a red, its one rerun.
+            "attempts": attempts,
             "finished_at": time.time(),
         }
         if status != STATUS_GREEN:
@@ -601,9 +750,10 @@ def run_sweep(
                 "cause": cause,
             }
         result.update({
-            "ran": True, "status": status, "sweep_id": sweep_id, "test_count": len(tests),
-            "entry_count": len(eligible), "drained_count": len(drained),
-            "kept_count": len(entries) - len(drained), "failed_count": len(failed),
+            "ran": True, "status": status, "cause": cause, "sweep_id": sweep_id,
+            "test_count": len(tests), "entry_count": len(eligible),
+            "drained_count": len(drained), "kept_count": len(entries) - len(drained),
+            "failed_count": len(failed), "attempt_count": len(attempts),
             "duration_seconds": duration,
         })
         try:
@@ -745,42 +895,182 @@ def _release_hold(repo: Any, drained: set[str]) -> bool:
     return False
 
 
+def _execute_with_rerun(
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    tests: tuple[str, ...],
+    clock: Callable[[], float],
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, list[dict[str, Any]]]:
+    """:func:`_execute`, then -- only when that is red -- once more, alone, serially.
+
+    The rerun covers the named failures when they are known to be every red node, else
+    the whole union (a green rerun of a capped list would prove nothing). It uses the
+    executor's :data:`SERIAL_VARIANT_ATTR` when it has one; the attempt is recorded as
+    serial only when that variant reports (:data:`SERIAL_STATE_ATTR`) a really changed
+    serial command, else ``serial`` is ``False`` with a ``serial_reason``. Explicit green
+    on the rerun is green under :data:`CAUSE_LOAD_FLAKE_RERUN_GREEN`; named failures on
+    it are the red; anything else (unnamed, unrunnable, unparsed) keeps the first red.
+    There is never a second rerun and an unknown result never becomes green.
+    """
+    started = clock()
+    status, failed, cause, evidence, complete = _execute(execute, tests)
+    attempts = [_attempt_record(1, status, cause, failed, tests, False, clock() - started)]
+    if status != STATUS_RED:
+        return status, failed, cause, evidence, attempts
+    rerun_tests = tuple(failed) if failed and complete else tests
+    variant = getattr(execute, SERIAL_VARIANT_ATTR, None)
+    started = clock()
+    again, again_failed, again_cause, again_evidence, _complete = _execute(
+        variant if callable(variant) else execute, rerun_tests
+    )
+    serial, serial_reason = _serial_outcome(variant)
+    attempts.append(_attempt_record(
+        2, again, again_cause, again_failed, rerun_tests, serial, clock() - started,
+        serial_reason=serial_reason,
+    ))
+    if again == STATUS_GREEN:
+        green = _headed(again_evidence, evidence)
+        return STATUS_GREEN, [], CAUSE_LOAD_FLAKE_RERUN_GREEN, green, attempts
+    if again == STATUS_RED and again_failed:
+        return STATUS_RED, again_failed, again_cause, _headed(again_evidence, evidence), attempts
+    return status, failed, cause, evidence, attempts
+
+
+def _serial_outcome(variant: Any) -> tuple[bool, str]:
+    """``(serial, reason)`` for a rerun through ``variant``: serial only when it says so."""
+    if not callable(variant):
+        return False, "no_serial_variant"
+    state = getattr(variant, SERIAL_STATE_ATTR, None)
+    if not isinstance(state, Mapping):
+        return False, "serial_state_unreported"
+    if state.get("serial") is True:
+        return True, ""
+    reason = state.get("reason")
+    return False, reason if isinstance(reason, str) and reason else "serial_state_unreported"
+
+
+def _headed(
+    preferred: Mapping[str, Any] | None, fallback: Mapping[str, Any] | None
+) -> Mapping[str, Any] | None:
+    """``preferred`` when it names the HEAD its run swept, else ``fallback``."""
+    if isinstance(preferred, Mapping) and _oid(preferred.get("sweep_head")):
+        return preferred
+    return fallback
+
+
+def _attempt_record(
+    number: int,
+    status: str,
+    cause: str,
+    failed: Sequence[str],
+    tests: Sequence[str],
+    serial: bool,
+    seconds: float,
+    *,
+    serial_reason: str = "",
+) -> dict[str, Any]:
+    record = {
+        "attempt": number,
+        "status": status,
+        "cause": cause,
+        "serial": serial,
+        "failed": list(failed[:MAX_REPORTED]),
+        "failed_count": len(failed),
+        "test_count": len(tests),
+        "tests": list(tests[:MAX_REPORTED]),
+        "duration_seconds": round(max(0.0, seconds), 3),
+    }
+    if serial_reason:
+        record["serial_reason"] = serial_reason
+    return record
+
+
 def _execute(
     execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
-) -> tuple[str, list[str], str, Mapping[str, Any] | None]:
-    """``(status, failed tests, cause, evidence)``: only an explicit green is green."""
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool]:
+    """``(status, failed tests, cause, evidence, complete)``: only an explicit green is green.
+
+    Failing node ids come from structured results: the refusal's ``failed`` and
+    ``environment_suspect_nodes``, the evidence's ``base_red.nodes``, ``failed`` and
+    ``neighbour_rerun.nodes``, the runner rows' digests and pytest's ``lastfailed``
+    (:data:`LASTFAILED_ATTR`). ``complete`` is ``True`` only when the names are known
+    to be every red node. A red naming nothing is ``failures_unparsed`` -- still red.
+    """
     if not tests:
-        return STATUS_GREEN, [], "", None
+        return STATUS_GREEN, [], "", None, True
     prefix = accept_neighbour_tests.NEIGHBOUR_FAILURE_PREFIX
     try:
         evidence = execute(tests)
     except Exception as exc:  # noqa: BLE001 -- every failure is named, none is a pass
         text = str(exc)
         if text.startswith(prefix):
-            failed = _failed_from_text(text[len(prefix):])
-            return STATUS_RED, failed, "neighbour_tests_failed" if failed else "failures_unparsed", None
+            payload = _payload(text[len(prefix):])
+            named = _test_ids(payload.get("failed"))
+            failed = _merged(
+                named, payload.get("environment_suspect_nodes"),
+                _row_failures(getattr(exc, "results", None)), getattr(exc, LASTFAILED_ATTR, None),
+            )
+            complete = bool(named) and _count(payload.get("failed_omitted")) == 0
+            cause = "neighbour_tests_failed" if failed else "failures_unparsed"
+            return STATUS_RED, failed, cause, None, complete
         # Only the type: the text can carry host paths or user names, and this cause
         # lands in evidence that can become a NeedFix in a public repository.
-        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None
+        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False
     if not isinstance(evidence, Mapping):
-        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None
+        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False
     base_red = evidence.get("base_red")
     if base_red:
-        nodes = base_red.get("nodes") if isinstance(base_red, Mapping) else None
-        failed = _test_ids(nodes)
-        return STATUS_RED, failed, "red_on_canonical_head" if failed else "failures_unparsed", evidence
+        nodes = _test_ids(base_red.get("nodes") if isinstance(base_red, Mapping) else None)
+        failed = nodes or _evidence_failures(evidence)
+        cause = "red_on_canonical_head" if failed else "failures_unparsed"
+        return STATUS_RED, failed, cause, evidence, bool(nodes)
     if evidence.get("passed") is not True:
-        failed = _test_ids(evidence.get("failed"))
-        return STATUS_RED, failed, "neighbour_tests_failed" if failed else "failures_unparsed", evidence
-    return STATUS_GREEN, [], "", evidence
+        failed = _evidence_failures(evidence)
+        cause = "neighbour_tests_failed" if failed else "failures_unparsed"
+        return STATUS_RED, failed, cause, evidence, False
+    return STATUS_GREEN, [], "", evidence, True
 
 
-def _failed_from_text(text: str) -> list[str]:
+def _payload(text: str) -> Mapping[str, Any]:
+    """The refusal's JSON detail; ``{}`` when it does not parse."""
     try:
         payload = json.loads(text)
     except ValueError:
+        return {}
+    return payload if isinstance(payload, Mapping) else {}
+
+
+def _count(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _evidence_failures(evidence: Mapping[str, Any]) -> list[str]:
+    rerun = evidence.get("neighbour_rerun")
+    return _merged(
+        evidence.get("failed"),
+        rerun.get("nodes") if isinstance(rerun, Mapping) else None,
+        _row_failures(evidence.get("validation")),
+    )
+
+
+def _row_failures(rows: Any) -> list[str]:
+    """The node ids the owner's digest parser reads from runner rows; ``[]`` if none."""
+    if not isinstance(rows, list):
         return []
-    return _test_ids(payload.get("failed")) if isinstance(payload, Mapping) else []
+    mappings = [row for row in rows if isinstance(row, Mapping)]
+    if not mappings:
+        return []
+    try:
+        names, _first = accept_neighbour_tests._failed_tests(mappings, MAX_REPORTED)
+    except Exception:  # noqa: BLE001 -- an unparsable row names nothing; it never passes
+        return []
+    return [name for name in names if isinstance(name, str) and name]
+
+
+def _merged(*sources: Any) -> list[str]:
+    ids: list[str] = []
+    for source in sources:
+        ids.extend(_test_ids(source))
+    return sorted(dict.fromkeys(ids))
 
 
 def _test_ids(rows: Any) -> list[str]:

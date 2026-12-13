@@ -33,8 +33,35 @@ if str(_SRC) not in sys.path:
 
 from aiworkhub import runtime_temp, source_graph, source_graph_writer, task_store  # noqa: E402
 
-# Hang-guard deadline only (not a timing assertion); bounds a genuine hang.
-_HANG_GUARD_SECONDS = 120.0
+# Hang-guard deadline only (not a timing assertion); bounds a genuine hang. Every wait
+# polls observable lock/queue state; the bound is scaled for a loaded host
+# (NF-2026-02643) so a post-promotion sweep under load does not read as a hang.
+_HANG_GUARD_BASE_SECONDS = 120.0
+# Assume a loaded host at least this much slower than idle; a POSIX load average can
+# raise it, and AIWORKHUB_TEST_DEADLINE_SCALE can too; never above _MAX_DEADLINE_SCALE.
+_LOADED_HOST_FACTOR = 3.0
+_MAX_DEADLINE_SCALE = 10.0
+_SCALE_ENV = "AIWORKHUB_TEST_DEADLINE_SCALE"
+# How the child processes learn the same bound.
+_HANG_ENV = "AIWORKHUB_B953_HANG_SECONDS"
+
+
+def _deadline_scale() -> float:
+    try:
+        requested = float(os.environ.get(_SCALE_ENV) or 0.0)
+    except ValueError:
+        requested = 0.0
+    load = 0.0
+    getloadavg = getattr(os, "getloadavg", None)  # absent on Windows
+    if getloadavg is not None:
+        try:
+            load = getloadavg()[0] / (os.cpu_count() or 1)
+        except OSError:
+            load = 0.0
+    return min(_MAX_DEADLINE_SCALE, max(_LOADED_HOST_FACTOR, requested, 1.0 + load))
+
+
+_HANG_GUARD_SECONDS = _HANG_GUARD_BASE_SECONDS * _deadline_scale()
 
 # One editor host: a real SourceGraphDaemon in its own process whose build is
 # replaced by a marker-writing fake (thread execution keeps it in-process).
@@ -53,7 +80,7 @@ _CHILD = textwrap.dedent(
     from aiworkhub import source_graph, source_graph_daemon, source_graph_writer
     from aiworkhub import worker_ai_tools_mcp
 
-    HANG = 120.0
+    HANG = float(os.environ.get("AIWORKHUB_B953_HANG_SECONDS") or 120.0)
 
     def mark(kind):
         with open(markers / "builds.log", "a", encoding="utf-8") as stream:
@@ -104,6 +131,8 @@ _CHILD = textwrap.dedent(
             raise SystemExit("hang scenario was never killed")
         if not daemon.wait_for_first_build(timeout=HANG):
             raise SystemExit("first build attempt never finished")
+        # Each later wait gets the whole bound, not what the first one left over.
+        deadline = time.monotonic() + HANG
         if scenario == "refresh":
             reply = daemon.request_refresh()
             result["reply_reason"] = reply["reason"]
@@ -160,6 +189,8 @@ def _spawn(processes, root: Path, scenario: str, markers: Path, out: Path, *extr
         value for value in (str(_SRC), env.get("PYTHONPATH", "")) if value
     )
     env.pop(source_graph_writer.OWNER_TOKEN_ENV, None)
+    # The child's standby and refresh waits share the parent's load-scaled bound.
+    env[_HANG_ENV] = repr(_HANG_GUARD_SECONDS)
     # Child output goes to a file next to its result: an undrained pipe could
     # block the child, and the log names the cause when it fails.
     log_path = out.with_suffix(".log")
@@ -235,12 +266,22 @@ def _markers(markers: Path) -> list[tuple[str, int]]:
     return [(kind, int(pid)) for kind, pid in (line.split() for line in lines if line)]
 
 
-def _wait_until(predicate, what: str, processes=()) -> None:
+def _wait_until(predicate, what: str, processes=(), *, clean_exit_ok: bool = False) -> None:
+    """Poll ``predicate`` until it holds under the load-scaled hang guard.
+
+    A child exit fails the wait unless the state was reached as it exited; with
+    ``clean_exit_ok`` a child that finished with rc 0 is expected (it is done) and
+    only a failed exit, or every child gone without the state, fails it.
+    """
     deadline = time.monotonic() + _HANG_GUARD_SECONDS
     while not predicate():
-        for proc in processes:
-            if proc.poll() is not None:
-                pytest.fail(f"{what}: child exited rc={proc.returncode}\n{_child_log(proc)}")
+        exited = [proc for proc in processes if proc.poll() is not None]
+        for proc in exited:
+            if clean_exit_ok and proc.returncode == 0 and len(exited) < len(processes):
+                continue
+            if predicate():  # the state was reached as the child finished
+                return
+            pytest.fail(f"{what}: child exited rc={proc.returncode}\n{_child_log(proc)}")
         if time.monotonic() >= deadline:
             logs = "\n".join(_child_log(proc) for proc in processes)
             pytest.fail(f"timed out waiting for: {what}\n{logs}")
@@ -255,28 +296,49 @@ def _files_outside(tmp_path: Path, root: Path) -> set[str]:
     }
 
 
+def _queued_requesters(root: Path) -> set:
+    """The requester pids of the refresh requests queued to the writer owner."""
+    return {
+        (record.get("requester") or {}).get("pid")
+        for record in source_graph_writer.pending_requests(root)
+    }
+
+
 def test_two_processes_refreshing_one_root_run_exactly_one_build(tmp_path, processes):
     root = _init_repo(tmp_path)
     markers = tmp_path / "markers"
     markers.mkdir()
     outs = [tmp_path / "out-0.json", tmp_path / "out-1.json"]
     # A busy owner holds the repository while both editor hosts refresh, so
-    # both refresh requests land in its queue before anyone may build.
+    # both refresh requests land in its queue before anyone may build. Every wait
+    # below polls the writer's lock/queue state under the load-scaled hang guard
+    # (NF-2026-02643), never a fixed elapsed-time window.
     busy = source_graph_writer.claim(root, "test:busy-owner")
     assert busy["owner"] is True
     try:
         children = [
             _spawn(processes, root, "refresh", markers, out) for out in outs
         ]
+        pids = {_real_pid(proc) for proc in children}
         _wait_until(
-            lambda: len(source_graph_writer.pending_requests(root)) == 2,
-            "both refresh requests queued to the owner",
+            lambda: _queued_requesters(root) == pids,
+            "each child's own refresh request queued to the owner",
             children,
         )
+        assert len(source_graph_writer.pending_requests(root)) == 2
         assert _markers(markers) == [], "a non-owner process built"
     finally:
         source_graph_writer.release(root, "test:busy-owner")
 
+    # Released: one child takes the owner lock and serves both queued requests; a
+    # child that finished cleanly is done, so only a failed exit ends the wait early.
+    _wait_until(
+        lambda: source_graph_writer.pending_requests(root) == []
+        and all(out.exists() for out in outs),
+        "both queued refresh requests served and both children finished",
+        children,
+        clean_exit_ok=True,
+    )
     results = [_finish(proc, out) for proc, out in zip(children, outs)]
 
     builds = _markers(markers)
