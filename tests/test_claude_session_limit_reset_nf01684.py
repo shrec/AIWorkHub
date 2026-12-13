@@ -128,11 +128,12 @@ def test_a_reset_already_past_rolls_to_the_next_day() -> None:
     ("now", "expected"),
     [
         (datetime(2026, 10, 23, 22, 39, 59, tzinfo=timezone.utc), RESET_AT),
-        (datetime(2026, 10, 23, 22, 40, 0, tzinfo=timezone.utc), RESET_AT),
+        # NF-2026-02498: a reset exactly now names no window; it does not park a day.
+        (datetime(2026, 10, 23, 22, 40, 0, tzinfo=timezone.utc), None),
         (datetime(2026, 10, 23, 22, 40, 1, tzinfo=timezone.utc), NEXT_DAY_RESET_AT),
     ],
 )
-def test_the_reset_instant_itself_is_not_in_the_past(now: datetime, expected: str) -> None:
+def test_the_reset_instant_itself_names_no_window(now: datetime, expected: str | None) -> None:
     assert _classify(MEASURED_LINE, now=now)["reset_at"] == expected
 
 
