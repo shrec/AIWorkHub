@@ -56,6 +56,13 @@ whose *body* contains it, and the tests are selected by these rules:
   recorded -> ``--base`` hunks go through the rules above as ``drift:executes:...`` /
   ``drift:imports:...`` (NF-2026-02559). Unlocated, or on any git error, it stays
   ``stale:<path>``;
+* a test file whose own text ties it to the change, with no edge, is selected whole
+  (NF-2026-02645, :meth:`_Selector._apply_contracts`, reported as ``contract_neighbours``):
+  a repository rule walking a directory that holds a changed path (``rule_scan:<dir>``), a
+  read of a changed module's source (``reads_source:<path>``), a mention of a changed path
+  or file name, top-level name or string literal (``names_path:``/``names_symbol:``/
+  ``names_literal:``), or a monkeypatch of a changed name (``monkeypatches:<path>::<name>``),
+  bounded by the ``CONTRACT_*`` thresholds; a ``tests/`` helper passes it to its importers;
 * a changed ``conftest.py``, ``pyproject.toml``, ``pytest.ini``, ``setup.cfg``,
   ``tox.ini``, ``test_impact_recorder.py`` or ``test_impact_select.py``, or a
   missing/unreadable/foreign map, sets ``full_suite_required`` with its reason instead
@@ -72,6 +79,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import hashlib
 import io
 import json
@@ -79,7 +87,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import tokenize
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -1301,6 +1311,518 @@ def _reflects_on_import(source: bytes) -> bool:
     return False
 
 
+# NF-2026-02645: contract neighbours. A test can contradict a change with no import or call
+# edge to it: a repository rule walking src/ or tests/, a test reading a changed module's
+# source, naming the changed file, a changed name or a changed diagnostic string, or
+# monkeypatching a changed function (:meth:`_Selector._apply_contracts`). The bounds:
+# * a changed name counts with CONTRACT_MIN_NAME_CHARS characters past leading underscores:
+#   ``f``, ``run``, ``main``, ``load``, ``alpha`` name too many things to mean one definition;
+#   a monkeypatched name with CONTRACT_MIN_PATCHED_NAME_CHARS, as the patching file must also
+#   import the changed module directly or name it;
+# * a changed string literal piece (split at f-string fields, %-formats, escapes and line
+#   breaks; docstrings excluded) or file name counts with CONTRACT_MIN_LITERAL_CHARS to
+#   CONTRACT_MAX_LITERAL_CHARS characters holding a run of three letters;
+# * a name, literal, file name or monkeypatched name more than CONTRACT_MAX_TERM_TEST_FILES
+#   test files name is too common to tie them to the change: it selects nothing and is
+#   counted (``contract_terms_too_common``) and noted
+#   (``contract_too_common:<kind>:<term>:<files>``). A full changed path, a directory walk
+#   and a source read are never too common, unless a conftest fans one out past that cap;
+# * more than CONTRACT_MAX_TERMS searched path and literal terms is no bounded search:
+#   the selection refuses (``contract_terms_over_limit:<terms>:<limit>``), full suite.
+# Every selection measures these bounds in ``Selection.contract_stats``.
+CONTRACT_MIN_NAME_CHARS = 6
+CONTRACT_MIN_PATCHED_NAME_CHARS = 3
+CONTRACT_MIN_LITERAL_CHARS = 8
+CONTRACT_MAX_LITERAL_CHARS = 160
+CONTRACT_MAX_TERM_TEST_FILES = 24
+CONTRACT_MAX_TERMS = 512
+# A changed text file is read from the working tree only inside the repository root and up
+# to this many bytes; past it (or outside the root) the selection refuses
+# (``contract_unreadable:<path>:<cause>``), full suite. A walk's receiver binding past
+# CONTRACT_MAX_NAME_ANCHORS anchors, or unsettled within the rounds those anchors bound,
+# refuses too (``contract_scan_unsettled:<path>:<rounds>``).
+CONTRACT_MAX_READ_BYTES = 8 * 1024 * 1024
+CONTRACT_MAX_NAME_ANCHORS = 256
+# Facts are keyed by (path, content digest): an unchanged file is never re-scanned within the
+# process, a miss scans it whole. LRU-bounded, with hit, miss and eviction counters.
+CONTRACT_CACHE_LIMIT = 8192
+_CONTRACT_ROOT = "tests/"
+_WALK_METHODS = frozenset({"rglob", "glob", "iterdir", "walk"})
+_WALK_MODULES = frozenset({"os", "glob"})
+_WALK_FUNCTIONS = frozenset({"walk", "listdir", "scandir", "glob", "iglob"})
+_PATH_METHODS = frozenset({"resolve", "absolute", "expanduser"})
+_PATH_WRAPPERS = frozenset(
+    {
+        "Path", "PurePath", "PosixPath", "WindowsPath", "PurePosixPath", "PureWindowsPath",
+        "str", "fspath", "realpath", "abspath", "normpath",
+    }
+)
+_SETATTR_CALLS = frozenset({"setattr", "delattr"})
+_SOURCE_READERS = frozenset({"getsource", "getsourcelines", "getsourcefile", "getfile"})
+_GLOB_CHARS = frozenset("*?[")
+# Cheap prefilter: only a file matching it is parsed for walks, source reads and patches.
+_CONTRACT_HINT = re.compile(rb"glob|iterdir|walk|listdir|scandir|setattr|delattr|patch|__file__|getsource|getfile")
+_IDENTIFIER = re.compile(rb"[A-Za-z_][A-Za-z0-9_]*")
+_LETTER_RUN = re.compile(r"[A-Za-z]{3}")
+_LITERAL_SPLIT = re.compile(r"\{[^{}]*\}|%[-#0 +.\d]*[a-zA-Z]|\\.|\n")
+_DRIVE = re.compile(r"[A-Za-z]:")
+_FSTRING_MIDDLE = getattr(tokenize, "FSTRING_MIDDLE", None)
+
+
+@dataclass(frozen=True)
+class ContractFacts:
+    """What one file under ``tests/`` says about the repository, from its text (NF-2026-02645).
+
+    ``identifiers``: every identifier-shaped token, in code, strings and comments;
+    ``scan_prefixes``: the repository paths (``""`` the root) a walk or glob of it reads;
+    ``source_modules``: dotted modules whose source it reads; ``patched``: the attribute
+    names a ``setattr``/``delattr``/``patch`` of it targets. A file that does not parse has
+    only identifiers: the import graph marks it opaque, so its tests run for any change.
+    ``scan_round_cap``: 0, or the round cap a walking file's bindings did not settle within.
+    """
+
+    identifiers: frozenset[str]
+    scan_prefixes: frozenset[str] = frozenset()
+    source_modules: frozenset[str] = frozenset()
+    patched: frozenset[str] = frozenset()
+    scan_round_cap: int = 0
+
+
+_contract_cache: OrderedDict[tuple[str, str], ContractFacts] = OrderedDict()
+_contract_cache_lock = threading.Lock()
+_contract_cache_counts = {"hits": 0, "misses": 0, "evictions": 0}
+
+
+def contract_cache_stats() -> dict[str, int]:
+    """The process-wide contract facts cache counters, its size and its bound."""
+    with _contract_cache_lock:
+        return {**_contract_cache_counts, "size": len(_contract_cache), "limit": CONTRACT_CACHE_LIMIT}
+
+
+def contract_facts(path: str, data: bytes) -> tuple[ContractFacts, bool]:
+    """The facts of ``path`` holding ``data``, and whether the digest-keyed cache held them."""
+    key = (path, content_digest(data))
+    with _contract_cache_lock:
+        found = _contract_cache.get(key)
+        if found is not None:
+            _contract_cache.move_to_end(key)
+            _contract_cache_counts["hits"] += 1
+            return found, True
+        _contract_cache_counts["misses"] += 1
+    facts = _scan_contract_facts(path, data)
+    with _contract_cache_lock:
+        _contract_cache[key] = facts
+        _contract_cache.move_to_end(key)
+        while len(_contract_cache) > CONTRACT_CACHE_LIMIT:
+            _contract_cache.popitem(last=False)
+            _contract_cache_counts["evictions"] += 1
+    return facts, False
+
+
+def _scan_contract_facts(path: str, data: bytes) -> ContractFacts:
+    identifiers = frozenset(token.decode("ascii") for token in _IDENTIFIER.findall(data))
+    if not _CONTRACT_HINT.search(data):
+        return ContractFacts(identifiers)
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError):
+        return ContractFacts(identifiers)
+    prefixes, round_cap = _scan_prefixes(tree, path)
+    return ContractFacts(identifiers, prefixes, _source_modules(tree), _patched_names(tree), round_cap)
+
+
+def _read_inside(root: Path, relative: str, limit: int) -> tuple[bytes | None, str | None]:
+    """The bytes of ``relative`` under ``root``, or None and why (NF-2026-02645).
+
+    Both are resolved first: a path resolving outside the root -- a symlink or ``..`` out of
+    the repository -- is never read (``outside_root``), nor more than ``limit`` bytes of a
+    file (``over_limit:<limit>``), nor a file the OS refuses (``unreadable``). Each fails the
+    selection closed to the full check.
+    """
+    try:
+        base = root.resolve()
+        target = (base / relative).resolve()
+        if not target.is_relative_to(base):
+            return None, "outside_root"
+        with target.open("rb") as handle:
+            data = handle.read(limit + 1)
+    except (OSError, RuntimeError):
+        return None, "unreadable"
+    if len(data) > limit:
+        return None, f"over_limit:{limit}"
+    return data, None
+
+
+def _join_parts(base: str, parts: Sequence[ast.expr]) -> str | None:
+    """``base`` joined with the leading string constants of ``parts``, up to a glob segment
+    or a non-constant part (a superset of what it names); None when it leaves the repository."""
+    segments = base.split("/") if base else []
+    for part in parts:
+        if not (isinstance(part, ast.Constant) and isinstance(part.value, str)):
+            break
+        text = part.value.replace("\\", "/")
+        if text.startswith("/") or _DRIVE.match(text):
+            return None
+        for segment in text.split("/"):
+            if _GLOB_CHARS.intersection(segment):
+                return "/".join(segments)
+            if segment == "..":
+                if not segments:
+                    return None
+                segments.pop()
+            elif segment not in ("", "."):
+                segments.append(segment)
+    return "/".join(segments)
+
+
+def _joined(bases: frozenset[str], parts: Sequence[ast.expr]) -> frozenset[str]:
+    return frozenset(joined for base in bases if (joined := _join_parts(base, parts)) is not None)
+
+
+def _ancestors(bases: frozenset[str], levels: int) -> frozenset[str]:
+    found: set[str] = set()
+    for base in bases:
+        segments = base.split("/") if base else []
+        if levels <= len(segments):
+            found.add("/".join(segments[: len(segments) - levels]))
+    return frozenset(found)
+
+
+def _anchors(node: ast.AST, origin: str, env: Mapping[str, frozenset[str]]) -> frozenset[str]:
+    """The repository paths (``""`` the root) expression ``node`` can denote (NF-2026-02645).
+
+    A relative string constant (``"."`` or a leading glob anchor the root), ``__file__``
+    (``origin``) and a name bound to
+    one of those anchor a path; ``/``, ``joinpath``, ``os.path.join``, ``parent``,
+    ``parents[k]``, ``dirname`` and the ``Path``/``str``/``resolve`` wrappers carry it. Any
+    other expression -- a ``tmp_path`` fixture, a parameter -- anchors nothing.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        # A root-relative constant (``"."``, ``"./"``, a leading glob such as ``"**/*.py"``)
+        # normalises to the repository root ``""``: a walk of it reads every path, so it is
+        # kept, never dropped. Only an absolute path (None) anchors nothing.
+        found = _join_parts("", [node])
+        return frozenset() if found is None else frozenset({found})
+    if isinstance(node, ast.Name):
+        return frozenset({origin}) if node.id == "__file__" else env.get(node.id, frozenset())
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return frozenset().union(*(_anchors(item, origin, env) for item in node.elts))
+    if isinstance(node, ast.Attribute) and node.attr == "parent":
+        return _ancestors(_anchors(node.value, origin, env), 1)
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Attribute) and node.value.attr == "parents":
+        index = node.slice
+        if isinstance(index, ast.Constant) and type(index.value) is int and index.value >= 0:
+            return _ancestors(_anchors(node.value.value, origin, env), index.value + 1)
+        return frozenset()
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _joined(_anchors(node.left, origin, env), [node.right])
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = _call_name(func)
+        if isinstance(func, ast.Attribute):
+            if name in _PATH_METHODS:
+                return _anchors(func.value, origin, env)
+            if name == "joinpath":
+                return _joined(_anchors(func.value, origin, env), node.args)
+            if name == "join" and _call_name(func.value) == "path" and node.args:
+                return _joined(_anchors(node.args[0], origin, env), node.args[1:])
+            if name == "dirname" and node.args:
+                return _ancestors(_anchors(node.args[0], origin, env), 1)
+        if name in _PATH_WRAPPERS and node.args:
+            return _anchors(node.args[0], origin, env)
+    return frozenset()
+
+
+def _scan_prefixes(tree: ast.Module, origin: str) -> tuple[frozenset[str], int]:
+    """The repository paths a walk or glob in ``tree`` reads (NF-2026-02645), and 0 or the
+    round cap its bindings did not settle within when it walks at all.
+
+    ``rglob``/``glob``/``iterdir``/``walk`` on an anchored receiver (:func:`_anchors`), joined
+    with a literal pattern up to its first glob segment, and ``os.walk``/``listdir``/
+    ``scandir`` or ``glob.glob``/``iglob`` of an anchored argument. A name is bound to the
+    anchors of each assignment, ``for`` target, parameter default and argument of a call to
+    a function the file defines, to a fixed point bounded by the number of bindings.
+    """
+    bindings: list[tuple[str, ast.expr]] = []
+    parameters: dict[str, list[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            bindings.extend((target.id, node.value) for target in node.targets if isinstance(target, ast.Name))
+        elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                bindings.append((node.target.id, node.value))
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            if isinstance(node.target, ast.Name):
+                bindings.append((node.target.id, node.iter))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            positional = [p.arg for p in [*arguments.posonlyargs, *arguments.args]]
+            parameters[node.name] = positional
+            bindings.extend(zip(positional[len(positional) - len(arguments.defaults) :], arguments.defaults))
+            bindings.extend(
+                (p.arg, default)
+                for p, default in zip(arguments.kwonlyargs, arguments.kw_defaults, strict=True)
+                if default is not None
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in parameters:
+            bindings.extend(zip(parameters[node.func.id], node.args))
+            bindings.extend((keyword.arg, keyword.value) for keyword in node.keywords if keyword.arg)
+    env: dict[str, frozenset[str]] = {}
+    # Every growing round adds at least one anchor to some name, and a name holding more than
+    # CONTRACT_MAX_NAME_ANCHORS anchors stops the loop, so an env settles within ``rounds``
+    # (an upward search through ``parent`` included) or overflows that cap -- one extending its
+    # own path (``p = p / "x"`` in a loop). Either unsettled end is reported, never cut short.
+    rounds = len(bindings) * (CONTRACT_MAX_NAME_ANCHORS + 1) + 1
+    settled = False
+    for _round in range(rounds):
+        grown = False
+        for name, value in bindings:
+            found = _anchors(value, origin, env)
+            known = env.get(name, frozenset())
+            if not found <= known:
+                env[name] = known | found
+                grown = True
+        if not grown:
+            settled = True
+            break
+        if any(len(anchors) > CONTRACT_MAX_NAME_ANCHORS for anchors in env.values()):
+            break
+    prefixes: set[str] = set()
+    walked = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        attribute = node.func.attr
+        if attribute in _WALK_FUNCTIONS and _call_name(node.func.value) in _WALK_MODULES:
+            walked = True
+            if node.args:
+                prefixes |= _anchors(node.args[0], origin, env)
+        elif attribute in _WALK_METHODS:
+            walked = True
+            prefixes |= _joined(_anchors(node.func.value, origin, env), node.args[:1])
+    return frozenset(prefixes), 0 if settled or not walked else rounds
+
+
+def _dotted_alias(node: ast.expr, aliases: Mapping[str, str]) -> str | None:
+    """The dotted name ``node`` spells through an import alias, or None."""
+    attributes: list[str] = []
+    while isinstance(node, ast.Attribute):
+        attributes.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or node.id not in aliases:
+        return None
+    return ".".join([aliases[node.id], *reversed(attributes)])
+
+
+def _source_modules(tree: ast.Module) -> frozenset[str]:
+    """Dotted modules whose source ``tree`` reads: ``<imported>.__file__`` or an ``inspect``
+    source call on an imported module or a name of it (NF-2026-02645)."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".")[0]
+                aliases[bound] = alias.name if alias.asname else bound
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
+            for alias in node.names:
+                if alias.name != "*":
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        target: ast.expr | None = None
+        if isinstance(node, ast.Attribute) and node.attr == "__file__":
+            target = node.value
+        elif isinstance(node, ast.Call) and _call_name(node.func) in _SOURCE_READERS and node.args:
+            target = node.args[0]
+        dotted = None if target is None else _dotted_alias(target, aliases)
+        if dotted:
+            found.add(dotted)
+    return frozenset(found)
+
+
+def _literal_text(node: ast.expr | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _patched_names(tree: ast.Module) -> frozenset[str]:
+    """Attribute names a ``setattr``/``delattr`` (any receiver) or ``patch.object`` names,
+    and the last piece of a dotted ``setattr``/``delattr``/``patch`` string target."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _call_name(node.func)
+        receiver = _call_name(node.func.value) if isinstance(node.func, ast.Attribute) else None
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords if keyword.arg}
+        first = _literal_text(node.args[0] if node.args else keywords.get("target"))
+        target: str | None = None
+        if name in _SETATTR_CALLS and first is not None and "." in first:
+            target = first
+        elif name in _SETATTR_CALLS or (name == "object" and receiver == "patch"):
+            second = node.args[1] if len(node.args) > 1 else keywords.get("name", keywords.get("attribute"))
+            target = _literal_text(second)
+        elif name == "patch" and first is not None and "." in first:
+            target = first
+        if target:
+            names.add(target.rsplit(".", 1)[-1])
+    return frozenset(names)
+
+
+@dataclass(frozen=True)
+class ChangeTerms:
+    """The names and string literal pieces a change touched on either side (NF-2026-02645)."""
+
+    names: frozenset[str]
+    literals: frozenset[str]
+
+
+def _literal_pieces(body: str) -> set[str]:
+    """The pieces of a string literal's text long and lettered enough to search for."""
+    pieces: set[str] = set()
+    for piece in _LITERAL_SPLIT.split(body):
+        piece = piece.strip()
+        if CONTRACT_MIN_LITERAL_CHARS <= len(piece) <= CONTRACT_MAX_LITERAL_CHARS and _LETTER_RUN.search(piece):
+            pieces.add(piece)
+    return pieces
+
+
+def _string_body(token: str) -> str:
+    """The text between the quotes of a STRING token, its prefix dropped."""
+    start = next((index for index, char in enumerate(token) if char in "'\""), len(token))
+    quote = token[start : start + 3] if token[start : start + 3] in ('"""', "'''") else token[start : start + 1]
+    return token[start + len(quote) : len(token) - len(quote)] if quote else ""
+
+
+def _quoted_bodies(line: str) -> list[str]:
+    """The bodies of the quoted strings on ``line``, in one linear pass (NF-2026-02645).
+
+    What matching ``"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"`` (or its single-quoted twin) at each quote, left
+    to right, finds -- without a backtracking regex, whose nested quantifiers made a long
+    unterminated quote cost exponential or quadratic time. A quote left unterminated leaves
+    every later quote of its kind on the line unterminated too (each sat escaped inside the
+    first one's scan), so each kind is scanned to the line's end at most once.
+    """
+    bodies: list[str] = []
+    dead: set[str] = set()
+    index, size = 0, len(line)
+    while index < size:
+        quote = line[index]
+        if quote not in "\"'" or quote in dead:
+            index += 1
+            continue
+        cursor = index + 1
+        while cursor < size and line[cursor] != quote:
+            cursor += 2 if line[cursor] == "\\" else 1
+        if cursor >= size:
+            dead.add(quote)
+            index += 1
+            continue
+        bodies.append(line[index + 1 : cursor])
+        index = cursor + 1
+    return bodies
+
+
+def _text_literals(source: bytes, lines: Sequence[int]) -> set[str]:
+    """The quoted strings on ``lines`` of any text file, as literal pieces."""
+    text = source.decode("utf-8", "replace").splitlines()
+    found: set[str] = set()
+    for line in lines:
+        if 1 <= line <= len(text):
+            for body in _quoted_bodies(text[line - 1]):
+                found |= _literal_pieces(body)
+    return found
+
+
+def _statement_names(body: Sequence[ast.AST], touched: Callable[[int, int], bool], names: set[str], local: bool) -> None:
+    """Add the names of each def/class spanning a touched line, and outside functions of
+    each assignment on one, walking nested statement bodies."""
+    for statement in body:
+        decorators = getattr(statement, "decorator_list", ())
+        first = min([getattr(statement, "lineno", 0), *(decorator.lineno for decorator in decorators)])
+        if not touched(first, getattr(statement, "end_lineno", None) or first):
+            continue
+        function = isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef))
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(statement.name)
+        elif not local and isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+            names.update(part.id for target in targets for part in ast.walk(target) if isinstance(part, ast.Name))
+        for attribute in ("body", "orelse", "finalbody", "handlers"):
+            nested = getattr(statement, attribute, None)
+            if isinstance(nested, list):
+                _statement_names(nested, touched, names, local or function)
+
+
+def _python_terms(source: bytes, lines: Sequence[int]) -> tuple[set[str], set[str]] | None:
+    """(names, literal pieces) the changed code ``lines`` of Python ``source`` touch; None
+    when it does not parse. Comment and blank lines touch nothing; docstrings are no literal."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    wanted = sorted(set(lines) - _inert_lines(source))
+
+    def touched(first: int, last: int) -> bool:
+        index = bisect.bisect_left(wanted, first)
+        return index < len(wanted) and wanted[index] <= last
+
+    names: set[str] = set()
+    _statement_names(tree.body, touched, names, False)
+    docstrings = [
+        (node.lineno, node.end_lineno or node.lineno)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Expr) and _literal_text(node.value) is not None
+    ]
+    literals: set[str] = set()
+    try:
+        tokens = list(tokenize.tokenize(io.BytesIO(source).readline))
+    except (tokenize.TokenError, SyntaxError):
+        return names, _text_literals(source, wanted)
+    for token in tokens:
+        if token.type == tokenize.STRING:
+            body = _string_body(token.string)
+        elif _FSTRING_MIDDLE is not None and token.type == _FSTRING_MIDDLE:
+            body = token.string
+        else:
+            continue
+        first, last = token.start[0], token.end[0]
+        if touched(first, last) and not any(start <= first and last <= end for start, end in docstrings):
+            literals |= _literal_pieces(body)
+    return names, literals
+
+
+def change_terms(change: ChangedFile, old: bytes | None, new: bytes | None) -> ChangeTerms:
+    """The names and literal pieces ``change`` touched on either side (NF-2026-02645).
+
+    A Python side gives the name of each ``def``/``class`` spanning a changed code line and,
+    outside function bodies, of each assignment on one, plus the string literals on those
+    lines but docstrings; any other text side, or Python that does not parse, gives its
+    quoted strings. An added or deleted file without hunks counts whole; binary gives none.
+    """
+    if change.binary:
+        return ChangeTerms(frozenset(), frozenset())
+    names: set[str] = set()
+    literals: set[str] = set()
+    whole = change.status in ("added", "deleted")
+    for source, ranges in ((old, change.old_ranges), (new, change.new_ranges)):
+        if source is None:
+            continue
+        if whole and not ranges:
+            lines = list(range(1, source.count(b"\n") + 2))
+        else:
+            lines = sorted({line for start, count in ranges for line in range(start, start + count)})
+        if not lines:
+            continue
+        found = _python_terms(source, lines) if change.path.endswith(".py") else None
+        if found is None:
+            literals |= _text_literals(source, lines)
+        else:
+            names |= found[0]
+            literals |= found[1]
+    return ChangeTerms(frozenset(names), frozenset(literals))
+
+
 @dataclass(frozen=True)
 class _Recorded:
     file: str
@@ -1330,7 +1852,9 @@ class Selection:
     """The selected tests with their reasons, or why the full suite is required.
 
     ``notes`` names each change that selected nothing by itself, such as
-    ``added_function:<path>::<name>`` (NF-2026-02576).
+    ``added_function:<path>::<name>`` (NF-2026-02576). ``contract_neighbours`` holds the
+    test files only the contract rules selected, with their reasons, and
+    ``contract_stats`` what those rules scanned, reused, bounded and added (NF-2026-02645).
     """
 
     full_suite_required: bool
@@ -1338,6 +1862,8 @@ class Selection:
     selected: dict[str, tuple[str, ...]]
     changed_paths: tuple[str, ...]
     notes: tuple[str, ...] = ()
+    contract_neighbours: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    contract_stats: dict[str, int] = field(default_factory=dict)
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -1351,6 +1877,12 @@ class Selection:
                 for test, reasons in sorted(self.selected.items())
             ],
             "notes": list(self.notes),
+            "contract_neighbour_count": len(self.contract_neighbours),
+            "contract_neighbours": [
+                {"test": test, "reasons": list(reasons)}
+                for test, reasons in sorted(self.contract_neighbours.items())
+            ],
+            "contract_stats": dict(sorted(self.contract_stats.items())),
         }
 
     def render(self) -> str:
@@ -1409,6 +1941,8 @@ class _Selector:
         self.picked: dict[str, set[str]] = {}
         # Reasons of changes that selected nothing by themselves (NF-2026-02576).
         self.notes: set[str] = set()
+        # NF-2026-02645: why a changed file's new side was unreadable, named in the refusal.
+        self.contract_unreadable: dict[str, str] = {}
 
     def _pick(self, test: str, reason: str, into: dict[str, set[str]] | None = None) -> None:
         """Select ``test`` for ``reason``; ``into`` stages the pick instead (NF-2026-02542)."""
@@ -1490,7 +2024,15 @@ class _Selector:
                 modules.add(path)
             if modules:
                 self._pick_importers(graph, modules, f"stale:{path}")
-        return Selection(False, (), self._collapsed(), changed_paths, tuple(sorted(self.notes)))
+        # NF-2026-02645: last, so a test file the rules above selected whole is no addition.
+        added, stats, refusal = self._apply_contracts(changes, base_blobs, graph)
+        if refusal is not None:
+            return Selection(True, (refusal,), {}, changed_paths, contract_stats=stats)
+        selected = self._collapsed()
+        contract = {test: reasons for test, reasons in added.items() if test in selected}
+        stats["contract_selected"] = len(contract)
+        notes = tuple(sorted(self.notes))
+        return Selection(False, (), selected, changed_paths, notes, contract, stats)
 
     def _pick_importers(
         self, graph: ImportGraph, modules: Iterable[str], reason: str, drifted: str | None = None
@@ -1825,6 +2367,181 @@ class _Selector:
         for path in sorted(new_sources):
             if is_test_module(path) and path not in mapped and path not in added:
                 self._pick(path, "unmapped")
+
+    def _contract_new_content(self, changes: Sequence[ChangedFile]) -> dict[str, bytes | None]:
+        """The new side of each changed text file the Python sources lack (NF-2026-02645).
+
+        Read from ``--head`` in one cat-file, else from the working tree through
+        :func:`_read_inside` (inside the root, at most ``CONTRACT_MAX_READ_BYTES``); None when
+        unreadable, its cause kept in ``contract_unreadable`` for the refusal.
+        """
+        wanted = sorted(
+            change.path
+            for change in changes
+            if change.status != "deleted" and not change.binary and change.path not in self.new_sources
+        )
+        if not wanted:
+            return {}
+        if self.head is not None:
+            return read_blobs(self.root, self.head, wanted)
+        found: dict[str, bytes | None] = {}
+        for path in wanted:
+            found[path], cause = _read_inside(self.root, path, CONTRACT_MAX_READ_BYTES)
+            if cause is not None:
+                self.contract_unreadable[path] = cause
+        return found
+
+    def _apply_contracts(
+        self, changes: Sequence[ChangedFile], base_blobs: Mapping[str, bytes | None], graph: ImportGraph
+    ) -> tuple[dict[str, tuple[str, ...]], dict[str, int], str | None]:
+        """Select the test files a change's contract ties to it, whole (NF-2026-02645).
+
+        A file under ``tests/`` ties a test to the change -- itself when it is a test module,
+        else every test module importing it, through a conftest every test under it -- when
+        it walks a directory holding a changed path (``rule_scan:<dir>``), reads the source of
+        a changed module (``reads_source:<path>``), names a changed path or file name
+        (``names_path:<path>``), a changed name (``names_symbol:<path>::<name>``) or string
+        literal (``names_literal:<path>:<literal>``), or monkeypatches a changed name of a
+        module it imports or names (``monkeypatches:<path>::<name>``), within the
+        ``CONTRACT_*`` bounds. A test file another rule selected whole is no addition.
+        Returns (the test files added with their reasons, the counts, a refusal or None): an
+        unreadable changed file (``contract_unreadable:<path>[:<cause>]``), a changed file
+        without a base blob (``contract_base_unreadable:<path>``), a walk whose bindings did
+        not settle (``contract_scan_unsettled:<path>:<rounds>``) or too many terms refuse
+        (fail closed to the full check). A changed file never matches its own terms.
+        """
+        sources = self.new_sources
+        files = sorted(path for path in sources if path.startswith(_CONTRACT_ROOT))
+        with ThreadPoolExecutor(max_workers=_io_workers(len(files))) as pool:
+            scanned = list(pool.map(lambda path: contract_facts(path, sources[path]), files))
+        facts = {path: found for path, (found, _hit) in zip(files, scanned, strict=True)}
+        cached = sum(1 for _found, hit in scanned if hit)
+        stats = {
+            "contract_files_scanned": len(files),
+            "contract_cache_hits": cached,
+            "contract_cache_misses": len(files) - cached,
+            "contract_terms": 0,
+            "contract_names_too_short": 0,
+            "contract_terms_too_common": 0,
+            "contract_selected": 0,
+        }
+        # A walk whose receiver bindings never settled within the round cap reads an unknown
+        # set of directories: no bounded selection holds it (fail closed to the full check).
+        unsettled = [path for path in files if facts[path].scan_round_cap]
+        if unsettled:
+            path = unsettled[0]
+            return {}, stats, f"contract_scan_unsettled:{path}:{facts[path].scan_round_cap}"
+        tests = [path for path in files if is_test_module(path)]
+        reach: dict[str, tuple[frozenset[str], bool]] = {}
+
+        def targets(path: str) -> tuple[frozenset[str], bool]:
+            """The test modules a hit in ``path`` ties, and whether a conftest fanned it out."""
+            if path not in reach:
+                found: set[str] = set()
+                fanned = False
+                for importer in graph.importers([path]):
+                    if is_test_module(importer):
+                        found.add(importer)
+                    elif importer.rsplit("/", 1)[-1] == _CONFTEST:
+                        fanned = True
+                        found.update(test for test in tests if test.startswith(importer[: -len(_CONFTEST)]))
+                reach[path] = (frozenset(found), fanned)
+            return reach[path]
+
+        staged: dict[str, set[str]] = {}
+
+        def stage(kind: str, label: str, hits: Iterable[str], reason: str, capped: bool) -> None:
+            reached = [(hit, *targets(hit)) for hit in sorted(hits)]
+            total = {test for _hit, found, _fanned in reached for test in found}
+            if not total:
+                return
+            # A term that ties more test files than the cap names no one contract; a conftest
+            # fan-out is bounded by the same cap whatever the rule.
+            if (capped or any(fanned for *_rest, fanned in reached)) and len(total) > CONTRACT_MAX_TERM_TEST_FILES:
+                stats["contract_terms_too_common"] += 1
+                self.notes.add(f"contract_too_common:{kind}:{label[:80]}:{len(total)}")
+                return
+            for hit, found, _fanned in reached:
+                for test in found:
+                    staged.setdefault(test, set()).add(reason if test == hit else f"{reason}:via:{hit}")
+
+        changed = sorted({change.path for change in changes})
+        changed_set = frozenset(changed)
+        # A changed test file is never its own contract: the edge rules select it whole, once
+        # (``changed_test``/``new_test``); matching it against its own terms only inflated the
+        # counts a cap compares, so it is left out of every match below. A changed ``tests/``
+        # helper still passes a rule it holds to its importers.
+        unchanged = [path for path in files if not (path in changed_set and is_test_module(path))]
+        for path in unchanged:
+            for prefix in sorted(facts[path].scan_prefixes):
+                if any(not prefix or item == prefix or item.startswith(f"{prefix}/") for item in changed):
+                    stage("rule", prefix or ".", [path], f"rule_scan:{prefix or '.'}", False)
+        exists = sources.__contains__
+        for path in unchanged:
+            for dotted in sorted(facts[path].source_modules):
+                resolved = resolve_module(dotted, exists, origin=path)
+                if resolved and resolved[-1] in changed_set:
+                    stage("source", resolved[-1], [path], f"reads_source:{resolved[-1]}", False)
+        self.contract_unreadable = {}
+        new_content = self._contract_new_content(changes)
+        searched: list[tuple[str, str, str, bool]] = []  # (kind, needle, reason, capped)
+        symbols: list[tuple[str, str]] = []
+        patches: list[tuple[str, frozenset[str]]] = []
+        for change in changes:
+            path = change.path
+            old = None if change.status == "added" else base_blobs.get(path)
+            new = None if change.status == "deleted" else sources.get(path, new_content.get(path))
+            if new is None and change.status != "deleted" and not change.binary:
+                cause = self.contract_unreadable.get(path)
+                return {}, stats, f"contract_unreadable:{path}" + (f":{cause}" if cause else "")
+            if old is None and change.status != "added" and not change.binary:
+                # No base side to diff (git holds no blob of it at --base): the names and
+                # literals it removed are unknown, so no term set is complete (fail closed).
+                return {}, stats, f"contract_base_unreadable:{path}"
+            terms = change_terms(change, old, new)
+            basename = path.rsplit("/", 1)[-1]
+            searched.append(("path", path, f"names_path:{path}", False))
+            if basename != path and len(basename) >= CONTRACT_MIN_LITERAL_CHARS:
+                searched.append(("path", basename, f"names_path:{path}", True))
+            searched.extend(
+                ("literal", literal, f"names_literal:{path}:{literal[:80]}", True)
+                for literal in sorted(terms.literals - {path, basename})
+            )
+            names = sorted(name for name in terms.names if not (name.startswith("__") and name.endswith("__")))
+            long_names = [name for name in names if len(name.lstrip("_")) >= CONTRACT_MIN_NAME_CHARS]
+            stats["contract_names_too_short"] += len(names) - len(long_names)
+            symbols.extend((path, name) for name in long_names)
+            patched = frozenset(name for name in names if len(name.lstrip("_")) >= CONTRACT_MIN_PATCHED_NAME_CHARS)
+            if patched and path.endswith(".py"):
+                patches.append((path, patched))
+        stats["contract_terms"] = len(searched) + len(symbols)
+        if len(searched) > CONTRACT_MAX_TERMS:
+            return {}, stats, f"contract_terms_over_limit:{len(searched)}:{CONTRACT_MAX_TERMS}"
+        for kind, needle, reason, capped in searched:
+            raw = needle.encode("utf-8", "surrogateescape")
+            stage(kind, needle, (p for p in unchanged if raw in sources[p]), reason, capped)
+        for path, name in symbols:
+            hits = (p for p in unchanged if name in facts[p].identifiers)
+            stage("name", name, hits, f"names_symbol:{path}::{name}", True)
+        for path, patched in patches:
+            # Only a file importing the module itself, or naming it, patches its name: a
+            # patched ``run`` of another module is no contract of this one. Capped like a mention.
+            importers = graph.direct_importers(path)
+            stem = path.rsplit("/", 1)[-1][: -len(".py")]
+            raw = path.encode("utf-8", "surrogateescape")
+            for name in sorted(patched):
+                hits = (
+                    p
+                    for p in unchanged
+                    if name in facts[p].patched
+                    and (p in importers or stem in facts[p].identifiers or raw in sources[p])
+                )
+                stage("patch", name, hits, f"monkeypatches:{path}::{name}", True)
+        whole = {test for test in self.picked if "::" not in test}
+        added = {test: tuple(sorted(reasons)) for test, reasons in sorted(staged.items()) if test not in whole}
+        for test, reasons in added.items():
+            self.picked.setdefault(test, set()).update(reasons)
+        return added, stats, None
 
     def _collapsed(self) -> dict[str, tuple[str, ...]]:
         """Drop picks under a deleted file; a selected test file absorbs its test ids."""
