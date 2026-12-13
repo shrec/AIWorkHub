@@ -170,7 +170,12 @@ def test_current_tree_passes_and_baseline_is_sorted():
     # is the supervisor trampoline, run by path. It parses the launcher's
     # ``--creationflags`` value and forwards it to Popen unchanged: four token
     # reads, no OS branch of its own -- the launcher still chooses the flags.
-    assert sum(entry.count for entry in boundary.baseline) == 137
+    # 137 -> 138 on 2026-12-12: tool_guard_hook.py's rehydrate_brief passes
+    # CREATE_NO_WINDOW to the compaction-rehydrate child so no console window
+    # opens. The hook is copied byte-for-byte into .claude/hooks and imports
+    # nothing from aiworkhub, so it cannot reach platform_io -- the 131 -> 132
+    # precedent.
+    assert sum(entry.count for entry in boundary.baseline) == 138
 
 
 def test_new_identity_and_same_identity_growth_fail(tmp_path):

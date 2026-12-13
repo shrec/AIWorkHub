@@ -12,8 +12,8 @@
       "canonical_sha256": "acb3d56d70dd33d0b32a8b33edf43e8373e7b66ba61a527d6af87deb53dc5d77"
     },
     "CLAUDE.md": {
-      "bytes": 10313,
-      "sha256": "91208640850ef4b87716fac4ed25561fc1ce4be9c156991c3b395dbb6bf8bdc4",
+      "bytes": 10513,
+      "sha256": "8ce1c8cee8e88cf3eeecf770c420ff1f9f9f5c73e95c067a0eb83c36e9ab88ba",
       "canonical_sha256": "acb3d56d70dd33d0b32a8b33edf43e8373e7b66ba61a527d6af87deb53dc5d77"
     },
     ".github/copilot-instructions.md": {

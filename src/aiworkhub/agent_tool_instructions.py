@@ -140,8 +140,16 @@ from . import runtime_adapters
 # 8345 -> 8573, copilot 8367 -> 8595, CLAUDE.md 10049 -> 10277 (+228 each).
 # Both caps are raised by exactly that measured +228 (8304 -> 8532, 10104 ->
 # 10332), so the headroom stays the 57 / 55 bytes it was before this change.
+#
+# Manager context pruning 3/4 (owner requirement) adds a Claude-only "Compact
+# instructions:" header plus one bullet to CLAUDE_MANAGER_PREAMBLE, telling
+# Claude Code's auto-compaction what to keep and what to drop. The canonical
+# POLICY is untouched, so canonical, AGENTS.md and copilot render byte-identical;
+# only CLAUDE.md grows. Measured before -> after: CLAUDE.md 10313 -> 10513
+# (+200). The projection cap is raised by exactly that +200 (10332 -> 10532),
+# so its headroom stays the 19 bytes it was before this change.
 CANONICAL_MAX_BYTES = 8532
-PROJECTION_MAX_BYTES = 10332
+PROJECTION_MAX_BYTES = 10532
 START = "<!-- AIWORKHUB_TOOL_USE_POLICY_START -->"
 END = "<!-- AIWORKHUB_TOOL_USE_POLICY_END -->"
 # Annotated with the Literal it is built from (a forward reference, resolved
@@ -220,6 +228,8 @@ Claude Code manager startup (mandatory when AIWorkHub MCP is available):
 - If bootstrap or required Source Graph is unavailable, report the MCP problem instead of silently bypassing AIWorkHub.
 - Direct Claude chats use manager tools; launched task workers use worker tools.
 - The seat's duties are the "Manager role:" rules of the policy below; they are stated once, there.
+Compact instructions:
+- When compacting, keep active decisions with their event ids and open cards; drop reasoning, tool output and closed owner threads; list dropped topics as one-line archive refs.
 """
 
 

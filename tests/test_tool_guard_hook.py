@@ -323,8 +323,11 @@ def test_a_deny_prints_one_decision_and_logs_no_command_text(
 
 
 def test_the_reminder_names_the_replacements_within_its_budget(
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # No task database under the project dir: the plain reminder, never the brief.
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     assert tool_guard_hook.main(["--reminder"]) == 0
 
     out = capsys.readouterr().out
@@ -352,6 +355,7 @@ def test_the_hook_file_run_by_path_prints_the_select_line(tmp_path: Path) -> Non
     # Run by path with no PYTHONPATH and cwd outside src: the import of
     # ``aiworkhub`` would fail, so success proves the hook imports nothing from it.
     env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env["CLAUDE_PROJECT_DIR"] = str(tmp_path)
     proc = subprocess.run(
         [sys.executable, str(HOOK_SOURCE), "--reminder"],
         cwd=tmp_path,

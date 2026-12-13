@@ -90,6 +90,14 @@ EMPTY_TURN_ERROR = "empty_provider_turn"
 _TOOL_EVENT_TYPES = frozenset({"tool_call", "tool_result", "command", "file_change"})
 _USAGE_CONTEXT_FIELDS = frozenset({"context_window", "context_fill"})
 NO_HANDOFF = "(none: this is the first session)"
+# BriefBuilder.for_compaction: what a hook process without a manager identity states instead.
+COMPACTION_STATE_NOTE = (
+    "not loaded by the compaction hook: call aiworkhub_manager_session_current_state"
+)
+COMPACTION_CONTEXT_NOTE = (
+    "not loaded by the compaction hook: call aiworkhub_manager_context_graph_search"
+    " when prior-conversation facts are needed"
+)
 HANDOFF_PROMPT = (
     "Session rotation ({reason}). Write the handoff your successor session starts from, "
     "in exactly five sections, in this order. "
@@ -1022,6 +1030,22 @@ class BriefBuilder:
             open_cards=lambda: _open_cards(repo),
             state=lambda: _manager_state(repo),
             context=lambda: _manager_context(repo),
+            rules=_manager_rules,
+            max_bytes=max_bytes,
+        )
+
+    @classmethod
+    def for_compaction(cls, repo: Path, *, max_bytes: int = DEFAULT_BRIEF_BYTES) -> BriefBuilder:
+        """Read-only sources for a hook process: the task store and the role policy.
+
+        Session state and Context Graph need a verified manager MCP identity
+        (``_manager_authority``) that a compaction hook does not have, so those
+        sections name the manager call that loads them instead of failing.
+        """
+        return cls(
+            open_cards=lambda: _open_cards(repo),
+            state=lambda: COMPACTION_STATE_NOTE,
+            context=lambda: COMPACTION_CONTEXT_NOTE,
             rules=_manager_rules,
             max_bytes=max_bytes,
         )

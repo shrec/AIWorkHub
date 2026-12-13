@@ -2325,6 +2325,99 @@ def _stop_main() -> int:
     return 0
 
 
+# --- Compaction rehydration: the SessionStart(compact) reminder plus the manager brief ---
+
+REHYDRATE_MODULE = "aiworkhub.compact_rehydrate"
+# The whole additionalContext one compaction reminder may carry, in UTF-8 bytes.
+REHYDRATE_MAX_BYTES = 8 * 1024
+# Well under Claude Code's 10 s hook budget, so a slow brief still leaves the
+# hook time to print the plain reminder.
+REHYDRATE_TIMEOUT_SECONDS = 5.0
+_REHYDRATE_HEAD = "## handoff\n"
+
+
+def reminder_text() -> str:
+    """The plain post-compaction reminder: ``REMINDER`` plus the ToolSearch select line."""
+
+    return REMINDER + "\nToolSearch " + "select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES) + "\n"
+
+
+def rehydrate_budget() -> int:
+    """UTF-8 bytes left for the brief once the reminder and its separator line are in."""
+
+    return REHYDRATE_MAX_BYTES - len(reminder_text().encode("utf-8")) - 1
+
+
+def rehydrate_brief(root: str | Path) -> str | None:
+    """The brief ``python -m aiworkhub.compact_rehydrate`` prints for ``root``, or None.
+
+    The interpreter and PYTHONPATH are the callback watcher's (``watcher_launcher``).
+    Fails open to None: no task database, an unimportable package, a timeout, a
+    nonzero exit, and output that is empty, not UTF-8, not a brief or over budget.
+    """
+
+    budget = rehydrate_budget()
+    if not Path(root).joinpath(*TASK_QUEUE_DB_PARTS).is_file():
+        return None
+    launcher, extra = watcher_launcher(root)
+    if "PYTHONPATH" not in extra:
+        return None
+    argv = [launcher[0], "-m", REHYDRATE_MODULE, "--repo", str(root), "--max-bytes", str(budget)]
+    # The package parent goes first; an inherited PYTHONPATH (the host's own
+    # site hooks) is kept after it rather than dropped.
+    inherited = os.environ.get("PYTHONPATH", "")
+    pythonpath = os.pathsep.join(part for part in (extra["PYTHONPATH"], inherited) if part)
+    env = {
+        **os.environ,
+        "PYTHONPATH": pythonpath,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        # Under ``-m`` the cwd (the hosted project) would be sys.path[0], ahead
+        # of PYTHONPATH, so a project with its own top-level ``aiworkhub``
+        # package would shadow ours. 3.11+ drops that entry; older ignore it.
+        "PYTHONSAFEPATH": "1",
+    }
+    try:
+        # subprocess.run owns the child: on timeout it kills and reaps it.
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=REHYDRATE_TIMEOUT_SECONDS,
+            env=env,
+            cwd=str(root),
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        brief = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if not brief.startswith(_REHYDRATE_HEAD) or len(proc.stdout) > budget:
+        return None
+    return brief
+
+
+def _reminder_main() -> int:
+    """``--reminder``: one SessionStart object carrying reminder + brief, else the plain text."""
+
+    plain = reminder_text()
+    try:
+        brief = rehydrate_brief(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    except Exception:
+        brief = None
+    if brief is None:
+        sys.stdout.write(plain)
+        sys.stdout.flush()
+        return 0
+    _emit({"hookEventName": "SessionStart", "additionalContext": plain + "\n" + brief})
+    return 0
+
+
 MCP_ABSENT_HINT = (
     "AIWorkHub MCP tools are not loaded in this session; "
     "restart/reload the session to load them."
@@ -2404,9 +2497,7 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else list(argv)
     try:
         if "--reminder" in args:
-            sys.stdout.write(REMINDER + "\nToolSearch " + "select:" + ",".join(MANAGER_TOOLSEARCH_SELECT_NAMES) + "\n")
-            sys.stdout.flush()
-            return 0
+            return _reminder_main()
         if "--stop" in args:
             return _stop_main()
         payload = _read_payload()
