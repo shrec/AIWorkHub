@@ -6323,6 +6323,11 @@ def _source_graph_zero_hit_fallback(
     # target; it is terminal and never masked by a broader or token fallback.
     if _is_unsupported_target_page(primary_payload):
         return None
+    # NF-2026-02508: a ``re:`` bodygrep query is a regex search; a zero-hit regex
+    # stays zero with its own result_state, never re-run as token/literal fallbacks.
+    regex_pattern = getattr(sg_module, "bodygrep_regex_pattern", None)
+    if mode == "bodygrep" and callable(regex_pattern) and regex_pattern(query) is not None:
+        return None
     targets = tuple(str(item) for item in ctx.source_graph_targets if str(item))
     tokenizer = getattr(sg_module, "_query_tokens", None)
     tokens = list(tokenizer(query)) if callable(tokenizer) else query.split()

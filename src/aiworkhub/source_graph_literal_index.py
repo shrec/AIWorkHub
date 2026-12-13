@@ -187,6 +187,64 @@ def worker_count() -> int:
     return max(1, int(cpus * (1.0 - PARALLEL_HEADROOM_FRACTION)))
 
 
+# NF-2026-02508: entry points of the killable bodygrep regex matcher processes
+# driven by ``source_graph_bodygrep_regex._BodygrepRegexPool``. They live in this
+# light module so a spawned matcher never pays the Source Graph import. State is
+# set once per process by the pool initializer.
+_REGEX_MATCHER: dict[str, object] = {}
+
+
+def regex_matcher_init(
+    pattern: str, required: bytes, limit: int, signature_chars: int, ready: object,
+) -> None:
+    """Matcher process start: compile once, then report ready to the parent."""
+
+    _REGEX_MATCHER["search"] = re.compile(pattern).search
+    _REGEX_MATCHER["required"] = required
+    _REGEX_MATCHER["limit"] = limit
+    _REGEX_MATCHER["signature_chars"] = signature_chars
+    ready.put(os.getpid())  # type: ignore[attr-defined]
+
+
+def regex_match_file(job: tuple[str, int]) -> list[tuple[int, str]]:
+    """``(line, signature)`` of the lines of one file the pattern matches.
+
+    Lines are ``str.splitlines()`` of the UTF-8 text -- the exact numbering of
+    the literal scan's ``_iter_splitlines`` -- and only lines after
+    ``start_after`` count; at most ``limit`` rows (a page never takes more from
+    one file). An unreadable or undecodable file holds no lines, exactly as the
+    literal scan skips it; a file lacking ``required`` (a literal every match
+    holds verbatim) is rejected on its bytes.
+    """
+
+    path, start_after = job
+    state = _REGEX_MATCHER
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except OSError:
+        return []
+    required = state["required"]
+    if required and required not in raw:  # type: ignore[operator]
+        return []
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    del raw
+    search = state["search"]
+    limit = int(state["limit"])  # type: ignore[call-overload]
+    width = int(state["signature_chars"])  # type: ignore[call-overload]
+    found: list[tuple[int, str]] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if line_number <= start_after or search(line) is None:  # type: ignore[operator]
+            continue
+        found.append((line_number, line.strip()[:width]))
+        if len(found) >= limit:
+            break
+    return found
+
+
 def _index_one(item: tuple[str, str]) -> tuple[int, int, str, bytes | None] | None:
     """Index one file: ``(mtime_ns, size, digest, vocabulary or None)``.
 

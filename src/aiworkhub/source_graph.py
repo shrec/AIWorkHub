@@ -67,6 +67,10 @@ from .platform_io import PublicationDurabilityError
 from . import source_graph_ast as sgast
 from . import source_graph_bodygrep_miss as sgbodygrepmiss
 from .source_graph_bodygrep_miss import _canonical_read_fallback
+from .source_graph_bodygrep_text import (
+    _bodygrep_bytes_proves_no_match, _bodygrep_match_row, _bodygrep_noise_token,
+    _bodygrep_stream_file, _bodygrep_unquote,
+)
 from . import source_graph_analytics as sganalytics
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
@@ -6655,114 +6659,6 @@ def _decode_bodygrep_cursor(
 # NF-2026-02487: most bytes ONE call streams out of an oversized explicit target
 # before it stops with scan_truncated and a resumable cursor.
 _BODYGREP_STREAM_CEILING_BYTES = 1 << 30
-# Most bytes of one line held at once; the rest of a longer line is read past
-# and dropped, so a single huge line can never grow memory.
-_BODYGREP_STREAM_LINE_BYTES = 1 << 20
-
-
-def _bodygrep_match_row(
-    file_path: str, search_term: str, match_kind: str, line_number: int, line: str,
-    token_hits: int | None = None,
-) -> dict[str, Any]:
-    row = {
-        "file_path": file_path,
-        "kind": "body_match",
-        "name": search_term,
-        "qualname": f"{file_path}:{line_number}",
-        "line_start": line_number,
-        "line_end": line_number,
-        "signature": line.strip()[:320],
-        "evidence_label": "EXTRACTED",
-        "confidence": 1.0,
-    }
-    if match_kind != "literal":
-        row["match_kind"] = match_kind
-    if token_hits is not None:
-        row["token_hits"] = token_hits
-    return row
-
-
-def _bodygrep_stream_chunks(
-    path: Path, start: int, ceiling: int,
-) -> Iterator[tuple[int, int, str]]:
-    """Yield ``(line_offset, next_offset, text)`` for each ``\\n``-ended line.
-
-    Binary reads, one decoded line at a time (undecodable bytes become U+FFFD so
-    line numbers stay exact). It stops once ``ceiling`` bytes were consumed since
-    ``start``; the caller learns where from the last ``next_offset``.
-    """
-
-    pos = start
-    with path.open("rb") as handle:
-        handle.seek(start)
-        while pos - start < ceiling:
-            head = handle.readline(_BODYGREP_STREAM_LINE_BYTES)
-            if not head:
-                return
-            consumed = len(head)
-            if not head.endswith(b"\n") and consumed >= _BODYGREP_STREAM_LINE_BYTES:
-                while True:
-                    rest = handle.readline(_BODYGREP_STREAM_LINE_BYTES)
-                    consumed += len(rest)
-                    if not rest or rest.endswith(b"\n"):
-                        break
-            yield pos, pos + consumed, head.decode("utf-8", "replace")
-            pos += consumed
-
-
-def _bodygrep_stream_file(
-    candidate: Path, file_path: str, *, needle: str, match_kind: str,
-    tokens: list[str], search_term: str, budget: int, start_after: int,
-    offset: int, offset_line: int, ceiling: int,
-) -> dict[str, Any]:
-    """Scan one oversized explicit target in bounded memory (NF-2026-02487).
-
-    Matches line by line with the in-memory path's semantics and line numbers
-    (each ``\\n``-ended chunk is split with ``str.splitlines``, which equals
-    splitting the whole text). ``token_and_file`` cannot prove file-level
-    coverage without holding the file, so it degrades to ``token_and_line``.
-    ``resume`` is ``(line, byte_offset)`` when the match budget filled or the
-    ceiling stopped the scan before EOF, else ``None``.
-    """
-
-    degraded = match_kind == "token_and_file"
-    row_kind = "token_and_line" if degraded else match_kind
-    rows: list[dict[str, Any]] = []
-    marks: dict[int, tuple[int, int]] = {}
-    line_number = offset_line
-    pos = offset
-    for chunk_offset, next_offset, text in _bodygrep_stream_chunks(
-        candidate, offset, ceiling,
-    ):
-        base_line = line_number
-        for line in text.splitlines():
-            line_number += 1
-            if line_number <= start_after:
-                continue
-            folded = line.casefold()
-            if match_kind == "literal":
-                if needle not in folded:
-                    continue
-            elif not all(token in folded for token in tokens):
-                continue
-            rows.append(_bodygrep_match_row(
-                file_path, search_term, row_kind, line_number, line,
-                len(tokens) if degraded else None,
-            ))
-            marks[line_number] = (chunk_offset, base_line)
-        pos = next_offset
-        if len(rows) >= budget:
-            break
-    try:
-        size = candidate.stat().st_size
-    except OSError:
-        size = pos
-    return {
-        "rows": rows,
-        "marks": marks,
-        "bytes_read": pos - offset,
-        "resume": (line_number, pos) if pos < size or len(rows) >= budget else None,
-    }
 
 
 # Line boundaries ``str.splitlines()`` recognizes.  ``\r\n`` is the only
@@ -6822,65 +6718,21 @@ def _iter_splitlines(text: str):
         yield text[line_start:length]
 
 
-def _bodygrep_bytes_proves_no_match(needle: str, raw: bytes) -> bool:
-    """Return True only when ``raw`` provably cannot hold a casefold match.
-
-    This is the sound pre-decode rejection for the scan hot path.  When both the
-    (already casefolded) needle and the raw bytes are pure ASCII,
-    ``str.casefold()`` on any line is exactly ASCII lowercasing, so a
-    case-insensitive ASCII byte substring search is exact: absent there means no
-    line can match.  The search is a copy-free ``re.IGNORECASE`` bytes scan
-    (bytes patterns fold only ASCII letters), so no full-size lowercase copy of
-    ``raw`` is ever materialized on the rejection path.  Any non-ASCII needle or
-    non-ASCII bytes cannot be proven
-    absent this way (casefold can expand ``\\u00df`` to ``ss`` or map ``U+212A``
-    to ``k``), so those candidates fall through to the decode path and keep
-    Unicode casefold semantics exact.
-    """
-    if not needle.isascii() or not raw.isascii():
-        return False
-    return re.search(re.escape(needle.encode("ascii")), raw, re.IGNORECASE) is None
+BODYGREP_MATCH_KINDS: tuple[str, ...] = ("literal", "token_and_line", "token_and_file", "regex")
+_BODYGREP_TOKEN_KINDS: frozenset[str] = frozenset({"token_and_line", "token_and_file"})
 
 
-BODYGREP_MATCH_KINDS: tuple[str, ...] = ("literal", "token_and_line", "token_and_file")
-
-# Query words too common to evidence a line on their own. Matching is a
-# substring test, so "def" also lands inside DEFAULT and "the" inside "other":
-# a line holding only such words says nothing about the query. Short ASCII
-# tokens fail for the same reason and are caught by length, not listed.
-_BODYGREP_NOISE_TOKENS: frozenset[str] = frozenset({
-    "all", "also", "and", "any", "are", "been", "but", "can", "class", "def",
-    "did", "does", "false", "for", "from", "get", "had", "has", "have", "how",
-    "import", "into", "its", "none", "not", "return", "self", "set", "task",
-    "than", "that", "the", "their", "then", "there", "these", "they", "this",
-    "those", "true", "was", "were", "what", "when", "where", "which", "who",
-    "why", "will", "with", "would", "you",
-})
+# NF-2026-02508: an unquoted ``re:`` query is a regex (lazy source_graph_bodygrep_regex).
+BODYGREP_REGEX_PREFIX = "re:"
 
 
-def _bodygrep_noise_token(token: str) -> bool:
-    """True when a query token is too common to count toward a line's score."""
-
-    return token in _BODYGREP_NOISE_TOKENS or (token.isascii() and len(token) < 3)
-
-
-def _bodygrep_unquote(term: str) -> tuple[str, bool]:
-    """Strip one outer pair of matching quotes wrapping the whole term.
-
-    Seats naturally wrap an exact phrase in quotes, but the literal scan
-    matches characters, not intent, so the quotes were searched for too.
-    Only ONE outer pair is removed, and only when both ends match and the
-    inner text is non-empty -- an inner quote (``record["derived_state"]``),
-    a lone leading/trailing quote, and an empty pair (``""``) all pass
-    through unchanged. Callers pass an already-stripped term (bodygrep_query
-    strips at entry).
-    """
-
-    if len(term) >= 2 and term[0] == term[-1] and term[0] in ('"', "'"):
-        inner = term[1:-1]
-        if inner:
-            return inner, True
-    return term, False
+def bodygrep_regex_pattern(term: str) -> str | None:
+    """The pattern of a ``re:`` query, else None; a quoted ``"re:..."`` stays literal."""
+    term = (term or "").strip()
+    _, quoted = _bodygrep_unquote(term)
+    if quoted or not term.startswith(BODYGREP_REGEX_PREFIX):
+        return None
+    return term[len(BODYGREP_REGEX_PREFIX):]
 
 
 BODYGREP_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024
@@ -7048,8 +6900,6 @@ def _bodygrep_literal_probe(repo_root: Path, needle: str) -> sgliteral.LiteralPr
     return sgliteral.probe(index_db, needle)
 
 
-
-
 def _iter_bodygrep_candidates(
     repo_root: Path, normalized_target: str, exact_target: bool, resume_file: str | None,
     scan_tier: Callable[[str], int] = _bodygrep_scan_tier,
@@ -7168,6 +7018,7 @@ def bodygrep_query(
     oversized_count = int(page.get("oversized_files_skipped") or 0)
     oversized_names = list(page.get("oversized_files") or [])
     index_pruned = int(page.get("literal_index_pruned") or 0)
+    regex_skipped = list(page.get("regex_files_skipped") or [])
     while (
         not page.get("matches")
         and page.get("scan_truncated")
@@ -7186,6 +7037,7 @@ def bodygrep_query(
         oversized_count += int(page.get("oversized_files_skipped") or 0)
         oversized_names.extend(page.get("oversized_files") or [])
         index_pruned += int(page.get("literal_index_pruned") or 0)
+        regex_skipped.extend(page.get("regex_files_skipped") or [])
     page["cursor"] = cursor
     page["pages_scanned"] = pages_scanned
     page["files_scanned"] = files_scanned
@@ -7195,11 +7047,15 @@ def bodygrep_query(
     page["oversized_files"] = oversized_names[:8]
     if "literal_index_pruned" in page:
         page["literal_index_pruned"] = index_pruned
+    if "regex_files_skipped" in page:
+        page["regex_files_skipped"] = regex_skipped
     # NF-2026-01059: name whether the scan covered the whole scope. A page whose
     # scan stopped at a cap (or skipped an oversized file) is "incomplete" -- a
     # zero hit_count there means "not found YET", never "does not exist".
+    # NF-2026-02508: so is any page with a regex file killed at its deadline.
     incomplete = bool(
         page.get("scan_truncated") or page.get("next_cursor") or oversized_count
+        or regex_skipped
     )
     page["result_state"] = "incomplete" if incomplete else "complete"
     if cursor is None:
@@ -7233,6 +7089,8 @@ def bodygrep_query(
                 reasons.append(
                     f"{oversized_count} oversized file(s) were not searched"
                 )
+            if regex_skipped:
+                reasons.append(f"{len(regex_skipped)} file(s) exceeded the regex deadline")
             hint = (
                 f"incomplete search: 0 hits in {files_scanned} scanned files; "
                 + "; ".join(reasons)
@@ -7243,7 +7101,16 @@ def bodygrep_query(
     return page
 
 
-def _bodygrep_query_page(
+def _bodygrep_query_page(repo_root: Path, term: str, budget: int = 64, **kwargs: Any) -> dict[str, Any]:
+    """One bodygrep page; a ``re:`` page owns its matcher processes until it ends (NF-2026-02508)."""
+    if kwargs.get("match_kind", "literal") != "regex" and bodygrep_regex_pattern(term) is None:
+        return _bodygrep_scan_page(repo_root, term, budget, **kwargs)
+    from .source_graph_bodygrep_regex import _BodygrepRegexPool
+    with _BodygrepRegexPool() as regex_pool:
+        return _bodygrep_scan_page(repo_root, term, budget, regex_pool=regex_pool, **kwargs)
+
+
+def _bodygrep_scan_page(
     repo_root: Path,
     term: str,
     budget: int = 64,
@@ -7251,6 +7118,7 @@ def _bodygrep_query_page(
     target: str | None = None,
     cursor: str | None = None,
     match_kind: str = "literal",
+    regex_pool: Any = None,
 ) -> dict[str, Any]:
     """Search literal/body text only inside canonical indexed source files.
 
@@ -7283,8 +7151,17 @@ def _bodygrep_query_page(
         }
     search_term, query_unquoted = _bodygrep_unquote(term)
     budget = max(1, min(int(budget), MAX_BUDGET_ROWS))
-    tokens = _query_tokens(search_term) if match_kind != "literal" else []
-    if match_kind != "literal" and not tokens:
+    # NF-2026-02508: an unquoted ``re:`` query is a per-line regex; a bad one is refused by name.
+    regex_batch: Any = None
+    regex_pattern = bodygrep_regex_pattern(term) if match_kind in ("literal", "regex") else None
+    if match_kind == "regex" and regex_pattern is None:
+        regex_pattern = search_term
+    if regex_pattern is not None:
+        from .source_graph_bodygrep_regex import bodygrep_regex_batch
+        match_kind, regex_batch = "regex", bodygrep_regex_batch(regex_pattern, regex_pool, budget)
+    regex_targeted = regex_batch is not None and target is not None
+    tokens = _query_tokens(search_term) if match_kind in _BODYGREP_TOKEN_KINDS else []
+    if match_kind in _BODYGREP_TOKEN_KINDS and not tokens:
         raise SourceGraphError("bodygrep_token_query_empty")
     # token_and_file scores a line by the distinctive tokens it holds and keeps
     # it only at min(2, distinctive) of them (never fewer than one), so a query
@@ -7294,8 +7171,12 @@ def _bodygrep_query_page(
     )
     min_hits = max(1, min(2, len(signal_tokens)))
     # A token-mode cursor is bound to the kind as well as the term, so a page
-    # minted by one kind can never resume a scan of another.
+    # minted by one kind can never resume a scan of another. A regex cursor is
+    # bound to ``\x00regex:<pattern>``: a query can never contain NUL, so it can
+    # never equal the literal query ``regex:<pattern>`` (and vice versa).
     cursor_term = search_term if match_kind == "literal" else f"{match_kind}:{search_term}"
+    if regex_batch is not None:
+        cursor_term = f"\x00regex:{regex_batch.regex.pattern}"
     byte_cap = max(4096, budget * 512)
     scan_file_cap = max(64, min(4000, budget * 32))
     scan_byte_cap = max(1_048_576, min(32 * 1_048_576, budget * 262_144))
@@ -7349,7 +7230,10 @@ def _bodygrep_query_page(
         miss = sgbodygrepmiss._unsupported_target_fields(repo_root, normalized_target)
         return {
             "mode": "bodygrep", "query": term, "budget": budget,
-            "match_semantics": "exact_phrase", "matches": [], "candidate_files": [],
+            # A re: query is labelled regex; literal/token answers keep their bytes.
+            "match_semantics": "regex" if regex_batch is not None else "exact_phrase",
+            **({"match_kind": "regex"} if regex_batch is not None else {}),
+            "matches": [], "candidate_files": [],
             "files_scanned": 0, "bytes_scanned": 0, "cache_hits": 0,
             "scan_truncated": False, "scan_scope": "target",
             "oversized_files_skipped": 0, "oversized_files": [],
@@ -7378,7 +7262,7 @@ def _bodygrep_query_page(
     disk_files = 0
     repo_root = repo_root.resolve()
     needle = search_term.casefold()
-    if match_kind != "literal":
+    if match_kind in _BODYGREP_TOKEN_KINDS:
         # Pre-decode filter for the token kinds: a file that lacks the longest
         # token cannot hold every token, so the byte-level rejection stays sound.
         needle = max(tokens, key=len)
@@ -7390,6 +7274,9 @@ def _bodygrep_query_page(
     literal_probe: sgliteral.LiteralProbe | None = None
     if not normalized_target and match_kind == "literal":
         literal_probe = _bodygrep_literal_probe(repo_root, needle)
+    elif not normalized_target and regex_batch is not None and regex_batch.regex.required:
+        # NF-2026-02508: every regex match holds this literal verbatim; none proven, no probe.
+        literal_probe = _bodygrep_literal_probe(repo_root, regex_batch.regex.required.casefold())
     index_pruned = 0
     matches: list[dict[str, Any]] = []
     files_scanned = 0
@@ -7407,6 +7294,19 @@ def _bodygrep_query_page(
     # streamed oversized target, so a byte-trimmed page resumes inside the file.
     stream_marks: dict[int, tuple[int, int]] = {}
     stream_degraded = False
+
+    def flush_regex() -> bool:
+        """Match the selected regex batch in file order; True when the page must stop."""
+        nonlocal scan_truncated, next_cursor, files_scanned, bytes_scanned
+        dropped_files, dropped_bytes, stop_at = regex_batch.flush(matches, budget, search_term)
+        files_scanned, bytes_scanned = files_scanned - dropped_files, bytes_scanned - dropped_bytes
+        if stop_at is not None:
+            scan_truncated = True
+            next_cursor = _encode_bodygrep_cursor(
+                *stop_at, term=cursor_term, target=normalized_target, budget=budget,
+            )
+        return stop_at is not None
+
     for file_path in candidates:
         if deny_globs and _deny_lexical_rule(file_path, deny_globs) is not None:
             # Decided on the indexed path alone: no stat, cache probe or open.
@@ -7443,10 +7343,13 @@ def _bodygrep_query_page(
         # A file served from the bodygrep cache costs no disk bytes and does not
         # count toward scan_file_cap (NF-2026-01918): a page of cached files walks
         # on until the match budget or the disk-file cap stops it. Only files this
-        # walk takes from disk are bounded by the cap.
-        cached = _bodygrep_cache_has(candidate, file_stat)
+        # walk takes from disk are bounded by the cap. A regex walk never reads the
+        # literal cache (its matcher processes read from disk), so a warm cache
+        # never lifts its file/byte caps (NF-2026-02508).
+        cached = regex_batch is None and _bodygrep_cache_has(candidate, file_stat)
         if not cached:
-            if disk_files >= scan_file_cap:
+            # NF-2026-02508: a targeted regex walk ends with its target, never at this cap.
+            if disk_files >= scan_file_cap and not regex_targeted:
                 scan_truncated = True
                 # Name the first file not yet taken, at line 0, so resume includes it.
                 next_cursor = _encode_bodygrep_cursor(
@@ -7454,7 +7357,8 @@ def _bodygrep_query_page(
                 )
                 break
             disk_files += 1
-        if file_size > scan_byte_cap and exact_target:
+        # A regex never runs in-process (unkillable): an oversized exact target is skipped below.
+        if file_size > scan_byte_cap and exact_target and regex_batch is None:
             # NF-2026-02487: the caller named exactly this one file, so skipping
             # it would answer "searched" with nothing looked at. Stream it line
             # by line in bounded memory; scan_byte_cap still bounds the reply
@@ -7520,6 +7424,7 @@ def _bodygrep_query_page(
         if (
             files_scanned > 0
             and not cached
+            and not regex_targeted
             and bytes_scanned + file_size > scan_byte_cap
         ):
             scan_truncated = True
@@ -7530,6 +7435,15 @@ def _bodygrep_query_page(
                 file_path, 0, term=cursor_term, target=normalized_target, budget=budget,
             )
             break
+        if regex_batch is not None:
+            # NF-2026-02508: select now; flush_regex un-counts files never consumed or killed.
+            files_scanned += 1
+            bytes_scanned += file_size
+            last_scanned_file = file_path
+            start_after = resume_line if file_path == resume_file else 0
+            if regex_batch.select(file_path, str(candidate), start_after, file_size) and flush_regex():
+                break
+            continue
         try:
             raw, from_cache = _bodygrep_file_bytes(candidate, file_stat)
         except OSError:
@@ -7637,6 +7551,8 @@ def _bodygrep_query_page(
         del text
         if hit_budget:
             break
+    if regex_batch is not None and regex_batch.pending:
+        flush_regex()  # The last batch, before any cursor comes from last_scanned_file.
     if next_cursor is None and scan_truncated and last_scanned_file is not None:
         # Cache-served and disk-backed files alike are read in full before the
         # walk moves on, so resuming strictly past the last file read repeats none.
@@ -7690,7 +7606,10 @@ def _bodygrep_query_page(
         payload["literal_index_pruned"] = index_pruned
     if match_kind != "literal":
         payload["match_kind"] = match_kind
+    if match_kind in _BODYGREP_TOKEN_KINDS:
         payload["query_tokens"] = list(tokens)
+    if regex_batch is not None:
+        payload.update(regex_batch.payload_fields())
     if query_unquoted:
         payload["query_unquoted"] = True
         payload["query_literal"] = search_term
