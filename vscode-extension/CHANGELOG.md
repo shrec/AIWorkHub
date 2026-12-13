@@ -1,5 +1,20 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.33 — 2026-12-13
+
+### Added
+
+- Bundles runtime 0.13.33: manager context pruning — a rotation takes explicit keep and drop notes from the new Rotate form, the handoff carries a decision ledger, a compacted Claude Code chat is rehydrated with a bounded brief, and Claude turns are captured into Context Graph at Stop.
+- A lean manager tool profile, one-call card closing, compact `review_packet` and accept replies, and reject amendments for immutable inputs and host commands.
+- Source Graph indexes CMake, links SQL in JSON templates and call literals across languages, searches bodies with a bounded regular expression, and honours `deny_read` globs.
+
+### Fixed
+
+- Accept and finalization: unchanged validation and neighbour results are reused, heavy runs are admitted by measured host load and priority, and tests the sandbox skips run on the host stage before review.
+- Dashboard: first connect is shorter, polling stops while the view is hidden, the view recovers from an extension-host restart, the manager console keeps its transcript across a session swap and a webview reload, and a processing card shows its finalizer stage.
+- Review and rework: reviewer packets follow the recorded base, reviewer preparation survives its owner process, replays re-run only the red neighbour tests, and dependents of a continued card launch once its successor is accepted.
+- 0.13.32 was prepared but never tagged; its changes below ship with this release.
+
 ## 0.13.32 — 2026-12-07
 
 ### Fixed

@@ -6,6 +6,42 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.33] - 2026-12-13
+
+0.13.32 was prepared but never tagged, so this is the first published release since 0.13.31 and it also ships everything listed under 0.13.32.
+
+### Added
+
+- Manager context pruning: the rotation handoff carries a decision ledger and an archive index, a rotation takes explicit keep and drop notes and `aiworkhub_manager_topic_close` closes a topic, a compacted Claude Code manager chat is rehydrated with a bounded brief, and Claude turns are captured into Context Graph at Stop.
+- Lean manager tools: the `manager_lean` profile lists about 17 tools and routes the rest through `aiworkhub_manager_call` (NF-2026-02521), `aiworkhub_manager_close_card` folds packet, preview and accept into one call (NF-2026-02518), and `review_packet` and accept answer with a compact summary, full on request (NF-2026-01021).
+- Review and rework: `reject_review` can amend `immutable_inputs` and `host_commands` on a pending rework (NF-2026-02528), a Claude CLI rework resumes the predecessor session with a findings-only prompt (NF-2026-02519), a card whose candidate the manager already committed by hand can be accepted (NF-2026-02524), and `task_retry_terminal` takes a batch (NF-2026-02537).
+- Source Graph indexes `CMakeLists.txt` and `*.cmake` (NF-2026-02527), links SQL in JSON templates and call literals across languages (NF-2026-02507), and `bodygrep` accepts a bounded regular expression run in killable matcher processes (NF-2026-02508).
+- `deny_read` globs in `.aiworkhub/config/source_graph.json` keep Source Graph from opening denied paths in any mode (NF-2026-02502), and a local, gitignored deny list keeps private names out of the tracked context stores and is checked before a release cut (NF-2026-02512).
+- Recipes: a project recipe version can be retired and each recipe shows its origin (NF-2026-01016); language recipes are seeded only where the repository shows that language, CMake/ctest included (NF-2026-02531).
+- Workers see each writable module's remaining size headroom in the prompt (NF-2026-02467); card creation advises on validation paths that neither exist nor are writable (NF-2026-02520) and on objectives that need the network (NF-2026-02514).
+- The manager semantic edit may change AIWorkHub project config, validated by each file's own loader and rolled back when invalid (NF-2026-02534); `aiworkhub_manager_development_rules` is listed and its manifest documented (NF-2026-02533).
+
+### Changed
+
+- Accept is faster: it reuses the worker's validation receipt while its inputs are unchanged (NF-2026-02517), trusts the finalizer's green neighbour record and leaves canonical drift to one batched post-accept sweep (NF-2026-02621), re-runs only the neighbour tests whose inputs changed (NF-2026-02582), consults the test-impact map per validation row (NF-2026-02586, NF-2026-02542, NF-2026-02619), and no longer holds the lock other lifecycle writes wait on (NF-2026-02587).
+- Heavy validation runs are admitted by measured host load and sized by idle cores (NF-2026-02613, NF-2026-02617, NF-2026-02466), and are served by priority: manager accepts first, then small reruns, then worker finalization, oldest pipeline first (NF-2026-02541, NF-2026-02567).
+- The stable MCP launcher hot-swaps to a newer runtime while requests are in flight and the retired child drains late replies (NF-2026-02588); modules needed only for task creation load lazily (NF-2026-02638).
+- The dashboard's first connect is measured and shorter, and polling stops while the view is hidden (NF-2026-02629).
+- Manager-correction lens policy is one table, so confirmed low and medium code-quality findings are correctable (NF-2026-02530).
+
+### Fixed
+
+- Gates: a changed protected path needs a literal `allowed_writes` entry and raises the card to high risk (NF-2026-02474); hidden Unicode on added lines is refused with the decoded text (NF-2026-02473); host validation never rewrites a sealed candidate path (NF-2026-02523); a failed accept never leaves corrected bytes in the sealed candidate (NF-2026-02543); a correction can repair a failure of the behavioral gate alone (NF-2026-02624).
+- Launch: a dependent of a continued (`-c<N>`) or superseded card launches once its successor is accepted (NF-2026-02632, NF-2026-02633).
+- Review: reviewer packets and base bytes follow the recorded base commit, not the moved canonical tree (NF-2026-02595, NF-2026-02544), and project the edited ranges instead of whole files (NF-2026-00893); reviewer preparation survives its owner process (NF-2026-02581); launch failures keep their original cause (NF-2026-02606); a transient Claude OAuth refresh failure no longer strands reviewer cards (NF-2026-02622); a finished reviewer is no longer counted as missing (NF-2026-01177); a sealed `validation_failed` candidate gets its required lenses automatically (NF-2026-02539); auto-accept refusals are reported by reason (NF-2026-02596).
+- Rework and replay: a replay predecessor is leased against retention GC (NF-2026-02590), a promotion conflict keeps the candidate's hashes and delta (NF-2026-01071), a base-drift conflict falls back to a provider rework (NF-2026-02623), the rebase keeps the on-disk line endings (NF-2026-02602), a replay re-runs only the red neighbour tests (NF-2026-02607), transient Windows sharing violations are retried (NF-2026-02515), and recovery and reject receipts name what happened to the predecessor (NF-2026-02597, NF-2026-02564, NF-2026-02591); reroute accepts an add-only `allowed_writes` amendment (NF-2026-01033).
+- Finalization: it never runs inline on the reconciler or a read-only status call (NF-2026-02608), host rows enforce the stall window (NF-2026-02526), tests the sandbox skips run on the host stage before review (NF-2026-02547, NF-2026-02492, NF-2026-02620, NF-2026-02599), a neighbour run that collects nothing is retried once serially (NF-2026-02637), and toolchain receipt drift re-mints the receipt instead of blocking the card (NF-2026-02546, NF-2026-02615).
+- Validation trees: gate trees come from one commit (NF-2026-02589), sparse snapshots honour every `.gitattributes` (NF-2026-02618), overlay paths survive a candidate `.gitignore` (NF-2026-02605), declared CMake build directories are writable in the validation lane (NF-2026-02516), and the state of `toolchains.json` is reported (NF-2026-02513).
+- Diagnostics: unrunnable neighbour runs, flaky-rerun refusals and combined-tree refusals keep their full cause (NF-2026-02471, NF-2026-02583, NF-2026-02598, NF-2026-00598); one validation-role rule serves create, convert, amend and finalize (NF-2026-02616); a performance metric refusal names the receipt schema, role and missing field (NF-2026-02525).
+- Source Graph: `bodygrep` on an unindexed target answers unsupported instead of a complete zero (NF-2026-02535), a file-path target is a file scope (NF-2026-02456), and `CACHEDIR.TAG` cache trees stay out of the manifest fallback (NF-2026-02631).
+- Dashboard and console: the manager console keeps its transcript across a session swap and a webview reload (NF-2026-02522), the dashboard recovers from an extension-host restart (NF-2026-02628), a processing card shows its finalizer stage (NF-2026-02604), and Context Graph reports threads whose rows lag the transcript (NF-2026-02532).
+- Tests: stores are created from readiness and schema templates (NF-2026-02610), and wall-clock bounds are calibrated to the host load (NF-2026-02548, NF-2026-02612, NF-2026-02635).
+
 ## [0.13.32] - 2026-12-07
 
 ### Fixed

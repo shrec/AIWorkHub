@@ -94,13 +94,14 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.32
+## What's new in 0.13.33
 
-- Accept is much faster: neighbour tests are selected by relevance to the change instead of by count, and anything uncertain still runs.
-- Task detail opens without waiting on a cold integrity check of the task store.
-- Launch preflight refuses unfinished dependencies before any spend, and provider quota refusals park the card until the reported reset.
-- Accept and rework are sturdier: union merges honour `.gitattributes`, glob-matched retained paths recover, and validation-only replays are refused before any state change.
-- Source Graph gains a lean `mode="lines"` read, AI Memory search ranks by BM25 with a relevance floor, and failure summaries keep every diagnostic line.
+- Accept is faster again: results whose inputs did not change are reused, only affected neighbour tests re-run, and heavy runs are admitted by measured host load and priority.
+- Long manager chats stay lean: rotate with explicit keep and drop notes, close finished topics, and get a bounded brief back after a compaction.
+- Source Graph indexes CMake, links SQL in JSON templates and call literals across languages, and searches bodies with a bounded regular expression.
+- Rework loses less: a Claude rework resumes its earlier session, a reject can amend immutable inputs and host commands, and replays survive base drift and cleanup.
+- Safer gates: protected paths need a literal grant, hidden Unicode is refused, and `deny_read` globs and a private-name guard keep denied content out of the stores.
+- The dashboard connects sooner, recovers from an extension-host restart and shows what a processing card is doing.
 
 ## Get started
 
