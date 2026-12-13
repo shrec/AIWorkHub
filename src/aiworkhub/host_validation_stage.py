@@ -2127,8 +2127,16 @@ def apply_correction_to_tree(
             )
         return target
 
+    def _preimage(relative: str) -> Path:
+        # NF-2026-02663: a path the sealed candidate never changed (an
+        # allowed_writes_amendment, e.g. a red neighbour test) is absent from a
+        # sparse candidate worktree. Accept patched it against canonical bytes,
+        # which the stage tree holds, so it anchors there.
+        sealed = _target(relative, frame)
+        return sealed if sealed.is_file() else _target(relative)
+
     def _read(relative: str) -> str:
-        target = _target(relative, frame)
+        target = _preimage(relative)
         if not target.is_file():
             raise manager_correction_patch.ManagerCorrectionError(
                 f"patch_target_missing:{relative}"[:200]
@@ -2148,7 +2156,7 @@ def apply_correction_to_tree(
         return ""
 
     def _onto_tree(relative: str, corrected: bytes) -> bytes:
-        sealed = _target(relative, frame).read_bytes()
+        sealed = _preimage(relative).read_bytes()
         current = _target(relative).read_bytes()
         if current == sealed:
             return corrected
