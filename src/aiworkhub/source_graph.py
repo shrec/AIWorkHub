@@ -65,6 +65,8 @@ from . import parallelism
 from . import platform_io
 from .platform_io import PublicationDurabilityError
 from . import source_graph_ast as sgast
+from . import source_graph_bodygrep_miss as sgbodygrepmiss
+from .source_graph_bodygrep_miss import _canonical_read_fallback
 from . import source_graph_analytics as sganalytics
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
@@ -7089,6 +7091,9 @@ def _iter_bodygrep_candidates(
 
 
 BODYGREP_EXTRA_PAGES = 4
+# NF-2026-02535: result_state of a bodygrep whose on-disk target holds no indexed
+# file -- nothing was scanned, so it is neither "complete" nor "incomplete".
+BODYGREP_UNSUPPORTED_TARGET_STATE = "unsupported_target"
 BODYGREP_EXTRA_PAGES_SECONDS = 2.5
 
 
@@ -7123,6 +7128,10 @@ def bodygrep_query(
         repo_root, term, budget, target=target, cursor=cursor, match_kind=match_kind,
     )
     if "files_scanned" not in page:
+        return page
+    if page.get("result_state") == BODYGREP_UNSUPPORTED_TARGET_STATE:
+        # NF-2026-02535: nothing was searchable; never rewrite this to complete.
+        page["pages_scanned"] = 1
         return page
     pages_scanned = 1
     files_scanned = int(page.get("files_scanned") or 0)
@@ -7300,12 +7309,31 @@ def _bodygrep_query_page(
     resume_offset = resume[2] if resume else 0
     resume_offset_line = resume[3] if resume else 0
     exact_target, indexed_target = _bodygrep_target_resolution(repo_root, normalized_target)
-    if normalized_target and not indexed_target and not _bodygrep_target_on_disk(
-        repo_root, normalized_target,
-    ):
-        # NF-2026-01957: a target naming neither a repository path nor an indexed
-        # directory is refused by name, never answered as a silent zero-hit scan.
-        raise SourceGraphError(f"target_not_found:{normalized_target}")
+    if normalized_target and not indexed_target:
+        if not _bodygrep_target_on_disk(repo_root, normalized_target):
+            # NF-2026-01957: a target naming neither a repository path nor an
+            # indexed directory is refused by name, never answered as a silent
+            # zero-hit scan.
+            raise SourceGraphError(f"target_not_found:{normalized_target}")
+        # NF-2026-02535: on disk but nothing under it is indexed. Nothing was
+        # scanned, so "complete" (proven absent) would be false: answer
+        # unsupported_target with the same reason file mode gives, scan nothing.
+        miss = sgbodygrepmiss._unsupported_target_fields(repo_root, normalized_target)
+        return {
+            "mode": "bodygrep", "query": term, "budget": budget,
+            "match_semantics": "exact_phrase", "matches": [], "candidate_files": [],
+            "files_scanned": 0, "bytes_scanned": 0, "cache_hits": 0,
+            "scan_truncated": False, "scan_scope": "target",
+            "oversized_files_skipped": 0, "oversized_files": [],
+            "target": normalized_target, "cursor": cursor, "next_cursor": None,
+            "truncated": False, "result_state": BODYGREP_UNSUPPORTED_TARGET_STATE,
+            **miss,
+            "hint": (
+                f"target '{normalized_target}' is on disk but not searchable by "
+                f"Source Graph ({miss.get('reason')}); 0 files were scanned, so "
+                "this is NOT proof the literal is absent"
+            ),
+        }
     # The walk is ordered and resumable exactly as before, but it is no longer cut
     # at a row count: only disk-backed files are bounded by scan_file_cap.
     # NF-2026-02281: a repo-wide scan walks git-tracked source first and never
@@ -8095,16 +8123,21 @@ def _file_miss_fields(
     try:
         policy = load_ignore_policy(root)
     except SourceGraphError:
-        return {"found": False, "reason": "policy_unreadable", "exists_on_disk": True}
+        return {
+            "found": False, "reason": "policy_unreadable", "exists_on_disk": True,
+            "fallback": _canonical_read_fallback(relative, "policy_unreadable"),
+        }
     exclusion = _policy_exclusion(policy, relative, root)
     if exclusion is not None:
         return {
             "found": False, "reason": "excluded_by_policy", "exists_on_disk": True,
             "rule_kind": exclusion[0], "rule": exclusion[1],
+            "fallback": _canonical_read_fallback(relative, "excluded_by_policy"),
         }
     fields: dict[str, Any] = {
         "found": False, "reason": "not_yet_indexed", "exists_on_disk": True,
         "freshness": "unindexed",
+        "fallback": _canonical_read_fallback(relative, "not_yet_indexed"),
     }
     # A new file the writer has not seen yet: nudge it (NF-2026-02081). The
     # size/mtime fingerprint lets the listener coalesce repeated reads.

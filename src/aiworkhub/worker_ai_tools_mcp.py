@@ -6283,6 +6283,17 @@ def _bodygrep_literal_walk(
     return page, ""
 
 
+# NF-2026-02535: the engine owns the result_state vocabulary; the worker only
+# reads it (imported lazily like every other engine use in this module).
+def _is_unsupported_target_page(page: Any) -> bool:
+    from . import source_graph as _sg
+
+    return (
+        isinstance(page, dict)
+        and page.get("result_state") == _sg.BODYGREP_UNSUPPORTED_TARGET_STATE
+    )
+
+
 def _source_graph_zero_hit_fallback(
     ctx: WorkerToolContext,
     sg_module: Any,
@@ -6293,6 +6304,7 @@ def _source_graph_zero_hit_fallback(
     scope: str | None,
     budget: int,
     unscoped_payload: Any,
+    primary_payload: Any = None,
 ) -> tuple[dict[str, Any], str] | None:
     """Run the deterministic zero-hit cascade server-side, in the same turn.
 
@@ -6307,6 +6319,10 @@ def _source_graph_zero_hit_fallback(
     engine without a step's surface (a stubbed engine) skips that step.
     """
 
+    # NF-2026-02535: an unsupported_target primary page searched nothing for its
+    # target; it is terminal and never masked by a broader or token fallback.
+    if _is_unsupported_target_page(primary_payload):
+        return None
     targets = tuple(str(item) for item in ctx.source_graph_targets if str(item))
     tokenizer = getattr(sg_module, "_query_tokens", None)
     tokens = list(tokenizer(query)) if callable(tokenizer) else query.split()
@@ -6387,6 +6403,11 @@ def _source_graph_zero_hit_fallback(
                     unsupported = True  # engine without token kinds
                     break
                 except engine_error:
+                    continue
+                if _is_unsupported_target_page(candidate):
+                    if scan_target == path_scope:
+                        # The requested target itself is unsupported: terminal.
+                        return None
                     continue
                 if isinstance(candidate, dict) and _json_hit_count(candidate) > 0:
                     scope_label = (
@@ -7450,12 +7471,15 @@ def source_graph_query(
         # A bounded literal walk that stopped early has NOT proven absence; the
         # token fallback runs only once the literal walk completed with zero hits.
         and literal_walk_state != "incomplete"
+        # NF-2026-02535: an unsupported_target page searched nothing; it is
+        # terminal for that target and never re-answered by a token fallback.
+        and not _is_unsupported_target_page(payload)
     ):
         _source_graph_phase("zero_hit_fallback")
         fallback = _source_graph_zero_hit_fallback(
             ctx, _source_graph_mod, query_repo,
             mode=mode, query=bounded_query, scope=scope, budget=budget,
-            unscoped_payload=unscoped_payload,
+            unscoped_payload=unscoped_payload, primary_payload=payload,
         )
         if fallback is not None:
             payload, fallback_step = fallback

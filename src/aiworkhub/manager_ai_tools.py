@@ -31,6 +31,7 @@ from . import learning_commit_store
 from . import needfix_ingest
 from . import manager_config_edit
 from . import repository_state
+from . import manager_operator_recipes
 from . import semantic_edit
 from . import storage_registry
 from . import task_decomposition
@@ -624,6 +625,49 @@ def _candidate_overlay_binding(
     )
 
 
+# NF-2026-02535: the candidate worktree is not the canonical tree, so a canonical
+# bounded Read cannot reach it. The recipe ids come from manager_operator_recipes
+# (the hand command they replace is the lookup key); only the MCP tool name of
+# the candidate tree reader, defined by its server function, is named here.
+_CANDIDATE_READ_HAND_COMMAND = "reading candidate worktree files"
+_CANDIDATE_TREE_TOOL = "aiworkhub_manager_candidate_tree"
+_CANDIDATE_FALLBACK_REASONS = frozenset(
+    {"excluded_by_policy", "not_yet_indexed", "policy_unreadable"}
+)
+
+
+def _candidate_unsupported_fallback(reply: Any) -> Any:
+    """Point an unsupported/excluded candidate reply at the candidate-tree readers.
+
+    Only a reply that already carries the engine's canonical ``fallback`` (bodygrep
+    ``unsupported_target`` or a file-mode policy/index miss) is rewritten; every
+    other reply, and any deny refusal, is returned untouched.
+    """
+
+    from . import source_graph
+
+    if not isinstance(reply, dict):
+        return reply
+    content = reply.get("content")
+    if not isinstance(content, dict) or "fallback" not in content:
+        return reply
+    if (
+        content.get("result_state") != source_graph.BODYGREP_UNSUPPORTED_TARGET_STATE
+        and content.get("reason") not in _CANDIDATE_FALLBACK_REASONS
+    ):
+        return reply
+    recipe_id = dict(manager_operator_recipes.HAND_COMMAND_RECIPES)[
+        _CANDIDATE_READ_HAND_COMMAND
+    ]
+    fallback = (
+        f"read the candidate file with {manager_operator_recipes.RECIPE_RUN_TOOL} "
+        f"(recipe {recipe_id}) or {_CANDIDATE_TREE_TOOL}(request_id); a canonical "
+        "Read does not see the candidate tree; "
+        f"record the Source Graph reason '{content.get('reason')}'"
+    )
+    return {**reply, "fallback": fallback, "content": {**content, "fallback": fallback}}
+
+
 def source_graph_query(
     *,
     mode: worker_tools.SourceGraphMode,
@@ -698,6 +742,7 @@ def source_graph_query(
                     "candidate_overlay_build_failed:query:-:OperationalError",
                     message=reason,
                 ), wanted)
+            reply = _candidate_unsupported_fallback(reply)
             if partial is not None and isinstance(reply, dict):
                 reply = {**reply, "candidate_overlay_partial": partial}
             return reply
