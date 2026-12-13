@@ -2354,6 +2354,93 @@ function precompileStableRuntimeGeneration(python, runtimeDir) {
   child.on("error", () => { if (!child.pid) releaseStableRuntimeChild(child); });
 }
 
+// NF-2026-02629: monotonic first-connect marks for the dashboard. Since
+// NF-2026-02287 a dashboard surface is served by the DashboardProcessClient
+// child, never by the MCP child (which starts beside it, or only after the
+// first paint), so this child's spawn and first answered frame are the "MCP
+// child spawn" and "initialize reply" marks (the reader has no initialize
+// handshake). The snapshot marks follow the first FULL snapshot: it alone
+// takes the Webview off "Connecting"; the summary only fills the counters.
+// Each spawn opens one client generation that logs exactly one receipt when
+// its first full snapshot is posted, never one per poll. Every generation
+// opened before the first receipt since activation carries activation_start;
+// the one that logs consumes it, so a child that dies before its first paint
+// leaves it to the respawn that connects. A later respawn is timed from its
+// own spawn.
+const DASHBOARD_FIRST_CONNECT_MARKS = Object.freeze([
+  "activation_start",
+  "child_spawn",
+  "child_first_reply",
+  "snapshot_request_sent",
+  "snapshot_reply_received",
+  "snapshot_posted",
+]);
+const monotonicNowMs = () => performance.now();
+let dashboardFirstConnectClock = monotonicNowMs;
+let dashboardActivationStartMs = null;
+let lastDashboardFirstConnectReceipt = null;
+
+function noteDashboardActivationStart() {
+  dashboardActivationStartMs = dashboardFirstConnectClock();
+}
+
+function openDashboardFirstConnect(client) {
+  client.firstConnect = {
+    generation: client.spawnCount,
+    marks: { activation_start: dashboardActivationStartMs },
+    logged: false,
+  };
+  markDashboardFirstConnect(client, "child_spawn");
+}
+
+// Keeps the first value of each mark. A client with no open generation (an
+// MCP client, a test fake) and a generation that already logged ignore it.
+function markDashboardFirstConnect(client, name) {
+  const timing = client && client.firstConnect;
+  if (!timing || timing.logged || Number.isFinite(timing.marks[name])) return;
+  timing.marks[name] = dashboardFirstConnectClock();
+  if (name !== "snapshot_posted") return;
+  timing.logged = true;
+  // Only the generation that logs its receipt consumes the activation anchor: a
+  // child that dies before its first paint leaves it to the respawn that connects.
+  dashboardActivationStartMs = null;
+  lastDashboardFirstConnectReceipt = dashboardFirstConnectTimings(timing);
+  client._log(`dashboard_first_connect_timings ${JSON.stringify(lastDashboardFirstConnectReceipt)}`);
+}
+
+// Every mark in ms from the generation's first one (null: it never happened),
+// the phases between consecutive marks in time order, their total and the
+// dominant (longest) phase. A missing mark makes the receipt incomplete and a
+// mark out of the canonical order makes it unordered; neither is hidden.
+function dashboardFirstConnectTimings(timing) {
+  // A generation opened without the activation anchor (a later respawn) can
+  // carry only the five later marks: it is judged complete and ordered on
+  // those, and marks_ms still reports its activation_start as null.
+  const expected = Number.isFinite(timing.marks.activation_start)
+    ? DASHBOARD_FIRST_CONNECT_MARKS
+    : DASHBOARD_FIRST_CONNECT_MARKS.filter((name) => name !== "activation_start");
+  const present = expected.filter((name) => Number.isFinite(timing.marks[name]));
+  const timeline = [...present].sort((a, b) => timing.marks[a] - timing.marks[b]);
+  const tenths = (ms) => Math.round(ms * 10) / 10;
+  const offset = (name) => tenths(timing.marks[name] - timing.marks[timeline[0]]);
+  const phases = {};
+  let dominant = null;
+  for (let index = 1; index < timeline.length; index += 1) {
+    const phase = `${timeline[index - 1]}->${timeline[index]}`;
+    phases[phase] = tenths(offset(timeline[index]) - offset(timeline[index - 1]));
+    if (dominant === null || phases[phase] > phases[dominant]) dominant = phase;
+  }
+  return {
+    generation: timing.generation,
+    complete: present.length === expected.length,
+    ordered: timeline.every((name, index) => name === present[index]),
+    marks_ms: Object.fromEntries(DASHBOARD_FIRST_CONNECT_MARKS.map((name) => [name, present.includes(name) ? offset(name) : null])),
+    phases_ms: phases,
+    total_ms: offset("snapshot_posted"),
+    dominant_phase: dominant,
+  };
+}
+
 // NF-2026-02287: newline-delimited JSON client for exactly one
 // `python -m aiworkhub.dashboard_reader --repo <root>` child. Request
 // {id, tool, arguments}; reply {id, result} or {id, error: {code}}. The child
@@ -2475,6 +2562,7 @@ class DashboardProcessClient {
     child.on("exit", (code, signal) => this._onExit(child, code == null ? `signal_${signal || "unknown"}` : `code_${code}`));
     child.on("error", () => this._onExit(child, "spawn_error"));
     debugTrace("dashboard_process.spawn", { child_pid: child.pid || null, spawn_count: this.spawnCount });
+    openDashboardFirstConnect(this);
   }
 
   _onStdout(child, chunk) {
@@ -2500,6 +2588,7 @@ class DashboardProcessClient {
       if (!record) continue;
       // The child has answered once: later calls keep the caller's own timeout.
       // A reply past the soft budget settles that request's err.lateReply.
+      if (!this.childAnswered) markDashboardFirstConnect(this, "child_first_reply");
       this.childAnswered = true;
       this.pending.delete(message.id);
       this._clearRecordTimers(record);
@@ -2507,6 +2596,7 @@ class DashboardProcessClient {
         const code = String((message.error && message.error.code) || "unknown").slice(0, 80);
         record.reject(new Error(`dashboard_${code}`));
       } else {
+        if (record.fullSnapshot) markDashboardFirstConnect(this, "snapshot_reply_received");
         record.resolve(message.result);
       }
     }
@@ -2570,12 +2660,15 @@ class DashboardProcessClient {
     if (this.pending.size >= DASHBOARD_PROCESS_MAX_PENDING_REQUESTS) {
       throw new Error("dashboard_process_busy");
     }
+    // NF-2026-02629: a full snapshot frame and its reply are first-connect marks.
+    const fullSnapshot = name === DASHBOARD_TOOLS.snapshot && Boolean(args) && args.full === true;
+    if (fullSnapshot) markDashboardFirstConnect(this, "snapshot_request_sent");
     const id = this.nextId++;
     const frame = `${JSON.stringify({ id, tool: name, arguments: args || {} })}\n`;
     return new Promise((resolve, reject) => {
       const coldBudgetMs = this.childAnswered ? timeoutMs : Math.max(timeoutMs, DASHBOARD_PROCESS_COLD_START_TIMEOUT_MS);
       const capMs = Math.max(coldBudgetMs, DASHBOARD_LATE_REPLY_CAP_MS);
-      const record = { resolve, reject, timer: null, capTimer: null, deadline: Date.now() + capMs };
+      const record = { resolve, reject, timer: null, capTimer: null, deadline: Date.now() + capMs, fullSnapshot };
       const fail = (err) => {
         if (this.pending.get(id) !== record) return;
         this.pending.delete(id);
@@ -11709,6 +11802,13 @@ class ViewState {
       clearInterval(this.timer);
       this.timer = null;
     }
+    // NF-2026-02629: the one fixed-interval host timer that only feeds the
+    // dashboard view, so it is cleared while the view is hidden and
+    // setVisible(true) re-arms it. Left unchanged because they also serve
+    // workers or callbacks: the window route renewal, startup route
+    // convergence, dispatcher watchdog, stable runtime lease heartbeat, host
+    // stall probe, VS Code LM bridge poll/heartbeat/cancel and hub mail
+    // request timers.
     if (!this.visible || !this.autoRefresh) {
       return;
     }
@@ -11968,6 +12068,7 @@ function paintFullSnapshot(view, client, payload, options) {
     }),
   });
   view.fullSnapshotPainted = true;
+  markDashboardFirstConnect(client, "snapshot_posted");
   return true;
 }
 
@@ -16895,6 +16996,7 @@ async function selectRepositoryCommand() {
 }
 
 async function activate(context) {
+  noteDashboardActivationStart();
   extensionContext = context;
   // NF-154: VS Code drops NODE_OPTIONS for the shared extension host, so the flag must be set at runtime.
   if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === "function") {
@@ -17194,6 +17296,12 @@ module.exports = {
     pushSnapshot,
     pushSnapshotOnce,
     pushSnapshotNoRetry,
+    DASHBOARD_FIRST_CONNECT_MARKS,
+    noteDashboardActivationStart,
+    lastDashboardFirstConnectReceipt: () => lastDashboardFirstConnectReceipt,
+    bindDashboardFirstConnectClockForTest: (clock) => {
+      dashboardFirstConnectClock = clock || monotonicNowMs;
+    },
     runRuntimeCleanup,
     runtimeRetentionSnapshot,
     invalidateRuntimeRetentionCache,

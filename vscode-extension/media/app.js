@@ -4808,11 +4808,22 @@ function scheduleNextLiveOutputPoll(taskId, delayMs = LIVE_OUTPUT_POLL_MS) {
   }
   state.liveOutputTimer = window.setTimeout(() => {
     state.liveOutputTimer = null;
-    if (state.liveOutputTaskId === taskId) {
+    if (state.liveOutputTaskId === taskId && !suspendPollWhileHidden("liveOutputPollSuspended")) {
       vscode.postMessage({ type: "requestLiveOutput", taskId, cursor: state.liveOutputCursor });
     }
   }, delayMs);
 }
+
+// NF-2026-02629: the visible edge sends the live output poll a hidden webview skipped; its reply
+// re-arms the chain (renderLiveOutput).
+function resumeLiveOutputPoll() {
+  if (webviewHidden() || !state.liveOutputPollSuspended) return;
+  state.liveOutputPollSuspended = false;
+  if (state.liveOutputTaskId) {
+    vscode.postMessage({ type: "requestLiveOutput", taskId: state.liveOutputTaskId, cursor: state.liveOutputCursor });
+  }
+}
+document.addEventListener("visibilitychange", resumeLiveOutputPoll);
 
 // The stdout tail arrives pre-escaped/redacted from
 // process_launcher._sanitize_live_output_text -- appended here as HTML
@@ -8203,6 +8214,19 @@ function applyManagerChatSessionUi() {
   managerConsoleUpdateStrip();
 }
 
+// NF-2026-02629: no webview poll (this manager chat poll, the live output poll) sends anything while
+// the webview is hidden. A skipped poll is recorded under `flag`, and that poll's visibilitychange
+// handler sends it once on the visible edge.
+function webviewHidden() {
+  return document.visibilityState === "hidden";
+}
+
+function suspendPollWhileHidden(flag) {
+  if (!webviewHidden()) return false;
+  state[flag] = true;
+  return true;
+}
+
 function stopManagerChatPolling() {
   if (state.managerChatPollTimer !== null) {
     window.clearTimeout(state.managerChatPollTimer);
@@ -8211,7 +8235,7 @@ function stopManagerChatPolling() {
 }
 
 function requestManagerChatEvents() {
-  if (!state.managerChatSession) return;
+  if (!state.managerChatSession || suspendPollWhileHidden("managerChatPollSuspended")) return;
   vscode.postMessage({ type: "managerLoopEvents", sessionId: state.managerChatSession, afterSeq: state.managerChatLastSeq });
 }
 
@@ -8231,6 +8255,8 @@ function scheduleManagerChatPoll(overrideMs) {
   const delay = overrideMs || managerChatPollDelay();
   state.managerChatPollTimer = window.setTimeout(() => {
     state.managerChatPollTimer = null;
+    // A hidden panel posts no status or events and does not re-arm (NF-2026-02629).
+    if (suspendPollWhileHidden("managerChatPollSuspended")) return;
     // Arms the one-failure-per-tick count (managerChatConnectionLost).
     state.managerChatTickFailureCounted = false;
     // Callback turns start and rotate the session server-side with nothing
@@ -8253,6 +8279,16 @@ function scheduleManagerChatPoll(overrideMs) {
     }
   }, delay);
 }
+
+// The visible edge runs the tick a hidden panel skipped, at once: the same status pull, events
+// request and reply watchdog as any other tick, with no second timer armed beside it.
+function resumeManagerChatPoll() {
+  if (webviewHidden() || !state.managerChatPollSuspended) return;
+  state.managerChatPollSuspended = false;
+  state.managerChatStatusAgeMs = 6000; // the hidden panel may have missed a server-side session rotation
+  scheduleManagerChatPoll(1);
+}
+document.addEventListener("visibilitychange", resumeManagerChatPoll);
 
 // One error path for a failed status or events reply and for manager_reply_superseded (an answer to
 // a client this webview is no longer bound to): the panel cannot see the server, so it does not claim
@@ -8298,6 +8334,7 @@ function managerChatSessionNotFound() {
   const delay = Math.min(MANAGER_CHAT_NOT_FOUND_BASE_MS * Math.pow(2, state.managerChatNotFoundStreak - 2), MANAGER_CHAT_MAX_BACKOFF_MS);
   state.managerChatPollTimer = window.setTimeout(() => {
     state.managerChatPollTimer = null;
+    if (suspendPollWhileHidden("managerChatPollSuspended")) return;
     vscode.postMessage({ type: "managerLoopStatus" });
   }, delay);
 }
