@@ -177,6 +177,8 @@ def _run(tmp_path, spec, ops, runner, candidate_root, db, **kwargs):
         runner=runner,
         python="python",
         cpu_capacity=kwargs.pop("cpu_capacity", 8),
+        # NF-2026-02658: a test never waits the 6 h production default for cpu_heavy.
+        resource_wait_seconds=kwargs.pop("resource_wait_seconds", 30.0),
         resource_kwargs={"is_alive": _alive, "poll_seconds": 0.01},
         **kwargs,
     )
@@ -414,21 +416,29 @@ def test_two_host_stages_on_cpu_heavy_queue_fifo(tmp_path):
     import threading
 
     spec = _spec({"host_commands": [["git", "diff", "--check"]]})
+    # NF-2026-02658: a daemon worker with a bounded wait, and the holder
+    # released in ``finally``.  When an assertion below failed, the
+    # non-daemon worker polled cpu_heavy for the 6 h default and pytest hung
+    # in ``threading._shutdown``, holding an accept for 3.6 h.
     worker = threading.Thread(
-        target=_run, args=(tmp_path, spec, ops, observing_runner, candidate_root, db)
+        target=_run,
+        args=(tmp_path, spec, ops, observing_runner, candidate_root, db),
+        daemon=True,
     )
     worker.start()
     import time
 
-    deadline = time.monotonic() + 5
-    while not hrq.status(db)["resources"][0]["waiters"] and time.monotonic() < deadline:
-        time.sleep(0.01)
-    queued = hrq.status(db)["resources"][0]
-    assert queued["holder"]["owner"] == "other-request"
-    assert [w["owner"] for w in queued["waiters"]] == [REQUEST]
-    assert seen == []  # nothing ran while the other stage held cpu_heavy
-    hrq.release(db, holder.entry_id)
-    worker.join(10)
+    try:
+        deadline = time.monotonic() + 5
+        while not hrq.status(db)["resources"][0]["waiters"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        queued = hrq.status(db)["resources"][0]
+        assert queued["holder"]["owner"] == "other-request"
+        assert [w["owner"] for w in queued["waiters"]] == [REQUEST]
+        assert seen == []  # nothing ran while the other stage held cpu_heavy
+    finally:
+        hrq.release(db, holder.entry_id)
+        worker.join(10)
     assert seen and seen[0]["holder"]["owner"] == REQUEST
     assert hvs.read_result(tmp_path, REQUEST)["state"] == "passed"
 

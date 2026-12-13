@@ -153,3 +153,44 @@ def test_auto_accept_lane_takes_the_server_accept_scope() -> None:
     with scope:
         assert server._ACCEPTING_TASK_IDS == {"c1": 1}
     assert server._ACCEPTING_TASK_IDS == {}
+
+
+def test_accept_claim_answers_accept_busy_instead_of_queueing() -> None:
+    # NF-2026-02659: a hung accept held the lock 3.6 h and later accepts
+    # queued on it with no reply; the tool's claim waits a bounded time and
+    # names the accept that holds it.
+    from aiworkhub import server
+
+    held, release = threading.Event(), threading.Event()
+    holder = _hold_accept(server, "slow", held, release)
+    try:
+        assert held.wait(10)
+        claim = server._AcceptLockClaim(0.05)
+        busy = claim.busy
+        assert busy is not None and busy["ok"] is False
+        assert busy["error"] == "accept_busy"
+        assert busy["accepting_task_ids"] == ["slow"]
+        assert busy["held_seconds"]["slow"] >= 0
+        with claim:  # a refused claim gives back nothing it never took
+            pass
+    finally:
+        release.set()
+        holder.join()
+    assert server._ACCEPTING_TASK_IDS == {} and server._ACCEPT_SCOPE_SINCE == {}
+
+    claim = server._AcceptLockClaim(0.05)
+    assert claim.busy is None
+    with claim, server._TaskAcceptScope("next"):
+        assert server._ACCEPTING_TASK_IDS == {"next": 1}
+    got: list[bool] = []
+
+    def probe() -> None:
+        if server._TASK_ACCEPT_LOCK.acquire(timeout=1):
+            got.append(True)
+            server._TASK_ACCEPT_LOCK.release()
+
+    other = threading.Thread(target=probe)
+    other.start()
+    other.join()
+    assert got == [True]  # claim and scope both gave the lock back
+    assert server._ACCEPT_SCOPE_SINCE == {}

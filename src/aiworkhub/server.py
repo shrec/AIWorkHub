@@ -1169,6 +1169,7 @@ class _TaskAcceptScope:
         try:
             with _TASK_LIFECYCLE_WRITE_LOCK:
                 _ACCEPTING_TASK_IDS[self._task_id] = _ACCEPTING_TASK_IDS.get(self._task_id, 0) + 1
+                _ACCEPT_SCOPE_SINCE.setdefault(self._task_id, time.time())
         except BaseException:
             _TASK_ACCEPT_LOCK.release()
             raise
@@ -1182,7 +1183,51 @@ class _TaskAcceptScope:
                 _ACCEPTING_TASK_IDS[self._task_id] = remaining
             else:
                 _ACCEPTING_TASK_IDS.pop(self._task_id, None)
+                _ACCEPT_SCOPE_SINCE.pop(self._task_id, None)
         finally:
+            _TASK_ACCEPT_LOCK.release()
+
+
+# NF-2026-02659: the accept tool waits at most this long for another accept,
+# then answers ``accept_busy`` naming it.  Measured: a hung combined-tree
+# validation held the accept lock 3.6 h and every later accept_review queued
+# on it with no reply.  The auto-accept lane still waits: it has no caller.
+ACCEPT_LOCK_WAIT_SECONDS = 60.0
+# task_id -> time.time() its accept scope was entered; reported by accept_busy.
+_ACCEPT_SCOPE_SINCE: dict[str, float] = {}
+
+
+class _AcceptLockClaim:
+    """Take the accept lock within ``wait_seconds``, or say which accept holds it.
+
+    The lock is re-entrant, so the ``_TaskAcceptScope`` entered under this
+    claim takes it again at once; leaving the claim gives the claim back.
+    """
+
+    def __init__(self, wait_seconds: float) -> None:
+        started = time.monotonic()
+        self._held = _TASK_ACCEPT_LOCK.acquire(timeout=wait_seconds)
+        self.busy: dict[str, Any] | None = None
+        if not self._held:
+            now = time.time()
+            since = dict(_ACCEPT_SCOPE_SINCE)
+            self.busy = {
+                "ok": False,
+                "error": "accept_busy",
+                "accepting_task_ids": sorted(_ACCEPTING_TASK_IDS),
+                "held_seconds": {task: round(now - at, 1) for task, at in sorted(since.items())},
+                "waited_seconds": round(time.monotonic() - started, 1),
+                "hint": "another accept holds the accept lock; retry after it returns, and"
+                " when held_seconds is far past a normal accept inspect its validation"
+                " (aiworkhub_manager_resource_status host_slots)",
+            }
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc_info: Any) -> None:
+        if self._held:
+            self._held = False
             _TASK_ACCEPT_LOCK.release()
 
 
@@ -9714,7 +9759,11 @@ def aiworkhub_agent_accept_review(
     phase_key = process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY
     accept_phase = process_launcher_accept_review.accept_phase
     recorded_phases = process_launcher_accept_review.accept_phases_recorded()
-    with _TaskAcceptScope(task_id), recorded_phases as phases:
+    # NF-2026-02659: wait a bounded time for another accept, never silently for hours.
+    claim = _AcceptLockClaim(ACCEPT_LOCK_WAIT_SECONDS)
+    if claim.busy is not None:
+        return {**claim.busy, phase_key: {}}
+    with claim, _TaskAcceptScope(task_id), recorded_phases as phases:
         with accept_phase("snapshot_before_accept"):
             pre_accept = accept_commit.snapshot_before_accept(
                 core.repo_root(), auto_commit=auto_commit and hand_promotion is None
