@@ -147,6 +147,28 @@ def _build(manifest: Mapping[str, Any]) -> tr.Recipe:
     return tr.recipe_from_mapping(manifest)
 
 
+# NF-2026-01016: where a stored manifest came from. ``builtin`` is exactly a
+# CANONICAL_RECIPES entry (id, version AND digest); every other stored row --
+# a manager registration or a project tools/ library entry -- is ``project``.
+RECIPE_ORIGIN_BUILTIN = "builtin"
+RECIPE_ORIGIN_PROJECT = "project"
+REASON_BUILTIN_RECIPE = "builtin_recipe"
+
+
+def recipe_origin(recipe: tr.Recipe) -> str:
+    """``builtin`` when ``recipe`` equals a catalogue entry by id+version+digest."""
+    identity = (recipe.id, recipe.version, recipe.digest)
+    for entry in CANONICAL_RECIPES:
+        if (entry.id, entry.version, entry.digest) == identity:
+            return RECIPE_ORIGIN_BUILTIN
+    return RECIPE_ORIGIN_PROJECT
+
+
+def required_grants(recipe: tr.Recipe) -> list[str]:
+    """The privileged capabilities a run of ``recipe`` must be granted (and write-gated)."""
+    return sorted({tr.CAPABILITY_WRITE, tr.CAPABILITY_NETWORK} & set(recipe.capabilities))
+
+
 def _summary(recipe: tr.Recipe) -> dict[str, Any]:
     """Bounded, JSON-safe identity/contract projection of one stored manifest.
 
@@ -158,6 +180,7 @@ def _summary(recipe: tr.Recipe) -> dict[str, Any]:
         "recipe_id": recipe.id,
         "version": recipe.version,
         "digest": recipe.digest,
+        "origin": recipe_origin(recipe),
         "purpose": recipe.purpose,
         "task_kind": recipe.task_kind.value,
         "risk_class": recipe.risk_class.value,
@@ -250,7 +273,99 @@ def register(*, manifest: Mapping[str, Any]) -> dict[str, Any]:
             "manager": manager,
             "surface": "manager_mcp",
         }
-    return _persist(root, recipe, manager)
+    result = _persist(root, recipe, manager)
+    if result.get("ok"):
+        # What run will demand: the same privileged-capability rule run
+        # applies, stated at registration so the caller is not surprised later.
+        result["requires_grant"] = required_grants(recipe)
+        result["origin"] = recipe_origin(recipe)
+    return result
+
+
+def unregister(*, recipe_id: str, version: str) -> dict[str, Any]:
+    """MANAGER WRITE: retire one project recipe version from this repository.
+
+    The repository comes only from the verified manager route and the actor
+    only from :func:`_actor`; neither is a parameter. A builtin (a stored row
+    equal to a :data:`CANONICAL_RECIPES` entry by id, version and digest) is
+    refused with :data:`REASON_BUILTIN_RECIPE`, an unknown or already retired
+    ``(id, version)`` with ``tool_recipes.REASON_UNKNOWN_RECIPE``. Retirement
+    is additive: the stored row and every run receipt stay, so the identity can
+    never be re-registered (versions are immutable -- an update is a new
+    version plus unregister of the old one) and ``recipe_usage`` keeps its
+    evidence.
+    """
+    root, manager = _manager_context()
+    if root is None:
+        return manager
+    if not core.writes_allowed():
+        refused = _write_gate(manager)
+        refused["reason_code"] = "write_gate_closed"
+        return refused
+    wanted_id = str(recipe_id or "").strip()
+    wanted_version = str(version or "").strip()
+    if not wanted_id or not wanted_version:
+        return {
+            "ok": False,
+            "error": "recipe_id and version must be non-empty strings",
+            "reason_code": tr.REASON_UNKNOWN_RECIPE,
+            "manager": manager,
+            "surface": "manager_mcp",
+        }
+    try:
+        stored = store.get_recipe(root, wanted_id, wanted_version)
+    except (store.ToolRecipeStoreError, tr.RecipeError, OSError, sqlite3.Error) as exc:
+        return _store_failure(exc, manager)
+    if stored is None:
+        return {
+            "ok": False,
+            "error": f"recipe {wanted_id!r}@{wanted_version!r} is not registered",
+            "reason_code": tr.REASON_UNKNOWN_RECIPE,
+            "recipe_id": wanted_id,
+            "version": wanted_version,
+            "manager": manager,
+            "surface": "manager_mcp",
+        }
+    if recipe_origin(stored) == RECIPE_ORIGIN_BUILTIN:
+        return {
+            "ok": False,
+            "error": "builtin catalogue recipes cannot be unregistered",
+            "reason_code": REASON_BUILTIN_RECIPE,
+            "recipe_id": wanted_id,
+            "version": wanted_version,
+            "manager": manager,
+            "surface": "manager_mcp",
+        }
+    try:
+        actor = _actor(manager)
+        receipt = store.retire_recipe(root, wanted_id, wanted_version, actor.key)
+    except store.ToolRecipeStoreNotFoundError as exc:
+        return {
+            "ok": False,
+            "error": str(exc)[:240],
+            "reason_code": tr.REASON_UNKNOWN_RECIPE,
+            "recipe_id": wanted_id,
+            "version": wanted_version,
+            "manager": manager,
+            "surface": "manager_mcp",
+        }
+    except tr.RecipeError as exc:
+        return {
+            "ok": False,
+            "error": exc.message[:240],
+            "reason_code": exc.reason,
+            "manager": manager,
+            "surface": "manager_mcp",
+        }
+    except (store.ToolRecipeStoreError, OSError, sqlite3.Error) as exc:
+        return _store_failure(exc, manager)
+    return {
+        "ok": True,
+        **receipt,
+        "origin": RECIPE_ORIGIN_PROJECT,
+        "manager": manager,
+        "surface": "manager_mcp",
+    }
 
 
 def seed_canonical() -> dict[str, Any]:
@@ -386,7 +501,7 @@ def run(
     except (store.ToolRecipeStoreError, OSError, sqlite3.Error) as exc:
         return _store_failure(exc, manager)
 
-    privileged = {tr.CAPABILITY_WRITE, tr.CAPABILITY_NETWORK} & set(recipe.capabilities)
+    privileged = required_grants(recipe)
     if privileged and not core.writes_allowed():
         gate = _write_gate(manager)
         gate["recipe_id"] = recipe.id
@@ -2147,7 +2262,12 @@ __all__ = [
     "RECIPE_CONSUMER_HUB_INTERNAL",
     "RECIPE_CONSUMER_MANAGER",
     "RECIPE_CONSUMER_PROJECT",
+    "RECIPE_ORIGIN_BUILTIN",
+    "RECIPE_ORIGIN_PROJECT",
+    "REASON_BUILTIN_RECIPE",
     "recipe_consumer",
+    "recipe_origin",
+    "required_grants",
     "UNIVERSAL_RECIPES",
     "RecipeRequirement",
     "list_registered",
@@ -2157,5 +2277,6 @@ __all__ = [
     "seed_plan",
     "seeding_plan",
     "show",
+    "unregister",
     "usage",
 ]

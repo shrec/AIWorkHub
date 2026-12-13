@@ -110,6 +110,10 @@ class ToolRecipeStoreUnsupportedError(ToolRecipeStoreError):
     """The engine cannot answer a query this store needs (missing JSON1)."""
 
 
+class ToolRecipeStoreNotFoundError(ToolRecipeStoreError):
+    """A retirement named a ``(recipe_id, version)`` that is not live in the store."""
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tool_recipes (
     recipe_id TEXT NOT NULL,
@@ -144,7 +148,25 @@ CREATE TABLE IF NOT EXISTS recipe_proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_recipe_proposals_status
     ON recipe_proposals(status);
+CREATE TABLE IF NOT EXISTS tool_recipe_retirements (
+    recipe_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    retired_at TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    PRIMARY KEY (recipe_id, version)
+);
 """
+
+# NF-2026-01016: a retired ``(recipe_id, version)`` keeps its ``tool_recipes``
+# row (so the primary key still refuses re-registering it -- versions stay
+# immutable) and its receipts; readers skip it. An older database that predates
+# the retirements table is read with the unfiltered query, never as empty.
+_RETIREMENTS_TABLE = "tool_recipe_retirements"
+_NOT_RETIRED_SQL = (
+    "NOT EXISTS (SELECT 1 FROM tool_recipe_retirements r "
+    "WHERE r.recipe_id=tool_recipes.recipe_id AND r.version=tool_recipes.version)"
+)
 
 
 def _utcnow() -> str:
@@ -287,6 +309,87 @@ def put_recipe(
             conn.close()
 
 
+def _has_retirements(conn: sqlite3.Connection) -> bool:
+    """Whether this (possibly older, read-only) database has the retirements table.
+
+    A read connection never runs :func:`ensure_schema`, so a store written
+    before retirement existed has no such table. Querying it anyway would raise
+    ``no such table`` and the readers' ``sqlite3.Error`` degradation would then
+    report the whole registry as empty -- so the filter applies only when the
+    table is really there.
+    """
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (_RETIREMENTS_TABLE,),
+        ).fetchone()
+        is not None
+    )
+
+
+def retire_recipe(
+    repo_root: str | Path, recipe_id: str, version: str, actor: str
+) -> dict[str, Any]:
+    """Retire one stored ``(recipe_id, version)`` so readers no longer see it.
+
+    Additive: the ``tool_recipes`` row stays (so :func:`put_recipe` keeps
+    refusing that identity -- a version is immutable, an update is a NEW
+    version) and no receipt is touched. Refuses an identity that is not stored,
+    or is already retired, with :class:`ToolRecipeStoreNotFoundError`; an
+    absent database is refused without being created.
+    """
+    wanted_id = str(recipe_id or "").strip()
+    wanted_version = str(version or "").strip()
+    actor_key = str(actor or "").strip()
+    if not wanted_id or not wanted_version:
+        raise ToolRecipeStoreNotFoundError("retire_recipe requires recipe_id and version")
+    if not actor_key:
+        raise ToolRecipeStoreError("retire_recipe requires a verified actor")
+    if not _db_path(repo_root).exists():
+        raise ToolRecipeStoreNotFoundError(
+            f"recipe {wanted_id!r}@{wanted_version!r} is not stored"
+        )
+    conn = _connect(repo_root)
+    try:
+        ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT digest FROM tool_recipes WHERE recipe_id=? AND version=?",
+            (wanted_id, wanted_version),
+        ).fetchone()
+        if row is None:
+            raise ToolRecipeStoreNotFoundError(
+                f"recipe {wanted_id!r}@{wanted_version!r} is not stored"
+            )
+        if conn.execute(
+            "SELECT 1 FROM tool_recipe_retirements WHERE recipe_id=? AND version=?",
+            (wanted_id, wanted_version),
+        ).fetchone():
+            raise ToolRecipeStoreNotFoundError(
+                f"recipe {wanted_id!r}@{wanted_version!r} is already retired"
+            )
+        retired_at = _utcnow()
+        conn.execute(
+            "INSERT INTO tool_recipe_retirements "
+            "(recipe_id,version,digest,retired_at,actor) VALUES (?,?,?,?,?)",
+            (wanted_id, wanted_version, str(row["digest"]), retired_at, actor_key),
+        )
+        conn.commit()
+        return {
+            "schema_id": SCHEMA_ID,
+            "recipe_id": wanted_id,
+            "version": wanted_version,
+            "digest": str(row["digest"]),
+            "retired_at": retired_at,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def get_recipe(
     repo_root: str | Path, recipe_id: str, version: str
 ) -> Recipe | None:
@@ -305,8 +408,9 @@ def get_recipe(
         return None
     conn.row_factory = sqlite3.Row
     try:
+        live = f" AND {_NOT_RETIRED_SQL}" if _has_retirements(conn) else ""
         row = conn.execute(
-            "SELECT * FROM tool_recipes WHERE recipe_id=? AND version=?",
+            f"SELECT * FROM tool_recipes WHERE recipe_id=? AND version=?{live}",
             (recipe_id, version),
         ).fetchone()
     except sqlite3.Error:
@@ -346,8 +450,9 @@ def list_recipes(
         return []
     conn.row_factory = sqlite3.Row
     try:
+        live = f" WHERE {_NOT_RETIRED_SQL}" if _has_retirements(conn) else ""
         rows = conn.execute(
-            "SELECT * FROM tool_recipes ORDER BY recipe_id ASC, version ASC "
+            f"SELECT * FROM tool_recipes{live} ORDER BY recipe_id ASC, version ASC "
             "LIMIT ? OFFSET ?",
             (bounded, max(0, int(offset))),
         ).fetchall()

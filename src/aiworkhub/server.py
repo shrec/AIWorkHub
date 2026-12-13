@@ -4468,6 +4468,24 @@ def aiworkhub_manager_recipe_register(manifest: dict[str, Any]) -> dict[str, Any
 
 
 @mcp.tool()
+def aiworkhub_manager_recipe_unregister(recipe_id: str, version: str) -> dict[str, Any]:
+    """MANAGER WRITE: retire one project recipe version from this repository.
+
+    Builtin catalogue entries are refused (``builtin_recipe``), as is an unknown
+    or already retired ``(id, version)``; the stored row and its run receipts
+    are kept, so a retired version can never be registered again -- an update
+    is a new version plus unregister of the old one. The repository and actor
+    come from the verified manager route, never from a parameter.
+
+    Args:
+        recipe_id: Exact id of the stored project recipe to retire.
+        version: Exact stored version to retire; required, never inferred.
+    """
+
+    return manager_recipe_tools.unregister(recipe_id=recipe_id, version=version)
+
+
+@mcp.tool()
 def aiworkhub_manager_recipe_seed_canonical() -> dict[str, Any]:
     """MANAGER WRITE: install the catalogue of this repository's own invocations.
 
