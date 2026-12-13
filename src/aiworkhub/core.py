@@ -6681,13 +6681,20 @@ def _validate_allowed_writes_amendment_paths(
     )
 
 
-_READ_FIRST_ENTRY = re.compile(r"^(?P<path>.+?)(?::\d+(?:-\d+)?)?$")
+def _validate_repo_file_amendment_paths(
+    paths: list[str], field: str, *, range_suffix: bool
+) -> tuple[list[str], dict[str, Any] | None]:
+    """``<field>_amendment`` entries: each an existing repo-relative file (one policy owner)."""
+    from . import reject_review_amendments
 
-
-def _under_reserved_write_root(rel_posix_lower: str) -> bool:
-    return any(
-        rel_posix_lower == reserved or rel_posix_lower.startswith(f"{reserved}/")
-        for reserved in _AMENDMENT_RESERVED_WRITE_ROOTS
+    return reject_review_amendments.validate_repo_file_amendment_paths(
+        paths,
+        field,
+        range_suffix=range_suffix,
+        root=repo_root(),
+        reserved_roots=_AMENDMENT_RESERVED_WRITE_ROOTS,
+        bound=bounded_strings,
+        error=_lifecycle_error,
     )
 
 
@@ -6698,42 +6705,7 @@ def _validate_read_first_amendment_paths(
 
     Returns ``(validated_entries, None)`` or ``([], refusal)``; callers must store the returned entries.
     """
-
-    def refuse(entry: str) -> tuple[list[str], dict[str, Any] | None]:
-        result = _lifecycle_error("read_first_amendment_invalid", 2)
-        result["read_first_entry"] = entry[:240]
-        return [], result
-
-    try:
-        entries = bounded_strings(paths, "read_first_amendment", required=True)
-    except ValueError:
-        return [], _lifecycle_error("read_first_amendment_invalid", 2)
-    root = repo_root()
-    for item in entries:
-        match = _READ_FIRST_ENTRY.match(item)
-        rel = match.group("path") if match else ""
-        # Path.is_absolute() depends on the host OS; the card outlives the host.
-        portable = PurePosixPath(rel.replace("\\", "/"))
-        if (
-            not rel
-            or "\x00" in item
-            or portable.is_absolute()
-            or PureWindowsPath(rel).is_absolute()
-            or PureWindowsPath(rel).drive
-            or ".." in portable.parts
-        ):
-            return refuse(item)
-        if _under_reserved_write_root(portable.as_posix().lower()):
-            return refuse(item)
-        try:
-            target = (root / portable).resolve()
-            resolved_rel = target.relative_to(root.resolve()).as_posix().lower()
-            exists = target.is_file()
-        except (OSError, ValueError):
-            return refuse(item)
-        if _under_reserved_write_root(resolved_rel) or not exists:
-            return refuse(item)
-    return list(entries), None
+    return _validate_repo_file_amendment_paths(paths, "read_first", range_suffix=True)
 
 
 _REJECT_CLOSABLE_FAILED_STATES = frozenset({"failed", "worker_failed"})
@@ -6849,6 +6821,8 @@ def reject_review(
     validation_amendment_mode: str = "append",
     validation_roles_amendment: list[str] | None = None,
     validation_only: bool = False,
+    immutable_inputs_amendment: list[str] | None = None,
+    host_commands_amendment: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     card, error = _live_card(task_id)
     if error:
@@ -6910,6 +6884,17 @@ def reject_review(
         )
         if read_first_error is not None:
             return read_first_error
+    # NF-2026-02528: inputs/host checks, not write scope, so validation_only may carry them.
+    from . import reject_review_amendments
+
+    validated_inputs, validated_host_commands, input_host_error = (
+        reject_review_amendments.validate_input_host_amendments(
+            card, disposition, immutable_inputs_amendment, host_commands_amendment,
+            validate_paths=_validate_repo_file_amendment_paths, error=_lifecycle_error,
+        )
+    )
+    if input_host_error is not None:
+        return input_host_error
     actor = _verified_manager_actor()
     blocked = _canonical_write_gate(
         "reject-review", runner=CODEX_RUNNER, topic=str(live_topic), coordinator_capability=True
@@ -7631,6 +7616,17 @@ def reject_review(
             stderr=f"invalid_read_first_amendment:{exc}",
             command=command,
         )
+    # NF-2026-02528: immutable_inputs is replaced, host_commands appended (both audited).
+    try:
+        applied_immutable_inputs_amendment, applied_host_commands_amendment = (
+            reject_review_amendments.apply_input_host_amendments(
+                card, validated_inputs, validated_host_commands, actor=actor,
+                request_id=rejected_request_id,
+            )
+        )
+    except ValueError as exc:
+        stderr = f"invalid_input_host_amendment:{exc}"
+        return _canonical_result(ok=False, returncode=1, stderr=stderr, command=command)
     try:
         conn = _canonical_connect()
     except task_store.TaskStoreError as exc:
@@ -7735,6 +7731,10 @@ def reject_review(
         result["allowed_writes_amendment_applied"] = applied_allowed_writes_amendment
     if applied_read_first_amendment:
         result["read_first_amendment_applied"] = applied_read_first_amendment
+    if applied_immutable_inputs_amendment:
+        result["immutable_inputs_amendment_applied"] = applied_immutable_inputs_amendment
+    if applied_host_commands_amendment:
+        result["host_commands_amendment_applied"] = applied_host_commands_amendment
     if rejection_depth is not None:
         # The next launch of this unchanged contract is refused by
         # launch_replay_guard.reject_depth_refusal; say so on the receipt now.

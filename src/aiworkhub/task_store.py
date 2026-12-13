@@ -7669,6 +7669,27 @@ def apply_read_first_amendment(
     return applied
 
 
+def _append_amendment_history(
+    card: dict[str, Any],
+    field: str,
+    entry: dict[str, Any],
+    *,
+    actor: str,
+    request_id: str,
+) -> None:
+    """Append ``entry`` + actor/request_id/at to the card's ``<field>_amendments`` history."""
+    history_key = f"{field}_amendments"
+    history = card.get(history_key)
+    history_list = list(history) if isinstance(history, list) else []
+    history_list.append({
+        **entry,
+        "actor": actor,
+        "request_id": request_id,
+        "at": datetime.now(timezone.utc).isoformat(),
+    })
+    card[history_key] = history_list
+
+
 def _commit_path_amendment(
     card: dict[str, Any],
     field: str,
@@ -7681,17 +7702,99 @@ def _commit_path_amendment(
     """Store ``merged`` under ``field`` and append a ``<field>_amendments`` history entry."""
     if not applied:
         return
-    history_key = f"{field}_amendments"
-    history = card.get(history_key)
-    history_list = list(history) if isinstance(history, list) else []
-    history_list.append({
-        "paths": list(applied),
-        "actor": actor,
-        "request_id": request_id,
-        "at": datetime.now(timezone.utc).isoformat(),
-    })
+    _append_amendment_history(
+        card, field, {"paths": list(applied)}, actor=actor, request_id=request_id
+    )
     card[field] = merged
-    card[history_key] = history_list
+
+
+def apply_immutable_inputs_amendment(
+    card: dict[str, Any],
+    paths: list[str],
+    *,
+    actor: str,
+    request_id: str,
+) -> list[str]:
+    """NF-2026-02528: REPLACE immutable_inputs with ``paths`` (deduped, order kept).
+
+    A rename must drop the old path, so the amendment is the new full list.
+    The history entry keeps ``previous`` beside ``new``; an unchanged list
+    writes nothing and returns ``[]``.
+    """
+    new_list: list[str] = []
+    for raw in paths or []:
+        path = str(raw or "").strip()
+        if path and path not in new_list:
+            new_list.append(path)
+    if not new_list:
+        return []
+    from . import task_templates
+    if len(new_list) > task_templates.MAX_PATHS_PER_FIELD:
+        raise ValueError("immutable_inputs_amendment_exceeds_limit")
+    existing = card.get("immutable_inputs")
+    previous = [str(item) for item in existing] if isinstance(existing, list) else []
+    if new_list == previous:
+        return []
+    _append_amendment_history(
+        card,
+        "immutable_inputs",
+        {"previous": previous, "new": list(new_list)},
+        actor=actor,
+        request_id=request_id,
+    )
+    card["immutable_inputs"] = new_list
+    return list(new_list)
+
+
+def merged_host_commands(
+    existing: Any, amendment: list[list[str]]
+) -> tuple[list[list[str]], list[list[str]]]:
+    """``(merged, applied)``: ``amendment`` appended to ``existing`` deduped by exact argv.
+
+    The merged list goes back through the host-spec parser (shell operators,
+    ``MAX_HOST_COMMANDS``, argv limits); its ``ValueError`` carries the reason.
+    """
+    from .host_validation_stage import card_host_fields
+
+    merged = [list(argv) for argv in existing] if isinstance(existing, list) else []
+    seen = {tuple(argv) for argv in merged}
+    applied: list[list[str]] = []
+    for argv in amendment:
+        key = tuple(argv)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(list(argv))
+        applied.append(list(argv))
+    if applied:
+        merged = card_host_fields(merged, None)["host_commands"]
+    return merged, applied
+
+
+def apply_host_commands_amendment(
+    card: dict[str, Any],
+    commands: list[list[str]],
+    *,
+    actor: str,
+    request_id: str,
+) -> list[list[str]]:
+    """NF-2026-02528: additive deduped append to host_commands; host_sweep untouched."""
+    if not commands:
+        return []
+    existing = card.get("host_commands")
+    previous = [list(argv) for argv in existing] if isinstance(existing, list) else []
+    merged, applied = merged_host_commands(existing, commands)
+    if not applied:
+        return []
+    _append_amendment_history(
+        card,
+        "host_commands",
+        {"previous": previous, "commands": applied},
+        actor=actor,
+        request_id=request_id,
+    )
+    card["host_commands"] = merged
+    return applied
 
 
 # NF-2026-02241: the card-history event of an add-only amendment of a card no

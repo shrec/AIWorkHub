@@ -6278,6 +6278,8 @@ def aiworkhub_task_reject_review(
     relaunch: bool = False,
     relaunch_adapter_id: str = "",
     validation_only: bool = False,
+    immutable_inputs_amendment: list[str] | None = None,
+    host_commands_amendment: list[list[str]] | None = None,
 ) -> dict[str, Any]:
     """Write-gated Codex action: reject a reviewed task with exact feedback and
     an explicit disposition. ``to`` = pending (rework, default) | blocked |
@@ -6298,6 +6300,16 @@ def aiworkhub_task_reject_review(
     ``read_first_amendment`` (a list of existing repo files, each optionally
     suffixed ``:N`` or ``:N-M``) appends to the card's ``read_first`` add-only
     and is accepted only with ``to=pending``.
+
+    ``immutable_inputs_amendment`` (NF-2026-02528) REPLACES the card's
+    ``immutable_inputs`` with a new full list of existing repo files, so a
+    renamed input no longer strands a launched card;
+    ``host_commands_amendment`` appends argv lists to ``host_commands`` through
+    the same host-spec parser as task creation, moving a build to the host
+    lane without a new card. Both are accepted only with ``to=pending``, may
+    ride a ``validation_only`` reject, are validated before anything changes,
+    record a ``<field>_amendments`` history entry and report
+    ``<field>_amendment_applied``.
 
     ``reason`` is capped at 8000 UTF-8 bytes after strip; over it the call is
     refused with ``reject_reason_too_large:<bytes>><cap>`` and nothing changes.
@@ -6373,6 +6385,8 @@ def aiworkhub_task_reject_review(
         relaunch: Set true to launch the rework worker for this card in the same call, after the reject has landed (the same launch aiworkhub_agent_launch_task would do with the card's own runner and topic); only with to=pending (else refused with relaunch_requires_pending) and not with failure_category base_drift or validation_environment, which start their own automatic validation replay (refused with relaunch_conflicts_with_automatic_replay). At the reject depth cap the card is continued as aiworkhub_task_supersede(continue_capped=true) would, reusing this reason as the successor's feedback, and the successor is launched; relaunch then carries continued_capped {predecessor_task_id, successor_task_id, delta_digest}, or next_action naming that supersede call when the continuation is refused. A launch still running after 20 seconds is not waited for: relaunch is then {ok: null, state: dispatching, next_action: aiworkhub_agent_task_status(task_id=...)} and the launch finishes in the background (never launch again). Default false.
         relaunch_adapter_id: Adapter for the relaunch; empty (default) derives it from the card's runner. Only used with relaunch=true.
         validation_only: Set true to re-validate the same retained candidate after a canonical/base fix, without picking a failure_category: once the reject lands it starts the provider-free validation-only replay a base_drift or validation_environment reject starts, whatever the category, reported under automatic_validation_replay (with validation_only true on the receipt); only with to=pending (else refused with validation_only_requires_pending) and not with relaunch (refused with validation_only_conflicts_with_relaunch), both before anything changes. Default false.
+        immutable_inputs_amendment: The NEW full immutable_inputs list for the card (it replaces the old list, so a renamed input drops its old path), each an existing repo-relative file with no :N suffix, e.g. ["src/new_name.py"]; only with to=pending, otherwise refused with immutable_inputs_amendment_requires_pending; an absolute, .., .git, .aiworkhub/runtime or missing path is refused with immutable_inputs_amendment_invalid naming immutable_inputs_entry. Allowed with validation_only. Omit or pass an empty list for no change.
+        host_commands_amendment: Host-lane commands (argv lists, run without a shell by the coordinator host validation stage) to append to the card's host_commands, deduplicated by exact argv, e.g. [["cmake", "--build", "build"]]; only with to=pending, otherwise refused with host_commands_amendment_requires_pending; a shell-operator token, more than 16 commands in the merged list or an argv over its limits is refused with host_commands_amendment_invalid and the parser reason. Allowed with validation_only; accept then refuses with host_validation_pending until the next request's host stage has passed. Omit or pass an empty list for no change.
     """
 
     refusal = _include_card_refusal(include_card) or _learning_closeout_refusal(
@@ -6423,6 +6437,10 @@ def aiworkhub_task_reject_review(
         kwargs["validation_roles_amendment"] = validation_roles_amendment
     if validation_only:
         kwargs["validation_only"] = True
+    if immutable_inputs_amendment:
+        kwargs["immutable_inputs_amendment"] = immutable_inputs_amendment
+    if host_commands_amendment:
+        kwargs["host_commands_amendment"] = host_commands_amendment
     result = core.reject_review(**kwargs)
     card = _envelope_card(result)
     extra = (

@@ -161,7 +161,7 @@ def path_contract_refusal(card: Mapping[str, Any]) -> dict[str, Any] | None:
 
 def nested_repository_conflict(repo: Path, card: Mapping[str, Any]) -> tuple[str, str, Path] | None:
     """First ``(field, path, nested_root)`` whose scope sits in a nested git repository."""
-    from . import core, project_context
+    from . import project_context, reject_review_amendments
 
     root = Path(repo).resolve()
     for field in NESTED_REPOSITORY_FIELDS:
@@ -171,7 +171,7 @@ def nested_repository_conflict(repo: Path, card: Mapping[str, Any]) -> tuple[str
         for raw in values:
             value = raw.strip().replace("\\", "/") if isinstance(raw, str) else ""
             if field == "read_first" and value:
-                match = core._READ_FIRST_ENTRY.match(value)
+                match = reject_review_amendments.READ_FIRST_ENTRY.match(value)
                 value = match.group("path") if match else ""
             if not value:
                 continue
