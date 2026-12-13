@@ -386,9 +386,10 @@ REWORK_DELTA_REVIEW_INSTRUCTION = (
     "in prior_review is resolved. Each rework_hunks is the complete unified "
     "diff from the predecessor to this candidate for one path (empty when the "
     "path did not change); cite candidate lines from the '+' side of its @@ "
-    "headers. This round needs no workspace read and supersedes any "
-    "omitted-hunk inspection below: rework_hunks already carries every line "
-    "under review, so an omitted source_evidence hunk is neither read nor "
+    "headers. Beyond the one candidate read required before you submit, this "
+    "round needs no workspace read, and it supersedes any omitted-hunk "
+    "inspection below: rework_hunks already carries every line under review, "
+    "so an omitted source_evidence hunk is neither read nor "
     "escalated. Everything else was reviewed in the predecessor round: do "
     "not re-review it and do not re-derive these hunks from files.\n"
 )

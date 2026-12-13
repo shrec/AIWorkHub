@@ -736,8 +736,10 @@ def test_prompt_renders_the_rework_surface_after_the_hunk_surface_for_a_complete
         "candidate.delta.paths[*].rework_hunks",
         "plus whether each prior finding",
         "Everything else was reviewed in the predecessor round",
-        # No contradiction with the omitted-hunk reading the prompt may also carry.
+        # No contradiction with the omitted-hunk reading the prompt may also carry,
+        # nor with the one candidate read submit requires (NF-2026-02654).
         "supersedes any omitted-hunk inspection below",
+        "Beyond the one candidate read required before you submit",
     ):
         assert stated in rework
     lowered = prompt.lower()
