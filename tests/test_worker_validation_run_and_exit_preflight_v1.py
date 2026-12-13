@@ -903,6 +903,7 @@ def test_preflight_names_each_of_the_six_measured_failure_classes(
         "required_output_not_allowed",
         "residual_contract_file_unchanged",
         "validation_required_aiworkhub_mcp_call_missing",
+        "module_size_ratchet_exceeded",
     }
 
     unchanged_line = next(

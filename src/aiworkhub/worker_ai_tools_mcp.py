@@ -11369,6 +11369,8 @@ def validation_output_page(
 
 # --- exit preflight --------------------------------------------------------
 
+# The class the accept gate already uses for a module over its line limit.
+MODULE_SIZE_FAILURE_CLASS = "module_size_ratchet_exceeded"
 # The exact contract classes measured in the 2026-09-08 audit.  Every one of
 # them is recomputable before exit; naming them here keeps the diagnostic the
 # worker reads and the failure the finalizer emits in the same vocabulary.
@@ -11379,6 +11381,7 @@ EXIT_PREFLIGHT_FAILURE_CLASSES: tuple[str, ...] = (
     "required_output_not_allowed",
     "residual_contract_file_unchanged",
     "validation_required_aiworkhub_mcp_call_missing",
+    MODULE_SIZE_FAILURE_CLASS,
 )
 _GATEABLE_MCP_TOOLS: tuple[str, ...] = (
     "source_graph", "session_current_state", "ai_memory", "kb",
@@ -11386,6 +11389,9 @@ _GATEABLE_MCP_TOOLS: tuple[str, ...] = (
 # Tool lists the coordinator seals into the packet at launch, using the post-exit gate's helpers.
 PACKET_REQUIRED_MCP_TOOLS_KEY = "required_live_mcp_tools"
 PACKET_COORDINATOR_SATISFIED_KEY = "coordinator_satisfied_tools"
+# {src/aiworkhub path: line limit} sealed at launch for the card's existing modules (bounded).
+PACKET_MODULE_LIMITS_KEY = "module_line_limits"
+MAX_SEALED_MODULE_LIMITS = 64
 
 
 def _packet_tool_set(packet: Any, key: str) -> frozenset[str] | None:
@@ -11604,6 +11610,64 @@ def _mcp_gate_findings(
     }
 
 
+def _module_limit_findings(
+    ctx: WorkerToolContext, packet: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Report a sealed module whose worktree file is over its sealed line limit.
+
+    The coordinator seals ``{path: limit}`` at launch.  This only compares those
+    numbers with ``read_text().splitlines()`` of the worktree file, the count the
+    size tests apply; it reads no test and imports no launcher module.  An absent
+    or malformed key judges nothing and says why.
+    """
+
+    sealed = packet.get(PACKET_MODULE_LIMITS_KEY)
+    if sealed is None:
+        return [], {"checked": False, "reason": "no_module_limits_sealed"}
+    if (
+        not isinstance(sealed, dict)
+        or len(sealed) > MAX_SEALED_MODULE_LIMITS
+        or not all(
+            isinstance(path, str) and type(limit) is int and limit > 0
+            for path, limit in sealed.items()
+        )
+    ):
+        return [], {"checked": False, "reason": "module_limits_malformed"}
+    findings: list[dict[str, Any]] = []
+    unreadable: list[str] = []
+    for path, limit in sorted(sealed.items()):
+        try:
+            target = (ctx.repo / path).resolve()
+            target.relative_to(ctx.repo.resolve())  # ValueError: outside, also by symlink
+            lines = len(target.read_text(encoding="utf-8").splitlines())
+        except FileNotFoundError:
+            continue  # a module the worker removed has no lines to count
+        except (OSError, UnicodeDecodeError, ValueError):
+            unreadable.append(path)
+            continue
+        if lines <= limit:
+            continue
+        findings.append({
+            "failure_class": MODULE_SIZE_FAILURE_CLASS,
+            "path": path,
+            "lines": lines,
+            "limit": limit,
+            "lines_to_move": lines - limit,
+            "action": (
+                f"{path} has {lines} lines and its limit is {limit}: move at least "
+                f"{lines - limit} lines into a module named in allowed_writes (a new "
+                "one or one with headroom) before you stop; the finalizer's size "
+                "test fails this attempt otherwise"
+            ),
+        })
+    return findings, {
+        "checked": True,
+        "modules": len(sealed),
+        "over_limit": len(findings),
+        "unreadable": unreadable,
+    }
+
+
 def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
     """Read-only rehearsal of the exit contract the finalizer will enforce.
 
@@ -11644,6 +11708,8 @@ def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
     findings.extend(residual_findings)
     gate_findings, gate_detail = _mcp_gate_findings(ctx, packet)
     findings.extend(gate_findings)
+    size_findings, size_detail = _module_limit_findings(ctx, packet)
+    findings.extend(size_findings)
     result = {
         "ok": True,
         "tool": "exit_preflight",
@@ -11659,6 +11725,7 @@ def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
         "required_outputs": required_detail,
         "residual_contract": residual_detail,
         "worker_mcp_gate": gate_detail,
+        "module_size": size_detail,
     }
     _append_audit(
         ctx,

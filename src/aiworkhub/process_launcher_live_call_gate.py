@@ -9,6 +9,7 @@ must never import ``process_launcher``.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections import OrderedDict
 from pathlib import Path
@@ -737,14 +738,57 @@ def _remember_launch_context(card: Any, context_result: Any) -> None:
             _LAUNCH_CONTEXTS.popitem(last=False)
 
 
+def _sealed_allowed_writes(workspace: Any) -> list[str]:
+    """The card's allowed writes: the workspace's, else the sealed packet's."""
+    allowed = getattr(workspace, "allowed_writes", None)
+    if not isinstance(allowed, (list, tuple)):
+        packet = worker_workspace.worker_contract_packet_path(workspace.home)
+        allowed = json.loads(packet.read_text(encoding="utf-8")).get("allowed_writes")
+    if not isinstance(allowed, (list, tuple)):
+        return []
+    return [entry for entry in allowed if isinstance(entry, str)]
+
+
+def _module_limits_expectation(
+    workspace: Any, authority_repo: Path | str
+) -> dict[str, dict[str, int]]:
+    """``{path: line limit}`` for the card's existing ``src/aiworkhub`` modules, else ``{}``.
+
+    Never raises and never blocks a launch: a failure while computing the limits
+    seals nothing, so the packet's other fields stay as they were.
+    """
+    try:
+        from . import card_contract_advice as advice
+
+        root = Path(authority_repo)
+        entries = [advice._normalize_path(entry) for entry in _sealed_allowed_writes(workspace)]
+        files, _unexpanded = advice._scoped_paths(
+            [entry for entry in entries if entry], advice.AIWORKHUB_PACKAGE_PREFIX
+        )
+        ceiling = advice._ratchet_ceiling(root)
+        limits: dict[str, int] = {}
+        for path in files:
+            if len(limits) >= worker_ai_tools_mcp.MAX_SEALED_MODULE_LIMITS:
+                break
+            limit = advice._effective_module_limit(root, path, ceiling)[0]
+            if limit is not None and (root / path).is_file():
+                limits[path] = limit
+        return {worker_ai_tools_mcp.PACKET_MODULE_LIMITS_KEY: limits} if limits else {}
+    except Exception:  # advisory seal: a failure here must not touch the launch
+        return {}
+
+
 def _apply_launch_expectation(
     workspace: Any, request_id: str, authority_repo: Path | str
 ) -> None:
-    """Seal the expectation parked for this request into the contract packet; no-op if none."""
+    """Seal the parked tool lists and the card's module limits into the contract packet."""
     with _LAUNCH_CONTEXTS_LOCK:
         launch = _LAUNCH_CONTEXTS.pop(str(request_id), None)
-    if launch is None:
-        return
-    expectation = _launch_gate_expectation(launch, authority_repo)
-    if expectation is not None:
-        worker_workspace._update_worker_contract_packet(workspace.home, **expectation)
+    fields: dict[str, Any] = {}
+    if launch is not None:
+        expectation = _launch_gate_expectation(launch, authority_repo)
+        if expectation is not None:
+            fields.update(expectation)
+    fields.update(_module_limits_expectation(workspace, authority_repo))
+    if fields:
+        worker_workspace._update_worker_contract_packet(workspace.home, **fields)

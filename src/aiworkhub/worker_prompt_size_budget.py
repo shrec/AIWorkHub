@@ -82,18 +82,28 @@ def _render(root: Path, allowed: Any) -> str:
             counted.append((path, None, f"file_unreadable:{type(exc).__name__}"))
     if not counted:
         return ""
-    ceiling, reason = advice._ratchet_ceiling(root)
-    rows = [_row(path, lines, error, ceiling, reason) for path, lines, error in counted]
+    ceiling = advice._ratchet_ceiling(root)
+    limits = [advice._effective_module_limit(root, path, ceiling) for path, _, _ in counted]
+    rows = [
+        _row(path, lines, error, limit, reason)
+        for (path, lines, error), (limit, reason, _own) in zip(counted, limits)
+    ]
     if omitted:
         rows.append(
             f"- {omitted} more {advice.AIWORKHUB_PACKAGE_PREFIX} path(s) not listed "
             f"(row cap {MAX_SIZE_BUDGET_ROWS})"
         )
-    rows.append(
+    closing = (
         f"Lines are counted as {advice.RATCHET_TEST_PATH} counts them "
         f"(read_text().splitlines()) against {advice.RATCHET_CEILING_NAME}. Stay "
         "under the ceiling; when the headroom is insufficient for your change, put "
         "the new code in a new module named in allowed_writes instead of growing "
         f"this file, and run {advice.RATCHET_TEST_PATH} before finishing."
     )
+    own_tests = [
+        f"{path} is held to its own lower limit by {own}; run it before finishing too."
+        for (path, _, _), (_limit, _reason, own) in zip(counted, limits)
+        if own
+    ]
+    rows.append(" ".join([closing, *own_tests]))
     return _block(rows)

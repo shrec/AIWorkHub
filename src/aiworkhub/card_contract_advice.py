@@ -39,6 +39,13 @@ RATCHET_HEADROOM_WARN_LINES = 30
 RATCHET_TEST_PATH = "tests/test_module_size_ratchet.py"
 RATCHET_CEILING_NAME = "MAX_AIWORKHUB_MODULE_LINES"
 AIWORKHUB_PACKAGE_PREFIX = "src/aiworkhub/"
+# Modules with a limit of their own below the global ceiling: {path: (test path, constant name)}.
+MODULE_OWN_LIMITS: dict[str, tuple[str, str]] = {
+    "src/aiworkhub/process_launcher.py": (
+        "tests/test_process_launcher_extraction_seams_nf01729.py",
+        "PROCESS_LAUNCHER_MAX_LINES",
+    ),
+}
 TESTMAP_BUDGET = 40
 MAX_VALIDATION_PATHS = 64
 _PARTS = ("testmap", "ratchet", "validation_paths")
@@ -324,17 +331,19 @@ def _testmap_part(
     return part
 
 
-def _ratchet_ceiling(root: Path) -> tuple[int | None, str]:
-    """The ceiling literal from the ratchet test (its single source), else ``(None, reason)``."""
+def _literal_limit(
+    root: Path, test_path: str, name: str, label: str
+) -> tuple[int | None, str]:
+    """The positive int literal ``name`` that ``test_path`` assigns, else ``(None, reason)``."""
     try:
-        tree = ast.parse((root / RATCHET_TEST_PATH).read_text(encoding="utf-8"))
+        tree = ast.parse((root / test_path).read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None, "ratchet_test_missing"
+        return None, f"{label}_test_missing"
     except (OSError, UnicodeDecodeError) as exc:
-        return None, f"ratchet_test_unreadable:{type(exc).__name__}"
+        return None, f"{label}_test_unreadable:{type(exc).__name__}"
     except (SyntaxError, ValueError):
-        return None, "ratchet_test_unparseable"
-    ceiling: int | None = None
+        return None, f"{label}_test_unparseable"
+    limit: int | None = None
     for node in tree.body:
         if isinstance(node, ast.Assign):
             targets, value = node.targets, node.value
@@ -343,14 +352,40 @@ def _ratchet_ceiling(root: Path) -> tuple[int | None, str]:
         else:
             continue
         if (
-            any(isinstance(t, ast.Name) and t.id == RATCHET_CEILING_NAME for t in targets)
+            any(isinstance(t, ast.Name) and t.id == name for t in targets)
             and isinstance(value, ast.Constant)
             and type(value.value) is int
         ):
-            ceiling = value.value
-    if ceiling is None or ceiling <= 0:
-        return None, "ratchet_ceiling_not_found"
-    return ceiling, ""
+            limit = value.value
+    if limit is None or limit <= 0:
+        return None, f"{label}_ceiling_not_found"
+    return limit, ""
+
+
+def _ratchet_ceiling(root: Path) -> tuple[int | None, str]:
+    """The ceiling literal from the ratchet test (its single source), else ``(None, reason)``."""
+    return _literal_limit(root, RATCHET_TEST_PATH, RATCHET_CEILING_NAME, "ratchet")
+
+
+def _effective_module_limit(
+    root: Path, path: str, ceiling: tuple[int | None, str] | None = None
+) -> tuple[int | None, str, str]:
+    """``(limit, reason, own_test)`` for one ``src/aiworkhub`` module.
+
+    The limit is the global ceiling, or the module's own limit from
+    ``MODULE_OWN_LIMITS`` when that is lower; ``own_test`` names the test that
+    owns it and is ``""`` when the global ceiling governs. An own limit that
+    cannot be read never loosens anything: the global ceiling stands. ``ceiling``
+    is an already-read ``_ratchet_ceiling(root)`` result.
+    """
+    limit, reason = _ratchet_ceiling(root) if ceiling is None else ceiling
+    own = MODULE_OWN_LIMITS.get(path)
+    if own is None:
+        return limit, reason, ""
+    own_limit, _own_reason = _literal_limit(root, own[0], own[1], "module_limit")
+    if own_limit is None or (limit is not None and own_limit >= limit):
+        return limit, reason, ""
+    return own_limit, "", own[0]
 
 
 def _module_line_count(root: Path, path: str) -> int:
