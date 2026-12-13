@@ -425,6 +425,7 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_context_graph_range": _MANAGER,
     "aiworkhub_manager_context_graph_related": _MANAGER,
     "aiworkhub_manager_context_graph_event_write": _MANAGER_CALLABLE,
+    "aiworkhub_manager_topic_close": _MANAGER_CALLABLE,
     "aiworkhub_manager_context_graph_rebuild": _MANAGER_CALLABLE,
     "aiworkhub_manager_workforce_catalog": _MANAGER,
     "aiworkhub_manager_workforce_rank": _MANAGER,

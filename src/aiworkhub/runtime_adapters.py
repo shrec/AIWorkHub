@@ -2384,6 +2384,8 @@ MANAGER_SEAT_MCP_TOOLS: tuple[str, ...] = (
     # Own-loop observation only (never start/send/rotate/close/ensure).
     "aiworkhub_manager_loop_status",
     "aiworkhub_manager_loop_events",
+    # Mark an owner thread closed in the Context Graph (idempotent per session and topic).
+    "aiworkhub_manager_topic_close",
     # Opening task cards (pending only; launch/finalize stay out).
     "aiworkhub_task_create",
     "aiworkhub_task_create_from_template",

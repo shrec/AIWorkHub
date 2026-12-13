@@ -813,13 +813,15 @@ def send(
     )
 
 
-def rotate(repo: str | Path, reason: str) -> dict[str, Any]:
+def rotate(repo: str | Path, reason: str, keep: str = "", drop: str = "") -> dict[str, Any]:
     """End the session with a handoff, on a background thread.
 
     Refused with ``manager_turn_in_progress``, not queued, while a turn runs.
     A handoff needs the session's live backend: with no session it is refused
     as ``no_active_manager_session``, and a session with no backend bound (a
     passive or just-restored one) as ``manager_session_not_bound``.
+    ``keep``/``drop`` are optional owner notes the orchestrator normalizes and
+    clips to 500 characters each.
     """
 
     entry, err = _entry_or_error(repo)
@@ -829,6 +831,12 @@ def rotate(repo: str | Path, reason: str) -> dict[str, Any]:
         return {"ok": False, "error": "no_active_manager_session"}
     if not entry.orchestrator.bound:
         return {"ok": False, "error": "manager_session_not_bound"}
+    if keep or drop:
+        return _dispatch_turn(
+            repo,
+            lambda orchestrator: orchestrator.rotate(reason, keep=keep, drop=drop),
+            record_last_turn=False,
+        )
     return _dispatch_turn(
         repo, lambda orchestrator: orchestrator.rotate(reason), record_last_turn=False
     )

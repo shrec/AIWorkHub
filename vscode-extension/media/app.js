@@ -398,6 +398,11 @@ const elements = {
   managerChatModelInput: document.querySelector("#manager-chat-model"),
   managerChatReasoningSelect: document.querySelector("#manager-chat-reasoning"),
   managerChatRotate: document.querySelector("#manager-chat-rotate"),
+  managerChatRotateForm: document.querySelector("#manager-chat-rotate-form"),
+  managerChatRotateKeep: document.querySelector("#manager-chat-rotate-keep"),
+  managerChatRotateDrop: document.querySelector("#manager-chat-rotate-drop"),
+  managerChatRotateCancel: document.querySelector("#manager-chat-rotate-cancel"),
+  managerChatRotateSubmit: document.querySelector("#manager-chat-rotate-submit"),
   managerChatClose: document.querySelector("#manager-chat-close"),
   managerChatStop: document.querySelector("#manager-chat-stop"),
   managerChatStatus: document.querySelector("#manager-chat-status"),
@@ -8172,6 +8177,12 @@ function applyManagerChatSessionUi() {
   if (elements.managerChatRotate) {
     elements.managerChatRotate.disabled = !hasSession || state.managerChatRunning;
   }
+  // The submit button mirrors the Rotate… button so an open form shows it cannot send.
+  // A running turn keeps the form open (the typed notes survive); a lost session closes it.
+  if (elements.managerChatRotateSubmit) {
+    elements.managerChatRotateSubmit.disabled = !hasSession || state.managerChatRunning;
+  }
+  if (!hasSession) closeManagerChatRotateForm();
   if (elements.managerChatClose) {
     elements.managerChatClose.disabled = !hasSession || state.managerChatRunning;
   }
@@ -9724,11 +9735,44 @@ if (elements.managerChatNewSession && typeof elements.managerChatNewSession.addE
   });
 }
 
+// Rotate… opens a small form: plain-text keep and drop notes (maxlength 500), then
+// posts {reason, keep, drop}. Cancel closes the form and posts nothing. Without the
+// form in the page the click rotates with the reason alone, as before.
+const MANAGER_CHAT_ROTATE_NOTE_MAX = 500;
+function managerChatRotateNote(input) {
+  return String((input && input.value) || "").replace(/\s+/g, " ").trim().slice(0, MANAGER_CHAT_ROTATE_NOTE_MAX);
+}
+function closeManagerChatRotateForm() {
+  if (elements.managerChatRotateForm) elements.managerChatRotateForm.hidden = true;
+  if (elements.managerChatRotateKeep) elements.managerChatRotateKeep.value = "";
+  if (elements.managerChatRotateDrop) elements.managerChatRotateDrop.value = "";
+}
 if (elements.managerChatRotate && typeof elements.managerChatRotate.addEventListener === "function") {
   elements.managerChatRotate.addEventListener("click", () => {
     if (elements.managerChatRotate.disabled || !state.managerChatSession) return;
-    vscode.postMessage({ type: "managerLoopRotate", reason: "owner_requested" });
+    if (!elements.managerChatRotateForm) {
+      vscode.postMessage({ type: "managerLoopRotate", reason: "owner_requested" });
+      return;
+    }
+    elements.managerChatRotateForm.hidden = false;
+    if (elements.managerChatRotateKeep && typeof elements.managerChatRotateKeep.focus === "function") {
+      elements.managerChatRotateKeep.focus();
+    }
   });
+}
+if (elements.managerChatRotateForm && typeof elements.managerChatRotateForm.addEventListener === "function") {
+  elements.managerChatRotateForm.addEventListener("submit", (event) => {
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    if (elements.managerChatRotate && elements.managerChatRotate.disabled) return;
+    if (!state.managerChatSession) return;
+    const keep = managerChatRotateNote(elements.managerChatRotateKeep);
+    const drop = managerChatRotateNote(elements.managerChatRotateDrop);
+    vscode.postMessage({ type: "managerLoopRotate", reason: "owner_requested", keep, drop });
+    closeManagerChatRotateForm();
+  });
+}
+if (elements.managerChatRotateCancel && typeof elements.managerChatRotateCancel.addEventListener === "function") {
+  elements.managerChatRotateCancel.addEventListener("click", closeManagerChatRotateForm);
 }
 
 if (elements.managerChatClose && typeof elements.managerChatClose.addEventListener === "function") {

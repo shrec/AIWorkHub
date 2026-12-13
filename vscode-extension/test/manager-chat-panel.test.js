@@ -1021,6 +1021,11 @@ function loadWebviewSlice() {
     managerChatModelInput: makeFakeElement("select"),
     managerChatStart: makeFakeElement("button"),
     managerChatRotate: makeFakeElement("button"),
+    managerChatRotateForm: Object.assign(makeFakeElement("form"), { hidden: true }),
+    managerChatRotateKeep: makeFakeElement("input"),
+    managerChatRotateDrop: makeFakeElement("input"),
+    managerChatRotateCancel: makeFakeElement("button"),
+    managerChatRotateSubmit: makeFakeElement("button"),
     managerChatClose: makeFakeElement("button"),
     managerChatStop: Object.assign(makeFakeElement("button"), { click() { trigger(this, "click"); } }),
     managerChatMenu: makeFakeElement("details"),
@@ -2386,7 +2391,7 @@ function managerChatComposerMarkup() {
 
 test("the extension.js webview HTML carries a disabled #manager-chat-close button next to Rotate in the overflow menu", () => {
   const markup = managerChatMenuMarkup();
-  assert.match(markup, /id="manager-chat-rotate" disabled>Rotate<\/button>/);
+  assert.match(markup, /id="manager-chat-rotate" disabled>Rotate…<\/button>/);
   assert.match(markup, /<button type="button" id="manager-chat-close" disabled>Close<\/button>/);
 });
 
@@ -2877,25 +2882,111 @@ test("a restore error shows a notice and only pulls status", () => {
   assert.deepEqual(plain(harness.posts), [{ type: "managerLoopStatus" }]);
 });
 
-test("Rotate posts the owner-requested reason only when enabled with a session", () => {
+test("Rotate… opens the form only when enabled with a session, and posts nothing yet", () => {
   const harness = loadWebviewSlice();
   const { elements } = harness;
   harness.state.managerChatSession = "mls-" + "d".repeat(32);
   elements.managerChatRotate.disabled = false;
 
   trigger(elements.managerChatRotate, "click");
-  assert.deepEqual(plain(harness.posts.at(-1)), { type: "managerLoopRotate", reason: "owner_requested" });
-
-  harness.posts.length = 0;
-  elements.managerChatRotate.disabled = true;
-  trigger(elements.managerChatRotate, "click");
+  assert.equal(elements.managerChatRotateForm.hidden, false);
   assert.deepEqual(plain(harness.posts), []);
 
   harness.posts.length = 0;
+  elements.managerChatRotateForm.hidden = true;
+  elements.managerChatRotate.disabled = true;
+  trigger(elements.managerChatRotate, "click");
+  assert.equal(elements.managerChatRotateForm.hidden, true);
+  assert.deepEqual(plain(harness.posts), []);
+
   elements.managerChatRotate.disabled = false;
   harness.state.managerChatSession = null;
   trigger(elements.managerChatRotate, "click");
+  assert.equal(elements.managerChatRotateForm.hidden, true);
   assert.deepEqual(plain(harness.posts), []);
+});
+
+test("the Rotate… form posts reason, keep and drop, normalized and clipped to 500", () => {
+  const harness = loadWebviewSlice();
+  const { elements } = harness;
+  harness.state.managerChatSession = "mls-" + "d".repeat(32);
+  elements.managerChatRotate.disabled = false;
+
+  trigger(elements.managerChatRotate, "click");
+  elements.managerChatRotateKeep.value = "  decision  A\n and B ";
+  elements.managerChatRotateDrop.value = "x".repeat(900);
+  trigger(elements.managerChatRotateForm, "submit");
+
+  assert.deepEqual(plain(harness.posts), [
+    { type: "managerLoopRotate", reason: "owner_requested", keep: "decision A and B", drop: "x".repeat(500) },
+  ]);
+  assert.equal(elements.managerChatRotateForm.hidden, true);
+  assert.equal(elements.managerChatRotateKeep.value, "");
+  assert.equal(elements.managerChatRotateDrop.value, "");
+});
+
+test("Cancel on the Rotate… form closes it and sends nothing", () => {
+  const harness = loadWebviewSlice();
+  const { elements } = harness;
+  harness.state.managerChatSession = "mls-" + "d".repeat(32);
+  elements.managerChatRotate.disabled = false;
+
+  trigger(elements.managerChatRotate, "click");
+  elements.managerChatRotateKeep.value = "keep this";
+  trigger(elements.managerChatRotateCancel, "click");
+
+  assert.equal(elements.managerChatRotateForm.hidden, true);
+  assert.equal(elements.managerChatRotateKeep.value, "");
+  assert.deepEqual(plain(harness.posts), []);
+});
+
+test("an open Rotate… form keeps its notes while a turn runs and closes when the session goes", () => {
+  const harness = loadWebviewSlice();
+  const { elements } = harness;
+  harness.state.managerChatSession = "mls-" + "d".repeat(32);
+  elements.managerChatRotate.disabled = false;
+
+  trigger(elements.managerChatRotate, "click");
+  elements.managerChatRotateKeep.value = "keep this";
+
+  harness.state.managerChatRunning = true;
+  harness.api.applyManagerChatSessionUi();
+  assert.equal(elements.managerChatRotateForm.hidden, false);
+  assert.equal(elements.managerChatRotateKeep.value, "keep this");
+  assert.equal(elements.managerChatRotateSubmit.disabled, true);
+
+  harness.state.managerChatRunning = false;
+  harness.api.applyManagerChatSessionUi();
+  assert.equal(elements.managerChatRotateForm.hidden, false);
+  assert.equal(elements.managerChatRotateSubmit.disabled, false);
+
+  harness.state.managerChatSession = null;
+  harness.api.applyManagerChatSessionUi();
+  assert.equal(elements.managerChatRotateForm.hidden, true);
+  assert.equal(elements.managerChatRotateKeep.value, "");
+  assert.deepEqual(plain(harness.posts), []);
+});
+
+test("extension forwards keep and drop to aiworkhub_manager_loop_rotate, clipped to 500", async () => {
+  const harness = loadHostSlice();
+  const client = makeClient();
+  harness.setClient(client);
+  const view = makeView();
+
+  harness.api.handleInboundMessage(view, {
+    type: "managerLoopRotate",
+    reason: "owner_requested",
+    keep: "k".repeat(900),
+    drop: "drop me",
+  });
+  harness.api.handleInboundMessage(view, { type: "managerLoopRotate", reason: "owner_requested", keep: "", drop: "  " });
+  await flush();
+
+  const rotates = harness.managerLoopClientInstances[0].calls.filter(
+    (call) => call.name === "aiworkhub_manager_loop_rotate",
+  );
+  assert.deepEqual(plain(rotates[0].args), { reason: "owner_requested", keep: "k".repeat(500), drop: "drop me" });
+  assert.deepEqual(plain(rotates[1].args), { reason: "owner_requested" });
 });
 
 test("a rotate reply refreshes status and the current session's events", () => {

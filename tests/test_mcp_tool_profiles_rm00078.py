@@ -61,8 +61,9 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # registration-gated (the accept it runs refuses without writes): 267 / 263.
 # NF-2026-01016: + aiworkhub_manager_recipe_unregister, manager-callable like recipe_register and not
 # registration-gated (unregister refuses without writes): 268 / 264.
-_PRE_TABLE_ALL_COUNT = 268
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 264
+# manager-context-pruning-2: + aiworkhub_manager_topic_close, manager-callable (unlisted): 269 / 265.
+_PRE_TABLE_ALL_COUNT = 269
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 265
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).

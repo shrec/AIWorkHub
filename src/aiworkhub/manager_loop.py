@@ -111,6 +111,22 @@ HANDOFF_PROMPT = (
     "`<topic> — <outcome> [ev:<first>..<last>]`, so the successor can fetch its events "
     "instead of carrying them. Reply with the handoff only."
 )
+ROTATION_NOTE_LIMIT = 500
+
+
+def normalize_rotation_note(value: object) -> str:
+    """Whitespace-normalize an owner keep/drop note and clip it to ``ROTATION_NOTE_LIMIT``."""
+
+    return " ".join(str(value or "").split())[:ROTATION_NOTE_LIMIT]
+
+
+def rotation_keep_drop_clause(keep: str, drop: str) -> str:
+    """The sentence appended to the handoff prompt when keep or drop is non-empty."""
+
+    return (
+        f" Keep verbatim under decisions/open: {keep}."
+        f" Move to archive (refs only): {drop}."
+    )
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,63}$")
 _FILE_SUFFIXES = {"sessions": ".json", "events": ".jsonl", "handoffs": ".md"}
 _CLIP_MARK = "\n[truncated]"
@@ -1311,10 +1327,14 @@ class ManagerOrchestrator:
         with self._exclusive():
             return self._turn(f"callback: {task_id} -> {state}", "callback", task_id)
 
-    def rotate(self, reason: str) -> dict[str, Any]:
-        """End the session: ask for a handoff, persist it, close, release the lock."""
+    def rotate(self, reason: str, keep: str = "", drop: str = "") -> dict[str, Any]:
+        """End the session: ask for a handoff, persist it, close, release the lock.
+
+        ``keep`` and ``drop`` are optional owner notes (what must survive verbatim and
+        what may move to the archive); each is normalized and clipped to 500 characters.
+        """
         with self._exclusive():
-            return self._rotate(reason, successor=False)
+            return self._rotate(reason, successor=False, keep=keep, drop=drop)
 
     def close(self) -> None:
         """Release the backend and the lock at shutdown, without a model turn.
@@ -2086,14 +2106,21 @@ class ManagerOrchestrator:
                 with contextlib.suppress(Exception):  # the event log may be what failed
                     self._record(session, turn, "error", {"source": source, "error": _failure(exc)})
 
-    def _rotate(self, reason: str, *, successor: bool) -> dict[str, Any]:
+    def _rotate(
+        self, reason: str, *, successor: bool, keep: str = "", drop: str = ""
+    ) -> dict[str, Any]:
         session, backend = self._active()
         reason = " ".join(str(reason).split())[:200] or "unspecified"
+        keep = normalize_rotation_note(keep)
+        drop = normalize_rotation_note(drop)
         turn = session.turn_count + 1
-        self._record(session, turn, "handoff_request", {"reason": reason})
-        events, _, reply = self._exchange(
-            session, turn, HANDOFF_PROMPT.format(reason=reason), owner_turn=False
-        )
+        request: dict[str, Any] = {"reason": reason}
+        prompt = HANDOFF_PROMPT.format(reason=reason)
+        if keep or drop:
+            request.update(keep=keep, drop=drop)
+            prompt += rotation_keep_drop_clause(keep, drop)
+        self._record(session, turn, "handoff_request", request)
+        events, _, reply = self._exchange(session, turn, prompt, owner_turn=False)
         failures = [
             str(event["payload"].get("error") or event["payload"])
             for event in events if event["type"] == "error"

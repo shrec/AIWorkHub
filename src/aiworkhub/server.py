@@ -3192,6 +3192,23 @@ def aiworkhub_manager_context_graph_event_write(
 
 
 @mcp.tool()
+def aiworkhub_manager_topic_close(topic: str, outcome: str) -> dict[str, Any]:
+    """MANAGER WRITE: mark an owner thread closed with one Context Graph event.
+
+    Writes one ``topic_closed`` event for the current manager session; calling it
+    again with the same topic writes nothing more. Refused, with nothing written,
+    without a verified manager, with the write gate closed, or with the Context
+    Graph disabled.
+
+    Args:
+        topic: Name of the closed thread; whitespace is normalized, the text is cut to 200 characters, and it must not be blank.
+        outcome: How the thread ended; whitespace is normalized and the text is cut to 500 characters.
+    """
+
+    return manager_ai_tools.topic_close(topic=topic, outcome=outcome)
+
+
+@mcp.tool()
 def aiworkhub_manager_context_graph_rebuild() -> dict[str, Any]:
     """MANAGER WRITE: rebuild derived graph state from the immutable ledger."""
 
@@ -4370,7 +4387,7 @@ def aiworkhub_manager_loop_send(
 
 
 @mcp.tool()
-def aiworkhub_manager_loop_rotate(reason: str) -> dict[str, Any]:
+def aiworkhub_manager_loop_rotate(reason: str, keep: str = "", drop: str = "") -> dict[str, Any]:
     """MANAGER WRITE: close the session with a handoff, in the background.
 
     Returns at once with ``state: "running"``; a call while a turn is already
@@ -4380,11 +4397,15 @@ def aiworkhub_manager_loop_rotate(reason: str) -> dict[str, Any]:
 
     Args:
         reason: Free-text reason recorded with the handoff request; whitespace is normalized, the text is cut to 200 characters, and a blank value is recorded as unspecified.
+        keep: Optional text that must survive verbatim under the handoff's decisions/open; whitespace is normalized and the text is cut to 500 characters.
+        drop: Optional text that may move to the archive as references only; whitespace is normalized and the text is cut to 500 characters.
     """
 
     root, refusal = _manager_loop_repo_root(launching=True)
     if refusal is not None:
         return refusal
+    if keep or drop:
+        return manager_loop_service.rotate(root, reason, keep=keep, drop=drop)
     return manager_loop_service.rotate(root, reason)
 
 

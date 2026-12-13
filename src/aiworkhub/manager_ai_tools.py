@@ -1155,6 +1155,39 @@ def context_graph_event_write(
     return {**result, "manager": manager, "surface": "manager_mcp"}
 
 
+TOPIC_CLOSE_EVENT_TYPE = "topic_closed"
+TOPIC_CLOSE_TOPIC_LIMIT = 200
+TOPIC_CLOSE_OUTCOME_LIMIT = 500
+
+
+def topic_close(*, topic: str, outcome: str) -> dict[str, Any]:
+    """Mark one owner thread closed: one ``topic_closed`` Context Graph event per (session, topic).
+
+    The idempotency key is derived from the verified manager session and the
+    normalized topic, so a repeat returns the stored event and writes nothing.
+    Refused, with nothing written, without a verified manager, with the write
+    gate closed, or with the Context Graph disabled (the writer's own refusals).
+    """
+    context, manager = _manager_context()
+    if context is None:
+        return manager
+    bounded_topic = " ".join(str(topic or "").split())[:TOPIC_CLOSE_TOPIC_LIMIT]
+    if not bounded_topic:
+        return {"ok": False, "error": "topic_required", "manager": manager, "surface": "manager_mcp"}
+    bounded_outcome = " ".join(str(outcome or "").split())[:TOPIC_CLOSE_OUTCOME_LIMIT]
+    digest = hashlib.sha256(
+        f"{manager['session_id']}\0{bounded_topic}".encode("utf-8")
+    ).hexdigest()[:48]
+    return context_graph_event_write(
+        role="manager",
+        event_type=TOPIC_CLOSE_EVENT_TYPE,
+        content=bounded_outcome,
+        source_ref="aiworkhub_manager_topic_close",
+        idempotency_key=f"{TOPIC_CLOSE_EVENT_TYPE}:{digest}",
+        metadata={"topic": bounded_topic},
+    )
+
+
 def context_graph_rebuild() -> dict[str, Any]:
     context, manager = _manager_context()
     if context is None:

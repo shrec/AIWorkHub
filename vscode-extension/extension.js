@@ -13967,9 +13967,17 @@ function handleInboundMessage(view, message) {
       runManagerLoopAction(view, "send", sendArgs);
       break;
     }
-    case "managerLoopRotate":
-      runManagerLoopAction(view, "rotate", { reason: String(message.reason || "").slice(0, 1000) });
+    case "managerLoopRotate": {
+      const rotateArgs = { reason: String(message.reason || "").slice(0, 1000) };
+      // keep/drop are optional owner notes; send them only when non-empty so a
+      // reason-only rotate keeps its exact arguments. The server clips to 500 too.
+      const rotateKeep = String(message.keep || "").slice(0, 500);
+      const rotateDrop = String(message.drop || "").slice(0, 500);
+      if (rotateKeep.trim()) rotateArgs.keep = rotateKeep;
+      if (rotateDrop.trim()) rotateArgs.drop = rotateDrop;
+      runManagerLoopAction(view, "rotate", rotateArgs);
       break;
+    }
     case "managerLoopClose":
       vscode.window.showWarningMessage("Close this manager session?", { modal: true }, "Close").then((choice) => {
         if (choice === "Close") runManagerLoopAction(view, "close", {});
@@ -16318,7 +16326,7 @@ function getHtmlForWebview(webview, extensionUri) {
           <details class="manager-chat-menu" id="manager-chat-menu">
             <summary aria-label="Session actions" title="Session actions">…</summary>
             <div class="manager-chat-menu-panel">
-              <button type="button" id="manager-chat-rotate" disabled>Rotate</button>
+              <button type="button" id="manager-chat-rotate" disabled>Rotate…</button>
               <button type="button" id="manager-chat-rename-session">Rename</button>
               <button type="button" id="manager-chat-new-session">New</button>
               <button type="button" id="manager-chat-close" disabled>Close</button>
@@ -16328,6 +16336,18 @@ function getHtmlForWebview(webview, extensionUri) {
           </details>
           <button type="button" class="dialog-close" id="manager-chat-collapse" aria-controls="manager-chat-sidebar" aria-expanded="true">Collapse</button>
         </div>
+        <form class="manager-chat-rotate-form" id="manager-chat-rotate-form" aria-label="Rotate session" hidden>
+          <label>Keep verbatim (decisions / open)
+            <input type="text" id="manager-chat-rotate-keep" maxlength="500" autocomplete="off">
+          </label>
+          <label>Move to archive (refs only)
+            <input type="text" id="manager-chat-rotate-drop" maxlength="500" autocomplete="off">
+          </label>
+          <div class="manager-chat-rotate-actions">
+            <button type="submit" id="manager-chat-rotate-submit">Rotate</button>
+            <button type="button" id="manager-chat-rotate-cancel">Cancel</button>
+          </div>
+        </form>
         <div class="needfix-toolbar">
           <select id="manager-chat-backend" class="compact-select" aria-label="Manager backend" hidden>
             <option value="claude_cli">claude_cli</option>
