@@ -534,7 +534,10 @@ def test_a_bad_include_card_is_still_refused_first(decisions, tool):
 def test_a_plain_accept_reply_is_exactly_what_it_was(decisions):
     root = decisions.root
 
-    receipt = server.aiworkhub_agent_accept_review(request_id=REQUEST_ID, task_id=TASK_ID)
+    # NF-2026-01021: detail="full" is the pre-change reply, byte for byte.
+    receipt = server.aiworkhub_agent_accept_review(
+        request_id=REQUEST_ID, task_id=TASK_ID, detail="full"
+    )
 
     card = task_store.get_task(root, TASK_ID)
     # The one addition is the auto-commit report; this root is no git work tree.

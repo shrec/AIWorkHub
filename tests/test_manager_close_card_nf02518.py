@@ -346,6 +346,7 @@ def test_green_card_is_accepted_by_one_call_with_a_compact_reply(hub) -> None:
             "confirm_high_risk": False,
             "lesson_candidate": None,
             "no_new_lesson_reason": None,
+            "detail": "full",
         }
     ]
 
@@ -401,6 +402,7 @@ def test_accept_is_never_given_a_correction_or_a_disposition(hub) -> None:
         "confirm_high_risk",
         "lesson_candidate",
         "no_new_lesson_reason",
+        "detail",
     }
 
 

@@ -55,6 +55,7 @@ _ACCEPT_PARAMETERS = [
     "risk_signals", "reviewer_reports", "reviewer_request_ids", "confirm_high_risk",
     "manager_correction", "include_card", "lesson_candidate", "promote_ai_memory",
     "extra_evidence_ids", "no_new_lesson_reason", "auto_commit", "commit_message",
+    "detail",
 ]
 _PAYLOAD_PREFIX = "NF01626_PAYLOAD="
 _HOLDER_FACTS = ("started_at", "holder_pid", "holder_server_version", "holder_identity")

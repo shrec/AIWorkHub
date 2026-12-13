@@ -852,6 +852,7 @@ from . import manager_ai_tools
 from . import manager_lane
 from . import manager_loop_service
 from . import manager_recipe_tools
+from . import manager_reply_compact
 from . import manager_skill_tools
 from . import platform_io
 from . import process_launcher
@@ -1338,6 +1339,10 @@ _CARD_DETAIL_MODES = ("brief", "summary", "evidence", "full")
 CardInclude = Literal["none", "summary", "full"]
 StatusDetail = Literal["summary", "evidence", "full"]
 CardDetail = Literal["brief", "summary", "evidence", "full"]
+# NF-2026-01021: review_packet / accept_review reply detail; one vocabulary,
+# the refusal tuple derived from the Literal the MCP schema exposes.
+ReplyDetail = Literal["summary", "full"]
+_REPLY_DETAIL_MODES: tuple[str, ...] = typing.get_args(ReplyDetail)
 InfrastructureFailureCategory = Literal[
     "validation_environment",
     "provider_runtime",
@@ -1778,6 +1783,40 @@ def _detail_refusal(detail: str, modes: tuple[str, ...] = _STATUS_DETAIL_MODES) 
         "error": "invalid_detail",
         "allowed": list(modes),
         "received": str(detail)[:40],
+    }
+
+
+def _reply_at_detail(reply: Any, detail: str, compactor: Any) -> Any:
+    """NF-2026-01021: the MCP reply at ``detail``; only an ``ok`` reply is compacted.
+
+    ``full`` returns ``reply`` itself, so its bytes are exactly the pre-change
+    reply. A refusal or error is never compacted. A compactor that raises
+    never fails the tool call: the full reply comes back with
+    ``compact_error=<ExceptionName>``.
+    """
+
+    if detail == "full" or not isinstance(reply, dict) or reply.get("ok") is not True:
+        return reply
+    try:
+        return compactor(reply)
+    except Exception as exc:  # noqa: BLE001 -- fail closed to the full reply
+        return {**reply, "compact_error": type(exc).__name__}
+
+
+def _review_batch_at_detail(batch: Any, detail: str) -> Any:
+    """Each ``request_ids`` member compacted exactly like a single call; envelope untouched."""
+
+    if detail == "full" or not isinstance(batch, dict) or batch.get("ok") is not True:
+        return batch
+    packets = batch.get("packets")
+    if not isinstance(packets, list):
+        return batch
+    return {
+        **batch,
+        "packets": [
+            _reply_at_detail(packet, detail, manager_reply_compact.compact_review_packet)
+            for packet in packets
+        ],
     }
 
 
@@ -8756,6 +8795,7 @@ def aiworkhub_review_packet(
     view: ReviewView = "packet",
     task_ids: list[str] | None = None,
     batch_label: str | None = None,
+    detail: ReplyDetail = "summary",
 ) -> dict[str, Any]:
     """READ-ONLY: ONE bounded review packet for a ``review_ready`` candidate.
 
@@ -8800,8 +8840,13 @@ def aiworkhub_review_packet(
         view: packet (default) for one candidate's bounded review packet, or checklist for the whole review queue grouped by topic/runner with its review checklist; any other value is refused.
         task_ids: checklist view only: keep only these task ids in codex_review_checklist; omit to keep every task waiting in the review queue.
         batch_label: checklist view only: free-text label echoed back as batch_label in the reply; it does not filter anything.
+        detail: summary (default) folds only green or advisory evidence of an ok packet (passed validation output tails, passed gate checks, non-blocking out-of-scope citation drift, finding_diff_context, a non-red base_ci, fully acked steering), each listed under folded_sections as {bytes, sha256}; full returns today's whole packet. Applies to each request_ids member alike; errors and the checklist view are unchanged; any other value is refused.
     """
 
+    detail_refusal = _detail_refusal(detail, _REPLY_DETAIL_MODES)
+    if detail_refusal is not None:
+        return {"schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID, "readonly": True,
+                **detail_refusal}
     if view not in _REVIEW_VIEWS:
         return {
             "schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID,
@@ -8838,7 +8883,7 @@ def aiworkhub_review_packet(
                 "readonly": True,
                 "error": "request_ids_exclusive_with_request_id_and_task_id",
             }
-        return _review_packet_batch(list(request_ids), max_bytes)
+        return _review_batch_at_detail(_review_packet_batch(list(request_ids), max_bytes), detail)
     if not request_id and not task_id:
         return {
             "schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID,
@@ -8851,8 +8896,12 @@ def aiworkhub_review_packet(
     )
     if refusal is not None:
         return {"schema_id": completion_inbox.REVIEW_PACKET_SCHEMA_ID, "readonly": True, **refusal}
-    return _with_request_id_source(
-        _review_packet_one(resolved, task_id, max_bytes), resolved, source
+    return _reply_at_detail(
+        _with_request_id_source(
+            _review_packet_one(resolved, task_id, max_bytes), resolved, source
+        ),
+        detail,
+        manager_reply_compact.compact_review_packet,
     )
 
 
@@ -9452,6 +9501,7 @@ def aiworkhub_agent_accept_review(
     no_new_lesson_reason: str | None = None,
     auto_commit: bool = True,
     commit_message: str | None = None,
+    detail: ReplyDetail = "summary",
 ) -> dict[str, Any]:
     """COORDINATOR/WRITE-GATED: accept one ``review_ready`` request, phase 2.
 
@@ -9554,15 +9604,20 @@ def aiworkhub_agent_accept_review(
         no_new_lesson_reason: Instead of a lesson, record why none is owed: duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code; refused together with lesson_candidate.
         auto_commit: Default true: after a successful accept, git-commit exactly the receipt's promoted_paths (hooks run; never amend, push or --no-verify) and report it under commit; false leaves the commit to you.
         commit_message: Commit message to use instead of the generated "<fix|feat>(<topic>): <title>"; the Resolves/AIWorkHub-Task/AIWorkHub-Request and aiworkhub.commitTrailer trailers are still appended.
+        detail: summary (default) folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt of a successful receipt to their id fields, each listed under folded_sections as {bytes, sha256}; full returns the whole receipt. Refusals and errors are identical under both; any other value is refused before the accept runs.
     """
 
     # Refuse a bad render mode or a contradictory learning close-out BEFORE the
     # accept runs: checking afterwards would answer ``ok: False`` for a promotion
     # that already landed and throw the receipt away.
-    refusal = _include_card_refusal(include_card) or _learning_closeout_refusal(
-        lesson_candidate=lesson_candidate,
-        promote_ai_memory=promote_ai_memory,
-        no_new_lesson_reason=no_new_lesson_reason,
+    refusal = (
+        _detail_refusal(detail, _REPLY_DETAIL_MODES)
+        or _include_card_refusal(include_card)
+        or _learning_closeout_refusal(
+            lesson_candidate=lesson_candidate,
+            promote_ai_memory=promote_ai_memory,
+            no_new_lesson_reason=no_new_lesson_reason,
+        )
     )
     if refusal is not None:
         return refusal
@@ -9623,7 +9678,7 @@ def aiworkhub_agent_accept_review(
                 task_id=task_id, request_id=request_id, commit_message=commit_message,
             )
         receipt[phase_key] = dict(phases)
-        return _with_learning_closeout(
+        closed_out = _with_learning_closeout(
             receipt,
             task_id=task_id,
             request_id=request_id,
@@ -9631,6 +9686,11 @@ def aiworkhub_agent_accept_review(
             promote_ai_memory=promote_ai_memory,
             extra_evidence_ids=extra_evidence_ids,
             no_new_lesson_reason=no_new_lesson_reason,
+        )
+        # NF-2026-01021: compacted last, after commit and learning close-out read
+        # the full receipt; only an ok receipt folds.
+        return _reply_at_detail(
+            closed_out, detail, manager_reply_compact.compact_accept_receipt
         )
 
 
@@ -9728,12 +9788,15 @@ def aiworkhub_manager_close_card(
             "red": fold["red"],
             "next_calls": fold["next_calls"],
         }
+    # NF-2026-01021: close_card reads the full receipt (_close_card_receipt,
+    # include_receipt); it compacts its own reply, never the accept's.
     reply = aiworkhub_agent_accept_review(
         request_id=resolved,
         task_id=task_id,
         confirm_high_risk=bool(confirm_high_risk),
         lesson_candidate=lesson_candidate or None,
         no_new_lesson_reason=no_new_lesson_reason or None,
+        detail="full",
     )
     if not isinstance(reply, dict) or not reply.get("ok"):
         error = reply.get("error") if isinstance(reply, dict) else "accept_reply_unreadable"
