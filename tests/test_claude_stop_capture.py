@@ -181,7 +181,10 @@ def test_missing_or_garbled_cursor_restarts_without_duplicates(tmp_path: Path) -
 
 
 @pytest.mark.wall_clock_bound
-def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path) -> None:
+# The frozen clock is the fast host: no run hits the time bound, so the second
+# run stops at exactly message 200 and a third, empty run reports completion.
+@pytest.mark.parametrize("clock", [time.monotonic, lambda: 0.0], ids=["real", "frozen"])
+def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path, clock) -> None:
     repo = _repo(tmp_path)
     _set_context_graph(repo, True)
     records = [
@@ -195,14 +198,16 @@ def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path) -> N
     # Every run makes progress, so at most 200 runs can be needed.
     while runs < 200:
         started = time.monotonic()
-        result = capture.capture_transcript(repo, str(transcript), SESSION)
+        result = capture.capture_transcript(repo, str(transcript), SESSION, clock=clock)
         elapsed = time.monotonic() - started
         runs += 1
         # Either the run finished well inside the 10 s hook budget, or it
         # stopped at a named per-run bound and the next run resumes from it.
         bounded = result["reason"] in ("time_bound", "message_bound")
         assert elapsed < 10.0 * wall_clock_scale() or bounded, (elapsed, result)
-        assert 1 <= result["captured"] <= capture.MAX_MESSAGES_PER_RUN, result
+        # Only the run that reports completion may find nothing left.
+        assert result["captured"] >= 1 or result["complete"], result
+        assert result["captured"] <= capture.MAX_MESSAGES_PER_RUN, result
         total += result["captured"]
         if result["captured"]:
             # Each bounded run leaves the cursor at its last captured uuid.
@@ -212,7 +217,7 @@ def test_two_hundred_messages_finish_inside_the_hook_budget(tmp_path: Path) -> N
     assert total == 200
     assert _events(repo) == 200
     assert _cursor(repo)["uuid"] == "id-199"
-    assert capture.capture_transcript(repo, str(transcript), SESSION)["captured"] == 0
+    assert capture.capture_transcript(repo, str(transcript), SESSION, clock=clock)["captured"] == 0
 
 
 def test_wall_clock_bound_stops_between_messages_and_resumes(tmp_path: Path) -> None:
