@@ -10892,7 +10892,12 @@ def validation_run(
         if full.get("ok") and timeout_override:
             result["timeout_seconds_ignored"] = True
         result["full_snapshot_reason"] = str(full.get("reason") or "")
-    green = all(row.get("returncode") == 0 for row in results)
+    # NF-2026-02652: a snapshot run that refused the candidate (red or unrunnable
+    # neighbour tests, a failed batch) is not green, whatever the declared rows say.
+    refusal = full.get("snapshot_refusal") if not contained and full.get("ok") else None
+    if refusal:
+        result["snapshot_refusal"] = dict(refusal)
+    green = not refusal and all(row.get("returncode") == 0 for row in results)
     result["all_passed"] = green
     if green and set(selected) == set(range(len(commands))):
         attached = _auto_attach_exit_preflight(ctx)

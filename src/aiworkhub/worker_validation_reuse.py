@@ -30,6 +30,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .process_launcher_validation import (
     WORKER_VALIDATION_RUN_REUSE_SOURCE,
     declared_validation_commands,
+    refusal_attempt_evidence,
 )
 from .request_metadata_limits import REQUEST_METADATA_MAX_BYTES
 
@@ -364,6 +365,56 @@ def _memoized_result(
     }
 
 
+SNAPSHOT_REFUSAL_KEY = "snapshot_refusal"
+_CAUSE_CODE = re.compile(r"[a-z0-9_.:-]{1,64}")
+
+
+def snapshot_refusal(exc: BaseException) -> dict[str, Any]:
+    """NF-2026-02652: the bounded reason a full-snapshot run refused the candidate.
+
+    The neighbour record rides on the exception exactly as the finalizer reads it
+    (``refusal_attempt_evidence``), so a red neighbour run is named by
+    ``red_neighbour_view`` -- failing nodes, first failure and reasons, each under
+    its own cap.  A run that could not start is ``neighbour_tests_unrunnable`` and
+    carries only a code-shaped cause and an exit code, never a failed test.  Any other
+    refusal is its class name; no host path or exception text is copied.
+    """
+
+    from . import accept_neighbour_tests as neighbours
+
+    _rows, recorded = refusal_attempt_evidence(exc)
+    if recorded is None:
+        return {"reason": "validation_refused:" + type(exc).__name__[:64]}
+    view = neighbours.red_neighbour_view(recorded)
+    if view is None:
+        return {"reason": "neighbour_record_not_red"}
+    kind = view["failure_kind"]
+    if kind in (neighbours.FAILURE_KIND_TEST, neighbours.FAILURE_KIND_ENVIRONMENT):
+        reason = (
+            "neighbour_tests_failed"
+            if kind == neighbours.FAILURE_KIND_TEST
+            else "neighbour_tests_environment_blocked"
+        )
+        return {
+            "reason": reason,
+            "failure_kind": kind,
+            "selected_count": len(view["selected"]),
+            "failed": list(view["failed"]),
+            "first_failure": view["first_failure"],
+            "failure_reasons": view["failure_reasons"],
+            "base_red": view["base_red"],
+            "base_red_refused": view["base_red_refused"],
+        }
+    out: dict[str, Any] = {"reason": "neighbour_tests_unrunnable"}
+    cause = recorded.get("cause")
+    if isinstance(cause, str) and _CAUSE_CODE.fullmatch(cause):
+        out["cause"] = cause
+    exit_code = recorded.get("exit_code")
+    if type(exit_code) is int:
+        out["exit_code"] = exit_code
+    return out
+
+
 def run_worker_full_snapshot(
     *,
     metadata: Mapping[str, Any],
@@ -423,14 +474,20 @@ def run_worker_full_snapshot(
         return {"ok": False, "reason": "no_candidate_changes"}
     runner = run_full_snapshot or _default_full_snapshot_runner()
     snapshot: dict[str, Any] | None
+    refusal: dict[str, Any] | None = None
     try:
         rows, snapshot = runner(workspace, metadata, metadata, candidate)
-    except worker_workspace.ValidationRunError as exc:
-        rows, snapshot = list(exc.results or []), None
     except Exception as exc:  # noqa: BLE001
-        from .worker_snapshot_tree import failure_reason  # step, errno, path (NF-2026-02364)
+        # NF-2026-02652: the finalizer's own refusal -- a red or unrunnable neighbour run
+        # (``neighbour_record``) or a failed declared batch -- is a verdict, not a lane fault.
+        if not isinstance(exc, worker_workspace.ValidationRunError) and not isinstance(
+            getattr(exc, "neighbour_record", None), Mapping
+        ):
+            from .worker_snapshot_tree import failure_reason  # step, errno, path (NF-2026-02364)
 
-        return {"ok": False, "reason": failure_reason(exc, repo=workspace.repo)}
+            return {"ok": False, "reason": failure_reason(exc, repo=workspace.repo)}
+        rows, snapshot = list(getattr(exc, "results", None) or []), None
+        refusal = snapshot_refusal(exc)
     results = [
         _worker_row(position, str(commands[position]), rows[position])
         if position < len(rows) and isinstance(rows[position], Mapping)
@@ -459,12 +516,15 @@ def run_worker_full_snapshot(
                 "validations": [dict(row) for row in rows],
             },
         )
-    return {
+    reply: dict[str, Any] = {
         "ok": True,
         "results": results,
         "tree_identity_sha256": (snapshot or {}).get("tree_identity_sha256"),
         "reuse_record_written": written is not None,
     }
+    if refusal is not None:
+        reply[SNAPSHOT_REFUSAL_KEY] = refusal
+    return reply
 
 
 def run_for_worker_context(

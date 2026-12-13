@@ -348,3 +348,111 @@ def test_request_id_must_be_hex_before_becoming_a_filename(tmp_path: Path) -> No
     assert reuse_mod.metadata_candidates(tmp_path, "../x") == []
     assert reuse_mod.metadata_candidates(tmp_path, _REQUEST.upper()) == []
     assert reuse_mod.metadata_candidates(tmp_path, _REQUEST)
+
+
+_GREEN_ROWS = [{"command": _COMMAND, "returncode": 0, "timed_out": False}]
+
+
+def _refusing_runner(recorded, rows=_GREEN_ROWS):
+    """A runner that raises what the finalizer raises for this neighbour record."""
+
+    from aiworkhub import accept_neighbour_tests
+
+    def runner(*_args, **_kwargs):
+        raise accept_neighbour_tests.finalization_neighbour_refusal(recorded, rows)
+
+    return runner
+
+
+def _refused(env, runner):
+    return reuse_mod.run_worker_full_snapshot(
+        metadata=env.metadata, commands=[_COMMAND], candidate_digest="d" * 64,
+        key_path=env.key, ledger_path=env.ledger, run_full_snapshot=runner,
+    )
+
+
+def test_red_neighbour_tests_are_named_and_the_declared_rows_stay(env) -> None:
+    secret = "/canonical/host/private/path"
+    recorded = {
+        "passed": False, "failure_kind": "test_failure",
+        "failed": ["tests/test_neighbour.py::test_red"],
+        "selected": ["tests/test_neighbour.py", "tests/test_other.py"],
+        "first_failure": "assert 1 == 2", "error": secret,
+    }
+    out = _refused(env, _refusing_runner(recorded))
+    assert out["ok"] is True
+    assert [row["returncode"] for row in out["results"]] == [0]
+    refusal = out["snapshot_refusal"]
+    assert refusal["reason"] == "neighbour_tests_failed"
+    assert refusal["failed"] == ["tests/test_neighbour.py::test_red"]
+    assert refusal["first_failure"] == "assert 1 == 2"
+    assert refusal["selected_count"] == 2
+    assert secret not in json.dumps(out)
+    assert not reuse_mod.record_path(env.ledger).exists()
+
+
+def test_unrunnable_neighbour_run_is_not_called_a_failed_test(env) -> None:
+    secret = "/canonical/host/private/path"
+    recorded = {
+        "passed": False, "failure_kind": "unrunnable", "failed": [],
+        "selected": ["tests/test_neighbour.py"], "first_failure": secret,
+        "cause": "validation_relay_missing", "exit_code": 4,
+        "command": secret, "output_tail": secret,
+    }
+    out = _refused(env, _refusing_runner(recorded))
+    assert out["ok"] is True
+    assert out["snapshot_refusal"] == {
+        "reason": "neighbour_tests_unrunnable",
+        "cause": "validation_relay_missing",
+        "exit_code": 4,
+    }
+    assert secret not in json.dumps(out)
+
+
+def test_unrunnable_cause_that_is_not_a_code_is_dropped(env) -> None:
+    recorded = {
+        "passed": False, "failure_kind": "unrunnable", "failed": [], "selected": [],
+        "cause": "/canonical/host/private/path", "exit_code": True,
+    }
+    out = _refused(env, _refusing_runner(recorded))
+    assert out["snapshot_refusal"] == {"reason": "neighbour_tests_unrunnable"}
+
+
+def test_other_validation_refusal_names_only_its_class(env) -> None:
+    from aiworkhub.worker_workspace import ValidationRunError
+
+    def runner(*_args, **_kwargs):
+        raise ValidationRunError("/canonical/host/secret", list(_GREEN_ROWS))
+
+    out = _refused(env, runner)
+    assert out["ok"] is True
+    assert out["snapshot_refusal"] == {"reason": "validation_refused:ValidationRunError"}
+    assert "secret" not in json.dumps(out)
+
+
+def test_green_run_carries_no_refusal_field(env) -> None:
+    out = _full(env, _Counters())
+    assert out["ok"] is True and "snapshot_refusal" not in out
+
+
+@pytest.mark.parametrize("refusal", [None, {"reason": "neighbour_tests_failed"}])
+def test_validation_run_is_green_only_without_a_snapshot_refusal(
+    tmp_path, monkeypatch, refusal
+) -> None:
+    from aiworkhub import worker_ai_tools_mcp as tools
+
+    full = {"ok": True, "results": [{"index": 0, "returncode": 0}]}
+    if refusal:
+        full["snapshot_refusal"] = refusal
+    workspace = SimpleNamespace(path=str(tmp_path), allowed_writes=[], repo=tmp_path)
+    monkeypatch.setattr(tools, "_contract_packet", lambda _ctx: {"validation": [_COMMAND]})
+    monkeypatch.setattr(tools, "_packet_workspace", lambda *_a: workspace)
+    monkeypatch.setattr(tools, "_candidate_bytes_digest", lambda *_a: "d" * 64)
+    monkeypatch.setattr(tools, "_validation_run_dir", lambda *_a: tmp_path)
+    monkeypatch.setattr(tools, "_auto_attach_exit_preflight", lambda _ctx: {"ok": True})
+    monkeypatch.setattr(reuse_mod, "run_for_worker_context", lambda *_a, **_k: full)
+
+    out = tools.validation_run(SimpleNamespace(contained_worker=""), index="all")
+    assert out["all_passed"] is (refusal is None)
+    assert out.get("snapshot_refusal") == refusal
+    assert ("exit_preflight" in out) is (refusal is None)
