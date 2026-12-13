@@ -38,6 +38,9 @@ from aiworkhub import process_launcher_evidence as evidence  # noqa: E402
 from aiworkhub.process_launcher_acceptance import changed_path_hashes  # noqa: E402
 from aiworkhub.worker_workspace import WorkspaceError  # noqa: E402
 
+from test_process_launcher_extraction_seams_nf01729 import (  # noqa: E402
+    PROCESS_LAUNCHER_MAX_LINES as PROCESS_LAUNCHER_LINE_RATCHET,
+)
 from test_rework_no_delta_nf1370 import (  # noqa: E402
     _PREDECESSOR,
     _finalizer,
@@ -46,7 +49,6 @@ from test_rework_no_delta_nf1370 import (  # noqa: E402
 )
 
 MARKER = evidence.NO_CHANGE_NEEDED_MARKER
-PROCESS_LAUNCHER_LINE_RATCHET = 13253
 _JUSTIFICATION = "The reject cited alpha(); the predecessor already returns 1 as specified."
 
 

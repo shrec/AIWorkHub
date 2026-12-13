@@ -22,6 +22,8 @@ def _detached_finalizations_settle_inside_their_test(monkeypatch: pytest.MonkeyP
     """NF-2026-02608: ``collect`` -> ``status`` finalizes detached; a slow
     finalization must settle before this test's monkeypatches are undone, never
     run on into another test."""
+    # Answer with the settled outcome: past the 2 s product grace a loaded host got a receipt.
+    monkeypatch.setattr(finalize_retry_dispatch, "SETTLE_GRACE_SECONDS", _DETACHED_FINALIZE_DRAIN_SECONDS)
     yield
     assert finalize_retry_dispatch.wait_idle(_DETACHED_FINALIZE_DRAIN_SECONDS), (
         "a detached finalization outlived its test"

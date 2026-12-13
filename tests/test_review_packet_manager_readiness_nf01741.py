@@ -93,7 +93,13 @@ def test_pending_without_preview_names_the_blockers_unevaluated():
     assert packet["outstanding_accept_blockers_evaluated"] is False
 
 
-def test_review_ready_with_marker_packet_is_unchanged():
+def test_review_ready_with_marker_packet_is_unchanged(monkeypatch):
+    # base_ci is a live `gh` call: one packet can time out while the next does not.
+    monkeypatch.setattr(
+        completion_inbox.ci_status,
+        "base_ci_section",
+        lambda *_a, **_k: {"state": "unavailable", "reason": "stubbed", "warnings": []},
+    )
     card = _card()
     packet = completion_inbox.review_packet(
         "R-NF", card=card, task_id="T-NF", accept_preview=_PREVIEW

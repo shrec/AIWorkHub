@@ -81,6 +81,8 @@ def _detached_finalizations_settle_inside_their_test(monkeypatch: pytest.MonkeyP
     ``TASK_B412``) through its patched ``task_engine``. Depending on
     ``monkeypatch`` makes this teardown run first: every dispatched
     finalization settles while the patches it was started under still hold."""
+    # Answer with the settled outcome: past the 2 s product grace a loaded host got a receipt.
+    monkeypatch.setattr(finalize_retry_dispatch, "SETTLE_GRACE_SECONDS", _DETACHED_FINALIZE_DRAIN_SECONDS)
     yield
     assert finalize_retry_dispatch.wait_idle(_DETACHED_FINALIZE_DRAIN_SECONDS), (
         "a detached finalization outlived its test"
