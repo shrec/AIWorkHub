@@ -7968,6 +7968,7 @@ class ProcessManager:
                 project_context_bundle=(
                     context_result.prompt_bundle if context_result is not None else ""
                 ),
+                repo_root=self.repo,
                 _budget_report=prompt_budget,
             )
             plan = self._build_adapter(

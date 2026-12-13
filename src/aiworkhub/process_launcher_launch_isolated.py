@@ -1137,6 +1137,7 @@ def launch_isolated(
                     ),
                     crash_retry_packet=crash_retry_packet,
                     adapter_id=adapter_id,
+                    repo_root=self.repo,
                     _budget_report=prompt_budget,
                 )
             include_partial_messages = (

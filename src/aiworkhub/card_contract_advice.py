@@ -353,6 +353,11 @@ def _ratchet_ceiling(root: Path) -> tuple[int | None, str]:
     return ceiling, ""
 
 
+def _module_line_count(root: Path, path: str) -> int:
+    """The line count tests/test_module_size_ratchet.py applies; read errors propagate."""
+    return len((root / path).read_text(encoding="utf-8").splitlines())
+
+
 def _ratchet_part(repo_root: Path | str, allowed: Sequence[str]) -> dict[str, Any]:
     root = Path(repo_root)
     files, unexpanded = _scoped_paths(allowed, AIWORKHUB_PACKAGE_PREFIX)
@@ -365,8 +370,7 @@ def _ratchet_part(repo_root: Path | str, allowed: Sequence[str]) -> dict[str, An
     unreadable: list[str] = []
     for path in files:
         try:
-            # The same line count tests/test_module_size_ratchet.py applies.
-            lines = len((root / path).read_text(encoding="utf-8").splitlines())
+            lines = _module_line_count(root, path)
         except FileNotFoundError:
             continue  # a file this card will create has no lines to count yet
         except (OSError, UnicodeDecodeError):

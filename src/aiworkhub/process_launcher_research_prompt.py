@@ -329,6 +329,7 @@ def build_worker_prompt(
     project_context_bundle: str = "",
     crash_retry_packet: dict[str, Any] | None = None,
     adapter_id: str | None = None,
+    repo_root: Path | str | None = None,
     _budget_report: dict[str, Any] | None = None,
 ) -> str:
     extra = owner_prompt.strip()
@@ -435,12 +436,22 @@ def build_worker_prompt(
     performance_block = quality_evidence.render_performance_metric_receipt_block(
         card.get("work_kind") if card is not None else None
     )
+    # NF-2026-02467: the module-size ratchet headroom of each src/aiworkhub
+    # file the card may write; task-specific, so after the contract as well.
+    size_budget_block = ""
+    if repo_root is not None:
+        from . import worker_prompt_size_budget  # deferred like quality_evidence
+
+        size_budget_block = worker_prompt_size_budget.render_module_size_budget_block(
+            repo_root, card
+        )
     prompt = (
         stable_prefix
         + "\n\nTASK_CONTRACT_JSON:\n"
         + contract_json
         + "\nEND_TASK_CONTRACT_JSON"
         + performance_block
+        + size_budget_block
         + runtime_adapters.render_adapter_tool_names(adapter_id, context_block)
         + runtime_adapters.render_adapter_tool_names(adapter_id, retry_block)
         + suffix
