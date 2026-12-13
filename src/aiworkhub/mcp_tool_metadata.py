@@ -694,6 +694,7 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_worker_semantic_edit_prepare": _WORKER,
     "aiworkhub_worker_semantic_edit_apply": _WORKER,
     "aiworkhub_worker_semantic_edit_exception_declare": _WORKER,
+    "aiworkhub_worker_blocker_report": _WORKER,
     "aiworkhub_worker_session_current_state": _WORKER,
     "aiworkhub_worker_ai_memory_search": _WORKER,
     "aiworkhub_worker_ai_memory_get": _WORKER,

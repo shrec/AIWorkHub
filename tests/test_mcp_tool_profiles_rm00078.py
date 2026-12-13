@@ -81,7 +81,8 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 265
 # NF-2026-02518: 119 -> 120, aiworkhub_manager_close_card is a listed _MANAGER row.
 # NF-2026-02533: 120 -> 121, aiworkhub_manager_development_rules is a listed _MANAGER row (the
 # bootstrap hint names it); it is no longer manager-callable (unlisted).
-_LISTED_COUNTS = {"manager": 121, "worker": 20, "dashboard": 67}
+# NF-2026-02655: the worker profile gains aiworkhub_worker_blocker_report, 20 -> 21.
+_LISTED_COUNTS = {"manager": 121, "worker": 21, "dashboard": 67}
 # NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
 _NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")
 # NF-2026-02139: callable by exact name on manager, absent from its tools/list. The extension (dashboard

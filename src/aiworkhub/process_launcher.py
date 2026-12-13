@@ -994,6 +994,8 @@ def _terminal_state_for_workspace_error(exc: WorkspaceError) -> str:
     if error.startswith(terminal_failure_classification.PROVIDER_NO_EFFECT):
         # A provider that did no work is a worker fault; finalize_failed would blame the sandbox.
         return "worker_failed"
+    if error.startswith(terminal_failure_classification.WORKER_BLOCKER_REPORTED):
+        return "worker_failed"  # NF-2026-02655: blocked with the worker's report, never review.
     return _launcher_validation.terminal_state_for_workspace_error(exc)
 
 
@@ -2548,6 +2550,8 @@ from .process_launcher_live_call_gate import (
     _project_context_delivery as _project_context_delivery,
     _remember_launch_context as _remember_launch_context,
     _worker_mcp_live_call_gate as _worker_mcp_live_call_gate,
+    WorkerBlockerReported as _WorkerBlockerReported,
+    worker_blocker_report as _worker_blocker_report,
 )
 
 
@@ -10880,6 +10884,10 @@ class ProcessManager:
                             and not _metadata_is_readonly_research(metadata, workspace)
                         ):
                             raise WorkspaceError(terminal_failure_classification.PROVIDER_NO_EFFECT)
+                        # NF-2026-02655: an authenticated worker blocker report ends the run blocked.
+                        blocker = None if validation_only_replay or _metadata_is_readonly_research(metadata, workspace) else _worker_blocker_report(metadata, request_id)
+                        if blocker is not None:
+                            raise _WorkerBlockerReported(blocker)
                         required_output_records = validate_required_outputs(
                             workspace,
                             metadata.get("required_outputs") or [],
@@ -11159,6 +11167,7 @@ class ProcessManager:
                     _launcher_validation.refusal_attempt_evidence(exc)
                 )
                 error, worker_final_text = terminal_failure_classification.provider_no_effect_finding(str(exc), exit_code, metadata.get("stdout_path"), _worker_result_line)
+                worker_final_text = worker_final_text or str(getattr(exc, "worker_final_text", "") or "")  # NF-2026-02655
                 # A workspace error reads ``<constant>:<caller text>``: the
                 # prefix is a reason this repository mints, the tail is a path,
                 # a card field or an exception. Only the prefix is typed, and

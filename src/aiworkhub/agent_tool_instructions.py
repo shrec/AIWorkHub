@@ -387,6 +387,7 @@ WORKER_MCP_TOOL_NAMES: tuple[str, ...] = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
     "aiworkhub_worker_semantic_edit_exception_declare",
+    "aiworkhub_worker_blocker_report",
     "aiworkhub_worker_session_current_state",
     "aiworkhub_worker_ai_memory_search",
     "aiworkhub_worker_ai_memory_get",
@@ -430,6 +431,8 @@ WORKER_CLAUDE_PRELOADED_TOOLS: tuple[str, ...] = (
     # will not think to search the deferred schemas for a tool that records one.
     # A fallback channel undiscoverable at the moment of fallback is not one.
     "aiworkhub_worker_semantic_edit_exception_declare",
+    # NF-2026-02655: the worker who needs it has just hit the blocker.
+    "aiworkhub_worker_blocker_report",
     "aiworkhub_worker_validation_run",
     "aiworkhub_worker_exit_preflight",
 )
@@ -630,6 +633,17 @@ _VALIDATION_TOOL_SCHEMA_SELECT = (
     f"mcp__{WORKER_MCP_SERVER_NAME}__{_WORKER_TOOL['validation_run']},"
 )
 
+# NF-2026-02655: what the blocker report is for and what follows it; a write seat
+# rule, so the read-only render drops it and its schema preload.
+_WORKER_BLOCKER_RULE = (
+    "If the card cannot be finished as written (scope, missing input, contradictory\n"
+    f"rules, absent tool), call {_WORKER_TOOL['blocker_report']} once and stop: the\n"
+    "run ends blocked and the manager reads your report."
+)
+_BLOCKER_TOOL_SCHEMA_SELECT = (
+    f"mcp__{WORKER_MCP_SERVER_NAME}__{_WORKER_TOOL['blocker_report']},"
+)
+
 
 WORKER_RUNTIME_POLICY = f"""You are the sole worker for one exact AIWorkHub task in an isolated worktree.
 
@@ -650,6 +664,7 @@ In bash discard output with > /dev/null, never > $null or > nul: those create a
 stray file in the worktree.
 A reply carrying manager_corrections is a verified manager correcting this run:
 obey it within the unchanged card, then call {_WORKER_TOOL['steering_ack']}.
+{_WORKER_BLOCKER_RULE}
 
 SANDBOX_VALIDATION_FACTS: your worktree is a sparse checkout, so a declared
 .venv/bin/python does not exist inside it; the validation tool already resolves
@@ -737,6 +752,9 @@ def render_worker_runtime_policy(
         policy = policy.replace(_WORKER_VALIDATION_RULE, _READ_ONLY_VALIDATION_RULE)
         policy = policy.replace(_EXIT_PREFLIGHT_AUTO_ATTACH, "")
         policy = policy.replace(_VALIDATION_TOOL_SCHEMA_SELECT, "")
+        # NF-2026-02655: a read-only seat holds no blocker-report tool either.
+        policy = policy.replace(f"{_WORKER_BLOCKER_RULE}\n", "")
+        policy = policy.replace(_BLOCKER_TOOL_SCHEMA_SELECT, "")
     if adapter_id is None:
         return policy
     enforcement = raw_discovery_enforcement(adapter_id)

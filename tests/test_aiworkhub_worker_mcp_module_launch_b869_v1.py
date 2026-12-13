@@ -124,9 +124,11 @@ def test_worker_mcp_server_launches_as_a_package_module_and_serves_tools_over_re
     # 15 discovery/edit/review tools, the three bounded validation and
     # exit-contract tools added by the 2026-09-08 token audit, the
     # declared-exception channel that makes a semantic-edit fallback a
-    # recorded act rather than an invisible one, and the RM-2026-00047
-    # manager-correction acknowledgement.
-    assert len(w.MCP_TOOL_NAMES) == 20
+    # recorded act rather than an invisible one, the RM-2026-00047
+    # manager-correction acknowledgement, and the NF-2026-02655 worker
+    # blocker report.
+    assert len(w.MCP_TOOL_NAMES) == 21
+    assert "aiworkhub_worker_blocker_report" in result["tool_names"]
     assert "aiworkhub_worker_steering_ack" in result["tool_names"]
     assert {
         "aiworkhub_worker_validation_run",

@@ -497,6 +497,9 @@ def test_worker_policy_names_the_one_shot_tool_schema_load() -> None:
             # to take a raw fallback is the one who will not search for a tool
             # that records it.
             "aiworkhub_worker_semantic_edit_exception_declare",
+            # NF-2026-02655: the worker who needs the blocker report has just
+            # hit the blocker; it is not the moment to search deferred schemas.
+            "aiworkhub_worker_blocker_report",
             # The bounded validation runner and the exit rehearsal are preloaded
             # too: a worker that has to discover them mid-run falls back to raw
             # Bash validation, which is the 42.7%-of-bytes defect they replace.

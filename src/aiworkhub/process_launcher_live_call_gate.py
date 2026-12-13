@@ -17,6 +17,7 @@ from typing import Any, NamedTuple
 
 from . import project_context
 from . import repo_policy
+from . import terminal_failure_classification
 from . import worker_ai_tools_mcp
 from . import worker_workspace
 from .process_launcher_evidence import (
@@ -496,7 +497,9 @@ def _worker_mcp_live_call_gate(metadata: dict[str, Any], request_id: str) -> dic
         request_id=request_id,
     )
     # Bounded/redacted by construction: verify_audit_ledger never returns raw
-    # paths, prompts, or database contents -- only counts and a short reason.
+    # prompts or database contents -- only counts and a short reason. The one
+    # path text it carries is ``blocker_reports`` (NF-2026-02655): bounded,
+    # normalized repo-relative paths the worker itself named in its report.
     gate_result["verification"] = {
         k: v for k, v in verification.items() if k != "schema_id"
     }
@@ -792,3 +795,53 @@ def _apply_launch_expectation(
     fields.update(_module_limits_expectation(workspace, authority_repo))
     if fields:
         worker_workspace._update_worker_contract_packet(workspace.home, **fields)
+
+
+class WorkerBlockerReported(worker_workspace.WorkspaceError):
+    """NF-2026-02655: this request's worker filed an authenticated blocker report.
+
+    The message is only the typed ``worker_blocker_reported:<kind>`` (the
+    finalizer copies it into evidence ``error``); the report itself -- kind,
+    reason and paths -- rides ``worker_final_text`` to the manager's callback.
+    """
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        super().__init__(
+            f"{terminal_failure_classification.WORKER_BLOCKER_REPORTED}:{report['kind']}"
+        )
+        self.worker_final_text = terminal_failure_classification.worker_blocker_report_text(
+            report
+        )
+
+
+def worker_blocker_report(metadata: dict[str, Any], request_id: str) -> dict[str, Any] | None:
+    """The last authenticated blocker report of THIS request, else ``None``.
+
+    Only a row that passes the ledger's HMAC and task/runner/topic/request
+    identity check counts, and only from a ledger that verifies as a whole. A
+    missing, unreadable or invalid ledger means no report, so the run takes
+    exactly the path it took before the tool existed.
+    """
+    worker_mcp_meta = metadata.get("worker_mcp")
+    if not isinstance(worker_mcp_meta, dict) or not request_id:
+        return None
+    ledger_path = worker_mcp_meta.get("audit_ledger_path")
+    key_path = worker_mcp_meta.get("audit_hmac_key_path")
+    if not ledger_path or not key_path:
+        return None
+    try:
+        verification = worker_ai_tools_mcp.verify_audit_ledger(
+            Path(str(ledger_path)),
+            Path(str(key_path)),
+            task_id=str(metadata["task_id"]),
+            runner=str(metadata["runner"]),
+            topic=str(metadata["topic"]),
+            request_id=str(request_id),
+        )
+    except Exception:  # noqa: BLE001 -- an unverifiable ledger is no report
+        return None
+    reports = verification.get("blocker_reports")
+    if verification.get("ok") is not True or not isinstance(reports, list) or not reports:
+        return None
+    report = reports[-1]
+    return dict(report) if isinstance(report, dict) else None

@@ -375,6 +375,10 @@ _VSCODE_LM_SIGNATURE_COUNT = len(_VSCODE_LM_CODES)
 # Launcher-minted prefix: a writable attempt finalized with nothing changed.
 PROVIDER_NO_EFFECT = "provider_no_effect"
 
+# NF-2026-02655: launcher-minted prefix for a writable attempt whose worker filed
+# an authenticated ``aiworkhub_worker_blocker_report``; the run ends blocked.
+WORKER_BLOCKER_REPORTED = "worker_blocker_reported"
+
 # NF-2026-01717 / NF-2026-02464: the claude CLI's stream-json init event reported an
 # ``aiworkhub_worker*`` MCP server as ``failed`` (connect timeout under host load) and
 # the attempt made no edit. Infrastructure, never candidate work; also the launcher's
@@ -571,6 +575,7 @@ _CONTROL_PLANE_REASONS: tuple[str, ...] = (
     "worktree_is_not_detached_and_isolated",
     PROVIDER_NO_EFFECT,
     PROVIDER_TEXT_TOOL_CALL_PROTOCOL,
+    WORKER_BLOCKER_REPORTED,
     # worker_workspace.py:7481 mints ``"validation_exec_scratch_unavailable:" +
     # ";".join(tried)`` (NF-2026-01871); previously filed as ``unclassified``.
     "validation_exec_scratch_unavailable",
@@ -1536,6 +1541,23 @@ def provider_no_effect_finding(
     return f"{error}:{PROVIDER_NO_EFFECT_FINDING_SUBSTATUS}", tail.decode("utf-8", "ignore")
 
 
+def worker_blocker_report_text(report: dict[str, Any]) -> str:
+    """The manager-facing ``worker_final_text`` of one authenticated blocker report.
+
+    NF-2026-02655: kind, reason and paths, bounded to the same byte cap a
+    ``blocked_with_finding`` message has, and UTF-8 safe at the cut.
+    """
+    lines = [
+        f"worker_blocker_report kind={report.get('kind')}",
+        f"reason: {report.get('reason')}",
+    ]
+    paths = [str(item) for item in (report.get("paths") or []) if str(item)]
+    if paths:
+        lines.append("paths: " + ", ".join(paths))
+    head = "\n".join(lines).encode("utf-8", "replace")[:WORKER_FINAL_TEXT_MAX_BYTES]
+    return head.decode("utf-8", "ignore")
+
+
 def required_output_reason(
     code: str, payload_text: str, declared_outputs: Sequence[str] | None,
 ) -> TerminalReason:
@@ -1598,6 +1620,9 @@ _WORKSPACE_ERROR_REASONS: frozenset[str] = frozenset({
     PROVIDER_NO_EFFECT,
     # NF-2026-02464: the no-change gate's other verdict (``no_effect_failure_reason``).
     WORKER_MCP_CONNECT_FAILED,
+    # NF-2026-02655: ``<reason>:<kind>``; only the prefix is typed, the kind is
+    # a closed worker vocabulary and the report text travels as worker_final_text.
+    WORKER_BLOCKER_REPORTED,
 })
 
 
@@ -3618,6 +3643,11 @@ _REASON_CAUSE: dict[str, str] = {
     "rework_no_delta": CAUSE_CANDIDATE_CODE,
     # A writable attempt that changed nothing: a provider fault, not candidate code or the sandbox.
     PROVIDER_NO_EFFECT: CAUSE_PROVIDER_RUNTIME_UNCLASSIFIED,
+    # NF-2026-02655: the worker's own word that the card cannot be completed.
+    # It is free text, not established evidence, and it must never relaunch a
+    # provider by itself: manager judgment, no retry (never CANDIDATE_SCOPE,
+    # whose row is an automatic candidate rework).
+    WORKER_BLOCKER_REPORTED: CAUSE_NOT_ESTABLISHED,
     # The model wrote its tool calls as text: another route can run the card, this one cannot.
     PROVIDER_TEXT_TOOL_CALL_PROTOCOL: CAUSE_PROVIDER_TRANSIENT,
     "claude_subscription_session_refresh_required": CAUSE_PROVIDER_CREDENTIAL,

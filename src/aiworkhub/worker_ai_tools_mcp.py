@@ -2361,6 +2361,9 @@ def verify_audit_ledger(
         # without these tools").  Carried as hashed path identifiers only, on
         # the same rule as the apply receipts below.
         "semantic_edit_exception_declarations": [],
+        # NF-2026-02655: authenticated worker blocker reports (kind, reason,
+        # bounded repo-relative paths) for THIS request; see blocker_report.
+        "blocker_reports": [],
         "provider_call_ids": [],
         "provenance_counts": {},
         "provider_call_id_by_tool": {},
@@ -2658,6 +2661,11 @@ def verify_audit_ledger(
             tool == "semantic_edit_exception_declare"
             and authority_source == "worker_workspace"
             and authority_state == "declared_exception"
+        ) or (
+            # NF-2026-02655: a recorded blocker report is a successful call too.
+            tool == "blocker_report"
+            and authority_source == "worker_workspace"
+            and authority_state == "declared_blocker"
         )
         review_packet_authority = (
             tool == "quality_review_packet_read"
@@ -2762,6 +2770,29 @@ def verify_audit_ledger(
                 "exception": str(payload.get("exception") or "")[:64],
                 "reason": str(payload.get("reason") or "")[:200],
             })
+        if (
+            tool == "blocker_report"
+            and entry.get("ok")
+            and not entry.get("violation")
+            and authority_source == "worker_workspace"
+            and authority_state == "declared_blocker"
+            and isinstance(payload, dict)
+            and str(payload.get("kind") or "") in BLOCKER_REPORT_KINDS
+            and str(payload.get("reason") or "").strip()
+        ):
+            # NF-2026-02655: unlike the exception declarations above, the
+            # manager needs the path TEXT -- naming the out-of-scope file is
+            # the report's point -- so kind, reason and paths are kept, bounded.
+            reported_paths = payload.get("paths")
+            result["blocker_reports"].append({
+                "kind": str(payload.get("kind")),
+                "reason": str(payload.get("reason"))[:BLOCKER_REPORT_REASON_MAX_CHARS],
+                "paths": [
+                    str(item)[:BLOCKER_REPORT_PATH_MAX_CHARS]
+                    for item in (reported_paths if isinstance(reported_paths, list) else [])
+                ][:BLOCKER_REPORT_MAX_PATHS],
+            })
+            del result["blocker_reports"][:-8]  # the last report decides: drop the oldest
         # NF-2026-02308: hub-measured candidate-overlay reachability, counted
         # only from authenticated rows (see ``reviewer_hub_inspection``).
         if tool == "source_graph":
@@ -10440,6 +10471,103 @@ def semantic_edit_exception_declare(
         "token_savings_claimed": False,
     }
 
+
+# NF-2026-02655: a worker that finds its card cannot be completed as written
+# says so in ONE structured call instead of leaving the manager to rebuild the
+# reason from logs. The kinds are a closed set; the finalizer reads the row
+# back through ``verify_audit_ledger`` (``blocker_reports``).
+BLOCKER_REPORT_SCHEMA_ID = "aiworkhub.worker_blocker_report.v1"
+BLOCKER_REPORT_KINDS: frozenset[str] = frozenset(
+    {"scope", "missing_input", "contradictory_contract", "environment"}
+)
+BLOCKER_REPORT_REASON_MAX_CHARS = 200  # the exception declaration's cap
+BLOCKER_REPORT_MAX_PATHS = 16
+BLOCKER_REPORT_PATH_MAX_CHARS = 240
+
+
+def worker_blocker_report(
+    ctx: WorkerToolContext,
+    *,
+    kind: str,
+    reason: str,
+    paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """Record "this card cannot be completed as written" in the authenticated ledger.
+
+    Unlike ``semantic_edit_exception_declare`` this row IS consulted: the
+    finalizer ends a run holding one as blocked, with the report as the
+    manager-facing ``worker_final_text``. It only ever ends in blocked -- it
+    never skips validation for an accepted candidate and never widens
+    ``allowed_writes``. So a row that could not be read back exactly (an
+    unknown kind, an empty reason, a path escaping the repository, too many
+    paths) is refused by name and NOTHING is written. A path outside
+    ``allowed_writes`` is legal here; naming it is usually the point.
+    """
+
+    tool = "blocker_report"
+
+    def _refused(error: str, detail: str = "") -> dict[str, Any]:
+        return {
+            "ok": False,
+            "tool": tool,
+            "schema_id": BLOCKER_REPORT_SCHEMA_ID,
+            "error": error,
+            "detail": detail[:120],
+            "recorded": False,
+            "allowed_kinds": sorted(BLOCKER_REPORT_KINDS),
+        }
+
+    kind_text = str(kind or "").strip()
+    if kind_text not in BLOCKER_REPORT_KINDS:
+        return _refused("blocker_report_unknown_kind", kind_text[:64])
+    reason_text = str(reason or "").strip()[:BLOCKER_REPORT_REASON_MAX_CHARS]
+    if not reason_text:
+        return _refused("blocker_report_empty_reason")
+    raw_paths = [paths] if isinstance(paths, str) else list(paths or ())
+    if len(raw_paths) > BLOCKER_REPORT_MAX_PATHS:
+        return _refused(
+            "blocker_report_too_many_paths", f"max={BLOCKER_REPORT_MAX_PATHS}"
+        )
+    relative_paths: list[str] = []
+    for raw in raw_paths:
+        try:
+            relative = semantic_edit.normalize_relative_path(str(raw))
+        except semantic_edit.SemanticEditError as exc:
+            return _refused("blocker_report_bad_path", str(exc))
+        if len(relative) > BLOCKER_REPORT_PATH_MAX_CHARS:
+            return _refused(
+                "blocker_report_bad_path", f"max_chars={BLOCKER_REPORT_PATH_MAX_CHARS}"
+            )
+        if relative not in relative_paths:
+            relative_paths.append(relative)
+    recorded = _append_audit(
+        ctx,
+        tool=tool,
+        ok=True,
+        cache_hit=False,
+        hit_count=1,
+        bytes_returned=0,
+        authority_source="worker_workspace",
+        authority_state="declared_blocker",
+        payload={"kind": kind_text, "reason": reason_text, "paths": relative_paths},
+    )
+    return {
+        "ok": True,
+        "tool": tool,
+        "schema_id": BLOCKER_REPORT_SCHEMA_ID,
+        # False when no ledger is bound to this ctx: then the finalizer never
+        # sees the report, and the caller is told so rather than shown success.
+        "recorded": bool(recorded),
+        "kind": kind_text,
+        "reason": reason_text,
+        "paths": relative_paths,
+        "next": (
+            "stop and end the run: it finishes blocked and the manager reads this"
+            if recorded
+            else "not recorded: no audit ledger is bound to this run"
+        ),
+    }
+
 # ---------------------------------------------------------------------------
 # Bounded validation execution + exit preflight (token audit 2026-09-08)
 #
@@ -12155,6 +12283,7 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
     "aiworkhub_worker_semantic_edit_exception_declare",
+    "aiworkhub_worker_blocker_report",
     "aiworkhub_worker_session_current_state",
     "aiworkhub_worker_ai_memory_search",
     "aiworkhub_worker_ai_memory_get",
@@ -12363,6 +12492,19 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         return semantic_edit_exception_declare(
             ctx, path=file_path, exception=exception, reason=reason
         )
+
+    @mcp.tool(name="aiworkhub_worker_blocker_report")
+    def _blocker_report(
+        kind: str, reason: str, paths: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Report that this card cannot be completed as written, and why.
+
+        kind: scope, missing_input, contradictory_contract or environment.
+        reason: one short sentence (max 200 characters).
+        paths: optional repo-relative paths involved; outside allowed_writes is fine.
+        After a recorded report the run ends blocked and the manager reads it.
+        """
+        return worker_blocker_report(ctx, kind=kind, reason=reason, paths=paths)
 
     @mcp.tool(name="aiworkhub_worker_session_current_state")
     def _session_current_state(limit: int = 12) -> dict[str, Any]:
