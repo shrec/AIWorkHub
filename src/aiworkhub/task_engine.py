@@ -1072,6 +1072,73 @@ def _promotion_merge_shape(
     return {relative: str(merged[relative]) for relative in paths}, ""
 
 
+HAND_PROMOTION_FIELDS = frozenset({"commit_sha", "reason", "actor", "commit_paths"})
+HAND_PROMOTION_MALFORMED = "accepted_outcome_receipt_hand_promotion_malformed"
+
+
+def _hand_promotion_shape(
+    promotion: Any,
+    promoted_paths: list[str],
+    landed_hashes: Any,
+    allowed_writes: Any,
+    *,
+    exclusive_with: set[str],
+) -> tuple[dict[str, str | None] | None, str]:
+    """The landed digests one receipt's ``hand_promotion`` declares (NF-2026-02524).
+
+    Returns ``({path: canonical_digest_or_None}, "")`` when the optional object
+    is well-formed: exactly ``commit_sha`` (a safe git object name), a
+    non-blank ``reason`` and ``actor``, and ``commit_paths`` -- sorted, unique,
+    equal to the receipt's ``promoted_paths``, each inside the card's
+    ``allowed_writes`` -- with ``changed_path_hashes`` keyed by exactly those
+    paths (``None`` for a path the commit deleted). It never combines with a
+    ``manager_correction`` or ``promotion_merge``. ``(None, reason)`` otherwise.
+    The ancestry and canonical-bytes facts are proven by the launcher before
+    the receipt is built; the canonical-bytes pass of the caller re-binds the
+    digests to the tree at accept time.
+    """
+    from .sdlc_attribution import safe_git_oid, safe_repo_relative_path
+    from .semantic_edit import path_is_allowed
+
+    if exclusive_with or not isinstance(promotion, dict):
+        return None, HAND_PROMOTION_MALFORMED
+    if set(promotion) != HAND_PROMOTION_FIELDS:
+        return None, HAND_PROMOTION_MALFORMED
+    commit_sha = promotion.get("commit_sha")
+    reason = promotion.get("reason")
+    actor = promotion.get("actor")
+    commit_paths = promotion.get("commit_paths")
+    if (
+        not isinstance(commit_sha, str)
+        or not safe_git_oid(commit_sha)
+        or not isinstance(reason, str)
+        or not reason.strip()
+        or not isinstance(actor, str)
+        or not actor.strip()
+        or not isinstance(commit_paths, list)
+        or not commit_paths
+        or any(not isinstance(value, str) or not value for value in commit_paths)
+        or commit_paths != sorted(set(commit_paths))
+        or commit_paths != promoted_paths
+        or not isinstance(landed_hashes, dict)
+        or sorted(landed_hashes) != commit_paths
+        or any(
+            not safe_repo_relative_path(relative)
+            or not path_is_allowed(relative, allowed_writes)
+            or (
+                landed_hashes[relative] is not None
+                and not _is_hex_digest(landed_hashes[relative])
+            )
+            for relative in commit_paths
+        )
+    ):
+        return None, HAND_PROMOTION_MALFORMED
+    return {
+        relative: None if landed_hashes[relative] is None else str(landed_hashes[relative])
+        for relative in commit_paths
+    }, ""
+
+
 def _is_hex_digest(value: Any) -> bool:
     """True when ``value`` is one bare or ``sha256:``-prefixed sha256 digest."""
     if not isinstance(value, str):
@@ -1096,11 +1163,11 @@ def _validate_accepted_outcome_receipt(
         "base_oid", "promoted_paths", "changed_path_hashes",
         "attempt_artifact_manifest_id", "repository_revision",
     }
-    # ``manager_correction`` (NF-2026-01436) and ``promotion_merge``
-    # (NF-2026-01518) are the two OPTIONAL fields. A receipt without them is
-    # validated exactly as before, down to the error string; a receipt with
-    # either must also carry a well-formed one.
-    optional = {"manager_correction", "promotion_merge"} & set(receipt)
+    # ``manager_correction`` (NF-2026-01436), ``promotion_merge``
+    # (NF-2026-01518) and ``hand_promotion`` (NF-2026-02524) are the OPTIONAL
+    # fields. A receipt without them is validated exactly as before, down to
+    # the error string; a receipt with any must also carry a well-formed one.
+    optional = {"manager_correction", "promotion_merge", "hand_promotion"} & set(receipt)
     if (
         set(receipt) != required | optional
         or receipt.get("schema_id") != ACCEPTED_OUTCOME_RECEIPT_SCHEMA
@@ -1168,6 +1235,22 @@ def _validate_accepted_outcome_receipt(
         if merged is None:
             return None, merge_error
         expected_hashes = {**expected_hashes, **merged}
+    if "hand_promotion" in optional:
+        # NF-2026-02524: the manager landed the candidate by hand, so the
+        # promoted set is the commit's own paths and canonical holds the bytes
+        # that commit (and HEAD) carry -- never the sealed candidate's. It is
+        # exclusive with the other two optional objects.
+        landed, hand_error = _hand_promotion_shape(
+            receipt.get("hand_promotion"),
+            promoted_paths,
+            receipt.get("changed_path_hashes"),
+            card.get("allowed_writes"),
+            exclusive_with=optional - {"hand_promotion"},
+        )
+        if landed is None:
+            return None, hand_error
+        expected_hashes = landed
+        promoted_expected = list(promoted_paths)
     expected = {
         "schema_id": ACCEPTED_OUTCOME_RECEIPT_SCHEMA,
         "task_id": task_id,

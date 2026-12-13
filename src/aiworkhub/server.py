@@ -9494,6 +9494,7 @@ def aiworkhub_agent_accept_review(
     reviewer_request_ids: list[str] | None = None,
     confirm_high_risk: bool = False,
     manager_correction: dict[str, Any] | None = None,
+    hand_promotion: dict[str, Any] | None = None,
     include_card: CardInclude = "none",
     lesson_candidate: str | None = None,
     promote_ai_memory: bool = False,
@@ -9565,6 +9566,24 @@ def aiworkhub_agent_accept_review(
     add-only, and the reply names them under ``allowed_writes_amendment``.
     Without the key a path outside allowed_writes is refused as before.
 
+    ``hand_promotion`` -- unset by default -- ``{"commit_sha", "reason"}``
+    finishes a review-first card whose candidate the manager already committed
+    by hand (NF-2026-02524), so its dependents become ready. Under the same
+    lock, in-flight marker, request/claim/review-state checks and the same
+    reviewer/risk fold (confirm_high_risk, confirm_destructive_change, blocking
+    findings, required lenses) as a normal accept, a verified manager's commit
+    must be an ancestor of HEAD newer than the request's base, every path it
+    changed against its first parent inside allowed_writes, and every such path
+    clean against HEAD by git's own filters; the receipt then carries
+    ``hand_promotion`` {commit_sha, reason, actor, commit_paths} and no commit
+    is made. Refusals: hand_promotion_reason_required,
+    hand_promotion_with_manager_correction,
+    hand_promotion_commit_not_on_canonical,
+    hand_promotion_commit_not_after_base, hand_promotion_base_oid_unreadable,
+    hand_promotion_manager_unverified:<reason>,
+    hand_promotion_path_outside_allowed_writes:<path>,
+    hand_promotion_canonical_dirty:<path>.
+
     A successful reply is the receipt (``aiworkhub.accept_review_receipt.v1``):
     promoted_paths, reviewer_finalization, acceptance_evidence_record,
     accepted_outcome_receipt, needfix_closure, learning_commit_owed, plus the
@@ -9597,6 +9616,7 @@ def aiworkhub_agent_accept_review(
         reviewer_request_ids: Reviewer request ids to verify; omit to use every verified reviewer bound to this request and task, and pass [] to exclude all reviewers.
         confirm_high_risk: Set true to give the explicit human approval that high or critical risk tiers require; default false.
         manager_correction: Accept the sealed candidate plus a manager patch: {"patch": <unified diff>, "finding_ids": ["reviewer:<lens>:<id>", ...], "reason": str, "allowed_writes_amendment": [<exact repo-relative path>, ...] (optional; each must be touched by the patch and is added to the card's allowed_writes once the accept lands)}; omit for a plain accept.
+        hand_promotion: Finish a candidate you already committed to canonical by hand: {"commit_sha": <sha>, "reason": str}. The commit must be an ancestor of HEAD, touch only allowed_writes, and canonical bytes must equal HEAD; nothing is promoted or committed. Exclusive with manager_correction; omit for a normal accept.
         include_card: none (default), summary or full; adds that view of the finalized card to the reply.
         lesson_candidate: Lesson text to commit for this decision in the same call, after the accept lands; omit to commit the lesson separately.
         promote_ai_memory: Set true together with lesson_candidate to also promote the lesson to AI memory; refused without a lesson. Default false.
@@ -9640,20 +9660,39 @@ def aiworkhub_agent_accept_review(
     with _TaskAcceptScope(task_id), recorded_phases as phases:
         with accept_phase("snapshot_before_accept"):
             pre_accept = accept_commit.snapshot_before_accept(
-                core.repo_root(), auto_commit=auto_commit
+                core.repo_root(), auto_commit=auto_commit and hand_promotion is None
             )
         with accept_phase("accept_review"):
-            result = manager.accept_review(
-                request_id,
-                task_id,
-                confirm_destructive_change=confirm_destructive_change,
-                requested_risk_tier=requested_risk_tier,
-                risk_signals=risk_signals,
-                reviewer_reports=reviewer_reports,
-                reviewer_request_ids=reviewer_request_ids,
-                confirm_high_risk=confirm_high_risk,
-                manager_correction=manager_correction,
-            )
+            if hand_promotion is None:
+                result = manager.accept_review(
+                    request_id,
+                    task_id,
+                    confirm_destructive_change=confirm_destructive_change,
+                    requested_risk_tier=requested_risk_tier,
+                    risk_signals=risk_signals,
+                    reviewer_reports=reviewer_reports,
+                    reviewer_request_ids=reviewer_request_ids,
+                    confirm_high_risk=confirm_high_risk,
+                    manager_correction=manager_correction,
+                )
+            else:
+                # NF-2026-02524: ProcessManager.accept_review has a fixed
+                # signature; this entry runs the same implementation (same lock,
+                # marker and checks) with the hand-promotion payload, and every
+                # accept parameter is handed on, none dropped.
+                result = process_launcher_accept_review.accept_review_hand_promotion(
+                    manager,
+                    request_id,
+                    task_id,
+                    hand_promotion=hand_promotion,
+                    confirm_destructive_change=confirm_destructive_change,
+                    requested_risk_tier=requested_risk_tier,
+                    risk_signals=risk_signals,
+                    reviewer_reports=reviewer_reports,
+                    reviewer_request_ids=reviewer_request_ids,
+                    confirm_high_risk=confirm_high_risk,
+                    manager_correction=manager_correction,
+                )
         if not isinstance(result, dict) or not result.get("ok"):
             return {**result, phase_key: dict(phases)} if isinstance(result, dict) else result
         receipt: dict[str, Any] = {"schema_id": "aiworkhub.accept_review_receipt.v1", **result}
@@ -9673,9 +9712,19 @@ def aiworkhub_agent_accept_review(
                 receipt["card"] = view
         receipt["include_card"] = include_card
         with accept_phase("commit_promoted"):
-            receipt["commit"] = accept_commit.commit_promoted(
-                pre_accept, receipt, card if isinstance(card, dict) else None,
-                task_id=task_id, request_id=request_id, commit_message=commit_message,
+            # A hand promotion's bytes are already committed: no commit is made.
+            receipt["commit"] = (
+                accept_commit.commit_promoted(
+                    pre_accept, receipt, card if isinstance(card, dict) else None,
+                    task_id=task_id, request_id=request_id, commit_message=commit_message,
+                )
+                if hand_promotion is None
+                else {
+                    "state": "skipped",
+                    "reason": "hand_promotion_already_committed",
+                    "paths": [],
+                    "message_subject": "",
+                }
             )
         receipt[phase_key] = dict(phases)
         closed_out = _with_learning_closeout(

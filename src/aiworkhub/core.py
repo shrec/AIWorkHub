@@ -5876,8 +5876,11 @@ def mark_done(task_id: str, runner: str | None = None, topic: str | None = None)
             # A review-first isolated candidate is not in the canonical tree
             # yet. Only ProcessManager.accept_review may revalidate hashes,
             # promote it, and atomically finish the exact request. The generic
-            # mark-done surface must never bypass that phase.
-            return _lifecycle_error("agent_accept_review_required")
+            # mark-done surface must never bypass that phase (NF-2026-02524 hint).
+            return _lifecycle_error(
+                "agent_accept_review_required;hint=aiworkhub_agent_accept_review("
+                "hand_promotion={commit_sha,reason}) finishes a candidate landed by hand"
+            )
         verification = terminal_review.get("deterministic_verification")
         if not isinstance(verification, dict):
             verification = card.get("deterministic_verification")

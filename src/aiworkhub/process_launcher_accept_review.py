@@ -4334,6 +4334,163 @@ def accept_phase(name: str) -> Iterator[None]:
             phases[name] = phases.get(name, 0.0) + max(0.0, time.monotonic() - started)
 
 
+def _hand_promotion_review_gate(
+    self: Any,
+    *,
+    card: dict[str, Any],
+    task_id: str,
+    request_id: str,
+    terminal_review: Mapping[str, Any],
+    evidence: Mapping[str, Any],
+    verified: Mapping[str, Any],
+    quality_evidence_module: Any,
+    requested_risk_tier: str | None,
+    risk_signals: list[str] | None,
+    reviewer_request_ids: list[str] | None,
+    confirm_high_risk: bool,
+    confirm_destructive_change: bool,
+) -> dict[str, Any] | None:
+    """NF-2026-02524: the reviewer/risk decision ``accept_review`` makes, for a hand commit.
+
+    No second policy: the destructive diff, the protected-path literal rule and
+    signal, ``derive_risk_signals`` plus the manager's ``risk_signals``, the
+    upward-only tier fold (``effective_requested_risk_tier``, which keeps the
+    finalizer's sealed tier as a floor), the sealed reviewer rows and bound
+    finding dispositions, ``accept_reviewer_verdict`` (required lenses,
+    blocking findings, ``confirm_high_risk``, ``confirm_destructive_change``)
+    and ``accept_gate_blockers`` are the writable path's own helpers, refusing
+    with its own error names. They judge the verified commit's paths; the
+    destructive diff compares the commit's first parent -- materialized through
+    git's own smudge filters, so a CRLF checkout is not an EOL flip -- with
+    canonical, already proven clean against HEAD. Only the retained-worktree
+    byte gates are absent, so EVERY fold blocker refuses here: no later
+    combined-tree stage exists to clear one. ``None`` when nothing blocks;
+    nothing is written either way. ``quality_evidence_module`` is the caller's
+    re-bound ``process_launcher.quality_evidence`` seam.
+    """
+    import tempfile
+    from pathlib import Path as _Path
+
+    from . import protected_paths_gate
+    from . import sdlc_attribution as attribution
+    from .process_launcher_acceptance import HAND_PROMOTION_PATHS_UNREADABLE
+
+    qe = quality_evidence_module
+    commit_paths = [str(path) for path in verified.get("commit_paths") or ()]
+    parent = str(verified.get("parent_sha") or "")
+
+    def refuse(error: str, **extra: Any) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": error,
+            "request_id": request_id,
+            "task_id": task_id,
+            "promoted_paths": [],
+            **extra,
+        }
+
+    stored_hashes = evidence.get("changed_path_hashes")
+    if not isinstance(stored_hashes, dict) or not stored_hashes:
+        return refuse("evidence_changed_hashes_missing")
+    if not commit_paths or not attribution.safe_git_oid(parent):
+        return refuse(HAND_PROMOTION_PATHS_UNREADABLE)
+    try:
+        with tempfile.TemporaryDirectory(prefix="aiworkhub-hand-promotion-") as scratch:
+            baseline = _Path(scratch)
+            for relative in commit_paths:
+                rc, listing = attribution.git_run(
+                    self.repo, "--literal-pathspecs", "ls-tree", "-z", parent, "--", relative
+                )
+                if rc != 0:
+                    return refuse(f"{HAND_PROMOTION_PATHS_UNREADABLE}:{relative}")
+                if not listing.strip(b"\0"):
+                    continue  # added by the commit: there is no baseline to lose
+                rc, blob = attribution.git_run(
+                    self.repo, "cat-file", "--filters", f"{parent}:{relative}"
+                )
+                if rc != 0:
+                    return refuse(f"{HAND_PROMOTION_PATHS_UNREADABLE}:{relative}")
+                target = baseline / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(blob)
+            destructive_checks = list(
+                qe.run_destructive_diff_checks(
+                    baseline, self.repo, changed_paths=commit_paths
+                )
+            )
+    except OSError as exc:
+        return refuse(f"hand_promotion_baseline_unreadable:{type(exc).__name__}")
+    try:
+        protected_patterns = protected_paths_gate.load_protected_patterns(self.repo)
+    except quality_evidence.MalformedConfigError as exc:
+        return refuse("protected_paths_list_unreadable:" + str(exc)[:300])
+    glob_only_protected = protected_paths_gate.glob_only_protected(
+        card, commit_paths, protected_patterns
+    )
+    if glob_only_protected:
+        return refuse(
+            "protected_path_requires_literal_allowed_writes:" + glob_only_protected[0][:300]
+        )
+    signals = list(
+        qe.derive_risk_signals(card, commit_paths, destructive_checks=destructive_checks)
+    )
+    signals.extend(risk_signals or [])
+    if protected_paths_gate.protected_changed_paths(commit_paths, protected_patterns):
+        signals.append(quality_evidence.PROTECTED_PATH_SIGNAL)
+    requested = effective_requested_risk_tier(card, requested_risk_tier)
+    try:
+        risk_profile = qe.resolve_risk_profile(
+            requested, signals=sorted(dict.fromkeys(signals))
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        return refuse(f"risk_profile_unavailable:{type(exc).__name__}:{exc}"[:300])
+    owner_approval_required = qe.repository_requires_explicit_human_approval(self.repo)
+    reviewers, _replay_packets = accept_reviewer_rows(self, card, task_id, request_id)
+    dispositions = bound_finding_dispositions(
+        self,
+        task_id,
+        request_id,
+        candidate_sha256=_disposition_candidate_sha256(card, task_id, request_id),
+        receipt_sha256_by_reviewer=_sealed_receipt_sha256(reviewers),
+    )
+    fold = accept_reviewer_verdict(
+        self,
+        task_id=task_id,
+        request_id=request_id,
+        reviewers=reviewers,
+        reviewer_request_ids=reviewer_request_ids,
+        risk_profile=risk_profile,
+        terminal_substatus=str(terminal_review.get("substatus") or ""),
+        confirm_high_risk=bool(confirm_high_risk),
+        explicit_human_approval=False,
+        repository_requires_explicit_human_approval=owner_approval_required,
+        destructive_blockers=[
+            check.check_id
+            for check in destructive_checks
+            if check.status == qe.STATUS_FAILED
+        ],
+        confirm_destructive_change=bool(confirm_destructive_change),
+        # The binding the reviewers saw: the SEALED candidate.
+        candidate_changed_path_hashes=sealed_reviewer_binding_hashes(stored_hashes),
+        **({"finding_dispositions": dispositions} if dispositions else {}),
+    )
+    blockers = [
+        *fold["blockers"],
+        *accept_gate_blockers(self.repo, task_id=task_id, request_id=request_id, card=card),
+    ]
+    if not blockers:
+        return None
+    return refuse(
+        str(blockers[0]["error"]),
+        accept_blockers=blockers,
+        reviewer_request_ids=fold["reviewer_request_ids"],
+        required_reviewer_lenses=fold["required_reviewer_lenses"],
+        reviewer_lenses=fold["per_lens"],
+        effective_risk_tier=str(risk_profile.get("effective_tier") or ""),
+        requested_risk_tier=requested,
+    )
+
+
 # The seams are runtime names only.  ``Any`` and ``_WorkerWorkspaceT`` appear
 # solely in annotations -- which ``from __future__ import annotations`` leaves
 # as strings -- so they are resolved from this module's own imports and are
@@ -4413,6 +4570,11 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "unsealed_correction_paths",
     "widen_workspace_for_created",
     "write_corrected_candidate",
+    # NF-2026-02524: the hand-promotion payload, set by accept_review_hand_promotion,
+    # its reviewer/risk gate and the verified-manager rule it shares with a correction.
+    "_HAND_PROMOTION_PAYLOAD",
+    "_hand_promotion_review_gate",
+    "_verified_manager_identity",
 )
 
 ACCEPT_REVIEW_SEAM_NAMES: tuple[str, ...] = (
@@ -4451,6 +4613,67 @@ ACCEPT_REVIEW_SEAM_NAMES: tuple[str, ...] = (
     "task_engine",
     "validate_required_outputs",
 )
+
+# NF-2026-02524: ``ProcessManager.accept_review`` is a fixed-signature delegation
+# whose signature is asserted equal to :func:`accept_review`'s, so the hand
+# promotion payload reaches that body through this variable, set only by
+# :func:`accept_review_hand_promotion` for the length of one call.
+_HAND_PROMOTION_PAYLOAD: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "aiworkhub_accept_hand_promotion", default=None
+)
+
+
+def accept_review_hand_promotion(
+    self: Any,
+    request_id: str,
+    task_id: str,
+    *,
+    hand_promotion: Any,
+    confirm_destructive_change: bool = False,
+    requested_risk_tier: str | None = None,
+    risk_signals: list[str] | None = None,
+    reviewer_reports: list[dict[str, Any]] | None = None,
+    reviewer_request_ids: list[str] | None = None,
+    confirm_high_risk: bool = False,
+    manager_correction: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Finish one review-first request whose candidate was committed by hand.
+
+    ``hand_promotion`` is ``{"commit_sha": str, "reason": str}``. It runs the
+    one :func:`accept_review` -- same in-flight marker, request lock and
+    request/claim/review-state checks, same reviewer/risk fold -- and then,
+    instead of the retained-worktree byte gates,
+    :func:`process_launcher_acceptance.verify_hand_promotion` proves the commit
+    is an ancestor of HEAD newer than the request's base, touches only
+    ``allowed_writes`` and that canonical bytes equal HEAD. The card finishes
+    with a receipt carrying ``hand_promotion``; nothing is promoted. Refused
+    before anything is read when the reason is empty or a
+    ``manager_correction`` is also given. Every other accept parameter is
+    handed to :func:`accept_review` unchanged.
+    """
+    if hand_promotion is None:
+        return {
+            "ok": False,
+            "error": "hand_promotion_invalid:missing",
+            "request_id": request_id,
+            "task_id": task_id,
+        }
+    token = _HAND_PROMOTION_PAYLOAD.set(hand_promotion)
+    try:
+        return accept_review(
+            self,
+            request_id,
+            task_id,
+            confirm_destructive_change=confirm_destructive_change,
+            requested_risk_tier=requested_risk_tier,
+            risk_signals=risk_signals,
+            reviewer_reports=reviewer_reports,
+            reviewer_request_ids=reviewer_request_ids,
+            confirm_high_risk=confirm_high_risk,
+            manager_correction=manager_correction,
+        )
+    finally:
+        _HAND_PROMOTION_PAYLOAD.reset(token)
 
 
 @accept_failure_cause.record_accept_failures
@@ -4512,6 +4735,10 @@ def accept_review(
     accepted-outcome receipt binds the patch digest together with the candidate
     and corrected hashes. A blocking-severity finding is never lifted, and the
     reviewer receipts stay bound to the sealed candidate they actually read.
+
+    A hand promotion (NF-2026-02524) enters through
+    :func:`accept_review_hand_promotion`, which hands this body the payload;
+    see that function. Without it every path here is unchanged.
     """
     # Every module-level name this function used while it lived in
     # ``process_launcher`` is re-bound here from that exact module object, so a
@@ -4555,6 +4782,27 @@ def accept_review(
     quality_evidence = _pl.quality_evidence
     task_engine = _pl.task_engine
     validate_required_outputs = _pl.validate_required_outputs
+    # NF-2026-02524: a hand-promotion payload is refused before any lock,
+    # marker or read when it is empty-reasoned, malformed or combined with a
+    # manager correction; the branch itself runs after the identity checks.
+    from functools import partial
+    from types import SimpleNamespace
+
+    from .process_launcher_acceptance import (
+        HAND_PROMOTION_MANAGER_UNVERIFIED,
+        accept_hand_promotion,
+        hand_promotion_payload_refusal,
+    )
+
+    hand_promotion = _HAND_PROMOTION_PAYLOAD.get()
+    hand_refusal = hand_promotion_payload_refusal(hand_promotion, manager_correction)
+    if hand_refusal:
+        return {
+            "ok": False,
+            "error": hand_refusal,
+            "request_id": request_id,
+            "task_id": task_id,
+        }
     # A no-change research/reviewer task never promotes repository bytes.
     # A bounded pre-read selects a per-request lock for that case so it
     # does not wait behind an unrelated writable promotion. Every identity
@@ -4825,6 +5073,68 @@ def accept_review(
                         if row.get("status") == "pending_manager_review"
                     ],
                 }
+
+        if hand_promotion is not None:
+            # NF-2026-02524: the candidate is already on canonical in a hand
+            # commit. Every request, claim, review-state, residual-contract and
+            # write-intent check above has run. The retained-worktree byte gates
+            # below (scope re-run, candidate hashes, combined tree, promotion)
+            # judge bytes that are no longer what landed, so the commit is
+            # verified instead; the reviewer/risk decision is the same fold
+            # (``_hand_promotion_review_gate``), with the same refusal names.
+            if not core.writes_allowed():
+                return {
+                    "ok": False,
+                    "error": "write_gate_closed",
+                    "request_id": request_id,
+                    "task_id": task_id,
+                }
+            # The same verified-manager rule a manager correction applies; an
+            # unverified manager is refused before anything is locked or written.
+            hand_actor, hand_identity_reason = _verified_manager_identity(self, core, Path)
+            if hand_identity_reason:
+                return {
+                    "ok": False,
+                    "error": f"{HAND_PROMOTION_MANAGER_UNVERIFIED}:{hand_identity_reason}",
+                    "request_id": request_id,
+                    "task_id": task_id,
+                }
+            return accept_hand_promotion(
+                self,
+                request_id=request_id,
+                task_id=task_id,
+                card=card,
+                evidence=evidence,
+                latest=latest,
+                runner=runner,
+                topic=topic,
+                hand_promotion=hand_promotion,
+                actor=hand_actor,
+                started_at=accept_started_at,
+                seams=SimpleNamespace(
+                    task_engine=task_engine,
+                    cleanup_workspace=cleanup_workspace,
+                    WorkerWorkspace=WorkerWorkspace,
+                    assert_gc_safe_workspace_shape=assert_gc_safe_workspace_shape,
+                    utcnow=_utcnow,
+                    enter_promotion_lock=_enter_promotion_lock,
+                    review_gate=partial(
+                        _hand_promotion_review_gate,
+                        self,
+                        card=card,
+                        task_id=task_id,
+                        request_id=request_id,
+                        terminal_review=terminal_review,
+                        evidence=evidence,
+                        quality_evidence_module=quality_evidence,
+                        requested_risk_tier=requested_risk_tier,
+                        risk_signals=risk_signals,
+                        reviewer_request_ids=reviewer_request_ids,
+                        confirm_high_risk=confirm_high_risk,
+                        confirm_destructive_change=confirm_destructive_change,
+                    ),
+                ),
+            )
 
         workspace_meta = evidence.get("workspace")
         if not isinstance(workspace_meta, dict):

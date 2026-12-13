@@ -39,6 +39,7 @@ def accepted_outcome_receipt(
     attempt_artifact_manifest: dict[str, Any],
     manager_correction: dict[str, Any] | None = None,
     promotion_merge: dict[str, Any] | None = None,
+    hand_promotion: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the sole canonical, post-promotion acceptance identity.
 
@@ -58,9 +59,19 @@ def accepted_outcome_receipt(
     wrote. Canonical then holds the MERGED bytes, so those are what the
     post-promotion check expects and what the receipt's
     ``changed_path_hashes`` carry for those paths; ``receipt_id`` covers it too.
+
+    ``hand_promotion`` -- ``None`` unless the manager landed the candidate by
+    hand (NF-2026-02524) -- adds a third optional object
+    ``{commit_sha, reason, actor, commit_paths}``. ``promoted_paths`` are then
+    the commit's paths and ``changed_path_hashes`` the canonical bytes the
+    caller verified equal ``HEAD``; it never combines with the other two.
     """
     if not base_oid or not isinstance(attempt_artifact_manifest, dict):
         raise WorkspaceError("accepted_outcome_identity_incomplete")
+    if hand_promotion is not None and (
+        manager_correction is not None or promotion_merge is not None
+    ):
+        raise WorkspaceError("hand_promotion_exclusive")
     paths = sorted(promoted_paths)
     canonical_hashes: dict[str, str | None] = {}
     for relative in paths:
@@ -107,8 +118,39 @@ def accepted_outcome_receipt(
         )
     if merge is not None:
         receipt["promotion_merge"] = merge
+    if hand_promotion is not None:
+        receipt["hand_promotion"] = _hand_promotion_identity(hand_promotion, paths)
     receipt["receipt_id"] = "sha256:" + digest(receipt)
     return receipt
+
+
+def _hand_promotion_identity(
+    hand_promotion: dict[str, Any], paths: list[str]
+) -> dict[str, Any]:
+    """The receipt's ``hand_promotion`` object (NF-2026-02524).
+
+    The caller verified the commit is on canonical, inside ``allowed_writes``
+    and that canonical bytes equal ``HEAD`` for every path it touched; here
+    only the identity is pinned: the promoted set IS the commit's path set.
+    """
+    if not isinstance(hand_promotion, dict):
+        raise WorkspaceError("hand_promotion_identity_incomplete")
+    commit_paths = sorted(str(path) for path in hand_promotion.get("commit_paths") or [])
+    identity = {
+        "commit_sha": str(hand_promotion.get("commit_sha") or ""),
+        "reason": str(hand_promotion.get("reason") or ""),
+        "actor": str(hand_promotion.get("actor") or ""),
+        "commit_paths": commit_paths,
+    }
+    if (
+        not identity["commit_sha"]
+        or not identity["reason"].strip()
+        or not identity["actor"].strip()
+        or not commit_paths
+        or commit_paths != paths
+    ):
+        raise WorkspaceError("hand_promotion_identity_incomplete")
+    return identity
 
 
 def _correction_identity(
@@ -403,3 +445,266 @@ def finished_acceptance_result(
         ),
         "needfix_closure": closure,
     }
+
+
+# NF-2026-02524: a review-first card whose candidate the manager landed by hand
+# is finished through ``aiworkhub_agent_accept_review(hand_promotion=...)``.
+# Every refusal below is named and leaves card, request and canonical untouched.
+HAND_PROMOTION_KEYS = frozenset({"commit_sha", "reason"})
+HAND_PROMOTION_REASON_MAX_CHARS = 2000
+HAND_PROMOTION_INVALID = "hand_promotion_invalid"
+HAND_PROMOTION_REASON_REQUIRED = "hand_promotion_reason_required"
+HAND_PROMOTION_WITH_MANAGER_CORRECTION = "hand_promotion_with_manager_correction"
+HAND_PROMOTION_NOT_ON_CANONICAL = "hand_promotion_commit_not_on_canonical"
+HAND_PROMOTION_PATHS_UNREADABLE = "hand_promotion_commit_paths_unreadable"
+HAND_PROMOTION_COMMIT_EMPTY = "hand_promotion_commit_empty"
+HAND_PROMOTION_PATH_OUTSIDE = "hand_promotion_path_outside_allowed_writes"
+HAND_PROMOTION_CANONICAL_DIRTY = "hand_promotion_canonical_dirty"
+HAND_PROMOTION_HEAD_UNREADABLE = "hand_promotion_canonical_head_unreadable"
+HAND_PROMOTION_NOT_AFTER_BASE = "hand_promotion_commit_not_after_base"
+HAND_PROMOTION_BASE_UNREADABLE = "hand_promotion_base_oid_unreadable"
+HAND_PROMOTION_MANAGER_UNVERIFIED = "hand_promotion_manager_unverified"
+
+
+def hand_promotion_payload_refusal(
+    hand_promotion: Any, manager_correction: Any
+) -> str:
+    """The state-free refusal of one ``hand_promotion`` payload, or ``""``.
+
+    Checked before any lock, marker or read, so a refused call changes nothing.
+    """
+    if hand_promotion is None:
+        return ""
+    if manager_correction is not None:
+        return HAND_PROMOTION_WITH_MANAGER_CORRECTION
+    if not isinstance(hand_promotion, dict) or not set(hand_promotion) <= HAND_PROMOTION_KEYS:
+        return HAND_PROMOTION_INVALID + ":keys"
+    reason = hand_promotion.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        return HAND_PROMOTION_REASON_REQUIRED
+    if len(reason) > HAND_PROMOTION_REASON_MAX_CHARS:
+        return f"{HAND_PROMOTION_INVALID}:reason_over_{HAND_PROMOTION_REASON_MAX_CHARS}_chars"
+    return ""
+
+
+def verify_hand_promotion(
+    repo: Path, commit_sha: Any, allowed_writes: Any, base_oid: Any = ""
+) -> tuple[dict[str, Any] | None, str]:
+    """Prove one hand commit landed the candidate on canonical, fail closed.
+
+    Returns ``({commit_sha, parent_sha, commit_paths, changed_path_hashes}, "")``
+    only when the (full) commit is an ancestor of ``HEAD`` and is NOT the
+    request's ``base_oid`` nor one of its ancestors (a missing or unreadable
+    base refuses), every path it changed against its first parent is inside
+    ``allowed_writes``, and every such path is clean against ``HEAD`` by git's
+    own clean filter -- ``git diff --quiet HEAD -- <path>``, so a CRLF checkout
+    of an LF blob is clean -- or absent in both for a deletion.
+    ``changed_path_hashes`` records each path's on-disk sha256. Every git call
+    is an argument list through ``sdlc_attribution.git_run``.
+    """
+    from . import sdlc_attribution as attribution
+    from .semantic_edit import path_is_allowed
+
+    raw = commit_sha.strip() if isinstance(commit_sha, str) else ""
+    if not attribution.safe_git_oid(raw):
+        return None, HAND_PROMOTION_NOT_ON_CANONICAL
+    rc, out = attribution.git_run(repo, "rev-parse", "--verify", "--quiet", f"{raw}^{{commit}}")
+    full = out.decode("ascii", "replace").strip() if rc == 0 else ""
+    if not attribution.safe_git_oid(full) or not attribution.commit_is_ancestor_of_head(repo, full):
+        return None, HAND_PROMOTION_NOT_ON_CANONICAL
+    # A commit the request was seeded from (or older) cannot carry its candidate.
+    base_raw = base_oid.strip() if isinstance(base_oid, str) else ""
+    if not attribution.safe_git_oid(base_raw):
+        return None, HAND_PROMOTION_BASE_UNREADABLE
+    rc, out = attribution.git_run(
+        repo, "rev-parse", "--verify", "--quiet", f"{base_raw}^{{commit}}"
+    )
+    base_full = out.decode("ascii", "replace").strip() if rc == 0 else ""
+    if not attribution.safe_git_oid(base_full):
+        return None, HAND_PROMOTION_BASE_UNREADABLE
+    # Decided on output, never on rc 1 alone (``git_run`` reports a launch
+    # failure as rc 1): a commit reachable from base lists nothing.
+    rc, out = attribution.git_run(repo, "rev-list", "-n", "1", full, f"^{base_full}", "--")
+    if rc != 0:
+        return None, HAND_PROMOTION_BASE_UNREADABLE
+    if not out.strip():
+        return None, HAND_PROMOTION_NOT_AFTER_BASE
+    rc, out = attribution.git_run(repo, "rev-list", "--parents", "-n", "1", full)
+    lineage = out.decode("ascii", "replace").split() if rc == 0 else []
+    if len(lineage) < 2 or lineage[0] != full or not attribution.safe_git_oid(lineage[1]):
+        return None, HAND_PROMOTION_PATHS_UNREADABLE
+    rc, out = attribution.git_run(
+        repo, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", lineage[1], full
+    )
+    if rc != 0:
+        return None, HAND_PROMOTION_PATHS_UNREADABLE
+    try:
+        paths = sorted({entry.decode("utf-8") for entry in out.split(b"\0") if entry})
+    except UnicodeDecodeError:
+        return None, HAND_PROMOTION_PATHS_UNREADABLE
+    if not paths:
+        return None, HAND_PROMOTION_COMMIT_EMPTY
+    for relative in paths:
+        if not attribution.safe_repo_relative_path(relative) or not path_is_allowed(
+            relative, allowed_writes
+        ):
+            return None, f"{HAND_PROMOTION_PATH_OUTSIDE}:{relative}"
+    rc, out = attribution.git_run(repo, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    head = out.decode("ascii", "replace").strip() if rc == 0 else ""
+    if not attribution.safe_git_oid(head):
+        return None, HAND_PROMOTION_HEAD_UNREADABLE
+    landed: dict[str, str | None] = {}
+    for relative in paths:
+        dirty = f"{HAND_PROMOTION_CANONICAL_DIRTY}:{relative}"
+        committed = attribution.commit_path_sha256(repo, head, relative)
+        target = repo / relative
+        try:
+            present = target.exists() or target.is_symlink()
+            regular = target.is_file() and not target.is_symlink()
+            on_disk = hashlib.sha256(target.read_bytes()).hexdigest() if regular else None
+        except OSError:
+            return None, dirty
+        if committed is None:
+            if present:
+                return None, dirty
+        elif on_disk is None:
+            return None, dirty
+        else:
+            # git's clean filter (autocrlf / eol attributes) decides; anything
+            # but "no difference" -- a difference or a git failure -- is dirty.
+            rc, _out = attribution.git_run(
+                repo, "--literal-pathspecs", "diff", "--quiet", "HEAD", "--", relative
+            )
+            if rc != 0:
+                return None, dirty
+        landed[relative] = on_disk
+    return {
+        "commit_sha": full,
+        "parent_sha": lineage[1],
+        "commit_paths": paths,
+        "changed_path_hashes": landed,
+    }, ""
+
+
+def accept_hand_promotion(
+    manager: Any,
+    *,
+    request_id: str,
+    task_id: str,
+    card: dict[str, Any],
+    evidence: dict[str, Any],
+    latest: dict[str, Any],
+    runner: str,
+    topic: str,
+    hand_promotion: dict[str, Any],
+    actor: str,
+    started_at: str,
+    seams: Any,
+) -> dict[str, Any]:
+    """Finish one review-first card whose candidate the manager committed by hand.
+
+    Modelled on the no-repository-change accept: verify, build the receipt,
+    ``task_engine.accept_review``, close the NeedFix, clean the retained
+    workspace and record the ``accepted`` retention event -- with no promotion
+    and no commit, because the bytes are already on canonical. ``seams`` carries
+    the caller's re-bound ``process_launcher`` collaborators (``task_engine``,
+    ``cleanup_workspace``, ``WorkerWorkspace``, ``assert_gc_safe_workspace_shape``,
+    ``utcnow``), ``enter_promotion_lock`` and ``review_gate`` -- the accept's own
+    reviewer/risk decision over the verified commit, ``None`` when nothing blocks.
+    """
+
+    def refuse(error: str) -> dict[str, Any]:
+        return {"ok": False, "error": error, "request_id": request_id, "task_id": task_id}
+
+    busy = seams.enter_promotion_lock()
+    if busy is not None:
+        return busy
+    # The request's claim-time base from its sealed workspace; a missing one is refused.
+    workspace_meta = evidence.get("workspace")
+    base_oid = str(workspace_meta.get("base_oid") or "") if isinstance(workspace_meta, dict) else ""
+    verified, error = verify_hand_promotion(
+        manager.repo, hand_promotion.get("commit_sha"), card.get("allowed_writes"),
+        base_oid,
+    )
+    if verified is None:
+        return refuse(error)
+    # The SAME reviewer/risk decision the writable accept makes for this
+    # request, judged on the verified commit; a refusal leaves everything as is.
+    gate_refusal = seams.review_gate(verified=verified)
+    if gate_refusal is not None:
+        return gate_refusal
+    record = {
+        "commit_sha": verified["commit_sha"],
+        "reason": str(hand_promotion.get("reason") or "").strip(),
+        "actor": actor,
+        "commit_paths": verified["commit_paths"],
+    }
+    manifest = evidence.get("attempt_artifact_manifest")
+    try:
+        receipt = accepted_outcome_receipt(
+            manager.repo,
+            task_id=task_id,
+            request_id=request_id,
+            claim_epoch=int(card.get("claim_epoch") or 0),
+            base_oid=base_oid,
+            promoted_paths=verified["commit_paths"],
+            changed_path_hashes=verified["changed_path_hashes"],
+            attempt_artifact_manifest=manifest,
+            hand_promotion=record,
+        )
+    except (OSError, TypeError, ValueError, WorkspaceError) as exc:
+        return {**refuse(f"accepted_outcome_receipt_failed:{exc}"), "promoted_paths": []}
+    accept_result = seams.task_engine.accept_review(
+        manager.repo,
+        task_id,
+        runner=runner,
+        topic=topic,
+        request_id=request_id,
+        evidence={
+            "started_at": started_at,
+            "promoted_paths": verified["commit_paths"],
+            "hand_promotion": record,
+            "attempt_artifact_manifest": manifest,
+        },
+        accepted_outcome_receipt=receipt,
+    )
+    if not accept_result.get("ok"):
+        detail = str(accept_result.get("stderr") or accept_result.get("stdout") or "")
+        return {**refuse(("hand_promotion_finalize_failed:" + detail)[:500]), "promoted_paths": []}
+    needfix_closure = manager._close_accepted_task_needfix(task_id, request_id)
+    cleanup_error = ""
+    try:
+        workspace = seams.WorkerWorkspace.from_metadata(dict(workspace_meta or {}))
+        if workspace.repo != manager.repo or workspace.request_id != request_id:
+            raise WorkspaceError("workspace_identity_mismatch")
+        seams.assert_gc_safe_workspace_shape(
+            request_id, workspace.path, workspace.home, repo=manager.repo
+        )
+        # A workspace already gone has nothing left to clean.
+        if workspace.path.is_dir() and not workspace.path.is_symlink():
+            seams.cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+    except (KeyError, TypeError, ValueError, WorkspaceError, OSError) as exc:
+        # The card is already finished: a cleanup that fails (a locked worktree
+        # on Windows raises OSError) is recorded, never allowed to skip the
+        # ``accepted`` retention event below.
+        cleanup_error = str(exc)[:500] or type(exc).__name__
+    outcome = {
+        "promoted_paths": verified["commit_paths"],
+        "cleanup_error": cleanup_error,
+        "hand_promotion": record,
+        "accepted_outcome_receipt": receipt,
+        "reviewer_finalization": [],
+        "needfix_closure": needfix_closure,
+    }
+    manager._retention_event({
+        "request_id": request_id,
+        "task_id": task_id,
+        "runner": runner,
+        "topic": topic,
+        "adapter_id": latest.get("adapter_id"),
+        "state": "accepted",
+        "accepted": True,
+        **outcome,
+        "finished_at": seams.utcnow(),
+    }, disposition="retained_in_place" if cleanup_error else "removed")
+    return {"ok": True, "request_id": request_id, "task_id": task_id, **outcome}

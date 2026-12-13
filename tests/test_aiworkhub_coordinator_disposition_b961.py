@@ -815,6 +815,10 @@ def test_mark_done_requires_accept_review_for_isolated_candidate(coord):
 
     assert res["ok"] is False
     assert "agent_accept_review_required" in res["stderr"]
+    # NF-2026-02524: the prefix is unchanged and the refusal names the one
+    # path that finishes a candidate the manager already landed by hand.
+    assert res["stderr"].startswith("agent_accept_review_required")
+    assert "hand_promotion" in res["stderr"]
     assert _row(coord, "T_REVIEW_FIRST")["status"] == "review"
 
 

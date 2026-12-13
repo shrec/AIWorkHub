@@ -53,7 +53,7 @@ _SIGHTED_REVIEWERS = [
 _ACCEPT_PARAMETERS = [
     "request_id", "task_id", "confirm_destructive_change", "requested_risk_tier",
     "risk_signals", "reviewer_reports", "reviewer_request_ids", "confirm_high_risk",
-    "manager_correction", "include_card", "lesson_candidate", "promote_ai_memory",
+    "manager_correction", "hand_promotion", "include_card", "lesson_candidate", "promote_ai_memory",
     "extra_evidence_ids", "no_new_lesson_reason", "auto_commit", "commit_message",
     "detail",
 ]
