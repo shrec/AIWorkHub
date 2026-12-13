@@ -665,6 +665,7 @@ def _commit_validation_worker_package(repo: Path) -> None:
         "validation_skip_audit.py",  # run_validations' env-skip audit (NF-2026-02307)
         "metadata_broker_status.py",  # run_validations' metadata_broker label (NF-2026-01031)
         "validation_compiler_cache.py",  # run_validations' compiler cache (NF-2026-02097)
+        "cachedir_tag.py",  # worker_workspace imports its CACHEDIR.TAG probe relatively (NF-2026-02631)
         "windows_file_structures.py",
         "toolchain_authority.py",
         # toolchain_authority imports the registry remedy text from this sibling
@@ -1231,6 +1232,7 @@ def test_package_runtime_temp_loader_rejects_missing_private_support_without_top
         "runtime_temp.py",
         "validation_skip_audit.py",  # NF-2026-02307
         "validation_compiler_cache.py",  # NF-2026-02097
+        "cachedir_tag.py",  # NF-2026-02631
         "worker_workspace.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)

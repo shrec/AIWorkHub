@@ -49,10 +49,8 @@ if TYPE_CHECKING:
     from .toolchain_authority import AuthoritySnapshot
 
 if __package__:
-    from .linux_kernel_abi import (
-        _LandlockPathBeneathAttr, _LandlockRulesetAttr, _OpenHow,
-        _SeccompData, _SeccompNotif, _SeccompNotifResp,
-    )
+    from .linux_kernel_abi import _LandlockPathBeneathAttr, _LandlockRulesetAttr, _OpenHow, _SeccompData, _SeccompNotif, _SeccompNotifResp
+    from .cachedir_tag import in_tagged_cache_dir
     from .host_heavy_slots import slotted
     from .closure_probe_scope import shared_closure_probes
     from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
@@ -1280,12 +1278,13 @@ def _manifest_changed_paths(workspace: WorkerWorkspace, *, git_phase: str) -> li
     if baseline is None:
         raise WorkspaceError(f"{git_phase}_git_fallback_unavailable:baseline_missing")
     current = _worktree_manifest(workspace.path)
+    tag_memo: dict[str, bool] = {}  # per-call CACHEDIR.TAG answer per directory
     rows = {
         relative
         for relative in set(baseline) | set(current)
         if baseline.get(relative) != current.get(relative)
-        # Shell residue absent at creation is not candidate delta (NF-2026-01345).
-        and not (relative not in baseline and _is_shell_residue(workspace, relative))
+        # Shell residue (NF-2026-01345) and undeclared tool-cache files under a CACHEDIR.TAG dir (NF-2026-02631) absent at creation are not candidate delta.
+        and not (relative not in baseline and (_is_shell_residue(workspace, relative) or (in_tagged_cache_dir(workspace.path, relative, tag_memo) and _relative_repo_path(relative) not in {_relative_repo_path(raw) for raw in workspace.allowed_writes})))
     }
     _reconcile_workspace_baseline(workspace, rows)
     return sorted(rows)
