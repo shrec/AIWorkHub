@@ -2850,12 +2850,26 @@ def aiworkhub_manager_candidate_tree(request_id: str) -> dict[str, Any]:
 
     The tree is built by the host validation stage (host_commands/host_sweep)
     from canonical plus the candidate overlay; ready means the stage finished.
+    When the host stage never ran (e.g. a validation_failed candidate) the reply
+    is a read-only view of the retained worker worktree instead
+    (source=retained_worktree, ready=false): its path, base_oid, changed paths and
+    the first diff page; continue with Source Graph mode=diff target=<request_id>.
+    Nothing retained is refused as candidate_tree_not_retained.
 
     Args:
-        request_id: Id of the worker request whose host-stage candidate tree to report.
+        request_id: Id of the worker request whose candidate tree to report.
     """
 
-    return host_validation_stage.candidate_tree(core.repo_root(), request_id)
+    substatus = ""
+    try:
+        status = process_launcher.default_manager().status(request_id)
+        if isinstance(status, Mapping):
+            substatus = str(status.get("terminal_substatus") or "")
+    except Exception:  # noqa: BLE001 - the substatus only decorates a refusal.
+        substatus = ""
+    return host_validation_stage.manager_candidate_tree_view(
+        core.repo_root(), request_id, terminal_substatus=substatus
+    )
 
 
 _DEVELOPMENT_RULES_REPORT_SCHEMA = "aiworkhub.development_rules_report.v1"

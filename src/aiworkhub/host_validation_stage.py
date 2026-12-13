@@ -3414,3 +3414,72 @@ def candidate_tree(repo_root: str | os.PathLike[str], request_id: str) -> dict[s
         view["detail"] = result.get("detail")
         view["failed_step"] = result.get("failed_step")
     return view
+
+
+RETAINED_TREE_SOURCE = "retained_worktree"
+TREE_NOT_RETAINED = "candidate_tree_not_retained"
+TREE_DIFF_REFUSED = "candidate_tree_diff_refused"
+
+
+def manager_candidate_tree_view(
+    repo_root: str | os.PathLike[str], request_id: str, *, terminal_substatus: str = ""
+) -> dict[str, Any]:
+    """Manager view of one request's candidate: host-stage tree, else retained worktree.
+
+    NF-2026-02545: a candidate whose host stage never ran (a ``validation_failed``
+    card, or one without ``host_commands``) has no ``TREE_FILE`` but may still
+    keep its registered worker worktree. This returns :func:`candidate_tree`
+    unchanged whenever the host stage left a tree file (or refused the id), and
+    otherwise a read-only view of that worktree: its path, recorded ``base_oid``,
+    changed paths and the first diff page of
+    ``source_graph_diff.diff_registered_worktree`` with its ``next_cursor``.
+    Nothing retained fails closed with ``candidate_tree_not_retained`` (the known
+    ``terminal_substatus`` appended); a refused diff reports its reason.
+    :func:`candidate_tree` itself is untouched: the review packet and accept gate
+    depend on its host-stage meaning.
+    """
+    view = candidate_tree(repo_root, request_id)
+    if view.get("error") != "candidate_tree_not_found":
+        return view
+    from . import source_graph_diff
+
+    base: dict[str, Any] = {
+        "schema_id": TREE_SCHEMA_ID, "readonly": True, "request_id": request_id,
+        "source": RETAINED_TREE_SOURCE,
+    }
+    repo = Path(repo_root)
+    suffix = f":{terminal_substatus}" if terminal_substatus else ""
+    try:
+        _root, worktree, _head = source_graph_diff.registered_worktree(repo, request_id)
+    except source_graph_diff.SourceGraphDiffError as exc:
+        reason = str(exc)
+        if reason == "invalid_request_id" or reason.startswith("worktree_not_registered"):
+            return {
+                **base, "source": None, "ok": False, "error": f"{TREE_NOT_RETAINED}{suffix}",
+            }
+        return {**base, "ok": False, "error": f"{TREE_DIFF_REFUSED}:{reason}"}
+    try:
+        page = source_graph_diff.diff_registered_worktree(repo, request_id)
+    except source_graph_diff.SourceGraphDiffError as exc:
+        return {**base, "ok": False, "error": f"{TREE_DIFF_REFUSED}:{exc}"}
+    files = [row for row in page.get("files") or [] if isinstance(row, Mapping)]
+    totals = page.get("inventory_total")
+    total_files = totals.get("files") if isinstance(totals, Mapping) else None
+    return {
+        **base,
+        "ok": True,
+        "state": RETAINED_TREE_SOURCE,
+        "ready": False,
+        "path": str(worktree),
+        "base_oid": page.get("base_oid"),
+        "changed_paths": [str(row.get("path")) for row in files],
+        "changed_paths_complete": total_files == len(files),
+        "files": files,
+        "hunks": page.get("hunks") or [],
+        "hunk_total": page.get("hunk_total"),
+        "inventory_total": totals,
+        "truncated": bool(page.get("truncated")),
+        "next_cursor": page.get("next_cursor"),
+        "diff_fingerprint": page.get("fingerprint"),
+        "continue_with": f"aiworkhub_source_graph mode=diff target={request_id} cursor=<next_cursor>",
+    }
