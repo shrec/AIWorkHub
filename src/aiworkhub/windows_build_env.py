@@ -750,7 +750,9 @@ def is_llvm_driver(tool: str) -> bool:
         return True
     if not _GCC_DRIVER_STEM.fullmatch(path.stem):
         return False
-    directory = Path(str(path.parent))
+    # Path(tool), not the PureWindowsPath: off Windows that one renders a POSIX
+    # directory with backslashes and the glob below would see nothing.
+    directory = Path(tool).parent
     return any(directory.glob(_LLVM_DRIVER_BESIDE)) and not any(
         directory.glob(_GNU_DRIVER_BESIDE)
     )
