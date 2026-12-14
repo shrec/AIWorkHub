@@ -6368,32 +6368,13 @@ def accept_review(
                 )
                 combined_tree[accept_revalidation.EVIDENCE_KEY] = dict(revalidation_decision)
                 try:
-                    with accept_phase("declared_validation"):
-                        union_validations, union_validation_reuse = (
-                            _union_validations_once(
-                                workspace,
-                                card,
-                                latest,
-                                changed,
-                                combined_tree=combined_tree,
-                                snapshot_base_oid=union_workspace.base_oid,
-                                run_declared=lambda: _run_declared_validations(
-                                    union_workspace, card, latest
-                                ),
-                                reuse=accept_revalidation.receipt_reuse(
-                                    validation_reuse,
-                                    revalidation_decision,
-                                    request_id=request_id,
-                                    canonical_head=union_workspace.base_oid,
-                                    corrected=correction_record is not None,
-                                ),
-                            )
-                        )
-                    # NF-2026-02436: a red finalization record on this exact tree and
-                    # selection refuses now instead of re-running the known failure.
-                    accept_neighbour_tests.refuse_recorded_red_neighbours(
-                        validation_reuse, union_validation_reuse, neighbour_selection
-                    )
+                    from . import post_accept_neighbour_sweep as _sweep
+                    from . import process_launcher_accept_static_first as _static_first
+
+                    # NF-2026-02642: the seconds-long static checks (declared
+                    # invariants and critical lint in the quality gate, then the
+                    # module size ceiling) refuse before the minutes-long host stage
+                    # and neighbour tests, with the unchanged refusal codes.
                     with accept_phase("quality_gates"):
                         union_quality = quality_evidence.run_completion_quality_gate(
                             union_workspace.path,
@@ -6425,6 +6406,34 @@ def accept_review(
                                 union_quality, limit=1900
                             )
                         )
+                    # Refusal only: the ratchet test still runs in the neighbour stage.
+                    _static_first.refuse_oversized_modules(
+                        union_workspace.path, changed, neighbour_selection
+                    )
+                    with accept_phase("declared_validation"):
+                        union_validations, union_validation_reuse = _union_validations_once(
+                            workspace,
+                            card,
+                            latest,
+                            changed,
+                            combined_tree=combined_tree,
+                            snapshot_base_oid=union_workspace.base_oid,
+                            run_declared=lambda: _run_declared_validations(
+                                union_workspace, card, latest
+                            ),
+                            reuse=accept_revalidation.receipt_reuse(
+                                validation_reuse,
+                                revalidation_decision,
+                                request_id=request_id,
+                                canonical_head=union_workspace.base_oid,
+                                corrected=correction_record is not None,
+                            ),
+                        )
+                    # NF-2026-02436: a red finalization record on this exact tree and
+                    # selection refuses now instead of re-running the known failure.
+                    accept_neighbour_tests.refuse_recorded_red_neighbours(
+                        validation_reuse, union_validation_reuse, neighbour_selection
+                    )
                     combined_tree_checks = [
                         {
                             "check_id": "combined-tree-materialized",
@@ -6458,8 +6467,6 @@ def accept_review(
                     # input closure touches a path changed since finalization re-run.
                     # NF-2026-02621: a green record of these exact candidate bytes is
                     # reused across a moved HEAD; that remainder goes to the post-accept sweep.
-                    from . import post_accept_neighbour_sweep as _sweep
-
                     with accept_phase("neighbour_tests"):
                         neighbour_tests = _sweep.accept_neighbour_stage(
                             neighbour_selection, validation_reuse, union_validation_reuse,

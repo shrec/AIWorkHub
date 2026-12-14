@@ -332,7 +332,8 @@ def test_green_record_neither_refuses_nor_stops_reuse(monkeypatch: pytest.Monkey
     assert reused is not None and reused["reused_from"] == neighbours.FINALIZATION_REUSE_SOURCE
 
 
-def test_accept_refuses_from_the_record_before_the_quality_gates() -> None:
+def test_accept_refuses_from_the_record_before_the_neighbour_run() -> None:
+    """NF-2026-02642 moved the quality gate first; the red-record refusal still precedes the run."""
     tree = ast.parse(Path(accept_review.__file__).read_text(encoding="utf-8"))
     fn = next(
         node for node in tree.body
@@ -346,13 +347,12 @@ def test_accept_refuses_from_the_record_before_the_quality_gates() -> None:
     assert [ast.unparse(arg) for arg in call.args] == [
         "validation_reuse", "union_validation_reuse", "neighbour_selection",
     ]
-    gates = [
+    stages = [
         node for node in ast.walk(fn)
-        if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(
-            "run_completion_quality_gate"
-        ) and "combined_tree_scope" in ast.unparse(node)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func).endswith("accept_neighbour_stage")
     ]
-    assert gates and call.lineno < min(node.lineno for node in gates)
+    assert stages and call.lineno < min(node.lineno for node in stages)
 
 
 # --- only a recorded test verdict refuses; an evidence-free refusal is unrunnable ----
