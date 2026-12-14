@@ -98,7 +98,6 @@ import json
 import os
 import re
 import secrets
-import select
 import socket
 import stat
 import struct
@@ -115,6 +114,11 @@ from typing import Any, BinaryIO, Iterator
 
 if os.name == "nt":  # pragma: no cover - imported only on Windows hosts
     import ctypes.wintypes as wintypes
+
+try:
+    from .fd_readiness import wait_readable
+except ImportError:  # direct-script entrypoint
+    from fd_readiness import wait_readable
 
 try:
     from .windows_job_structures import JOBOBJECT_EXTENDED_LIMIT_INFORMATION
@@ -1748,7 +1752,7 @@ class AppServerMux:
 
         buffered = bytearray()
         while not self._stop_event.is_set():
-            readable, _, _ = select.select([input_fd, wake_fds[0]], [], [])
+            readable = wait_readable([input_fd, wake_fds[0]])
             if wake_fds[0] in readable:
                 return
             chunk = os.read(input_fd, 64 * 1024)

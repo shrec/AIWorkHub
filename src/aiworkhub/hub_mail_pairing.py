@@ -25,7 +25,6 @@ import hmac
 import os
 import re
 import secrets
-import selectors
 import socket
 import threading
 import time
@@ -33,6 +32,7 @@ from pathlib import Path
 from typing import Any
 
 from . import hub_mail, hub_mail_net as net
+from .fd_readiness import wait_readable
 
 PROTO = 1
 DEFAULT_PORT = 47731
@@ -768,17 +768,8 @@ def _probe_socket(family: int) -> socket.socket:
     return probe
 
 
-def _wait_readable(sockets: list[socket.socket], timeout: float) -> list[socket.socket]:
-    """Return the sockets readable within ``timeout`` seconds.
-
-    ``selectors.DefaultSelector`` (epoll/poll on Linux) has no FD_SETSIZE ceiling,
-    unlike ``select.select`` which raises ValueError for any fd >= 1024.
-    """
-
-    with selectors.DefaultSelector() as selector:
-        for candidate in sockets:
-            selector.register(candidate, selectors.EVENT_READ, data=candidate)
-        return [key.data for key, _ in selector.select(timeout)]
+# Module attribute kept (tests monkeypatch it); the body lives in fd_readiness.
+_wait_readable = wait_readable
 
 
 def _send_probe_round(sockets: dict[int, socket.socket], probes: list[tuple[str, int]], packet: bytes) -> int:

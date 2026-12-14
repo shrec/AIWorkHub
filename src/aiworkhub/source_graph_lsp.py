@@ -12,7 +12,6 @@ import json
 import os
 import queue
 import re
-import select
 import shutil
 import signal
 import stat
@@ -26,6 +25,7 @@ from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from .fd_readiness import wait_readable
 from .platform_io import process_is_alive
 
 INPUT_COLUMN_UNIT = "utf8_byte"
@@ -1044,7 +1044,7 @@ class LspStdioSession:
 
 def _wait_stdio_readable(stream: Any, timeout: float) -> bool:
     try:
-        ready, _, _ = select.select([stream], [], [], timeout)
+        ready = wait_readable([stream], timeout)
     except (OSError, ValueError, TypeError):
         return True
     return bool(ready)

@@ -10263,8 +10263,12 @@ def _metadata_broker_handshake_receive(sock: Any, deadline: float) -> tuple[int,
     report). The caller fails closed with an observable cause instead of a
     silent downgrade; no code path can block past ``deadline``.
     """
-    import select
     import socket
+
+    try:
+        from .fd_readiness import wait_readable
+    except ImportError:  # script mode: the file's own dir is on sys.path
+        from fd_readiness import wait_readable  # type: ignore[no-redef]
 
     sock.setblocking(False)
     listener_fd = -1
@@ -10275,9 +10279,7 @@ def _metadata_broker_handshake_receive(sock: Any, deadline: float) -> tuple[int,
             error = "handshake_timeout"
             break
         try:
-            ready, _writable, _exceptional = select.select(
-                [sock], [], [], remaining
-            )
+            ready = wait_readable([sock], remaining)
         except InterruptedError:
             continue
         except OSError as exc:

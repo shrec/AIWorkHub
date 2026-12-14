@@ -51,7 +51,6 @@ import json
 import os
 import queue
 import re
-import select
 import socket as _socket
 import subprocess
 import sys
@@ -64,6 +63,7 @@ from typing import Any, Mapping
 
 from . import callback_store
 from . import repository_state
+from .fd_readiness import wait_readable
 from .app_server_mux import (
     SIDEBAND_REQUEST_DEADLINE_SECONDS as DEFAULT_SIDEBAND_TIMEOUT,
     SIDEBAND_RESPONSE_MAX_BYTES,
@@ -1253,7 +1253,7 @@ class AppServerClient:
                         f"app server exited with code {self._process.returncode}"
                     )
                 try:
-                    readable, _, _ = select.select([stdout], [], [], min(remaining, 0.1))
+                    readable = wait_readable([stdout], min(remaining, 0.1))
                 except (OSError, ValueError) as exc:
                     raise AppServerError(f"app server stdout wait failed: {exc}") from exc
                 if not readable:

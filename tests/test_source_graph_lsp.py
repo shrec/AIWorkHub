@@ -711,7 +711,7 @@ def test_windows_stdio_timeout_cancel_and_cleanup(tmp_path: Path, monkeypatch: p
     def _missing_killpg(*_args: object, **_kwargs: object) -> None:
         raise AttributeError("killpg")
 
-    monkeypatch.setattr(lsp.select, "select", _windows_select)
+    monkeypatch.setattr(lsp, "wait_readable", _windows_select)
     monkeypatch.setattr(lsp.os, "killpg", _missing_killpg, raising=False)
 
     source = b"def foo():\n    return foo()\n"
@@ -781,7 +781,7 @@ def test_windows_didopen_write_respects_deadline_when_server_stops_reading(
     def _missing_killpg(*_args: object, **_kwargs: object) -> None:
         raise AttributeError("killpg")
 
-    monkeypatch.setattr(lsp.select, "select", _windows_select)
+    monkeypatch.setattr(lsp, "wait_readable", _windows_select)
     monkeypatch.setattr(lsp.os, "killpg", _missing_killpg, raising=False)
     _stalled_large_didopen(tmp_path)
 
