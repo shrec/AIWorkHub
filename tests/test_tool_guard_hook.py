@@ -32,7 +32,7 @@ SETTINGS_REL = provider_tool_guards.CLAUDE_SETTINGS_REL
 GUARD_COMMAND = provider_tool_guards.CLAUDE_TOOL_GUARD_COMMAND
 REMINDER_COMMAND = provider_tool_guards.CLAUDE_TOOL_GUARD_REMINDER_COMMAND
 STOP_COMMAND = provider_tool_guards.CLAUDE_TOOL_GUARD_STOP_COMMAND
-GUARD_MATCHER = "Bash|PowerShell|Read|Edit|Write"
+GUARD_MATCHER = "Bash|PowerShell|Read|Edit|Write|Grep|Glob"
 MANAGED_COMMANDS = {
     "PreToolUse": [GUARD_COMMAND],
     "SessionStart": [REMINDER_COMMAND],
@@ -470,7 +470,11 @@ def test_the_tracked_settings_are_a_fixed_point_of_the_merge() -> None:
     assert _commands(settings) == MANAGED_COMMANDS
     assert settings["hooks"]["PreToolUse"][0]["matcher"] == GUARD_MATCHER
     assert settings["hooks"]["SessionStart"][0]["matcher"] == "compact"
-    assert settings["env"] and settings["permissions"]["deny"]
+    assert settings["env"]
+    # The tracked tree carries the byte hook, so the path-blind six are gone
+    # and built-in Grep/Glob are judged by path instead (NF-2026-02669).
+    deny = settings["permissions"]["deny"]
+    assert [item for item in deny if item in provider_tool_guards.CLAUDE_RAW_DISCOVERY_DENIES] == []
 
 
 def test_the_merge_replaces_managed_hooks_in_place_and_keeps_owner_hooks(

@@ -1257,3 +1257,108 @@ def test_the_build_worker_argv_denies_the_raw_editor(tmp_path):
     assert "Edit" in denied
     # Write is not denied: it is the new-file channel and a declared exception.
     assert "Write" not in denied
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _guarded_tree(
+    repo: Path, *, hook: bytes | None, matcher: str | None, command: str | None = None
+) -> None:
+    """Give ``repo`` the tracked settings (optionally re-matched) and a hook copy."""
+    import json
+
+    settings = json.loads((_REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    if matcher is not None:
+        settings["hooks"]["PreToolUse"][0]["matcher"] = matcher
+    if command is not None:
+        settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = command
+    (repo / ".claude" / "hooks").mkdir(parents=True)
+    (repo / ".claude" / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    if hook is not None:
+        (repo / runtime_adapters.CLAUDE_TOOL_GUARD_HOOK_REL).write_bytes(hook)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "routed",
+        "stale_hook",
+        "missing_hook",
+        "matcher_without_search",
+        "matcher_superset",
+        "command_mentions_marker",
+        "no_tree",
+    ],
+)
+def test_the_build_worker_hands_grep_and_glob_to_a_verified_tool_guard(tmp_path, state):
+    """NF-2026-02669: Grep/Glob reach the hook only when the tree's guard is real.
+
+    The routed tree carries the byte-identical guard and a PreToolUse row whose
+    matcher and command are EXACTLY the installer's managed values, so the hook
+    judges them by path.  Any other tree -- including a command that merely
+    mentions the script's name -- keeps the path-blind name deny: fail closed.
+    """
+    from aiworkhub import provider_tool_guards
+
+    executable = _executable(tmp_path, "claude")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    source = runtime_adapters.CLAUDE_TOOL_GUARD_SOURCE.read_bytes()
+    if state == "routed":
+        _guarded_tree(repo, hook=source, matcher=None)
+    elif state == "stale_hook":
+        _guarded_tree(repo, hook=source + b"# stale\n", matcher=None)
+    elif state == "missing_hook":
+        _guarded_tree(repo, hook=None, matcher=None)
+    elif state == "matcher_without_search":
+        _guarded_tree(
+            repo, hook=source, matcher=provider_tool_guards.CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER
+        )
+    elif state == "matcher_superset":
+        _guarded_tree(
+            repo, hook=source, matcher=provider_tool_guards.CLAUDE_TOOL_GUARD_MATCHER + "|Task"
+        )
+    elif state == "command_mentions_marker":
+        _guarded_tree(
+            repo,
+            hook=source,
+            matcher=None,
+            command="echo .claude/hooks/aiworkhub_tool_guard.py",
+        )
+
+    plan = runtime_adapters.build_runtime_command(
+        "claude_cli", "Prompt", repo, model="claude-sonnet-current",
+        executable_overrides={"claude_cli": str(executable)},
+    )
+
+    tools = plan.argv[plan.argv.index("--tools") + 1].split(",")
+    allowed, denied = _claude_tool_lists(plan.argv)
+    routed = state == "routed"
+    assert runtime_adapters.claude_tool_guard_routes_search(repo) is routed
+    for name in ("Grep", "Glob"):
+        assert (name in tools) is routed
+        assert (name in allowed) is routed
+        assert (name in denied) is not routed
+    if routed:
+        assert tools.index("Grep") < tools.index("ToolSearch")
+        assert tools.index("Glob") < tools.index("ToolSearch")
+    # The shell raw-discovery denies stay on the argv either way.
+    assert set(runtime_adapters.CLAUDE_RAW_DISCOVERY_SHELL_DENIES) <= set(denied)
+
+
+def test_a_reviewer_launch_is_not_rerouted_by_the_tool_guard(tmp_path):
+    """The read-only role's own Grep/Glob grant is unchanged by the hook route."""
+    executable = _executable(tmp_path, "claude")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _guarded_tree(repo, hook=runtime_adapters.CLAUDE_TOOL_GUARD_SOURCE.read_bytes(), matcher=None)
+
+    plan = runtime_adapters.build_runtime_command(
+        "claude_cli", "Prompt", repo, read_only=True, model="claude-sonnet-current",
+        executable_overrides={"claude_cli": str(executable)},
+    )
+
+    allowed, denied = _claude_tool_lists(plan.argv)
+    assert allowed == list(runtime_adapters.claude_allowed_tools(read_only=True))
+    assert denied == list(runtime_adapters.claude_disallowed_tools(read_only=True))

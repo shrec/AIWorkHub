@@ -13,7 +13,7 @@
             "type": "command"
           }
         ],
-        "matcher": "Bash|PowerShell|Read|Edit|Write"
+        "matcher": "Bash|PowerShell|Read|Edit|Write|Grep|Glob"
       }
     ],
     "SessionStart": [
@@ -47,13 +47,6 @@
       "Bash(git -C D:/Dev/AIWorkHub/.claude/worktrees/agent-a967c15de704afe82 switch -c nf-2026-00027-prewarm-bound adae201)",
       "mcp__AIWorkHub__aiworkhub_manager_semantic_edit_prepare"
     ],
-    "deny": [
-      "Grep",
-      "Glob",
-      "Bash(grep *)",
-      "Bash(rg *)",
-      "Bash(find *)",
-      "Bash(tree *)"
-    ]
+    "deny": []
   }
 }

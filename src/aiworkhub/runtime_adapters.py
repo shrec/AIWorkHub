@@ -1892,6 +1892,69 @@ def claude_disallowed_tools(
     )
 
 
+# NF-2026-02669: the tool-guard hook a tree's ``.claude/settings.json`` runs, and
+# the module it must be a byte copy of.  The guard judges built-in ``Grep`` and
+# ``Glob`` by the place they search (R1/R2): indexed source is denied with the
+# Source Graph hint, while a gitignored, unindexed or out-of-repository target
+# -- the bounded fallback the policy allows -- stays searchable.  The name deny
+# ``Grep``/``Glob`` is path-blind, so where a tree verifiably routes them through
+# the hook the build-worker launch drops it; anywhere else it stays (fail closed).
+CLAUDE_TOOL_GUARD_HOOK_REL = Path(".claude/hooks/aiworkhub_tool_guard.py")
+CLAUDE_TOOL_GUARD_SOURCE = Path(__file__).with_name("tool_guard_hook.py")
+_CLAUDE_SETTINGS_PARTS = (".claude", "settings.json")
+
+
+def claude_tool_guard_installed(root: Path | str) -> bool:
+    """True only when ``root`` holds a byte-identical copy of the tool-guard hook.
+
+    A missing, stale or unreadable copy -- or an unreadable source -- is False.
+    """
+
+    try:
+        installed = (Path(root) / CLAUDE_TOOL_GUARD_HOOK_REL).read_bytes()
+        return installed == CLAUDE_TOOL_GUARD_SOURCE.read_bytes()
+    except OSError:
+        return False
+
+
+def claude_tool_guard_routes_search(root: Path | str) -> bool:
+    """True only when ``root`` verifiably sends built-in Grep and Glob through the guard.
+
+    Both halves must hold: the hook script is this module's byte copy, and the
+    tree's settings carry a ``PreToolUse`` row whose matcher is exactly the
+    installer's build matcher (it names ``Grep`` and ``Glob``) and whose hook
+    command is exactly the managed guard command, not merely a command that
+    mentions the script's name.  Anything unreadable, malformed
+    or absent is False, so the caller keeps the path-blind name deny.
+    """
+
+    if not claude_tool_guard_installed(root):
+        return False
+    try:
+        payload = json.loads(Path(root).joinpath(*_CLAUDE_SETTINGS_PARTS).read_text(encoding="utf-8"))
+        rows = payload["hooks"]["PreToolUse"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(rows, list):
+        return False
+    # The installer owns the managed vocabulary; ``provider_tool_guards``
+    # imports this module, so the owner is imported here, at call time.
+    from . import provider_tool_guards
+
+    matcher_required = provider_tool_guards.CLAUDE_TOOL_GUARD_MATCHER
+    command_required = provider_tool_guards.CLAUDE_TOOL_GUARD_COMMAND
+    for row in rows:
+        matcher = row.get("matcher") if isinstance(row, dict) else None
+        hooks = row.get("hooks") if isinstance(row, dict) else None
+        if (
+            matcher == matcher_required
+            and isinstance(hooks, list)
+            and any(isinstance(item, dict) and item.get("command") == command_required for item in hooks)
+        ):
+            return True
+    return False
+
+
 OPENCODE_WORKER_MCP_TOOLS: tuple[str, ...] = (
     "aiworkhub_worker_source_graph_query",
     "aiworkhub_worker_session_current_state",
@@ -2821,6 +2884,23 @@ def build_runtime_command(
         worker_disallowed_tools = list(
             claude_disallowed_tools(read_only=read_only, shell=worker_shell)
         )
+        if (
+            not read_only
+            and not _manager_host
+            and claude_tool_guard_routes_search(Path(cwd))
+        ):
+            # NF-2026-02669: the worktree's own tool guard judges built-in
+            # Grep/Glob by path, so the path-blind name deny is replaced by the
+            # hook route.  A tree without a verified guard keeps the deny.
+            routed = CLAUDE_RAW_DISCOVERY_TOOL_DENIES
+            worker_disallowed_tools = [
+                name for name in worker_disallowed_tools if name not in routed
+            ]
+            worker_allowed_tools.extend(name for name in routed if name not in worker_allowed_tools)
+            loader = worker_builtin_tools.index("ToolSearch")
+            worker_builtin_tools[loader:loader] = [
+                name for name in routed if name not in worker_builtin_tools
+            ]
         if worker_shell == CLAUDE_SHELL_POWERSHELL:
             # NF-2026-01144: inside the AppContainer PowerShell starts at C:\ and
             # cannot reach the worktree, reporting false success; give no shell.

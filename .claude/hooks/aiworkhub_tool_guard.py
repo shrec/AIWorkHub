@@ -19,10 +19,13 @@ deny. R8 denies regardless; every deny reason carries the restart hint too.
 
 Rules, first match wins:
 
-* R1 raw search (grep, rg, findstr, Select-String, git grep) of indexed source.
-  A searcher with no file operand that reads a pipe or stdin searches no tree.
-* R2 recursive listing (find, fd, tree, ls -R, Get-ChildItem -Recurse, dir /s)
-  of an indexed directory.
+* R1 raw search (grep, rg, findstr, Select-String, git grep, built-in Grep) of
+  indexed source. A searcher with no file operand that reads a pipe or stdin
+  searches no tree; built-in Grep without ``path`` searches the call's cwd.
+* R2 recursive listing (find, fd, tree, ls -R, Get-ChildItem -Recurse, dir /s,
+  built-in Glob) of an indexed directory. A Glob pattern is judged below its
+  ``path`` (default: cwd), so ``out/**/*.js`` is judged at ``out``. A built-in
+  Grep/Glob ``path`` that names no resolvable place is denied (NF-2026-02669).
 * R3 raw read (cat, head, sed, Get-Content, ...) of an indexed file.
 * R4 inline python/node code that reads an indexed file or lists an indexed
   directory.
@@ -1122,13 +1125,17 @@ class _Context:
     def indexed(self, operand: str) -> str | None:
         return self.indexed_file(operand) or self.indexed_dir(operand)
 
-    def indexed_glob(self, operand: str) -> str | None:
+    def glob_split(self, operand: str) -> tuple[Path | None, list[str]]:
+        """The resolved literal (glob-free) leading place of ``operand``, and its glob tail."""
         text = self._text(operand)
         parts = text.split("/")
         first = next((at for at, part in enumerate(parts) if _GLOB.search(part)), len(parts) - 1)
         base = self.path("/".join(parts[:first]) or ("/" if text.startswith("/") else "."))
+        return base, parts[first:]
+
+    def indexed_glob(self, operand: str) -> str | None:
+        base, tail = self.glob_split(operand)
         rel = self.indexed_rel(base)
-        tail = parts[first:]
         excluded = self.policy.exclude_dirs
         if base is None or rel is None or any(part in excluded for part in tail):
             return None
@@ -1766,12 +1773,79 @@ def _own_scratch_image(scratch: str, path: Path, session_id: object) -> bool:
     return all(head[start : start + len(magic)] == magic for start, magic in signature)
 
 
+def _discovery_tool_verdict(
+    ctx: _Context, tool_name: str, tool_input: dict[str, object]
+) -> tuple[str, str, str] | None:
+    """Built-in ``Grep`` (R1) and ``Glob`` (R2), judged by the place they search.
+
+    The place is ``path``, or the call's cwd without one, and it goes through
+    the same index membership, policy and gitignore test the Read and shell
+    rules use: outside the repository, gitignored or unindexed is allowed, so
+    a vendored ``out/`` tree stays searchable (NF-2026-02669). A Glob
+    ``pattern`` is read below that place, so ``out/**/*.js`` is judged at
+    ``out`` and ``**/*.txt`` (no indexed suffix) is allowed. A ``path`` that
+    names no resolvable place is an unknown target and is denied, and so is a
+    Grep ``path`` inside the repository that does not exist.
+
+    A search root ABOVE the repository root (Grep ``path=".."``, Glob
+    ``../**/*.py``) recursively covers all of it, so it is judged as a search
+    of the repository root itself (target ``.``), not as an outside place.
+    """
+
+    rule = "R1" if tool_name == "Grep" else "R2"
+    pattern = tool_input.get("pattern")
+    detail = pattern if rule == "R1" and isinstance(pattern, str) else ""
+    raw = tool_input.get("path")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        base = ctx.cwd
+    else:
+        base = ctx.path(raw) if isinstance(raw, str) else None
+    if base is None:
+        return rule, str(raw) if raw is not None else ".", detail
+    scope = ctx.fork()
+    scope.cwd = base
+    operand = pattern if isinstance(pattern, str) and pattern.strip() else "."
+    if rule == "R1":
+        search_root: Path | None = base
+    elif _GLOB.search(operand):
+        search_root = scope.glob_split(operand)[0]
+    else:
+        # A glob-free pattern names one place, not a tree below its parent.
+        search_root = scope.path(operand)
+    if search_root is not None and _strictly_contains(search_root, ctx.root):
+        return None if ctx.indexed_rel(ctx.root) is None else (rule, ".", detail)
+    if rule == "R1":
+        if base.is_dir():
+            target = ctx.indexed_rel(base)
+        elif base.exists():
+            target = ctx.indexed_rel(base, is_dir=False)
+        else:
+            # Fail closed: a missing place inside the repository is unknown.
+            target = None if ctx.inside(base) is None else str(raw)
+        return None if target is None else (rule, target, detail)
+    target = scope.indexed(operand)
+    return None if target is None else (rule, target, detail)
+
+
+def _strictly_contains(ancestor: Path, root: Path) -> bool:
+    """True when ``root`` lies strictly below ``ancestor`` (both resolved)."""
+
+    try:
+        outer = Path(os.path.realpath(ancestor))
+        inner = Path(os.path.realpath(root))
+    except (OSError, ValueError):
+        return False
+    return outer != inner and inner.is_relative_to(outer)
+
+
 def _tool_verdict(
     ctx: _Context, tool_name: str, tool_input: dict[str, object], session_id: object = None
 ) -> tuple[str, str, str] | None:
     if tool_name in ("Bash", "PowerShell"):
         command = tool_input.get("command")
         return _shell_verdict(ctx, command) if isinstance(command, str) else None
+    if tool_name in _DISCOVERY_TOOLS:
+        return _discovery_tool_verdict(ctx, tool_name, tool_input)
     file_path = tool_input.get("file_path")
     if not isinstance(file_path, str) or not file_path.strip():
         return None
@@ -2568,7 +2642,8 @@ DENY_RESTART_HINT = (
     "If the AIWorkHub MCP tools are not loaded in this session, "
     "restart/reload the session to load them."
 )
-# Raw discovery tools the AIWorkHub tools replace; a session without them hears why.
+# Built-in raw discovery tools judged by the place they search: Grep by R1,
+# Glob by R2 (``_discovery_tool_verdict``, NF-2026-02669).
 _DISCOVERY_TOOLS = frozenset({"Grep", "Glob"})
 # Rules whose deny is a "use the AIWorkHub MCP tool instead" redirect (Source
 # Graph for R1-R5, the semantic editor for R6/R7). Only these relax when the
@@ -2654,12 +2729,9 @@ def main(argv: list[str] | None = None) -> int:
             payload.get("cwd"),
             session_id=payload.get("session_id"),
         )
-        redirect = (verdict is not None and verdict[0] in _MCP_REDIRECT_RULES) or (
-            verdict is None
-            and tool_name in _DISCOVERY_TOOLS
-            and isinstance(payload.get("tool_input"), dict)
-            and Path(os.path.realpath(root), ".aiworkhub").is_dir()
-        )
+        # Built-in Grep/Glob are judged by path (R1/R2), so an allowed one --
+        # an unindexed, gitignored or outside target -- needs no restart hint.
+        redirect = verdict is not None and verdict[0] in _MCP_REDIRECT_RULES
         if redirect and not aiworkhub_mcp_loaded(payload.get("transcript_path")):
             _emit({"hookEventName": "PreToolUse", "additionalContext": MCP_ABSENT_HINT})
             return 0

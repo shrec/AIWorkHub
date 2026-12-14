@@ -170,8 +170,12 @@ def test_signal_present_denies_as_before_and_the_deny_carries_the_hint(
     )
     assert "restart/reload the session" in output["permissionDecisionReason"]
     assert (repo / DENIALS_REL).is_file()
-    # Grep has no deny rule: with the tools loaded it passes silently.
-    assert _run(repo, monkeypatch, capsys, "Grep", _grep(), str(transcript)) == ""
+    # Built-in Grep of indexed ``src`` is R1 (NF-2026-02669): with the tools
+    # loaded it is denied and the deny carries the same hint.
+    grep = tool_guard_hook.decide("Grep", _grep(), repo, str(repo), "session-1")
+    assert grep is not None and grep[0] == "R1"
+    reason = _deny_reason(_run(repo, monkeypatch, capsys, "Grep", _grep(), str(transcript)))
+    assert reason == grep[1] + " " + tool_guard_hook.DENY_RESTART_HINT
 
 
 def test_an_allowed_call_stays_silent_without_the_signal(

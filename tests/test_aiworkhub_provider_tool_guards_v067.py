@@ -23,9 +23,11 @@ def _build_worker_deny() -> tuple[str, ...]:
     Derived from the settings producer, not the argv producer: the two are
     deliberately not identical any more (see
     ``test_the_launch_only_validation_deny_never_reaches_a_tracked_tree``).
+    The installer always installs the guard, so the tree deny is the guarded
+    one (NF-2026-02669).
     """
 
-    return provider_tool_guards.claude_settings_deny(read_only=False)
+    return provider_tool_guards.claude_tree_deny(read_only=False, hook_installed=True)
 
 
 def test_repository_guards_preserve_owner_content_and_are_idempotent(tmp_path: Path) -> None:
@@ -62,7 +64,7 @@ def test_repository_guards_preserve_owner_content_and_are_idempotent(tmp_path: P
     assert settings["model"] == "sonnet"
     assert settings["permissions"]["allow"] == ["Read"]
     assert tuple(settings["permissions"]["deny"]) == _build_worker_deny()
-    assert set(CLAUDE_RAW_DISCOVERY_DENIES) <= set(settings["permissions"]["deny"])
+    assert not (set(CLAUDE_RAW_DISCOVERY_DENIES) & set(settings["permissions"]["deny"]))
     # The legacy AITools hook is gone; only the managed tool guard remains.
     commands = {
         event: [hook["command"] for row in rows for hook in row["hooks"]]
@@ -167,18 +169,28 @@ def _worktree_checkout_of_the_repository_settings(root: Path, tmp_path: Path) ->
     return worktree
 
 
-def test_a_build_worker_tree_keeps_the_whole_raw_discovery_deny(tmp_path: Path) -> None:
-    """Source Graph is the build worker's discovery path; nothing here weakens it."""
+def _seed_legacy_raw_discovery_deny(worktree: Path, *extra: str) -> None:
+    """Rewrite the tree's deny as a pre-NF-2026-02669 install left it."""
+    path = worktree / provider_tool_guards.CLAUDE_SETTINGS_REL
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["permissions"]["deny"] = [*CLAUDE_RAW_DISCOVERY_DENIES, *extra]
+    path.write_text(json.dumps(settings), encoding="utf-8")
+
+
+def test_a_build_worker_tree_routes_raw_discovery_through_the_hook(tmp_path: Path) -> None:
+    """Grep/Glob and the raw shell scans are judged by path once the guard is in.
+
+    Without the guard the six path-blind denies stay: fail closed.
+    """
     root = tmp_path / "repo"
     root.mkdir()
     provider_tool_guards.apply_repository_guards(root)
 
-    assert tuple(_deny(root)) == _build_worker_deny()
-    assert set(CLAUDE_RAW_DISCOVERY_DENIES) <= set(_deny(root))
-    assert {"Grep", "Glob"} <= set(_deny(root))
-    assert provider_tool_guards.claude_settings_deny(read_only=False) == (
-        _build_worker_deny()
-    )
+    assert tuple(_deny(root)) == _build_worker_deny() == ()
+    assert not (set(CLAUDE_RAW_DISCOVERY_DENIES) & set(_deny(root)))
+    without_hook = provider_tool_guards.claude_tree_deny(read_only=False, hook_installed=False)
+    assert without_hook == provider_tool_guards.claude_settings_deny(read_only=False)
+    assert set(CLAUDE_RAW_DISCOVERY_DENIES) <= set(without_hook)
 
 
 def test_the_launch_only_editor_deny_never_reaches_a_tracked_tree(
@@ -205,8 +217,9 @@ def test_the_launch_only_editor_deny_never_reaches_a_tracked_tree(
     assert set(CLAUDE_WORKER_RAW_EDITOR_DENIES) <= launch_deny
     assert not (set(CLAUDE_WORKER_RAW_EDITOR_DENIES) & tree_deny)
     assert "Edit" not in tree_deny
-    # Nothing else moved: the tracked deny is still exactly raw discovery.
-    assert tree_deny == set(CLAUDE_RAW_DISCOVERY_DENIES)
+    # Nothing else moved: with the guard installed the six raw-discovery
+    # entries are judged by path in the hook, so the tracked deny is empty.
+    assert tree_deny == set(_build_worker_deny()) == set()
 
 
 def test_a_reviewer_worktree_does_not_inherit_the_native_search_deny(
@@ -217,6 +230,8 @@ def test_a_reviewer_worktree_does_not_inherit_the_native_search_deny(
     root.mkdir()
     provider_tool_guards.apply_repository_guards(root)
     worktree = _worktree_checkout_of_the_repository_settings(root, tmp_path)
+    _seed_legacy_raw_discovery_deny(worktree)
+    canonical = _deny(root)
 
     before = _deny(worktree)
     assert {"Grep", "Glob"} <= set(before), before
@@ -227,10 +242,11 @@ def test_a_reviewer_worktree_does_not_inherit_the_native_search_deny(
     assert result["ok"] is True
     assert result["changed"] == [".claude/settings.json"]
     assert not ({"Grep", "Glob"} & set(after)), after
-    # The bounded native tools are the substitute; an unbounded shell scan is not.
-    assert {"Bash(grep *)", "Bash(rg *)", "Bash(find *)", "Bash(tree *)"} <= set(after)
+    # With the guard installed the shell scans are judged by path as well
+    # (R1/R2), so the legacy path-blind shell entries are surrendered too.
+    assert not (set(CLAUDE_RAW_DISCOVERY_DENIES) & set(after)), after
     # And the canonical repository is untouched: only the worktree changed role.
-    assert {"Grep", "Glob"} <= set(_deny(root))
+    assert _deny(root) == canonical
 
 
 def test_the_settings_deny_and_the_argv_deny_cannot_disagree_about_a_role() -> None:
@@ -306,7 +322,7 @@ def test_the_launch_only_validation_deny_never_reaches_a_tracked_tree(
     assert "Bash(pytest *)" not in set(_deny(worktree))
 
 
-def test_a_build_worker_worktree_still_gets_the_full_deny(tmp_path: Path) -> None:
+def test_a_build_worker_worktree_sheds_a_legacy_raw_discovery_deny(tmp_path: Path) -> None:
     """The role is a parameter, and the writing role is the default."""
     root = tmp_path / "repo"
     root.mkdir()
@@ -316,7 +332,13 @@ def test_a_build_worker_worktree_still_gets_the_full_deny(tmp_path: Path) -> Non
     result = provider_tool_guards.apply_workspace_guards(worktree, read_only=False)
 
     assert result["changed"] == []  # already correct for this role
-    assert {"Grep", "Glob"} <= set(_deny(worktree))
+    assert not (set(CLAUDE_RAW_DISCOVERY_DENIES) & set(_deny(worktree)))
+
+    _seed_legacy_raw_discovery_deny(worktree, "Bash(curl *)")
+    result = provider_tool_guards.apply_workspace_guards(worktree, read_only=False)
+
+    assert result["changed"] == [".claude/settings.json"]
+    assert _deny(worktree) == ["Bash(curl *)"]
 
 
 def test_the_reviewer_rewrite_is_idempotent_and_names_its_baseline_path(
@@ -327,6 +349,7 @@ def test_the_reviewer_rewrite_is_idempotent_and_names_its_baseline_path(
     root.mkdir()
     provider_tool_guards.apply_repository_guards(root)
     worktree = _worktree_checkout_of_the_repository_settings(root, tmp_path)
+    _seed_legacy_raw_discovery_deny(worktree)
 
     first = provider_tool_guards.apply_workspace_guards(worktree, read_only=True)
     second = provider_tool_guards.apply_workspace_guards(worktree, read_only=True)

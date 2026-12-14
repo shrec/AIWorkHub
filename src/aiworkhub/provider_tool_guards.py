@@ -12,17 +12,33 @@ from . import agent_tool_instructions as instructions
 from .runtime_adapters import (
     CLAUDE_RAW_DISCOVERY_DENIES,
     CLAUDE_RAW_DISCOVERY_TOOL_DENIES,
+    CLAUDE_TOOL_GUARD_HOOK_REL,
+    CLAUDE_TOOL_GUARD_SOURCE,
     CLAUDE_WORKER_RAW_EDITOR_DENIES,
     CLAUDE_WORKER_VALIDATION_SHELL_DENIES,
     claude_disallowed_tools,
+    claude_tool_guard_installed,
 )
 
 
 CLAUDE_SETTINGS_REL = Path(".claude/settings.json")
-CLAUDE_TOOL_GUARD_HOOK_REL = Path(".claude/hooks/aiworkhub_tool_guard.py")
-_TOOL_GUARD_SOURCE = Path(__file__).with_name("tool_guard_hook.py")
-_TOOL_GUARD_MARKER = "aiworkhub_tool_guard.py"
-_TOOL_GUARD_MATCHER = "Bash|PowerShell|Read|Edit|Write"
+_TOOL_GUARD_SOURCE = CLAUDE_TOOL_GUARD_SOURCE
+_TOOL_GUARD_MARKER = CLAUDE_TOOL_GUARD_HOOK_REL.name
+# The PreToolUse matcher is role-aware. A read-only reviewer is GRANTED native
+# Grep/Glob (``claude_settings_deny``), so its tree does not route them through
+# the guard. A build tree and the canonical repository do (NF-2026-02669): the
+# guard denies them on indexed source and lets gitignored, unindexed and
+# outside targets pass.
+CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER = "Bash|PowerShell|Read|Edit|Write"
+CLAUDE_TOOL_GUARD_MATCHER = "|".join(
+    (CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER, *CLAUDE_RAW_DISCOVERY_TOOL_DENIES)
+)
+
+
+def claude_tool_guard_matcher(*, read_only: bool) -> str:
+    """The managed PreToolUse matcher for a tree provisioned for this role."""
+
+    return CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER if read_only else CLAUDE_TOOL_GUARD_MATCHER
 # The hook runs the tree's copy of the script with whatever ``python`` the
 # session resolves. ``python <missing file>`` exits 2, and 2 is the exit code
 # that BLOCKS a PreToolUse call, so the command looks the script up itself and
@@ -152,8 +168,8 @@ def _atomic_write(path: Path, data: bytes | str) -> None:
             pass
 
 
-def _tool_guard_hook_rows() -> tuple[tuple[str, dict[str, Any]], ...]:
-    """The managed ``(event, row)`` pairs, built fresh on every call."""
+def _tool_guard_hook_rows(*, read_only: bool) -> tuple[tuple[str, dict[str, Any]], ...]:
+    """The managed ``(event, row)`` pairs for this role, built fresh on every call."""
 
     def row(matcher: str, command: str) -> dict[str, Any]:
         return {
@@ -162,7 +178,10 @@ def _tool_guard_hook_rows() -> tuple[tuple[str, dict[str, Any]], ...]:
         }
 
     return (
-        ("PreToolUse", row(_TOOL_GUARD_MATCHER, CLAUDE_TOOL_GUARD_COMMAND)),
+        (
+            "PreToolUse",
+            row(claude_tool_guard_matcher(read_only=read_only), CLAUDE_TOOL_GUARD_COMMAND),
+        ),
         ("SessionStart", row("compact", CLAUDE_TOOL_GUARD_REMINDER_COMMAND)),
         # The direct-chat manager's mechanical wake (NF-2026-02110).
         ("Stop", row("", CLAUDE_TOOL_GUARD_STOP_COMMAND)),
@@ -173,7 +192,7 @@ def _is_tool_guard_hook(item: Any) -> bool:
     return isinstance(item, dict) and _TOOL_GUARD_MARKER in str(item.get("command") or "")
 
 
-def _install_tool_guard_hooks(payload: dict[str, Any]) -> bool:
+def _install_tool_guard_hooks(payload: dict[str, Any], *, read_only: bool = False) -> bool:
     """Idempotently install the managed tool-guard hook rows; owner hooks are kept.
 
     A hook is managed when its command names ``aiworkhub_tool_guard.py``. Every
@@ -186,7 +205,7 @@ def _install_tool_guard_hooks(payload: dict[str, Any]) -> bool:
     if not isinstance(hooks, dict):
         raise ProviderGuardError("claude_hooks_object_required")
     changed = False
-    for event, managed in _tool_guard_hook_rows():
+    for event, managed in _tool_guard_hook_rows(read_only=read_only):
         rows = hooks.get(event)
         if rows is None:
             rows = []
@@ -230,9 +249,36 @@ def _install_tool_guard_script(root: Path) -> bool:
     return True
 
 
+def claude_tree_deny(*, read_only: bool, hook_installed: bool) -> tuple[str, ...]:
+    """The ``permissions.deny`` a tree's settings carry, given whether its guard is live.
+
+    ``claude_settings_deny`` is the role's deny WITHOUT a guard, and it stays
+    the fail-closed value (NF-2026-02669): a tree whose tool-guard hook could
+    not be installed keeps the six path-blind raw-discovery denies
+    (``CLAUDE_RAW_DISCOVERY_DENIES``) its role carries. With the hook installed
+    those six are dropped: the guard judges ``Grep``/``Glob`` and the shell
+    ``grep``/``rg``/``find``/``tree`` by the place they search, so indexed
+    source is still denied while a gitignored, unindexed or out-of-repository
+    target -- the bounded fallback the policy allows -- is not.
+    """
+
+    role = claude_settings_deny(read_only=read_only)
+    if not hook_installed:
+        return role
+    return tuple(item for item in role if item not in CLAUDE_RAW_DISCOVERY_DENIES)
+
+
 def _merge_claude_settings(
-    path: Path, *, read_only: bool = False
+    path: Path, *, read_only: bool = False, hook_installed: bool | None = None
 ) -> tuple[dict[str, Any], bool]:
+    """Merge the managed hooks and this role's deny into the settings at ``path``.
+
+    ``hook_installed=None`` reads it from the tree: the hook copy beside
+    ``path`` (``<root>/.claude/hooks/``) byte-identical to this package's module.
+    """
+
+    if hook_installed is None:
+        hook_installed = claude_tool_guard_installed(path.parent.parent)
     if path.exists():
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -246,7 +292,7 @@ def _merge_claude_settings(
     if not isinstance(permissions, dict):
         raise ProviderGuardError("claude_permissions_object_required")
     changed = _remove_legacy_pretool_hooks(payload)
-    if _install_tool_guard_hooks(payload):
+    if _install_tool_guard_hooks(payload, read_only=read_only):
         changed = True
     allow = permissions.get("allow")
     if allow is not None:
@@ -259,7 +305,7 @@ def _merge_claude_settings(
     deny = permissions.setdefault("deny", [])
     if not isinstance(deny, list) or any(not isinstance(item, str) for item in deny):
         raise ProviderGuardError("claude_permissions_deny_string_list_required")
-    required = claude_settings_deny(read_only=read_only)
+    required = claude_tree_deny(read_only=read_only, hook_installed=hook_installed)
     # A reviewer tree is a git worktree of this repository, so it arrives with
     # the canonical tracked deny already in it. Merging alone would leave the
     # build worker's ``Grep``/``Glob`` entries in place and the argv grant inert,
@@ -270,9 +316,14 @@ def _merge_claude_settings(
     # tree that inherited them from an earlier provisioning is repaired rather
     # than left carrying a rule that belongs to the argv (see
     # ``claude_settings_deny``).
+    # With the guard installed, exactly the six path-blind raw-discovery
+    # entries an earlier install wrote are surrendered too (NF-2026-02669);
+    # every other deny entry keeps its bytes and its position.
     surrendered = (
         frozenset(CLAUDE_RAW_DISCOVERY_TOOL_DENIES) - frozenset(required)
     ) | frozenset(CLAUDE_WORKER_VALIDATION_SHELL_DENIES)
+    if hook_installed:
+        surrendered |= frozenset(CLAUDE_RAW_DISCOVERY_DENIES)
     merged = [item for item in deny if item not in surrendered]
     for item in required:
         if item not in merged:
@@ -280,6 +331,46 @@ def _merge_claude_settings(
     changed = changed or merged != deny
     permissions["deny"] = merged
     return payload, changed
+
+
+def _provision_claude_tree(root: Path, *, read_only: bool) -> tuple[list[str], tuple[str, ...]]:
+    """Install the guard script, then merge the settings for whether it is live.
+
+    Returns the changed repository-relative paths (settings first, then the
+    hook) and the deny the settings now carry. The script goes first so the
+    settings can drop the path-blind denies only for a verified byte copy; if
+    installing it fails, the settings are written with the full role deny
+    (fail closed) and the failure is re-raised.
+    """
+
+    claude_path = (root / CLAUDE_SETTINGS_REL).resolve()
+    if not claude_path.is_relative_to(root):
+        raise ProviderGuardError("claude_settings_path_escape")
+
+    def write_settings(hook_installed: bool) -> bool:
+        settings, settings_changed = _merge_claude_settings(
+            claude_path, read_only=read_only, hook_installed=hook_installed
+        )
+        if not (settings_changed or not claude_path.exists()):
+            return False
+        _atomic_write(
+            claude_path,
+            json.dumps(settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        )
+        return True
+
+    try:
+        script_changed = _install_tool_guard_script(root)
+    except BaseException:
+        write_settings(False)
+        raise
+    hook_installed = claude_tool_guard_installed(root)
+    changed: list[str] = []
+    if write_settings(hook_installed):
+        changed.append(CLAUDE_SETTINGS_REL.as_posix())
+    if script_changed:
+        changed.append(CLAUDE_TOOL_GUARD_HOOK_REL.as_posix())
+    return changed, claude_tree_deny(read_only=read_only, hook_installed=hook_installed)
 
 
 def apply_repository_guards(repo_root: Path, *, read_only: bool = False) -> dict[str, Any]:
@@ -306,25 +397,15 @@ def apply_repository_guards(repo_root: Path, *, read_only: bool = False) -> dict
             _atomic_write(path, str(plan["planned_text"]))
             changed.append(provider)
 
-    claude_path = (root / CLAUDE_SETTINGS_REL).resolve()
-    if not claude_path.is_relative_to(root):
-        raise ProviderGuardError("claude_settings_path_escape")
-    settings, settings_changed = _merge_claude_settings(claude_path, read_only=read_only)
-    if settings_changed or not claude_path.exists():
-        _atomic_write(
-            claude_path,
-            json.dumps(settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        )
-        changed.append(CLAUDE_SETTINGS_REL.as_posix())
-    if _install_tool_guard_script(root):
-        changed.append(CLAUDE_TOOL_GUARD_HOOK_REL.as_posix())
+    claude_changed, deny = _provision_claude_tree(root, read_only=read_only)
+    changed.extend(claude_changed)
 
     return {
         "ok": True,
         "changed": changed,
         "managed_providers": [*instructions.PROVIDERS, CLAUDE_SETTINGS_REL.as_posix()],
         "read_only": bool(read_only),
-        "claude_raw_discovery_denied": list(claude_settings_deny(read_only=read_only)),
+        "claude_raw_discovery_denied": list(deny),
     }
 
 
@@ -349,19 +430,7 @@ def apply_workspace_guards(workspace_root: Path, *, read_only: bool) -> dict[str
     """
 
     root = Path(workspace_root).resolve()
-    claude_path = (root / CLAUDE_SETTINGS_REL).resolve()
-    if not claude_path.is_relative_to(root):
-        raise ProviderGuardError("claude_settings_path_escape")
-    settings, settings_changed = _merge_claude_settings(claude_path, read_only=read_only)
-    changed: list[str] = []
-    if settings_changed or not claude_path.exists():
-        _atomic_write(
-            claude_path,
-            json.dumps(settings, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        )
-        changed.append(CLAUDE_SETTINGS_REL.as_posix())
-    if _install_tool_guard_script(root):
-        changed.append(CLAUDE_TOOL_GUARD_HOOK_REL.as_posix())
+    changed, deny = _provision_claude_tree(root, read_only=read_only)
     return {
         "ok": True,
         "read_only": bool(read_only),
@@ -370,7 +439,7 @@ def apply_workspace_guards(workspace_root: Path, *, read_only: bool) -> dict[str
             CLAUDE_SETTINGS_REL.as_posix(),
             CLAUDE_TOOL_GUARD_HOOK_REL.as_posix(),
         ],
-        "deny": list(claude_settings_deny(read_only=read_only)),
+        "deny": list(deny),
     }
 
 
@@ -378,10 +447,14 @@ __all__ = [
     "CLAUDE_SETTINGS_REL",
     "CLAUDE_TOOL_GUARD_COMMAND",
     "CLAUDE_TOOL_GUARD_HOOK_REL",
+    "CLAUDE_TOOL_GUARD_MATCHER",
+    "CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER",
     "CLAUDE_TOOL_GUARD_REMINDER_COMMAND",
     "CLAUDE_TOOL_GUARD_STOP_COMMAND",
     "ProviderGuardError",
     "apply_repository_guards",
     "apply_workspace_guards",
     "claude_settings_deny",
+    "claude_tool_guard_matcher",
+    "claude_tree_deny",
 ]
