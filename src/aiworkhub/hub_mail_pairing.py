@@ -25,7 +25,7 @@ import hmac
 import os
 import re
 import secrets
-import select
+import selectors
 import socket
 import threading
 import time
@@ -51,6 +51,7 @@ OFFER_RATE_WINDOW_SECONDS = 60.0
 DISCOVER_RATE_LIMIT = 30
 DISCOVER_RATE_WINDOW_SECONDS = 10.0
 DISCOVER_RESEND_SECONDS = 0.5
+DISCOVER_ERROR_BACKOFF_SECONDS = 0.05
 MAX_RATE_SOURCES = 1024
 MAX_DATAGRAM_BYTES = 1024
 MAX_DISCOVERED = 64
@@ -704,21 +705,34 @@ def discover(
     packet = net._canonical({"p": DISCOVER_PROBE_ID, "n": nonce})
     sockets: dict[int, socket.socket] = {}
     found: dict[str, dict[str, Any]] = {}
+    probe_errors = 0
     try:
-        _send_probe_round(sockets, probes, packet)
+        probe_errors += _send_probe_round(sockets, probes, packet)
         next_resend = time.monotonic() + DISCOVER_RESEND_SECONDS
         deadline = time.monotonic() + max(0.0, float(timeout))
-        while sockets and len(found) < MAX_DISCOVERED:
+        # Discovery ends only on the deadline, MAX_DISCOVERED or ``until_machine_id``:
+        # a transient socket-creation, sendto or select failure is retried.
+        while len(found) < MAX_DISCOVERED:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             if time.monotonic() >= next_resend:
-                _send_probe_round(sockets, probes, packet)
+                probe_errors += _send_probe_round(sockets, probes, packet)
                 next_resend = time.monotonic() + DISCOVER_RESEND_SECONDS
+            if not sockets:
+                time.sleep(min(remaining, DISCOVER_ERROR_BACKOFF_SECONDS))
+                next_resend = time.monotonic()
+                continue
             try:
-                ready, _, _ = select.select(list(sockets.values()), [], [], min(remaining, 0.1))
+                ready = _wait_readable(list(sockets.values()), min(remaining, 0.1))
             except (OSError, ValueError):
-                break
+                probe_errors += 1
+                for opened in sockets.values():
+                    opened.close()
+                sockets.clear()
+                time.sleep(min(remaining, DISCOVER_ERROR_BACKOFF_SECONDS))
+                next_resend = time.monotonic()
+                continue
             for listening in ready:
                 try:
                     data, origin = listening.recvfrom(MAX_DATAGRAM_BYTES + 1)
@@ -738,7 +752,8 @@ def discover(
         for opened in sockets.values():
             opened.close()
     return {"ok": True, "schema_id": net.PAIRING_SCHEMA_ID, "untrusted_hints": True,
-            "count": len(found), "found": sorted(found.values(), key=lambda item: item["machine_id"])}
+            "count": len(found), "probe_errors": probe_errors,
+            "found": sorted(found.values(), key=lambda item: item["machine_id"])}
 
 
 def _probe_socket(family: int) -> socket.socket:
@@ -753,9 +768,27 @@ def _probe_socket(family: int) -> socket.socket:
     return probe
 
 
-def _send_probe_round(sockets: dict[int, socket.socket], probes: list[tuple[str, int]], packet: bytes) -> None:
-    """Send one copy of the probe to every target; a send failure skips only that target."""
+def _wait_readable(sockets: list[socket.socket], timeout: float) -> list[socket.socket]:
+    """Return the sockets readable within ``timeout`` seconds.
 
+    ``selectors.DefaultSelector`` (epoll/poll on Linux) has no FD_SETSIZE ceiling,
+    unlike ``select.select`` which raises ValueError for any fd >= 1024.
+    """
+
+    with selectors.DefaultSelector() as selector:
+        for candidate in sockets:
+            selector.register(candidate, selectors.EVENT_READ, data=candidate)
+        return [key.data for key, _ in selector.select(timeout)]
+
+
+def _send_probe_round(sockets: dict[int, socket.socket], probes: list[tuple[str, int]], packet: bytes) -> int:
+    """Send one copy of the probe to every target; a failure skips only that target.
+
+    A probe socket that could not be created is simply absent from ``sockets`` and is
+    re-created on the next round.  Returns the number of swallowed OSErrors.
+    """
+
+    errors = 0
     for host, port in probes:
         family = socket.AF_INET6 if ":" in host else socket.AF_INET
         try:
@@ -763,4 +796,6 @@ def _send_probe_round(sockets: dict[int, socket.socket], probes: list[tuple[str,
                 sockets[family] = _probe_socket(family)
             sockets[family].sendto(packet, (host, port))
         except OSError:
+            errors += 1
             continue
+    return errors
