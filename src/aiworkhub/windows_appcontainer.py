@@ -106,6 +106,12 @@ class AppContainerReason(str, enum.Enum):
     # NF-2026-01079: bash/sh/wsl head in the validation lane (see
     # sandbox_unavailable_shell_head); refused before anything is spawned.
     SANDBOX_SHELL_UNAVAILABLE = "sandbox_shell_unavailable"
+    # NF-2026-02670: a validation build that selects Ninja (its global named
+    # pipe is denied to every AppContainer); refused before anything is spawned.
+    NINJA_NAMED_PIPE_APPCONTAINER = "ninja_named_pipe_appcontainer"
+    # NF-2026-02670: a validation row that starts an LLVM driver whose own path
+    # needs a directory listing the container is denied; refused before spawn.
+    LLVM_LONG_PATH_APPCONTAINER = "llvm_long_path_appcontainer"
 
 
 # Maps a low-level Win32 operation name to its structured reason.  The
@@ -2377,6 +2383,20 @@ def _launch_prepared_appcontainer(
                     f"Windows AppContainer sandbox: {SANDBOX_SHELL_HINT}"
                 ),
             )
+        # NF-2026-02670: a Ninja build dies on CreateNamedPipe in here; refuse
+        # it by name, with the two ways that work, before anything is granted.
+        ninja = _ninja_refusal(request)
+        if ninja is not None:
+            raise AppContainerError(
+                AppContainerReason.NINJA_NAMED_PIPE_APPCONTAINER, detail=ninja
+            )
+        # NF-2026-02670: so does an LLVM driver whose own path the container
+        # cannot expand (InitLLVM -> GetLongPathNameW, Win32 error 5).
+        llvm = _llvm_refusal(request)
+        if llvm is not None:
+            raise AppContainerError(
+                AppContainerReason.LLVM_LONG_PATH_APPCONTAINER, detail=llvm
+            )
     # NF-2026-02249: a flutter/dart command head's SDK root, read/execute.
     request, toolchain_grants = _with_toolchain_grants(request)
     # Every AppContainer launch -- worker supervisor, validation lane, anything
@@ -2737,19 +2757,31 @@ def _with_toolchain_grants(
         request = replace(request, environment={**source_env, **additions})
 
     covered = [grant.path for grant in request.filesystem_grants if grant.access != "traverse"]
-    planned = plan_toolchain_grants(request.argv, request.environment, covered=covered)
+    planned = [
+        *plan_toolchain_grants(request.argv, request.environment, covered=covered),
+        # NF-2026-02670: a native build's compiler/make install roots.
+        *_native_toolchain_plan(request, covered),
+    ]
     if not planned:
         return request, {}
     toolchains: dict[str, Callable[[object], str]] = {}
+    # One validation for the whole plan (a native toolchain plans one grant
+    # per bin executable); only when it refuses is each grant re-checked, to
+    # name the toolchain whose grant cannot be made.
+    try:
+        _validate_grants([*request.filesystem_grants, *(item.grant for item in planned)])
+    except AppContainerError:
+        for item in planned:
+            try:
+                _validate_grants([*request.filesystem_grants, item.grant])
+            except AppContainerError as exc:
+                raise AppContainerError(
+                    exc.reason,
+                    detail=grant_failure_detail(item.toolchain, exc),
+                    operation="grant_path_access",
+                ) from exc
+        raise
     for item in planned:
-        try:
-            _validate_grants([*request.filesystem_grants, item.grant])
-        except AppContainerError as exc:
-            raise AppContainerError(
-                exc.reason,
-                detail=grant_failure_detail(item.toolchain, exc),
-                operation="grant_path_access",
-            ) from exc
         toolchains[os.path.normcase(os.path.normpath(item.grant.path))] = partial(
             grant_failure_detail, item.toolchain
         )
@@ -2772,6 +2804,120 @@ def _raise_for_toolchain_grant(
         operation=exc.operation,
         win_error=exc.win_error,
     ) from exc
+
+
+def _validation_command(argv: Sequence[str]) -> list[str]:
+    """``argv`` with each ``python -c <code>`` launcher layer peeled off.
+
+    The validation lane runs a non-Python command behind the TEMP trampoline
+    (``python -c <trampoline> <command...>``); a decision about the command
+    itself reads what that layer runs, as ``toolchain_grants.command_heads``
+    does for heads.
+    """
+    tokens = [str(arg) for arg in argv]
+    while len(tokens) > 3 and is_python_executable(tokens[0]) and tokens[1] == "-c":
+        tokens = tokens[3:]
+    return tokens
+
+
+def _ninja_refusal(request: AppContainerRequest) -> str | None:
+    """NF-2026-02670: why a Ninja build row may not launch, else ``None``.
+
+    The owner is :func:`windows_build_env.appcontainer_ninja_refusal`; this
+    returns its text after the reason prefix, which the raised
+    :class:`AppContainerError` carries as its own reason.
+    """
+    try:
+        from .windows_build_env import appcontainer_ninja_refusal
+    except ImportError:  # direct-script entrypoint
+        from windows_build_env import appcontainer_ninja_refusal  # type: ignore[no-redef]
+
+    env = os.environ if request.environment is None else request.environment
+    refusal = appcontainer_ninja_refusal(
+        _validation_command(request.argv), env, request.working_directory or os.getcwd()
+    )
+    return None if refusal is None else refusal.split(": ", 1)[-1]
+
+
+def _llvm_refusal(request: AppContainerRequest) -> str | None:
+    """NF-2026-02670: why a row whose LLVM driver cannot start here may not launch.
+
+    The owner is :func:`windows_build_env.appcontainer_llvm_refusal`.  The trees
+    the container may list are the system trees ALL APPLICATION PACKAGES reads
+    (:func:`_sensitive_roots`) and the toolchain roots this launch grants
+    (:func:`_native_toolchain_plan`); they are resolved only for an LLVM row.
+    Returns the text after the reason prefix, as :func:`_ninja_refusal` does.
+    """
+    try:
+        from .windows_build_env import appcontainer_llvm_refusal, native_toolchain_roots
+    except ImportError:  # direct-script entrypoint
+        from windows_build_env import (  # type: ignore[no-redef]
+            appcontainer_llvm_refusal,
+            native_toolchain_roots,
+        )
+
+    env = os.environ if request.environment is None else request.environment
+    argv = _validation_command(request.argv)
+    cwd = request.working_directory or os.getcwd()
+
+    def _listable() -> list[str]:
+        roots = [root for root, _tool in native_toolchain_roots(argv, env, cwd)]
+        return [*_sensitive_roots()[1], *roots]
+
+    refusal = appcontainer_llvm_refusal(argv, env, cwd, listable=_listable)
+    return None if refusal is None else refusal.split(": ", 1)[-1]
+
+
+def _native_toolchain_plan(
+    request: AppContainerRequest, covered: Sequence[str]
+) -> list[Any]:
+    """NF-2026-02670: persistent read/execute on a native build's toolchain roots.
+
+    cmake, ctest, make and the compiler drivers run the compilers, linker and
+    runtime DLLs of an install root the container cannot read unless ALL
+    APPLICATION PACKAGES already may (Program Files: omitted, as for
+    :func:`python_read_grants`).  The roots are
+    :func:`windows_build_env.native_toolchain_roots`.  A root inside what the
+    request already grants is reachable and skipped; a root that CONTAINS a
+    request path is refused by name -- persistent read there would expose
+    the request's siblings, and revocable and persistent paths stay disjoint.
+    """
+    try:
+        from .toolchain_grants import ToolchainGrant, ToolchainRoot
+        from .windows_build_env import native_toolchain_roots
+    except ImportError:  # direct-script entrypoint
+        from toolchain_grants import ToolchainGrant, ToolchainRoot  # type: ignore[no-redef]
+        from windows_build_env import native_toolchain_roots  # type: ignore[no-redef]
+
+    env = os.environ if request.environment is None else request.environment
+    roots = native_toolchain_roots(
+        _validation_command(request.argv), env, request.working_directory or os.getcwd()
+    )
+    if not roots:
+        return []
+    writable = [os.path.normcase(os.path.normpath(path)) for path in covered]
+    planned: list[Any] = []
+    for root, tool in roots:
+        key = os.path.normcase(os.path.normpath(root))
+        if any(_within(key, other) for other in writable):
+            continue
+        toolchain = ToolchainRoot("native_toolchain", root, tool)
+        if any(_within(other, key) for other in writable):
+            raise AppContainerError(
+                AppContainerReason.INVALID_REQUEST,
+                detail=(
+                    f"toolchain_grant_failed: {toolchain.describe()} contains a path "
+                    "this request grants writable, so it is never granted read_execute; "
+                    "install the toolchain in its own directory or run the build in "
+                    "the host lane (host_commands)."
+                ),
+                operation="grant_path_access",
+            )
+        for grant in outside_system_trees(
+            [ContainerGrant(root, "read_execute", persistent=True)]
+        ):
+            planned.append(ToolchainGrant(toolchain, grant))
+    return planned
 
 
 def _validate_grants(grants: Sequence[ContainerGrant]) -> None:

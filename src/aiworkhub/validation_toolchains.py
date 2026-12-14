@@ -32,6 +32,12 @@ CMAKE_FAMILY_SYSTEM_EXECUTABLES = frozenset({"cmake", "ctest"})
 # (``clang++-20``) and cross (``x86_64-w64-mingw32-g++-posix``) names stay
 # registry-only by design: an operator registers them in toolchains.json.
 _NATIVE = CMAKE_FAMILY_SYSTEM_EXECUTABLES | {"clang", "clang++", "g++", "gcc", "make"}
+# NF-2026-02670: the native heads whose toolchain install roots the Windows
+# AppContainer lane grants read/execute (windows_build_env.native_toolchain_
+# roots) -- the cpp family plus the make and driver names CMake itself resolves
+# (MinGW's ``mingw32-make``, ``cc``/``c++``).  Not a trust set: which heads may
+# be resolved at all is still SYSTEM_VALIDATION_EXECUTABLES alone.
+NATIVE_TOOLCHAIN_EXECUTABLES = _NATIVE | {"mingw32-make", "cc", "c++"}
 _DOTNET = frozenset({"dotnet"})
 
 VALIDATION_EXECUTABLES_BY_LANGUAGE: dict[str, frozenset[str]] = {

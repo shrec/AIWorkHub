@@ -3928,6 +3928,13 @@ def _ace(sid, flags, mask=_RX, ace_type=0):
         ([_ace(_AAP, 0x03, mask=0x120089)], 0x3, ""),  # read without execute
         ([_ace(_AAP, 0x03, ace_type=1)], 0x3, ""),  # a deny ACE grants nothing
         ([_ace(_SID, 0x13)], 0x3, ""),  # this SID's ACE, but only inherited
+        # A file grant (inherit 0) is met only by this SID's explicit ACE, never by
+        # an inherited, inherit-only or no-propagate copy, or a denied one.
+        ([_ace(_SID, 0x10)], 0x0, ""),
+        ([_ace(_SID, 0x00)], 0x0, "container_sid"),
+        ([_ace(_SID, 0x18)], 0x0, ""),
+        ([_ace(_SID, 0x14)], 0x0, ""),
+        ([_ace(_SID, 0x10, ace_type=1)], 0x0, ""),
         ([], 0x3, ""),
         # Stored order decides, as in the kernel: a deny first wins ...
         ([_ace(_SID, 0x03, mask=0x1, ace_type=1), _ace(_AAP, 0x03)], 0x3, ""),
@@ -3943,6 +3950,38 @@ def _ace(sid, flags, mask=_RX, ace_type=0):
 )
 def test_satisfying_trustee(aces, inherit, expected):
     assert wac._satisfying_trustee(aces, _SID, _RX, inherit) == expected
+
+
+# -- NF-2026-02670: a native toolchain is granted at its install root only --
+
+
+def test_native_toolchain_plan_grants_only_the_install_root(tmp_path, monkeypatch):
+    """The per-``bin``-file expansion was measured as a no-op on the host (the
+    files already inherit ALL APPLICATION PACKAGES (RX)) and was removed: the
+    plan is the one persistent read/execute grant on the root."""
+    from types import SimpleNamespace
+
+    from aiworkhub import windows_build_env
+
+    root = tmp_path / "llvm"
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True)
+    for name in ("gcc.exe", "clang-22.exe"):
+        (bin_dir / name).write_bytes(b"x")
+    tool = str(bin_dir / "gcc.exe")
+    monkeypatch.setattr(
+        windows_build_env, "native_toolchain_roots", lambda argv, env, cwd: [(str(root), tool)]
+    )
+    request = SimpleNamespace(
+        argv=["cmake", "--build", "b"], environment={}, working_directory=str(tmp_path)
+    )
+
+    planned = wac._native_toolchain_plan(request, [])
+
+    assert [(item.grant.path, item.grant.access, item.grant.persistent) for item in planned] == [
+        (str(root), "read_execute", True),
+    ]
+    assert not hasattr(wac, "_native_tool_files")
 
 
 def _aap_snapshot(monkeypatch, *aces):

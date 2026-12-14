@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -563,6 +564,70 @@ def test_off_windows_nothing_is_derived_and_nothing_raises(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
+# NF-2026-02670 review: which native tools a row may have granted
+# --------------------------------------------------------------------------- #
+
+_WINDOWS_WHICH = pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="shutil.which resolves a bare .exe through PATHEXT only on Windows",
+)
+
+
+def _tool_keys(argv, env, cwd):
+    return [wbe._path_key(found) for found in wbe.native_toolchain_tools(argv, env, cwd)]
+
+
+def _real_key(path):
+    return wbe._path_key(os.path.realpath(path))
+
+
+@_WINDOWS_WHICH
+def test_a_cached_compiler_is_believed_only_when_path_names_it(tmp_path, monkeypatch):
+    """The container writes CMakeCache.txt itself, so a planted CMAKE_C_COMPILER
+    pointing at an executable off PATH -- or shadowing the PATH one -- must
+    yield no tool (hence no read_execute root); the PATH tool still does."""
+    monkeypatch.setattr(wbe, "is_windows", lambda *_a, **_k: True)
+    on_path = tmp_path / "on-path"
+    elsewhere = tmp_path / "elsewhere"
+    on_path.mkdir()
+    elsewhere.mkdir()
+    tool = on_path / "nf02670cc.exe"
+    shadow = elsewhere / "nf02670cc.exe"
+    stray = elsewhere / "nf02670planted.exe"
+    for exe in (tool, shadow, stray):
+        exe.write_bytes(b"")
+    row = tmp_path / "row"
+    (row / "build").mkdir(parents=True)
+    env = {"PATH": str(on_path)}
+    argv = ["ctest", "--test-dir", "build"]
+
+    def cached(compiler):
+        (row / "build" / "CMakeCache.txt").write_text(
+            f"CMAKE_C_COMPILER:FILEPATH={compiler}\n", encoding="utf-8"
+        )
+        return _tool_keys(argv, env, row)
+
+    assert cached(stray) == []
+    assert cached(shadow) == []
+    assert cached(tool) == [_real_key(tool)]
+
+
+@_WINDOWS_WHICH
+def test_a_relative_declared_compiler_resolves_against_the_row_cwd(tmp_path, monkeypatch):
+    """A relative ``-D`` tool path is the row's, and a space in it is no split."""
+    monkeypatch.setattr(wbe, "is_windows", lambda *_a, **_k: True)
+    row = tmp_path / "row"
+    tool = row / "tools" / "my cc" / "gcc.exe"
+    tool.parent.mkdir(parents=True)
+    tool.write_bytes(b"")
+    empty = tmp_path / "empty-path"
+    empty.mkdir()
+    argv = ["cmake", "-S", ".", "-B", "build", r"-DCMAKE_C_COMPILER=tools\my cc\gcc.exe"]
+
+    assert _tool_keys(argv, {"PATH": str(empty)}, row) == [_real_key(tool)]
+
+
+# --------------------------------------------------------------------------- #
 # the ninja denial, named rather than mistaken for a failing gate
 # --------------------------------------------------------------------------- #
 
@@ -712,14 +777,37 @@ def test_clang_cl_compiles_links_and_runs_a_hello_world(tmp_path):
     assert "nf1337-ok" in ran.stdout
 
 
-def test_cmake_nmake_configures_builds_and_tests_a_project(tmp_path):
+@pytest.fixture
+def shallow_root(tmp_path_factory):
+    """A private, shallow directory for the live NMake probe, removed afterwards.
+
+    CMake's try_compile tree nests ~80 characters below the build dir, and a
+    validation lane's pytest basetemp is already ~110-155 deep, which pushes
+    the try_compile ``build.make`` past MAX_PATH for nmake and cl (neither is
+    long-path aware: ``U1052: file '...build.make' not found``).  So the
+    project lives under whichever of the basetemp and the process temp dir
+    is shorter, with one-letter leaves.
+    """
+    parents = [
+        Path(os.path.realpath(str(tmp_path_factory.getbasetemp()))),
+        Path(os.path.realpath(tempfile.gettempdir())),
+    ]
+    parent = min(parents, key=lambda candidate: len(str(candidate)))
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="n1337", dir=str(parent))))
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_cmake_nmake_configures_builds_and_tests_a_project(tmp_path, shallow_root):
     """The generator the container can actually run, end to end through ctest."""
     env, cmake = _live_probe("cmake")
     ctest = shutil.which("ctest", path=env.get("PATH", ""))
     if ctest is None:
         pytest.skip("ctest is not in the derived tool directories")
     logs = tmp_path / "logs"
-    project, build = tmp_path / "project", tmp_path / "build"
+    project, build = shallow_root / "s", shallow_root / "b"
     project.mkdir()
     build.mkdir()
     (project / "main.cpp").write_text(_HELLO, encoding="utf-8")

@@ -43,12 +43,15 @@ from __future__ import annotations
 
 import ntpath
 import os
+import re
+import shutil
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .platform_io import is_windows
+from .validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES
 
 # vswhere.exe ships at this fixed location with every Visual Studio installer
 # and is the documented way to locate an installation; the registry view of it
@@ -78,6 +81,8 @@ _CMAKE_RELATIVE = ("Common7", "IDE", "CommonExtensions", "Microsoft", "CMake")
 _KIT_INCLUDE_LEAVES = ("ucrt", "shared", "um", "winrt", "cppwinrt")
 _CONTRIBUTED_ROOT_VARIABLES = ("INCLUDE", "LIB", "LIBPATH")
 _APPCONTAINER_CMAKE_GENERATOR = "NMake Makefiles"
+_APPCONTAINER_MINGW_GENERATOR = "MinGW Makefiles"
+_MINGW_MAKE = "mingw32-make"
 # cl.exe and clang-cl both read ``_CL_`` as options APPENDED after the command
 # line, so /Z7 there beats the /Zi CMake puts in front of it -- including inside
 # a try_compile, which no -DCMAKE_BUILD_TYPE reaches.  /Zi hands debug info to
@@ -455,10 +460,27 @@ def build_tool_env(env: Mapping[str, str], *, appcontainer: bool) -> dict[str, s
     if appended is not None:
         overlay["PATH"] = appended
     if appcontainer and not (env.get("CMAKE_GENERATOR") or "").strip():
-        overlay["CMAKE_GENERATOR"] = _APPCONTAINER_CMAKE_GENERATOR
+        overlay["CMAKE_GENERATOR"] = _appcontainer_cmake_generator(
+            overlay.get("PATH") or env.get("PATH") or ""
+        )
     if appcontainer and not (env.get("_CL_") or "").strip():
         overlay["_CL_"] = _APPCONTAINER_CL_APPENDED_OPTIONS
     return overlay
+
+
+def _appcontainer_cmake_generator(path: str) -> str:
+    """The container's default generator for a build that declared none.
+
+    NMake wherever ``nmake`` resolves -- the Visual Studio toolchain this
+    module derives.  On a MinGW-only host (NF-2026-02670: llvm-mingw gcc/g++,
+    no cl, no nmake) NMake could never run, so ``MinGW Makefiles`` is the
+    default where ``mingw32-make`` resolves on the row's own ``PATH``: GNU make
+    without ``-j`` opens no jobserver and no global pipe.  Neither resolving
+    keeps NMake, the long-standing default.
+    """
+    if path and shutil.which("nmake", path=path) is None and shutil.which(_MINGW_MAKE, path=path):
+        return _APPCONTAINER_MINGW_GENERATOR
+    return _APPCONTAINER_CMAKE_GENERATOR
 
 
 def ninja_pipe_denied(stdout: str, stderr: str) -> bool:
@@ -478,3 +500,312 @@ def ninja_pipe_denied(stdout: str, stderr: str) -> bool:
             ):
                 return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02670: refuse a Ninja build by name before it spawns, and say which
+# native toolchain roots a build row executes from
+# ---------------------------------------------------------------------------
+
+NINJA_NAMED_PIPE_APPCONTAINER = "ninja_named_pipe_appcontainer"
+NINJA_REFUSAL_HINT = (
+    "ninja creates a global named pipe (\\\\.\\pipe\\ninja_pid<pid>) and an "
+    "AppContainer may only create \\\\.\\pipe\\LOCAL\\*, so no grant makes it run "
+    "here: run this build in the host lane (host_commands), or select a Makefiles "
+    'generator (-G "MinGW Makefiles" with mingw32-make, or -G "NMake Makefiles") '
+    "and build serially"
+)
+# What a cmake/ctest row executes besides its own head, by cache key.  When a
+# configure names none, CMake resolves CC/CXX first and then its default names.
+_NATIVE_TOOLS = (
+    ("CMAKE_C_COMPILER", "CC", ("gcc", "cc", "clang")),
+    ("CMAKE_CXX_COMPILER", "CXX", ("g++", "c++", "clang++")),
+    ("CMAKE_MAKE_PROGRAM", "", (_MINGW_MAKE, "make")),
+)
+_CMAKE_FAMILY_STEMS = ("cmake", "ctest")
+
+
+def appcontainer_ninja_refusal(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> str | None:
+    """``ninja_named_pipe_appcontainer: selected_by=...`` when ``argv`` builds with Ninja.
+
+    ``argv`` is the command itself (a launcher's trampoline already peeled
+    off).  The selection is read the way CMake reads it -- ``-G``, the build
+    tree's cached generator, the configure preset, ``CMAKE_GENERATOR`` -- or a
+    ``ninja`` head that runs a build.  A refusal before spawn is the whole
+    point: inside the container ninja dies on ``CreateNamedPipe`` (see
+    :func:`ninja_pipe_denied`), which no grant can fix, so the caller is told
+    the two ways that do work instead of reading a raw ``Access is denied``.
+    """
+    try:
+        from .worker_workspace_appcontainer_cmake import selected_generator
+    except ImportError:  # direct-script entrypoint
+        from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
+            selected_generator,
+        )
+
+    selected = selected_generator([str(arg) for arg in argv], cwd=cwd, env=env)
+    if selected is None or not selected[0].strip().casefold().startswith("ninja"):
+        return None
+    generator, source = selected
+    return (
+        f"{NINJA_NAMED_PIPE_APPCONTAINER}: selected_by={source} "
+        f"generator={generator!r}; {NINJA_REFUSAL_HINT}"
+    )
+
+
+def _env_text(env: Mapping[str, str], name: str) -> str:
+    return next((str(value) for key, value in env.items() if key.upper() == name), "").strip()
+
+
+def _defined(args: Sequence[str], key: str) -> str:
+    """The value of ``-D<key>[:TYPE]=value`` (or ``-D <key>=value``); last wins."""
+    found = ""
+    for index, token in enumerate(args):
+        if token == "-D":
+            body = args[index + 1] if index + 1 < len(args) else ""
+        elif token.startswith("-D"):
+            body = token[2:]
+        else:
+            continue
+        name, separator, value = body.partition("=")
+        if separator and name.split(":", 1)[0] == key:
+            found = value
+    return found.strip().strip('"')
+
+
+def _row_anchored(value: str, cwd: str | Path) -> str:
+    """A relative tool path (one with a separator) joined to the row's ``cwd``.
+
+    NF-2026-02670 review: never resolved against the host process's cwd, so the
+    file vetted is the file granted.  A bare name or absolute path is unchanged.
+    """
+    if value and not os.path.isabs(value) and ("\\" in value or "/" in value):
+        return os.path.join(str(cwd), value)
+    return value
+
+
+def _cached_tool_on_path(value: str, path: str) -> str:
+    """``value`` (a ``CMakeCache.txt`` tool entry) if ``PATH`` names that tool, else ``""``.
+
+    NF-2026-02670 review (security): the build tree's cache is written by the
+    container itself, and the tool it names gets a persistent ``read_execute``
+    grant on its root.  A cached compiler or make program is therefore believed
+    only when its bare file name resolves on the row's ``PATH`` to the same real
+    file; anything else reads as uncached, so nothing is granted for it and the
+    build itself names what it could not find.  Declared ``-D`` argv is trusted
+    and never passes through here.
+    """
+    if not value:
+        return ""
+    by_value = shutil.which(value, path=path)
+    by_name = shutil.which(PureWindowsPath(value).name, path=path)
+    if not by_value or not by_name:
+        return ""
+    if _path_key(os.path.realpath(by_value)) != _path_key(os.path.realpath(by_name)):
+        return ""
+    return value
+
+
+def native_toolchain_tools(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> list[str]:
+    """The native tools ``argv`` executes, resolved to real paths on its ``PATH``.
+
+    Only for a native head (``NATIVE_TOOLCHAIN_EXECUTABLES``): the head
+    itself, and for cmake and ctest the C and C++ compilers and the make
+    program as well -- from ``-D``, else the build tree's ``CMakeCache.txt``
+    (``cmake --build`` and ctest run what the configure cached, and ctest's
+    test binaries load the compiler's runtime DLLs), else, for a configure
+    with no cache yet, ``CC``/``CXX`` or the first of CMake's default names on
+    ``PATH``.  A name that resolves nowhere is skipped: the build itself then
+    names what it could not find.  Off Windows nothing is planned.
+    """
+    tokens = [str(arg) for arg in argv]
+    if not is_windows() or not tokens:
+        return []
+    head = PureWindowsPath(tokens[0]).stem.casefold()
+    if head not in NATIVE_TOOLCHAIN_EXECUTABLES:
+        return []
+    path = _env_text(env, "PATH")
+    names = [tokens[0]]
+    if head in _CMAKE_FAMILY_STEMS:
+        try:
+            from .worker_workspace_appcontainer_cmake import (
+                cmake_cache_entries,
+                is_build_output_row,
+                row_build_dir,
+            )
+        except ImportError:  # direct-script entrypoint
+            from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
+                cmake_cache_entries,
+                is_build_output_row,
+                row_build_dir,
+            )
+        if head == "ctest" or is_build_output_row(tokens):
+            cached = cmake_cache_entries(
+                row_build_dir(tokens, cwd=cwd), (key for key, _env, _names in _NATIVE_TOOLS)
+            )
+            configure = head == "cmake" and tokens[1:2] != ["--build"] and not cached
+            for key, variable, defaults in _NATIVE_TOOLS:
+                chosen = _row_anchored(_defined(tokens[1:], key), cwd) or _cached_tool_on_path(
+                    _row_anchored(cached.get(key, ""), cwd), path
+                )
+                if not chosen and configure:
+                    chosen = (_env_text(env, variable) if variable else "") or next(
+                        (name for name in defaults if shutil.which(name, path=path)), ""
+                    )
+                chosen = _row_anchored(chosen, cwd)
+                if chosen:
+                    names.append(chosen if os.path.isfile(chosen) else chosen.split()[0])
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        found = shutil.which(name, path=path)
+        if not found:
+            continue
+        real = os.path.realpath(found)
+        key = _path_key(real)
+        if key not in seen:
+            seen.add(key)
+            resolved.append(real)
+    return resolved
+
+
+def native_toolchain_roots(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> list[tuple[str, str]]:
+    """``(install root, tool)`` for each tool of :func:`native_toolchain_tools`.
+
+    The root is the parent of a ``bin`` directory -- where a MinGW, LLVM or
+    MSYS2 toolchain keeps the headers, libraries and runtime DLLs its drivers
+    load -- and otherwise the tool's own directory.  Deduped, first tool wins.
+    """
+    roots: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tool in native_toolchain_tools(argv, env, cwd):
+        directory = Path(tool).parent
+        root = directory.parent if directory.name.casefold() == "bin" else directory
+        key = _path_key(str(root))
+        if key and key not in seen:
+            seen.add(key)
+            roots.append((str(root), tool))
+    return roots
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02670: refuse an LLVM driver that cannot start inside the container
+# ---------------------------------------------------------------------------
+
+LLVM_LONG_PATH_APPCONTAINER = "llvm_long_path_appcontainer"
+LLVM_REFUSAL_HINT = (
+    "an LLVM driver expands its own executable path at startup (InitLLVM -> "
+    "GetLongPathNameW), which looks each 8.3-shaped path component up in its "
+    "parent directory; an AppContainer may not list that directory, so the "
+    "driver prints '<path>: Permission denied' and exits 1 before compiling "
+    "anything (measured inside the container: GetLongPathNameW fails with Win32 "
+    "error 5).  The missing grant is list-directory on that parent -- a volume "
+    "root or user-profile ancestor this lane never rewrites -- so run this build "
+    "in the host lane (host_commands), or install the toolchain where every "
+    "8.3-shaped component has a listable parent (under Program Files, or in a "
+    "directory under the drive root whose own name is not 8.3-shaped)"
+)
+# LLVM's own drivers and tools: clang, clang++, clang-cl, clang-<N>,
+# <triple>-clang, clang-tidy, ld.lld, lld-link, llvm-*.
+_LLVM_TOOL_STEM = re.compile(
+    r"(?:.+-)?clang(?:\+\+|-.+)?|ld\.lld|lld(?:-link)?|llvm-.+", re.IGNORECASE
+)
+# A GCC-named driver: GNU GCC itself, or an llvm-mingw clang-target-wrapper of
+# the same name that runs the versioned clang driver beside it.
+_GCC_DRIVER_STEM = re.compile(r"(?:.+-)?(?:gcc|g\+\+|cc|c\+\+|cpp)", re.IGNORECASE)
+_LLVM_DRIVER_BESIDE = "clang-[0-9]*.exe"
+# GNU GCC also installs its driver under a versioned name
+# (``x86_64-w64-mingw32-gcc-14.2.0.exe``) and llvm-mingw installs none, so one
+# marks a GNU driver even in a ``bin`` that also holds a clang.
+_GNU_DRIVER_BESIDE = "*gcc-[0-9]*.exe"
+# What GetLongPathNameW treats as a possible short name and so looks up in the
+# parent (measured: ``Users``, ``Windows``, ``Dev`` fail where ``Program Files``
+# passes): a base of 1-8 and an extension of 0-3 characters legal in 8.3.
+_SHORT_NAME_CHAR = r'[^\s.+,;=\[\]"*?<>|/\\:]'
+_SHORT_NAME_SHAPE = re.compile(rf"{_SHORT_NAME_CHAR}{{1,8}}(?:\.{_SHORT_NAME_CHAR}{{0,3}})?")
+
+
+def is_llvm_driver(tool: str) -> bool:
+    """Whether running ``tool`` starts an LLVM driver (and so InitLLVM).
+
+    An LLVM tool by its stem, or a GCC-named driver whose directory holds the
+    versioned ``clang-<N>.exe`` it wraps (llvm-mingw) and no versioned GNU
+    driver.
+    """
+    path = PureWindowsPath(tool)
+    if _LLVM_TOOL_STEM.fullmatch(path.stem):
+        return True
+    if not _GCC_DRIVER_STEM.fullmatch(path.stem):
+        return False
+    directory = Path(str(path.parent))
+    return any(directory.glob(_LLVM_DRIVER_BESIDE)) and not any(
+        directory.glob(_GNU_DRIVER_BESIDE)
+    )
+
+
+def llvm_unlistable_parent(tool: str, listable: Iterable[str]) -> tuple[str, str] | None:
+    """``(parent, component)`` for the first 8.3-shaped component of ``tool``'s
+    path whose parent is not inside a ``listable`` tree, else ``None``.
+
+    ``listable`` holds the trees the container may list: the system trees ALL
+    APPLICATION PACKAGES reads and the toolchain roots the launch grants.  A
+    volume root is never among them.
+    """
+    keys = [_path_key(root) for root in listable if root and _path_key(root)]
+    parts = PureWindowsPath(tool).parts
+    for index in range(1, len(parts)):
+        if not _SHORT_NAME_SHAPE.fullmatch(parts[index]):
+            continue
+        parent = str(PureWindowsPath(*parts[:index]))
+        key = _path_key(parent)
+        if not any(key == root or key.startswith(f"{root}\\") for root in keys):
+            return parent, parts[index]
+    return None
+
+
+def appcontainer_llvm_refusal(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    cwd: str | Path,
+    *,
+    listable: Callable[[], Iterable[str]],
+) -> str | None:
+    """``llvm_long_path_appcontainer: tool=... cannot list ...`` when ``argv``
+    would start an LLVM driver that cannot start inside the container.
+
+    The tools are a cmake/make/compiler row's :func:`native_toolchain_tools`
+    plus an LLVM-named head; a ctest row only runs what was already built.
+    ``listable`` is asked only once an LLVM driver is found.  Like
+    :func:`appcontainer_ninja_refusal`, the point is a named refusal before
+    spawn instead of the driver's bare ``Permission denied``.
+    """
+    tokens = [str(arg) for arg in argv]
+    if not is_windows() or not tokens:
+        return None
+    stem = PureWindowsPath(tokens[0]).stem
+    if stem.casefold() == "ctest":
+        return None
+    tools = native_toolchain_tools(tokens, env, cwd)
+    if _LLVM_TOOL_STEM.fullmatch(stem):
+        head = shutil.which(tokens[0], path=_env_text(env, "PATH"))
+        if head:
+            tools.append(os.path.realpath(head))
+    drivers = [tool for tool in tools if is_llvm_driver(tool)]
+    if not drivers:
+        return None
+    trees = list(listable())
+    for tool in drivers:
+        blocked = llvm_unlistable_parent(tool, trees)
+        if blocked is not None:
+            parent, component = blocked
+            return (
+                f"{LLVM_LONG_PATH_APPCONTAINER}: tool={tool!r} cannot list "
+                f"{parent!r} to expand {component!r}; {LLVM_REFUSAL_HINT}"
+            )
+    return None

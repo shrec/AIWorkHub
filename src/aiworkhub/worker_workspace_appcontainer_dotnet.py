@@ -298,12 +298,16 @@ def _canonical_dotnet_project(
     """
     candidate = Path(token)
     if candidate.is_absolute():
-        if _is_within(candidate, workspace.repo):
-            mapped = candidate
-        elif _is_within(candidate, workspace.path):
+        # The worktree is checked FIRST: a request worktree lives inside the
+        # canonical repo (``<repo>/.aiworkhub/runtime/worktrees/<id>``), so the
+        # repo test alone would hand the candidate file itself to the host
+        # restore -- NF-2026-02670 measured that with an absolute target.
+        if _is_within(candidate, workspace.path):
             mapped = Path(workspace.repo) / os.path.relpath(
                 str(candidate), str(workspace.path)
             )
+        elif _is_within(candidate, workspace.repo):
+            mapped = candidate
         else:
             return None
     else:

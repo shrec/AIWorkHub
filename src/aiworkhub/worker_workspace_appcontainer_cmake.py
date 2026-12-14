@@ -224,12 +224,33 @@ def _cmake_dir(args: Sequence[str], base: Path) -> Path:
         rest = args[1:]
         if rest and not rest[0].startswith("-"):
             return base / rest[0]
-        preset = _option_value(rest, "--preset")
+    elif mode != "--workflow":
+        explicit = _short_option(args, "-B")
+        if explicit:
+            return base / explicit
+    chosen = _configure_preset(args, base)
+    if chosen is None:
+        raise _Unresolved  # no preset; an in-source configure writes cwd: never granted
+    tables, configure, source_dir = chosen
+    return _binary_dir(tables, configure, source_dir)
+
+
+def _configure_preset(
+    args: Sequence[str], base: Path
+) -> tuple[Mapping[str, Mapping[str, Mapping[str, Any]]], str, Path] | None:
+    """``(presets, configure preset, source dir)`` a preset row configures with.
+
+    ``None`` when the row names no preset; :class:`_Unresolved` when it names
+    one this module cannot pin down.  ``--build --preset`` follows the build
+    preset's ``configurePreset``, ``--workflow`` its first (configure) step.
+    """
+    mode = args[0] if args else ""
+    if mode == "--build":
+        preset = _option_value(args[1:], "--preset")
         if not preset:
-            raise _Unresolved
+            return None
         tables = _load_presets(base)
-        configure = _field(tables["buildPresets"], preset, "configurePreset")
-        return _binary_dir(tables, configure, base)
+        return tables, _field(tables["buildPresets"], preset, "configurePreset"), base
     if mode == "--workflow":
         rest = args[1:]
         preset = _option_value(rest, "--preset")
@@ -237,19 +258,15 @@ def _cmake_dir(args: Sequence[str], base: Path) -> Path:
             positional = [token for token in rest if not token.startswith("-")]
             preset = positional[0] if len(positional) == 1 else None
         if not preset:
-            raise _Unresolved
+            return None
         tables = _load_presets(base)
-        return _binary_dir(tables, _workflow_configure(tables, preset), base)
-    explicit = _short_option(args, "-B")
-    if explicit:
-        return base / explicit
+        return tables, _workflow_configure(tables, preset), base
     preset = _option_value(args, "--preset")
     if not preset:
-        raise _Unresolved  # an in-source configure writes cwd: never granted
+        return None
     source = _short_option(args, "-S")
     source_dir = Path(os.path.normpath(str(base / source))) if source else base
-    tables = _load_presets(source_dir)
-    return _binary_dir(tables, preset, source_dir)
+    return _load_presets(source_dir), preset, source_dir
 
 
 def _load_presets(source_dir: Path) -> dict[str, dict[str, Mapping[str, Any]]]:
@@ -613,33 +630,85 @@ def validation_output_dir_decision(
 
 
 def appcontainer_output_dir_grant(
-    argv: Sequence[str], *, worktree: Path, cwd: str | Path, allowed_writes: Iterable[str]
+    argv: Sequence[str],
+    *,
+    worktree: Path,
+    cwd: str | Path,
+    allowed_writes: Iterable[str],
+    home: Path | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """``(dir to grant modify, receipt)`` for the AppContainer validation lane.
 
     The host pre-creates the dir (the ACL primitive needs it to exist) and then
     re-checks every component, so a link planted in the meantime is refused.
+
+    NF-2026-02670: a dir outside the worktree is still refused -- unless it
+    lies strictly beneath ``home``, the request HOME the lane already owns for
+    writing (``-B $HOME/build`` keeps the build out of the read-only tree).
+    That dir gets the same pre-create, link check and revocable ``modify``
+    grant, and its receipt carries ``scope`` :data:`SCOPE_REQUEST_HOME`.
     """
     decision = validation_output_dir_decision(
         argv, root=worktree, cwd=cwd, allowed_writes=allowed_writes
     )
     if decision is None:
         return None, None
+    if decision.reason == REASON_OUTSIDE and home is not None:
+        scoped = _request_home_output_dir(argv, Path(home), cwd)
+        if scoped is not None:
+            return scoped
     if decision.granted and decision.relative is not None:
         target = os.path.join(
             os.path.normpath(os.path.abspath(str(worktree))), *decision.relative.split("/")
         )
-        try:
-            os.makedirs(target, exist_ok=True)
-            reason = link_component_reason(worktree, decision.relative)
-            if reason is None and not os.path.isdir(target):
-                reason = REASON_CREATE_FAILED
-        except OSError:
-            reason = REASON_CREATE_FAILED
+        reason = _precreated_reason(worktree, decision.relative, target)
         if reason is None:
             return target, decision.receipt()
         decision = OutputDirDecision(decision.relative, reason)
     return None, decision.receipt()
+
+
+SCOPE_REQUEST_HOME = "request_home"
+
+
+def _precreated_reason(root: Path, relative: str, target: str) -> str | None:
+    """Create ``target`` (``root``/``relative``), then re-check it; ``None`` if usable."""
+    try:
+        os.makedirs(target, exist_ok=True)
+        reason = link_component_reason(root, relative)
+        if reason is None and not os.path.isdir(target):
+            reason = REASON_CREATE_FAILED
+    except OSError:
+        reason = REASON_CREATE_FAILED
+    return reason
+
+
+def _request_home_output_dir(
+    argv: Sequence[str], home: Path, cwd: str | Path
+) -> tuple[str | None, dict[str, Any]] | None:
+    """The grant and receipt for a build dir strictly beneath the request HOME.
+
+    ``None`` when the dir is not strictly beneath it (HOME itself, or a ``..``
+    walk out of it): the caller keeps its ``outside_worktree`` refusal.
+    """
+    target, _unresolved = _resolved(argv, cwd)
+    if target is None:
+        return None
+    relative, reason = _relative_inside(home, target)
+    if relative is None:
+        return None
+    absolute = os.path.join(os.path.normpath(os.path.abspath(str(home))), *relative.split("/"))
+    if reason is None:
+        reason = link_component_reason(home, relative)
+    if reason is None:
+        reason = _precreated_reason(home, relative, absolute)
+    receipt = {
+        "path": absolute,
+        "granted": reason is None,
+        "reason": None if reason is None else f"{RECEIPT_REASON_PREFIX}:{reason}",
+        "scope": SCOPE_REQUEST_HOME,
+    }
+    return (absolute if reason is None else None), receipt
 
 
 @dataclass(frozen=True)
@@ -670,14 +739,118 @@ def appcontainer_output_dir_lane(
 
     ``workspace.allowed_writes`` absent reads as empty: no scope, no grant.  A
     row that writes no build tree never touches ``workspace`` at all.
+    ``workspace.home`` (the request HOME) is the one place outside the worktree
+    a build dir may be granted.
     """
     if not is_build_output_row(argv):
         return AppContainerOutputDirLane()
     from .windows_appcontainer import ContainerGrant
 
+    home = getattr(workspace, "home", None)
     target, receipt = appcontainer_output_dir_grant(
         argv, worktree=Path(workspace.path), cwd=cwd,
         allowed_writes=getattr(workspace, "allowed_writes", ()),
+        home=Path(home) if home else None,
     )
     grants = (ContainerGrant(target, "modify"),) if target else ()
     return AppContainerOutputDirLane(grants, receipt)
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02670: which generator a row builds with, and what its cache names
+# ---------------------------------------------------------------------------
+
+CMAKE_CACHE_NAME = "CMakeCache.txt"
+_MAX_CMAKE_CACHE_BYTES = 8 << 20
+_CTEST_NAMES = frozenset({"ctest"})
+# ninja invocations that run no build edge, so never open its subprocess pipe.
+_NINJA_NON_BUILD = frozenset({"--version", "-h", "--help", "-t"})
+
+
+def cmake_cache_entries(build_dir: str | Path | None, names: Iterable[str]) -> dict[str, str]:
+    """``{NAME: value}`` for ``names`` in ``<build_dir>/CMakeCache.txt``.
+
+    Bounded and read-only.  An absent, oversized or unreadable cache answers
+    ``{}``: the caller then decides from argv alone, never from a guess.
+    """
+    if build_dir is None:
+        return {}
+    wanted = set(names)
+    path = Path(build_dir) / CMAKE_CACHE_NAME
+    try:
+        if not path.is_file() or path.stat().st_size > _MAX_CMAKE_CACHE_BYTES:
+            return {}
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    found: dict[str, str] = {}
+    for line in text.splitlines():
+        if line.startswith(("#", "//")):
+            continue
+        key, separator, value = line.partition("=")
+        name = key.split(":", 1)[0].strip()
+        if separator and name in wanted and name not in found:
+            found[name] = value.strip()
+    return found
+
+
+def row_build_dir(tokens: Sequence[str], *, cwd: str | Path) -> Path | None:
+    """The build tree a cmake row writes or a ctest row reads, else ``None``.
+
+    ctest reads ``--test-dir <dir>`` (relative to ``cwd``) or ``cwd`` itself.
+    """
+    if not tokens:
+        return None
+    if _tool_name(str(tokens[0])) in _CTEST_NAMES:
+        base = Path(os.path.abspath(str(cwd)))
+        chosen = _option_value([str(arg) for arg in tokens[1:]], "--test-dir")
+        return _normalised(base / chosen) if chosen else base
+    return _resolved(tokens, cwd)[0]
+
+
+def _preset_generator(args: Sequence[str], base: Path) -> str | None:
+    try:
+        chosen = _configure_preset(args, base)
+        if chosen is None:
+            return None
+        tables, configure, _source = chosen
+        return str(_field(tables["configurePresets"], configure, "generator"))
+    except _Unresolved:
+        return None
+
+
+def selected_generator(
+    tokens: Sequence[str], *, cwd: str | Path, env: Mapping[str, str]
+) -> tuple[str, str] | None:
+    """``(generator, selected_by)`` a cmake or ninja row builds with, else ``None``.
+
+    ``selected_by`` names the source, in CMake's own precedence: ``argv``
+    (``-G``), ``cmake_cache`` (the build tree's cached ``CMAKE_GENERATOR``),
+    ``preset`` (the configure preset's ``generator``), ``env``
+    (``CMAKE_GENERATOR``; never for ``--build``, which only reads the cache).
+    A ``ninja`` head that runs a build is ``("Ninja", "ninja")``.  A row that
+    writes no build tree, or a selection this module cannot see, is ``None``.
+    """
+    if not tokens:
+        return None
+    tool, args = _tool_name(str(tokens[0])), [str(arg) for arg in tokens[1:]]
+    if tool in _NINJA_NAMES:
+        return None if any(arg in _NINJA_NON_BUILD for arg in args) else ("Ninja", "ninja")
+    if tool not in _CMAKE_NAMES or not is_build_output_row(tokens):
+        return None
+    if args[0] not in ("--build", "--workflow"):
+        explicit = _short_option(args, "-G")
+        if explicit:
+            return explicit, "argv"
+    cached = cmake_cache_entries(_resolved(tokens, cwd)[0], ("CMAKE_GENERATOR",))
+    if cached.get("CMAKE_GENERATOR"):
+        return cached["CMAKE_GENERATOR"], "cmake_cache"
+    preset = _preset_generator(args, Path(os.path.abspath(str(cwd))))
+    if preset:
+        return preset, "preset"
+    if args[0] == "--build":
+        return None
+    value = next(
+        (str(text) for key, text in env.items() if key.upper() == "CMAKE_GENERATOR"), ""
+    ).strip()
+    return (value, "env") if value else None
