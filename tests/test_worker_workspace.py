@@ -721,6 +721,8 @@ def _commit_validation_worker_package(repo: Path) -> None:
         # ...and the import-closure resolver, imported lazily by _resolve_local_python_imports.
         "python_import_closure.py",
         "closure_probe_scope.py",
+        # ...and its selectors-based fd readiness wait, imported lazily (NF-2026-02687).
+        "fd_readiness.py",
         # worker_workspace imports its required_outputs glob matcher (NF-2026-01834).
         "required_output_glob.py",
         # ...and its registered-toolchain resolver, which imports the read-root
