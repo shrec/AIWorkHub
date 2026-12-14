@@ -161,6 +161,7 @@ from .process_launcher_evidence import (
     source_graph_orientation_voided as _source_graph_orientation_voided,
 )
 from . import process_launcher_validation as _launcher_validation
+from . import finalization_scope_mutation as _scope_mutation  # NF-2026-02625
 # The crash-retry packet moved to ``crash_retry_packet`` unchanged under the
 # module size ratchet; re-imported under the original names so call sites and
 # ``process_launcher.<name>`` readers resolve.
@@ -980,6 +981,8 @@ _VALIDATION_ENVIRONMENT_RESTRICTION_PREFIXES = (
 
 def _terminal_state_for_workspace_error(exc: WorkspaceError) -> str:
     error = str(exc)
+    if error.startswith(_scope_mutation.WORKSPACE_MUTATED_AFTER_WORKER_EXIT):
+        return _scope_mutation.TERMINAL_STATE  # NF-2026-02625: infrastructure, never candidate scope
     if error.startswith("validation_unsupported_in_sandbox"):
         return "finalize_failed"
     if error.startswith(_REWORK_NO_DELTA):
@@ -9576,6 +9579,21 @@ class ProcessManager:
             )
         ):
             return True, "review_workspace_finalize_failed_unhashed"
+        # NF-2026-02625: a scope reject seals no hashes (changed_paths=[]); its
+        # workspace is the manager's evidence and survives until disposal.
+        if (
+            isinstance(terminal, dict)
+            and stored_hashes is None
+            and str(terminal.get("substatus") or "") == "scope_rejected"
+            and changed_paths == []
+            and bool(metadata_workspace.allowed_writes)
+            and bool(review_workspace.allowed_writes)
+            and review_workspace.path.resolve() != review_workspace.repo.resolve()
+            and not review_workspace.path.resolve().is_relative_to(
+                review_workspace.repo.resolve()
+            )
+        ):
+            return True, "review_workspace_scope_rejected_unhashed"
         if not isinstance(stored_hashes, dict):
             return False, "review_workspace_hashes_missing"
         if not stored_hashes and isinstance(changed_paths, list) and changed_paths:
@@ -10062,14 +10080,29 @@ class ProcessManager:
             validation_wall_duration_ms = 0.0
 
             def _enforce_finalization_scope() -> list[str]:
-                nonlocal scope_duration_ms
+                nonlocal scope_duration_ms, changed
                 phase_started = time.monotonic()
+                git_timeout = _worker_workspace.finalization_git_timeout_seconds()
                 try:
-                    return enforce_scope(
+                    # NF-2026-02625: a path written only after the worker exited is
+                    # infrastructure (a dead finalizer's sparse-fill residue is reaped
+                    # once); the in-scope delta stays the rework candidate.
+                    return _scope_mutation.enforce_scope_after_worker_exit(
                         workspace,
-                        git_phase="worker_finalization",
-                        git_timeout=_worker_workspace.finalization_git_timeout_seconds(),
+                        enforce=lambda: enforce_scope(
+                            workspace, git_phase="worker_finalization", git_timeout=git_timeout,
+                        ),
+                        classify=lambda scope_error: _scope_mutation.classify_scope_violation(
+                            workspace, scope_error,
+                            worker_exit_epoch=_scope_mutation.worker_exit_epoch(supervisor_status),
+                            touched_path_ids=lambda: _scope_mutation.receipt_paths(
+                                _worker_mcp_live_call_gate(metadata, request_id)),
+                            git_phase="worker_finalization", git_timeout=git_timeout,
+                        ),
                     )
+                except _scope_mutation.PostExitWorkspaceMutation as mutation:
+                    changed = list(mutation.in_scope_paths)
+                    raise
                 finally:
                     scope_duration_ms += (
                         time.monotonic() - phase_started
@@ -10535,6 +10568,9 @@ class ProcessManager:
                                 )
                             except Exception:  # noqa: BLE001 -- description never fails a candidate
                                 risk_card = dict(metadata)
+                            # NF-2026-02625: the gate's sparse fill writes into this
+                            # candidate worktree; a fenced finalization must not start it.
+                            _worker_workspace._raise_if_finalization_cancelled()
                             quality_gate = quality_evidence.run_review_ready_quality_gate(
                                 workspace.path,
                                 card=risk_card,
@@ -10755,6 +10791,9 @@ class ProcessManager:
                             )
                         except Exception:  # noqa: BLE001 -- description never fails a candidate
                             gate_card = dict(metadata)
+                        # NF-2026-02625: outside the fail-closed try, so a fenced
+                        # finalizer stops here instead of becoming a gate failure.
+                        _worker_workspace._raise_if_finalization_cancelled()
                         try:
                             quality_gate = quality_evidence.run_review_ready_quality_gate(
                                 workspace.path,
