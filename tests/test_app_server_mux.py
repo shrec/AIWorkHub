@@ -1352,7 +1352,11 @@ def _run_installer(args: list[str]) -> dict:
     return json.loads(result.stdout)
 
 
-def test_installer_check_reports_readiness_without_mutation():
+def test_installer_check_reports_readiness_without_mutation(tmp_path, monkeypatch):
+    # The default sideband dir lives under the real user home, which an
+    # AppContainer validation lane may not stat; watch a private one instead
+    # (the installer resolves the same override through default_sideband_dir).
+    monkeypatch.setenv(app_server_mux.ENV_SIDEBAND_DIR, str(tmp_path / "sideband"))
     before = {p: p.exists() for p in _watched_paths()}
     report = _run_installer(["--check"])
     after = {p: p.exists() for p in _watched_paths()}
@@ -1361,7 +1365,8 @@ def test_installer_check_reports_readiness_without_mutation():
     assert before == after
 
 
-def test_installer_print_config_default_shows_apply_and_rollback():
+def test_installer_print_config_default_shows_apply_and_rollback(tmp_path, monkeypatch):
+    monkeypatch.setenv(app_server_mux.ENV_SIDEBAND_DIR, str(tmp_path / "sideband"))
     before = {p: p.exists() for p in _watched_paths()}
     report = _run_installer([])
     after = {p: p.exists() for p in _watched_paths()}
