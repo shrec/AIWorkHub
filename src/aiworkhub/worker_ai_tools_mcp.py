@@ -11510,6 +11510,10 @@ EXIT_PREFLIGHT_FAILURE_CLASSES: tuple[str, ...] = (
     "residual_contract_file_unchanged",
     "validation_required_aiworkhub_mcp_call_missing",
     MODULE_SIZE_FAILURE_CLASS,
+    # Same vocabulary as ``exit_preflight_lint.LINT_FAILURE_CLASSES``; a test
+    # pins the two together (that module is imported lazily, see exit_preflight).
+    "lint_ruff",
+    "lint_diff_check",
 )
 _GATEABLE_MCP_TOOLS: tuple[str, ...] = (
     "source_graph", "session_current_state", "ai_memory", "kb",
@@ -11838,6 +11842,14 @@ def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
     findings.extend(gate_findings)
     size_findings, size_detail = _module_limit_findings(ctx, packet)
     findings.extend(size_findings)
+    # NF-2026-02684: ruff and ``git diff --check`` on the changed files, advisory
+    # like the rest; the module never raises and reports an unavailable tool.
+    # Imported here, not at module load, so the minimal-package import of this
+    # module (bubblewrap portability) does not need the lint module.
+    from . import exit_preflight_lint
+
+    lint_found, lint_detail = exit_preflight_lint.lint_findings(ctx, None)
+    findings.extend(lint_found)
     result = {
         "ok": True,
         "tool": "exit_preflight",
@@ -11854,6 +11866,7 @@ def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
         "residual_contract": residual_detail,
         "worker_mcp_gate": gate_detail,
         "module_size": size_detail,
+        "lint": lint_detail,
     }
     _append_audit(
         ctx,

@@ -904,6 +904,8 @@ def test_preflight_names_each_of_the_six_measured_failure_classes(
         "residual_contract_file_unchanged",
         "validation_required_aiworkhub_mcp_call_missing",
         "module_size_ratchet_exceeded",
+        "lint_ruff",
+        "lint_diff_check",
     }
 
     unchanged_line = next(
