@@ -8903,52 +8903,19 @@ class ProcessManager:
         process = None
         start_ticks = None
         if not refusal:
-            write_json_0600(spec_path, relaunch_spec)
-            # Same environment rules as the first launch (launch_isolated):
-            # an AppContainer child needs its HOME-local TEMP and LOCALAPPDATA.
-            sandbox_backend = metadata.get("sandbox_backend")
-            launch_env = worker_launch_env(
-                "claude_cli",
-                repo=self.repo,
+            process, start_ticks, refusal = _launch_isolated_mod.spawn_relaunched_supervisor(
+                self,
                 request_id=request_id,
-                home=(
-                    workspace.home
-                    if sandbox_backend
-                    in {"landlock", "windows_appcontainer", VSCODE_LM_IN_PROCESS_BACKEND}
-                    else None
-                ),
-                isolated_task_queue_db=True,
-                sandbox_backend=sandbox_backend,
-                advisor_plan=runtime_adapters.claude_advisor_replay(worker_argv),
+                metadata=metadata,
+                workspace=workspace,
+                worker_argv=worker_argv,
+                worker_cwd=worker_cwd,
+                status_path=status_path,
+                spec_path=spec_path,
+                stdin_payload=stdin_payload,
+                relaunch_spec=relaunch_spec,
+                rejected_token_evidence=retry_evidence,
             )
-            if sandbox_backend == "windows_appcontainer":
-                windows_appcontainer.supervisor_appdata_env(launch_env)
-            claude_auth.drop_rejected_env_token(launch_env, retry_evidence)
-            try:
-                process = _spawn_with_stdin_payload(
-                    self._popen,
-                    [sys.executable, str(_worker_supervisor_script()), "--spec", str(spec_path)],
-                    stdin_payload=stdin_payload,
-                    detach_status_path=status_path,  # NF-2026-02484
-                    cwd=worker_cwd,
-                    env=launch_env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    shell=False,
-                    **process_group_launch_kwargs(os.name),
-                )
-            except (LaunchRejected, OSError) as exc:
-                unlink_if_regular(spec_path)
-                refusal = str(exc)[:500] if isinstance(exc, LaunchRejected) else (
-                    f"supervisor_spawn_failed:{type(exc).__name__}"
-                )
-            else:
-                start_ticks = getattr(process, "pid_start_ticks", None)
-                if type(start_ticks) is not int:
-                    start_ticks = _pid_start_ticks(process.pid)
-                if start_ticks is None:
-                    _terminate_process_group(process.pid, grace_seconds=5.0)
-                    refusal = "supervisor_pid_identity_unavailable"
         if refusal:
             # Shaped like the supervisor's own refusal, so the finalizer settles
             # it as the same retained spawn failure the supervisor would report.
@@ -8965,63 +8932,23 @@ class ProcessManager:
                 "claude_auth_retry": {**retry_evidence, "relaunch_refused": refusal},
             })
             return refused
-        assert process is not None
-        started_at = _utcnow()
-        live = _LiveProcess(
+        return _launch_isolated_mod.register_relaunched_worker(
+            self,
             request_id=request_id,
-            task_id=str(metadata["task_id"]),
-            runner=str(metadata["runner"]),
-            topic=str(metadata["topic"]),
-            adapter_id="claude_cli",
-            model=metadata.get("model"),
+            metadata_path=metadata_path,
+            metadata=metadata,
             process=process,
+            start_ticks=start_ticks,
+            status_path=status_path,
             stdout_path=stdout_path,
             stderr_path=stderr_path,
-            started_at=started_at,
             timeout_seconds=timeout_seconds,
-            isolated=True,
-            metadata_path=metadata_path,
-            supervisor_status_path=status_path,
-            pid_start_ticks=start_ticks,
-            claim_epoch=(
-                metadata.get("claim_epoch")
-                if type(metadata.get("claim_epoch")) is int
-                else None
-            ),
+            event_extra={
+                "claude_auth_retry_count": 1,
+                "claude_auth_session_id_sha256": classified["session_id_sha256"],
+            },
+            thread_suffix="auth-retry",
         )
-        with self._lock:
-            self._live[request_id] = live
-        event = self._append_event({
-            "request_id": request_id,
-            "task_id": metadata.get("task_id"),
-            "runner": metadata.get("runner"),
-            "topic": metadata.get("topic"),
-            "adapter_id": "claude_cli",
-            "model": metadata.get("model"),
-            "state": "running",
-            "pid": process.pid,
-            "pid_start_ticks": start_ticks,
-            "started_at": started_at,
-            "timeout_seconds": timeout_seconds,
-            "stdout_path": str(stdout_path),
-            "stderr_path": str(stderr_path),
-            "metadata_path": str(metadata_path),
-            "supervisor_status_path": str(status_path),
-            "prompt_sha256": metadata.get("prompt_sha256"),
-            "claude_auth_retry_count": 1,
-            "claude_auth_session_id_sha256": classified["session_id_sha256"],
-            "workspace_isolated": True,
-            "sandbox_backend": metadata.get("sandbox_backend"),
-            "shell": False,
-        })
-        thread = threading.Thread(
-            target=self._monitor,
-            args=(live,),
-            name=f"aiworkhub-task-{request_id[:8]}-auth-retry",
-            daemon=True,
-        )
-        thread.start()
-        return event
 
     def _watch_persisted_request(
         self,
@@ -9958,6 +9885,24 @@ class ProcessManager:
                     provider_launch_failure = _provider_model_rejection_from_output(
                         provider_output_path, str(metadata.get("model") or "")
                     )
+                if provider_launch_failure is None and provider_route_failure is None:
+                    # NF-2026-02671: a resumed run whose provider transcript is
+                    # gone is relaunched fresh once instead of ending here.
+                    fresh_event = _launch_isolated_mod.relaunch_fresh_after_missing_transcript(
+                        self,
+                        request_id=request_id,
+                        metadata_path=metadata_path,
+                        metadata=metadata,
+                        workspace=workspace,
+                    )
+                    if fresh_event is not None and fresh_event.get("state") != "spawn_failed":
+                        return fresh_event
+                    if fresh_event is not None:
+                        supervisor_status = fresh_event
+                        supervisor_state = "spawn_failed"
+                        exit_code = 126
+                        error = str(fresh_event["error"])
+                        reason = terminal_failure_classification.recognised_reason(error)
                 if provider_launch_failure is not None:
                     retry_event = self._retry_claude_auth_refresh(
                         request_id=request_id,
@@ -11101,7 +11046,9 @@ class ProcessManager:
             # NF-2026-01354: no auth relaunch can follow a terminal event, so
             # the prompt bytes and spec kept for one go with the request.  Best
             # effort: a 0600 leftover must never cost the terminal event.
-            for relaunch_input in _relaunch_input_paths(self.process_dir, request_id):
+            for relaunch_input in _launch_isolated_mod.all_relaunch_input_paths(
+                self.process_dir, request_id
+            ):
                 try:
                     unlink_if_regular(relaunch_input)
                 except OSError:

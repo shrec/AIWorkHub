@@ -499,12 +499,13 @@ def test_launch_paths_forward_the_plan_and_the_env_never_reads_the_setting(
             and node.func.id == "worker_launch_env"
         )
 
-    assert forwarded(process_launcher) == [
+    assert forwarded(process_launcher) == ["plan"]
+    # Every production claude_cli worker launch goes through launch_isolated;
+    # the auth-retry and fresh relaunches go through spawn_relaunched_supervisor.
+    assert forwarded(process_launcher_launch_isolated) == [
         "plan",
         "runtime_adapters.claude_advisor_replay(worker_argv)",
     ]
-    # Every production claude_cli worker launch goes through launch_isolated.
-    assert forwarded(process_launcher_launch_isolated) == ["plan"]
 
 
 class _LaunchEnvReached(BaseException):

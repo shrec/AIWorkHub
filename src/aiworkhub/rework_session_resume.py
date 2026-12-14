@@ -23,6 +23,8 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
+from os import PathLike
+from pathlib import Path
 from typing import Any
 
 SCHEMA_ID = "aiworkhub.rework_session_resume.v1"
@@ -40,6 +42,8 @@ FALLBACK_MODEL_CHANGED = "model_changed"
 FALLBACK_CWD_CHANGED = "cwd_changed"
 FALLBACK_NOT_REWORK = "not_rework"
 FALLBACK_READ_ONLY = "read_only"
+# NF-2026-02671: the provider transcript for the session id is gone.
+FALLBACK_TRANSCRIPT_MISSING = "transcript_missing"
 FALLBACK_REASONS: tuple[str, ...] = (
     FALLBACK_SESSION_MISSING,
     FALLBACK_ADAPTER_CHANGED,
@@ -47,7 +51,11 @@ FALLBACK_REASONS: tuple[str, ...] = (
     FALLBACK_CWD_CHANGED,
     FALLBACK_NOT_REWORK,
     FALLBACK_READ_ONLY,
+    FALLBACK_TRANSCRIPT_MISSING,
 )
+# What ``claude --resume <id>`` prints when the transcript is absent.  Defined
+# once here for the resumed-run backstop (see NF-2026-02671).
+NO_CONVERSATION_SIGNATURE = "No conversation found"
 
 MAX_PREDECESSOR_EVENTS = 256
 MAX_INSTRUCTION_CHARS = 8 * 1024
@@ -159,6 +167,7 @@ def _decide(
     adapter_id: str,
     model: str | None,
     cwd: str,
+    transcript_exists: Callable[[str], bool] | None = None,
 ) -> dict[str, str]:
     if not is_rework_card(card) or not predecessor_request_id(card):
         return {"fallback_reason": FALLBACK_NOT_REWORK}
@@ -182,6 +191,16 @@ def _decide(
         return {"fallback_reason": FALLBACK_MODEL_CHANGED}
     if not cwd or str(record.get("cwd") or "") != str(cwd):
         return {"fallback_reason": FALLBACK_CWD_CHANGED}
+    if transcript_exists is not None:
+        # NF-2026-02671: the provider no longer has the session (pruned, other
+        # host, other config dir) -> ``--resume`` would exit "No conversation
+        # found".  A probe that raises or answers anything but True is missing.
+        try:
+            present = transcript_exists(session_id) is True
+        except Exception:  # noqa: BLE001 -- unknown location fails safe to fresh
+            present = False
+        if not present:
+            return {"fallback_reason": FALLBACK_TRANSCRIPT_MISSING}
     return {"resume_session_id": session_id}
 
 
@@ -191,20 +210,139 @@ def resume_decision(
     adapter_id: str,
     model: str | None,
     cwd: str,
+    transcript_exists: Callable[[str], bool] | None = None,
 ) -> dict[str, str]:
     """Return ``{"resume_session_id": id}`` or ``{"fallback_reason": reason}``.
 
     ``predecessor_metadata`` is the projection from
     :func:`predecessor_session_record`.  Reasons are checked in the order
-    not_rework, session_missing (absent/malformed id or another task),
-    adapter_changed, model_changed, cwd_changed.  Any exception falls back
-    with ``session_missing``: deciding never fails a launch.
+    not_rework, read_only, session_missing (absent/malformed id or another
+    task), adapter_changed, model_changed, cwd_changed, transcript_missing.
+    ``transcript_exists`` is optional; when given, only an exact ``True`` for
+    the session id keeps the resume (see :func:`claude_transcript_probe`).
+    Any exception falls back with ``session_missing``: deciding never fails a
+    launch.
     """
 
     try:
-        return _decide(card, predecessor_metadata, adapter_id, model, cwd)
+        return _decide(card, predecessor_metadata, adapter_id, model, cwd, transcript_exists)
     except Exception:  # noqa: BLE001 -- fail closed to today's fresh run
         return {"fallback_reason": FALLBACK_SESSION_MISSING}
+
+
+def claude_config_dir(
+    home: str | PathLike[str] | None,
+    provider_env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """The Claude config dir a launch will use, or None when it is unknown.
+
+    ``CLAUDE_CONFIG_DIR`` wins only when the provider env really carries it;
+    otherwise the CLI keeps its transcripts under ``<home>/.claude``.
+    """
+
+    configured = (provider_env or {}).get("CLAUDE_CONFIG_DIR")
+    if isinstance(configured, str) and configured.strip():
+        return Path(configured.strip())
+    if home is None or not str(home).strip():
+        return None
+    return Path(home) / ".claude"
+
+
+def claude_transcript_probe(
+    config_dir: str | PathLike[str] | None,
+    cwd: str,
+) -> Callable[[str], bool]:
+    """Build the probe for ``resume_decision(transcript_exists=...)``.
+
+    The CLI stores a session at ``<config_dir>/projects/<cwd with every
+    non-alphanumeric character replaced by "-">/<session_id>.jsonl``.  Only that
+    exact file counts; an unknown config dir or cwd, or any OS error, is
+    "missing" so the launch runs fresh.
+    """
+
+    def _exists(session_id: str) -> bool:
+        if config_dir is None or not str(config_dir).strip() or not cwd:
+            return False
+        valid = valid_session_id(session_id)
+        if valid is None:
+            return False
+        project = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        try:
+            return (Path(config_dir) / "projects" / project / f"{valid}.jsonl").is_file()
+        except OSError:
+            return False
+
+    return _exists
+
+
+# A resumed provider that cannot find its session exits at once with one short
+# error line; a run that did real work writes far more.  Output larger than
+# this is never read as a missing-transcript exit.
+MAX_MISSING_TRANSCRIPT_OUTPUT_BYTES = 16 * 1024
+
+
+def fresh_prompt_path(process_dir: str | PathLike[str], request_id: str) -> Path:
+    """Where a resumed launch keeps the FULL worker prompt for a fresh relaunch.
+
+    The resumed run's own stdin is the findings-only prompt, which is wrong for
+    a session with no history; the full prompt is parked here (0600) beside the
+    other relaunch inputs and removed with them.
+    """
+
+    return Path(process_dir) / f"{request_id}.fresh-prompt"
+
+
+def output_signals_missing_transcript(*paths: str | PathLike[str]) -> bool:
+    """True when a resumed run's own logs carry the "No conversation found" exit.
+
+    Every log must be readable and small (:data:`MAX_MISSING_TRANSCRIPT_OUTPUT_BYTES`):
+    an unreadable or large log means the run may have done work, so the answer
+    is False and the caller keeps today's ``worker_failed`` verdict.
+    """
+
+    found = False
+    for path in paths:
+        try:
+            with Path(path).open("rb") as handle:
+                data = handle.read(MAX_MISSING_TRANSCRIPT_OUTPUT_BYTES + 1)
+        except OSError:
+            return False
+        if len(data) > MAX_MISSING_TRANSCRIPT_OUTPUT_BYTES:
+            return False
+        if NO_CONVERSATION_SIGNATURE in data.decode("utf-8", errors="replace"):
+            found = True
+    return found
+
+
+def strip_resume_args(argv: Any, session_id: str) -> list[str] | None:
+    """``argv`` without its one ``--resume <session_id>`` pair, else None.
+
+    The pair must occur exactly once and adjacent (a sandbox wrapper may have
+    moved it, so position is not used); anything else refuses the fresh
+    relaunch rather than guessing.
+    """
+
+    if not isinstance(argv, list) or not all(isinstance(item, str) for item in argv):
+        return None
+    hits = [
+        index
+        for index in range(len(argv) - 1)
+        if argv[index] == "--resume" and argv[index + 1] == session_id
+    ]
+    if len(hits) != 1 or argv.count("--resume") != 1:
+        return None
+    return argv[: hits[0]] + argv[hits[0] + 2 :]
+
+
+def fresh_fallback_record(session_id: str) -> dict[str, Any]:
+    """The request-metadata entry written when a resumed run is relaunched fresh."""
+
+    return {
+        "schema_id": SCHEMA_ID,
+        "resumed": False,
+        "resume_fallback_reason": FALLBACK_TRANSCRIPT_MISSING,
+        "relaunched_after_resume_session_id": session_id,
+    }
 
 
 def _bounded(text: str, limit: int) -> str:
@@ -305,6 +443,7 @@ def plan_rework_launch(
     predecessor_metadata: Mapping[str, Any] | None = None,
     predecessor_events: Sequence[Mapping[str, Any]] | None = None,
     load_predecessor_events: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
+    transcript_exists: Callable[[str], bool] | None = None,
 ) -> tuple[str | None, str | None, dict[str, Any]]:
     """Return ``(findings_prompt | None, resume_session_id | None, record)``.
 
@@ -312,7 +451,9 @@ def plan_rework_launch(
     and the predecessor; otherwise it carries ``resume_fallback_reason``.
     ``load_predecessor_events`` (the launcher's ledger reader) is called only
     for a rework card with a pinned predecessor and only inside the fail-closed
-    guard.  Never raises.
+    guard.  ``transcript_exists`` (NF-2026-02671) is the launcher's probe for
+    the provider transcript of a session id; see :func:`resume_decision`.
+    Never raises.
     """
 
     record: dict[str, Any] = {"schema_id": SCHEMA_ID}
@@ -327,7 +468,10 @@ def plan_rework_launch(
         if isinstance(card, Mapping):
             card_task_id = str(card.get("task_id") or task_id)
             decision_card = {**card, "task_id": task_id if card_task_id == task_id else ""}
-        decision = resume_decision(decision_card, projected, adapter_id, model, cwd)
+        decision = resume_decision(
+            decision_card, projected, adapter_id, model, cwd,
+            transcript_exists=transcript_exists,
+        )
         session_id = decision.get("resume_session_id")
         if session_id and isinstance(card, Mapping):
             prompt = render_findings_only_prompt(card, task_id=task_id, request_id=request_id)
