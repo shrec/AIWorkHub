@@ -30,6 +30,7 @@ from aiworkhub import process_launcher_review_context as review_context
 from aiworkhub import process_launcher_accepted_row_restore as accepted_row_restore
 from aiworkhub import process_launcher_quality_reviewer as quality_reviewer_cluster
 from aiworkhub import process_launcher_research_prompt as research_prompt
+from aiworkhub import process_launcher_promotion_guard as promotion_guard
 
 # 13574 -> 13681 (0.12.78): five accepted launch/accept fixes, measured; the
 # next extraction ratchets it back down.
@@ -59,7 +60,10 @@ from aiworkhub import process_launcher_research_prompt as research_prompt
 # 13253 -> 13273 (2026-12-11): NF-2026-02492 env-skip host stage hook (+12) and
 # NF-2026-02615 toolchain receipt auto-refresh hook (+10), reviewed in the same wave
 # after NF-2026-02623 (+14) used the headroom; measured, extraction owed (NF-2026-02626).
-PROCESS_LAUNCHER_MAX_LINES = 13273
+# 13273 -> 13000 (2026-12-13): NF-2026-02626 moved the promotion version guard, the
+# candidate reachability inputs and two control-signal errors into
+# process_launcher_promotion_guard, measured at 12792 lines.
+PROCESS_LAUNCHER_MAX_LINES = 13000
 
 # (module, function, seam tuple attribute, ProcessManager method)
 EXTRACTIONS: tuple[tuple[ModuleType, str, str, str], ...] = (
@@ -483,3 +487,81 @@ def test_research_prompt_module_does_not_import_process_launcher() -> None:
         elif isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
     assert not {name for name in imported if name.split(".")[-1] == "process_launcher"}
+
+
+# NF-2026-02626: the module reads no ``process_launcher`` global, so it is moved
+# whole and every name is the same object on both modules (no seam re-bind).
+PROMOTION_GUARD_MOVED_NAMES = (
+    "PROMOTION_VERSION_REGRESSION_SCHEMA_ID",
+    "PromotionVersionRegression",
+    "VERSION_ORDER_AHEAD",
+    "VERSION_ORDER_EQUAL",
+    "VERSION_ORDER_REGRESSED",
+    "VERSION_ORDER_UNVERIFIABLE",
+    "_MODULE_LEVEL_SYMBOL",
+    "_QualityReviewFinalized",
+    "_REACHABILITY_MAX_EDGE_ROWS",
+    "_RELEASE_VERSION_CORE_RE",
+    "_RUNTIME_LITERAL_RE",
+    "_ReviewerReservationTerminalized",
+    "_VERSION_PROJECTION_FILES",
+    "_VERSION_PY_LITERAL_RE",
+    "_candidate_changed_symbols",
+    "_contained_base_file",
+    "_extract_projection_version",
+    "_git_base_reader",
+    "_promotion_version_fields",
+    "_promotion_version_projections",
+    "_read_candidate_short_name_edges",
+    "_release_version_tuple",
+    "_top_level_symbol_dumps",
+    "evaluate_promotion_version_regression",
+    "refuse_version_regression",
+)
+
+
+@pytest.mark.parametrize("name", PROMOTION_GUARD_MOVED_NAMES)
+def test_promotion_guard_names_are_the_same_objects_on_both_modules(name: str) -> None:
+    assert getattr(process_launcher, name) is getattr(promotion_guard, name)
+
+
+def test_promotion_guard_defines_every_moved_callable_itself() -> None:
+    defined = {
+        node.name
+        for node in _module_tree(promotion_guard).body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+    }
+    launcher_defined = {
+        node.name
+        for node in _module_tree(process_launcher).body
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+    }
+    moved_callables = {name for name in PROMOTION_GUARD_MOVED_NAMES if callable(getattr(promotion_guard, name))}
+    assert moved_callables <= defined
+    assert not moved_callables & launcher_defined
+
+
+def test_promotion_guard_module_does_not_import_process_launcher() -> None:
+    imported: set[str] = set()
+    for node in ast.walk(_module_tree(promotion_guard)):
+        if isinstance(node, ast.ImportFrom):
+            imported.add(node.module or "")
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+    assert not {name for name in imported if name.split(".")[-1] == "process_launcher"}
+
+
+def test_promotion_guard_reads_no_process_launcher_global() -> None:
+    tree = _module_tree(promotion_guard)
+    module_names = _module_globals(tree) | set(dir(builtins))
+    bound: set[str] = set()
+    loads: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            (loads if isinstance(node.ctx, ast.Load) else bound).add(node.id)
+        elif isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, (ast.ExceptHandler, ast.FunctionDef, ast.ClassDef)) and node.name:
+            bound.add(node.name)
+    assert loads - module_names - bound == set()

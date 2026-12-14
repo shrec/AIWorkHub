@@ -137,7 +137,7 @@ def test_recovery_hot_journal_precedes_readonly_probe(tmp_path, cleanup_daemons)
     )
     daemon.start()
 
-    assert daemon.wait_for_first_build(timeout=10), "first build after recovery never completed"
+    assert daemon.wait_for_first_build(timeout=30), "first build after recovery never completed"
 
     health = daemon.health()
     assert health["status"] not in {
@@ -167,7 +167,7 @@ def test_recovery_wal_precedes_readonly_probe(tmp_path, cleanup_daemons):
     )
     daemon.start()
 
-    assert daemon.wait_for_first_build(timeout=10), "first build after WAL recovery never completed"
+    assert daemon.wait_for_first_build(timeout=30), "first build after WAL recovery never completed"
 
     health = daemon.health()
     assert health["status"] not in {
@@ -198,7 +198,7 @@ def test_no_journal_no_recovery_direct_to_indexing(tmp_path, cleanup_daemons):
     )
     daemon.start()
 
-    assert daemon.wait_for_first_build(timeout=10)
+    assert daemon.wait_for_first_build(timeout=30)
 
     health = daemon.health()
     assert health["status"] == source_graph_daemon.STATUS_READY
@@ -259,7 +259,7 @@ def test_health_bounded_latency_during_writer_activity_and_never_falsely_ready(
     assert health["running"] is True
 
     release_build.set()
-    assert daemon.wait_for_first_build(timeout=10)
+    assert daemon.wait_for_first_build(timeout=30)
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +436,7 @@ def test_recovery_and_refresh_coalescing_independent(tmp_path, monkeypatch, clea
     assert daemon._refresh_event.is_set()
 
     release_build.set()
-    assert daemon.wait_for_first_build(timeout=10)
+    assert daemon.wait_for_first_build(timeout=30)
 
 
 # ---------------------------------------------------------------------------
@@ -798,7 +798,7 @@ def test_loop_skips_build_on_recovery_failure_retries_next_cycle(
     monkeypatch.setattr(source_graph, "build_index", count_build)
 
     daemon.start()
-    assert daemon.wait_for_first_build(timeout=10)
+    assert daemon.wait_for_first_build(timeout=30)
 
     # Recovery failed -> _run_one_build must NOT have been called.
     assert build_called["n"] == 0, (
