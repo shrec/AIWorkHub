@@ -580,10 +580,17 @@ def _impact_lane(
     if candidate_root is None:
         return None, "impact_map_skipped:no_candidate_tree"
     candidate = Path(candidate_root)
+    # NF-2026-02662: a sparse worker worktree holds only part of the tree; a path its
+    # index marks skip-worktree, or does not track at all, does not make it incomplete.
+    presence = _CandidatePresence(candidate)
     collected = [test for test, _path in _collected_tests(root, bounded=False)]
     present = sorted(set(digests) | set(collected))
     for path in present:
-        if path not in changed and (root / path).is_file() and not (candidate / path).is_file():
+        if (
+            path not in changed
+            and (root / path).is_file()
+            and not presence.holds(path, untracked_ok=True)
+        ):
             return None, f"impact_map_candidate_tree_incomplete:{path}"
     # Fail open: a collected test the map lacks, or records with other content than
     # ``root`` holds now, is not fresh, so it runs whole whatever the selector says.
@@ -608,7 +615,10 @@ def _impact_lane(
     unseen = [path for path in mapped if path not in result.changed_paths]
     if unseen:
         return None, f"impact_map_diff_missing:{unseen[0]}"
-    tests, problem = _impact_tests(candidate, {**result.selected, **kept}, declared_commands)
+    tests, problem = _impact_tests(
+        candidate, {**result.selected, **kept}, declared_commands,
+        presence=presence, changed=changed,
+    )
     if problem:
         return None, problem
     lane_reason = f"impact_map_fresh:{len(mapped)}"
@@ -658,8 +668,77 @@ def _map_state(root: Path, digests: Mapping[str, Any], path: str) -> str:
     return "" if _impact.content_digest(data) == recorded else "stale"
 
 
+_CANDIDATE_INDEX_GIT_TIMEOUT_SECONDS = 120
+
+
+def _read_candidate_index(candidate: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+    """NF-2026-02662: ``(skip_worktree_paths, tracked_paths)`` of the candidate's index.
+
+    One ``git ls-files -t -z`` call. ``None`` -- unknown, so the caller keeps the
+    file-only presence check -- on any git error, a non-zero exit, an empty index, or
+    an entry that is not ``<tag> <path>`` or carries an undecodable byte.
+    """
+    try:
+        result = _workspace._run(
+            ["git", "-C", str(candidate), "ls-files", "-t", "-z"],
+            cwd=candidate, timeout=_CANDIDATE_INDEX_GIT_TIMEOUT_SECONDS,
+            phase="neighbour_impact_candidate_index",
+        )
+    except Exception:  # unknown is never present
+        return None
+    if result.returncode != 0 or not isinstance(result.stdout, str):
+        return None
+    skipped: set[str] = set()
+    tracked: set[str] = set()
+    for entry in result.stdout.split("\x00"):
+        if not entry:
+            continue
+        tag, separator, path = entry.partition(" ")
+        if len(tag) != 1 or not separator or not path or "�" in path:
+            return None
+        tracked.add(path)
+        if tag == "S":
+            skipped.add(path)
+    if not tracked:
+        return None
+    return frozenset(skipped), frozenset(tracked)
+
+
+class _CandidatePresence:
+    """NF-2026-02662: whether the candidate holds a path, its index read at most once.
+
+    A file in the candidate is present. So is a path the candidate's index marks
+    skip-worktree (sparse worker worktree): it is unchanged from the candidate's
+    ``HEAD`` and the tests run later in the full combined tree. With
+    ``untracked_ok``, a path the index does not track at all is host environment
+    (ignored build output), never candidate content, so it counts as present too.
+    An unreadable index leaves only the file check (fail closed).
+    """
+
+    def __init__(self, candidate: Path) -> None:
+        self.candidate = candidate
+        self._index: tuple[frozenset[str], frozenset[str]] | None = None
+        self._read = False
+
+    def holds(self, path: str, *, untracked_ok: bool) -> bool:
+        if (self.candidate / path).is_file():
+            return True
+        if not self._read:
+            self._read = True
+            self._index = _read_candidate_index(self.candidate)
+        if self._index is None:
+            return False
+        skipped, tracked = self._index
+        return path in skipped or (untracked_ok and path not in tracked)
+
+
 def _impact_tests(
-    candidate: Path, selected: Mapping[str, Any], declared_commands: Sequence[str]
+    candidate: Path,
+    selected: Mapping[str, Any],
+    declared_commands: Sequence[str],
+    *,
+    presence: _CandidatePresence | None = None,
+    changed: Iterable[str] = (),
 ) -> tuple[tuple[str, ...], str]:
     """The selector's tests as argv tokens, minus the files a declared run collects whole.
 
@@ -667,15 +746,22 @@ def _impact_tests(
     the whole invariant file, and every node id into its file when the argv would
     pass ``MAX_IMPACT_COMMAND_CHARS``: each fold runs more, never less. A selected
     test that is not a present, collected file is a named reason, never dropped.
+    NF-2026-02662: an unchanged test the candidate's index marks skip-worktree is
+    present (``presence``); a changed test must be a file in ``candidate``.
     """
     whole = _pytest_whole_files(declared_commands)
+    changed_set = frozenset(changed)
     entries: list[str] = []
     for entry in sorted(selected):
         file = entry.split("::", 1)[0]
         if not (
             _TEST_PATH.fullmatch(file)
             and _COLLECTED_TEST_PATH.fullmatch(file)
-            and (candidate / file).is_file()
+            and (
+                (candidate / file).is_file()
+                if presence is None or file in changed_set
+                else presence.holds(file, untracked_ok=False)
+            )
         ):
             return (), f"impact_map_unrunnable:{entry}"
         if _advice._covers(whole, file):
