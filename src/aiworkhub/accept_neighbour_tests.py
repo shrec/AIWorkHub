@@ -2813,11 +2813,17 @@ def _zero_collection_row(
             or code != ZERO_COLLECTION_EXIT
         ):
             return None
+        # NF-2026-02692: the AppContainer lane reports a red row's text under
+        # ``failure_receipt.diagnostic_tail`` while its raw tails may be empty.
+        receipt = row.get("failure_receipt")
+        receipt_tail = receipt.get("diagnostic_tail") if isinstance(receipt, Mapping) else None
         tail = "\n".join(
             _strip_ansi(text)
-            for text in (row.get("stdout_tail"), row.get("stderr_tail"))
+            for text in (row.get("stdout_tail"), row.get("stderr_tail"), receipt_tail)
             if isinstance(text, str) and text
         )
+        if _PYTEST_FAILURE.search(tail):  # a failed node named only in the receipt
+            return None
         zero = "collected 0 items" in tail or any(
             _parse_pytest_summary_line(line) == {} for line in tail.splitlines()
         )
