@@ -4960,26 +4960,10 @@ class ProcessManager:
         for request_id, event in latest.items():
             state = event.get("state")
             if state == "provider_spawn_committed":
-                provider_pid, provider_pid_ambiguous = _parse_durable_pid(
-                    event.get("provider_pid")
-                )
-                if provider_pid_ambiguous:
-                    active.add(request_id)
-                    continue
-                if provider_pid and _pid_identity_evidence(
-                    provider_pid, event.get("provider_pid_start_ticks")
-                ).verdict is not PidIdentityVerdict.MISMATCH:
-                    active.add(request_id)
-                    continue
-                owner_pid, owner_pid_ambiguous = _parse_durable_pid(
-                    event.get("owner_pid")
-                )
-                if owner_pid_ambiguous:
-                    active.add(request_id)
-                    continue
-                if owner_pid and _pid_identity_evidence(
-                    owner_pid, event.get("owner_pid_start_ticks")
-                ).verdict is not PidIdentityVerdict.MISMATCH:
+                # NF-2026-02640: the slot count and lens admission share one
+                # per-event rule, so a launch_failed reviewer whose provider
+                # never spawned stops holding a slot once its lease lapses.
+                if self._reviewer_event_live(event):
                     active.add(request_id)
                 continue
             if state not in ACTIVE_PROCESS_STATES:
@@ -6251,25 +6235,34 @@ class ProcessManager:
     def _reviewer_event_live(self, event: Mapping[str, Any]) -> bool:
         """Whether one reviewer ledger event proves, or cannot rule out, a live attempt.
 
-        The one per-event rule behind duplicate admission, lens exclusivity and
-        accept-preview visibility: a spawn-committed provider or owner pid, or an
-        active pid, that is not a proven identity MISMATCH; a pid-null
-        ``starting`` reservation with a live owner, a live prewarm or, only
-        when no owner is recorded, an unexpired lease (NF-2026-01763: a
-        proven-dead owner is not kept live by its lease).  Ambiguous evidence
-        is live; elapsed or quiet time against a live provider never is
-        evidence of death.
+        The one per-event rule behind duplicate admission, lens exclusivity,
+        accept-preview visibility and the process-slot count: a spawn-committed
+        provider pid, or an active pid, that is not a proven identity MISMATCH;
+        a pid-null ``starting`` reservation with a live owner, a live prewarm
+        or, only when no owner is recorded, an unexpired lease (NF-2026-01763:
+        a proven-dead owner is not kept live by its lease).  A spawn-committed
+        row with no live provider takes the same owner rule (NF-2026-02640):
+        its owner is the long-lived MCP server, so it is live only while that
+        owner is not a MISMATCH AND its lease or preparation heartbeat is
+        fresh.  Ambiguous evidence is live; elapsed or quiet time against a
+        live provider never is evidence of death.
         """
 
         state = event.get("state")
         if state == "provider_spawn_committed":
-            for key in ("provider_pid", "owner_pid"):
-                pid, ambiguous = _parse_durable_pid(event.get(key))
-                if ambiguous or (pid and _pid_identity_evidence(
-                    pid, event.get(f"{key}_start_ticks")
-                ).verdict is not PidIdentityVerdict.MISMATCH):
-                    return True
-            return False
+            pid, ambiguous = _parse_durable_pid(event.get("provider_pid"))
+            if ambiguous or (pid and _pid_identity_evidence(
+                pid, event.get("provider_pid_start_ticks")
+            ).verdict is not PidIdentityVerdict.MISMATCH):
+                return True
+            owner_pid, ambiguous = _parse_durable_pid(event.get("owner_pid"))
+            if ambiguous:
+                return True
+            return bool(owner_pid) and _pid_identity_evidence(
+                owner_pid, event.get("owner_pid_start_ticks")
+            ).verdict is not PidIdentityVerdict.MISMATCH and (
+                self._starting_owner_has_progress(event)
+            )
         if state not in ACTIVE_PROCESS_STATES:
             return False
         pid, pid_ambiguous = _parse_durable_pid(event.get("pid"))
@@ -6901,6 +6894,9 @@ class ProcessManager:
                 ),
                 "owner_pid": os.getpid(),
                 "owner_pid_start_ticks": _pid_start_ticks(os.getpid()),
+                # NF-2026-02640: this owner is progressing right now; a lease
+                # a heartbeat had outlived must not read dead before attach.
+                "preparation_heartbeat_epoch": time.time(),
             }
             epoch = (
                 reviewer_claim_epoch

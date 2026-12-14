@@ -383,6 +383,62 @@ def spawn_with_stdin_payload(
     return process
 
 
+def settle_owned_unspawned_commit(
+    self: Any, request_id: str, task_id: str, runner: str, adapter_id: str
+) -> bool:
+    """Retire this process's own provider-less spawn commit, exactly once.
+
+    NF-2026-02640: a launch that failed after ``provider_spawn_committed`` but
+    before a provider pid was attached leaves a row whose only owner is this
+    long-lived MCP server.  Under the bracketed registry-lock CAS every other
+    reviewer transition uses, the row is settled to ``blocked`` only while it
+    is still committed, carries no (nor an ambiguous) provider pid, is not in
+    ``self._live`` and names this exact process (pid and start ticks) as its
+    owner.  A rival owner, an attached provider or an unprovable snapshot is
+    left untouched.  The caller owns the reviewer card's own transition.
+    """
+    from . import process_launcher as _pl
+
+    me = _pl.os.getpid()
+
+    def _decide(proven: Any) -> bool:
+        if proven is None or request_id in self._live:
+            return False
+        latest = proven[0].get(request_id) or {}
+        if latest.get("state") != "provider_spawn_committed":
+            return False
+        provider_pid, provider_ambiguous = _pl._parse_durable_pid(
+            latest.get("provider_pid")
+        )
+        owner_pid, owner_ambiguous = _pl._parse_durable_pid(latest.get("owner_pid"))
+        if (
+            provider_pid
+            or provider_ambiguous
+            or owner_ambiguous
+            or owner_pid != me
+            or latest.get("owner_pid_start_ticks") != _pl._pid_start_ticks(me)
+        ):
+            return False
+        self._blocked(
+            str(latest.get("task_id") or task_id),
+            runner,
+            str(latest.get("topic") or "quality_review"),
+            adapter_id,
+            "quality_review_launch_failed_before_provider",
+            request_id=request_id,
+            extra={
+                key: latest[key]
+                for key in ("reservation_expires_at_epoch", "reviewer_claim_epoch")
+                if latest.get(key) is not None
+            },
+        )
+        return True
+
+    return bool(
+        self._decide_on_proven_snapshot(self._latest_by_request_stable(), _decide)
+    )
+
+
 def launch_isolated(
     self,
     *,
@@ -513,9 +569,10 @@ def launch_isolated(
     def _abandon_terminalized_reviewer() -> dict[str, Any]:
         # A stale pre-provider owner discovered its exact ``starting``
         # reservation was already terminalized.  Clean up partial artifacts
-        # and return a bounded non-ok receipt WITHOUT appending any event,
-        # so terminalization stays exactly-once and a live/terminalized
-        # reservation is never stolen.
+        # and return a bounded non-ok receipt WITHOUT appending any event for
+        # a reservation it does not own, so terminalization stays
+        # exactly-once and a live/terminalized reservation is never stolen;
+        # only its own provider-less commit row is settled (NF-2026-02640).
         # NF-2026-02606: this runs from the launch-failure handler, so a
         # cleanup or claim-cancel exception never raises out of it.
         if workspace is not None:
@@ -558,6 +615,21 @@ def launch_isolated(
                     "launch_failure_transition_failed:"
                     + str(failed.get("stderr") or failed.get("stdout") or "")[:200]
                 )
+        if reserved_request_id is not None:
+            # NF-2026-02640: a commit row THIS launch wrote, with no provider
+            # ever spawned, is settled here; left alone it holds its lens and
+            # a process slot for as long as this MCP server lives.  Imported
+            # here, not re-bound as a seam: the helper lives in this module.
+            try:
+                from .process_launcher_launch_isolated import (
+                    settle_owned_unspawned_commit,
+                )
+
+                settle_owned_unspawned_commit(
+                    self, reserved_request_id, task_id, runner, adapter_id
+                )
+            except Exception:  # noqa: BLE001 - failure handler never raises
+                pass
         return {
             "ok": False,
             "launch_implemented": LAUNCH_IMPLEMENTED,
