@@ -1126,22 +1126,46 @@ def _serialize_task_lifecycle_write(function: Any) -> Any:
     return wrapped
 
 
-# NF-2026-02587: accepts serialize on their own lock.  Under the lifecycle lock
-# every reject, create, convert, finding disposal and finalization retry queued
-# behind an accept's validation (py-spy: a reject parked 1801 s, to the MCP
-# timeout, while the auto-accept lane ran neighbour tests).  Accepts -- the tool
-# and the auto-accept lane -- still exclude each other: promotion and
-# ``git commit --only`` of the promoted paths on the one canonical tree.  The
-# card being accepted is registered under the lifecycle lock, so a write that
-# names it either committed before the accept began (and accept_review sees that
-# state) or is refused; it never interleaves with the accept.
-# Lock order is accept -> lifecycle -> launch; nothing holding the lifecycle
-# lock takes the accept lock.
+# NF-2026-02587: accepts never take the lifecycle lock.  Under it every reject,
+# create, convert, finding disposal and finalization retry queued behind an
+# accept's validation (py-spy: a reject parked 1801 s, to the MCP timeout, while
+# the auto-accept lane ran neighbour tests).
+# NF-2026-02661: nor does the accept tool hold one server-wide lock for its
+# whole run any more: that queued every card's accept behind one card's
+# combined-tree validation (median ~300 s, up to 1571 s).  Two accept locks:
+# - a per-card lock (``_CardAcceptLock``): two accepts of the SAME task_id
+#   exclude each other;
+# - ``_TASK_ACCEPT_LOCK``, the canonical-tree section: promotion and the
+#   ``git commit --only`` of the promoted paths on the one canonical tree.  The
+#   tool enters it only when its accept reaches promotion, after its unlocked
+#   validation (``process_launcher_accept_review.promotion_section_bound``),
+#   and leaves it after its accept commit (``_CanonicalTreeSection``), so
+#   accepts of different cards validate concurrently.  The auto-accept lane's
+#   ``_TaskAcceptScope`` holds it across its whole accept, so the lane and the
+#   tool never promote or commit concurrently.
+# The card being accepted is registered under the lifecycle lock, so a write
+# that names it either committed before the accept began (and accept_review
+# sees that state) or is refused; it never interleaves with the accept.
+# Lock order is card -> canonical -> lifecycle -> launch (the tool enters the
+# canonical section holding no lifecycle lock); nothing holding the lifecycle
+# lock takes an accept lock.  ``_ACCEPT_REGISTRY_LOCK`` is a leaf: it guards
+# the maps below and is never held while waiting on any other lock.
 _TASK_ACCEPT_LOCK = threading.RLock()
+_ACCEPT_REGISTRY_LOCK = threading.Lock()
 # task_id -> accepts of it running in this server.  Incremented under the
-# lifecycle lock, and every change is made holding the accept lock.
+# lifecycle lock; every change is made holding the registry lock.
 _ACCEPTING_TASK_IDS: dict[str, int] = {}
 _ACCEPTING_TASK_ARGUMENTS = ("task_id", "target_task_id")
+# NF-2026-02659: the accept tool waits at most this long for each accept lock
+# -- its card's, then the canonical-tree section -- and then answers
+# ``accept_busy`` naming the holder.  Measured: a hung combined-tree validation
+# held the accept lock 3.6 h and every later accept_review queued on it with no
+# reply.  The auto-accept lane still waits: it has no caller.
+ACCEPT_LOCK_WAIT_SECONDS = 60.0
+# task_id -> time.time() its accept registration began; reported by accept_busy.
+_ACCEPT_SCOPE_SINCE: dict[str, float] = {}
+# task_id -> time.time() it entered the canonical-tree section.
+_CANONICAL_SECTION_SINCE: dict[str, float] = {}
 
 
 def _accepting_card_refusal(kwargs: dict[str, Any]) -> dict[str, Any] | None:
@@ -1158,77 +1182,233 @@ def _accepting_card_refusal(kwargs: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _register_accepting(task_id: str) -> None:
+    with _TASK_LIFECYCLE_WRITE_LOCK, _ACCEPT_REGISTRY_LOCK:
+        _ACCEPTING_TASK_IDS[task_id] = _ACCEPTING_TASK_IDS.get(task_id, 0) + 1
+        _ACCEPT_SCOPE_SINCE.setdefault(task_id, time.time())
+
+
+def _unregister_accepting(task_id: str) -> None:
+    # Not under the lifecycle lock: a write that still reads the card as
+    # accepting is only refused, and an accept's reply never waits on one.
+    with _ACCEPT_REGISTRY_LOCK:
+        remaining = _ACCEPTING_TASK_IDS.get(task_id, 1) - 1
+        if remaining > 0:
+            _ACCEPTING_TASK_IDS[task_id] = remaining
+        else:
+            _ACCEPTING_TASK_IDS.pop(task_id, None)
+            _ACCEPT_SCOPE_SINCE.pop(task_id, None)
+
+
+def _accept_busy_reply(
+    task_id: str, *, phase: str, holders: dict[str, float], started: float, hint: str
+) -> dict[str, Any]:
+    now = time.time()
+    return {
+        "ok": False,
+        "error": "accept_busy",
+        "phase": phase,
+        "task_id": task_id,
+        "accepting_task_ids": sorted(holders),
+        "held_seconds": {task: round(now - at, 1) for task, at in sorted(holders.items())},
+        "waited_seconds": round(time.monotonic() - started, 1),
+        "hint": hint,
+    }
+
+
+def _timed_acquire(lock: Any, wait_seconds: float | None) -> bool:
+    """``lock.acquire`` bounded by ``wait_seconds``; None waits without bound."""
+    if wait_seconds is None:
+        return bool(lock.acquire())
+    return bool(lock.acquire(timeout=max(0.0, float(wait_seconds))))
+
+
+class _CardLockEntry:
+    __slots__ = ("lock", "users")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.users = 0
+
+
+# task_id -> its accept lock.  An entry lives only while a thread holds or
+# waits on it, so the map is bounded by the accepts in flight.
+_TASK_ACCEPT_CARD_LOCKS: dict[str, _CardLockEntry] = {}
+
+
+class _CardAcceptLock:
+    """Hold ``task_id``'s accept lock, waiting at most ``wait_seconds`` (None: unbounded)."""
+
+    def __init__(self, task_id: str, wait_seconds: float | None) -> None:
+        self.task_id = str(task_id)
+        with _ACCEPT_REGISTRY_LOCK:
+            entry = _TASK_ACCEPT_CARD_LOCKS.get(self.task_id)
+            if entry is None:
+                entry = _TASK_ACCEPT_CARD_LOCKS[self.task_id] = _CardLockEntry()
+            entry.users += 1
+        self._entry: _CardLockEntry | None = entry
+        self.held = False
+        try:
+            self.held = _timed_acquire(entry.lock, wait_seconds)
+        finally:
+            if not self.held:
+                self._drop()
+
+    def _drop(self) -> None:
+        entry, self._entry = self._entry, None
+        if entry is None:
+            return
+        with _ACCEPT_REGISTRY_LOCK:
+            entry.users -= 1
+            if entry.users <= 0 and _TASK_ACCEPT_CARD_LOCKS.get(self.task_id) is entry:
+                del _TASK_ACCEPT_CARD_LOCKS[self.task_id]
+
+    def release(self) -> None:
+        entry = self._entry
+        try:
+            if self.held and entry is not None:
+                self.held = False
+                entry.lock.release()
+        finally:
+            self._drop()
+
+
+def _enter_canonical_section(task_id: str, wait_seconds: float | None) -> bool:
+    if not _timed_acquire(_TASK_ACCEPT_LOCK, wait_seconds):
+        return False
+    with _ACCEPT_REGISTRY_LOCK:
+        _CANONICAL_SECTION_SINCE.setdefault(task_id, time.time())
+    return True
+
+
+def _leave_canonical_section(task_id: str) -> None:
+    try:
+        with _ACCEPT_REGISTRY_LOCK:
+            _CANONICAL_SECTION_SINCE.pop(task_id, None)
+    finally:
+        _TASK_ACCEPT_LOCK.release()
+
+
 class _TaskAcceptScope:
-    """Hold the accept lock for one card and announce the card to lifecycle writes."""
+    """The auto-accept lane's scope: its card's lock, the canonical-tree section
+    for the whole accept, and the card announced to lifecycle writes."""
+
+    def __init__(self, task_id: str) -> None:
+        self._task_id = str(task_id)
+        self._card: _CardAcceptLock | None = None
+
+    def __enter__(self) -> None:
+        card = _CardAcceptLock(self._task_id, None)
+        try:
+            _enter_canonical_section(self._task_id, None)
+            try:
+                _register_accepting(self._task_id)
+            except BaseException:
+                _leave_canonical_section(self._task_id)
+                raise
+        except BaseException:
+            card.release()
+            raise
+        self._card = card
+
+    def __exit__(self, *exc_info: Any) -> None:
+        card, self._card = self._card, None
+        try:
+            _unregister_accepting(self._task_id)
+        finally:
+            try:
+                _leave_canonical_section(self._task_id)
+            finally:
+                if card is not None:
+                    card.release()
+
+
+class _TaskAcceptRegistration:
+    """Announce a card to lifecycle writes for the block (the accept tool's run)."""
 
     def __init__(self, task_id: str) -> None:
         self._task_id = str(task_id)
 
     def __enter__(self) -> None:
-        _TASK_ACCEPT_LOCK.acquire()
-        try:
-            with _TASK_LIFECYCLE_WRITE_LOCK:
-                _ACCEPTING_TASK_IDS[self._task_id] = _ACCEPTING_TASK_IDS.get(self._task_id, 0) + 1
-                _ACCEPT_SCOPE_SINCE.setdefault(self._task_id, time.time())
-        except BaseException:
-            _TASK_ACCEPT_LOCK.release()
-            raise
+        _register_accepting(self._task_id)
 
     def __exit__(self, *exc_info: Any) -> None:
-        # Not under the lifecycle lock: a write that still reads the card as
-        # accepting is only refused, and an accept's reply never waits on one.
-        try:
-            remaining = _ACCEPTING_TASK_IDS.get(self._task_id, 1) - 1
-            if remaining > 0:
-                _ACCEPTING_TASK_IDS[self._task_id] = remaining
-            else:
-                _ACCEPTING_TASK_IDS.pop(self._task_id, None)
-                _ACCEPT_SCOPE_SINCE.pop(self._task_id, None)
-        finally:
-            _TASK_ACCEPT_LOCK.release()
-
-
-# NF-2026-02659: the accept tool waits at most this long for another accept,
-# then answers ``accept_busy`` naming it.  Measured: a hung combined-tree
-# validation held the accept lock 3.6 h and every later accept_review queued
-# on it with no reply.  The auto-accept lane still waits: it has no caller.
-ACCEPT_LOCK_WAIT_SECONDS = 60.0
-# task_id -> time.time() its accept scope was entered; reported by accept_busy.
-_ACCEPT_SCOPE_SINCE: dict[str, float] = {}
+        _unregister_accepting(self._task_id)
 
 
 class _AcceptLockClaim:
-    """Take the accept lock within ``wait_seconds``, or say which accept holds it.
+    """Take ``task_id``'s accept lock within ``wait_seconds``, or say which accept holds it.
 
-    The lock is re-entrant, so the ``_TaskAcceptScope`` entered under this
-    claim takes it again at once; leaving the claim gives the claim back.
+    Only another accept of the same card is waited on.  The card lock is
+    re-entrant, so a ``_TaskAcceptScope`` of that card entered under this claim
+    takes it again at once; leaving the claim gives the claim back.
     """
 
-    def __init__(self, wait_seconds: float) -> None:
+    def __init__(self, task_id: str, wait_seconds: float) -> None:
         started = time.monotonic()
-        self._held = _TASK_ACCEPT_LOCK.acquire(timeout=wait_seconds)
+        self._card = _CardAcceptLock(task_id, wait_seconds)
         self.busy: dict[str, Any] | None = None
-        if not self._held:
-            now = time.time()
-            since = dict(_ACCEPT_SCOPE_SINCE)
-            self.busy = {
-                "ok": False,
-                "error": "accept_busy",
-                "accepting_task_ids": sorted(_ACCEPTING_TASK_IDS),
-                "held_seconds": {task: round(now - at, 1) for task, at in sorted(since.items())},
-                "waited_seconds": round(time.monotonic() - started, 1),
-                "hint": "another accept holds the accept lock; retry after it returns, and"
-                " when held_seconds is far past a normal accept inspect its validation"
-                " (aiworkhub_manager_resource_status host_slots)",
-            }
+        if not self._card.held:
+            card = self._card.task_id
+            with _ACCEPT_REGISTRY_LOCK:
+                holders = {card: _ACCEPT_SCOPE_SINCE.get(card, time.time())}
+            self.busy = _accept_busy_reply(
+                card, phase="card", holders=holders, started=started,
+                hint="another accept of this card holds its accept lock; retry after it"
+                " returns, and when held_seconds is far past a normal accept inspect its"
+                " validation (aiworkhub_manager_resource_status host_slots)",
+            )
 
     def __enter__(self) -> None:
         return None
 
     def __exit__(self, *exc_info: Any) -> None:
-        if self._held:
-            self._held = False
-            _TASK_ACCEPT_LOCK.release()
+        self._card.release()
+
+
+class _CanonicalTreeSection:
+    """The accept tool's canonical-tree section, entered when its accept promotes.
+
+    ``enter`` is bound as ``process_launcher_accept_review``'s promotion section
+    and may also be called before the accept commit; it is idempotent.  It
+    waits at most ``wait_seconds`` for ``_TASK_ACCEPT_LOCK`` and otherwise
+    answers ``accept_busy`` (phase ``promotion``) naming the holder.  The
+    section is left when the ``with`` block ends -- after the accept commit --
+    in the thread that entered it.
+    """
+
+    def __init__(self, task_id: str, wait_seconds: float) -> None:
+        self._task_id = str(task_id)
+        self._wait_seconds = wait_seconds
+        self.held = False
+
+    def enter(self) -> dict[str, Any] | None:
+        if self.held:
+            return None
+        started = time.monotonic()
+        if _enter_canonical_section(self._task_id, self._wait_seconds):
+            self.held = True
+            return None
+        with _ACCEPT_REGISTRY_LOCK:
+            holders = dict(_CANONICAL_SECTION_SINCE)
+        return _accept_busy_reply(
+            self._task_id, phase="promotion", holders=holders, started=started,
+            hint="this card validated, but another accept holds the canonical-tree"
+            " section (promotion and accept commit); nothing was promoted, retry"
+            " after it returns",
+        )
+
+    def leave(self) -> None:
+        """Leave the section if entered; idempotent."""
+        if self.held:
+            self.held = False
+            _leave_canonical_section(self._task_id)
+
+    def __enter__(self) -> _CanonicalTreeSection:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self.leave()
 
 
 # NF-2026-02570: launches serialize among themselves only.  Under the lifecycle
@@ -9758,12 +9938,11 @@ def aiworkhub_agent_accept_review(
     if refusal is not None:
         return refusal
     manager = process_launcher.default_manager()
-    # NF-2026-01626: the accept lock below (NF-2026-02587) is held for the whole of an
-    # accept -- measured at 15 minutes of validation -- so a duplicate queued on
-    # it would learn what the in-flight marker already says only once the first
-    # accept had ended. It is answered here, before that lock. This read is an
-    # early answer, never the authority: ``accept_review`` claims the marker
-    # itself, so a manager whose marker cannot be read here still reaches it.
+    # NF-2026-01626: a duplicate of an accept that is still validating learns
+    # what the in-flight marker already says here, before any accept lock,
+    # instead of queueing on its card lock. This read is an early answer, never
+    # the authority: ``accept_review`` claims the marker itself, so a manager
+    # whose marker cannot be read here still reaches it.
     in_flight = _accept_in_flight_refusal(manager, request_id, task_id)
     if in_flight is not None:
         # NF-2026-02425: refused before any phase ran, so no phase was reached.
@@ -9773,16 +9952,43 @@ def aiworkhub_agent_accept_review(
     phase_key = process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY
     accept_phase = process_launcher_accept_review.accept_phase
     recorded_phases = process_launcher_accept_review.accept_phases_recorded()
-    # NF-2026-02659: wait a bounded time for another accept, never silently for hours.
-    claim = _AcceptLockClaim(ACCEPT_LOCK_WAIT_SECONDS)
+    promotion_section_bound = process_launcher_accept_review.promotion_section_bound
+    # NF-2026-02659: wait a bounded time for another accept of THIS card, never
+    # silently for hours.  NF-2026-02661: accepts of other cards are not waited
+    # on here; they validate concurrently and serialize only from promotion
+    # through the accept commit, in ``section``.
+    claim = _AcceptLockClaim(task_id, ACCEPT_LOCK_WAIT_SECONDS)
     if claim.busy is not None:
         return {**claim.busy, phase_key: {}}
-    with claim, _TaskAcceptScope(task_id), recorded_phases as phases:
+    section = _CanonicalTreeSection(task_id, ACCEPT_LOCK_WAIT_SECONDS)
+    commit_enabled = auto_commit and hand_promotion is None
+    with claim, _TaskAcceptRegistration(task_id), section, recorded_phases as phases:
+        snapshot_root = core.repo_root()
+        # NF-2026-02661: the snapshot the accept commit is judged against is
+        # retaken INSIDE the canonical-tree section, when the bound hook enters
+        # it right before this accept promotes, so snapshot -> promote -> commit
+        # is one exclusive unit: another accept's promoted-but-uncommitted
+        # paths can never be in it. The unlocked snapshot taken here serves
+        # only a manager that promotes without entering the bound section.
         with accept_phase("snapshot_before_accept"):
-            pre_accept = accept_commit.snapshot_before_accept(
-                core.repo_root(), auto_commit=auto_commit and hand_promotion is None
-            )
-        with accept_phase("accept_review"):
+            snapshots = [
+                accept_commit.snapshot_before_accept(snapshot_root, auto_commit=commit_enabled)
+            ]
+        entered_by_hook: list[bool] = []
+
+        def _enter_section_then_snapshot() -> dict[str, Any] | None:
+            refusal = section.enter()
+            if refusal is None and not entered_by_hook:
+                entered_by_hook.append(True)
+                with accept_phase("snapshot_before_accept"):
+                    snapshots.append(
+                        accept_commit.snapshot_before_accept(
+                            snapshot_root, auto_commit=commit_enabled
+                        )
+                    )
+            return refusal
+
+        with accept_phase("accept_review"), promotion_section_bound(_enter_section_then_snapshot):
             if hand_promotion is None:
                 result = manager.accept_review(
                     request_id,
@@ -9832,20 +10038,49 @@ def aiworkhub_agent_accept_review(
                 receipt["card"] = view
         receipt["include_card"] = include_card
         with accept_phase("commit_promoted"):
-            # A hand promotion's bytes are already committed: no commit is made.
-            receipt["commit"] = (
-                accept_commit.commit_promoted(
-                    pre_accept, receipt, card if isinstance(card, dict) else None,
-                    task_id=task_id, request_id=request_id, commit_message=commit_message,
-                )
-                if hand_promotion is None
-                else {
+            # NF-2026-02661: the commit runs inside the canonical-tree section
+            # the promotion entered, against the snapshot taken there. An ok
+            # reply whose promotion never entered it (a manager without the
+            # bound hook) enters it here, bounded like the promotion, and a
+            # busy section fails closed: never an ok reply with the promoted
+            # bytes left uncommitted. With no promoted path commit_promoted
+            # runs no git and needs no section.
+            if hand_promotion is not None:
+                # A hand promotion's bytes are already committed: no commit is made.
+                receipt["commit"] = {
                     "state": "skipped",
                     "reason": "hand_promotion_already_committed",
                     "paths": [],
                     "message_subject": "",
                 }
-            )
+            else:
+                busy = section.enter() if receipt.get("promoted_paths") else None
+                if busy is not None:
+                    return {
+                        **busy,
+                        "ok": False,
+                        "error": "accept_commit_section_busy",
+                        "phase": "accept_commit",
+                        "hint": "the accept landed and its promoted paths are on the"
+                        " canonical tree uncommitted: another accept holds the"
+                        " canonical-tree section; commit promoted_paths by hand",
+                        "accept_landed": True,
+                        "request_id": request_id,
+                        "promoted_paths": list(receipt.get("promoted_paths") or []),
+                        "commit": {
+                            "state": "failed",
+                            "reason": "canonical_section_busy",
+                            "paths": list(receipt.get("promoted_paths") or []),
+                            "message_subject": "",
+                        },
+                        phase_key: dict(phases),
+                    }
+                receipt["commit"] = accept_commit.commit_promoted(
+                    snapshots[-1], receipt, card if isinstance(card, dict) else None,
+                    task_id=task_id, request_id=request_id, commit_message=commit_message,
+                )
+        # Promotion and commit are done: leave the section before the close-out.
+        section.leave()
         receipt[phase_key] = dict(phases)
         closed_out = _with_learning_closeout(
             receipt,

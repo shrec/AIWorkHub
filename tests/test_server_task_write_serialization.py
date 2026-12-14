@@ -165,7 +165,8 @@ def test_accept_claim_answers_accept_busy_instead_of_queueing() -> None:
     holder = _hold_accept(server, "slow", held, release)
     try:
         assert held.wait(10)
-        claim = server._AcceptLockClaim(0.05)
+        # NF-2026-02661: the claim is per card; only an accept of "slow" blocks it.
+        claim = server._AcceptLockClaim("slow", 0.05)
         busy = claim.busy
         assert busy is not None and busy["ok"] is False
         assert busy["error"] == "accept_busy"
@@ -178,7 +179,7 @@ def test_accept_claim_answers_accept_busy_instead_of_queueing() -> None:
         holder.join()
     assert server._ACCEPTING_TASK_IDS == {} and server._ACCEPT_SCOPE_SINCE == {}
 
-    claim = server._AcceptLockClaim(0.05)
+    claim = server._AcceptLockClaim("next", 0.05)
     assert claim.busy is None
     with claim, server._TaskAcceptScope("next"):
         assert server._ACCEPTING_TASK_IDS == {"next": 1}

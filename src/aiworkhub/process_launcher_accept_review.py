@@ -4334,6 +4334,37 @@ def accept_phase(name: str) -> Iterator[None]:
             phases[name] = phases.get(name, 0.0) + max(0.0, time.monotonic() - started)
 
 
+# NF-2026-02661: the caller's in-process canonical-tree section. The MCP accept
+# tool binds an ``enter`` callable here and ``accept_review`` calls it just
+# before taking the promotion lock -- after its unlocked validation -- so
+# accepts of different cards validate concurrently and serialize only from
+# promotion on. ``enter`` keeps the section until the binder leaves it (after
+# its accept commit), never when ``accept_review`` returns, and answers a
+# refusal dict instead of waiting without bound. Nothing bound: a no-op.
+_PROMOTION_SECTION: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "aiworkhub_promotion_section", default=None
+)
+
+
+@contextlib.contextmanager
+def promotion_section_bound(enter: Any) -> Iterator[None]:
+    """Bind ``enter() -> refusal | None`` as the promotion section inside the block."""
+    token = _PROMOTION_SECTION.set(enter)
+    try:
+        yield
+    finally:
+        _PROMOTION_SECTION.reset(token)
+
+
+def promotion_section_enter() -> dict[str, Any] | None:
+    """Enter the bound promotion section; its refusal, or None (also when unbound)."""
+    enter = _PROMOTION_SECTION.get()
+    if enter is None:
+        return None
+    refusal = enter()
+    return dict(refusal) if isinstance(refusal, Mapping) else None
+
+
 def _hand_promotion_review_gate(
     self: Any,
     *,
@@ -4521,6 +4552,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
     # NF-2026-02621: the accept's phase recorder, read by the neighbour stage.
     "_ACCEPT_PHASE_RECORDER",
+    # NF-2026-02661: the bound canonical-tree section, entered before promotion.
+    "promotion_section_enter",
     "_reply_with_correction_restored",
     # NF-2026-02543: the one restore guard and the sealed correction set.
     "_CorrectionRestoreGuard",
@@ -4858,7 +4891,15 @@ def accept_review(
 
         NF-2026-02006: a wait that timed out names its holder as ``{ok: false,
         error: promotion_busy, ...}`` instead of a raw errno string.
+
+        NF-2026-02661: the bound in-process promotion section (the accept
+        tool's canonical-tree section) is entered first, so every taker orders
+        it before this cross-process lock; its refusal is answered like a
+        ``promotion_busy`` one, nothing promoted.
         """
+        section_refusal = promotion_section_enter()
+        if section_refusal is not None:
+            return {**section_refusal, "request_id": request_id, "task_id": task_id}
         busy_reply = None
         for _attempt in range(_PROMOTION_LOCK_WAIT_ATTEMPTS):
             try:
