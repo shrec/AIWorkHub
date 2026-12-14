@@ -93,6 +93,9 @@ REASON_PREVIEW_NOT_EVALUATED = "accept_preview_not_evaluated"
 REASON_PREVIEW_BLOCKED = "accept_preview_blocked"
 REASON_DESTRUCTIVE = "destructive_diff_blocker"
 REASON_RISK_TIER = "risk_tier_not_low_or_medium"
+# NF-2026-02682: the candidate edited a test validation_auto_rework amended into
+# the card (NF-2026-01157: the worker could have weakened it): manager review.
+REASON_AUTO_SCOPE_TEST_EDITED = "auto_scope_test_edited"
 ELIGIBILITY_REASONS = (
     REASON_PACKET_UNAVAILABLE,
     REASON_PACKET_TRUNCATED,
@@ -108,7 +111,11 @@ ELIGIBILITY_REASONS = (
     REASON_PREVIEW_BLOCKED,
     REASON_DESTRUCTIVE,
     REASON_RISK_TIER,
+    REASON_AUTO_SCOPE_TEST_EDITED,
 )
+# Packet keys build_review_packet adds from the card's amendment history.
+PACKET_AUTO_SCOPE_TESTS = "auto_scope_amended_tests"
+PACKET_AUTO_SCOPE_UNAVAILABLE = "auto_scope_amended_tests_unavailable"
 # Attempt failures (never eligibility reasons).
 REASON_ACCEPT_REFUSED = "accept_refused"
 REASON_INTERNAL_ERROR = "auto_accept_internal_error"
@@ -223,6 +230,36 @@ def _required_lenses(packet: Mapping[str, Any], lenses: list[Mapping[str, Any]])
     return sorted({lens for lens in required if lens})
 
 
+def _auto_scope_edit(packet: Mapping[str, Any]) -> str:
+    """The detail for REASON_AUTO_SCOPE_TEST_EDITED, ``""`` when it does not apply.
+
+    Unknown is never clean: an unreadable amendment history, or a changed-path
+    list that cannot cover the whole diff while a test was auto-amended, refuses.
+    """
+    from .validation_auto_rework import _scope_path
+
+    if packet.get(PACKET_AUTO_SCOPE_UNAVAILABLE) or PACKET_AUTO_SCOPE_TESTS not in packet:
+        # build_review_packet always sets one of the two keys; neither is unknown.
+        return "amendment_history_unavailable"
+    amended = packet.get(PACKET_AUTO_SCOPE_TESTS)
+    if not isinstance(amended, list):
+        return "amendment_history_unavailable"
+    if not amended:
+        return ""
+    diff = _mapping(packet.get("diff"))
+    listed = diff.get("changed_paths")
+    if not isinstance(listed, list):
+        return "changed_paths_unavailable"
+    changed = {_scope_path(path) for path in listed}
+    edited = sorted({_scope_path(path) for path in amended} & changed)
+    if edited:
+        return ",".join(edited)
+    count = diff.get("changed_path_count")
+    if not isinstance(count, int) or isinstance(count, bool) or count > len(listed):
+        return "changed_paths_incomplete"
+    return ""
+
+
 def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     """``(eligible, reasons)`` over one review packet; no I/O, no clock.
 
@@ -295,6 +332,10 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
         if str(row.get("kind") or "") == _DESTRUCTIVE_BLOCKER:
             reasons.append(f"{REASON_DESTRUCTIVE}:{row.get('detail') or 'unnamed'}")
 
+    edited = _auto_scope_edit(packet)
+    if edited:
+        reasons.append(f"{REASON_AUTO_SCOPE_TEST_EDITED}:{edited}")
+
     tier = str(_mapping(packet.get("risk")).get("effective_tier") or "").strip().lower()
     if tier not in ELIGIBLE_RISK_TIERS:
         reasons.append(f"{REASON_RISK_TIER}:{tier or 'unknown'}")
@@ -363,7 +404,32 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
     )
     if isinstance(packet, dict) and isinstance(reviewer_ids, list) and reviewer_ids and not reports:
         packet["reviewer_reports_unavailable"] = True
+    if isinstance(packet, dict):
+        packet.update(auto_scope_packet_facts(manager, task_id))
     return packet
+
+
+def auto_scope_packet_facts(manager: Any, task_id: str) -> dict[str, Any]:
+    """The test paths validation_auto_rework amended into this card (NF-2026-02682).
+
+    Read here, from the card's own amendment history, so :func:`eligibility`
+    stays free of I/O; an unreadable card is recorded as unavailable, never as
+    "nothing amended".
+    """
+    from . import task_store, validation_auto_rework
+
+    try:
+        card = task_store.get_task(manager.repo, task_id)
+    except Exception:  # noqa: BLE001 -- unknown history refuses in eligibility
+        card = None
+    if not isinstance(card, Mapping):
+        return {PACKET_AUTO_SCOPE_UNAVAILABLE: True}
+    paths = validation_auto_rework.auto_amended_paths(card)
+    if not paths and validation_auto_rework._auto_amended_before(card):
+        # The once-only check sees an auto-amendment the path list cannot name:
+        # the edited-test comparison would be vacuous, so it is unknown, not clean.
+        return {PACKET_AUTO_SCOPE_UNAVAILABLE: True}
+    return {PACKET_AUTO_SCOPE_TESTS: paths}
 
 
 def _accept_scope(task_id: str) -> Any:

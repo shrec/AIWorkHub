@@ -85,7 +85,10 @@ def _assert_refused(keys: dict[str, Any], paths: list[str]) -> dict[str, Any]:
 
 def test_base_green_verdict_and_detail_are_named(card: dict) -> None:
     evidence, error = _neighbour_refusal([f"{_NEIGHBOUR}::test_a"], "base_green:tests/x.py::t")
-    record = _assert_refused(_plan(evidence, error), [_NEIGHBOUR])
+    # NF-2026-02682: a base-green tests/ neighbour is auto-amended and returned, not held.
+    record = _plan(evidence, error)["validation_auto_rework"]
+    assert record["decision"] == auto.DECISION_AUTO_RETURN
+    assert record["auto_amend_allowed_writes"] == [_NEIGHBOUR]
     assert record["base_comparison"] == [{
         "source": "finalization_neighbour", "verdict": "base_green", "detail": "base_green:tests/x.py::t",
     }]
@@ -128,16 +131,19 @@ def test_unparseable_recorded_refusal_is_unknown_and_never_raises(card: dict) ->
 
 def test_detail_is_clipped_to_300_characters(card: dict) -> None:
     evidence, error = _neighbour_refusal([f"{_NEIGHBOUR}::test_a"], "base_green:" + "x" * 400)
-    entry = _assert_refused(_plan(evidence, error), [_NEIGHBOUR])["base_comparison"][0]
+    # NF-2026-02682: base-green is now an auto-return; the comparison rides on it.
+    entry = _plan(evidence, error)["validation_auto_rework"]["base_comparison"][0]
     assert entry["verdict"] == "base_green"
     assert len(entry["detail"]) == 300
 
 
 def test_base_comparison_leaves_decision_and_amendment_unchanged(card: dict) -> None:
-    with_base = _plan(*_neighbour_refusal([f"{_NEIGHBOUR}::test_a"], "base_green:x"))["validation_auto_rework"]
+    # NF-2026-02682: only base_green changes the decision now; any other verdict does not.
+    with_base = _plan(*_neighbour_refusal([f"{_NEIGHBOUR}::test_a"], "base_unavailable:x"))["validation_auto_rework"]
     without_base = _plan(*_neighbour_refusal([f"{_NEIGHBOUR}::test_a"]))["validation_auto_rework"]
     assert "base_comparison" in with_base and "base_comparison" in without_base
     strip = lambda record: {k: v for k, v in record.items() if k != "base_comparison"}  # noqa: E731
     assert strip(with_base) == strip(without_base)
     assert with_base["proposed_allowed_writes_amendment"] == [_NEIGHBOUR]
     assert with_base["cause"] == auto.OUT_OF_SCOPE_CAUSE
+    assert with_base["auto_scope_refused"] == auto.AUTO_SCOPE_NOT_BASE_GREEN

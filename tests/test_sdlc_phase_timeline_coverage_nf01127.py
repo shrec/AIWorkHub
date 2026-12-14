@@ -197,6 +197,8 @@ def _clean_packet() -> dict[str, Any]:
         "accept_preview": {"evaluated": True, "blocked": False, "blockers": []},
         "truncation": {"dropped_sections": []},
         "diff": {"changed_path_count": 1},
+        # build_review_packet always sets this (NF-2026-02682); absent is unknown.
+        auto_accept_lane.PACKET_AUTO_SCOPE_TESTS: [],
     }
 
 

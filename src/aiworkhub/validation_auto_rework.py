@@ -38,6 +38,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import posixpath
 import re
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -180,13 +181,16 @@ _FEEDBACK_MIN_BYTES = 64
 
 
 def reason_with_feedback(
-    packet: Mapping[str, Any], signature: str, auto_return: int, manager_feedback: str = ""
+    packet: Mapping[str, Any], signature: str, auto_return: int, manager_feedback: str = "",
+    extra: str = "",
 ) -> tuple[str, bool]:
     """The rework instruction and whether the manager feedback section made it in.
 
     The failing-command entries are built first and keep their full budget; the
     manager feedback (head kept: reasons lead with the instruction) only gets the
     bytes still free under REASON_MAX_BYTES, and is omitted below a useful size.
+    ``extra`` (NF-2026-02682) is one paragraph placed right after the standard
+    instruction, so the head-kept cut never drops it.
     """
     failing = [entry for entry in packet.get("failing") or [] if isinstance(entry, Mapping)]
     intro = [
@@ -196,6 +200,8 @@ def reason_with_feedback(
         "automatically for rework on the same adapter and model; no manager decision "
         "was made. Fix the cause below; do not weaken or change the declared validation.",
     ]
+    if str(extra or "").strip():
+        intro.append(str(extra).strip())
     lines: list[str] = []
     tail_budget = max(256, _TAIL_MAX_BYTES // max(1, len(failing)))
     for entry in failing:
@@ -394,6 +400,126 @@ def _base_comparison(
     return comparison
 
 
+# NF-2026-02682: a base-green neighbour test outside allowed_writes is amended
+# into the card automatically (once) instead of waking the manager. Repository
+# wide guard/baseline tests never are: they hold a ratchet, not a contract.
+AUTO_SCOPE_MAX_PATHS = 3
+AUTO_SCOPE_DENY = frozenset({
+    "tests/test_module_size_ratchet.py",
+    "tests/test_os_dependency_boundary.py",
+    "tests/test_declared_invariants.py",
+    "tests/test_no_host_paths_in_tracked_files_nf01061.py",
+    "tests/test_process_launcher_extraction_seams_nf01729.py",
+})
+AUTO_SCOPE_DENY_NAME_PARTS = ("ratchet", "boundary", "invariant", "baseline")
+# The conditions in evaluation order; ``auto_scope_refused`` names the first that failed.
+AUTO_SCOPE_NOT_TESTS_ONLY = "not_tests_only"
+AUTO_SCOPE_NOT_BASE_GREEN = "not_base_green"
+AUTO_SCOPE_GUARD_TEST = "guard_test"
+AUTO_SCOPE_TOO_MANY_PATHS = "too_many_paths"
+AUTO_SCOPE_ALREADY_AMENDED = "already_auto_amended"
+AUTO_SCOPE_CONDITIONS = (
+    AUTO_SCOPE_NOT_TESTS_ONLY,
+    AUTO_SCOPE_NOT_BASE_GREEN,
+    AUTO_SCOPE_GUARD_TEST,
+    AUTO_SCOPE_TOO_MANY_PATHS,
+    AUTO_SCOPE_ALREADY_AMENDED,
+)
+AUTO_SCOPE_AMEND_FAILED = "auto_scope_amend_failed"
+_AMENDMENT_HISTORY_KEY = "allowed_writes_amendments"
+
+
+def auto_amended_paths(card: Mapping[str, Any] | None) -> list[str]:
+    """Paths this module amended into the card's allowed_writes, oldest first.
+
+    Read off the ``allowed_writes_amendments`` history task_store appends for
+    every applied amendment (``paths`` + ``actor``); the one reader both the
+    once-only check and ``auto_accept_lane`` use.
+    """
+    history = card.get(_AMENDMENT_HISTORY_KEY) if isinstance(card, Mapping) else None
+    found: list[str] = []
+    for entry in history if isinstance(history, list) else []:
+        if not isinstance(entry, Mapping) or entry.get("actor") != ACTOR:
+            continue
+        for path in entry.get("paths") or []:
+            scoped = _scope_path(path)
+            if scoped and scoped not in found:
+                found.append(scoped)
+    return found
+
+
+def _auto_amended_before(card: Mapping[str, Any]) -> bool:
+    """True when an earlier allowed_writes amendment on this card was this module's."""
+    if auto_amended_paths(card):
+        return True
+    history = card.get("history")
+    return any(
+        isinstance(entry, Mapping)
+        and entry.get("actor") == ACTOR
+        and "allowed_writes" in (entry.get("fields") or [])
+        for entry in (history if isinstance(history, list) else [])
+    )
+
+
+def _guard_test(path: str) -> bool:
+    # Case-folded: on a case-insensitive host a case variant names the same guard file.
+    lowered = path.lower()
+    name = lowered.rsplit("/", 1)[-1]
+    return lowered in AUTO_SCOPE_DENY or any(part in name for part in AUTO_SCOPE_DENY_NAME_PARTS)
+
+
+def _canonical_test_path(path: Any) -> bool:
+    """True only for a canonical, repository-relative ``tests/...`` path.
+
+    ``out_of_scope`` is parsed from pytest output the candidate can print to, so
+    ``tests/../src/x.py`` or ``tests//guard.py`` must never pass as a test path:
+    every later check (deny list, amendment, lane comparison) sees canonical
+    paths only.
+    """
+    if not isinstance(path, str) or not path:
+        return False
+    if path.startswith("/") or ":" in path or "\\" in path:
+        return False
+    if path != posixpath.normpath(path) or not path.startswith("tests/"):
+        return False
+    return not any(segment in ("", ".", "..") for segment in path.split("/"))
+
+
+def auto_scope_refusal(
+    card: Mapping[str, Any], out_of_scope: list[str], comparison: list[Mapping[str, Any]]
+) -> str:
+    """The first auto-scope condition that fails, ``""`` when the amendment is allowed."""
+    if not out_of_scope or not all(_canonical_test_path(path) for path in out_of_scope):
+        return AUTO_SCOPE_NOT_TESTS_ONLY
+    sources = [entry for entry in comparison if isinstance(entry, Mapping)]
+    if not any(
+        entry.get("source") == "finalization_neighbour" and entry.get("verdict") == "base_green"
+        for entry in sources
+    ) or any(entry.get("source") == "declared_validation" for entry in sources):
+        return AUTO_SCOPE_NOT_BASE_GREEN
+    if any(_guard_test(path) for path in out_of_scope):
+        return AUTO_SCOPE_GUARD_TEST
+    if len(out_of_scope) > AUTO_SCOPE_MAX_PATHS:
+        return AUTO_SCOPE_TOO_MANY_PATHS
+    if _auto_amended_before(card):
+        return AUTO_SCOPE_ALREADY_AMENDED
+    return ""
+
+
+def auto_scope_paragraph(paths: list[str]) -> str:
+    # Written by _reject_pinned BEFORE _auto_amend runs, so it must not claim the
+    # amendment already happened: a failed amend leaves this reason on the card.
+    return (
+        f"auto_scope: the failing test file(s) {', '.join(paths)} lie outside this card's "
+        "allowed_writes; this auto-return amends them in (see allowed_writes_auto_amended "
+        "on its receipt; if the amendment fails the manager is woken instead of a "
+        "relaunch). These tests were green on the "
+        "base commit and this candidate made them red: fix the regression in the production "
+        "code. Edit an assertion in them only if the card objective deliberately changes "
+        "that contract; a candidate that edits them goes to manager review."
+    )
+
+
 def _decide(
     repo: Path, metadata: Mapping[str, Any], terminal_state: str, error: str,
     evidence: Mapping[str, Any], reject_events: list[dict[str, Any]],
@@ -426,12 +552,20 @@ def _decide(
     ):
         return _manager_record("scope_change_needed", prior, signature)
     out_of_scope = failing_tests_outside_allowed_writes(packet, evidence, error, card.get("allowed_writes"))
+    auto_scope: dict[str, Any] = {}
     if out_of_scope:
-        return {
-            **_manager_record(OUT_OF_SCOPE_CAUSE, prior, signature),
-            "proposed_allowed_writes_amendment": out_of_scope,
-            "base_comparison": _base_comparison(evidence, error, out_of_scope),
-        }
+        comparison = _base_comparison(evidence, error, out_of_scope)
+        refused = auto_scope_refusal(card, out_of_scope, comparison)
+        if refused:
+            return {
+                **_manager_record(OUT_OF_SCOPE_CAUSE, prior, signature),
+                "proposed_allowed_writes_amendment": out_of_scope,
+                "base_comparison": comparison,
+                "auto_scope_refused": refused,
+            }
+        # NF-2026-02682: base-green neighbour tests only; the remaining holds
+        # below still win, the amendment rides on the auto-return record.
+        auto_scope = {"auto_amend_allowed_writes": out_of_scope, "base_comparison": comparison}
     predecessor = card.get("rework_predecessor")
     if isinstance(predecessor, dict):
         predecessor_hashes = predecessor.get("changed_path_hashes")
@@ -458,7 +592,8 @@ def _decide(
     if not adapter_id or not model:
         return _manager_record("launch_identity_missing", prior, signature)
     reason, carried = reason_with_feedback(
-        packet, signature, prior + 1, manager_feedback=_manager_feedback(reject_events)
+        packet, signature, prior + 1, manager_feedback=_manager_feedback(reject_events),
+        extra=auto_scope_paragraph(out_of_scope) if auto_scope else "",
     )
     return {
         "schema_id": SCHEMA_ID,
@@ -470,6 +605,7 @@ def _decide(
         "model": model,
         "manager_feedback_carried": carried,
         "reason": reason,
+        **auto_scope,
     }
 
 
@@ -816,6 +952,35 @@ def _environment_blocked(
     return receipt
 
 
+def _auto_amend(repo: Path, task_id: str, paths: Any) -> str:
+    """Add ``paths`` to the pending card's allowed_writes as ACTOR; ``""`` or the failure."""
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        return "auto_amend_paths_invalid"
+    try:
+        result = task_store.amend_pending_card(repo, task_id, actor=ACTOR, allowed_writes=list(paths))
+    except Exception as exc:  # noqa: BLE001 -- the manager is woken instead of a launch
+        return f"amend_raised:{type(exc).__name__}"
+    if not isinstance(result, tuple) or len(result) != 3:
+        return "amend_result_invalid"
+    ok, reason, _detail = result
+    if ok is not True:
+        return f"amend_refused:{reason or 'unnamed'}"[:300]
+    return ""
+
+
+def _wake_amend_failed(repo: Path, task_id: str, request_id: str) -> bool:
+    """Wake the manager for an un-amended pending card; never raises.
+
+    ``_wake_manager`` only fires for a card still in review; after the pinned
+    reject the card is pending, so the pending-card ``launch_failed`` wake
+    bound to the same request carries it when the review wake cannot.
+    """
+    try:
+        return _wake_manager(repo, task_id, request_id) or _wake_relaunch_failed(repo, task_id, request_id)
+    except Exception:  # noqa: BLE001 -- still record the receipt
+        return False
+
+
 def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | None:
     repo = Path(manager.repo)
     task_id = str(event.get("task_id") or "")
@@ -864,6 +1029,18 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
         _record_event(repo, task_id, receipt)
         return receipt
     receipt["state"] = "rejected_to_pending"
+    if "auto_amend_allowed_writes" in record:
+        # NF-2026-02682: the card is pending now; widen its scope by the
+        # base-green test files before the relaunch reads the contract.
+        paths = record.get("auto_amend_allowed_writes")
+        amend_error = _auto_amend(repo, task_id, paths)
+        if amend_error:
+            receipt["state"] = AUTO_SCOPE_AMEND_FAILED
+            receipt["error"] = amend_error
+            receipt["manager_woken"] = _wake_amend_failed(repo, task_id, request_id)
+            _record_event(repo, task_id, receipt)
+            return receipt
+        receipt["allowed_writes_auto_amended"] = list(paths)
     try:
         launch = manager.launch(
             task_id=task_id,
