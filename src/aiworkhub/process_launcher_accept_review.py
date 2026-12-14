@@ -2943,6 +2943,46 @@ def supplemental_rounds_completed(
     return {lens: max(0, count - 1) for lens, count in counts.items()}
 
 
+def supplemental_rounds_exhausted(reviewers: list[dict[str, Any]]) -> set[str]:
+    """NF-2026-02667: lenses whose one bounded re-read already exists.
+
+    ``quality_reviewer.plan_supplemental_inspection`` refuses such a lens a round
+    (``attempt_limit_reached``) whatever its packet says, so a blind-lens refusal
+    of it is certain before the combined tree and the neighbour stage: the same
+    count (:func:`supplemental_rounds_completed`) against the same bound.
+    """
+    from . import quality_reviewer
+
+    bound = quality_reviewer.MAX_SUPPLEMENTAL_INSPECTION_ROUNDS
+    return {
+        lens
+        for lens, completed in supplemental_rounds_completed(reviewers).items()
+        if completed >= bound
+    }
+
+
+# NF-2026-02667: the neighbour-stage path of an accept whose refusal is certain.
+NEIGHBOUR_PATH_SKIPPED = "skipped_certain_refusal"
+
+
+def certain_blind_refusal(
+    blockers: list[Mapping[str, Any]], reviewers: list[dict[str, Any]]
+) -> str:
+    """NF-2026-02667: the fold's error for a blind lens with no round left, else ``""``.
+
+    The accept fold's ``reviewer_could_not_inspect`` blocker of a lens
+    :func:`supplemental_rounds_exhausted` names: the gate refuses it with no
+    round to launch, so the neighbour stage before that refusal buys nothing.
+    """
+    exhausted = supplemental_rounds_exhausted(reviewers)
+    for blocker in blockers:
+        if blocker.get("kind") == "reviewer_could_not_inspect" and blocker.get(
+            "lens"
+        ) in exhausted:
+            return str(blocker.get("error") or f"reviewer_could_not_inspect:{blocker['lens']}")
+    return ""
+
+
 def _reviewer_launch_route(self, reviewer: Mapping[str, Any]) -> dict[str, str]:
     """The runner/adapter the blind reviewer itself ran on.
 
@@ -4603,6 +4643,9 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_PROMOTION_LOCK_WAIT_ATTEMPTS",
     # NF-2026-02621: the accept's phase recorder, read by the neighbour stage.
     "_ACCEPT_PHASE_RECORDER",
+    # NF-2026-02667: the certain blind-lens refusal that skips the neighbour stage.
+    "certain_blind_refusal",
+    "NEIGHBOUR_PATH_SKIPPED",
     # NF-2026-02661: the bound canonical-tree section, entered before promotion.
     "promotion_section_enter",
     "_reply_with_correction_restored",
@@ -6217,6 +6260,15 @@ def accept_review(
                     "requested_risk_tier": effective_requested_tier,
                     "combined_tree_materialized": False,
                 }
+            # NF-2026-02667: a blind lens whose one bounded re-read already exists
+            # is refused by the gate below whatever happens (the plan says
+            # attempt_limit_reached, no round). 374 s of neighbours were paid
+            # before that refusal (needfix-NF-2026-02641): the stage is skipped,
+            # the gate still refuses with its own reason and supplemental record,
+            # and a gate that unexpectedly passes refuses on the skip (fail closed).
+            neighbour_skip_reason = certain_blind_refusal(
+                accept_fold["blockers"], reviewers
+            )
             # NF-2026-02586: the identity of the exact tree the finalizer
             # validated, measured before any corrected byte lands, so a
             # correction keeps the finalizer rows its lines provably miss.
@@ -6508,27 +6560,39 @@ def accept_review(
                     # input closure touches a path changed since finalization re-run.
                     # NF-2026-02621: a green record of these exact candidate bytes is
                     # reused across a moved HEAD; that remainder goes to the post-accept sweep.
-                    with accept_phase("neighbour_tests"):
-                        neighbour_tests = _sweep.accept_neighbour_stage(
-                            neighbour_selection, validation_reuse, union_validation_reuse,
-                            inline=lambda: accept_neighbour_tests.run_neighbour_tests(
-                                neighbour_selection,
-                                card,
-                                run=_run_declared_validations,
-                                workspace=union_workspace,
-                                route_metadata=latest,
-                                finalization_reuse=validation_reuse,
-                                combined_tree=combined_tree,
+                    # NF-2026-02667: skipped when the gate's refusal is already certain;
+                    # never green, and a passing gate refuses on it below.
+                    if neighbour_skip_reason:
+                        neighbour_tests = {
+                            **neighbour_selection.evidence(),
+                            "passed": False,
+                            "skipped": True,
+                            "skip_reason": neighbour_skip_reason,
+                            _sweep.PATH_KEY: NEIGHBOUR_PATH_SKIPPED,
+                            _sweep.QUEUED_COUNT_KEY: 0,
+                        }
+                    else:
+                        with accept_phase("neighbour_tests"):
+                            neighbour_tests = _sweep.accept_neighbour_stage(
+                                neighbour_selection, validation_reuse, union_validation_reuse,
+                                inline=lambda: accept_neighbour_tests.run_neighbour_tests(
+                                    neighbour_selection,
+                                    card,
+                                    run=_run_declared_validations,
+                                    workspace=union_workspace,
+                                    route_metadata=latest,
+                                    finalization_reuse=validation_reuse,
+                                    combined_tree=combined_tree,
+                                    request_id=getattr(workspace, "request_id", None),
+                                    # Compared with the finalization record's candidate digests.
+                                    candidate_paths=changed,
+                                ),
+                                combined_tree=combined_tree, workspace=union_workspace,
                                 request_id=getattr(workspace, "request_id", None),
-                                # Compared with the finalization record's candidate digests.
-                                candidate_paths=changed,
-                            ),
-                            combined_tree=combined_tree, workspace=union_workspace,
-                            request_id=getattr(workspace, "request_id", None),
-                            task_id=task_id, candidate_paths=changed,
-                            risk_tier=risk_profile.get("effective_tier"), repo=self.repo,
-                            phases=_ACCEPT_PHASE_RECORDER.get(),
-                        )
+                                task_id=task_id, candidate_paths=changed,
+                                risk_tier=risk_profile.get("effective_tier"), repo=self.repo,
+                                phases=_ACCEPT_PHASE_RECORDER.get(),
+                            )
                     combined_tree["validation"] = union_validations
                     combined_tree["quality_gate"] = union_quality
                     combined_tree["neighbour_tests"] = neighbour_tests
@@ -7029,6 +7093,12 @@ def accept_review(
                         accept_failure_cause.PRIVATE_RESULTS_KEY: None,
                     }
                 raise WorkspaceError("quality_gate_failed:" + str(reason)[:400])
+            if neighbour_skip_reason:
+                # NF-2026-02667: the predicted blind-lens refusal did not happen, and
+                # the neighbour stage never ran: never accept on that (fail closed).
+                raise WorkspaceError(
+                    "neighbour_tests_skipped:" + neighbour_skip_reason[:400]
+                )
             quality_gate["destructive_diff_checks"] = destructive_rows
             quality_gate["destructive_diff_blockers"] = destructive_blockers
             quality_gate["destructive_change_confirmed"] = bool(

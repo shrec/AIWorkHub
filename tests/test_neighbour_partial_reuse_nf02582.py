@@ -271,23 +271,53 @@ def test_a_backslash_changed_path_is_normalised_not_refused(tree: Path, git: _Gi
     assert _ran(runner) == {_BETA}
 
 
-@pytest.mark.parametrize(
-    ("tier", "entry"),
-    [
-        ("invariant", _ALPHA),
-        ("contract_gate", _ALPHA),
-        ("contract_tier", _ALPHA),
-        ("referencing", _ALPHA),
-        ("reach", _ALPHA + "::test_a"),
-        ("reach_folded", "tests\\test_alpha.py"),
-    ],
-)
-def test_non_import_tiers_always_rerun(tree: Path, git: _Git, tier: str, entry: str) -> None:
-    selection = neighbours.NeighbourSelection(tests=_TESTS, reason="", limit=12, **{tier: (entry,)})
+def _tiered(tier: str, entry: str) -> neighbours.NeighbourSelection:
+    return neighbours.NeighbourSelection(tests=_TESTS, reason="", limit=12, **{tier: (entry,)})
+
+
+@pytest.mark.parametrize("tier", ["invariant", "contract_gate", "contract_tier"])
+def test_non_import_tiers_always_rerun(tree: Path, git: _Git, tier: str) -> None:
     git.diff = [("M", "src/pkg/spare.py")]
-    evidence, runner = _accept(tree, _reuse(tree), selection=selection)
+    evidence, runner = _accept(tree, _reuse(tree), selection=_tiered(tier, _ALPHA))
     assert _ran(runner) == {_ALPHA}
     assert evidence["reused_tests"] == [_BETA]
+    assert evidence["rerun_reasons"] == {f"forced:{tier}": {"count": 1, "paths": [_ALPHA]}}
+
+
+_TEXT_TIERS = [
+    ("referencing", _ALPHA),
+    ("reach", _ALPHA + "::test_a"),
+    ("reach_folded", "tests\\test_alpha.py"),
+]
+
+
+@pytest.mark.parametrize(("tier", "entry"), _TEXT_TIERS)
+def test_text_tiers_rerun_when_their_text_names_a_change(
+    tree: Path, git: _Git, tier: str, entry: str
+) -> None:
+    # NF-2026-02667: the test loads spare.py by path; its imports never reach it.
+    _write(tree, _ALPHA, _FILES[_ALPHA] + '\nSPARE = "src/pkg/spare.py"\n')
+    git.diff = [("M", "src/pkg/spare.py")]
+    evidence, runner = _accept(tree, _reuse(tree), selection=_tiered(tier, entry))
+    assert _ran(runner) == {_ALPHA}
+    assert evidence["reused_tests"] == [_BETA]
+    assert evidence["rerun_reasons"] == {"text_names_changed": {"count": 1, "paths": [_ALPHA]}}
+
+
+@pytest.mark.parametrize(("tier", "entry"), _TEXT_TIERS)
+def test_text_tiers_reuse_when_closure_and_text_miss_the_change(
+    tree: Path, git: _Git, tier: str, entry: str
+) -> None:
+    git.diff = [("M", "src/pkg/spare.py")]
+    evidence, runner = _accept(tree, _reuse(tree), selection=_tiered(tier, entry))
+    assert runner.commands == []
+    assert evidence["reused_tests"] == list(_TESTS) and evidence["rerun_reasons"] == {}
+
+
+@pytest.mark.parametrize("tier", ["invariant", "referencing"])
+def test_an_unchanged_tree_forces_no_tier(tree: Path, git: _Git, tier: str) -> None:
+    evidence, runner = _accept(tree, _reuse(tree, _ACC), selection=_tiered(tier, _ALPHA))
+    assert runner.commands == [] and evidence["reused_tests"] == list(_TESTS)
 
 
 def test_a_recorded_unproven_test_reruns(tree: Path, git: _Git) -> None:

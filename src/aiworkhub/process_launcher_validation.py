@@ -1388,9 +1388,11 @@ def run_full_snapshot_validations(
             if neighbours is not None:
                 # NF-2026-02062: under the closure key accept may reuse this evidence
                 # across a moved HEAD only if the closure digest covered every test file.
+                # NF-2026-02667: a node id (file::test) is covered by its file part.
                 closure = getattr(identity, "closure", frozenset())
                 neighbours["closure_covers_selected"] = bool(closure) and all(
-                    str(test) in closure for test in neighbours.get("selected") or ()
+                    str(test).split("::", 1)[0] in closure
+                    for test in neighbours.get("selected") or ()
                 )
                 record["neighbour_tests"] = neighbours
                 # NF-2026-02436: a red run stops the card here, on the route a failing

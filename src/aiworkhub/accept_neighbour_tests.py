@@ -3733,9 +3733,9 @@ def _partial_reuse_plan(
 
     Raises :class:`_PartialReuseDeclined` (a full run) on any doubt, including a
     candidate that differs from the one finalization ran. Tests whose inputs are not
-    import-derived -- the invariant, contract-gate, contract-tier, referencing (text
-    references), reach and reach-folded (re-export or fake reach) tiers -- always
-    re-run, as does anything new or unproven in the record.
+    import-derived re-run once any path changed -- the invariant, contract-gate and
+    contract-tier tiers always, the referencing and reach tiers when their closure or
+    text touches a change (NF-2026-02667) -- as does anything new or unproven.
     """
     snapshot, recorded = _green_finalization_record(finalization_reuse, request_id)
     return _input_reuse_plan(
@@ -3774,6 +3774,109 @@ def _red_resume_plan(
     return plan
 
 
+# NF-2026-02667: why each selected test re-ran (first match wins), published as
+# ``rerun_reasons`` -- measured: green high-risk accepts re-ran 267/267 and 259/259.
+RERUN_REASON_FORCED = "forced"  # suffixed ":<tier>"
+RERUN_REASON_NOT_PROVEN = "not_proven"
+RERUN_REASON_UNPROVEN = "unproven"
+RERUN_REASON_CLOSURE = "closure_intersects_changed"
+RERUN_REASON_TEXT = "text_names_changed"
+RERUN_REASON_TEXT_UNKNOWN = "text_unreadable"
+RERUN_REASON_TREE_SCAN = "text_scans_tree"
+RERUN_REASON_DYNAMIC_LOAD = "text_loads_dynamically"
+RERUN_REASON_CHARGED = "charged_red"
+RERUN_REASONS_KEY = "rerun_reasons"
+_RERUN_REASON_PATHS = 5
+# Tiers with no import-derived inputs (repo-wide invariants, pinned contracts): any
+# changed path re-runs them.
+_ALWAYS_FORCED_TIERS = ("invariant", "contract_gate", "contract_tier")
+# Tiers chosen by text or reach of the candidate, whose bytes equal finalization's
+# (``_require_same_candidate``): they re-run when their import closure or their own
+# text touches a changed path, or when that text cannot be proven not to.
+_TEXT_FORCED_TIERS = ("referencing", "reach", "reach_folded")
+# A test that lists or walks a tree may read a changed file it never names.
+_TREE_SCAN_MARKERS = ("glob(", "walk(", "iterdir(", "scandir(", "listdir(")
+# A test that loads a module by path or name, or runs another interpreter, executes
+# imports its static closure never shows (a loaded candidate importing a changed module).
+_DYNAMIC_LOAD_MARKERS = (
+    "spec_from_file_location", "spec_from_loader", "exec_module", "load_module",
+    "run_path", "run_module", "runpy", "import_module", "__import__", "iter_modules",
+    "walk_packages", "subprocess", "sys.executable", "exec(", "compile(",
+)
+
+
+def _tier_files(selection: NeighbourSelection, tiers: Sequence[str]) -> dict[str, str]:
+    """The file key of every entry of ``tiers`` in ``selection`` -> its first tier."""
+    files: dict[str, str] = {}
+    for tier in tiers:
+        for entry in getattr(selection, tier):
+            key = _node_key(entry)
+            if key is None:
+                raise _PartialReuseDeclined(f"non_canonical_path:{entry}")
+            files.setdefault(_file_key(key), tier)
+    return files
+
+
+def _changed_needles(changed: Iterable[str]) -> tuple[str, ...]:
+    """Each changed path, its basename and module stem, casefolded: what text names it by."""
+    needles: set[str] = set()
+    for path in changed:
+        name = path.rsplit("/", 1)[-1]
+        needles.update((path.casefold(), name.casefold(), name.casefold().removesuffix(".py")))
+    needles.discard("")
+    return tuple(sorted(needles))
+
+
+def _text_rerun_reason(tree: Path, file: str, needles: Sequence[str]) -> str:
+    """``""`` when the whole test file reads, names no changed path, walks no tree and
+    loads nothing dynamically.
+
+    Fail closed: an unreadable, empty or over-``REFERENCING_SCAN_MAX_BYTES`` file
+    (read only in part) re-runs; matching is casefolded, so it can only over-match.
+    """
+    text = _read_test(tree / file)
+    if not text or len(text) >= REFERENCING_SCAN_MAX_BYTES:
+        return RERUN_REASON_TEXT_UNKNOWN
+    folded = text.casefold()
+    if any(needle in folded for needle in needles):
+        return RERUN_REASON_TEXT
+    if any(marker in folded for marker in _TREE_SCAN_MARKERS):
+        return RERUN_REASON_TREE_SCAN
+    if any(marker.casefold() in folded for marker in _DYNAMIC_LOAD_MARKERS):
+        return RERUN_REASON_DYNAMIC_LOAD
+    return ""
+
+
+# NF-2026-02667 review: a referencing/reach test may import the candidate by a dotted
+# string (``mock.patch("pkg.mod.X")``, ``monkeypatch.setattr("pkg.mod.X", ...)``) that
+# its static closure never shows; the candidate's own import closure stands in for it.
+RERUN_REASON_CANDIDATE_CLOSURE = "candidate_closure_intersects_changed"
+RERUN_REASON_CANDIDATE_UNKNOWN = "candidate_closure_unknown"
+
+
+def _candidate_closure_reason(
+    tree: Path, recorded: Mapping[str, Any], changed_keys: set[str]
+) -> str:
+    """``""`` when no candidate module's import closure touches a changed path.
+
+    Fail closed: a non-canonical candidate path or an unresolvable or over-limit
+    closure re-runs the text tiers, as they all did before NF-2026-02667.
+    """
+    for path in recorded.get(CANDIDATE_DIGESTS_KEY) or {}:
+        canonical = _canonical_path(str(path))
+        if canonical is None:
+            return RERUN_REASON_CANDIDATE_UNKNOWN
+        if not str(canonical).endswith(".py") or not (tree / str(canonical)).is_file():
+            continue
+        try:
+            closure = _test_input_closure(tree, str(canonical))
+        except _PartialReuseDeclined:
+            return RERUN_REASON_CANDIDATE_UNKNOWN
+        if {_path_key(row) for row in closure} & changed_keys:
+            return RERUN_REASON_CANDIDATE_CLOSURE
+    return ""
+
+
 def _input_reuse_plan(
     selection: NeighbourSelection,
     snapshot: Mapping[str, Any],
@@ -3788,10 +3891,13 @@ def _input_reuse_plan(
     """The NF-2026-02582 input-digest plan of ``recorded`` (run in ``snapshot``).
 
     ``failed`` (NF-2026-02607) names the nodes a red record charged: a selected test
-    whose inputs did not change re-runs only those of its nodes. With such nodes the
-    non-import-derived tiers re-run only when some path changed: an unchanged tree
-    leaves their inputs unchanged as well. ``sides`` names the recorded and the
-    current tree in every declined reason.
+    whose inputs did not change re-runs only those of its nodes. The non-import-derived
+    tiers re-run only when some path changed: an unchanged tree leaves their inputs
+    unchanged as well. NF-2026-02667: then the invariant and contract tiers re-run,
+    and a referencing/reach entry re-runs only when its closure or its own text touches
+    a changed path (:func:`_text_rerun_reason`); a node id whose file the record ran
+    whole is proven by it. ``rerun_reasons`` counts why each test re-ran. ``sides``
+    names the recorded and the current tree in every declined reason.
     """
     recorded_side, current_side = sides
     proven = _proven_keys(recorded)
@@ -3823,18 +3929,24 @@ def _input_reuse_plan(
         if owner not in selected_keys:
             raise _PartialReuseDeclined(f"failed_node_outside_selection:{node}")
         charged.setdefault(owner, []).append(node)
-    forced: set[str] = set()
-    for entry in (
-        *selection.invariant, *selection.contract_gate, *selection.contract_tier,
-        *selection.referencing, *selection.reach, *selection.reach_folded,
-    ) if changed_keys or not charged else ():
-        key = _node_key(entry)
-        if key is None:
-            raise _PartialReuseDeclined(f"non_canonical_path:{entry}")
-        forced.add(_file_key(key))
+    # Every tier entry is parsed (a non-canonical one declines) even on an unchanged tree.
+    forced = _tier_files(selection, _ALWAYS_FORCED_TIERS)
+    text_tiers = _tier_files(selection, _TEXT_FORCED_TIERS)
+    if not changed_keys:
+        forced, text_tiers = {}, {}
+    needles = _changed_needles(changed)
     closures: dict[str, frozenset[str]] = {}
+    texts: dict[str, str] = {}
+    candidate_reason: str | None = None  # computed once, on the first text-tier miss
     rerun: list[str] = []
     reused: list[str] = []
+    reasons: dict[str, dict[str, Any]] = {}
+
+    def note(reason: str, entries: Sequence[str]) -> None:
+        row = reasons.setdefault(reason, {"count": 0, "paths": []})
+        row["count"] += len(entries)
+        row["paths"].extend(entries[: max(0, _RERUN_REASON_PATHS - len(row["paths"]))])
+
     from .closure_probe_scope import shared_closure_probes
 
     with shared_closure_probes():
@@ -3843,10 +3955,14 @@ def _input_reuse_plan(
             if key is None:
                 raise _PartialReuseDeclined(f"non_canonical_path:{test}")
             file_key = _file_key(key)
-            if file_key in forced or key not in proven or file_key in unproven:
-                rerun.append(test)  # the original string: it becomes pytest argv
-                continue
-            if changed_keys:
+            reason = ""
+            if file_key in forced:
+                reason = f"{RERUN_REASON_FORCED}:{forced[file_key]}"
+            elif key not in proven and file_key not in proven:
+                reason = RERUN_REASON_NOT_PROVEN
+            elif file_key in unproven:
+                reason = RERUN_REASON_UNPROVEN
+            elif changed_keys:
                 # Canonical: _node_key accepted this very file part.
                 file = str(_canonical_path(test.partition("::")[0]))
                 if file not in closures:
@@ -3854,10 +3970,24 @@ def _input_reuse_plan(
                         _path_key(path) for path in _test_input_closure(tree, file)
                     )
                 if closures[file] & changed_keys:
-                    rerun.append(test)
-                    continue
+                    reason = RERUN_REASON_CLOSURE
+                elif file_key in text_tiers:
+                    if file not in texts:
+                        texts[file] = _text_rerun_reason(tree, file, needles)
+                    reason = texts[file]
+                    if not reason:
+                        if candidate_reason is None:
+                            candidate_reason = _candidate_closure_reason(
+                                tree, recorded, changed_keys
+                            )
+                        reason = candidate_reason
+            if reason:
+                rerun.append(test)  # the original string: it becomes pytest argv
+                note(reason, [test])
+                continue
             if key in charged:
                 rerun.extend(charged[key])  # only its red nodes: the rest stayed green
+                note(RERUN_REASON_CHARGED, charged[key])
                 continue
             reused.append(test)
     return {
@@ -3866,6 +3996,7 @@ def _input_reuse_plan(
         "changed": sorted(changed),
         "finalization_base_oid": finalization_oid,
         "accept_base_oid": accept_oid,
+        RERUN_REASONS_KEY: {reason: reasons[reason] for reason in sorted(reasons)},
     }
 
 
@@ -3873,7 +4004,8 @@ def _plan_fields(plan: Mapping[str, Any]) -> dict[str, Any]:
     """The stage-evidence fields of a reuse plan: what was reused, re-run and why.
 
     NF-2026-02607: also the reused/re-run counts and, for a red resume, the
-    previously failed nodes it re-ran (``resumed_failed``).
+    previously failed nodes it re-ran (``resumed_failed``). NF-2026-02667: and
+    ``rerun_reasons``, a count and the first paths per reason a test re-ran.
     """
     changed = list(plan["changed"])
     fields: dict[str, Any] = {
@@ -3882,6 +4014,10 @@ def _plan_fields(plan: Mapping[str, Any]) -> dict[str, Any]:
         "rerun_tests": list(plan["rerun"]),
         "reused_count": len(plan["reused"]),
         "rerun_count": len(plan["rerun"]),
+        RERUN_REASONS_KEY: {
+            reason: {"count": int(row["count"]), "paths": list(row["paths"])}
+            for reason, row in dict(plan.get(RERUN_REASONS_KEY) or {}).items()
+        },
         "finalization_base_oid": plan["finalization_base_oid"],
         "accept_base_oid": plan["accept_base_oid"],
         "changed_paths": changed[:_PARTIAL_REPORTED_PATHS],
