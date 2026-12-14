@@ -545,6 +545,33 @@ def create_task(
         if template_provenance is None
         else (writes2, [])
     )
+    # NF-2026-02683: a module this card writes that is within
+    # MODULE_DESTINATION_GRANT_HEADROOM_LINES of its limit gets one new module in
+    # scope, so a worker that must move lines out has a destination without a
+    # reject round-trip. Add-only, deduped, within MAX_PATHS_PER_FIELD and never a
+    # forbidden path; applied here, before any check reads writes2, so every check,
+    # the classified provenance and the stored card see one scope. A template
+    # receipt hashes its exact list, so it stays as bound (like the derived writes).
+    from .card_contract_advice import (
+        MODULE_DESTINATION_GRANTS_KEY,
+        _covers,
+        declared_allowed_writes,
+        module_destination_grants,
+    )
+
+    declared_writes2 = writes2
+    destination_grants: list[dict[str, Any]] = []
+    if template_provenance is None and not read_only:
+        for grant in module_destination_grants(repo_root(), writes2):
+            granted_path = grant["granted_path"]
+            if (
+                len(writes2) >= task_templates.MAX_PATHS_PER_FIELD
+                or granted_path in writes2
+                or _covers(forbidden2, granted_path)
+            ):
+                continue
+            writes2 = [*writes2, granted_path]
+            destination_grants.append(grant)
     if task_type == "code" and (writes2 or outputs2) and not validation2:
         return _lifecycle_error("code_task_validation_required", 2)
     # The gate above is opt-in twice over: it fires only for task_type "code",
@@ -1064,7 +1091,8 @@ def create_task(
         "evidence": manager_card_amend.normalize_evidence(evidence),
         "acceptance": acceptance2,
         "read_only": read_only,
-        "allowed_writes": writes2,
+        # The declared scope only: reconcile compares declared_allowed_writes(existing_card).
+        "allowed_writes": declared_writes2,
         "forbidden": forbidden2,
         "required_outputs": outputs2,
         "allow_empty_required_outputs": allow_empty_outputs2,
@@ -1186,6 +1214,8 @@ def create_task(
     card["template_provenance"] = bound_provenance
     if derived_writes2:
         card["allowed_writes_derived"] = derived_writes2
+    if destination_grants:
+        card[MODULE_DESTINATION_GRANTS_KEY] = destination_grants
     requested_payload["template_provenance"] = bound_provenance
 
     def reconcile_existing(existing_row: Any) -> dict[str, Any]:
@@ -1240,6 +1270,8 @@ def create_task(
             })
             return result
         existing_payload = _create_payload_from_card(existing_card)
+        # NF-2026-02683: compare the declared scope; create appended the grants itself.
+        existing_payload["allowed_writes"] = declared_allowed_writes(existing_card)
         if existing_payload == requested_payload:
             result = _canonical_result(
                 ok=True,
@@ -1252,6 +1284,10 @@ def create_task(
                 "reconciled": True,
                 "receipt_state": "existing_identical",
             })
+            if existing_card.get(MODULE_DESTINATION_GRANTS_KEY):
+                result[MODULE_DESTINATION_GRANTS_KEY] = existing_card[
+                    MODULE_DESTINATION_GRANTS_KEY
+                ]
             if wave_binding is not None:
                 # A retry after an interrupted cross-store write converges on
                 # the same verdict; an applied binding is never applied twice.
@@ -1402,13 +1438,18 @@ def create_task(
         # declared allowed_writes does not cover. Never blocks creation.
         "scope_warnings": card_scope_warnings(card),
     })
+    if destination_grants:  # NF-2026-02683: already in the stored allowed_writes
+        result[MODULE_DESTINATION_GRANTS_KEY] = destination_grants
     # Advisory-only test-scope evidence. ``suggested_allowed_writes`` is a
     # SUGGESTION: the card was stored with the declared scope and nothing here
     # widened it. The manager decides whether to recreate with a wider scope.
     result.update(card_test_scope_warnings(card))
     # Advisory Source Graph/ratchet evidence; fails closed per part and never blocks creation.
     from . import card_contract_advice
-    result["contract_advice"] = card_contract_advice.contract_advice(repo_root(), card)
+    # The applied grants only (often none): a skipped grant is never reported as one.
+    result["contract_advice"] = card_contract_advice.contract_advice(
+        repo_root(), {**card, MODULE_DESTINATION_GRANTS_KEY: destination_grants}
+    )
     result.update(_task_create_warnings.objective_network_advisory_fields(objective, acceptance))  # NF-2026-02514
     if validation_normalization:
         result["validation_normalization"] = validation_normalization

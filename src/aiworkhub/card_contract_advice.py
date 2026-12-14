@@ -39,6 +39,13 @@ RATCHET_HEADROOM_WARN_LINES = 30
 RATCHET_TEST_PATH = "tests/test_module_size_ratchet.py"
 RATCHET_CEILING_NAME = "MAX_AIWORKHUB_MODULE_LINES"
 AIWORKHUB_PACKAGE_PREFIX = "src/aiworkhub/"
+# NF-2026-02683: a typical card adds 50-300 lines, so a module with 400 lines of
+# headroom or less may not take the change; such a card is granted one new module
+# at creation instead of learning it from a module_size_ratchet_exceeded reject.
+MODULE_DESTINATION_GRANT_HEADROOM_LINES = 400
+# The card field (and create receipt key) that carries the applied grants.
+MODULE_DESTINATION_GRANTS_KEY = "module_destination_grants"
+MAX_DESTINATION_NAME_PROBES = 64
 # Modules with a limit of their own below the global ceiling: {path: (test path, constant name)}.
 MODULE_OWN_LIMITS: dict[str, tuple[str, str]] = {
     "src/aiworkhub/process_launcher.py": (
@@ -65,6 +72,29 @@ _FRESHNESS_REASONS = {
 }
 
 
+def declared_allowed_writes(card: Mapping[str, Any]) -> Any:
+    """The card's ``allowed_writes`` without the destinations create granted (NF-2026-02683).
+
+    A grant is recorded only for a path create itself appended, so removing every
+    recorded ``granted_path`` restores exactly the declared scope an identical
+    retry compares against.
+    """
+    writes = card.get("allowed_writes") or []
+    grants = card.get(MODULE_DESTINATION_GRANTS_KEY)
+    if not isinstance(writes, list) or not isinstance(grants, list):
+        return writes
+    granted = _granted_paths(grants)
+    return [path for path in writes if path not in granted]
+
+
+def _granted_paths(grants: Any) -> set[str]:
+    """Every recorded ``granted_path``; a malformed row is skipped, never raised on."""
+    return {
+        grant["granted_path"] for grant in _items(grants)
+        if isinstance(grant, Mapping) and isinstance(grant.get("granted_path"), str)
+    }
+
+
 def contract_advice(repo_root: Path | str, task_plan: Mapping[str, Any]) -> dict[str, Any]:
     """Advisory report for one plan; each part is ok, partial, unavailable or not_applicable.
 
@@ -84,10 +114,16 @@ def contract_advice(repo_root: Path | str, task_plan: Mapping[str, Any]) -> dict
         path for path in map(_normalize_path, _items(task_plan.get("allowed_writes"))) if path
     ]
     commands = [item for item in _items(task_plan.get("validation")) if isinstance(item, str)]
+    granted = task_plan.get(MODULE_DESTINATION_GRANTS_KEY)
+    # A granted destination is a module nobody has written yet: no test can relate to it.
+    new_paths = _granted_paths(granted)
     advice: dict[str, Any] = {
         "advisory": True,
-        "testmap": _guarded("testmap", _testmap_part, repo_root, allowed, commands),
-        "ratchet": _guarded("ratchet", _ratchet_part, repo_root, allowed),
+        "testmap": _guarded(
+            "testmap", _testmap_part, repo_root,
+            [path for path in allowed if path not in new_paths], commands,
+        ),
+        "ratchet": _guarded("ratchet", _ratchet_part, repo_root, allowed, granted),
         "validation_paths": _guarded(
             "validation_paths", _validation_paths_part, repo_root, allowed, commands
         ),
@@ -393,7 +429,9 @@ def _module_line_count(root: Path, path: str) -> int:
     return len((root / path).read_text(encoding="utf-8").splitlines())
 
 
-def _ratchet_part(repo_root: Path | str, allowed: Sequence[str]) -> dict[str, Any]:
+def _ratchet_part(
+    repo_root: Path | str, allowed: Sequence[str], granted: Any = None
+) -> dict[str, Any]:
     root = Path(repo_root)
     files, unexpanded = _scoped_paths(allowed, AIWORKHUB_PACKAGE_PREFIX)
     if not files:
@@ -426,9 +464,74 @@ def _ratchet_part(repo_root: Path | str, allowed: Sequence[str]) -> dict[str, An
         "reason": "some_files_unreadable" if unreadable else "",
         "unreadable_paths": unreadable,
         "not_expanded": unexpanded,
+        # A stored card reports the grants create_task applied; a plan, what it would get.
+        MODULE_DESTINATION_GRANTS_KEY: (
+            granted if isinstance(granted, list) else module_destination_grants(root, allowed)
+        ),
     }
     part.update({key: value for key, value in extras.items() if value})
     return part
+
+
+def module_destination_grants(
+    repo_root: Path | str, allowed_writes: Any
+) -> list[dict[str, Any]]:
+    """One new-module destination per near-limit module the card writes (NF-2026-02683).
+
+    For each EXISTING ``src/aiworkhub`` ``.py`` file in ``allowed_writes`` whose
+    headroom (``_effective_module_limit`` minus ``_module_line_count``) is at most
+    ``MODULE_DESTINATION_GRANT_HEADROOM_LINES``, grant the new path
+    ``src/aiworkhub/<stem>_ext.py``, or the next free ``<stem>_ext2.py``,
+    ``<stem>_ext3.py``, ... when that one is on disk, named by the card or already
+    granted. Each grant is ``{for_path, granted_path, lines, limit, headroom}``.
+    Nothing is granted when ``allowed_writes`` already names a ``src/aiworkhub``
+    module that does not exist yet: the card has its destination. Pure apart from
+    reads; fails closed to ``[]`` when the ceiling or a named module cannot be
+    read, and never raises.
+    """
+    try:
+        return _destination_grants(Path(repo_root), allowed_writes)
+    except Exception:  # fail closed: an unreadable input grants nothing
+        return []
+
+
+def _destination_grants(root: Path, allowed_writes: Any) -> list[dict[str, Any]]:
+    entries = [path for path in map(_normalize_path, _items(allowed_writes)) if path]
+    files, _unexpanded = _scoped_paths(entries, AIWORKHUB_PACKAGE_PREFIX)
+    if not files or not all((root / path).exists() for path in files):
+        return []
+    ceiling = _ratchet_ceiling(root)
+    if ceiling[0] is None:
+        return []
+    taken = set(entries)
+    grants: list[dict[str, Any]] = []
+    for path in files:
+        limit = _effective_module_limit(root, path, ceiling)[0]
+        if limit is None:
+            return []
+        lines = _module_line_count(root, path)  # a read error propagates: grant nothing
+        headroom = limit - lines
+        if headroom > MODULE_DESTINATION_GRANT_HEADROOM_LINES:
+            continue
+        granted = _free_destination(root, path, taken)
+        if granted:
+            taken.add(granted)
+            grants.append({
+                "for_path": path, "granted_path": granted,
+                "lines": lines, "limit": limit, "headroom": headroom,
+            })
+    return grants
+
+
+def _free_destination(root: Path, path: str, taken: set[str]) -> str:
+    """``src/aiworkhub/<stem>_ext.py`` or the next free ``_extN``; ``""`` past the bound."""
+    stem = path.rsplit("/", 1)[-1][: -len(".py")]
+    for index in range(1, MAX_DESTINATION_NAME_PROBES + 1):
+        suffix = "_ext" if index == 1 else f"_ext{index}"
+        candidate = f"{AIWORKHUB_PACKAGE_PREFIX}{stem}{suffix}.py"
+        if candidate not in taken and not (root / candidate).exists():
+            return candidate
+    return ""
 
 
 def _is_absolute_token(path: str) -> bool:

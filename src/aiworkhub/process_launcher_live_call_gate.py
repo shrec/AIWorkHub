@@ -720,17 +720,22 @@ def _launch_gate_expectation(
 def _remember_launch_context(card: Any, context_result: Any) -> None:
     """Park a launch's context for the packet seal; a non-launch parks nothing."""
     try:
+        from .card_contract_advice import MODULE_DESTINATION_GRANTS_KEY
+
         request_id = str(card.get("request_id") or "")
         context = context_result.metadata
         predecessor = card.get("rework_predecessor")
+        grants = card.get(MODULE_DESTINATION_GRANTS_KEY)
         launch = {
             "project_context": context,
             "project_context_delivery": _project_context_delivery(context_result, ""),
             "rework_predecessor": (
                 dict(predecessor) if isinstance(predecessor, dict) else None
             ),
+            # NF-2026-02683: sealed beside the module limits at workspace creation.
+            "module_destination_grants": list(grants) if isinstance(grants, list) else None,
         }
-    except (AttributeError, TypeError, ValueError):
+    except (AttributeError, TypeError, ValueError, ImportError):
         return
     if not request_id or not isinstance(context, dict):
         return
@@ -781,10 +786,42 @@ def _module_limits_expectation(
         return {}
 
 
+def _module_destinations_expectation(
+    workspace: Any, grants: Any, limits: Any
+) -> dict[str, dict[str, str]]:
+    """``{for_path: granted_path}`` from the card's grants (NF-2026-02683), else ``{}``.
+
+    Only a grant for a module whose limit is sealed and whose destination is in
+    the card's allowed writes is sealed, at most ``MAX_SEALED_MODULE_LIMITS``.
+    Never raises and never blocks a launch.
+    """
+    try:
+        if not isinstance(grants, list) or not isinstance(limits, dict) or not limits:
+            return {}
+        allowed = set(_sealed_allowed_writes(workspace))
+        destinations: dict[str, str] = {}
+        for grant in grants:
+            if len(destinations) >= worker_ai_tools_mcp.MAX_SEALED_MODULE_LIMITS:
+                break
+            if not isinstance(grant, dict):
+                continue
+            for_path, granted = grant.get("for_path"), grant.get("granted_path")
+            if (
+                isinstance(for_path, str) and isinstance(granted, str)
+                and for_path in limits and granted in allowed
+            ):
+                destinations.setdefault(for_path, granted)
+        if not destinations:
+            return {}
+        return {worker_ai_tools_mcp.PACKET_MODULE_DESTINATIONS_KEY: destinations}
+    except Exception:  # advisory seal: a failure here must not touch the launch
+        return {}
+
+
 def _apply_launch_expectation(
     workspace: Any, request_id: str, authority_repo: Path | str
 ) -> None:
-    """Seal the parked tool lists and the card's module limits into the contract packet."""
+    """Seal the parked tool lists, the module limits and granted destinations."""
     with _LAUNCH_CONTEXTS_LOCK:
         launch = _LAUNCH_CONTEXTS.pop(str(request_id), None)
     fields: dict[str, Any] = {}
@@ -792,7 +829,13 @@ def _apply_launch_expectation(
         expectation = _launch_gate_expectation(launch, authority_repo)
         if expectation is not None:
             fields.update(expectation)
-    fields.update(_module_limits_expectation(workspace, authority_repo))
+    limits = _module_limits_expectation(workspace, authority_repo)
+    fields.update(limits)
+    if launch is not None:
+        fields.update(_module_destinations_expectation(
+            workspace, launch.get("module_destination_grants"),
+            limits.get(worker_ai_tools_mcp.PACKET_MODULE_LIMITS_KEY),
+        ))
     if fields:
         worker_workspace._update_worker_contract_packet(workspace.home, **fields)
 

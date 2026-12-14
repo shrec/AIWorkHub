@@ -11524,6 +11524,8 @@ PACKET_COORDINATOR_SATISFIED_KEY = "coordinator_satisfied_tools"
 # {src/aiworkhub path: line limit} sealed at launch for the card's existing modules (bounded).
 PACKET_MODULE_LIMITS_KEY = "module_line_limits"
 MAX_SEALED_MODULE_LIMITS = 64
+# {module path: new-module path granted to the card for it} (NF-2026-02683), same bound.
+PACKET_MODULE_DESTINATIONS_KEY = "module_destinations"
 
 
 def _packet_tool_set(packet: Any, key: str) -> frozenset[str] | None:
@@ -11754,6 +11756,7 @@ def _module_limit_findings(
     """
 
     sealed = packet.get(PACKET_MODULE_LIMITS_KEY)
+    destinations = packet.get(PACKET_MODULE_DESTINATIONS_KEY)  # NF-2026-02683
     if sealed is None:
         return [], {"checked": False, "reason": "no_module_limits_sealed"}
     if (
@@ -11779,6 +11782,12 @@ def _module_limit_findings(
             continue
         if lines <= limit:
             continue
+        granted = destinations.get(path) if isinstance(destinations, dict) else None
+        destination = (
+            f"{granted} (granted for this card)"
+            if isinstance(granted, str) and granted
+            else "a module named in allowed_writes (a new one or one with headroom)"
+        )
         findings.append({
             "failure_class": MODULE_SIZE_FAILURE_CLASS,
             "path": path,
@@ -11787,9 +11796,8 @@ def _module_limit_findings(
             "lines_to_move": lines - limit,
             "action": (
                 f"{path} has {lines} lines and its limit is {limit}: move at least "
-                f"{lines - limit} lines into a module named in allowed_writes (a new "
-                "one or one with headroom) before you stop; the finalizer's size "
-                "test fails this attempt otherwise"
+                f"{lines - limit} lines into {destination} before you stop; the "
+                "finalizer's size test fails this attempt otherwise"
             ),
         })
     return findings, {

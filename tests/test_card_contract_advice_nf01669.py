@@ -171,7 +171,10 @@ def test_module_exposes_only_the_advice_and_apply_functions() -> None:
         and callable(value)
         and getattr(value, "__module__", None) == card_contract_advice.__name__
     ]
-    assert public == ["contract_advice", "preview_convert_applying_advice"]
+    assert public == [
+        "declared_allowed_writes", "contract_advice", "module_destination_grants",
+        "preview_convert_applying_advice",
+    ]
 
 
 @pytest.mark.parametrize("plan", [None, [], "src/aiworkhub/x.py", 7])
@@ -675,6 +678,13 @@ def test_file_within_thirty_lines_of_the_ceiling_warns_with_exact_headroom(
         "ratchet_headroom_warnings": [
             {"path": NEAR, "lines": 80, "ceiling": CEILING, "headroom": 20}
         ],
+        # NF-2026-02683: within the grant headroom, so the plan's destination is reported.
+        "module_destination_grants": [
+            {
+                "for_path": NEAR, "granted_path": "src/aiworkhub/near_ext.py",
+                "lines": 80, "limit": CEILING, "headroom": 20,
+            }
+        ],
     }
 
 
@@ -1069,7 +1079,8 @@ def test_create_task_reports_real_advice_without_rewriting_the_card(coord_repo: 
     assert testmap["allowed_writes_missing_tests"] == ["tests/test_alpha.py"]
     assert res["contract_advice"]["ratchet"]["ratchet_headroom_warnings"] == [_near_warning()]
     stored = json.loads(res["stdout"])
-    assert stored["allowed_writes"] == requested
+    # NF-2026-02683: NEAR is within the grant headroom, so create adds its destination.
+    assert stored["allowed_writes"] == [*requested, "src/aiworkhub/near_ext.py"]
     assert "contract_advice" not in stored
 
 
