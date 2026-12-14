@@ -1283,6 +1283,9 @@ def launch_isolated(
                     )
                     if refused is not None:
                         raise LaunchRejected(refused)
+                    # NF-2026-02688: the slot wait can be long; a reject that
+                    # landed during it supersedes the reviewer before prewarm.
+                    recheck_reviewer_target(self, quality_review_binding)
                 # Prewarm is an optimisation, never a correctness precondition;
                 # a size refusal is reported alone (NF-2026-01007).
                 try:
@@ -1294,6 +1297,13 @@ def launch_isolated(
                 except worker_ai_tools_mcp.WorkerToolError as exc:
                     prewarm_refusal = reviewer_prewarm_refusal(exc, prewarm_progress)
                     if prewarm_refusal is not None:
+                        # NF-2026-02688: a reject that landed during the
+                        # prewarm removes the round's worktree; that failure
+                        # belongs to a stale target, not to the prewarm.
+                        try:
+                            recheck_reviewer_target(self, quality_review_binding)
+                        except LaunchRejected as stale_target:
+                            raise stale_target from exc
                         raise prewarm_refusal from exc
                 except BaseException:
                     if prewarm_progress is not None:
