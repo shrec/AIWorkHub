@@ -755,6 +755,8 @@ def _commit_validation_worker_package(repo: Path) -> None:
         "worker_runtime_provisioning.py",
         # validation_runner reads leading NAME=VALUE row assignments here (NF-2026-01108).
         "validation_row_env.py",
+        # ...and its validation-authority half, split out for the line ratchet (NF-2026-02649).
+        "worker_workspace_validation_authority.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)
     # write_bytes, not write_text: several tests compare a raw on-disk byte

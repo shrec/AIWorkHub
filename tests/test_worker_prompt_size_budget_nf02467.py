@@ -232,4 +232,9 @@ def test_both_launch_call_sites_pass_the_repository_root(module_name: str) -> No
     source = (Path(plrp.__file__).parent / module_name).read_text(encoding="utf-8")
     start = source.index("build_worker_prompt(\n")
     call = source[start : source.index("_budget_report=prompt_budget", start)]
-    assert "repo_root=self.repo," in call
+    if "**full_prompt_args" in call:
+        # The isolated launch builds the keyword dict first (NF-2026-02671).
+        call = source[source.rindex("full_prompt_args: dict[str, Any] = {", 0, start) : start]
+        assert '"repo_root": self.repo,' in call
+    else:
+        assert "repo_root=self.repo," in call

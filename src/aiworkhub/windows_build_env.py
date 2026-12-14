@@ -50,8 +50,15 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
-from .platform_io import is_windows
-from .validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES
+# worker_supervisor runs as a direct script and reaches this module through
+# windows_appcontainer's AppContainer grants (NF-2026-02680), so its imports
+# need the same direct-script fallback as every other supervisor sibling.
+try:
+    from .platform_io import is_windows
+    from .validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES
+except ImportError:  # direct-script entrypoint
+    from platform_io import is_windows  # type: ignore[no-redef]
+    from validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES  # type: ignore[no-redef]
 
 # vswhere.exe ships at this fixed location with every Visual Studio installer
 # and is the documented way to locate an installation; the registry view of it

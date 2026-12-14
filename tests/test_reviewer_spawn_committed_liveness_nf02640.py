@@ -177,10 +177,12 @@ def test_spawn_commit_stamps_a_fresh_heartbeat(tmp_path):
         "preparation_heartbeat_epoch": time.time(),
     })
 
+    before = time.time()
     assert manager._reviewer_spawn_transition(REQUEST) is True
     committed = _latest(manager)
     assert committed["state"] == "provider_spawn_committed"
-    assert abs(float(committed["preparation_heartbeat_epoch"]) - time.time()) < 60.0
+    # Stamped by the transition itself, not carried over from the starting event.
+    assert float(committed["preparation_heartbeat_epoch"]) >= before
     assert manager._reviewer_event_live(committed) is True
 
 
