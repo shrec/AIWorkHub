@@ -77,6 +77,7 @@ __all__ = [
     "bound_reviewer_task_ids",
     "corrected_candidate_texts",
     "create_supplemental_inspection_rounds",
+    "derive_effective_risk_profile",
     "dispose_review_finding",
     "effective_requested_risk_tier",
     "failed_validation_rows",
@@ -987,6 +988,45 @@ def effective_requested_risk_tier(card: Any, requested_risk_tier: Any) -> str:
     if derived and ranks[derived] > ranks[requested]:
         return derived
     return requested
+
+
+def derive_effective_risk_profile(
+    repo: Any,
+    card: Any,
+    changed: Any,
+    *,
+    requested_risk_tier: Any = None,
+    extra_signals: Any = (),
+    destructive_checks: Any = None,
+    protected_patterns: Any = None,
+    qe: Any = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """The ONE derivation of tier, signals, lenses and approval need (NF-2026-02641).
+
+    ``accept_preview``, ``accept_review`` and the hand-promotion verifier all
+    resolve their risk profile here, so the protected-path signal (built-in
+    defaults plus the CANONICAL repository's ``protected_paths``) floors the
+    tier identically in the preview and in the accept. The preview has no
+    retained worktree, so it passes no ``destructive_checks``. An unreadable
+    protected-path list raises, never silently drops the signal.
+    """
+    from . import protected_paths_gate
+
+    qe = qe if qe is not None else quality_evidence
+    if protected_patterns is None:
+        protected_patterns = protected_paths_gate.load_protected_patterns(repo)
+    changed_paths = [str(path) for path in changed]
+    signals = list(
+        qe.derive_risk_signals(card, changed_paths, destructive_checks=destructive_checks)
+        if destructive_checks is not None
+        else qe.derive_risk_signals(card, changed_paths)
+    )
+    signals.extend(str(signal) for signal in extra_signals or ())
+    if protected_paths_gate.protected_changed_paths(changed_paths, protected_patterns):
+        signals.append(getattr(qe, "PROTECTED_PATH_SIGNAL", quality_evidence.PROTECTED_PATH_SIGNAL))
+    signals = sorted(dict.fromkeys(signals))
+    requested = effective_requested_risk_tier(card, requested_risk_tier)
+    return qe.resolve_risk_profile(requested, signals=signals), signals
 
 
 def _refinement_blockers(
@@ -3968,12 +4008,18 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
     evidence = terminal_review.get("evidence")
     evidence = evidence if isinstance(evidence, Mapping) else {}
     changed = [str(value) for value in (evidence.get("changed_paths") or ())]
-    requested = effective_requested_risk_tier(
-        card, overrides.get("requested_risk_tier")
-    )
     try:
-        signals = quality_evidence.derive_risk_signals(card, changed)
-        risk_profile = quality_evidence.resolve_risk_profile(requested, signals=signals)
+        # NF-2026-02641: the ONE derivation ``accept_review`` runs too, so the
+        # protected-path signal reaches the tier, lenses and approval blocker
+        # here exactly as it does there.
+        risk_profile, _signals = derive_effective_risk_profile(
+            self.repo,
+            card,
+            changed,
+            requested_risk_tier=overrides.get("requested_risk_tier"),
+            extra_signals=overrides.get("risk_signals") or (),
+            qe=quality_evidence,
+        )
     except Exception as exc:  # noqa: BLE001
         return {
             **result,
@@ -4467,16 +4513,16 @@ def _hand_promotion_review_gate(
         return refuse(
             "protected_path_requires_literal_allowed_writes:" + glob_only_protected[0][:300]
         )
-    signals = list(
-        qe.derive_risk_signals(card, commit_paths, destructive_checks=destructive_checks)
-    )
-    signals.extend(risk_signals or [])
-    if protected_paths_gate.protected_changed_paths(commit_paths, protected_patterns):
-        signals.append(quality_evidence.PROTECTED_PATH_SIGNAL)
-    requested = effective_requested_risk_tier(card, requested_risk_tier)
     try:
-        risk_profile = qe.resolve_risk_profile(
-            requested, signals=sorted(dict.fromkeys(signals))
+        risk_profile, _signals = derive_effective_risk_profile(
+            self.repo,
+            card,
+            commit_paths,
+            requested_risk_tier=requested_risk_tier,
+            extra_signals=risk_signals or (),
+            destructive_checks=destructive_checks,
+            protected_patterns=protected_patterns,
+            qe=qe,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return refuse(f"risk_profile_unavailable:{type(exc).__name__}:{exc}"[:300])
@@ -4523,7 +4569,7 @@ def _hand_promotion_review_gate(
         required_reviewer_lenses=fold["required_reviewer_lenses"],
         reviewer_lenses=fold["per_lens"],
         effective_risk_tier=str(risk_profile.get("effective_tier") or ""),
-        requested_risk_tier=requested,
+        requested_risk_tier=effective_requested_risk_tier(card, requested_risk_tier),
     )
 
 
@@ -4574,7 +4620,10 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "bound_finding_dispositions",
     "contextlib",
     "create_supplemental_inspection_rounds",
+    # NF-2026-02641: the one tier/lens/approval derivation, and the requested
+    # tier ``accept_review`` echoes in its receipts.
     "effective_requested_risk_tier",
+    "derive_effective_risk_profile",
     "accept_reviewer_verdict",
     "_latest_request_identity_event",
     "_reviewer_decided_event",
@@ -5936,15 +5985,6 @@ def accept_review(
                     "protected_path_requires_literal_allowed_writes:"
                     + glob_only_protected[0][:300]
                 )
-            effective_risk_signals = quality_evidence.derive_risk_signals(
-                card,
-                changed,
-                destructive_checks=destructive_checks,
-            )
-            effective_risk_signals.extend(risk_signals or [])
-            if protected_paths_gate.protected_changed_paths(changed, protected_patterns):
-                effective_risk_signals.append(quality_evidence.PROTECTED_PATH_SIGNAL)
-            effective_risk_signals = sorted(dict.fromkeys(effective_risk_signals))
             # A candidate that empties or removes its own quality policy must
             # not thereby weaken its own acceptance. The weakening is an
             # observed signal that escalates the tier (medium+ then demands
@@ -5967,25 +6007,26 @@ def accept_review(
                 manager_high_risk_confirmed=bool(confirm_high_risk),
                 repository_requires_explicit_human_approval=owner_approval_required,
             )
-            if policy_authority["weakened"] and policy_authority["escalation_signal"]:
-                effective_risk_signals = sorted(
-                    dict.fromkeys(
-                        [
-                            *effective_risk_signals,
-                            str(policy_authority["escalation_signal"]),
-                        ]
-                    )
-                )
-            # The tier the FINALIZER measured, raised (never lowered) by an
-            # explicit manager request. ``None`` -- the default -- means the
-            # manager stops predicting and retyping a tier the server already
-            # derived from this exact candidate.
+            # NF-2026-02641: the ONE derivation ``accept_preview`` calls too. The
+            # tier is the FINALIZER-measured one, raised (never lowered) by an
+            # explicit manager request; ``None`` means the server-derived tier.
+            policy_escalation = (
+                [str(policy_authority["escalation_signal"])]
+                if policy_authority["weakened"] and policy_authority["escalation_signal"]
+                else []
+            )
             effective_requested_tier = effective_requested_risk_tier(
                 card, requested_risk_tier
             )
-            risk_profile = quality_evidence.resolve_risk_profile(
-                effective_requested_tier,
-                signals=effective_risk_signals,
+            risk_profile, effective_risk_signals = derive_effective_risk_profile(
+                self.repo,
+                card,
+                changed,
+                requested_risk_tier=requested_risk_tier,
+                extra_signals=[*(risk_signals or []), *policy_escalation],
+                destructive_checks=destructive_checks,
+                protected_patterns=protected_patterns,
+                qe=quality_evidence,
             )
             # ---- the cheap fold, BEFORE anything expensive --------------
             #
