@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import ast
-import io
 import json
-import re
 import sys
-import tokenize
 from collections import Counter
 from pathlib import Path
 
@@ -24,76 +20,18 @@ if _SRC.is_dir() and str(_SRC) not in sys.path:
 
 from aiworkhub.development_rules import DevelopmentRulesManifest, parse_manifest_bytes  # noqa: E402
 
-PATTERNS: dict[str, re.Pattern[str]] = {
-    "os_name_eq": re.compile(r"os\.name\s*=="),
-    "os_name_ne": re.compile(r"os\.name\s*!="),
-    "sys_platform": re.compile(r"sys\.platform"),
-    "creationflags": re.compile(r"\bcreationflags\b"),
-    "os_killpg": re.compile(r"os\.killpg\b"),
-    "def_chmod_fd": re.compile(r"(?m)^\s*def\s+chmod_fd\b"),
-    "def_atomic": re.compile(r"(?m)^\s*def\s+_atomic\w*\b"),
-    "sqlite_connect": re.compile(r"sqlite3\.connect\s*\("),
-}
-
-AST_IMPORT_MODULES = ("fcntl", "msvcrt")
-AST_IMPORT_IDENTITIES = tuple(f"import_{module}" for module in AST_IMPORT_MODULES)
-
-
-def _code_only(source: str, relative: str) -> str:
-    """Blank comments and string literals, preserving every offset.
-
-    These patterns are regexes over source text, so a docstring that DESCRIBES
-    an OS dependency was counted as one. Measured across src/aiworkhub: 12
-    phantom matches in 10 baseline entries, including development_rules.py --
-    the file that declares the rule -- recorded as violating it, and this
-    script's own vocabulary counted wherever it was quoted.
-
-    A boundary that cannot tell a description of a thing from the thing is not
-    measuring the boundary. Offsets are preserved rather than the text deleted
-    so line and column numbers stay usable for anything that reports them.
-    """
-
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
-    except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
-        # Fail closed exactly as the AST scanner does: an unreadable file is
-        # never silently scanned raw, which would restore the phantom counts.
-        raise ValueError(f"invalid Python syntax in scan input: {relative}: {exc}") from None
-    grid = [list(line) for line in source.split("\n")]
-    for token in tokens:
-        if token.type not in (tokenize.COMMENT, tokenize.STRING):
-            continue
-        (start_row, start_col), (end_row, end_col) = token.start, token.end
-        for row in range(start_row - 1, end_row):
-            if row >= len(grid):
-                break
-            line = grid[row]
-            first = start_col if row == start_row - 1 else 0
-            last = end_col if row == end_row - 1 else len(line)
-            for column in range(first, min(last, len(line))):
-                line[column] = " "
-    return "\n".join("".join(row) for row in grid)
-
-
-def _ast_import_counts(source: str, relative: str) -> Counter[str]:
-    try:
-        tree = ast.parse(source, filename=relative)
-    except SyntaxError as exc:
-        raise ValueError(
-            f"invalid Python syntax in scan input: {relative}:{exc.lineno}:{exc.offset}"
-        ) from None
-    counts: Counter[str] = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top_level = alias.name.partition(".")[0]
-                if top_level in AST_IMPORT_MODULES:
-                    counts[f"import_{top_level}"] += 1
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            top_level = node.module.partition(".")[0]
-            if top_level in AST_IMPORT_MODULES:
-                counts[f"import_{top_level}"] += 1
-    return counts
+# The per-file counting moved to aiworkhub.os_dependency_scan so exit_preflight
+# counts a file exactly as this ratchet does (NF-2026-02689). The names stay
+# importable from here: the tests and the baseline generator read them as
+# attributes of this module.
+from aiworkhub.os_dependency_scan import (  # noqa: E402,F401
+    AST_IMPORT_IDENTITIES,
+    AST_IMPORT_MODULES,
+    PATTERNS,
+    _ast_import_counts,
+    _code_only,
+    file_counts,
+)
 
 
 def _python_files_without_symlinks(scan_root: Path) -> list[Path]:
@@ -142,13 +80,8 @@ def scan_repository(root: Path, manifest: DevelopmentRulesManifest) -> dict[tupl
         if relative in excluded:
             continue
         source = path.read_text(encoding="utf-8")
-        for identity, count in _ast_import_counts(source, relative).items():
+        for identity, count in file_counts(source, relative).items():
             counts[(relative, identity)] = count
-        code = _code_only(source, relative)
-        for identity, regex in PATTERNS.items():
-            count = len(regex.findall(code))
-            if count:
-                counts[(relative, identity)] = count
     return dict(sorted(counts.items()))
 
 

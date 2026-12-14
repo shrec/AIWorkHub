@@ -11514,6 +11514,7 @@ EXIT_PREFLIGHT_FAILURE_CLASSES: tuple[str, ...] = (
     # pins the two together (that module is imported lazily, see exit_preflight).
     "lint_ruff",
     "lint_diff_check",
+    "os_dependency_boundary",
 )
 _GATEABLE_MCP_TOOLS: tuple[str, ...] = (
     "source_graph", "session_current_state", "ai_memory", "kb",
@@ -11858,6 +11859,9 @@ def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
 
     lint_found, lint_detail = exit_preflight_lint.lint_findings(ctx, None)
     findings.extend(lint_found)
+    # NF-2026-02689: the OS-dependency boundary ratchet on the changed files.
+    os_found, os_detail = exit_preflight_lint.os_boundary_findings(ctx, None)
+    findings.extend(os_found)
     result = {
         "ok": True,
         "tool": "exit_preflight",
@@ -11875,6 +11879,7 @@ def exit_preflight(ctx: WorkerToolContext) -> dict[str, Any]:
         "worker_mcp_gate": gate_detail,
         "module_size": size_detail,
         "lint": lint_detail,
+        "os_boundary": os_detail,
     }
     _append_audit(
         ctx,

@@ -259,3 +259,135 @@ def lint_findings(
         return findings[:MAX_LINT_FINDINGS], meta
     except Exception as exc:  # noqa: BLE001 -- advisory rehearsal: never raise, never block
         return [], {"checked": False, "reason": f"lint_error:{type(exc).__name__}"}
+
+
+OS_BOUNDARY_CLASS = "os_dependency_boundary"
+MANIFEST_RELATIVE = ".aiworkhub/config/development_rules.json"
+MAX_MANIFEST_BYTES = 4 << 20
+MAX_OS_BOUNDARY_SOURCE_BYTES = 4 << 20
+
+
+def _boundary_manifest(workspace: Any) -> tuple[Any, str | None]:
+    """``(manifest_or_None, parse_error_or_None)``: the worktree's file, else the canonical one.
+
+    A workspace manifest that exists but does not parse is reported, never
+    replaced by the canonical copy: the worker's own edit is what broke it.
+    """
+
+    from .development_rules import parse_manifest_bytes
+
+    repo = getattr(workspace, "repo", None)
+    bases = [(Path(workspace.path), True)] + ([(Path(repo), False)] if repo else [])
+    for base, is_workspace in bases:
+        candidate = base / MANIFEST_RELATIVE
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            with open(candidate, "rb") as handle:
+                raw = handle.read(MAX_MANIFEST_BYTES + 1)
+            if len(raw) > MAX_MANIFEST_BYTES:
+                raise ValueError("manifest_too_large")
+            return parse_manifest_bytes(raw), None
+        except Exception as exc:  # noqa: BLE001 -- reported, not raised
+            if is_workspace:
+                return None, _clip(f"{type(exc).__name__}: {exc}")
+            raise _Unchecked("canonical_manifest_unreadable") from exc
+    raise _Unchecked("manifest_not_found")
+
+
+def os_boundary_findings(
+    ctx_like: Any, changed_paths: Sequence[Any] | None
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Rehearse the OS-dependency boundary ratchet on the changed files (NF-2026-02689).
+
+    Same counting as ``scripts/check_os_dependency_boundary.py`` (one shared
+    ``os_dependency_scan.file_counts``), applied to the WORKSPACE bytes of each
+    changed ``.py`` file under the declared scan root.  In-process, so it also
+    runs for contained workers.  Never raises.
+    """
+
+    meta: dict[str, Any] = {"checked": False, "reason": "not_run"}
+    try:
+        from . import worker_ai_tools_mcp as tools
+        from . import worker_workspace
+        from .os_dependency_scan import file_counts
+
+        packet = tools._contract_packet(ctx_like)
+        workspace = tools._packet_workspace(ctx_like, packet)
+        root = Path(workspace.path)
+        try:
+            manifest, parse_error = _boundary_manifest(workspace)
+        except _Unchecked as exc:
+            return [], {"checked": False, "reason": str(exc)}
+        if manifest is None:
+            return [{
+                "failure_class": OS_BOUNDARY_CLASS,
+                "path": MANIFEST_RELATIVE,
+                "message": f"manifest does not parse: {parse_error}",
+                "action": (
+                    "fix the manifest; a baseline entry added without updating the "
+                    "measurement totals does not parse and the accept gate rejects it"
+                ),
+            }], {"checked": True, "reason": "workspace_manifest_unparseable"}
+        boundary = manifest.os_dependency_boundary
+        if boundary is None:
+            return [], {"checked": True, "reason": "no_boundary_declared"}
+        if changed_paths is None:
+            changed_paths = worker_workspace.changed_paths(workspace)
+        prefix = boundary.scan_root.rstrip("/") + "/"
+        sanctioned = set(boundary.sanctioned_modules)
+        baseline = {(entry.path, entry.pattern): entry.count for entry in boundary.baseline}
+        files = [
+            path for path in _existing(root, changed_paths)
+            if path.endswith(".py") and path.startswith(prefix) and path not in sanctioned
+        ]
+        facade = ", ".join(sorted(sanctioned))
+        findings: list[dict[str, Any]] = []
+        unchecked: dict[str, str] = {}
+        for path in files[:MAX_LINT_PATHS]:
+            try:
+                target = root.joinpath(*path.split("/"))
+                if target.is_symlink():
+                    raise ValueError("symlink")
+                with open(target, "rb") as handle:
+                    raw = handle.read(MAX_OS_BOUNDARY_SOURCE_BYTES + 1)
+                if len(raw) > MAX_OS_BOUNDARY_SOURCE_BYTES:
+                    raise ValueError("source_too_large")
+                # Universal newlines, as the ratchet's read_text decodes the same file.
+                text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                counts = file_counts(text, path)
+            except (OSError, ValueError) as exc:  # UnicodeDecodeError is a ValueError
+                unchecked[path] = _clip(exc)
+                continue
+            for identity, count in sorted(counts.items()):
+                allowed = baseline.get((path, identity))
+                if allowed is None:
+                    message = f"new violation identity {path}:{identity}={count}"
+                    action = (
+                        f"route it through a sanctioned module ({facade}) "
+                        "instead of adding a baseline entry"
+                    )
+                elif count > allowed:
+                    message = f"violation growth {path}:{identity} {allowed}->{count}"
+                    action = f"route the new call through a sanctioned module ({facade})"
+                else:
+                    continue
+                findings.append({
+                    "failure_class": OS_BOUNDARY_CLASS,
+                    "path": path,
+                    "identity": identity,
+                    "message": _clip(message),
+                    "action": action,
+                })
+        meta = {
+            "checked": not unchecked,
+            "reason": "ok" if not unchecked else "unreadable_paths",
+            "changed_files": len(files),
+            "findings_total": len(findings),
+            "truncated": len(findings) > MAX_LINT_FINDINGS or len(files) > MAX_LINT_PATHS,
+        }
+        if unchecked:
+            meta["unchecked_paths"] = unchecked
+        return findings[:MAX_LINT_FINDINGS], meta
+    except Exception as exc:  # noqa: BLE001 -- advisory rehearsal: never raise, never block
+        return [], {"checked": False, "reason": f"os_boundary_error:{type(exc).__name__}"}
