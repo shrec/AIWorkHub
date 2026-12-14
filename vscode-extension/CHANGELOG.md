@@ -1,5 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.35 — 2026-12-14
+
+### Added
+
+- Bundles runtime 0.13.35: workers can build native projects inside the Windows AppContainer sandbox — C/C++ with CMake and C# offline with dotnet are measured end to end by a real-spawn canary, the toolchain gets a read-and-execute grant that sandboxed files cannot steer, and an LLVM driver that cannot start in the container is refused by name before launch.
+
+### Fixed
+
+- Accept: the accept lock covers only promotion so different cards validate at the same time, cheap static checks run first, the lock wait is bounded, preview and accept agree on the risk tier, and a high-risk accept reuses the neighbour verdicts of tests whose inputs did not change.
+- Host stage and review: the host stage outlives the MCP process that started it, the post-accept sweep re-runs a red test once before holding auto-accept and its hold names the cause, the failing tests and the log, a reviewer that failed to launch frees its slot, and a rework resume falls back to a fresh run when the provider transcript is gone.
+
 ## 0.13.34 — 2026-12-13
 
 ### Added

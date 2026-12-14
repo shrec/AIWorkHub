@@ -264,15 +264,12 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.34
+## What's new in 0.13.35
 
-- Workers waste fewer runs: they learn before they exit that a neighbour test is red or a module is over its line limit, and a broken card is reported in one call instead of worked around.
-- Accept is faster again: results whose inputs did not change are reused, only affected neighbour tests re-run, and heavy runs are admitted by measured host load and priority.
-- Long manager chats stay lean: rotate with explicit keep and drop notes, close finished topics, and get a bounded brief back after a compaction.
-- Source Graph indexes CMake, links SQL in JSON templates and call literals across languages, and searches bodies with a bounded regular expression.
-- Rework loses less: a Claude rework resumes its earlier session, a reject can amend immutable inputs and host commands, and replays survive base drift and cleanup.
-- Safer gates: protected paths need a literal grant, hidden Unicode is refused, and `deny_read` globs and a private-name guard keep denied content out of the stores.
-- The dashboard connects sooner, recovers from an extension-host restart and shows what a processing card is doing.
+- Workers can build native code in the Windows sandbox: C/C++ with CMake and C# offline with dotnet are proven end to end by a real-spawn canary, the toolchain is granted read-and-execute without letting sandboxed files steer the grant, and an LLVM driver that cannot start in the container is refused by name up front.
+- Accept waits less: the lock covers only promotion so different cards validate at the same time, cheap static checks run first, preview and accept agree on the risk tier, and a high-risk accept reuses the neighbour verdicts of tests whose inputs did not change.
+- Fewer stuck cards: the host stage outlives the MCP process that started it, a red post-accept sweep is re-run once before it holds auto-accept, a reviewer that failed to launch frees its slot, and a rework whose provider transcript is gone starts fresh.
+- The tool-guard hook judges Grep and Glob by path, so harmless searches outside indexed source are no longer denied.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

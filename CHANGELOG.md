@@ -6,6 +6,32 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.35] - 2026-12-14
+
+### Added
+
+- Native builds in the Windows AppContainer sandbox are measured end to end: a real-spawn canary configures, builds and tests a C/C++ project with CMake and builds a C# project offline with dotnet, and every grant or environment gap it found is fixed. The toolchain install root gets a read-and-execute grant chosen only from the row's own arguments, the host environment, or a PATH lookup that resolves to the same file, never from a file the sandbox can write. A row whose LLVM driver cannot start inside the container is refused by name before launch instead of failing late (NF-2026-02670).
+
+### Changed
+
+- Accept holds less and waits less: the server accept lock covers only promotion, so accepts of different cards validate at the same time (NF-2026-02661); the cheap merged-tree static checks run before the host stage and the neighbour tests (NF-2026-02642); the accept-lock wait is bounded (NF-2026-02658, NF-2026-02659).
+- Neighbour-test selection at accept also picks repository rule tests, tests that name a changed path, symbol or diagnostic, and tests that monkeypatch a changed symbol (NF-2026-02645).
+- A high-risk accept reuses the neighbour verdicts of tests whose inputs did not change and records why each other test re-ran. A test that patches the candidate by a dotted name re-runs when a module the candidate imports changed, and re-runs when that cannot be resolved (NF-2026-02667).
+- `core.py`, `source_graph.py`, `worker_workspace.py` and `process_launcher.py` are back under their line ratchet (NF-2026-02650, NF-2026-02651, NF-2026-02649, NF-2026-02626).
+
+### Fixed
+
+- `accept_preview` and `accept_review` derive the effective risk tier through one function, protected paths included, so they no longer disagree (NF-2026-02641).
+- The host stage outlives the MCP process that started it, and a stage that never completes is refused by name instead of staying pending (NF-2026-02666); an amended path outside a sparse candidate is anchored on the stage tree (NF-2026-02663).
+- The post-accept neighbour sweep names its failures from a structured result and re-runs a red test once before it holds auto-accept (NF-2026-02643). A red it cannot parse re-runs once in isolation, its output tail is kept, and the hold names the cause, the failing tests and the log (NF-2026-02668).
+- A validation-only replay of identical bytes counts as the same candidate (NF-2026-02665).
+- The stall watchdog credits CPU-only progress without output only up to a bounded silence (NF-2026-02660).
+- A reviewer that failed to launch no longer holds its lens or a process slot (NF-2026-02640).
+- Files changed in a worker worktree after the worker exited count as infrastructure, not as the worker's scope violation, and the review workspace survives a scope reject (NF-2026-02625).
+- A rework resume falls back to a fresh run when the provider transcript is gone (NF-2026-02671).
+- The tool-guard hook judges Grep and Glob by path, and the installer drops the path-blind raw-discovery deny when the hook is installed (NF-2026-02669).
+- `manager_candidate_tree` falls back to the retained worker worktree when no host-stage tree exists (NF-2026-02545).
+
 ## [0.13.34] - 2026-12-13
 
 0.13.33 was tagged but never published: CI failed on its tagged commit, and the Release workflow only publishes a commit whose CI run passed. This release ships everything listed under 0.13.33 below.
