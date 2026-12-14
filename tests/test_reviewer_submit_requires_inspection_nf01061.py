@@ -492,7 +492,9 @@ def _drive_accept_preview(
 
     digest_calls: list[dict[str, Any]] = []
 
-    def _digests(repo: Any, *, current_candidates: Any, providers: Any) -> Any:
+    def _digests(
+        repo: Any, *, current_candidates: Any, providers: Any, **_binding: Any
+    ) -> Any:
         digest_calls.append(
             {"current_candidates": set(current_candidates), "providers": list(providers)}
         )

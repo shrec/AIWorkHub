@@ -3384,6 +3384,11 @@ def accept_reviewer_verdict(
             for receipt in selected_receipts
             if isinstance(receipt.get("report"), Mapping)
         ],
+        # NF-2026-02665: the same sealed binding the fold judges reports
+        # against, so an identical-bytes replay's report is never "other".
+        candidate_changed_path_hashes=sealed_reviewer_binding_hashes(
+            fold_kwargs.get("candidate_changed_path_hashes")
+        ),
     )
     return fold_accept_blockers(
         reviewers=reviewers,
@@ -6832,6 +6837,10 @@ def accept_review(
                                 for report in verified_reviewer_reports
                                 if isinstance(report, Mapping)
                             ],
+                            # NF-2026-02665: a report sealed over these
+                            # exact bytes (a validation-only replay) is
+                            # this candidate, never another one.
+                            candidate_changed_path_hashes=reviewer_binding_hashes,
                         )
                     ),
                 )

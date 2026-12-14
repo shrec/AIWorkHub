@@ -2257,7 +2257,10 @@ def sealed_report_time(card: Any) -> float | None:
 
 
 def other_candidate_report_digests(
-    sealed: Iterable[Any], *, current_candidates: Iterable[str]
+    sealed: Iterable[Any],
+    *,
+    current_candidates: Iterable[str],
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
 ) -> dict[str, frozenset[str]]:
     """provider -> body digests that provider sealed for OTHER candidates.
 
@@ -2266,7 +2269,13 @@ def other_candidate_report_digests(
     report, sealed_time)`` triples. ``current_candidates`` are the keys that
     name THIS candidate -- the target and any identical-bytes predecessor whose
     reports are carried -- so a carried report is never compared against
-    itself. Bounded by :data:`MAX_PRIOR_REVIEWER_REPORT_DIGESTS` per provider,
+    itself. NF-2026-02665: ``candidate_changed_path_hashes`` are THIS
+    candidate's sealed bytes; a sealed report whose ``inspected_files`` are
+    bound to exactly those bytes (:func:`inspected_hashes_match_candidate`)
+    was written for the same candidate -- a validation-only replay keeps the
+    bytes under a new request -- and is never "other". ``None`` keeps the
+    request-identity rule alone, and a report over DIFFERENT bytes stays other.
+    Bounded by :data:`MAX_PRIOR_REVIEWER_REPORT_DIGESTS` per provider,
     keeping the MOST RECENT digests: rows are ordered newest first by sealed
     time (:func:`sealed_report_time`; an unreadable time sorts last) before the
     cap, so a flood of old reports can never push a fresh constant one out.
@@ -2288,6 +2297,15 @@ def other_candidate_report_digests(
             candidate_key, report = pair
             sealed_time = sealed_report_time(item)
         if not isinstance(report, Mapping) or not candidate_key or candidate_key in current:
+            continue
+        # Same bytes only when the inspected rows ARE this candidate's
+        # mapping: every hash equal (the predicate) and every path covered,
+        # so a partial list over different bytes stays other.
+        if inspected_hashes_match_candidate(
+            report, candidate_changed_path_hashes
+        ) and {
+            row.get("path") for row in report[REVIEWER_INSPECTED_FILES_KEY]
+        } == set(candidate_changed_path_hashes or ()):
             continue
         provider = _report_provider(report)
         digest = reviewer_report_body_digest(report)
@@ -2313,6 +2331,7 @@ def store_other_candidate_report_digests(
     *,
     current_candidates: Iterable[str],
     providers: Iterable[str],
+    candidate_changed_path_hashes: Mapping[str, Any] | None = None,
 ) -> dict[str, frozenset[str]]:
     """:func:`other_candidate_report_digests` over the task store's sealed reviewer cards.
 
@@ -2372,7 +2391,11 @@ def store_other_candidate_report_digests(
             conn.close()
         except Exception:  # noqa: BLE001
             pass
-    return other_candidate_report_digests(sealed, current_candidates=current_candidates)
+    return other_candidate_report_digests(
+        sealed,
+        current_candidates=current_candidates,
+        candidate_changed_path_hashes=candidate_changed_path_hashes,
+    )
 
 
 #: Reviewer-written report content besides ``findings`` that asserts the

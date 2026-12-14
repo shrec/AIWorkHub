@@ -301,7 +301,8 @@ def test_accept_refuses_sealed_blindness_before_the_tree_and_neighbour_tests() -
     assert early < source.index("_validate_combined_tree()")
     assert early < source.index("accept_neighbour_tests.run_neighbour_tests(")
     # Every reviewer fold of one accept reads the one sealed binding.
-    assert source.count("candidate_changed_path_hashes=reviewer_binding_hashes") == 3
+    # NF-2026-02665: the cross-candidate digest read binds it too (4th use).
+    assert source.count("candidate_changed_path_hashes=reviewer_binding_hashes") == 4
     assert "candidate_changed_path_hashes=dict(stored_hashes)" not in source
     binding = source.index("reviewer_binding_hashes = sealed_reviewer_binding_hashes(")
     assert binding < source.index("validate_manager_correction(")
