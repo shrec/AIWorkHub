@@ -23,8 +23,11 @@ builds (``validation_command``): the same interpreter resolution, ``-P``,
 ``PYTHONPATH`` rooted in the candidate tree and a pytest basetemp inside it.
 
 Accept never blocks on the stage: without a final result it starts the stage
-on a background thread under an exclusive running marker and refuses with
-``host_validation_pending``. The result is one JSON file per request; ``error``
+under an exclusive running marker -- in a detached child that outlives the
+accepting process (NF-2026-02666) -- and refuses with
+``host_validation_pending``; a stage whose process keeps dying without a
+result is refused by name after a bounded number of attempts
+(``host_validation_stage_never_completed``). The result is one JSON file per request; ``error``
 (transient) is re-run by the next accept, ``failed`` is final for the stage
 implementation that wrote it (``implementation_digest``) on the canonical base
 it ran against (``canonical_base_digest`` of the selected test inputs,
@@ -45,9 +48,11 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +104,21 @@ MAX_REFUSAL_FAILED_TESTS = 8
 MAX_STATE_FILE_BYTES = 8 * 1024 * 1024
 MAX_REPORTED_PATHS = 200
 MARKER_WRITE_GRACE_SECONDS = 60.0
+# NF-2026-02666: the accept-started stage runs in a detached child that owns the
+# running marker and outlives the process that answered the accept. A dead
+# marker without a result is one failed attempt; after MAX_STAGE_ATTEMPTS of
+# them (per implementation, canonical base and correction) accept refuses with
+# NEVER_COMPLETED_REFUSAL and the last child stderr tail, never pending forever.
+MAX_STAGE_ATTEMPTS = 3
+NEVER_COMPLETED_REFUSAL = "host_validation_stage_never_completed"
+ATTEMPTS_FILE = "attempts.json"
+ATTEMPTS_SCHEMA_ID = "aiworkhub.host_stage_attempts.v1"
+LAUNCH_FILE = "launch.json"
+LAUNCH_SCHEMA_ID = "aiworkhub.host_stage_launch.v1"
+CHILD_LOG_PREFIX = "stage_child."
+CHILD_STATUS_FILE = "child_status.json"
+MAX_CHILD_LOG_TAIL_BYTES = 2048
+REFUSAL_TAIL_CHARS = 120
 RESULT_FILE = "result.json"
 # NF-2026-01087: result.json is stamped with the stage implementation digest.
 DIGEST_FIELD = "implementation_digest"
@@ -2692,9 +2712,23 @@ def _sealed_paths(evidence: object) -> list[str]:
 
 
 def _start_background(
-    directory: Path, request_id: str, token: str, stage_kwargs: Mapping[str, Any]
+    directory: Path,
+    request_id: str,
+    token: str,
+    stage_kwargs: Mapping[str, Any],
+    launch: Mapping[str, Any] | None = None,
 ) -> None:
-    """Run the stage on one thread that owns the claimed running marker."""
+    """Start the stage as the owner of the claimed running marker.
+
+    NF-2026-02666: with a ``launch`` payload the stage runs in a detached child
+    (:func:`stage_child_main`) that outlives the process answering this accept
+    and takes the marker over under its own pid. Without one (a workspace no
+    other process can rebuild, see :func:`_launch_payload`) it runs on one
+    thread of this process, exactly as before.
+    """
+    if launch is not None:
+        _start_detached(directory, token, launch)
+        return
 
     def body() -> None:
         try:
@@ -2708,6 +2742,291 @@ def _start_background(
     except BaseException:
         release_running(directory, token)
         raise
+
+
+_STAGE_TOKEN = re.compile(r"[0-9a-f]{32}")
+
+
+def _is_stage_token(token: object) -> bool:
+    """A running-marker token as :func:`claim_running` mints it (``uuid4().hex``)."""
+    return isinstance(token, str) and _STAGE_TOKEN.fullmatch(token) is not None
+
+
+def stage_child_log(directory: Path, token: str) -> Path:
+    """The stderr log of the detached stage child that holds ``token``.
+
+    Only a claimed token names the file; anything else (it is a path component)
+    maps to the fixed ``stage_child.unknown.log`` inside ``directory``.
+    """
+    name = token if _is_stage_token(token) else "unknown"
+    return directory / f"{CHILD_LOG_PREFIX}{name}.log"
+
+
+def _log_tail(directory: Path, token: str) -> str:
+    """At most ``MAX_CHILD_LOG_TAIL_BYTES`` from the end of ``token``'s child log."""
+    try:
+        with stage_child_log(directory, token).open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, size - MAX_CHILD_LOG_TAIL_BYTES))
+            return handle.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _attempt_identity(base_digest: str, correction_digest: str) -> str:
+    """Attempts count per implementation, canonical base and correction."""
+    joined = "\0".join((implementation_digest(), base_digest, correction_digest))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _never_completed_refusal(directory: Path, identity: str) -> str:
+    """Count a dead running marker without a result; the named refusal at the bound.
+
+    Called with no live marker. A marker that is still on disk then belongs to
+    a stage whose process died before it wrote ``result.json``: it is recorded
+    once (keyed by its token, under the marker lock) with the tail of that
+    child's stderr log. Returns ``""`` while fewer than ``MAX_STAGE_ATTEMPTS``
+    such attempts exist for ``identity``; afterwards
+    ``host_validation_stage_never_completed:attempts=N:last_stderr=<tail>``,
+    and the dead marker stays, so every later accept refuses the same way.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    marker = directory / RUNNING_FILE
+    with _marker_lock(directory):
+        record = _read_json(directory / ATTEMPTS_FILE)
+        rows = record.get("attempts") if isinstance(record, Mapping) else None
+        same = isinstance(record, Mapping) and record.get("identity") == identity
+        attempts = [row for row in rows if isinstance(row, Mapping)] if same and isinstance(
+            rows, list
+        ) else []
+        if (
+            marker.exists()
+            and not (directory / RESULT_FILE).exists()
+            and not _marker_live(marker, None)
+        ):
+            payload = _read_json(marker) or {}
+            token = str(payload.get("token") or "")
+            key = token or f"unreadable:{payload.get('started_at')}"
+            if all(row.get("token") != key for row in attempts):
+                attempts.append(
+                    {
+                        "token": key,
+                        "pid": payload.get("pid"),
+                        "started_at": payload.get("started_at"),
+                        "recorded_at": _now(),
+                        "stderr_tail": _log_tail(directory, token),
+                    }
+                )
+                attempts = attempts[-MAX_STAGE_ATTEMPTS:]
+                _write_json(
+                    directory / ATTEMPTS_FILE,
+                    {"schema_id": ATTEMPTS_SCHEMA_ID, "identity": identity, "attempts": attempts},
+                )
+    if len(attempts) < MAX_STAGE_ATTEMPTS:
+        return ""
+    lines = str(attempts[-1].get("stderr_tail") or "").splitlines()
+    tail = " | ".join(line.strip() for line in lines if line.strip())[-REFUSAL_TAIL_CHARS:]
+    detail = f"attempts={len(attempts)}:last_stderr={tail or 'none'}"
+    return f"{NEVER_COMPLETED_REFUSAL}:{detail}"[:200]
+
+
+def _adopt_running(directory: Path, token: str, pid: int) -> bool:
+    """Re-stamp this run's own running marker with ``pid``, the process running it."""
+    marker = directory / RUNNING_FILE
+    with _marker_lock(directory):
+        payload = _read_json(marker)
+        if not token or payload is None or payload.get("token") != token:
+            return False
+        if payload.get("pid") != pid:
+            _write_json(
+                marker,
+                {**payload, "pid": pid, "launcher_pid": payload.get("pid"), "adopted_at": _now()},
+            )
+    return True
+
+
+def _launch_payload(
+    repo_root: Path,
+    request_id: str,
+    task_id: str,
+    workspace: Any,
+    card: Mapping[str, Any],
+    paths: list[str],
+    *,
+    correction_patch: str = "",
+    correction_digest: str = "",
+) -> dict[str, Any] | None:
+    """What a detached child needs to rebuild :func:`_stage_kwargs`.
+
+    ``None`` for an in-memory workspace without persisted metadata, which no
+    other process can rebuild: that stage keeps the in-process thread. A card
+    or workspace that is not plain JSON raises here, before any claim, and is
+    refused by name.
+    """
+    as_metadata = getattr(workspace, "as_metadata", None)
+    if not callable(as_metadata):
+        return None
+    payload = {
+        "repo_root": str(repo_root),
+        "request_id": request_id,
+        "task_id": task_id,
+        "card": dict(card),
+        "paths": list(paths),
+        "workspace": as_metadata(),
+        "correction_patch": correction_patch,
+        "correction_digest": correction_digest,
+    }
+    json.dumps(payload)
+    return payload
+
+
+def _stage_child_argv(launch_path: Path, log_path: Path) -> list[str]:
+    """Argv of the detached stage child; imports this very source tree.
+
+    The first statement points fd 2 at ``log_path`` at OS level, before any
+    aiworkhub import, so an import failure or an interpreter fault still lands
+    in the log the attempt count reads. ``-P`` keeps the cwd off ``sys.path``;
+    ``root`` is inserted explicitly.
+    """
+    code = (
+        "import os, sys; "
+        "fd = os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600); "
+        "os.dup2(fd, 2); "
+        "sys.stderr = open(2, 'w', encoding='utf-8', errors='replace', buffering=1, "
+        "closefd=False); "
+        "sys.path.insert(0, sys.argv[1]); "
+        "from aiworkhub.host_validation_stage import stage_child_main; "
+        "raise SystemExit(stage_child_main(sys.argv[3:]))"
+    )
+    root = str(Path(__file__).resolve().parents[1])
+    return [
+        sys.executable, "-P", "-c", code, root, str(log_path), "--run-stage", str(launch_path)
+    ]
+
+
+def _stage_child_env() -> dict[str, str]:
+    """The child's environment: this one without ``PYTHONPATH`` (no stdlib shadowing)."""
+    return {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+
+
+def _start_detached(directory: Path, token: str, launch: Mapping[str, Any]) -> None:
+    """Spawn the stage child outside this process's tree and hand it the marker.
+
+    The spawn goes through the worker-supervisor launcher (NF-2026-02484): on
+    Windows a trampoline breaks the child away from this process's job and
+    tree, on POSIX the child leads its own session. A failed spawn releases the
+    marker and raises (a named refusal at accept).
+    """
+    from . import platform_io
+    from . import process_launcher_launch_isolated as isolated
+
+    launch_path = directory / LAUNCH_FILE
+    try:
+        _write_json(
+            launch_path,
+            {**launch, "schema_id": LAUNCH_SCHEMA_ID, "token": token, "written_at": _now()},
+        )
+        process = isolated.spawn_with_stdin_payload(
+            subprocess.Popen,
+            _stage_child_argv(launch_path, stage_child_log(directory, token)),
+            stdin_payload=None,
+            detach_status_path=directory / CHILD_STATUS_FILE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=str(directory),
+            env=_stage_child_env(),
+            close_fds=True,
+            **platform_io.process_group_launch_kwargs(),
+        )
+    except BaseException:
+        release_running(directory, token)
+        raise
+    # The marker now names the child, so this process exiting never makes it dead.
+    _adopt_running(directory, token, int(process.pid))
+    if isinstance(process, subprocess.Popen):
+        # POSIX direct child: reaped here while this process lives, never a zombie.
+        threading.Thread(target=process.wait, name="host-stage-reaper", daemon=True).start()
+
+
+def _launch_stage_kwargs(launch: Mapping[str, Any], directory: Path) -> dict[str, Any]:
+    from .worker_workspace import WorkerWorkspace
+
+    card = launch.get("card")
+    workspace = launch.get("workspace")
+    if not isinstance(card, Mapping) or not isinstance(workspace, Mapping):
+        raise HostStageError("host_stage_launch_invalid")
+    spec = parse_host_spec(card)
+    paths = sorted(str(path) for path in launch.get("paths") or [])
+    if spec is None or not paths:
+        raise HostStageError("host_validation_stage_candidate_empty")
+    return _stage_kwargs(
+        Path(str(launch["repo_root"])),
+        str(launch["request_id"]),
+        str(launch["task_id"]),
+        WorkerWorkspace.from_metadata(dict(workspace)),
+        card,
+        spec,
+        paths,
+        directory,
+        correction_patch=str(launch.get("correction_patch") or ""),
+        correction_digest=str(launch.get("correction_digest") or ""),
+    )
+
+
+def _launch_route_matches(launch: Mapping[str, Any], directory: Path) -> bool:
+    """A launch file runs only the stage of the directory it sits in.
+
+    Its ``repo_root``/``request_id`` must route (``stage_dir``) to
+    ``directory``; anything else, including an unreadable route, is refused.
+    """
+    try:
+        routed = stage_dir(Path(str(launch["repo_root"])), str(launch["request_id"]))
+        return routed.resolve() == directory.resolve()
+    except Exception:  # noqa: BLE001 -- fail closed: an unusable route never runs
+        return False
+
+
+def stage_child_main(argv: Sequence[str]) -> int:
+    """Entry of the detached stage child (NF-2026-02666): run one launched stage.
+
+    Re-stamps the running marker named by the launch file's token with this
+    pid, runs :func:`run_host_stage` (which persists ``result.json`` and
+    releases the marker) and exits. Stderr goes to :func:`stage_child_log`.
+    A failure before the result leaves the marker in place: once this process
+    is gone the next accept counts it as one failed attempt with that log's
+    tail. Exit 2 is an unusable launch file (wrong schema, a token that is not
+    a claimed ``uuid4().hex``, or a route naming another stage directory),
+    1 a logged failure.
+    """
+    if len(argv) != 2 or argv[0] != "--run-stage":
+        return 2
+    launch_path = Path(argv[1])
+    launch = _read_json(launch_path)
+    token = str(launch.get("token") or "") if isinstance(launch, Mapping) else ""
+    if not _is_stage_token(token) or not isinstance(launch, Mapping):
+        return 2
+    if launch.get("schema_id") != LAUNCH_SCHEMA_ID:
+        return 2
+    directory = launch_path.parent
+    previous = sys.stderr
+    with stage_child_log(directory, token).open("a", encoding="utf-8") as log:
+        sys.stderr = log
+        try:
+            print(f"host_stage_child pid={os.getpid()} started_at={_now()}", file=log, flush=True)
+            if not _launch_route_matches(launch, directory):
+                print("host_stage_child launch_route_mismatch", file=log, flush=True)
+                return 2
+            if not _adopt_running(directory, token, os.getpid()):
+                print("host_stage_child marker_not_owned", file=log, flush=True)
+                return 0
+            run_host_stage(**_launch_stage_kwargs(launch, directory), marker_token=token)
+        except BaseException:  # noqa: BLE001 -- logged; the marker stays for the attempt count
+            traceback.print_exc(file=log)
+            log.flush()
+            return 1
+        finally:
+            sys.stderr = previous
+    return 0
 
 
 def _stage_spec_and_paths(
@@ -3106,6 +3425,13 @@ def accept_step(
         directory = stage_dir(repo_root, request_id)
         if running_marker_live(directory):
             return PENDING_REFUSAL
+        # NF-2026-02666: a dead marker without a result is one failed attempt;
+        # after MAX_STAGE_ATTEMPTS the stage is refused by name, never restarted.
+        never = _never_completed_refusal(
+            directory, _attempt_identity(base_digest, correction_digest)
+        )
+        if never:
+            return never
         stage_kwargs = _stage_kwargs(
             repo_root,
             request_id,
@@ -3115,6 +3441,16 @@ def accept_step(
             spec,
             paths,
             directory,
+            correction_patch=correction_patch,
+            correction_digest=correction_digest,
+        )
+        launch = _launch_payload(
+            repo_root,
+            request_id,
+            task_id,
+            workspace,
+            card,
+            paths,
             correction_patch=correction_patch,
             correction_digest=correction_digest,
         )
@@ -3132,7 +3468,7 @@ def accept_step(
         except BaseException:
             release_running(directory, token)
             raise
-        _start_background(directory, request_id, token, stage_kwargs)
+        _start_background(directory, request_id, token, stage_kwargs, launch)
     except Exception as exc:  # noqa: BLE001 -- a named refusal, never an escaping raise
         return f"{ERROR_REFUSAL}:{type(exc).__name__}:{exc}"[:200]
     return PENDING_REFUSAL
