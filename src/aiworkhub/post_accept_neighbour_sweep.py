@@ -87,6 +87,11 @@ LASTFAILED_ATTR = "post_accept_sweep_lastfailed"
 ENRICHMENT_ERROR_ATTR = "enrichment_error"
 # A ``lastfailed`` cache larger than this is not read (bounded work).
 MAX_LASTFAILED_BYTES = 1 << 20
+# NF-2026-02668: every red attempt records at most this much of what its run printed.
+MAX_OUTPUT_TAIL_CHARS = 4096
+# The hold's reason names at most this many nodes and is cut to this many characters.
+HOLD_REASON_NODES = 5
+MAX_HOLD_REASON_CHARS = 1024
 
 # Bounded work: an entry over this many tests is not deferred (inline run); one sweep
 # drains at most this many entries (the rest stay queued for the next pass); reports
@@ -696,6 +701,11 @@ def run_sweep(
         result: dict[str, Any] = {}
         hold_error = ""
         drain = status == STATUS_GREEN
+        # NF-2026-02668: a red that named no node names the swept nodes it did not
+        # account for (or the unreadable entries it could not sweep) instead.
+        unaccounted: list[str] = []
+        if status != STATUS_GREEN and not failed:
+            unaccounted = list(unreadable if cause == "unreadable_queue_entry" else tests)
         if status == STATUS_RED:
             # Hold, then re-queue, then drain: the failing tests never leave the queue
             # while auto-accept is open, and a hold the re-queue could not back still
@@ -703,7 +713,7 @@ def run_sweep(
             recheck_id = f"{RECHECK_REQUEST_ID}:{sweep_id}"
             hold_error = _write_hold(
                 repo, status, sweep_id, evidence_path, failed, caused_by,
-                clear_requires=[recheck_id, *swept_ids],
+                clear_requires=[recheck_id, *swept_ids], cause=cause, unaccounted=unaccounted,
             )
             if hold_error:
                 status, cause = STATUS_UNRUNNABLE, f"hold_write_failed:{hold_error}"
@@ -720,7 +730,7 @@ def run_sweep(
         elif status == STATUS_UNRUNNABLE:
             hold_error = _write_hold(
                 repo, status, sweep_id, evidence_path, failed, caused_by,
-                clear_requires=swept_ids,
+                clear_requires=swept_ids, cause=cause, unaccounted=unaccounted,
             )
         drained = _drain(covered) if drain else set()
         record = {
@@ -740,15 +750,6 @@ def run_sweep(
             "attempts": attempts,
             "finished_at": time.time(),
         }
-        if status != STATUS_GREEN:
-            record["needfix"] = {
-                "title": f"Post-accept neighbour sweep {status}: {len(failed)} failing test(s)",
-                "category": "regression",
-                "failing_tests": failed[:MAX_REPORTED],
-                "failed_count": len(failed),
-                "caused_by": caused_by,
-                "cause": cause,
-            }
         result.update({
             "ran": True, "status": status, "cause": cause, "sweep_id": sweep_id,
             "test_count": len(tests), "entry_count": len(eligible),
@@ -756,6 +757,34 @@ def run_sweep(
             "failed_count": len(failed), "attempt_count": len(attempts),
             "duration_seconds": duration,
         })
+        if status != STATUS_GREEN:
+            reason = hold_reason(status, cause, failed, unaccounted, evidence_path)
+            if failed:
+                title = f"Post-accept neighbour sweep {status}: {len(failed)} failing test(s)"
+            else:
+                title = (
+                    f"Post-accept neighbour sweep {status} ({cause}): "
+                    f"{len(unaccounted)} swept test(s) unaccounted for"
+                )
+            record["needfix"] = {
+                "title": title,
+                "category": "regression",
+                "failing_tests": failed[:MAX_REPORTED],
+                "failed_count": len(failed),
+                "unaccounted_tests": unaccounted[:MAX_REPORTED],
+                "unaccounted_count": len(unaccounted),
+                "evidence_path": evidence_path,
+                "hold_reason": reason,
+                "caused_by": caused_by,
+                "cause": cause,
+            }
+            # The callback report names what the hold names.
+            result.update({
+                "hold_reason": reason,
+                "failing_tests": failed[:HOLD_REASON_NODES],
+                "unaccounted_tests": unaccounted[:HOLD_REASON_NODES],
+                "unaccounted_count": len(unaccounted),
+            })
         try:
             _write_json_replace(evidence_file, record)
             result["evidence_path"] = evidence_path
@@ -826,6 +855,31 @@ def _covered(
         return False
 
 
+def hold_reason(
+    status: str,
+    cause: str,
+    failed: Sequence[str],
+    unaccounted: Sequence[str],
+    evidence_path: str,
+) -> str:
+    """The hold's one-line reason: status, cause, the first nodes and the evidence path.
+
+    NF-2026-02668: accept_preview echoes this as its blocker reason, so a hold never
+    reads as a bare ``post_accept_neighbour_sweep_hold``. ``failed`` names the red
+    nodes; when nothing was named, ``unaccounted`` (the swept nodes the run did not
+    account for) is listed instead. At most :data:`HOLD_REASON_NODES` nodes and
+    :data:`MAX_HOLD_REASON_CHARS` characters (bounded output).
+    """
+    label, nodes = ("failing", list(failed)) if failed else ("unaccounted", list(unaccounted))
+    shown = ",".join(nodes[:HOLD_REASON_NODES]) or "none"
+    more = f" (+{len(nodes) - HOLD_REASON_NODES} more)" if len(nodes) > HOLD_REASON_NODES else ""
+    text = (
+        f"post_accept_neighbour_sweep_{status}: cause={cause or 'unknown'}; "
+        f"evidence={evidence_path or 'unwritten'}; {label}={shown}{more}"
+    )
+    return text[:MAX_HOLD_REASON_CHARS]
+
+
 def _write_hold(
     repo: Any,
     status: str,
@@ -835,12 +889,16 @@ def _write_hold(
     caused_by: Sequence[Mapping[str, Any]],
     *,
     clear_requires: Sequence[str],
+    cause: str = "",
+    unaccounted: Sequence[str] = (),
 ) -> str:
     """Set (or extend) the auto-accept hold; ``""`` on success, else the error type.
 
     ``clear_requires`` names the queue entries a green sweep must drain before the
     hold clears; a still-queued requirement of an earlier hold is carried over. A
-    hold this module cannot parse is left in place (it stays held).
+    hold this module cannot parse is left in place (it stays held). The hold names
+    its ``cause``, the failing nodes or -- when none was named -- the unaccounted
+    swept nodes, and the evidence path, in its fields and in :func:`hold_reason`.
     """
     required = [request_id for request_id in clear_requires if request_id]
     previous = hold_state(repo)
@@ -857,10 +915,15 @@ def _write_hold(
         _write_json_replace(hold_path(repo), {
             "schema_id": HOLD_SCHEMA_ID,
             "held": True,
-            "reason": f"post_accept_neighbour_sweep_{status}",
+            "reason": hold_reason(status, cause, failed, unaccounted, evidence_path),
+            "status": status,
+            "cause": cause,
             "sweep_id": sweep_id,
             "evidence_path": evidence_path,
             "failing_tests": list(failed[:20]),
+            "failed_count": len(failed),
+            "unaccounted_tests": list(unaccounted[:20]),
+            "unaccounted_count": len(unaccounted),
             "caused_by_request_ids": [str(row.get("request_id") or "") for row in caused_by][:20],
             "clear_requires": sorted(dict.fromkeys(required)),
             "set_at": time.time(),
@@ -912,20 +975,22 @@ def _execute_with_rerun(
     There is never a second rerun and an unknown result never becomes green.
     """
     started = clock()
-    status, failed, cause, evidence, complete = _execute(execute, tests)
-    attempts = [_attempt_record(1, status, cause, failed, tests, False, clock() - started)]
+    status, failed, cause, evidence, complete, tail = _execute_detailed(execute, tests)
+    attempts = [_attempt_record(
+        1, status, cause, failed, tests, False, clock() - started, output_tail=tail
+    )]
     if status != STATUS_RED:
         return status, failed, cause, evidence, attempts
     rerun_tests = tuple(failed) if failed and complete else tests
     variant = getattr(execute, SERIAL_VARIANT_ATTR, None)
     started = clock()
-    again, again_failed, again_cause, again_evidence, _complete = _execute(
+    again, again_failed, again_cause, again_evidence, _complete, again_tail = _execute_detailed(
         variant if callable(variant) else execute, rerun_tests
     )
     serial, serial_reason = _serial_outcome(variant)
     attempts.append(_attempt_record(
         2, again, again_cause, again_failed, rerun_tests, serial, clock() - started,
-        serial_reason=serial_reason,
+        serial_reason=serial_reason, output_tail=again_tail,
     ))
     if again == STATUS_GREEN:
         green = _headed(again_evidence, evidence)
@@ -967,8 +1032,9 @@ def _attempt_record(
     seconds: float,
     *,
     serial_reason: str = "",
+    output_tail: str = "",
 ) -> dict[str, Any]:
-    record = {
+    record: dict[str, Any] = {
         "attempt": number,
         "status": status,
         "cause": cause,
@@ -981,6 +1047,10 @@ def _attempt_record(
     }
     if serial_reason:
         record["serial_reason"] = serial_reason
+    if status != STATUS_GREEN:
+        # NF-2026-02668: every red (or unrunnable) attempt carries what its run printed;
+        # ``""`` when the run left no output this module may record.
+        record["output_tail"] = output_tail[-MAX_OUTPUT_TAIL_CHARS:]
     return record
 
 
@@ -995,39 +1065,108 @@ def _execute(
     (:data:`LASTFAILED_ATTR`). ``complete`` is ``True`` only when the names are known
     to be every red node. A red naming nothing is ``failures_unparsed`` -- still red.
     """
+    status, failed, cause, evidence, complete, _tail = _execute_detailed(execute, tests)
+    return status, failed, cause, evidence, complete
+
+
+def _execute_detailed(
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool, str]:
+    """:func:`_execute` plus the run's bounded output tail (``""`` when green or unknown).
+
+    NF-2026-02668: an exception without the refusal shape whose runner rows
+    (``results``) show a red run -- a timeout, a crashed worker, a missing report --
+    ran the tests and is red (and so rerun), never an unrunnable skip; an exception
+    without red rows stays unrunnable. The tail comes only from the refusal's own
+    ``output_tail`` or the runner rows, never from exception text.
+    """
     if not tests:
-        return STATUS_GREEN, [], "", None, True
+        return STATUS_GREEN, [], "", None, True, ""
     prefix = accept_neighbour_tests.NEIGHBOUR_FAILURE_PREFIX
     try:
         evidence = execute(tests)
     except Exception as exc:  # noqa: BLE001 -- every failure is named, none is a pass
         text = str(exc)
+        rows = getattr(exc, "results", None)
+        lastfailed = getattr(exc, LASTFAILED_ATTR, None)
         if text.startswith(prefix):
             payload = _payload(text[len(prefix):])
             named = _test_ids(payload.get("failed"))
             failed = _merged(
-                named, payload.get("environment_suspect_nodes"),
-                _row_failures(getattr(exc, "results", None)), getattr(exc, LASTFAILED_ATTR, None),
+                named, payload.get("environment_suspect_nodes"), _row_failures(rows), lastfailed,
             )
             complete = bool(named) and _count(payload.get("failed_omitted")) == 0
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return STATUS_RED, failed, cause, None, complete
+            return STATUS_RED, failed, cause, None, complete, _attempt_output_tail(payload, rows)
+        if _red_rows(rows):
+            failed = _merged(_row_failures(rows), lastfailed)
+            cause = "neighbour_tests_failed" if failed else "failures_unparsed"
+            return STATUS_RED, failed, cause, None, False, _attempt_output_tail({}, rows)
         # Only the type: the text can carry host paths or user names, and this cause
         # lands in evidence that can become a NeedFix in a public repository.
-        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False
+        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False, ""
     if not isinstance(evidence, Mapping):
-        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False
+        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False, ""
     base_red = evidence.get("base_red")
     if base_red:
         nodes = _test_ids(base_red.get("nodes") if isinstance(base_red, Mapping) else None)
         failed = nodes or _evidence_failures(evidence)
         cause = "red_on_canonical_head" if failed else "failures_unparsed"
-        return STATUS_RED, failed, cause, evidence, bool(nodes)
+        tail = _attempt_output_tail({}, evidence.get("validation"))
+        return STATUS_RED, failed, cause, evidence, bool(nodes), tail
     if evidence.get("passed") is not True:
         failed = _evidence_failures(evidence)
         cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-        return STATUS_RED, failed, cause, evidence, False
-    return STATUS_GREEN, [], "", evidence, True
+        tail = _attempt_output_tail({}, evidence.get("validation"))
+        return STATUS_RED, failed, cause, evidence, False, tail
+    return STATUS_GREEN, [], "", evidence, True, ""
+
+
+def _red_rows(rows: Any) -> list[Mapping[str, Any]]:
+    """The runner rows that ran red: a non-zero (or unknown) exit code, or a timeout."""
+    if not isinstance(rows, list):
+        return []
+    return [
+        row for row in rows
+        if isinstance(row, Mapping) and (row.get("returncode") != 0 or row.get("timed_out"))
+    ]
+
+
+def _attempt_output_tail(payload: Mapping[str, Any], rows: Any) -> str:
+    """The last :data:`MAX_OUTPUT_TAIL_CHARS` a red run printed, ANSI stripped; ``""`` if none.
+
+    The refusal's own ``output_tail`` when it has one, else the red rows' stdout and
+    stderr tails, else the refusal's structured ``first_failure`` / ``failure_reasons``.
+    Not the owner's ``accept_neighbour_tests._output_tail``: that one drops the tail of
+    any row naming a node (NF-2026-02408), while a sweep attempt records every red's
+    output. Bounded work: each text is cut to the bound before it is joined.
+    """
+    texts: list[str] = []
+    own = payload.get("output_tail")
+    if isinstance(own, str) and own:
+        texts.append(own[-MAX_OUTPUT_TAIL_CHARS:])
+    else:
+        for row in _red_rows(rows):
+            texts.extend(
+                text[-MAX_OUTPUT_TAIL_CHARS:]
+                for text in (row.get("stdout_tail"), row.get("stderr_tail"))
+                if isinstance(text, str) and text
+            )
+    if not texts:
+        first = payload.get("first_failure")
+        if isinstance(first, str) and first:
+            texts.append(first[-MAX_OUTPUT_TAIL_CHARS:])
+        reasons = payload.get("failure_reasons")
+        if isinstance(reasons, Mapping):
+            texts.extend(
+                f"{node}: {reason}"[-MAX_OUTPUT_TAIL_CHARS:]
+                for node, reason in list(reasons.items())[:HOLD_REASON_NODES]
+                if isinstance(node, str) and isinstance(reason, str) and reason
+            )
+    if not texts:
+        return ""
+    joined = accept_neighbour_tests._strip_ansi("\n".join(texts[-(HOLD_REASON_NODES + 1):]))
+    return joined[-MAX_OUTPUT_TAIL_CHARS:]
 
 
 def _payload(text: str) -> Mapping[str, Any]:

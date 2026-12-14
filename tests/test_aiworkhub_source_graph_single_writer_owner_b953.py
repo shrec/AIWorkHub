@@ -157,7 +157,9 @@ _CHILD = textwrap.dedent(
             result["record"] = record
         result["writer_owner"] = daemon.health()["writer_owner"]
     finally:
-        daemon.stop(timeout=30.0)
+        # NF-2026-02668: the stop shares the load-scaled bound too; a fixed 30 s stop
+        # could overrun under sweep load and leave the owner record behind.
+        daemon.stop(timeout=HANG)
     out.write_text(json.dumps(result), encoding="utf-8")
     """
 )
