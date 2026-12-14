@@ -4175,13 +4175,18 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             finalization_neighbour_tests=red_neighbours,
         ))
     # NF-2026-02621: a red post-accept neighbour sweep routes auto-accept to the manager.
+    # NF-2026-02686: it is reported under ``auto_accept_hold``, never in ``blockers``
+    # (``blocked``/``blockers`` mean "refuses accept_review"; only the lane refuses on it).
     from . import post_accept_neighbour_sweep as _sweep
 
     sweep_hold = _sweep.hold_state(self.repo)
-    if sweep_hold is not None:
-        preview_blockers.append(_blocker(
+    auto_accept_hold = (
+        _blocker(
             _sweep.HOLD_BLOCKER_KIND, str(sweep_hold.get("reason") or ""), auto_accept_hold=sweep_hold
-        ))
+        )
+        if sweep_hold is not None
+        else None
+    )
     if correction_report is not None and not correction_report["ok"]:
         preview_blockers.append({
             **_blocker("manager_correction_invalid", correction_report["reason"]),
@@ -4209,6 +4214,8 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         "pending_context_write_intents": intents,
         **fold,
         "blockers": preview_blockers,
+        # NF-2026-02686: the sweep hold refuses only the auto-accept lane, never accept_review.
+        "auto_accept_hold": auto_accept_hold,
         # NF-2026-02080: advisory only -- warnings here never join ``blockers``.
         "base_ci": _base_ci_advisory(self.repo),
         # NF-2026-01106: present only when a correction was handed in, so a

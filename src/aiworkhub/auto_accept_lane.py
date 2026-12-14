@@ -324,6 +324,12 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
         if preview.get("blocked") is not False and not blockers:
             # Blocked with nothing named, or an unknown ``blocked``: never clear.
             reasons.append(REASON_PREVIEW_BLOCKED)
+        # NF-2026-02686: the post-accept sweep hold refuses only this lane.
+        # A present but malformed hold still refuses (fail closed).
+        raw_hold = preview.get("auto_accept_hold")
+        if raw_hold is not None:
+            kind = str(_mapping(raw_hold).get("kind") or "") or "auto_accept_hold"
+            reasons.append(f"{REASON_PREVIEW_BLOCKED}:{kind}")
 
     for row in _rows(gates.get("destructive_diff_checks")):
         if str(row.get("status") or "") == quality_evidence.STATUS_FAILED:
