@@ -491,7 +491,10 @@ def test_a_walk_whose_bindings_never_settle_fails_closed() -> None:
     assert tis.contract_facts(RULES, _FILES[RULES].encode("utf-8"))[0].scan_round_cap == 0
     files = {**_FILES, deep: text, _EXTRA: _EXTRA_TEXT}
     added, _stats, refusal = _contracts(files, [tis.ChangedFile(_EXTRA, "added")], {})
-    assert (added, refusal) == ({}, f"contract_scan_unsettled:{deep}:{rounds}")
+    # NF-2026-02690: the unsettled walk reads an unknown subset of the repository, so it is
+    # held as a walk of the root -- selected for any change -- and refuses nothing else.
+    assert refusal is None
+    assert added == {RULES: _RULE_SRC, deep: (f"contract_scan_unsettled:{deep}:{rounds}",)}
 
 
 def test_an_upward_search_for_the_root_settles_and_walks_the_repository() -> None:

@@ -2404,11 +2404,14 @@ class _Selector:
         literal (``names_literal:<path>:<literal>``), or monkeypatches a changed name of a
         module it imports or names (``monkeypatches:<path>::<name>``), within the
         ``CONTRACT_*`` bounds. A test file another rule selected whole is no addition.
-        Returns (the test files added with their reasons, the counts, a refusal or None): an
-        unreadable changed file (``contract_unreadable:<path>[:<cause>]``), a changed file
-        without a base blob (``contract_base_unreadable:<path>``), a walk whose bindings did
-        not settle (``contract_scan_unsettled:<path>:<rounds>``) or too many terms refuse
-        (fail closed to the full check). A changed file never matches its own terms.
+        A walk whose bindings did not settle reads an unknown subset of the repository, so it
+        ties its file's test targets to any change (``contract_scan_unsettled:<path>:<rounds>``,
+        NF-2026-02690). Returns (the test files added with their reasons, the counts, a
+        refusal or None): an unreadable changed file (``contract_unreadable:<path>[:<cause>]``),
+        a changed file without a base blob (``contract_base_unreadable:<path>``), an unsettled
+        walk a conftest fans out past ``CONTRACT_MAX_TERM_TEST_FILES``
+        (``contract_scan_unsettled:<path>:<rounds>``) or too many terms refuse (fail closed to
+        the full check). A changed file never matches its own terms.
         """
         sources = self.new_sources
         files = sorted(path for path in sources if path.startswith(_CONTRACT_ROOT))
@@ -2426,11 +2429,9 @@ class _Selector:
             "contract_selected": 0,
         }
         # A walk whose receiver bindings never settled within the round cap reads an unknown
-        # set of directories: no bounded selection holds it (fail closed to the full check).
-        unsettled = [path for path in files if facts[path].scan_round_cap]
-        if unsettled:
-            path = unsettled[0]
-            return {}, stats, f"contract_scan_unsettled:{path}:{facts[path].scan_round_cap}"
+        # subset of the repository: it is held as a walk of the root (NF-2026-02690), never
+        # as a refusal of every other selection.
+        unsettled = {path: facts[path].scan_round_cap for path in files if facts[path].scan_round_cap}
         tests = [path for path in files if is_test_module(path)]
         reach: dict[str, tuple[frozenset[str], bool]] = {}
 
@@ -2476,6 +2477,16 @@ class _Selector:
             for prefix in sorted(facts[path].scan_prefixes):
                 if any(not prefix or item == prefix or item.startswith(f"{prefix}/") for item in changed):
                     stage("rule", prefix or ".", [path], f"rule_scan:{prefix or '.'}", False)
+        for path in unchanged:
+            if path not in unsettled or not changed:
+                continue
+            # Scan prefix "" ties the file to any change; a conftest fan-out past the cap
+            # names no bounded selection, so only then does the unsettled walk refuse.
+            reason = f"contract_scan_unsettled:{path}:{unsettled[path]}"
+            found, fanned = targets(path)
+            if fanned and len(found) > CONTRACT_MAX_TERM_TEST_FILES:
+                return {}, stats, reason
+            stage("unsettled", path, [path], reason, False)
         exists = sources.__contains__
         for path in unchanged:
             for dotted in sorted(facts[path].source_modules):
