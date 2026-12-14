@@ -49,7 +49,15 @@ whose *body* contains it, and the tests are selected by these rules:
   repository module or an unknown one -- is selected for any change
   (``dynamic_import:<path>``); a literal target is also an import edge;
 * when the importers of a changed or stale file include a ``conftest.py``, every test
-  file under that conftest's directory is selected (``conftest:<conftest>:<reason>``);
+  file under that conftest's directory is selected (``conftest:<conftest>:<reason>``):
+  for a located module-level change only when importing the conftest imports the file at
+  import time, or the conftest imports it directly inside a function and the hunks touched
+  a top-level name it reaches through that import or import-time code (NF-2026-02691,
+  :meth:`_Selector._pick_conftests`); a dynamic, unparsable or star-importing conftest, an
+  unrecorded function-local import or an unresolvable use of one keeps the fan-out, noted
+  as ``conftest_fanout_kept:<conftest>:<cause>``. A function-body edit fans out
+  (``conftest:<conftest>:references:<path>``) only when a conftest function no recorded
+  row vouches for (a hook, a wider-scope fixture's teardown) reaches the edited name;
 * a stale Python source that is no test module nor conftest is classified like a change
   when git still holds its recorded content -- at the map's ``recorded_commit`` or in
   one of the last ``DRIFT_HISTORY_DEPTH`` commits touching it, matched by digest: the
@@ -301,6 +309,9 @@ class ImportScan:
     static: frozenset[str]
     dynamic: frozenset[str]  # repository files a literal dynamic import target names
     opaque: bool  # a dynamic import whose target is not a literal: it can be any module
+    # NF-2026-02691: the static and literal dynamic targets imported at import time, by an
+    # import or call not nested in a ``def``/``async def``/``lambda`` body.
+    import_time: frozenset[str] = frozenset()
 
 
 def _call_name(node: ast.expr) -> str | None:
@@ -355,35 +366,56 @@ def _dynamic_target(node: ast.Call) -> tuple[bool, str | None]:
 def scan_imports(
     source: bytes | str, exists: Callable[[str], bool], *, origin: str | None = None
 ) -> ImportScan | None:
-    """The repository files ``source`` imports, statically and dynamically; None if unparsable."""
+    """The repository files ``source`` imports, statically and dynamically; None if unparsable.
+
+    ``import_time`` holds those an import or call outside every function body imports
+    (NF-2026-02691): a decorator, a default, a class body or an ``if`` at module level runs
+    when the module is imported, a ``def``/``async def``/``lambda`` body only when called.
+    """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return None
     static: set[str] = set()
     dynamic: set[str] = set()
+    eager: set[str] = set()
     opaque = False
-    for node in ast.walk(tree):
+    pending: list[tuple[ast.AST, bool]] = [(tree, False)]
+    while pending:
+        node, nested = pending.pop()
+        found: set[str] = set()
         if isinstance(node, ast.Import):
             for alias in node.names:
-                static.update(resolve_module(alias.name, exists, origin=origin))
+                found.update(resolve_module(alias.name, exists, origin=origin))
+            static |= found
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
-            static.update(resolve_module(module, exists, origin=origin, level=node.level))
+            found.update(resolve_module(module, exists, origin=origin, level=node.level))
             for alias in node.names:
                 if alias.name != "*":
                     dotted = f"{module}.{alias.name}" if module else alias.name
-                    static.update(resolve_module(dotted, exists, origin=origin, level=node.level))
+                    found.update(resolve_module(dotted, exists, origin=origin, level=node.level))
+            static |= found
         elif isinstance(node, ast.Call):
             is_dynamic, target = _dynamic_target(node)
             if target is not None:
-                dynamic.update(resolve_module(target, exists, origin=origin))
+                found.update(resolve_module(target, exists, origin=origin))
+                dynamic |= found
             elif is_dynamic:
                 opaque = True
+        if not nested:
+            eager |= found
+        inner: set[int] = set()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            inner = {id(statement) for statement in node.body}
+        elif isinstance(node, ast.Lambda):
+            inner = {id(node.body)}
+        pending.extend((child, nested or id(child) in inner) for child in ast.iter_child_nodes(node))
     if origin is not None:
         static.discard(origin)
         dynamic.discard(origin)
-    return ImportScan(frozenset(static), frozenset(dynamic), opaque)
+        eager.discard(origin)
+    return ImportScan(frozenset(static), frozenset(dynamic), opaque, frozenset(eager))
 
 
 def imported_files(
@@ -416,14 +448,18 @@ class ImportGraph:
         # target; opaque: the subset whose target is unknown, or that does not parse.
         self.dynamic: set[str] = set()
         self.opaque: set[str] = set()
+        # NF-2026-02691: the subset of each file's edges it imports at import time.
+        self._import_time: dict[str, set[str]] = {}
         for path, data in sources.items():
             scan = scan_imports(data, exists, origin=path)
             if scan is None:
                 self._edges[path] = set()
+                self._import_time[path] = set()
                 self.dynamic.add(path)
                 self.opaque.add(path)
                 continue
             self._edges[path] = set(scan.static | scan.dynamic)
+            self._import_time[path] = set(scan.import_time)
             if scan.dynamic or scan.opaque:
                 self.dynamic.add(path)
             if scan.opaque:
@@ -432,18 +468,210 @@ class ImportGraph:
         for path, targets in self._edges.items():
             for target in targets:
                 self._reverse.setdefault(target, set()).add(path)
+        self._import_time_reverse: dict[str, set[str]] = {}
+        for path, targets in self._import_time.items():
+            for target in targets:
+                self._import_time_reverse.setdefault(target, set()).add(path)
 
     def importers(self, targets: Iterable[str]) -> set[str]:
         """``targets`` and every file that imports one of them, transitively."""
         return _reach(targets, self._reverse)
 
+    def import_time_importers(self, targets: Iterable[str]) -> set[str]:
+        """``targets`` and every file whose import imports one of them, transitively over
+        import-time edges only (NF-2026-02691): importing such a file runs the target."""
+        return _reach(targets, self._import_time_reverse)
+
     def direct_importers(self, target: str) -> set[str]:
         """The files whose own import statements name ``target`` (NF-2026-02542)."""
         return set(self._reverse.get(target, ()))
 
+    def local_imports(self, path: str) -> set[str]:
+        """The files ``path`` imports only inside a function body (NF-2026-02691)."""
+        return self._edges.get(path, set()) - self._import_time.get(path, set())
+
     def closure(self, starts: Iterable[str]) -> set[str]:
         """``starts`` and every file they import, transitively."""
         return _reach(starts, self._edges)
+
+
+@dataclass(frozen=True)
+class LocalImport:
+    """How a conftest imports one repository file inside function bodies (NF-2026-02691).
+
+    ``owners`` maps each conftest top-level name (the first piece of a recorded qualname)
+    whose body imports the file to the top-level names of the file it reaches through the
+    imported binding, None when one use of the binding is not an attribute nor a literal
+    ``getattr``/``setattr``/``delattr`` name; ``eager_owners`` are the wider-scope generator
+    fixtures among them, whose teardown no row records.
+    """
+
+    owners: Mapping[str, frozenset[str] | None]
+    eager_owners: frozenset[str] = frozenset()
+
+    def references(self) -> frozenset[str] | None:
+        """The names every owner reaches together; None when one owner's are unknown."""
+        found: set[str] = set()
+        for names in self.owners.values():
+            if names is None:
+                return None
+            found |= names
+        return frozenset(found)
+
+
+@dataclass(frozen=True)
+class _Touched:
+    """What a located change touched in its module, for the conftest rule (NF-2026-02691).
+
+    ``names``: the top-level names its hunks touched, None when they touched import-time
+    code; ``module_level``: whether importing the module can now behave differently.
+    """
+
+    names: frozenset[str] | None
+    module_level: bool
+
+
+def _alias_references(scope: ast.AST, bound: str) -> frozenset[str] | None:
+    """The attributes ``scope`` reads off the name ``bound``; None on any other use of it."""
+    names: set[str] = set()
+    consumed: set[int] = set()
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == bound:
+            names.add(node.attr)
+            consumed.add(id(node.value))
+        elif (
+            isinstance(node, ast.Call)
+            and _call_name(node.func) in _DYNAMIC_ATTRIBUTE_CALLS
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == bound
+        ):
+            literal = _literal_text(node.args[1])
+            if literal is None:
+                return None
+            names.add(literal)
+            consumed.add(id(node.args[0]))
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Name) and node.id == bound and id(node) not in consumed:
+            return None
+    return frozenset(names)
+
+
+def _package_references(chain: Sequence[str], dotted: str, level: int) -> dict[str, frozenset[str] | None]:
+    """For the package files of ``chain`` (all but its last), the name of the next piece of
+    an absolute ``dotted`` each one binds; None when the pieces cannot be paired."""
+    segments = [part for part in dotted.split(".") if part]
+    paired = not level and len(segments) == len(chain)
+    return {
+        file: frozenset({segments[index + 1]}) if paired else None for index, file in enumerate(chain[:-1])
+    }
+
+
+def _local_alias_targets(
+    node: ast.Import | ast.ImportFrom, alias: ast.alias, scope: ast.AST, origin: str, exists: Callable[[str], bool]
+) -> dict[str, frozenset[str] | None]:
+    """The repository files one function-local import alias runs, with the top-level names
+    of each that the enclosing function ``scope`` can reach through it (NF-2026-02691)."""
+    if isinstance(node, ast.Import):
+        chain = resolve_module(alias.name, exists, origin=origin)
+        if not chain:
+            return {}
+        found = _package_references(chain, alias.name, 0)
+        complete = len(chain) == len([part for part in alias.name.split(".") if part])
+        if alias.asname and complete:
+            found[chain[-1]] = _alias_references(scope, alias.asname)
+        elif "." not in alias.name and complete:
+            found[chain[-1]] = _alias_references(scope, alias.name)
+        else:  # ``import a.b`` binds ``a``: the attribute path to ``b`` is not followed
+            found = dict.fromkeys(chain)
+        return found
+    module = node.module or ""
+    package = resolve_module(module, exists, origin=origin, level=node.level)
+    dotted = f"{module}.{alias.name}" if module else alias.name
+    member = resolve_module(dotted, exists, origin=origin, level=node.level)
+    if not package and not member:
+        return {}
+    bound = alias.asname or alias.name
+    if len(member) > len(package) and tuple(member[: len(package)]) == tuple(package):
+        found = _package_references(member, dotted, node.level)
+        found[member[-1]] = _alias_references(scope, bound)
+        return found
+    if not package:
+        return dict.fromkeys(member)
+    found = _package_references(package, module, node.level)
+    found[package[-1]] = frozenset({alias.name})
+    for file in member:  # a name the module binds: no other file than its own chain runs
+        found.setdefault(file, None)
+    return found
+
+
+def _wide_generator_fixture(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether ``node`` has teardown (a ``yield`` or a ``request.addfinalizer`` call) and is
+    decorated with a non-``function`` (or computed) scope."""
+    # ponytail: an aliased decorator (``wide = pytest.fixture(scope="session")``) reads as
+    # function scope; resolve module-level aliases if a conftest ever defines one.
+    scoped = any(
+        isinstance(decorator, ast.Call)
+        and any(keyword.arg == "scope" and _literal_text(keyword.value) != "function" for keyword in decorator.keywords)
+        for decorator in node.decorator_list
+    )
+    return scoped and any(
+        isinstance(part, (ast.Yield, ast.YieldFrom))
+        or (isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "addfinalizer")
+        for part in ast.walk(node)
+    )
+
+
+def conftest_local_imports(
+    source: bytes, origin: str, exists: Callable[[str], bool]
+) -> tuple[dict[str, LocalImport], str | None]:
+    """Each repository file a conftest imports inside a function body (NF-2026-02691).
+
+    Returns (file -> :class:`LocalImport`, refusal): ``unparsable`` or ``star_import``
+    refuse, and the conftest then keeps the transitive fan-out of every static edge.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {}, "unparsable"
+    if any(
+        isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names) for node in ast.walk(tree)
+    ):
+        return {}, "star_import"
+    owners: dict[str, dict[str, frozenset[str] | None]] = {}
+    eager_owners: dict[str, set[str]] = {}
+    # (node, outermost enclosing function, top-level name, inside a wide generator fixture)
+    pending: list[tuple[ast.AST, ast.AST | None, str | None, bool]] = [(tree, None, None, False)]
+    while pending:
+        node, scope, top, eager = pending.pop()
+        if isinstance(node, (ast.Import, ast.ImportFrom)) and scope is not None:
+            owner = top or ""
+            for alias in node.names:
+                for file, references in _local_alias_targets(node, alias, scope, origin, exists).items():
+                    if file == origin:
+                        continue
+                    reached = owners.setdefault(file, {})
+                    if owner in reached:
+                        seen = reached[owner]
+                        references = None if seen is None or references is None else seen | references
+                    reached[owner] = references
+                    if eager:
+                        eager_owners.setdefault(file, set()).add(owner)
+            continue
+        for child in ast.iter_child_nodes(node):
+            child_scope, child_top, child_eager = scope, top, eager
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                name = "<lambda>" if isinstance(child, ast.Lambda) else child.name
+                child_top = top or name
+                if scope is None and not isinstance(child, ast.ClassDef):
+                    child_scope = child
+                    child_eager = not isinstance(child, ast.Lambda) and _wide_generator_fixture(child)
+            pending.append((child, child_scope, child_top, child_eager))
+    found = {
+        file: LocalImport(dict(reached), frozenset(eager_owners.get(file, ())))
+        for file, reached in owners.items()
+    }
+    return found, None
 
 
 @dataclass
@@ -1943,6 +2171,10 @@ class _Selector:
         self.notes: set[str] = set()
         # NF-2026-02645: why a changed file's new side was unreadable, named in the refusal.
         self.contract_unreadable: dict[str, str] = {}
+        # NF-2026-02691: per conftest of this selection, its function-local imports and the
+        # top-level names of it the map's rows executed; bounded by the conftests present.
+        self._conftest_imports: dict[str, tuple[dict[str, LocalImport], str | None]] = {}
+        self._conftest_recorded: dict[str, frozenset[str]] = {}
 
     def _pick(self, test: str, reason: str, into: dict[str, set[str]] | None = None) -> None:
         """Select ``test`` for ``reason``; ``into`` stages the pick instead (NF-2026-02542)."""
@@ -2035,8 +2267,14 @@ class _Selector:
         return Selection(False, (), selected, changed_paths, notes, contract, stats)
 
     def _pick_importers(
-        self, graph: ImportGraph, modules: Iterable[str], reason: str, drifted: str | None = None
+        self,
+        graph: ImportGraph,
+        modules: Iterable[str],
+        reason: str,
+        drifted: str | None = None,
+        touched: _Touched | None = None,
     ) -> None:
+        modules = set(modules)
         importers = graph.importers(modules)
         for nodeid, test in self.tests.items():
             if self._own_judged(test, drifted):
@@ -2044,10 +2282,111 @@ class _Selector:
             if test.file in importers or not importers.isdisjoint(test.code_files):
                 self._pick(nodeid, reason)
         # A conftest runs before every test under its directory: if importing it can
-        # break, so can every one of them, whatever they executed.
+        # break, so can every one of them, whatever they executed. Without located hunks
+        # (a stale file) every static edge still counts, as before NF-2026-02691.
+        if touched is None:
+            for conftest in sorted(importers):
+                if conftest.rsplit("/", 1)[-1] == _CONFTEST:
+                    self._pick_tests_under(conftest, f"conftest:{conftest}:{reason}")
+            return
+        self._pick_conftests(graph, modules, reason, importers, touched)
+
+    def _pick_conftests(
+        self, graph: ImportGraph, modules: set[str], reason: str, importers: set[str], touched: _Touched
+    ) -> None:
+        """Fan a located change of ``modules`` out through each conftest it can break (NF-2026-02691).
+
+        ``importers`` is every file reaching ``modules`` over any static edge, a superset of
+        the candidates. A module-level change (``touched.module_level``) fans a conftest out
+        when importing it imports a changed module (:meth:`ImportGraph.import_time_importers`),
+        also through a function-local import no row vouches for (a hook, a helper only they
+        call, a wider-scope generator fixture): those are import-time edges here. It also fans
+        out when the conftest imports a changed module directly inside a function and the
+        hunks touched a top-level name the conftest reaches through that import, or the
+        module's import-time code (``touched.names`` None). A change deeper behind a
+        function-local import does not: the rows of the tests that ran the importing function
+        hold the conftest's code, so the per-test rule selects them. A body edit fans out only
+        when such an unvouched-for function reaches the edited name (``references:<path>``):
+        what a recorded one runs is in the rows already. A dynamic, opaque, unparsable or
+        star-importing conftest, or a use of the binding that names no attribute, keeps the
+        fan-out of a module-level change, with a note.
+        """
+        reached = graph.import_time_importers(modules) if touched.module_level else set()
         for conftest in sorted(importers):
-            if conftest.rsplit("/", 1)[-1] == _CONFTEST:
+            if conftest.rsplit("/", 1)[-1] != _CONFTEST:
+                continue
+            fan, note = (True, None) if conftest in reached else self._conftest_fans(
+                graph, conftest, modules, reached, touched
+            )
+            if note is not None:
+                self.notes.add(f"conftest_fanout_kept:{conftest}:{note}")
+            if fan:
                 self._pick_tests_under(conftest, f"conftest:{conftest}:{reason}")
+
+    def _conftest_fans(
+        self, graph: ImportGraph, conftest: str, modules: set[str], reached: set[str], touched: _Touched
+    ) -> tuple[bool, str | None]:
+        """(whether a conftest the import-time edges do not reach still fans out, why if it
+        fails closed). See :meth:`_pick_conftests`."""
+        if conftest in graph.dynamic:
+            return (True, "dynamic_import") if touched.module_level else (False, None)
+        if conftest not in self._conftest_imports:
+            source = self.new_sources.get(conftest)
+            exists = self.new_sources.__contains__
+            analysis: tuple[dict[str, LocalImport], str | None] = ({}, "unreadable")
+            if source is not None:
+                analysis = conftest_local_imports(source, conftest, exists)
+            self._conftest_imports[conftest] = analysis
+        local, refusal = self._conftest_imports[conftest]
+        if refusal is not None:
+            return (True, refusal) if touched.module_level else (False, None)
+        recorded = self._recorded_tops(conftest)
+        for file in sorted(graph.local_imports(conftest)):
+            found = local.get(file)
+            if found is None:  # an edge the analysis cannot explain
+                if touched.module_level:
+                    return True, f"unresolved_import:{file}"
+                continue
+            # Owners no row vouches for: never executed in a test window, or a wider-scope
+            # generator fixture whose teardown runs outside every window.
+            uncovered = sorted(o for o in found.owners if o not in recorded or o in found.eager_owners)
+            if touched.module_level:
+                if uncovered:
+                    if file in reached:  # an import-time edge, in effect
+                        where = "wide_generator_fixture" if uncovered[0] in found.eager_owners else uncovered[0]
+                        return True, f"unrecorded_import:{file}:{where}"
+                    continue
+                references = found.references()
+                if references is None:
+                    # The binding escapes (returned, passed on): what reads it is unknown.
+                    return True, f"unresolvable_reference:{file}"
+                if file in modules and (touched.names is None or not touched.names.isdisjoint(references)):
+                    return True, None
+                continue
+            # A body edit: what a covered owner runs is in the rows (``executes:``); only an
+            # uncovered owner can run the edited function unseen.
+            if file not in modules:
+                continue
+            for owner in uncovered:
+                names = found.owners[owner]
+                if names is None:
+                    return True, f"unresolvable_reference:{file}"
+                if touched.names is not None and not touched.names.isdisjoint(names):
+                    return True, None
+        return False, None
+
+    def _recorded_tops(self, conftest: str) -> frozenset[str]:
+        """The top-level names of ``conftest`` whose code some recorded test row executed."""
+        if conftest not in self._conftest_recorded:
+            prefix = f"{conftest}::"
+            self._conftest_recorded[conftest] = frozenset(
+                item[len(prefix) :].split(".", 1)[0]
+                for test in self.tests.values()
+                if conftest in test.code_files
+                for item in test.code
+                if item.startswith(prefix)
+            )
+        return self._conftest_recorded[conftest]
 
     def _apply_change(
         self,
@@ -2073,7 +2412,9 @@ class _Selector:
             if path in test.reads:
                 self._pick(nodeid, f"{prefix}reads:{path}")
         if path in self.import_reads:
-            self._pick_importers(graph, self.import_reads[path], f"{prefix}import_reads:{path}")
+            # The data changes what the reading modules do at import: their import-time code.
+            reason = f"{prefix}import_reads:{path}"
+            self._pick_importers(graph, self.import_reads[path], reason, touched=_Touched(None, True))
 
     def _apply_python(
         self, change: ChangedFile, old: bytes | None, new: bytes | None, graph: ImportGraph, prefix: str
@@ -2119,8 +2460,23 @@ class _Selector:
             and result.bindings is not None
             and self._apply_bindings(graph, path, result.bindings)
         )
+        # NF-2026-02691: the top-level names the hunks touched, for a conftest importing the
+        # module inside a function; None when they touched its import-time code.
+        touched_names: frozenset[str] | None = frozenset(
+            {qualname.split(".", 1)[0] for qualname in result.functions} | names
+        )
+        if import_time or (module_level and result.bindings is None):
+            touched_names = None
+        elif module_level and result.bindings is not None:
+            touched_names = touched_names | result.bindings.names
         if (module_level or import_time) and not narrowed:
-            self._pick_importers(graph, [path], f"{prefix}imports:{path}", drifted)
+            self._pick_importers(graph, [path], f"{prefix}imports:{path}", drifted, _Touched(touched_names, True))
+        elif not module_level and not import_time and result.functions:
+            # A body edit of a name a conftest reaches through a function-local import: the
+            # conftest may call it outside every recorded test window (a hook, a teardown).
+            self._pick_conftests(
+                graph, {path}, f"{prefix}references:{path}", graph.importers([path]), _Touched(touched_names, False)
+            )
         if not module_level:
             self.notes.update(f"{prefix}{kind}:{path}::{name}" for kind, name in result.additions)
 
