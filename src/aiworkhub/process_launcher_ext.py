@@ -102,3 +102,114 @@ def _superseded_spawns(
             and newest_terminal[task_id] > stamp
         ):
             yield request_id, event
+
+
+# NF-2026-02709: every reviewer-preparation timeout names its site.  The prefix
+# stays ``quality_review_preparation_timeout`` so ``startswith`` consumers hold.
+# These helpers serve ``process_launcher_quality_reviewer.prepared_quality_review``
+# through an in-body import, so that moved body's free names stay its seams.
+QUALITY_REVIEW_PREP_TIMEOUT_ERROR = "quality_review_preparation_timeout"
+
+
+def _close_prep_phase(flight: Any, now: float) -> None:
+    """Credit the time since the last progress tick to the phase that tick began.
+
+    The caller holds ``flight.condition``.  Phases come from the fixed set
+    ``_build_quality_review_packet`` reports, so the map stays bounded.
+    """
+    phase = flight.last_phase
+    started = flight.last_progress_at
+    if phase is None or started is None:
+        return
+    flight.phase_seconds[phase] = flight.phase_seconds.get(phase, 0.0) + max(
+        0.0, now - started
+    )
+
+
+def _rounded_phase_seconds(flight: Any) -> dict[str, float]:
+    """Per-phase build seconds, rounded for evidence (caller holds the condition)."""
+    return {phase: round(seconds, 3) for phase, seconds in flight.phase_seconds.items()}
+
+
+def _prep_timeout_reply(
+    self: Any,
+    site: str,
+    flight: Any | None,
+    *,
+    elapsed_seconds: float,
+    stall_window_seconds: float | None,
+    hard_cap_seconds: float,
+    now: float,
+) -> dict[str, Any]:
+    """Name the timeout site, its limits and what the build was doing.
+
+    When ``flight`` is given the caller holds ``flight.condition`` so the
+    snapshot (``build_still_running`` especially) is consistent with the wait
+    that just expired.  ``build_still_running`` true means the build keeps
+    running in its own thread and a later call reuses its cached packet.
+    """
+    last_phase: str | None = None
+    last_progress_age: float | None = None
+    phase_seconds: dict[str, float] = {}
+    running = False
+    if flight is not None:
+        running = not flight.done
+        last_phase = flight.last_phase
+        if flight.last_progress_at is not None:
+            last_progress_age = round(max(0.0, now - flight.last_progress_at), 3)
+        phase_seconds = _rounded_phase_seconds(flight)
+    return {
+        "ok": False,
+        "error": f"{QUALITY_REVIEW_PREP_TIMEOUT_ERROR}:{site}",
+        "site": site,
+        "elapsed_seconds": round(max(0.0, elapsed_seconds), 3),
+        "last_progress_phase": last_phase,
+        "last_progress_age_seconds": last_progress_age,
+        "phase_seconds": phase_seconds,
+        "active_builders": int(self._QUALITY_REVIEW_PREP_ACTIVE_BUILDERS),
+        "build_still_running": running,
+        "stall_window_seconds": stall_window_seconds,
+        "hard_cap_seconds": hard_cap_seconds,
+    }
+
+
+def _await_prep_flight(
+    self: Any,
+    flight: Any,
+    site: str,
+    *,
+    call_started: float,
+    stall_window_seconds: float,
+    clock: Any,
+) -> dict[str, Any]:
+    """Wait for ``flight`` while it reports progress; name the site on timeout.
+
+    The deadline is ``stall_window_seconds`` after the LATER of this call's
+    start and the build's last progress tick, never beyond
+    ``_QUALITY_REVIEW_PREP_HARD_CAP_SECONDS`` after this call's start.  A
+    progress tick does not notify the condition: the waiter wakes at the
+    deadline it last computed and re-derives it from the newest tick.
+    """
+    hard_cap_seconds = float(self._QUALITY_REVIEW_PREP_HARD_CAP_SECONDS)
+    hard_deadline = call_started + hard_cap_seconds
+    with flight.condition:
+        while not flight.done:
+            last = flight.last_progress_at
+            anchor = call_started if last is None else max(call_started, last)
+            now = clock()
+            remaining = min(anchor + stall_window_seconds, hard_deadline) - now
+            if remaining <= 0:
+                return _prep_timeout_reply(
+                    self,
+                    site,
+                    flight,
+                    elapsed_seconds=now - call_started,
+                    stall_window_seconds=stall_window_seconds,
+                    hard_cap_seconds=hard_cap_seconds,
+                    now=now,
+                )
+            flight.condition.wait(timeout=remaining)
+        result = flight.result
+    if result is None:  # a done flight always carries a result; fail closed
+        return {"ok": False, "error": "quality_review_preparation_result_missing"}
+    return result

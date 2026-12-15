@@ -170,9 +170,18 @@ def test_quality_review_active_builder_and_flight_capacity_bound(
     assert len(manager._quality_review_flights) == 8
     assert manager._QUALITY_REVIEW_PREP_ACTIVE_BUILDERS == 8
     assert len(results) == 12
-    assert {result["error"] for result in results} == {
-        "quality_review_preparation_timeout"
-    }
+    # NF-2026-02709: the 8 owners time out on their own silent builds and the
+    # 4 callers refused a builder slot time out at the capacity wait.
+    errors = sorted(result["error"] for result in results)
+    assert all(
+        error.startswith("quality_review_preparation_timeout") for error in errors
+    )
+    assert errors.count("quality_review_preparation_timeout:owner_build") == 8
+    assert errors.count("quality_review_preparation_timeout:capacity_wait") == 4
+    for result in results:
+        assert result["build_still_running"] is (
+            result["site"] == "owner_build"
+        )
 
     release.set()
     with manager._QUALITY_REVIEW_PREP_CAPACITY:
@@ -201,9 +210,13 @@ def test_quality_review_single_flight_survives_caller_timeout(monkeypatch) -> No
     manager._build_quality_review_packet = blocked_build
     first = manager._prepared_quality_review("same-request", "same-task")
     assert started.is_set()
-    assert first == {"ok": False, "error": "quality_review_preparation_timeout"}
+    assert first["ok"] is False
+    assert first["error"] == "quality_review_preparation_timeout:owner_build"
+    assert first["build_still_running"] is True
     second = manager._prepared_quality_review("same-request", "same-task")
-    assert second == first
+    assert second["ok"] is False
+    assert second["error"] == "quality_review_preparation_timeout:waiter_wait"
+    assert second["build_still_running"] is True
     assert calls == 1
     assert len(manager._quality_review_flights) == 1
 

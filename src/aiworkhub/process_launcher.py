@@ -3531,12 +3531,17 @@ class _QualityReviewPrepFlight:
     or failure) instead of rebuilding independently.
     """
 
-    __slots__ = ("condition", "done", "result")
+    # NF-2026-02709: the build's last reported phase, its monotonic time and
+    # per-phase seconds drive progress-gated waits and named timeout replies.
+    __slots__ = ("condition", "done", "result", "last_phase", "last_progress_at", "phase_seconds")
 
     def __init__(self) -> None:
         self.condition = threading.Condition()
         self.done = False
         self.result: dict[str, Any] | None = None
+        self.last_phase: str | None = None
+        self.last_progress_at: float | None = None
+        self.phase_seconds: dict[str, float] = {}
 
 
 def _sealed_attempts_index(
@@ -5730,6 +5735,10 @@ class ProcessManager:
     # before any waiter's own ceiling fires. This never classifies a live
     # provider by elapsed time -- there is no process during preparation.
     _QUALITY_REVIEW_PREP_OWNER_SECONDS = 300.0
+    # NF-2026-02709: the waiter/owner constants above are STALL windows measured
+    # from the build's last progress tick; this hard cap bounds a build that
+    # keeps reporting progress.  Both are measured from the caller's wait start.
+    _QUALITY_REVIEW_PREP_HARD_CAP_SECONDS = 1800.0
     # The reviewer's entire pre-provider isolated-launch preparation runs under
     # its own bounded owner.  A launch that outlives the ceiling with no live
     # owned Source Graph prewarm (e.g. a stalled MCP callback) is truthfully

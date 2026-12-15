@@ -273,6 +273,7 @@ def quality_review_prior_findings(
         "omitted": omitted,
     }
 
+
 def prepared_quality_review(
     self,
     target_request_id: str,
@@ -292,6 +293,14 @@ def prepared_quality_review(
     Each caller's wait is bounded. A caller timeout is truthful but never
     retires a still-running builder: that builder remains authoritative,
     publishes its eventual result, and releases its flight and capacity.
+
+    NF-2026-02709: the waiter and owner waits are progress-gated -- their
+    constants are stall windows measured from the build's LAST progress tick,
+    bounded by ``_QUALITY_REVIEW_PREP_HARD_CAP_SECONDS`` -- and each of the
+    three timeout sites returns its own ``quality_review_preparation_timeout:
+    <site>`` error with the elapsed time, last progress phase, active builders
+    and whether the build still runs (a later retry then hits the cache).  A
+    prepared result carries the build's per-phase seconds.
     """
     # Every module-level name this function used while it lived in
     # ``process_launcher`` is re-bound here from that exact module object, so a
@@ -303,9 +312,18 @@ def prepared_quality_review(
     quality_reviewer = _pl.quality_reviewer
     threading = _pl.threading
     time = _pl.time
+    # NF-2026-02709 timeout helpers: an in-body import keeps them body locals,
+    # so the free names of this moved body stay exactly its declared seams.
+    from .process_launcher_ext import (
+        _await_prep_flight,
+        _close_prep_phase,
+        _prep_timeout_reply,
+        _rounded_phase_seconds,
+    )
 
     key = (target_request_id, target_task_id)
-    capacity_deadline = time.monotonic() + self._QUALITY_REVIEW_PREP_WAIT_SECONDS
+    call_started = time.monotonic()
+    capacity_deadline = call_started + self._QUALITY_REVIEW_PREP_WAIT_SECONDS
     with self._QUALITY_REVIEW_PREP_CAPACITY:
         while True:
             cache = self.__dict__.setdefault("_quality_review_prepared", {})
@@ -326,36 +344,59 @@ def prepared_quality_review(
                 type(self)._QUALITY_REVIEW_PREP_ACTIVE_BUILDERS += 1
                 owner = True
                 break
-            remaining = capacity_deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = capacity_deadline - now
             if remaining <= 0:
-                return {
-                    "ok": False,
-                    "error": "quality_review_preparation_timeout",
-                }
+                # No flight exists for this key: nothing is building it.
+                return _prep_timeout_reply(
+                    self,
+                    "capacity_wait",
+                    None,
+                    elapsed_seconds=now - call_started,
+                    stall_window_seconds=None,
+                    hard_cap_seconds=self._QUALITY_REVIEW_PREP_WAIT_SECONDS,
+                    now=now,
+                )
             self._QUALITY_REVIEW_PREP_CAPACITY.wait(timeout=remaining)
 
     if not owner:
+        return _await_prep_flight(
+            self,
+            flight,
+            "waiter_wait",
+            call_started=call_started,
+            stall_window_seconds=self._QUALITY_REVIEW_PREP_WAIT_SECONDS,
+            clock=time.monotonic,
+        )
+
+    def _record_progress(phase: Any) -> None:
+        """Record the phase on the flight, then forward to the caller's callback."""
+        now = time.monotonic()
         with flight.condition:
-            deadline = time.monotonic() + self._QUALITY_REVIEW_PREP_WAIT_SECONDS
-            while not flight.done:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                flight.condition.wait(timeout=remaining)
-            result = flight.result if flight.done else None
-        if result is None:
-            return {"ok": False, "error": "quality_review_preparation_timeout"}
-        return result
+            _close_prep_phase(flight, now)
+            flight.last_phase = str(phase)
+            flight.last_progress_at = now
+        if progress is not None:
+            progress(phase)
 
     def _run_owner_build() -> None:
         try:
             result = self._build_quality_review_packet(
-                target_request_id, target_task_id, progress=progress
+                target_request_id, target_task_id, progress=_record_progress
             )
         except Exception as exc:  # noqa: BLE001 -- propagate owner failure truthfully
             result = {
                 "ok": False,
                 "error": f"quality_review_target_invalid:{exc}",
+            }
+        with flight.condition:
+            _close_prep_phase(flight, time.monotonic())
+            phase_seconds = _rounded_phase_seconds(flight)
+        if result.get("ok") and phase_seconds and isinstance(result.get("prepared"), dict):
+            # NF-2026-02709: the slow phase stays visible in the prepared result.
+            result = {
+                **result,
+                "prepared": {**result["prepared"], "phase_seconds": phase_seconds},
             }
         if result.get("ok"):
             # NF-2026-01101: never cache, hand out or launch on a packet that
@@ -406,17 +447,14 @@ def prepared_quality_review(
                 type(self)._QUALITY_REVIEW_PREP_ACTIVE_BUILDERS -= 1
                 self._QUALITY_REVIEW_PREP_CAPACITY.notify_all()
         return result
-    with flight.condition:
-        deadline = time.monotonic() + self._QUALITY_REVIEW_PREP_OWNER_SECONDS
-        while not flight.done:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            flight.condition.wait(timeout=remaining)
-        result = flight.result if flight.done else None
-    if result is None:
-        return {"ok": False, "error": "quality_review_preparation_timeout"}
-    return result
+    return _await_prep_flight(
+        self,
+        flight,
+        "owner_build",
+        call_started=call_started,
+        stall_window_seconds=self._QUALITY_REVIEW_PREP_OWNER_SECONDS,
+        clock=time.monotonic,
+    )
 
 def ensure_quality_reviewer_card_bound(
     self,
