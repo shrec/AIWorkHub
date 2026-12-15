@@ -859,3 +859,48 @@ def test_backfill_script_dry_run_then_apply(tmp_path):
     assert summary2["attributed"] == 1
     row = needfix_store.get_needfix(repo_root, needfix_id)
     assert (row["caused_by"] or {}).get("task_id") == "TASK-A10"
+
+
+def test_attribute_needfix_reads_blame_only_through_blame_fix(tmp_path, monkeypatch):
+    # One blame path: attribute_needfix must take its evidence from blame_fix,
+    # the helper reviewer_eval reuses, rather than a second git walk.
+    repo_root = _init_repo(tmp_path / "repo")
+    commit = _commit(repo_root, "src/mod.py", _base_content(), "root")
+    receipt = _build_receipt(
+        task_id="TASK-BF", request_id="req-bf", claim_epoch=1, base_oid=commit,
+        promoted_paths=["src/mod.py"],
+        changed_path_hashes={"src/mod.py": _blob_sha256(repo_root, commit, "src/mod.py")},
+    )
+    identity = _identity(repository_id="repo-one", task_id="TASK-BF", request_id="req-bf", receipt=receipt)
+    needfix_id = _new_converted_needfix(repo_root, "TASK-BF")
+    seen = []
+
+    def fake_blame_fix(root, changed_path_hashes, **_kwargs):
+        seen.append(dict(changed_path_hashes))
+        return {"fix_commit": None, "parent_commit": None, "lines": [], "reason": "sentinel_reason"}
+
+    monkeypatch.setattr(defect_attribution, "blame_fix", fake_blame_fix)
+    result = defect_attribution.attribute_needfix(
+        repo_root, needfix_id, repository_id="repo-one",
+        accepted_receipts=[identity], verify_accepted_outcome=_make_verifier([identity]),
+        dry_run=True,
+    )
+    assert (result["outcome"], result["reason"]) == ("unknown", "sentinel_reason")
+    assert seen == [receipt["changed_path_hashes"]]
+
+
+def test_blamed_line_ranges_are_in_introducing_commit_coordinates(tmp_path):
+    repo_root = _init_repo(tmp_path / "repo")
+    _commit(repo_root, "src/mod.py", "a\nb\nc\n", "root")
+    intro = _commit(repo_root, "src/mod.py", "a\nBUG\nc\n", "introduce")
+    _commit(repo_root, "src/mod.py", "x1\nx2\nx3\na\nBUG\nc\n", "shift the bug down three lines")
+    fix = _commit(repo_root, "src/mod.py", "x1\nx2\nx3\na\nb\nc\n", "fix")
+
+    blame = defect_attribution.blame_fix(
+        repo_root, {"src/mod.py": _blob_sha256(repo_root, fix, "src/mod.py")}
+    )
+    assert blame["reason"] is None
+    assert blame["fix_commit"] == fix
+    assert [(line.commit, line.line, line.orig_line) for line in blame["lines"]] == [(intro, 5, 2)]
+    assert defect_attribution.blamed_line_ranges(blame["lines"]) == {"src/mod.py": [(2, 2)]}
+    assert defect_attribution.blamed_line_ranges(blame["lines"], commits={"0" * 40}) == {}

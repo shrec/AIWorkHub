@@ -23,7 +23,7 @@ import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Collection, Mapping, NamedTuple, Sequence
 
 from aiworkhub import needfix_store
 
@@ -164,9 +164,24 @@ def _deleted_modified_src_lines(
     return result
 
 
-def _blame_commits_for_lines(
+class BlamedLine(NamedTuple):
+    """One line a fix deleted/modified, and where it came from.
+
+    ``path``/``line`` are the fix's parent-side position; ``orig_path`` and
+    ``orig_line`` are the same line in the blamed (introducing) commit, which
+    is the coordinate system a reviewer of that commit's bytes cited.
+    """
+
+    commit: str
+    path: str
+    line: int
+    orig_path: str
+    orig_line: int
+
+
+def _blame_lines(
     repo_root: str | Path, parent_commit: str, path: str, line_numbers: Sequence[int]
-) -> list[str]:
+) -> list[BlamedLine]:
     if not line_numbers:
         return []
     args = ["blame", "--porcelain"]
@@ -177,7 +192,92 @@ def _blame_commits_for_lines(
         output = _run_git(args, cwd=repo_root)
     except AttributionError:
         return []
-    return [line.split(" ", 1)[0] for line in output.splitlines() if _BLAME_HEADER_RE.match(line)]
+    # Porcelain prints ``filename`` only the first time a commit appears (or
+    # when it has more than one path), so a header without one reuses it.
+    headers: list[list[Any]] = []
+    filenames: dict[str, str] = {}
+    for raw in output.splitlines():
+        if _BLAME_HEADER_RE.match(raw):
+            commit, orig_line, final_line = raw.split(" ")[:3]
+            headers.append([commit, int(orig_line), int(final_line), None])
+        elif raw.startswith("filename ") and headers and headers[-1][3] is None:
+            headers[-1][3] = raw[len("filename "):]
+            filenames[headers[-1][0]] = headers[-1][3]
+    return [
+        BlamedLine(commit, path, final_line, name or filenames.get(commit, path), orig_line)
+        for commit, orig_line, final_line, name in headers
+    ]
+
+
+def _blame_commits_for_lines(
+    repo_root: str | Path, parent_commit: str, path: str, line_numbers: Sequence[int]
+) -> list[str]:
+    return [line.commit for line in _blame_lines(repo_root, parent_commit, path, line_numbers)]
+
+
+def blame_fix(
+    repo_root: str | Path, changed_path_hashes: Mapping[str, str | None], *, ref: str = "main"
+) -> dict[str, Any]:
+    """The one SZZ blame path for a fix: its landing commit and blamed lines.
+
+    Returns ``{"fix_commit", "parent_commit", "lines", "reason"}``. ``reason``
+    is None when blame evidence exists; otherwise it names why not, with the
+    exact strings :func:`attribute_needfix` reports. Read-only: git only.
+    """
+    evidence: dict[str, Any] = {
+        "fix_commit": None, "parent_commit": None, "lines": [], "reason": None,
+    }
+    lines: list[BlamedLine] = []
+    try:
+        fix_commit = _find_landing_commit(repo_root, changed_path_hashes, ref=ref)
+        if fix_commit is None:
+            evidence["reason"] = "fix_commit_not_found"
+            return evidence
+        evidence["fix_commit"] = fix_commit
+        parent_commit = _first_parent(repo_root, fix_commit)
+        if parent_commit is None:
+            evidence["reason"] = "fix_commit_is_root"
+            return evidence
+        evidence["parent_commit"] = parent_commit
+        deleted_lines = _deleted_modified_src_lines(repo_root, fix_commit, parent_commit)
+        if not deleted_lines:
+            evidence["reason"] = "additive_only_fix"
+            return evidence
+        for path, numbers in deleted_lines.items():
+            lines.extend(_blame_lines(repo_root, parent_commit, path, numbers))
+    except AttributionError as exc:
+        evidence["reason"] = f"git_error:{exc}"
+        return evidence
+    if not lines:
+        evidence["reason"] = "no_blame_evidence"
+        return evidence
+    evidence["lines"] = lines
+    return evidence
+
+
+def blamed_line_ranges(
+    lines: Sequence[BlamedLine], *, commits: Collection[str] | None = None
+) -> dict[str, list[tuple[int, int]]]:
+    """Blamed lines as ``{orig_path: [(start, end), ...]}`` in introducing-commit lines.
+
+    ``commits`` keeps only lines blamed to those commits (e.g. the commits that
+    match one accepted card). Paths are normalized and ranges are contiguous.
+    """
+    by_path: dict[str, set[int]] = {}
+    for line in lines:
+        if commits is not None and line.commit not in commits:
+            continue
+        by_path.setdefault(_norm(line.orig_path), set()).add(int(line.orig_line))
+    ranges: dict[str, list[tuple[int, int]]] = {}
+    for path in sorted(by_path):
+        spans: list[tuple[int, int]] = []
+        for number in sorted(by_path[path]):
+            if spans and number == spans[-1][1] + 1:
+                spans[-1] = (spans[-1][0], number)
+            else:
+                spans.append((number, number))
+        ranges[path] = spans
+    return ranges
 
 
 def _identity_key(identity: Mapping[str, Any]) -> str:
@@ -309,34 +409,14 @@ def attribute_needfix(
     receipt = fix_identity["accepted_outcome_receipt"]
     changed_path_hashes = receipt.get("changed_path_hashes") or {}
 
-    try:
-        fix_commit = _find_landing_commit(repo_root, changed_path_hashes)
-        if fix_commit is None:
-            result["outcome"] = "unknown"
-            result["reason"] = "fix_commit_not_found"
-            return result
-        parent_commit = _first_parent(repo_root, fix_commit)
-        if parent_commit is None:
-            result["outcome"] = "unknown"
-            result["reason"] = "fix_commit_is_root"
-            return result
-        deleted_lines = _deleted_modified_src_lines(repo_root, fix_commit, parent_commit)
-        if not deleted_lines:
-            result["outcome"] = "unknown"
-            result["reason"] = "additive_only_fix"
-            return result
-        blamed_commits: list[str] = []
-        for path, lines in deleted_lines.items():
-            blamed_commits.extend(_blame_commits_for_lines(repo_root, parent_commit, path, lines))
-    except AttributionError as exc:
+    # The one blame path (``blame_fix``): reviewer_eval reads the same lines.
+    blame = blame_fix(repo_root, changed_path_hashes)
+    if blame["reason"] is not None:
         result["outcome"] = "unknown"
-        result["reason"] = f"git_error:{exc}"
+        result["reason"] = blame["reason"]
         return result
-
-    if not blamed_commits:
-        result["outcome"] = "unknown"
-        result["reason"] = "no_blame_evidence"
-        return result
+    fix_commit = blame["fix_commit"]
+    blamed_commits = [line.commit for line in blame["lines"]]
 
     index = _receipt_hash_index(accepted_receipts, repository_id)
     identity_by_key = {
