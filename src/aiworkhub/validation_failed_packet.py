@@ -67,16 +67,63 @@ def _terminal_substatus(card: dict[str, Any]) -> str:
     return ""
 
 
+def _add_nodeid(nodeids: list[str], raw: Any) -> None:
+    """Append one bounded, deduplicated id; non-strings and empty entries are skipped."""
+    if not isinstance(raw, str) or len(nodeids) >= _NODEIDS_MAX:
+        return
+    nodeid = _first_bytes(raw.strip(), _NODEID_MAX_BYTES)
+    if nodeid and nodeid not in nodeids:
+        nodeids.append(nodeid)
+
+
+def _digest_nodeids(row: dict[str, Any]) -> list[str]:
+    """Ids from ``pytest_failure_digest`` (full-stream parse): ``failures[*].test``, then ``nodeids``."""
+    digest = row.get("pytest_failure_digest")
+    if not isinstance(digest, dict):
+        return []
+    found: list[str] = []
+    failures = digest.get("failures")
+    for item in failures if isinstance(failures, list) else []:
+        if isinstance(item, dict):
+            _add_nodeid(found, item.get("test"))
+    extra = digest.get("nodeids")
+    for item in extra if isinstance(extra, list) else []:
+        _add_nodeid(found, item)
+    return found
+
+
+def _failed_tests_nodeids(row: dict[str, Any]) -> list[str]:
+    """Ids from host-stage ``failed_tests`` lines: ``FAILED|ERROR <id>[ - message]``."""
+    entries = row.get("failed_tests")
+    found: list[str] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, str):
+            continue
+        # Not stripped on the right yet: a bare ``FAILED `` must still lose its prefix.
+        text = entry.lstrip()
+        for prefix in ("FAILED", "ERROR"):
+            if text == prefix or text.startswith(prefix + " "):
+                text = text[len(prefix):]
+                break
+        _add_nodeid(found, text.partition(" - ")[0])
+    return found
+
+
+def _row_nodeids(row: dict[str, Any], stdout_tail: str, stderr_tail: str) -> list[str]:
+    """Digest ids, then ``failed_tests`` ids, then the tail regex; deduplicated and capped."""
+    nodeids: list[str] = []
+    for source in (_digest_nodeids(row), _failed_tests_nodeids(row)):
+        for nodeid in source:
+            _add_nodeid(nodeids, nodeid)
+    for match in _NODEID_RE.finditer(stdout_tail + "\n" + stderr_tail):
+        _add_nodeid(nodeids, match.group(1))
+    return nodeids
+
+
 def _failing_row(row: dict[str, Any], index: int, roles: list[Any]) -> dict[str, Any]:
     stderr_tail = str(row.get("stderr_tail") or "")
     stdout_tail = str(row.get("stdout_tail") or "")
-    nodeids: list[str] = []
-    for match in _NODEID_RE.finditer(stdout_tail + "\n" + stderr_tail):
-        nodeid = _first_bytes(match.group(1), _NODEID_MAX_BYTES)
-        if nodeid not in nodeids:
-            nodeids.append(nodeid)
-        if len(nodeids) >= _NODEIDS_MAX:
-            break
+    nodeids = _row_nodeids(row, stdout_tail, stderr_tail)
     role = row.get("behavioral_role")
     if not role and index < len(roles):
         role = roles[index]
