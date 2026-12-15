@@ -19,6 +19,7 @@ from aiworkhub import completion_inbox  # noqa: E402
 from aiworkhub import process_launcher  # noqa: E402
 from aiworkhub import process_launcher_accept_review as par  # noqa: E402
 
+AIWORKHUB_LIVE_RUN_GH = True  # NF-2026-02656: these tests drive the real _run_gh over a patched subprocess.run, never the gh binary
 SHA = "a" * 40
 SHORT = "abc1234"
 

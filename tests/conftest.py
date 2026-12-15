@@ -159,6 +159,26 @@ def pinned_toolchain_authority_secret(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def hermetic_gh_cli(monkeypatch, request):
+    """Keep unit tests off the live ``gh`` CLI (NF-2026-02656).
+
+    ``ci_status._run_gh`` is the only real ``gh run list`` (10 s timeout); a test
+    that built a packet or accepted waited on the network and saw order-dependent
+    sections. A test's own ``monkeypatch.setattr`` of ``_run_gh`` runs later and wins.
+    """
+
+    # NF-2026-02656: a module sets AIWORKHUB_LIVE_RUN_GH = True to drive the real _run_gh.
+    if getattr(getattr(request.node, "module", None), "AIWORKHUB_LIVE_RUN_GH", False):
+        return
+
+    from aiworkhub import ci_status
+
+    monkeypatch.setattr(
+        ci_status, "_run_gh", lambda repo_root, sha: (-1, "", "gh_not_found")
+    )
+
+
+@pytest.fixture(autouse=True)
 def hermetic_worktree_root_env():
     """Restore the worktree root after each test, however a test set it.
 
