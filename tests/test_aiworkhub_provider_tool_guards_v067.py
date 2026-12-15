@@ -73,7 +73,10 @@ def test_repository_guards_preserve_owner_content_and_are_idempotent(tmp_path: P
     assert commands == {
         "PreToolUse": [provider_tool_guards.CLAUDE_TOOL_GUARD_COMMAND],
         "SessionStart": [provider_tool_guards.CLAUDE_TOOL_GUARD_REMINDER_COMMAND],
-        "Stop": [provider_tool_guards.CLAUDE_TOOL_GUARD_STOP_COMMAND],
+        "Stop": [
+            provider_tool_guards.CLAUDE_TOOL_GUARD_STOP_COMMAND,
+            provider_tool_guards.CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND,
+        ],
     }
     assert ".claude/hooks/aiworkhub_tool_guard.py" in first["changed"]
 
@@ -105,9 +108,11 @@ def test_stop_guard_row_is_installed_once_and_replaced_in_place(tmp_path: Path) 
     assert second["changed"] == []
     assert settings_path.read_text(encoding="utf-8") == text
     stop_rows = json.loads(text)["hooks"]["Stop"]
+    wake_command = provider_tool_guards.CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND
     assert [hook["command"] for row in stop_rows for hook in row["hooks"]] == [
         "echo owner",
         stop_command,
+        wake_command,
     ]
     managed = [row for row in stop_rows if row["hooks"][0]["command"] == stop_command]
     assert managed == [
@@ -116,6 +121,23 @@ def test_stop_guard_row_is_installed_once_and_replaced_in_place(tmp_path: Path) 
             "hooks": [{"type": "command", "command": stop_command, "timeout": 10}],
         }
     ]
+    # NF-2026-02706: the second managed Stop row arms the callback wake itself.
+    wake = [row for row in stop_rows if row["hooks"][0]["command"] == wake_command]
+    assert wake == [
+        {
+            "matcher": "",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": wake_command,
+                    "timeout": wake[0]["hooks"][0]["timeout"],
+                    "async": True,
+                    "asyncRewake": True,
+                }
+            ],
+        }
+    ]
+    assert wake[0]["hooks"][0]["timeout"] >= 1800
 
 
 def test_corrupt_claude_settings_fail_closed(tmp_path: Path) -> None:

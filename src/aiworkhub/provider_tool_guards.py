@@ -19,6 +19,7 @@ from .runtime_adapters import (
     claude_disallowed_tools,
     claude_tool_guard_installed,
 )
+from .tool_guard_hook import WATCH_WAKE_FLAG, WATCH_WAKE_TIMEOUT_SECONDS
 
 
 CLAUDE_SETTINGS_REL = Path(".claude/settings.json")
@@ -55,6 +56,15 @@ CLAUDE_TOOL_GUARD_REMINDER_COMMAND = (
 )
 CLAUDE_TOOL_GUARD_STOP_COMMAND = (
     'python -c "' + _TOOL_GUARD_LOCATE + "sys.argv=[p,'--stop'];" + _TOOL_GUARD_RUN + '"'
+)
+# NF-2026-02706: located exactly like the --stop command. A missing script exits
+# 0 (no wake); the script's own exit 2 propagates through runpy as the wake.
+CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND = (
+    'python -c "'
+    + _TOOL_GUARD_LOCATE
+    + f"sys.argv=[p,'{WATCH_WAKE_FLAG}'];"
+    + _TOOL_GUARD_RUN
+    + '"'
 )
 
 
@@ -169,12 +179,16 @@ def _atomic_write(path: Path, data: bytes | str) -> None:
 
 
 def _tool_guard_hook_rows(*, read_only: bool) -> tuple[tuple[str, dict[str, Any]], ...]:
-    """The managed ``(event, row)`` pairs for this role, built fresh on every call."""
+    """The managed ``(event, row)`` pairs for this role, built fresh on every call.
 
-    def row(matcher: str, command: str) -> dict[str, Any]:
+    An event may own several managed rows; they are installed together, in
+    this order, at the slot of the first managed row found for that event.
+    """
+
+    def row(matcher: str, command: str, **extra: Any) -> dict[str, Any]:
         return {
             "matcher": matcher,
-            "hooks": [{"type": "command", "command": command, "timeout": 10}],
+            "hooks": [{"type": "command", "command": command, "timeout": 10, **extra}],
         }
 
     return (
@@ -185,6 +199,18 @@ def _tool_guard_hook_rows(*, read_only: bool) -> tuple[tuple[str, dict[str, Any]
         ("SessionStart", row("compact", CLAUDE_TOOL_GUARD_REMINDER_COMMAND)),
         # The direct-chat manager's mechanical wake (NF-2026-02110).
         ("Stop", row("", CLAUDE_TOOL_GUARD_STOP_COMMAND)),
+        # NF-2026-02706: the Stop hook arms the callback wake itself. Claude Code
+        # does not wait for an async row; its exit 2 (asyncRewake) wakes the
+        # idle session, and ``timeout`` bounds the wait.
+        (
+            "Stop",
+            row(
+                "",
+                CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND,
+                timeout=WATCH_WAKE_TIMEOUT_SECONDS,
+                **{"async": True, "asyncRewake": True},
+            ),
+        ),
     )
 
 
@@ -196,16 +222,20 @@ def _install_tool_guard_hooks(payload: dict[str, Any], *, read_only: bool = Fals
     """Idempotently install the managed tool-guard hook rows; owner hooks are kept.
 
     A hook is managed when its command names ``aiworkhub_tool_guard.py``. Every
-    managed hook is dropped and ONE canonical row goes back where the first of
-    them was (appended when there was none), so a re-apply replaces in place and
-    never duplicates. A row an owner wrote around a managed hook keeps the rest.
+    managed hook of an event is dropped and that event's canonical rows go back,
+    in order, where the first of them was (appended when there was none), so a
+    re-apply replaces in place and never duplicates. A row an owner wrote around
+    a managed hook keeps the rest.
     """
 
     hooks = payload.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise ProviderGuardError("claude_hooks_object_required")
-    changed = False
+    by_event: dict[str, list[dict[str, Any]]] = {}
     for event, managed in _tool_guard_hook_rows(read_only=read_only):
+        by_event.setdefault(event, []).append(managed)
+    changed = False
+    for event, managed_rows in by_event.items():
         rows = hooks.get(event)
         if rows is None:
             rows = []
@@ -223,7 +253,8 @@ def _install_tool_guard_hooks(payload: dict[str, Any], *, read_only: bool = Fals
             owned = [item for item in nested if not _is_tool_guard_hook(item)]
             if owned:
                 merged.append({**row, "hooks": owned})
-        merged.insert(len(merged) if slot is None else slot, managed)
+        at = len(merged) if slot is None else slot
+        merged[at:at] = managed_rows
         if merged != rows:
             hooks[event] = merged
             changed = True
@@ -451,6 +482,7 @@ __all__ = [
     "CLAUDE_TOOL_GUARD_READ_ONLY_MATCHER",
     "CLAUDE_TOOL_GUARD_REMINDER_COMMAND",
     "CLAUDE_TOOL_GUARD_STOP_COMMAND",
+    "CLAUDE_TOOL_GUARD_WATCH_WAKE_COMMAND",
     "ProviderGuardError",
     "apply_repository_guards",
     "apply_workspace_guards",

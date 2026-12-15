@@ -67,11 +67,24 @@ def test_placeholder_rendering_keeps_the_documented_arguments() -> None:
 
 def test_every_published_text_uses_the_one_helper() -> None:
     placeholder = hook.manager_watch_command(None, None, provider=None, timeout=None)
-    for text in (core.tool_guard_hook.claude_callback_contract(), callback_store.MANAGER_INBOX_REMEDIATION):
+    for text in (callback_store.MANAGER_INBOX_REMEDIATION,):
         assert f"`{placeholder}`" in text
         assert "`python -m" not in text
         assert "PYTHONPATH=" in text
         assert Path(sys.executable).as_posix() in text
+
+
+def test_claude_callback_contract_names_no_command_nf02706() -> None:
+    # NF-2026-02706: the managed asyncRewake Stop row arms the wake itself, so
+    # the bootstrap callback line publishes no command for the model to run.
+    text = core.tool_guard_hook.claude_callback_contract()
+    placeholder = hook.manager_watch_command(None, None, provider=None, timeout=None)
+    assert placeholder not in text
+    assert "manager_callback_watch" not in text
+    assert "PYTHONPATH=" not in text
+    assert "python -m" not in text
+    assert "asyncRewake" in text
+    assert "aiworkhub_claude_callback_wait" in text
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the env-prefix command form is POSIX shell syntax")

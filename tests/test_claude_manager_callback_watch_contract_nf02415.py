@@ -57,23 +57,18 @@ def _claude_contract_line() -> str:
     return core.tool_guard_hook.claude_callback_contract()
 
 
-def test_claude_callback_contract_names_the_watcher_and_the_loop():
+def test_claude_callback_contract_names_the_stop_hook_wake_and_the_loop():
     contract = _claude_contract_line()
     assert "aiworkhub_dispatcher_ensure_started" in contract
-    assert _WATCHER in contract
-    assert "--repo <repo> --provider <provider> --origin-thread-id <manager session id>" in contract
-    assert "once per session after bootstrap" in contract
     assert "aiworkhub_claude_callback_wait" in contract
     assert "immediately ack" in contract
-    assert contract.index("aiworkhub_claude_callback_wait") > contract.index(_WATCHER)
-    # NF-2026-01197: the published command is the --follow form under a line
-    # monitor; each callback_pending line is wait + ack with no restart, and the
-    # one-shot fallback for hosts without a line monitor is still named.
-    assert "--origin-thread-id <manager session id> --follow`" in contract
-    assert "line monitor" in contract and "Monitor tool" in contract
-    assert "callback_pending" in contract
-    assert "with no restart" in contract
-    assert contract.endswith("one-shot form exits on each callback and is restarted after the ack")
+    # NF-2026-02706: the Stop hook arms the wake; the model is given no command.
+    assert "Stop hook arms the callback wake" in contract
+    assert "asyncRewake" in contract
+    assert _WATCHER not in contract
+    assert "--origin-thread-id" not in contract and "--follow" not in contract
+    assert "`" not in contract and "python" not in contract
+    assert contract.index("Stop hook") < contract.index("aiworkhub_claude_callback_wait")
 
 
 def test_remediation_names_the_watcher_and_the_loop():

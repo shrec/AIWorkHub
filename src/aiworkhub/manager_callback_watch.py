@@ -14,6 +14,8 @@ hook can tell a live watcher from none (NF-2026-02110). The heartbeat is the
 watcher's only write and is best-effort: failing to write it never ends the
 watch. It is also the route's watcher lease: health reports the route
 ``subscribed`` only while it is live for that provider (NF-2026-00805).
+``--no-heartbeat`` writes none: the ``--watch-wake`` Stop hook runs this as its
+one-shot peek child and holds the heartbeat itself (NF-2026-02706).
 
 With ``--follow`` (NF-2026-01020) the watcher does not exit on a pending batch:
 it emits one ``callback_pending`` JSON line per batch identity (the peek's
@@ -37,18 +39,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sqlite3
 import sys
 import time
 from collections import OrderedDict
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 from . import callback_store
 from .sqlite_readonly import connect_readonly
-from .tool_guard_hook import manager_watch_heartbeat_path
+from .tool_guard_hook import (
+    manager_watch_heartbeat_path,
+    remove_manager_watch_heartbeat,
+    write_manager_watch_heartbeat,
+)
 
 EXIT_PENDING = 0
 EXIT_ERROR = 2
@@ -60,47 +64,10 @@ def _emit(payload: dict) -> None:
     sys.stdout.flush()
 
 
-def _write_heartbeat(path: Path | None, poll_interval: float, provider: str = "") -> None:
-    """Replace the heartbeat in one step; a reader never sees half a file.
-
-    ``provider`` makes the heartbeat this route's watcher lease
-    (NF-2026-00805): ``manager_mailbox`` reports a route ``subscribed`` only
-    while a live heartbeat names that route's provider."""
-
-    if path is None:
-        return
-    record = {
-        "pid": os.getpid(),
-        "poll_interval": poll_interval,
-        "provider": provider,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    scratch = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        scratch.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
-        os.replace(scratch, path)
-    except OSError:
-        try:
-            scratch.unlink()
-        except OSError:
-            pass
-
-
-def _remove_heartbeat(path: Path | None) -> None:
-    """Remove the heartbeat if this process still owns it."""
-
-    if path is None:
-        return
-    try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    if isinstance(record, dict) and record.get("pid") == os.getpid():
-        try:
-            path.unlink()
-        except OSError:
-            pass
+# The heartbeat's one writer and remover live beside its path and its reader in
+# the stdlib-only hook, which also holds it for ``--watch-wake`` (NF-2026-02706).
+_write_heartbeat = write_manager_watch_heartbeat
+_remove_heartbeat = remove_manager_watch_heartbeat
 
 
 SEED_PEEK_INTERVAL_SECONDS = 30.0
@@ -162,11 +129,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="stay alive and emit one JSON line per newly pending batch until --timeout",
     )
+    parser.add_argument(
+        "--no-heartbeat",
+        action="store_true",
+        help="write no heartbeat: the caller holds it (the --watch-wake Stop hook)",
+    )
     args = parser.parse_args(argv)
     poll_interval = max(0.05, args.poll_interval)
     deadline = time.monotonic() + max(0.0, args.timeout)
     try:
-        heartbeat = manager_watch_heartbeat_path(Path(args.repo).resolve(), args.origin_thread_id)
+        heartbeat = (
+            None
+            if args.no_heartbeat
+            else manager_watch_heartbeat_path(Path(args.repo).resolve(), args.origin_thread_id)
+        )
     except (OSError, RuntimeError, ValueError):
         heartbeat = None
     last_seed_at: float | None = None

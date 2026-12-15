@@ -2064,6 +2064,54 @@ def manager_watch_heartbeat_path(root: str | Path, session_id: object) -> Path |
     return Path(root).joinpath(*MANAGER_WATCH_PARTS, name + ".json")
 
 
+def write_manager_watch_heartbeat(
+    path: Path | None, poll_interval: float, provider: str = ""
+) -> None:
+    """Replace the heartbeat in one step; a reader never sees half a file.
+
+    The single writer of the record ``_heartbeat_live`` reads, shared by
+    ``manager_callback_watch`` and the ``--watch-wake`` Stop hook. ``provider``
+    makes the heartbeat this route's watcher lease (NF-2026-00805):
+    ``manager_mailbox`` reports a route ``subscribed`` only while a live
+    heartbeat names that route's provider. Best-effort: an OS error is dropped.
+    """
+
+    if path is None:
+        return
+    record = {
+        "pid": os.getpid(),
+        "poll_interval": poll_interval,
+        "provider": provider,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    scratch = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        scratch.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        os.replace(scratch, path)
+    except OSError:
+        try:
+            scratch.unlink()
+        except OSError:
+            pass
+
+
+def remove_manager_watch_heartbeat(path: Path | None) -> None:
+    """Remove the heartbeat if this process still owns it."""
+
+    if path is None:
+        return
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(record, dict) and record.get("pid") == os.getpid():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def _windows_pid_alive(ctypes_module: object, windll: object, pid: int) -> bool:
     kernel32 = windll("kernel32", use_last_error=True)  # type: ignore[operator]
     c_void_p = getattr(ctypes_module, "c_void_p")
@@ -2338,22 +2386,42 @@ def manager_watch_command(
 
 
 def claude_callback_contract() -> str:
-    """NF-2026-02438: the bootstrap callback line, naming the one watcher command.
+    """NF-2026-02438: the bootstrap callback line.
 
-    A function, not a module constant: the hook runs on every tool call and must
-    not render the watcher launcher at import (core calls it once, at its import).
+    NF-2026-02706: it names no command for the model to run. The managed
+    asyncRewake Stop row (``--watch-wake``) arms the wake itself whenever the
+    session stops with a card processing, so the model only answers the wake.
     """
 
     return (
-        "call aiworkhub_dispatcher_ensure_started; once per session after bootstrap, "
-        "start in the background under the host's line monitor (in Claude Code, the "
-        "Monitor tool streams each stdout line) "
-        f"`{manager_watch_command(None, None, provider=None, timeout=None)}`; "
-        "it stays alive, and each `callback_pending` line means: call "
-        "aiworkhub_claude_callback_wait and immediately ack, with no restart. Hosts "
-        "without a line monitor run it without --follow; that one-shot form exits on "
-        "each callback and is restarted after the ack"
+        "call aiworkhub_dispatcher_ensure_started; the managed Stop hook arms the callback "
+        "wake itself (an asyncRewake row) whenever you stop while a card you dispatched "
+        "is processing, so never start a watcher yourself. When it wakes you with a "
+        "pending callback, call aiworkhub_claude_callback_wait, decide each card and "
+        "immediately ack"
     )
+
+
+def _read_session_tasks(
+    root: str | Path, session_id: str
+) -> tuple[list[str], list[str]] | None:
+    """``_session_tasks`` read through a short-lived read-only connection, or None.
+
+    None: no task database, a schema this guard does not know, or any SQLite or
+    OS error. Nothing is created when the database is missing.
+    """
+
+    db_path = Path(root).joinpath(*TASK_QUEUE_DB_PARTS)
+    try:
+        if not db_path.is_file():
+            return None
+        conn = _connect_readonly_db(db_path, _TASK_QUEUE_BUSY_SECONDS)
+        try:
+            return _session_tasks(conn, session_id)
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError, ValueError):
+        return None
 
 
 def stop_decision(payload: object, root: str | Path) -> str | None:
@@ -2361,6 +2429,9 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
 
     Fails open: ``stop_hook_active``, no session id, a missing database, a
     schema this guard does not know and any SQLite or OS error allow the stop.
+    A processing card never blocks when the tree's settings install the
+    asyncRewake ``--watch-wake`` row (``watch_wake_armed``): that row, started
+    by this same Stop, is the wake (NF-2026-02706).
     """
 
     if not isinstance(payload, dict) or payload.get("stop_hook_active"):
@@ -2368,17 +2439,7 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
     session_id = payload.get("session_id")
     if not isinstance(session_id, str) or not session_id.strip():
         return None
-    db_path = Path(root).joinpath(*TASK_QUEUE_DB_PARTS)
-    try:
-        if not db_path.is_file():
-            return None
-        conn = _connect_readonly_db(db_path, _TASK_QUEUE_BUSY_SECONDS)
-        try:
-            tasks = _session_tasks(conn, session_id)
-        finally:
-            conn.close()
-    except (sqlite3.Error, OSError, ValueError):
-        return None
+    tasks = _read_session_tasks(root, session_id)
     if tasks is None:
         return None
     review, processing = tasks
@@ -2390,6 +2451,8 @@ def stop_decision(payload: object, root: str | Path) -> str | None:
         )
         return _clip(reason, STOP_REASON_MAX_CHARS)
     if not processing:
+        return None
+    if watch_wake_armed(root):
         return None
     heartbeat = manager_watch_heartbeat_path(root, session_id)
     if _heartbeat_live(heartbeat, datetime.now(timezone.utc)):
@@ -2450,20 +2513,24 @@ def record_claude_capture_failure(root: str | Path, session_id: object, cause: s
     return True
 
 
+# The hook's one window flag, shared by its run and Popen spawns; the hook
+# imports nothing from aiworkhub, so it cannot reach platform_io for it.
+_HOOK_CHILD_NO_WINDOW: dict[str, int] = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+
+
 def _run_hook_child(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
-    """The hook's one child spawn: stdin closed, no console window, never raises on exit code.
+    """The hook's one run-to-completion spawn: stdin closed, no console window, never raises on exit code.
 
     ``subprocess.run`` owns the child: on timeout it kills and reaps it before
     ``TimeoutExpired`` propagates. Every caller passes its own timeout, env and
-    output disposition; the hook imports nothing from aiworkhub, so it cannot
-    reach platform_io for the window flag.
+    output disposition.
     """
 
     return subprocess.run(
         argv,
         stdin=subprocess.DEVNULL,
         check=False,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        **_HOOK_CHILD_NO_WINDOW,
         **kwargs,
     )
 
@@ -2556,6 +2623,195 @@ def _stop_main() -> int:
     except Exception:
         return 0
     return 0
+
+
+# --- The asyncRewake callback wake: the second managed Stop row (NF-2026-02706) ---
+#
+# Claude Code runs an ``async`` + ``asyncRewake`` Stop hook without waiting for
+# it, and its exit 2 wakes the idle session with its stderr. Every Stop starts
+# a fresh process, so ``--watch-wake`` self-dedupes on the session's watcher
+# heartbeat and holds that heartbeat while it waits. The callback predicate
+# stays in its owner (``callback_store.peek_claimable_callback``): the wait is
+# one ``manager_callback_watch --no-heartbeat`` child, never callback SQL here.
+
+WATCH_WAKE_FLAG = "--watch-wake"
+# The settings row's ``timeout``: Claude Code kills the hook after it.
+WATCH_WAKE_TIMEOUT_SECONDS = 3600
+# The hook's own deadline is the timeout less this margin, so the near-timeout
+# decision runs before the kill; the child is told to stop one margin earlier.
+WATCH_WAKE_MARGIN_SECONDS = 30.0
+# Heartbeat refresh and session re-check cadence while the child waits.
+WATCH_WAKE_POLL_SECONDS = 5.0
+WATCH_WAKE_PROVIDER = "claude"
+WATCH_WAKE_EXIT = 2
+# manager_callback_watch exit codes the wait understands; anything else is an error.
+_WATCH_CHILD_OUTCOMES = {0: "pending", 3: "timeout"}
+_SETTINGS_MAX_BYTES = 1 << 20
+
+
+def watch_wake_armed(root: str | Path) -> bool:
+    """Whether ``<root>/.claude/settings.json`` installs the asyncRewake ``--watch-wake`` Stop row.
+
+    Missing, unreadable, oversized or malformed settings are not armed, so the
+    Stop guard keeps its older remediation rather than assuming a wake exists.
+    """
+
+    try:
+        with open(Path(root, ".claude", "settings.json"), "rb") as handle:
+            raw = handle.read(_SETTINGS_MAX_BYTES + 1)
+        if len(raw) > _SETTINGS_MAX_BYTES:
+            return False
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    rows = hooks.get("Stop") if isinstance(hooks, dict) else None
+    for row in rows if isinstance(rows, list) else ():
+        nested = row.get("hooks") if isinstance(row, dict) else None
+        for item in nested if isinstance(nested, list) else ():
+            if (
+                isinstance(item, dict)
+                and item.get("asyncRewake") is True
+                and WATCH_WAKE_FLAG in str(item.get("command") or "")
+            ):
+                return True
+    return False
+
+
+def watch_wake_child(
+    root: str | Path, session_id: str, timeout_seconds: float
+) -> tuple[list[str], dict[str, str]] | None:
+    """``(argv, env)`` of the one-shot peek child for this Claude session, or None.
+
+    None when the aiworkhub package is not importable here (fail open). The
+    child peeks this session's route only (``WATCH_WAKE_PROVIDER`` plus the
+    session id), so another session's or provider's callback never wakes it.
+    ``--x=value``: a value that starts with a dash stays a value.
+    """
+
+    argv, env = watcher_launcher(root)
+    if "PYTHONPATH" not in env:
+        return None
+    return [
+        *argv,
+        f"--repo={Path(root).as_posix()}",
+        f"--provider={WATCH_WAKE_PROVIDER}",
+        f"--origin-thread-id={session_id}",
+        f"--timeout={max(1.0, float(timeout_seconds)):g}",
+        "--no-heartbeat",
+    ], _module_child_env(env["PYTHONPATH"])
+
+
+def _wait_watch_child(
+    child: tuple[list[str], dict[str, str]],
+    heartbeat: Path,
+    deadline: float,
+    root: str | Path,
+    session_id: str,
+) -> str:
+    """Run the peek child to an outcome: pending, timeout, idle or error.
+
+    The child is owned by this frame: it is killed and reaped on every exit.
+    Between waits the heartbeat is refreshed and the session re-read; a session
+    with no processing or review card left is ``idle``. An unreadable task
+    queue is no observation, never idle.
+    """
+
+    argv, env = child
+    with subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        **_HOOK_CHILD_NO_WINDOW,
+    ) as proc:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "timeout"
+                try:
+                    code = proc.wait(timeout=min(WATCH_WAKE_POLL_SECONDS, remaining))
+                except subprocess.TimeoutExpired:
+                    write_manager_watch_heartbeat(
+                        heartbeat, WATCH_WAKE_POLL_SECONDS, WATCH_WAKE_PROVIDER
+                    )
+                    tasks = _read_session_tasks(root, session_id)
+                    if tasks is not None and not (tasks[0] or tasks[1]):
+                        return "idle"
+                    continue
+                return _WATCH_CHILD_OUTCOMES.get(code, "error")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def watch_wake(payload: object, root: str | Path) -> str | None:
+    """The one stderr line that wakes this session (exit 2), or None (exit 0).
+
+    Exits at once, holding nothing, when the payload has no session id, the
+    session dispatched no processing or review card, or a live watcher
+    heartbeat already exists for it. Otherwise it holds the session heartbeat
+    while the peek child waits and releases it on every path. A pending callback
+    wakes; at the deadline it wakes only while cards are still processing.
+    """
+
+    if not isinstance(payload, dict):
+        return None
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        return None
+    tasks = _read_session_tasks(root, session_id)
+    if tasks is None or not (tasks[0] or tasks[1]):
+        return None
+    heartbeat = manager_watch_heartbeat_path(root, session_id)
+    if heartbeat is None or _heartbeat_live(heartbeat, datetime.now(timezone.utc)):
+        return None
+    child = watch_wake_child(
+        root, session_id, WATCH_WAKE_TIMEOUT_SECONDS - 2 * WATCH_WAKE_MARGIN_SECONDS
+    )
+    if child is None:
+        return None
+    deadline = time.monotonic() + WATCH_WAKE_TIMEOUT_SECONDS - WATCH_WAKE_MARGIN_SECONDS
+    try:
+        write_manager_watch_heartbeat(heartbeat, WATCH_WAKE_POLL_SECONDS, WATCH_WAKE_PROVIDER)
+        outcome = _wait_watch_child(child, heartbeat, deadline, root, session_id)
+    finally:
+        remove_manager_watch_heartbeat(heartbeat)
+    if outcome == "pending":
+        return (
+            "AIWorkHub: a callback for a card this session dispatched is pending; call "
+            "aiworkhub_claude_callback_wait, decide each card, then ack the callback."
+        )
+    if outcome != "timeout":
+        return None
+    tasks = _read_session_tasks(root, session_id)
+    if tasks is None or not tasks[1]:
+        return None
+    return _clip(
+        f"AIWorkHub: card(s) this session dispatched are still processing "
+        f"({_listed(tasks[1])}); stop again and the Stop hook re-arms the callback wake.",
+        STOP_REASON_MAX_CHARS,
+    )
+
+
+def _watch_wake_main() -> int:
+    """``--watch-wake``: exit 2 with one stderr line to wake the session, else 0 silently."""
+
+    try:
+        payload = _read_payload()
+        cwd = payload.get("cwd") if isinstance(payload, dict) else None
+        root = os.environ.get("CLAUDE_PROJECT_DIR") or (cwd if isinstance(cwd, str) else "")
+        line = watch_wake(payload, root or os.getcwd())
+        if line is None:
+            return 0
+        sys.stderr.write(" ".join(line.split()) + "\n")
+        sys.stderr.flush()
+    except Exception:
+        return 0
+    return WATCH_WAKE_EXIT
 
 
 # --- Compaction rehydration: the SessionStart(compact) reminder plus the manager brief ---
@@ -2702,7 +2958,10 @@ def _emit(output: dict[str, object]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Hook entry point. Always returns 0 so a guard failure never blocks a tool call.
+    """Hook entry point. Returns 0 so a guard failure never blocks a tool call.
+
+    The one exception is ``--watch-wake`` (NF-2026-02706), an asyncRewake Stop
+    hook that is never in a tool call's path: its exit 2 is the wake.
 
     The single decision point: a match of a rule whose deny redirects to an
     AIWorkHub MCP tool (``_MCP_REDIRECT_RULES``) is denied only when this session
@@ -2715,6 +2974,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if "--reminder" in args:
             return _reminder_main()
+        if WATCH_WAKE_FLAG in args:
+            return _watch_wake_main()
         if "--stop" in args:
             return _stop_main()
         payload = _read_payload()
@@ -2769,7 +3030,14 @@ __all__ = [
     "SourceGraphMembership",
     "TASK_QUEUE_DB_PARTS",
     "UNINDEXED_STATUSES",
+    "WATCH_WAKE_FLAG",
+    "WATCH_WAKE_TIMEOUT_SECONDS",
     "decide",
+    "remove_manager_watch_heartbeat",
+    "watch_wake",
+    "watch_wake_armed",
+    "watch_wake_child",
+    "write_manager_watch_heartbeat",
     "glob_ignored",
     "index_admits",
     "load_index_policy",

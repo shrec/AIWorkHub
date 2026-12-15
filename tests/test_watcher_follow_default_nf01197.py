@@ -90,8 +90,9 @@ def test_default_command_is_the_follow_form_and_one_shot_stays_available(tmp_pat
     assert "--follow" not in hook.manager_watch_command(
         None, None, provider=None, timeout=None, follow=False
     )
-    for text in (hook.claude_callback_contract(), callback_store.MANAGER_INBOX_REMEDIATION):
-        assert f"`{placeholder}`" in text
+    assert f"`{placeholder}`" in callback_store.MANAGER_INBOX_REMEDIATION
+    # NF-2026-02706: the bootstrap contract names no command; the Stop hook arms the wake.
+    assert placeholder not in hook.claude_callback_contract()
 
 
 def test_live_follow_watcher_keeps_stop_passing_across_two_callbacks(
