@@ -3731,8 +3731,19 @@ def _janitor_base_pins(root: Path) -> dict[str, Any]:
             int(event.get("pid") or 0), event.get("pid_start_ticks")
         ))
 
+    # One sealed-attempt index per sweep, built on the first reviewer
+    # question (a sweep with no candidate never reads the ledger); a failed
+    # build is not cached, so the next request re-asks and fails closed.
+    reviewer_index: list[Any] = []
+
     def reviewers_running(task_id: str, request_id: str) -> bool:
-        return bool(manager._live_lens_reviewers(latest, task_id, request_id))
+        if not reviewer_index:
+            reviewer_index.append(process_launcher._sealed_attempts_index(
+                latest, manager.process_log_path
+            ))
+        return bool(manager._live_lens_reviewers(
+            latest, task_id, request_id, index=reviewer_index[0]
+        ))
 
     def home_of(request_id: str, event: Mapping[str, Any]) -> Path | str | None:
         metadata_raw = event.get("metadata_path")

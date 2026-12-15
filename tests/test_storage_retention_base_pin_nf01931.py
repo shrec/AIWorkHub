@@ -185,7 +185,9 @@ def test_janitor_step_wires_existing_protection_decisions(tmp_path: Path, monkey
         def _active_request_ids(self, _latest: Any) -> set[str]:
             return set()
 
-        def _live_lens_reviewers(self, _latest: Any, _task: str, _rid: str) -> list[Any]:
+        def _live_lens_reviewers(
+            self, _latest: Any, _task: str, _rid: str, **_kwargs: Any
+        ) -> list[Any]:
             return []
 
     monkeypatch.setattr(process_launcher, "ProcessManager", FakeManager)

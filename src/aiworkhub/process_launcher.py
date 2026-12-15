@@ -3538,6 +3538,44 @@ class _QualityReviewPrepFlight:
         self.result: dict[str, Any] | None = None
 
 
+def _sealed_attempts_index(
+    latest: Mapping[str, Mapping[str, Any]],
+    ledger_path: Path | None = None,
+) -> dict[tuple[str, str], list[tuple[str, Mapping[str, Any]]]]:
+    """Every sealed reviewer attempt in ``latest``, keyed by its exact target.
+
+    The one-pass form of :func:`_sealed_lens_attempts` for a caller that asks
+    about many targets (NF-2026-02697): the same selection and seal fallback,
+    the same per-row event, ``latest`` order, and ``ledger_path``'s seal
+    projection read at most once.  Keys are ``(target_task_id,
+    target_request_id)``; no lens or liveness filter is applied.  Row-for-row
+    identity with :func:`_sealed_lens_attempts` is asserted by
+    tests/test_storage_retention_janitor_reviewer_index_nf02697.py.
+    """
+
+    index: dict[tuple[str, str], list[tuple[str, Mapping[str, Any]]]] = {}
+    seals: dict[str, Any] | None = None
+    for request_id, event in latest.items():
+        if not isinstance(event, Mapping) or event.get("topic") != "quality_review":
+            continue
+        attempt = event.get("quality_review_attempt")
+        if not isinstance(attempt, Mapping) and ledger_path is not None:
+            if seals is None:
+                seals = process_event_ledger.sealed_request_field(
+                    ledger_path, "quality_review_attempt"
+                )
+            attempt = seals.get(str(request_id))
+            event = {**event, "quality_review_attempt": attempt}
+        if not isinstance(attempt, Mapping):
+            continue
+        key = (
+            str(attempt.get("target_task_id") or ""),
+            str(attempt.get("target_request_id") or ""),
+        )
+        index.setdefault(key, []).append((str(request_id), event))
+    return index
+
+
 def _sealed_lens_attempts(
     latest: Mapping[str, Mapping[str, Any]],
     target_task_id: str,
@@ -6429,24 +6467,37 @@ class ProcessManager:
         target_task_id: str,
         target_request_id: str,
         lens: str | None = None,
+        *,
+        index: Mapping[tuple[str, str], list[tuple[str, Mapping[str, Any]]]] | None = None,
     ) -> list[tuple[str, Mapping[str, Any]]]:
         """Every live reviewer attempt sealed to this exact target (and lens).
 
         A terminal attempt is never live, so supplemental rounds are never
         blocked by one.  Uses only ``self._live``, :meth:`_reviewer_event_live`
         and ``self.process_log_path`` (the seal projection, NF-2026-01131), so
-        collaborators that provide those may borrow it.
+        collaborators that provide those may borrow it.  ``index`` is a
+        :func:`_sealed_attempts_index` of the same ``latest`` and log, built
+        once by a caller that asks for many targets (NF-2026-02697).
         """
 
         running = {
             live.request_id for live in self._live.values() if live.process.poll() is None
         }
-        return [
-            (request_id, event)
-            for request_id, event in _sealed_lens_attempts(
+        if index is None:
+            candidates = _sealed_lens_attempts(
                 latest, target_task_id, target_request_id, lens,
                 self.process_log_path,
             )
+        else:
+            candidates = [
+                (request_id, event)
+                for request_id, event in index.get((target_task_id, target_request_id), [])
+                if lens is None
+                or str(event["quality_review_attempt"].get("lens") or "") == lens
+            ]
+        return [
+            (request_id, event)
+            for request_id, event in candidates
             if request_id in running or self._reviewer_event_live(event)
         ]
 
