@@ -18,8 +18,12 @@ Dual mode, backward compatible:
 * ``server/discover`` answers in both modes.
 * Tasks extension: only a 2026-07-28 request whose per-request
   clientCapabilities.extensions declares ``io.modelcontextprotocol/tasks``
-  turns ``aiworkhub_agent_launch_task`` into a CreateTaskResult (taskId = the
-  launch request_id) and may use ``tasks/get`` / ``tasks/cancel``.
+  turns ``aiworkhub_agent_launch_task`` (or a launching
+  ``aiworkhub_needfix_convert``) into a CreateTaskResult (taskId = the
+  launch request_id) and may use ``tasks/get`` / ``tasks/cancel``. A
+  ``tasks/get`` poll reads the dispatcher's private state-only ``task_poll``
+  reader when one is supplied, and builds the full status reply only for a
+  terminal state (NF-2026-02701).
 """
 
 from __future__ import annotations
@@ -47,10 +51,18 @@ UNSUPPORTED_PROTOCOL_VERSION = -32022
 
 # How long a client may reuse a server/discover reply (5 min).
 DISCOVER_TTL_MS = 300_000
+# resources/list is the static empty catalogue this server always answers, so
+# it may be reused as long as a discover reply (NF-2026-02701).
+RESOURCES_LIST_TTL_MS = DISCOVER_TTL_MS
 # A launched worker's status stays readable from the process ledger; promise
-# one day of task retention and a 5 s poll cadence.
+# one day of task retention.
 TASK_TTL_MS = 86_400_000
-TASK_POLL_INTERVAL_MS = 5_000
+# NF-2026-02701: worker runs last 10-60 min, and the 2026-12-15 py-spy profile
+# of a polling server at the former 5 s cadence measured 18.1% CPU and +230 MB
+# RSS per outstanding task (93.8% of samples inside tasks/get). A 30 s cadence
+# is 20-120 polls per run and finishes within 30 s of a terminal state that
+# takes minutes to reach.
+TASK_POLL_INTERVAL_MS = 30_000
 
 # Removed in 2026-07-28; still served on the initialize path.
 LEGACY_ONLY_METHODS = frozenset(
@@ -62,6 +74,10 @@ TASK_STATUS_TOOL = "aiworkhub_agent_task_status"
 TASK_CANCEL_TOOL = "aiworkhub_agent_cancel_task"
 TASK_TOOLS = (TASK_LAUNCH_TOOL, TASK_STATUS_TOOL, TASK_CANCEL_TOOL)
 TASK_CANCEL_REASON = "mcp_tasks_cancel"
+# needfix_convert(launch=true) launches through TASK_LAUNCH_TOOL, so a launching
+# convert is task-wrapped like the direct launch. Not a TASK_TOOLS member: the
+# extension is advertised by the three lifecycle tools alone.
+TASK_CONVERT_TOOL = "aiworkhub_needfix_convert"
 
 # aiworkhub_agent_task_status lifecycle -> the spec's task states. ``state`` is
 # the launcher's process state, whose vocabulary is owned by
@@ -81,6 +97,8 @@ _ECHO_MAX_LEN = 128
 LegacyDispatch = Callable[[Any, dict[str, Any]], Any]
 ErrorFactory = Callable[[int, str], Exception]
 ToolAvailable = Callable[[str], bool]
+# request_id -> the status payload's lifecycle facts only (state, card status).
+TaskPoll = Callable[[str], Any]
 
 
 def supported_protocol_versions() -> tuple[str, ...]:
@@ -228,14 +246,14 @@ def _tool_error_text(result: Any) -> str:
     return "unreadable_tool_result"
 
 
-def _launch_as_task(params: dict[str, Any], legacy: LegacyDispatch) -> Any:
-    result = legacy("tools/call", params)
-    payload = tool_payload(result)
-    if payload is None or payload.get("ok") is False:
-        return result  # a refused or failed launch is never a task
-    task_id = payload.get("request_id")
+def _created_task(launch: Any) -> dict[str, Any] | None:
+    """The CreateTaskResult for one launch payload, else None (never a task)."""
+
+    if not isinstance(launch, dict) or launch.get("ok") is False:
+        return None  # a refused, skipped or failed launch is never a task
+    task_id = launch.get("request_id")
     if not isinstance(task_id, str) or not task_id.strip():
-        return result
+        return None
     created: dict[str, Any] = {
         "resultType": "task",
         "taskId": task_id,
@@ -243,10 +261,30 @@ def _launch_as_task(params: dict[str, Any], legacy: LegacyDispatch) -> Any:
         "ttlMs": TASK_TTL_MS,
         "pollIntervalMs": TASK_POLL_INTERVAL_MS,
     }
-    state = payload.get("state")
+    state = launch.get("state")
     if isinstance(state, str) and state:
         created["statusMessage"] = state
     return created
+
+
+def _launch_as_task(params: dict[str, Any], legacy: LegacyDispatch) -> Any:
+    """Task-wrap a launch: the direct launch tool, or a launching convert.
+
+    A convert's launch payload sits under ``launch`` and exists only when the
+    call asked for ``launch=true``; anything else returns the plain result.
+    """
+
+    result = legacy("tools/call", params)
+    payload = tool_payload(result)
+    if payload is None or payload.get("ok") is False:
+        return result
+    if params.get("name") == TASK_CONVERT_TOOL:
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict) or arguments.get("launch") is not True:
+            return result
+        payload = payload.get("launch")
+    created = _created_task(payload)
+    return result if created is None else created
 
 
 def _task_id(params: dict[str, Any], error_type: ErrorFactory) -> str:
@@ -263,8 +301,13 @@ def _payload_refusal(payload: dict[str, Any], task_id: str, error_type: ErrorFac
     return protocol_error(error_type, INVALID_PARAMS, f"task_refused:{_echo(reason)}")
 
 
-def _tasks_get(task_id: str, legacy: LegacyDispatch, error_type: ErrorFactory) -> dict[str, Any]:
-    reply = legacy("tools/call", {"name": TASK_STATUS_TOOL, "arguments": {"request_id": task_id}})
+def _task_status_reply(
+    task_id: str, legacy: LegacyDispatch, error_type: ErrorFactory
+) -> tuple[Any, dict[str, Any]]:
+    """One status tool call: its CallToolResult and payload, or the refusal."""
+
+    arguments = {"request_id": task_id}
+    reply = legacy("tools/call", {"name": TASK_STATUS_TOOL, "arguments": arguments})
     payload = tool_payload(reply)
     if payload is None:
         raise protocol_error(
@@ -272,7 +315,45 @@ def _tasks_get(task_id: str, legacy: LegacyDispatch, error_type: ErrorFactory) -
         )
     if payload.get("ok") is False:
         raise _payload_refusal(payload, task_id, error_type)
-    status = task_status_for(payload)
+    return reply, payload
+
+
+def _task_poll_payload(task_id: str, task_poll: TaskPoll, error_type: ErrorFactory) -> dict[str, Any]:
+    """The dispatcher's state-only read, failing closed on anything unreadable."""
+
+    try:
+        payload = task_poll(task_id)
+    except Exception as exc:  # noqa: BLE001 -- named in the protocol error, never "working"
+        raise protocol_error(
+            error_type, INTERNAL_ERROR, f"task_status_unreadable:{_echo(type(exc).__name__)}"
+        ) from exc
+    if not isinstance(payload, dict):
+        raise protocol_error(error_type, INTERNAL_ERROR, "task_status_unreadable:non_object_poll")
+    if payload.get("ok") is False or payload.get("state") == "not_found":
+        raise _payload_refusal(payload, task_id, error_type)
+    return payload
+
+
+def _tasks_get(
+    task_id: str,
+    legacy: LegacyDispatch,
+    error_type: ErrorFactory,
+    task_poll: TaskPoll | None = None,
+) -> dict[str, Any]:
+    # NF-2026-02701: with the dispatcher's state-only ``task_poll`` a working or
+    # cancelled poll never builds the status tool's reply (reviewer-lens state
+    # and evidence folds); that reply is built once the mapped status is
+    # terminal. A dispatcher without one reads the status tool once, as before.
+    if task_poll is None:
+        reply, payload = _task_status_reply(task_id, legacy, error_type)
+        status = task_status_for(payload)
+    else:
+        payload = _task_poll_payload(task_id, task_poll, error_type)
+        status = task_status_for(payload)
+        reply = None
+        if status in ("completed", "failed"):
+            reply, payload = _task_status_reply(task_id, legacy, error_type)
+            status = task_status_for(payload)
     result: dict[str, Any] = {
         "taskId": task_id,
         "status": status,
@@ -316,6 +397,7 @@ def _tasks_method(
     legacy: LegacyDispatch,
     error_type: ErrorFactory,
     tool_available: ToolAvailable,
+    task_poll: TaskPoll | None = None,
 ) -> dict[str, Any]:
     if method not in ("tasks/get", "tasks/cancel", "tasks/update") or not tasks_supported(
         tool_available
@@ -334,7 +416,7 @@ def _tasks_method(
         )
     task_id = _task_id(params, error_type)
     if method == "tasks/get":
-        return _tasks_get(task_id, legacy, error_type)
+        return _tasks_get(task_id, legacy, error_type, task_poll)
     return _tasks_cancel(task_id, legacy, error_type)
 
 
@@ -347,11 +429,14 @@ def dispatch(
     error_type: ErrorFactory,
     tool_available: ToolAvailable,
     instructions: str = "",
+    task_poll: TaskPoll | None = None,
 ) -> Any:
     """Serve one validated request in initialize-era or 2026-07-28 mode.
 
     ``legacy(method, params)`` is the caller's unchanged pre-2026 dispatcher;
-    ``error_type(code, message)`` builds the caller's JSON-RPC error.
+    ``error_type(code, message)`` builds the caller's JSON-RPC error;
+    ``task_poll(request_id)`` is the caller's optional state-only status read
+    for tasks/get (NF-2026-02701), never exposed as a tool argument.
     """
 
     if method == "server/discover":
@@ -380,10 +465,11 @@ def dispatch(
             legacy=legacy,
             error_type=error_type,
             tool_available=tool_available,
+            task_poll=task_poll,
         )
     elif (
         method == "tools/call"
-        and params.get("name") == TASK_LAUNCH_TOOL
+        and params.get("name") in (TASK_LAUNCH_TOOL, TASK_CONVERT_TOOL)
         and declares_tasks(meta)
         and tasks_supported(tool_available)
     ):
@@ -396,6 +482,8 @@ def dispatch(
         from .stdio_fastmcp import stateless_tools_list_envelope
 
         result = stateless_tools_list_envelope(result)
+    elif method == "resources/list" and isinstance(result, dict):
+        result = {**result, "ttlMs": RESOURCES_LIST_TTL_MS, "cacheScope": "private"}
     return stamp_result(result, server_name)
 
 

@@ -533,6 +533,13 @@ except ModuleNotFoundError:
                 tool_name in tools and mcp_tool_callable(tool_name, mcp_surface())
             ),
             instructions=instructions,
+            # NF-2026-02701: tasks/get reads the cheap state-only poll, but only
+            # when the status tool is this module's own (never a caller's).
+            task_poll=(
+                _task_poll_status
+                if tools.get(_stdio_stateless.TASK_STATUS_TOOL) is aiworkhub_agent_task_status
+                else None
+            ),
         )
 
     def _stdio_legacy_dispatch(
@@ -1610,6 +1617,34 @@ def _card_review_state(card: Mapping[str, Any]) -> dict[str, Any]:
     return manager_card_amend.review_state_fields(
         card, repo=repo, manager=process_launcher.default_manager
     )
+
+
+def _task_poll_state(status: Mapping[str, Any]) -> dict[str, Any]:
+    """The facts ``mcp_stateless.task_status_for`` maps, and nothing derived.
+
+    NF-2026-02701: an MCP tasks/get poll reads this instead of the brief reply,
+    whose reviewer-lens state took 91% of a polling server's CPU (py-spy).
+    """
+    poll = {key: status[key] for key in ("ok", "request_id", "task_id", "state") if key in status}
+    card = status.get("task_card")
+    if isinstance(card, Mapping):
+        poll["task_card"] = {"status": card.get("status")}
+    poll["detail"] = "state"
+    return poll
+
+
+def _task_poll_status(request_id: str) -> Any:
+    """The state-only read ``mcp_stateless`` uses for a tasks/get poll.
+
+    NF-2026-02701: private on purpose -- a ``detail`` value on the status tool
+    would change its frozen MCP input schema. A refused or unknown request is
+    returned unchanged so the poll still maps it to the protocol refusal.
+    """
+
+    result = process_launcher.default_manager().status(request_id)
+    if not isinstance(result, dict) or not result.get("ok"):
+        return result
+    return _task_poll_state(result)
 
 
 def _card_view(card: Mapping[str, Any], include_card: str) -> dict[str, Any] | None:
