@@ -759,6 +759,8 @@ def _commit_validation_worker_package(repo: Path) -> None:
         "validation_row_env.py",
         # ...and its validation-authority half, split out for the line ratchet (NF-2026-02649).
         "worker_workspace_validation_authority.py",
+        # worker_workspace imports it relatively, so the seed closure resolves it (NF-2026-02672).
+        "validation_private_tmp.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)
     # write_bytes, not write_text: several tests compare a raw on-disk byte
@@ -959,6 +961,8 @@ def test_worker_workspace_binds_platform_helpers_after_runtime_temp_closure(
         "runtime_temp.py",
         "validation_skip_audit.py",  # NF-2026-02307
         "validation_compiler_cache.py",  # NF-2026-02097
+        # NF-2026-02672: script mode imports it through the aiworkhub package.
+        "validation_private_tmp.py",
         "windows_file_structures.py",
         "worker_workspace.py",
     ):
@@ -1237,6 +1241,7 @@ def test_package_runtime_temp_loader_rejects_missing_private_support_without_top
         "validation_skip_audit.py",  # NF-2026-02307
         "validation_compiler_cache.py",  # NF-2026-02097
         "cachedir_tag.py",  # NF-2026-02631
+        "validation_private_tmp.py",  # NF-2026-02672
         "worker_workspace.py",
     ):
         shutil.copyfile(source_package / name, destination_package / name)
@@ -9042,6 +9047,8 @@ def test_landlock_exec_closes_broker_evidence_fd_before_direct_exec(
         raise RuntimeError("exec intercepted")
 
     monkeypatch.setattr(os, "execvpe", execvpe)
+    # NF-2026-02672: the child exports TMPDIR/TMP/TEMP; keep it off this process.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     with pytest.raises(RuntimeError, match="exec intercepted"):
         worker_workspace._landlock_exec([
             "--landlock-exec", "--workspace", str(tmp_path),
@@ -10210,6 +10217,8 @@ def _landlock_exec_fallback_probe(
         raise RuntimeError("exec intercepted")
 
     monkeypatch.setattr(os, "execvpe", execvpe)
+    # NF-2026-02672: the child exports TMPDIR/TMP/TEMP; keep it off this process.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     with pytest.raises(RuntimeError, match="exec intercepted"):
         worker_workspace._landlock_exec([
             "--landlock-exec", "--workspace", str(tmp_path),
@@ -10277,6 +10286,8 @@ def _landlock_exec_worker_mode(
         raise RuntimeError("exec intercepted")
 
     monkeypatch.setattr(os, "execvpe", execvpe)
+    # NF-2026-02672: the child exports TMPDIR/TMP/TEMP; keep it off this process.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
     with pytest.raises(RuntimeError, match="exec intercepted"):
         worker_workspace._landlock_exec([
             "--landlock-exec", "--workspace", str(tmp_path),

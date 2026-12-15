@@ -54,6 +54,7 @@ if __package__:
     from .host_heavy_slots import slotted
     from .closure_probe_scope import shared_closure_probes
     from .validation_stall import StallWatchdog, ValidationBackstop, annotate_stalled, bind_row_limits, clear_row_limits, run_watched, timeout_reason_detail, wait_appcontainer_watched
+    from . import validation_private_tmp as _private_tmp  # NF-2026-02672
 else:
     slotted = shared_closure_probes = lambda max_wait_seconds=0, **_options: lambda fn: fn
     try:  # script mode: the file's own dir is on sys.path unless loaded bare
@@ -283,6 +284,7 @@ else:
         _LandlockPathBeneathAttr, _LandlockRulesetAttr, _OpenHow,
         _SeccompData, _SeccompNotif, _SeccompNotifResp,
     )
+    from aiworkhub import validation_private_tmp as _private_tmp  # NF-2026-02672: no sibling is on sys.path here
 atomic_replace = _platform_io.atomic_replace
 chmod_fd = _platform_io.chmod_fd
 chmod_path = _platform_io.chmod_path
@@ -3257,8 +3259,7 @@ def worker_temp_environment(
         tmp = provision_worker_temp(repo, request_id).tmp
     else:
         tmp = worker_temp_root(repo, request_id) / runtime_temp.TMP_SUBDIR
-    value = str(tmp)
-    return {"TMPDIR": value, "TMP": value, "TEMP": value}
+    return _private_tmp.tmp_env(tmp)  # NF-2026-02672: the one TMPDIR/TMP/TEMP builder
 
 
 def dispose_worker_temp(repo: Path, request_id: str) -> bool:
@@ -10581,6 +10582,8 @@ def _landlock_exec(argv: list[str]) -> int:
         worker_semlock_dev_shm=worker_semlock_dev_shm,
         short_tmp=short_tmp,
     )
+    _private_tmp.export_landlock_private_tmp(  # NF-2026-02672: TMPDIR/TMP/TEMP at a granted root, never host /tmp
+        os.environ, home=home, exec_scratch=exec_scratch, worker_temp=worker_temp, short_tmp=short_tmp, error=WorkspaceError)
     if args.cwd is not None:
         # Re-validate in this child's own view (fail closed): traversal/absolute
         # paths were rejected upstream, so only symlink-escape/existence differ.
@@ -11334,7 +11337,7 @@ def _validation_failure_receipt(record: Mapping[str, Any]) -> dict[str, Any] | N
             raw_diagnostic.encode("utf-8", errors="replace")
         ).hexdigest(),
     }
-    return {
+    receipt = {
         "schema_id": "aiworkhub.validation_failure_receipt.v1",
         **identity,
         "command_sha256": hashlib.sha256(
@@ -11349,6 +11352,7 @@ def _validation_failure_receipt(record: Mapping[str, Any]) -> dict[str, Any] | N
             )
         ).hexdigest(),
     }
+    return _private_tmp.annotate_failure_receipt(receipt, record)  # NF-2026-02672: /tmp-denial hint, outside identity
 
 
 _PROVENANCE_ENV_KEYS = ("MYPY_CACHE_DIR", "TMPDIR", "RUFF_CACHE_DIR")
@@ -12407,9 +12411,10 @@ def run_validations(
                 )
                 subprocess_cwd = "/"
                 execution_boundary = "os_sandbox"
-            env["TMPDIR"] = tmp_env_value
-            env["TMP"] = tmp_env_value
-            env["TEMP"] = tmp_env_value
+            try:  # NF-2026-02672: the run's private dir, never a host temp root
+                env.update(_private_tmp.tmp_env(tmp_env_value))
+            except ValueError as exc:
+                raise WorkspaceError(str(exc)) from exc
             # Nested validation helpers must provision beneath this same exact
             # request-owned scratch root.  Without the explicit authority,
             # candidate tests that create temporary Git repositories fall back
