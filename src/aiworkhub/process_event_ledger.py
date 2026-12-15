@@ -1922,15 +1922,20 @@ def _cache_bounded_projection(
     max_entries: int,
     *,
     max_bytes: int | None = None,
+    on_evict: Callable[[Any, Any], None] | None = None,
 ) -> None:
     """Store ``projection`` and evict least-recently-used entries until the
     cache is within ``max_entries`` and, when given, ``max_bytes`` of retained
     ``estimated_bytes``. A single projection heavier than ``max_bytes`` is not
-    retained at all (and displaces any stale entry for its key)."""
+    retained at all (and displaces any stale entry for its key). ``on_evict``,
+    when given, is called under ``lock`` with each ``(key, projection)`` the
+    cache lets go of, the unretained heavy projection included."""
 
     with lock:
         if max_bytes is not None and _projection_weight(projection) > max_bytes:
             cache.pop(cache_key, None)
+            if on_evict is not None:
+                on_evict(cache_key, projection)
             return
         cache[cache_key] = projection
         cache.move_to_end(cache_key)
@@ -1939,7 +1944,9 @@ def _cache_bounded_projection(
             and len(cache) > 1
             and sum(_projection_weight(item) for item in cache.values()) > max_bytes
         ):
-            cache.popitem(last=False)
+            evicted_key, evicted = cache.popitem(last=False)
+            if on_evict is not None:
+                on_evict(evicted_key, evicted)
 
 
 def _cache_projection(
@@ -3253,8 +3260,15 @@ def sealed_request_field(path: Path, field: str) -> dict[str, Any]:
 # re-reading all history. The key cap is now generous and memory is bounded by
 # estimated retained bytes through ``_cache_bounded_projection``'s weight:
 # keys the current call did not ask for are trimmed first.
+#
+# NF-2026-02700: one reconciler owner drains every hosted project, and each
+# project ledger is its own projection. An 8-entry cap made more than 8 ledgers
+# evict each other in round-robin, so every drain re-collected every launched
+# attempt cold, one full-ledger pass per status call (measured: 10 ledgers x
+# 24 attempts = 240 passes per drain). Memory stays bounded by the shared byte
+# budget; the entry cap only bounds per-entry bookkeeping.
 _REQUEST_EVENT_PROJECTION_MAX_KEYS = 4096
-_REQUEST_EVENT_CACHE_MAX_ENTRIES = 8
+_REQUEST_EVENT_CACHE_MAX_ENTRIES = 256
 _REQUEST_EVENT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 
 
@@ -3278,17 +3292,73 @@ _REQUEST_EVENT_CACHE: OrderedDict[
     _RequestProjectionKey, _RequestEventProjection
 ] = OrderedDict()
 
+# NF-2026-02700: the key NAMES (never rows) of a projection the cache let go
+# of. When the byte budget makes ledgers evict each other, the next cold call
+# for that ledger re-collects every remembered key in one pass instead of one
+# pass per later single-key ``status`` call. Bounded by entries and total keys;
+# consumed by that cold call.
+_REQUEST_EVENT_KEY_MEMORY_MAX_KEYS = 65536
+_REQUEST_EVENT_KEY_MEMORY: OrderedDict[
+    _RequestProjectionKey, tuple[str, ...]
+] = OrderedDict()
+
+
+def _remember_request_keys(
+    cache_key: _RequestProjectionKey, projection: _RequestEventProjection
+) -> None:
+    """``on_evict`` hook; runs under ``_REQUEST_EVENT_CACHE_LOCK``."""
+
+    keys = tuple(projection.events)
+    if not keys:
+        return
+    memory = _REQUEST_EVENT_KEY_MEMORY
+    memory[cache_key] = keys
+    memory.move_to_end(cache_key)
+    total = sum(len(item) for item in memory.values())
+    while len(memory) > 1 and (
+        total > _REQUEST_EVENT_KEY_MEMORY_MAX_KEYS
+        or len(memory) > _REQUEST_EVENT_CACHE_MAX_ENTRIES
+    ):
+        total -= len(memory.popitem(last=False)[1])
+
 
 def reset_request_event_cache() -> None:
     """Drop every retained request projection.
 
     The cache is never an authority, so this costs at most one cold replay. It
     exists so a caller -- or a test asserting cold-path behaviour -- can pin
-    the projection to a known empty state.
+    the projection to a known empty state. The hit/miss counters restart too.
     """
 
     with _REQUEST_EVENT_CACHE_LOCK:
         _REQUEST_EVENT_CACHE.clear()
+        _REQUEST_EVENT_KEY_MEMORY.clear()
+        _REQUEST_EVENT_STATS.clear()
+
+
+# NF-2026-02700: measured hit/miss/reason counters for ``events_for_requests``.
+# ``full_scan`` counts every pass over the ledger bytes a call paid for; the
+# other names say which path answered (``signature_hit``, ``replay_hit``) or
+# why a call fell through (``replay_refused:<cause>``, ``key_miss``, ``cold``,
+# ``keys_trimmed``, ``entry_evicted``, ``projection_dropped``).
+_REQUEST_EVENT_STATS: dict[str, int] = {}
+
+
+def _note_request_event(reason: str, amount: int = 1) -> None:
+    with _REQUEST_EVENT_CACHE_LOCK:
+        _REQUEST_EVENT_STATS[reason] = _REQUEST_EVENT_STATS.get(reason, 0) + amount
+
+
+def request_event_cache_stats() -> dict[str, int]:
+    """A copy of the request-projection counters plus the current residency."""
+
+    with _REQUEST_EVENT_CACHE_LOCK:
+        stats = dict(_REQUEST_EVENT_STATS)
+        stats["entries"] = len(_REQUEST_EVENT_CACHE)
+        stats["estimated_bytes"] = sum(
+            _projection_weight(item) for item in _REQUEST_EVENT_CACHE.values()
+        )
+    return stats
 
 
 def _distinct_request_keys(request_ids: Iterable[Any]) -> list[str]:
@@ -3407,6 +3477,8 @@ def _scan_request_events(
     the canonical ``iter_events`` pass and the offset is ``None``.
     """
 
+    _note_request_event("full_scan")
+    _note_request_event("full_scan_keys", len(keys))
     tokens = [_json_token(key) for key in keys]
     exact = [token for token in tokens if token is not None]
     if snapshot is not None and len(exact) == len(tokens):
@@ -3414,6 +3486,11 @@ def _scan_request_events(
         offset = _fold_request_snapshot(path, events, snapshot, exact, key_field)
         if offset is not None:
             return events, offset
+        # The snapshot fold refused (spill, replaced segment): it read part of
+        # the ledger and the canonical pass below reads it again.
+        _note_request_event("full_scan")
+        _note_request_event("snapshot_fold_refused")
+    _note_request_event("canonical_pass")
     events = {key: [] for key in keys}
     rows = _iter_events_containing(path, tokens)
     _fold_request_rows(events, iter_events(path) if rows is None else rows, key_field)
@@ -3447,14 +3524,24 @@ def _request_slice(
 def _cache_request_projection(
     cache_key: _RequestProjectionKey, projection: _RequestEventProjection
 ) -> None:
-    _cache_bounded_projection(
-        _REQUEST_EVENT_CACHE,
-        _REQUEST_EVENT_CACHE_LOCK,
-        cache_key,
-        projection,
-        _REQUEST_EVENT_CACHE_MAX_ENTRIES,
-        max_bytes=_REQUEST_EVENT_CACHE_MAX_BYTES,
-    )
+    with _REQUEST_EVENT_CACHE_LOCK:
+        # Counted from lengths, so an insert allocates nothing extra.
+        expected = len(_REQUEST_EVENT_CACHE) + (cache_key not in _REQUEST_EVENT_CACHE)
+        _cache_bounded_projection(
+            _REQUEST_EVENT_CACHE,
+            _REQUEST_EVENT_CACHE_LOCK,
+            cache_key,
+            projection,
+            _REQUEST_EVENT_CACHE_MAX_ENTRIES,
+            max_bytes=_REQUEST_EVENT_CACHE_MAX_BYTES,
+            on_evict=_remember_request_keys,
+        )
+        retained = cache_key in _REQUEST_EVENT_CACHE
+        evicted = expected - len(_REQUEST_EVENT_CACHE) - (not retained)
+        if evicted:
+            _note_request_event("entry_evicted", evicted)
+        if not retained:
+            _note_request_event("projection_dropped")
 
 
 def _retained_request_keys(
@@ -3517,6 +3604,7 @@ def _rebuild_request_events(
                 if _ledger_signatures(path) != snapshot:
                     offset = None
     if offset is None or snapshot is None:
+        _note_request_event("uncached_answer")
         return events
     known = base.key_bytes if base is not None else {}
     key_bytes = {
@@ -3536,6 +3624,7 @@ def _rebuild_request_events(
             continue
         total -= key_bytes.pop(key)
         retained.pop(key)
+        _note_request_event("keys_trimmed")
     _cache_request_projection(
         cache_key,
         _RequestEventProjection(
@@ -3571,19 +3660,25 @@ def _replay_appended_request_events(
     if any(_is_spill(path, Path(item[0])) for item in current):
         # A spill is published out of band and iter_events merges it by
         # timestamp, so appended bytes are no longer the whole delta.
+        _note_request_event("replay_refused:spill")
         return None
     if len(old) != len(current) or old[:-1] != current[:-1]:
+        _note_request_event("replay_refused:segments_changed")
         return None
     if not (old and current):
+        _note_request_event("replay_refused:no_segments")
         return None
     if old[-1][0] != resolved_path or current[-1][0] != resolved_path:
+        _note_request_event("replay_refused:no_active_file")
         return None
     if old[-1][1:3] != current[-1][1:3]:
         # Same path, different device/inode: the active file was replaced.
+        _note_request_event("replay_refused:active_replaced")
         return None
     observed_size = current[-1][3]
     if observed_size <= old[-1][3]:
         # Truncated or rewritten in place at the same length.
+        _note_request_event("replay_refused:not_grown")
         return None
 
     start = cached.complete_active_offset
@@ -3599,6 +3694,7 @@ def _replay_appended_request_events(
             handle.seek(start)
             payload = handle.read(observed_size - start)
     except OSError:
+        _note_request_event("replay_refused:read_identity")
         return None
 
     complete_length = payload.rfind(b"\n") + 1
@@ -3615,6 +3711,7 @@ def _replay_appended_request_events(
             key_bytes,
         )
     if _ledger_signatures(path) != current:
+        _note_request_event("replay_refused:changed_during_replay")
         return None
     projection = _RequestEventProjection(
         signatures=current,
@@ -3655,10 +3752,12 @@ def events_for_requests(
 
     resolved_path = str(path.resolve(strict=False))
     cache_key = (resolved_path, key_field)
+    _note_request_event("calls")
     if len(requested) > _REQUEST_EVENT_PROJECTION_MAX_KEYS:
         # More keys than the projection is allowed to retain.  Answer them in
         # one uncached pass rather than truncating the request or degrading
         # back to one pass per key, and leave the retained projection alone.
+        _note_request_event("over_key_cap")
         return _scan_request_events(path, requested, key_field=key_field)[0]
 
     current = _ledger_signatures(path)
@@ -3666,12 +3765,16 @@ def events_for_requests(
         cached = _REQUEST_EVENT_CACHE.get(cache_key)
         if cached is not None:
             _REQUEST_EVENT_CACHE.move_to_end(cache_key)
+            remembered: tuple[str, ...] = ()
+        else:
+            remembered = _REQUEST_EVENT_KEY_MEMORY.pop(cache_key, ())
 
     projection: _RequestEventProjection | None = None
     if cached is not None and current is not None:
+        exact = current == cached.signatures
         projection = (
             cached
-            if current == cached.signatures
+            if exact
             else _replay_appended_request_events(
                 path,
                 cached=cached,
@@ -3682,13 +3785,20 @@ def events_for_requests(
             )
         )
         if projection is not None and all(key in projection.events for key in requested):
+            _note_request_event("signature_hit" if exact else "replay_hit")
             return _request_slice(projection.events, requested)
+        if projection is None:
+            _note_request_event("replay_refused")
+    _note_request_event("key_miss" if projection is not None else "cold")
+    if remembered:
+        _note_request_event("cold_remembered_keys", len(remembered))
 
     # A key miss: the up-to-date projection keeps its folded keys and only
-    # the missing ones are scanned (NF-2026-02013).
+    # the missing ones are scanned (NF-2026-02013). A cold call re-collects the
+    # keys an evicted projection held in the same pass (NF-2026-02700).
     retained = projection or cached
     keys = _retained_request_keys(
-        requested, retained.events.keys() if retained is not None else ()
+        requested, retained.events.keys() if retained is not None else remembered
     )
     rebuilt = _rebuild_request_events(
         path,
