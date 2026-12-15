@@ -7342,6 +7342,16 @@ def aiworkhub_task_recover_blocked_rework(
         for key in ("runner", "recovery_epoch", "recovery_predecessor")
         if card and key in card
     }
+    # NF-2026-02704: reported only when the clean root was derived from a
+    # no-candidate predecessor; an explicit flag keeps its current reply.
+    authorization = card.get("clean_root_recovery_authorization") if card else None
+    derivation = (
+        authorization.get("clean_root_derivation")
+        if isinstance(authorization, dict)
+        else None
+    )
+    if isinstance(derivation, str) and derivation:
+        extra["clean_root"] = derivation
     extra["detail_request"] = {
         "tool": "aiworkhub_task_show",
         "task_id": task_id,

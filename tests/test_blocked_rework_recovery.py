@@ -227,23 +227,27 @@ def test_clean_root_recovers_authenticated_terminal_failure_without_candidate(
     ) == (True, "already_recovered")
 
 
-def test_no_candidate_terminal_failure_requires_explicit_clean_root(
+def test_no_candidate_terminal_failure_derives_clean_root_without_flag(
     tmp_path: Path,
 ) -> None:
-    repo, task_id, _request_id = _no_candidate_terminal_failure_fixture(tmp_path)
+    # NF-2026-02704: a predecessor that changed nothing recovers from a clean
+    # root without the caller passing clean_root_if_predecessor_missing.
+    repo, task_id, request_id = _no_candidate_terminal_failure_fixture(tmp_path)
 
-    ok, state = task_store.recover_blocked_rework(
+    assert task_store.recover_blocked_rework(
         repo,
         task_id,
         actor="coordinator",
         feedback_reason="Retry provider failure from the canonical root",
-    )
+    ) == (True, "recovered")
 
-    assert (ok, state) == (
-        False,
-        "retained_terminal_candidate_identity_invalid:no_candidate",
-    )
-    assert _get_card(repo, task_id)["status"] == "blocked"
+    card = _get_card(repo, task_id)
+    assert card["status"] == "pending"
+    assert "rework_predecessor" not in card
+    assert card["recovery_mode"] == "clean_root_no_candidate_terminal_failure"
+    authorization = card["clean_root_recovery_authorization"]
+    assert authorization["predecessor_request_id"] == request_id
+    assert authorization["clean_root_derivation"] == "derived:no_candidate"
 
 
 _RETAINED_PATH = "src/aiworkhub/task_store.py"
@@ -252,7 +256,6 @@ _RETAINED_PATH = "src/aiworkhub/task_store.py"
 @pytest.mark.parametrize(
     ("mutation", "check"),
     [
-        ("no_candidate", "no_candidate"),
         ("authority_missing", "authority"),
         ("authority_hashes", "authority_hashes"),
         ("terminal_request_id", "terminal_request_id"),
@@ -272,11 +275,11 @@ def test_identity_refusal_names_failing_check(
 ) -> None:
     """NF-2026-01181: the identity refusal names its first failing check only."""
 
-    if mutation == "no_candidate":
-        repo, task_id, _request_id = _no_candidate_terminal_failure_fixture(tmp_path)
-    else:
-        repo, _candidate, _hashes = _retained_terminal_failure_fixture(tmp_path)
-        task_id = "BLOCKED_RETAINED_EMPTY_OUTPUTS"
+    # NF-2026-02704: the no_candidate check is exercised in
+    # test_recover_blocked_clean_root_derived_nf02704.py; a predecessor that
+    # changed nothing now derives a clean root instead of refusing.
+    repo, _candidate, _hashes = _retained_terminal_failure_fixture(tmp_path)
+    task_id = "BLOCKED_RETAINED_EMPTY_OUTPUTS"
 
     def mutate(card: dict, failure: dict) -> None:
         evidence = failure["evidence"]
@@ -412,7 +415,7 @@ def _exited_pid() -> int:
 @pytest.mark.parametrize(
     ("clean_root", "expected"),
     [
-        (False, (False, "retained_terminal_candidate_identity_invalid:no_candidate")),
+        (False, (True, "recovered")),
         (True, (True, "recovered")),
     ],
 )

@@ -7090,6 +7090,27 @@ def _clean_root_no_candidate_failure_authority(
     return True, "authenticated", authority
 
 
+def _no_candidate_rework_predecessor(
+    task_id: str, card: Mapping[str, Any], authority: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Descriptor of a predecessor that produced no candidate (empty hashes).
+
+    The single owner shared by the explicit clean-root escape and the clean
+    root derived from a no-candidate predecessor (NF-2026-02704).
+    """
+
+    return {
+        "schema_id": "aiworkhub.rework_predecessor.v1",
+        "request_id": authority["predecessor_request_id"],
+        "task_id": task_id,
+        "repo": authority["repo"],
+        "claim_epoch": authority["predecessor_claim_epoch"],
+        "allowed_writes": list(card.get("allowed_writes") or ()),
+        "changed_paths": [],
+        "changed_path_hashes": {},
+    }
+
+
 # Mirrors HOST_LANE_RETRYABLE_STATES in process_launcher_validation.py (not
 # imported directly: task_store is a lower layer and must not depend on the
 # launcher's validation-gate module).
@@ -7272,6 +7293,13 @@ RETAINED_TERMINAL_IDENTITY_CHECKS = (
     "workspace_allowed_writes",
     "request_id",
 )
+
+# NF-2026-02704: the one refusal a no-candidate predecessor produces, and the
+# marker a clean root derived from it carries on its authorization record.
+NO_CANDIDATE_IDENTITY_REFUSAL = (
+    f"retained_terminal_candidate_identity_invalid:{RETAINED_TERMINAL_IDENTITY_CHECKS[1]}"
+)
+CLEAN_ROOT_DERIVED_NO_CANDIDATE = "derived:no_candidate"
 
 
 def _terminal_failure_supersedes_predecessor(
@@ -9640,11 +9668,12 @@ def recover_blocked_rework(
     # NF-2026-01160: the untouched-worktree proof spawns git, so it runs here,
     # before the lease; under the lease nothing is spawned: its HEAD anchor is
     # re-read and its worktree stat fingerprint recomputed and compared.
+    # NF-2026-02704: the same proof also serves a derived clean root, so it no
+    # longer waits for the explicit flag; it still runs no git unless the card
+    # is a no-candidate terminal failure with a present worktree.
     untouched_proof = (
         _pre_lease_untouched_no_candidate_proof(root, db_path, task_id)
-        if clean_root_if_predecessor_missing
-        and not validation_only_replay
-        and not scope_rejection_resolved
+        if not validation_only_replay and not scope_rejection_resolved
         else None
     )
     # NF-2026-01559: the committed-drift git proof also runs before the lease.
@@ -9768,6 +9797,9 @@ def recover_blocked_rework(
             return False, "clean_root_incompatible_with_validation_only_replay"
 
         clean_root_terminal_failure_evidence: dict[str, Any] | None = None
+        # NF-2026-02704: set when a no-candidate predecessor derived the clean
+        # root itself; never set from the explicit flag.
+        clean_root_derived = False
 
         def clean_root_predecessor_authority() -> tuple[bool, str, dict[str, Any]]:
             if clean_root_terminal_failure_evidence is not None:
@@ -10795,20 +10827,9 @@ def recover_blocked_rework(
             )
             if no_candidate_allowed:
                 clean_root_terminal_failure_evidence = no_candidate_evidence
-                retained_predecessor = {
-                    "schema_id": "aiworkhub.rework_predecessor.v1",
-                    "request_id": no_candidate_evidence[
-                        "predecessor_request_id"
-                    ],
-                    "task_id": task_id,
-                    "repo": no_candidate_evidence["repo"],
-                    "claim_epoch": no_candidate_evidence[
-                        "predecessor_claim_epoch"
-                    ],
-                    "allowed_writes": list(card.get("allowed_writes") or ()),
-                    "changed_paths": [],
-                    "changed_path_hashes": {},
-                }
+                retained_predecessor = _no_candidate_rework_predecessor(
+                    task_id, card, no_candidate_evidence
+                )
                 card["rework_predecessor"] = retained_predecessor
             elif no_candidate_reason != "clean_root_no_candidate_not_applicable":
                 return False, no_candidate_reason
@@ -10857,10 +10878,45 @@ def recover_blocked_rework(
                 committed_drift_proof=committed_drift_proof,
                 refuse_sealed_delta=clean_root_if_predecessor_missing,
             )
-            if superseding_predecessor is None:
-                return False, refusal
-            retained_predecessor = superseding_predecessor
-            card["rework_predecessor"] = retained_predecessor
+            if (
+                superseding_predecessor is None
+                and refusal == NO_CANDIDATE_IDENTITY_REFUSAL
+                and terminal_event == "terminal_failure"
+                and not retained_predecessor
+                and not clean_root_if_predecessor_missing
+                and not scope_rejection_resolved
+            ):
+                # NF-2026-02704: the predecessor produced no candidate at all.
+                # Only the exact no-candidate authority (no changed paths, no
+                # hashes, no authority, absent or untouched worktree) derives a
+                # clean root; anything else keeps today's refusal.
+                if validation_only_replay:
+                    return False, "clean_root_incompatible_with_validation_only_replay"
+                (
+                    derived_allowed,
+                    _derived_reason,
+                    derived_evidence,
+                ) = _clean_root_no_candidate_failure_authority(
+                    root,
+                    task_id,
+                    card=card,
+                    terminal_review=terminal_review,
+                    terminal_runner=str(terminal_row["runner"] or ""),
+                    untouched_proof=untouched_proof,
+                )
+                if not derived_allowed:
+                    return False, refusal
+                clean_root_derived = True
+                clean_root_terminal_failure_evidence = derived_evidence
+                retained_predecessor = _no_candidate_rework_predecessor(
+                    task_id, card, derived_evidence
+                )
+                card["rework_predecessor"] = retained_predecessor
+            else:
+                if superseding_predecessor is None:
+                    return False, refusal
+                retained_predecessor = superseding_predecessor
+                card["rework_predecessor"] = retained_predecessor
 
         predecessor_request_id = str(
             retained_predecessor.get("request_id") or ""
@@ -11167,7 +11223,7 @@ def recover_blocked_rework(
                 "one_episode_binding": True,
             }
             card["recovery_mode"] = str(scope_resolution_evidence["recovery_mode"])
-        elif clean_root_if_predecessor_missing:
+        elif clean_root_if_predecessor_missing or clean_root_derived:
             allowed, reason, clean_root_evidence = clean_root_predecessor_authority()
             if not allowed:
                 return False, reason
@@ -11179,6 +11235,13 @@ def recover_blocked_rework(
                 "authorized_at": now,
                 "claim_epoch": claim_epoch,
                 "one_episode_binding": True,
+                # NF-2026-02704: recorded only when the clean root was derived
+                # from a no-candidate predecessor, not explicitly requested.
+                **(
+                    {"clean_root_derivation": CLEAN_ROOT_DERIVED_NO_CANDIDATE}
+                    if clean_root_derived
+                    else {}
+                ),
             }
             card["recovery_mode"] = str(clean_root_evidence["recovery_mode"])
         else:
