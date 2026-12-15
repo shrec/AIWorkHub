@@ -6,6 +6,32 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.36] - 2026-12-15
+
+### Added
+
+- Launch phase timings record the launching thread's CPU time beside the wall time of each phase, so a phase that waits on a lock, the GIL or IO is told apart from one that computes (NF-2026-02696).
+- A card whose write target sits near the module-size ceiling gets a fresh sibling module destination at create time, sealed into the launch and named by the exit preflight, so the worker extracts code instead of stalling on the ratchet (NF-2026-02683).
+
+### Changed
+
+- The worker exit preflight rehearses `ruff`, `git diff --check` and the OS-dependency boundary ratchet on the changed files before the worker exits, instead of the finalizer refusing them afterwards (NF-2026-02684, NF-2026-02689).
+- A neighbour test outside `allowed_writes` that is green on base is amended into the card once instead of waking the manager; repository guard tests and more than three paths still go to the manager (NF-2026-02682).
+- The accept neighbour set always runs the primary test file of each changed module (NF-2026-02695).
+- Test-impact selection: accept uses the test-impact lane again, after it had been handed the sparse worker worktree as its root and fell back to file selection on 28 of 28 measured accepts (NF-2026-02662); one unsettled walk in a single test file no longer sends every change to the full suite (NF-2026-02690); conftest fan-out follows import-time edges only, so a function-local conftest import no longer selects every test (NF-2026-02691).
+
+### Fixed
+
+- Idle MCP server CPU: the storage janitor's base-pin reclaim rebuilt the sealed reviewer-attempt index for every terminal request and re-read the process ledger each time. It now builds the index once per sweep; on a repository with about 6,000 finished requests one sweep fell from an estimated 730 CPU-seconds to about 0.2 s (NF-2026-02697).
+- Failing pytest ids are read from the full-stream digest, not only the truncated output tail: the validation-failed packet names every failing test (NF-2026-02694), and a base-red row is classified `environment_blocked` instead of being auto-reworked (NF-2026-02693).
+- A correct candidate whose tests write to `/tmp` (the `tempfile` default) no longer turns red in the Linux validation sandbox, which had mounted `/tmp` read-only (NF-2026-02672).
+- The finalization neighbour zero-collection retry also fires for AppContainer-lane rows (NF-2026-02692).
+- The post-accept sweep hold is reported as an auto-accept-only hold, not as an accept blocker (NF-2026-02686).
+- A reject during reviewer prewarm supersedes the reviewer: the target is re-checked after the prewarm slot wait and on prewarm failure (NF-2026-02688).
+- Every fd readiness wait goes through one `selectors`-based helper, so none hits the `select.select` fd ceiling (NF-2026-02687).
+- Hub mail discovery retries a transient socket or select failure until its deadline instead of ending early (NF-2026-02685).
+- Unit tests never reach the live `gh` CLI: one autouse stub in `tests/conftest.py` covers them all (NF-2026-02656).
+
 ## [0.13.35] - 2026-12-14
 
 ### Added

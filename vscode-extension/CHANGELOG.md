@@ -1,5 +1,16 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.36 — 2026-12-15
+
+### Added
+
+- Bundles runtime 0.13.36: the idle MCP server no longer burns CPU in the storage janitor's reviewer check, and launch phase timings record CPU time beside wall time.
+
+### Fixed
+
+- Workers: the exit preflight rehearses ruff, `git diff --check` and the OS-dependency boundary ratchet before the worker exits, a base-green neighbour test is amended into the card once, and a module near its size ceiling gets a sibling destination at create time.
+- Accept and validation: accept uses the test-impact lane again, each changed module's primary test file always runs, failing test ids come from the full output stream, a red base is reported as environment-blocked instead of sent back to the worker, and Linux validation no longer turns red when tests write to `/tmp`.
+
 ## 0.13.35 — 2026-12-14
 
 ### Added

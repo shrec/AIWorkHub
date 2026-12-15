@@ -94,12 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.35
+## What's new in 0.13.36
 
-- Workers can build native code in the Windows sandbox: C/C++ with CMake and C# offline with dotnet are proven end to end by a real-spawn canary, the toolchain is granted read-and-execute without letting sandboxed files steer the grant, and an LLVM driver that cannot start in the container is refused by name up front.
-- Accept waits less: the lock covers only promotion so different cards validate at the same time, cheap static checks run first, preview and accept agree on the risk tier, and a high-risk accept reuses the neighbour verdicts of tests whose inputs did not change.
-- Fewer stuck cards: the host stage outlives the MCP process that started it, a red post-accept sweep is re-run once before it holds auto-accept, a reviewer that failed to launch frees its slot, and a rework whose provider transcript is gone starts fresh.
-- The tool-guard hook judges Grep and Glob by path, so harmless searches outside indexed source are no longer denied.
+- The idle MCP server no longer burns CPU: the storage janitor's reviewer check was rebuilt for every finished request and re-read the process ledger each time; it is now built once per sweep, from an estimated 730 CPU-seconds per sweep to about 0.2 s on a repository with about 6,000 finished requests.
+- Fewer wasted worker rounds: the exit preflight rehearses ruff, `git diff --check` and the OS-dependency boundary ratchet before the worker exits, a base-green neighbour test is amended into the card once, and a module near its size ceiling gets a sibling destination at create time.
+- Faster, more precise test selection: accept uses the test-impact lane instead of falling back on every card, one unsettled test file no longer forces the full suite, and conftest fan-out follows import-time edges only.
+- Correct failure triage: failing test ids come from the full output stream, not a truncated tail, so a red base is reported as environment-blocked instead of sent back to the worker, and Linux validation no longer turns red when tests write to `/tmp`.
 
 ## Get started
 
