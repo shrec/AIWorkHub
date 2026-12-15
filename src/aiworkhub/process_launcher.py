@@ -5832,7 +5832,9 @@ class ProcessManager:
         pinned after any terminal, so whether a lens judged it is decided per
         lens, from ``prior_review``, when that lens's prompt is built.  Never
         a prior report.  ``None`` when the card names no well-formed
-        predecessor.
+        predecessor.  A rework whose base_oid moved (NF-2026-02720) is compared
+        by each attempt's own diff against its own base, never by hash, and the
+        delta names ``predecessor_base_oid`` and ``rework_base_oid``.
         """
 
         predecessor = card.get("rework_predecessor")
@@ -5856,6 +5858,18 @@ class ProcessManager:
         artifact = predecessor.get("delta_artifact")
         hunks: dict[str, str] | None = None
         reason = "no_delta_artifact"
+        # NF-2026-02720: a rework rebased onto a moved base compares each
+        # attempt's own diff against its own base_oid, never the two trees.
+        pred_workspace = predecessor.get("workspace")
+        bases = quality_reviewer.rework_base_oids(
+            pred_workspace.get("base_oid") if isinstance(pred_workspace, Mapping) else None,
+            getattr(workspace, "base_oid", None),
+        )
+        base_bytes = quality_reviewer.rework_base_bytes
+        readers = {} if bases is None else {
+            "predecessor_base": base_bytes(_git_base_reader(Path(self.repo), bases[0])),
+            "candidate_base": base_bytes(_git_base_reader(Path(self.repo), bases[1])),
+        }
         if artifact is not None:
             reason = "rework_hunks_unavailable"
             try:
@@ -5873,6 +5887,7 @@ class ProcessManager:
                     ),
                     Path(workspace.path),
                     current_hashes,
+                    **readers,
                 )
             except Exception as exc:  # noqa: BLE001 -- falls back to the hunk surface
                 # Only the verifier's own codes keep their message; any other
@@ -5882,6 +5897,9 @@ class ProcessManager:
                 )
         for path, hunk in (hunks or {}).items():
             paths[path]["rework_hunks"] = hunk
+        if bases is not None:  # full-file hashes across two bases prove nothing
+            for path, row in paths.items():
+                row["unchanged_since_reviewed"] = hunks is not None and hunks[path] == ""
         delta: dict[str, Any] = {
             "predecessor_request_id": request_id,
             "paths": paths,
@@ -5889,6 +5907,8 @@ class ProcessManager:
         }
         if hunks is None:
             delta["rework_delta_fallback_reason"] = reason
+        if bases is not None:
+            delta["predecessor_base_oid"], delta["rework_base_oid"] = bases
         return delta
 
     # Bounds on what the prior-review section may cost.  Reviewer children are

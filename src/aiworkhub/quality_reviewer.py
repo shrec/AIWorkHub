@@ -2118,6 +2118,7 @@ def build_review_prompt(
         f"{HUNK_REVIEW_SURFACE_INSTRUCTION}"
         f"{INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION}"
         f"{host_run_instruction}"
+        f"{_rework_rebase_instruction(packet)}"
         f"{rework_instruction}"
         f"{scope_instruction}"
         f"{overlay_instruction}"
@@ -4053,7 +4054,77 @@ def _candidate_delta_rows(
         delta["rework_delta_complete"] = rework_complete
     if fallback_reason is not None:
         delta["rework_delta_fallback_reason"] = fallback_reason[:MAX_REWORK_FALLBACK_REASON_CHARS]
+    # NF-2026-02720: a rebased rework names both bases -- together, valid and
+    # different, or not at all -- so the prompt can separate base movement.
+    bases = rework_base_oids(
+        value.get("predecessor_base_oid"), value.get("rework_base_oid")
+    )
+    if bases is None and (
+        "predecessor_base_oid" in value or "rework_base_oid" in value
+    ):
+        raise ReviewerEvidenceError("invalid_candidate_delta")
+    if bases is not None:
+        delta["predecessor_base_oid"], delta["rework_base_oid"] = bases
     return delta
+
+
+_BASE_OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
+
+def rework_base_oids(
+    predecessor_base_oid: object, rework_base_oid: object
+) -> tuple[str, str] | None:
+    """``(predecessor_base_oid, rework_base_oid)`` when the rework's base moved, else ``None``.
+
+    The one predicate for "rebased" (NF-2026-02720): both must be full
+    lowercase hex object ids and differ.  A missing or malformed oid proves no
+    movement, so the delta keeps today's predecessor->candidate comparison.
+    """
+
+    if (
+        isinstance(predecessor_base_oid, str)
+        and isinstance(rework_base_oid, str)
+        and _BASE_OID_RE.fullmatch(predecessor_base_oid)
+        and _BASE_OID_RE.fullmatch(rework_base_oid)
+        and predecessor_base_oid != rework_base_oid
+    ):
+        return predecessor_base_oid, rework_base_oid
+    return None
+
+
+def rework_base_bytes(
+    read_text: Callable[[str], str | None],
+) -> Callable[[str], bytes | None]:
+    """Adapt a text base reader (``None``: absent there) to the bytes the delta diffs."""
+
+    def read(path: str) -> bytes | None:
+        text = read_text(path)
+        return None if text is None else text.encode("utf-8")
+
+    return read
+
+
+def _rework_rebase_instruction(packet: Mapping[str, Any]) -> str:
+    """Name both bases of a rebased rework, or ``""`` when the base did not move."""
+
+    candidate = packet.get("candidate")
+    delta = candidate.get("delta") if isinstance(candidate, Mapping) else None
+    if not isinstance(delta, Mapping):
+        return ""
+    bases = rework_base_oids(delta.get("predecessor_base_oid"), delta.get("rework_base_oid"))
+    if bases is None:
+        return ""
+    return (
+        f"REBASED REWORK. The predecessor ran on predecessor_base_oid {bases[0]} "
+        f"and this candidate on rework_base_oid {bases[1]}. candidate.delta "
+        "compares each attempt's own diff against its own base, never the two "
+        "trees: a path whose worker change is identical is "
+        "unchanged_since_reviewed with empty rework_hunks, and any other "
+        "rework_hunks is this candidate's own diff against rework_base_oid. "
+        "Lines that differ only between the two bases are base movement the "
+        "rebase brought in, not worker work: never report them as a change "
+        "made during the rework.\n"
+    )
 
 
 _NO_NEWLINE_MARKER = "\\ No newline at end of file\n"
@@ -4081,10 +4152,68 @@ def _diff_lines(data: bytes) -> list[str]:
     return lines
 
 
+def _same_own_change(
+    predecessor_base: bytes | None,
+    predecessor_after: bytes | None,
+    candidate_base: bytes | None,
+    candidate_after: bytes | None,
+) -> bool:
+    """Whether the candidate's own change IS the predecessor's own change.
+
+    The predecessor's change against its own base is carried onto the
+    candidate's base through the lines the two bases share (their ``equal``
+    blocks), then compared with the candidate's bytes.  So a hunk the base
+    gained above or beside the worker's hunk (and ``\\r\\n`` vs ``\\n``) never
+    makes an identical change differ, while the same lines placed anywhere else
+    do.  Any edit whose anchor the base movement made ambiguous -- a line main
+    changed or removed, or an insertion point main inserted at -- is not
+    proven identical: ``False``, which keeps the path on the review surface.
+    """
+
+    if (predecessor_after is None) != (candidate_after is None):
+        return False
+    if predecessor_after is None:
+        return True  # both attempts delete the path
+
+    def lines(data: bytes | None) -> list[str]:
+        return _diff_lines((data or b"").replace(b"\r\n", b"\n"))
+
+    old_a, old_b, new_a = lines(predecessor_base), lines(candidate_base), lines(predecessor_after)
+    to_b: dict[int, int] = {}
+    for tag, i1, i2, j1, _ in difflib.SequenceMatcher(None, old_a, old_b).get_opcodes():
+        if tag == "equal":
+            to_b.update(zip(range(i1, i2), range(j1, j1 + i2 - i1), strict=True))
+    edits: list[tuple[int, int, list[str]]] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, old_a, new_a).get_opcodes():
+        if tag == "equal":
+            continue
+        if i1 < i2:
+            if (
+                any(i not in to_b for i in range(i1, i2))
+                or to_b[i2 - 1] - to_b[i1] != i2 - 1 - i1
+            ):
+                return False
+            start, end = to_b[i1], to_b[i2 - 1] + 1
+        else:
+            above = to_b.get(i1 - 1) if i1 > 0 else -1
+            below = to_b.get(i1) if i1 < len(old_a) else len(old_b)
+            if above is None or below is None or below != above + 1:
+                return False
+            start = end = below
+        edits.append((start, end, new_a[j1:j2]))
+    carried = list(old_b)
+    for start, end, replacement in reversed(edits):
+        carried[start:end] = replacement
+    return carried == lines(candidate_after)
+
+
 def rework_delta_hunks(
     predecessor: Mapping[str, bytes | None],
     candidate_root: Path,
     candidate_hashes: Mapping[str, str | None],
+    *,
+    predecessor_base: Callable[[str], bytes | None] | None = None,
+    candidate_base: Callable[[str], bytes | None] | None = None,
 ) -> dict[str, str] | None:
     """Diff every changed path from the predecessor's bytes to the candidate's.
 
@@ -4099,23 +4228,38 @@ def rework_delta_hunks(
     followed by the ``\\ No newline at end of file`` marker line, so that fact
     is kept rather than silently repaired.
 
+    NF-2026-02720: when the rework was rebased (both base readers given: each
+    returns a path's bytes at that attempt's own ``base_oid``, ``None`` when
+    absent there), the two trees differ by every commit main added between the
+    bases, so the trees are not compared.  Each attempt's own change against its
+    own base is (``_same_own_change``): an identical worker change gets ``""``
+    however main moved the file around it; any other gets the candidate's own
+    diff against its own base, so a base-movement line is never a ``+``/``-``.
+
     ``None`` -- for the whole delta, never a subset -- when a path was not
     changed by the predecessor (its baseline bytes are not in the sealed delta),
     is not a plain file beneath ``candidate_root`` (absent, behind a symlink, or
-    resolving outside it), drifted from its sealed digest or is not UTF-8, or
-    when the hunks together exceed ``MAX_REWORK_HUNKS_CHARS``.  The cap is
-    checked as each diff line is produced, so a runaway diff stops there instead
-    of being built in full first; the size of the inputs alone never refuses a
-    path.  Reads only.
+    resolving outside it), drifted from its sealed digest or is not UTF-8, a
+    base reader fails, or when the hunks together exceed
+    ``MAX_REWORK_HUNKS_CHARS``.  The cap is checked as each diff line is
+    produced, so a runaway diff stops there instead of being built in full
+    first; the size of the inputs alone never refuses a path.  Reads only.
     """
 
+    bases = (
+        (predecessor_base, candidate_base)
+        if predecessor_base is not None and candidate_base is not None
+        else None
+    )
     hunks: dict[str, str] = {}
     total = 0
     for path, digest in sorted(candidate_hashes.items()):
         if path not in predecessor:
             return None
         before = predecessor[path]
-        if (None if before is None else hashlib.sha256(before).hexdigest()) == digest:
+        if bases is None and (
+            None if before is None else hashlib.sha256(before).hexdigest()
+        ) == digest:
             hunks[path] = ""
             continue
         after: bytes | None = None
@@ -4131,9 +4275,19 @@ def rework_delta_hunks(
                 after = source.read_bytes()
                 if hashlib.sha256(after).hexdigest() != digest:
                     return None
+            if bases is not None:
+                own_base = bases[1](path)
+                if _same_own_change(bases[0](path), before, own_base, after):
+                    hunks[path] = ""
+                    continue
+                if after and b"\r\n" in after and own_base and b"\r\n" not in own_base:
+                    # A CRLF worktree over an LF object: diff like for like, so
+                    # only the worker's lines are -/+, not every line.
+                    own_base = own_base.replace(b"\n", b"\r\n")
+                before = own_base
             old = _diff_lines(before or b"")
             new = _diff_lines(after or b"")
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError, ValueError):
             return None
         parts: list[str] = []
         for line in difflib.unified_diff(old, new, n=3):

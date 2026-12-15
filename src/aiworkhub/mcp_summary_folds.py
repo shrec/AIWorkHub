@@ -72,8 +72,13 @@ def fold_terminal_failure(value: Any) -> Any:
     }
 
 
-def fold_rework_predecessor(value: Any) -> Any:
-    """Fold a card's ``rework_predecessor`` to the facts a reviewer reads."""
+def fold_rework_predecessor(value: Any, *, rework_base_oid: Any = None) -> Any:
+    """Fold a card's ``rework_predecessor`` to the facts a reviewer reads.
+
+    NF-2026-02720: when the rework's ``rework_base_oid`` differs from the
+    predecessor's own ``workspace.base_oid`` the fold names both, so a hash
+    difference that is only base movement is not read as worker work.
+    """
 
     if not isinstance(value, dict):
         return value
@@ -84,7 +89,7 @@ def fold_rework_predecessor(value: Any) -> Any:
         outcome = "pinned_no_delta"
     else:
         outcome = "no_changes"
-    return {
+    folded = {
         "summarized": True,
         "bytes": size,
         "sha256": digest,
@@ -93,6 +98,29 @@ def fold_rework_predecessor(value: Any) -> Any:
         "outcome": outcome,
         "reason": _REWORK_OUTCOME_REASON[outcome],
     }
+    from .quality_reviewer import rework_base_oids  # local: the one "rebased" predicate
+
+    workspace = value.get("workspace")
+    bases = rework_base_oids(
+        workspace.get("base_oid") if isinstance(workspace, dict) else None, rework_base_oid
+    )
+    if bases is not None:
+        folded["predecessor_base_oid"], folded["rework_base_oid"] = bases
+    return folded
+
+
+def _current_base_oid(card: dict) -> Any:
+    """The current attempt's ``base_oid``: the card workspace, else its terminal evidence."""
+
+    review = card.get("terminal_review")
+    evidence = review.get("evidence") if isinstance(review, dict) else None
+    for workspace in (
+        card.get("workspace"),
+        evidence.get("workspace") if isinstance(evidence, dict) else None,
+    ):
+        if isinstance(workspace, dict) and workspace.get("base_oid"):
+            return workspace.get("base_oid")
+    return None
 
 
 _KNOWN_TERMINAL_REVIEW_EVIDENCE_KEYS = frozenset(
@@ -190,7 +218,9 @@ def fold_task_card_facts(card: Any) -> Any:
     if isinstance(result.get("terminal_failure"), dict):
         result["terminal_failure"] = fold_terminal_failure(result["terminal_failure"])
     if isinstance(result.get("rework_predecessor"), dict):
-        result["rework_predecessor"] = fold_rework_predecessor(result["rework_predecessor"])
+        result["rework_predecessor"] = fold_rework_predecessor(
+            result["rework_predecessor"], rework_base_oid=_current_base_oid(card)
+        )
     provenance = result.get("template_provenance")
     if isinstance(provenance, dict) and "expanded_contract" in provenance:
         folded_provenance = dict(provenance)
