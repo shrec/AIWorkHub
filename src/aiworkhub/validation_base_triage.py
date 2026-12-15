@@ -243,17 +243,64 @@ def _unrunnable(base: dict[str, Any], reason: str) -> dict[str, Any]:
     return {**base, "outcome": BASE_UNRUNNABLE, "reason": str(reason)[:_REASON_MAX]}
 
 
+def _digest_node_ids(row: Mapping[str, Any]) -> frozenset[str] | None:
+    """Failing ids from the row's full-stream ``pytest_failure_digest``; None unless complete.
+
+    Complete means: schema matches, no id was clipped, the digest names every
+    failure (``omitted`` less the ``nodeids`` top-up is 0, the accounting of
+    ``accept_neighbour_tests._digest_entries``) and the totals line's
+    failed+error count equals the id count.
+    """
+    from .process_launcher_validation import _PYTEST_ERROR_COUNT_RE, _PYTEST_FAILED_COUNT_RE
+    from .validation_runner import PYTEST_DIGEST_TEST_MAX_CHARS, PYTEST_FAILURE_DIGEST_SCHEMA
+
+    digest = row.get("pytest_failure_digest")
+    if row.get("timed_out") or not isinstance(digest, Mapping):
+        return None
+    failures, nodeids, omitted = digest.get("failures"), digest.get("nodeids") or [], digest.get("omitted")
+    if digest.get("schema") != PYTEST_FAILURE_DIGEST_SCHEMA or not isinstance(failures, (list, tuple)):
+        return None
+    if not isinstance(nodeids, (list, tuple)) or not isinstance(omitted, int) or isinstance(omitted, bool):
+        return None
+    names: list[Any] = []
+    for item in failures:
+        if not isinstance(item, Mapping) or item.get("test_clipped"):
+            return None
+        names.append(item.get("test"))
+    ids = {name.strip() for name in names if isinstance(name, str) and name.strip()}
+    remaining = max(0, omitted)
+    for name in nodeids:
+        if isinstance(name, str) and name.strip() and name.strip() not in ids:
+            ids.add(name.strip())
+            remaining = max(0, remaining - 1)
+    # a bare node id at the clip bound was cut by _digest_failure: never an identity
+    if remaining or not ids or any(len(i) >= PYTEST_DIGEST_TEST_MAX_CHARS and i.endswith("...") for i in ids):
+        return None
+    totals = digest.get("totals")
+    if not isinstance(totals, str):
+        return None
+    counts = [int(v) for rx in (_PYTEST_FAILED_COUNT_RE, _PYTEST_ERROR_COUNT_RE) for v in rx.findall(totals)]
+    return frozenset(ids) if counts and sum(counts) == len(ids) else None
+
+
 def failed_node_ids(row: Any) -> frozenset[str] | None:
-    """The strict pytest failure identity of one row, or None when it cannot be parsed."""
+    """The strict pytest failure identity of one row, or None when it cannot be parsed.
+
+    The row's tail is tried first; when it is truncated or unparseable the
+    complete, count-checked full-stream digest is the fallback (NF-2026-02693).
+    """
     # ponytail: identity is pytest node ids only; a non-pytest command never parses here, and _judge falls back to the normalized tail (_same_failure_tail).
     from .process_launcher_validation import pytest_failed_node_ids
 
     if not isinstance(row, Mapping):
         return None
     try:
-        return pytest_failed_node_ids(row)
+        ids: frozenset[str] | None = pytest_failed_node_ids(row)
     except WorkspaceError:
-        return None
+        ids = None
+    if ids is not None and (ids or row.get("returncode") == 0):
+        return ids
+    return _digest_node_ids(row)
 
 
 def _same_failure_tail(base_tail: str, candidate_row: Any) -> bool:
