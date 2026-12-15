@@ -262,6 +262,7 @@ from .finalization_phase_clock import (  # noqa: F401 -- re-exported for tests
 )
 from . import reviewer_prewarm_capacity
 from . import reviewer_reservation_recovery
+from . import process_launcher_ext2  # NF-2026-02719: never-launched reservations
 from . import terminal_authority
 from . import vscode_lm_bridge
 from . import windows_appcontainer
@@ -4741,7 +4742,15 @@ class ProcessManager:
         _admission_recovery_authority: object | None = None,
         _unbound_claim_resolutions: dict[str, tuple[str, int | None]] | None = None,
     ) -> int:
-        retired = reviewer_reservation_recovery.reconcile_expired_starting_reservations(
+        retired = 0
+        if resolved and snapshot is not None:
+            # NF-2026-02719: provider-free reservations carry no reviewer claim
+            # epoch, so the intent-backed path below can never retire them.
+            retired += process_launcher_ext2.retire_expired_never_launched_reservations(
+                self, snapshot, now_epoch=time.time,
+                grace_seconds=lost_recovery_grace_seconds, parse_durable_pid=_parse_durable_pid,
+            )
+        retired += reviewer_reservation_recovery.reconcile_expired_starting_reservations(
             self,
             snapshot,
             resolved=resolved,

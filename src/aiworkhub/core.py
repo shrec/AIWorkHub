@@ -9594,6 +9594,7 @@ def archive_task(task_id: str, reason: str = "", topic: str | None = None) -> di
     result = _reconcile_retained_workspaces(
         _canonical_result(ok=True, returncode=0, stdout=stdout, command=command)
     )
+    result.update(_close_never_launched_requests(task_id))  # NF-2026-02719
     result.update(settle_callbacks_after_decision(task_id))  # NF-2026-02703
     return result
 
@@ -9689,8 +9690,22 @@ def supersede_task(
     result["needfix_rebind"] = _rebind_superseded_needfix(
         task_id, by, actor=actor, reason=full_reason
     )
+    result.update(_close_never_launched_requests(task_id))  # NF-2026-02719
     result.update(settle_callbacks_after_decision(task_id))  # NF-2026-02703
     return result
+
+
+def _close_never_launched_requests(task_id: str) -> dict[str, Any]:
+    """NF-2026-02719: an archived/superseded card's pid-null requests go terminal.
+
+    Best-effort and never raising (see
+    ``process_launcher_ext2.close_never_launched_requests_after_decision``).
+    """
+    from . import process_launcher_ext2  # local import: cycle-safe
+
+    return process_launcher_ext2.close_never_launched_requests_after_decision(
+        repo_root(), task_id
+    )
 
 
 def continue_capped_task(task_id: str, reason: str = "", by: str = "") -> dict[str, Any]:
