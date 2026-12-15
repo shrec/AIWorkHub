@@ -139,13 +139,17 @@ function resolverPassesWorkspaceRoot() {
     let resolved;
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
     const spawned = withRecordedSpawns(tmpDir, repoDir, () => ({ status: 1, signal: null }), () => {
-      resolved = internals.findPythonCommand(root);
+      // NF-2026-02716: host discovery (%LOCALAPPDATA%, globalStorage) is
+      // neutralised so only the venv and PATH launcher preflights run.
+      resolved = internals.findPythonCommand(root, { seams: { env: {}, homedir: "", storageDir: "" } });
     });
     // The repo venv candidate, then the py -3 and python fallbacks: all capture in-repo.
     assert.deepStrictEqual(spawned.map((entry) => entry.command), [venvPython, "py", "python"]);
     assertInRepoCapture(spawned, 3);
     assert.deepStrictEqual(listing(repoDir), [], "every resolver capture file is removed");
-    assert.strictEqual(resolved.command, venvPython);
+    // Every candidate failed its preflight: a named reason, never an unverified command.
+    assert.strictEqual(resolved.command, null);
+    assert.match(resolved.reason, /^python_not_found:/);
   } finally {
     Object.defineProperty(process, "platform", platform);
     isolation.cleanupScratch(root);

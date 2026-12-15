@@ -215,8 +215,15 @@ assert.ok(ext.includes("env.PYTHONPATH ="));
 assert.ok(ext.includes("cwd: runtimeDir || root"));
 assert.ok(!ext.includes('cwd: root,'));
 assert.ok(ext.includes('path.join(root, ".venv", "Scripts", "python.exe")'));
-assert.ok(ext.includes('command: "py"'));
-assert.ok(ext.includes('argsPrefix: ["-3"]'));
+// NF-2026-02716: `py -3` remains a PATH candidate that must pass preflight;
+// it is never an unconditional last resort. Nothing verified is a named
+// python_not_found reason, and repair re-runs discovery at every start.
+assert.ok(ext.includes('["path", "py", ["-3"]]'));
+assert.ok(!ext.includes('return { command: "py"'));
+assert.ok(!/command:\s*"py",\s*argsPrefix:\s*\["-3"\],\s*preflightDiagnostic: _buildPreflightDiagnostic/.test(ext));
+assert.ok(ext.includes('const PYTHON_NOT_FOUND = "python_not_found";'));
+assert.ok(ext.includes("function* _pythonResolutionSteps(root, seams, mode)"));
+assert.ok(ext.includes("rememberWorkingPython(python);"));
 assert.ok(ext.includes('childProcess.spawn(python.command, [...python.argsPrefix, "-m", "aiworkhub.server"]'));
 assert.ok(ext.includes("function repairWorkspaceMcpConfigObject"));
 assert.ok(ext.includes("ensureWorkspaceMcpConfigsRepaired(context)"));

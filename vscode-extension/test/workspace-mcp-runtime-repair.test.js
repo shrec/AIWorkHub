@@ -10,7 +10,14 @@ const extensionPath = path.resolve(__dirname, "..", "extension.js");
 const fakeVscode = {
   workspace: {
     workspaceFolders: [],
-    getConfiguration: () => ({ get: () => "", inspect: () => ({}), update: async () => {} }),
+    // NF-2026-02716: config writes and launches use only a verified
+    // interpreter, so the fixture configures one that exists on every host
+    // (the running node binary) instead of depending on host Python.
+    getConfiguration: () => ({
+      get: (key) => (key === "pythonPath" ? process.execPath : ""),
+      inspect: () => ({}),
+      update: async () => {},
+    }),
     registerWebviewPanelSerializer: () => ({ dispose: () => {} }),
     registerWebviewViewProvider: () => ({ dispose: () => {} }),
   },
@@ -376,7 +383,13 @@ const {
     } else {
       assert.strictEqual(first.stdout.trim(), "serving 0.12.24-new", first.stderr);
       generation("0.12.25-next");
-      assert.strictEqual(run().stdout.trim(), "serving 0.12.25-next");
+      // A failure names the launcher's own stderr and exit status, like the first run.
+      const second = run();
+      assert.strictEqual(
+        second.stdout.trim(),
+        "serving 0.12.25-next",
+        `status=${second.status} signal=${second.signal} error=${second.error ? second.error.code || second.error.message : ""}\n${second.stderr}`,
+      );
       assert.strictEqual(ensureWorkspaceMcpConfigsRepaired(context), 0);
     }
   } finally {

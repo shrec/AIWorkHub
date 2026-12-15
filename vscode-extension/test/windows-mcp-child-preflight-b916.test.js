@@ -178,10 +178,19 @@ describe("findPythonCommand (Linux)", () => {
   beforeEach(() => { Object.defineProperty(process, "platform", { value: "linux" }); });
   afterEach(() => { Object.defineProperty(process, "platform", { value: orig }); });
 
-  test("existence-based fallback to python3", () => {
-    const r = findPythonCommand("/nonexistent/path/99");
+  test("existence-based selection keeps bare python3 when PATH has it", () => {
+    const bin = path.join(os.tmpdir(), "b916-posix-bin");
+    const seams = { env: { PATH: bin }, homedir: "", storageDir: "", existsSync: (p) => p === path.join(bin, "python3") };
+    const r = findPythonCommand("/nonexistent/path/99", { seams });
     assert.equal(r.command, "python3");
     assert.deepEqual(r.argsPrefix, []);
+  });
+
+  test("no python3 anywhere is python_not_found, never an unverified python3", () => {
+    const seams = { env: { PATH: "" }, homedir: "", storageDir: "", existsSync: () => false };
+    const r = findPythonCommand("/nonexistent/path/99", { seams });
+    assert.equal(r.command, null);
+    assert.match(r.reason, /^python_not_found:/);
   });
 });
 
@@ -227,7 +236,9 @@ describe("findPythonCommand (Windows)", { skip: posixStubOnly }, () => {
     } finally {
       process.env.PATH = previousPath;
     }
-    // final fallback: py or python -- with diagnostic
+    // NF-2026-02716: no verified interpreter -- named reason plus diagnostic.
+    assert.equal(r.command, null);
+    assert.match(r.reason, /^python_not_found:/);
     assert.ok(r.preflightDiagnostic && r.preflightDiagnostic.length > 0,
       "expected diagnostic");
     const diag = r.preflightDiagnostic;
@@ -255,6 +266,7 @@ describe("findPythonCommand (Windows)", { skip: posixStubOnly }, () => {
     } finally {
       process.env.PATH = previousPath;
     }
+    assert.equal(r.command, null, "a venv that fails preflight is never launched");
     assert.ok(r.preflightDiagnostic);
     assert.ok(r.preflightDiagnostic.length <= 1300);
     assert.ok(r.preflightDiagnostic.includes(".venv") || r.preflightDiagnostic.includes("venv"));
@@ -270,10 +282,20 @@ test("Windows configuration resolution skips synchronous preflight", () => {
     spawnCalls += 1;
     throw new Error("configuration resolution must not spawn");
   };
+  const hostless = { env: {}, homedir: "", storageDir: "" };
+  const pathBin = path.join(os.tmpdir(), "b916-path-bin");
   try {
-    const resolved = findPythonCommand("C:\\missing-repository", { preflight: false });
-    assert.equal(resolved.command, "py");
-    assert.deepEqual(resolved.argsPrefix, ["-3"]);
+    // NF-2026-02716: nothing verified on disk/PATH is a named reason, never `py`.
+    const missing = findPythonCommand("C:\\missing-repository", { preflight: false, seams: hostless });
+    assert.equal(missing.command, null);
+    assert.match(missing.reason, /^python_not_found:/);
+    // The bare py launcher is kept only when PATH really carries it.
+    const launcher = findPythonCommand("C:\\missing-repository", {
+      preflight: false,
+      seams: { ...hostless, env: { PATH: pathBin }, existsSync: (p) => p === path.join(pathBin, "py.exe") },
+    });
+    assert.equal(launcher.command, "py");
+    assert.deepEqual(launcher.argsPrefix, ["-3"]);
     assert.equal(spawnCalls, 0);
   } finally {
     childProcess.spawnSync = originalSpawnSync;
@@ -342,6 +364,14 @@ test("settled Windows launch resolution is not cached, including after failure",
   const spawned = [];
   let outcome = "fail";
   Object.defineProperty(process, "platform", { value: "win32" });
+  // NF-2026-02716: host discovery (registry, %LOCALAPPDATA%, uv, globalStorage)
+  // is neutralised so only the py/python preflights reach execFile.
+  __testInternals.setPythonDiscoverySeamsForTest({
+    env: {},
+    homedir: "",
+    storageDir: "",
+    execAsync: async () => ({ ok: false, stdout: "", error: "discovery_disabled" }),
+  });
   childProcess.execFile = (command, _args, _options, callback) => {
     spawned.push(command);
     setImmediate(() => {
@@ -353,15 +383,18 @@ test("settled Windows launch resolution is not cached, including after failure",
     const root = "C:\\settled-launch-b916";
     const failed = await findPythonCommandForLaunch(root);
     assert.equal(spawned.length, 2, "py and python both spawn when both fail");
-    assert.equal(failed.command, "py");
+    assert.equal(failed.command, null, "a failed launcher is never returned as the last candidate");
+    assert.match(failed.reason, /^python_not_found:/);
     assert.ok(failed.preflightDiagnostic, "failure keeps its diagnostic");
     outcome = "ok";
     const recovered = await findPythonCommandForLaunch(root);
     assert.equal(spawned.length, 3, "a call after failure spawns again");
+    assert.equal(recovered.command, "py");
     assert.equal(recovered.preflightDiagnostic, null);
     await findPythonCommandForLaunch(root);
     assert.equal(spawned.length, 4, "a call after success spawns again");
   } finally {
+    __testInternals.setPythonDiscoverySeamsForTest(null);
     childProcess.execFile = originalExecFile;
     Object.defineProperty(process, "platform", { value: originalPlatform });
   }
@@ -421,6 +454,12 @@ test(
     }
     const repoRoot = path.resolve(__dirname, "..", "..");
     const resolved = findPythonCommand(repoRoot);
+    if (!resolved.command) {
+      // NF-2026-02716: no interpreter verified on this host is a named reason, not a py fallback.
+      assert.match(resolved.reason, /^python_not_found:/);
+      t.skip(`no verified interpreter on this host: ${resolved.reason}`);
+      return;
+    }
     const preflight = _preflightPythonCandidate(resolved.command, resolved.argsPrefix || []);
     // Skippable only when the interpreter spawned and its sole failure is the missing aiworkhub module.
     const missingAiworkhubOnly = !preflight.ok

@@ -150,9 +150,8 @@ def test_platform_python_resolution_branches_present() -> None:
     for marker in [
         'path.join(root, ".venv", "Scripts", "python.exe")',
         'path.join(root, ".venv", "bin", "python3")',
-        'command: "py"',
-        'argsPrefix: ["-3"]',
-        '{ command: "python3", argsPrefix: [] }',
+        '["path", "py", ["-3"]]',
+        '["path", "python3", []]',
         'process.platform === "win32"',
     ]:
         assert marker in ext

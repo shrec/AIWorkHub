@@ -723,7 +723,8 @@ function testPlatformPythonResolution(tmp) {
         assert.strictEqual(resolved.command, winVenvPython);
         assert.deepStrictEqual(resolved.argsPrefix, []);
       });
-      // No venv present: deterministic `py -3` fallback, never a bare `python`.
+      // No venv present: the PATH `py -3` launcher is chosen only because its
+      // (stubbed) preflight verified it -- NF-2026-02716 never returns it unverified.
       withExistsSyncStub(new Set(), () => {
         const resolved = findPythonCommand(repoRoot);
         assert.strictEqual(resolved.command, "py");
@@ -743,10 +744,24 @@ function testPlatformPythonResolution(tmp) {
         assert.strictEqual(resolved.command, posixVenvPython3);
         assert.deepStrictEqual(resolved.argsPrefix, []);
       });
+      // NF-2026-02716: no venv and no python3 on PATH or a common prefix is
+      // a named python_not_found, never an unverified bare python3.
       withExistsSyncStub(new Set(), () => {
         const resolved = findPythonCommand(repoRoot);
-        assert.deepStrictEqual(resolved, { command: "python3", argsPrefix: [] });
+        assert.strictEqual(resolved.command, null);
+        assert.match(resolved.reason, /^python_not_found:/);
       });
+      const pathPython3 = path.join(repoRoot, "path-bin", "python3");
+      const savedPath = process.env.PATH;
+      process.env.PATH = path.dirname(pathPython3);
+      try {
+        withExistsSyncStub(new Set([pathPython3]), () => {
+          const resolved = findPythonCommand(repoRoot);
+          assert.deepStrictEqual(resolved, { command: "python3", argsPrefix: [] });
+        });
+      } finally {
+        process.env.PATH = savedPath;
+      }
     });
   }
 

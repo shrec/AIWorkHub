@@ -1341,169 +1341,544 @@ function _buildPreflightDiagnostic(diagnostics) {
   return parts.join("\n");
 }
 
-function findPythonCommand(root, options = {}) {
-  const configured = vscode.workspace.getConfiguration("aiworkhub").get("pythonPath");
-  const isWindows = process.platform === "win32";
-  const venvCandidates = isWindows
-    ? [
-        path.join(root, ".venv", "Scripts", "python.exe"),
-        path.join(root, "venv", "Scripts", "python.exe"),
-      ]
+// NF-2026-02716: interpreter resolution is self-sufficient on every host and
+// repository-agnostic. ONE ordered candidate producer (_pythonResolutionSteps)
+// is driven either synchronously (configuration writes: filesystem checks
+// only, never a child process) or asynchronously (MCP launch: version
+// preflight, Windows PEP 514 registry, `uv python find`, and as the last
+// resort a uv-managed interpreter provisioned into the extension
+// globalStorage). Resolution never returns a command it did not verify: with
+// nothing usable it returns { command: null, reason: "python_not_found:..." }.
+const PYTHON_NOT_FOUND = "python_not_found";
+const PYTHON_MEMORY_FILE = "python-interpreter.json";
+const PYTHON_MEMORY_SCHEMA = "aiworkhub.python_interpreter_memory.v1";
+const MANAGED_PYTHON_DIRNAME = "python";
+const MANAGED_PYTHON_REQUEST = "3.12";
+const PYTHON_DISCOVERY_EXEC_TIMEOUT_MS = 30000;
+const PYTHON_PROVISION_TIMEOUT_MS = 15 * 60 * 1000;
+const PYTHON_DISCOVERY_MAX_OUTPUT_BYTES = 256 * 1024;
+const PYTHON_REGISTRY_ROOTS = [
+  "HKCU\\Software\\Python\\PythonCore",
+  "HKLM\\Software\\Python\\PythonCore",
+];
+const POSIX_PYTHON_PREFIXES = ["/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin", "/usr/bin"];
+// A repository's own declaration (aiworkhub.pythonPath, <root>/.venv, venv).
+// Re-found on every resolution and never remembered: a remembered repo venv
+// would leak into a different repository's launch.
+const DECLARED_PYTHON_SOURCES = new Set(["configured", "venv"]);
+// POSIX keeps its existing existence-only selection for these sources; every
+// discovered candidate goes through the version preflight.
+const POSIX_EXISTENCE_TRUSTED_SOURCES = new Set(["configured", "venv", "path"]);
+let pythonDiscoverySeamsOverride = null;
+
+function setPythonDiscoverySeamsForTest(seams) {
+  pythonDiscoverySeamsOverride = seams || null;
+}
+
+function _looksLikePath(candidate) {
+  return path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
+}
+
+function _execDiscoveryCommand(command, args, options = {}) {
+  return new Promise((resolve) => {
+    try {
+      childProcess.execFile(command, args, {
+        encoding: "utf8",
+        timeout: options.timeoutMs || PYTHON_DISCOVERY_EXEC_TIMEOUT_MS,
+        windowsHide: true,
+        shell: false,
+        env: options.env ? { ...process.env, ...options.env } : process.env,
+        maxBuffer: PYTHON_DISCOVERY_MAX_OUTPUT_BYTES,
+      }, (err, stdout) => {
+        resolve(err
+          ? { ok: false, stdout: "", error: String((err && (err.code || err.message)) || "exec_failed").slice(0, 200) }
+          : { ok: true, stdout: String(stdout || "") });
+      });
+    } catch (err) {
+      // A synchronous spawn refusal (e.g. a .cmd/.bat shim without a shell)
+      // is a failed lookup, never an exception out of discovery.
+      resolve({ ok: false, stdout: "", error: String((err && (err.code || err.message)) || "exec_failed").slice(0, 200) });
+    }
+  });
+}
+
+// Every external input of interpreter discovery, resolved at call time so a
+// test injects fs/registry/spawn seams instead of touching the real host.
+function pythonDiscoverySeams(overrides) {
+  const storageDir = extensionContext && extensionContext.globalStorageUri
+    ? String(extensionContext.globalStorageUri.fsPath || "")
+    : "";
+  return {
+    platform: process.platform,
+    env: process.env,
+    homedir: os.homedir(),
+    storageDir,
+    configured: vscode.workspace.getConfiguration("aiworkhub").get("pythonPath"),
+    workspaceRoots: (vscode.workspace.workspaceFolders || [])
+      .map((folder) => String((folder && folder.uri && folder.uri.fsPath) || ""))
+      .filter(Boolean),
+    existsSync: (candidate) => fs.existsSync(candidate),
+    readdirSync: (dir) => fs.readdirSync(dir),
+    readText: (file) => fs.readFileSync(file, "utf8"),
+    writeText: (file, text) => atomicWriteText(file, text),
+    removeFile: (file) => fs.rmSync(file, { force: true }),
+    preflightSync: (command, argsPrefix, root) => _preflightPythonCandidate(command, argsPrefix, extensionRuntimeDir, root),
+    preflightAsync: (command, argsPrefix) => _preflightPythonCandidateAsync(command, argsPrefix),
+    execAsync: _execDiscoveryCommand,
+    ...(pythonDiscoverySeamsOverride || {}),
+    ...(overrides || {}),
+  };
+}
+
+// Windows executable extensions in PATHEXT order; .exe/.cmd/.bat are always
+// present even when PATHEXT is absent or trimmed.
+const WINDOWS_REQUIRED_PATHEXT = [".exe", ".cmd", ".bat"];
+
+function _windowsPathExtensions(env) {
+  const declared = String(env.PATHEXT || env.PathExt || env.Pathext || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter((ext) => /^\.[a-z0-9_-]+$/.test(ext));
+  const extensions = [...new Set(declared)];
+  for (const ext of WINDOWS_REQUIRED_PATHEXT) if (!extensions.includes(ext)) extensions.push(ext);
+  return extensions;
+}
+
+// The file names a bare command resolves to: on Windows a name that already
+// carries a PATHEXT extension is tried as given, otherwise name + each one.
+function _executableFileNames(name, seams) {
+  if (seams.platform !== "win32") return [name];
+  const extensions = _windowsPathExtensions(seams.env || {});
+  const lower = String(name).toLowerCase();
+  return extensions.some((ext) => lower.endsWith(ext)) ? [name] : extensions.map((ext) => `${name}${ext}`);
+}
+
+function _findExecutableOnPath(name, seams) {
+  const env = seams.env || {};
+  const fileNames = _executableFileNames(name, seams);
+  for (const dir of String(env.PATH || env.Path || "").split(path.delimiter)) {
+    if (!dir) continue;
+    for (const fileName of fileNames) {
+      const full = path.join(dir, fileName);
+      if (seams.existsSync(full)) return full;
+    }
+  }
+  return "";
+}
+
+function _firstOutputLine(result) {
+  return result && result.ok
+    ? String(result.stdout || "").split(/\r?\n/).map((line) => line.trim()).find(Boolean) || ""
+    : "";
+}
+
+function _pathIsWithin(candidate, parent, seams) {
+  if (!candidate || !parent) return false;
+  const fold = (value) => (seams.platform === "win32" ? path.resolve(value).toLowerCase() : path.resolve(value));
+  const relative = path.relative(fold(parent), fold(candidate));
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+// A `uv python find` result is usable only as a uv-managed install: beneath
+// the directory `uv python dir` reports, not a virtualenv (no pyvenv.cfg next
+// to or one level above the executable) and not inside any workspace folder.
+// Returns the refusal cause, or "" when the result is acceptable.
+function _uvPythonRefusal(executable, uvPythonDir, root, seams) {
+  if (!uvPythonDir || !_looksLikePath(uvPythonDir)) return "uv_python_dir_unknown";
+  if (!_pathIsWithin(executable, uvPythonDir, seams)) return "uv_result_not_uv_managed";
+  const binDir = path.dirname(executable);
+  if (seams.existsSync(path.join(binDir, "pyvenv.cfg")) || seams.existsSync(path.join(path.dirname(binDir), "pyvenv.cfg"))) {
+    return "uv_result_is_virtualenv";
+  }
+  const workspaceRoots = [root, ...(Array.isArray(seams.workspaceRoots) ? seams.workspaceRoots : [])];
+  if (workspaceRoots.some((folder) => _pathIsWithin(executable, folder, seams))) return "uv_result_in_workspace";
+  return "";
+}
+
+function _findUvExecutable(seams) {
+  // uv runs through execFile without a shell, which cannot start a .cmd/.bat
+  // shim: on Windows only uv.exe counts, so a shim earlier on PATH never hides it.
+  const onPath = _findExecutableOnPath(seams.platform === "win32" ? "uv.exe" : "uv", seams);
+  if (onPath || !seams.homedir) return onPath;
+  const suffix = seams.platform === "win32" ? ".exe" : "";
+  for (const dir of [path.join(seams.homedir, ".local", "bin"), path.join(seams.homedir, ".cargo", "bin")]) {
+    const full = path.join(dir, `uv${suffix}`);
+    if (seams.existsSync(full)) return full;
+  }
+  return "";
+}
+
+// PEP 514: <hive>\Software\Python\PythonCore\<tag>\InstallPath carries
+// ExecutablePath and/or a default value naming the install directory.
+// Newest 3.x first; the value-name match tolerates a localized "(Default)".
+function _parseRegistryPythonInstalls(stdout) {
+  const installs = new Map();
+  let currentKey = "";
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    if (/^HKEY_/i.test(line)) {
+      currentKey = line.trim();
+      continue;
+    }
+    const tag = /\\PythonCore\\3\.(\d+)[^\\]*\\InstallPath$/i.exec(currentKey);
+    const value = /^\s+(.+?)\s{2,}REG_(?:EXPAND_)?SZ\s{2,}(.*\S)\s*$/.exec(line);
+    if (!tag || !value) continue;
+    const entry = installs.get(currentKey) || { minor: Number(tag[1]), executable: "", installPath: "" };
+    if (/^ExecutablePath$/i.test(value[1])) entry.executable = value[2];
+    else if (/^\(.*\)$/.test(value[1])) entry.installPath = value[2];
+    installs.set(currentKey, entry);
+  }
+  return [...installs.values()]
+    .map((entry) => ({
+      minor: entry.minor,
+      executable: entry.executable || (entry.installPath ? path.win32.join(entry.installPath, "python.exe") : ""),
+    }))
+    .filter((entry) => entry.executable)
+    .sort((a, b) => b.minor - a.minor)
+    .map((entry) => entry.executable);
+}
+
+function _listDir(dir, seams) {
+  try {
+    return seams.readdirSync(dir).map(String);
+  } catch (_err) {
+    return [];
+  }
+}
+
+function _localAppDataPythonExecutables(seams) {
+  const base = String((seams.env || {}).LOCALAPPDATA || "");
+  if (!base) return [];
+  const dir = path.win32.join(base, "Programs", "Python");
+  return _listDir(dir, seams)
+    .map((name) => ({ name, match: /^Python3(\d+)(?:-32|-arm64)?$/i.exec(name) }))
+    .filter((entry) => entry.match)
+    .sort((a, b) => Number(b.match[1]) - Number(a.match[1]))
+    .map((entry) => path.win32.join(dir, entry.name, "python.exe"));
+}
+
+function _managedPythonDir(seams) {
+  return seams.storageDir ? path.join(seams.storageDir, MANAGED_PYTHON_DIRNAME) : "";
+}
+
+function _managedPythonExecutables(managedDir, seams) {
+  if (!managedDir) return [];
+  const isWindows = seams.platform === "win32";
+  return _listDir(managedDir, seams)
+    .map((name) => ({ name, match: /^cpython-3\.(\d+)\.(\d+)/i.exec(name) }))
+    .filter((entry) => entry.match)
+    .sort((a, b) => (Number(b.match[1]) - Number(a.match[1])) || (Number(b.match[2]) - Number(a.match[2])))
+    .map((entry) => (isWindows
+      ? path.join(managedDir, entry.name, "python.exe")
+      : path.join(managedDir, entry.name, "bin", "python3")));
+}
+
+// uv writes only beneath globalStorage: interpreters, shims, download cache;
+// no PEP 514 registration and no ~/.local/bin links.
+function _managedPythonInstallEnv(storageDir, managedDir) {
+  return {
+    UV_PYTHON_INSTALL_DIR: managedDir,
+    UV_PYTHON_BIN_DIR: path.join(managedDir, "bin"),
+    UV_CACHE_DIR: path.join(storageDir, "uv-cache"),
+    UV_PYTHON_INSTALL_BIN: "0",
+    UV_PYTHON_INSTALL_REGISTRY: "0",
+  };
+}
+
+function _pythonMemoryFile(seams) {
+  return seams.storageDir ? path.join(seams.storageDir, PYTHON_MEMORY_FILE) : "";
+}
+
+// One bounded record: the last interpreter that launched the MCP server.
+function _readRememberedPython(seams) {
+  const file = _pythonMemoryFile(seams);
+  if (!file) return null;
+  try {
+    const record = JSON.parse(seams.readText(file));
+    if (record && record.schema_id === PYTHON_MEMORY_SCHEMA
+        && typeof record.command === "string" && record.command
+        && Array.isArray(record.argsPrefix) && record.argsPrefix.every((arg) => typeof arg === "string")) {
+      return { command: record.command, argsPrefix: [...record.argsPrefix] };
+    }
+  } catch (_err) {
+    // Absent or unreadable memory is simply not consulted.
+  }
+  return null;
+}
+
+function _forgetRememberedPython(seams) {
+  const file = _pythonMemoryFile(seams);
+  if (!file) return;
+  try {
+    seams.removeFile(file);
+  } catch (_err) {
+    // A stale record that cannot be removed fails its preflight again next time.
+  }
+}
+
+function rememberWorkingPython(python, overrides) {
+  if (!python || !python.command || !python.source || DECLARED_PYTHON_SOURCES.has(python.source)) return false;
+  const seams = pythonDiscoverySeams(overrides);
+  const file = _pythonMemoryFile(seams);
+  if (!file) return false;
+  const previous = _readRememberedPython(seams);
+  if (previous && previous.command === python.command
+      && JSON.stringify(previous.argsPrefix) === JSON.stringify(python.argsPrefix)) {
+    return false;
+  }
+  try {
+    seams.writeText(file, `${JSON.stringify({
+      schema_id: PYTHON_MEMORY_SCHEMA,
+      command: python.command,
+      argsPrefix: [...python.argsPrefix],
+      recorded_at: new Date().toISOString(),
+    })}\n`);
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+function _pythonFound(source, command, argsPrefix, withDiagnostic) {
+  const found = withDiagnostic
+    ? { command, argsPrefix: [...argsPrefix], preflightDiagnostic: null }
+    : { command, argsPrefix: [...argsPrefix] };
+  Object.defineProperty(found, "source", { value: source, enumerable: false });
+  return found;
+}
+
+// mode.verify: preflight candidates (launch) instead of filesystem-only checks.
+// mode.exec: registry and `uv python find` lookups (async launch only).
+// mode.provision: uv-managed install into globalStorage (async launch only).
+// Yields { op: "preflight" | "exec", ... } effects; returns the resolution.
+function* _pythonResolutionSteps(root, seams, mode) {
+  const isWindows = seams.platform === "win32";
+  const tried = [];
+  const diagnostics = [];
+  const seen = new Set();
+  let slowCandidate = null;
+  const consulted = (source) => {
+    if (!tried.includes(source)) tried.push(source);
+  };
+
+  function* attempt(source, command, argsPrefix = []) {
+    if (!command) return null;
+    const key = JSON.stringify([command, argsPrefix]);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    consulted(source);
+    const isPath = _looksLikePath(command);
+    if (isPath && !seams.existsSync(command)) {
+      diagnostics.push({ ok: false, candidate: command, error: "not_found" });
+      return null;
+    }
+    // A Windows launch preflights bare launcher names directly (the spawn
+    // resolves PATH); everywhere else a bare name must be visible on PATH.
+    if (!isPath && !(mode.verify && isWindows) && !_findExecutableOnPath(command, seams)) {
+      diagnostics.push({ ok: false, candidate: command, error: "not_on_path" });
+      return null;
+    }
+    if (mode.verify && (isWindows || !POSIX_EXISTENCE_TRUSTED_SOURCES.has(source))) {
+      const result = yield { op: "preflight", command, argsPrefix };
+      diagnostics.push(result);
+      if (!result.ok) {
+        // NF-2026-01986: a timeout means slow, not broken.
+        if (result.timedOut && !slowCandidate) slowCandidate = { source, command, argsPrefix };
+        if (source === "remembered" && !result.timedOut) _forgetRememberedPython(seams);
+        return null;
+      }
+    }
+    return _pythonFound(source, command, argsPrefix, mode.verify && isWindows);
+  }
+
+  const configured = typeof seams.configured === "string" ? seams.configured.trim() : "";
+  const venvs = isWindows
+    ? [path.join(root, ".venv", "Scripts", "python.exe"), path.join(root, "venv", "Scripts", "python.exe")]
     : [
         path.join(root, ".venv", "bin", "python3"),
         path.join(root, ".venv", "bin", "python"),
         path.join(root, "venv", "bin", "python3"),
         path.join(root, "venv", "bin", "python"),
       ];
-
-  const candidates = [
-    typeof configured === "string" && configured.trim() ? configured.trim() : null,
-    ...venvCandidates,
-  ].filter(Boolean);
-
-  // Configuration repair runs during activation and must not block the
-  // extension host on synchronous child-process preflights. The real MCP
-  // launch path retains validation before it starts a server child.
-  if (isWindows && options.preflight === false) {
-    for (const candidate of candidates) {
-      const looksLikePath = path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
-      if (!looksLikePath || fs.existsSync(candidate)) {
-        return { command: candidate, argsPrefix: [] };
-      }
-    }
-    return { command: "py", argsPrefix: ["-3"] };
+  // An explicit aiworkhub.pythonPath (bare launcher name included) and a venv
+  // present on disk are the repository's own declaration and are tried first;
+  // the remembered interpreter is only a fallback behind them, and leads only
+  // when the repository declares nothing.
+  const declaredPresent = Boolean(configured) || venvs.some((candidate) => seams.existsSync(candidate));
+  const remembered = _readRememberedPython(seams);
+  const ordered = [];
+  if (remembered && !declaredPresent) ordered.push(["remembered", remembered.command, remembered.argsPrefix]);
+  if (configured) ordered.push(["configured", configured, []]);
+  for (const venv of venvs) ordered.push(["venv", venv, []]);
+  if (remembered && declaredPresent) ordered.push(["remembered", remembered.command, remembered.argsPrefix]);
+  // PATH launchers are ordinary candidates: each is verified like any other
+  // and is never returned unverified as a last resort.
+  if (isWindows) ordered.push(["path", "py", ["-3"]], ["path", "python", []]);
+  else ordered.push(["path", "python3", []]);
+  for (const [source, command, argsPrefix] of ordered) {
+    const found = yield* attempt(source, command, argsPrefix);
+    if (found) return found;
   }
 
-  // ── Windows: preflight-validate each candidate ─────────────────────────
   if (isWindows) {
-    const diagnostics = [];
-    for (const candidate of candidates) {
-      const looksLikePath = path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
-      if (!looksLikePath) {
-        diagnostics.push({ ok: false, candidate, reason: "not_a_path" });
-        continue;
-      }
-      if (!fs.existsSync(candidate)) {
-        diagnostics.push({ ok: false, candidate, reason: "not_found" });
-        continue;
-      }
-      const preflight = _preflightPythonCandidate(candidate, [], extensionRuntimeDir, root);
-      diagnostics.push(preflight);
-      if (preflight.ok) {
-        return {
-          command: candidate,
-          argsPrefix: [],
-          preflightDiagnostic: null,
-        };
+    if (mode.exec) {
+      consulted("registry");
+      const systemRoot = String((seams.env || {}).SystemRoot || (seams.env || {}).SYSTEMROOT || "");
+      const regExe = systemRoot ? path.win32.join(systemRoot, "System32", "reg.exe") : "reg.exe";
+      for (const hive of PYTHON_REGISTRY_ROOTS) {
+        const listing = yield { op: "exec", command: regExe, args: ["query", hive, "/s"], timeoutMs: PYTHON_DISCOVERY_EXEC_TIMEOUT_MS };
+        if (!listing || !listing.ok) continue;
+        for (const executable of _parseRegistryPythonInstalls(listing.stdout)) {
+          const found = yield* attempt("registry", executable);
+          if (found) return found;
+        }
       }
     }
-    // All repo-local candidates failed. Try py -3 then system python.
-    for (const fallback of [{ cmd: "py", args: ["-3"] }, { cmd: "python", args: [] }]) {
-      const pf = _preflightPythonCandidate(fallback.cmd, fallback.args, extensionRuntimeDir, root);
-      diagnostics.push(pf);
-      if (pf.ok) {
-        return {
-          command: fallback.cmd,
-          argsPrefix: fallback.args,
-          preflightDiagnostic: null,
-        };
-      }
+    consulted("localappdata");
+    for (const executable of _localAppDataPythonExecutables(seams)) {
+      const found = yield* attempt("localappdata", executable);
+      if (found) return found;
     }
-    // No candidate works: return the first that at least exists on disk
-    // but attach a bounded diagnostic for the output channel.
-    for (const candidate of candidates) {
-      const looksLikePath = path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
-      if (looksLikePath && fs.existsSync(candidate)) {
-        return {
-          command: candidate,
-          argsPrefix: [],
-          preflightDiagnostic: _buildPreflightDiagnostic(diagnostics),
-        };
-      }
+  } else {
+    consulted("prefix");
+    const prefixes = [...POSIX_PYTHON_PREFIXES];
+    if (seams.homedir) prefixes.push(path.join(seams.homedir, ".local", "bin"), path.join(seams.homedir, ".pyenv", "shims"));
+    for (const prefix of prefixes) {
+      const found = yield* attempt("prefix", path.join(prefix, "python3"));
+      if (found) return found;
     }
-    return {
-      command: "py",
-      argsPrefix: ["-3"],
-      preflightDiagnostic: _buildPreflightDiagnostic(diagnostics),
-    };
   }
 
-  // ── Linux/macOS: unchanged existence-based selection ───────────────────
-  for (const candidate of candidates) {
-    const looksLikePath = path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
-    if (!looksLikePath || fs.existsSync(candidate)) {
-      return { command: candidate, argsPrefix: [] };
+  const uv = _findUvExecutable(seams);
+  if (mode.exec) {
+    consulted("uv");
+    if (uv) {
+      const located = yield { op: "exec", command: uv, args: ["python", "find"], timeoutMs: PYTHON_DISCOVERY_EXEC_TIMEOUT_MS };
+      const executable = _firstOutputLine(located);
+      if (executable && _looksLikePath(executable)) {
+        // `uv python find` also reports virtualenvs (another repository's
+        // .venv included); only a uv-managed install may be used and later
+        // remembered globally, so anything else is refused here.
+        const installRoot = yield { op: "exec", command: uv, args: ["python", "dir"], timeoutMs: PYTHON_DISCOVERY_EXEC_TIMEOUT_MS };
+        const refusal = _uvPythonRefusal(executable, _firstOutputLine(installRoot), root, seams);
+        if (refusal) {
+          diagnostics.push({ ok: false, candidate: executable, error: refusal });
+        } else {
+          const found = yield* attempt("uv", executable);
+          if (found) return found;
+        }
+      }
     }
   }
-  return { command: "python3", argsPrefix: [] };
+
+  const managedDir = _managedPythonDir(seams);
+  if (managedDir) {
+    consulted("managed");
+    for (const executable of _managedPythonExecutables(managedDir, seams)) {
+      const found = yield* attempt("managed", executable);
+      if (found) return found;
+    }
+  }
+
+  if (slowCandidate) {
+    const found = _pythonFound(slowCandidate.source, slowCandidate.command, slowCandidate.argsPrefix, mode.verify && isWindows);
+    if (mode.verify && isWindows) found.preflightDiagnostic = _buildPreflightDiagnostic(diagnostics);
+    return found;
+  }
+
+  let cause = "no_verified_interpreter";
+  if (mode.provision) {
+    consulted("provision");
+    if (!managedDir) {
+      cause = "provision_unavailable_no_storage";
+    } else if (!uv) {
+      cause = "uv_unavailable";
+    } else {
+      const install = yield {
+        op: "exec",
+        label: "provision",
+        command: uv,
+        args: ["python", "install", MANAGED_PYTHON_REQUEST, "--install-dir", managedDir],
+        env: _managedPythonInstallEnv(seams.storageDir, managedDir),
+        timeoutMs: PYTHON_PROVISION_TIMEOUT_MS,
+      };
+      if (!install || !install.ok) {
+        cause = "provision_failed";
+      } else {
+        for (const executable of _managedPythonExecutables(managedDir, seams)) {
+          const found = yield* attempt("provision", executable);
+          if (found) return found;
+        }
+        cause = "provisioned_interpreter_failed_preflight";
+      }
+    }
+  }
+  return {
+    command: null,
+    argsPrefix: [],
+    reason: `${PYTHON_NOT_FOUND}:${cause}:tried=${tried.join(".")}`,
+    tried: [...tried],
+    triedCandidates: diagnostics.map((entry) => String(entry.candidate)),
+    preflightDiagnostic: _buildPreflightDiagnostic(diagnostics),
+  };
 }
 
-// One in-flight preflight per (root, configured pythonPath). The entry is
+function _drivePythonResolutionSync(root, seams, mode) {
+  const steps = _pythonResolutionSteps(root, seams, mode);
+  let next = steps.next();
+  while (!next.done) {
+    const effect = next.value;
+    // The synchronous driver never runs registry/uv/provision commands:
+    // mode.exec and mode.provision are false, so only preflights reach here.
+    next = steps.next(effect.op === "preflight"
+      ? seams.preflightSync(effect.command, effect.argsPrefix, root)
+      : { ok: false, stdout: "", error: "exec_unsupported_sync" });
+  }
+  return next.value;
+}
+
+async function _drivePythonResolutionAsync(root, seams, mode) {
+  const steps = _pythonResolutionSteps(root, seams, mode);
+  let next = steps.next();
+  while (!next.done) {
+    const effect = next.value;
+    let result;
+    if (effect.op === "preflight") {
+      result = await seams.preflightAsync(effect.command, effect.argsPrefix);
+    } else {
+      if (effect.label === "provision" && outputChannel) {
+        outputChannel.appendLine("[python] no usable interpreter found; provisioning a uv-managed Python into extension storage");
+      }
+      result = await seams.execAsync(effect.command, effect.args, { env: effect.env, timeoutMs: effect.timeoutMs });
+    }
+    next = steps.next(result);
+  }
+  return next.value;
+}
+
+// Synchronous resolution. preflight:false is the configuration-write mode: it
+// never spawns a child and accepts only candidates verified on disk/PATH.
+function findPythonCommand(root, options = {}) {
+  const seams = pythonDiscoverySeams(options.seams);
+  return _drivePythonResolutionSync(root, seams, { verify: options.preflight !== false, exec: false, provision: false });
+}
+
+// One in-flight resolution per (root, configured pythonPath). The entry is
 // removed when its promise settles, on success and on failure, so this shares
-// concurrent work only and never caches a result.
+// concurrent work only and never caches a result: every launch and every
+// runtime repair attempt re-runs discovery.
 const _inFlightWindowsLaunchPreflights = new Map();
 
-async function findPythonCommandForLaunch(root) {
-  if (process.platform !== "win32") {
-    return findPythonCommand(root);
-  }
-  const configured = vscode.workspace.getConfiguration("aiworkhub").get("pythonPath");
-  const pythonPathKey = typeof configured === "string" ? configured.trim() : "";
+async function findPythonCommandForLaunch(root, options = {}) {
+  const seams = pythonDiscoverySeams(options.seams);
+  const pythonPathKey = typeof seams.configured === "string" ? seams.configured.trim() : "";
   const key = JSON.stringify([root, pythonPathKey]);
   const inFlight = _inFlightWindowsLaunchPreflights.get(key);
   if (inFlight) return inFlight;
-  const pending = resolveWindowsPythonCommandForLaunch(root, configured).finally(() => {
+  const pending = _drivePythonResolutionAsync(root, seams, { verify: true, exec: true, provision: true }).finally(() => {
     _inFlightWindowsLaunchPreflights.delete(key);
   });
   _inFlightWindowsLaunchPreflights.set(key, pending);
   return pending;
-}
-
-async function resolveWindowsPythonCommandForLaunch(root, configured) {
-  const candidates = [
-    typeof configured === "string" && configured.trim() ? configured.trim() : null,
-    path.join(root, ".venv", "Scripts", "python.exe"),
-    path.join(root, "venv", "Scripts", "python.exe"),
-  ].filter(Boolean);
-  const diagnostics = [];
-  for (const candidate of candidates) {
-    const looksLikePath = path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
-    if (!looksLikePath) {
-      diagnostics.push({ ok: false, candidate, reason: "not_a_path" });
-      continue;
-    }
-    if (!fs.existsSync(candidate)) {
-      diagnostics.push({ ok: false, candidate, reason: "not_found" });
-      continue;
-    }
-    const preflight = await _preflightPythonCandidateAsync(candidate, []);
-    diagnostics.push(preflight);
-    if (preflight.ok) {
-      return { command: candidate, argsPrefix: [], preflightDiagnostic: null };
-    }
-  }
-  for (const fallback of [{ cmd: "py", args: ["-3"] }, { cmd: "python", args: [] }]) {
-    const preflight = await _preflightPythonCandidateAsync(fallback.cmd, fallback.args);
-    diagnostics.push(preflight);
-    if (preflight.ok) {
-      return { command: fallback.cmd, argsPrefix: fallback.args, preflightDiagnostic: null };
-    }
-  }
-  for (const candidate of candidates) {
-    const looksLikePath = path.isAbsolute(candidate) || candidate.includes("/") || candidate.includes("\\");
-    if (looksLikePath && fs.existsSync(candidate)) {
-      return {
-        command: candidate,
-        argsPrefix: [],
-        preflightDiagnostic: _buildPreflightDiagnostic(diagnostics),
-      };
-    }
-  }
-  return {
-    command: "py",
-    argsPrefix: ["-3"],
-    preflightDiagnostic: _buildPreflightDiagnostic(diagnostics),
-  };
 }
 
 function resolveWorkerWorktreeRootEnv(
@@ -2526,6 +2901,11 @@ class DashboardProcessClient {
       this._recordFailure("dashboard_process_python_unavailable");
       throw new Error("dashboard_process_python_unavailable");
     }
+    if (!python || !python.command) {
+      const reason = (python && python.reason) || "dashboard_process_python_unavailable";
+      this._recordFailure(reason);
+      throw new Error(reason);
+    }
     if (this.disposed) throw new Error("dashboard_process_disposed");
     const runtimeDir = extensionRuntimeDir;
     precompileStableRuntimeGeneration(python, runtimeDir);
@@ -3040,6 +3420,15 @@ class McpStdioClient {
     // stop() during that wait (deactivate, repository switch, dispose) must
     // win: spawning now would create a server no owner would ever reap.
     this._assertStartEpoch(stopEpoch);
+    if (!python || !python.command) {
+      // NF-2026-02716: a named python_not_found reason, never spawn ENOENT.
+      // Each start (and so each runtime repair attempt) re-runs discovery.
+      this._lastPythonResult = null;
+      const reason = (python && python.reason) || `${PYTHON_NOT_FOUND}:unresolved`;
+      this.outputChannel.appendLine(`[mcp] ${reason}`);
+      if (python && python.preflightDiagnostic) this.outputChannel.appendLine(python.preflightDiagnostic);
+      throw new Error(reason);
+    }
     this._lastPythonResult = python;
     const runtimeDir = extensionRuntimeDir;
     const env = repoBoundPythonChildEnv(root, this.repositoryIdentity, this.claimEpisode, runtimeDir);
@@ -3112,6 +3501,9 @@ class McpStdioClient {
       this._terminateOwnedChild(child);
       throw err;
     }
+    // NF-2026-02716: the interpreter that just launched this server is tried
+    // first next time (globalStorage only; a repo's own venv is never kept).
+    rememberWorkingPython(python);
   }
 
   _attachChildStreamErrorGuards(child) {
@@ -10371,6 +10763,10 @@ function ensureCodexStableMcpRegistered(context) {
     return false;
   }
   const python = findPythonCommand(os.homedir(), { preflight: false });
+  if (!python.command) {
+    outputChannel.appendLine(`[codex] ${python.reason}; registration left untouched`);
+    return false;
+  }
   const result = ensureCodexStableMcpRegistrationTomlText(original, launcher, python);
   if (!result.changed || result.text === original) return false;
   try {
@@ -10403,6 +10799,10 @@ function ensureCodexMcpRegistered(context, _repoRoot) {
   // repository's disposable virtualenv. Resolve only a stable user/system
   // interpreter; the packaged runtime itself comes from PYTHONPATH.
   const python = findPythonCommand(os.homedir(), { preflight: false });
+  if (!python.command) {
+    outputChannel.appendLine(`[codex] ${python.reason}; registration left untouched`);
+    return false;
+  }
   const result = ensureCodexMcpRegistrationTomlText(original, runtimeDir, python);
   if (!result.changed) return false;
   try {
@@ -10863,6 +11263,10 @@ function ensureOpencodeMcpRegistered(context) {
     return false;
   }
   const python = findPythonCommand(os.homedir(), { preflight: false });
+  if (!python.command) {
+    if (outputChannel) outputChannel.appendLine(`[opencode] ${python.reason}; registration left untouched`);
+    return false;
+  }
   const launcherArgs = [python.command, ...(Array.isArray(python.argsPrefix) ? python.argsPrefix : []), launcher];
   const result = repairOpencodeConfigJsonObject(read.document, launcherArgs);
   if (!result.changed) return false;
@@ -11256,6 +11660,11 @@ function ensureWorkspaceMcpConfigsRepaired(context) {
   for (const folder of folders) {
     const repoRoot = canonicalRepositoryRoot(folder.uri.fsPath);
     const python = findPythonCommand(repoRoot, { preflight: false });
+    if (!python.command) {
+      // NF-2026-02716: never write an unverified interpreter into a client config.
+      if (outputChannel) outputChannel.appendLine(`[mcp] ${python.reason}; MCP client configs left untouched`);
+      continue;
+    }
     for (const spec of [
       { configPath: path.join(repoRoot, ".vscode", "mcp.json"), container: "servers", label: "VS Code/Copilot", vscodeVariables: true, launcherPath: stableLauncher },
       { configPath: path.join(repoRoot, ".mcp.json"), container: "mcpServers", label: "Claude Code", vscodeVariables: false, launcherPath: stableLauncher },
@@ -11672,7 +12081,10 @@ async function pushRuntimeInfo(view) {
         runtimeVersion: status.runtimeVersion,
         degraded: true,
         repairAttempted: repair.attempted,
-        reason: repair.attempted ? `runtime_repair_failed: ${repair.reason}` : repair.reason,
+        // NF-2026-02716: an exhausted budget still names python_not_found.
+        reason: repair.attempted
+          ? `runtime_repair_failed: ${repair.reason}`
+          : (healthError.startsWith(PYTHON_NOT_FOUND) ? `${repair.reason}:${healthError}` : repair.reason),
         attempts: client.runtimeRepairAttempts,
         maxAttempts: MCP_MAX_RUNTIME_REPAIR_ATTEMPTS,
       }),
@@ -17346,6 +17758,12 @@ module.exports = {
     runBackgroundTask,
     findPythonCommand,
     findPythonCommandForLaunch,
+    setPythonDiscoverySeamsForTest,
+    rememberWorkingPython,
+  _parseRegistryPythonInstalls,
+  _findExecutableOnPath,
+    PYTHON_MEMORY_FILE,
+    MANAGED_PYTHON_DIRNAME,
     resolveWorkerWorktreeRootEnv,
     _preflightPythonCandidate,
     _preflightPythonCandidateAsync,
