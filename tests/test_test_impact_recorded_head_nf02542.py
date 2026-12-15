@@ -147,13 +147,23 @@ def test_a_recorded_path_changed_in_the_worktree_writes_no_recorded_head(
     assert tis.verified_head(repo, head, staged) is None
 
 
+def _assert_moved_dependency_lane(root: Path, candidate: Path) -> None:
+    """NF-2026-02707: without a usable recorded_head the module canonical moved joins the
+    change set: the lane engages and runs whole every test whose row references it."""
+    selection, why = _lane(root, candidate)
+    assert why == "" and selection is not None
+    assert selection.lane == neighbours.LANE_IMPACT_MAP
+    assert selection.lane_reason == "impact_map_fresh:1:moved_dependencies:1"
+    assert set(selection.tests) == {ALPHA, "tests/test_other.py"}
+
+
 def test_the_lane_selects_from_recorded_head_with_both_changes_and_no_others(
     recording: bytes, tmp_path: Path
 ) -> None:
     root, candidate = _trees(tmp_path, recording)
-    # Without recorded_head the moved module is a stale dependency: the lane falls back.
+    # Without recorded_head the moved module is a moved dependency: its tests run whole.
     (root / _MAP).write_bytes(_with_head(recording, None))
-    assert _lane(root, candidate) == (None, f"impact_map_stale_dependency:{OTHER_MODULE}")
+    _assert_moved_dependency_lane(root, candidate)
     (root / _MAP).write_bytes(recording)
     selection, why = _lane(root, candidate)
     assert why == "" and selection is not None
@@ -178,12 +188,12 @@ def test_a_changed_path_that_moved_since_recording_is_in_the_change_set(
     ("value", "case"),
     [(None, "no_key"), ("1" * 40, "unknown_commit"), ("HEAD", "not_a_commit_id"), (7, "not_text")],
 )
-def test_a_map_without_a_usable_recorded_head_behaves_as_before(
+def test_a_map_without_a_usable_recorded_head_selects_the_moved_dependency_whole(
     recording: bytes, tmp_path: Path, value: Any, case: str
 ) -> None:
     root, candidate = _trees(tmp_path, recording)
     (root / _MAP).write_bytes(_with_head(recording, value))
-    assert _lane(root, candidate) == (None, f"impact_map_stale_dependency:{OTHER_MODULE}"), case
+    _assert_moved_dependency_lane(root, candidate)
 
 
 def test_a_recorded_head_that_is_no_ancestor_of_the_candidate_never_narrows(
@@ -197,7 +207,9 @@ def test_a_recorded_head_that_is_no_ancestor_of_the_candidate_never_narrows(
     # A head the candidate's HEAD does not descend from (here: the candidate on an older commit).
     _git(candidate, "checkout", "-q", "--detach", recorded)
     (root / _MAP).write_bytes(_with_head(recording, moved))
-    assert _lane(root, candidate) == (None, f"impact_map_stale_dependency:{OTHER_MODULE}")
+    # The candidate's HEAD still holds the recorded gamma, so only the move in root names
+    # test_other: it runs whole all the same (NF-2026-02707).
+    _assert_moved_dependency_lane(root, candidate)
 
 
 def test_a_global_invalidator_changed_since_recording_falls_back(recording: bytes, tmp_path: Path) -> None:

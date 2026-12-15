@@ -648,18 +648,26 @@ _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
 class RefreshResult(NamedTuple):
-    """The file one refresh step wrote (with its test count), or the reason it wrote none."""
+    """The file one refresh step wrote (with its test count), or the reason it wrote none.
+
+    ``dropped`` (NF-2026-02707): shard rows a merge left out because they touched a path
+    the accepted tree moved; named in ``to_json`` only when there were any.
+    """
 
     path: Path | None
     reason: str | None
     tests: int = 0
+    dropped: int = 0
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "path": None if self.path is None else str(self.path),
             "reason": self.reason,
             "tests": self.tests,
         }
+        if self.dropped:
+            payload["dropped"] = self.dropped
+        return payload
 
 
 def request_shard_directory(root: Path, request_id: str) -> Path:
@@ -906,10 +914,11 @@ def merge_rows(
 def merge_request_shard(root: Path, request_id: str) -> RefreshResult:
     """Merge an accepted request's shard into ``root``'s map, then delete the shard.
 
-    Fail closed: the shard is merged only when every path it recorded still has, in
-    ``root``'s working tree (the accepted tree), the digest it was recorded with -- the
-    tree digest then matches -- and the map loads; otherwise the map stays byte-identical
-    and the reason is returned. The read-modify-replace runs under :func:`map_lock`.
+    A shard row is merged only when every path it references still has, in ``root``'s
+    working tree (the accepted tree), the digest it was recorded with; a row touching a
+    moved path is dropped and counted (NF-2026-02707). Fail closed: when no row is clean,
+    or the map does not load, the map stays byte-identical and the reason is returned.
+    The read-modify-replace runs under :func:`map_lock`.
     """
     directory = request_shard_directory(root, request_id)
     try:
@@ -939,15 +948,21 @@ def _merge_request_shard(root: Path, directory: Path) -> RefreshResult:
     with map_lock(root):
         accepted = _path_digests(root, digests)
         moved = sorted(path for path in digests if accepted[path] != digests[path])
-        if moved:
+        # NF-2026-02707: a row touching a moved path is dropped (it ran other content than
+        # the accepted tree holds); the clean rows merge, with only the digests they reference.
+        stale = set(moved)
+        clean = {nodeid: row for nodeid, row in tests.items() if not (_references(row) & stale)}
+        if not clean:
             return RefreshResult(
                 None, f"tree_digest_mismatch:{tree_digest(accepted)[:16]}:{len(moved)}:{moved[0]}"
             )
         current, problem = _select.load_map(map_path)
         if current is None:
             return RefreshResult(None, f"map_unavailable:{problem}")
-        _write_json(map_path, merge_rows(current, tests, digests))
-    return RefreshResult(map_path, None, len(tests))
+        held = set().union(*(_references(row) for row in clean.values()))
+        kept = {path: digest for path, digest in digests.items() if path in held}
+        _write_json(map_path, merge_rows(current, clean, kept))
+    return RefreshResult(map_path, None, len(clean), len(tests) - len(clean))
 
 
 class ImpactRecorder:

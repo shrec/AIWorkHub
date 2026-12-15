@@ -2204,7 +2204,9 @@ class _Selector:
         """Whether ``test`` judges the drifted path by its own row digest (NF-2026-02560)."""
         return drifted is not None and drifted in test.digests
 
-    def run(self, changes: Sequence[ChangedFile], changed_paths: tuple[str, ...]) -> Selection:
+    def run(
+        self, changes: Sequence[ChangedFile], changed_paths: tuple[str, ...], moved: Sequence[str] = ()
+    ) -> Selection:
         new_sources = self._new_python_sources()
         self.new_sources = new_sources
         self.added_paths = frozenset(c.path for c in changes if c.status == "added" and c.path.endswith(".py"))
@@ -2239,6 +2241,9 @@ class _Selector:
         stale = {p for p, digest in recorded.items() if now(p) != digest}
         # NF-2026-02559: drift git can still diff is classified function-level, like a change.
         stale -= self._apply_drift(stale, base_blobs, on_disk, graph)
+        # NF-2026-02707: a path the caller found moved relative to the map, absent from the
+        # diff, is judged by no blob here: every row referencing it runs its file whole.
+        forced = frozenset(moved)
         for nodeid, test in self.tests.items():
             references = {test.file} | test.code_files | test.reads | test.children
             for path in sorted(references & stale):
@@ -2248,14 +2253,18 @@ class _Selector:
             for path in sorted(references & own_paths & set(test.digests)):
                 if now(path) != test.digests[path]:
                     self._pick(test.file if path == test.file else nodeid, f"stale:{path}")
+            for path in sorted(references & forced):
+                self._pick(test.file, f"moved:{path}")
             if test.incomplete:
                 self._pick(nodeid, "incomplete_record")
-        for path in sorted(stale):
+        # NF-2026-02707: a moved path reaches its import-time importers like a stale one;
+        # no row names a module only import executes, so skipping it would fail open.
+        for path in sorted(stale | forced):
             modules = set(self.import_reads.get(path, ()))
             if path in self.import_code_files:
                 modules.add(path)
             if modules:
-                self._pick_importers(graph, modules, f"stale:{path}")
+                self._pick_importers(graph, modules, f"{'stale' if path in stale else 'moved'}:{path}")
         # NF-2026-02645: last, so a test file the rules above selected whole is no addition.
         added, stats, refusal = self._apply_contracts(changes, base_blobs, graph)
         if refusal is not None:
@@ -2929,13 +2938,23 @@ def select_tests(
     head: str | None = None,
     paths: Sequence[str] = (),
     map_path: Path | None = None,
+    moved: Sequence[str] = (),
 ) -> Selection:
-    """Apply the selection rules to the diff ``base..head`` (or ``base..working tree``)."""
+    """Apply the selection rules to the diff ``base..head`` (or ``base..working tree``).
+
+    NF-2026-02707: ``moved`` names recorded paths whose content moved relative to the map
+    but are absent from that diff (the caller measured them); each joins the change set:
+    every test whose row references one runs whole. A global invalidator among them is a
+    full-suite answer, as in the diff. They are no ``changed_paths`` of the selection.
+    """
     root = Path(root)
     _git(root, ["rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"])
     changes = collect_changes(root, base, head, paths)
     changed_paths = tuple(sorted({change.path for change in changes}))
-    reasons = [f"global_invalidator:{path}" for path in changed_paths if is_global_invalidator(path)]
+    forced = tuple(sorted({str(path) for path in moved} - set(changed_paths)))
+    reasons = [
+        f"global_invalidator:{path}" for path in (*changed_paths, *forced) if is_global_invalidator(path)
+    ]
     payload, problem = load_map(map_path or map_directory(root) / MAP_FILE_NAME)
     if problem is not None:
         reasons.append(problem)
@@ -2945,7 +2964,7 @@ def select_tests(
         selector = _Selector(root, base, head, payload)
     except (KeyError, IndexError, TypeError, AttributeError):
         return Selection(True, ("map_schema_mismatch",), {}, changed_paths)
-    return selector.run(changes, changed_paths)
+    return selector.run(changes, changed_paths, forced)
 
 
 def _explain_main(map_path: Path, as_json: bool) -> int:

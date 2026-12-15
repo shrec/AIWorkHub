@@ -631,19 +631,29 @@ def _impact_lane(
         for test in collected
         if test not in changed and _map_state(root, digests, test)
     }
-    # Any other recorded path (conftest.py, a test helper, an unchanged production
-    # module) whose content moved since recording leaves the selector's edges unknown,
-    # so the structural lane decides -- unless the diff runs from the recorded head
-    # (NF-2026-02542): then that move is in the diff and goes through the selector's rules.
+    # NF-2026-02707: any other recorded path (a test helper, an unchanged production
+    # module) whose content moved since recording joins the change set: the selector runs
+    # whole every test whose row references it, and selection goes on for the rest. A
+    # moved global invalidator (conftest.py, pytest.ini) reconfigures every test, so the
+    # structural lane decides. With the diff from the recorded head (NF-2026-02542) every
+    # such move is in the diff already and goes through the selector's rules.
+    moved: list[str] = []
     if since is None:
-        for path in sorted(set(digests) - set(changed) - set(collected)):
-            if _map_state(root, digests, path):
-                return None, f"impact_map_stale_dependency:{path}"
+        moved = [
+            path
+            for path in sorted(set(digests) - set(changed) - set(collected))
+            if _map_state(root, digests, path)
+        ]
+        invalidating = [path for path in moved if _impact.is_global_invalidator(path)]
+        if invalidating:
+            return None, f"impact_map_stale_dependency:{invalidating[0]}"
     result = _impact.select_tests(
-        candidate, since or "HEAD", paths=() if since else mapped, map_path=map_path
+        candidate, since or "HEAD", paths=() if since else mapped, map_path=map_path,
+        moved=tuple(moved),
     )
     if result.full_suite_required:
         return None, "impact_map_full_suite:" + ";".join(result.full_suite_reasons)
+    # Only the real changed paths must be in the diff; a moved path never is.
     unseen = [path for path in mapped if path not in result.changed_paths]
     if unseen:
         return None, f"impact_map_diff_missing:{unseen[0]}"
@@ -654,6 +664,8 @@ def _impact_lane(
     if problem:
         return None, problem
     lane_reason = f"impact_map_fresh:{len(mapped)}"
+    if moved:
+        lane_reason += f":moved_dependencies:{len(moved)}"
     if since is not None:
         lane_reason = (
             f"impact_map_since_recorded_head:{len(mapped)}:changes_since_recording:"
