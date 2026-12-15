@@ -614,7 +614,12 @@ def test_accept_site_passes_the_partial_reuse_inputs() -> None:
         if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".run_neighbour_tests")
     ]
     keywords = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
-    assert keywords["finalization_reuse"] == "validation_reuse"
+    # NF-2026-02717: ``validation_reuse`` itself without a correction; across one the
+    # finalizer's own record, with the corrected paths counting as changed.
+    assert keywords["finalization_reuse"] == (
+        "_neighbour_finalization_reuse(terminal_review, validation_reuse, correction_record)"
+    )
+    assert keywords["corrected_paths"] == "_correction_paths(correction_record)"
     assert keywords["combined_tree"] == "combined_tree"
     assert keywords["request_id"] == "getattr(workspace, 'request_id', None)"
     assert keywords["workspace"] == "union_workspace"

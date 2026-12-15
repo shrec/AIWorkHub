@@ -2740,6 +2740,7 @@ def run_neighbour_tests(
     request_id: str | None = None,
     candidate_paths: Iterable[Any] | None = None,
     red_resume: Mapping[str, Any] | None = None,
+    corrected_paths: Iterable[Any] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """:func:`_run_selection` holding one host slot for the whole stage.
@@ -2759,6 +2760,8 @@ def run_neighbour_tests(
     run the same way from a prior red record (:func:`_red_resume_plan`) and never
     from a green one. A narrowed run records no impact shard, and a red run's
     exception carries the resume fields under :data:`NEIGHBOUR_RESUME_ATTR`.
+    NF-2026-02717: ``corrected_paths`` (an accept's manager correction) lets that
+    green record narrow a corrected candidate: the corrected paths count as changed.
     """
     if not selection.tests:
         return selection.evidence()
@@ -2776,7 +2779,7 @@ def run_neighbour_tests(
                 plan = _partial_reuse_plan(
                     selection, finalization_reuse, combined_tree or {},
                     workspace=kwargs.get("workspace"), request_id=request_id,
-                    candidate_paths=candidate_paths,
+                    candidate_paths=candidate_paths, corrected_paths=corrected_paths,
                 )
         except _PartialReuseDeclined as exc:
             declined = str(exc)
@@ -3941,14 +3944,31 @@ def _recorded_candidate_digests(
         return None
 
 
+# NF-2026-02717: an accept carrying a manager correction re-ran the whole selection
+# (2076 s of a 2237 s accept for a one-line correction) because the green record was
+# never handed to the neighbour stage and any candidate digest change declined. Now the
+# corrected paths count as changed since finalization and only the tests whose inputs
+# they reach re-run; the receipt names them, each re-run's reason and the reused record.
+CORRECTED_PATHS_KEY = "corrected_paths"
+RERUN_TEST_REASONS_KEY = "rerun_test_reasons"
+REUSED_RECORD_KEY = "reused_record"
+
+
 def _require_same_candidate(
-    recorded: Mapping[str, Any], tree: Path, candidate_paths: Iterable[Any] | None
-) -> None:
+    recorded: Mapping[str, Any],
+    tree: Path,
+    candidate_paths: Iterable[Any] | None,
+    corrected_paths: Iterable[Any] | None = None,
+) -> list[str]:
     """Declined unless the accept-time candidate equals the one finalization ran.
 
     A manager correction between finalization and accept changes the candidate under
     the same request_id; its changed-path set and per-path digests must match, and a
-    missing record on either side declines.
+    missing record on either side declines. NF-2026-02717: given ``corrected_paths``
+    (the correction's paths), a candidate path may differ when the correction names
+    it; every corrected path is returned to count as changed since finalization. A
+    differing path the correction does not name still declines. Without a correction
+    the result is ``[]``.
     """
     finalization = recorded.get(CANDIDATE_DIGESTS_KEY)
     if not isinstance(finalization, Mapping) or not finalization:
@@ -3967,8 +3987,25 @@ def _require_same_candidate(
         if not isinstance(digest, str) or not digest:
             raise _PartialReuseDeclined("finalization_record_unreadable:candidate_digests")
         expected[_path_key(canonical)] = digest
-    if expected != {_path_key(path): digest for path, digest in accept.items()}:
-        raise _PartialReuseDeclined("candidate_delta_changed")
+    current = {_path_key(path): digest for path, digest in accept.items()}
+    if corrected_paths is None:
+        if expected != current:
+            raise _PartialReuseDeclined("candidate_delta_changed")
+        return []
+    declared: dict[str, str] = {}
+    for raw in islice(corrected_paths, MAX_PARTIAL_CHANGED_PATHS + 1):
+        path = _canonical_path(raw)
+        if path is None:
+            raise _PartialReuseDeclined(f"candidate_delta_changed:correction_unreadable:{raw}")
+        declared.setdefault(_path_key(path), path)
+    if len(declared) > MAX_PARTIAL_CHANGED_PATHS:
+        raise _PartialReuseDeclined(
+            f"candidate_delta_changed:correction_over_limit:{MAX_PARTIAL_CHANGED_PATHS}"
+        )
+    for key in sorted(set(expected) | set(current)):
+        if expected.get(key) != current.get(key) and key not in declared:
+            raise _PartialReuseDeclined(f"candidate_delta_changed:outside_correction:{key}")
+    return sorted(declared.values())
 
 
 def _resolved_commit(repo: Path, oid: Any, side: str) -> str:
@@ -4111,19 +4148,23 @@ def _partial_reuse_plan(
     workspace: Any,
     request_id: str | None,
     candidate_paths: Iterable[Any] | None = None,
+    corrected_paths: Iterable[Any] | None = None,
 ) -> dict[str, Any]:
     """Which selected tests re-run and which reuse the finalization verdict.
 
     Raises :class:`_PartialReuseDeclined` (a full run) on any doubt, including a
-    candidate that differs from the one finalization ran. Tests whose inputs are not
-    import-derived re-run once any path changed -- the invariant, contract-gate and
-    contract-tier tiers always, the referencing and reach tiers when their closure or
-    text touches a change (NF-2026-02667) -- as does anything new or unproven.
+    candidate that differs from the one finalization ran outside ``corrected_paths``
+    (NF-2026-02717: a manager correction's paths, which count as changed). Tests
+    whose inputs are not import-derived re-run once any path changed -- the
+    invariant, contract-gate and contract-tier tiers always, the referencing and
+    reach tiers when their closure or text touches a change (NF-2026-02667) -- as
+    does anything new or unproven.
     """
     snapshot, recorded = _green_finalization_record(finalization_reuse, request_id)
     return _input_reuse_plan(
         selection, snapshot, recorded, combined_tree,
         workspace=workspace, candidate_paths=candidate_paths,
+        corrected_paths=corrected_paths,
     )
 
 
@@ -4270,6 +4311,7 @@ def _input_reuse_plan(
     candidate_paths: Iterable[Any] | None,
     failed: Sequence[str] = (),
     sides: tuple[str, str] = ("finalization", "accept"),
+    corrected_paths: Iterable[Any] | None = None,
 ) -> dict[str, Any]:
     """The NF-2026-02582 input-digest plan of ``recorded`` (run in ``snapshot``).
 
@@ -4281,6 +4323,9 @@ def _input_reuse_plan(
     a changed path (:func:`_text_rerun_reason`); a node id whose file the record ran
     whole is proven by it. ``rerun_reasons`` counts why each test re-ran. ``sides``
     names the recorded and the current tree in every declined reason.
+    NF-2026-02717: ``corrected_paths`` (a manager correction since the record) count
+    as changed (:func:`_require_same_candidate`), and the plan then also names them,
+    each re-run test's reason and the reused record.
     """
     recorded_side, current_side = sides
     proven = _proven_keys(recorded)
@@ -4290,7 +4335,7 @@ def _input_reuse_plan(
     if tree_root is None or not isinstance(repo, (str, os.PathLike)) or not str(repo):
         raise _PartialReuseDeclined(f"{current_side}_tree_unknown")
     tree = Path(tree_root)
-    _require_same_candidate(recorded, tree, candidate_paths)
+    corrected = _require_same_candidate(recorded, tree, candidate_paths, corrected_paths)
     finalization_oid = _resolved_commit(
         Path(repo), snapshot.get("snapshot_base_oid"), recorded_side
     )
@@ -4298,6 +4343,7 @@ def _input_reuse_plan(
     deltas = [
         *_delta_paths(snapshot.get("combined_tree"), recorded_side),
         *_delta_paths(combined_tree, current_side),
+        *corrected,
     ]
     changed = _changed_since_finalization(Path(repo), finalization_oid, accept_oid, deltas, tree)
     changed_keys = {_path_key(path) for path in changed}
@@ -4324,11 +4370,14 @@ def _input_reuse_plan(
     rerun: list[str] = []
     reused: list[str] = []
     reasons: dict[str, dict[str, Any]] = {}
+    # NF-2026-02717: every re-run entry -> its reason (as long as ``rerun`` itself).
+    test_reasons: dict[str, str] = {}
 
     def note(reason: str, entries: Sequence[str]) -> None:
         row = reasons.setdefault(reason, {"count": 0, "paths": []})
         row["count"] += len(entries)
         row["paths"].extend(entries[: max(0, _RERUN_REASON_PATHS - len(row["paths"]))])
+        test_reasons.update(dict.fromkeys(entries, reason))
 
     from .closure_probe_scope import shared_closure_probes
 
@@ -4373,7 +4422,7 @@ def _input_reuse_plan(
                 note(RERUN_REASON_CHARGED, charged[key])
                 continue
             reused.append(test)
-    return {
+    plan: dict[str, Any] = {
         "rerun": rerun,
         "reused": reused,
         "changed": sorted(changed),
@@ -4381,6 +4430,18 @@ def _input_reuse_plan(
         "accept_base_oid": accept_oid,
         RERUN_REASONS_KEY: {reason: reasons[reason] for reason in sorted(reasons)},
     }
+    if corrected_paths is not None:
+        plan.update({
+            CORRECTED_PATHS_KEY: list(corrected),
+            RERUN_TEST_REASONS_KEY: test_reasons,
+            REUSED_RECORD_KEY: {
+                "request_id": snapshot.get("request_id"),
+                "tree_identity_sha256": snapshot.get("tree_identity_sha256"),
+                "snapshot_base_oid": finalization_oid,
+                "selected_count": len(recorded["selected"]),
+            },
+        })
+    return plan
 
 
 def _plan_fields(plan: Mapping[str, Any]) -> dict[str, Any]:
@@ -4408,6 +4469,12 @@ def _plan_fields(plan: Mapping[str, Any]) -> dict[str, Any]:
     }
     if "resumed_failed" in plan:
         fields["resumed_failed"] = list(plan["resumed_failed"])
+    if CORRECTED_PATHS_KEY in plan:
+        # NF-2026-02717: a reuse across a manager correction names the corrected
+        # paths, why each re-run test re-ran and the green record the rest reused.
+        fields[CORRECTED_PATHS_KEY] = list(plan[CORRECTED_PATHS_KEY])
+        fields[RERUN_TEST_REASONS_KEY] = dict(plan.get(RERUN_TEST_REASONS_KEY) or {})
+        fields[REUSED_RECORD_KEY] = dict(plan.get(REUSED_RECORD_KEY) or {})
     return fields
 
 
