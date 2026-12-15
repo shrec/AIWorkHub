@@ -1888,6 +1888,19 @@ def uses_packet_file_transport(
     )
 
 
+def default_lens_instruction(lens: str) -> str:
+    """The lens-specific instruction text ``build_review_prompt`` renders for ``lens``.
+
+    The one owner of that text: a replay that tests a changed instruction
+    (``reviewer_eval_replay``) reads its baseline here and passes the changed
+    text back through ``build_review_prompt(lens_instruction=...)``.
+    """
+
+    if lens not in REVIEWER_LENSES:
+        raise ReviewerEvidenceError("invalid_reviewer_lens")
+    return SECURITY_LENS_CHECKLIST if lens == "security" else ""
+
+
 def build_review_prompt(
     packet: Mapping[str, Any],
     *,
@@ -1897,6 +1910,7 @@ def build_review_prompt(
     packet_root: Path | str | None = None,
     max_inline_bytes: int = 96 * 1024,
     prior_rejection: str = "",
+    lens_instruction: str | None = None,
 ) -> str:
     """Render a bounded independent-review prompt from packet facts only.
 
@@ -2092,7 +2106,7 @@ def build_review_prompt(
         f"{repair_block}"
         "You are an independent, strictly read-only quality reviewer.\n"
         f"Review lens: {lens}.\n"
-        f"{SECURITY_LENS_CHECKLIST if lens == 'security' else ''}"
+        f"{default_lens_instruction(lens) if lens_instruction is None else lens_instruction}"
         "Judge the candidate from the deterministic packet below; the exact "
         "candidate workspace is there only for what the packet marks "
         "incomplete (plus the one changed-path read required before submit), "
@@ -5055,6 +5069,7 @@ __all__ = [
     "build_review_packet",
     "build_review_prompt",
     "candidate_hunk_inspection_coverage",
+    "default_lens_instruction",
     "normalize_packet_findings",
     "packet_candidate_path_hashes",
     "plan_supplemental_inspection",

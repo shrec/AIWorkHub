@@ -1741,6 +1741,105 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
             tr.slot("paths"),
         ),
     ),
+    # ---- Reviewer evaluation, phase 2 (NF-2026-02715) ---------------------
+    #
+    # The one operator recipe whose module lives beside its owner rather than
+    # under aiworkhub.recipes: the replay IS the package module
+    # aiworkhub.reviewer_eval_replay, and a thin recipes/ wrapper would be a
+    # second definition of its CLI. It launches reviewers through the injected
+    # runner, so it declares CAPABILITY_WRITE and no elapsed-time bound (model
+    # work is never killed on wall time; --max-cost bounds the spend instead).
+    tr.Recipe(
+        id="aiworkhub.operator.reviewer_eval_replay",
+        version="1.0.0",
+        purpose=(
+            "Rerun reviewer lenses on the historic bug cases and healthy "
+            "controls phase-1 reviewer_eval scored, to test ONE changed lens "
+            "instruction or development-rule text. mode=plan shows the "
+            "case-id-hash sample, held-out split and the lowest cost estimate "
+            "from the task cost ledger without launching anything; "
+            "mode=baseline/tune start a run (refused before any launch when "
+            "--max-cost is below the lowest estimate, or when a tuning run "
+            "changes more than one text); resume=yes continues a partial run "
+            "with its unfinished cases only; mode=compare gives keep / not_yet "
+            "/ take_back against a baseline and its unchanged replicate (the "
+            "chance margin). Parameter 'none' = unset, lenses 'all' = every "
+            "lens, sample 0 = every case, workers 0 = from cpu count. Runs "
+            "src/aiworkhub/reviewer_eval_replay.py as a package module; run "
+            "state and caches stay under the git-ignored runtime root. "
+            "Catalogue: src/aiworkhub/manager_recipe_tools.py."
+        ),
+        task_kind=tr.TaskKind.SCAN,
+        parameters=(
+            tr.ParamSpec(
+                name="mode",
+                type=tr.ParamType.ENUM,
+                values=("plan", "baseline", "tune", "compare"),
+                default="plan",
+            ),
+            tr.ParamSpec(name="run_id", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(name="against", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(name="replicate_run", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(
+                name="replicate", type=tr.ParamType.INT, default=0, minimum=0, maximum=1000
+            ),
+            tr.ParamSpec(
+                name="sample", type=tr.ParamType.INT, default=0, minimum=0, maximum=100000
+            ),
+            tr.ParamSpec(name="max_cost", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(name="lenses", type=tr.ParamType.STR, default="all"),
+            tr.ParamSpec(name="texts", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(name="runner", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(name="judge", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(
+                name="resume", type=tr.ParamType.ENUM, values=("no", "yes"), default="no"
+            ),
+            tr.ParamSpec(
+                name="workers", type=tr.ParamType.INT, default=0, minimum=0, maximum=1024
+            ),
+        ),
+        outputs=(_STDOUT_JSON,),
+        capabilities=(tr.CAPABILITY_WRITE,),
+        risk_class=tr.RiskClass.MEDIUM,
+        cache_policy=tr.CachePolicy.NEVER,
+        argv=(
+            tr.lit("python"),
+            tr.lit("-m"),
+            tr.lit("aiworkhub.reviewer_eval_replay"),
+            tr.lit("--mode"),
+            tr.slot("mode"),
+            tr.lit("--run-id"),
+            tr.slot("run_id"),
+            tr.lit("--against"),
+            tr.slot("against"),
+            tr.lit("--replicate-run"),
+            tr.slot("replicate_run"),
+            tr.lit("--replicate"),
+            tr.slot("replicate"),
+            tr.lit("--sample"),
+            tr.slot("sample"),
+            tr.lit("--max-cost"),
+            tr.slot("max_cost"),
+            tr.lit("--lenses"),
+            tr.slot("lenses"),
+            tr.lit("--texts"),
+            tr.slot("texts"),
+            tr.lit("--runner"),
+            tr.slot("runner"),
+            tr.lit("--judge"),
+            tr.slot("judge"),
+            tr.lit("--resume"),
+            tr.slot("resume"),
+            tr.lit("--workers"),
+            tr.slot("workers"),
+        ),
+    ),
+)
+
+# The operator recipes whose module is a package module outside
+# OPERATOR_MODULE_PREFIX, mapped to that module (see the reviewer-eval entry).
+OPERATOR_PACKAGE_MODULES: tuple[tuple[str, str], ...] = (
+    ("aiworkhub.operator.reviewer_eval_replay", "aiworkhub.reviewer_eval_replay"),
 )
 
 # The module path prefix every packaged operator recipe runs through. A recipe
@@ -2257,6 +2356,7 @@ __all__ = [
     "MAX_LIST_LIMIT",
     "HAND_COMMAND_RECIPES",
     "OPERATOR_MODULE_PREFIX",
+    "OPERATOR_PACKAGE_MODULES",
     "OPERATOR_RECIPE_IDS",
     "OPERATOR_SCRIPT_PATHS",
     "RECIPE_CONSUMER_HUB_INTERNAL",

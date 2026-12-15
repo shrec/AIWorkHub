@@ -459,9 +459,17 @@ def _run_cases(
 class _CaseCache:
     """Per-case results keyed by sha256; reads from any thread, writes from the caller's."""
 
-    def __init__(self, directory: Path | None, disabled_reason: str | None) -> None:
+    def __init__(
+        self,
+        directory: Path | None,
+        disabled_reason: str | None,
+        *,
+        accepts: Callable[[Mapping[str, Any]], bool] | None = None,
+    ) -> None:
         self.directory = directory
         self.disabled_reason = disabled_reason
+        # Which stored results are readable back; phase 1 keeps scored outcomes only.
+        self.accepts = accepts or (lambda result: result.get("outcome") in SCORED_OUTCOMES)
         self.writes = 0
         self.evicted = 0
         self.write_errors = 0
@@ -481,7 +489,7 @@ class _CaseCache:
         ):
             return None
         result = entry.get("result")
-        if not isinstance(result, Mapping) or result.get("outcome") not in SCORED_OUTCOMES:
+        if not isinstance(result, Mapping) or not self.accepts(result):
             return None
         return dict(result)
 
@@ -520,26 +528,37 @@ class _CaseCache:
                 self.write_errors += 1
 
 
-def _open_cache(target: _Target, enabled: bool) -> _CaseCache:
+def _open_cache(
+    target: _Target,
+    enabled: bool,
+    *,
+    subdir: Sequence[str] = _CACHE_SUBDIR,
+    accepts: Callable[[Mapping[str, Any]], bool] | None = None,
+) -> _CaseCache:
+    """A bounded cache under ``subdir`` of the git-ignored runtime root, or a disabled one.
+
+    ``subdir`` and ``accepts`` let later evaluation phases keep their own
+    generations beside phase 1's without restating the gitignore check.
+    """
     if not enabled:
-        return _CaseCache(None, "disabled_by_caller")
+        return _CaseCache(None, "disabled_by_caller", accepts=accepts)
     runtime = target.runtime_path
     if not runtime.is_dir():
-        return _CaseCache(None, "state_root_missing")
+        return _CaseCache(None, "state_root_missing", accepts=accepts)
     try:
         relative = runtime.relative_to(target.root).as_posix()
     except ValueError:
-        return _CaseCache(None, "state_root_outside_repository")
+        return _CaseCache(None, "state_root_outside_repository", accepts=accepts)
     try:
         defect_attribution._run_git(["check-ignore", "-q", "--", relative], cwd=target.root)
     except defect_attribution.AttributionError:
-        return _CaseCache(None, "state_root_not_gitignored")
-    directory = runtime.joinpath(*_CACHE_SUBDIR)
+        return _CaseCache(None, "state_root_not_gitignored", accepts=accepts)
+    directory = runtime.joinpath(*subdir)
     try:
         directory.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        return _CaseCache(None, f"cache_dir_unwritable:{type(exc).__name__}")
-    return _CaseCache(directory, None)
+        return _CaseCache(None, f"cache_dir_unwritable:{type(exc).__name__}", accepts=accepts)
+    return _CaseCache(directory, None, accepts=accepts)
 
 
 # ---------------------------------------------------------------------------

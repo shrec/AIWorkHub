@@ -39,6 +39,7 @@ OPERATOR_RECIPE_IDS: tuple[str, ...] = (
     "aiworkhub.operator.blocked_queue_triage",
     "aiworkhub.operator.request_forensics",
     "aiworkhub.operator.repo_test_subset",
+    "aiworkhub.operator.reviewer_eval_replay",
 )
 
 OPERATOR_RECIPES_CONTRACT: dict[str, object] = {

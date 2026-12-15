@@ -1642,6 +1642,11 @@ def test_the_universal_half_of_the_catalogue_is_git_and_package_only(tmp_path):
         assert recipe.argv[1] == tr.lit("-m"), recipe.id
         module = recipe.argv[2]
         assert isinstance(module, tr.ArgvLiteral), recipe.id
+        if (recipe.id, module.text) in mrt.OPERATOR_PACKAGE_MODULES:
+            # The one named exception: a package module outside recipes/,
+            # proven importable and runnable by its own test below.
+            assert module.text.startswith("aiworkhub."), recipe.id
+            continue
         assert module.text.startswith(mrt.OPERATOR_MODULE_PREFIX), recipe.id
     assert len(mrt.UNIVERSAL_RECIPES) + len(mrt.CONDITIONAL_RECIPES) == len(
         mrt.CANONICAL_RECIPES
@@ -1722,6 +1727,42 @@ def test_the_packaged_operator_modules_run_as_module_arguments(manager):
     assert payload["reason"] == "task_queue_unavailable"
     # It answered about the repository it was RUN in, not the one it lives in.
     assert str(manager) in payload["detail"]
+
+
+def test_reviewer_eval_replay_is_a_listed_runnable_operator_recipe(tmp_path, capsys):
+    """NF-2026-02715: the manager runs the replay through the registry, never by hand.
+
+    The registry-rendered argv is executed by the module's own entry point
+    in-process: the module's import closure is heavy enough that a cold
+    interpreter start is a timing measurement, not the contract under test.
+    """
+    from aiworkhub import manager_operator_recipes as leaf
+
+    recipe = next(
+        r for r in mrt.CANONICAL_RECIPES if r.id == "aiworkhub.operator.reviewer_eval_replay"
+    )
+    assert recipe.id in leaf.OPERATOR_RECIPE_IDS
+    assert recipe in mrt.UNIVERSAL_RECIPES
+    assert mrt.recipe_consumer(recipe.id) == mrt.RECIPE_CONSUMER_MANAGER
+    assert tr.CAPABILITY_WRITE in recipe.capabilities
+    # Model work is bounded by --max-cost, never killed on elapsed time.
+    assert recipe.resource_bounds.max_runtime_seconds is None
+    assert (recipe.id, "aiworkhub.reviewer_eval_replay") in mrt.OPERATOR_PACKAGE_MODULES
+
+    argv = list(tr.build_argv(recipe, {}))
+    assert argv[:5] == ["python", "-m", "aiworkhub.reviewer_eval_replay", "--mode", "plan"]
+    assert tr.build_argv(recipe, {"mode": "compare", "run_id": "cand", "resume": "yes"})[3:7] == (
+        "--mode", "compare", "--run-id", "cand",
+    )
+    assert importlib.util.find_spec(argv[2]) is not None
+    module = importlib.import_module(argv[2])
+
+    missing = tmp_path / "no-such-repository"
+    assert module.main([*argv[3:], "--repo", str(missing)]) == 2
+    # A measured, named refusal: the module ran and refused before any launch.
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert payload["reason"] == "repository_unresolved"
 
 
 def test_the_operator_modules_resolve_the_repository_they_are_run_in(
