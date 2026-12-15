@@ -278,6 +278,10 @@ class NeighbourSelection:
     reach_folded: tuple[str, ...] = ()
     reach_omitted: int = 0
     reach_reason: str = ""
+    # NF-2026-02695: the changed modules' primary test files appended last, outside
+    # ``limit``, because no declared run or entry covered them; why, or why it failed.
+    primary_test: tuple[str, ...] = ()
+    primary_test_reason: str = ""
     # The collected test files the candidate added or changed: a run that only skips
     # them records them as ``unexecuted``. Bookkeeping, not part of the selection.
     changed_tests: tuple[str, ...] = field(default=(), compare=False)
@@ -291,6 +295,7 @@ class NeighbourSelection:
             - len(self.contract_tier)
             - len(self.referencing)
             - len(self.reach)
+            - len(self.primary_test)
         )
         record: dict[str, Any] = {
             "selected": list(self.tests),
@@ -328,6 +333,10 @@ class NeighbourSelection:
             record["reach_omitted"] = self.reach_omitted
         if self.reach_reason:
             record["reach_reason"] = self.reach_reason
+        if self.primary_test:
+            record["primary_test"] = list(self.primary_test)
+        if self.primary_test_reason:
+            record["primary_test_reason"] = self.primary_test_reason
         if self.reason:
             record["reason"] = self.reason
         if self.unavailable_paths:
@@ -437,6 +446,11 @@ def select_neighbour_tests(
     NF-2026-02540: both tiers cut by relevance, not count. The reach tier appends
     node ids where its sites lie inside test nodes; with every changed name known
     the direct tier keeps only testmap-related importers (``direct_unrelated``).
+
+    NF-2026-02695: in either lane each changed module's primary test file
+    (``tests/test_<stem>.py``) present under ``repo_root`` is appended whole after
+    every other tier, outside ``limit``, unless a declared run or an entry already
+    covers it (``primary_test``/``primary_test_reason``).
     """
     bounded = _bounded_limit(limit)
     try:
@@ -511,9 +525,15 @@ def select_neighbour_tests(
             candidate_root if reach_ok and not selection.reach_omitted else None,
             changed=changed,
         )
-        return _with_direct(selection, direct, direct_omitted, direct_reason)
+        selection = _with_direct(selection, direct, direct_omitted, direct_reason)
     except Exception as exc:  # a failed scan keeps the selection and is named, never silent
-        return replace(selection, direct_reason=f"direct_scan_failed:{type(exc).__name__}")
+        selection = replace(selection, direct_reason=f"direct_scan_failed:{type(exc).__name__}")
+    try:
+        # NF-2026-02695: last, so it appends only what every tier above left uncovered.
+        return _with_primary_tests(Path(repo_root), selection, changed_paths, declared_commands)
+    except Exception as exc:  # a failed tier keeps the selection and is named, never silent
+        failed = f"{PRIMARY_TEST_PREFIX}_failed:{type(exc).__name__}"
+        return replace(selection, primary_test_reason=failed)
 
 
 def _impact_lane(
@@ -1601,6 +1621,65 @@ def _with_direct(
         direct_omitted=omitted,
         direct_reason=reason,
         direct_added=len(added),
+    )
+
+
+# NF-2026-02695: eaec5f77 was accepted while tests/test_worker_workspace.py had 16
+# failures -- the structural lane's cap ranked the changed module's own test file out
+# and no later tier added it. Each changed module's primary test file now runs last,
+# outside ``limit``, unless a declared run or an existing entry already covers it.
+PRIMARY_TEST_PREFIX = "primary_test"
+
+
+def _primary_test_path(path: str) -> str:
+    """``tests/test_<stem>.py``: the primary test file of production module ``path``.
+
+    No stem-to-test helper existed in this module when the tier was added.
+    """
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    return f"{_TESTS_DIR}/test_{stem}.py"
+
+
+def _with_primary_tests(
+    root: Path,
+    selection: NeighbourSelection,
+    changed_paths: Iterable[Any],
+    declared_commands: Sequence[str],
+) -> NeighbourSelection:
+    """NF-2026-02695: append each changed module's primary test file nothing covers.
+
+    A primary test file present under ``root`` is appended whole, outside ``limit``,
+    unless a declared pytest run collects it whole (``_pytest_whole_files``: a narrowed
+    or node-id run never excuses it) or an entry already holds it, as the file or as a
+    node id of it. Strictly additive: no entry is removed, folded or reordered, so a
+    selection that already holds the file -- the impact lane's, say -- runs as before.
+    """
+    if selection.limit == 0:
+        return selection
+    owners: dict[str, list[str]] = {}
+    for path in _production_paths(changed_paths):
+        test = _primary_test_path(path)
+        if _TEST_PATH.fullmatch(test) and _COLLECTED_TEST_PATH.fullmatch(test):
+            owners.setdefault(test, []).append(path)
+    if not owners:
+        return selection
+    whole = _pytest_whole_files(declared_commands)
+    held = [entry.split("::", 1)[0] for entry in selection.tests]
+    added = tuple(
+        test
+        for test in owners
+        if not _advice._covers(held, test)
+        and not _advice._covers(whole, test)
+        and (root / test).is_file()
+    )
+    if not added:
+        return selection
+    modules = sorted({posixpath.basename(path) for test in added for path in owners[test]})
+    return replace(
+        selection,
+        tests=selection.tests + added,
+        primary_test=added,
+        primary_test_reason=f"{PRIMARY_TEST_PREFIX}:" + ",".join(modules),
     )
 
 

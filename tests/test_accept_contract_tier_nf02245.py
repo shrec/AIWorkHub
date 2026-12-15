@@ -146,7 +146,8 @@ def test_worker_workspace_change_without_a_new_relative_import_adds_nothing(
     _on_disk(root, WORKSPACE, text="import os\nfrom . import alpha\n")
     _on_disk(candidate, WORKSPACE, text="import os\nimport sys\nfrom . import alpha\n")
     selection = neighbours.select_neighbour_tests(root, [WORKSPACE], [], candidate_root=candidate)
-    assert WORKSPACE_TESTS[0] not in selection.tests
+    # NF-2026-02695: the primary-test tier, not the contract tier, runs the module's own test.
+    assert selection.primary_test == (WORKSPACE_TESTS[0],)
     assert selection.contract_tier == ()
 
 

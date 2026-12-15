@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import functools
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ if str(_SRC) not in sys.path:
 from aiworkhub import worker_workspace  # noqa: E402
 from aiworkhub import platform_io  # noqa: E402
 from aiworkhub import promotion_merge  # noqa: E402
+from aiworkhub.python_import_closure import resolve_local_python_imports  # noqa: E402
 
 # NF-2026-02428: create_workspace's pre-create toplevel guard runs this probe.
 _TOPLEVEL_PROBE = ["git", "rev-parse", "--show-toplevel"]
@@ -639,130 +641,60 @@ def test_pinned_workspace_is_exact_base_without_live_overlay_or_placeholders(
         worker_workspace.cleanup_workspace(repo, workspace.path, workspace.home)
 
 
+_PACKAGE_PREFIX = "src/aiworkhub/"
+_WORKER_WORKSPACE_SEED = _PACKAGE_PREFIX + "worker_workspace.py"
+# NF-2026-02695: the files the sparse fixtures copy are derived from worker_workspace's
+# import closure (eaec5f77 added a lazy fd_readiness import that a hand list missed).
+# The siblings no static import edge reaches -- loaded through ``__import__`` or by file
+# location (RUNTIME_LOADED_PACKAGE_SIBLINGS), or read as bytes (tool_guard_hook) -- come
+# from worker_workspace's own single declaration of them, the sparse seed's package
+# support tuple; each is seeded into the same resolver, so its own imports follow.
+_NON_IMPORT_SIBLINGS = tuple(
+    path
+    for path in worker_workspace._VALIDATION_WORKER_PACKAGE_SUPPORT
+    if path.startswith(_PACKAGE_PREFIX) and path.endswith(".py")
+)
+
+
+def _source_repo() -> Path:
+    return Path(worker_workspace.__file__).resolve().parents[2]
+
+
+@functools.lru_cache(maxsize=1)
+def _worker_workspace_closure() -> frozenset[str]:
+    """worker_workspace.py's package-local import closure, function-local imports included.
+
+    ``use_cache=False`` keeps the import-record cache out of the source tree; one
+    computation per session, since the source tree does not change under a run.
+    """
+    return frozenset(
+        resolve_local_python_imports(_source_repo(), [_WORKER_WORKSPACE_SEED], use_cache=False)
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _worker_package_files() -> tuple[str, ...]:
+    """The closure plus ``_NON_IMPORT_SIBLINGS`` and their own closure, repo-relative."""
+    extras = resolve_local_python_imports(_source_repo(), _NON_IMPORT_SIBLINGS, use_cache=False)
+    return tuple(sorted(_worker_workspace_closure() | frozenset(extras)))
+
+
+def test_worker_package_fixture_is_derived_from_the_import_closure() -> None:
+    """NF-2026-02695: lazily imported siblings are in the derived set, not hand-listed."""
+    names = {row.rsplit("/", 1)[-1] for row in _worker_workspace_closure()}
+    assert {"fd_readiness.py", "validation_private_tmp.py"} <= names
+    assert _WORKER_WORKSPACE_SEED in _worker_package_files()
+    assert _PACKAGE_PREFIX + "opencode_auth.py" in _NON_IMPORT_SIBLINGS
+    assert set(_NON_IMPORT_SIBLINGS) <= set(_worker_package_files())
+
+
 def _commit_validation_worker_package(repo: Path) -> None:
-    source_package = Path(worker_workspace.__file__).resolve().parent
-    destination_package = repo / "src" / "aiworkhub"
-    destination_package.mkdir(parents=True)
-    for name in (
-        "__init__.py",
-        "_version.py",
-        "_platform_process.py",
-        "platform_io.py",
-        # NF-2026-02239: sandbox_cpu_budget is a relative sibling of worker_workspace
-        # (validation_runner, which it imports, is listed below).
-        "sandbox_cpu_budget.py",
-        # worker_workspace imports its promotion write helper relatively (NF-2026-01198).
-        "promotion_write.py",
-        "promotion_conflict_detail.py",  # promote's conflict sha256 tail (NF-2026-01960)
-        "dirty_canonical_seed.py",  # lazily imported dirty-at-seed probe/refusal (NF-2026-01997)
-        "promotion_merge.py",  # three-way promotion merge, imported locally (NF-2026-01381)
-        # NF-2026-00841: worker_workspace loads this sibling at runtime through
-        # ``__import__``, so the seed closure must carry it and this fixture
-        # repository must therefore track it too.
-        "opencode_auth.py",
-        "sqlite_readonly.py",  # opencode_auth opens its credential store through this sibling
-        "runtime_temp.py",
-        "validation_skip_audit.py",  # run_validations' env-skip audit (NF-2026-02307)
-        "metadata_broker_status.py",  # run_validations' metadata_broker label (NF-2026-01031)
-        "validation_compiler_cache.py",  # run_validations' compiler cache (NF-2026-02097)
-        "cachedir_tag.py",  # worker_workspace imports its CACHEDIR.TAG probe relatively (NF-2026-02631)
-        "windows_file_structures.py",
-        "toolchain_authority.py",
-        # toolchain_authority imports the registry remedy text from this sibling
-        # lazily (NF-2026-02166), so the seed closure resolves it too.
-        "validation_spawn_diagnosis.py",
-        # worker_workspace imports the grammar mirror relatively (NF-2026-01042).
-        "tree_sitter_cache.py",
-        "validation_runner.py",
-        # worker_workspace imports its trusted host-tool set from this
-        # dependency-free sibling (NF-2026-01114).
-        "validation_toolchains.py",
-        # provider_tool_guards reads it as bytes, so the support tuple seeds it (NF-2026-01886).
-        "tool_guard_hook.py",
-        # worker_workspace's AppContainer validation helper imports these two
-        # siblings by name, so the declared seed closure resolves them and this
-        # fixture repository has to track them and their own closure.
-        "repository_state.py",
-        "storage_registry.py",
-        "windows_appcontainer.py",
-        # windows_appcontainer imports its SDK toolchain grant planner (NF-2026-02249).
-        "toolchain_grants.py",
-        # worker_workspace relays owner-session AppContainer validations through
-        # this sibling (NF-2026-01154), so the seed closure resolves it too.
-        "windows_private_session.py",
-        "windows_job_structures.py",
-        # platform_io's relative import of windows_mxc is repository-local.
-        # The seed closure fails closed when the sibling is absent.
-        "windows_mxc.py",
-        "rework_overlay_packet.py",
-        "worker_workspace.py",
-        # ...and its rework-delta artifact block, re-exported at module end (NF-2026-01757).
-        "rework_delta_artifact.py",
-        "linux_kernel_abi.py",
-        # worker_workspace imports its C/C++ include-seed helpers from here
-        # (NF-2026-01156-RATCHET).
-        "worker_workspace_include_seed.py",
-        # ...and its AppContainer node argv rewrite (size ratchet).
-        "worker_workspace_appcontainer_node.py",
-        # worker_workspace hydrates repository-declared validation inputs from here
-        # (NF-2026-01396).
-        "validation_inputs.py",
-        # ...and its AppContainer dotnet argv rewrite (NF-2026-01366).
-        "worker_workspace_appcontainer_dotnet.py",
-        # ...which imports the candidate-XML pre-restore seed from this sibling,
-        # so the declared seed closure resolves it too (NF-2026-01366 follow-up).
-        "worker_workspace_appcontainer_dotnet_restore.py",
-        # ...and its AppContainer CMake build-output lane (NF-2026-02516).
-        "worker_workspace_appcontainer_cmake.py",
-        # ...and its candidate-tree prepare hook, imported lazily (NF-2026-02448).
-        "workspace_prepare.py",
-        # ...and its AppContainer C/C++ build environment (NF-2026-01337).
-        "windows_build_env.py",
-        # ...and the import-closure resolver, imported lazily by _resolve_local_python_imports.
-        "python_import_closure.py",
-        "closure_probe_scope.py",
-        # ...and its selectors-based fd readiness wait, imported lazily (NF-2026-02687).
-        "fd_readiness.py",
-        # worker_workspace imports its required_outputs glob matcher (NF-2026-01834).
-        "required_output_glob.py",
-        # ...and its registered-toolchain resolver, which imports the read-root
-        # path helpers from card_read_roots (release 0.12.78).
-        "toolchain_registry.py",
-        "card_read_roots.py",
-        # ...and its container build lane (release 0.12.78).
-        "build_lane.py",
-        # ...and its host heavy-run slot gate plus that gate's core count (NF-2026-01904).
-        "host_heavy_slots.py",
-        "sdlc_phase_timeline.py",
-        "parallelism.py",
-        # ...and its live-seeded .gitignore hiding step (NF-2026-01889).
-        "worker_workspace_ignore_seed.py",
-        # ...and its native build-driver tree seed (NF-2026-02079).
-        "worker_workspace_native_seed.py",
-        # ...and its AIWorkHub extension repository-asset seed (NF-2026-01011).
-        "worker_workspace_extension_seed.py",
-        # ...and its validation argv build-dir/read_root rules (NF-2026-01017).
-        "validation_argv_paths.py",
-        # ...and its validation stall watchdog (NF-2026-02269).
-        "validation_stall.py",
-        # ...and its bubblewrap interpreter identity binds (NF-2026-02327).
-        "validation_interpreter_binds.py",
-        # NF-2026-02350: from_metadata's tree_baseline stand-in decoder and its size bound.
-        "tree_baseline_projection.py",
-        "request_metadata_limits.py",
-        # ...and its quality-gate check input seed (NF-2026-01045).
-        "worker_workspace_gate_seed.py",
-        # ...and its worker MCP runtime/OpenCode config provisioning, re-exported
-        # at module end (NF-2026-01137).
-        "worker_runtime_provisioning.py",
-        # validation_runner reads leading NAME=VALUE row assignments here (NF-2026-01108).
-        "validation_row_env.py",
-        # ...and its validation-authority half, split out for the line ratchet (NF-2026-02649).
-        "worker_workspace_validation_authority.py",
-        # worker_workspace imports it relatively, so the seed closure resolves it (NF-2026-02672).
-        "validation_private_tmp.py",
-    ):
-        shutil.copyfile(source_package / name, destination_package / name)
+    source_repo = _source_repo()
+    (repo / "src" / "aiworkhub").mkdir(parents=True)
+    for relative in _worker_package_files():
+        destination = repo / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source_repo / relative, destination)
     # write_bytes, not write_text: several tests compare a raw on-disk byte
     # hash of one of these fixture files against one computed from this exact
     # in-memory string, and Path.write_text translates '\n' to CRLF on
@@ -948,25 +880,21 @@ def test_worker_workspace_binds_platform_helpers_after_runtime_temp_closure(
         is platform_io.posix_path_modes_supported
     )
 
-    source_package = Path(worker_workspace.__file__).resolve().parent
+    source_repo = _source_repo()
     destination_package = tmp_path / "aiworkhub-direct"
     destination_package.mkdir()
-    for name in (
-        "_platform_process.py",
-        "linux_kernel_abi.py",
-        "platform_io.py",
-        # NF-2026-02239: sandbox_cpu_budget is a relative sibling of worker_workspace.
-        "sandbox_cpu_budget.py",
-        "validation_runner.py",  # imported by sandbox_cpu_budget (NF-2026-02239)
-        "runtime_temp.py",
-        "validation_skip_audit.py",  # NF-2026-02307
-        "validation_compiler_cache.py",  # NF-2026-02097
-        # NF-2026-02672: script mode imports it through the aiworkhub package.
-        "validation_private_tmp.py",
-        "windows_file_structures.py",
-        "worker_workspace.py",
-    ):
-        shutil.copyfile(source_package / name, destination_package / name)
+    # NF-2026-02695: the flat copy is the derived package closure, not a hand list. The
+    # package __init__ and any name that would shadow a stdlib module from the cwd stay out.
+    for relative in _worker_package_files():
+        name = relative[len(_PACKAGE_PREFIX):]
+        if (
+            not relative.startswith(_PACKAGE_PREFIX)
+            or "/" in name
+            or name == "__init__.py"
+            or name[: -len(".py")] in sys.stdlib_module_names
+        ):
+            continue
+        shutil.copyfile(source_repo / relative, destination_package / name)
     script = """
 import importlib.util
 import json
