@@ -29,6 +29,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -83,7 +84,9 @@ def registered_worktree(repo: Path, request_id: str) -> tuple[Path, Path, str]:
     """Return ``(repo_root, worktree, admin_head_oid)`` or refuse.
 
     The worktree must sit at the canonical per-request location and be a
-    linked worktree whose administrative record belongs to ``repo``.
+    linked worktree whose administrative record belongs to ``repo``.  A request
+    whose worktree is gone is refused as ``worktree_not_registered:<state>``
+    (:class:`NotRegisteredError`), the state naming what the request is now.
     """
     root = _verified_repo(repo)
     if not isinstance(request_id, str) or not worker_workspace._REQUEST_ID_RE.fullmatch(
@@ -92,12 +95,215 @@ def registered_worktree(repo: Path, request_id: str) -> tuple[Path, Path, str]:
         raise SourceGraphDiffError("invalid_request_id")
     path = _inside_repo(root, _WORKTREES_RELATIVE / request_id / "worktree")
     if not path.is_dir():
-        raise SourceGraphDiffError(f"worktree_not_registered:{request_id}")
+        raise NotRegisteredError(_standing(root, request_id))
     try:
         head = worker_workspace._isolated_worktree_base_oid(root, path)
     except (OSError, worker_workspace.WorkspaceError) as exc:
-        raise SourceGraphDiffError(f"worktree_not_registered:{request_id}") from exc
+        raise NotRegisteredError(_standing(root, request_id)) from exc
     return root, path, head
+
+
+# ---- requests whose worktree is gone (NF-2026-02705) -----------------------------
+
+AUTHORITY_ACCEPTED_COMMIT = "accepted_commit"
+UNKNOWN_STATE = "unknown"
+# A request whose card exists but was never accepted (rejected, archived, ...).
+NOT_ACCEPTED_STATE = "not_accepted"
+# No scanned card matched and the scan stopped at ``_CARD_SCAN_LIMIT``.
+CARD_SCAN_LIMIT_STATE = "card_scan_limit_reached"
+_FINISHED_STATES = frozenset({"finished", "done"})
+# The request's card or accept commit could not be read: not "no such request".
+LOOKUP_FAILED_STATE = "state_lookup_failed"
+_OID_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_STATE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+_ACCEPT_LOG_LIMIT = 16
+_CARD_SCAN_LIMIT = 2000
+# The trailers ``accept_commit._trailers`` stamps on every accept commit; the
+# NF-2026-02705 test builds its commit with that function, so a drift fails there.
+_REQUEST_TRAILER = "AIWorkHub-Request: "
+_TASK_TRAILER = "AIWorkHub-Task: "
+
+
+@dataclasses.dataclass(frozen=True)
+class AcceptedRequest:
+    """What an accepted request's card and accept commit prove together."""
+
+    task_id: str
+    base_oid: str
+    accept_commit: str
+    promoted_paths: tuple[str, ...]
+
+
+@dataclasses.dataclass(frozen=True)
+class RequestStanding:
+    """``state`` names a gone request; ``accepted`` is set only when it is servable."""
+
+    state: str
+    accepted: AcceptedRequest | None = None
+
+
+class NotRegisteredError(SourceGraphDiffError):
+    """A request without a registered worktree; ``standing`` says what it is now."""
+
+    def __init__(self, standing: RequestStanding) -> None:
+        super().__init__(f"worktree_not_registered:{standing.state}")
+        self.standing = standing
+
+
+def _holders(detail: Any) -> list[Mapping[str, Any]]:
+    if not isinstance(detail, Mapping):
+        return []
+    nested = detail.get("card")
+    return [detail, nested] if isinstance(nested, Mapping) else [detail]
+
+
+def _first(holders: Sequence[Mapping[str, Any]], key: str) -> Any:
+    for holder in holders:
+        if key in holder:
+            return holder[key]
+    return None
+
+
+def _state_name(value: Any) -> str:
+    text = str(value or "").lower()
+    return text if _STATE_RE.fullmatch(text) else UNKNOWN_STATE
+
+
+def _accept_commits(root: Path, request_id: str) -> list[tuple[str, str]]:
+    """``(commit, task id)`` of the commits stamped with exactly ``request_id``."""
+    out = _git_output(
+        root,
+        ["log", "-z", f"-n{_ACCEPT_LOG_LIMIT}", "--format=%H%n%B", "--fixed-strings",
+         f"--grep={_REQUEST_TRAILER}{request_id}", "HEAD"],
+        None, "git_log_failed",
+    )
+    found: list[tuple[str, str]] = []
+    for record in out.split(b"\0"):
+        sha, _newline, body = record.decode("utf-8", "replace").strip().partition("\n")
+        lines = [line.rstrip() for line in body.splitlines()]
+        if not _OID_RE.fullmatch(sha) or _REQUEST_TRAILER + request_id not in lines:
+            continue
+        task_id = next(
+            (line[len(_TASK_TRAILER):].strip() for line in lines if line.startswith(_TASK_TRAILER)),
+            "",
+        )
+        if task_id:
+            found.append((sha, task_id))
+    return found
+
+
+def _sealed_promotion(holders: Sequence[Mapping[str, Any]]) -> tuple[str, tuple[str, ...]] | None:
+    """The card's sealed ``(base_oid, promoted paths)``; ``None`` unless well-formed."""
+    terminal = _first(holders, "terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    if not isinstance(evidence, Mapping):
+        return None
+    workspace = evidence.get("workspace")
+    base_oid = workspace.get("base_oid") if isinstance(workspace, Mapping) else None
+    changed = evidence.get("changed_paths")
+    if (
+        not isinstance(base_oid, str) or not _OID_RE.fullmatch(base_oid)
+        or not isinstance(changed, list) or not changed
+    ):
+        return None
+    paths: set[str] = set()
+    for path in changed:
+        if (
+            not isinstance(path, str) or not path or "\0" in path
+            or Path(path).is_absolute() or ".." in Path(path).parts
+        ):
+            return None
+        paths.add(path)
+    return base_oid, tuple(sorted(paths))
+
+
+def _evidence_request_id(holders: Sequence[Mapping[str, Any]]) -> Any:
+    terminal = _first(holders, "terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    identity = evidence.get("request_identity") if isinstance(evidence, Mapping) else None
+    return identity.get("request_id") if isinstance(identity, Mapping) else None
+
+
+def _card_for_request(
+    task_store: Any, root: Path, request_id: str
+) -> tuple[list[Mapping[str, Any]], bool]:
+    """``(holders, scan_truncated)``; ``holders`` is empty when no scanned card matches."""
+    scanned = 0
+    for card in task_store.list_task_cards(root, limit=_CARD_SCAN_LIMIT):
+        scanned += 1
+        holders = _holders(card)
+        if (
+            _first(holders, "accepted_request_id") == request_id
+            or _evidence_request_id(holders) == request_id
+        ):
+            return holders, False
+    return [], scanned >= _CARD_SCAN_LIMIT
+
+
+def _resolve_standing(root: Path, request_id: str) -> RequestStanding:
+    from . import task_store
+
+    # No task database, no card: nothing is read or created for an unknown id.
+    if not task_store.canonical_db_path(root).is_file():
+        return RequestStanding(UNKNOWN_STATE)
+    for commit, task_id in _accept_commits(root, request_id):
+        holders = _holders(task_store.get_task(root, task_id))
+        if (
+            _first(holders, "status") != "finished"
+            or _first(holders, "accepted_request_id") != request_id
+        ):
+            continue
+        sealed = _sealed_promotion(holders)
+        if sealed is None or _evidence_request_id(holders) != request_id:
+            return RequestStanding("accepted_evidence_invalid")
+        return RequestStanding(
+            AUTHORITY_ACCEPTED_COMMIT, AcceptedRequest(task_id, sealed[0], commit, sealed[1])
+        )
+    holders, truncated = _card_for_request(task_store, root, request_id)
+    if not holders:
+        return RequestStanding(CARD_SCAN_LIMIT_STATE if truncated else UNKNOWN_STATE)
+    accepted_by = _first(holders, "accepted_request_id")
+    if accepted_by == request_id:
+        # Accepted, yet no commit carries its trailers: skipped, failed or off HEAD.
+        return RequestStanding("accepted_without_commit")
+    if accepted_by:
+        return RequestStanding("superseded")
+    state = _state_name(_first(holders, "status"))
+    # A never-accepted request must not report finished/done: its worker may be done.
+    if state in _FINISHED_STATES:
+        return RequestStanding(NOT_ACCEPTED_STATE)
+    return RequestStanding(state)
+
+
+def _standing(root: Path, request_id: str) -> RequestStanding:
+    """Never raises; a lookup that fails leaves the request ``unknown``, never accepted."""
+    try:
+        return _resolve_standing(root, request_id)
+    except Exception:  # noqa: BLE001 -- fail closed to a named refusal
+        return RequestStanding(LOOKUP_FAILED_STATE)
+
+
+def _diff_accepted(
+    root: Path, request_id: str, accepted: AcceptedRequest, *,
+    base_oid: str | None, byte_budget: int, cursor: str | None,
+) -> dict[str, Any]:
+    """``git diff base_oid..accept_commit`` over the promoted paths."""
+    if base_oid and base_oid != accepted.base_oid:
+        raise SourceGraphDiffError("base_oid_mismatch")
+    relatives = list(accepted.promoted_paths)
+    for relative in relatives:
+        _inside_repo(root, relative)
+    old = _base_blobs(root, accepted.base_oid, relatives)
+    new = _base_blobs(root, accepted.accept_commit, relatives)
+    return _assemble(
+        root, root, old, new, byte_budget=byte_budget, cursor=cursor,
+        repo_prefixes=("", ""),
+        extra={
+            "request_id": request_id, "base_oid": accepted.base_oid,
+            "accept_commit": accepted.accept_commit,
+            "authority_state": AUTHORITY_ACCEPTED_COMMIT,
+        },
+    )
 
 
 # ---- per-file fan-out ----------------------------------------------------------
@@ -683,7 +889,17 @@ def diff_registered_worktree(
     ``workspace_metadata`` is the coordinator's ``WorkerWorkspace`` record; its
     ``workspace_baseline`` is what lets ``changed_paths`` drop seeded noise.
     """
-    root, path, head = registered_worktree(repo, request_id)
+    try:
+        root, path, head = registered_worktree(repo, request_id)
+    except NotRegisteredError as gone:
+        # NF-2026-02705: an accepted request's worktree is reclaimed; its change
+        # is read from git.  Any other gone state keeps its named refusal.
+        if gone.standing.accepted is None:
+            raise
+        return _diff_accepted(
+            _verified_repo(repo), request_id, gone.standing.accepted,
+            base_oid=base_oid, byte_budget=byte_budget, cursor=cursor,
+        )
     if workspace_metadata is not None:
         workspace = worker_workspace.WorkerWorkspace.from_metadata(dict(workspace_metadata))
         if (
