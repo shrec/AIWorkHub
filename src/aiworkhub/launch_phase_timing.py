@@ -12,7 +12,11 @@ Timings
     stretch and freezes the report, so every later lifecycle event of the
     launch and the reply carry the same object.  A phase the launch never
     reached is ``None``, never ``0``.  With no recorder active every call is a
-    no-op, so the marks cost nothing outside a launch.
+    no-op, so the marks cost nothing outside a launch.  Each stretch also
+    records the launching thread's CPU time (``thread_cpu_seconds`` per phase,
+    ``thread_cpu_total_seconds`` overall): wall much greater than thread CPU
+    means the phase waited (GIL held by another MCP-server thread, a lock, IO
+    or a child process); wall roughly equal to CPU means it computed.
 
 Incremental collision guard
     ``launch_collision_report`` is the single owner of the launch collision
@@ -74,6 +78,8 @@ _UNANNOTATED_STATES = frozenset({"starting"})
 
 # Monotonic clock; a test substitutes a counting clock here.
 CLOCK: Callable[[], float] = time.monotonic
+# CPU time of the calling thread (the recorder's owner); substitutable like CLOCK.
+CPU_CLOCK: Callable[[], float] = time.thread_time
 
 
 def _check_phase(phase: str) -> None:
@@ -84,12 +90,21 @@ def _check_phase(phase: str) -> None:
 class LaunchPhaseRecorder:
     """Monotonic lap recorder owned by exactly one launch on one thread."""
 
-    def __init__(self, task_id: str, clock: Callable[[], float]) -> None:
+    def __init__(
+        self,
+        task_id: str,
+        clock: Callable[[], float],
+        cpu_clock: Callable[[], float] | None = None,
+    ) -> None:
         self.task_id = task_id
         self._clock = clock
+        self._cpu_clock = CPU_CLOCK if cpu_clock is None else cpu_clock
         self._start = clock()
         self._last = self._start
+        self._cpu_start = self._cpu_clock()
+        self._cpu_last = self._cpu_start
         self._phases: dict[str, float] = {}
+        self._cpu_phases: dict[str, float] = {}
         self._frozen: dict[str, Any] | None = None
         self._persisted: dict[str, Any] | None = None
         self.collision_guard_cache = {"hits": 0, "misses": 0, "uncacheable": 0}
@@ -99,16 +114,24 @@ class LaunchPhaseRecorder:
         if self._frozen is not None:
             return
         now = self._clock()
+        cpu_now = self._cpu_clock()
         self._phases[phase] = self._phases.get(phase, 0.0) + max(0.0, now - self._last)
+        self._cpu_phases[phase] = self._cpu_phases.get(phase, 0.0) + max(
+            0.0, cpu_now - self._cpu_last
+        )
         self._last = now
+        self._cpu_last = cpu_now
 
     def mark_claim(self) -> None:
         if self._frozen is None:
             self.lap(CLAIM_PHASE)
-            self._frozen = self._build(claim_reached=True, end=self._last)
+            self._frozen = self._build(
+                claim_reached=True, end=self._last, cpu_end=self._cpu_last
+            )
 
-    def _build(self, *, claim_reached: bool, end: float) -> dict[str, Any]:
+    def _build(self, *, claim_reached: bool, end: float, cpu_end: float) -> dict[str, Any]:
         reached = dict(self._phases)
+        cpu_reached = dict(self._cpu_phases)
         total = max(0.0, end - self._start)
         unattributed = max(0.0, total - sum(reached.values()))
         dominant = (
@@ -133,12 +156,17 @@ class LaunchPhaseRecorder:
             "total_seconds": round(total, 6),
             "dominant_phase": dominant,
             "collision_guard_cache": dict(self.collision_guard_cache),
+            "thread_cpu_seconds": {
+                name: (round(cpu_reached[name], 6) if name in cpu_reached else None)
+                for name in PRE_CLAIM_PHASES
+            },
+            "thread_cpu_total_seconds": round(max(0.0, cpu_end - self._cpu_start), 6),
         }
 
     def snapshot(self) -> dict[str, Any]:
         if self._frozen is not None:
             return self._frozen
-        return self._build(claim_reached=False, end=self._clock())
+        return self._build(claim_reached=False, end=self._clock(), cpu_end=self._cpu_clock())
 
     def persisted_snapshot(self) -> dict[str, Any]:
         self._persisted = self.snapshot()
@@ -161,7 +189,7 @@ _ACTIVE: contextvars.ContextVar[LaunchPhaseRecorder | None] = contextvars.Contex
 @contextmanager
 def recording(task_id: str) -> Iterator[LaunchPhaseRecorder]:
     """Record one launch's pre-claim phases for the duration of the block."""
-    recorder = LaunchPhaseRecorder(str(task_id or ""), CLOCK)
+    recorder = LaunchPhaseRecorder(str(task_id or ""), CLOCK, CPU_CLOCK)
     token = _ACTIVE.set(recorder)
     try:
         yield recorder
