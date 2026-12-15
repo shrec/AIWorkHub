@@ -144,6 +144,7 @@ from .launch_zero_delta import (
     zero_delta_elapsed_share,
     zero_delta_notice_after_seconds,
 )
+from .process_launcher_ext import released_request_ids
 from .process_launcher_evidence import (
     DELTA_RETAINING_TERMINAL_STATES,
     REWORK_NO_DELTA as _REWORK_NO_DELTA,
@@ -5046,7 +5047,10 @@ class ProcessManager:
                 is not PidIdentityVerdict.MISMATCH
             ):
                 active.add(request_id)
-        return active
+        # NF-2026-02710: a request the ledger shows over (its own terminal row,
+        # or a later terminal row of the same reviewer card) holds no slot,
+        # whatever an earlier spawn row or a lingering provider pid suggests.
+        return active - released_request_ids(latest, spawn_state="provider_spawn_committed")
 
     def _active_count(
         self, latest: Mapping[str, Mapping[str, Any]] | None = None
