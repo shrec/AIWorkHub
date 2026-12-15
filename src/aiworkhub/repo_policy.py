@@ -220,7 +220,7 @@ def validate_policy(value: Any) -> dict[str, Any]:
         if not isinstance(tools.get(field), bool):
             raise RepoPolicyError(f"{field}_must_be_bool")
     required_checks = _string_list(validation.get("required_check_ids"), "required_check_ids")
-    return {
+    validated: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
         "providers": {"allowed_adapters": allowed},
         "tools": {
@@ -266,6 +266,31 @@ def validate_policy(value: Any) -> dict[str, Any]:
             ),
         },
     }
+    if "accept" in value:  # NF-2026-02698: optional; emitted only when declared
+        validated["accept"] = _accept_section(value["accept"])
+    return validated
+
+
+def _accept_section(value: Any) -> dict[str, Any]:
+    """The optional ``accept`` section: contract-tier rules a repository declares.
+
+    Validated by the tier's owner (``accept_neighbour_tests``) and refused whole on any
+    defect, with the named cause; an unknown key is a refusal, never ignored.
+    """
+    from . import accept_neighbour_tests  # lazy: that module reads this policy at accept
+
+    if not isinstance(value, Mapping):
+        raise RepoPolicyError("accept_section_invalid")
+    unknown = sorted(str(key) for key in set(value) - {"contract_tier_rules"})
+    if unknown:
+        raise RepoPolicyError(f"accept_section_unknown_key:{unknown[0][:40]}")
+    try:
+        rules = accept_neighbour_tests.validate_declared_tier_rules(
+            value.get("contract_tier_rules", [])
+        )
+    except accept_neighbour_tests.TierRuleError as exc:
+        raise RepoPolicyError(str(exc)) from exc
+    return {"contract_tier_rules": rules}
 
 
 def load_policy(repo_root: Path | str) -> dict[str, Any]:

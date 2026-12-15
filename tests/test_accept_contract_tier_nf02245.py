@@ -29,6 +29,7 @@ TOOL_SURFACE = _rule("tool_surface").tests
 README_TESTS = _rule("readme").tests
 WORKSPACE_TESTS = _rule("worker_workspace_import").tests
 HOST_GUARD = _rule("host_path_guard").tests
+TREE_GUARD = _rule("tree_inventory").tests
 
 
 def _on_disk(root: Path, *paths: str, text: str = "") -> None:
@@ -97,18 +98,21 @@ def test_readme_change_selects_the_readme_contract_tests(tmp_path: Path, readme:
 def test_new_test_file_selects_the_host_path_guard(tmp_path: Path) -> None:
     _all_rule_tests(tmp_path)
     selection = neighbours.select_neighbour_tests(tmp_path, ["tests/test_brand_new.py"], [])
-    assert selection.contract_tier == HOST_GUARD
-    assert _reasons(selection) == {
-        HOST_GUARD[0]: "contract_tier:host_path_guard:tests/test_brand_new.py"
-    }
+    # NF-2026-02698: the new file also selects the tree_inventory guard; host guard unchanged.
+    assert set(HOST_GUARD) <= set(selection.contract_tier)
+    assert _reasons(selection)[HOST_GUARD[0]] == (
+        "contract_tier:host_path_guard:tests/test_brand_new.py"
+    )
 
 
 def test_edited_existing_test_file_does_not_select_the_host_path_guard(tmp_path: Path) -> None:
     _all_rule_tests(tmp_path)
     _on_disk(tmp_path, "tests/test_existing.py")
     selection = neighbours.select_neighbour_tests(tmp_path, ["tests/test_existing.py"], [])
-    assert selection.contract_tier == ()
+    # NF-2026-02698: the tree_inventory rule selects its guard for any path under tests/*.py.
+    assert not (set(HOST_GUARD) & set(selection.contract_tier))
     assert HOST_GUARD[0] not in selection.tests
+    assert selection.contract_tier == TREE_GUARD
 
 
 def test_new_test_file_absent_from_the_candidate_is_not_an_addition(tmp_path: Path) -> None:
@@ -118,12 +122,13 @@ def test_new_test_file_absent_from_the_candidate_is_not_an_addition(tmp_path: Pa
     selection = neighbours.select_neighbour_tests(
         root, ["tests/test_gone.py"], [], candidate_root=candidate
     )
-    assert selection.contract_tier == ()
+    # Not an addition (no host-path guard); the path is still under the scanned root.
+    assert not (set(HOST_GUARD) & set(selection.contract_tier))
     _on_disk(candidate, "tests/test_gone.py")
     selection = neighbours.select_neighbour_tests(
         root, ["tests/test_gone.py"], [], candidate_root=candidate
     )
-    assert selection.contract_tier == HOST_GUARD
+    assert set(HOST_GUARD) <= set(selection.contract_tier)
 
 
 def test_new_relative_import_in_worker_workspace_selects_its_test(tmp_path: Path) -> None:
@@ -289,6 +294,7 @@ def test_rule_table_names_only_collected_test_files() -> None:
             neighbours.TIER_TRIGGER_CHANGED,
             neighbours.TIER_TRIGGER_NEW_RELATIVE_IMPORT,
             neighbours.TIER_TRIGGER_ADDED_TEST,
+            neighbours.TIER_TRIGGER_TREE_INVENTORY,
         }
         assert rule.tests
         for test in rule.tests:

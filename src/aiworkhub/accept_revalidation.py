@@ -228,7 +228,9 @@ def _select(
     closure = _validation.validation_closure_paths(root, authority, workspace.allowed_writes)
     if closure is None:
         return _FULL_RUN
-    guards = _neighbours.contract_tier_drift(delta, added | uncommitted)
+    # NF-2026-02698: the repository's declared tree rules join the drift predicate; a
+    # malformed policy raises and select_revalidation turns that into the full run.
+    guards = _neighbours.contract_tier_drift(delta, added | uncommitted, repo_root=root)
     guarded = {path for paths in guards.values() for path in paths}
     relevant = [
         path

@@ -272,6 +272,14 @@ def test_contract_tier_drift_reads_the_owner_table() -> None:
     assert "host_path_guard" not in neighbours.contract_tier_drift(["tests/test_old.py"])
 
 
+def test_contract_tier_drift_selects_the_tree_inventory_for_any_path_under_its_root() -> None:
+    # NF-2026-02698: a modified test file is under the tree guard's scanned root.
+    hits = neighbours.contract_tier_drift(["tests/test_old.py", "tests/sub/test_deep.py"])
+    assert hits["tree_inventory"] == ("tests/test_old.py",)
+    assert "tree_inventory" not in neighbours.contract_tier_drift(["docs/notes.md"])
+    assert "tree_inventory" not in neighbours.contract_tier_drift(["src/aiworkhub/server.py"])
+
+
 # --- the accept: reuse_receipt stands for the declared run ----------------------
 
 _WS_COMMAND = "python -c \"print('probe')\""

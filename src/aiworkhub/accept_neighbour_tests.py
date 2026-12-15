@@ -103,6 +103,8 @@ CONTRACT_TIER_PREFIX = "contract_tier"
 TIER_TRIGGER_CHANGED = "changed"  # one of ``paths`` is a changed path
 TIER_TRIGGER_NEW_RELATIVE_IMPORT = "new_relative_import"  # ``paths`` gained a relative import
 TIER_TRIGGER_ADDED_TEST = "added_test"  # a changed tests/**.py file the repo root lacks
+# NF-2026-02698: any changed path under one of ``paths``, a root glob (``glob_matches``)
+TIER_TRIGGER_TREE_INVENTORY = "tree_inventory"
 
 
 @dataclass(frozen=True)
@@ -139,6 +141,16 @@ CONTRACT_TIER_RULES: tuple[ContractTierRule, ...] = (
         TIER_TRIGGER_ADDED_TEST,
         (),
         ("tests/test_no_host_paths_in_tracked_files_nf01061.py",),
+    ),
+    # NF-2026-02698: a tree-scanning guard has no import edge to the file it judges (the
+    # wall-clock inventory parses every tests/*.py: b5124fe7 added a raw ``elapsed < 2.0``
+    # bound and passed accept). Any changed, added or deleted path under its scanned root
+    # selects it; ``paths`` are root globs (``glob_matches``), not exact paths.
+    ContractTierRule(
+        "tree_inventory",
+        TIER_TRIGGER_TREE_INVENTORY,
+        ("tests/*.py",),
+        ("tests/test_wall_clock_bounds_nf02548.py",),
     ),
 )
 # A module larger than this is not parsed for its relative imports; the rule then
@@ -941,10 +953,18 @@ def _with_contract_tier(
     named = _advice._command_names(
         command for command in declared_commands if isinstance(command, str)
     )
+    # NF-2026-02698: the repository's declared rules follow the static table. A malformed
+    # declaration is named in ``contract_tier_reason`` and never narrows the static rules.
+    declared: tuple[ContractTierRule, ...] = ()
+    policy_reason = ""
+    try:
+        declared = declared_tier_rules(root)
+    except Exception as exc:
+        policy_reason = f"{CONTRACT_TIER_PREFIX}_policy_invalid:{str(exc)[:120]}"
     present = set(selection.tests)
     added: dict[str, str] = {}
     skipped: dict[str, str] = {}
-    for rule in CONTRACT_TIER_RULES:
+    for rule in CONTRACT_TIER_RULES + declared:
         trigger = _tier_trigger(rule, root, changed, candidate_root)
         if not trigger:
             continue
@@ -954,11 +974,16 @@ def _with_contract_tier(
             if _advice._covers(named, test):
                 continue
             if not (root / test).is_file():
+                # A static tree guard is AIWorkHub's own: a repository that does not carry
+                # it has no such inventory to run, so that absence is not a finding. A
+                # declared rule's missing test is the repository's own claim and is named.
+                if rule.trigger == TIER_TRIGGER_TREE_INVENTORY and rule in CONTRACT_TIER_RULES:
+                    continue
                 skipped[test] = f"{CONTRACT_TIER_PREFIX}_missing:{rule.rule}"
                 continue
             added[test] = f"{CONTRACT_TIER_PREFIX}:{rule.rule}:{trigger}"
     if not added and not skipped:
-        return selection
+        return replace(selection, contract_tier_reason=policy_reason) if policy_reason else selection
     kept = tuple(test for test in selection.tests if test.split("::", 1)[0] not in added)
     folded = len(selection.tests) - len(kept)
     node_count = selection.node_count
@@ -976,6 +1001,7 @@ def _with_contract_tier(
         contract_tier_skipped=tuple(
             {"test": test, "reason": reason} for test, reason in skipped.items()
         ),
+        contract_tier_reason=policy_reason,
     )
 
 
@@ -1000,6 +1026,9 @@ def _tier_trigger(
                 hits.append(f"{path}#{state}")
     elif rule.trigger == TIER_TRIGGER_ADDED_TEST:
         hits = [path for path in changed if _is_added_test(root, path, candidate_root)]
+    elif rule.trigger == TIER_TRIGGER_TREE_INVENTORY:
+        # NF-2026-02698: any changed, added or deleted path under a scanned root.
+        hits = [path for path in changed if _under_any_root(path, rule.paths)]
     else:  # an unknown trigger is a table defect: name it rather than skip the rule
         raise ValueError(f"unknown contract tier trigger: {rule.trigger}")
     if not hits:
@@ -1057,21 +1086,188 @@ def _is_added_test(root: Path, path: str, candidate_root: Path | str | None) -> 
     return candidate_root is None or os.path.lexists(Path(candidate_root) / path)
 
 
+class TierRuleError(ValueError):
+    """A declared contract-tier rule that is malformed; the message names the cause."""
+
+
+def _segment_matches(pattern: str, text: str) -> bool:
+    """One path segment against one glob segment; ``*`` matches any run within it.
+
+    The two-pointer wildcard walk: it remembers only the last ``*`` and the text index to
+    retry from, so it is O(len(pattern) * len(text)) with no backtracking explosion.
+    """
+    p = t = 0
+    star = mark = -1
+    while t < len(text):
+        if p < len(pattern) and pattern[p] == "*":
+            star, mark = p, t
+            p += 1
+        elif p < len(pattern) and pattern[p] == text[t]:
+            p += 1
+            t += 1
+        elif star >= 0:
+            mark += 1
+            p, t = star + 1, mark
+        else:
+            return False
+    while p < len(pattern) and pattern[p] == "*":
+        p += 1
+    return p == len(pattern)
+
+
+def glob_matches(glob: str, path: str) -> bool:
+    """NF-2026-02698: does the repo-relative ``path`` fall under the root ``glob``?
+
+    Segment-aware (``/``-separated): ``*`` matches within one path segment, never across
+    ``/``; a mid-path whole-segment ``**`` matches any number of directories (none
+    included), and a trailing ``**`` any path beneath (at least one character). Neither
+    ``fnmatch`` (its ``*`` crosses ``/``) nor a regex is used: a walk over (glob segment,
+    path segment) pairs is O(glob segments * path segments * segment work) whatever the
+    wildcards, where a compiled pattern backtracks exponentially on a hostile glob.
+    """
+    globs, parts = glob.split("/"), path.split("/")
+    reach = [False] * (len(parts) + 1)  # reach[i]: the globs so far consumed parts[:i]
+    reach[0] = True
+    last = len(globs) - 1
+    for index, segment in enumerate(globs):
+        if segment == "**":
+            if index == last:
+                return any(
+                    reach[i] and "/".join(parts[i:]) != "" for i in range(len(parts))
+                )
+            spread, carry = [False] * len(reach), False
+            for i in range(len(reach)):
+                carry = reach[i] or (carry and parts[i - 1] != "")
+                spread[i] = carry
+            reach = spread
+            continue
+        step = [False] * len(reach)
+        for i in range(len(parts)):
+            step[i + 1] = reach[i] and _segment_matches(segment, parts[i])
+        reach = step
+    return reach[len(parts)]
+
+
+def _under_any_root(path: str, roots: Iterable[str]) -> bool:
+    return any(glob_matches(root, path) for root in roots)
+
+
+# A declared rule's bounds: every field is data, so each is capped and refused over the cap.
+MAX_DECLARED_TIER_RULES = 16
+MAX_DECLARED_ROOTS = 8
+MAX_DECLARED_TESTS = 16
+MAX_ROOT_GLOB_CHARS = 200
+_TIER_RULE_NAME = re.compile(r"[a-z][a-z0-9_]{0,47}")
+_TIER_RULE_KEYS = frozenset({"rule", "roots", "tests"})
+_GLOB_SEGMENT = re.compile(r"[A-Za-z0-9_.+@-]*(?:\*[A-Za-z0-9_.+@-]*)*")
+
+
+def _valid_root_glob(glob: Any) -> bool:
+    if not isinstance(glob, str) or not 0 < len(glob) <= MAX_ROOT_GLOB_CHARS:
+        return False
+    for segment in glob.split("/"):
+        if segment == "**":
+            continue
+        if not segment or segment in (".", "..") or "**" in segment:
+            return False
+        if not _GLOB_SEGMENT.fullmatch(segment):
+            return False
+    return True
+
+
+def _valid_declared_test(test: Any) -> bool:
+    return (
+        isinstance(test, str)
+        and _TEST_PATH.fullmatch(test) is not None
+        and _COLLECTED_TEST_PATH.fullmatch(test) is not None
+        and not {"", ".", ".."} & set(test.split("/"))
+    )
+
+
+def validate_declared_tier_rules(value: Any) -> list[dict[str, Any]]:
+    """NF-2026-02698: a repository's declared ``tree_inventory`` rules, or a named refusal.
+
+    ``value`` is a list of ``{"rule": name, "roots": [glob, ...], "tests": [test file, ...]}``.
+    A declaration is never repaired or partly accepted: an unknown key (a ``commands``
+    field no runner would execute included), a name colliding with a static rule or
+    another declaration, an absolute, ``..``, backslash or malformed root glob, a test
+    that is not a collected pytest file, an empty list or a count over its cap raises
+    :class:`TierRuleError` naming the cause.
+    """
+    if not isinstance(value, list):
+        raise TierRuleError("contract_tier_rules_must_be_list")
+    if len(value) > MAX_DECLARED_TIER_RULES:
+        raise TierRuleError("contract_tier_rules_too_many")
+    reserved = {rule.rule for rule in CONTRACT_TIER_RULES}
+    seen: set[str] = set()
+    rules: list[dict[str, Any]] = []
+    for row in value:
+        if not isinstance(row, Mapping):
+            raise TierRuleError("contract_tier_rule_must_be_object")
+        unknown = sorted(str(key) for key in set(row) - _TIER_RULE_KEYS)
+        if unknown:
+            raise TierRuleError(f"contract_tier_rule_unknown_key:{unknown[0][:40]}")
+        name = row.get("rule")
+        if not isinstance(name, str) or not _TIER_RULE_NAME.fullmatch(name):
+            raise TierRuleError("contract_tier_rule_name_invalid")
+        if name in reserved:
+            raise TierRuleError(f"contract_tier_rule_name_reserved:{name}")
+        if name in seen:
+            raise TierRuleError(f"contract_tier_rule_name_duplicate:{name}")
+        seen.add(name)
+        roots, tests = row.get("roots"), row.get("tests")
+        if not isinstance(roots, list) or not 0 < len(roots) <= MAX_DECLARED_ROOTS:
+            raise TierRuleError(f"contract_tier_rule_roots_invalid:{name}")
+        if not all(_valid_root_glob(root) for root in roots):
+            raise TierRuleError(f"contract_tier_rule_root_glob_invalid:{name}")
+        if not isinstance(tests, list) or not 0 < len(tests) <= MAX_DECLARED_TESTS:
+            raise TierRuleError(f"contract_tier_rule_tests_invalid:{name}")
+        if not all(_valid_declared_test(test) for test in tests):
+            raise TierRuleError(f"contract_tier_rule_test_invalid:{name}")
+        rules.append(
+            {"rule": name, "roots": list(dict.fromkeys(roots)), "tests": list(dict.fromkeys(tests))}
+        )
+    return rules
+
+
+def declared_tier_rules(repo_root: Path | str) -> tuple[ContractTierRule, ...]:
+    """NF-2026-02698: the rules ``repo_root``'s repository policy declares, in policy order.
+
+    Read from the canonical root (never a candidate tree, so a candidate cannot edit
+    its own gate). A malformed policy raises ``RepoPolicyError``; nothing is skipped.
+    """
+    from . import repo_policy  # lazy: repo_policy validates through this module
+
+    section = repo_policy.load_policy(repo_root).get("accept", {})
+    return tuple(
+        ContractTierRule(
+            row["rule"], TIER_TRIGGER_TREE_INVENTORY, tuple(row["roots"]), tuple(row["tests"])
+        )
+        for row in section.get("contract_tier_rules", ())
+    )
+
+
 def contract_tier_drift(
-    changed_paths: Iterable[Any], added_paths: Iterable[Any] = ()
+    changed_paths: Iterable[Any],
+    added_paths: Iterable[Any] = (),
+    repo_root: Path | str | None = None,
 ) -> dict[str, tuple[str, ...]]:
     """NF-2026-02517: rule name -> the paths of ``changed_paths`` inside that rule's inputs.
 
     For canonical drift between two commits there is no candidate tree to compare,
     so this is the fail-closed superset of :func:`_tier_trigger` over
     ``CONTRACT_TIER_RULES``: a path in a rule's ``paths`` or ``tests`` triggers it
-    whatever changed (a ``new_relative_import`` rule included), and an
-    ``added_test`` rule fires on every ``tests/**.py`` path in ``added_paths``.
+    whatever changed (a ``new_relative_import`` rule included), an ``added_test``
+    rule fires on every ``tests/**.py`` path in ``added_paths``, and a
+    ``tree_inventory`` rule on every path under one of its root globs (NF-2026-02698).
+    With ``repo_root`` the repository's declared rules join the table; a malformed
+    declaration raises :class:`~aiworkhub.repo_policy.RepoPolicyError`, never skips.
     """
     changed = sorted({_advice._normalize_path(path) for path in changed_paths} - {""})
     added = {_advice._normalize_path(path) for path in added_paths}
+    declared = declared_tier_rules(repo_root) if repo_root is not None else ()
     hits: dict[str, tuple[str, ...]] = {}
-    for rule in CONTRACT_TIER_RULES:
+    for rule in CONTRACT_TIER_RULES + declared:
         if rule.trigger in (TIER_TRIGGER_CHANGED, TIER_TRIGGER_NEW_RELATIVE_IMPORT):
             touched = [path for path in changed if path in rule.paths or path in rule.tests]
         elif rule.trigger == TIER_TRIGGER_ADDED_TEST:
@@ -1084,6 +1280,10 @@ def contract_tier_drift(
                     and path.startswith(f"{_TESTS_DIR}/")
                     and path.endswith(".py")
                 )
+            ]
+        elif rule.trigger == TIER_TRIGGER_TREE_INVENTORY:
+            touched = [
+                path for path in changed if path in rule.tests or _under_any_root(path, rule.paths)
             ]
         else:  # an unknown trigger is a table defect: name it rather than skip the rule
             raise ValueError(f"unknown contract tier trigger: {rule.trigger}")
