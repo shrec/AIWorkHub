@@ -554,6 +554,9 @@ def test_a_plain_accept_reply_is_exactly_what_it_was(decisions):
         "include_card": "none",
         "commit": commit,
         "accept_phase_seconds": receipt["accept_phase_seconds"],
+        # NF-2026-02703: the decision reply always names the leased callback
+        # batches it settled; nothing was leased here, so the list is empty.
+        "callback_settled": [],
     }
     assert json.dumps(receipt, sort_keys=True) == json.dumps(expected, sort_keys=True)
     assert receipt["status"] == "finished"

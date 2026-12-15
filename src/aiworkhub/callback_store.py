@@ -312,7 +312,8 @@ def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
           not_before_at TEXT NOT NULL DEFAULT '',
           hard_failure_count INTEGER NOT NULL DEFAULT 0,
           last_failure_kind TEXT NOT NULL DEFAULT '',
-          expired_lease_id TEXT NOT NULL DEFAULT ''
+          expired_lease_id TEXT NOT NULL DEFAULT '',
+          settled_reason TEXT NOT NULL DEFAULT ''
         )
         """
     )
@@ -330,6 +331,9 @@ def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
         # NF-2026-01201: the lease ``_reclaim_expired_batches`` cleared, kept
         # so a late ack can be told apart from a foreign/superseded one.
         ("expired_lease_id", "TEXT NOT NULL DEFAULT ''"),
+        # NF-2026-02703: why a decision settled this delivered batch (empty
+        # for an ordinary ack), so a late explicit ack is ``already_settled``.
+        ("settled_reason", "TEXT NOT NULL DEFAULT ''"),
     ):
         if not _column_exists(conn, "callback_batches", column):
             try:
@@ -1507,7 +1511,7 @@ def _acknowledge_inside_transaction(
         return {"acknowledged": False, "batch_id": batch_id, "reason": "lease_id_required"}
     lease_id = lease_id.strip()
     row = conn.execute(
-        "SELECT state, lease_id, expired_lease_id, provider, origin_thread_id "
+        "SELECT state, lease_id, expired_lease_id, provider, origin_thread_id, settled_reason "
         "FROM callback_batches WHERE batch_id=?",
         (batch_id,),
     ).fetchone()
@@ -1517,6 +1521,15 @@ def _acknowledge_inside_transaction(
         str(row["provider"] or "").lower() == str(provider or "").lower()
         and row["origin_thread_id"] == origin_thread_id
     )
+    # NF-2026-02703: a decision already settled this lease's batch; the
+    # explicit ack is idempotent and changes nothing.
+    if (
+        row["state"] == "delivered"
+        and row["settled_reason"]
+        and row["lease_id"] == lease_id
+        and same_route
+    ):
+        return {"acknowledged": True, "batch_id": batch_id, "reason": "already_settled"}
     if (
         idempotent_on_delivered
         and row["state"] == "delivered"
@@ -2122,6 +2135,12 @@ def _claim_pending_callback_batch(
                     idempotent_on_delivered=ack_attempts > 0,
                 )
                 ack_attempts += 1
+            # NF-2026-02703: an expired lease whose members are ALL decided is
+            # settled here, not reclaimed and redelivered; any undecided member
+            # keeps the redelivery exactly as before.
+            _settle_expired_decided_batches(
+                conn, now_iso, provider=provider, origin_thread_id=origin_thread_id,
+            )
             _reclaim_expired_batches(conn, now_iso)
 
             target = _pick_claim_target(
@@ -3093,6 +3112,167 @@ def supersede_decided_task_callbacks(conn: sqlite3.Connection) -> dict[str, int]
         "superseded": superseded,
         "batches_superseded": batches_superseded,
     }
+
+
+# NF-2026-02703: a decision on a card settles the leased batch that carried
+# its wake, so the manager never has to ack it by hand.
+SETTLED_BY_DECISION_REASON = "settled_by_decision"
+
+
+def _outbox_member_settled_by_decision(
+    conn: sqlite3.Connection, member: sqlite3.Row, *, decided_task_id: str = "",
+) -> bool:
+    """One predicate for "this inflight member needs no further wake".
+
+    Composes :func:`_outbox_member_decided` (done/finished/archived or
+    ``archived_at``) with the ``superseded`` status of ``_DECIDED_TASK_STATUSES``.
+    ``decided_task_id`` names the card whose decision write just committed
+    (accept, reject_review, archive, supersede): its review wake is decided
+    even when the card went back to ``pending``.  Unknown is never decided.
+    """
+    if _outbox_member_decided(conn, member):
+        return True
+    if str(member["transition"] or "").strip().lower() not in DECIDED_SKIPPABLE_TRANSITIONS:
+        return False
+    if decided_task_id and str(member["task_id"] or "") == decided_task_id:
+        return True
+    if not _table_exists(conn, "tasks"):
+        return False
+    row = conn.execute(
+        "SELECT status FROM tasks WHERE task_id=?", (member["task_id"],)
+    ).fetchone()
+    return row is not None and str(row[0] or "").strip().lower() in _DECIDED_TASK_STATUSES
+
+
+def _settle_batch_inside_transaction(
+    conn: sqlite3.Connection, batch_id: str, now_iso: str, *, decided_task_id: str = "",
+) -> bool:
+    """Acknowledge one inflight batch whose every inflight member is decided.
+
+    Runs inside a caller-owned write transaction.  The batch keeps its lease
+    id (so a later explicit ack is recognised as ``already_settled``) and is
+    marked ``delivered`` with ``settled_reason``.  A batch with any undecided
+    member -- or no inflight member at all -- is left untouched.
+    """
+    members = conn.execute(
+        "SELECT outbox_id, task_id, request_id, transition FROM callback_outbox "
+        "WHERE batch_id=? AND state='inflight' ORDER BY created_at ASC, outbox_id ASC",
+        (batch_id,),
+    ).fetchall()
+    if not members:
+        return False
+    if not all(
+        _outbox_member_settled_by_decision(conn, m, decided_task_id=decided_task_id)
+        for m in members
+    ):
+        return False
+    updated = conn.execute(
+        "UPDATE callback_batches SET state='delivered', settled_reason=?, updated_at=? "
+        "WHERE batch_id=? AND state='inflight'",
+        (SETTLED_BY_DECISION_REASON, now_iso, batch_id),
+    )
+    if updated.rowcount != 1:
+        return False
+    conn.execute(
+        "UPDATE callback_outbox SET state='delivered', updated_at=? "
+        "WHERE batch_id=? AND state='inflight'",
+        (now_iso, batch_id),
+    )
+    # ``append_event`` commits; the settle must stay inside the caller's one
+    # transaction, so the audit rows are written with the same INSERT and no
+    # commit.  A store without a ``task_events`` table (a callback-only
+    # database) has no audit trail to extend; the settle itself still stands.
+    if not _table_exists(conn, "task_events"):
+        return True
+    for member in members:
+        conn.execute(
+            "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                member["task_id"],
+                "callback_settled",
+                "",
+                json.dumps(
+                    {
+                        "batch_id": batch_id,
+                        "outbox_id": member["outbox_id"],
+                        "request_id": member["request_id"],
+                        "transition": member["transition"],
+                        "reason": SETTLED_BY_DECISION_REASON,
+                    },
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+                now_iso,
+            ),
+        )
+    return True
+
+
+def settle_decided_leased_batches(
+    conn: sqlite3.Connection, *, task_id: str, decided_now: bool = True,
+) -> list[str]:
+    """Acknowledge every inflight batch containing ``task_id`` whose members
+    are all decided; return the settled batch ids (empty when none).
+
+    ``decided_now`` is the caller's statement that a decision write for
+    ``task_id`` just committed, so that card's own review wake counts as
+    decided.  Batches without ``task_id``, and batches with an undecided
+    member, are never touched.  One ``BEGIN IMMEDIATE`` covers the pass.
+    """
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        return []
+    _ensure_callback_outbox_table(conn)
+    _ensure_callback_batches_table(conn)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        now_iso = utc_now()
+        batch_ids = [
+            str(row["batch_id"])
+            for row in conn.execute(
+                "SELECT DISTINCT o.batch_id FROM callback_outbox o "
+                "JOIN callback_batches b ON b.batch_id = o.batch_id "
+                "WHERE o.task_id=? AND o.state='inflight' AND b.state='inflight' "
+                "ORDER BY o.batch_id ASC",
+                (task_id,),
+            ).fetchall()
+        ]
+        settled = [
+            batch_id
+            for batch_id in batch_ids
+            if _settle_batch_inside_transaction(
+                conn, batch_id, now_iso, decided_task_id=task_id if decided_now else "",
+            )
+        ]
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return settled
+
+
+def _settle_expired_decided_batches(
+    conn: sqlite3.Connection, now_iso: str, *, provider: str, origin_thread_id: str,
+) -> list[str]:
+    """Claim-path twin of :func:`settle_decided_leased_batches`: this route's
+    expired-lease batches whose members are all decided are settled instead of
+    being reclaimed and redelivered.  Runs inside the claim transaction."""
+    settled: list[str] = []
+    for batch_id in _expired_batch_ids(conn, now_iso):
+        route = conn.execute(
+            "SELECT provider, origin_thread_id FROM callback_batches WHERE batch_id=?",
+            (batch_id,),
+        ).fetchone()
+        if (
+            route is None
+            or str(route["provider"] or "").lower() != provider
+            or route["origin_thread_id"] != origin_thread_id
+        ):
+            continue
+        if _settle_batch_inside_transaction(conn, batch_id, now_iso):
+            settled.append(batch_id)
+    return settled
 
 
 # NF-2026-02109: review_action_outbox states after which an action can never

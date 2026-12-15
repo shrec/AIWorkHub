@@ -144,15 +144,17 @@ _REPOSITORY_SWITCH_LOCK = threading.RLock()
 # ---------------------------------------------------------------------------
 
 
-def _canonical_db_path() -> Path:
-    readiness = task_store.storage_readiness(repo_root())
+def _canonical_db_path(repo: str | Path | None = None) -> Path:
+    readiness = task_store.storage_readiness(repo_root() if repo is None else repo)
     if not readiness.ready:
         raise task_store.StorageNotReadyError(readiness.reason)
     return Path(readiness.canonical_db)
 
 
-def _canonical_connect(*, readonly: bool = False) -> sqlite3.Connection:
-    path = _canonical_db_path()
+def _canonical_connect(
+    *, readonly: bool = False, repo: str | Path | None = None
+) -> sqlite3.Connection:
+    path = _canonical_db_path() if repo is None else _canonical_db_path(repo)
     if readonly:
         # A raw ``file:{path}?mode=ro`` f-string is not a read-only open: a path
         # containing ``#`` starts a URI fragment that swallows ``?mode=ro`` and
@@ -5967,6 +5969,7 @@ def reject_review(
             _canonical_result(ok=True, returncode=0, stdout=stdout, command=command)
         )
         result["reviewer_finalization"] = _finalize_bound_reviewers()
+        result.update(settle_callbacks_after_decision(task_id))  # NF-2026-02703
         return result
 
     now = datetime.now(timezone.utc).isoformat()
@@ -6466,6 +6469,7 @@ def reject_review(
         review_feedback=card.get("review_feedback"),
         failure_category=terminal_disposition,
     )
+    result.update(settle_callbacks_after_decision(task_id))  # NF-2026-02703
     return result
 
 
@@ -9587,9 +9591,11 @@ def archive_task(task_id: str, reason: str = "", topic: str | None = None) -> di
         return _canonical_result(ok=False, returncode=1, stderr=f"archive_failed:{state}", command=command)
     card2 = task_store.get_task(repo_root(), task_id)
     stdout = json.dumps(card2, ensure_ascii=False, default=str) if card2 else ""
-    return _reconcile_retained_workspaces(
+    result = _reconcile_retained_workspaces(
         _canonical_result(ok=True, returncode=0, stdout=stdout, command=command)
     )
+    result.update(settle_callbacks_after_decision(task_id))  # NF-2026-02703
+    return result
 
 
 def reconcile_dead_processing_task(
@@ -9683,6 +9689,7 @@ def supersede_task(
     result["needfix_rebind"] = _rebind_superseded_needfix(
         task_id, by, actor=actor, reason=full_reason
     )
+    result.update(settle_callbacks_after_decision(task_id))  # NF-2026-02703
     return result
 
 
@@ -11056,6 +11063,38 @@ def claude_callback_ack_by_reference(*, task_id: str = "", request_id: str = "")
         }
     finally:
         conn.close()
+
+
+def settle_callbacks_after_decision(
+    task_id: str, *, repo: str | Path | None = None
+) -> dict[str, Any]:
+    """NF-2026-02703: after a decision write (accept, reject_review, archive,
+    supersede, auto-accept) acknowledge the leased callback batches that carried
+    this card's wake and whose members are all decided.
+
+    Best-effort and never raising: a failure is reported under
+    ``callback_settle_error`` and never fails or rolls back the decision.  The
+    reply always carries ``callback_settled`` (settled batch ids, ``[]`` when
+    none).  The decision is already committed, so this opens its own
+    connection and its own write transaction.  ``repo`` binds the settle to
+    that repo's canonical store (task ids repeat across repos); ``None`` keeps
+    the process repo.
+    """
+    reply: dict[str, Any] = {"callback_settled": []}
+    try:
+        conn = _canonical_connect() if repo is None else _canonical_connect(repo=repo)
+    except Exception as exc:  # noqa: BLE001 -- settling is a courtesy, never a gate
+        reply["callback_settle_error"] = f"store_unavailable:{type(exc).__name__}"
+        return reply
+    try:
+        reply["callback_settled"] = callback_store.settle_decided_leased_batches(
+            conn, task_id=str(task_id or "")
+        )
+    except Exception as exc:  # noqa: BLE001 -- see above
+        reply["callback_settle_error"] = f"settle_failed:{type(exc).__name__}"
+    finally:
+        conn.close()
+    return reply
 
 
 def _passive_codex_manager_context(root: Path, target: dict[str, Any]) -> dict[str, Any]:

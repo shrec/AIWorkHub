@@ -338,6 +338,98 @@ def test_run_accept_uses_the_tool_accept_commit_and_lesson_path(monkeypatch, tmp
     assert calls["disposition"]["disposition"] == learning_commit_store.DISPOSITION_NO_NEW_LESSON
 
 
+def _stub_accept_pipeline(monkeypatch) -> None:
+    """Stand-in accept/commit/lesson modules so run_accept runs offline."""
+    accept_commit = types.ModuleType("aiworkhub.accept_commit")
+    learning_commit_store = types.ModuleType("aiworkhub.learning_commit_store")
+    learning_commit_store.DISPOSITION_NO_NEW_LESSON = "no_new_lesson"
+    accept_commit.snapshot_before_accept = lambda repo, *, auto_commit: "snap"
+    accept_commit.commit_promoted = lambda *a, **k: {"state": "committed", "sha": "e" * 40}
+    learning_commit_store.record_disposition = lambda repo, **kw: {"disposition": kw["disposition"]}
+    monkeypatch.setitem(sys.modules, "aiworkhub.accept_commit", accept_commit)
+    monkeypatch.setitem(sys.modules, "aiworkhub.learning_commit_store", learning_commit_store)
+    import aiworkhub
+
+    monkeypatch.setattr(aiworkhub, "accept_commit", accept_commit, raising=False)
+    monkeypatch.setattr(aiworkhub, "learning_commit_store", learning_commit_store, raising=False)
+    monkeypatch.setattr(task_store, "get_task", lambda _repo, _task: {"task_id": "T"})
+
+
+class _AcceptMgr:
+    def accept_review(self, request_id, task_id, **kwargs):
+        return {"ok": True, "promoted_paths": ["src/a.py"]}
+
+
+class _KeepOpen:
+    """The wrapper closes its connection; the test still reads the store."""
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    def close(self) -> None:
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_run_accept_settles_the_leased_batch_in_the_lanes_own_repo(monkeypatch, tmp_path) -> None:
+    import uuid
+
+    from aiworkhub import callback_store, core
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from test_callback_store_lease_cas import _make_db, _seed_review_task
+
+    _stub_accept_pipeline(monkeypatch)
+    conn = _make_db(tmp_path)
+    session = str(uuid.uuid4())
+    _seed_review_task(conn, "T", session)
+    batch_id = callback_store.claim_pending_callback_batch(
+        conn, lease_seconds=30, origin_thread_id=session
+    )["batch_id"]
+    conn.execute("UPDATE tasks SET status='finished' WHERE task_id='T'")
+    conn.commit()
+    opened: list[Any] = []
+
+    def _connect(*, repo=None):
+        opened.append(repo)
+        return _KeepOpen(conn)
+
+    monkeypatch.setattr(core, "_canonical_connect", _connect)
+
+    result = auto_accept_lane.run_accept(_AcceptMgr(), repo=tmp_path, task_id="T", request_id="R")
+
+    assert result["ok"] is True
+    assert result["callback_settled"] == [batch_id]
+    assert "callback_settle_error" not in result
+    # Bound to the lane's own repo, never the process repo.
+    assert opened == [tmp_path]
+    row = conn.execute(
+        "SELECT state, settled_reason FROM callback_batches WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+    assert (row["state"], row["settled_reason"]) == ("delivered", "settled_by_decision")
+
+
+def test_run_accept_survives_a_failing_settle(monkeypatch, tmp_path) -> None:
+    from aiworkhub import core
+
+    _stub_accept_pipeline(monkeypatch)
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(core, "settle_callbacks_after_decision", _boom)
+
+    result = auto_accept_lane.run_accept(_AcceptMgr(), repo=tmp_path, task_id="T", request_id="R")
+
+    assert result["ok"] is True
+    assert result["commit"]["sha"] == "e" * 40
+    assert result["promoted_path_count"] == 1
+    assert result["callback_settled"] == []
+    assert result["callback_settle_error"] == "settle_failed:RuntimeError"
+
+
 # ---------------------------------------------------------------------------
 # The orchestrator hook
 # ---------------------------------------------------------------------------

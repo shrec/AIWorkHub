@@ -153,14 +153,24 @@ def test_watch_wakes_on_actionable_batch_queued_behind_a_stale_one(db_path, caps
 
     conn = callback_store.open_db(db_path)
     try:
-        # The watch dropped, acked and deleted nothing: the claim (callback_wait's
-        # delivery path) still delivers the stale batch first.
+        # The watch dropped, acked and deleted nothing.  NF-2026-02703: the claim
+        # (callback_wait's delivery path) now settles the expired-lease batch
+        # whose only member is decided instead of redelivering it, and hands out
+        # the actionable batch.
         assert _snapshot(conn) == before
         claimed = callback_store.claim_pending_callback_batch(
             conn, provider="claude", origin_thread_id=SESSION
         )
-        assert claimed["batch_id"] == stale_batch
-        assert [m["task_id"] for m in claimed["members"]] == ["T-DONE"]
+        assert claimed["batch_id"] != stale_batch
+        assert [m["task_id"] for m in claimed["members"]] == ["T-LIVE"]
+        settled = conn.execute(
+            "SELECT state, settled_reason FROM callback_batches WHERE batch_id=?",
+            (stale_batch,),
+        ).fetchone()
+        assert (settled["state"], settled["settled_reason"]) == (
+            "delivered",
+            callback_store.SETTLED_BY_DECISION_REASON,
+        )
     finally:
         conn.close()
 

@@ -10082,6 +10082,9 @@ def aiworkhub_agent_accept_review(
             if view is not None:
                 receipt["card"] = view
         receipt["include_card"] = include_card
+        # NF-2026-02703: the accept is committed; settle this card's leased
+        # callback batch (best-effort, never fails the accept).
+        receipt.update(core.settle_callbacks_after_decision(task_id))
         with accept_phase("commit_promoted"):
             # NF-2026-02661: the commit runs inside the canonical-tree section
             # the promotion entered, against the snapshot taken there. An ok

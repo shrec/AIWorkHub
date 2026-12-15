@@ -456,6 +456,21 @@ def _accept_scope(task_id: str) -> Any:
     return contextlib.nullcontext()
 
 
+def _settle_callbacks(repo: str | Path, task_id: str) -> dict[str, Any]:
+    """NF-2026-02703: settle the leased callback batches of the accepted card.
+
+    Bound to the lane's own ``repo`` (task ids repeat across repos).  Best-effort:
+    nothing raises and the accept is never undone.
+    """
+    try:
+        from . import core
+
+        reply = core.settle_callbacks_after_decision(task_id, repo=repo)
+        return dict(reply) if isinstance(reply, Mapping) else {"callback_settled": []}
+    except Exception as exc:  # noqa: BLE001 -- the accept already landed
+        return {"callback_settled": [], "callback_settle_error": f"settle_failed:{type(exc).__name__}"}
+
+
 def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str) -> dict[str, Any]:
     """``aiworkhub_agent_accept_review`` with its defaults, as the lane actor.
 
@@ -488,6 +503,7 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
             task_id=task_id,
             request_id=request_id,
         )
+    settle = _settle_callbacks(repo, task_id)
     try:
         disposition: Any = learning_commit_store.record_disposition(
             repo,
@@ -500,13 +516,17 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
     except Exception as exc:  # noqa: BLE001 -- the accept already landed
         disposition = {"ok": False, "error": f"learning_closeout_failed:{type(exc).__name__}"}
     paths = result.get("promoted_paths")
-    return {
+    reply: dict[str, Any] = {
         "ok": True,
         "accepted_by": ACTOR,
         "commit": dict(commit) if isinstance(commit, Mapping) else {},
         "promoted_path_count": len(paths) if isinstance(paths, list) else 0,
         "learning_disposition": disposition,
+        "callback_settled": settle.get("callback_settled", []),
     }
+    if settle.get("callback_settle_error"):
+        reply["callback_settle_error"] = settle["callback_settle_error"]
+    return reply
 
 
 def _commit_facts(commit: Mapping[str, Any]) -> dict[str, Any]:
