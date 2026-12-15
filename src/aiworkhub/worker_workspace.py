@@ -4742,7 +4742,8 @@ def create_combined_validation_workspace(
     candidate = sorted({_relative_repo_path(value) for value in candidate_changed_paths})
     if not candidate:
         raise WorkspaceError("combined_tree_candidate_empty")
-    canonical_delta = _canonical_worktree_delta_paths(repo)
+    canonical_tracked, canonical_untracked = _canonical_worktree_delta_split(repo)
+    canonical_delta = sorted(set(canonical_tracked) | set(canonical_untracked))  # bounded below
     union_allowed = sorted(set(source_workspace.allowed_writes) | set(canonical_delta))
     if len(union_allowed) > MAX_SEED_FILES:
         raise WorkspaceError(f"combined_tree_path_limit_exceeded:{len(union_allowed)}")
@@ -4815,8 +4816,8 @@ def create_combined_validation_workspace(
         )
         from .workspace_prepare import commit_validation_tree  # NF-2026-02501
         # NF-2026-02501: one throwaway detached commit; scope still diffs vs base_oid.
-        commit_validation_tree(
-            combined, sorted(set(canonical_delta) | set(candidate)), prefix="combined_tree_"
+        commit_validation_tree(  # NF-2026-02708: canonical-untracked stays out of index/HEAD
+            combined, sorted(set(canonical_tracked) | set(candidate)), prefix="combined_tree_"
         )
         return combined, {
             "schema_id": "aiworkhub.combined_tree.v1",

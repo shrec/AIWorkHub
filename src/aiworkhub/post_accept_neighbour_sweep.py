@@ -70,6 +70,27 @@ SWEEP_REASON = "post_accept_neighbour_sweep"
 STATUS_GREEN = "green"
 STATUS_RED = "red"
 STATUS_UNRUNNABLE = "unrunnable"
+# NF-2026-02708: a base_red that the sweep tree's git state alone explains -- each red
+# node's own failure line is a ``git show HEAD:<path>`` failure on a path untracked on
+# canonical whose git state differs in the sweep tree -- is the tree's environment, not
+# canonical HEAD's: it is recorded and drained like a green, never holds auto-accept,
+# and releases a hold whose required re-check it drained (else that hold never clears).
+STATUS_ENVIRONMENT = "environment"
+CAUSE_BASE_RED_CANONICAL_UNTRACKED = "base_red_canonical_untracked_state"
+# The evidence key :func:`neighbour_executor`'s run stamps with the explaining paths.
+BASE_RED_CANONICAL_UNTRACKED_KEY = "base_red_canonical_untracked_paths"
+# The evidence key recording the seeded base_red rerun that alone may prove that stamp.
+BASE_RED_CANONICAL_UNTRACKED_RERUN_KEY = "base_red_canonical_untracked_rerun"
+_GIT_STATE_FAILURE = re.compile(r"exit status 128|fatal: path '")
+_GIT_FAILURE_LINE = re.compile(r"CalledProcessError|exit status 128|fatal: path '")
+_HEAD_REF = re.compile(r"\bHEAD:([^\s'\"\]\),]+)")
+_HEAD_PATH_PATTERNS = (
+    re.compile(
+        r"fatal: path '([^'\r\n]+)' "
+        r"(?:exists on disk, but not in|does not exist in) 'HEAD'"
+    ),
+    _HEAD_REF,
+)
 
 # NF-2026-02643: a red sweep is rerun once, alone and serially (``-n 0``), before it
 # holds; an explicit green rerun is green under this cause, and drains like any green.
@@ -473,6 +494,54 @@ def _neighbour_execute(
             # green. Unstamped, every green sweep read as an unparsed red.
             evidence.setdefault("passed", True)
             evidence.setdefault("sweep_head", getattr(base, "base_oid", None))
+            # NF-2026-02708: a base_red canonical's untracked paths may explain is measured
+            # here, while the base checkout still exists: the pre-filter only names
+            # candidate paths, so seed canonical's bytes for them (on disk, never
+            # indexed -- canonical's own git state) and re-run only the base_red nodes
+            # once. Only a rerun that returns without a base_red proves the tree's git
+            # state, not canonical's code, made the run red; _execute_detailed reads
+            # the stamp. A raise or a base_red leaves it unstamped (fail closed).
+            explained = canonical_untracked_explanation(
+                repo, getattr(base, "path", None), evidence
+            )
+            if explained:
+                red_nodes = tuple(_test_ids(evidence["base_red"].get("nodes")))
+                proven = False
+                try:
+                    repo_root, base_root = Path(repo).resolve(), Path(base.path).resolve()
+                    for path in explained:
+                        source = Path(repo) / path
+                        seeded = Path(base.path) / path
+                        # A symlinked source or a path leaving either tree proves
+                        # nothing and is never read or written: fail closed.
+                        if (
+                            source.is_symlink()
+                            or not source.resolve().is_relative_to(repo_root)
+                            or not seeded.resolve().is_relative_to(base_root)
+                        ):
+                            raise ValueError(f"seed_path_unsafe:{path}")
+                        seeded.parent.mkdir(parents=True, exist_ok=True)
+                        seeded.write_bytes(source.read_bytes())
+                    rerun = owner.run_neighbour_tests(
+                        owner.NeighbourSelection(
+                            tests=red_nodes, reason=SWEEP_REASON, limit=len(red_nodes)
+                        ),
+                        card, run=runner, workspace=base, route_metadata=route_metadata,
+                        base_workspace=lambda _ws, _card: contextlib.nullcontext(base),
+                    )
+                    # An env-skipped rerun ran nothing it could judge: unproven.
+                    proven = (
+                        isinstance(rerun, Mapping) and bool(red_nodes)
+                        and not rerun.get("base_red") and rerun.get("passed") is not False
+                        and not rerun.get(owner.ENV_SKIPPED_KEY)
+                    )
+                except Exception:  # noqa: BLE001 -- an unproven rerun leaves the red standing
+                    proven = False
+                evidence[BASE_RED_CANONICAL_UNTRACKED_RERUN_KEY] = {
+                    "passed": proven, "nodes": list(red_nodes),
+                }
+                if proven:
+                    evidence[BASE_RED_CANONICAL_UNTRACKED_KEY] = explained
             return evidence
 
     if serial:
@@ -700,7 +769,8 @@ def run_sweep(
         evidence_path = evidence_file.relative_to(Path(repo)).as_posix()
         result: dict[str, Any] = {}
         hold_error = ""
-        drain = status == STATUS_GREEN
+        # NF-2026-02708: an explained environment base_red drains too (never holds).
+        drain = status in (STATUS_GREEN, STATUS_ENVIRONMENT)
         # NF-2026-02668: a red that named no node names the swept nodes it did not
         # account for (or the unreadable entries it could not sweep) instead.
         unaccounted: list[str] = []
@@ -768,7 +838,7 @@ def run_sweep(
                 )
             record["needfix"] = {
                 "title": title,
-                "category": "regression",
+                "category": "environment" if status == STATUS_ENVIRONMENT else "regression",
                 "failing_tests": failed[:MAX_REPORTED],
                 "failed_count": len(failed),
                 "unaccounted_tests": unaccounted[:MAX_REPORTED],
@@ -791,7 +861,10 @@ def run_sweep(
             _prune_evidence(repo)
         except OSError as exc:
             result["evidence_write_failed"] = type(exc).__name__
-        if status == STATUS_GREEN:
+        if status in (STATUS_GREEN, STATUS_ENVIRONMENT):
+            # NF-2026-02708: an explained environment writes no hold; like a green it
+            # releases one whose required entries it drained, or that hold would wait
+            # forever on a re-check entry no later sweep can drain again.
             result["hold"] = _release_hold(repo, drained)
             return result
         result["hold"] = not hold_error
@@ -1111,8 +1184,17 @@ def _execute_detailed(
     if base_red:
         nodes = _test_ids(base_red.get("nodes") if isinstance(base_red, Mapping) else None)
         failed = nodes or _evidence_failures(evidence)
-        cause = "red_on_canonical_head" if failed else "failures_unparsed"
         tail = _attempt_output_tail({}, evidence.get("validation"))
+        explained = evidence.get(BASE_RED_CANONICAL_UNTRACKED_KEY)
+        if nodes and isinstance(explained, list) and explained and all(
+            isinstance(path, str) and path for path in explained
+        ):
+            # NF-2026-02708: canonical's untracked git state, not its HEAD, failed these.
+            return (
+                STATUS_ENVIRONMENT, failed, CAUSE_BASE_RED_CANONICAL_UNTRACKED, evidence,
+                True, tail,
+            )
+        cause = "red_on_canonical_head" if failed else "failures_unparsed"
         return STATUS_RED, failed, cause, evidence, bool(nodes), tail
     if evidence.get("passed") is not True:
         failed = _evidence_failures(evidence)
@@ -1120,6 +1202,71 @@ def _execute_detailed(
         tail = _attempt_output_tail({}, evidence.get("validation"))
         return STATUS_RED, failed, cause, evidence, False, tail
     return STATUS_GREEN, [], "", evidence, True, ""
+
+
+def canonical_untracked_explanation(repo: Any, tree: Any, evidence: Any) -> list[str]:
+    """CANDIDATE canonical-untracked paths that may explain ``evidence``'s base_red, else ``[]``.
+
+    A cheap pre-filter, never proof: ``git show HEAD:<path>`` does not read the disk,
+    so a test calling it unconditionally is red on canonical's working copy too. A
+    path is proven only by the seeded base_red rerun in :func:`_neighbour_execute`
+    (canonical's bytes on disk, unindexed); only that rerun stamps
+    :data:`BASE_RED_CANONICAL_UNTRACKED_KEY`.
+
+    NF-2026-02708: explained means, in the base run's own bounded output, that every
+    base_red node's own ``FAILED <node> - ...`` line is a git failure naming only
+    ``HEAD:<path>`` refs; that every path the output names that way is untracked and
+    not ignored on canonical (on disk there, absent from its index and HEAD); and that
+    each such path's git state (on disk, indexed) in ``tree`` differs from canonical's
+    -- so the tree's git state, never canonical's code, made the run red. Anything
+    else (no base_red, no output, a node without its own git-failure line, a tracked
+    path, a path whose state matches canonical, a git error) explains nothing and the
+    red stays red (fail closed). A pytest-truncated ``HEAD:<prefix>...`` in a node's
+    line counts only as a prefix of a full name the output also carries.
+    """
+    base_red = evidence.get("base_red") if isinstance(evidence, Mapping) else None
+    if not isinstance(base_red, Mapping) or not isinstance(tree, (str, os.PathLike)):
+        return []
+    nodes = _test_ids(base_red.get("nodes"))
+    tail = _attempt_output_tail({}, base_red.get("validation"))
+    if not nodes or not tail or not _GIT_STATE_FAILURE.search(tail):
+        return []
+    named = {
+        ref for pattern in _HEAD_PATH_PATTERNS for ref in pattern.findall(tail)
+        if ref and not ref.endswith("...")
+    }
+    if not named:
+        return []
+    lines = tail.splitlines()
+    for node in nodes:
+        own = [
+            line for line in lines
+            if line.startswith((f"FAILED {node} - ", f"ERROR {node} - "))
+            and _GIT_FAILURE_LINE.search(line)
+        ]
+        refs = {ref for line in own for ref in _HEAD_REF.findall(line)}
+        if not refs or not all(
+            ref in named
+            or (ref.endswith("...") and any(full.startswith(ref[:-3]) for full in named))
+            for ref in refs
+        ):
+            return []
+    paths = sorted(named)
+    root = Path(tree)
+    try:
+        _tracked, untracked = _workspace._canonical_worktree_delta_split(Path(repo))
+        listed = _workspace._run(
+            ["git", "--literal-pathspecs", "ls-files", "-z", "--", *paths], cwd=root
+        )
+    except Exception:  # noqa: BLE001 -- an unreadable git state explains nothing
+        return []
+    if not set(paths) <= set(untracked) or listed.returncode != 0:
+        return []
+    indexed = {item for item in str(listed.stdout or "").split("\x00") if item}
+    # Canonical holds each path on disk and outside its index; the tree must not.
+    if any(os.path.lexists(root / path) and path not in indexed for path in paths):
+        return []
+    return paths
 
 
 def _red_rows(rows: Any) -> list[Mapping[str, Any]]:
