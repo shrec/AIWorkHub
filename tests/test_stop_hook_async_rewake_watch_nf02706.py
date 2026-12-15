@@ -28,6 +28,7 @@ if str(_SRC) not in sys.path:
 
 from aiworkhub import callback_store, provider_tool_guards  # noqa: E402
 from aiworkhub import tool_guard_hook as hook  # noqa: E402
+from conftest import wall_clock_scale  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SESSION = "claude-session-A"
@@ -211,6 +212,7 @@ def test_a_missing_task_queue_exits_at_once_and_creates_nothing(
     assert not (tmp_path / ".aiworkhub").exists()
 
 
+@pytest.mark.wall_clock_bound
 def test_a_live_heartbeat_dedupes_without_waiting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -221,7 +223,7 @@ def test_a_live_heartbeat_dedupes_without_waiting(
     _no_child(monkeypatch)
     started = time.monotonic()
     assert hook.watch_wake(_payload(), tmp_path) is None
-    assert time.monotonic() - started < 2.0
+    assert time.monotonic() - started < 2.0 * wall_clock_scale()
     # The other watcher's heartbeat is left exactly as it was.
     assert path.read_bytes() == before
 
@@ -262,6 +264,7 @@ def test_a_failing_child_fails_open_and_releases_the_heartbeat(
     assert not _heartbeat_path(tmp_path).exists()
 
 
+@pytest.mark.wall_clock_bound
 def test_near_its_timeout_it_wakes_while_cards_still_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fast: None
 ) -> None:
@@ -269,7 +272,7 @@ def test_near_its_timeout_it_wakes_while_cards_still_process(
     _fake_child(monkeypatch, _SLEEPS)
     started = time.monotonic()
     line = hook.watch_wake(_payload(), tmp_path)
-    assert time.monotonic() - started < 30.0
+    assert time.monotonic() - started < 30.0 * wall_clock_scale()
     assert line is not None and "NF-3" in line and "still processing" in line
     assert "aiworkhub_claude_callback_wait" not in line
     assert not _heartbeat_path(tmp_path).exists()
@@ -284,6 +287,7 @@ def test_near_its_timeout_it_exits_0_without_a_processing_card(
     assert not _heartbeat_path(tmp_path).exists()
 
 
+@pytest.mark.wall_clock_bound
 def test_the_wait_ends_quietly_once_the_session_has_no_card_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -295,7 +299,7 @@ def test_the_wait_ends_quietly_once_the_session_has_no_card_left(
     try:
         started = time.monotonic()
         assert hook.watch_wake(_payload(), tmp_path) is None
-        assert time.monotonic() - started < 30.0
+        assert time.monotonic() - started < 30.0 * wall_clock_scale()
     finally:
         timer.cancel()
     assert not _heartbeat_path(tmp_path).exists()
