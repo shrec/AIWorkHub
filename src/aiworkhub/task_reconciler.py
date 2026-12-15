@@ -801,6 +801,27 @@ def _review_drain_budget(ready: int) -> int:
     return max(REVIEW_DRAIN_MIN_ACTIONS, min(REVIEW_DRAIN_MAX_ACTIONS, ready))
 
 
+# NF-2026-02676: what lens settlement may relaunch on each pass, on top of the
+# drain batch and whether or not a drain ran. Inside the drain it only had the
+# batch's leftover, which a backlog of REVIEW_DRAIN_MIN_ACTIONS or more spent
+# entirely, and a pass with no backlog never drained, so a required lens with
+# no reviewer was launched by nobody. Bounded like the drain floor.
+REVIEW_SETTLE_RELAUNCHES = REVIEW_DRAIN_MIN_ACTIONS
+
+
+def _settle_required_review_lenses(manager: Any, review_db: Path) -> dict[str, Any]:
+    """One bounded settlement pass; its failure is recorded, never raised."""
+    try:
+        driver = review_orchestrator.ReviewOrchestrator(manager, db_path=review_db)
+        settle = getattr(driver, "settle_required_lenses", None)
+        if not callable(settle):
+            return {"state": "skipped", "reason": "settlement_unavailable"}
+        receipt = settle(max_relaunches=REVIEW_SETTLE_RELAUNCHES)
+    except Exception as exc:  # noqa: BLE001 -- never block worker reconcile
+        return {"state": "skipped", "reason": f"{type(exc).__name__}"[:80]}
+    return {"state": "ok", "budget": REVIEW_SETTLE_RELAUNCHES, **dict(receipt)}
+
+
 def _review_drain_projection(review_db: Path) -> review_lifecycle.DrainProjection:
     """Read this pass's outbox depth and drain targets under one authentication.
 
@@ -952,6 +973,9 @@ def _scan_review_ready_recovery_unlocked(manager: Any) -> dict[str, Any]:
                     "backlog": backlog,
                 },
             )
+        recovery["review_recovery_settlement"] = _settle_required_review_lenses(
+            manager, review_db,
+        )
         recovery.setdefault("state", "ok")
         return recovery
     except Exception as exc:  # noqa: BLE001 -- never block worker reconcile
@@ -1134,6 +1158,53 @@ def _link_admission_successor(
         return
 
 
+_REVIEWER_BINDING_FIELDS = ("target_request_id", "target_task_id", "lens", "adapter_id", "runner")
+
+
+def _transient_reviewer_binding(
+    mgr: process_launcher.ProcessManager, task_id: str
+) -> tuple[dict[str, str] | None, str]:
+    """NF-2026-02676: the dead reviewer attempt's own binding, or (None, reason).
+
+    The lens and target come from the attempt's sealed ``quality_review_attempt``
+    reservation seal (lifecycle rows omit it), the runner, adapter and model
+    from the attempt's own ProcessManager record. A missing field is named;
+    nothing is guessed, so an unbound card is never relaunched.
+    """
+    from . import process_event_ledger
+
+    try:
+        card = task_store.get_tasks(Path(mgr.repo).resolve(), [task_id]).get(task_id) or {}
+        transient = card.get("transient_retry")
+        failed = str(transient.get("request_id") or "") if isinstance(transient, Mapping) else ""
+        if not failed:
+            return None, "quality_review_binding_unreadable:no_failed_request_id"
+        seals = process_event_ledger.sealed_request_field(
+            Path(mgr.process_log_path), "quality_review_attempt"
+        )
+        status = mgr.status(failed)
+    except Exception as exc:  # noqa: BLE001 -- unreadable is unbound, never relaunched
+        return None, f"quality_review_binding_unreadable:{type(exc).__name__}"[:120]
+    sealed = seals.get(failed) if isinstance(seals.get(failed), Mapping) else {}
+    status = status if isinstance(status, Mapping) else {}
+    event = status.get("latest_event") if isinstance(status.get("latest_event"), Mapping) else {}
+    binding = {
+        "target_request_id": str(sealed.get("target_request_id") or ""),
+        "target_task_id": str(sealed.get("target_task_id") or ""),
+        "lens": str(sealed.get("lens") or ""),
+        "target_claim_epoch": str(sealed.get("target_claim_epoch") or ""),
+        "failed_request_id": failed,
+        **{
+            name: str(status.get(name) or event.get(name) or "")
+            for name in ("adapter_id", "runner", "model")
+        },
+    }
+    missing = [name for name in _REVIEWER_BINDING_FIELDS if not binding[name]]
+    if missing:
+        return None, "quality_review_binding_unreadable:" + ",".join(missing)
+    return binding, ""
+
+
 def _scan_transient_retry_relaunch(mgr: process_launcher.ProcessManager) -> dict[str, Any]:
     """Relaunch pending/unclaimed cards whose transient-retry backoff elapsed.
 
@@ -1171,10 +1242,58 @@ def _scan_transient_retry_relaunch(mgr: process_launcher.ProcessManager) -> dict
             "stderr": str(result.get("blocked_reason") or result.get("error") or ""),
         }
 
+    def _relaunch_reviewer(
+        task_id: str, runner: str, _topic: str, _request_id: str
+    ) -> dict[str, Any]:
+        # NF-2026-02676: a hand-launched reviewer that died on a transient
+        # provider error is relaunched through the SAME bound reviewer path
+        # that started it -- same lens, target request, runner and adapter,
+        # refusing a second live reviewer on that target and lens.
+        binding, reason = _transient_reviewer_binding(mgr, task_id)
+        if binding is None:
+            return {"ok": False, "stderr": reason}
+        if binding["runner"] != runner:
+            return {"ok": False, "stderr": "quality_review_binding_runner_mismatch"}
+        timeout_seconds, _reason = _failed_attempt_timeout(
+            mgr, task_id, binding["failed_request_id"]
+        )
+        try:
+            result = mgr.launch_quality_reviewer(
+                target_request_id=binding["target_request_id"],
+                target_task_id=binding["target_task_id"],
+                reviewer_task_id=task_id,
+                runner=runner,
+                adapter_id=binding["adapter_id"],
+                lens=binding["lens"],
+                model=binding["model"] or None,
+                refuse_live_lens=True,
+                target_claim_epoch=binding["target_claim_epoch"],
+                **({} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}),
+            )
+        except Exception as exc:  # noqa: BLE001 -- one bad spawn must not abort the pass
+            return {"ok": False, "stderr": f"launch_raised:{type(exc).__name__}"}
+        if isinstance(result, Mapping) and result.get("ok"):
+            return {"ok": True}
+        detail = result if isinstance(result, Mapping) else {}
+        return {"ok": False, "stderr": str(detail.get("error") or "reviewer_launch_refused")}
+
+    reconcile_kwargs: dict[str, Any] = {
+        "launch": _launch,
+        "capacity": TRANSIENT_RETRY_RELAUNCH_CAPACITY,
+        "online": dependency_autolaunch.network_reachable,
+        "reviewer_launch": _relaunch_reviewer,
+    }
     try:
+        # The canonical pass takes every argument; only a substituted callable
+        # (a test seam) is called with what it declares, as for sdlc_sync.
+        try:
+            params = inspect.signature(dependency_autolaunch.reconcile_transient_due).parameters
+        except (TypeError, ValueError):
+            params = {}  # type: ignore[assignment]
         return dependency_autolaunch.reconcile_transient_due(
-            Path(mgr.repo).resolve(), launch=_launch, capacity=TRANSIENT_RETRY_RELAUNCH_CAPACITY,
-            online=dependency_autolaunch.network_reachable,
+            Path(mgr.repo).resolve(),
+            **{name: value for name, value in reconcile_kwargs.items()
+               if name != "reviewer_launch" or name in params},
         )
     except Exception as exc:  # noqa: BLE001 -- never block worker reconcile
         return {"ok": False, "state": "skipped", "reason": f"{type(exc).__name__}"[:80]}

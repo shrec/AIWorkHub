@@ -1482,12 +1482,37 @@ def network_reachable() -> bool:
         pool.shutdown(wait=False, cancel_futures=True)
 
 
+_QUALITY_REVIEW_OWNED = "quality_review_owned_by_review_orchestrator"
+
+
+def _reviewer_relaunch_refusal(
+    db: Path, task_id: str, reviewer_launch: LaunchFn | None,
+) -> str:
+    """Why a due reviewer card is not relaunched by this scan, or ``""``.
+
+    NF-2026-02676: without a bound reviewer launcher nothing here may launch a
+    reviewer at all; a card among the review orchestrator's own route attempts
+    is retried by the orchestrator, never twice. An unreadable owner fails
+    closed under a named reason.
+    """
+    if reviewer_launch is None:
+        return _QUALITY_REVIEW_OWNED
+    from . import review_orchestrator
+
+    try:
+        owned = review_orchestrator.orchestrator_owns_reviewer_task(db, task_id)
+    except Exception as exc:  # noqa: BLE001 -- unknown owner is never "nobody"
+        return "quality_review_owner_unreadable:" + type(exc).__name__[:80]
+    return _QUALITY_REVIEW_OWNED if owned else ""
+
+
 def reconcile_transient_due(
     repo_root: Path | str,
     *,
     launch: LaunchFn,
     capacity: int | None = None,
     online: Callable[[], bool] | None = None,
+    reviewer_launch: LaunchFn | None = None,
 ) -> dict[str, Any]:
     """Relaunch pending/unclaimed cards whose transient-retry backoff elapsed.
 
@@ -1512,6 +1537,11 @@ def reconcile_transient_due(
     once per pass and only once a card is due: False delays every due card as
     ``network_unreachable`` -- no launch, hold or attempt charged -- and sets
     ``outcome["network"]`` to ``"offline"``. ``None`` means no gate.
+
+    ``reviewer_launch`` (NF-2026-02676) is the bound reviewer launcher, with
+    ``launch``'s signature, that relaunches a due ``quality_review`` card the
+    review orchestrator does not own. ``None`` leaves every reviewer card
+    skipped as before.
     """
     from . import core
 
@@ -1572,20 +1602,25 @@ def reconcile_transient_due(
                     }
                 )
                 continue
-        # NF-2026-01537: reviewer cards are owned by the review
-        # orchestrator, which launches them through the bound reviewer
-        # path. This scan must never launch them.
+        # NF-2026-01537: a reviewer card is never launched through ``launch``,
+        # only through the bound reviewer path. NF-2026-02676: a reviewer
+        # started by hand (aiworkhub_quality_reviewer_launch) has no other
+        # owner, so it is relaunched here through ``reviewer_launch`` -- same
+        # lens, target request, runner and adapter -- inside this same
+        # transient budget. A card the review orchestrator launched stays its
+        # own: its same-route retry (NF-2026-02277) buys the successor.
+        launch_fn = launch
         if (child.topic or "") == "quality_review" or (
             isinstance(child.card, dict)
             and child.card.get("topic") == "quality_review"
         ):
-            outcome["skipped"].append(
-                {
-                    "task_id": child.task_id,
-                    "reason": "quality_review_owned_by_review_orchestrator",
-                }
-            )
-            continue
+            refusal = _reviewer_relaunch_refusal(db, child.task_id, reviewer_launch)
+            if refusal or reviewer_launch is None:
+                outcome["skipped"].append(
+                    {"task_id": child.task_id, "reason": refusal or _QUALITY_REVIEW_OWNED}
+                )
+                continue
+            launch_fn = reviewer_launch
         conn = _read_connection(db)
         try:
             hold = _hold_for(conn, child.task_id)
@@ -1628,7 +1663,7 @@ def reconcile_transient_due(
             outcome["delayed"].append({"task_id": child.task_id, "reason": "capacity"})
             continue
         request_id = _transient_retry_request_id(child.task_id, attempts)
-        result = dict(launch(child.task_id, child.runner, child.topic, request_id))
+        result = dict(launch_fn(child.task_id, child.runner, child.topic, request_id))
         if result.get("ok"):
             launched_count += 1
             with _write_connection(db) as conn:

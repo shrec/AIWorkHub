@@ -111,6 +111,30 @@ def canonical_review_db(manager: Manager) -> Path | None:
     return Path(readiness.canonical_db) if readiness.ready else None
 
 
+def orchestrator_owns_reviewer_task(db_path: str | Path, reviewer_task_id: str) -> bool:
+    """Whether a reviewer card is one of this orchestrator's own route attempts.
+
+    NF-2026-02676: the orchestrator retries a reviewer it launched through its
+    NF-2026-02277 same-route retry, under a NEW reviewer task id, so a card it
+    launched must never also be relaunched by the transient-retry scan. A store
+    that never held a route attempt owns none. Any other read fault raises, so
+    a caller can only fail closed on it.
+    """
+    with closing(_side_table_connection(db_path, readonly=True)) as conn:
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='review_orchestrator_route_attempts'"
+        ).fetchone()
+        if table is None:
+            return False
+        row = conn.execute(
+            "SELECT 1 FROM review_orchestrator_route_attempts "
+            "WHERE reviewer_task_id=? LIMIT 1",
+            (str(reviewer_task_id),),
+        ).fetchone()
+    return row is not None
+
+
 # --- routing catalog -----------------------------------------------------
 #
 # ``workforce_catalog.rank_task`` defaults ``catalog`` to a bare
@@ -7274,6 +7298,31 @@ class ReviewOrchestrator:
                     self._record_settlement_fault(chain_id, exc, now)
         except sqlite3.Error:
             return
+
+    def settle_required_lenses(
+        self, *, max_relaunches: int, now: datetime | None = None,
+    ) -> dict[str, int]:
+        """One settlement pass with its OWN relaunch bound, apart from any drain.
+
+        NF-2026-02676: settlement used to run only at the end of ``drain``, and
+        only on what was left of that drain's action bound. The periodic scan
+        sizes the drain to the reservable backlog, so any backlog of two or more
+        actions spent the whole bound and settlement could relaunch nothing,
+        while a pass with no backlog did not drain -- and so did not settle --
+        at all. A review_ready target whose required lens had no reviewer was
+        then left for a manager to launch by hand. The periodic owner calls this
+        on every pass; the relaunch rules are exactly the drain's own.
+        """
+        reset_routing_catalog_cache()
+        budget = _LensRelaunchBudget(remaining=max(0, int(max_relaunches)))
+        self._settle_required_lenses(
+            now=now or datetime.now(timezone.utc), budget=budget,
+        )
+        return {
+            "attempted": budget.completed + budget.failed,
+            "completed": budget.completed,
+            "failed": budget.failed,
+        }
 
     def _record_settlement_fault(self, chain_id: int, exc: Exception, now: datetime) -> None:
         """Keep one chain's settlement fault and say each new one on its target.
