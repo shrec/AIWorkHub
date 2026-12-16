@@ -2837,9 +2837,11 @@ def rehydrate_budget() -> int:
     return REHYDRATE_MAX_BYTES - len(reminder_text().encode("utf-8")) - 1
 
 
-def rehydrate_brief(root: str | Path) -> str | None:
+def rehydrate_brief(root: str | Path, session_id: str = "") -> str | None:
     """The brief ``python -m aiworkhub.compact_rehydrate`` prints for ``root``, or None.
 
+    ``session_id`` is the compacted session's own id: the only session whose
+    handoff the brief may carry; without it the brief carries none (NF-2026-02730).
     The interpreter and PYTHONPATH are the callback watcher's (``watcher_launcher``).
     Fails open to None: no task database, an unimportable package, a timeout, a
     nonzero exit, and output that is empty, not UTF-8, not a brief or over budget.
@@ -2852,6 +2854,9 @@ def rehydrate_brief(root: str | Path) -> str | None:
     if "PYTHONPATH" not in extra:
         return None
     argv = [launcher[0], "-m", REHYDRATE_MODULE, "--repo", str(root), "--max-bytes", str(budget)]
+    if session_id:
+        # One ``=`` token: an id starting with "-" is never read as an option.
+        argv.append(f"--origin-session={session_id}")
     try:
         # _run_hook_child (subprocess.run) owns the child: on timeout it kills and reaps it.
         proc = _run_hook_child(
@@ -2874,12 +2879,27 @@ def rehydrate_brief(root: str | Path) -> str | None:
     return brief
 
 
+def _payload_session_id() -> str:
+    """The SessionStart payload's ``session_id``, or "" when the input names none."""
+
+    try:
+        # A hand-run ``--reminder`` on a terminal has no payload to wait for.
+        if sys.stdin.isatty():
+            return ""
+        payload = _read_payload()
+    except Exception:
+        return ""
+    session_id = payload.get("session_id") if isinstance(payload, dict) else None
+    return session_id if isinstance(session_id, str) else ""
+
+
 def _reminder_main() -> int:
     """``--reminder``: one SessionStart object carrying reminder + brief, else the plain text."""
 
     plain = reminder_text()
+    session_id = _payload_session_id()
     try:
-        brief = rehydrate_brief(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+        brief = rehydrate_brief(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(), session_id)
     except Exception:
         brief = None
     if brief is None:

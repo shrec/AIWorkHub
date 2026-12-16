@@ -362,6 +362,7 @@ def test_the_hook_file_run_by_path_prints_the_select_line(tmp_path: Path) -> Non
         cwd=tmp_path,
         env=env,
         capture_output=True,
+        input="{}",  # --reminder reads the SessionStart payload: never an inherited pipe
         text=True,
         timeout=60,
     )

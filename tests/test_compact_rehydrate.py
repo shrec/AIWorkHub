@@ -9,6 +9,7 @@ it prints today's plain reminder byte-for-byte.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -112,6 +113,9 @@ def _snapshot(root: Path) -> dict[str, tuple[int, int, str]]:
 def _run_reminder(
     repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> str:
+    # The SessionStart payload of the session that recorded the seeded handoff.
+    payload = json.dumps({"session_id": "closed-session-0001"}).encode()
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(payload)))
     monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(repo))
     monkeypatch.chdir(repo)
     assert tool_guard_hook.main(["--reminder"]) == 0
@@ -165,8 +169,9 @@ def test_the_entry_prints_the_brief_within_its_budget(tmp_path: Path) -> None:
     inherited = os.environ.get("PYTHONPATH", "")
     pythonpath = os.pathsep.join(part for part in (str(_SRC), inherited) if part)
     env = {**os.environ, "PYTHONPATH": pythonpath, "PYTHONDONTWRITEBYTECODE": "1"}
+    argv = [sys.executable, "-m", "aiworkhub.compact_rehydrate", "--repo", str(repo)]
     proc = subprocess.run(
-        [sys.executable, "-m", "aiworkhub.compact_rehydrate", "--repo", str(repo), "--max-bytes", "600"],
+        [*argv, "--max-bytes", "600", "--origin-session", "closed-session-0001"],
         cwd=repo,
         env=env,
         capture_output=True,
@@ -189,19 +194,21 @@ def test_the_entry_fails_without_a_task_database(
     assert "task_database_missing" in captured.err
 
 
-def test_latest_handoff_prefers_the_selected_session_then_its_predecessor(tmp_path: Path) -> None:
+def test_latest_handoff_reads_only_the_origin_session(tmp_path: Path) -> None:
     repo = _seeded_repo(tmp_path)
     store = manager_loop.SessionStore.for_repository(repository_state.inspect_repository(repo))
 
-    assert compact_rehydrate.latest_handoff(store) == HANDOFF
+    assert compact_rehydrate.latest_handoff(store, "closed-session-0001") == HANDOFF
+    # The successor has recorded none: its predecessor's handoff is not borrowed.
+    assert compact_rehydrate.latest_handoff(store, "active-session-0002") == ""
     store.save_handoff("active-session-0002", "own handoff")
-    assert compact_rehydrate.latest_handoff(store) == "own handoff"
+    assert compact_rehydrate.latest_handoff(store, "active-session-0002") == "own handoff"
 
 
 def test_latest_handoff_is_empty_without_sessions(tmp_path: Path) -> None:
     store = manager_loop.SessionStore(tmp_path / "loop", "repo-id")
 
-    assert compact_rehydrate.latest_handoff(store) == ""
+    assert compact_rehydrate.latest_handoff(store, "unknown-session-0001") == ""
     assert not (tmp_path / "loop").exists()
 
 
