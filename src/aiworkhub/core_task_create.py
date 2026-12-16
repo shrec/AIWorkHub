@@ -555,6 +555,7 @@ def create_task(
     from .card_contract_advice import (
         MODULE_DESTINATION_GRANTS_KEY,
         _covers,
+        _live_card_destination_names,
         declared_allowed_writes,
         module_destination_grants,
     )
@@ -562,7 +563,11 @@ def create_task(
     declared_writes2 = writes2
     destination_grants: list[dict[str, Any]] = []
     if template_provenance is None and not read_only:
-        for grant in module_destination_grants(repo_root(), writes2):
+        # NF-2026-02722: names other live cards already hold are taken too, so two
+        # cards for one near-limit module never both get the same ``_extN`` file.
+        for grant in module_destination_grants(
+            repo_root(), writes2, _live_card_destination_names(repo_root(), task_id)
+        ):
             granted_path = grant["granted_path"]
             if (
                 len(writes2) >= task_templates.MAX_PATHS_PER_FIELD

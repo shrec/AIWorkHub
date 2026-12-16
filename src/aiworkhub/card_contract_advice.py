@@ -474,7 +474,7 @@ def _ratchet_part(
 
 
 def module_destination_grants(
-    repo_root: Path | str, allowed_writes: Any
+    repo_root: Path | str, allowed_writes: Any, taken_elsewhere: Any = None
 ) -> list[dict[str, Any]]:
     """One new-module destination per near-limit module the card writes (NF-2026-02683).
 
@@ -482,20 +482,24 @@ def module_destination_grants(
     headroom (``_effective_module_limit`` minus ``_module_line_count``) is at most
     ``MODULE_DESTINATION_GRANT_HEADROOM_LINES``, grant the new path
     ``src/aiworkhub/<stem>_ext.py``, or the next free ``<stem>_ext2.py``,
-    ``<stem>_ext3.py``, ... when that one is on disk, named by the card or already
-    granted. Each grant is ``{for_path, granted_path, lines, limit, headroom}``.
+    ``<stem>_ext3.py``, ... when that one is on disk, named by the card, already
+    granted, or listed in ``taken_elsewhere`` (names already handed to other live
+    cards, NF-2026-02722). Each grant is ``{for_path, granted_path, lines, limit,
+    headroom}``.
     Nothing is granted when ``allowed_writes`` already names a ``src/aiworkhub``
     module that does not exist yet: the card has its destination. Pure apart from
     reads; fails closed to ``[]`` when the ceiling or a named module cannot be
     read, and never raises.
     """
     try:
-        return _destination_grants(Path(repo_root), allowed_writes)
+        return _destination_grants(Path(repo_root), allowed_writes, taken_elsewhere)
     except Exception:  # fail closed: an unreadable input grants nothing
         return []
 
 
-def _destination_grants(root: Path, allowed_writes: Any) -> list[dict[str, Any]]:
+def _destination_grants(
+    root: Path, allowed_writes: Any, taken_elsewhere: Any = None
+) -> list[dict[str, Any]]:
     entries = [path for path in map(_normalize_path, _items(allowed_writes)) if path]
     files, _unexpanded = _scoped_paths(entries, AIWORKHUB_PACKAGE_PREFIX)
     if not files or not all((root / path).exists() for path in files):
@@ -504,6 +508,10 @@ def _destination_grants(root: Path, allowed_writes: Any) -> list[dict[str, Any]]
     if ceiling[0] is None:
         return []
     taken = set(entries)
+    # Names other live cards already hold; a non-string or empty item is skipped.
+    taken.update(
+        path for path in map(_normalize_path, _items(taken_elsewhere)) if path
+    )
     grants: list[dict[str, Any]] = []
     for path in files:
         limit = _effective_module_limit(root, path, ceiling)[0]
@@ -532,6 +540,53 @@ def _free_destination(root: Path, path: str, taken: set[str]) -> str:
         if candidate not in taken and not (root / candidate).exists():
             return candidate
     return ""
+
+
+# Most cards read per live state; the live states are task_store's (NF-2026-02722).
+MAX_LIVE_CARDS_SCANNED = 5000
+
+
+def _live_card_destination_names(repo_root: Path | str, task_id: str = "") -> list[str]:
+    """Destination names other non-terminal cards already hold (NF-2026-02722).
+
+    Their ``module_destination_grants`` ``granted_path`` values, plus their
+    ``allowed_writes`` ``src/aiworkhub`` ``.py`` paths that do not exist on disk yet
+    (a card that will create that file). The card ``task_id`` itself is skipped so
+    an identical retry reconciles to its own grant. Sorted and deterministic; any
+    error reading the other cards returns ``[]`` (today's behaviour), never raises.
+    """
+    try:
+        from . import task_store
+
+        root = Path(repo_root)
+        own = str(task_id or "").strip()
+        names: set[str] = set()
+        # Live cards only, filtered in SQL per state: an unfiltered scan loads every
+        # historical card to keep a handful (measured 5000 cards, 8.1 s per create).
+        live_cards = (
+            card
+            for status in sorted(task_store._NON_TERMINAL_CANONICAL)
+            for card in task_store.list_task_cards(
+                root, limit=MAX_LIVE_CARDS_SCANNED, status=status
+            )
+        )
+        for card in live_cards:
+            if not isinstance(card, dict) or str(card.get("task_id") or "") == own:
+                continue
+            for grant in _items(card.get(MODULE_DESTINATION_GRANTS_KEY)):
+                path = _normalize_path(grant.get("granted_path")) if isinstance(grant, dict) else ""
+                if path:
+                    names.add(path)
+            for path in map(_normalize_path, _items(card.get("allowed_writes"))):
+                if (
+                    path.startswith(AIWORKHUB_PACKAGE_PREFIX)
+                    and path.endswith(".py")
+                    and not (root / path).exists()
+                ):
+                    names.add(path)
+        return sorted(names)
+    except Exception:  # fail closed to today's behaviour: never block task creation
+        return []
 
 
 def _is_absolute_token(path: str) -> bool:
