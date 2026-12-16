@@ -173,9 +173,15 @@ NEIGHBOUR_FAILURE_PREFIX = "neighbour_tests_failed:"
 ENV_SKIPPED_KEY = "env_skipped"
 NEIGHBOUR_FAILURE_DETAIL_CHARS = 4000
 MAX_REPORTED_FAILURES = 20
-# NF-2026-01037: how many red nodes may still rerun serially and be compared on
-# base; MAX_REPORTED_FAILURES caps only what a refusal reports.
+# NF-2026-01037: how many red node ids are parsed from a run (validation_runner's
+# digest carries at least this many); MAX_REPORTED_FAILURES caps only what a
+# refusal reports.
 MAX_RERUN_NODES = 200
+# NF-2026-02740: a red set past this many nodes refuses without the serial rerun,
+# and still-red nodes past MAX_BASE_RED_NODES refuse without the base-tree run:
+# proving hundreds of nodes one by one held a heavy slot for tens of minutes.
+MAX_FLAKY_RERUN_NODES = 20
+MAX_BASE_RED_NODES = 10
 _FIRST_FAILURE_CHARS = 500
 # NF-2026-02558: a refusal names each reported node's first error line, capped per
 # node and shrunk to this head before any failed node is dropped from the detail.
@@ -2692,7 +2698,8 @@ def _rerun_plan(
 ) -> tuple[list[str], str]:
     """The failed node ids of a red run worth one serial rerun, and why not.
 
-    NF-2026-01037: up to ``MAX_RERUN_NODES`` nodes rerun, independent of the
+    NF-2026-01037: up to ``MAX_RERUN_NODES`` nodes parse (NF-2026-02740: at most
+    ``MAX_FLAKY_RERUN_NODES`` rerun, any more refuse), independent of the
     ``MAX_REPORTED_FAILURES`` reporting cap. Above that reporting cap the parsed
     node count must equal the run's failed+errors totals (a truncated digest or
     tail refuses). A collection ``ERROR tests/x.py`` row is the file's own node.
@@ -2718,6 +2725,8 @@ def _rerun_plan(
         return [], f"over_max_nodes:{len(nodes)}"
     if len(nodes) > MAX_REPORTED_FAILURES and _red_totals(rows) != len(nodes):
         return [], "totals_mismatch"
+    if len(nodes) > MAX_FLAKY_RERUN_NODES:
+        return [], f"over_max_nodes:{len(nodes)}"
     outside = _node_outside_selection(nodes, selection.tests)
     if outside:
         return [], f"node_outside_selection:{outside}"
@@ -2858,17 +2867,20 @@ def _run_selection(
     evidence-free run raises ``WorkspaceError("neighbour_tests_failed:" + json)``
     naming the selected and failed tests, so the card stays in review.
     NF-2026-02070: a red run whose failed node ids parse (at most
-    ``MAX_RERUN_NODES``, NF-2026-01037) re-runs only those nodes once, serially; an
-    all-green rerun is recorded as ``neighbour_flaky_rerun`` and does not refuse.
-    NF-2026-02101: nodes still red after that rerun run once more on
+    ``MAX_FLAKY_RERUN_NODES``, NF-2026-01037/02740) re-runs only those nodes once,
+    serially; an all-green rerun is recorded as ``neighbour_flaky_rerun`` and does
+    not refuse. NF-2026-02101: nodes still red after that rerun (at most
+    ``MAX_BASE_RED_NODES``) run once more on
     a full checkout of canonical HEAD as it is now (``base_workspace``, default
     :func:`base_commit_workspace`); when every one of them fails there too the
     failure is not the candidate's and is recorded as ``base_red`` instead of
     refusing. A base that cannot be built or judged refuses as before.
     NF-2026-02560: ``record_impact`` loads the test-impact recorder in the first
     candidate attempt only; a green one sets ``impact_recorded``. Any other result
-    may be the recorder's doing, so the plain command runs once more and decides
-    everything above exactly as without the recorder (``impact_recording_discarded``).
+    may be the recorder's doing: a red set the serial node rerun re-decides goes
+    straight to that rerun, which runs without the recorder (NF-2026-02740);
+    anything else runs the plain command once more, which decides everything above
+    exactly as without the recorder (``impact_recording_discarded``).
     """
     evidence = selection.evidence()
     if not selection.tests:
@@ -2885,9 +2897,13 @@ def _run_selection(
             evidence[IMPACT_RECORDED_KEY] = True
         elif not (rows and rerunnable and _env_skipped_only(rows)):
             evidence["impact_recording_discarded"] = "recorded_run_not_green"
-            command = neighbour_command(selection.tests, tree=tree)
-            evidence["command"] = command
-            rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
+            # NF-2026-02740: a red set the serial node rerun below re-decides (that rerun
+            # never loads the recorder) is not first rerun in full; only a run without
+            # one may be the recorder's doing, and only that reruns plain.
+            if not _rerun_plan(selection, rows, rerunnable and _red(rows))[0]:
+                command = neighbour_command(selection.tests, tree=tree)
+                evidence["command"] = command
+                rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
     evidence["duration_seconds"] = round(max(0.0, clock() - started), 3)
     if rows and not error and not _red(rows):
         evidence["validation"] = rows
@@ -3005,6 +3021,11 @@ def _base_red(
     ``(None, reason)``, and the reason names which of those it was so the
     refusal states its cause instead of swallowing it.
     """
+    if len(nodes) > MAX_BASE_RED_NODES:
+        # NF-2026-02740: the base run checks out and expands a full canonical tree under
+        # the stage's heavy slot; past a handful of still-red nodes the candidate is
+        # refused instead of proven node by node.
+        return None, f"over_max_base_red_nodes:{len(nodes)}"
     # The candidate tree's pin, so the base command is byte-identical to the rerun's.
     command = neighbour_command(nodes, serial=True, tree=_tree_root(workspace))
     # NF-2026-02604: a PROCESSING card says it is rerunning on the base (no-op off a finalizer).

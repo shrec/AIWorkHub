@@ -1,10 +1,12 @@
-"""NF-2026-01037: a red set over the reporting cap still reruns and meets base.
+"""NF-2026-01037/02740: the rerun limits are separate from the reporting cap.
 
 Measured in a Windows AppContainer: a neighbour run went red with 41 failed and
 12 errors from sandbox denials only. ``_rerun_nodes`` returned ``[]`` once more
-than ``MAX_REPORTED_FAILURES`` nodes were red, so neither the serial rerun nor
-the base comparison ran and the card was refused. The rerun limit is now
-``MAX_RERUN_NODES``; the reporting cap only caps what a refusal reports.
+than ``MAX_REPORTED_FAILURES`` nodes were red, so the card was refused without
+saying why. NF-2026-01037 raised the rerun limit to ``MAX_RERUN_NODES``; that
+proved hundreds of nodes one by one under a heavy slot for tens of minutes, so
+NF-2026-02740 keeps ``MAX_RERUN_NODES`` as the parse cap and reruns at most
+``MAX_FLAKY_RERUN_NODES`` nodes, comparing at most ``MAX_BASE_RED_NODES`` on base.
 """
 
 from __future__ import annotations
@@ -93,10 +95,13 @@ def _detail(exc: pytest.ExceptionInfo[WorkspaceError]) -> dict[str, Any]:
 def test_rerun_limit_is_separate_from_the_reporting_cap() -> None:
     assert neighbours.MAX_REPORTED_FAILURES == 20
     assert neighbours.MAX_RERUN_NODES > neighbours.MAX_REPORTED_FAILURES
+    # NF-2026-02740: the parse cap is wide, the rerun and base caps are narrow.
+    assert neighbours.MAX_BASE_RED_NODES <= neighbours.MAX_FLAKY_RERUN_NODES
+    assert neighbours.MAX_FLAKY_RERUN_NODES < neighbours.MAX_RERUN_NODES
 
 
-def test_over_cap_red_set_reruns_and_is_base_red() -> None:
-    nodes = _nodes(41)
+def test_red_set_within_the_base_cap_reruns_and_is_base_red() -> None:
+    nodes = _nodes(neighbours.MAX_BASE_RED_NODES)
     red = _row(nodes)
     runner = _Runner([red, red], base=red)
     evidence = _run(runner)
@@ -106,21 +111,30 @@ def test_over_cap_red_set_reruns_and_is_base_red() -> None:
     assert runner.calls == 3
 
 
+def test_over_cap_red_set_refuses_without_rerun() -> None:
+    # NF-2026-02740: 41 sandbox-denied nodes no longer rerun one by one.
+    runner = _Runner([_row(_nodes(41))])
+    with pytest.raises(WorkspaceError) as exc:
+        _run(runner)
+    assert runner.calls == 1
+    assert _detail(exc)["base_red_refused"] == neighbours.RERUN_NOT_ATTEMPTED + "over_max_nodes:41"
+
+
 def test_file_only_collection_error_is_compared_as_its_file() -> None:
-    nodes = _nodes(24)
+    nodes = _nodes(neighbours.MAX_BASE_RED_NODES - 1)
     red = _row(nodes, errors=[_OTHER])
     evidence = _run(_Runner([red, red], base=red))
     assert evidence["base_red"]["nodes"] == [*nodes, _OTHER]
 
 
-def test_file_only_collection_error_green_on_base_refuses_capped() -> None:
-    nodes = _nodes(24)
+def test_file_only_collection_error_green_on_base_refuses() -> None:
+    nodes = _nodes(neighbours.MAX_BASE_RED_NODES - 1)
     red = _row(nodes, errors=[_OTHER])
     with pytest.raises(WorkspaceError) as exc:
         _run(_Runner([red, red], base=_row(nodes)))
     detail = _detail(exc)
     assert detail["base_red_refused"] == f"base_green:{_OTHER}"
-    assert len(detail["failed"]) == neighbours.MAX_REPORTED_FAILURES
+    assert len(detail["failed"]) == len(nodes) + 1
 
 
 def test_node_count_disagreeing_with_totals_refuses_without_rerun() -> None:
@@ -139,11 +153,18 @@ def test_over_cap_red_set_without_totals_refuses_without_rerun() -> None:
 
 
 def test_totals_fall_back_to_the_stdout_summary_line() -> None:
+    # The stdout totals agree with the 22 parsed nodes (no totals_mismatch), so the
+    # refusal is the rerun cap's (NF-2026-02740) and counts all 22.
     nodes = _nodes(22)
     red = _row(nodes, totals=None)
     red["stdout_tail"] = "\n==== 22 failed, 1 passed in 3.10s ====\n"
-    evidence = _run(_Runner([red, red], base=red))
-    assert evidence["base_red"]["nodes"] == nodes
+    runner = _Runner([red])
+    with pytest.raises(WorkspaceError) as exc:
+        _run(runner)
+    detail = _detail(exc)
+    assert runner.calls == 1
+    assert detail["base_red_refused"] == neighbours.RERUN_NOT_ATTEMPTED + "over_max_nodes:22"
+    assert detail["failed_count"] == 22
 
 
 def test_more_than_max_rerun_nodes_refuses_without_rerun() -> None:
@@ -161,14 +182,25 @@ def test_unselected_node_over_cap_refuses_without_rerun() -> None:
     assert runner.calls == 1
 
 
-def test_over_cap_still_red_but_green_on_base_refuses() -> None:
-    nodes = _nodes(30)
+def test_still_red_but_green_on_base_refuses() -> None:
+    nodes = _nodes(neighbours.MAX_BASE_RED_NODES)
     red = _row(nodes)
     with pytest.raises(WorkspaceError) as exc:
-        _run(_Runner([red, red], base=_row(nodes[:29])))
+        _run(_Runner([red, red], base=_row(nodes[:-1])))
     detail = _detail(exc)
-    assert detail["base_red_refused"] == f"base_green:{nodes[29]}"
+    assert detail["base_red_refused"] == f"base_green:{nodes[-1]}"
     assert len(detail["failed"]) <= neighbours.MAX_REPORTED_FAILURES
+
+
+def test_still_red_past_the_base_cap_refuses_without_a_base_tree() -> None:
+    # NF-2026-02740: the serial rerun still runs, the full base checkout does not.
+    nodes = _nodes(neighbours.MAX_BASE_RED_NODES + 1)
+    red = _row(nodes)
+    runner = _Runner([red, red])
+    with pytest.raises(WorkspaceError) as exc:
+        _run(runner)
+    assert runner.calls == 2
+    assert _detail(exc)["base_red_refused"] == f"over_max_base_red_nodes:{len(nodes)}"
 
 
 def _workspace_module() -> Any:
@@ -208,10 +240,11 @@ def test_prefix_lstat_unchained_missing_prefix_propagates(
         probe()
 
 
-def test_real_digest_past_its_message_cap_still_reruns_and_meets_base() -> None:
+def test_real_digest_past_its_message_cap_counts_every_node() -> None:
     """Measured: 50 failed + 131 errors left a 40-item digest, so the parsed
-    set never matched the totals and the rerun was skipped. The digest now
-    carries the bare node ids past its message cap."""
+    set never matched the totals. The digest now carries the bare node ids past
+    its message cap, so the refusal names the real count (NF-2026-02740: 181 red
+    nodes refuse without a node-by-node rerun) instead of a totals mismatch."""
     from aiworkhub import validation_runner
 
     failed, errors = _nodes(50), [f"{_OTHER}::test_setup_{i}" for i in range(131)]
@@ -226,8 +259,11 @@ def test_real_digest_past_its_message_cap_still_reruns_and_meets_base() -> None:
     assert digest is not None and digest["omitted"] == 141
     assert len(digest["nodeids"]) == 181
     red = {"returncode": 1, "timed_out": False, "stdout_tail": "", "pytest_failure_digest": digest}
-    evidence = _run(_Runner([red, red], base=red))
-    assert evidence["base_red"]["nodes"] == [*failed, *errors]
+    runner = _Runner([red])
+    with pytest.raises(WorkspaceError) as exc:
+        _run(runner)
+    assert runner.calls == 1
+    assert _detail(exc)["base_red_refused"] == neighbours.RERUN_NOT_ATTEMPTED + "over_max_nodes:181"
 
 
 def test_small_digest_carries_no_nodeids() -> None:
@@ -242,7 +278,7 @@ def test_small_digest_carries_no_nodeids() -> None:
 def test_parametrize_id_with_brace_or_tilde_still_reruns(param: str) -> None:
     # Measured on the dashboard replay: two of 181 red ids carried ``~`` / ``{}``
     # and the whole rerun refused, so the base comparison never ran.
-    nodes = [*_nodes(24), f"{_FILE}::test_overlay[{param}]"]
+    nodes = [*_nodes(neighbours.MAX_BASE_RED_NODES - 1), f"{_FILE}::test_overlay[{param}]"]
     red = _row(nodes)
     evidence = _run(_Runner([red, red], base=red))
     assert evidence["base_red"]["nodes"] == nodes

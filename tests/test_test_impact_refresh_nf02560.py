@@ -352,6 +352,34 @@ def test_only_the_first_candidate_attempt_loads_the_recorder() -> None:
     assert calls[1].replace(f" {neighbours.IMPACT_RECORDER_ARG}", "") == calls[0]
 
 
+def test_a_recorded_red_set_goes_straight_to_the_plain_node_rerun() -> None:
+    # NF-2026-02740: the serial node rerun never loads the recorder, so a red set it
+    # re-decides is not first rerun in full without the recorder.
+    node = "tests/test_beta.py::test_beta"
+    red = {
+        "returncode": 1, "timed_out": False, "stdout_tail": "",
+        "pytest_failure_digest": {
+            "failures": [{"test": node, "kind": "failed", "message": "x"}], "omitted": 0,
+            "totals": "1 failed, 3 passed in 1.00s",
+        },
+    }
+    answers = [red, {"returncode": 0, "timed_out": False}]
+    calls: list[str] = []
+
+    def runner(workspace: Any, authority: Any, route_metadata: Any) -> list[dict[str, Any]]:
+        calls.append(authority["validation"][0])
+        return [{"command": calls[-1], **answers.pop(0)}]
+
+    evidence = neighbours.run_neighbour_tests(
+        _selection("tests/test_beta.py"), _CARD, run=runner, workspace="w", route_metadata={},
+        record_impact=True,
+    )
+    assert [neighbours.IMPACT_RECORDER_ARG in command for command in calls] == [True, False]
+    assert node in calls[1]
+    assert evidence["impact_recording_discarded"] == "recorded_run_not_green"
+    assert evidence["neighbour_flaky_rerun"]["nodes"] == [node]
+
+
 # --- release_cut's full recording stays the periodic full refresh -----------------------
 
 
