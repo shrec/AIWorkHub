@@ -659,6 +659,9 @@ class WorkerWorkspace:
     # (NF-2026-01552); legacy metadata without the record loads as empty.
     inherited_rebased_hashes: dict[str, str] = field(default_factory=dict)
     dirty_at_seed: tuple[str, ...] = ()  # dirty canonical seeds, NF-2026-01997
+    # Path -> reason for rows ``changed_paths`` dropped as no net change
+    # (absent at base and in the candidate, NF-2026-02731); never sealed.
+    net_noop_drops: dict[str, str] = field(default_factory=dict)
 
     def as_metadata(self) -> dict[str, Any]:
         return {
@@ -676,6 +679,8 @@ class WorkerWorkspace:
             "parent_baseline_blob": dict(self.parent_baseline_blob),
             "inherited_rebased_hashes": dict(self.inherited_rebased_hashes),
             "dirty_at_seed": list(self.dirty_at_seed),
+            # NF-2026-02731: auditable net no-op drops; the key is absent when empty.
+            **({"net_noop_drops": dict(self.net_noop_drops)} if self.net_noop_drops else {}),
         }
 
     @classmethod
@@ -720,6 +725,9 @@ class WorkerWorkspace:
             },
             dirty_at_seed=tuple(
                 _relative_repo_path(str(v)) for v in payload.get("dirty_at_seed") or ()),
+            net_noop_drops={
+                str(k): str(v) for k, v in dict(payload.get("net_noop_drops") or {}).items()
+            },
         )
 
 
@@ -5375,7 +5383,71 @@ def changed_paths(
         != 0
     }
     _reconcile_workspace_baseline(workspace, rows)
+    rows -= _drop_net_noop_absent(
+        workspace, rows, diff_ref=diff_ref, git_timeout=git_timeout, git_phase=git_phase
+    )
     return sorted(rows)
+
+
+NET_NOOP_ABSENT_REASON = "net_noop_absent_at_base_and_candidate"
+
+
+def _drop_net_noop_absent(
+    workspace: WorkerWorkspace,
+    rows: set[str],
+    *,
+    diff_ref: str,
+    git_timeout: float,
+    git_phase: str,
+) -> set[str]:
+    """Rows absent in the candidate AND at the pinned base: no net change.
+
+    NF-2026-02731: a create->delete (or create->rename->delete) path is no
+    base-to-candidate delta, yet any absent row was sealed as a deletion.
+    ``workspace_baseline`` rows were already judged against their seed (or
+    inherited ``parent_baseline``) hash by ``_reconcile_workspace_baseline``,
+    so a dirty-at-seed deletion stays a change; only the remaining absent rows
+    are probed, in ONE batched ``git cat-file --batch-check``.  An unreadable
+    probe drops nothing (fail closed: the row stays a deletion).  Each drop is
+    recorded in ``workspace.net_noop_drops`` with its reason; ``as_metadata``
+    carries it into the review_ready ``workspace`` evidence.  The manifest
+    fallback never emits such a row: a path absent from ``tree_baseline`` and
+    from disk is equal on both sides there.
+    """
+    workspace.net_noop_drops.clear()
+    seeded = {_relative_repo_path(raw) for raw in workspace.workspace_baseline}
+    probe = sorted(
+        relative
+        for relative in rows
+        if relative not in seeded
+        and "\n" not in relative
+        and not os.path.lexists(workspace.path / relative)
+    )
+    if not probe:
+        return set()
+    specs = [f"{diff_ref}:{relative}" for relative in probe]
+    try:
+        result = _run(
+            ["git", "cat-file", "--batch-check"],
+            cwd=workspace.path,
+            timeout=git_timeout,
+            phase=git_phase,
+            input_text="".join(f"{spec}\n" for spec in specs),
+        )
+    except GitCommandTimeout:
+        return set()
+    lines = str(result.stdout or "").splitlines()
+    if result.returncode != 0 or len(lines) != len(specs):
+        return set()
+    dropped = {
+        relative
+        for relative, spec, line in zip(probe, specs, lines)
+        if line == f"{spec} missing"
+    }
+    workspace.net_noop_drops.update(
+        {relative: NET_NOOP_ABSENT_REASON for relative in sorted(dropped)}
+    )
+    return dropped
 
 
 def enforce_scope(
