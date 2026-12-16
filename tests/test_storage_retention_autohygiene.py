@@ -212,6 +212,7 @@ def test_cleanup_result_reports_every_janitor_step(monkeypatch, tmp_path: Path) 
         "records",
         "task_store",
         "scratch",
+        "review_quarantine",
     ]
     assert result["ok"] is True
     assert result["needfix"] == []

@@ -50,6 +50,7 @@ PERSISTED_PAYLOAD_KEYS = frozenset({
     "scan_status", "scanned_at", "repo_data_bytes", "repo_data_files",
     "worker_tree_bytes", "worker_tree_count", "safe_reclaimable_bytes",
     "quarantine_bytes", "managed_total_bytes", "components",
+    "review_workspace_quarantine_bytes", "review_workspace_quarantine_entries",
     "retention_preview", "quarantine_batches", "terminal_log_retention",
     "terminal_log_quarantine_batches", "task_retention",
     "task_retention_batches", "storage_bounds", "errors",
@@ -355,6 +356,21 @@ def _tree_size(path: Path, *, exclude: tuple[Path, ...] = ()) -> tuple[int, int]
     return total, files
 
 
+def _review_workspace_quarantine_size(repo_root: Path) -> tuple[Path, int, int, int]:
+    """``(root, bytes, files, top-level entries)`` of the review-workspace quarantine."""
+    from . import process_launcher_ext5  # local import: cycle-safe
+
+    root = process_launcher_ext5.repo_quarantine_root(repo_root)
+    if root.is_symlink() or root.is_junction() or not root.is_dir():
+        return root, 0, 0, 0
+    try:
+        entries = sum(1 for _entry in root.iterdir())
+    except OSError:
+        entries = 0
+    size, files = _tree_size(root)
+    return root, size, files, entries
+
+
 def _storage_bounds(
     *,
     pinned_predecessor_bytes: int,
@@ -441,19 +457,36 @@ def _storage_bounds(
 
 
 def _measure_components(
-    repo_root: Path, worktree_base: Path
+    repo_root: Path,
+    worktree_base: Path,
+    *,
+    measured: dict[Path, tuple[int, int]] | None = None,
 ) -> tuple[int, int, list[dict[str, Any]]]:
+    """Per-``.aiworkhub`` child bytes/files.
+
+    ``measured`` maps a subtree already walked by the caller to its
+    ``(bytes, files)``: it is pruned from this walk and its figures are added
+    back to the component containing it, so the totals are unchanged and the
+    subtree is walked exactly once.
+    """
     repo_bytes = 0
     repo_files = 0
     components: list[dict[str, Any]] = []
     hub = repo_root / ".aiworkhub"
     if not hub.is_dir():
         return repo_bytes, repo_files, components
+    measured = dict(measured or {})
+    exclude = (worktree_base, *measured)
     for entry in sorted(hub.iterdir(), key=lambda item: item.name):
         if entry.is_symlink():
             continue
         if entry.is_dir():
-            size, files = _tree_size(entry, exclude=(worktree_base,))
+            size, files = _tree_size(entry, exclude=exclude)
+            prefix = os.path.normcase(os.path.abspath(entry)) + os.sep
+            for path, (extra_bytes, extra_files) in measured.items():
+                if os.path.normcase(os.path.abspath(path)).startswith(prefix):
+                    size += extra_bytes
+                    files += extra_files
         elif entry.is_file():
             try:
                 size, files = entry.stat().st_size, 1
@@ -472,7 +505,19 @@ def _measure(repo_root: Path) -> dict[str, Any]:
     # These walks share one physical filesystem. A bounded thread pool was
     # measured on the live 19.9 GB store and regressed 4.63 s -> 5.89 s from
     # metadata-queue/GIL contention, so this path is deliberately sequential.
-    repo_bytes, repo_files, components = _measure_components(repo_root, worktree_base)
+    # NF-2026-02726: the review-workspace quarantine is walked once, here, and
+    # handed to the component walk so it is neither re-walked nor double-counted.
+    (
+        review_quarantine_root,
+        review_quarantine_bytes,
+        review_quarantine_files,
+        review_quarantine_entries,
+    ) = _review_workspace_quarantine_size(repo_root)
+    repo_bytes, repo_files, components = _measure_components(
+        repo_root,
+        worktree_base,
+        measured={review_quarantine_root: (review_quarantine_bytes, review_quarantine_files)},
+    )
     footprint = storage_retention.repo_storage_footprint(repo_root)
     registrations = worktree_storage.scan_worktree_registrations(repo_root)
     try:
@@ -554,6 +599,12 @@ def _measure(repo_root: Path) -> dict[str, Any]:
         "worker_tree_count": int(summary.get("count") or 0),
         "safe_reclaimable_bytes": safe_reclaim_bytes,
         "quarantine_bytes": quarantine_bytes,
+        # NF-2026-02726: integrity-failed review workspaces under
+        # process_logs/review_workspace_quarantine.  Already inside
+        # repo_data_bytes (the .aiworkhub/runtime walk), so it is reported on
+        # its own and never added to managed_total_bytes a second time.
+        "review_workspace_quarantine_bytes": review_quarantine_bytes,
+        "review_workspace_quarantine_entries": review_quarantine_entries,
         # The worktree base is physically nested under ``.aiworkhub/runtime``.
         # ``repo_bytes`` deliberately prunes it, then the global worktree total
         # is added exactly once.  ``worker_tree_bytes`` remains repository-scoped
@@ -759,6 +810,8 @@ def snapshot(repo_root: Path | str) -> dict[str, Any]:
             "worker_tree_bytes": 0,
             "worker_tree_count": 0,
             "quarantine_bytes": 0,
+            "review_workspace_quarantine_bytes": 0,
+            "review_workspace_quarantine_entries": 0,
             "safe_reclaimable_bytes": 0,
             "managed_total_bytes": 0,
             "components": [],

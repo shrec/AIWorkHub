@@ -35,6 +35,13 @@ ALLOWED = ("out/B.txt",)
 REACHED = "reached_after_preflight"
 
 
+@pytest.fixture(autouse=True)
+def _ample_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NF-2026-02726: these cases judge card inputs, never the host's free space."""
+    ample = SimpleNamespace(total=1 << 40, used=0, free=1 << 40)
+    monkeypatch.setattr(launch_preflight.shutil, "disk_usage", lambda _path: ample)
+
+
 def _card(task_id: str = "B", **extra: Any) -> dict[str, Any]:
     card: dict[str, Any] = {
         "task_id": task_id,

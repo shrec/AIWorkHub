@@ -3657,6 +3657,178 @@ def _janitor_scratch(root: Path, now: float) -> dict[str, Any]:
     }
 
 
+# NF-2026-02726: a review-workspace quarantine entry is reclaimed once it is
+# older than this (the scratch janitor's existing disposable-output age; no new
+# knob) AND its owning card is closed.  Open or unknown cards keep their entry.
+_REVIEW_QUARANTINE_MAX_AGE_SECONDS = _SCRATCH_MAX_AGE_SECONDS
+_TASK_STATUS_QUERY_CHUNK = 500
+
+
+def _quarantine_card_statuses(repo_root: Path, task_ids: set[str]) -> dict[str, str] | None:
+    """Canonical lifecycle of each named card, or ``None`` when unreadable.
+
+    One read-only, bounded query per chunk of ids; a card absent from the
+    result is unknown.  ``None`` (unreadable store) makes the caller keep every
+    entry: an unreadable lifecycle is never treated as closed.
+    """
+    if not task_ids:
+        return {}
+    statuses: dict[str, str] = {}
+    ids = sorted(task_ids)
+    try:
+        conn = task_store.connect_readonly(task_store.canonical_db_path(repo_root), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            for start in range(0, len(ids), _TASK_STATUS_QUERY_CHUNK):
+                chunk = ids[start : start + _TASK_STATUS_QUERY_CHUNK]
+                rows = conn.execute(
+                    "SELECT task_id, status, worker_status, archived_at FROM tasks "
+                    f"WHERE task_id IN ({', '.join('?' for _ in chunk)})",
+                    chunk,
+                )
+                for row in rows:
+                    statuses[str(row["task_id"])] = task_store.canonical_status(dict(row))
+        finally:
+            conn.close()
+    except (task_store.TaskStoreError, sqlite3.Error, OSError):
+        return None
+    return statuses
+
+
+def _janitor_review_quarantine(root: Path, now: float) -> dict[str, Any]:
+    """Expire aged review-workspace quarantine entries of closed cards.
+
+    ``process_launcher.quarantine_review_workspace`` never unlinks what it
+    moves, so this step is the root's only reclaimer (NF-2026-02726).  An entry
+    ``<request_id>[.<n>]`` is removed only when it is a real directory directly
+    under the root (no symlink/junction, re-checked just before removal), older
+    than ``_REVIEW_QUARANTINE_MAX_AGE_SECONDS``, owned by a provable card (see
+    ``process_launcher_ext5.quarantined_owner_task_ids``) and that card's
+    canonical lifecycle is finished (accepted), archived or superseded.  Before
+    each removal one manifest line (request_id, task_id, bytes, removed_at) is
+    fsynced to the ledger beside the root; a ledger failure keeps the entry.
+    Every kept entry is counted under a named reason in ``skipped``.
+    """
+    from . import process_launcher_ext5 as review_quarantine  # local import: cycle-safe
+    from . import worker_workspace
+    from .storage_observability import _tree_size
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "removed": 0,
+        "bytes": 0,
+        "errors": [],
+        "removals": [],
+        "skipped": {},
+    }
+    quarantine_root = review_quarantine.repo_quarantine_root(root)
+    if (
+        quarantine_root.is_symlink()
+        or quarantine_root.is_junction()
+        or not quarantine_root.is_dir()
+    ):
+        return result
+    skipped: dict[str, int] = result["skipped"]
+    errors: list[str] = result["errors"]
+
+    def _skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    expected_parent = quarantine_root.resolve(strict=False)
+
+    def _directly_under_root(entry: Path) -> bool:
+        try:
+            return (
+                not entry.is_symlink()
+                and not entry.is_junction()
+                and entry.is_dir()
+                and entry.resolve(strict=False).parent == expected_parent
+            )
+        except OSError:
+            return False
+
+    try:
+        entries = sorted(quarantine_root.iterdir())
+    except OSError as exc:
+        errors.append(f"{quarantine_root.name}: {type(exc).__name__}: {exc}"[:300])
+        result["ok"] = False
+        return result
+    candidates: list[tuple[Path, str, float]] = []
+    for entry in entries:
+        request_id = review_quarantine.entry_request_id(entry.name)
+        if request_id is None or not _directly_under_root(entry):
+            _skip("not_quarantine_entry")
+            continue
+        try:
+            age = now - _janitor_mtime(entry)
+        except OSError:
+            _skip("vanished")
+            continue
+        if age <= _REVIEW_QUARANTINE_MAX_AGE_SECONDS:
+            _skip("younger_than_max_age")
+            continue
+        candidates.append((entry, request_id, age))
+    if not candidates:
+        return result
+
+    owners, audit_truncated = review_quarantine.quarantined_owner_task_ids(
+        root, [entry.name for entry, _rid, _age in candidates]
+    )
+    if audit_truncated:
+        result["audit_scan_truncated"] = True
+    statuses = _quarantine_card_statuses(root, set(owners.values()))
+    for entry, request_id, age in candidates:
+        task_id = owners.get(entry.name, "")
+        if not task_id:
+            _skip("card_unknown")
+            continue
+        if statuses is None:
+            _skip("task_store_unreadable")
+            continue
+        status = statuses.get(task_id)
+        if status is None:
+            _skip("card_unknown")
+            continue
+        if status not in _FINISHED_STATUSES:
+            _skip("card_open")
+            continue
+        if not _directly_under_root(entry):
+            _skip("not_quarantine_entry")
+            continue
+        entry_bytes, _files = _tree_size(entry)
+        record = {
+            "action": "expire",
+            "request_id": request_id,
+            "task_id": task_id,
+            "card_status": status,
+            "entry": entry.name,
+            "bytes": entry_bytes,
+            "age_seconds": int(age),
+            "removed_at": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+        }
+        try:
+            review_quarantine.append_ledger_record(quarantine_root, record)
+        except OSError as exc:
+            _skip("ledger_write_failed")
+            errors.append(f"{entry.name}: ledger {type(exc).__name__}: {exc}"[:300])
+            continue
+        try:
+            worker_workspace._rmtree_workspace_owned(entry)
+        except (OSError, WorkspaceError) as exc:
+            errors.append(f"{entry.name}: {type(exc).__name__}: {exc}"[:300])
+            with contextlib.suppress(OSError):
+                review_quarantine.append_ledger_record(
+                    quarantine_root, {**record, "action": "expire_failed"}
+                )
+            continue
+        result["removed"] += 1
+        result["bytes"] += entry_bytes
+        if len(result["removals"]) < _SCRATCH_REPORT_LIMIT:
+            result["removals"].append(record)
+    result["ok"] = not errors
+    return result
+
+
 # The reviewer's candidate Source Graph overlay. Its single writer is
 # ``worker_ai_tools_mcp`` (``candidate_source_graph_<packet_sha256[:16]>.sqlite``
 # beside the review packet); this pattern only RECOGNISES that name for reclaim.
@@ -4221,6 +4393,8 @@ def _run_repository_cleanup(
         # After records: cards the records janitor removed are not compacted.
         ("task_store", lambda: _janitor_task_store(root)),
         ("scratch", lambda: _janitor_scratch(root, now)),
+        # NF-2026-02726: aged quarantine entries of closed cards, ledgered first.
+        ("review_quarantine", lambda: _janitor_review_quarantine(root, now)),
     )
     was_active = getattr(_JANITOR_ACTIVE, "active", False)
     was_sweep = getattr(_JANITOR_ACTIVE, "sweep", None)

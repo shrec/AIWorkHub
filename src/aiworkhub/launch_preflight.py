@@ -20,15 +20,27 @@ Checks whose inputs are fixed at launch and are covered here:
 
 ``depends_on`` acceptance is refused earlier, by ``launch_dependency_gate`` in
 ``ProcessManager._preflight_card`` (``dependency_not_done:<id>``).
+
+One check here is NOT a finalizer check: ``disk_space_refusal`` refuses with
+``disk_space_low:free_bytes=<n>,floor_bytes=<n>`` when the worktree volume's
+free space is below ``max(5 GiB, 5% of the volume)`` (NF-2026-02726), so a card
+is never launched into a full disk.
 """
 
 from __future__ import annotations
 
 import json
+import math
+import os
+import shutil
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from . import worker_workspace
+
+DISK_SPACE_LOW = "disk_space_low"
+DISK_SPACE_FLOOR_BYTES = 5 * 1024**3
+DISK_SPACE_FLOOR_FRACTION = 0.05
 
 
 def required_output_scope_violation(
@@ -68,7 +80,55 @@ def required_output_mismatch_error(
     )
 
 
+def _existing_ancestor(path: Path) -> Path | None:
+    """``path`` or its nearest existing ancestor (the worktree root may not exist yet)."""
+    for candidate in (path, *path.parents):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def disk_space_refusal(repo: Path) -> str | None:
+    """``disk_space_low:...`` when the worktree volume is nearly full, else ``None``.
+
+    A launch materialises a multi-GB workspace; on a nearly full volume it used
+    to fail later as an unrelated SQLite I/O error (``SQLITE_IOERR_SHMSIZE``,
+    NF-2026-02726).  The floor is ``max(DISK_SPACE_FLOOR_BYTES,
+    DISK_SPACE_FLOOR_FRACTION * total)`` of the volume holding the configured
+    worktree root.  An ``OSError`` from the probe does not refuse: the volume's
+    state is then unknown, and the launch's own I/O reports the real error.
+    """
+    root = Path(repo)
+    try:
+        target = worker_workspace.configured_worktree_root(root)
+    except (OSError, worker_workspace.WorkspaceError):
+        target = root
+    try:
+        probe = _existing_ancestor(Path(os.path.abspath(target)))
+        if probe is None:
+            return None
+        usage = shutil.disk_usage(probe)
+    except OSError:
+        return None
+    floor = max(DISK_SPACE_FLOOR_BYTES, math.ceil(usage.total * DISK_SPACE_FLOOR_FRACTION))
+    if usage.free < floor:
+        return f"{DISK_SPACE_LOW}:free_bytes={usage.free},floor_bytes={floor}"
+    return None
+
+
 def launch_refusal(repo: Path, card: Mapping[str, Any]) -> str | None:
+    """Return the launch refusal for ``card``, else ``None``.
+
+    The finalizer's own launch-fixed checks run first (their refusal is the
+    more specific one); the free-disk floor follows, for every card.
+    """
+    reason = _finalizer_refusal(repo, card)
+    if reason is not None:
+        return reason
+    return disk_space_refusal(repo)
+
+
+def _finalizer_refusal(repo: Path, card: Mapping[str, Any]) -> str | None:
     """Return the finalizer's refusal code for an unwinnable card, else ``None``.
 
     Every function is looked up on ``worker_workspace`` at call time, so the

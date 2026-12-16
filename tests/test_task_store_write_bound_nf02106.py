@@ -233,6 +233,7 @@ def _stub_other_steps(monkeypatch: pytest.MonkeyPatch) -> None:
         "_janitor_registrations": lambda root, base: {"pruned": 0},
         "_janitor_records": lambda root: {"tasks": {}},
         "_janitor_scratch": lambda root, now: {"ok": True, "removed": 0, "bytes": 0, "errors": []},
+        "_janitor_review_quarantine": lambda root, now: {"ok": True, "removed": 0, "bytes": 0, "errors": []},
     }.items():
         monkeypatch.setattr(storage_retention, name, stub)
 

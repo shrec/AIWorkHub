@@ -231,6 +231,7 @@ def test_janitor_runs_base_pin_step_after_worktrees(tmp_path: Path, monkeypatch)
     monkeypatch.setattr(storage_retention, "_janitor_unattributed",
                         lambda *_a: {"ok": True})
     monkeypatch.setattr(storage_retention, "_janitor_scratch", lambda *_a: {"ok": True})
+    monkeypatch.setattr(storage_retention, "_janitor_review_quarantine", lambda *_a: {"ok": True})
     monkeypatch.setattr(storage_retention, "_clear_janitor_step_needfix",
                         lambda *_a, **_k: None)
     monkeypatch.setattr(storage_retention, "_file_worktree_failure_needfix",
