@@ -100,6 +100,8 @@ from .tool_guard_hook import (
     IndexPolicy,
     glob_ignored as _glob_ignored,
     index_admits,
+    is_nested_linked_worktree_dir as _is_nested_linked_worktree_dir,
+    policy_exclusion as _policy_exclusion,
     under_include_root as _under_include_root,
 )
 from .storage_registry import (
@@ -1786,40 +1788,6 @@ VENDORED_DIR_NAMES = frozenset({
 def _is_vendored_path(relative_path: str) -> bool:
     parts = relative_path.replace("\\", "/").strip("/").split("/")[:-1]
     return any(part.casefold() in VENDORED_DIR_NAMES for part in parts)
-
-
-def _is_nested_linked_worktree_dir(repo_root: Path, directory: Path) -> bool:
-    """True when ``directory`` is a linked git worktree below ``repo_root``.
-
-    A linked worktree checkout carries a ``.git`` FILE whose ``gitdir:`` line
-    points at ``<main>/.git/worktrees/<name>``: only that shape is refused, so
-    the repository root itself, a submodule whose gitdir lives under
-    ``.git/modules/`` and a repository merely stored inside a folder named
-    ``worktrees`` all stay indexed. A malformed or unreadable ``.git`` file
-    never raises.
-    """
-    try:
-        if directory == repo_root:
-            return False
-        directory.relative_to(repo_root)
-    except ValueError:
-        return False
-    git_link = directory / ".git"
-    try:
-        if not git_link.is_file():
-            return False
-        text = git_link.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith("gitdir:"):
-            continue
-        target = stripped[len("gitdir:") :].strip()
-        segments = Path(target).parts
-        if len(segments) >= 2 and segments[-2] == "worktrees":
-            return True
-    return False
 
 
 _GIT_LS_FILES_IGNORED_TIMEOUT_SECONDS = 30
@@ -7010,37 +6978,6 @@ def _casefold_indexed_path(
     return matches[0]
 
 
-def _policy_exclusion(
-    policy: SourceGraphIgnorePolicy, relative: str, root: Path,
-) -> tuple[str, str] | None:
-    """``(rule_kind, rule)`` of the first discovery rule rejecting ``relative``, else None."""
-
-    name = relative.rpartition("/")[2]
-    suffix = Path(relative).suffix.casefold()
-    # An exact indexed basename (``CMakeLists.txt``) wins over its suffix; the
-    # directory and glob rules below still apply to it.
-    if name not in policy.indexed_filenames and suffix not in policy.indexed_extensions:
-        for language in sorted(policy.disabled_languages):
-            spec = sglanguages.LANGUAGE_BY_ID.get(language)
-            if spec is not None and (name in spec.filenames or suffix in spec.extensions):
-                return ("language", language)
-        return ("suffix", suffix or "<none>")
-    parts = relative.split("/")
-    for depth, name in enumerate(parts[:-1]):
-        if name in policy.exclude_dirs or name.endswith(".egg-info"):
-            return ("directory", name)
-        if _is_nested_linked_worktree_dir(root, root.joinpath(*parts[: depth + 1])):
-            return ("directory", "nested_linked_worktree")
-        prefix = "/".join(parts[: depth + 1])
-        for pattern in policy.exclude_globs:
-            if _glob_ignored(prefix, (pattern,), is_dir=True):
-                return ("glob", pattern)
-    for pattern in policy.exclude_globs:
-        if _glob_ignored(relative, (pattern,)):
-            return ("glob", pattern)
-    return None
-
-
 def _file_miss_fields(
     repo_root: Path, relative: str, line_range: tuple[int, int] | None,
 ) -> dict[str, Any]:
@@ -7063,7 +7000,12 @@ def _file_miss_fields(
         return {
             "found": False, "reason": "excluded_by_policy", "exists_on_disk": True,
             "rule_kind": exclusion[0], "rule": exclusion[1],
-            "fallback": _canonical_read_fallback(relative, "excluded_by_policy"),
+            # mode="lines" reads an excluded file itself, so it is named first.
+            "fallback": (
+                f"Source Graph mode=\"lines\" target='{relative}' query='START-END' "
+                "reads it without any Read; otherwise (pass limit): "
+                + _canonical_read_fallback(relative, "excluded_by_policy")
+            ),
         }
     fields: dict[str, Any] = {
         "found": False, "reason": "not_yet_indexed", "exists_on_disk": True,

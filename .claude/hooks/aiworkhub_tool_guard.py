@@ -36,11 +36,12 @@ Rules, first match wins:
   repo-local scratch root ``.scratch/``; checked before R5-R7. Write that
   creates a new scratch file is allowed, as R7 allows it elsewhere. A Read of
   a real PNG/JPEG/WEBP (suffix and magic bytes) under ``.scratch/<session_id>/``
-  of the calling session is also allowed, and so is a Read of a scratch file
-  the Source Graph policy excludes (``.scratch/<session_id>/<dir>/...``, which
-  Source Graph answers with excluded_by_policy and no preview). Edit, Write
-  over an existing file, and a Read of the session root's text or of another
-  session's non-excluded files stay denied.
+  of the calling session is also allowed, and so is a bounded Read (``limit``)
+  of a scratch file any Source Graph policy rule excludes (``policy_exclusion``;
+  Source Graph answers excluded_by_policy with no preview). A glob-excluded one
+  (``.scratch/<session_id>/<dir>/...``) is readable without a limit. Edit, Write
+  over an existing file, any other unbounded Read and a Read of a non-excluded
+  file stay denied.
 
 "Indexed" is Source Graph's own membership when its canonical database
 (``.aiworkhub/source_graph/source_graph.sqlite``) holds a readable generation:
@@ -78,6 +79,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Protocol
 from typing import Any
 
 REASON_MAX_CHARS = 400
@@ -782,6 +784,7 @@ class IndexPolicy:
 
     __slots__ = (
         "exclude_dirs", "exclude_globs", "include_roots", "indexed_extensions", "indexed_filenames",
+        "disabled_languages",
     )
 
     def __init__(
@@ -791,6 +794,7 @@ class IndexPolicy:
         include_roots: tuple[str, ...],
         indexed_extensions: frozenset[str],
         indexed_filenames: frozenset[str] = frozenset(),
+        disabled_languages: frozenset[str] = frozenset(),
     ) -> None:
         self.exclude_dirs = exclude_dirs
         self.exclude_globs = exclude_globs
@@ -798,6 +802,23 @@ class IndexPolicy:
         self.indexed_extensions = indexed_extensions
         # Exact basenames indexed whatever their suffix; empty admits none.
         self.indexed_filenames = indexed_filenames
+        # Only names the rule in ``policy_exclusion``; admission uses the sets above.
+        self.disabled_languages = disabled_languages
+
+
+class ExclusionPolicy(Protocol):
+    """What ``policy_exclusion`` reads: ``IndexPolicy`` or Source Graph's policy."""
+
+    @property
+    def exclude_dirs(self) -> frozenset[str]: ...
+    @property
+    def exclude_globs(self) -> tuple[str, ...]: ...
+    @property
+    def disabled_languages(self) -> frozenset[str]: ...
+    @property
+    def indexed_extensions(self) -> frozenset[str]: ...
+    @property
+    def indexed_filenames(self) -> frozenset[str]: ...
 
 
 def glob_ignored(relative_path: str, patterns: tuple[str, ...], *, is_dir: bool = False) -> bool:
@@ -853,6 +874,73 @@ def index_admits(policy: IndexPolicy, rel: str, *, is_dir: bool, ignored: bool) 
     return is_dir and any(root.startswith(rel + "/") for root in policy.include_roots)
 
 
+def is_nested_linked_worktree_dir(repo_root: Path, directory: Path) -> bool:
+    """True when ``directory`` is a linked git worktree below ``repo_root``.
+
+    A linked worktree checkout carries a ``.git`` FILE whose ``gitdir:`` line
+    points at ``<main>/.git/worktrees/<name>``: only that shape is refused, so
+    the repository root itself, a submodule whose gitdir lives under
+    ``.git/modules/`` and a repository merely stored inside a folder named
+    ``worktrees`` all stay indexed. A malformed or unreadable ``.git`` file
+    never raises.
+    """
+    try:
+        if directory == repo_root:
+            return False
+        directory.relative_to(repo_root)
+    except ValueError:
+        return False
+    git_link = directory / ".git"
+    try:
+        if not git_link.is_file():
+            return False
+        text = git_link.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("gitdir:"):
+            continue
+        target = stripped[len("gitdir:") :].strip()
+        segments = Path(target).parts
+        if len(segments) >= 2 and segments[-2] == "worktrees":
+            return True
+    return False
+
+
+def policy_exclusion(policy: ExclusionPolicy, relative: str, root: Path) -> tuple[str, str] | None:
+    """``(rule_kind, rule)`` of the first discovery rule rejecting ``relative``, else None.
+
+    The one exclusion decision: Source Graph answers ``excluded_by_policy``
+    from it and this guard opens the bounded Read that answer sanctions.
+    """
+
+    name = relative.rpartition("/")[2]
+    suffix = Path(relative).suffix.casefold()
+    # An exact indexed basename (``CMakeLists.txt``) wins over its suffix; the
+    # directory and glob rules below still apply to it.
+    if name not in policy.indexed_filenames and suffix not in policy.indexed_extensions:
+        for language in sorted(policy.disabled_languages):
+            filenames = LANGUAGE_FILENAMES.get(language, ())
+            if name in filenames or suffix in LANGUAGE_EXTENSIONS.get(language, ()):
+                return ("language", language)
+        return ("suffix", suffix or "<none>")
+    parts = relative.split("/")
+    for depth, name in enumerate(parts[:-1]):
+        if name in policy.exclude_dirs or name.endswith(".egg-info"):
+            return ("directory", name)
+        if is_nested_linked_worktree_dir(root, root.joinpath(*parts[: depth + 1])):
+            return ("directory", "nested_linked_worktree")
+        prefix = "/".join(parts[: depth + 1])
+        for pattern in policy.exclude_globs:
+            if glob_ignored(prefix, (pattern,), is_dir=True):
+                return ("glob", pattern)
+    for pattern in policy.exclude_globs:
+        if glob_ignored(relative, (pattern,)):
+            return ("glob", pattern)
+    return None
+
+
 def load_index_policy(root: Path) -> IndexPolicy:
     """Read Source Graph's repository policy file for the guard.
 
@@ -898,6 +986,7 @@ def load_index_policy(root: Path) -> IndexPolicy:
             if language not in disabled
             for filename in filenames
         ),
+        frozenset(disabled),
     )
 
 
@@ -1863,14 +1952,21 @@ def _tool_verdict(
             and path is not None
             and _own_scratch_image(scratch, path, session_id)
         )
-        # Source Graph answers excluded_by_policy, with no preview, for a scratch
-        # file its policy excludes (a throwaway repo copy): a Read is the only way in.
-        excluded_read = (
-            tool_name == "Read"
-            and scratch is not None
-            and glob_ignored(scratch, ctx.policy.exclude_globs)
-        )
-        if scratch is not None and not creates and not own_image and not excluded_read:
+        # Source Graph answers excluded_by_policy, with no preview, for a file its
+        # policy excludes and sanctions a bounded Read of it: the same decision
+        # opens that Read here. A glob-excluded scratch file (a throwaway repo
+        # copy) needs no limit: it was always readable whole.
+        excluded_read = False
+        if tool_name == "Read" and scratch is not None and path is not None and path.is_file():
+            limit = tool_input.get("limit")
+            excluded_read = policy_exclusion(ctx.policy, scratch, ctx.root) is not None and (
+                (type(limit) is int and limit > 0)
+                or glob_ignored(scratch, ctx.policy.exclude_globs)
+            )
+        if excluded_read:
+            # Not on to R5: its index test knows no nested linked worktree.
+            return None
+        if scratch is not None and not creates and not own_image:
             return "R8", scratch, ""
     if tool_name == "Read":
         target = ctx.indexed_file(file_path, glob=False)
@@ -3060,7 +3156,9 @@ __all__ = [
     "write_manager_watch_heartbeat",
     "glob_ignored",
     "index_admits",
+    "is_nested_linked_worktree_dir",
     "load_index_policy",
+    "policy_exclusion",
     "main",
     "manager_watch_command",
     "manager_watch_heartbeat_path",
