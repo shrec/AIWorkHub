@@ -33,6 +33,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
@@ -587,6 +588,39 @@ def plan_worktree_reclaim(
         "protection_reasons": protection_reasons,
         "pinned_predecessors": pinned_predecessors,
         "pinned_predecessor_bytes": pinned_predecessor_bytes,
+    }
+
+
+# How many of the largest kept trees the storage status names (NF-2026-02725).
+KEPT_TREE_REPORT_LIMIT = 10
+
+
+def summarize_kept_bytes(
+    plan: Mapping[str, Any], *, limit: int = KEPT_TREE_REPORT_LIMIT
+) -> dict[str, Any]:
+    """Explain a plan's kept bytes: totals per protection reason, largest trees.
+
+    Reads only :func:`plan_worktree_reclaim`'s own ``would_keep`` and
+    ``protection_reasons``, so "safe reclaimable 0 B" is shown next to the
+    exact reasons holding the bytes. A kept tree with no recorded reason is
+    counted as ``protected`` (the preview's own label), never dropped.
+    """
+    reasons = plan.get("protection_reasons") or {}
+    by_reason: dict[str, dict[str, int]] = {}
+    rows: list[dict[str, Any]] = []
+    for wt in plan.get("would_keep") or []:
+        wt_id = str(wt.get("id") or "")
+        reason = str(reasons.get(wt_id) or "protected")
+        size = int(wt.get("size_bytes") or 0)
+        bucket = by_reason.setdefault(reason, {"count": 0, "bytes": 0})
+        bucket["count"] += 1
+        bucket["bytes"] += size
+        rows.append({"id": wt_id, "reason": reason, "size_bytes": size})
+    rows.sort(key=lambda row: (-row["size_bytes"], row["id"]))
+    bounded = max(0, min(int(limit), 100))
+    return {
+        "kept_by_reason": dict(sorted(by_reason.items())),
+        "largest_kept": rows[:bounded],
     }
 
 
@@ -2458,14 +2492,137 @@ def _janitor_parallel(
     return [(item, error) for item, error in zip(items, outcomes) if error]
 
 
-def _janitor_worktrees(root: Path) -> dict[str, Any]:
+def _janitor_worktrees(root: Path, base: Path | None = None) -> dict[str, Any]:
+    """GC finalized workspaces, then name why every remaining tree is kept.
+
+    NF-2026-02725: :func:`plan_worktree_reclaim` and this executor must not
+    silently diverge. Every request directory still under ``base`` after the
+    sweep carries a recorded reason (the GC's own skip reason, else one derived
+    from the request's latest process event, else ``not_in_process_log``), so a
+    tree the planner lists as ``would_remove`` is either gone or explained.
+    ``base`` ``None`` means the root of the running janitor sweep
+    (:func:`_janitor_sweep_scope`); outside a sweep there is no accounting and
+    the historical result is returned unchanged.
+    """
     from . import process_launcher  # local import: cycle-safe
 
+    if base is None:
+        base = _janitor_sweep_scope()[0]
     # ONE full projection read per sweep (NF-2026-02116): the short-lived
     # manager's construction reconcile and its GC sweep share the read while
     # the ledger generation is unchanged; any append forces a fresh read.
     with process_launcher.shared_request_projection():
-        return process_launcher.ProcessManager(repo=root)._gc_finalized_workspaces()
+        manager = process_launcher.ProcessManager(repo=root)
+        result = manager._gc_finalized_workspaces()
+        if base is None:
+            return result
+        # The GC keeps its historical zero-argument signature (overrides and
+        # stubs stay valid); its keep reasons ride on the manager, and a GC
+        # that records none degrades every kept tree to the derived reason.
+        reasons = dict(getattr(manager, "_last_gc_keep_reasons", None) or {})
+        latest = manager._latest_by_request() if manager.process_log_path.exists() else {}
+    result["kept"] = _account_kept_trees(
+        Path(base), reasons, latest, process_launcher.GC_CANDIDATE_PROCESS_STATES
+    )
+    return result
+
+
+def _janitor_sweep_scope() -> tuple[Path | None, float | None]:
+    """``(worktree_base, now)`` of the janitor sweep running on this thread.
+
+    Set only by :func:`_run_repository_cleanup` for the duration of its steps,
+    so a step called directly (tests, tools) never walks a root it was not
+    explicitly given, and step stubs keep their one-argument signature.
+    """
+    scope = getattr(_JANITOR_ACTIVE, "sweep", None)
+    if not isinstance(scope, tuple) or len(scope) != 2:
+        return None, None
+    return scope
+
+
+def _managed_request_dirs(base: Path) -> tuple[list[tuple[str, Path, bool]], bool]:
+    """Sorted ``(request_id, dir, unsafe)`` of the request directories under ``base``.
+
+    Bounded by ``_BASE_PIN_SCAN_MAX_ENTRIES`` (the second value reports a cut).
+    Dot-named entries (the quarantine) and names that are no request id are not
+    request directories; a symlinked or junction entry is listed as ``unsafe``
+    and never followed.
+    """
+    rows: list[tuple[str, Path, bool]] = []
+    truncated = False
+    try:
+        iterator = os.scandir(base)
+    except FileNotFoundError:
+        return rows, False
+    with iterator:
+        for entry in iterator:
+            if len(rows) >= _BASE_PIN_SCAN_MAX_ENTRIES:
+                truncated = True
+                break
+            if entry.name.startswith(".") or not _ID_RE.fullmatch(entry.name):
+                continue
+            try:
+                linked = entry.is_symlink() or bool(
+                    getattr(entry, "is_junction", lambda: False)()
+                )
+                if not linked and not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                linked = True
+            rows.append((entry.name, Path(entry.path), linked))
+    rows.sort(key=lambda row: row[0])
+    return rows, truncated
+
+
+def _gc_keep_reason(event: Any, gc_states: frozenset[str] | set[str]) -> str:
+    """Why the GC sweep did not visit a request: derived from its latest event."""
+    if not isinstance(event, Mapping):
+        return "not_in_process_log"
+    state = str(event.get("state") or "")
+    if state not in gc_states:
+        return f"process_not_terminal:{state or 'unknown'}"[:80]
+    if event.get("workspace_quarantined"):
+        return "workspace_quarantined"
+    if not event.get("workspace_retained"):
+        return "workspace_not_retained"
+    # Liveness was never probed here: only the GC's own probe may say process_alive.
+    return "keep_reason_unrecorded"
+
+
+def _reason_key(reason: str) -> str:
+    """Count key of a skip reason: drop free-text tails (exception text, paths)."""
+    if reason.startswith("process_not_terminal:"):
+        return reason[:80]
+    return reason.split(":", 1)[0][:80] or "unnamed"
+
+
+def _account_kept_trees(
+    base: Path,
+    gc_reasons: Mapping[str, str],
+    latest: Mapping[str, Any],
+    gc_states: frozenset[str] | set[str],
+) -> dict[str, Any]:
+    """Per-tree and per-reason account of the trees still under ``base``."""
+    rows, truncated = _managed_request_dirs(base)
+    counts: dict[str, int] = {}
+    trees: list[dict[str, str]] = []
+    for request_id, _path, unsafe in rows:
+        reason = gc_reasons.get(request_id) or "not_gc_candidate"
+        if unsafe:
+            reason = "unsafe_workspace_shape"
+        elif reason == "not_gc_candidate":
+            reason = _gc_keep_reason(latest.get(request_id), gc_states)
+        key = _reason_key(reason)
+        counts[key] = counts.get(key, 0) + 1
+        if len(trees) < _BASE_PIN_SKIP_REPORT_LIMIT:
+            trees.append({"id": request_id, "reason": reason[:200]})
+    return {
+        "count": len(rows),
+        "by_reason": dict(sorted(counts.items())),
+        "trees": trees,
+        "trees_truncated": len(rows) > len(trees),
+        "scan_truncated": truncated,
+    }
 
 
 def _prune_decided_rework_deltas(root: Path, now: float) -> dict[str, Any]:
@@ -3510,6 +3667,16 @@ _BASE_PIN_SCAN_MAX_ENTRIES = 50_000
 _BASE_PIN_SKIP_REPORT_LIMIT = 200
 
 
+def _record_pin_skip(result: dict[str, Any], request_id: str, reason: str) -> None:
+    """Count one skipped request by reason; list it until the report limit."""
+    counts = result["skipped_by_reason"]
+    counts[reason] = counts.get(reason, 0) + 1
+    if len(result["skipped"]) < _BASE_PIN_SKIP_REPORT_LIMIT:
+        result["skipped"].append({"request_id": request_id, "reason": reason})
+    else:
+        result["skipped_truncated"] = True
+
+
 def _is_base_pin_artifact(name: str) -> bool:
     """A base pin or candidate overlay, or one of its SQLite sidecars."""
     from .source_graph_partition import _BASE_PIN_NAME  # local import: cycle-safe
@@ -3631,13 +3798,7 @@ def _reclaim_terminal_base_pins(
     if not verified:
         result["refused"] = "protection_unverified"
 
-    def skip(request_id: str, reason: str) -> None:
-        counts = result["skipped_by_reason"]
-        counts[reason] = counts.get(reason, 0) + 1
-        if len(result["skipped"]) < _BASE_PIN_SKIP_REPORT_LIMIT:
-            result["skipped"].append({"request_id": request_id, "reason": reason})
-        else:
-            result["skipped_truncated"] = True
+    skip = partial(_record_pin_skip, result)
 
     for request_id in sorted(latest):
         event = latest[request_id]
@@ -3704,14 +3865,219 @@ def _reclaim_terminal_base_pins(
     return result
 
 
-def _janitor_base_pins(root: Path) -> dict[str, Any]:
+def _stranded_home_mtime(request_dir: Path, home: Path) -> float:
+    """Newest mtime of a request dir, its home and pin runtime dir, and their files.
+
+    Directory mtimes miss writes to existing files (a pin or its -wal/-shm
+    sidecar), so the regular files directly inside ``home`` and
+    ``home/task_mcp_worker_runtime`` count too: one non-recursive scan each,
+    an unreadable entry is ignored, an unreadable directory propagates.
+    Both scans together read at most ``_BASE_PIN_SCAN_MAX_ENTRIES`` entries;
+    past that an ``OSError`` propagates, because a partial scan can never
+    prove the home idle (the caller keeps it as ``home_unreadable``).
+    """
+    newest = _janitor_mtime(request_dir)
+    scanned = 0
+    for path in (home, home / "task_mcp_worker_runtime"):
+        try:
+            newest = max(newest, path.lstat().st_mtime)
+            entries = os.scandir(path)
+        except FileNotFoundError:
+            continue
+        with entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > _BASE_PIN_SCAN_MAX_ENTRIES:
+                    raise OSError(f"home_scan_truncated:{path}")
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+                except OSError:
+                    continue
+    return newest
+
+
+_GITFILE_READ_LIMIT = 4096
+
+
+def _owned_by_repo(worktree_gitfile: Path, common_dir: str) -> bool:
+    """True when a linked worktree's ``.git`` file points into ``common_dir``.
+
+    Both sides are resolved and ``normcase``d (git prints ``D:/...`` on
+    Windows). A ``.git`` file larger than ``_GITFILE_READ_LIMIT`` bytes is
+    never read whole and is not proof of ownership.
+    """
+    if not common_dir:
+        return False
+    try:
+        if worktree_gitfile.is_symlink() or not worktree_gitfile.is_file():
+            return False
+        with open(worktree_gitfile, "rb") as fh:
+            raw = fh.read(_GITFILE_READ_LIMIT + 1)
+    except OSError:
+        return False
+    if len(raw) > _GITFILE_READ_LIMIT:
+        return False
+    text = raw.decode("utf-8", errors="replace")
+    first = text.splitlines()[0].strip() if text.strip() else ""
+    if not first.startswith("gitdir:"):
+        return False
+    target = Path(first[len("gitdir:"):].strip())
+    if not target.is_absolute():
+        target = worktree_gitfile.parent / target
+    try:
+        resolved = os.path.normcase(str(target.resolve()))
+        owner = os.path.normcase(str(Path(common_dir).resolve()))
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return resolved.startswith(owner.rstrip("\\/") + os.sep)
+
+
+def _reclaim_stranded_base_pins(
+    root: Path,
+    base: Path,
+    *,
+    latest: Mapping[str, Mapping[str, Any]],
+    terminal_states: frozenset[str] | set[str],
+    active: set[str],
+    protected: Mapping[str, str],
+    verified: bool,
+    process_dead: Callable[[Mapping[str, Any]], bool],
+    reviewers_running: Callable[[str, str], bool],
+    now: float,
+) -> dict[str, Any]:
+    """Reclaim pins of request homes the process log cannot reach (NF-2026-02725).
+
+    The log-driven pass locates a home only through the request record, so a
+    pruned record, a deleted metadata file, an event with no state or an
+    unprovable pid strands a ~1 GB pin forever. This pass walks ``base``
+    (the managed worktrees root) instead and derives each home from the
+    directory layout (``<base>/<request_id>/home``), proven by
+    ``assert_gc_safe_workspace_shape``. A pin is a recoverable cache, so it goes
+    once nothing can read it; every keep guard of the log pass still applies:
+    ``process_alive`` (launcher liveness), a protection reason (except
+    ``blocked_terminal_candidate_retained``), ``review_ready``, a known
+    non-terminal state, ``reviewer_running``/``reviewer_state_unknown``. A
+    request absent from this repository's log must also be owned by it
+    (``owner_unverified``). Past those, the pin goes when the pid is proven dead
+    on a terminal state, or when the home is unmodified for
+    ``JANITOR_MIN_AGE_SECONDS`` (else ``stranded_under_age``).
+    """
+    from . import process_launcher  # local import: cycle-safe
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "scanned": 0,
+        "reclaimed_requests": 0,
+        "removed": 0,
+        "bytes": 0,
+        "skipped": [],
+        "skipped_by_reason": {},
+        "skipped_truncated": False,
+        "errors": [],
+        "scan_truncated": False,
+    }
+    if not verified:
+        result["refused"] = "protection_unverified"
+        return result
+
+    skip = partial(_record_pin_skip, result)
+
+    rows, result["scan_truncated"] = _managed_request_dirs(base)
+    common_dir: list[str] = []
+    for request_id, request_dir, unsafe in rows:
+        result["scanned"] += 1
+        home = request_dir / "home"
+        try:
+            if unsafe or home.is_symlink() or bool(
+                getattr(home, "is_junction", lambda: False)()
+            ):
+                skip(request_id, "unsafe_workspace_shape")
+                continue
+            if not home.is_dir():
+                continue
+        except OSError:
+            skip(request_id, "home_unreadable")
+            continue
+        try:
+            process_launcher.assert_gc_safe_workspace_shape(
+                request_id, request_dir / "worktree", home, repo=root
+            )
+        except (KeyError, TypeError, ValueError, WorkspaceError):
+            skip(request_id, "unsafe_workspace_shape")
+            continue
+        event = latest.get(request_id)
+        state = str(event.get("state") or "") if isinstance(event, Mapping) else ""
+        if request_id in active:
+            skip(request_id, "process_alive")
+            continue
+        protected_reason = protected.get(request_id)
+        if protected_reason and protected_reason != "blocked_terminal_candidate_retained":
+            skip(request_id, protected_reason)
+            continue
+        if state == "review_ready":
+            skip(request_id, "review_ready")
+            continue
+        if state and state not in terminal_states:
+            skip(request_id, f"process_not_terminal:{state}"[:80])
+            continue
+        if not isinstance(event, Mapping):
+            if not common_dir:
+                common_dir.append(worktree_storage._git_common_dir(root))
+            if not _owned_by_repo(request_dir / "worktree" / ".git", common_dir[0]):
+                skip(request_id, "owner_unverified")
+                continue
+        task_id = str(event.get("task_id") or "") if isinstance(event, Mapping) else ""
+        try:
+            running = reviewers_running(task_id, request_id)
+        except Exception:  # noqa: BLE001 -- unknown liveness is never "not running"
+            skip(request_id, "reviewer_state_unknown")
+            continue
+        if running:
+            skip(request_id, "reviewer_running")
+            continue
+        dead = False
+        if isinstance(event, Mapping) and state in terminal_states:
+            try:
+                dead = bool(process_dead(event))
+            except Exception:  # noqa: BLE001 -- an unprovable death is not proof
+                dead = False
+        if not dead:
+            try:
+                stale = now - _stranded_home_mtime(request_dir, home) >= JANITOR_MIN_AGE_SECONDS
+            except OSError:
+                skip(request_id, "home_unreadable")
+                continue
+            if not stale:
+                skip(request_id, "stranded_under_age")
+                continue
+        outcome = _reclaim_home_base_pins(home)
+        if outcome["removed"]:
+            result["reclaimed_requests"] += 1
+        result["removed"] += outcome["removed"]
+        result["bytes"] += outcome["bytes"]
+        if outcome["scan_truncated"]:
+            result["errors"].append(f"scan_truncated:{request_id}")
+        result["errors"].extend(f"{request_id}:{error}" for error in outcome["errors"])
+    result["errors"] = result["errors"][:_BASE_PIN_SKIP_REPORT_LIMIT]
+    result["ok"] = not result["errors"]
+    return result
+
+
+def _janitor_base_pins(
+    root: Path, worktree_base: Path | None = None, now: float | None = None
+) -> dict[str, Any]:
     """Janitor step: reclaim pins/overlays of terminal, unread requests.
 
     Every decision is the launcher's or this module's existing one: the GC's
     candidate process states, ``_active_request_ids`` and
     ``_process_proven_dead`` for liveness, ``_live_lens_reviewers`` for
     reviewer children, :func:`_protected_attempt_ids` for card protection and
-    ``assert_gc_safe_workspace_shape`` for the home it walks.
+    ``assert_gc_safe_workspace_shape`` for the home it walks. Given a managed
+    worktree root (``worktree_base``, else the running janitor sweep's root,
+    :func:`_janitor_sweep_scope`) it also walks that root for stranded homes
+    (:func:`_reclaim_stranded_base_pins`, reported under ``stranded``); a
+    direct call with no root walks nothing beyond the process log.
     """
     from . import process_launcher  # local import: cycle-safe
 
@@ -3787,6 +4153,31 @@ def _janitor_base_pins(root: Path) -> dict[str, Any]:
         reviewers_running=reviewers_running,
         home_of=home_of,
     )
+    scope_base, scope_now = _janitor_sweep_scope()
+    if worktree_base is None:
+        worktree_base = scope_base
+    if now is None:
+        now = scope_now
+    if worktree_base is not None:
+        stranded = _reclaim_stranded_base_pins(
+            root,
+            Path(worktree_base),
+            latest=latest,
+            terminal_states=process_launcher.GC_CANDIDATE_PROCESS_STATES,
+            active=active,
+            protected=protected,
+            verified=verified,
+            process_dead=process_dead,
+            reviewers_running=reviewers_running,
+            now=time.time() if now is None else float(now),
+        )
+        result["stranded"] = stranded
+        for key in ("reclaimed_requests", "removed", "bytes"):
+            result[key] = int(result.get(key) or 0) + int(stranded[key])
+        if stranded["errors"]:
+            errors = list(result.get("errors") or []) + list(stranded["errors"])
+            result["errors"] = errors[:_BASE_PIN_SKIP_REPORT_LIMIT]
+            result["ok"] = False
     # Only past the process-log check: a request with no events counts as
     # finished, so sweeping without a log would delete every overlay.
     try:
@@ -3832,7 +4223,12 @@ def _run_repository_cleanup(
         ("scratch", lambda: _janitor_scratch(root, now)),
     )
     was_active = getattr(_JANITOR_ACTIVE, "active", False)
+    was_sweep = getattr(_JANITOR_ACTIVE, "sweep", None)
     _JANITOR_ACTIVE.active = True
+    # The managed root and clock of THIS sweep, read by the worktree and
+    # base-pin steps (NF-2026-02725) without widening their stubbable
+    # one-argument signatures; cleared in ``finally``.
+    _JANITOR_ACTIVE.sweep = (worktree_base, now)
     try:
         for name, step in steps:
             completed = _janitor_step(root, name, step, result)
@@ -3852,6 +4248,7 @@ def _run_repository_cleanup(
                 _clear_janitor_step_needfix(root, name, result)
     finally:
         _JANITOR_ACTIVE.active = was_active
+        _JANITOR_ACTIVE.sweep = was_sweep
     result["ok"] = not any(
         isinstance(result.get(name), dict) and result[name].get("ok") is False
         for name, _step in steps

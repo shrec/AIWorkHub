@@ -9436,7 +9436,12 @@ class ProcessManager:
         A worktree the sweep tried and failed to release (a seal or a cleanup
         that failed) is reported under ``failures`` -- bounded, and only when
         there is one -- so a stuck worktree is visible instead of silently kept.
+        Every visited request's keep reason (``not_gc_candidate`` when it is no
+        GC candidate) is left on ``self._last_gc_keep_reasons`` (NF-2026-02725)
+        so the returned summary keeps its exact historical shape.
         """
+        reasons: dict[str, str] = {}
+        self._last_gc_keep_reasons = reasons
         # Only a sweep over an existing ledger raises it (0 only reads): a read-only server writes none.
         floor = WORKTREE_RETENTION_RULE_VERSION if self.process_log_path.exists() else 0
         recorded = record_rule_version(self.process_log_path.parent, floor)
@@ -9462,6 +9467,7 @@ class ProcessManager:
                     continue
             result = self._gc_finalized_workspace(request_id, event, snapshot=snapshot)
             if result is None:
+                reasons[request_id] = "not_gc_candidate"
                 continue
             scanned += 1
             if result.get("gc"):
@@ -9469,6 +9475,7 @@ class ProcessManager:
                 continue
             skipped += 1
             reason = str(result.get("reason") or "")
+            reasons[request_id] = reason or "unnamed"
             if (
                 reason.startswith(("rework_seal_failed:", "cleanup_failed:"))
                 and len(failures) < _GC_FAILURE_REPORT_LIMIT

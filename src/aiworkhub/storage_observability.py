@@ -575,6 +575,9 @@ def _measure(repo_root: Path) -> dict[str, Any]:
             "eligible_count": len(cleanup.get("would_remove") or []),
             "protected_count": len(cleanup.get("would_keep") or []),
             "eligible_bytes": int(cleanup.get("reclaim_bytes") or 0),
+            # Why bytes are kept (NF-2026-02725): per protection reason and the
+            # largest kept trees, so "safe reclaimable 0 B" names its cause.
+            **storage_retention.summarize_kept_bytes(cleanup),
             "dry_run": True,
             "repository_scoped": True,
             "orphaned_excluded": True,
