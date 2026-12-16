@@ -98,7 +98,10 @@ def test_reviewer_prep_thread_is_not_daemon(monkeypatch: Any) -> None:
     assert len(created) == 1, created
     thread_kwargs = created[0]
     assert thread_kwargs["daemon"] is False
-    assert thread_kwargs["target"] == owner._launch_reserved_quality_reviewer
+    # NF-2026-02712: the owner thread runs the unchanged reserved-reviewer owner
+    # through the lane-fallback wrapper, which hands it exactly its own kwargs.
+    assert thread_kwargs["target"] is _qr.run_reviewer_owner_with_lane_fallback
+    assert thread_kwargs["kwargs"]["lane_manager"] is owner
     assert thread_kwargs["kwargs"]["request_id"] == _REQUEST_ID
     assert thread_kwargs["name"] == f"aiworkhub-reviewer-{_REQUEST_ID[:8]}"
 

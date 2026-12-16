@@ -25,14 +25,19 @@ if TYPE_CHECKING:
 __all__ = [
     "CANCEL_DISPOSED_REVIEWER_PROCESSES_SEAM_NAMES",
     "ENSURE_QUALITY_REVIEWER_CARD_BOUND_SEAM_NAMES",
+    "LANE_FALLBACK_SCHEMA_ID",
+    "LANE_FALLBACK_TASK_SUFFIX",
     "LAUNCH_QUALITY_REVIEWER_SEAM_NAMES",
     "PREPARED_QUALITY_REVIEW_SEAM_NAMES",
     "QUALITY_REVIEW_PRIOR_FINDINGS_SEAM_NAMES",
     "cancel_disposed_reviewer_processes",
     "ensure_quality_reviewer_card_bound",
+    "lane_fallback_infrastructure_reason",
     "launch_quality_reviewer",
     "prepared_quality_review",
     "quality_review_prior_findings",
+    "relaunch_blocked_reviewer_on_next_lane",
+    "run_reviewer_owner_with_lane_fallback",
 ]
 
 # Each function's complete runtime free-variable set on ``process_launcher``.
@@ -894,10 +899,19 @@ def launch_quality_reviewer(
     # owner returns once the provider is committed, or at its own pre-provider
     # launch ceiling (``quality_review_launch_timeout``); a hard-killed owner
     # is still retired by the existing reservation recovery.
-    threading.Thread(
-        target=self._launch_reserved_quality_reviewer,
-        kwargs={
+    # NF-2026-02712: the same owner thread then relaunches an AUTOMATIC lens
+    # once on the next launchable lane when its attempt ended blocked for an
+    # infrastructure reason (``run_reviewer_owner_with_lane_fallback``).
+    # NF-01729: this module's own function is reached through a body local.
+    from . import process_launcher_quality_reviewer as _qr
 
+    threading.Thread(
+        target=_qr.run_reviewer_owner_with_lane_fallback,
+        kwargs={
+            "lane_manager": self,
+            "lane_target_card": _target_card,
+            "lane_target_claim_epoch": target_claim_epoch,
+            "lane_automatic": not refuse_live_lens and not hedge_incumbent_request_id,
             "request_id": request_id,
             "target_request_id": target_request_id,
             "target_task_id": target_task_id,
@@ -1045,3 +1059,311 @@ def cancel_disposed_reviewer_processes(
         **({"superseded_cards": superseded_cards} if superseded_cards else {}),
         **({"cleanup_deferred": deferred} if deferred else {}),
     }
+
+
+# --- automatic reviewer lane fallback (NF-2026-02712) -----------------------
+#
+# Seen on a hosted repository: the automatic correctness reviewer of a card whose
+# worker ran on the claude runner went to the opencode route and blocked there;
+# nothing re-routed it and the manager launched a claude_cli reviewer by hand.
+# Relaunching the same lens on the next launchable lane is mechanical, so the
+# deferred owner thread does it once.  Everything below fails CLOSED: a ledger
+# that cannot be read, a lane that cannot be named or a reason that is not
+# plainly infrastructure leaves the blocked attempt exactly as recorded.
+LANE_FALLBACK_SCHEMA_ID = "aiworkhub.reviewer_lane_fallback.v1"
+# The fallback reviewer's task id is the blocked one's plus this suffix.  The id
+# is the durable once-guard: it is derived (never random), so a second pass
+# finds the first fallback in the ledger, and a task id that already carries it
+# is itself a fallback and is never relaunched again.
+LANE_FALLBACK_TASK_SUFFIX = "-lanefb"
+_LANE_REASON_LIMIT = 500
+_PREPARATION_TIMEOUT_REASON = "quality_review_preparation_timeout"
+_LAUNCH_TIMEOUT_REASON = "quality_review_launch_timeout"
+_LAUNCH_FAILED_PREFIX = "quality_review_launch_failed:"
+# ALLOWLIST: a launch failure is a lane fault only when its detail (the text the
+# launcher writes after ``quality_review_launch_failed:`` -- an exception text,
+# a launch receipt's ``error`` or ``blocked_reason``) names one of these: the
+# executable or spawn was not found, a timeout, a connection or unavailable
+# lane, a provider that exited before commit, or a blocked/unlaunchable route
+# (the NF-2026-02712 incident).  An empty or unknown detail is NOT a lane fault.
+_INFRASTRUCTURE_DETAIL_TOKENS = (
+    "not found", "not_found", "notfound", "no such file", "executable",
+    "spawn", "timeout", "timed out", "timed_out", "connection", "unavailable",
+    "exited before", "exited_before", "provider_exited", "provider_crash",
+    "unlaunchable", "route_blocked", "route_refused", "lane_blocked",
+)
+# A detail naming one of these is a verdict about the candidate, the policy or
+# the manager, never about the lane -- even when it also carries an allowlisted
+# token (``deepseek_credential_missing:helper_unavailable``) -- so it vetoes.
+_NON_INFRASTRUCTURE_DETAIL_TOKENS = (
+    "auth", "cancel", "credential", "finding", "not_review_ready", "policy",
+    "stale", "supersed", "target_invalid",
+)
+
+
+def lane_fallback_infrastructure_reason(reason: Any) -> bool:
+    """Whether a blocked reviewer attempt's reason is a lane/infrastructure failure.
+
+    Only a launch or preparation timeout, or a launch failure whose detail
+    names an allowlisted lane fault and no candidate/policy verdict, qualifies.
+    Preparation refusals wrap every builder error in
+    ``REVIEWER_PREPARATION_REFUSED_REASON_PREFIX``, so the INNER token decides;
+    an empty or unrecognised reason is not infrastructure (fail closed).
+    """
+    from .reviewer_reservation_recovery import (
+        REVIEWER_PREPARATION_REFUSED_REASON_PREFIX,
+    )
+
+    text = str(reason or "").strip()
+    inner = (
+        text[len(REVIEWER_PREPARATION_REFUSED_REASON_PREFIX):]
+        if text.startswith(REVIEWER_PREPARATION_REFUSED_REASON_PREFIX)
+        else text
+    )
+    if inner.startswith(_PREPARATION_TIMEOUT_REASON) or text.startswith(
+        _LAUNCH_TIMEOUT_REASON
+    ):
+        return True
+    if text.startswith(_LAUNCH_FAILED_PREFIX):
+        detail = text[len(_LAUNCH_FAILED_PREFIX):].strip().lower()
+        if not detail or any(token in detail for token in _NON_INFRASTRUCTURE_DETAIL_TOKENS):
+            return False
+        return any(token in detail for token in _INFRASTRUCTURE_DETAIL_TOKENS)
+    return False
+
+
+def _lane_attempt(event: Mapping[str, Any], owner_kwargs: Mapping[str, Any]) -> dict[str, str]:
+    """The exact route and block reason one reviewer attempt is recorded with."""
+    return {
+        "request_id": str(owner_kwargs.get("request_id") or ""),
+        "task_id": str(owner_kwargs.get("reviewer_task_id") or ""),
+        "runner": str(owner_kwargs.get("runner") or event.get("runner") or ""),
+        "adapter_id": str(owner_kwargs.get("adapter_id") or event.get("adapter_id") or ""),
+        "model": str(owner_kwargs.get("model") or event.get("model") or ""),
+        "blocked_reason": str(event.get("blocked_reason") or "")[:_LANE_REASON_LIMIT],
+    }
+
+
+def _record_lane_fallback(
+    manager: Any, event: Mapping[str, Any], record: Mapping[str, Any]
+) -> bool:
+    """Append the attempt's own latest row again, carrying the lane record.
+
+    The row replaces the attempt in the latest-by-request projection, so it
+    keeps every identity field and the ``blocked`` state; only ``lane_fallback``
+    is added.  A write that fails leaves the attempt exactly as it was.
+    """
+    try:
+        manager._append_event({**dict(event), "lane_fallback": dict(record)})
+    except Exception:  # noqa: BLE001 -- recording must never undo the block
+        return False
+    return True
+
+
+def _next_launchable_lane(
+    manager: Any,
+    target_card: Any,
+    failed: tuple[str, str, str],
+    task_id: str,
+    lens: str,
+    ranker_errors: list[str] | None = None,
+) -> dict[str, str] | None:
+    """The next lane to launch the lens on, or ``None`` when none is left.
+
+    Workforce-ranked lanes come first (the failed route and its whole adapter
+    are excluded, so the ranker cannot hand the same lane back); the target
+    card's own adapter (``claude_cli`` for a claude runner) is the last resort.
+    Both go through the orchestrator's own launchability rules.
+    """
+    from . import review_orchestrator as ro
+
+    adapter_id = failed[1]
+    ranker_error = ""
+    try:
+        route = ro.select_reviewer_route(
+            manager.repo,
+            task_id,
+            lens,
+            excluded_routes=frozenset({failed}),
+            excluded_adapters=frozenset({adapter_id}) if adapter_id else frozenset(),
+        )
+    except Exception as exc:  # noqa: BLE001 -- no ranked lane: try the card's own adapter
+        # The fallback stays, but the ranker's fault is named, never silent.
+        ranker_error = f"{type(exc).__name__}: {exc}"[:_LANE_REASON_LIMIT]
+        if ranker_errors is not None:  # a no_lane outcome names it too
+            ranker_errors.append(ranker_error)
+        route = None
+    if isinstance(route, dict) or hasattr(route, "get"):
+        picked = (
+            str(route.get("runner") or ""),
+            str(route.get("adapter_id") or ""),
+            str(route.get("model") or ""),
+        )
+        if picked[0] and picked[1] and picked != failed and picked[1] != adapter_id:
+            return {
+                "runner": picked[0], "adapter_id": picked[1], "model": picked[2],
+                "source": "workforce_ranked",
+            }
+    card = target_card if hasattr(target_card, "get") else {}
+    own_runner = str(card.get("runner") or "")
+    own_adapter = str(card.get("adapter_id") or "")
+    if own_runner and own_adapter and own_adapter != adapter_id:
+        folded, absent = ro.fold_reviewer_runner(own_runner)
+        own_model = str(card.get("model") or "")
+        candidate = {"runner": folded, "adapter_id": own_adapter, "model": own_model}
+        if not absent and not ro.reviewer_route_adapter_refusal(candidate):
+            lane = {**candidate, "source": "target_card_adapter"}
+            if ranker_error:
+                lane["ranker_error"] = ranker_error
+            return lane
+    return None
+
+
+def _spent_lane_record(
+    latest: Mapping[str, Any], fallback_task_id: str
+) -> Mapping[str, Any] | None:
+    """The ledger's record of the fallback launched for ``fallback_task_id``."""
+    for row in latest.values():
+        record = row.get("lane_fallback") if hasattr(row, "get") else None
+        attempt = record.get("fallback_attempt") if hasattr(record, "get") else None
+        if (
+            hasattr(attempt, "get")
+            and attempt.get("task_id") == fallback_task_id
+            and hasattr(record.get("first_attempt"), "get")
+        ):
+            return record
+    return None
+
+
+def relaunch_blocked_reviewer_on_next_lane(
+    manager: Any,
+    *,
+    target_card: Any,
+    target_claim_epoch: str,
+    automatic: bool,
+    owner_kwargs: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Relaunch a blocked automatic reviewer's lens once, or report it exhausted.
+
+    Returns the lane record it wrote, or ``None`` when nothing was done: the
+    attempt is not terminally blocked, was launched by hand or as a hedge, was
+    blocked for a reason that is not infrastructure, or its once-per-lens slot
+    is already spent.  A blocked FALLBACK attempt is never relaunched; its
+    record names both reasons instead.
+    """
+    request_id = str(owner_kwargs.get("request_id") or "")
+    task_id = str(owner_kwargs.get("reviewer_task_id") or "")
+    lens = str(owner_kwargs.get("lens") or "")
+    latest = manager._latest_by_request()
+    event = latest.get(request_id)
+    if not request_id or not task_id or not hasattr(event, "get"):
+        return None
+    if event.get("state") != "blocked":
+        return None
+    attempt = _lane_attempt(event, owner_kwargs)
+    if task_id.endswith(LANE_FALLBACK_TASK_SUFFIX):
+        spent = _spent_lane_record(latest, task_id)
+        if spent is None:
+            return None
+        record = {
+            "schema_id": LANE_FALLBACK_SCHEMA_ID,
+            "lens": lens,
+            "outcome": "exhausted",
+            "first_attempt": dict(spent["first_attempt"]),
+            "fallback_attempt": attempt,
+            "blocked_reasons": [
+                str(spent["first_attempt"].get("blocked_reason") or ""),
+                attempt["blocked_reason"],
+            ],
+        }
+        _record_lane_fallback(manager, event, record)
+        return record
+    if not automatic or not lane_fallback_infrastructure_reason(attempt["blocked_reason"]):
+        return None
+    fallback_task_id = task_id + LANE_FALLBACK_TASK_SUFFIX
+    if any(
+        hasattr(row, "get") and row.get("task_id") == fallback_task_id
+        for row in latest.values()
+    ):
+        return None  # this lens already spent its one fallback
+    ranker_errors: list[str] = []
+    lane = _next_launchable_lane(
+        manager,
+        target_card,
+        (attempt["runner"], attempt["adapter_id"], attempt["model"]),
+        fallback_task_id,
+        lens,
+        ranker_errors=ranker_errors,
+    )
+    base = {
+        "schema_id": LANE_FALLBACK_SCHEMA_ID,
+        "lens": lens,
+        "first_attempt": attempt,
+    }
+    if lane is None:
+        # Nothing was launched, so the attempt's one ``blocked`` row stays as the
+        # owner wrote it; the record is returned for the caller only.
+        no_lane = {**base, "outcome": "no_lane"}
+        if ranker_errors:
+            no_lane["ranker_error"] = ranker_errors[0]
+        return no_lane
+    fallback = {"task_id": fallback_task_id, **lane}
+    if lane.get("ranker_error"):
+        base["ranker_error"] = lane["ranker_error"]
+    record = {**base, "outcome": "fallback_launched", "fallback_attempt": fallback}
+    # The record is written BEFORE the relaunch: the fallback's own owner reads
+    # it back to name both reasons if it blocks too.
+    if not _record_lane_fallback(manager, event, record):
+        return None
+    receipt = launch_quality_reviewer(
+        manager,
+        target_request_id=str(owner_kwargs.get("target_request_id") or ""),
+        target_task_id=str(owner_kwargs.get("target_task_id") or ""),
+        reviewer_task_id=fallback_task_id,
+        runner=lane["runner"],
+        adapter_id=lane["adapter_id"],
+        lens=lens,
+        model=lane["model"] or None,
+        timeout_seconds=int(owner_kwargs.get("timeout_seconds") or 1800),
+        target_claim_epoch=target_claim_epoch,
+    )
+    if hasattr(receipt, "get") and receipt.get("ok") is True:
+        return record
+    refused = {
+        **base,
+        "outcome": "fallback_launch_refused",
+        "fallback_attempt": fallback,
+        "fallback_error": str(
+            (receipt.get("error") if hasattr(receipt, "get") else "") or "non_ok_receipt"
+        )[:_LANE_REASON_LIMIT],
+    }
+    _record_lane_fallback(manager, event, refused)
+    return refused
+
+
+def run_reviewer_owner_with_lane_fallback(
+    *,
+    lane_manager: Any,
+    lane_target_card: Any,
+    lane_target_claim_epoch: str,
+    lane_automatic: bool,
+    **owner_kwargs: Any,
+) -> None:
+    """Run the deferred reviewer owner, then give a blocked lens its one fallback.
+
+    ``owner_kwargs`` are exactly the arguments of
+    ``ProcessManager._launch_reserved_quality_reviewer``; that owner runs
+    unchanged, and its own failure handling is untouched.  The fallback step
+    never raises: any fault leaves the attempt as the owner recorded it.
+    """
+    lane_manager._launch_reserved_quality_reviewer(**owner_kwargs)
+    try:
+        relaunch_blocked_reviewer_on_next_lane(
+            lane_manager,
+            target_card=lane_target_card,
+            target_claim_epoch=lane_target_claim_epoch,
+            automatic=lane_automatic,
+            owner_kwargs=owner_kwargs,
+        )
+    except Exception:  # noqa: BLE001 -- fail closed: the blocked attempt stands
+        return
