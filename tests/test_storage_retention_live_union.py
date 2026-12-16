@@ -141,7 +141,12 @@ def test_combined_workspace_name_binds_full_source_id(
         captured.append(request_id)
         raise RuntimeError("request_id_captured")
 
-    monkeypatch.setattr(worker_workspace, "_canonical_worktree_delta_paths", lambda _: [])
+    # The product reads the canonical delta through ``_canonical_worktree_delta_split``
+    # (tracked, untracked); stubbing only the older ``_paths`` seam let it run a real
+    # ``git diff`` on this non-repo tmp_path. The canonical tree is not under test here.
+    monkeypatch.setattr(
+        worker_workspace, "_canonical_worktree_delta_split", lambda _: ([], [])
+    )
     monkeypatch.setattr(worker_workspace, "create_workspace", capture_workspace)
     source = SimpleNamespace(repo=tmp_path, request_id=source_id, allowed_writes=("x.py",))
 

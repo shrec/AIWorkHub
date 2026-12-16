@@ -9452,6 +9452,14 @@ class ProcessManager:
         generation = self._ledger_generation()
         snapshot = None if generation is None else GcSweepSnapshot(self.process_log_path, generation)
         for request_id, event in list(self._latest_by_request().items()):
+            with self._lock:
+                # NF-2026-02728: a child this launcher still runs keeps its workspace,
+                # whatever its ledger row says. Since NF-2026-02710 the liveness
+                # probe drops a ledger-terminal request from the active set even
+                # while it is in ``_live``, so the sweep asks ``_live`` itself.
+                live = self._live.get(request_id)
+                if live is not None and live.process.poll() is None:
+                    continue
             result = self._gc_finalized_workspace(request_id, event, snapshot=snapshot)
             if result is None:
                 continue

@@ -46,6 +46,54 @@ _DEFERRED_IMPORT_LOADERS = (
 _DEFERRED_EXECUTION_LOCK = threading.RLock()
 
 
+class _DeferredModule(importlib.util._LazyModule):
+    """A deferred module that still loads after sys.modules replaced it.
+
+    CPython's ``_LazyModule`` raises ``ValueError`` ("substituted in
+    sys.modules during a lazy load") when, by the first attribute access,
+    ``sys.modules[name]`` is no longer this object.  An eagerly imported module
+    that a later plain import, ``importlib.reload`` or a test's
+    pop/reimport/setitem replaced keeps working, so a deferred one must too: the
+    stale object executes its own code into itself and never touches the
+    replacement (NF-2026-02728).  Unlike an eager import, module code that reads
+    ``sys.modules[__name__]`` while it runs sees the replacement; no deferred
+    aiworkhub module does.  A failed execution restores the namespace it found,
+    so a retry starts clean.  Every first execution takes the one shared lock.
+    """
+
+    def __getattribute__(self, attr: str) -> Any:
+        spec = object.__getattribute__(self, "__spec__")
+        state = spec.loader_state
+        with _DEFERRED_EXECUTION_LOCK:
+            if object.__getattribute__(self, "__class__") is _DeferredModule:
+                module_class = state["__class__"]
+                if state["is_loading"]:
+                    # Re-entrant access while this module's own code runs.
+                    return module_class.__getattribute__(self, attr)
+                state["is_loading"] = True
+                namespace = module_class.__getattribute__(self, "__dict__")
+                before = state["__dict__"]
+                # Attributes assigned before the load win, as in an eager import.
+                assigned = {
+                    key: value for key, value in namespace.items()
+                    if key not in before or before[key] is not value
+                }
+                try:
+                    spec.loader.exec_module(self)
+                except BaseException:
+                    state["is_loading"] = False
+                    # Drop the failed run's partial globals: a retry would count
+                    # them as caller assignments and keep them over its own.
+                    namespace.clear()
+                    namespace.update(before)
+                    namespace.update(assigned)
+                    raise
+                namespace.update(assigned)
+                if object.__getattribute__(self, "__class__") is _DeferredModule:
+                    object.__setattr__(self, "__class__", module_class)
+        return getattr(self, attr)
+
+
 class _SerializedLazyLoader(importlib.util.LazyLoader):
     """LazyLoader whose deferred module executions share one re-entrant lock."""
 
@@ -53,8 +101,10 @@ class _SerializedLazyLoader(importlib.util.LazyLoader):
         super().exec_module(module)
         # Plain attribute access on the lazy module would execute it now.
         state = object.__getattribute__(module, "__spec__").loader_state
-        if isinstance(state, dict) and "lock" in state:
+        if isinstance(state, dict):
             state["lock"] = _DEFERRED_EXECUTION_LOCK
+            state.setdefault("is_loading", False)
+        object.__setattr__(module, "__class__", _DeferredModule)
 
 
 class _DeferredImplementationFinder(importlib.abc.MetaPathFinder):
