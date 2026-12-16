@@ -609,10 +609,17 @@ def test_accept_site_passes_the_partial_reuse_inputs() -> None:
         node for node in tree.body
         if isinstance(node, ast.FunctionDef) and node.name == "accept_review"
     )
-    [call] = [
+    calls = [
         node for node in ast.walk(fn)
         if isinstance(node, ast.Call) and ast.unparse(node.func).endswith(".run_neighbour_tests")
     ]
+    # NF-2026-02734: the stage's ``run_subset`` runner is built by
+    # ``_sweep.subset_runner``, so the accept site keeps exactly one inline call.
+    [call] = [
+        node for node in calls
+        if any(kw.arg == "finalization_reuse" for kw in node.keywords)
+    ]
+    assert len(calls) == 1
     keywords = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
     # NF-2026-02717: ``validation_reuse`` itself without a correction; across one the
     # finalizer's own record, with the corrected paths counting as changed.

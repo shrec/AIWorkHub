@@ -99,8 +99,18 @@ def _fake_graph(monkeypatch: pytest.MonkeyPatch, related: dict[str, Any]) -> Non
     monkeypatch.setattr(sg, "analytics_query", fake_query)
 
 
+@pytest.fixture()
+def uncut(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the tier's composition before the NF-2026-02734 development budget cuts it.
+
+    tests/test_neighbour_dev_budget_nf02734.py pins the cut itself; the real budget's
+    effect on this fixture is asserted in the fifteen-importer test below.
+    """
+    monkeypatch.setattr(neighbours, "DEV_NEIGHBOUR_BUDGET_FILES", 10_000)
+
+
 def test_all_fifteen_direct_importers_are_selected_with_limit_twelve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uncut: None
 ) -> None:
     _repo(tmp_path)
     _write(tmp_path, "tests/test_ranked_a.py", "")
@@ -133,6 +143,31 @@ def test_all_fifteen_direct_importers_are_selected_with_limit_twelve(
     assert record["omitted"] == 0
 
 
+def test_the_development_budget_runs_importers_first_and_defers_the_rest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NF-2026-02734: the same 22-file composition under the real 12-file budget."""
+    _repo(tmp_path)
+    _write(tmp_path, "tests/test_ranked_a.py", "")
+    _write(tmp_path, "tests/test_ranked_b.py", "")
+    _fake_graph(
+        monkeypatch,
+        {MODULE: (
+            (IMPORTERS[0], 90), (IMPORTERS[1], 80), (IMPORTERS[2], 70),
+            ("tests/test_ranked_a.py", 60), ("tests/test_ranked_b.py", 50),
+        )},
+    )
+    selection = neighbours.select_neighbour_tests(tmp_path, [MODULE], [], limit=12)
+    composed = {*IMPORTERS, *MENTIONS, "tests/test_ranked_a.py", "tests/test_ranked_b.py"}
+    assert len(selection.tests) == neighbours.DEV_NEIGHBOUR_BUDGET_FILES
+    assert {*selection.tests, *selection.deferred_tests} == composed
+    assert list(selection.deferred_tests) == sorted(selection.deferred_tests)
+    # Direct importers and referencing tests fill before the ranking.
+    assert {"tests/test_ranked_a.py", "tests/test_ranked_b.py"} <= set(selection.deferred_tests)
+    assert set(IMPORTERS[:3]) | set(MENTIONS) <= set(selection.tests)
+    assert selection.direct == IMPORTERS  # the tier itself is unchanged
+
+
 def test_declared_tests_are_not_repeated_in_the_direct_tier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -161,7 +196,7 @@ def test_overflow_beyond_the_cap_is_counted_and_named(
 
 
 def test_overflow_drops_the_least_related_importer_not_the_alphabetically_last(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uncut: None
 ) -> None:
     """The cut follows testmap relevance: the last file by path scores highest and stays."""
     _repo(tmp_path)
@@ -237,9 +272,11 @@ def test_measured_reproduction_selects_the_direct_importers_of_accept_review(
     # pushed nf01800 out. This test pins "the tier finds them"; the cap has its own tests.
     monkeypatch.setattr(direct_mod, "DIRECT_IMPORTER_CAP", 10_000)
     selection = neighbours.select_neighbour_tests(REPO_ROOT, [ACCEPT_REVIEW], [])
+    # NF-2026-02734: the tier selects them; the development budget runs each now or
+    # defers it to the post-accept sweep, never drops it.
     for path in must:
         assert path in selection.direct
-        assert path in selection.tests
+        assert path in (*selection.tests, *selection.deferred_tests)
     assert len(selection.direct) + selection.direct_omitted >= len(must)
 
 
@@ -261,7 +298,7 @@ def test_the_tier_is_additive_and_never_replaces_a_node_id() -> None:
 
 
 def test_a_failed_direct_scan_keeps_the_selection_and_names_the_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uncut: None
 ) -> None:
     _repo(tmp_path)
     _fake_graph(monkeypatch, {MODULE: ((IMPORTERS[0], 90),)})

@@ -251,6 +251,19 @@ def _unreadable_unproven(tree: Path, hub: Path) -> Any:
     return reuse
 
 
+@pytest.mark.parametrize("tier", ["high", "critical"])
+def test_high_and_critical_tiers_reuse_the_green_record(
+    tree: Path, hub: Path, git: _Git, tier: str
+) -> None:
+    # NF-2026-02734: every known risk tier reuses a green record of these candidate bytes.
+    runner = _Runner()
+    evidence = _stage(tree, hub, _reuse(tree), runner, tier=tier)
+    assert runner.commands == []
+    assert evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
+    [entry] = _queue(hub)
+    assert entry["tests"] == [_ALPHA]
+
+
 @pytest.mark.parametrize(
     ("make", "tier", "cause"),
     [
@@ -260,14 +273,15 @@ def _unreadable_unproven(tree: Path, hub: Path) -> Any:
         (_unreadable_unproven, "low", "finalization_record_unreadable:unexecuted"),
         (_other_request, "low", "finalization_record_of_another_request"),
         (_changed_candidate, "low", "candidate_delta_changed"),
-        (lambda tree, hub: _reuse(tree), "high", "risk_tier:high"),
-        (lambda tree, hub: _reuse(tree), "critical", "risk_tier:critical"),
+        (_no_record, "high", "no_green_finalization_record"),
+        (_changed_candidate, "critical", "candidate_delta_changed"),
         (lambda tree, hub: _reuse(tree), "", "risk_tier:unknown"),
         (_queue_unwritable, "low", "queue_write_failed"),
     ],
     ids=[
         "no_record", "red_record", "unparsed_record", "unreadable_unproven", "other_request",
-        "digest_mismatch", "high_tier", "critical_tier", "unknown_tier", "queue_write_failure",
+        "digest_mismatch", "high_tier_no_record", "critical_tier_digest_mismatch",
+        "unknown_tier", "queue_write_failure",
     ],
 )
 def test_fail_closed_runs_inline_exactly_as_today(

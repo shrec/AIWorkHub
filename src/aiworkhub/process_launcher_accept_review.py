@@ -6538,8 +6538,15 @@ def accept_review(
                             )
                         )
                     # Refusal only: the ratchet test still runs in the neighbour stage.
+                    # NF-2026-02734: or in the post-accept sweep when the development
+                    # budget deferred it; this seconds-long refusal still checks it here.
+                    from dataclasses import replace as _with_tests
+
                     _static_first.refuse_oversized_modules(
-                        union_workspace.path, changed, neighbour_selection
+                        union_workspace.path, changed, _with_tests(
+                            neighbour_selection,
+                            tests=(*neighbour_selection.tests, *neighbour_selection.deferred_tests),
+                        ),
                     )
                     with accept_phase("declared_validation"):
                         union_validations, union_validation_reuse = _union_validations_once(
@@ -6635,6 +6642,21 @@ def accept_review(
                                 task_id=task_id, candidate_paths=changed,
                                 risk_tier=risk_profile.get("effective_tier"), repo=self.repo,
                                 phases=_ACCEPT_PHASE_RECORDER.get(),
+                                # NF-2026-02734: the budget's deferred tests run here only
+                                # when the sweep queue cannot take them; a correction
+                                # re-selects (budgeted) for its own paths and runs that.
+                                run_subset=_sweep.subset_runner(
+                                    card, run=_run_declared_validations,
+                                    workspace=union_workspace, route_metadata=latest,
+                                ),
+                                finalization_record=_neighbour_finalization_reuse(
+                                    terminal_review, validation_reuse, correction_record
+                                ),
+                                corrected_paths=_correction_paths(correction_record),
+                                select_corrected=_sweep.corrected_selector(
+                                    self.repo, _declared_validation_commands(card),
+                                    candidate_root=getattr(workspace, "path", None),
+                                ),
                             )
                     combined_tree["validation"] = union_validations
                     combined_tree["quality_gate"] = union_quality

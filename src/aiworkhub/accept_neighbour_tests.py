@@ -74,6 +74,13 @@ from .worker_workspace import ValidationRunError, WorkspaceError
 # highest-scoring neighbour a smaller cap would also keep.
 MAX_NEIGHBOUR_TESTS = 12
 DEFAULT_NEIGHBOUR_LIMIT = MAX_NEIGHBOUR_TESTS
+# NF-2026-02734: the development budget over the SUM of every tier below (measured
+# 2026-12-16: 160-257 selected tests, 6981-7132 s finalization runs). A file counts once
+# however many of its node ids are selected; a file a declared run collects whole costs
+# nothing. What the budget cuts is ``deferred_tests``, run by the post-accept sweep. A
+# fixed constant, deliberately not a setting; the release cut still runs the full suite.
+DEV_NEIGHBOUR_BUDGET_FILES = 12
+DEV_BUDGET_PREFIX = "dev_budget"
 # NF-2026-02560: the finalization neighbour run's first candidate attempt loads the
 # test-impact recorder; its rows refresh the canonical map incrementally at accept.
 IMPACT_RECORDER_ARG = "-paiworkhub.test_impact_recorder"
@@ -303,10 +310,19 @@ class NeighbourSelection:
     # The collected test files the candidate added or changed: a run that only skips
     # them records them as ``unexecuted``. Bookkeeping, not part of the selection.
     changed_tests: tuple[str, ...] = field(default=(), compare=False)
+    # NF-2026-02734: the entries DEV_NEIGHBOUR_BUDGET_FILES cut (sorted, exact ids; the
+    # post-accept sweep runs them), the budget applied, the files the kept entries cost,
+    # and why the budget could not be applied (the selection then runs uncut). The tier
+    # tuples above keep recording what each tier selected, deferred entries included.
+    deferred_tests: tuple[str, ...] = ()
+    budget_files: int = field(default=0, compare=False)
+    budget_used_files: int = field(default=0, compare=False)
+    budget_reason: str = field(default="", compare=False)
 
     def evidence(self) -> dict[str, Any]:
         ranked = (
             len(self.tests)
+            + len(self.deferred_tests)
             - self.direct_added
             - len(self.invariant)
             - len(self.contract_gate)
@@ -321,7 +337,14 @@ class NeighbourSelection:
             "production_paths": list(self.production_paths),
             "related_count": self.related_count,
             "omitted": max(0, self.related_count - ranked),
+            "deferred_tests": list(self.deferred_tests),
+            "deferred_count": len(self.deferred_tests),
+            "budget_files": self.budget_files,
         }
+        if self.deferred_tests:
+            record["budget_used_files"] = self.budget_used_files
+        if self.budget_reason:
+            record["budget_reason"] = self.budget_reason
         if self.direct or self.direct_omitted:
             record["direct"] = list(self.direct)
             record["direct_omitted"] = self.direct_omitted
@@ -469,6 +492,11 @@ def select_neighbour_tests(
     (``tests/test_<stem>.py``) present under ``repo_root`` is appended whole after
     every other tier, outside ``limit``, unless a declared run or an entry already
     covers it (``primary_test``/``primary_test_reason``).
+
+    NF-2026-02734: the composed selection is then cut to
+    :data:`DEV_NEIGHBOUR_BUDGET_FILES` files over the SUM of every tier above
+    (:func:`_with_dev_budget`); no tier is removed, and the cut entries are named in
+    ``deferred_tests`` for the post-accept sweep. Under budget ``tests`` is unchanged.
     """
     bounded = _bounded_limit(limit)
     try:
@@ -548,10 +576,96 @@ def select_neighbour_tests(
         selection = replace(selection, direct_reason=f"direct_scan_failed:{type(exc).__name__}")
     try:
         # NF-2026-02695: last, so it appends only what every tier above left uncovered.
-        return _with_primary_tests(Path(repo_root), selection, changed_paths, declared_commands)
+        selection = _with_primary_tests(
+            Path(repo_root), selection, changed_paths, declared_commands
+        )
     except Exception as exc:  # a failed tier keeps the selection and is named, never silent
         failed = f"{PRIMARY_TEST_PREFIX}_failed:{type(exc).__name__}"
-        return replace(selection, primary_test_reason=failed)
+        selection = replace(selection, primary_test_reason=failed)
+    # NF-2026-02734: the development budget orders and cuts the composed selection.
+    return _with_dev_budget(selection, changed_paths, declared_commands)
+
+
+# NF-2026-02734: the budget's fill order; a file takes the first tier any of its
+# entries belongs to. The referencing tier (a test loading or ratcheting a changed
+# module by its path) names the changed module as directly as an importer does, so
+# it fills beside reach/direct. Every entry no tier claims is the ranked lane's.
+_BUDGET_TIER_CHANGED = 0  # candidate-changed tests, each changed module's primary test
+_BUDGET_TIER_REACH = 1  # reach, direct importers, referencing
+_BUDGET_TIER_INVARIANT = 2  # INVARIANT_TESTS, contract gate, contract tier
+_BUDGET_TIER_RANKED = 3  # the impact-map or structural ranking
+
+
+def _entry_file(entry: str) -> str:
+    """A selected entry's file part, posix form (node ids of one file share it)."""
+    return entry.partition("::")[0].replace("\\", "/")
+
+
+def _with_dev_budget(
+    selection: NeighbourSelection,
+    changed_paths: Iterable[Any],
+    declared_commands: Sequence[str],
+) -> NeighbourSelection:
+    """NF-2026-02734: cut ``selection`` to :data:`DEV_NEIGHBOUR_BUDGET_FILES` files.
+
+    Under budget the tests are returned untouched. Over it, whole files are kept in
+    tier order (``_BUDGET_TIER_*``, then the selection's own order) until the budget
+    is spent; a file a declared run collects whole costs nothing. The kept entries
+    keep their selection order; every other entry is in ``deferred_tests``. Never
+    raises: a failure keeps the uncut selection and names why (nothing is dropped).
+    """
+    try:
+        return _apply_dev_budget(selection, changed_paths, declared_commands)
+    except Exception as exc:  # an unknown cost never drops a test: the selection runs uncut
+        return replace(
+            selection,
+            budget_files=DEV_NEIGHBOUR_BUDGET_FILES,
+            budget_reason=f"{DEV_BUDGET_PREFIX}_failed:{type(exc).__name__}",
+        )
+
+
+def _apply_dev_budget(
+    selection: NeighbourSelection,
+    changed_paths: Iterable[Any],
+    declared_commands: Sequence[str],
+) -> NeighbourSelection:
+    budget = DEV_NEIGHBOUR_BUDGET_FILES
+    first_tier: dict[str, int] = {}
+
+    def claim(entries: Iterable[str], tier: int) -> None:
+        for entry in entries:
+            file = _entry_file(str(entry))
+            first_tier[file] = min(first_tier.get(file, tier), tier)
+
+    primaries = [_primary_test_path(path) for path in _production_paths(changed_paths)]
+    claim((*_changed_tests(changed_paths), *primaries, *selection.primary_test),
+          _BUDGET_TIER_CHANGED)
+    claim((*selection.reach, *selection.direct, *selection.referencing), _BUDGET_TIER_REACH)
+    claim((*selection.invariant, *selection.contract_gate, *selection.contract_tier),
+          _BUDGET_TIER_INVARIANT)
+    order: dict[str, int] = {}
+    for entry in selection.tests:
+        order.setdefault(_entry_file(entry), len(order))
+    whole = _pytest_whole_files(declared_commands)
+    cost = {file: 0 if _advice._covers(whole, file) else 1 for file in order}
+    total = sum(cost.values())
+    if total <= budget:
+        return replace(selection, budget_files=budget, budget_used_files=total)
+    ranked = sorted(
+        order, key=lambda file: (first_tier.get(file, _BUDGET_TIER_RANKED), order[file])
+    )
+    kept: set[str] = set()
+    used = 0
+    for file in ranked:
+        if cost[file] == 0 or used + cost[file] <= budget:
+            kept.add(file)
+            used += cost[file]
+    tests = tuple(entry for entry in selection.tests if _entry_file(entry) in kept)
+    deferred = tuple(sorted(entry for entry in selection.tests if _entry_file(entry) not in kept))
+    return replace(
+        selection, tests=tests, deferred_tests=deferred,
+        budget_files=budget, budget_used_files=used,
+    )
 
 
 def _impact_lane(

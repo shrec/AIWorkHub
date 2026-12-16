@@ -305,7 +305,13 @@ def test_invariant_test_does_not_consume_the_neighbour_cap(
     _tests_on_disk(tmp_path, RATCHET, *paths)
     _fake_graph(monkeypatch, {ENGINE: _related(*((path, 50) for path in paths))})
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert selection.tests == (*paths[: neighbours.MAX_NEIGHBOUR_TESTS], RATCHET)
+    cap = neighbours.MAX_NEIGHBOUR_TESTS
+    # NF-2026-02734: the ranked lane still holds its 12, but the development budget
+    # (12 files over every tier) keeps the invariant before the last ranked file and
+    # defers that one to the post-accept sweep.
+    budget = neighbours.DEV_NEIGHBOUR_BUDGET_FILES
+    assert selection.tests == (*paths[: budget - 1], RATCHET)
+    assert selection.deferred_tests == tuple(paths[budget - 1 : cap])
     assert selection.evidence()["omitted"] == 8
 
 

@@ -95,8 +95,11 @@ def test_a_ratchet_survives_a_full_neighbour_cap(
     _write(tmp_path, "tests/test_engine_ratchet.py", RATCHETED)
     _testmap(monkeypatch, {**{path: 90 for path in paths}, "tests/test_engine_ratchet.py": 10})
     selection = neighbours.select_neighbour_tests(tmp_path, [ENGINE], [])
-    assert selection.tests == (*paths[: neighbours.MAX_NEIGHBOUR_TESTS],
-                               "tests/test_engine_ratchet.py")
+    # NF-2026-02734: the ratchet fills before the ranking under the 12-file development
+    # budget, so the last ranked file is deferred to the post-accept sweep instead.
+    budget = neighbours.DEV_NEIGHBOUR_BUDGET_FILES
+    assert selection.tests == (*paths[: budget - 1], "tests/test_engine_ratchet.py")
+    assert selection.deferred_tests == tuple(paths[budget - 1 : neighbours.MAX_NEIGHBOUR_TESTS])
     assert selection.referencing == ("tests/test_engine_ratchet.py",)
     # "omitted" still counts testmap omissions only: 21 related, 12 kept by rank.
     assert selection.evidence()["omitted"] == 9

@@ -156,12 +156,29 @@ def _finalizer_reuse(tree: Path, selected: tuple[str, ...]) -> dict[str, Any]:
     }
 
 
+class _Rechecked:
+    """NF-2026-02734: what a high-risk accept with a green record re-checks.
+
+    The plan's re-run set is queued for the post-accept sweep; nothing runs inline.
+    """
+
+    def __init__(self, runner: _Runner, evidence: dict[str, Any]) -> None:
+        self.runner = runner
+        self.evidence = evidence
+
+    def ran(self) -> set[str]:
+        assert self.runner.commands == []  # no inline neighbour run at accept
+        assert self.evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
+        return set(self.evidence[sweep.QUEUED_TESTS_KEY])
+
+
 def _high_risk_accept(
     tree: Path,
     reuse: dict[str, Any],
     selection: neighbours.NeighbourSelection = _SELECTION,
-) -> tuple[dict[str, Any], _Runner]:
-    """The accept's neighbour stage at risk tier high: exact reuse misses, then inline."""
+) -> tuple[dict[str, Any], _Rechecked]:
+    """The accept's neighbour stage at risk tier high: exact reuse misses, the green
+    record is reused (NF-2026-02734) and the plan's re-run set is queued."""
     runner = _Runner()
     workspace = SimpleNamespace(repo=tree, path=tree, base_oid=_ACC)
     combined = {"canonical_delta_paths": []}
@@ -180,7 +197,7 @@ def _high_risk_accept(
         task_id="needfix-NF-2026-02667", candidate_paths=_CANDIDATE,
         risk_tier="high", repo=tree,
     )
-    return evidence, runner
+    return evidence, _Rechecked(runner, evidence)
 
 
 def _row(*paths: str) -> dict[str, Any]:
@@ -190,10 +207,11 @@ def _row(*paths: str) -> dict[str, Any]:
 # --- the 02669/02661 shape ------------------------------------------------------------
 
 
-def test_high_risk_inline_accept_reuses_tests_outside_the_delta(tree: Path, git: _Git) -> None:
+def test_high_risk_accept_reuses_tests_outside_the_delta(tree: Path, git: _Git) -> None:
     evidence, runner = _high_risk_accept(tree, _finalizer_reuse(tree, _SELECTION.tests))
-    assert evidence[sweep.PATH_KEY] == sweep.PATH_INLINE
-    assert evidence[sweep.DEFERRAL_DECLINED_KEY] == "risk_tier:high"
+    # NF-2026-02734: high risk reuses the green record; the re-run set is queued.
+    assert evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
+    assert sweep.DEFERRAL_DECLINED_KEY not in evidence
     assert evidence["reused_from"] == neighbours.PARTIAL_REUSE_SOURCE
     assert evidence["lane"] == neighbours.LANE_STRUCTURAL
     assert evidence["selection_mode"] == "file_fallback"
@@ -296,10 +314,12 @@ def test_doubtful_changes_still_run_the_full_selection(
         _write(tree, path, text)
     git.diff = [(status, path), ("M", _CHANGED)]
     evidence, runner = _high_risk_accept(tree, _finalizer_reuse(tree, _SELECTION.tests))
+    # NF-2026-02734: an unnarrowable drift queues the whole selection for the sweep.
     assert runner.ran() == set(_SELECTION.tests)
-    assert "reused_from" not in evidence and "rerun_reasons" not in evidence
+    assert evidence["reused_from"] == neighbours.FINALIZATION_REUSE_SOURCE
+    assert "rerun_reasons" not in evidence
     assert evidence[neighbours.PARTIAL_REUSE_DECLINED_KEY] == cause
-    assert evidence[sweep.PATH_KEY] == sweep.PATH_INLINE
+    assert evidence[sweep.PATH_KEY] == sweep.PATH_DEFERRED
 
 
 def test_plan_fields_without_reasons_report_none() -> None:

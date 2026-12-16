@@ -115,8 +115,11 @@ def test_pinned_gate_survives_a_selection_already_at_the_cap(
     _fake_graph(monkeypatch, {SERVER: _related(*((path, 50) for path in ranked))})
     selection = neighbours.select_neighbour_tests(tmp_path, [SERVER], [], limit=500)
     cap = neighbours.MAX_NEIGHBOUR_TESTS
-    assert selection.tests == (*ranked[:cap], GATE)
-    assert len(selection.tests) == cap + 1
+    # NF-2026-02734: the pinned gate fills before the ranking under the 12-file
+    # development budget; the last ranked file is deferred to the post-accept sweep.
+    budget = neighbours.DEV_NEIGHBOUR_BUDGET_FILES
+    assert selection.tests == (*ranked[: budget - 1], GATE)
+    assert selection.deferred_tests == tuple(ranked[budget - 1 : cap])
     assert selection.evidence()["omitted"] == len(ranked) - cap
     small = neighbours.select_neighbour_tests(tmp_path, [SERVER], [], limit=3)
     assert small.tests == (*ranked[:3], GATE)

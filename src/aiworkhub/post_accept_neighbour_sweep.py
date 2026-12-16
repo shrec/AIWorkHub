@@ -18,10 +18,13 @@ evidence plus an auto-accept hold that :func:`hold_state` reports and only a gre
 sweep clears.
 
 Fail closed: no green record, a red or unparsed record, a candidate digest
-mismatch, a high/critical (or unknown) risk tier, or a queue write failure all run
-the neighbours inline exactly as before. Nothing here assumes a language or a
-runner: entries hold opaque test ids and the sweep runs them with whatever command
-the neighbour runner builds for the project.
+mismatch, an unknown risk tier, or a queue write failure all run the neighbours
+inline exactly as before. NF-2026-02734: high and critical tiers reuse a green
+record too; the development budget's ``deferred_tests`` are queued on every path
+(inline in budget-sized chunks when the queue cannot be written); a manager
+correction runs only its own paths' budgeted selection inline. Nothing here assumes
+a language or a runner: entries hold opaque test ids and the sweep runs them with
+whatever command the neighbour runner builds for the project.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -46,13 +50,27 @@ from . import worker_workspace as _workspace
 PATH_KEY = "neighbour_stage_path"
 PATH_EXACT = "reused_finalization_exact"
 PATH_DEFERRED = "reused_finalization_green_deferred_sweep"
+# NF-2026-02734: a green record reused across a manager correction; only the
+# correction's own budgeted selection ran inline.
+PATH_CORRECTED = "reused_finalization_green_corrected"
 PATH_INLINE = "inline"
 QUEUED_COUNT_KEY = "queued_test_count"
 QUEUED_TESTS_KEY = "queued_tests"
 DEFERRAL_DECLINED_KEY = "deferral_declined"
+# NF-2026-02734: why the budget's deferred tests could not be queued, and the inline
+# runs that replaced the queue; the correction's selection and its inline run.
+DEFERRED_QUEUE_FAILED_KEY = "deferred_queue_failed"
+DEFERRED_INLINE_RUNS_KEY = "deferred_inline_runs"
+CORRECTION_SELECTION_KEY = "correction_selection"
+CORRECTION_RUN_KEY = "correction_run"
 # ``accept_phase_seconds`` gains ``neighbour_tests.<path>`` beside ``neighbour_tests``.
 PHASE_PREFIX = "neighbour_tests."
-DEFERRABLE_RISK_TIERS = frozenset({quality_evidence.RISK_LOW, quality_evidence.RISK_MEDIUM})
+# NF-2026-02734: every known tier reuses a green record of these candidate bytes; an
+# unknown or empty tier still runs inline (fail closed).
+DEFERRABLE_RISK_TIERS = frozenset({
+    quality_evidence.RISK_LOW, quality_evidence.RISK_MEDIUM,
+    quality_evidence.RISK_HIGH, quality_evidence.RISK_CRITICAL,
+})
 # Partial-plan refusals that doubt the record or the candidate, never only the drift.
 _RECORD_DOUBT_CAUSES = ("finalization_record_unreadable", "candidate_delta_changed")
 
@@ -185,6 +203,36 @@ def _head_oid(repo: Any) -> str | None:
 # --- accept -------------------------------------------------------------------------
 
 
+def subset_runner(
+    card: Any, *, run: Callable[..., Any], workspace: Any, route_metadata: Any
+) -> Callable[[accept_neighbour_tests.NeighbourSelection], Mapping[str, Any]]:
+    """The accept's ``run_subset``: one budgeted selection through the neighbour runner.
+
+    NF-2026-02734: built here so the accept site keeps exactly one inline
+    ``run_neighbour_tests`` call and no closure parameters of its own.
+    """
+
+    def _run(subset: accept_neighbour_tests.NeighbourSelection) -> Mapping[str, Any]:
+        return accept_neighbour_tests.run_neighbour_tests(
+            subset, card, run=run, workspace=workspace, route_metadata=route_metadata,
+        )
+
+    return _run
+
+
+def corrected_selector(
+    repo: Any, declared_commands: Sequence[str], *, candidate_root: Any
+) -> Callable[[Sequence[str]], accept_neighbour_tests.NeighbourSelection]:
+    """The accept's ``select_corrected``: the budgeted selection of a correction's paths."""
+
+    def _select(paths: Sequence[str]) -> accept_neighbour_tests.NeighbourSelection:
+        return accept_neighbour_tests.select_neighbour_tests(
+            repo, paths, declared_commands, candidate_root=candidate_root,
+        )
+
+    return _select
+
+
 def accept_neighbour_stage(
     selection: accept_neighbour_tests.NeighbourSelection,
     finalizer_reuse: Mapping[str, Any] | None,
@@ -200,6 +248,12 @@ def accept_neighbour_stage(
     repo: Any,
     phases: MutableMapping[str, float] | None = None,
     clock: Callable[[], float] = time.monotonic,
+    run_subset: Callable[[accept_neighbour_tests.NeighbourSelection], Mapping[str, Any]]
+    | None = None,
+    finalization_record: Mapping[str, Any] | None = None,
+    corrected_paths: Iterable[Any] | None = None,
+    select_corrected: Callable[[Sequence[str]], accept_neighbour_tests.NeighbourSelection]
+    | None = None,
 ) -> dict[str, Any]:
     """The accept's neighbour evidence: exact reuse, green-deferred, else ``inline()``.
 
@@ -207,34 +261,149 @@ def accept_neighbour_stage(
     :data:`QUEUED_COUNT_KEY`; an inline run names why deferral was declined under
     :data:`DEFERRAL_DECLINED_KEY`. ``phases`` (the accept's phase recorder) gains
     the stage's seconds under ``neighbour_tests.<path>``.
+
+    NF-2026-02734: ``selection.deferred_tests`` (what the development budget cut) are
+    queued on every path; when the queue cannot be written they run inline through
+    ``run_subset`` in budget-sized chunks and the cause is named under
+    :data:`DEFERRED_QUEUE_FAILED_KEY`. ``finalization_record`` is the finalizer record
+    the green-deferred path reads (default ``finalizer_reuse``). With
+    ``corrected_paths`` (a manager correction) that record is reused when only the
+    corrected paths differ, and only ``select_corrected(corrected_paths)`` -- the
+    budgeted selection of the correction's own paths -- runs inline (``run_subset``).
     """
     started = clock()
     path = PATH_INLINE
+    candidates = None if candidate_paths is None else list(candidate_paths)
+    corrected = (
+        None if corrected_paths is None
+        else sorted(dict.fromkeys(str(item) for item in corrected_paths))
+    )
+    queue_context: dict[str, Any] = {
+        "repo": repo, "request_id": request_id, "task_id": task_id,
+        "workspace": workspace, "candidate_paths": candidates, "run_subset": run_subset,
+    }
     try:
         exact = accept_neighbour_tests.reused_finalization_neighbours(
             finalizer_reuse, union_reuse, selection
         )
         if exact is not None:
             path = PATH_EXACT
-            return {**dict(exact), PATH_KEY: path, QUEUED_COUNT_KEY: 0}
+            evidence = {**dict(exact), PATH_KEY: path, QUEUED_COUNT_KEY: 0}
+            return _with_budget_deferred(evidence, selection, **queue_context)
         deferred, declined = _deferred_evidence(
-            selection, finalizer_reuse, combined_tree, workspace=workspace,
-            request_id=request_id, task_id=task_id, candidate_paths=candidate_paths,
-            risk_tier=risk_tier, repo=repo,
+            selection,
+            finalizer_reuse if finalization_record is None else finalization_record,
+            combined_tree, workspace=workspace,
+            request_id=request_id, task_id=task_id, candidate_paths=candidates,
+            risk_tier=risk_tier, repo=repo, corrected_paths=corrected,
+            select_corrected=select_corrected, run_subset=run_subset,
         )
         if deferred is not None:
-            path = PATH_DEFERRED
+            path = PATH_DEFERRED if corrected is None else PATH_CORRECTED
             return {**deferred, PATH_KEY: path}
         evidence = dict(inline())
         evidence[PATH_KEY] = path
         evidence.setdefault(QUEUED_COUNT_KEY, 0)
         if declined:
             evidence[DEFERRAL_DECLINED_KEY] = declined
-        return evidence
+        return _with_budget_deferred(evidence, selection, **queue_context)
     finally:
         if phases is not None:
             key = PHASE_PREFIX + path
             phases[key] = phases.get(key, 0.0) + max(0.0, clock() - started)
+
+
+def _queue_cause(
+    tests: Sequence[str],
+    *,
+    repo: Any,
+    request_id: str | None,
+    task_id: str | None,
+    workspace: Any,
+    candidate_paths: Sequence[Any] | None,
+) -> str:
+    """Enqueue ``tests`` (one entry per request); ``""`` on success, else the named cause."""
+    if len(tests) > MAX_ENTRY_TESTS:
+        return f"queue_entry_over_limit:{len(tests)}>{MAX_ENTRY_TESTS}"
+    try:
+        enqueue(
+            repo, request_id=str(request_id or ""), task_id=task_id,
+            canonical_head=getattr(workspace, "base_oid", None),
+            changed_paths=list(candidate_paths or ()), tests=tests,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        return f"queue_write_failed:{type(exc).__name__}"
+    return ""
+
+
+def _queued_fields(queued: Sequence[str]) -> dict[str, Any]:
+    return {
+        QUEUED_TESTS_KEY: list(queued[:MAX_REPORTED]),
+        QUEUED_COUNT_KEY: len(queued),
+        "deferred_to": SWEEP_REASON if queued else None,
+        "rerun_deferred": bool(queued),
+    }
+
+
+def _budget_chunks(tests: Sequence[str]) -> list[list[str]]:
+    """``tests`` grouped by file, at most ``DEV_NEIGHBOUR_BUDGET_FILES`` files per chunk."""
+    files: dict[str, list[str]] = {}
+    for test in tests:
+        files.setdefault(accept_neighbour_tests._entry_file(test), []).append(test)
+    groups = list(files.values())
+    size = accept_neighbour_tests.DEV_NEIGHBOUR_BUDGET_FILES
+    return [
+        [test for group in groups[start:start + size] for test in group]
+        for start in range(0, len(groups), size)
+    ]
+
+
+def _with_budget_deferred(
+    evidence: dict[str, Any],
+    selection: accept_neighbour_tests.NeighbourSelection,
+    *,
+    repo: Any,
+    request_id: str | None,
+    task_id: str | None,
+    workspace: Any,
+    candidate_paths: Sequence[Any] | None,
+    run_subset: Callable[[accept_neighbour_tests.NeighbourSelection], Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    """NF-2026-02734: queue the budget's deferred tests, or run them inline (fail closed).
+
+    A queue failure runs them in budget-sized chunks through ``run_subset`` (a red
+    chunk raises and refuses the accept); with no runner the accept refuses, naming
+    the cause. Never silently dropped.
+    """
+    deferred = list(selection.deferred_tests)
+    if not deferred:
+        return evidence
+    cause = _queue_cause(
+        deferred, repo=repo, request_id=request_id, task_id=task_id,
+        workspace=workspace, candidate_paths=candidate_paths,
+    )
+    if not cause:
+        evidence.update(_queued_fields(deferred))
+        return evidence
+    evidence[DEFERRED_QUEUE_FAILED_KEY] = cause
+    if run_subset is None:
+        raise _workspace.WorkspaceError(
+            f"{accept_neighbour_tests.NEIGHBOUR_FAILURE_PREFIX}deferred_unrunnable:{cause}"
+        )
+    runs: list[dict[str, Any]] = []
+    for chunk in _budget_chunks(deferred):
+        # A red chunk raises inside the runner; one that returned is green.
+        ran = dict(run_subset(replace(selection, tests=tuple(chunk), deferred_tests=())))
+        runs.append({
+            "tests": list(chunk[:MAX_REPORTED]),
+            "test_count": len(chunk),
+            "passed": ran.get("passed", True) is True,
+            "duration_seconds": ran.get("duration_seconds"),
+        })
+    evidence[DEFERRED_INLINE_RUNS_KEY] = runs
+    if not all(run["passed"] for run in runs):
+        evidence["passed"] = False
+    return evidence
 
 
 def _deferred_evidence(
@@ -248,10 +417,17 @@ def _deferred_evidence(
     candidate_paths: Iterable[Any] | None,
     risk_tier: Any,
     repo: Any,
+    corrected_paths: Sequence[str] | None = None,
+    select_corrected: Callable[[Sequence[str]], accept_neighbour_tests.NeighbourSelection]
+    | None = None,
+    run_subset: Callable[[accept_neighbour_tests.NeighbourSelection], Mapping[str, Any]]
+    | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """``(evidence, "")`` when the green record is reused and the remainder queued.
 
-    Else ``(None, cause)``: the caller runs the neighbours inline.
+    Else ``(None, cause)``: the caller runs the neighbours inline. NF-2026-02734: the
+    queued remainder includes the budget's ``deferred_tests``; with ``corrected_paths``
+    the correction's own budgeted selection runs inline first and joins the evidence.
     """
     if not selection.tests:
         return None, "no_selection"
@@ -260,6 +436,8 @@ def _deferred_evidence(
         return None, f"risk_tier:{tier or 'unknown'}"
     if repo is None or not str(repo):
         return None, "repo_unknown"
+    if corrected_paths is not None and (select_corrected is None or run_subset is None):
+        return None, "correction_runner_missing"
     owner = accept_neighbour_tests
     candidates = list(candidate_paths or ())
     try:
@@ -268,8 +446,8 @@ def _deferred_evidence(
         tree = owner._tree_root(workspace)
         if tree is None:
             raise owner._PartialReuseDeclined("accept_tree_unknown")
-        # ... for exactly these candidate bytes.
-        owner._require_same_candidate(recorded, Path(tree), candidates)
+        # ... for exactly these candidate bytes (a correction may differ only in its paths).
+        owner._require_same_candidate(recorded, Path(tree), candidates, corrected_paths)
     except owner._PartialReuseDeclined as exc:
         return None, str(exc) or "finalization_record_declined"
     plan: Mapping[str, Any] | None = None
@@ -277,7 +455,7 @@ def _deferred_evidence(
     try:
         plan = owner._partial_reuse_plan(
             selection, finalizer_reuse, combined_tree or {}, workspace=workspace,
-            request_id=request_id, candidate_paths=candidates,
+            request_id=request_id, candidate_paths=candidates, corrected_paths=corrected_paths,
         )
     except owner._PartialReuseDeclined as exc:
         # The drift cannot be narrowed (e.g. a non-import-mapped path): the sweep
@@ -286,18 +464,31 @@ def _deferred_evidence(
         # ... but an unparsed record or a changed candidate proves nothing: inline run.
         if plan_declined.startswith(_RECORD_DOUBT_CAUSES):
             return None, plan_declined
-    queued = list(selection.tests) if plan is None else [str(test) for test in plan["rerun"]]
+    correction = None
+    if corrected_paths is not None and select_corrected is not None:
+        correction = select_corrected(list(corrected_paths))
+    ran_inline = set(correction.tests) if correction is not None else set()
+    remainder = list(selection.tests) if plan is None else [str(test) for test in plan["rerun"]]
+    queued = [
+        test for test in dict.fromkeys([
+            *remainder, *selection.deferred_tests,
+            *(correction.deferred_tests if correction is not None else ()),
+        ])
+        if test not in ran_inline
+    ]
     if len(queued) > MAX_ENTRY_TESTS:
         return None, f"queue_entry_over_limit:{len(queued)}>{MAX_ENTRY_TESTS}"
+    correction_run: dict[str, Any] | None = None
+    if correction is not None and correction.tests and run_subset is not None:
+        # A red correction run raises inside the runner and refuses the accept.
+        correction_run = dict(run_subset(replace(correction, deferred_tests=())))
     if queued:
-        try:
-            enqueue(
-                repo, request_id=str(request_id or ""), task_id=task_id,
-                canonical_head=getattr(workspace, "base_oid", None),
-                changed_paths=candidates, tests=queued,
-            )
-        except (OSError, TypeError, ValueError) as exc:
-            return None, f"queue_write_failed:{type(exc).__name__}"
+        cause = _queue_cause(
+            queued, repo=repo, request_id=request_id, task_id=task_id,
+            workspace=workspace, candidate_paths=candidates,
+        )
+        if cause:
+            return None, cause
     if plan is not None:
         evidence = owner._partial_evidence(selection, plan, None)
     else:
@@ -308,12 +499,15 @@ def _deferred_evidence(
             "reused_from": owner.FINALIZATION_REUSE_SOURCE,
             owner.PARTIAL_REUSE_DECLINED_KEY: plan_declined,
         }
-    evidence.update({
-        QUEUED_TESTS_KEY: queued[:MAX_REPORTED],
-        QUEUED_COUNT_KEY: len(queued),
-        "deferred_to": SWEEP_REASON if queued else None,
-        "rerun_deferred": bool(queued),
-    })
+    if correction is not None:
+        evidence.update({
+            owner.CORRECTED_PATHS_KEY: list(corrected_paths or ()),
+            CORRECTION_SELECTION_KEY: correction.evidence(),
+            CORRECTION_RUN_KEY: correction_run,
+        })
+        if correction_run is not None and correction_run.get("passed", True) is not True:
+            evidence["passed"] = False
+    evidence.update(_queued_fields(queued))
     return evidence, ""
 
 
