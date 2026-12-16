@@ -844,13 +844,37 @@ def hold(
         return
     total = slot_count()
     slot, _waited, note = _queued_wait(max_wait_seconds, total, on_wait=on_wait)
-    _THREAD.held, _THREAD.note = True, note
+    _THREAD.held, _THREAD.note, _THREAD.slot = True, note, slot
     try:
         yield note
     finally:
-        _THREAD.held, _THREAD.note = False, None
+        # ``released`` may have swapped the slot (or left none after a timed-out requeue).
+        slot = getattr(_THREAD, "slot", None)
+        _THREAD.held, _THREAD.note, _THREAD.slot = False, None, None
         if slot is not None:
             slot.release()
+
+
+@contextmanager
+def released(max_wait_seconds: float) -> Iterator[None]:
+    """Give this thread's held slot back for an IO-only step, then queue for one again.
+
+    Neighbour refactor Phase 0.4: a base-red rerun builds its base worktree (disk IO,
+    no tests) inside the stage's ``hold``; other heavy runs need not wait on that.
+    The requeue keeps the caller's priority class; a timed-out requeue goes on
+    unslotted, as ``hold`` does. No slot held: the step just runs.
+    """
+
+    slot = getattr(_THREAD, "slot", None)
+    if slot is None:
+        yield
+        return
+    _THREAD.slot = None
+    slot.release()
+    try:
+        yield
+    finally:
+        _THREAD.slot = _queued_wait(max_wait_seconds, slot_count())[0]
 
 
 def _iso_utc(started_ns: int) -> str | None:

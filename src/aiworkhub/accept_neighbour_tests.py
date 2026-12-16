@@ -43,7 +43,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
@@ -3161,7 +3161,11 @@ def _base_red(
     # NF-2026-02604: a PROCESSING card says it is rerunning on the base (no-op off a finalizer).
     _finalizer.note_stage(_finalizer.FINALIZER_STAGE_BASE_RED_RERUN, len(nodes))
     try:
-        with base_workspace(workspace, card) as base:
+        with ExitStack() as stack:
+            # Neighbour refactor Phase 0.4: the base tree is built (disk IO, no tests)
+            # with the stage's heavy slot given back; it is queued for before the run.
+            with host_heavy_slots.released(_workspace.MAX_VALIDATION_SECONDS):
+                base = stack.enter_context(base_workspace(workspace, card))
             # Timed once the base exists: an unbuildable base reads no clock.
             started = clock()
             rows, error, verdict = _attempt(run, base, card, command, route_metadata)
