@@ -1900,14 +1900,64 @@ def _merge_latest_row(
     return key, previous
 
 
-def _parse_complete_jsonl(payload: bytes) -> Iterator[dict[str, Any]]:
-    for raw_line in payload.split(b"\n")[:-1]:
+def _parse_jsonl_lines(lines: Iterable[bytes]) -> Iterator[dict[str, Any]]:
+    """Every JSON object among raw ledger ``lines``; any other line is skipped."""
+
+    for raw_line in lines:
         try:
             row = json.loads(raw_line.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
             continue
         if isinstance(row, dict):
             yield row
+
+
+def _parse_complete_jsonl(payload: bytes) -> Iterator[dict[str, Any]]:
+    return _parse_jsonl_lines(payload.split(b"\n")[:-1])
+
+
+class _BoundedActiveRead:
+    """The active segment's raw lines from ``start`` up to the size one
+    signature observed, from that signature's inode only (NF-2026-02736).
+
+    Bytes appended after the signature are never read, so the fold over these
+    lines is the projection AS OF the signature however busy the writers are.
+    ``verified`` turns true only once every byte up to the bound came from the
+    signed inode (a replaced, rotated-away or truncated file leaves it false);
+    ``complete_offset`` is the end of the last newline-terminated line read
+    (``start`` when none)."""
+
+    def __init__(self, path: Path, signature: _FileSignature, *, start: int = 0) -> None:
+        self.path = path
+        self.signature = signature
+        self.start = start
+        self.complete_offset = start
+        self.verified = False
+
+    def lines(self) -> Iterator[bytes]:
+        size = int(self.signature[3])
+        try:
+            with self.path.open("rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if (
+                    (int(opened.st_dev), int(opened.st_ino)) != tuple(self.signature[1:3])
+                    or int(opened.st_size) < size
+                ):
+                    return
+                consumed = self.start
+                if consumed:
+                    handle.seek(consumed)
+                while consumed < size:
+                    line = handle.readline(size - consumed)
+                    if not line:
+                        return
+                    consumed += len(line)
+                    if line.endswith(b"\n"):
+                        self.complete_offset = consumed
+                    yield line
+                self.verified = True
+        except OSError:
+            return
 
 
 def _projection_weight(projection: Any) -> int:
@@ -2370,7 +2420,16 @@ def _rebuild_latest_events(
     Without a spill the replay folds segment by segment, oldest first --
     exactly ``iter_events``' order -- starting from a valid archive
     checkpoint when one exists, and publishes a new checkpoint when it folded
-    archives the old one did not cover and the read was stable."""
+    archives the old one did not cover and the read was stable.
+
+    The active segment is read only up to the size ``before`` observed, from
+    the inode ``before`` named (NF-2026-02736): live workers append
+    continuously, so a fold that demanded identical before/after signatures
+    almost never cached anything and every scan replayed the whole ledger
+    again. The bounded fold IS the projection as of ``before``; it is cached
+    with that signature and its complete-line offset, and the next call folds
+    the growth incrementally. A rotation, archive change or truncation still
+    leaves it uncached."""
 
     before = _ledger_signatures(path)
     latest: dict[str, dict[str, Any]] = {}
@@ -2388,15 +2447,20 @@ def _rebuild_latest_events(
                 keep_fields=keep_fields,
             )
 
-    segments = _checkpoint_segments(path, before)
-    archives: tuple[_FileSignature, ...] = ()
-    archive_fold: dict[str, dict[str, Any]] | None = None
-    if segments is None:
+    def full_replay() -> None:
+        latest.clear()
         fold(
             _iter_events_naming(path, keep_fields, key_field)
             if naming
             else iter_events(path)
         )
+
+    segments = _checkpoint_segments(path, before)
+    archives: tuple[_FileSignature, ...] = ()
+    archive_fold: dict[str, dict[str, Any]] | None = None
+    active_read: _BoundedActiveRead | None = None
+    if segments is None:
+        full_replay()
     else:
         archives, active = segments
         tokens = (
@@ -2416,31 +2480,58 @@ def _rebuild_latest_events(
             # touched key), so a shallow copy freezes the archive-only state.
             archive_fold = dict(latest)
         if active is not None:
-            fold(_segment_rows(Path(active[0]), tokens))
+            active_read = _BoundedActiveRead(Path(active[0]), active)
+            lines = active_read.lines()
+            fold(
+                _parse_jsonl_lines(lines)
+                if tokens is None
+                else _rows_containing(lines, tokens)
+            )
+            if not active_read.verified:
+                # Replaced or truncated between the signature and the read:
+                # the bounded bytes are not ``before``'s, so answer with an
+                # uncached replay of what is on disk now.
+                full_replay()
+                return latest
     after = _ledger_signatures(path)
 
-    # Cache only a stable read. A concurrent rotation/append still returns the
-    # same bounded stream semantics as iter_events, but cannot seed stale state
-    # -- neither in memory nor as a persisted checkpoint.
-    if before is not None and before == after:
-        if archive_fold is not None:
-            _write_checkpoint(path, cache_key, archives, archive_fold)
-        active_offset = 0
-        if after and after[-1][0] == str(path.resolve(strict=False)):
-            active_offset = _active_complete_offset(path, size=after[-1][3])
-            if _ledger_signatures(path) != after:
-                return latest
-        _cache_projection(
-            cache_key,
-            _LatestEventProjection(
-                signatures=after,
-                complete_active_offset=active_offset,
-                latest=latest,
-                estimated_bytes=sum(
-                    _estimate_row_bytes(key, value) for key, value in latest.items()
-                ),
-            ),
+    # Cache only a read that describes one coherent ledger state. For the
+    # bounded active read that is: archives untouched and the active file the
+    # same inode, grown or not. Otherwise (spill, no active file) the whole
+    # read must have been unchanged. A concurrent rotation/archive change
+    # seeds no stale state -- neither in memory nor as a persisted checkpoint.
+    complete_offset = 0
+    if active_read is not None:
+        after_segments = _checkpoint_segments(path, after)
+        stable = bool(
+            after_segments is not None
+            and after_segments[0] == archives
+            and after_segments[1] is not None
+            and after_segments[1][1:3] == active_read.signature[1:3]
+            and after_segments[1][3] >= active_read.signature[3]
         )
+        complete_offset = active_read.complete_offset
+    else:
+        stable = before is not None and before == after
+    if not stable or before is None:
+        return latest
+    if archive_fold is not None:
+        _write_checkpoint(path, cache_key, archives, archive_fold)
+    if active_read is None and after and after[-1][0] == str(path.resolve(strict=False)):
+        complete_offset = _active_complete_offset(path, size=after[-1][3])
+        if _ledger_signatures(path) != after:
+            return latest
+    _cache_projection(
+        cache_key,
+        _LatestEventProjection(
+            signatures=before,
+            complete_active_offset=complete_offset,
+            latest=latest,
+            estimated_bytes=sum(
+                _estimate_row_bytes(key, value) for key, value in latest.items()
+            ),
+        ),
+    )
     return latest
 
 
@@ -2535,51 +2626,42 @@ def _latest_view(
         same_active = active_is_last and old[-1][1:3] == current[-1][1:3]
         active_grew = same_active and current[-1][3] > old[-1][3]
         if no_spills and immutable_unchanged and active_grew:
-            start = cached.complete_active_offset
-            observed_size = current[-1][3]
-            try:
-                with path.open("rb") as handle:
-                    opened = os.fstat(handle.fileno())
-                    if (
-                        int(opened.st_dev),
-                        int(opened.st_ino),
-                        int(opened.st_size),
-                    ) != (current[-1][1], current[-1][2], observed_size):
-                        raise OSError("process_event_ledger_changed_during_read")
-                    handle.seek(start)
-                    payload = handle.read(observed_size - start)
-            except OSError:
-                return rebuild()
-
-            complete_length = payload.rfind(b"\n") + 1
+            # Exactly the bytes ``current`` observed, of exactly its inode: an
+            # append landing during this read neither widens it nor forces a
+            # cold replay (NF-2026-02736); only a replaced/truncated active
+            # file (``verified`` false) falls back to ``rebuild``.
+            reader = _BoundedActiveRead(
+                path, current[-1], start=cached.complete_active_offset
+            )
             # Rows are never mutated in place (the fold builds a new dict per
             # touched key), so a shallow copy of the mapping is enough to keep
             # the previously cached projection immutable.
             latest = dict(cached.latest)
             estimated_bytes = cached.estimated_bytes
-            if complete_length:
-                for row in _parse_complete_jsonl(payload[:complete_length]):
-                    merged = _merge_latest_row(
-                        latest,
-                        row,
-                        key_field,
-                        skip_event_kinds=skip_event_kinds,
-                        replace=replace,
-                        drop_fields=drop_fields,
-                        keep_fields=keep_fields,
-                    )
-                    if merged is None:
-                        continue
-                    key, previous = merged
-                    estimated_bytes += _estimate_row_bytes(key, latest[key])
-                    if previous is not None:
-                        estimated_bytes -= _estimate_row_bytes(key, previous)
-            if _ledger_signatures(path) == current:
+            for row in _parse_jsonl_lines(
+                line for line in reader.lines() if line.endswith(b"\n")
+            ):
+                merged = _merge_latest_row(
+                    latest,
+                    row,
+                    key_field,
+                    skip_event_kinds=skip_event_kinds,
+                    replace=replace,
+                    drop_fields=drop_fields,
+                    keep_fields=keep_fields,
+                )
+                if merged is None:
+                    continue
+                key, previous = merged
+                estimated_bytes += _estimate_row_bytes(key, latest[key])
+                if previous is not None:
+                    estimated_bytes -= _estimate_row_bytes(key, previous)
+            if reader.verified:
                 _cache_projection(
                     cache_key,
                     _LatestEventProjection(
                         signatures=current,
-                        complete_active_offset=start + complete_length,
+                        complete_active_offset=reader.complete_offset,
                         latest=latest,
                         estimated_bytes=estimated_bytes,
                     ),

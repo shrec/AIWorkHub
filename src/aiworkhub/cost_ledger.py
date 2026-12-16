@@ -4,6 +4,7 @@ import copy
 import functools
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -245,28 +246,128 @@ def _project_process_event(
     return projected
 
 
+# NF-2026-02736: every ledger refresh used to scan the WHOLE active
+# process_events.jsonl (tens of MB) to collect line offsets before reading its
+# newest lines, and every append invalidated the result. The window is now
+# found by reading backwards from EOF in blocks, and a per-file cursor keyed
+# on (dev, ino) keeps each window line parsed once, so a refresh after appends
+# reads only the appended bytes plus a small anchor.
+_PROCESS_EVENT_TAIL_BLOCK = 64 * 1024
+# Bytes just before a cursor that are re-read to prove the file was appended
+# to rather than rewritten in place under the same inode.
+_PROCESS_EVENT_ANCHOR_BYTES = 256
+# Process ledgers (repositories) whose cursor one process keeps, LRU-evicted.
+_PROCESS_EVENT_CURSOR_MAX = 4
+PROCESS_EVENT_CURSOR_STATS = {"cold_scans": 0, "incremental_reads": 0, "unchanged": 0}
+_PROCESS_EVENT_CURSOR_LOCK = threading.Lock()
+
+
+class _ProcessEventCursor:
+    """The newest complete lines of one process ledger, each parsed once.
+
+    ``rows`` holds one ``_process_event_row`` per complete line ending at
+    ``offset`` (``None`` for a line that can never enter the index -- it still
+    takes its window slot), at most ``identity[2]`` (the window limit) of them.
+    Valid only for the same ``(dev, ino, limit)``, a file no shorter than
+    ``offset`` and an unchanged ``anchor``. Never mutated once stored."""
+
+    __slots__ = ("identity", "offset", "anchor", "rows")
+
+    def __init__(
+        self,
+        identity: tuple[int, int, int],
+        offset: int,
+        anchor: bytes,
+        rows: deque[dict[str, Any] | None],
+    ) -> None:
+        self.identity = identity
+        self.offset = offset
+        self.anchor = anchor
+        self.rows = rows
+
+
+_PROCESS_EVENT_CURSORS: OrderedDict[str, _ProcessEventCursor] = OrderedDict()
+
+
+def _process_event_window_start(handle: BinaryIO, end: int, limit: int) -> int:
+    """Offset of the first of the newest ``limit`` lines of ``handle[:end]``,
+    found by reading backwards from ``end`` in ``_PROCESS_EVENT_TAIL_BLOCK``
+    blocks: bytes before the window (plus one block) are never read."""
+
+    if limit <= 0:
+        return end
+    found = 0
+    # A newline at ``end - 1`` closes the last line; it starts no line.
+    position = end - 1
+    while position > 0:
+        block_start = max(0, position - _PROCESS_EVENT_TAIL_BLOCK)
+        handle.seek(block_start)
+        block = handle.read(position - block_start)
+        index = len(block)
+        while True:
+            index = block.rfind(b"\n", 0, index)
+            if index < 0:
+                break
+            found += 1
+            if found == limit:
+                return block_start + index + 1
+        position = block_start
+    return 0
+
+
+def _process_event_lines(handle: BinaryIO, start: int, end: int) -> Iterable[bytes]:
+    """The raw lines of ``handle[start:end]``; never reads past ``end``."""
+
+    handle.seek(start)
+    remaining = end - start
+    while remaining > 0:
+        line = handle.readline(remaining)
+        if not line:
+            return
+        remaining -= len(line)
+        yield line
+
+
 def _process_event_tail(handle: BinaryIO) -> Iterable[bytes]:
     """Stream the newest ``_PROCESS_EVENT_LIMIT`` lines of ``handle``.
 
-    The first pass keeps only line start offsets, so at most one raw line is
-    alive at a time instead of the whole window; the second pass reads exactly
-    the bytes the first pass saw, so a concurrent append never widens it.
+    The window is located backwards from the EOF observed on the first read
+    and bounded to it, so a concurrent append never widens it and the bytes
+    before the window are never read (NF-2026-02736).
     """
 
-    starts: deque[int] = deque(maxlen=_PROCESS_EVENT_LIMIT)
-    end = 0
-    for line in handle:
-        starts.append(end)
-        end += len(line)
-    if not starts:
-        return
-    handle.seek(starts[0])
-    remaining = end - starts[0]
-    for line in handle:
-        if remaining <= 0:
-            return
-        yield line[:remaining]
-        remaining -= len(line)
+    end = handle.seek(0, 2)
+    start = _process_event_window_start(handle, end, _PROCESS_EVENT_LIMIT)
+    yield from _process_event_lines(handle, start, end)
+
+
+def _process_event_row(raw: bytes) -> dict[str, Any] | None:
+    """One raw ledger line projected for the index, or ``None`` when it can
+    never enter it (no identity marks, undecodable, not an object, or no
+    task/request identity)."""
+
+    if _PROCESS_EVENT_TASK_MARK not in raw or not any(
+        mark in raw for mark in _PROCESS_EVENT_REQUEST_MARKS
+    ):
+        return None
+    try:
+        event = json.loads(raw.decode("utf-8"))
+    except json.JSONDecodeError:
+        return None
+    if (
+        not isinstance(event, dict)
+        or not str(event.get("task_id") or "")
+        or not _request_identity(event)
+    ):
+        return None
+    # The projection keeps every task, request and repository identity field.
+    return _project_process_event(event)
+
+
+def _process_event_anchor(handle: BinaryIO, offset: int) -> bytes:
+    start = max(0, offset - _PROCESS_EVENT_ANCHOR_BYTES)
+    handle.seek(start)
+    return handle.read(offset - start)
 
 
 def _process_event_index(
@@ -277,42 +378,83 @@ def _process_event_index(
     Each indexed event is projected to ``_PROCESS_EVENT_READ_FIELDS``; the
     merge commutes with that projection, so every field a reader touches is
     exactly what merging the full events would have produced.
+
+    The window is the newest ``_PROCESS_EVENT_LIMIT`` lines, read up to the
+    size observed at open. A cursor (``_ProcessEventCursor``) carries the
+    parsed window across calls, so only bytes appended since the previous call
+    are read; a different inode, a shorter file or a changed anchor restarts
+    from a backward tail scan. Every returned row is a fresh dict.
     """
 
     path = Path(repo_root) / _PROCESS_EVENTS_PATH
     if not path.is_file():
         return {}
-    events: dict[tuple[str, str, str], dict[str, Any]] = {}
+    limit = _PROCESS_EVENT_LIMIT
+    key = str(path.resolve(strict=False))
+    partial: bytes | None = None
     try:
         with path.open("rb") as handle:
-            # Append-only ledger: keep the newest lines, since usage rows are read newest-first.
-            for raw in _process_event_tail(handle):
-                if _PROCESS_EVENT_TASK_MARK not in raw or not any(
-                    mark in raw for mark in _PROCESS_EVENT_REQUEST_MARKS
-                ):
-                    continue
-                try:
-                    event = json.loads(raw.decode("utf-8"))
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                task_id = str(event.get("task_id") or "")
-                request_id = _request_identity(event)
-                repository = _repository_identity(
-                    event, repo_root, resolved_root=resolved_root
-                )
-                if task_id and request_id and repository:
-                    identity = (repository, task_id, request_id)
-                    projected = _project_process_event(event)
-                    previous = events.get(identity)
-                    events[identity] = (
-                        _merge_process_events(previous, projected)
-                        if previous is not None
-                        else projected
-                    )
+            opened = os.fstat(handle.fileno())
+            end = int(opened.st_size)
+            identity = (int(opened.st_dev), int(opened.st_ino), limit)
+            with _PROCESS_EVENT_CURSOR_LOCK:
+                cursor = _PROCESS_EVENT_CURSORS.get(key)
+            if (
+                cursor is not None
+                and cursor.identity == identity
+                and cursor.offset <= end
+                and _process_event_anchor(handle, cursor.offset) == cursor.anchor
+            ):
+                start = cursor.offset
+                rows = deque(cursor.rows, maxlen=limit)
+                outcome = "incremental_reads" if start < end else "unchanged"
+            else:
+                start = _process_event_window_start(handle, end, limit)
+                rows = deque(maxlen=limit)
+                outcome = "cold_scans"
+            offset = start
+            for raw in _process_event_lines(handle, start, end):
+                if not raw.endswith(b"\n"):
+                    # Only the line cut at ``end`` lacks one: it joins this
+                    # window but stays outside the cursor until completed.
+                    partial = raw
+                    break
+                rows.append(_process_event_row(raw))
+                offset += len(raw)
+            anchor = _process_event_anchor(handle, offset)
     except OSError:
         return {}
+    with _PROCESS_EVENT_CURSOR_LOCK:
+        _PROCESS_EVENT_CURSORS[key] = _ProcessEventCursor(identity, offset, anchor, rows)
+        _PROCESS_EVENT_CURSORS.move_to_end(key)
+        while len(_PROCESS_EVENT_CURSORS) > _PROCESS_EVENT_CURSOR_MAX:
+            _PROCESS_EVENT_CURSORS.popitem(last=False)
+        PROCESS_EVENT_CURSOR_STATS[outcome] += 1
+
+    window: list[dict[str, Any] | None] = list(rows)
+    if partial is not None:
+        keep = limit - 1
+        if keep < len(window):
+            window = window[len(window) - keep:]
+        window.append(_process_event_row(partial))
+    root = resolved_root if resolved_root is not None else str(Path(repo_root).resolve())
+    events: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for row in window:
+        if row is None:
+            continue
+        repository = _repository_identity(row, repo_root, resolved_root=root)
+        if not repository:
+            continue
+        projected = dict(row)
+        if isinstance(projected.get("usage"), dict):
+            projected["usage"] = dict(projected["usage"])
+        index_key = (repository, str(row.get("task_id") or ""), _request_identity(row))
+        previous = events.get(index_key)
+        events[index_key] = (
+            _merge_process_events(previous, projected)
+            if previous is not None
+            else projected
+        )
     return events
 
 
@@ -1706,12 +1848,17 @@ _CANONICAL_LEDGER_READERS = _ledger_readers()
 
 
 def reset_cost_ledger_cache() -> None:
-    """Drop every memoized ledger and zero the cache counters."""
+    """Drop every memoized ledger and process-ledger cursor and zero the
+    cache counters."""
 
     with _LEDGER_MEMO_LOCK:
         _LEDGER_MEMO.clear()
         for name in LEDGER_CACHE_STATS:
             LEDGER_CACHE_STATS[name] = 0
+    with _PROCESS_EVENT_CURSOR_LOCK:
+        _PROCESS_EVENT_CURSORS.clear()
+        for name in PROCESS_EVENT_CURSOR_STATS:
+            PROCESS_EVENT_CURSOR_STATS[name] = 0
 
 
 def _count_ledger_cache(event: str) -> None:

@@ -159,15 +159,21 @@ def _spy_segments(monkeypatch: pytest.MonkeyPatch, path: Path) -> dict[str, int]
     ``_iter_ledger_file`` is module-global, so a background thread in the same
     worker (e.g. the retention preview) reading its own ledger would otherwise
     land in the counts. Only segments beside ``path`` read by the measuring
-    thread are counted.
+    thread are counted. Since NF-2026-02736 a cold rebuild reads the active
+    segment through ``_BoundedActiveRead`` (bounded to the size its signature
+    observed), so a cold read from offset 0 there is counted the same way.
     """
     decoded: dict[str, int] = {}
     original = pel._iter_ledger_file
+    original_lines = pel._BoundedActiveRead.lines
     own_dir = path.parent.resolve()
     own_thread = threading.get_ident()
 
+    def measured(segment: Path) -> bool:
+        return threading.get_ident() == own_thread and Path(segment).parent.resolve() == own_dir
+
     def counting(segment: Path):
-        if threading.get_ident() != own_thread or Path(segment).parent.resolve() != own_dir:
+        if not measured(segment):
             yield from original(segment)
             return
         decoded.setdefault(Path(segment).name, 0)
@@ -175,7 +181,18 @@ def _spy_segments(monkeypatch: pytest.MonkeyPatch, path: Path) -> dict[str, int]
             decoded[Path(segment).name] += 1
             yield row
 
+    def counting_lines(reader: Any):
+        if reader.start != 0 or not measured(reader.path):
+            yield from original_lines(reader)
+            return
+        name = Path(reader.path).name
+        decoded.setdefault(name, 0)
+        for line in original_lines(reader):
+            decoded[name] += sum(1 for _row in pel._parse_jsonl_lines([line]))
+            yield line
+
     monkeypatch.setattr(pel, "_iter_ledger_file", counting)
+    monkeypatch.setattr(pel._BoundedActiveRead, "lines", counting_lines)
     return decoded
 
 
