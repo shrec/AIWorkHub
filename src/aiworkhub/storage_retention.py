@@ -2400,6 +2400,10 @@ def recover_stranded_worktrees(
         "orphaned_reclaimable": orphaned,
         "orphaned_reclaimable_count": len(orphaned),
         "orphaned_reclaimable_bytes": sum(int(item["size_bytes"]) for item in orphaned),
+        # NF-2026-02727: trees whose request record is gone (and blocked
+        # candidates carried by a sealed delta), judged exactly as the
+        # janitor's orphan_trees step judges them; the sweep reclaims them.
+        "orphan_trees": _orphan_tree_report_or_error(root, worktree_base),
     }
     if not confirm:
         return report
@@ -3839,25 +3843,88 @@ _BASE_PIN_SCAN_MAX_ENTRIES = 50_000
 _BASE_PIN_SKIP_REPORT_LIMIT = 200
 
 
+def _record_keep(
+    result: dict[str, Any], row: dict[str, Any], key: str, *, prefix: str = "skipped"
+) -> None:
+    """Count one kept item under ``key``; list ``row`` until the report limit.
+
+    ``prefix`` names the result's ``<prefix>`` list, ``<prefix>_by_reason``
+    counts and ``<prefix>_truncated`` flag.
+    """
+    counts = result[f"{prefix}_by_reason"]
+    counts[key] = counts.get(key, 0) + 1
+    if len(result[prefix]) < _BASE_PIN_SKIP_REPORT_LIMIT:
+        result[prefix].append(row)
+    else:
+        result[f"{prefix}_truncated"] = True
+
+
 def _record_pin_skip(result: dict[str, Any], request_id: str, reason: str) -> None:
     """Count one skipped request by reason; list it until the report limit."""
-    counts = result["skipped_by_reason"]
-    counts[reason] = counts.get(reason, 0) + 1
-    if len(result["skipped"]) < _BASE_PIN_SKIP_REPORT_LIMIT:
-        result["skipped"].append({"request_id": request_id, "reason": reason})
-    else:
-        result["skipped_truncated"] = True
+    _record_keep(result, {"request_id": request_id, "reason": reason}, reason)
 
 
-def _is_base_pin_artifact(name: str) -> bool:
-    """A base pin or candidate overlay, or one of its SQLite sidecars."""
+def _pin_artifact_kind(name: str) -> str:
+    """``base_pin`` / ``candidate_overlay`` (sidecars included), else ``""``."""
     from .source_graph_partition import _BASE_PIN_NAME  # local import: cycle-safe
 
     for suffix in _SQLITE_SIDECAR_SUFFIXES:
         if name.endswith(suffix):
             name = name[: -len(suffix)]
             break
-    return bool(_BASE_PIN_NAME.fullmatch(name) or _CANDIDATE_OVERLAY_NAME.fullmatch(name))
+    if _BASE_PIN_NAME.fullmatch(name):
+        return "base_pin"
+    return "candidate_overlay" if _CANDIDATE_OVERLAY_NAME.fullmatch(name) else ""
+
+
+def _is_base_pin_artifact(name: str) -> bool:
+    """A base pin or candidate overlay, or one of its SQLite sidecars."""
+    return bool(_pin_artifact_kind(name))
+
+
+def _errno_code(exc: OSError) -> str:
+    return errno.errorcode.get(exc.errno or 0, type(exc).__name__)
+
+
+def _walk_files_bounded(top: Path, state: dict[str, Any]) -> Iterator[os.DirEntry[str]]:
+    """Every regular file under ``top``; links and junctions are never followed.
+
+    Bounded by ``_BASE_PIN_SCAN_MAX_ENTRIES`` entries: a cut sets
+    ``state["scan_truncated"]``. An unreadable directory appends
+    ``scan_failed:<name>:<errno>`` and an unreadable entry
+    ``stat_failed:<name>:<errno>`` to ``state["errors"]``; neither is skipped
+    silently. Shared by the pin reclaim and the tree-composition measure.
+    """
+    seen = 0
+    stack = [top]
+    while stack:
+        directory = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            state["errors"].append(f"scan_failed:{directory.name}:{_errno_code(exc)}")
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > _BASE_PIN_SCAN_MAX_ENTRIES:
+                state["scan_truncated"] = True
+                return
+            try:
+                if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                state["errors"].append(f"stat_failed:{entry.name}:{_errno_code(exc)}")
+                continue
+            yield entry
 
 
 def _reclaim_home_base_pins(home: Path) -> dict[str, Any]:
@@ -3870,53 +3937,75 @@ def _reclaim_home_base_pins(home: Path) -> dict[str, Any]:
     """
     removed = 0
     reclaimed = 0
-    seen = 0
-    truncated = False
-    errors: list[str] = []
-    stack = [home]
-    while stack and not truncated:
-        directory = stack.pop()
+    state: dict[str, Any] = {"errors": [], "scan_truncated": False}
+    for entry in _walk_files_bounded(home, state):
+        if not _is_base_pin_artifact(entry.name):
+            continue
         try:
-            entries = list(os.scandir(directory))
+            # os.lstat, not DirEntry.stat: on Windows the latter reports
+            # st_nlink 0. A hard-linked pin frees no disk when unlinked.
+            pin_stat = os.lstat(entry.path)
+            size = int(pin_stat.st_size) if pin_stat.st_nlink <= 1 else 0
+            os.unlink(entry.path)
         except FileNotFoundError:
             continue
         except OSError as exc:
-            code = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
-            errors.append(f"scan_failed:{directory.name}:{code}")
+            state["errors"].append(f"delete_failed:{entry.name}:{_errno_code(exc)}")
             continue
-        for entry in entries:
-            seen += 1
-            if seen > _BASE_PIN_SCAN_MAX_ENTRIES:
-                truncated = True
-                break
-            try:
-                if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append(Path(entry.path))
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                if not _is_base_pin_artifact(entry.name):
-                    continue
-                # os.lstat, not DirEntry.stat: on Windows the latter reports
-                # st_nlink 0. A hard-linked pin frees no disk when unlinked.
-                pin_stat = os.lstat(entry.path)
-                size = int(pin_stat.st_size) if pin_stat.st_nlink <= 1 else 0
-                os.unlink(entry.path)
-            except FileNotFoundError:
-                continue
-            except OSError as exc:
-                code = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
-                errors.append(f"delete_failed:{entry.name}:{code}")
-                continue
-            removed += 1
-            reclaimed += size
+        removed += 1
+        reclaimed += size
     return {
         "removed": removed,
         "bytes": reclaimed,
-        "errors": errors,
-        "scan_truncated": truncated,
+        "errors": state["errors"],
+        "scan_truncated": state["scan_truncated"],
+    }
+
+
+# Why a reviewer tree is ~2x a worker tree (NF-2026-02727), shown beside the
+# measured composition of the largest trees.
+TREE_COMPOSITION_EXPLANATION = (
+    "A worker tree is its checkout plus a runtime home holding one Source Graph "
+    "base pin. A reviewer tree adds a candidate_source_graph overlay -- a derived "
+    "copy of the canonical graph with the candidate's changes -- and its base pin is "
+    "a full copy wherever a hard link is impossible, so it runs about twice the "
+    "size. Pins and overlays are recoverable caches: the base_pins janitor step "
+    "drops them once nothing reads them, and the orphan_trees step reclaims a "
+    "dead tree whole. hardlinked_bytes share storage with another file and free "
+    "nothing on their own."
+)
+_COMPOSITION_KEYS = (
+    "checkout_bytes", "base_pin_bytes", "candidate_overlay_bytes",
+    "home_other_bytes", "hardlinked_bytes",
+)
+
+
+def tree_composition(request_dir: Path) -> dict[str, Any]:
+    """Bytes of one managed tree by kind: checkout, pins, overlays, other home files.
+
+    Read-only, through the same bounded walk and pin recognizer as the pin
+    reclaim; a file with more than one link counts as ``hardlinked_bytes``.
+    """
+    totals = dict.fromkeys(_COMPOSITION_KEYS, 0)
+    state: dict[str, Any] = {"errors": [], "scan_truncated": False}
+    for part, top in (("checkout", request_dir / "worktree"), ("home", request_dir / "home")):
+        for entry in _walk_files_bounded(top, state):
+            try:
+                info = os.lstat(entry.path)
+            except OSError as exc:
+                state["errors"].append(f"stat_failed:{entry.name}:{_errno_code(exc)}")
+                continue
+            if info.st_nlink > 1:
+                key = "hardlinked_bytes"
+            elif part == "checkout":
+                key = "checkout_bytes"
+            else:
+                key = f"{_pin_artifact_kind(entry.name) or 'home_other'}_bytes"
+            totals[key] += int(info.st_size)
+    return {
+        **totals,
+        "errors": state["errors"][:_BASE_PIN_SKIP_REPORT_LIMIT],
+        "scan_truncated": state["scan_truncated"],
     }
 
 
@@ -4105,6 +4194,58 @@ def _owned_by_repo(worktree_gitfile: Path, common_dir: str) -> bool:
     return resolved.startswith(owner.rstrip("\\/") + os.sep)
 
 
+def _stranded_keep_reason(
+    root: Path,
+    request_id: str,
+    request_dir: Path,
+    event: Any,
+    ctx: Mapping[str, Any],
+    *,
+    terminal_states: frozenset[str] | set[str],
+    common_dir: list[str],
+) -> str:
+    """The first keep guard holding a stranded tree, or ``""`` (NF-2026-02725/02727).
+
+    Shared, in this order, by the stranded pin pass and the orphan-tree pass:
+    ``unsafe_workspace_shape`` (``assert_gc_safe_workspace_shape``),
+    ``process_alive`` (``ctx["active"]``), a protection reason other than
+    ``blocked_terminal_candidate_retained`` (``ctx["protected"]``),
+    ``review_ready``, ``process_not_terminal:<state>``, ``owner_unverified``
+    for a request absent from the log (``common_dir`` caches this repo's git
+    dir across one sweep), then ``reviewer_state_unknown`` /
+    ``reviewer_running`` (``ctx["reviewers_running"]``).
+    """
+    from . import process_launcher  # local import: cycle-safe
+
+    try:
+        process_launcher.assert_gc_safe_workspace_shape(
+            request_id, request_dir / "worktree", request_dir / "home", repo=root
+        )
+    except (KeyError, TypeError, ValueError, WorkspaceError):
+        return "unsafe_workspace_shape"
+    state = str(event.get("state") or "") if isinstance(event, Mapping) else ""
+    if request_id in ctx["active"]:
+        return "process_alive"
+    protected_reason = ctx["protected"].get(request_id)
+    if protected_reason and protected_reason != _BLOCKED_CANDIDATE_REASON:
+        return str(protected_reason)
+    if state == "review_ready":
+        return "review_ready"
+    if state and state not in terminal_states:
+        return f"process_not_terminal:{state}"[:80]
+    if not isinstance(event, Mapping):
+        if not common_dir:
+            common_dir.append(worktree_storage._git_common_dir(root))
+        if not _owned_by_repo(request_dir / "worktree" / ".git", common_dir[0]):
+            return "owner_unverified"
+    task_id = str(event.get("task_id") or "") if isinstance(event, Mapping) else ""
+    try:
+        running = ctx["reviewers_running"](task_id, request_id)
+    except Exception:  # noqa: BLE001 -- unknown liveness is never "not running"
+        return "reviewer_state_unknown"
+    return "reviewer_running" if running else ""
+
+
 def _reclaim_stranded_base_pins(
     root: Path,
     base: Path,
@@ -4135,8 +4276,6 @@ def _reclaim_stranded_base_pins(
     on a terminal state, or when the home is unmodified for
     ``JANITOR_MIN_AGE_SECONDS`` (else ``stranded_under_age``).
     """
-    from . import process_launcher  # local import: cycle-safe
-
     result: dict[str, Any] = {
         "ok": True,
         "scanned": 0,
@@ -4171,43 +4310,16 @@ def _reclaim_stranded_base_pins(
         except OSError:
             skip(request_id, "home_unreadable")
             continue
-        try:
-            process_launcher.assert_gc_safe_workspace_shape(
-                request_id, request_dir / "worktree", home, repo=root
-            )
-        except (KeyError, TypeError, ValueError, WorkspaceError):
-            skip(request_id, "unsafe_workspace_shape")
-            continue
         event = latest.get(request_id)
+        reason = _stranded_keep_reason(
+            root, request_id, request_dir, event,
+            {"active": active, "protected": protected, "reviewers_running": reviewers_running},
+            terminal_states=terminal_states, common_dir=common_dir,
+        )
+        if reason:
+            skip(request_id, reason)
+            continue
         state = str(event.get("state") or "") if isinstance(event, Mapping) else ""
-        if request_id in active:
-            skip(request_id, "process_alive")
-            continue
-        protected_reason = protected.get(request_id)
-        if protected_reason and protected_reason != "blocked_terminal_candidate_retained":
-            skip(request_id, protected_reason)
-            continue
-        if state == "review_ready":
-            skip(request_id, "review_ready")
-            continue
-        if state and state not in terminal_states:
-            skip(request_id, f"process_not_terminal:{state}"[:80])
-            continue
-        if not isinstance(event, Mapping):
-            if not common_dir:
-                common_dir.append(worktree_storage._git_common_dir(root))
-            if not _owned_by_repo(request_dir / "worktree" / ".git", common_dir[0]):
-                skip(request_id, "owner_unverified")
-                continue
-        task_id = str(event.get("task_id") or "") if isinstance(event, Mapping) else ""
-        try:
-            running = reviewers_running(task_id, request_id)
-        except Exception:  # noqa: BLE001 -- unknown liveness is never "not running"
-            skip(request_id, "reviewer_state_unknown")
-            continue
-        if running:
-            skip(request_id, "reviewer_running")
-            continue
         dead = False
         if isinstance(event, Mapping) and state in terminal_states:
             try:
@@ -4260,28 +4372,10 @@ def _janitor_base_pins(
             verified=True, process_dead=lambda _e: False,
             reviewers_running=lambda _t, _r: True, home_of=lambda _r, _e: None,
         )
-    latest = manager._latest_by_request()
-    active = manager._active_request_ids(latest)
-    protected, verified, _pinned, _terminal, _unfinished = _protected_attempt_ids(root)
-
-    def process_dead(event: Mapping[str, Any]) -> bool:
-        return bool(process_launcher._process_proven_dead(
-            int(event.get("pid") or 0), event.get("pid_start_ticks")
-        ))
-
-    # One sealed-attempt index per sweep, built on the first reviewer
-    # question (a sweep with no candidate never reads the ledger); a failed
-    # build is not cached, so the next request re-asks and fails closed.
-    reviewer_index: list[Any] = []
-
-    def reviewers_running(task_id: str, request_id: str) -> bool:
-        if not reviewer_index:
-            reviewer_index.append(process_launcher._sealed_attempts_index(
-                latest, manager.process_log_path
-            ))
-        return bool(manager._live_lens_reviewers(
-            latest, task_id, request_id, index=reviewer_index[0]
-        ))
+    ctx = _janitor_liveness(root, manager)
+    latest, active = ctx["latest"], ctx["active"]
+    protected, verified = ctx["protected"], ctx["verified"]
+    process_dead, reviewers_running = ctx["process_dead"], ctx["reviewers_running"]
 
     def home_of(request_id: str, event: Mapping[str, Any]) -> Path | str | None:
         metadata_raw = event.get("metadata_path")
@@ -4364,6 +4458,436 @@ def _janitor_base_pins(
     return result
 
 
+def _janitor_liveness(root: Path, manager: Any) -> dict[str, Any]:
+    """The liveness and card inputs every pin/tree janitor decision shares.
+
+    One projection read (``latest``), the launcher's liveness rule
+    (``active``), one card-lineage read (:func:`_protected_attempt_ids`:
+    ``protected``, ``verified``, ``unfinished``), the pid/start-tick death
+    proof (``process_dead``) and the sealed-reviewer probe
+    (``reviewers_running``). The sealed-attempt index is built on the first
+    reviewer question (a sweep with no candidate never reads the ledger); a
+    failed build is not cached, so the next request re-asks and fails closed.
+    """
+    from . import process_launcher  # local import: cycle-safe
+
+    latest = manager._latest_by_request()
+    active = manager._active_request_ids(latest)
+    protected, verified, _pinned, _terminal, unfinished = _protected_attempt_ids(root)
+
+    def process_dead(event: Mapping[str, Any]) -> bool:
+        return bool(process_launcher._process_proven_dead(
+            int(event.get("pid") or 0), event.get("pid_start_ticks")
+        ))
+
+    reviewer_index: list[Any] = []
+
+    def reviewers_running(task_id: str, request_id: str) -> bool:
+        if not reviewer_index:
+            reviewer_index.append(process_launcher._sealed_attempts_index(
+                latest, manager.process_log_path
+            ))
+        return bool(manager._live_lens_reviewers(
+            latest, task_id, request_id, index=reviewer_index[0]
+        ))
+
+    return {
+        "latest": latest,
+        "active": active,
+        "protected": protected,
+        "verified": verified,
+        "unfinished": unfinished,
+        "process_dead": process_dead,
+        "reviewers_running": reviewers_running,
+    }
+
+
+# The protection reason of a blocked card's failed candidate (see
+# :func:`_protected_attempt_ids`). It keeps a tree only until its rework is
+# carried by a sealed delta (NF-2026-02727); a pin is never kept for it.
+_BLOCKED_CANDIDATE_REASON = "blocked_terminal_candidate_retained"
+# Owned by ``rework_delta_artifact.has_verified_rework_delta``; restated only to
+# rebuild a descriptor from a sealed artifact's header, and asserted by
+# tests/test_storage_orphan_trees_nf02727.py through that verifier.
+_REWORK_DELTA_DESCRIPTOR_SCHEMA = "aiworkhub.rework_delta_descriptor.v1"
+# A sealed artifact is ``json.dumps(..., indent=2)`` with its identity keys
+# before ``files``, so they sit in the first few hundred bytes.
+_REWORK_DELTA_HEADER_BYTES = 4096
+_REWORK_DELTA_HEADER_FIELD = re.compile(
+    rb'^  "(task_id|request_id|claim_epoch)": ("(?:[^"\\]|\\.)*"|\d+),?\r?$', re.M
+)
+_REWORK_DELTA_ROWS_PER_REQUEST = 8
+
+
+def _sealed_rework_delta_index(root: Path) -> tuple[dict[str, list[dict[str, Any]]], str]:
+    """Referenced sealed rework deltas by request id, read from artifact headers.
+
+    One pass over ``<runtime>/rework_deltas`` bounded by
+    ``_BASE_PIN_SCAN_MAX_ENTRIES`` entries. Only ``<sha256>.json`` artifacts a
+    still-undecided task references are indexed, so the delta prune
+    (:func:`_prune_decided_rework_deltas`) cannot remove one this index
+    trusts. The second value names why the index is incomplete
+    (``rework_delta_index_truncated`` / ``rework_delta_index_unreadable``);
+    an incomplete index proves no delta.
+    """
+    index: dict[str, list[dict[str, Any]]] = {}
+    directory = configured_runtime_root(root) / "rework_deltas"
+    try:
+        iterator = os.scandir(directory)
+    except FileNotFoundError:
+        return index, ""
+    except OSError:
+        return index, "rework_delta_index_unreadable"
+    with iterator:
+        try:
+            referenced = task_store.referenced_rework_delta_digests(root)
+        except Exception:  # noqa: BLE001 -- unreadable references prove nothing
+            return index, "rework_delta_index_unreadable"
+        seen = 0
+        for entry in iterator:
+            seen += 1
+            if seen > _BASE_PIN_SCAN_MAX_ENTRIES:
+                return {}, "rework_delta_index_truncated"
+            digest = entry.name[: -len(".json")]
+            if not entry.name.endswith(".json") or digest not in referenced:
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                with open(entry.path, "rb") as handle:
+                    head = handle.read(_REWORK_DELTA_HEADER_BYTES)
+            except OSError:
+                continue
+            fields: dict[str, Any] = {}
+            try:
+                for match in _REWORK_DELTA_HEADER_FIELD.finditer(head):
+                    fields.setdefault(match.group(1).decode("ascii"), json.loads(match.group(2)))
+            except ValueError:
+                continue
+            request_id = fields.get("request_id")
+            if not isinstance(request_id, str):
+                continue
+            rows = index.setdefault(request_id, [])
+            if len(rows) < _REWORK_DELTA_ROWS_PER_REQUEST:
+                rows.append({**fields, "path": entry.path, "digest": digest})
+    return index, ""
+
+
+def _sealed_delta_keep_reason(
+    root: Path, index: tuple[dict[str, list[dict[str, Any]]], str], request_id: str
+) -> str:
+    """``""`` when a referenced delta sealed for ``request_id`` verifies, else why not.
+
+    Verification is the owner's (``has_verified_rework_delta``): the artifact's
+    digest, identity, location and every sidecar blob are re-proved.
+    """
+    rows, incomplete = index
+    if incomplete:
+        return incomplete
+    authority = str(root.resolve(strict=False))
+    for row in rows.get(request_id, []):
+        identity = {
+            "task_id": row.get("task_id"),
+            "request_id": request_id,
+            "claim_epoch": row.get("claim_epoch"),
+        }
+        predecessor = {
+            **identity,
+            "rework_delta": {
+                "schema_id": _REWORK_DELTA_DESCRIPTOR_SCHEMA,
+                "sealed": True,
+                "authority_repo": authority,
+                **identity,
+                "artifact_path": row["path"],
+                "artifact_sha256": row["digest"],
+            },
+            "delta_artifact": {"path": row["path"], "digest": row["digest"]},
+        }
+        if has_verified_rework_delta(predecessor, authority_repo=root):
+            return ""
+    return "blocked_without_sealed_delta"
+
+
+def _request_record_present(event: Mapping[str, Any]) -> bool:
+    """True while the request's metadata file exists (unreadable is not absent).
+
+    Absent exactly when the workspace GC would call it ``metadata_missing``
+    (no path, or nothing / no regular file there).
+    """
+    raw = event.get("metadata_path")
+    if not raw:
+        return False
+    try:
+        info = os.lstat(str(raw))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return stat.S_ISREG(info.st_mode)
+
+
+def _orphan_tree_rows(
+    root: Path, base: Path, ctx: Mapping[str, Any], now: float
+) -> tuple[list[dict[str, Any]], bool]:
+    """Classify the trees the workspace GC cannot reach whole (NF-2026-02727).
+
+    A tree is in scope when its request has a ledger row whose metadata file
+    is gone (``orphan``: the GC finds the home only through that file), or
+    when its card is blocked on it (``blocked_candidate``). A tree with no
+    ledger row belongs to the unattributed step and is not listed here. Each
+    row is ``{"id", "kind", "reason", "reclaimable"}``; a kept row's reason is
+    the first guard that holds it: the shared stranded guards
+    (:func:`_stranded_keep_reason`), then ``blocked_without_sealed_delta`` /
+    a delta-index reason, ``unfinished_card_attempt`` (the card is open;
+    closed or unknown cards pass), ``home_unreadable`` and ``under_age``
+    (``JANITOR_MIN_AGE_SECONDS``). The second value reports a cut scan.
+    """
+    from . import process_launcher  # local import: cycle-safe
+
+    rows, truncated = _managed_request_dirs(base)
+    terminal_states = process_launcher.GC_CANDIDATE_PROCESS_STATES
+    deltas: list[tuple[dict[str, list[dict[str, Any]]], str]] = []
+    trees: list[dict[str, Any]] = []
+    for request_id, request_dir, unsafe in rows:
+        event = ctx["latest"].get(request_id)
+        if not isinstance(event, Mapping):
+            continue
+        blocked = ctx["protected"].get(request_id) == _BLOCKED_CANDIDATE_REASON
+        if not blocked and _request_record_present(event):
+            continue  # the workspace GC owns it
+        kind = "blocked_candidate" if blocked else "orphan"
+        if not ctx["verified"]:
+            reason = "protection_unverified"
+        elif unsafe:
+            reason = "unsafe_workspace_shape"
+        else:
+            reason = _stranded_keep_reason(
+                root, request_id, request_dir, event, ctx,
+                terminal_states=terminal_states, common_dir=[],
+            )
+        if not reason and blocked:
+            if not deltas:
+                deltas.append(_sealed_rework_delta_index(root))
+            reason = _sealed_delta_keep_reason(root, deltas[0], request_id)
+        elif not reason and str(event.get("task_id") or "") in ctx["unfinished"]:
+            reason = "unfinished_card_attempt"
+        if not reason:
+            try:
+                idle = now - _stranded_home_mtime(request_dir, request_dir / "home")
+            except OSError:
+                idle, reason = 0.0, "home_unreadable"
+            if not reason and idle < JANITOR_MIN_AGE_SECONDS:
+                reason = "under_age"
+        trees.append({
+            "id": request_id,
+            "kind": kind,
+            "reason": reason or f"{kind}_reclaimable",
+            "reclaimable": not reason,
+        })
+    return trees, truncated
+
+
+def _orphan_tree_plan(root: Path, base: Path, now: float) -> dict[str, Any]:
+    """:func:`_orphan_tree_rows` with its context, or the named reason it has none."""
+    from . import process_launcher  # local import: cycle-safe
+
+    manager = process_launcher.ProcessManager(repo=root)
+    if not manager.process_log_path.exists():
+        # Without a ledger nothing proves a tree dead; nothing is in scope.
+        return {"trees": [], "scan_truncated": False, "refused": "process_log_absent"}
+    trees, truncated = _orphan_tree_rows(root, base, _janitor_liveness(root, manager), now)
+    if truncated:
+        # A partial scan never deletes: every reclaimable row is kept, named.
+        for row in trees:
+            if row["reclaimable"]:
+                row.update(reclaimable=False, reason="scan_truncated")
+    return {"trees": trees, "scan_truncated": truncated}
+
+
+def _record_kept_tree(result: dict[str, Any], row: Mapping[str, Any]) -> None:
+    """Count one kept tree by reason key; list it until the report limit."""
+    _record_keep(
+        result,
+        {field: row[field] for field in ("id", "kind", "reason")},
+        _reason_key(str(row["reason"])),
+        prefix="kept",
+    )
+
+
+def _janitor_orphan_trees(
+    root: Path, worktree_base: Path | None = None, now: float | None = None
+) -> dict[str, Any]:
+    """Janitor step: reclaim orphan and delta-carried blocked trees whole.
+
+    Classified by :func:`_orphan_tree_plan`; each reclaimable tree is removed
+    by ``cleanup_workspace`` (the request's worktree, its exact git
+    registration and its home) on the janitor pool, after its shape and idle
+    age are re-proved. Every kept tree is listed with its named reason. Given
+    no managed root (``worktree_base``, else the running sweep's,
+    :func:`_janitor_sweep_scope`) it walks nothing.
+    """
+    scope_base, scope_now = _janitor_sweep_scope()
+    base = worktree_base if worktree_base is not None else scope_base
+    clock = float(now if now is not None else (scope_now if scope_now is not None else time.time()))
+    result: dict[str, Any] = {
+        "ok": True,
+        "scanned": 0,
+        "removed": [],
+        "bytes": 0,
+        "kept": [],
+        "kept_by_reason": {},
+        "kept_truncated": False,
+        "scan_truncated": False,
+        "errors": [],
+    }
+    if base is None:
+        result["refused"] = "managed_root_unscoped"
+        return result
+    base = Path(base)
+    plan = _orphan_tree_plan(root, base, clock)
+    if plan.get("refused"):
+        result["refused"] = plan["refused"]
+    result["scan_truncated"] = plan["scan_truncated"]
+    result["scanned"] = len(plan["trees"])
+    targets: list[Path] = []
+    for row in plan["trees"]:
+        if row["reclaimable"]:
+            targets.append(base / row["id"])
+        else:
+            _record_kept_tree(result, row)
+    sizes: dict[Path, int] = {}
+    touched: set[Path] = set()
+    reasons = {base / row["id"]: row["reason"] for row in plan["trees"]}
+
+    def reclaim(request_dir: Path) -> None:
+        from . import process_launcher  # local import: cycle-safe
+
+        worktree, home = request_dir / "worktree", request_dir / "home"
+        # Re-proved immediately before the delete: shape, then idle age.
+        process_launcher.assert_gc_safe_workspace_shape(
+            request_dir.name, worktree, home, repo=root
+        )
+        if clock - _stranded_home_mtime(request_dir, home) < JANITOR_MIN_AGE_SECONDS:
+            touched.add(request_dir)  # a benign race: a named keep, not a step failure
+            return
+        size = worktree_storage.directory_size_bytes(request_dir)
+        residue = cleanup_workspace(root, worktree, home)
+        if residue:
+            raise StorageRetentionError(f"orphan_tree_cleanup_residue:{residue}"[:200])
+        with contextlib.suppress(OSError):
+            request_dir.rmdir()
+        sizes[request_dir] = size
+
+    # No reclaimable tree: nothing to dispatch, so the pool is never entered.
+    failures = _janitor_parallel(targets, reclaim) if targets else []
+    failed = {path for path, _error in failures} | touched
+    rows = {base / row["id"]: row for row in plan["trees"]}
+    for path in targets:
+        if path in touched:
+            _record_kept_tree(result, {**rows[path], "reason": "touched_since_scan"})
+    removed = [path for path in targets if path not in failed]
+    result["removed"] = [
+        {"id": path.name, "reason": reasons[path], "bytes": sizes.get(path, 0)}
+        for path in removed
+    ][:_BASE_PIN_SKIP_REPORT_LIMIT]
+    result["bytes"] = sum(sizes.get(path, 0) for path in removed)
+    result["errors"] = [error for _path, error in failures][:_BASE_PIN_SKIP_REPORT_LIMIT]
+    result["ok"] = not failures
+    if removed:
+        _append_audit(root, {
+            "schema_id": "aiworkhub.storage_retention_audit.v1",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action": "orphan_trees_reclaimed",
+            "removed": [path.name for path in removed][:_BASE_PIN_SKIP_REPORT_LIMIT],
+            "bytes": result["bytes"],
+        })
+    return result
+
+
+def orphan_tree_report(
+    repo_root: Path | str,
+    *,
+    base: Path | None = None,
+    sizes: Mapping[str, int] | None = None,
+    planned_ids: frozenset[str] | set[str] = frozenset(),
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Read-only count, bytes and reasons of the trees :func:`_janitor_orphan_trees` judges.
+
+    The same classifier as the janitor step, so the storage status and the
+    stranded-recovery report can never disagree with what the sweep reclaims.
+    ``sizes`` (request id -> bytes, e.g. the footprint scan's) avoids
+    re-walking a tree already measured; a tree missing from it is measured.
+    ``reclaimable_unplanned_bytes`` leaves out trees in ``planned_ids`` (ones
+    another reclaim total already counts), over every row, not only listed ones.
+    """
+    root = Path(repo_root).resolve()
+    worktree_base = (base or configured_worktree_root(root)).resolve()
+    clock = time.time() if now is None else float(now)
+    plan = _orphan_tree_plan(root, worktree_base, clock)
+    report: dict[str, Any] = {
+        "count": 0,
+        "bytes": 0,
+        "reclaimable_count": 0,
+        "reclaimable_bytes": 0,
+        "reclaimable_unplanned_bytes": 0,
+        "by_reason": {},
+        "trees": [],
+        "trees_truncated": False,
+        "scan_truncated": plan["scan_truncated"],
+    }
+    if plan.get("refused"):
+        report["refused"] = plan["refused"]
+    known = sizes or {}
+    for row in plan["trees"]:
+        size = known.get(row["id"])
+        if size is None:
+            size = worktree_storage.directory_size_bytes(worktree_base / row["id"])
+        size = int(size or 0)
+        report["count"] += 1
+        report["bytes"] += size
+        if row["reclaimable"]:
+            report["reclaimable_count"] += 1
+            report["reclaimable_bytes"] += size
+            if row["id"] not in planned_ids:
+                report["reclaimable_unplanned_bytes"] += size
+        key = _reason_key(str(row["reason"]))
+        bucket = report["by_reason"].setdefault(key, {"count": 0, "bytes": 0})
+        bucket["count"] += 1
+        bucket["bytes"] += size
+        if len(report["trees"]) < _BASE_PIN_SKIP_REPORT_LIMIT:
+            report["trees"].append({**row, "size_bytes": size})
+        else:
+            report["trees_truncated"] = True
+    report["by_reason"] = dict(sorted(report["by_reason"].items()))
+    return report
+
+
+def _orphan_tree_report_or_error(
+    root: Path,
+    base: Path | None,
+    *,
+    sizes: Mapping[str, int] | None = None,
+    planned_ids: frozenset[str] | set[str] = frozenset(),
+) -> dict[str, Any]:
+    """:func:`orphan_tree_report` for a status/recovery report, or its named failure.
+
+    A failed classification reports nothing reclaimable (unknown is never
+    reclaimable) and names its cause; it never breaks the enclosing report.
+    """
+    try:
+        return orphan_tree_report(root, base=base, sizes=sizes, planned_ids=planned_ids)
+    except Exception as exc:  # noqa: BLE001 -- the enclosing report must survive
+        return {
+            "error": f"orphan_tree_report_failed:{type(exc).__name__}",
+            "count": 0,
+            "bytes": 0,
+            "reclaimable_count": 0,
+            "reclaimable_bytes": 0,
+            "reclaimable_unplanned_bytes": 0,
+        }
+
+
 def _run_repository_cleanup(
     repo_root: Path | str, *, base: Path | None = None, now: float
 ) -> dict[str, Any]:
@@ -4385,6 +4909,9 @@ def _run_repository_cleanup(
     steps: tuple[tuple[str, Callable[[], Any]], ...] = (
         ("worktrees", lambda: _janitor_worktrees(root)),
         ("base_pins", lambda: _janitor_base_pins(root)),
+        # NF-2026-02727: whole trees whose request record is gone, and blocked
+        # candidates whose rework is carried by a sealed delta.
+        ("orphan_trees", lambda: _janitor_orphan_trees(root)),
         ("rework_deltas", lambda: _prune_decided_rework_deltas(root, now)),
         ("logs", lambda: _janitor_logs(root)),
         ("unattributed", lambda: _janitor_unattributed(root, worktree_base, now)),

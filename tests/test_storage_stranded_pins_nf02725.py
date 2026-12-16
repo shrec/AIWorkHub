@@ -412,6 +412,8 @@ def test_janitor_sweep_walks_its_root_but_a_direct_call_walks_none(
     monkeypatch.setattr(storage_retention, "_janitor_unattributed", lambda *_a: {"ok": True})
     monkeypatch.setattr(storage_retention, "_janitor_registrations", lambda *_a: {"ok": True})
     monkeypatch.setattr(storage_retention, "_janitor_scratch", lambda *_a: {"ok": True})
+    # NF-2026-02727's whole-tree step is exercised in its own test file.
+    monkeypatch.setattr(storage_retention, "_janitor_orphan_trees", lambda *_a: {"ok": True})
     monkeypatch.setattr(storage_retention, "_clear_janitor_step_needfix",
                         lambda *_a, **_k: None)
     monkeypatch.setattr(storage_retention, "_file_worktree_failure_needfix",

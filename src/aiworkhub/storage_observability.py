@@ -500,6 +500,53 @@ def _measure_components(
     return repo_bytes, repo_files, components
 
 
+# How many of the largest trees the status measures by composition; each is
+# one bounded walk (``storage_retention._BASE_PIN_SCAN_MAX_ENTRIES`` per part).
+TREE_COMPOSITION_LIMIT = 3
+
+
+def _orphan_and_composition(
+    repo_root: Path, worktrees: dict[str, Any], cleanup: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The orphan-tree report and the largest trees' composition (NF-2026-02727).
+
+    Tree totals come from the footprint scan already taken, so no tree is
+    walked twice for its size. ``reclaimable_unplanned_bytes`` excludes trees
+    the reclaim plan already counts as removable-safe, so adding it to the
+    safe total never counts a tree twice.
+    """
+    rows = [wt for wt in worktrees.get("worktrees") or [] if isinstance(wt, dict)]
+    sizes = {
+        str(wt.get("id") or ""): int(wt.get("size_bytes") or 0)
+        for wt in rows
+        if wt.get("size_bytes") is not None
+    }
+    planned = {
+        str(wt.get("id") or "")
+        for wt in cleanup.get("would_remove") or []
+        if wt.get("class") == worktree_storage.CLASS_REMOVABLE_SAFE
+    }
+    report = storage_retention._orphan_tree_report_or_error(
+        repo_root, None, sizes=sizes, planned_ids=planned
+    )
+    largest = sorted(
+        rows, key=lambda wt: (-int(wt.get("size_bytes") or 0), str(wt.get("id") or ""))
+    )[:TREE_COMPOSITION_LIMIT]
+    measured = [
+        {
+            "id": str(wt.get("id") or ""),
+            "size_bytes": int(wt.get("size_bytes") or 0),
+            **storage_retention.tree_composition(Path(str(wt.get("path") or ""))),
+        }
+        for wt in largest
+        if wt.get("path")
+    ]
+    return report, {
+        "explanation": storage_retention.TREE_COMPOSITION_EXPLANATION,
+        "largest": measured,
+    }
+
+
 def _measure(repo_root: Path) -> dict[str, Any]:
     worktree_base = storage_retention.configured_worktree_root(repo_root).resolve()
     # These walks share one physical filesystem. A bounded thread pool was
@@ -573,7 +620,8 @@ def _measure(repo_root: Path) -> dict[str, Any]:
             max_bytes=worktree_max_bytes,
             current_bytes=observed_total_bytes,
         )
-        # "Safe" keeps its original clean-and-fully-pushed meaning; the newer,
+        # "Safe" is the clean-and-fully-pushed planned removals plus (below,
+        # NF-2026-02727) the orphan trees the janitor reclaims whole; the newer,
         # broader lineage-verified reclaim total (which may include dirty/
         # unpushed superseded attempts) is reported separately as eligible_bytes.
         safe_reclaim_bytes = sum(
@@ -590,6 +638,10 @@ def _measure(repo_root: Path) -> dict[str, Any]:
         safe_reclaim_bytes = int(summary.get("removable_safe_bytes") or 0)
     quarantine_bytes = sum(int(item.get("bytes") or 0) for item in quarantine_batches)
     pinned_predecessor_bytes = int(cleanup.get("pinned_predecessor_bytes") or 0)
+    orphan_trees, tree_composition = _orphan_and_composition(repo_root, worktrees, cleanup)
+    # NF-2026-02727: orphan trees the janitor's orphan_trees step reclaims are
+    # reclaimable bytes too, so "safe reclaimable 0 B" can no longer hide them.
+    safe_reclaim_bytes += int(orphan_trees.get("reclaimable_unplanned_bytes") or 0)
     return {
         "scan_status": "ready",
         "scanned_at": datetime.now(timezone.utc).isoformat(),
@@ -640,6 +692,11 @@ def _measure(repo_root: Path) -> dict[str, Any]:
             # dashboard cannot read as clean while gigabytes sit stranded outside
             # every reclamation path (see storage_retention.recover_stranded_worktrees).
             "unattributed_alert": storage_retention._unattributed_alert(footprint),
+            # NF-2026-02727: orphan trees (record gone) and delta-carried blocked
+            # candidates, counted with their bytes and per-reason keeps.
+            "orphan_trees": orphan_trees,
+            # Why a reviewer tree is ~2x a worker tree, measured on the largest.
+            "tree_composition": tree_composition,
         },
         "quarantine_batches": quarantine_batches,
         "terminal_log_retention": terminal_logs,

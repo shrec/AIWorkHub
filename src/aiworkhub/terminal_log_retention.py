@@ -235,6 +235,25 @@ def _workspace_hold(worktree_root: Path | None, request_id: str) -> str:
     return ""
 
 
+def _batch_workspace_hold(root: Path, manifest: Mapping[str, Any]) -> str:
+    """``<reason>:<request_id>`` of the first quarantined item a workspace holds, else ``""``.
+
+    A batch item whose files sit in the batch (any state but
+    ``skipped_identity_changed``) is held exactly like its live records by
+    :func:`_workspace_hold`; an item that names no valid request id holds nothing.
+    """
+    worktree_root = _request_worktree_root(root)
+    for item in manifest.get("items") or []:
+        if not isinstance(item, Mapping) or item.get("state") == "skipped_identity_changed":
+            continue
+        request_id = str(item.get("request_id") or "")
+        if not _REQUEST_RE.fullmatch(request_id):
+            continue
+        if hold := _workspace_hold(worktree_root, request_id):
+            return f"{hold}:{request_id}"
+    return ""
+
+
 def _legacy_store_identity(root: Path) -> dict[str, int]:
     """Return a bounded identity for the fixed legacy ``logs/`` tree."""
 
@@ -956,12 +975,20 @@ def quarantine(repo_root: Path | str, *, preview_digest: str, confirm: bool) -> 
     # still part of the same single terminal write), so a batch publishes its
     # full manifest a constant number of times regardless of element count.
     process_root = root / PROCESS_FILES_RELATIVE_PATH
+    # NF-2026-02727: re-proved at move time, not only at preview time -- a
+    # request whose worktree or home exists keeps its records in place.
+    worktree_root = _request_worktree_root(root)
     moved_files = 0
     moved_bytes = 0
     for item in manifest["items"]:
         request_id = str(item.get("request_id") or "")
         if not _REQUEST_RE.fullmatch(request_id):
             item["state"] = "skipped_identity_changed"
+            continue
+        if hold := _workspace_hold(worktree_root, request_id):
+            # Nothing moved: the batch's empty-record accounting stays exact.
+            item["state"] = "skipped_identity_changed"
+            item["skip_reason"] = hold
             continue
         destination_root = batch / request_id
         destination_root.mkdir(mode=0o700)
@@ -1363,6 +1390,10 @@ def _purge_batch(root: Path, batch_id: str, *, honour_deadline: bool) -> dict[st
     # the physical non-manifest payload before removal and report the larger of the
     # two, so a truthful batch is unchanged while the stranded/unclaimed shape
     # reports what it truly reclaims.
+    # NF-2026-02727: quarantined records of a request whose worktree or home
+    # exists again are never purged; the batch waits for the next pass.
+    if hold := _batch_workspace_hold(root, manifest):
+        return {"ok": True, "batch_id": batch_id, "purged": False, "bytes": 0, "held": hold}
     released = max(int(manifest.get("quarantined_bytes") or 0), _batch_payload_bytes(batch))
     shutil.rmtree(batch)
     _append_audit(root, {"schema_id": AUDIT_SCHEMA_ID, "timestamp": now_utc().isoformat(), "action": "purge_completed", "batch_id": batch_id, "bytes": released})
@@ -2036,6 +2067,8 @@ def enforce(repo_root: Path | str) -> dict[str, Any]:
                     next_deadline = (deadline, deadline.isoformat())
                 continue
             result = _purge_batch(root, batch_id, honour_deadline=False)
+            if result.get("held"):
+                continue  # held by a present workspace (NF-2026-02727)
             purged_batches += 1
             purged_bytes += int(result.get("bytes") or 0)
 

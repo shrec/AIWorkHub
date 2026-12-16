@@ -205,6 +205,7 @@ def test_cleanup_result_reports_every_janitor_step(monkeypatch, tmp_path: Path) 
         "next_deadline",
         "worktrees",
         "base_pins",
+        "orphan_trees",
         "rework_deltas",
         "logs",
         "unattributed",
