@@ -37,11 +37,16 @@ SMALL_BOUND_SECONDS = 0.2
 SAFETY_SECONDS = 30.0
 # How long the blocking launcher holds out unless released; far past any bound.
 LAUNCH_BLOCK_SECONDS = 600.0
-DISPATCHING = {
-    "ok": None,
-    "state": "dispatching",
-    "next_action": f"aiworkhub_agent_task_status(task_id={TASK_ID})",
-}
+def _dispatching(request_id: str | None) -> dict[str, Any]:
+    """NF-2026-02711: the dispatching reply carries the reserved request id."""
+
+    return {
+        "ok": None,
+        "state": "dispatching",
+        "request_id": request_id,
+        "task_id": TASK_ID,
+        "next_action": f"aiworkhub_agent_task_status(request_id={request_id})",
+    }
 
 
 def _lifecycle_lock_free_from_another_thread() -> bool:
@@ -70,6 +75,8 @@ class _Launcher:
 
     def __init__(self, *, block: bool) -> None:
         self.calls: list[dict[str, Any]] = []
+        # NF-2026-02711: the reserved request id each call carried, kept apart.
+        self.request_ids: list[str | None] = []
         self.release = threading.Event()
         self.finished = threading.Event()
         self.lifecycle_lock_free: bool | None = None
@@ -79,6 +86,7 @@ class _Launcher:
 
     def __call__(self, **kwargs: Any) -> dict[str, Any]:
         self.started_at = time.monotonic()
+        self.request_ids.append(kwargs.pop("request_id", None))
         self.calls.append(kwargs)
         try:
             self.lifecycle_lock_free = _lifecycle_lock_free_from_another_thread()
@@ -108,7 +116,12 @@ def test_a_launch_outliving_the_bound_replies_dispatching_and_launches_once(
         assert launcher.started_at is not None
         assert replied_at - launcher.started_at < SMALL_BOUND_SECONDS + SAFETY_SECONDS
         assert reply["ok"] is True, reply
-        assert reply["relaunch"] == DISPATCHING
+        # NF-2026-02711: the dispatching reply names the retry's reserved id.
+        assert len(launcher.request_ids) == 1
+        assert reply["relaunch"] == _dispatching(launcher.request_ids[0])
+        assert server.aiworkhub_agent_task_status(
+            request_id=launcher.request_ids[0]
+        )["state"] == "dispatching"
         assert server._PENDING_RELAUNCH_KEY not in reply
         # The reject is committed before the launch has finished.
         assert task_store.get_task(repo, TASK_ID)["status"] == "pending"

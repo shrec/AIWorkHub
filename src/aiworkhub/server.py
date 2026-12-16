@@ -6834,15 +6834,19 @@ def _continuation_next_after_reject(
     }
 
 
-def _relaunch_launch_reply(task_id: str, adapter_id: str | None) -> dict[str, Any]:
+def _relaunch_launch_reply(
+    task_id: str, adapter_id: str | None, *, request_id: str | None = None
+) -> dict[str, Any]:
     """One ``_launch_task_internal`` call as a ``relaunch`` reply; never raises."""
 
+    # NF-2026-02711: the reserved id is passed only when one was reserved.
+    reserved = {"request_id": request_id} if request_id is not None else {}
     try:
         # NF-2026-02573: serialized with every other launch, as
         # aiworkhub_agent_launch_task is (NF-2026-02570), never under the
         # lifecycle lock.
         with _TASK_LAUNCH_LOCK:
-            launched = _launch_task_internal(task_id=task_id, adapter_id=adapter_id)
+            launched = _launch_task_internal(task_id=task_id, adapter_id=adapter_id, **reserved)
     except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
         return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
     if not isinstance(launched, dict):
@@ -6897,11 +6901,10 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
         or not isinstance(continuation, Mapping)
         or not str(continuation.get("successor_task_id") or "").strip()
     ):
-        error = (
-            str(outcome.get("error") or outcome.get("stderr") or "")
-            if isinstance(outcome, dict)
-            else ""
-        )
+        from .launch_request_reservation import refusal_reason
+
+        # NF-2026-02711: never ``stderr``; one bounded line of the reason only.
+        error = refusal_reason(outcome, "") if isinstance(outcome, dict) else ""
         return {
             "ok": False,
             "error": error or "continuation_failed",
@@ -6917,60 +6920,145 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
     return {**_relaunch_launch_reply(successor, adapter_id), "continued_capped": continued}
 
 
-def _relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str, Any]:
+def _relaunch_after_reject(
+    task_id: str, *, adapter_id: str, request_id: str | None = None
+) -> dict[str, Any]:
     """Launch the rejected card's retry; never raises, never undoes the reject.
 
     At the reject depth cap the launch is refused; the card is then continued
-    as a capped successor and that successor is launched (NF-2026-02368).
+    as a capped successor and that successor is launched (NF-2026-02368) with
+    an id of its own -- ``request_id`` (NF-2026-02711) is the retry's only.
     """
 
     adapter = str(adapter_id or "").strip() or None
-    launched = _relaunch_launch_reply(task_id, adapter)
+    launched = _relaunch_launch_reply(task_id, adapter, request_id=request_id)
     if not _reject_depth_cap_refusal(launched):
         return launched
-    return _continue_capped_after_reject(task_id, adapter_id=adapter)
+    reply = _continue_capped_after_reject(task_id, adapter_id=adapter)
+    successor_id = str(reply.get("request_id") or "") if isinstance(reply, dict) else ""
+    if request_id and successor_id and successor_id != request_id:
+        # NF-2026-02711: the reserved retry id names the successor's launch, so
+        # a caller holding it from a ``dispatching`` reply finds the live one.
+        # ``record_successor`` never raises; only the manager lookup is guarded.
+        from . import launch_request_reservation
+
+        try:
+            manager = process_launcher.default_manager()
+        except Exception:  # noqa: BLE001 - the reply still reaches the caller
+            manager = None
+        if manager is not None:
+            launch_request_reservation.record_successor(manager, request_id, successor_id)
+    return reply
 
 
-def _relaunch_dispatching_reply(task_id: str) -> dict[str, Any]:
-    """NF-2026-02573: the ``relaunch`` reply for a launch still running past the bound."""
+def _launch_dispatching_reply(task_id: str, request_id: str) -> dict[str, Any]:
+    """NF-2026-02573/02711: the reply for a launch still running past the bound."""
+
+    from .launch_request_reservation import DISPATCH_RESERVATION_STATE
 
     return {
         "ok": None,
-        "state": "dispatching",
-        "next_action": f"aiworkhub_agent_task_status(task_id={task_id})",
+        "state": DISPATCH_RESERVATION_STATE,
+        "request_id": request_id,
+        "task_id": task_id,
+        "next_action": f"aiworkhub_agent_task_status(request_id={request_id})",
     }
 
 
-def _bounded_relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str, Any]:
-    """NF-2026-02573: ``_relaunch_after_reject`` with the reply bounded in time.
+def _bounded_launch(
+    task_id: str,
+    launch: Any,
+    *,
+    runner: str | None = None,
+    topic: str | None = None,
+    adapter_id: str | None = None,
+) -> Any:
+    """NF-2026-02711: reserve a launch's request id, then reply within a bound.
 
-    The launch runs once, in a daemon thread, and is never cancelled: past
-    ``_RELAUNCH_REPLY_BOUND_SECONDS`` the reply is ``dispatching`` and the launch
-    finishes in the background.  A launch that ends within the bound is
-    reported exactly as the synchronous relaunch reported it.  Called only
-    after the lifecycle lock is released, so the background launch (and the
-    capped continuation, which re-takes that lock) never waits on this thread.
+    The id is reserved durably (a ``dispatching`` launch-log row) before any
+    slow work, and ``launch(request_id)`` runs once, in a daemon thread that
+    takes ``_TASK_LAUNCH_LOCK`` itself, never cancelled.  A launch ending
+    within ``_RELAUNCH_REPLY_BOUND_SECONDS`` is replied exactly as before (its
+    exception re-raised); past it the reply is ``dispatching`` WITH the
+    reserved id, which ``aiworkhub_agent_task_status`` resolves at once.  A
+    reservation that cannot be written refuses the launch (never launched
+    without an id the caller can poll).  Whatever the launch did, the reserved
+    id never stays ``dispatching`` once it returned or raised.
     """
 
+    from . import launch_request_reservation
+
+    try:
+        manager = process_launcher.default_manager()
+        reserve = getattr(manager, "reserve_launch_request", None)
+        request_id = (
+            reserve(
+                task_id=task_id, runner=runner, topic=topic, adapter_id=adapter_id
+            )
+            if callable(reserve)
+            else None
+        )
+    except Exception as exc:  # noqa: BLE001 - fail closed, named, even after a reject
+        return {
+            "ok": False,
+            "task_id": task_id,
+            "state": "refused",
+            "error": f"launch_reservation_failed:{type(exc).__name__}",
+        }
+    if not callable(reserve):
+        # Capability probe: a manager without durable reservation (a test
+        # double or a pre-NF-2026-02711 manager) mints its own id inside
+        # launch, so it runs synchronously with the unchanged reply shape and
+        # no reservation exists that could be stranded in ``dispatching``.
+        return launch(None)
     outcome: dict[str, Any] = {}
     context = contextvars.copy_context()
 
     def run() -> None:
         try:
-            outcome["reply"] = context.run(
-                _relaunch_after_reject, task_id, adapter_id=adapter_id
+            outcome["reply"] = context.run(launch, request_id)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on the request thread
+            outcome["raised"] = exc
+        finally:
+            raised = outcome.get("raised")
+            launch_request_reservation.settle_unrecorded(
+                manager, request_id, outcome.get("reply"),
+                f"dispatch_raised:{type(raised).__name__}" if raised is not None else "",
             )
-        except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
-            outcome["reply"] = {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
 
     worker = threading.Thread(
-        target=run, name=f"aiworkhub-reject-relaunch-{task_id}", daemon=True
+        target=run, name=f"aiworkhub-launch-{request_id}", daemon=True
     )
     worker.start()
     worker.join(_RELAUNCH_REPLY_BOUND_SECONDS)
     if worker.is_alive():
-        return _relaunch_dispatching_reply(task_id)
-    reply = outcome.get("reply")
+        return _launch_dispatching_reply(task_id, request_id)
+    if "raised" in outcome:
+        raise outcome["raised"]
+    return outcome.get("reply")
+
+
+def _bounded_relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str, Any]:
+    """NF-2026-02573: ``_relaunch_after_reject`` with the reply bounded in time.
+
+    Runs through ``_bounded_launch`` (NF-2026-02711), so a relaunch past the
+    bound replies ``dispatching`` with the retry's reserved request id.  Called
+    only after the lifecycle lock is released; the launch lock is taken per
+    launch inside ``_relaunch_launch_reply``, never around the capped
+    continuation, which re-takes the lifecycle lock (lifecycle -> launch only).
+    """
+
+    def relaunch(request_id: str) -> dict[str, Any]:
+        try:
+            return _relaunch_after_reject(
+                task_id, adapter_id=adapter_id, request_id=request_id
+            )
+        except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
+            return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
+
+    reply = _bounded_launch(
+        task_id, relaunch, adapter_id=str(adapter_id or "").strip() or None
+    )
     if not isinstance(reply, dict):
         # The thread ended without a reply: unknown is never reported as launched.
         return {"ok": False, "error": "relaunch_reply_missing"}
@@ -9256,7 +9344,6 @@ _VALIDATION_REPLAY_AUTO_RECOVERY_REASONS = frozenset(
 
 
 @mcp.tool()
-@_serialize_task_launch
 def aiworkhub_agent_launch_task(
     task_id: str,
     runner: str | None = None,
@@ -9294,14 +9381,23 @@ def aiworkhub_agent_launch_task(
         timeout_seconds: Compatibility metadata only, default 7200; no provider wall-clock deadline is enforced and the value is echoed in the reply.
     """
 
-    return _launch_task_internal(
-        task_id=task_id,
-        runner=runner,
-        topic=topic,
-        adapter_id=adapter_id,
-        model=model,
-        owner_prompt=owner_prompt,
-        timeout_seconds=timeout_seconds,
+    # NF-2026-02711: the request id is reserved and returned before provisioning;
+    # the launch itself serializes under _TASK_LAUNCH_LOCK in its own thread.
+    def launch(request_id: str) -> dict[str, Any]:
+        with _TASK_LAUNCH_LOCK:
+            return _launch_task_internal(
+                task_id=task_id,
+                runner=runner,
+                topic=topic,
+                adapter_id=adapter_id,
+                model=model,
+                owner_prompt=owner_prompt,
+                timeout_seconds=timeout_seconds,
+                request_id=request_id,
+            )
+
+    return _bounded_launch(
+        task_id, launch, runner=runner, topic=topic, adapter_id=adapter_id
     )
 
 
@@ -9314,8 +9410,13 @@ def _launch_task_internal(
     model: str | None = None,
     owner_prompt: str = "",
     timeout_seconds: int = 7200,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
-    """Launch body shared by aiworkhub_agent_launch_task and a relaunching reject."""
+    """Launch body shared by aiworkhub_agent_launch_task and a relaunching reject.
+
+    ``request_id`` is the id ``_bounded_launch`` reserved (NF-2026-02711); it is
+    passed to ``manager.launch`` only when given.
+    """
 
     core.scrub_coordinator_capability_from_environment()
     manager = process_launcher.default_manager()
@@ -9327,6 +9428,7 @@ def _launch_task_internal(
         "model": model,
         "owner_prompt": owner_prompt,
         "timeout_seconds": timeout_seconds,
+        **({"request_id": request_id} if request_id is not None else {}),
     }
     result = manager.launch(
         **launch_kwargs,
@@ -9346,7 +9448,17 @@ def _launch_task_internal(
             validation_only_replay=True,
         )
         if recovery.get("ok") is True:
+            # NF-2026-02711: the retry mints its own id (the first attempt may
+            # have bound a claim episode to the reserved one), which the
+            # reserved id then names as its successor.
+            launch_kwargs.pop("request_id", None)
             result = manager.launch(**launch_kwargs)
+            if request_id is not None and isinstance(result, dict):
+                from . import launch_request_reservation
+
+                launch_request_reservation.record_successor(
+                    manager, request_id, str(result.get("request_id") or "")
+                )
         if isinstance(result, dict):
             result["automatic_validation_replay_recovery"] = {
                 "attempted": True,
@@ -9533,6 +9645,12 @@ def aiworkhub_agent_task_status(
         folded["review_findings_count"] = findings
     if detail == "brief":
         folded = mcp_summary_folds.brief_status_reply(folded)
+        raw_latest = result.get("latest_event")
+        successor = raw_latest.get("successor_request_id") if isinstance(raw_latest, dict) else None
+        if successor:
+            # NF-2026-02711/02411: a pointer row (dispatch_attached,
+            # admission_relaunched) leads the poller to the live request.
+            folded["successor_request_id"] = str(successor)[:_MAX_ECHOED_ID_CHARS]
         raw_card = result.get("task_card")
         if isinstance(raw_card, dict):
             # NF-2026-02241: reject depth and per-lens reviewer state, derived

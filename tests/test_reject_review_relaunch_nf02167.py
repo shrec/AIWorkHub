@@ -67,10 +67,13 @@ class _Launches:
 
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
+        # NF-2026-02711: the reserved request id each call carried, kept apart.
+        self.request_ids: list[str | None] = []
         self.reply: Any = {"ok": True, "request_id": "REQ_LAUNCHED"}
         self.raises: Exception | None = None
 
     def __call__(self, **kwargs: Any) -> Any:
+        self.request_ids.append(kwargs.pop("request_id", None))
         self.calls.append(kwargs)
         if self.raises is not None:
             raise self.raises
@@ -137,6 +140,9 @@ def test_relaunch_rejects_then_launches_once_with_the_cards_own_identity(repo, l
     assert task_store.get_task(repo, TASK_ID)["status"] == "pending"
     assert len(_reject_events(repo)) == 1
     assert launches.calls == [{"task_id": TASK_ID, "adapter_id": None}]
+    # NF-2026-02711: the retry ran under the id reserved before it started.
+    assert len(launches.request_ids) == 1
+    assert process_launcher.launch_request_reservation.valid_request_id(launches.request_ids[0])
     assert reply["relaunch"] == {"ok": True, "request_id": "REQ_LAUNCHED"}
 
 

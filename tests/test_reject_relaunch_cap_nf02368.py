@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +28,7 @@ from aiworkhub import (  # noqa: E402
     core,
     feature_settings,
     launch_replay_guard,
+    launch_request_reservation,
     process_launcher,
     rework_delta_artifact,
     server,
@@ -44,6 +47,8 @@ FIRST_REASON = "first round: still wrong"
 REASON = "1. fix the lane shim\n2. keep PYTHONPATH extended\n3. re-run validation"
 DIGEST = "ab" * 32
 NEXT_ACTION = f"aiworkhub_task_supersede(task_id={TASK_ID}, continue_capped=true)"
+# Only a safety net so a broken test cannot hang the run; never the expectation.
+SAFETY_SECONDS = 30.0
 CONTRACT = {
     "objective": "objective",
     "acceptance": ["the successor keeps the contract"],
@@ -163,9 +168,12 @@ class _Launches:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.calls: list[dict[str, Any]] = []
+        # NF-2026-02711: the reserved request id each call carried (None: none).
+        self.request_ids: list[str | None] = []
         self.successor_reply: dict[str, Any] = {"ok": True, "request_id": "REQ_SUCCESSOR"}
 
     def __call__(self, **kwargs: Any) -> dict[str, Any]:
+        self.request_ids.append(kwargs.pop("request_id", None))
         self.calls.append(kwargs)
         task_id = kwargs["task_id"]
         refusal = launch_replay_guard.reject_depth_refusal(
@@ -285,6 +293,9 @@ def test_capped_relaunch_continues_and_launches_the_successor(repo, pin_sealed_d
         {"task_id": TASK_ID, "adapter_id": None},
         {"task_id": SUCCESSOR_ID, "adapter_id": None},
     ]
+    # NF-2026-02711: only the retry carries the reserved id; the successor mints its own.
+    assert launch_request_reservation.valid_request_id(launches.request_ids[0])
+    assert launches.request_ids[1:] == [None]
     # The reject landed and stays; the capped card is superseded by the successor.
     assert len(_reject_events(repo, TASK_ID)) == 2
     assert _archived(repo, TASK_ID)
@@ -398,6 +409,9 @@ def test_an_unrelated_launch_refusal_does_not_continue(repo, pin_sealed_delta, m
     reply = _capped_reject()
 
     assert reply["relaunch"] == {"ok": False, "blocked_reason": "launch_gate_closed"}
+    # NF-2026-02711: the retry carries the request id reserved before it ran.
+    reserved = [call.pop("request_id") for call in calls]
+    assert len(reserved) == 1 and launch_request_reservation.valid_request_id(reserved[0])
     assert calls == [{"task_id": TASK_ID, "adapter_id": None}]
     assert not _archived(repo, TASK_ID)
 
@@ -411,3 +425,89 @@ def test_supersede_continue_capped_reuses_the_stored_reject_reason(repo, pin_sea
     assert reply["ok"] is True, reply
     successor = _card(repo, SUCCESSOR_ID)
     assert successor["review_feedback"]["instruction"] == f"Previous reject reason:\n{REASON}"
+
+
+def test_a_capped_relaunch_past_the_bound_names_the_successor_on_the_reserved_id(
+    repo, pin_sealed_delta, launches, monkeypatch
+):
+    """NF-2026-02711: the reserved retry id R leads its holder to the successor's launch."""
+
+    successor_request = "c" * 32
+    launches.successor_reply = {"ok": True, "request_id": successor_request}
+    manager = process_launcher.default_manager()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_successor(**kwargs: Any) -> dict[str, Any]:
+        reserved = kwargs.get("request_id")
+        try:
+            if kwargs["task_id"] == SUCCESSOR_ID:
+                assert release.wait(SAFETY_SECONDS)
+            reply = launches(**kwargs)
+            if reserved is not None and reply.get("ok") is not True:
+                # As the real launcher does: the cap refusal lands under R itself.
+                manager._blocked(
+                    kwargs["task_id"], RUNNER, TOPIC, "", reply["blocked_reason"],
+                    request_id=reserved,
+                )
+            return reply
+        finally:
+            if kwargs["task_id"] == SUCCESSOR_ID:
+                finished.set()
+
+    monkeypatch.setattr(server, "_launch_task_internal", slow_successor)
+    monkeypatch.setattr(server, "_RELAUNCH_REPLY_BOUND_SECONDS", 0.2)
+    _one_round_rejected(repo)
+
+    try:
+        reply = _capped_reject()
+        relaunch = reply["relaunch"]
+        assert relaunch["state"] == "dispatching", relaunch
+        reserved = relaunch["request_id"]
+        assert launch_request_reservation.valid_request_id(reserved)
+    finally:
+        release.set()
+    assert finished.wait(SAFETY_SECONDS)
+
+    deadline = time.monotonic() + SAFETY_SECONDS
+    while True:
+        latest = manager.status(reserved)["latest_event"]
+        if latest["state"] == launch_request_reservation.DISPATCH_ATTACHED_STATE:
+            break
+        assert time.monotonic() < deadline, latest
+        time.sleep(0.01)
+    assert latest["successor_request_id"] == successor_request
+    states = [event.get("state") for event in manager._request_events(reserved)]
+    assert states[:2] == ["dispatching", "blocked"]
+
+
+def test_a_refused_continuation_echoes_one_bounded_line_never_stderr(
+    repo, launches, monkeypatch
+):
+    token = "sk-FAKE-nf02711-continuation"
+    monkeypatch.setattr(core, "continue_capped_task", lambda **_kwargs: {
+        "ok": False, "error": f"continuation_refused\n{token}", "stderr": token,
+    })
+    _one_round_rejected(repo)
+
+    reply = _capped_reject()
+
+    assert reply["relaunch"] == {
+        "ok": False, "error": "continuation_refused", "next_action": NEXT_ACTION,
+    }
+    assert token not in json.dumps(reply)
+
+
+def test_a_continuation_with_only_stderr_reports_the_generic_failure(
+    repo, launches, monkeypatch
+):
+    token = "sk-FAKE-nf02711-stderr-only"
+    monkeypatch.setattr(core, "continue_capped_task", lambda **_kwargs: {
+        "ok": False, "stderr": f"Traceback\n{token}",
+    })
+    _one_round_rejected(repo)
+
+    reply = _capped_reject()
+
+    assert reply["relaunch"]["error"] == "continuation_failed"
+    assert token not in json.dumps(reply)

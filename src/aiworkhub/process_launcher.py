@@ -48,6 +48,7 @@ from . import kilo_auth
 from . import learning_commit
 from . import needfix_store
 from . import launch_phase_timing
+from . import launch_request_reservation
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -3925,6 +3926,10 @@ class ProcessManager:
                 self._assert_no_duplicate_task(
                     str(event.get("task_id") or ""), latest
                 )
+                # NF-2026-02711: an id settled abandoned mid-preflight stays settled.
+                launch_request_reservation.refuse_if_abandoned(
+                    self, str(event.get("request_id") or ""), latest
+                )
                 self._append_event(reservation)
             self._decide_on_proven_snapshot(snapshot, _decide, process_lock=True)
         finally:
@@ -4766,6 +4771,8 @@ class ProcessManager:
             retired += self._retire_stale_owner_reservations(
                 snapshot[0], _unbound_claim_resolutions
             )
+            # NF-2026-02711: a dead or expired launch-id reservation is abandoned.
+            retired += launch_request_reservation.settle_abandoned_dispatches(self, snapshot[0])
         return retired
 
     def _build_adapter(self, **kwargs: Any) -> Any:
@@ -4932,6 +4939,7 @@ class ProcessManager:
         effective_request_id = str(
             reserved_request_id
             or (None if lifecycle == "pending" else prior_request_id)
+            or launch_request_reservation.pinned_request_id()  # NF-2026-02711
             or uuid.uuid4().hex
         )
         if lifecycle == "pending":
@@ -5304,6 +5312,7 @@ class ProcessManager:
         quality_review_binding: dict[str, Any] | None = None,
         reserved_request_id: str | None = None,
         prewarm_progress: Callable[..., None] | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         """Launch one worker; ``runner``/``topic``/``adapter_id`` are optional.
 
@@ -5313,7 +5322,20 @@ class ProcessManager:
         one in the family's canonical tuple that ``repo_policy`` accepts for this
         card. Passing them keeps the exact prior behavior -- an explicit value is
         never overridden. Identity remains explicitly validated either way.
+        ``request_id`` (NF-2026-02711): a reserved 32-hex id every outcome of
+        this attempt is recorded under; anything else is refused before a write.
         """
+        if request_id is not None:
+            return launch_request_reservation.launch_pinned(
+                self, request_id, ProcessManager.launch.__wrapped__, {
+                    "task_id": task_id, "runner": runner, "topic": topic,
+                    "adapter_id": adapter_id, "model": model, "owner_prompt": owner_prompt,
+                    "timeout_seconds": timeout_seconds,
+                    "quality_review_binding": quality_review_binding,
+                    "reserved_request_id": reserved_request_id,
+                    "prewarm_progress": prewarm_progress,
+                },
+            )
         oversized = len(owner_prompt.strip().encode("utf-8")) > MAX_OWNER_PROMPT_BYTES
         if oversized and reserved_request_id is None:  # NF-2026-01728: pre-claim refusal
             return self._blocked(
@@ -5401,6 +5423,15 @@ class ProcessManager:
         return result
 
     launch_task = launch
+
+    def reserve_launch_request(
+        self, *, task_id: str, runner: str | None = None, topic: str | None = None,
+        adapter_id: str | None = None,
+    ) -> str:
+        """NF-2026-02711: durably reserve a launch's request id before provisioning."""
+        return launch_request_reservation.reserve_dispatch(
+            self, task_id=task_id, runner=runner, topic=topic, adapter_id=adapter_id
+        )
 
     def _launch_merge_risks(self, task_id: str) -> list[Any]:
         try:
@@ -7583,7 +7614,7 @@ class ProcessManager:
             external_readonly_dirs = _external_readonly_dirs(card, adapter_id)
             context_result = project_context.collect_project_context(self.repo, card)
             provider_env, model = self._resolve_provider_env(adapter_id, model)
-            request_id = uuid.uuid4().hex
+            request_id = launch_request_reservation.pinned_request_id() or uuid.uuid4().hex
             prompt_budget: dict[str, Any] = {}
             prompt = build_worker_prompt(
                 task_id=task_id,
@@ -7796,7 +7827,7 @@ class ProcessManager:
         """
         if not launch_admission.is_admission_refusal(reason):
             return None
-        request_id = request_id or uuid.uuid4().hex
+        request_id = request_id or launch_request_reservation.pinned_request_id() or uuid.uuid4().hex
         deferred, _detail = launch_admission.defer_card(
             self.repo, task_id, runner, reason, request_id=request_id
         )
@@ -7857,7 +7888,7 @@ class ProcessManager:
     ) -> dict[str, Any]:
         event = self._append_event({
             **(extra or {}),
-            "request_id": request_id or uuid.uuid4().hex,
+            "request_id": launch_request_reservation.blocked_request_id(self, request_id, task_id),
             "task_id": task_id,
             "runner": runner,
             "topic": topic,
@@ -11407,9 +11438,9 @@ class ProcessManager:
         task_id = str(latest.get("task_id") or events[0].get("task_id") or "")
         card: dict[str, Any] | None = None
         card_read = "read"
-        if latest.get("state") == "starting" and not int(latest.get("pid") or 0):
-            # Bounded during preparation (owner contention) -- but not absent.
-            card_read = "deferred_pid_null_starting_reservation"
+        reserved_state = str(latest.get("state") or "")  # NF-2026-02711: dispatching too
+        if reserved_state in {"starting", launch_request_reservation.DISPATCH_RESERVATION_STATE} and not int(latest.get("pid") or 0):
+            card_read = f"deferred_pid_null_{reserved_state}_reservation"
         else:
             try:
                 card = _parse_card(self._show_task(task_id), task_id)

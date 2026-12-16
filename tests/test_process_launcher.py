@@ -11191,7 +11191,13 @@ def test_quality_reviewer_reserved_launch_handoff_skips_second_claim(
     assert cards["REVIEWER_TASK_1"]["launch_request_id"] == bound_id
     assert len(claim_calls) == 1
     owner = started[0]
-    assert owner.target == manager._launch_reserved_quality_reviewer
+    # NF-2026-02712: the deferred owner runs through the lane-fallback wrapper,
+    # which calls ``manager._launch_reserved_quality_reviewer(**owner_kwargs)``.
+    from aiworkhub import process_launcher_quality_reviewer
+
+    assert owner.target is process_launcher_quality_reviewer.run_reviewer_owner_with_lane_fallback
+    assert owner.kwargs["lane_manager"] is manager
+    assert owner.kwargs["request_id"] == bound_id
 
     _open_gates(monkeypatch)
     candidate_dir = tmp_path / "candidate"

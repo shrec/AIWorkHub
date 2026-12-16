@@ -67,8 +67,14 @@ def _lifecycle_row(root: Path, task_id: str) -> sqlite3.Row:
 class _FakeManager:
     def __init__(self):
         self.calls = []
+        self.reservations = []
         self.launch_environment = {}
         self.list_payload = {"ok": True, "total_requests": 0, "processes": []}
+
+    def reserve_launch_request(self, **kwargs):
+        # NF-2026-02711: the server reserves the request id before it launches.
+        self.reservations.append(kwargs)
+        return "r1"
 
     def launch(self, **kwargs):
         self.launch_environment = dict(os.environ)
