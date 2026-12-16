@@ -443,6 +443,37 @@ def ensure_task_worker_status_index(conn: sqlite3.Connection) -> bool:
     return _ensure_column_index(conn, required_column="worker_status", schema_sql=WORKER_STATUS_INDEX_SCHEMA)
 
 
+# NF-2026-02737: ``cost_ledger_marks`` and ``aggregate_change_mark`` run on
+# every dashboard refresh and read ``MAX(updated_at)`` / ``MAX(archived_at)``
+# of ``tasks``. With no index on either column each MAX was ``SCAN tasks`` --
+# the whole table including every ``card_json`` -- per refresh on a 1 GB
+# store. With these indexes each is a single min/max index seek.
+#
+# They are PARTIAL on ``col > ''`` on purpose: SQLite uses a partial index
+# only for a query whose WHERE contains that exact term, so the mark queries
+# (``WHERE updated_at > ''``) get the seek while every existing
+# ``ORDER BY updated_at DESC LIMIT ?`` / ``archived_at = ''`` plan over
+# ``tasks`` keeps the status indexes it was measured with. ``MAX`` over the
+# non-empty values equals ``MAX`` over all values whenever any is non-empty,
+# and the callers ``COALESCE`` the all-empty case back to ``''``.
+TASK_CHANGE_MARK_INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_task_store_tasks_updated_at_mark
+  ON tasks(updated_at) WHERE updated_at > '';
+CREATE INDEX IF NOT EXISTS idx_task_store_tasks_archived_at_mark
+  ON tasks(archived_at) WHERE archived_at > '';
+"""
+
+
+def ensure_task_change_mark_index(conn: sqlite3.Connection) -> bool:
+    """Install the tasks change-mark indexes; True when this call created any.
+
+    Same migration path as ``ensure_task_status_index``. ``archived_at`` is
+    the newer of the two columns, so its presence implies ``updated_at``.
+    """
+
+    return _ensure_column_index(conn, required_column="archived_at", schema_sql=TASK_CHANGE_MARK_INDEX_SCHEMA)
+
+
 class TaskStoreError(RuntimeError):
     """Base class for canonical task-store failures. Always fail closed."""
 
@@ -665,12 +696,20 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 def _task_queue_template_key() -> tuple[str, tuple[Any, ...]] | None:
     return _schema_template_key(
         "task_queue",
-        (SCHEMA, review_lifecycle.SCHEMA, EVENT_INDEX_SCHEMA, TASK_STATUS_INDEX_SCHEMA, WORKER_STATUS_INDEX_SCHEMA),
+        (
+            SCHEMA,
+            review_lifecycle.SCHEMA,
+            EVENT_INDEX_SCHEMA,
+            TASK_STATUS_INDEX_SCHEMA,
+            WORKER_STATUS_INDEX_SCHEMA,
+            TASK_CHANGE_MARK_INDEX_SCHEMA,
+        ),
         (
             sqlite3.connect,
             ensure_event_indexes,
             ensure_task_status_index,
             ensure_task_worker_status_index,
+            ensure_task_change_mark_index,
             _ensure_column_index,
             quick_check,
             _schema_probe,
@@ -701,6 +740,7 @@ def _atomic_init_schema(path: Path) -> None:
             ensure_event_indexes(conn)
             ensure_task_status_index(conn)
             ensure_task_worker_status_index(conn)
+            ensure_task_change_mark_index(conn)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
@@ -1418,6 +1458,7 @@ def _upgrade_compatible_schema(path: Path) -> bool:
         changed = ensure_event_indexes(conn) or changed
         changed = ensure_task_status_index(conn) or changed
         changed = ensure_task_worker_status_index(conn) or changed
+        changed = ensure_task_change_mark_index(conn) or changed
         conn.commit()
     finally:
         conn.close()
@@ -11707,6 +11748,84 @@ def list_usage_event_window(
     return [(int(row["event_id"]), _decode_usage_event_row(row)) for row in rows]
 
 
+_TASKS_ROW_COUNT_SQL = "(SELECT COUNT(*) FROM tasks)"
+# A scalar subquery holding ONLY ``MAX(col)`` is what lets SQLite's min/max
+# optimisation seek ``idx_task_store_tasks_updated_at`` / ``_archived_at``;
+# ``SELECT COUNT(*), MAX(a), MAX(b) FROM tasks`` (the previous shape) is a
+# full ``SCAN tasks`` whatever the indexes (NF-2026-02737).
+_TASKS_MAX_UPDATED_SQL = (
+    "COALESCE((SELECT MAX(updated_at) FROM tasks WHERE updated_at > ''), '')"
+)
+_TASKS_MAX_ARCHIVED_SQL = (
+    "COALESCE((SELECT MAX(archived_at) FROM tasks WHERE archived_at > ''), '')"
+)
+COST_LEDGER_TASKS_MARK_SQL = (
+    f"SELECT {_TASKS_ROW_COUNT_SQL}, {_TASKS_MAX_UPDATED_SQL}, {_TASKS_MAX_ARCHIVED_SQL}"
+)
+COST_LEDGER_USAGE_MARK_SQL = (
+    "SELECT COALESCE(MAX(event_id), 0), COUNT(*) FROM task_events "
+    "WHERE event='usage_record'"
+)
+# Bounded reverse rowid walk: it stops at the first non-usage row from the tail.
+COST_LEDGER_OTHER_MARK_SQL = (
+    "SELECT event_id FROM task_events WHERE event != 'usage_record' "
+    "ORDER BY event_id DESC LIMIT 1"
+)
+# Bound on how many event kinds one aggregate mark may name.
+MAX_AGGREGATE_MARK_EVENTS = 32
+
+
+def aggregate_change_mark_sql(event_count: int) -> str:
+    """The single statement behind ``aggregate_change_mark``.
+
+    One ``(SELECT MAX(event_id) FROM task_events WHERE event = ?)`` per event
+    kind -- each a min/max seek on ``idx_task_store_events_event_id`` (a
+    shared ``event IN (...)`` would range-scan instead) -- plus the ``tasks``
+    row count over the smallest covering index and ``MAX(updated_at)`` as one
+    seek on ``idx_task_store_tasks_updated_at``.
+    """
+    count = int(event_count)
+    if count < 1 or count > MAX_AGGREGATE_MARK_EVENTS:
+        raise ValueError(
+            f"aggregate_change_mark_events_out_of_bounds:{count}:"
+            f"1..{MAX_AGGREGATE_MARK_EVENTS}"
+        )
+    per_event = ", ".join(
+        "(SELECT MAX(event_id) FROM task_events WHERE event = ?)" for _ in range(count)
+    )
+    return f"SELECT {per_event}, {_TASKS_ROW_COUNT_SQL}, {_TASKS_MAX_UPDATED_SQL}"
+
+
+def aggregate_change_mark(root: str | Path, events: Sequence[str]) -> tuple[Any, ...]:
+    """Logical change mark of the rows an aggregate reads (NF-2026-02737).
+
+    It moves only when a ``task_events`` row of one of ``events`` is appended
+    (``event_id`` is AUTOINCREMENT, never reused) or a ``tasks`` row is
+    inserted, deleted or updated (row count, newest ``updated_at``). Writes to
+    other event kinds or other tables, and WAL growth or checkpoints, leave it
+    unchanged -- unlike a file stamp of the database or its ``-wal``. One
+    statement, so every term comes from the same read snapshot.
+    """
+    names = tuple(dict.fromkeys(str(event) for event in events))
+    sql = aggregate_change_mark_sql(len(names))
+    _readiness, db_path = _require_ready(root)
+    conn = _connect(db_path, readonly=True)
+    try:
+        row = conn.execute(sql, names).fetchone()
+    finally:
+        conn.close()
+    per_event = tuple(
+        (name, int(value) if value is not None else 0)
+        for name, value in zip(names, tuple(row)[: len(names)])
+    )
+    return (
+        str(db_path),
+        per_event,
+        int(row[len(names)] or 0),
+        str(row[len(names) + 1] or ""),
+    )
+
+
 def cost_ledger_marks(root: str | Path) -> dict[str, Any]:
     """Cheap change marks for a memoized cost ledger, from one connection.
 
@@ -11720,18 +11839,9 @@ def cost_ledger_marks(root: str | Path) -> dict[str, Any]:
     _readiness, db_path = _require_ready(root)
     conn = _connect(db_path, readonly=True)
     try:
-        usage = conn.execute(
-            "SELECT COALESCE(MAX(event_id), 0), COUNT(*) FROM task_events "
-            "WHERE event='usage_record'"
-        ).fetchone()
-        other = conn.execute(
-            "SELECT event_id FROM task_events WHERE event != 'usage_record' "
-            "ORDER BY event_id DESC LIMIT 1"
-        ).fetchone()
-        tasks = conn.execute(
-            "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), "
-            "COALESCE(MAX(archived_at), '') FROM tasks"
-        ).fetchone()
+        usage = conn.execute(COST_LEDGER_USAGE_MARK_SQL).fetchone()
+        other = conn.execute(COST_LEDGER_OTHER_MARK_SQL).fetchone()
+        tasks = conn.execute(COST_LEDGER_TASKS_MARK_SQL).fetchone()
     finally:
         conn.close()
     return {

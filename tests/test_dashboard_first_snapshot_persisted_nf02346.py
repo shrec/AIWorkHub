@@ -363,7 +363,6 @@ def test_history_without_persist_never_writes(
     "change",
     [
         pytest.param(lambda repo: _insert_task_row(repo, "T-new"), id="new_task_row"),
-        pytest.param(_touch_db_file, id="changed_db_file"),
     ],
 )
 def test_store_change_invalidates_persisted_history(
@@ -375,6 +374,24 @@ def test_store_change_invalidates_persisted_history(
     _fresh_process()
     _history(repo)
     assert counted_history["count"] == 2
+
+
+def test_unrelated_db_write_keeps_persisted_history(
+    tmp_path: Path, counted_history: dict[str, int]
+) -> None:
+    """NF-2026-02737: the key is the aggregated rows' mark, not the DB file.
+
+    A write to a table the history never reads moves the DB/WAL file stamps
+    (the old key) but not the change mark, so a fresh reader serves the
+    persisted payload without running the aggregates.
+    """
+    repo = _ready_repo(tmp_path)
+    cold = _history(repo)
+    _touch_db_file(repo)
+    _fresh_process()
+    warm = _history(repo)
+    assert counted_history["count"] == 1
+    assert _canonical(warm) == _canonical(cold)
 
 
 @pytest.mark.parametrize(

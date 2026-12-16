@@ -2374,10 +2374,16 @@ class DashboardProvider:
         ``kpi_analytics`` is computed over the live process report, so its own
         window reports 37 observed runs and ``truncated: true`` while the
         canonical store holds 6,232 terminal outcomes over 43 days. This read
-        goes to the store instead, and caches on the database's
-        ``(size, mtime_ns)`` so an unchanged store never rescans it.
+        goes to the store instead, keyed on the logical change mark of the
+        rows it aggregates (NF-2026-02737) -- never the DB/WAL file stamps,
+        which every worker write moves -- and recomputes at most once per
+        ``DASHBOARD_MIN_RECOMPUTE_SECONDS`` while those rows keep changing.
         """
-        return history_series.build_history_series(self.repo_root, persist=True)
+        return history_series.build_history_series(
+            self.repo_root,
+            persist=True,
+            min_recompute_seconds=history_series.DASHBOARD_MIN_RECOMPUTE_SECONDS,
+        )
 
     def get_needfix_snapshot(self) -> dict[str, Any]:
         """NeedFix view derived from this dashboard snapshot's task cards."""

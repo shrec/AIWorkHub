@@ -71,9 +71,32 @@ MAX_DAY_BUCKETS = 400
 MAX_SUBSTATUS_CLASSES = 40
 # Ceiling on distinct model/runner rows in the per-model outcome series.
 MAX_MODEL_ROWS = 60
-# Cached payloads are reused while the canonical DB is byte-identical, and in
-# any case for no longer than this.
-CACHE_TTL_SECONDS = 60.0
+# NF-2026-02737: the cache key is the logical change mark of exactly the rows
+# the seven queries aggregate -- these ``task_events`` kinds plus ``tasks`` --
+# read by ``task_store.aggregate_change_mark`` in one index-seek statement.
+# It used to be the DB and ``-wal`` file stamps, which move on EVERY task-DB
+# write, so workers writing anything forced all seven aggregates to re-scan
+# a 1 GB store on nearly every dashboard snapshot.
+# ``test_aggregated_events_cover_every_query_literal`` pins this tuple to the
+# event literals in the queries below.
+AGGREGATED_EVENTS = (
+    "terminal_review",
+    "terminal_failure",
+    "accept_review",
+    "reject_review",
+    "usage_record",
+)
+# Stale-while-revalidate floor the dashboard passes: a payload computed less
+# than this long ago is served even when an aggregated row changed since, so
+# a constantly-writing worker fleet recomputes at most once per interval.
+# Direct callers default to 0 (always exact against the mark).
+DASHBOARD_MIN_RECOMPUTE_SECONDS = 30.0
+# Hard age ceiling on a mark-equal payload, in memory and persisted. The
+# ``tasks`` term of the mark is (row count, newest ``updated_at``): an UPDATE
+# that does not raise that maximum (same timestamp, or a writer that leaves
+# ``updated_at`` alone) leaves the mark unchanged, so an exact hit is trusted
+# for at most this long (twice it when a persisted payload seeds the memo).
+MAX_PAYLOAD_AGE_SECONDS = 300.0
 # Cross-process persisted payload (NF-2026-02346), under .aiworkhub/runtime/.
 _PERSISTED_HISTORY_NAME = "history_series_persisted.json"
 
@@ -337,7 +360,29 @@ _POPULATION_NOTE = (
 )
 
 _cache_lock = Lock()
+# One entry (the latest scope), so the memo is bounded by construction.
 _cache: dict[str, Any] = {}
+# Single-flight: at most one recompute per process at a time. A caller that
+# loses the race serves the scope's previous payload instead of queueing.
+_compute_lock = Lock()
+# Measured cache outcomes (cache_discipline): exact mark hits, stale serves
+# inside the recompute floor or behind a running computation, persisted-file
+# hits, full recomputes, and refreshes whose change mark was unreadable.
+CACHE_STATS: dict[str, int] = {
+    "hits": 0,
+    "stale_serves": 0,
+    "persisted_hits": 0,
+    "recomputes": 0,
+    "mark_unavailable": 0,
+}
+
+
+def reset_history_series_cache() -> None:
+    """Drop the in-memory memo and zero ``CACHE_STATS`` (tests, fresh reader)."""
+    with _cache_lock:
+        _cache.clear()
+        for name in CACHE_STATS:
+            CACHE_STATS[name] = 0
 
 
 def _utc_now() -> str:
@@ -469,18 +514,72 @@ def _since_bound(window_days: int, now: datetime | None = None) -> str:
     return (moment - timedelta(days=window_days)).strftime("%Y-%m-%d")
 
 
-def _cache_key(db_path: Path, window_days: int) -> tuple[Any, ...] | None:
-    """Identity of the store contents, so a warm read never rescans it.
+def _change_mark(repo_root: Path | str | None) -> tuple[Any, ...] | None:
+    """The logical change mark of every row the seven queries aggregate.
 
-    ``task_events`` is append-only in normal operation, so ``(size, mtime_ns)``
-    changes on every write. A stat that fails yields ``None``, which disables
-    the cache rather than serving a payload that may be stale.
+    ``None`` when it cannot be read: the caller then disables every cache for
+    this call and recomputes, rather than serving a payload that may be stale.
     """
     try:
-        stat = db_path.stat()
-    except OSError:
+        return task_store.aggregate_change_mark(repo_root, AGGREGATED_EVENTS)
+    except (task_store.TaskStoreError, sqlite3.Error, OSError, ValueError):
         return None
-    return (str(db_path), stat.st_size, stat.st_mtime_ns, int(window_days))
+
+
+def _tagged(payload: Mapping[str, Any], cache_state: str) -> dict[str, Any]:
+    served = dict(payload)
+    cost = dict(served.get("query_cost") or {})
+    cost["cache"] = cache_state
+    served["query_cost"] = cost
+    return served
+
+
+def _memo_lookup(
+    scope: tuple[Any, ...],
+    mark: tuple[Any, ...],
+    min_recompute_seconds: float,
+    *,
+    any_age: bool = False,
+) -> dict[str, Any] | None:
+    """The memoized payload for ``scope`` if it may be served now.
+
+    Exact when its mark equals ``mark``. Otherwise stale-while-revalidate:
+    served while younger than ``min_recompute_seconds``, or at any age when
+    ``any_age`` (another thread is already recomputing this process's copy).
+    """
+    with _cache_lock:
+        entry = _cache.get("entry")
+        if entry is None or entry["scope"] != scope:
+            return None
+        age = time.monotonic() - entry["computed_at"]
+        if entry["mark"] == mark and age < MAX_PAYLOAD_AGE_SECONDS:
+            CACHE_STATS["hits"] += 1
+            return _tagged(entry["payload"], "hit")
+        if any_age or age < min_recompute_seconds:
+            CACHE_STATS["stale_serves"] += 1
+            return _tagged(entry["payload"], "stale")
+    return None
+
+
+def _payload_age_seconds(payload: Mapping[str, Any]) -> float:
+    """Seconds since ``generated_at``; infinite when missing or unparsable."""
+    try:
+        generated = datetime.fromisoformat(str(payload.get("generated_at")))
+        return (datetime.now(timezone.utc) - generated).total_seconds()
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+def _memo_store(
+    scope: tuple[Any, ...], mark: tuple[Any, ...], payload: dict[str, Any]
+) -> None:
+    with _cache_lock:
+        _cache["entry"] = {
+            "scope": scope,
+            "mark": mark,
+            "computed_at": time.monotonic(),
+            "payload": payload,
+        }
 
 
 def build_history_series(
@@ -490,16 +589,19 @@ def build_history_series(
     now: datetime | None = None,
     use_cache: bool = True,
     persist: bool = False,
+    min_recompute_seconds: float = 0.0,
 ) -> dict[str, Any]:
     """Build every history series from the canonical store, read-only.
 
-    The store is 358 MB with 42,233 events, so a snapshot refresh must not
-    full-scan it every call. Seven bounded queries cost ~1.0 s cold on the
-    live repository and the result is cached against the database's
-    ``(size, mtime_ns)``, so an unchanged store answers from memory.
-    ``persist=True`` (the dashboard, NF-2026-02346) also serves and stores
-    the payload in a fingerprint-keyed file under ``.aiworkhub/runtime/``, so
-    a fresh reader process with an unchanged store skips the queries.
+    Seven bounded queries cost ~1.0 s cold on the live repository, so they
+    run only when a row they aggregate changed: the result is memoized
+    against ``task_store.aggregate_change_mark`` (one index-seek statement;
+    NF-2026-02737), never against the database or WAL file stamps, so writes
+    to other event kinds or tables do not recompute it. ``persist=True`` (the
+    dashboard, NF-2026-02346) also serves and stores the payload in a
+    mark-keyed file under ``.aiworkhub/runtime/``, so a fresh reader process
+    with unchanged rows skips the queries. ``min_recompute_seconds`` is the
+    stale-while-revalidate floor, and at most one recompute runs at a time.
     """
     window_days = max(1, min(int(window_days or DEFAULT_WINDOW_DAYS), 3650))
 
@@ -510,25 +612,58 @@ def build_history_series(
         )
 
     db_path = Path(task_store.canonical_db_path(repo_root))
-    key = _cache_key(db_path, window_days) if use_cache else None
-    if key is not None:
-        with _cache_lock:
-            entry = _cache.get("entry")
-            if (
-                entry is not None
-                and entry["key"] == key
-                and (time.monotonic() - entry["stored_at"]) < CACHE_TTL_SECONDS
-            ):
-                payload = dict(entry["payload"])
-                cost = dict(payload.get("query_cost") or {})
-                cost["cache"] = "hit"
-                payload["query_cost"] = cost
-                return payload
-
     since = _since_bound(window_days, now)
+    scope = (str(db_path), window_days, since)
+    floor = max(0.0, float(min_recompute_seconds or 0.0))
+    mark = _change_mark(repo_root) if use_cache else None
+    if use_cache and mark is None:
+        with _cache_lock:
+            CACHE_STATS["mark_unavailable"] += 1
+    if mark is not None:
+        served = _memo_lookup(scope, mark, floor)
+        if served is not None:
+            return served
+
+    if not _compute_lock.acquire(blocking=False):
+        if mark is not None:
+            served = _memo_lookup(scope, mark, floor, any_age=True)
+            if served is not None:
+                return served
+        _compute_lock.acquire()
+        if mark is not None:
+            # The computation this call waited on may have answered it.
+            served = _memo_lookup(scope, mark, floor)
+            if served is not None:
+                _compute_lock.release()
+                return served
+    try:
+        return _recompute(
+            repo_root,
+            db_path,
+            window_days,
+            since,
+            scope,
+            mark,
+            persist=persist and mark is not None and now is None and repo_root is not None,
+        )
+    finally:
+        _compute_lock.release()
+
+
+def _recompute(
+    repo_root: Path | str | None,
+    db_path: Path,
+    window_days: int,
+    since: str,
+    scope: tuple[Any, ...],
+    mark: tuple[Any, ...] | None,
+    *,
+    persist: bool,
+) -> dict[str, Any]:
+    """Serve the mark-keyed persisted payload, else run the seven queries."""
     persist_path: Path | None = None
     persist_key: list[Any] | None = None
-    if persist and key is not None and now is None and repo_root is not None:
+    if persist and mark is not None:
         # Lazy: cost_ledger owns the persisted-payload codec and its import
         # graph is heavier than this module's.
         from aiworkhub import cost_ledger
@@ -540,8 +675,7 @@ def build_history_series(
             "history_series",
             HISTORY_SERIES_SCHEMA_ID,
             cost_ledger.persisted_code_stamp(),
-            cost_ledger.persisted_stamp(db_path),
-            cost_ledger.persisted_stamp(f"{db_path}-wal"),
+            mark,
             window_days,
             since,
         ]
@@ -550,14 +684,30 @@ def build_history_series(
             isinstance(loaded, dict)
             and loaded.get("schema_id") == HISTORY_SERIES_SCHEMA_ID
             and loaded.get("measured") is True
+            and 0.0 <= _payload_age_seconds(loaded) < MAX_PAYLOAD_AGE_SECONDS
         ):
+            _memo_store(scope, mark, loaded)
             with _cache_lock:
-                _cache["entry"] = {
-                    "key": key,
-                    "stored_at": time.monotonic(),
-                    "payload": loaded,
-                }
+                CACHE_STATS["persisted_hits"] += 1
             return loaded
+
+    payload = _query_payload(db_path, window_days, since)
+    with _cache_lock:
+        CACHE_STATS["recomputes"] += 1
+    if payload.get("measured") is not True:
+        # An unreadable store or a failed query is rechecked, never memoized.
+        return payload
+    if mark is not None:
+        _memo_store(scope, mark, payload)
+    if persist_path is not None and persist_key is not None:
+        from aiworkhub import cost_ledger
+
+        cost_ledger.write_persisted_payload(persist_path, persist_key, payload)
+    return payload
+
+
+def _query_payload(db_path: Path, window_days: int, since: str) -> dict[str, Any]:
+    """Run the seven aggregate queries and shape the payload (no caching)."""
     reviewer_topic = EXCLUDED_TOPICS[0]
     timings: dict[str, float] = {}
 
@@ -639,8 +789,8 @@ def build_history_series(
             "by_query_ms": timings,
             "query_count": len(timings),
             "note": (
-                "cold cost of the canonical read; an unchanged store answers "
-                "from cache keyed on the database (size, mtime_ns)"
+                "cold cost of the canonical read; unchanged aggregated rows "
+                "answer from cache keyed on task_store.aggregate_change_mark"
             ),
         },
         "daily_outcomes": daily_outcomes,
@@ -653,18 +803,6 @@ def build_history_series(
         "risk_tier_distribution": risk_tiers,
         "queries": dict(HISTORY_SERIES_QUERIES),
     }
-
-    if key is not None:
-        with _cache_lock:
-            _cache["entry"] = {
-                "key": key,
-                "stored_at": time.monotonic(),
-                "payload": payload,
-            }
-    if persist_path is not None and persist_key is not None:
-        from aiworkhub import cost_ledger
-
-        cost_ledger.write_persisted_payload(persist_path, persist_key, payload)
     return payload
 
 
