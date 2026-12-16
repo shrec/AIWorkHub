@@ -16415,14 +16415,14 @@ function getHtmlForWebview(webview, extensionUri) {
     <div class="summary-group">
     <span class="summary-group-label" aria-hidden="true">Outcomes</span>
     <div class="summary-strip" aria-label="Task outcome counts">
-      <div class="summary-item"><span class="summary-label">Accepted</span><strong id="metric-accepted">0</strong></div>
-      <div class="summary-item"><span class="summary-label">Rejected</span><strong id="metric-rejected">0</strong></div>
-      <div class="summary-item"><span class="summary-label">Archived</span><strong id="metric-archived">0</strong></div>
-      <div class="summary-item"><span class="summary-label">Superseded</span><strong id="metric-superseded">0</strong></div>
-      <div class="summary-item status-finished"><span class="summary-label">Finished</span><strong id="metric-finished">0</strong></div>
+      <div class="summary-item" title="Distinct work cards whose latest decision is accepted (reviewer-child cards excluded)"><span class="summary-label">Accepted</span><strong id="metric-accepted">0</strong></div>
+      <div class="summary-item" title="Distinct work cards whose latest decision is rejected (reviewer-child cards excluded)"><span class="summary-label">Rejected</span><strong id="metric-rejected">0</strong></div>
+      <div class="summary-item" title="Cards archived (current card count)"><span class="summary-label">Archived</span><strong id="metric-archived">0</strong></div>
+      <div class="summary-item" title="Cards superseded by a newer card (current card count)"><span class="summary-label">Superseded</span><strong id="metric-superseded">0</strong></div>
+      <div class="summary-item status-finished" title="accepted cards not yet archived"><span class="summary-label">Awaiting archive</span><strong id="metric-finished">0</strong></div>
       <div class="summary-item usage-total">
         <span class="summary-label">Usage</span>
-        <strong id="metric-tokens">0</strong>
+        <strong id="metric-tokens">—</strong>
         <span class="summary-note" id="metric-cost">Cost unavailable</span>
       </div>
     </div>

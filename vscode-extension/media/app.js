@@ -691,15 +691,55 @@ function renderSummary(snapshot) {
     target.title = String(numberValue(counts[metric]));
   }
   const outcomes = snapshot.outcome_counts || {};
+  // Accepted/Rejected count distinct WORK cards (reviewer children excluded)
+  // from work_card_outcomes; outcome_counts counts decision EVENTS across every
+  // topic and is only the fallback when work_card_outcomes is absent. An
+  // unmeasured work_card_outcomes (null counts) is unknown, shown as a dash.
+  const workCardOutcomes = snapshot.work_card_outcomes && typeof snapshot.work_card_outcomes === "object"
+    ? snapshot.work_card_outcomes
+    : null;
+  const outcomeSeries = (key) => (workCardOutcomes && workCardOutcomes[key] && typeof workCardOutcomes[key] === "object"
+    ? workCardOutcomes[key]
+    : {});
+  const isKnownCount = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const outcomeTitle = {
+    archived: "cards archived (current card count)",
+    superseded: "cards superseded by a newer card (current card count)",
+    finished: "accepted cards not yet archived (kept as evidence; current card count)",
+  };
   for (const metric of ["accepted", "rejected", "archived", "superseded", "finished"]) {
     const target = document.querySelector(`#metric-${metric}`);
+    if (metric === "accepted" || metric === "rejected") {
+      if (workCardOutcomes) {
+        const cardCount = outcomeSeries("work_cards")[metric];
+        if (isKnownCount(cardCount)) {
+          const childCount = outcomeSeries("reviewer_children")[metric];
+          const eventCount = outcomeSeries("work_card_events")[metric];
+          target.textContent = formatCount(cardCount);
+          target.title = `${numberValue(cardCount)} work cards ${metric} (distinct cards, reviewer children excluded). `
+            + `Decision events: ${isKnownCount(eventCount) ? numberValue(eventCount) : "unknown"}; `
+            + `reviewer-child cards ${metric}: ${isKnownCount(childCount) ? numberValue(childCount) : "unknown"}`;
+        } else {
+          target.textContent = "—";
+          target.title = `Work-card ${metric} count unavailable: ${String(workCardOutcomes.reason || "unmeasured")}`;
+        }
+      } else {
+        target.textContent = formatCount(outcomes[metric]);
+        target.title = `${numberValue(outcomes[metric])} ${metric} decision events (all topics, reviewer children included; `
+          + "a card decided repeatedly counts each time)";
+      }
+      continue;
+    }
     target.textContent = formatCount(outcomes[metric]);
-    target.title = String(numberValue(outcomes[metric]));
+    target.title = `${numberValue(outcomes[metric])} ${outcomeTitle[metric]}`;
   }
   const totals = snapshot.cost_usage && snapshot.cost_usage.totals ? snapshot.cost_usage.totals : {};
   elements.lastSync.textContent = `Synced ${formatRelativeTime(snapshot.generated_at)}`;
-  document.querySelector("#metric-tokens").textContent = formatCount(totals.total_tokens);
-  document.querySelector("#metric-tokens").title = `${numberValue(totals.total_tokens)} tokens`;
+  // Unknown usage is a dash, never 0; a reported total_tokens of 0 is a real 0.
+  const tokensKnown = totals.available !== false && isKnownCount(totals.total_tokens);
+  const tokensMetric = document.querySelector("#metric-tokens");
+  tokensMetric.textContent = tokensKnown ? formatCount(totals.total_tokens) : "—";
+  tokensMetric.title = tokensKnown ? `${numberValue(totals.total_tokens)} tokens` : "Usage unknown: no token totals reported";
   const costMetric = document.querySelector("#metric-cost");
   const costKnown = totals.cost_known_records;
   const costUnknown = totals.cost_unknown_records;

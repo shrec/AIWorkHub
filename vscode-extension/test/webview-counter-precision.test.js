@@ -52,7 +52,7 @@ function historySeamRegion() {
 // the hover-truth assertions run the shipped rendering rather than a copy.
 const COUNTER_BLOCK_START = "  const counts = snapshot.status_counts || {};";
 const COUNTER_BLOCK_END =
-  "document.querySelector(\"#metric-tokens\").title = `${numberValue(totals.total_tokens)} tokens`;";
+  "tokensMetric.title = tokensKnown ? `${numberValue(totals.total_tokens)} tokens` : \"Usage unknown: no token totals reported\";";
 
 function extractCounterBlock(source) {
   const start = source.indexOf(COUNTER_BLOCK_START);
@@ -285,11 +285,6 @@ test("lifecycle counters render compactly while the title keeps the exact intege
     ["#metric-review", "1k", "1000"],
     ["#metric-blocked", "1B", "999999999"],
     ["#metric-stale", "7", "7"],
-    ["#metric-accepted", "1.001k", "1001"],
-    ["#metric-rejected", "1k", "1000"],
-    ["#metric-archived", "999", "999"],
-    ["#metric-superseded", "0", "0"],
-    ["#metric-finished", "1.5T", "1500000000000"],
   ];
   for (const [selector, text, title] of expected) {
     const node = nodes.get(selector);
@@ -298,17 +293,35 @@ test("lifecycle counters render compactly while the title keeps the exact intege
     assert.equal(node.title, title, `${selector} must expose the exact count on hover`);
   }
 
+  // Outcome tiles keep the exact integer at the head of the tooltip, followed
+  // by what the tile counts.
+  const expectedOutcomes = [
+    ["#metric-accepted", "1.001k", "1001 "],
+    ["#metric-rejected", "1k", "1000 "],
+    ["#metric-archived", "999", "999 "],
+    ["#metric-superseded", "0", "0 "],
+    ["#metric-finished", "1.5T", "1500000000000 "],
+  ];
+  for (const [selector, text, titlePrefix] of expectedOutcomes) {
+    const node = nodes.get(selector);
+    assert.ok(node, `${selector} was never rendered`);
+    assert.equal(node.textContent, text, `${selector} compact text`);
+    assert.ok(node.title.startsWith(titlePrefix), `${selector} must expose the exact count on hover: ${node.title}`);
+  }
+
   const tokens = nodes.get("#metric-tokens");
   assert.equal(tokens.textContent, "1.235M");
   assert.equal(tokens.title, "1234567 tokens");
 });
 
-test("a missing counts payload renders zeros rather than raw JSON or undefined", () => {
+test("a missing counts payload renders zero counts but unknown usage as a dash", () => {
   const nodes = renderCountersWith({});
-  for (const selector of ["#metric-active", "#metric-finished", "#metric-tokens"]) {
+  for (const selector of ["#metric-active", "#metric-finished"]) {
     const node = nodes.get(selector);
     assert.equal(node.textContent, "0", `${selector} must degrade to 0`);
   }
   assert.equal(nodes.get("#metric-active").title, "0");
-  assert.equal(nodes.get("#metric-tokens").title, "0 tokens");
+  // Unknown usage must never read as a measured zero.
+  assert.equal(nodes.get("#metric-tokens").textContent, "—");
+  assert.match(nodes.get("#metric-tokens").title, /unknown/i);
 });
