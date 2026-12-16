@@ -209,7 +209,9 @@ def contract_consistency_check(repo_root: Path | str) -> dict[str, Any]:
     for provider in agent_tool_instructions.PROVIDERS:
         path = root / provider
         expected = agent_tool_instructions.render_projection(
-            provider, manager_edit_script=agent_tool_instructions.manager_edit_script_present(root)
+            provider,
+            manager_edit_script=agent_tool_instructions.manager_edit_script_present(root),
+            self_hosting=agent_tool_instructions.aiworkhub_source_repo(root),
         )
         try:
             current = path.read_text(encoding="utf-8")

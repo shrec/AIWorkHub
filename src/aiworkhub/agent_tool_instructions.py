@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -205,6 +206,39 @@ def manager_edit_script_present(root: Path) -> bool:
     return (Path(root) / MANAGER_EDIT_SCRIPT).is_file()
 
 
+# NF-2026-02732: the self-hosting overlay renders only into the AIWorkHub source
+# repository. Identity is the source layout AND the package metadata, never a
+# directory name, so a hosted repository checked out as "AIWorkHub" is not it.
+# It is a named subset of the preamble's gate (manager_edit_script_present):
+# the overlay carries the break-glass authority, and any hosted repository can
+# copy one script file, so the CLI alone is not identity. The CLI must be a
+# regular file that is not a symlink and resolves inside ``root`` (a linked
+# ``scripts/`` cannot borrow another tree's file), and ``pyproject.toml`` must
+# parse and name the project "aiworkhub". Any unreadable or unparsable marker
+# answers False, the direction that grants no authority.
+_AIWORKHUB_PROJECT_NAME = "aiworkhub"
+
+
+def aiworkhub_source_repo(root: Path) -> bool:
+    """Whether ``root`` is the AIWorkHub source repository, by identity."""
+
+    base = Path(root)
+    script = base / MANAGER_EDIT_SCRIPT
+    try:
+        if not manager_edit_script_present(base) or script.is_symlink():
+            return False
+        if not script.resolve().is_relative_to(base.resolve()):
+            return False
+        with (base / "pyproject.toml").open("rb") as handle:
+            metadata = tomllib.load(handle)
+    except (OSError, RuntimeError, ValueError):
+        # OSError: unreadable/missing; RuntimeError: symlink loop on older
+        # interpreters; ValueError covers TOMLDecodeError and UnicodeDecodeError.
+        return False
+    project = metadata.get("project")
+    return isinstance(project, dict) and project.get("name") == _AIWORKHUB_PROJECT_NAME
+
+
 _MANAGER_EDIT_SCRIPT_LINE = (
     f"- Make the seat's small corrections with {MANAGER_EDIT_SCRIPT} --path --start --end"
     " (replacement on stdin): it replaces one hash-verified line range and never"
@@ -249,9 +283,12 @@ class ToolPolicy:
     context_graph: tuple[str, ...]
     memory: tuple[str, ...]
     kb: tuple[str, ...]
+    # Self-hosting overlay (NF-2026-02732): rendered only into the AIWorkHub
+    # source repository, see aiworkhub_source_repo and _lines.
     multicore: tuple[str, ...]
     incremental: tuple[str, ...]
     finish: str
+    self_hosting_role: tuple[str, ...] = ()
 
 
 POLICY = ToolPolicy(
@@ -271,9 +308,6 @@ POLICY = ToolPolicy(
         "A card's allowed_writes must include the tests that assert the contract it changes and the production call sites it must wire, or correct work is unwinnable.",
         "Multi-model routing allocates work by cost and difficulty; it is never a requirement that one vendor review another.",
         "Record obstacles as NeedFix with measured evidence; never work around them silently.",
-        "Intermediate release rule: while the owner is actively present, after several important blocker fixes land in one development wave, freeze new scope, cut and install the next intermediate release, then continue development on the following version; do not wait for a separate owner prompt unless an external push, tag, registry, or CI blocker requires their action.",
-        "Self-hosting break-glass authority: when measured evidence shows that the installed AIWorkHub plugin or Task MCP itself blocks canonical task progress, the manager may temporarily bypass Task MCP only to implement the smallest replacement fix, validate it independently, build and install the replacement, then return immediately to canonical Task MCP flow.",
-        "During self-hosting break-glass, record the blocker and evidence, preserve unrelated work, keep scope limited to restoring the task system, and never use the exception for ordinary feature development.",
     ),
     # Two sequences, one per seat. The receipt steps are worker-side facts
     # (process_launcher builds the injected bundle and its receipt for launched
@@ -356,6 +390,13 @@ POLICY = ToolPolicy(
         "Query authoritative project contracts/docs for unresolved factual context and preserve source identity.",
         "After a zero hit, do not repeat the query unless task scope changes.",
     ),
+    # NF-2026-02732 (owner rule 2026-12-16): AIWorkHub is a coding factory, so
+    # every rule above is universal and renders into every repository. The
+    # self-hosting overlay -- multicore, incremental and self_hosting_role below
+    # -- only makes sense while developing AIWorkHub itself and renders only
+    # where aiworkhub_source_repo(root) holds. Each other rule was classified
+    # once and kept universal: NeedFix, auto-accept, worktree launch, scratch
+    # and legacy-AITools lines describe the product every repository runs.
     multicore=(
         "AIWorkHub is written for multiple cores: work that is independent per item runs across cores by default; a sequential path is the exception, and the code says why in a comment.",
         "The worker count is derived from the observed core count, never a hardcoded constant, and always leaves headroom so a scan cannot starve the interactive MCP server.",
@@ -363,13 +404,22 @@ POLICY = ToolPolicy(
         "Threads for IO-bound work that releases the GIL, processes for CPU-bound work, chosen from a measurement, not a rule of thumb.",
         "A path left sequential after measurement is a valid outcome; the recorded measurement is what justifies it.",
     ),
-    # NF-2026-00975 (owner rule 2026-11-27): applies to AIWorkHub and every
-    # project written through it, alongside the multicore principle above.
+    # NF-2026-00975 (owner rule 2026-11-27) added this beside the multicore
+    # principle; NF-2026-02732 classifies it as self-hosting overlay, because it
+    # states how AIWorkHub's own checks are built.
     incremental=(
         "A check, test run, scan or validation never re-verifies inputs that did not change; results are keyed by a content digest of their inputs and reused while the digest matches.",
         "A cache miss, unknown input or unmapped path fails closed to the full check; incremental changes only how much is re-run, never what is proven.",
         "A rerun after a failure resumes from the failed items plus what changed since, not from the start.",
         "A full path kept after measurement is a valid outcome; the recorded measurement justifies it.",
+    ),
+    # Overlay role lines, rendered after the universal role lines: releasing
+    # and installing AIWorkHub, and bypassing its own Task MCP to repair it,
+    # are authorities only the AIWorkHub source repository may hand a manager.
+    self_hosting_role=(
+        "Intermediate release rule: while the owner is actively present, after several important blocker fixes land in one development wave, freeze new scope, cut and install the next intermediate release, then continue development on the following version; do not wait for a separate owner prompt unless an external push, tag, registry, or CI blocker requires their action.",
+        "Self-hosting break-glass authority: when measured evidence shows that the installed AIWorkHub plugin or Task MCP itself blocks canonical task progress, the manager may temporarily bypass Task MCP only to implement the smallest replacement fix, validate it independently, build and install the replacement, then return immediately to canonical Task MCP flow.",
+        "During self-hosting break-glass, record the blocker and evidence, preserve unrelated work, keep scope limited to restoring the task system, and never use the exception for ordinary feature development.",
     ),
     finish="Stop at manager review.",
 )
@@ -779,11 +829,22 @@ CONTRACT_CLAUSES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _lines(policy: ToolPolicy = POLICY) -> list[str]:
+def _lines(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> list[str]:
+    # The overlay sits only at tail positions (the last role lines, the last two
+    # sections before finish), so re-inserting it reproduces the self render.
+    # Fail closed (NF-2026-02732 review): a caller that does not say the target
+    # is the AIWorkHub source repository gets the universal core only.
+    role = (*policy.role, *policy.self_hosting_role) if self_hosting else policy.role
+    overlay_sections = [
+        "Multicore by default:",
+        *[f"- {item}" for item in policy.multicore],
+        "Incremental by default:",
+        *[f"- {item}" for item in policy.incremental],
+    ] if self_hosting else []
     return [
         f"# {policy.title}",
         "Manager role:",
-        *[f"- {item}" for item in policy.role],
+        *[f"- {item}" for item in role],
         "Manager Order:",
         *[f"{idx}. {step}." for idx, step in enumerate(policy.manager_order, start=1)],
         "Worker Order:",
@@ -804,10 +865,7 @@ def _lines(policy: ToolPolicy = POLICY) -> list[str]:
         *[f"- {item}" for item in policy.memory],
         "KB:",
         *[f"- {item}" for item in policy.kb],
-        "Multicore by default:",
-        *[f"- {item}" for item in policy.multicore],
-        "Incremental by default:",
-        *[f"- {item}" for item in policy.incremental],
+        *overlay_sections,
         policy.finish,
     ]
 
@@ -818,10 +876,15 @@ def _assert_size(label: str, text: str, limit: int) -> None:
         raise ValueError(f"{label}_too_large:{size}>{limit}")
 
 
-def render_canonical(policy: ToolPolicy = POLICY) -> str:
-    """Render the compact canonical policy, capped by contract."""
+def render_canonical(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> str:
+    """Render the compact canonical policy, capped by contract.
 
-    text = "\n".join(_lines(policy)).strip() + "\n"
+    The default renders the universal core only; ``self_hosting=True`` adds the
+    overlay and is passed only for the AIWorkHub source repository
+    (:func:`aiworkhub_source_repo`).
+    """
+
+    text = "\n".join(_lines(policy, self_hosting=self_hosting)).strip() + "\n"
     _assert_size("canonical_policy", text, CANONICAL_MAX_BYTES)
     return text
 
@@ -836,16 +899,20 @@ def claude_manager_preamble(*, manager_edit_script: bool = True) -> str:
 
 def render_projection(
     provider: Provider, policy: ToolPolicy = POLICY, *, manager_edit_script: bool = True,
+    self_hosting: bool = False,
 ) -> str:
     """Render one deterministic provider projection from the same policy.
 
     ``manager_edit_script`` says whether ``MANAGER_EDIT_SCRIPT`` exists in the
     target repository; without it the manager is pointed at the MCP edit pair.
+    ``self_hosting`` says whether the target is the AIWorkHub source repository
+    (:func:`aiworkhub_source_repo`); without it the self-hosting overlay is
+    left out.
     """
 
     if provider not in PROVIDERS:
         raise ValueError(f"unsupported_provider:{provider}")
-    body = render_canonical(policy)
+    body = render_canonical(policy, self_hosting=self_hosting)
     provider_preamble = (
         claude_manager_preamble(manager_edit_script=manager_edit_script)
         if provider == "CLAUDE.md" else ""
@@ -855,8 +922,11 @@ def render_projection(
     return text
 
 
-def render_all(policy: ToolPolicy = POLICY) -> dict[str, str]:
-    return {provider: render_projection(provider, policy) for provider in PROVIDERS}
+def render_all(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> dict[str, str]:
+    return {
+        provider: render_projection(provider, policy, self_hosting=self_hosting)
+        for provider in PROVIDERS
+    }
 
 
 def inspect_document(text: str) -> dict[str, Any]:
@@ -919,8 +989,13 @@ def managed_policy_rule_lines(policy: ToolPolicy = POLICY) -> frozenset[str]:
         line
         for provider in PROVIDERS
         # Both manager-edit variants: either is a managed rule line wherever parked.
+        # The self-hosting render is a superset of the hosted one, so it is asked
+        # for explicitly (the default is the hosted render): an overlay line
+        # parked outside a hosted repo's block is still a copy.
         for script in (True, False)
-        for line in render_projection(provider, policy, manager_edit_script=script).splitlines()
+        for line in render_projection(
+            provider, policy, manager_edit_script=script, self_hosting=True,
+        ).splitlines()
         if line and line not in (START, END)
     )
 
@@ -1052,11 +1127,13 @@ def _assemble(before: str, block: str, after: str, *, managed: bool) -> str:
 
 def build_apply_plan(
     provider: Provider, owner_text: str, policy: ToolPolicy = POLICY,
-    *, manager_edit_script: bool = True,
+    *, manager_edit_script: bool = True, self_hosting: bool = False,
 ) -> dict[str, Any]:
     """Return a non-mutating managed-block apply plan."""
 
-    block = render_projection(provider, policy, manager_edit_script=manager_edit_script)
+    block = render_projection(
+        provider, policy, manager_edit_script=manager_edit_script, self_hosting=self_hosting,
+    )
     inspection = inspect_document(owner_text)
     if inspection["fail_closed"]:
         return {
@@ -1098,11 +1175,14 @@ def build_apply_plan(
 
 def diff_projection(
     provider: Provider, owner_text: str, policy: ToolPolicy = POLICY,
-    *, manager_edit_script: bool = True,
+    *, manager_edit_script: bool = True, self_hosting: bool = False,
 ) -> str:
     """Return a unified diff for the inert apply plan."""
 
-    plan = build_apply_plan(provider, owner_text, policy, manager_edit_script=manager_edit_script)
+    plan = build_apply_plan(
+        provider, owner_text, policy,
+        manager_edit_script=manager_edit_script, self_hosting=self_hosting,
+    )
     return "".join(
         difflib.unified_diff(
             owner_text.splitlines(keepends=True),
@@ -1134,6 +1214,7 @@ __all__ = [
     "WORKER_SUBSTITUTIONS",
     "WORKER_SUBSTITUTION_BLOCK",
     "ToolPolicy",
+    "aiworkhub_source_repo",
     "build_apply_plan",
     "claude_manager_preamble",
     "diff_projection",

@@ -107,7 +107,10 @@ def test_contract_consistency_uses_generated_projections(tmp_path: Path) -> None
         path = tmp_path / provider
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            instructions.render_projection(provider, manager_edit_script=False),
+            # NF-2026-02732: tmp_path is a hosted repo, so no self-hosting overlay.
+            instructions.render_projection(
+                provider, manager_edit_script=False, self_hosting=False,
+            ),
             encoding="utf-8",
         )
     report = evidence.contract_consistency_check(tmp_path)

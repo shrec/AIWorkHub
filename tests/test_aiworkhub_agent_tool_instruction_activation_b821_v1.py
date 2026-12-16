@@ -331,13 +331,13 @@ def test_eval_artifact_activation_b821_v1():
     )
     # Canonical policy matches the generator
     assert payload["canonical_bytes"] == len(
-        instr.render_canonical().encode("utf-8")
+        instr.render_canonical(self_hosting=True).encode("utf-8")
     )
-    # Each provider has a projection
+    # Each provider has a projection (this repository's self-hosting render)
     for provider in instr.PROVIDERS:
         assert provider in payload["projections"]
         assert payload["projections"][provider]["bytes"] == len(
-            instr.render_projection(provider).encode("utf-8")
+            instr.render_projection(provider, self_hosting=True).encode("utf-8")
         )
     # MCP tools are enumerated
     assert set(payload["mcp_tool_names"]) == set(mcp_surface.MCP_TOOL_NAMES)

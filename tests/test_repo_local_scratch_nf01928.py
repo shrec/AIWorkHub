@@ -169,7 +169,12 @@ def test_one_managed_rule_line_names_the_scratch_location() -> None:
 @pytest.mark.parametrize("provider", ["CLAUDE.md", "AGENTS.md"])
 def test_checked_in_documents_are_the_generator_output(provider: str) -> None:
     current = (REPO_ROOT / provider).read_text(encoding="utf-8")
-    plan = instr.build_apply_plan(provider, current)  # type: ignore[arg-type]
+    # The checked-in documents are this repository's render: the self-hosting
+    # overlay is included exactly when REPO_ROOT is the AIWorkHub source repo.
+    self_hosting = instr.aiworkhub_source_repo(REPO_ROOT)
+    plan = instr.build_apply_plan(
+        provider, current, self_hosting=self_hosting,  # type: ignore[arg-type]
+    )
     assert plan["ok"], plan["reason"]
     assert plan["planned_text"] == current
     assert f"- {SCRATCH_RULE}" in current.splitlines()

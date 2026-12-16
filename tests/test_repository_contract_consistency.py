@@ -38,6 +38,11 @@ def test_repository_root_regression_fails_on_projection_drift(tmp_path: Path) ->
     script = tmp_path / instructions.MANAGER_EDIT_SCRIPT
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text("", encoding="utf-8")
+    # The copied carriers are the self-hosting render, so tmp_path takes the
+    # AIWorkHub source-repo identity: the manager edit script plus the package
+    # metadata aiworkhub_source_repo reads.
+    (tmp_path / "pyproject.toml").write_bytes((REPO_ROOT / "pyproject.toml").read_bytes())
+    assert instructions.aiworkhub_source_repo(tmp_path)
 
     clean_report = evidence.contract_consistency_check(tmp_path)
     assert clean_report["status"] == "pass"

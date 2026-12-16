@@ -484,9 +484,10 @@ def read_canonical(root: Path = REPO_ROOT) -> bytes:
 def generated_block(canonical: bytes, provider: Path | str | None = None) -> bytes:
     provider_name = Path(provider).as_posix() if provider is not None else ""
     if provider_name in agent_tool_instructions.PROVIDERS:
-        return agent_tool_instructions.render_projection(provider_name).rstrip("\n").encode(
-            "utf-8"
-        )
+        return agent_tool_instructions.render_projection(
+            provider_name,
+            self_hosting=agent_tool_instructions.aiworkhub_source_repo(REPO_ROOT),
+        ).rstrip("\n").encode("utf-8")
     return START_MARKER_BYTES + b"\n" + canonical + END_MARKER_BYTES
 
 
@@ -518,7 +519,9 @@ def extract_block(data: bytes, path: Path) -> PolicyBlock:
 
 
 def rendered_canonical() -> bytes:
-    return agent_tool_instructions.render_canonical().encode("utf-8")
+    return agent_tool_instructions.render_canonical(
+        self_hosting=agent_tool_instructions.aiworkhub_source_repo(REPO_ROOT)
+    ).encode("utf-8")
 
 
 def canonical_source_error(canonical: bytes) -> str | None:

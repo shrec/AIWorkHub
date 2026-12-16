@@ -42,10 +42,18 @@ ROLE_STATEMENTS = (
     "the production call sites it must wire",
     "it is never a requirement that one vendor review another",
     "Record obstacles as NeedFix with measured evidence",
-    "Intermediate release rule:",
     # NF-2026-02103: the auto-accept lane and the manager's remaining duty.
     "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane",
     "the manager reviews every candidate with findings or high risk and may revert an auto-accept",
+)
+
+
+# NF-2026-02732: role statements of the self-hosting overlay. They render only
+# into the AIWorkHub source repository, so they are not in ROLE_STATEMENTS,
+# which every render -- hosted included -- must carry.
+SELF_HOSTING_ROLE_STATEMENTS = (
+    "Intermediate release rule:",
+    "cut and install the next intermediate release",
 )
 
 
@@ -100,7 +108,7 @@ def test_multicore_principle_present_in_every_provider_projection() -> None:
     like CLAUDE.md -- the principle applies to any model writing code here, not
     only Claude.
     """
-    rendered = instr.render_all()
+    rendered = instr.render_all(self_hosting=True)
     assert tuple(rendered) == instr.PROVIDERS
     for provider, text in rendered.items():
         for statement in MULTICORE_STATEMENTS:
@@ -110,7 +118,7 @@ def test_multicore_principle_present_in_every_provider_projection() -> None:
 def test_multicore_principle_is_in_the_shared_canonical_not_claude_only() -> None:
     """The principle rides the shared canonical body, so it is model-agnostic
     and is NOT confined to the Claude-specific preamble."""
-    canonical = instr.render_canonical()
+    canonical = instr.render_canonical(self_hosting=True)
     for statement in MULTICORE_STATEMENTS:
         assert statement in canonical, statement
     # It is a shared-policy rule, not a Claude preamble line.
@@ -145,7 +153,7 @@ def _incremental_section(text: str) -> str:
 
 
 def test_incremental_principle_present_in_every_provider_projection() -> None:
-    rendered = instr.render_all()
+    rendered = instr.render_all(self_hosting=True)
     assert tuple(rendered) == instr.PROVIDERS
     for provider, text in rendered.items():
         for statement in INCREMENTAL_STATEMENTS:
@@ -153,7 +161,7 @@ def test_incremental_principle_present_in_every_provider_projection() -> None:
 
 
 def test_incremental_principle_is_in_the_shared_canonical_right_after_multicore() -> None:
-    canonical = instr.render_canonical()
+    canonical = instr.render_canonical(self_hosting=True)
     for statement in INCREMENTAL_STATEMENTS:
         assert statement in canonical, statement
     multicore = canonical.index("Multicore by default:")
@@ -169,7 +177,7 @@ def test_incremental_principle_is_in_the_shared_canonical_right_after_multicore(
 def test_incremental_section_in_every_checked_in_document_matches_the_renderer() -> None:
     """All four rendered documents carry the section byte-identical to the
     renderer output, so a hand edit or a stale re-render cannot pass."""
-    expected = _incremental_section(instr.render_canonical())
+    expected = _incremental_section(instr.render_canonical(self_hosting=True))
     for statement in INCREMENTAL_STATEMENTS:
         assert statement in expected, statement
     for relative in _RENDERED_DOCUMENTS:
@@ -177,7 +185,7 @@ def test_incremental_section_in_every_checked_in_document_matches_the_renderer()
         assert _incremental_section(text) == expected, relative
     for provider in instr.PROVIDERS:
         on_disk = (_REPO_ROOT / provider).read_bytes().decode("utf-8")
-        assert instr.render_projection(provider) in on_disk, provider
+        assert instr.render_projection(provider, self_hosting=True) in on_disk, provider
 
 
 def test_role_present_in_every_provider_projection() -> None:
@@ -204,18 +212,46 @@ def test_role_is_in_the_shared_canonical_not_claude_only() -> None:
 
 
 def test_self_hosting_break_glass_authority_reaches_every_provider() -> None:
-    rendered = instr.render_all()
+    rendered = instr.render_all(self_hosting=True)
     for provider, text in rendered.items():
-        for statement in BREAK_GLASS_STATEMENTS:
+        for statement in (*BREAK_GLASS_STATEMENTS, *SELF_HOSTING_ROLE_STATEMENTS):
             assert statement in text, f"{provider!r} missing break-glass statement: {statement!r}"
 
 
 def test_self_hosting_break_glass_authority_is_manager_only_and_bounded() -> None:
-    canonical = instr.render_canonical()
+    canonical = instr.render_canonical(self_hosting=True)
     assert canonical.index("Manager role:") < canonical.index("Self-hosting break-glass authority:")
     assert canonical.index("Self-hosting break-glass authority:") < canonical.index("Order:")
     for statement in BREAK_GLASS_STATEMENTS:
         assert statement in canonical, statement
+
+
+# NF-2026-02732: the inverse. A hosted repository is not AIWorkHub, so its
+# render carries no self-hosting overlay -- no break-glass authority to step
+# around the task system, no release rule, no multicore/incremental sections --
+# while every universal role statement still reaches every provider.
+def test_hosted_render_carries_no_self_hosting_overlay() -> None:
+    overlay = (
+        *BREAK_GLASS_STATEMENTS,
+        *SELF_HOSTING_ROLE_STATEMENTS,
+        *MULTICORE_STATEMENTS,
+        *INCREMENTAL_STATEMENTS,
+    )
+    canonical = instr.render_canonical(self_hosting=False)
+    rendered = dict(instr.render_all(self_hosting=False))
+    for script in (True, False):
+        rendered[f"CLAUDE.md:script={script}"] = instr.render_projection(
+            "CLAUDE.md", manager_edit_script=script, self_hosting=False,
+        )
+    for label, text in {"canonical": canonical, **rendered}.items():
+        for statement in overlay:
+            assert statement not in text, (label, statement)
+        assert "Manager role:" in text, label
+        for statement in ROLE_STATEMENTS:
+            assert statement in text, (label, statement)
+        # The universal core still runs through to the finish line.
+        assert text.count(instr.POLICY.finish) == 1, label
+        assert "KB:" in text, label
 
 
 def test_role_precedes_the_tool_protocol_in_the_canonical() -> None:

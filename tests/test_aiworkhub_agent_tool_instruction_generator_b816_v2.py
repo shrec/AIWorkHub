@@ -195,8 +195,10 @@ def test_eval_artifact_matches_rendered_policy() -> None:
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["schema_id"] == "aiworkhub.task_mcp.agent_tool_instruction_generator_b816_v2.eval.v1"
     assert payload["canonical_sha256"] == payload["projections"]["AGENTS.md"]["canonical_sha256"]
-    assert payload["canonical_bytes"] == len(instr.render_canonical().encode("utf-8"))
+    # The eval artifact records this repository's render: the AIWorkHub source
+    # repository, so the self-hosting overlay is asked for explicitly.
+    assert payload["canonical_bytes"] == len(instr.render_canonical(self_hosting=True).encode("utf-8"))
     for provider in instr.PROVIDERS:
         assert payload["projections"][provider]["bytes"] == len(
-            instr.render_projection(provider).encode("utf-8")
+            instr.render_projection(provider, self_hosting=True).encode("utf-8")
         )

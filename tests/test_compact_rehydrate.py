@@ -323,7 +323,11 @@ def test_compact_instructions_are_in_the_claude_block_only() -> None:
     assert "Compact instructions:" not in instr.render_canonical()
     on_disk = (_REPO_ROOT / "CLAUDE.md").read_text(encoding="utf-8")
     assert expected in on_disk
-    projection = instr.render_projection("CLAUDE.md")
+    # The checked-in CLAUDE.md is this repository's own render (overlay included
+    # exactly when _REPO_ROOT is the AIWorkHub source repo).
+    projection = instr.render_projection(
+        "CLAUDE.md", self_hosting=instr.aiworkhub_source_repo(_REPO_ROOT),
+    )
     assert projection in on_disk
     measured = len(projection.encode("utf-8"))
     assert measured <= instr.PROJECTION_MAX_BYTES

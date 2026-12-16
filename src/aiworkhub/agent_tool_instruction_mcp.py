@@ -94,12 +94,20 @@ def _read_owner(repo_root: Path, provider: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _render_flags(repo_root: Path) -> dict[str, bool]:
+    """What the target repository is: the edit CLI it has, and whether it is
+    the AIWorkHub source repository that alone receives the self-hosting
+    overlay (NF-2026-02732)."""
+    return {
+        "manager_edit_script": instr.manager_edit_script_present(repo_root),
+        "self_hosting": instr.aiworkhub_source_repo(repo_root),
+    }
+
+
 def _write_plan(repo_root: Path, provider: str) -> dict[str, Any]:
     """Build and return an inert apply plan."""
     owner = _read_owner(repo_root, provider)
-    return instr.build_apply_plan(
-        provider, owner, manager_edit_script=instr.manager_edit_script_present(repo_root)
-    )
+    return instr.build_apply_plan(provider, owner, **_render_flags(repo_root))
 
 
 # ---------------------------------------------------------------------------
@@ -124,9 +132,7 @@ def preview(
     for p in providers:
         _provider_path(root, p)  # raises on escape / unknown
         plan = _write_plan(root, p)
-        diff = instr.diff_projection(
-            p, _read_owner(root, p), manager_edit_script=instr.manager_edit_script_present(root)
-        )
+        diff = instr.diff_projection(p, _read_owner(root, p), **_render_flags(root))
         plans[p] = {
             "ok": plan["ok"],
             "reason": plan["reason"],
@@ -191,8 +197,8 @@ def apply(
     root = _repo_root(repo_root)
     path = _provider_path(root, provider)
     owner = _read_owner(root, provider)
-    script = instr.manager_edit_script_present(root)
-    plan = instr.build_apply_plan(provider, owner, manager_edit_script=script)
+    flags = _render_flags(root)
+    plan = instr.build_apply_plan(provider, owner, **flags)
 
     result: dict[str, Any] = {
         "ok": plan["ok"],
@@ -212,7 +218,7 @@ def apply(
         return result
 
     if not write:
-        result["diff"] = instr.diff_projection(provider, owner, manager_edit_script=script)
+        result["diff"] = instr.diff_projection(provider, owner, **flags)
         result["would_change"] = plan["planned_text"] != plan["current_text"]
         return result
 
