@@ -4249,6 +4249,31 @@ def _mark_terminal_review_transaction(
             return False, "runner_mismatch", False
         now = datetime.now(timezone.utc).isoformat()
         current_status = canonical_status(dict(row))
+        if current_status == "review":
+            # NF-2026-02735: a second finalizer pass for the same request
+            # (supervisor vs. reconcile_pending_finalization) repeats the write
+            # the card already holds. Succeed without touching the card, the
+            # event log or the callback outbox; any other review write falls
+            # through to the unchanged illegal-transition refusal below.
+            try:
+                held = json.loads(str(row["card_json"] or "{}"))
+            except json.JSONDecodeError:
+                held = {}
+            held = held if isinstance(held, dict) else {}
+            try:
+                held_epoch = max(0, int(held.get("claim_epoch") or 0))
+            except (TypeError, ValueError):
+                held_epoch = -1
+            if task_fsm.is_idempotent_terminal_review_repeat(
+                current_status,
+                held.get("terminal_review"),
+                substatus=substatus,
+                request_id=str((evidence or {}).get("request_id") or ""),
+                claim_epoch=held_epoch,
+                runner=runner,
+            ):
+                conn.rollback()
+                return True, "review", False
         legal, fsm_reason = task_fsm.check_terminal_review_transition(current_status, substatus)
         if not legal:
             conn.execute(

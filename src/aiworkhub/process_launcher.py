@@ -264,6 +264,7 @@ from .finalization_phase_clock import (  # noqa: F401 -- re-exported for tests
 from . import reviewer_prewarm_capacity
 from . import reviewer_reservation_recovery
 from . import process_launcher_ext2  # NF-2026-02719: never-launched reservations
+from . import process_launcher_ext6  # NF-2026-02735: quality-review request state
 from . import terminal_authority
 from . import vscode_lm_bridge
 from . import windows_appcontainer
@@ -10504,13 +10505,10 @@ class ProcessManager:
                                     },
                                 },
                             ))
-                            if not release_result.get("ok"):
-                                terminal_state = "review_pending"
-                                error = "review_transition_failed:" + str(
-                                    release_result.get("stderr")
-                                    or release_result.get("stdout")
-                                    or ""
-                                )[:300]
+                            # NF-2026-02735: an idempotent repeat of this request's write is ok -> review_ready.
+                            terminal_state, failure = process_launcher_ext6.quality_review_request_state(release_result)
+                            if failure:
+                                error = failure
                             raise _QualityReviewFinalized
                         changed = _enforce_finalization_scope()
                         residual_contract_result = validate_residual_contract(

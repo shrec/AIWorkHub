@@ -243,6 +243,46 @@ def check_terminal_review_transition(
     return True, "ok"
 
 
+def is_idempotent_terminal_review_repeat(
+    current_canonical_status: str,
+    recorded_terminal: object,
+    *,
+    substatus: str,
+    request_id: str,
+    claim_epoch: int,
+    runner: str,
+) -> bool:
+    """True when a ``-> review`` write repeats the one the card already holds.
+
+    NF-2026-02735: a second finalizer pass for the SAME request (supervisor
+    racing ``finalize_retry_dispatch.reconcile_pending_finalization``, or a
+    reconciler retry) re-writes the terminal review that request already
+    recorded. ``check_terminal_review_transition`` refuses ``review -> review``,
+    so the repeat was audited as illegal and the request stranded in
+    ``review_pending``. A repeat is idempotent only when every identity field
+    matches exactly: canonical status ``review``, a non-empty request id, the
+    same claim epoch, the same substatus and the same runner. Anything else --
+    including an absent or empty request id on either side -- is not a repeat
+    and stays refused by ``check_terminal_review_transition``.
+    """
+    if current_canonical_status != "review" or not isinstance(recorded_terminal, Mapping):
+        return False
+    request_id = (request_id or "").strip()
+    substatus = (substatus or "").strip()
+    if not request_id or substatus not in KNOWN_TERMINAL_SUBSTATUSES:
+        return False
+    try:
+        recorded_epoch = int(recorded_terminal.get("claim_epoch"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return (
+        str(recorded_terminal.get("request_id") or "").strip() == request_id
+        and str(recorded_terminal.get("substatus") or "").strip() == substatus
+        and str(recorded_terminal.get("runner") or "") == runner
+        and recorded_epoch == claim_epoch
+    )
+
+
 def evidence_verdict(
     validations: list[Mapping[str, object]] | None,
     required_output_records: list[Mapping[str, object]] | None,
