@@ -74,6 +74,34 @@ _EARLY_EXIT_TERMINAL_EVENT_KEYS: tuple[str, ...] = (
 )
 
 
+def _persist_rework_conflicts_or_reject(
+    repo: Any,
+    task_id: str,
+    request_id: str,
+    runner: str,
+    rework_conflicts: list[dict[str, Any]],
+) -> str:
+    """Write a rework launch's base-drift conflicts to durable task state.
+
+    NF-2026-02723: ``terminal_retry_rework_carry`` re-derives the conflicts
+    only from this task event, so a failed write refuses the launch pre-claim
+    with ``LaunchRejected("rework_base_drift_conflicts_persist_failed:<reason>")``
+    instead of starting a worker whose conflicts a later retry would lose.
+    Collaborators resolve on the ``process_launcher`` module (see the module
+    docstring).  Returns the store's named outcome for the launch metadata.
+    """
+    from . import process_launcher as _pl
+
+    recorded, reason = _pl.task_store.record_rework_base_drift_conflicts(
+        repo, task_id, request_id, runner, rework_conflicts
+    )
+    if not recorded:
+        raise _pl.LaunchRejected(
+            f"rework_base_drift_conflicts_persist_failed:{str(reason)[:300]}"
+        )
+    return str(reason)
+
+
 def probe_launch_early_exit(
     manager: Any,
     request_id: str,
@@ -157,6 +185,7 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "_memory_launch_admission",
     "_parse_card",
     "_path_manifest",
+    "_persist_rework_conflicts_or_reject",
     "_pid_start_ticks",
     "_project_context_delivery",
     "_provision_worker_mcp_runtime_for_authority",
@@ -202,6 +231,7 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "relaunch_input_paths",
     "reviewer_prewarm_capacity",
     "reviewer_prewarm_refusal",
+    "rework_conflicts_for_launch",
     "runtime_adapters",
     "sandbox_argv",
     "spawn_with_stdin_payload",
@@ -227,9 +257,11 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
 # that would be drift for every other seam in ``LAUNCH_ISOLATED_SEAM_NAMES``.
 # The two NF-2026-01354 helpers are the same kind: ``ProcessManager`` imports
 # them from here for the Claude auth relaunch and the direct launch path, and
-# so are the three superseded-reviewer helpers defined in this module.
+# so are the three superseded-reviewer helpers defined in this module, and
+# ``_persist_rework_conflicts_or_reject`` (NF-2026-02723).
 LAUNCH_ISOLATED_LOCAL_SEAM_NAMES: tuple[str, ...] = (
     "_appcontainer_supervisor_identity",
+    "_persist_rework_conflicts_or_reject",
     "finalize_superseded_reviewer",
     "launch_release_failures",
     "recheck_reviewer_target",
@@ -838,6 +870,7 @@ def launch_isolated(
     quality_review = _pl.quality_review
     record_pre_provider_launch_failure = _pl.record_pre_provider_launch_failure
     reviewer_prewarm_capacity = _pl.reviewer_prewarm_capacity
+    rework_conflicts_for_launch = _pl.rework_conflicts_for_launch
     runtime_adapters = _pl.runtime_adapters
     sandbox_argv = _pl.sandbox_argv
     subprocess = _pl.subprocess
@@ -1211,6 +1244,8 @@ def launch_isolated(
             rework_overlay_packet: dict[str, Any] | None = None
             crash_retry_packet_path: _PathT | None = None
             crash_retry_packet: dict[str, Any] | None = None
+            rework_conflicts: list[dict[str, Any]] | None = None
+            rework_conflicts_persisted = ""
             if quality_review_binding is not None:
                 source_workspace = WorkerWorkspace.from_metadata(
                     dict(quality_review_binding["source_workspace"])
@@ -1347,6 +1382,17 @@ def launch_isolated(
                     card=card,
                     rework_overlay_packet=rework_overlay_packet,
                 )
+                # NF-2026-02723: the rebase's conflicts (or those a terminal
+                # retry carried) go to the prompt and into durable task state;
+                # a failed durable write is a bounded pre-claim LaunchRejected,
+                # so no worker starts whose conflicts a retry could not recover.
+                rework_conflicts = rework_conflicts_for_launch(
+                    card, rework_overlay_packet
+                )
+                if rework_conflicts:
+                    rework_conflicts_persisted = _persist_rework_conflicts_or_reject(
+                        self.repo, task_id, request_id, runner, rework_conflicts
+                    )
             if adapter_id == runtime_adapters.GROK_KILO_ADAPTER:
                 if kilo_auth_source is None:
                     raise LaunchRejected("grok_kilo_auth_unavailable:source_unresolved")
@@ -1531,6 +1577,10 @@ def launch_isolated(
                             resume_config_dir, resume_cwd
                         ),
                     )
+                    # NF-2026-02723: a findings-only resume prompt would drop the
+                    # base-drift conflict block, so conflicts force the fresh one.
+                    if not rework_conflicts
+                    else ("", None, None)
                 )
                 full_prompt_args: dict[str, Any] = {
                     "task_id": task_id,
@@ -1546,6 +1596,9 @@ def launch_isolated(
                     "adapter_id": adapter_id,
                     "repo_root": self.repo,
                 }
+                if rework_conflicts:
+                    # NF-2026-02723: both the sent and the parked fresh prompt.
+                    full_prompt_args["rework_conflicts"] = rework_conflicts
                 prompt = resume_prompt or build_worker_prompt(
                     **full_prompt_args, _budget_report=prompt_budget
                 )
@@ -2060,6 +2113,18 @@ def launch_isolated(
                 "dependency_materialized_inputs": declared_dependency_materialized_inputs,
                 "immutable_input_manifest": immutable_input_manifest,
                 "residual_contract_manifest": residual_contract_manifest,
+                # NF-2026-02723: which conflicts the prompt carried and whether
+                # the durable task event was written (its named cause if not).
+                **(
+                    {
+                        "rework_base_drift_conflicts": {
+                            "paths": [str(item.get("path")) for item in rework_conflicts],
+                            "persisted": rework_conflicts_persisted,
+                        }
+                    }
+                    if rework_conflicts
+                    else {}
+                ),
                 "crash_retry_packet": (
                     {
                         "path": str(crash_retry_packet_path),

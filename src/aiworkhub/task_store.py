@@ -9232,7 +9232,10 @@ def terminal_retry_rework_carry(
     The card's ``terminal_failure`` is an attestation: it must equal the
     newest ``terminal_failure`` event, exactly as ``recover_blocked_rework``
     requires before it reads a retained candidate.  Read-only; a failure is
-    the receipt's named reason, never an exception.
+    the receipt's named reason, never an exception -- except a failed
+    attempt's base-drift conflict record that cannot be read (NF-2026-02723),
+    which raises ``TaskStoreError("rework_base_drift_conflicts_unreadable:<Exc>")``
+    so the retry refuses instead of launching without those conflicts.
     """
     terminal = card.get("terminal_failure")
     evidence = terminal.get("evidence") if isinstance(terminal, dict) else None
@@ -9259,9 +9262,135 @@ def terminal_retry_rework_carry(
         return None, {
             "predecessor_carry": "retained_terminal_candidate_event_mismatch"
         }
-    return _attempt_rework_carry(
+    predecessor, receipt = _attempt_rework_carry(
         root, db_path, task_id, card, payload, str(row["runner"] or "")
     )
+    if predecessor is not None:
+        # NF-2026-02723: the failed attempt resolved its conflicted paths to
+        # canonical bytes, so they are not among its changed paths; the
+        # durable conflict record of that attempt rides on the descriptor.
+        conflicts, source = _carried_base_drift_conflicts(
+            db_path, task_id, str(predecessor.get("request_id") or ""), card
+        )
+        if source.startswith("unreadable:"):
+            # Fail closed: launching without the conflicts would silently drop
+            # the predecessor's edits on those paths, so the retry refuses
+            # before core.retry_terminal_task writes anything.
+            raise TaskStoreError(
+                "rework_base_drift_conflicts_unreadable:" + source[len("unreadable:"):]
+            )
+        if source != "none":  # an attempt without conflicts keeps its receipt as before
+            receipt["base_drift_conflicts_carry"] = source
+        if conflicts:
+            predecessor = {**predecessor, "base_drift_conflicts": conflicts}
+            receipt["base_drift_conflict_paths"] = sorted(
+                str(item["path"])[:300] for item in conflicts
+            )[:_RETRY_CARRY_RECEIPT_MAX_PATHS]
+    return predecessor, receipt
+
+
+REWORK_BASE_DRIFT_CONFLICTS_EVENT = "rework_base_drift_conflicts"
+REWORK_BASE_DRIFT_CONFLICTS_SCHEMA_ID = "aiworkhub.rework_base_drift_conflicts.v1"
+
+
+def _carried_base_drift_conflicts(
+    db_path: Path, task_id: str, request_id: str, card: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], str]:
+    """The conflicts a terminal retry carries, and where they came from.
+
+    The newest ``rework_base_drift_conflicts`` event of the failed attempt
+    (``request_id``) wins; without one, conflicts an earlier carry put on the
+    card's own predecessor are kept, so a chain of retries never drops them.
+    An unreadable or malformed record is named, never treated as "none".
+    """
+    from .rework_overlay_packet import (
+        REWORK_CONFLICT_STORE_BYTES,
+        bound_rework_conflict_records,
+    )
+
+    try:
+        conn = _connect(db_path, readonly=True)
+        try:
+            rows = conn.execute(
+                "SELECT payload_json FROM task_events WHERE task_id=? AND event=? "
+                "ORDER BY rowid DESC LIMIT 64",
+                (task_id, REWORK_BASE_DRIFT_CONFLICTS_EVENT),
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            payload = json.loads(str(row["payload_json"] or "{}"))
+            if isinstance(payload, dict) and payload.get("request_id") == request_id:
+                records = bound_rework_conflict_records(
+                    payload.get("conflicts"), REWORK_CONFLICT_STORE_BYTES
+                )
+                return records, "attempt_event"
+        prior = card.get("rework_predecessor")
+        carried = prior.get("base_drift_conflicts") if isinstance(prior, Mapping) else None
+        if carried:
+            return (
+                bound_rework_conflict_records(carried, REWORK_CONFLICT_STORE_BYTES),
+                "prior_predecessor",
+            )
+    except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError) as exc:
+        return [], f"unreadable:{type(exc).__name__}"
+    return [], "none"
+
+
+def record_rework_base_drift_conflicts(
+    root: str | Path,
+    task_id: str,
+    request_id: str,
+    runner: str,
+    conflicts: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Persist one launch's base-drift conflict records in ``task_events``.
+
+    NF-2026-02723: the HOME notice dies with the attempt's worktree, so the
+    records (bounded by ``REWORK_CONFLICT_STORE_BYTES``) are appended as one
+    short transaction keyed by (task_id, request_id) for
+    ``terminal_retry_rework_carry``.  Returns ``(ok, named reason)``.
+    """
+    from .rework_overlay_packet import (
+        REWORK_CONFLICT_STORE_BYTES,
+        bound_rework_conflict_records,
+    )
+
+    if not task_id or not request_id:
+        return False, "rework_base_drift_conflicts_identity_missing"
+    try:
+        records = bound_rework_conflict_records(conflicts, REWORK_CONFLICT_STORE_BYTES)
+    except ValueError as exc:
+        return False, str(exc)[:300]
+    if not records:
+        return False, "rework_base_drift_conflicts_empty"
+    now = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps(
+        {
+            "schema_id": REWORK_BASE_DRIFT_CONFLICTS_SCHEMA_ID,
+            "task_id": task_id,
+            "request_id": request_id,
+            "conflicts": records,
+            "recorded_at": now,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    try:
+        _readiness, db_path = _require_ready(root)
+        conn = _connect(db_path)
+        try:
+            conn.execute(
+                "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (task_id, REWORK_BASE_DRIFT_CONFLICTS_EVENT, str(runner)[:120], payload, now),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except (TaskStoreError, sqlite3.Error, OSError, RuntimeError) as exc:
+        return False, f"rework_base_drift_conflicts_write_failed:{type(exc).__name__}"
+    return True, "recorded"
 
 
 def review_ready_changed_path_hashes(

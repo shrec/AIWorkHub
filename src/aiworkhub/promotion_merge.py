@@ -31,7 +31,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .promotion_conflict_detail import conflict_detail
-from .rework_overlay_packet import REWORK_CONFLICT_NOTICE_NAME
+from .rework_overlay_packet import (
+    REWORK_CONFLICT_MAX_RECORDS,
+    REWORK_CONFLICT_NOTICE_NAME,
+    REWORK_CONFLICT_STORE_BYTES,
+    bound_rework_conflict_records,
+    rework_conflict_record,
+)
 from .worker_workspace import (
     WorkerWorkspace,
     WorkspaceError,
@@ -396,8 +402,16 @@ def _predecessor_diff(relative: str, ancestor: bytes, theirs: bytes) -> str:
     return diff
 
 
-def rework_conflict_notice(diffs: dict[str, str]) -> dict[str, Any]:
-    """Typed, bounded ``rework_base_drift_conflict:<paths>`` notice payload."""
+def rework_conflict_notice(
+    diffs: dict[str, str], records: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Typed, bounded ``rework_base_drift_conflict:<paths>`` notice payload.
+
+    ``records`` (NF-2026-02723) are the typed per-path conflict records --
+    kind, base/predecessor digests and the predecessor's bytes -- bounded by
+    ``REWORK_CONFLICT_STORE_BYTES``; they ride into ``rework_overlay.json``
+    and from there into the worker prompt and the durable task event.
+    """
     paths = sorted(diffs)
     remaining = _CONFLICT_DIFF_TOTAL_LIMIT
     entries: list[dict[str, Any]] = []
@@ -411,7 +425,7 @@ def rework_conflict_notice(diffs: dict[str, str]) -> dict[str, Any]:
             "predecessor_diff": diff + _DIFF_TRUNCATED if cut else diff,
             "truncated": cut or full.endswith(_DIFF_TRUNCATED),
         })
-    return {
+    notice: dict[str, Any] = {
         "schema_id": REWORK_CONFLICT_SCHEMA_ID,
         "notice": f"rework_base_drift_conflict:{','.join(paths)}",
         "paths": paths,
@@ -422,14 +436,28 @@ def rework_conflict_notice(diffs: dict[str, str]) -> dict[str, Any]:
         ),
         "conflicts": entries,
     }
+    if records is not None:
+        # A record count over the cap never makes the rebase raise: the first
+        # REWORK_CONFLICT_MAX_RECORDS paths are kept and the rest are counted
+        # (``paths``/``conflicts`` above stay complete).
+        ordered = sorted(records, key=lambda record: str(record.get("path") or ""))
+        notice["records"] = bound_rework_conflict_records(
+            ordered[:REWORK_CONFLICT_MAX_RECORDS], REWORK_CONFLICT_STORE_BYTES
+        )
+        omitted = len(ordered) - REWORK_CONFLICT_MAX_RECORDS
+        if omitted > 0:
+            notice["records_omitted"] = omitted
+    return notice
 
 
-def write_rework_conflict_notice(home: Path, diffs: dict[str, str]) -> Path:
+def write_rework_conflict_notice(
+    home: Path, diffs: dict[str, str], records: list[dict[str, Any]] | None = None
+) -> Path:
     """Write the notice beside ``rework_overlay.json`` in the request HOME."""
     target = home / "task_mcp_worker_runtime" / REWORK_CONFLICT_NOTICE_NAME
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     target.write_text(
-        json.dumps(rework_conflict_notice(diffs), indent=2, ensure_ascii=True),
+        json.dumps(rework_conflict_notice(diffs, records), indent=2, ensure_ascii=True),
         encoding="utf-8",
     )
     return target
@@ -476,6 +504,7 @@ def rework_base_drift_rebase(
         merged: dict[str, bytes | None] = {}
         hard_conflicts: list[str] = []
         conflicts: dict[str, str] = {}
+        conflict_records: list[dict[str, Any]] = []
         content_conflicts: set[str] = set()
         # The sparse worktree holds no .gitattributes and git 2.47 then
         # converts nothing, so both EOL filters read S0's attributes.
@@ -529,6 +558,9 @@ def rework_base_drift_rebase(
                     # both sides with different bytes) is a content conflict: provision
                     # S0's canonical bytes and hand the predecessor's add diff to the worker.
                     conflicts[relative] = _predecessor_diff(relative, b"", theirs or b"")
+                    conflict_records.append(
+                        rework_conflict_record(relative, "add_add", None, theirs or b"")
+                    )
                     result = ours
                 elif None in (ancestor, ours, result):
                     result = ""
@@ -547,6 +579,12 @@ def rework_base_drift_rebase(
                         conflicts[relative] = _predecessor_diff(
                             relative, sides[1].read_bytes(), sides[2].read_bytes()
                         )
+                        # NF-2026-02723: the RAW predecessor bytes, which match
+                        # changed_path_hashes and the sealed delta; sides[2] holds
+                        # the git-cleaned blob.
+                        conflict_records.append(rework_conflict_record(
+                            relative, "content", sides[1].read_bytes(), theirs or b""
+                        ))
                         result = ours
                     else:
                         if content_conflict:
@@ -585,7 +623,7 @@ def rework_base_drift_rebase(
                 refusal.content_conflict_paths = tuple(sorted(hard_conflicts))  # type: ignore[attr-defined]
             raise refusal
         if conflicts and notice_home is not None:
-            write_rework_conflict_notice(notice_home, conflicts)
+            write_rework_conflict_notice(notice_home, conflicts, conflict_records)
         return merged
 
     return rebase

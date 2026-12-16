@@ -13,6 +13,120 @@ from typing import Any
 # Owner of the notice file name; promotion_merge writes it (NF-2026-02165).
 REWORK_CONFLICT_NOTICE_NAME = "rework_base_drift_conflict.json"
 
+# NF-2026-02723: the typed per-path conflict records promotion_merge computes
+# (path, kind, base and predecessor digests, predecessor bytes) and their one
+# bounding rule, shared by the HOME notice, the durable task event and the
+# worker prompt block.  The store bound caps what is kept per attempt; the
+# prompt passes its own (smaller) budget to the same function.
+REWORK_CONFLICT_KINDS = frozenset({"content", "add_add"})
+REWORK_CONFLICT_STORE_BYTES = 64 * 1024
+REWORK_CONFLICT_MAX_RECORDS = 256
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def rework_conflict_record(
+    path: str, kind: str, base: bytes | None, predecessor: bytes
+) -> dict[str, Any]:
+    """One unbounded conflict record; ``base`` is None for an add/add."""
+    return {
+        "path": path,
+        "kind": kind,
+        "base_sha256": None if base is None else hashlib.sha256(base).hexdigest(),
+        "predecessor_sha256": hashlib.sha256(predecessor).hexdigest(),
+        "content_base64": base64.b64encode(predecessor).decode("ascii"),
+    }
+
+
+def _record_content(record: Mapping[str, Any]) -> bytes | None:
+    text = record.get("content_text")
+    if isinstance(text, str):
+        return text.encode("utf-8")
+    encoded = record.get("content_base64")
+    if isinstance(encoded, str):
+        try:
+            return base64.b64decode(encoded.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
+            return None
+    return None
+
+
+def bound_rework_conflict_records(
+    records: object, budget_bytes: int
+) -> list[dict[str, Any]]:
+    """Normalise conflict records and inline predecessor bytes within a bound.
+
+    Records are sorted by path and filled in that order: a path whose inline
+    content would push the running UTF-8 byte total past ``budget_bytes`` (or
+    whose bytes are absent or do not hash to ``predecessor_sha256``) is listed
+    with ``truncated=true`` and its sealed rework delta digest instead, so the
+    output is deterministic for one input and one budget.  A malformed record
+    or more than ``REWORK_CONFLICT_MAX_RECORDS`` records refuse by name.
+    """
+    if not isinstance(records, list):
+        raise ValueError("rework_conflict_records_invalid:not_a_list")
+    if len(records) > REWORK_CONFLICT_MAX_RECORDS:
+        raise ValueError(
+            f"rework_conflict_records_too_many:{len(records)}>{REWORK_CONFLICT_MAX_RECORDS}"
+        )
+    seen: set[str] = set()
+    checked: list[tuple[dict[str, Any], bytes | None]] = []
+    for record in records:
+        if not isinstance(record, Mapping):
+            raise ValueError("rework_conflict_records_invalid:record")
+        path = record.get("path")
+        kind = record.get("kind")
+        base_digest = record.get("base_sha256")
+        digest = record.get("predecessor_sha256")
+        base_ok = base_digest is None or (
+            isinstance(base_digest, str) and _SHA256_RE.fullmatch(base_digest) is not None
+        )
+        if (
+            not isinstance(path, str)
+            or not path
+            or path in seen
+            or kind not in REWORK_CONFLICT_KINDS
+            or not base_ok
+            or not (isinstance(digest, str) and _SHA256_RE.fullmatch(digest))
+        ):
+            raise ValueError(f"rework_conflict_records_invalid:{str(path)[:200]}")
+        seen.add(path)
+        content = _record_content(record)
+        if content is not None and hashlib.sha256(content).hexdigest() != digest:
+            content = None  # fail closed: unverifiable bytes are never inlined
+        entry = {
+            "path": path,
+            "kind": kind,
+            "base_sha256": base_digest,
+            "predecessor_sha256": digest,
+        }
+        checked.append((entry, content))
+    checked.sort(key=lambda item: item[0]["path"])
+    remaining = max(0, int(budget_bytes))
+    bounded: list[dict[str, Any]] = []
+    for entry, content in checked:
+        inline: dict[str, str] | None = None
+        if content is not None:
+            try:
+                inline = {"content_text": content.decode("utf-8")}
+            except UnicodeDecodeError:
+                inline = {"content_base64": base64.b64encode(content).decode("ascii")}
+        # The cost is the value as rendered in compact ASCII-escaped JSON
+        # (escapes included, quotes excluded) -- exactly how the prompt block
+        # serialises it -- so the bound holds for the bytes the prompt carries.
+        cost = (
+            len(json.dumps(next(iter(inline.values())), ensure_ascii=True)) - 2
+            if inline
+            else 0
+        )
+        if inline is not None and cost <= remaining:
+            remaining -= cost
+            bounded.append({**entry, **inline, "truncated": False})
+        else:
+            bounded.append(
+                {**entry, "truncated": True, "rework_delta_sha256": entry["predecessor_sha256"]}
+            )
+    return bounded
+
 
 def materialize_rework_overlay(
     successor_request_id: str,

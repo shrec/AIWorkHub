@@ -168,6 +168,9 @@ TRANSIENT_DENIAL_REASONS = frozenset(
         # it as deterministic would strand the card until an unrelated row edit.
         "card_scoped_task_lookup_failed",
         "canonical_db_unavailable",
+        # NF-2026-02723: the durable write of a rework launch's base-drift
+        # conflicts failed (task-DB storage/IO); a relaunch can succeed.
+        "rework_base_drift_conflicts_persist_failed",
         # -- card contract shape.  These read the card, but the launcher also
         # rewrites contract fields during preflight, and a repaired card is a
         # card-row change that releases any hold anyway; claiming them buys

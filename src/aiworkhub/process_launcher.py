@@ -239,7 +239,7 @@ from .process_launcher_research_prompt import (  # NF-2026-02469: moved, same ob
     _RESEARCH_PLACEHOLDER_RESULTS, _card_is_readonly_quality_review, _card_is_readonly_research,
     _metadata_is_readonly_research, _readonly_research_contract, _readonly_research_result_evidence,
     _research_result_text, _research_result_text_is_meaningful, _strip_project_context_receipt_prefix,
-    build_worker_prompt)
+    build_worker_prompt, rework_conflicts_for_launch)  # NF-2026-02723: launch_isolated seam
 from . import quality_review
 # The receipt schema surface moved to ``quality_review_receipt`` unchanged.
 # Re-exported under the original names so every existing reader -- production
@@ -7617,6 +7617,7 @@ class ProcessManager:
             provider_env, model = self._resolve_provider_env(adapter_id, model)
             request_id = launch_request_reservation.pinned_request_id() or uuid.uuid4().hex
             prompt_budget: dict[str, Any] = {}
+            rework_conflicts = rework_conflicts_for_launch(card, None)  # NF-2026-02723: carried only
             prompt = build_worker_prompt(
                 task_id=task_id,
                 runner=runner,
@@ -7629,6 +7630,7 @@ class ProcessManager:
                 ),
                 repo_root=self.repo,
                 _budget_report=prompt_budget,
+                **({"rework_conflicts": rework_conflicts} if rework_conflicts else {}),
             )
             plan = self._build_adapter(
                 adapter_id=adapter_id,

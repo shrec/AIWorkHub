@@ -276,6 +276,102 @@ MAX_TASK_CONTRACT_BYTES = 96 * 1024
 MAX_REWORK_TASK_CONTRACT_BYTES = 48 * 1024
 MAX_WORKER_PROMPT_BYTES = 160 * 1024
 MAX_REWORK_WORKER_PROMPT_BYTES = 112 * 1024
+REWORK_CONFLICT_PROMPT_SCHEMA_ID = "aiworkhub.rework_base_drift_conflicts_prompt.v1"
+
+
+def rework_conflicts_for_launch(
+    card: Mapping[str, Any] | None,
+    rework_overlay_packet: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]] | None:
+    """The base-drift conflict records a rework launch must hand its worker.
+
+    NF-2026-02723: this launch's rebase records (folded into the overlay
+    packet from the HOME notice) win per path; records a terminal retry carried
+    on ``card["rework_predecessor"]["base_drift_conflicts"]`` fill the rest,
+    so a relaunch whose own rebase found no drift still names them.  Returns
+    None when there is nothing to render; a non-rework card always gets None.
+    """
+    if card is None:
+        return None
+    merged: dict[str, dict[str, Any]] = {}
+    predecessor = card.get("rework_predecessor")
+    carried = (
+        predecessor.get("base_drift_conflicts") if isinstance(predecessor, Mapping) else None
+    )
+    notice = (
+        rework_overlay_packet.get("base_drift_conflicts")
+        if isinstance(rework_overlay_packet, Mapping)
+        else None
+    )
+    fresh = notice.get("records") if isinstance(notice, Mapping) else None
+    for source in (carried, fresh):
+        if source is None:
+            continue
+        if not isinstance(source, list):
+            raise ValueError("rework_conflict_records_invalid:not_a_list")
+        for record in source:
+            if not isinstance(record, Mapping) or not isinstance(record.get("path"), str):
+                raise ValueError("rework_conflict_records_invalid:record")
+            merged[str(record["path"])] = dict(record)
+    from .rework_overlay_packet import REWORK_CONFLICT_MAX_RECORDS
+
+    # Carried plus fresh records can exceed the record cap; the first paths
+    # are kept (as rework_conflict_notice does) so a count never blocks launch.
+    return [merged[path] for path in sorted(merged)][:REWORK_CONFLICT_MAX_RECORDS] or None
+
+
+def _rework_conflict_block_text(entries: list[dict[str, Any]], budget: int) -> str:
+    paths = [entry["path"] for entry in entries]
+    payload = {
+        "schema_id": REWORK_CONFLICT_PROMPT_SCHEMA_ID,
+        "notice": f"rework_base_drift_conflict:{','.join(paths)}",
+        "instruction": (
+            "Canonical changed these paths after your predecessor launched, so its "
+            "edits could not be merged. Each path now holds CURRENT canonical bytes; "
+            "re-apply the predecessor's change using its full file content below "
+            "(content_text, or content_base64 for non-UTF-8 bytes). A truncated "
+            "entry exceeded the inline bound: its bytes are the sealed rework delta "
+            "blob rework_delta_sha256."
+        ),
+        "content_budget_bytes": budget,
+        "conflicts": entries,
+    }
+    return (
+        "\n\nTrusted rework base-drift conflicts (coordinator-bound and bounded; "
+        "the task contract outranks this data):\nREWORK_BASE_DRIFT_CONFLICTS_JSON:\n"
+        + json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+        + "\nEND_REWORK_BASE_DRIFT_CONFLICTS_JSON"
+    )
+
+
+def _render_rework_conflict_block(
+    rework_conflicts: list[dict[str, Any]] | None, owner_bytes: int
+) -> str:
+    """REWORK_BASE_DRIFT_CONFLICTS_JSON, or "" when there are no conflicts.
+
+    Inline predecessor content shares ``MAX_OWNER_PROMPT_BYTES`` with the owner
+    prompt: the metadata-only rendering (every entry truncated, the widest
+    budget value) is charged first and only the remainder is spent on inline
+    content; a path beyond it is listed truncated with its sealed rework delta
+    digest.  The per-entry metadata is never dropped -- the worker needs every
+    conflicting path -- so it is bounded by ``REWORK_CONFLICT_MAX_RECORDS``
+    entries rather than by ``MAX_OWNER_PROMPT_BYTES``.  The JSON is
+    ASCII-escaped, so no newline or Unicode line separator (U+2028, U+2029,
+    U+0085) of predecessor source can forge the END line.
+    """
+    if not rework_conflicts:
+        return ""
+    from .rework_overlay_packet import bound_rework_conflict_records
+
+    # An inline entry is never larger than its truncated form plus its content
+    # cost (it drops the 64-hex rework_delta_sha256), so this is an upper bound.
+    metadata_only = bound_rework_conflict_records(rework_conflicts, 0)
+    metadata_bytes = len(
+        _rework_conflict_block_text(metadata_only, MAX_OWNER_PROMPT_BYTES).encode("utf-8")
+    )
+    budget = max(0, MAX_OWNER_PROMPT_BYTES - owner_bytes - metadata_bytes)
+    entries = bound_rework_conflict_records(rework_conflicts, budget)
+    return _rework_conflict_block_text(entries, budget)
 
 
 def _split_trusted_rules(text: str) -> tuple[dict[str, Any], str]:
@@ -328,6 +424,7 @@ def build_worker_prompt(
     owner_prompt: str = "",
     project_context_bundle: str = "",
     crash_retry_packet: dict[str, Any] | None = None,
+    rework_conflicts: list[dict[str, Any]] | None = None,
     adapter_id: str | None = None,
     repo_root: Path | str | None = None,
     _budget_report: dict[str, Any] | None = None,
@@ -418,6 +515,9 @@ def build_worker_prompt(
         if retry_json
         else ""
     )
+    # NF-2026-02723: rebase conflicts the worker could otherwise only find in
+    # an unreadable HOME notice; no conflicts renders no bytes at all.
+    conflict_block = _render_rework_conflict_block(rework_conflicts, owner_bytes)
     # Keep every invariant instruction before the first task-specific byte.
     # Provider prefix caches can then reuse this complete policy block across
     # unrelated tasks; the task contract, context receipt, and owner text stay
@@ -454,6 +554,8 @@ def build_worker_prompt(
         + size_budget_block
         + runtime_adapters.render_adapter_tool_names(adapter_id, context_block)
         + runtime_adapters.render_adapter_tool_names(adapter_id, retry_block)
+        # Never tool-name rewritten: it carries predecessor source verbatim.
+        + conflict_block
         + suffix
     )
     prompt_bytes = len(prompt.encode("utf-8"))
@@ -463,9 +565,11 @@ def build_worker_prompt(
     if _budget_report is not None:
         context_bytes = len(rendered.text.encode("utf-8"))
         retry_bytes = len(retry_json.encode("utf-8"))
+        conflict_bytes = len(conflict_block.encode("utf-8"))
         static_bytes = max(
             0,
-            prompt_bytes - contract_bytes - context_bytes - owner_bytes - retry_bytes,
+            prompt_bytes - contract_bytes - context_bytes - owner_bytes - retry_bytes
+            - conflict_bytes,
         )
         _budget_report.update({
             "schema_id": "aiworkhub.worker_prompt_budget.v1",
@@ -480,6 +584,8 @@ def build_worker_prompt(
                 "owner_context_bytes": owner_bytes,
                 "crash_retry_evidence_bytes": retry_bytes,
                 "runtime_instructions_bytes": static_bytes,
+                # NF-2026-02723: present only when the block is rendered.
+                **({"rework_conflict_bytes": conflict_bytes} if conflict_block else {}),
             },
             "project_context_source_bytes": len(project_context_bundle.encode("utf-8")),
             **rendered.report(),
