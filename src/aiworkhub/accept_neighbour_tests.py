@@ -190,6 +190,10 @@ MAX_RERUN_NODES = 200
 MAX_FLAKY_RERUN_NODES = 20
 MAX_BASE_RED_NODES = 10
 _FIRST_FAILURE_CHARS = 500
+# Neighbour refactor Phase 1.2: the impact lane's mark for paths the map lacks, and the
+# reach/direct reason when the fresh map decides for every changed path instead.
+_UNMAPPED_MARK = ";structural_for_unmapped:"
+MAP_DECIDES_REASON = "impact_map_decides"
 # NF-2026-02558: a refusal names each reported node's first error line, capped per
 # node and shrunk to this head before any failed node is dropped from the detail.
 _NODE_REASON_CHARS = 200
@@ -544,8 +548,13 @@ def select_neighbour_tests(
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
         reason = f"referencing_scan_failed:{type(exc).__name__}"
         selection = replace(selection, referencing_reason=reason)
+    # Neighbour refactor Phase 1.2: when the fresh map decides for every changed path,
+    # its selection already holds each recorded test node that executed the change, the
+    # importers and name sites among them, so the reach and direct scans would only re-add
+    # them at full cost. A path the map lacks (structural_for_unmapped) keeps both tiers.
+    map_decides = impact is not None and _UNMAPPED_MARK not in impact.lane_reason
     changed: tuple[frozenset[str], tuple[str, ...]] | None = None
-    if candidate_root is not None:
+    if candidate_root is not None and not map_decides:
         try:  # NF-2026-02540: one changed-name diff shared by the reach and direct tiers
             changed = _changed_names(
                 Path(repo_root), _production_paths(changed_paths), candidate_root
@@ -553,25 +562,32 @@ def select_neighbour_tests(
         except Exception:  # each tier recomputes it and names its own failure
             changed = None
     reach_ok = True
-    try:
-        selection = _with_reach(
-            Path(repo_root), selection, changed_paths, declared_commands, candidate_root,
-            changed=changed,
+    if map_decides:
+        selection = replace(
+            selection, reach_reason=MAP_DECIDES_REASON, direct_reason=MAP_DECIDES_REASON
         )
-    except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
-        reach_ok = False
-        selection = replace(selection, reach_reason=f"reach_scan_failed:{type(exc).__name__}")
+    else:
+        try:
+            selection = _with_reach(
+                Path(repo_root), selection, changed_paths, declared_commands, candidate_root,
+                changed=changed,
+            )
+        except Exception as exc:  # NF-2026-01130: a failed reach scan is named, never silent
+            reach_ok = False
+            reason = f"reach_scan_failed:{type(exc).__name__}"
+            selection = replace(selection, reach_reason=reason)
     selection = replace(selection, changed_tests=_changed_tests(changed_paths))
     try:
         # NF-2026-02540: the direct tier trusts the reach tier for importers naming a
         # change; when that scan failed or its cap omitted files it gets no candidate
         # tree and fails closed.
-        direct, direct_omitted, direct_reason = _direct_importers(
-            Path(repo_root), changed_paths, declared_commands, bounded,
-            candidate_root if reach_ok and not selection.reach_omitted else None,
-            changed=changed,
-        )
-        selection = _with_direct(selection, direct, direct_omitted, direct_reason)
+        if not map_decides:
+            direct, direct_omitted, direct_reason = _direct_importers(
+                Path(repo_root), changed_paths, declared_commands, bounded,
+                candidate_root if reach_ok and not selection.reach_omitted else None,
+                changed=changed,
+            )
+            selection = _with_direct(selection, direct, direct_omitted, direct_reason)
     except Exception as exc:  # a failed scan keeps the selection and is named, never silent
         selection = replace(selection, direct_reason=f"direct_scan_failed:{type(exc).__name__}")
     try:
@@ -804,7 +820,7 @@ def _impact_lane(
         unavailable = tuple(fallback.unavailable_paths)
         tests = _absorbed([*tests, *fallback.tests])
         lane_reason += (
-            f";structural_for_unmapped:{len(unmapped)}:impact_map_{unmapped[first]}:{first}"
+            f"{_UNMAPPED_MARK}{len(unmapped)}:impact_map_{unmapped[first]}:{first}"
             f":{len(fallback.tests)}"
         )
     return NeighbourSelection(
