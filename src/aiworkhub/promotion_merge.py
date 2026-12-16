@@ -449,7 +449,9 @@ def rework_base_drift_rebase(
     With ``notice_home`` given, a regular-file CONTENT conflict no longer
     raises: the path merges to S0's current canonical bytes and the typed
     ``rework_base_drift_conflict`` notice (path -> predecessor diff) is written
-    into that request HOME (NF-2026-02165). Every other refusal is unchanged.
+    into that request HOME (NF-2026-02165); a regular-file add/add with
+    different bytes is handled the same way (NF-2026-02721). Every other
+    refusal is unchanged.
     A validation-only replay passes None because no worker exists to read a
     notice, so a conflict stays a clear refusal (NF-2026-02210).
     """
@@ -522,6 +524,12 @@ def rework_base_drift_rebase(
                     result = ours
                 elif result is None and ancestor == ours:
                     pass  # theirs deleted a path ours kept at its launch bytes: propagate the deletion
+                elif notice_home is not None and ancestor is None and None not in (ours, result):
+                    # NF-2026-02721: a regular-file add/add (absent at P0, added by
+                    # both sides with different bytes) is a content conflict: provision
+                    # S0's canonical bytes and hand the predecessor's add diff to the worker.
+                    conflicts[relative] = _predecessor_diff(relative, b"", theirs or b"")
+                    result = ours
                 elif None in (ancestor, ours, result):
                     result = ""
                 else:
