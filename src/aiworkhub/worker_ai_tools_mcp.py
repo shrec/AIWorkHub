@@ -10879,7 +10879,37 @@ def _validation_child_env(
         env["PYTHONPATH"] = worker_workspace.resolve_validation_pythonpath(
             workspace, "landlock", components
         )
-    return env
+    # NF-2026-02767: the row's ``PATH+=`` overlay, then the registered toolchain's
+    # launch env -- the coordinator lane's own helpers in its own order, read from
+    # the launch-bound canonical repo, so a package-manager compiler earlier on
+    # PATH cannot win here while the same row passes at finalization.
+    from .toolchain_registry import toolchain_for_launch
+    from .validation_row_env import apply_resolved_overlay
+
+    overlay = resolution.get("row_env_overlay")
+    env = apply_resolved_overlay(env, overlay if isinstance(overlay, Mapping) else None)
+    argv = resolution.get("argv") or ()
+    repo = getattr(workspace, "repo", None)
+    toolchain = (
+        toolchain_for_launch(
+            str(argv[0]), registry_root=Path(repo) if repo is not None else None
+        )
+        if argv and _coordinator_lane_applies_toolchain_env()
+        else None
+    )
+    return toolchain.launch_env(env) if toolchain is not None else env
+
+
+def _coordinator_lane_applies_toolchain_env() -> bool:
+    """Whether finalization applies ``Toolchain.launch_env`` here (NF-2026-02767).
+
+    Only the coordinator's AppContainer (Windows) lane does; the Linux lane binds
+    no toolchain env yet (``toolchain_registry``'s module docstring), so the
+    worker never makes a row green that finalization would run differently.
+    """
+    from . import platform_io
+
+    return platform_io.is_windows()
 
 
 def validation_run(
@@ -11058,6 +11088,8 @@ def _run_one_validation(
         resolution = worker_workspace.resolve_worker_validation_argv(
             workspace, command
         )
+        # NF-2026-02767: a registry/toolchain env refusal is named, never "no toolchain".
+        env = _validation_child_env(workspace, resolution, run_dir)
     except worker_workspace.WorkspaceError as exc:
         _append_audit(
             ctx,
@@ -11097,7 +11129,6 @@ def _run_one_validation(
     cd_relative = resolution.get("cd_relative")
     if cd_relative:
         cwd = cwd / Path(*PurePosixPath(str(cd_relative)).parts)
-    env = _validation_child_env(workspace, resolution, run_dir)
     output_path = run_dir / f"validation_{index}_{command_sha256[:16]}.log"
     started = time.monotonic()
     timed_out = False

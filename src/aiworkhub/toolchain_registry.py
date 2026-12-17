@@ -370,14 +370,22 @@ def registered_toolchain(name: str, registry_root: Path | None = None) -> Toolch
     return registry.for_executable(name)
 
 
-def toolchain_for_launch(executable: str) -> Toolchain | None:
-    """The entry an absolute launch ``executable`` resolves through, else ``None``."""
+def toolchain_for_launch(
+    executable: str, *, registry_root: Path | None = None
+) -> Toolchain | None:
+    """The entry an absolute launch ``executable`` resolves through, else ``None``.
+
+    ``registry_root`` is the launch-bound canonical repo (NF-2026-02767): the
+    worker's in-sandbox ``validation_run`` has no canonical-root binding, so it
+    passes ``WorkerWorkspace.repo`` and applies the SAME entry's
+    :meth:`Toolchain.launch_env` the coordinator lane applies.
+    """
     path = Path(executable)
     if not path.is_absolute() or path.name.lower().startswith("python"):
         return None
     names = {path.name.casefold(), path.stem.casefold()}
     resolved = path.resolve(strict=False)
-    for toolchain in load_registry().toolchains:
+    for toolchain in load_registry(registry_root).toolchains:
         if not _under(path, toolchain.directories()):
             continue
         if any(name.casefold() in names for name in toolchain.executables):
