@@ -165,6 +165,22 @@ def _beneath(base: Path, relative: str) -> Path:
     return target
 
 
+def _step_argv0(argv0: str, cwd: Path, tree: Path) -> str:
+    """A relative executable path made absolute against the step cwd, inside the tree.
+
+    Windows CreateProcess resolves a relative executable against the PARENT's
+    cwd, not Popen's ``cwd=``, so a job could run the canonical repository's
+    binary instead of its pinned tree's copy. A bare program name (no
+    separator) and an absolute path keep their meaning (PATH lookup / as given).
+    """
+    if ("/" not in argv0 and "\\" not in argv0) or Path(argv0).is_absolute():
+        return argv0
+    try:
+        return str(_beneath(tree, str(cwd / argv0)))
+    except HostJobError as exc:
+        raise HostJobError(f"host_job_argv0_outside_tree:{argv0[:120]}") from exc
+
+
 # --- spec validation ----------------------------------------------------------
 
 
@@ -604,6 +620,7 @@ def _run_step(
 ) -> dict[str, Any]:
     cwd = _beneath(tree, str(step.get("cwd") or ".")) if step.get("cwd") else tree
     argv = list(step["argv"])
+    argv[0] = _step_argv0(argv[0], cwd, tree)
     row: dict[str, Any] = {"argv": argv, "cwd": str(cwd), "log_path": str(log_path)}
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "wb") as log:
