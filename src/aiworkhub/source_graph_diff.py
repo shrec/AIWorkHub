@@ -242,8 +242,13 @@ def _card_for_request(
 
 def _resolve_standing(root: Path, request_id: str) -> RequestStanding:
     from . import task_store
+    from .repository_state import PROJECT_MANIFEST_REL
 
-    # No task database, no card: nothing is read or created for an unknown id.
+    # No manifest or no task database, no card: nothing is read or created for an unknown id.
+    # Presence only, so a manifest that exists but is broken still fails the lookup below.
+    manifest = root / PROJECT_MANIFEST_REL
+    if not (manifest.exists() or manifest.is_symlink()):
+        return RequestStanding(UNKNOWN_STATE)
     if not task_store.canonical_db_path(root).is_file():
         return RequestStanding(UNKNOWN_STATE)
     for commit, task_id in _accept_commits(root, request_id):

@@ -177,7 +177,7 @@ def test_manager_diff_unknown_request_and_bad_cursor_are_structured_errors(manag
     )
     assert unknown["ok"] is False
     assert unknown["error"] == "source_graph_diff_refused"
-    assert unknown["diff_reason"] == "worktree_not_registered:req_rm71_9999"
+    assert unknown["diff_reason"] == "worktree_not_registered:unknown"
     assert unknown["reason"].startswith("source_graph_diff_refused:")
 
     invalid = manager_ai_tools.source_graph_query(mode="diff", query="diff", target="../escape")
@@ -213,7 +213,16 @@ def test_worker_diff_of_an_unregistered_worker_is_a_structured_error(repo: Path)
     result = w.source_graph_query(_worker_ctx(repo, "req_rm71_absent"), mode="diff", query="diff")
     assert result["ok"] is False
     assert result["error"] == "source_graph_diff_refused"
-    assert result["diff_reason"] == "worktree_not_registered:req_rm71_absent"
+    assert result["diff_reason"] == "worktree_not_registered:unknown"
+
+
+def test_only_a_missing_manifest_leaves_the_request_unknown(tmp_path: Path) -> None:
+    missing = source_graph_diff._standing(tmp_path, "req_rm71_absent")
+    assert missing.state == source_graph_diff.UNKNOWN_STATE
+
+    _write(tmp_path / ".aiworkhub/project.json", "{")
+    corrupt = source_graph_diff._standing(tmp_path, "req_rm71_absent")
+    assert corrupt.state == source_graph_diff.LOOKUP_FAILED_STATE
 
 
 def test_diff_is_an_advertised_mode_of_both_tools() -> None:
