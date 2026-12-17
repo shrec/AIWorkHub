@@ -169,6 +169,12 @@ TIER_IMPORT_SCAN_MAX_BYTES = 4 * 1024 * 1024
 # outside the neighbour cap and under their own ceiling.
 MAX_REFERENCING_TESTS = 12
 REFERENCING_SCAN_MAX_BYTES = 1024 * 1024
+# NF-2026-02777: a test binding a changed src/ module's ``<STEM>_MAX_LINES`` ratchet is
+# pinned into the neighbour set with this reason (measured: the seam ratchet of
+# worker_workspace.py was deferred at accept). A bare path mention is only ranked.
+RATCHET_BINDING_REASON = "ratchet_binding"
+# The ``referencing_reason`` prefix of a failed scan; the dev budget then cuts nothing.
+REFERENCING_SCAN_FAILED = "referencing_scan_failed"
 _TESTS_DIR = "tests"
 # The tail of a module-level ``<STEM>_MAX_LINES = <int>`` binding (optionally
 # annotated); ``_stem_patterns`` puts the upper-cased changed stems in front of it.
@@ -331,6 +337,14 @@ class NeighbourSelection:
     budget_files: int = field(default=0, compare=False)
     budget_used_files: int = field(default=0, compare=False)
     budget_reason: str = field(default="", compare=False)
+    # NF-2026-02777: the collected tests pinned because their text binds a changed
+    # ``src/`` module's ``<STEM>_MAX_LINES`` ratchet, each row {"test", "reason",
+    # "path"}. A pin is never cut by MAX_REFERENCING_TESTS, the dev budget or partial
+    # reuse; it may sit in any tier, so this records, and its effect is in ``tests``.
+    structural_reference: tuple[str, ...] = field(default=(), compare=False)
+    structural_reference_reasons: tuple[Mapping[str, str], ...] = field(
+        default=(), compare=False
+    )
 
     def evidence(self) -> dict[str, Any]:
         ranked = (
@@ -381,6 +395,11 @@ class NeighbourSelection:
             record["referencing_omitted"] = self.referencing_omitted
         if self.referencing_reason:
             record["referencing_reason"] = self.referencing_reason
+        if self.structural_reference:
+            record["structural_reference"] = list(self.structural_reference)
+            record["structural_reference_reasons"] = [
+                dict(row) for row in self.structural_reference_reasons
+            ]
         if self.reach or self.reach_omitted:
             record["reach"] = list(self.reach)
             record["reach_folded"] = list(self.reach_folded)
@@ -489,7 +508,8 @@ def select_neighbour_tests(
     kept. With ``candidate_root`` the impacted test nodes replace those files
     when every changed path maps to nodes (NF-2026-02102). ``INVARIANT_TESTS``
     and the tests that load a changed module by path or ratchet its size
-    follow, outside that cap. Never raises.
+    follow, outside that cap; only the ratchet tests are pinned past every later
+    cap, budget and reuse (NF-2026-02777, ``structural_reference``). Never raises.
 
     NF-2026-02390: in either lane the tests that directly import a changed
     module (``direct``) are added last, outside ``limit`` under ``DIRECT_IMPORTER_CAP``
@@ -555,7 +575,7 @@ def select_neighbour_tests(
             Path(repo_root), selection, changed_paths, declared_commands, candidate_root
         )
     except Exception as exc:  # nor the referencing scan: it names its failure and adds nothing
-        reason = f"referencing_scan_failed:{type(exc).__name__}"
+        reason = f"{REFERENCING_SCAN_FAILED}:{type(exc).__name__}"
         selection = replace(selection, referencing_reason=reason)
     # Neighbour refactor Phase 1.2: when the fresh map decides for every changed path,
     # its selection already holds each recorded test node that executed the change, the
@@ -676,6 +696,13 @@ def _apply_dev_budget(
     total = sum(cost.values())
     if total <= budget:
         return replace(selection, budget_files=budget, budget_used_files=total)
+    if selection.referencing_reason.startswith(REFERENCING_SCAN_FAILED):
+        # NF-2026-02777: the scan that finds the pins failed, so which entries are pinned
+        # is unknown: the selection runs uncut rather than risk deferring one.
+        return replace(
+            selection, budget_files=budget, budget_used_files=total,
+            budget_reason=f"{DEV_BUDGET_PREFIX}_skipped:{REFERENCING_SCAN_FAILED}",
+        )
     ranked = sorted(
         order, key=lambda file: (first_tier.get(file, _BUDGET_TIER_RANKED), order[file])
     )
@@ -683,6 +710,13 @@ def _apply_dev_budget(
     used = 0
     for file in ranked:
         if cost[file] == 0 or used + cost[file] <= budget:
+            kept.add(file)
+            used += cost[file]
+    # NF-2026-02777: a pinned structural reference is never cut. Kept after the fill
+    # above, so every other file is kept or deferred exactly as without the pin.
+    pinned = {_entry_file(entry) for entry in selection.structural_reference}
+    for file in ranked:
+        if file in pinned and file not in kept:
             kept.add(file)
             used += cost[file]
     tests = tuple(entry for entry in selection.tests if _entry_file(entry) in kept)
@@ -1494,12 +1528,19 @@ def _with_referencing(
     ``INVARIANT_TESTS`` lists are left out. NF-2026-02298: when the impact lane did
     not decide, a changed non-Python path also selects the tests whose text names its
     repo-relative path (rank 2) or a distinctive basename (rank 3), after the stem ranks.
+
+    NF-2026-02777: a collected test the declared validation does not name that binds a
+    changed ``src/`` module's ``<STEM>_MAX_LINES`` ratchet (:func:`_structural_pin`) is
+    pinned: recorded in ``structural_reference`` with its reason even when another tier
+    already holds it, kept past ``MAX_REFERENCING_TESTS``, and added here when no tier
+    holds it. A test that only names the module's path is ranked and capped as before.
     """
     if selection.limit == 0:
         return selection
+    production = _production_paths(changed_paths)
     stems = sorted(
         (
-            {path.rsplit("/", 1)[-1][: -len(".py")] for path in _production_paths(changed_paths)}
+            {path.rsplit("/", 1)[-1][: -len(".py")] for path in production}
             | _added_importer_stems(root, candidate_root, changed_paths)
         )
         - {"__init__"}  # a package's __init__.py is named by fixtures that build packages
@@ -1509,20 +1550,18 @@ def _with_referencing(
         named_paths = tuple(dict.fromkeys((*selection.production_paths, *extra)))
         selection = replace(selection, production_paths=named_paths)
     basenames = sorted({name for name in map(_distinctive_basename, extra) if name})
-    if not stems and not extra:
+    if not stems and not extra and not production:
         return selection
     named = _advice._command_names(
         command for command in declared_commands if isinstance(command, str)
     )
     present = set(selection.tests)
-    candidates = [
-        (test, path)
-        for test, path in _collected_tests(root)
-        if test not in present
-        and test not in INVARIANT_TESTS
-        and not _advice._covers(named, test)
+    # NF-2026-02777: held and invariant tests are scanned too, for pins only.
+    scanned = [
+        (test, path) for test, path in _collected_tests(root) if not _advice._covers(named, test)
     ]
     literal, ratchet = _stem_patterns(stems) if stems else (None, None)
+    pin_patterns = _structural_pin_patterns(production)
     needles = (
         tuple(f"{stem}.py" for stem in stems)
         + tuple(f"{stem.upper()}_MAX_LINES" for stem in stems)
@@ -1530,8 +1569,7 @@ def _with_referencing(
         + tuple(basenames)
     )
 
-    def rank(item: tuple[str, Path]) -> int | None:
-        text = _read_test(item[1])
+    def rank(text: str) -> int | None:
         # Either pattern needs one of these substrings; ``in`` is far cheaper than a regex.
         if not any(needle in text for needle in needles):
             return None
@@ -1542,23 +1580,44 @@ def _with_referencing(
             return 2
         return 3 if any(name in text for name in basenames) else None
 
+    def scan(item: tuple[str, Path]) -> tuple[int | None, tuple[str, str] | None]:
+        text = _read_test(item[1])
+        pin = _structural_pin(text, pin_patterns)
+        if item[0] in present or item[0] in INVARIANT_TESTS:
+            return None, pin
+        return rank(text), pin
+
     # Measured 2026-11-02 over the canonical tests/ tree (844 files, 17 MB), three stems:
     # sequential 1.4-2.6 s, 12 threads 0.75-1.1 s, identical ranks. Without the substring
     # filter the GIL-bound regexes dominated (3.4-3.8 s) and threads gained little.
     # pool.map keeps candidate order, so the result equals a sequential scan.
-    with ThreadPoolExecutor(max_workers=_scan_workers(len(candidates))) as pool:
-        ranks = list(pool.map(rank, candidates))
+    with ThreadPoolExecutor(max_workers=_scan_workers(len(scanned))) as pool:
+        results = list(pool.map(scan, scanned))
     ranked = sorted(
-        (rank, test) for rank, (test, _path) in zip(ranks, candidates) if rank is not None
+        (found, test) for (found, _pin), (test, _path) in zip(results, scanned)
+        if found is not None
     )
+    pins = {test: pin for (_found, pin), (test, _path) in zip(results, scanned) if pin}
     ordered = tuple(test for _rank, test in ranked)
-    if not ordered:
+    if pins:
+        selection = replace(
+            selection,
+            structural_reference=tuple(pins),
+            structural_reference_reasons=tuple(
+                {"test": test, "reason": reason, "path": path}
+                for test, (reason, path) in pins.items()
+            ),
+        )
+    # A pin no tier holds and the ranking skipped (an INVARIANT_TESTS file) is added too.
+    unplaced = tuple(test for test in pins if test not in present and test not in ordered)
+    if not ordered and not unplaced:
         return selection
-    kept = ordered[:MAX_REFERENCING_TESTS]
+    capped = ordered[:MAX_REFERENCING_TESTS]
+    kept = capped + tuple(test for test in ordered[MAX_REFERENCING_TESTS:] if test in pins)
     return replace(
         selection,
-        tests=selection.tests + kept,
-        referencing=kept,
+        tests=selection.tests + kept + unplaced,
+        referencing=kept + unplaced,
         referencing_omitted=len(ordered) - len(kept),
     )
 
@@ -1583,6 +1642,34 @@ def _referencing_rank(
         return 0
     if literal.search(text):
         return 1
+    return None
+
+
+def _structural_pin_patterns(
+    production: Sequence[str],
+) -> tuple[tuple[str, str, re.Pattern[str]], ...]:
+    """NF-2026-02777: each changed ``src/`` module path, its ``<STEM>_MAX_LINES`` needle
+    and the module-level ratchet binding pattern :func:`_stem_patterns` owns. The path is
+    only the pin's reported changed path; it is never matched literally."""
+    stems = ((path, path.rsplit("/", 1)[-1][: -len(".py")]) for path in production)
+    return tuple(
+        (path, f"{stem.upper()}_MAX_LINES", _stem_patterns([stem])[1]) for path, stem in stems
+    )
+
+
+def _structural_pin(
+    text: str, patterns: Sequence[tuple[str, str, re.Pattern[str]]]
+) -> tuple[str, str] | None:
+    """NF-2026-02777: ``(reason, changed path)`` when ``text`` pins its test, else ``None``.
+
+    Only a test binding a changed module's ``<STEM>_MAX_LINES`` ratchet pins, as
+    ``ratchet_binding``: it checks the file itself (line count, seam names), so no rank
+    cap, budget or reuse may move it out of the accept run. A test that merely names the
+    module's repo path is ranked and capped by :func:`_referencing_rank`, never pinned.
+    """
+    for path, needle, ratchet in patterns:
+        if needle in text and ratchet.search(text):
+            return RATCHET_BINDING_REASON, path
     return None
 
 
@@ -4456,8 +4543,9 @@ RERUN_REASON_CHARGED = "charged_red"
 RERUN_REASONS_KEY = "rerun_reasons"
 _RERUN_REASON_PATHS = 5
 # Tiers with no import-derived inputs (repo-wide invariants, pinned contracts): any
-# changed path re-runs them.
-_ALWAYS_FORCED_TIERS = ("invariant", "contract_gate", "contract_tier")
+# changed path re-runs them. NF-2026-02777: so does a structural reference (a test that
+# binds a changed module's ``<STEM>_MAX_LINES`` size ratchet).
+_ALWAYS_FORCED_TIERS = ("invariant", "contract_gate", "contract_tier", "structural_reference")
 # Tiers chosen by text or reach of the candidate, whose bytes equal finalization's
 # (``_require_same_candidate``): they re-run when their import closure or their own
 # text touches a changed path, or when that text cannot be proven not to.
