@@ -272,6 +272,26 @@ def amend_runner_refusal(runner: str) -> tuple[str, str]:
 
 
 CANCEL_FOR_AMEND_REASON = "manager_cancel_for_amend"
+# NF-2026-02807: a cancel whose sealed candidate cannot be pinned as the
+# relaunch's predecessor would drop the worker's delta, so it is refused.
+CANCEL_SEALED_DELTA_REMEDY = (
+    "the cancelled request's sealed candidate could not be authenticated as a "
+    "rework predecessor, so a relaunch would lose it; recover the card with "
+    "aiworkhub_task_recover_blocked_rework with validation_amendment instead"
+)
+
+
+def _sealed_delta_refusal(
+    task_id: str, predecessor_refusal: str, **extra: Any
+) -> dict[str, Any]:
+    """``task_amend_pending_refused:cancel_would_drop_sealed_delta`` with its cause and remedy."""
+    return _refusal(
+        f"task_amend_pending_refused:{task_store.CANCEL_WOULD_DROP_SEALED_DELTA}",
+        task_id=task_id,
+        predecessor_refusal=str(predecessor_refusal or "")[:300],
+        remedy=CANCEL_SEALED_DELTA_REMEDY,
+        **extra,
+    )
 
 
 def _cancel_live_launch_for_amend(
@@ -281,13 +301,19 @@ def _cancel_live_launch_for_amend(
 
     ``(refusal, "")`` when the launch cannot be cancelled to a terminal state or
     the card cannot be returned to pending, else ``(None, request_id)``. A
-    non-terminal cancel result changes nothing on the card.
+    non-terminal cancel result changes nothing on the card. Before anything is
+    cancelled, a retained candidate of that request with a non-empty sealed
+    delta whose predecessor cannot be authenticated refuses with
+    ``cancel_would_drop_sealed_delta`` (NF-2026-02807).
     """
     from . import core, process_launcher
 
     request_id = str(card.get("launch_request_id") or "").strip()
     if not request_id:
         return _refusal("task_amend_pending_refused:cancel_no_launch_request", task_id=task_id), ""
+    sealed_refusal = task_store.cancel_for_amend_sealed_delta_refusal(root, task_id, request_id)
+    if sealed_refusal:
+        return _sealed_delta_refusal(task_id, sealed_refusal, request_id=request_id), ""
     try:
         cancelled = process_launcher.default_manager().cancel(
             request_id, reason=CANCEL_FOR_AMEND_REASON
@@ -305,10 +331,15 @@ def _cancel_live_launch_for_amend(
             task_id=task_id, request_id=request_id,
             **({"blocked_reason": str(blocked)[:300]} if blocked else {}),
         ), ""
-    ok, reason, _detail = task_store.return_cancelled_launch_to_pending(
+    ok, reason, detail = task_store.return_cancelled_launch_to_pending(
         root, task_id, actor=core._verified_manager_actor(),
         request_id=request_id, reason=CANCEL_FOR_AMEND_REASON,
     )
+    if not ok and reason == task_store.CANCEL_WOULD_DROP_SEALED_DELTA:
+        return _sealed_delta_refusal(
+            task_id, str(detail.get("predecessor_refusal") or ""),
+            cancelled_request_id=request_id,
+        ), ""
     if not ok:
         return _refusal(
             f"task_amend_pending_refused:{reason}", task_id=task_id,
@@ -485,6 +516,16 @@ def amend_pending(
     amendment runs; every reply after the cancel carries
     ``cancelled_request_id``. An archived card is still ``card_archived``.
     False (the default) keeps every refusal exactly as before.
+    NF-2026-02807: when that request's ``terminal_review`` holds a retained
+    candidate (non-empty ``changed_path_hashes``, e.g. it ended
+    validation_failed), the same store transaction pins
+    ``card["rework_predecessor"]`` from
+    ``task_store.retained_terminal_rework_predecessor``, so the relaunch seeds
+    the sealed delta instead of a clean tree. If that descriptor cannot be
+    authenticated the call refuses BEFORE cancelling with
+    ``task_amend_pending_refused:cancel_would_drop_sealed_delta``
+    (``predecessor_refusal`` plus a remedy naming
+    ``aiworkhub_task_recover_blocked_rework`` with ``validation_amendment``).
 
     ``objective`` and ``required_outputs`` (NF-2026-01022) REPLACE the card's
     contract text, but only on a card that was NEVER launched

@@ -8085,6 +8085,100 @@ def _commit_card_update(
     return True
 
 
+CANCEL_WOULD_DROP_SEALED_DELTA = "cancel_would_drop_sealed_delta"
+
+
+def _cancelled_launch_predecessor(
+    conn: sqlite3.Connection,
+    root: str | Path,
+    task_id: str,
+    card: Mapping[str, Any],
+    request_id: str,
+    committed_drift_proof: Mapping[tuple[str, str], str],
+) -> tuple[dict[str, Any] | None, str]:
+    """The predecessor a cancel-for-amend pins for ``request_id`` (NF-2026-02807).
+
+    ``(None, "")`` when the card's ``terminal_review`` is not this request's or
+    carries no ``changed_path_hashes``: nothing is sealed, nothing is kept.
+    Otherwise the newest ``terminal_review`` event must attest the card's
+    record (as ``recover_blocked_rework`` requires) and names the runner, and
+    the descriptor comes only from ``retained_terminal_rework_predecessor``;
+    ``(None, reason)`` names the first check that failed. Spawns nothing.
+    """
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    hashes = evidence.get("changed_path_hashes") if isinstance(evidence, Mapping) else None
+    if (
+        not isinstance(terminal, Mapping)
+        or str(terminal.get("request_id") or "").strip() != request_id
+        or not isinstance(hashes, Mapping)
+        or not hashes
+    ):
+        return None, ""
+    from . import task_store_compaction  # local import: cycle-safe
+
+    try:
+        row = conn.execute(
+            "SELECT runner, payload_json FROM task_events "
+            "WHERE task_id=? AND event='terminal_review' ORDER BY rowid DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return None, "retained_terminal_candidate_event_missing"
+        payload = json.loads(str(row["payload_json"] or "{}"))
+        if payload != dict(terminal) and payload != task_store_compaction.bound_event_payload(
+            "terminal_review", dict(terminal)
+        ):
+            return None, "retained_terminal_candidate_event_mismatch"
+        predecessor, reason = retained_terminal_rework_predecessor(
+            root,
+            task_id,
+            card,
+            terminal_event="terminal_review",
+            terminal_review=dict(terminal),
+            terminal_runner=str(row["runner"] or ""),
+            committed_drift_proof=committed_drift_proof,
+        )
+    except (sqlite3.Error, OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        return None, f"predecessor_pin_failed:{type(exc).__name__}"
+    if predecessor is None:
+        return None, reason or "retained_terminal_candidate_invalid"
+    return predecessor, ""
+
+
+def cancel_for_amend_sealed_delta_refusal(
+    root: str | Path, task_id: str, request_id: str
+) -> str:
+    """Read-only, before any cancel: why cancelling would drop a sealed delta, else ``""``.
+
+    ``manager_card_amend`` asks this before it cancels ``request_id``, so a
+    retained candidate with a non-empty delta whose predecessor descriptor
+    cannot be authenticated refuses with nothing cancelled (NF-2026-02807);
+    ``return_cancelled_launch_to_pending`` re-decides it under its lease.
+    """
+    wanted = str(request_id or "").strip()
+    _readiness, db_path = _require_ready(root)
+    drift_proof = _pre_lease_committed_drift_proof(root, db_path, task_id, status=None)
+    conn = _connect(db_path, readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+        try:
+            card = json.loads(str(row["card_json"] or "{}")) if row is not None else None
+        except ValueError:
+            card = None
+        if not isinstance(card, dict):
+            # The lease below refuses an unreadable card by name.
+            return ""
+        _predecessor, reason = _cancelled_launch_predecessor(
+            conn, root, task_id, card, wanted, drift_proof
+        )
+    finally:
+        conn.close()
+    return reason
+
+
 def return_cancelled_launch_to_pending(
     root: str | Path,
     task_id: str,
@@ -8105,11 +8199,23 @@ def return_cancelled_launch_to_pending(
     terminal. Returns ``(ok, reason, detail)``; ``reason`` is
     ``returned_to_pending`` on success, otherwise the named refusal
     (``launch_request_changed`` when the card now names another request).
+
+    NF-2026-02807: when the card's ``terminal_review`` belongs to
+    ``request_id`` and carries a retained candidate (non-empty
+    ``changed_path_hashes``), the same transaction pins
+    ``card["rework_predecessor"]`` built by ``retained_terminal_rework_predecessor``,
+    so the relaunch seeds that sealed delta instead of a clean tree; detail,
+    history and event name ``rework_predecessor_request_id``. A candidate whose
+    descriptor cannot be authenticated refuses with
+    ``CANCEL_WOULD_DROP_SEALED_DELTA`` (detail ``predecessor_refusal``) and
+    writes nothing. No sealed delta keeps the behaviour above exactly.
     """
     wanted = str(request_id or "").strip()
     if not wanted:
         return False, "cancel_no_launch_request", {}
     _readiness, db_path = _require_ready(root)
+    # Any git proof runs before the lease; under it nothing is spawned.
+    drift_proof = _pre_lease_committed_drift_proof(root, db_path, task_id, status=None)
     with _write_connection(db_path) as conn:
         _begin_immediate(conn)
         row, preimage, card, refusal = _load_card_for_update(conn, task_id)
@@ -8120,6 +8226,16 @@ def return_cancelled_launch_to_pending(
             return False, refusal or "card_not_launched", {}
         if str(card.get("launch_request_id") or "").strip() != wanted:
             return False, "launch_request_changed", {}
+        predecessor, pin_refusal = _cancelled_launch_predecessor(
+            conn, root, task_id, card, wanted, drift_proof
+        )
+        if pin_refusal:
+            conn.rollback()
+            return False, CANCEL_WOULD_DROP_SEALED_DELTA, {"predecessor_refusal": pin_refusal}
+        pinned: dict[str, Any] = {}
+        if predecessor is not None:
+            card["rework_predecessor"] = predecessor
+            pinned["rework_predecessor_request_id"] = wanted
         now = datetime.now(timezone.utc).isoformat()
         record = {"request_id": wanted, "reason": str(reason or "")[:300], "cancelled_at": now}
         card[CANCELLED_LAUNCH_KEY] = record
@@ -8130,7 +8246,7 @@ def return_cancelled_launch_to_pending(
         history_list = list(history) if isinstance(history, list) else []
         history_list.append(
             {"event": CARD_LAUNCH_CANCELLED_FOR_AMEND_EVENT, "actor": actor, "at": now,
-             "request_id": wanted, "refusal_cleared": refusal}
+             "request_id": wanted, "refusal_cleared": refusal, **pinned}
         )
         card["history"] = history_list
         cur = conn.execute(
@@ -8145,10 +8261,10 @@ def return_cancelled_launch_to_pending(
             "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
             (task_id, CARD_LAUNCH_CANCELLED_FOR_AMEND_EVENT, actor,
-             json.dumps({**record, "refusal_cleared": refusal}, sort_keys=True), now),
+             json.dumps({**record, "refusal_cleared": refusal, **pinned}, sort_keys=True), now),
         )
         conn.commit()
-        return True, "returned_to_pending", {CANCELLED_LAUNCH_KEY: dict(record)}
+        return True, "returned_to_pending", {CANCELLED_LAUNCH_KEY: dict(record), **pinned}
 
 
 def amend_pending_card(
@@ -8590,12 +8706,13 @@ def _head_holds_committed_drift(
 
 
 def _pre_lease_committed_drift_proof(
-    root: str | Path, db_path: Path, task_id: str
+    root: str | Path, db_path: Path, task_id: str, *, status: str | None = "blocked"
 ) -> dict[tuple[str, str], str]:
     """Prove NF-2026-01558 committed base drift with git, before the write lease.
 
     Maps ``(base_oid, path)`` to the canonical sha256 of each retained-candidate
-    path of a blocked task that differs from its recorded ``parent_baseline``
+    path of a ``status`` task (any task when ``None``: the cancel-for-amend pin of
+    a launched card, NF-2026-02807) that differs from its recorded ``parent_baseline``
     only through committed history: ``base_oid`` is an ancestor of HEAD (asked
     once per base), the path changed since, and HEAD holds the canonical bytes.
     The lease compares its re-measured hash to this and refuses an absent path.
@@ -8612,7 +8729,7 @@ def _pre_lease_committed_drift_proof(
             ).fetchone()
         finally:
             conn.close()
-        if row is None or canonical_status(dict(row)) != "blocked":
+        if row is None or (status is not None and canonical_status(dict(row)) != status):
             return proof
         card = json.loads(str(row["card_json"] or "{}"))
         repo = Path(root).resolve(strict=True)
@@ -8902,7 +9019,8 @@ def retained_terminal_rework_predecessor(
     The single owner of the ``aiworkhub.rework_predecessor.v1`` descriptor a
     successor materializes from a retained terminal candidate, shared by
     ``recover_blocked_rework`` and both retry paths (``core.retry_terminal_task``
-    and ``mark_transient_retry``, NF-2026-01662).  ``terminal_review`` is the
+    and ``mark_transient_retry``, NF-2026-01662) and the cancel-for-amend pin
+    (``return_cancelled_launch_to_pending``, NF-2026-02807).  ``terminal_review`` is the
     attempt's terminal record, already bound to the card by the caller, and
     ``terminal_runner`` the runner that recorded it.  Returns the descriptor,
     or ``(None, reason)`` naming the first check that failed; the card is never

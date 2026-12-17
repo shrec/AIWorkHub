@@ -991,6 +991,28 @@ def test_retained_candidate_committed_drift_refuses_canonical_change_after_probe
     assert refusal == (False, "retained_terminal_candidate_baseline_mismatch")
 
 
+def test_committed_drift_proof_covers_a_launched_card_only_when_asked(
+    tmp_path: Path,
+) -> None:
+    """NF-2026-02807: the cancel-for-amend pin proves drift on a card that is not blocked."""
+    task_id = "BLOCKED_RETAINED_EMPTY_OUTPUTS"
+    repo, _candidate, _hashes = _retained_terminal_failure_fixture(
+        tmp_path, required_outputs=True,
+    )
+    base_oid = _git_commit_fixture_baseline(repo)
+    _git_commit_canonical_drift(repo, "src/aiworkhub/task_store.py")
+    _ready, db_path = task_store._require_ready(repo)
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "UPDATE tasks SET status='processing', worker_status='claimed' WHERE task_id=?",
+            (task_id,),
+        )
+        conn.commit()
+    assert task_store._pre_lease_committed_drift_proof(repo, db_path, task_id) == {}
+    proof = task_store._pre_lease_committed_drift_proof(repo, db_path, task_id, status=None)
+    assert list(proof) == [(base_oid, "src/aiworkhub/task_store.py")]
+
+
 def _setup_repo(tmp_path: Path) -> Path:
     """Create and initialize a minimal repo for task_store tests."""
     repo = tmp_path / "repo"
