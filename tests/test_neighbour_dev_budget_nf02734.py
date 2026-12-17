@@ -73,11 +73,14 @@ def test_over_budget_selection_keeps_twelve_files_in_tier_order() -> None:
         selection, (_CHANGED_MODULE, _CHANGED_TEST), _DECLARED
     )
     charged = {_file(entry) for entry in budgeted.tests} - {_DECLARED_FREE}
-    assert len(charged) == BUDGET and budgeted.budget_used_files == BUDGET
+    # NF-2026-02784: a contract-tier guard is pinned past the budget, never deferred.
+    filled = charged - set(_CONTRACT_TIER)
+    assert len(filled) == BUDGET and set(_CONTRACT_TIER) <= charged
+    assert budgeted.budget_used_files == BUDGET + len(_CONTRACT_TIER)
     # Tier 1: the candidate-changed test and the changed module's primary test;
     # tier 2: referencing, reach and direct importers (two node ids of one file count
     # once); tier 3: the invariants and the contract gate fill the last three slots.
-    assert charged == {
+    assert filled == {
         _CHANGED_TEST, _PRIMARY, *_REFERENCING, *_REACH, *(_file(e) for e in _DIRECT),
         *neighbours.INVARIANT_TESTS, neighbours.CONTRACT_GATE_TEST,
     }
@@ -88,8 +91,8 @@ def test_over_budget_selection_keeps_twelve_files_in_tier_order() -> None:
         entry for entry in selection.tests if _file(entry) in charged | {_DECLARED_FREE}
     )
     assert "tests/test_direct_0.py::test_a" in budgeted.tests
-    # Everything else -- the contract tier and the whole ranking -- is deferred, sorted.
-    expected_deferred = sorted({*_RANKED, *_CONTRACT_TIER})
+    # Everything else -- the whole ranking -- is deferred, sorted.
+    expected_deferred = sorted(_RANKED)
     assert list(budgeted.deferred_tests) == expected_deferred
     assert set(budgeted.tests).isdisjoint(budgeted.deferred_tests)
     assert len(budgeted.tests) + len(budgeted.deferred_tests) == len(selection.tests)
