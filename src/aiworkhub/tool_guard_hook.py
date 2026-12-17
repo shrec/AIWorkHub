@@ -36,12 +36,13 @@ Rules, first match wins:
   repo-local scratch root ``.scratch/``; checked before R5-R7. Write that
   creates a new scratch file is allowed, as R7 allows it elsewhere. A Read of
   a real PNG/JPEG/WEBP (suffix and magic bytes) under ``.scratch/<session_id>/``
-  of the calling session is also allowed, and so is a bounded Read (``limit``)
-  of a scratch file any Source Graph policy rule excludes (``policy_exclusion``;
-  Source Graph answers excluded_by_policy with no preview). A glob-excluded one
-  (``.scratch/<session_id>/<dir>/...``) is readable without a limit. Edit, Write
-  over an existing file, any other unbounded Read and a Read of a non-excluded
-  file stay denied.
+  of the calling session is also allowed, and so is a bounded Read (``limit``
+  up to ``READ_LIMIT_CEILING``) of a scratch file any Source Graph policy rule
+  excludes (``policy_exclusion``; Source Graph answers excluded_by_policy with
+  no preview), decided on the resolved target (NF-2026-02741). A glob-excluded
+  one (``.scratch/<session_id>/<dir>/...``) is readable without a limit. Edit,
+  Write over an existing file, any other unbounded Read, a symlink loop and a
+  Read of a non-excluded file stay denied.
 
 "Indexed" is Source Graph's own membership when its canonical database
 (``.aiworkhub/source_graph/source_graph.sqlite``) holds a readable generation:
@@ -84,6 +85,10 @@ from typing import Any
 
 REASON_MAX_CHARS = 400
 REMINDER_MAX_BYTES = 1200
+# Largest ``limit`` that still makes a Read of a policy-excluded scratch file a
+# bounded Read (R8); a larger one is denied exactly like an unbounded Read. It is
+# the built-in Read's own default page, so a limit never buys more than a page.
+READ_LIMIT_CEILING = 2000
 # Exact registered manager tool names the host defers; manager_bootstrap hands
 # them back as one ToolSearch select line, which this hook prints with --reminder.
 MANAGER_TOOLSEARCH_SELECT_NAMES: tuple[str, ...] = (
@@ -1927,6 +1932,29 @@ def _strictly_contains(ancestor: Path, root: Path) -> bool:
     return outer != inner and inner.is_relative_to(outer)
 
 
+def _excluded_scratch_read(ctx: _Context, path: Path, limit: object) -> bool:
+    """True when this Read is the one Source Graph sanctions for an excluded file.
+
+    Decided on the RESOLVED target, never on the name the call gave: a symlink
+    named like an excluded file that resolves to an indexed file, a
+    non-excluded scratch file or a place outside the repository is not opened
+    here and falls through to R8/R5. A symlink loop or an unresolvable path is
+    denied. A ``limit`` above ``READ_LIMIT_CEILING`` is no bound.
+    """
+
+    try:
+        resolved = path.resolve(strict=False)
+        rel = ctx.scratch(resolved)
+        if rel is None or not resolved.is_file():
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if policy_exclusion(ctx.policy, rel, ctx.root) is None:
+        return False
+    bounded = type(limit) is int and 0 < limit <= READ_LIMIT_CEILING
+    return bounded or glob_ignored(rel, ctx.policy.exclude_globs)
+
+
 def _tool_verdict(
     ctx: _Context, tool_name: str, tool_input: dict[str, object], session_id: object = None
 ) -> tuple[str, str, str] | None:
@@ -1957,12 +1985,8 @@ def _tool_verdict(
         # opens that Read here. A glob-excluded scratch file (a throwaway repo
         # copy) needs no limit: it was always readable whole.
         excluded_read = False
-        if tool_name == "Read" and scratch is not None and path is not None and path.is_file():
-            limit = tool_input.get("limit")
-            excluded_read = policy_exclusion(ctx.policy, scratch, ctx.root) is not None and (
-                (type(limit) is int and limit > 0)
-                or glob_ignored(scratch, ctx.policy.exclude_globs)
-            )
+        if tool_name == "Read" and scratch is not None and path is not None:
+            excluded_read = _excluded_scratch_read(ctx, path, tool_input.get("limit"))
         if excluded_read:
             # Not on to R5: its index test knows no nested linked worktree.
             return None
@@ -3134,6 +3158,7 @@ __all__ = [
     "INDEXED_SUFFIXES",
     "IndexPolicy",
     "MANAGER_WATCH_PARTS",
+    "READ_LIMIT_CEILING",
     "REASON_MAX_CHARS",
     "REMINDER",
     "REMINDER_MAX_BYTES",
