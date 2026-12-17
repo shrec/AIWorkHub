@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from . import core, task_store
+from . import core, manager_route_probe, task_store
 from .route_identity import MANAGER_PROVIDERS
 
 CLAIM_TOOL = "aiworkhub_manager_callback_lane_claim"
@@ -41,6 +41,18 @@ CLAIM_HELD_BY_MANAGER_CHAT = "callback_lane_held_by_manager_chat"
 CLAIM_HELD_BY_CODEX = "callback_lane_held_by_codex"
 CLAIM_TARGETS_UNREADABLE = "callback_lane_claim_targets_unreadable"
 CLAIM_WRITE_FAILED = "callback_lane_claim_write_failed"
+
+# NF-2026-02774: the verified Claude manager's bootstrap heals a dead persisted Claude route.
+HEAL_OK = "claude_route_auto_healed"
+HEAL_NOT_CLAUDE = "route_heal_caller_not_verified_claude"
+HEAL_TARGETS_UNREADABLE = "route_heal_targets_unreadable"
+HEAL_SELECTED_OTHER = "route_heal_selected_provider_not_claude"
+HEAL_ROUTE_CURRENT = "route_heal_route_already_current"
+HEAL_PERSISTED_LIVE = "route_heal_persisted_session_live"
+HEAL_LIVENESS_UNKNOWN = "route_heal_persisted_liveness_unknown"
+HEAL_WRITE_FAILED = "route_heal_write_failed"
+# claude_session_live reasons that mean "could not look", not "the session is dead".
+_LIVENESS_UNKNOWN_REASONS = ("sessions_dir_unreadable", "probe_failed:")
 
 _CARD_READ_ERRORS = (OSError, RuntimeError, sqlite3.Error, task_store.TaskStoreError)
 
@@ -163,13 +175,17 @@ def _read_targets(path: Path) -> dict[str, Any]:
     return payload
 
 
-def _selection(payload: Mapping[str, Any]) -> dict[str, str]:
-    provider = _text(payload.get("selected_provider")).lower()
+def _route_session(payload: Mapping[str, Any], provider: str) -> str:
+    """``targets.<provider>.route.session_id``, ``""`` when absent."""
     targets = payload.get("targets")
     target = targets.get(provider) if isinstance(targets, Mapping) else None
     route = target.get("route") if isinstance(target, Mapping) else None
-    session_id = _text(route.get("session_id")) if isinstance(route, Mapping) else ""
-    return {"provider": provider, "session_id": session_id}
+    return _text(route.get("session_id")) if isinstance(route, Mapping) else ""
+
+
+def _selection(payload: Mapping[str, Any]) -> dict[str, str]:
+    provider = _text(payload.get("selected_provider")).lower()
+    return {"provider": provider, "session_id": _route_session(payload, provider)}
 
 
 def _claim_refusal(identity: Mapping[str, str]) -> str:
@@ -213,12 +229,15 @@ def _finish(
     actor: Mapping[str, str],
     previous: Mapping[str, str],
     new: Mapping[str, str],
+    *,
+    outcome: str = "",
 ) -> dict[str, Any]:
-    claimed = reason == CLAIM_OK
+    """Append the one callback-lane audit row; ``outcome`` overrides claimed/refused."""
+    claimed = reason in (CLAIM_OK, HEAL_OK)
     action = json.dumps(
         {
             "operation": "callback_lane_claim",
-            "outcome": "claimed" if claimed else "refused",
+            "outcome": outcome or ("claimed" if claimed else "refused"),
             "reason": reason,
             "actor": dict(actor),
             "previous": dict(previous),
@@ -263,3 +282,55 @@ def claim_callback_lane() -> dict[str, Any]:
     except OSError:
         return _finish(CLAIM_WRITE_FAILED, actor, previous, previous)
     return _finish(CLAIM_OK, actor, previous, actor)
+
+
+def _persisted_liveness_refusal(session_id: str) -> str:
+    """``""`` when the persisted Claude session is known dead (an empty session is dead)."""
+    if not session_id:
+        return ""
+    liveness = manager_route_probe.claude_session_live(session_id)
+    if not isinstance(liveness, Mapping) or liveness.get("live") is not False:
+        return HEAL_PERSISTED_LIVE
+    if _text(liveness.get("reason")).startswith(_LIVENESS_UNKNOWN_REASONS):
+        return HEAL_LIVENESS_UNKNOWN  # fail closed: an unreadable probe is not a dead session
+    return ""
+
+
+def heal_dead_claude_route() -> dict[str, Any]:
+    """MANAGER WRITE (NF-2026-02774): point a dead persisted Claude route at the verified caller.
+
+    Acts only for a verified Claude caller when the persisted ``selected_provider``
+    is ``""`` or ``"claude"``, the persisted Claude session differs from the
+    caller's and is not live, and :func:`_claim_refusal` allows the claim (no live
+    Manager Chat or Codex route holds the lane). A heal appends one audit row with
+    outcome ``auto_heal``; a refusal leaves the file unchanged and writes nothing.
+    Never raises for an unreadable file or a failed write.
+    """
+    identity = _verified_identity()
+    session_id = identity.get("session_id", "")
+    result: dict[str, Any] = {"healed": False, "reason": "", "previous_session_id": "", "session_id": session_id}
+    if identity.get("provider") != "claude":
+        return {**result, "reason": HEAL_NOT_CLAUDE}
+    path = core._coordinator_route_state_path()
+    try:
+        current = _read_targets(path)
+    except ValueError:
+        return {**result, "reason": HEAL_TARGETS_UNREADABLE}
+    previous_session = _route_session(current, "claude")  # whatever provider is selected
+    result["previous_session_id"] = previous_session
+    selected = _text(current.get("selected_provider")).lower()
+    if selected not in ("", "claude"):
+        return {**result, "reason": HEAL_SELECTED_OTHER}
+    if previous_session == session_id:
+        return {**result, "reason": HEAL_ROUTE_CURRENT}
+    reason = _persisted_liveness_refusal(previous_session) or _claim_refusal(identity)
+    if reason:
+        return {**result, "reason": reason}
+    try:
+        task_store._atomic_write_json(path, _claimed_payload(current, identity))
+    except OSError:
+        return {**result, "reason": HEAL_WRITE_FAILED}
+    actor = {"provider": "claude", "session_id": session_id}
+    previous = {"provider": selected, "session_id": previous_session}
+    audit = _finish(HEAL_OK, actor, previous, actor, outcome="auto_heal")
+    return {**result, "healed": True, "reason": HEAL_OK, "audited_at": audit["audited_at"]}

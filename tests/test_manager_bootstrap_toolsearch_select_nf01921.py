@@ -13,7 +13,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import core  # noqa: E402
+from aiworkhub import core, manager_lane  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +33,8 @@ def _hermetic_bootstrap(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "_adopt_callbacks_on_bootstrap", lambda _route: {"status": "stubbed"})
     monkeypatch.setattr(core, "_active_manager_chat_record", lambda: None)
     monkeypatch.setattr(core, "_CONTRACT_DELIVERIES", {})
+    # NF-2026-02774: the route heal has its own tests; keep this bootstrap hermetic.
+    monkeypatch.setattr(manager_lane, "heal_dead_claude_route", lambda: {"healed": False, "reason": "stubbed"})
 
 
 def _registered_manager_tools() -> set[str]:

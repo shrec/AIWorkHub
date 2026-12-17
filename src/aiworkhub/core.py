@@ -3548,6 +3548,12 @@ def manager_bootstrap(
             "server, then call aiworkhub_manager_bootstrap again."
         )
     if bootstrap_call:
+        if str((identity or {}).get("provider") or "") == "claude":
+            try:  # NF-2026-02774: heal a dead persisted Claude route; route-gate calls never write.
+                from . import manager_lane  # local import: cycle-safe
+                reply["route_heal"] = manager_lane.heal_dead_claude_route()
+            except Exception as exc:  # noqa: BLE001 -- bootstrap must remain available
+                reply["route_heal"] = {"healed": False, "reason": f"route_heal_failed:{type(exc).__name__}"}
         # The inbox follows the RESOLVED route: an open Manager Chat seat owns its wakes.
         reply["dispatcher"] = _bootstrap_dispatcher(reply["manager_route"], reply["provider"])
         reply["callback_adoption"] = _adopt_callbacks_on_bootstrap(reply["manager_route"])
