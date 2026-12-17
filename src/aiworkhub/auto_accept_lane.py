@@ -45,7 +45,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
-from . import host_validation_stage
+from . import auto_accept_earned_autonomy, host_validation_stage
 
 ACTOR = "auto_accept_lane"
 CONFIG_REL = (".aiworkhub", "config", "auto_accept.json")
@@ -93,6 +93,9 @@ REASON_PREVIEW_NOT_EVALUATED = "accept_preview_not_evaluated"
 REASON_PREVIEW_BLOCKED = "accept_preview_blocked"
 REASON_DESTRUCTIVE = "destructive_diff_blocker"
 REASON_RISK_TIER = "risk_tier_not_low_or_medium"
+# NF-2026-02751: the low/medium class's recent auto-accepts were reverted or
+# caused defects above the earned-autonomy threshold: manager review.
+REASON_EARNED_AUTONOMY_DEMOTED = "earned_autonomy_demoted"
 # NF-2026-02682: the candidate edited a test validation_auto_rework amended into
 # the card (NF-2026-01157: the worker could have weakened it): manager review.
 REASON_AUTO_SCOPE_TEST_EDITED = "auto_scope_test_edited"
@@ -111,11 +114,14 @@ ELIGIBILITY_REASONS = (
     REASON_PREVIEW_BLOCKED,
     REASON_DESTRUCTIVE,
     REASON_RISK_TIER,
+    REASON_EARNED_AUTONOMY_DEMOTED,
     REASON_AUTO_SCOPE_TEST_EDITED,
 )
 # Packet keys build_review_packet adds from the card's amendment history.
 PACKET_AUTO_SCOPE_TESTS = "auto_scope_amended_tests"
 PACKET_AUTO_SCOPE_UNAVAILABLE = "auto_scope_amended_tests_unavailable"
+# The class verdict (auto_accept_earned_autonomy.packet_verdict); absent means today's rule.
+PACKET_EARNED_AUTONOMY = "earned_autonomy"
 # Attempt failures (never eligibility reasons).
 REASON_ACCEPT_REFUSED = "accept_refused"
 REASON_INTERNAL_ERROR = "auto_accept_internal_error"
@@ -343,7 +349,13 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
         reasons.append(f"{REASON_AUTO_SCOPE_TEST_EDITED}:{edited}")
 
     tier = str(_mapping(packet.get("risk")).get("effective_tier") or "").strip().lower()
-    if tier not in ELIGIBLE_RISK_TIERS:
+    # NF-2026-02751: the class verdict narrows low/medium and (opt-in) widens high.
+    earned = packet.get(PACKET_EARNED_AUTONOMY)
+    if tier in ELIGIBLE_RISK_TIERS:
+        demoted = auto_accept_earned_autonomy.demoted_reason(tier, earned)
+        if demoted:
+            reasons.append(f"{REASON_EARNED_AUTONOMY_DEMOTED}:{demoted}")
+    elif not auto_accept_earned_autonomy.widened_for(tier, earned):
         reasons.append(f"{REASON_RISK_TIER}:{tier or 'unknown'}")
 
     unique = list(dict.fromkeys(reason[:300] for reason in reasons))[:MAX_REASONS]
@@ -412,6 +424,12 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
         packet["reviewer_reports_unavailable"] = True
     if isinstance(packet, dict):
         packet.update(auto_scope_packet_facts(manager, task_id))
+        # NF-2026-02751: read the class history here so eligibility stays pure.
+        packet[PACKET_EARNED_AUTONOMY] = auto_accept_earned_autonomy.packet_verdict(
+            manager,
+            task_id=task_id,
+            tier=_mapping(packet.get("risk")).get("effective_tier"),
+        )
     return packet
 
 
