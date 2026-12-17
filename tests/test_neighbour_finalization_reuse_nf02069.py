@@ -168,9 +168,9 @@ def test_green_finalization_records_neighbour_evidence_in_the_snapshot(
     evidence = record["neighbour_tests"]
     assert evidence["passed"] is True
     assert evidence["selected"] == list(_TESTS)
-    # NF-2026-02560: the finalization run records test impact (one dash token).
+    # NF-2026-02740: the finalization run no longer loads the test-impact recorder.
     assert evidence["command"] == (
-        "python -m pytest -n 2 -rfEs -paiworkhub.test_impact_recorder"
+        "python -m pytest -n 2 -rfEs"
         " --rootdir=. --config-file=pyproject.toml tests/test_b.py tests/test_a.py -q"
     )
     assert isinstance(evidence["duration_seconds"], float)

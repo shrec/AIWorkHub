@@ -3361,10 +3361,10 @@ def run_finalization_neighbours(
     ``error``, the failed node ids under ``failed``, the last candidate attempt's
     rows under ``validation`` and its ``failure_kind``; the caller routes it with
     :func:`finalization_neighbour_refusal` (NF-2026-02436).
-    NF-2026-02560: with ``request_id`` the first candidate attempt loads the
-    test-impact recorder, and a green recorded run's rows become that request's
-    shard under the canonical map directory (:func:`record_impact_shard`), merged
-    at accept. Recording never changes the verdict; its outcome is ``impact_shard``.
+    NF-2026-02740: the neighbours run without the test-impact recorder; with
+    ``request_id`` this request's stale shard is discarded and ``impact_shard`` names
+    ``not_recorded:post_accept_sweep``: the accepted selection is recorded off the
+    critical path by the post-accept sweep (``post_accept_neighbour_sweep``).
     NF-2026-02607: ``prior`` -- the replay's finalization reuse carrying the prior
     neighbour record -- and this snapshot's ``combined_tree`` resume a red record
     (:func:`_red_resume_plan`); any doubt runs the full selection and names why
@@ -3401,11 +3401,8 @@ def run_finalization_neighbours(
     # NF-2026-02637: one serial retry of a zero-collection red row, decided by the
     # candidate attempt itself, so it runs in the slot _run_selection already holds.
     retry_state: dict[str, Any] = {"retried": False, "record": {}}
-    # NF-2026-02637: the full selection's own command, with or without the recorder.
-    full_commands = {
-        neighbour_command(selection.tests, tree=_tree_root(workspace)),
-        neighbour_command(selection.tests, tree=_tree_root(workspace), record_impact=True),
-    }
+    # NF-2026-02637: the full selection's own command (NF-2026-02740: never recorded here).
+    full_commands = {neighbour_command(selection.tests, tree=_tree_root(workspace))}
 
     def candidate_attempt(authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
         try:
@@ -3456,8 +3453,7 @@ def run_finalization_neighbours(
     # accept's partial reuse requires the same digests for the same request.
     candidate_digests_at_run = _recorded_candidate_digests(_tree_root(workspace), candidate)
     # NF-2026-02607: a replay resumes from the prior red record. Passed only then, so
-    # a stand-in runner keeps its old signature; impact recording is dropped there
-    # only if the resume runs a subset (run_neighbour_tests).
+    # a stand-in runner keeps its old signature.
     resume = {
         "red_resume": prior, "combined_tree": combined_tree,
         "request_id": request_id, "candidate_paths": candidate,
@@ -3466,10 +3462,7 @@ def run_finalization_neighbours(
     try:
         evidence = run_neighbour_tests(
             selection, card, run=candidate_run, workspace=workspace,
-            route_metadata=route_metadata, clock=clock,
-            # Passed only when recording, so a stand-in runner keeps its old signature.
-            **({"record_impact": True} if request_id and _tree_root(workspace) else {}),
-            **resume,
+            route_metadata=route_metadata, clock=clock, **resume,
         )
     except Exception as exc:  # recorded, never raised here: the caller routes it
         failed = selection.evidence()
@@ -3527,23 +3520,14 @@ def run_finalization_neighbours(
         return failed
     evidence["passed"] = True
     if retry_state["retried"]:
-        # NF-2026-02637: a green serial retry of a zero-collection row. It ran without
-        # the impact recorder, so no shard is recorded for it.
-        evidence.pop(IMPACT_RECORDED_KEY, None)
-        evidence["impact_recording_discarded"] = "zero_collection_retried"
+        # NF-2026-02637: a green serial retry of a zero-collection row.
         evidence[ZERO_COLLECTION_RETRIED_KEY] = dict(retry_state["record"])
     if candidate_digests_at_run is not None:  # absent means unknown: accept never reuses
         evidence[CANDIDATE_DIGESTS_KEY] = candidate_digests_at_run
     if request_id is not None:
-        if evidence.pop(IMPACT_RECORDED_KEY, False):
-            evidence[IMPACT_SHARD_KEY] = record_impact_shard(
-                _tree_root(workspace), repo_root, request_id=request_id,
-                task_id=str(card.get("task_id") or ""), rows=evidence.get("validation"),
-            )
-        else:
-            discard_impact_shard(repo_root, request_id)
-            reason = evidence.get("impact_recording_discarded") or "recorded_run_env_skipped"
-            evidence[IMPACT_SHARD_KEY] = _impact_result(None, f"not_recorded:{reason}")
+        # NF-2026-02740: the post-accept sweep records the accepted selection instead.
+        discard_impact_shard(repo_root, request_id)
+        evidence[IMPACT_SHARD_KEY] = _impact_result(None, "not_recorded:post_accept_sweep")
     return evidence
 
 

@@ -7,9 +7,10 @@ so each xdist worker's shard write under ``<tree>/.aiworkhub/runtime/test_impact
 raised inside ``pytest_sessionfinish``; xdist had already queued ``workerfinished``, the
 controller saw a clean run, and the harvest globbed an empty directory.
 
-These tests drive the real ``run_finalization_neighbours -> record_impact_shard`` path
-with a real recorded ``pytest -n <width>`` run whose cwd and ``--rootdir=.`` are the
-candidate tree, nested where finalization puts it
+These tests drive the real recorded-run -> ``record_impact_shard`` path -- since
+NF-2026-02740 the post-accept sweep's (``post_accept_neighbour_sweep.record_impact_in_tree``)
+-- with a real recorded ``pytest -n <width>`` run whose cwd and ``--rootdir=.`` are the
+tree, nested where a worktree sits
 (``<canonical>/.aiworkhub/runtime/worktrees/<id>/worktree``). The tree's shard directory
 is made uncreatable (a file in its place: chmod is denied in the sandbox), the same
 ``OSError`` the read-only grant raises. Before the fix the run was green with
@@ -36,6 +37,7 @@ for _place in (_HERE.parent / "src", _HERE):
         sys.path.insert(0, str(_place))
 
 from aiworkhub import accept_neighbour_tests as neighbours  # noqa: E402
+from aiworkhub import post_accept_neighbour_sweep as sweep  # noqa: E402
 from aiworkhub import test_impact_recorder as recorder  # noqa: E402
 from aiworkhub import test_impact_select as tis  # noqa: E402
 from test_test_impact_nf02054 import ALPHA, BETA, _MAP, _record  # noqa: E402
@@ -92,66 +94,75 @@ def layout(tmp_path: Path, full_map: bytes) -> Iterator[tuple[Path, Path]]:
     shutil.rmtree(_fallback_root(tree), ignore_errors=True)
 
 
-def _finalize(monkeypatch: pytest.MonkeyPatch, canonical: Path, tree: Path) -> dict[str, Any]:
-    monkeypatch.setattr(neighbours, "select_neighbour_tests", lambda *a, **k: _selection(*_TESTS))
-    monkeypatch.setattr(neighbours, "relay_missing_in_candidate", lambda root: "")
-    evidence = neighbours.run_finalization_neighbours(
-        canonical, [CORE], _CARD, [], run=_real_run, workspace=SimpleNamespace(path=str(tree)),
-        route_metadata={}, candidate_root=tree, request_id="req-1",
+_SHARD = "post-accept-sweep-1"
+
+
+def _sweep(canonical: Path, tree: Path) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
+    """NF-2026-02740: the post-accept sweep's recorded run in ``tree``, its commands and rows."""
+    calls: list[str] = []
+    rows: list[dict[str, Any]] = []
+
+    def run(workspace: Any, authority: Any, route_metadata: Any) -> list[dict[str, Any]]:
+        calls.append(authority["validation"][0])
+        ran = _real_run(workspace, authority, route_metadata)
+        rows.extend(ran)
+        return ran
+
+    outcome = sweep.record_impact_in_tree(
+        canonical, _TESTS, _SHARD, card=_CARD, run=run,
+        workspace=SimpleNamespace(path=str(tree)), route_metadata={},
     )
-    assert evidence is not None
-    return evidence
+    return outcome, calls, rows
 
 
 # --- reproduction: the tree cannot hold the shards ---------------------------------------
 
 
 def test_a_green_recorded_run_in_a_tree_without_writable_shards_yields_a_request_shard(
-    monkeypatch: pytest.MonkeyPatch, layout: tuple[Path, Path], full_map: bytes
+    layout: tuple[Path, Path], full_map: bytes
 ) -> None:
     canonical, tree = layout
     blocked = _block_tree_shards(tree)
-    evidence = _finalize(monkeypatch, canonical, tree)
-    assert evidence["passed"] is True, evidence
-    assert neighbours.IMPACT_RECORDER_ARG in evidence["command"]
-    assert " -n 0 " not in evidence["command"]  # production's xdist workers write the shards
-    shard = evidence[neighbours.IMPACT_SHARD_KEY]
+    _accept(canonical, BETA_BODY)  # the sweep records canonical HEAD after the promotion
+    outcome, calls, rows = _sweep(canonical, tree)
+    [command] = calls
+    assert neighbours.IMPACT_RECORDER_ARG in command
+    assert " -n 0 " not in command  # production's xdist workers write the shards
+    shard = outcome["shard"]
     # Before NF-2026-02619: {"path": None, "reason": "no_worker_shards", "tests": 0}.
     assert shard["reason"] is None, shard
     assert shard["tests"] == 2
-    payload = json.loads(Path(shard["path"]).read_bytes())
-    assert set(payload["tests"]) == {ALPHA, BETA}
     assert blocked.is_file()  # nothing was written into the tree
     assert not _fallback_root(tree).exists()  # the fallback shards are removed once harvested
     # Control: the pre-fix harvest -- the tree's own directory, no report -- finds nothing
     # for this same green run, which is the measured ``no_worker_shards``.
     control = recorder.write_request_shard(tree, canonical, request_id="ctl")
     assert control.path is None and control.reason.startswith("no_worker_shards:searched="), control
-    report = neighbours.impact_shard_report(evidence["validation"])
+    report = neighbours.impact_shard_report(rows)
     assert report is not None and report["written"] >= 1 and report["failed"] == 0, report
     assert _folded(report["directory"]) == _folded(recorder.fallback_shard_directory(tree))
     assert any(_folded(blocked) in _folded(place) for place in report["refused"]), report
 
-    # ...and accept merges it: the map moves on for the recorded rows.
-    _accept(canonical, BETA_BODY)
-    merged = neighbours.merge_accepted_impact_shard(canonical, "req-1")
+    # ...and the sweep merged it: the map moves on for both recorded rows.
+    merged = outcome["merge"]
     assert merged["reason"] is None and merged["tests"] == 2, merged
     data = (canonical / _MAP).read_bytes()
     assert data != full_map
+    assert {ALPHA, BETA} <= set(_decoded(data))
     accepted = tis.content_digest((canonical / CORE).read_bytes())
     shared = json.loads(data)["digests"]
     assert _decoded(data)[BETA].get(tis.ROW_DIGESTS_KEY, shared).get(CORE) == accepted
 
 
-def test_a_writable_tree_keeps_its_own_shard_directory(
-    monkeypatch: pytest.MonkeyPatch, layout: tuple[Path, Path]
-) -> None:
+def test_a_writable_tree_keeps_its_own_shard_directory(layout: tuple[Path, Path]) -> None:
     canonical, tree = layout
-    evidence = _finalize(monkeypatch, canonical, tree)
-    shard = evidence[neighbours.IMPACT_SHARD_KEY]
+    _accept(canonical, BETA_BODY)
+    outcome, _calls, rows = _sweep(canonical, tree)
+    shard = outcome["shard"]
     assert shard["reason"] is None and shard["tests"] == 2, shard
-    report = neighbours.impact_shard_report(evidence["validation"])
-    assert report is not None, evidence["validation"]
+    assert outcome["merge"]["reason"] is None, outcome
+    report = neighbours.impact_shard_report(rows)
+    assert report is not None, rows
     assert _folded(report["directory"]) == _folded(recorder.shard_directory(tree))
     assert report["refused"] == [] and not _fallback_root(tree).exists()
 

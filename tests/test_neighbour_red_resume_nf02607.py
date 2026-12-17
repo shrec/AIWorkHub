@@ -190,9 +190,9 @@ def test_unchanged_candidate_and_tree_runs_only_the_three_failed_nodes(
     assert evidence["selected"] == list(_TESTS)
     assert evidence["changed_path_count"] == 0
     assert neighbours.PARTIAL_REUSE_DECLINED_KEY not in evidence
-    # A subset run records no impact shard: it would be partial.
+    # NF-2026-02740: finalization records no impact shard; the post-accept sweep does.
     shard = evidence[neighbours.IMPACT_SHARD_KEY]
-    assert shard["reason"] == "not_recorded:partial_neighbour_run"
+    assert shard["reason"] == "not_recorded:post_accept_sweep"
     assert [call for call in git.calls if call[1] == "diff"] == []
 
 

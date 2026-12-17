@@ -85,6 +85,22 @@ HOLD_BLOCKER_KIND = "post_accept_neighbour_sweep_hold"
 RECHECK_REQUEST_ID = "post-accept-neighbour-sweep-recheck"
 SWEEP_REASON = "post_accept_neighbour_sweep"
 
+# NF-2026-02740: finalization no longer runs its neighbours under the test-impact
+# recorder (it was on every card's critical path). The accept queues its neighbour
+# selection here, one entry per request beside the drift queue; after promotion the
+# sweep runs the promoted entries' union ONCE on canonical HEAD with the recorder
+# (:func:`record_queued_impact`), harvests that run as one request shard and merges it
+# into the map. Recording is advisory: it never changes a sweep status or the hold.
+IMPACT_QUEUE_DIRECTORY = "impact_queue"
+IMPACT_REASON = "post_accept_impact_record"
+# The executor attribute carrying the recorder (:func:`neighbour_executor`); a sweep
+# whose executor has none keeps the impact entries queued for one that has it.
+IMPACT_RECORDER_ATTR = "impact_recorder"
+# The sweep reply / accept-stage evidence keys naming the recording's outcome.
+IMPACT_RESULT_KEY = "impact_recording"
+IMPACT_QUEUE_FAILED_KEY = "impact_queue_failed"
+IMPACT_SHARD_PREFIX = "post-accept-sweep-"
+
 STATUS_GREEN = "green"
 STATUS_RED = "red"
 STATUS_UNRUNNABLE = "unrunnable"
@@ -157,6 +173,10 @@ def runtime_dir(repo: Any) -> Path:
 
 def _queue_dir(repo: Any) -> Path:
     return runtime_dir(repo) / "queue"
+
+
+def _impact_queue_dir(repo: Any) -> Path:
+    return runtime_dir(repo) / IMPACT_QUEUE_DIRECTORY
 
 
 def _lock_path(repo: Any) -> Path:
@@ -270,6 +290,9 @@ def accept_neighbour_stage(
     ``corrected_paths`` (a manager correction) that record is reused when only the
     corrected paths differ, and only ``select_corrected(corrected_paths)`` -- the
     budgeted selection of the correction's own paths -- runs inline (``run_subset``).
+    NF-2026-02740: on every path ``selection.tests`` is queued for the post-accept
+    impact recording (:func:`queue_impact_recording`); a failed write is named under
+    :data:`IMPACT_QUEUE_FAILED_KEY` and never refuses the accept.
     """
     started = clock()
     path = PATH_INLINE
@@ -282,6 +305,9 @@ def accept_neighbour_stage(
         "repo": repo, "request_id": request_id, "task_id": task_id,
         "workspace": workspace, "candidate_paths": candidates, "run_subset": run_subset,
     }
+    impact_cause = queue_impact_recording(
+        repo, request_id=request_id, task_id=task_id, tests=selection.tests
+    )
     try:
         exact = accept_neighbour_tests.reused_finalization_neighbours(
             finalizer_reuse, union_reuse, selection
@@ -289,7 +315,8 @@ def accept_neighbour_stage(
         if exact is not None:
             path = PATH_EXACT
             evidence = {**dict(exact), PATH_KEY: path, QUEUED_COUNT_KEY: 0}
-            return _with_budget_deferred(evidence, selection, **queue_context)
+            evidence = _with_budget_deferred(evidence, selection, **queue_context)
+            return _impact_noted(evidence, impact_cause)
         deferred, declined = _deferred_evidence(
             selection,
             finalizer_reuse if finalization_record is None else finalization_record,
@@ -300,17 +327,60 @@ def accept_neighbour_stage(
         )
         if deferred is not None:
             path = PATH_DEFERRED if corrected is None else PATH_CORRECTED
-            return {**deferred, PATH_KEY: path}
+            return _impact_noted({**deferred, PATH_KEY: path}, impact_cause)
         evidence = dict(inline())
         evidence[PATH_KEY] = path
         evidence.setdefault(QUEUED_COUNT_KEY, 0)
         if declined:
             evidence[DEFERRAL_DECLINED_KEY] = declined
-        return _with_budget_deferred(evidence, selection, **queue_context)
+        evidence = _with_budget_deferred(evidence, selection, **queue_context)
+        return _impact_noted(evidence, impact_cause)
     finally:
         if phases is not None:
             key = PHASE_PREFIX + path
             phases[key] = phases.get(key, 0.0) + max(0.0, clock() - started)
+
+
+IMPACT_ENTRY_SCHEMA_ID = "aiworkhub.post_accept_neighbour_sweep.impact_entry.v1"
+
+
+def _impact_entry_path(repo: Any, request_id: str) -> Path:
+    return _impact_queue_dir(repo) / _entry_path(repo, request_id).name
+
+
+def queue_impact_recording(
+    repo: Any, *, request_id: str | None, task_id: str | None, tests: Sequence[Any]
+) -> str:
+    """NF-2026-02740: queue this accept's neighbour selection for the recorded sweep run.
+
+    One entry per request (a re-run rewrites it), unpromoted until :func:`after_promotion`
+    stamps it; only a promoted entry is ever recorded. ``""`` when written or when there is
+    nothing to key or record (no selection, request or repository); else the named cause.
+    """
+    if not tests or repo is None or not str(repo) or not request_id:
+        return ""
+    listed = list(dict.fromkeys(str(test) for test in tests))
+    if len(listed) > MAX_ENTRY_TESTS:
+        return f"impact_entry_over_limit:{len(listed)}>{MAX_ENTRY_TESTS}"
+    entry = {
+        "schema_id": IMPACT_ENTRY_SCHEMA_ID,
+        "request_id": str(request_id),
+        "task_id": str(task_id or ""),
+        "tests": listed,
+        "promoted": False,
+        "queued_at": time.time(),
+    }
+    try:
+        _write_json_replace(_impact_entry_path(repo, str(request_id)), entry)
+    except (OSError, TypeError, ValueError) as exc:
+        return f"impact_queue_write_failed:{type(exc).__name__}"
+    return ""
+
+
+def _impact_noted(evidence: dict[str, Any], cause: str) -> dict[str, Any]:
+    if cause:
+        evidence[IMPACT_QUEUE_FAILED_KEY] = cause
+    return evidence
 
 
 def _queue_cause(
@@ -554,10 +624,16 @@ def queued_entries(repo: Any) -> list[dict[str, Any]]:
     return [entry for _path, _raw, entry in _snapshot(repo)[0]]
 
 
-def _snapshot(repo: Any) -> tuple[list[tuple[Path, bytes, dict[str, Any]]], list[str]]:
-    """The first :data:`MAX_SWEEP_ENTRIES` entries with their exact bytes, plus unreadable names."""
+def _snapshot(
+    repo: Any, directory: Path | None = None
+) -> tuple[list[tuple[Path, bytes, dict[str, Any]]], list[str]]:
+    """The first :data:`MAX_SWEEP_ENTRIES` entries with their exact bytes, plus unreadable names.
+
+    ``directory`` defaults to the drift queue; NF-2026-02740 reads the impact queue with it.
+    """
+    folder = _queue_dir(repo) if directory is None else directory
     try:
-        names = sorted(path for path in _queue_dir(repo).glob("*.json") if path.is_file())
+        names = sorted(path for path in folder.glob("*.json") if path.is_file())
     except OSError:
         return [], []
     entries: list[tuple[Path, bytes, dict[str, Any]]] = []
@@ -592,21 +668,37 @@ def after_promotion(
     """Stamp this request's entry with the promoted commit and schedule one sweep.
 
     ``None`` when nothing is queued, so an accept that deferred nothing replies as before.
+    NF-2026-02740: this request's impact entry is stamped too (``impact_entry_promoted``),
+    and it alone schedules the sweep that records it.
     """
     entries, unreadable = _snapshot(repo)
+    impact_path = _impact_entry_path(repo, request_id) if request_id else None
+    impact = (
+        _stamp_promoted(repo, impact_path)
+        if impact_path is not None and impact_path.is_file() else None
+    )
+    impact_reply = {} if impact is None else {"impact_entry_promoted": impact}
     if not entries and not unreadable:
-        return None
-    stamped = False
+        if impact is None:
+            return None
+        return {**impact_reply, **schedule_sweep(repo, execute, start=start)}
     path = _entry_path(repo, request_id) if request_id else None
-    if path is not None and path.is_file():
-        try:
-            entry = json.loads(path.read_bytes())
-            entry.update(promoted=True, promoted_commit=_head_oid(repo))
-            _write_json_replace(path, entry)
-            stamped = True
-        except (OSError, ValueError, AttributeError):
-            stamped = False
-    return {"queued_entry_promoted": stamped, **schedule_sweep(repo, execute, start=start)}
+    stamped = path is not None and path.is_file() and _stamp_promoted(repo, path)
+    return {
+        "queued_entry_promoted": stamped, **impact_reply,
+        **schedule_sweep(repo, execute, start=start),
+    }
+
+
+def _stamp_promoted(repo: Any, path: Path) -> bool:
+    """Mark the entry at ``path`` promoted onto canonical HEAD; ``False`` when it cannot be."""
+    try:
+        entry = json.loads(path.read_bytes())
+        entry.update(promoted=True, promoted_commit=_head_oid(repo))
+        _write_json_replace(path, entry)
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
 
 
 def schedule_sweep(
@@ -646,12 +738,74 @@ def neighbour_executor(
     the same run under :data:`SERIAL_VARIANT_ATTR`, its selection command built by the
     owner with ``serial=True`` (:func:`_serial_run`); that variant reports under
     :data:`SERIAL_STATE_ATTR` whether its last run really ran a serial command.
+    NF-2026-02740: it carries the impact recorder under :data:`IMPACT_RECORDER_ATTR`.
     """
     execute = _neighbour_execute(repo, card, run, route_metadata)
     setattr(
         execute, SERIAL_VARIANT_ATTR, _neighbour_execute(repo, card, run, route_metadata, serial=True)
     )
+    setattr(execute, IMPACT_RECORDER_ATTR, _impact_recorder(repo, card, run, route_metadata))
     return execute
+
+
+def _impact_recorder(
+    repo: Any,
+    card: Mapping[str, Any],
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    route_metadata: Mapping[str, Any],
+) -> Callable[[tuple[str, ...], str], Mapping[str, Any]]:
+    """NF-2026-02740: the recorded run of ``tests`` on a checkout of canonical HEAD."""
+    owner = accept_neighbour_tests
+
+    def record(tests: tuple[str, ...], shard_id: str) -> Mapping[str, Any]:
+        anchor = SimpleNamespace(repo=Path(repo), allowed_writes=())
+        with owner.base_commit_workspace(anchor, card) as base:
+            return record_impact_in_tree(
+                repo, tests, shard_id, card=card, run=run, workspace=base,
+                route_metadata=route_metadata,
+            )
+
+    return record
+
+
+def record_impact_in_tree(
+    repo: Any,
+    tests: Sequence[str],
+    shard_id: str,
+    *,
+    card: Mapping[str, Any],
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    workspace: Any,
+    route_metadata: Mapping[str, Any],
+) -> dict[str, Any]:
+    """NF-2026-02740: run ``tests`` in ``workspace`` with the recorder, harvest, then merge.
+
+    The owner's runner (:func:`accept_neighbour_tests.run_neighbour_tests`) keeps its
+    host slot and its rerun rules; only a green recorded run is harvested
+    (:func:`accept_neighbour_tests.record_impact_shard`, as ``shard_id``) and merged into
+    ``repo``'s map (:func:`accept_neighbour_tests.merge_accepted_impact_shard`), which
+    refuses unless ``repo`` still holds every recorded digest. Never raises: ``shard``
+    and ``merge`` name each step's outcome (``merge`` is ``None`` when none was tried).
+    """
+    owner = accept_neighbour_tests
+    selection = owner.NeighbourSelection(tests=tuple(tests), reason=IMPACT_REASON, limit=len(tests))
+    try:
+        evidence = owner.run_neighbour_tests(
+            selection, card, run=run, workspace=workspace, route_metadata=route_metadata,
+            base_workspace=lambda _ws, _card: contextlib.nullcontext(workspace),
+            record_impact=True,
+        )
+    except Exception as exc:  # noqa: BLE001 -- a red recorded run leaves the map as it is
+        return {"shard": owner._impact_failure("run", exc), "merge": None}
+    if not evidence.get(owner.IMPACT_RECORDED_KEY):
+        reason = evidence.get("impact_recording_discarded") or "recorded_run_env_skipped"
+        return {"shard": owner._impact_result(None, f"not_recorded:{reason}"), "merge": None}
+    shard = owner.record_impact_shard(
+        owner._tree_root(workspace), repo, request_id=shard_id, rows=evidence.get("validation")
+    )
+    if shard.get("reason") is not None:
+        return {"shard": shard, "merge": None}
+    return {"shard": shard, "merge": owner.merge_accepted_impact_shard(repo, shard_id)}
 
 
 def _neighbour_execute(
@@ -913,6 +1067,107 @@ def _release_lock_file(lock: Path, token: str) -> None:
 
 
 def run_sweep(
+    repo: Any,
+    *,
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    clock: Callable[[], float] = time.monotonic,
+    contains: Callable[[Any, str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """The drift sweep (:func:`_sweep_queue`), then the queued impact recording; never raises.
+
+    NF-2026-02740: the recording's outcome is added under :data:`IMPACT_RESULT_KEY` only
+    when impact entries were queued, and it never changes the drift sweep's status or hold.
+    """
+    result = _sweep_queue(repo, execute=execute, clock=clock, contains=contains)
+    impact = record_queued_impact(repo, getattr(execute, IMPACT_RECORDER_ATTR, None))
+    if impact is not None:
+        result[IMPACT_RESULT_KEY] = impact
+    return result
+
+
+def record_queued_impact(
+    repo: Any, recorder: Callable[[tuple[str, ...], str], Mapping[str, Any]] | None
+) -> dict[str, Any] | None:
+    """NF-2026-02740: record the promoted impact entries' union in ONE run; ``None`` if none queued.
+
+    Single-flight with the drift sweep. Promoted entries are recorded together (at most
+    :data:`MAX_ENTRY_TESTS` tests; the rest wait for the next pass) as one shard named
+    :data:`IMPACT_SHARD_PREFIX` + a sweep id, then drained whatever the outcome: the
+    recording is advisory and the map's own digests decide what stays stale. A refused or
+    abandoned accept's entry is never recorded and is dropped once stale; unreadable
+    entries are dropped by name. Without a ``recorder`` every promoted entry stays queued.
+    The outcome is also written to ``impact_last.json`` beside the queue.
+    """
+    folder = _impact_queue_dir(repo)
+    if _snapshot(repo, folder) == ([], []):
+        return None
+    with _single_flight(repo) as owned:
+        if not owned:
+            return {"recorded": False, "reason": "already_running"}
+        entries, unreadable = _snapshot(repo, folder)
+        for name in unreadable:
+            with contextlib.suppress(OSError):
+                (folder / name).unlink()
+        now = time.time()
+        ready = [row for row in entries if row[2].get("promoted") is True]
+        expired = [
+            row for row in entries
+            if row[2].get("promoted") is not True and _stale(row[2], now)
+        ]
+        result: dict[str, Any] = {
+            "recorded": False,
+            "dropped_unpromoted": sorted(_drain(expired))[:MAX_REPORTED],
+            "dropped_unreadable": unreadable[:MAX_REPORTED],
+        }
+        if not ready:
+            result["reason"] = "nothing_promoted"
+            return _impact_outcome(repo, result)
+        if recorder is None:
+            result.update(reason="recorder_unavailable", kept_count=len(ready))
+            return _impact_outcome(repo, result)
+        batch: list[tuple[Path, bytes, dict[str, Any]]] = []
+        tests: dict[str, None] = {}
+        for row in ready:
+            union = dict.fromkeys([*tests, *row[2]["tests"]])
+            if batch and len(union) > MAX_ENTRY_TESTS:
+                break
+            batch.append(row)
+            tests = union
+        shard_id = f"{IMPACT_SHARD_PREFIX}{int(now * 1000):015d}-{uuid.uuid4().hex[:8]}"
+        started = time.monotonic()
+        try:
+            outcome = dict(recorder(tuple(sorted(tests)), shard_id))
+        except Exception as exc:  # noqa: BLE001 -- advisory: the outcome names the failure
+            failed = f"record_failed:{type(exc).__name__}:{str(exc)[:200]}"
+            outcome = {"shard": {"path": None, "reason": failed, "tests": 0}, "merge": None}
+        drained = _drain(batch)
+        shard, merge = outcome.get("shard"), outcome.get("merge")
+        steps = [step for step in (shard, merge) if isinstance(step, Mapping)]
+        reason = next((step.get("reason") for step in steps if step.get("reason")), None)
+        recorded = isinstance(merge, Mapping) and merge.get("reason") is None
+        result.update(
+            recorded=recorded,
+            reason=None if recorded else (reason or "outcome_unparsed"),
+            shard_id=shard_id, test_count=len(tests), entry_count=len(batch),
+            drained=sorted(drained)[:MAX_REPORTED], kept_count=len(ready) - len(batch),
+            shard=shard, merge=merge,
+            duration_seconds=round(max(0.0, time.monotonic() - started), 3),
+        )
+        return _impact_outcome(repo, result)
+
+
+def _impact_outcome(repo: Any, result: dict[str, Any]) -> dict[str, Any]:
+    """Keep the last recording's outcome on disk: the background sweep's reply is not read."""
+    try:
+        _write_json_replace(
+            runtime_dir(repo) / "impact_last.json", {**result, "finished_at": time.time()}
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        result["outcome_write_failed"] = type(exc).__name__
+    return result
+
+
+def _sweep_queue(
     repo: Any,
     *,
     execute: Callable[[tuple[str, ...]], Mapping[str, Any]],

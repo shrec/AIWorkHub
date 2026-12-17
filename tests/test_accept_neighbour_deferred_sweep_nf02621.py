@@ -296,6 +296,10 @@ def test_fail_closed_runs_inline_exactly_as_today(
     assert evidence[sweep.QUEUED_COUNT_KEY] == 0
     assert evidence[sweep.DEFERRAL_DECLINED_KEY].startswith(cause)
     extra = {sweep.PATH_KEY, sweep.QUEUED_COUNT_KEY, sweep.DEFERRAL_DECLINED_KEY}
+    # NF-2026-02740: an unwritable runtime directory also fails the impact queue, by name.
+    if make is _queue_unwritable:
+        assert evidence[sweep.IMPACT_QUEUE_FAILED_KEY].startswith("impact_queue_write_failed:")
+        extra.add(sweep.IMPACT_QUEUE_FAILED_KEY)
     # Today's evidence, unchanged, plus only the path/queued/declined stamps.
     assert set(evidence) - extra == set(today)
     for key in ("selected", "passed", "command", neighbours.PARTIAL_REUSE_DECLINED_KEY):
