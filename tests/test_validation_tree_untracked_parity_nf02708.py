@@ -217,14 +217,14 @@ def test_base_red_explained_only_by_a_canonical_untracked_path_is_named(
 def test_execute_detailed_classifies_the_explained_base_red_as_environment() -> None:
     explained = _base_red_evidence(_git_show_tail(UNTRACKED))
     explained[sweep.BASE_RED_CANONICAL_UNTRACKED_KEY] = [UNTRACKED]
-    status, failed, cause, _evidence, _complete, _tail = sweep._execute_detailed(
+    status, failed, cause, _evidence, _complete, _tail, _text = sweep._execute_detailed(
         lambda _tests: explained, (NODE,)
     )
     assert (status, failed, cause) == (
         sweep.STATUS_ENVIRONMENT, [NODE], sweep.CAUSE_BASE_RED_CANONICAL_UNTRACKED
     )
     plain = _base_red_evidence(f"FAILED {NODE} - AssertionError\n")
-    status, failed, cause, _evidence, _complete, _tail = sweep._execute_detailed(
+    status, failed, cause, _evidence, _complete, _tail, _text = sweep._execute_detailed(
         lambda _tests: plain, (NODE,)
     )
     assert (status, failed, cause) == (sweep.STATUS_RED, [NODE], "red_on_canonical_head")
@@ -345,7 +345,7 @@ def test_seeded_rerun_still_red_stays_red_on_canonical_head_and_holds(
     assert evidence[RERUN_KEY] == {"passed": False, "nodes": [NODE]}
     assert evidence["base_red"]["nodes"] == [NODE]  # the original evidence stands
     assert calls[1] == {"seeded": True, "indexed": False}
-    status, failed, cause, _evidence, _complete, _tail = sweep._execute_detailed(
+    status, failed, cause, _evidence, _complete, _tail, _text = sweep._execute_detailed(
         lambda _tests: evidence, (NODE,)
     )
     assert (status, failed, cause) == (sweep.STATUS_RED, [NODE], "red_on_canonical_head")
@@ -364,7 +364,7 @@ def test_seeded_rerun_that_raises_leaves_the_red_unexcused(tmp_path: Path, monke
     assert sweep.BASE_RED_CANONICAL_UNTRACKED_KEY not in evidence
     assert evidence[RERUN_KEY] == {"passed": False, "nodes": [NODE]}
     assert evidence["base_red"]["nodes"] == [NODE]
-    status, _failed, cause, _evidence, _complete, _tail = sweep._execute_detailed(
+    status, _failed, cause, _evidence, _complete, _tail, _text = sweep._execute_detailed(
         lambda _tests: evidence, (NODE,)
     )
     assert (status, cause) == (sweep.STATUS_RED, "red_on_canonical_head")

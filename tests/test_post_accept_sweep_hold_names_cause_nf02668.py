@@ -223,8 +223,10 @@ def test_named_red_reason_lists_the_first_nodes_and_counts_the_rest(hub: Path) -
     nodes = [f"{_FILE}::test_{index}" for index in range(sweep.HOLD_REASON_NODES + 2)]
     first = f"FAILED {nodes[0]} - AssertionError: boom"
     _enqueue(hub, "r1", [_FILE])
+    # NF-2026-02805: a named red rerun is isolated once more (attempt 3), red again here.
     execute = _Scripted(
-        _refusal(*nodes, first_failure=first), _refusal(*nodes, first_failure=first)
+        _refusal(*nodes, first_failure=first), _refusal(*nodes, first_failure=first),
+        _refusal(*nodes, first_failure=first),
     )
     result = sweep.run_sweep(hub, execute=execute)
     hold = sweep.hold_state(hub)

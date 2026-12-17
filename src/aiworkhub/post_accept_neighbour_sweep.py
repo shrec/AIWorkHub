@@ -129,6 +129,11 @@ _HEAD_PATH_PATTERNS = (
 # NF-2026-02643: a red sweep is rerun once, alone and serially (``-n 0``), before it
 # holds; an explicit green rerun is green under this cause, and drains like any green.
 CAUSE_LOAD_FLAKE_RERUN_GREEN = "load_flake_rerun_green"
+# NF-2026-02805: a red rerun that named failures gets one last run of just those nodes
+# in a fresh serial process; an explicit green there means the union's order polluted
+# them. Green for hold purposes (no hold, no blame); the nodes stay under this key.
+CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN = "order_dependent_isolated_green"
+ORDER_DEPENDENT_NODES_KEY = "order_dependent_nodes"
 # The attribute :func:`neighbour_executor` sets on its executor: the same run with the
 # owner's serial command (``accept_neighbour_tests.neighbour_command(serial=True)``).
 SERIAL_VARIANT_ATTR = "serial_variant"
@@ -144,6 +149,10 @@ ENRICHMENT_ERROR_ATTR = "enrichment_error"
 MAX_LASTFAILED_BYTES = 1 << 20
 # NF-2026-02668: every red attempt records at most this much of what its run printed.
 MAX_OUTPUT_TAIL_CHARS = 4096
+# NF-2026-02805: each source text is scanned for its first failure block up to this long.
+MAX_FAILURE_SCAN_CHARS = 16 * MAX_OUTPUT_TAIL_CHARS
+# pytest's per-test traceback header: ``____ test_name ____``.
+_TRACEBACK_HEADER = re.compile(r"^_{2,} .+ _{2,}$")
 # The hold's reason names at most this many nodes and is cut to this many characters.
 HOLD_REASON_NODES = 5
 MAX_HOLD_REASON_CHARS = 1024
@@ -1309,10 +1318,17 @@ def _sweep_queue(
             "test_count": len(tests),
             "tests": tests[:MAX_REPORTED],
             "duration_seconds": duration,
-            # Every run of this sweep: the first and, after a red, its one rerun.
+            # Every run of this sweep: the first and, after a red, its rerun and -- when
+            # that named failures -- one isolated run of just those nodes.
             "attempts": attempts,
             "finished_at": time.time(),
         }
+        if cause == CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN and isinstance(evidence, Mapping):
+            # NF-2026-02805: the nodes that failed in the union and passed alone.
+            polluted = evidence.get(ORDER_DEPENDENT_NODES_KEY)
+            record[ORDER_DEPENDENT_NODES_KEY] = (
+                list(polluted[:MAX_REPORTED]) if isinstance(polluted, list) else []
+            )
         result.update({
             "ran": True, "status": status, "cause": cause, "sweep_id": sweep_id,
             "test_count": len(tests), "entry_count": len(eligible),
@@ -1538,31 +1554,56 @@ def _execute_with_rerun(
     serial command, else ``serial`` is ``False`` with a ``serial_reason``. Explicit green
     on the rerun is green under :data:`CAUSE_LOAD_FLAKE_RERUN_GREEN`; named failures on
     it are the red; anything else (unnamed, unrunnable, unparsed) keeps the first red.
-    There is never a second rerun and an unknown result never becomes green.
+
+    NF-2026-02805: a red rerun whose names are known to be every red node gets exactly
+    one more run of just those nodes through the same serial variant (a fresh process).
+    An explicit green there means the union polluted them: green under
+    :data:`CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN`, the nodes kept under
+    :data:`ORDER_DEPENDENT_NODES_KEY` of the evidence. Anything else on that third run
+    (red, unnamed, unrunnable, unparsed) keeps the rerun's red. There is never a
+    fourth run and an unknown result never becomes green.
     """
     started = clock()
-    status, failed, cause, evidence, complete, tail = _execute_detailed(execute, tests)
+    status, failed, cause, evidence, complete, tail, text = _execute_detailed(execute, tests)
     attempts = [_attempt_record(
-        1, status, cause, failed, tests, False, clock() - started, output_tail=tail
+        1, status, cause, failed, tests, False, clock() - started,
+        output_tail=tail, failure_text=text,
     )]
     if status != STATUS_RED:
         return status, failed, cause, evidence, attempts
     rerun_tests = tuple(failed) if failed and complete else tests
     variant = getattr(execute, SERIAL_VARIANT_ATTR, None)
+    runner = variant if callable(variant) else execute
     started = clock()
-    again, again_failed, again_cause, again_evidence, _complete, again_tail = _execute_detailed(
-        variant if callable(variant) else execute, rerun_tests
+    again, again_failed, again_cause, again_evidence, again_complete, again_tail, again_text = (
+        _execute_detailed(runner, rerun_tests)
     )
     serial, serial_reason = _serial_outcome(variant)
     attempts.append(_attempt_record(
         2, again, again_cause, again_failed, rerun_tests, serial, clock() - started,
-        serial_reason=serial_reason, output_tail=again_tail,
+        serial_reason=serial_reason, output_tail=again_tail, failure_text=again_text,
     ))
     if again == STATUS_GREEN:
         green = _headed(again_evidence, evidence)
         return STATUS_GREEN, [], CAUSE_LOAD_FLAKE_RERUN_GREEN, green, attempts
     if again == STATUS_RED and again_failed:
-        return STATUS_RED, again_failed, again_cause, _headed(again_evidence, evidence), attempts
+        red_evidence = _headed(again_evidence, evidence)
+        if again_complete:
+            polluted = tuple(again_failed)
+            started = clock()
+            third, third_failed, third_cause, third_evidence, _c, third_tail, third_text = (
+                _execute_detailed(runner, polluted)
+            )
+            serial, serial_reason = _serial_outcome(variant)
+            attempts.append(_attempt_record(
+                3, third, third_cause, third_failed, polluted, serial, clock() - started,
+                serial_reason=serial_reason, output_tail=third_tail, failure_text=third_text,
+            ))
+            if third == STATUS_GREEN:
+                isolated = {**(_headed(third_evidence, red_evidence) or {})}
+                isolated[ORDER_DEPENDENT_NODES_KEY] = list(polluted)
+                return STATUS_GREEN, [], CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN, isolated, attempts
+        return STATUS_RED, again_failed, again_cause, red_evidence, attempts
     return status, failed, cause, evidence, attempts
 
 
@@ -1599,6 +1640,7 @@ def _attempt_record(
     *,
     serial_reason: str = "",
     output_tail: str = "",
+    failure_text: str = "",
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "attempt": number,
@@ -1617,6 +1659,8 @@ def _attempt_record(
         # NF-2026-02668: every red (or unrunnable) attempt carries what its run printed;
         # ``""`` when the run left no output this module may record.
         record["output_tail"] = output_tail[-MAX_OUTPUT_TAIL_CHARS:]
+        # NF-2026-02805: and the first failure block of that output (``""`` when none).
+        record["failure_text"] = failure_text[:MAX_OUTPUT_TAIL_CHARS]
     return record
 
 
@@ -1631,23 +1675,24 @@ def _execute(
     (:data:`LASTFAILED_ATTR`). ``complete`` is ``True`` only when the names are known
     to be every red node. A red naming nothing is ``failures_unparsed`` -- still red.
     """
-    status, failed, cause, evidence, complete, _tail = _execute_detailed(execute, tests)
+    status, failed, cause, evidence, complete, _tail, _text = _execute_detailed(execute, tests)
     return status, failed, cause, evidence, complete
 
 
 def _execute_detailed(
     execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
-) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool, str]:
-    """:func:`_execute` plus the run's bounded output tail (``""`` when green or unknown).
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool, str, str]:
+    """:func:`_execute` plus the run's output tail and failure text (``""`` when green or unknown).
 
     NF-2026-02668: an exception without the refusal shape whose runner rows
     (``results``) show a red run -- a timeout, a crashed worker, a missing report --
     ran the tests and is red (and so rerun), never an unrunnable skip; an exception
     without red rows stays unrunnable. The tail comes only from the refusal's own
-    ``output_tail`` or the runner rows, never from exception text.
+    ``output_tail`` or the runner rows, never from exception text. NF-2026-02805: the
+    failure text is taken from the same full output, not from the trimmed tail.
     """
     if not tests:
-        return STATUS_GREEN, [], "", None, True, ""
+        return STATUS_GREEN, [], "", None, True, "", ""
     prefix = accept_neighbour_tests.NEIGHBOUR_FAILURE_PREFIX
     try:
         evidence = execute(tests)
@@ -1663,21 +1708,23 @@ def _execute_detailed(
             )
             complete = bool(named) and _count(payload.get("failed_omitted")) == 0
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return STATUS_RED, failed, cause, None, complete, _attempt_output_tail(payload, rows)
+            return (
+                STATUS_RED, failed, cause, None, complete, *_attempt_output(payload, rows)
+            )
         if _red_rows(rows):
             failed = _merged(_row_failures(rows), lastfailed)
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return STATUS_RED, failed, cause, None, False, _attempt_output_tail({}, rows)
+            return STATUS_RED, failed, cause, None, False, *_attempt_output({}, rows)
         # Only the type: the text can carry host paths or user names, and this cause
         # lands in evidence that can become a NeedFix in a public repository.
-        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False, ""
+        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False, "", ""
     if not isinstance(evidence, Mapping):
-        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False, ""
+        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False, "", ""
     base_red = evidence.get("base_red")
     if base_red:
         nodes = _test_ids(base_red.get("nodes") if isinstance(base_red, Mapping) else None)
         failed = nodes or _evidence_failures(evidence)
-        tail = _attempt_output_tail({}, evidence.get("validation"))
+        output = _attempt_output({}, evidence.get("validation"))
         explained = evidence.get(BASE_RED_CANONICAL_UNTRACKED_KEY)
         if nodes and isinstance(explained, list) and explained and all(
             isinstance(path, str) and path for path in explained
@@ -1685,16 +1732,17 @@ def _execute_detailed(
             # NF-2026-02708: canonical's untracked git state, not its HEAD, failed these.
             return (
                 STATUS_ENVIRONMENT, failed, CAUSE_BASE_RED_CANONICAL_UNTRACKED, evidence,
-                True, tail,
+                True, *output,
             )
         cause = "red_on_canonical_head" if failed else "failures_unparsed"
-        return STATUS_RED, failed, cause, evidence, bool(nodes), tail
+        return STATUS_RED, failed, cause, evidence, bool(nodes), *output
     if evidence.get("passed") is not True:
         failed = _evidence_failures(evidence)
         cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-        tail = _attempt_output_tail({}, evidence.get("validation"))
-        return STATUS_RED, failed, cause, evidence, False, tail
-    return STATUS_GREEN, [], "", evidence, True, ""
+        return STATUS_RED, failed, cause, evidence, False, *_attempt_output(
+            {}, evidence.get("validation")
+        )
+    return STATUS_GREEN, [], "", evidence, True, "", ""
 
 
 def canonical_untracked_explanation(repo: Any, tree: Any, evidence: Any) -> list[str]:
@@ -1772,41 +1820,75 @@ def _red_rows(rows: Any) -> list[Mapping[str, Any]]:
     ]
 
 
-def _attempt_output_tail(payload: Mapping[str, Any], rows: Any) -> str:
-    """The last :data:`MAX_OUTPUT_TAIL_CHARS` a red run printed, ANSI stripped; ``""`` if none.
+def _attempt_output_full(payload: Mapping[str, Any], rows: Any, limit: int) -> str:
+    """What a red run printed, ANSI stripped, each source text cut to its last ``limit`` chars.
 
     The refusal's own ``output_tail`` when it has one, else the red rows' stdout and
     stderr tails, else the refusal's structured ``first_failure`` / ``failure_reasons``.
     Not the owner's ``accept_neighbour_tests._output_tail``: that one drops the tail of
     any row naming a node (NF-2026-02408), while a sweep attempt records every red's
-    output. Bounded work: each text is cut to the bound before it is joined.
+    output. Bounded work: each text is cut to ``limit`` before it is joined.
     """
     texts: list[str] = []
     own = payload.get("output_tail")
     if isinstance(own, str) and own:
-        texts.append(own[-MAX_OUTPUT_TAIL_CHARS:])
+        texts.append(own[-limit:])
     else:
         for row in _red_rows(rows):
             texts.extend(
-                text[-MAX_OUTPUT_TAIL_CHARS:]
+                text[-limit:]
                 for text in (row.get("stdout_tail"), row.get("stderr_tail"))
                 if isinstance(text, str) and text
             )
     if not texts:
         first = payload.get("first_failure")
         if isinstance(first, str) and first:
-            texts.append(first[-MAX_OUTPUT_TAIL_CHARS:])
+            texts.append(first[-limit:])
         reasons = payload.get("failure_reasons")
         if isinstance(reasons, Mapping):
             texts.extend(
-                f"{node}: {reason}"[-MAX_OUTPUT_TAIL_CHARS:]
+                f"{node}: {reason}"[-limit:]
                 for node, reason in list(reasons.items())[:HOLD_REASON_NODES]
                 if isinstance(node, str) and isinstance(reason, str) and reason
             )
     if not texts:
         return ""
-    joined = accept_neighbour_tests._strip_ansi("\n".join(texts[-(HOLD_REASON_NODES + 1):]))
-    return joined[-MAX_OUTPUT_TAIL_CHARS:]
+    return accept_neighbour_tests._strip_ansi("\n".join(texts[-(HOLD_REASON_NODES + 1):]))
+
+
+def _attempt_output_tail(payload: Mapping[str, Any], rows: Any) -> str:
+    """The last :data:`MAX_OUTPUT_TAIL_CHARS` a red run printed, ANSI stripped; ``""`` if none."""
+    return _attempt_output_full(payload, rows, MAX_OUTPUT_TAIL_CHARS)[-MAX_OUTPUT_TAIL_CHARS:]
+
+
+def _failure_text(output: str) -> str:
+    """The first bounded block of pytest failure text in ``output``; ``""`` when it has none.
+
+    NF-2026-02805: the first ``____ test ____`` traceback header and the ``E `` lines
+    that follow it up to the next header (the first failing node's block); without a
+    header, the first ``E `` lines. Cut to :data:`MAX_OUTPUT_TAIL_CHARS`.
+    """
+    lines = output.splitlines()
+    start = next((i for i, line in enumerate(lines) if _TRACEBACK_HEADER.match(line)), None)
+    block: list[str] = []
+    if start is not None:
+        block.append(lines[start])
+        for line in lines[start + 1:]:
+            if _TRACEBACK_HEADER.match(line):
+                break
+            if line.startswith("E "):
+                block.append(line)
+        if len(block) == 1:
+            return ""
+    else:
+        block = [line for line in lines if line.startswith("E ")]
+    return "\n".join(block)[:MAX_OUTPUT_TAIL_CHARS]
+
+
+def _attempt_output(payload: Mapping[str, Any], rows: Any) -> tuple[str, str]:
+    """``(output tail, failure text)`` of one red run, the text taken from the untrimmed output."""
+    full = _attempt_output_full(payload, rows, MAX_FAILURE_SCAN_CHARS)
+    return full[-MAX_OUTPUT_TAIL_CHARS:], _failure_text(full)
 
 
 def _payload(text: str) -> Mapping[str, Any]:

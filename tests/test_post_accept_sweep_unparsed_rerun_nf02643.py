@@ -112,7 +112,10 @@ def _queue_ids(hub: Path) -> list[str]:
 def test_red_then_green_rerun_clears_the_existing_hold(hub: Path) -> None:
     # The measured state: an earlier red left the hold and re-queued the flaky test.
     _enqueue(hub, "r1", ["tests/test_b953.py"])
-    first = sweep.run_sweep(hub, execute=_Scripted(_named(_FLAKY), _named(_FLAKY)))
+    # NF-2026-02805: a named red rerun is isolated once more before it holds (3 runs).
+    first = sweep.run_sweep(
+        hub, execute=_Scripted(_named(_FLAKY), _named(_FLAKY), _named(_FLAKY))
+    )
     assert first["status"] == sweep.STATUS_RED and first["hold"] is True
     hold = sweep.hold_state(hub)
     assert hold is not None and hold["failing_tests"] == [_FLAKY]
@@ -142,17 +145,18 @@ def test_red_then_green_rerun_clears_the_existing_hold(hub: Path) -> None:
 
 def test_red_then_named_red_keeps_the_hold_with_those_names(hub: Path) -> None:
     _enqueue(hub, "r1", ["tests/test_b953.py", "tests/test_other.py"])
-    execute = _Scripted(_unnamed(), _named(_OTHER))
+    # NF-2026-02805: the named red rerun is isolated once more (attempt 3), red again here.
+    execute = _Scripted(_unnamed(), _named(_OTHER), _named(_OTHER))
     result = sweep.run_sweep(hub, execute=execute)
-    # Unnamed: the rerun covers the whole union.
-    assert execute.serial_calls == [("tests/test_b953.py", "tests/test_other.py")]
+    # Unnamed: the rerun covers the whole union; the isolation covers only the names.
+    assert execute.serial_calls == [("tests/test_b953.py", "tests/test_other.py"), (_OTHER,)]
     assert result["status"] == sweep.STATUS_RED and result["hold"] is True
     assert result["cause"] == "neighbour_tests_failed" and result["failed_count"] == 1
     hold = sweep.hold_state(hub)
     assert hold is not None and hold["failing_tests"] == [_OTHER]
     record = _record(hub, result)
     assert record["needfix"]["failing_tests"] == [_OTHER]
-    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 2
+    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 3
     [recheck] = sweep.queued_entries(hub)
     assert recheck["tests"] == [_OTHER]
 
@@ -173,12 +177,14 @@ def test_unnamed_red_twice_keeps_the_hold(hub: Path) -> None:
 
 def test_the_rerun_happens_exactly_once_and_names_only_a_complete_list(hub: Path) -> None:
     _enqueue(hub, "r1", ["tests/test_b953.py", "tests/test_other.py"])
-    execute = _Scripted(_named(_FLAKY), _named(_FLAKY))
+    # NF-2026-02805: a named red rerun gets one more isolated run of those nodes, so the
+    # attempt count of this path is 3 (red, red, red); it still never exceeds that.
+    execute = _Scripted(_named(_FLAKY), _named(_FLAKY), _named(_FLAKY))
     result = sweep.run_sweep(hub, execute=execute)
-    # A complete name list (failed_omitted 0): only those nodes are rerun, once.
+    # A complete name list (failed_omitted 0): only those nodes are rerun, then isolated.
     assert execute.calls == [("tests/test_b953.py", "tests/test_other.py")]
-    assert execute.serial_calls == [(_FLAKY,)]
-    assert result["status"] == sweep.STATUS_RED and result["attempt_count"] == 2
+    assert execute.serial_calls == [(_FLAKY,), (_FLAKY,)]
+    assert result["status"] == sweep.STATUS_RED and result["attempt_count"] == 3
     assert sweep.hold_state(hub)["failing_tests"] == [_FLAKY]
 
 
