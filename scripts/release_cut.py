@@ -2343,11 +2343,13 @@ class ReleaseCut:
             "fallback_reason": _one_line(why) if why else None,
         }
 
-    def _guarded_impact_targets(self, base: str) -> tuple[tuple[str, ...], str]:
-        """``_impact_targets(base)``, with a raise as its named reason."""
+    def _guarded_impact_targets(
+        self, base: str, *, head_only: bool = False
+    ) -> tuple[tuple[str, ...], str]:
+        """``_impact_targets(base, head_only=...)``, with a raise as its named reason."""
 
         try:
-            return self._impact_targets(base)
+            return self._impact_targets(base, head_only=head_only)
         except Exception as exc:  # a failed selector never narrows the run
             return (), f"selector_failed:{type(exc).__name__}"
 
@@ -2391,7 +2393,7 @@ class ReleaseCut:
         missing = next((file for file in files if not (self.root / file).is_file()), None)
         if missing is not None:
             return (), self._drop_resume_entry(step, f"failed_node_missing:{missing}")
-        targets, reason = self._guarded_impact_targets(since)
+        targets, reason = self._guarded_impact_targets(since, head_only=True)
         if not targets:
             return skipped(reason or "impact_map_selected_nothing")
         neighbours, _ = _impact_modules()
@@ -2722,7 +2724,7 @@ class ReleaseCut:
             self._progress_inputs(step, since, record.carried)
         ):
             return skipped("inputs_digest_mismatch")
-        targets, reason = self._guarded_impact_targets(since)
+        targets, reason = self._guarded_impact_targets(since, head_only=True)
         if not targets:
             return skipped(reason or "impact_map_selected_nothing")
         carried = _unselected(sorted(record.passed), targets)
@@ -2872,7 +2874,29 @@ class ReleaseCut:
             return None
         return text
 
-    def _impact_targets(self, base: str) -> tuple[tuple[str, ...], str]:
+    def _untracked_allowed(self, paths: Sequence[str]) -> frozenset[str]:
+        """The ``paths`` that are dirty under --allow-dirty and absent from HEAD (NF-2026-02785).
+
+        ``git ls-tree HEAD`` names each path HEAD holds: the WSL suite runs on ``git archive
+        HEAD``, so a path outside it is in no tree that suite tests. When git cannot say, no
+        path counts as absent, so each stays a changed path the map must describe.
+        """
+
+        candidates = sorted(set(paths) & set(self.dirty_allowed))
+        if not candidates:
+            return frozenset()
+        try:
+            done = self._git("ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *candidates)
+        except (OSError, subprocess.SubprocessError):  # run_subprocess answers these itself
+            return frozenset()
+        if done.returncode != 0:
+            return frozenset()
+        held = {name for name in done.stdout.split("\0") if name}
+        return frozenset(candidates) - held
+
+    def _impact_targets(
+        self, base: str, *, head_only: bool = False
+    ) -> tuple[tuple[str, ...], str]:
         """The selector's tests for ``base`` to the working tree plus the invariants.
 
         A whole-suite cut records the map, so the map normally describes a release tag's
@@ -2905,6 +2929,11 @@ class ReleaseCut:
         ``accept_neighbour_tests.INVARIANT_TESTS`` file (the module size ratchet among
         them) and every changed test file; argv folding and the per-entry checks are
         that module's ``_impact_tests``.
+
+        ``head_only`` (a resume or carry from a recorded commit, NF-2026-02785) leaves each
+        --allow-dirty path HEAD does not hold out of the map check (``_untracked_allowed``):
+        the recorded verdicts describe commits, and no commit holds it. A dirty path HEAD
+        does hold, or an untracked one outside --allow-dirty, is checked as before.
         """
 
         neighbours, impact = _impact_modules()
@@ -2933,12 +2962,18 @@ class ReleaseCut:
             return (), f"impact_map_unavailable:{problem or 'map_schema_mismatch'}"
         # Each file left out of the selector's diff changed all the same.
         changed = sorted({*result.changed_paths, *held_out})
+        # NF-2026-02785: a path of the working tree that HEAD does not hold, passed through
+        # --allow-dirty, is in no tree the recorded commit's verdicts describe, so a run that
+        # resumes from one (head_only) does not ask the map about it.
+        outside = self._untracked_allowed(changed) if head_only else frozenset()
         # A changed test file runs whole whatever the map records of it and a release
         # document holds no code, so only the other changed paths need the map's edges.
         states = {
             path: neighbours._map_state(self.root, digests, path)
             for path in changed
-            if not impact.is_test_module(path) and path not in release_metadata.RELEASE_DOCUMENTS
+            if not impact.is_test_module(path)
+            and path not in release_metadata.RELEASE_DOCUMENTS
+            and path not in outside
         }
         unmapped = [
             path for path, state in states.items() if state == "unmapped" and path not in generated
