@@ -200,7 +200,9 @@ def test_a_raising_accept_is_a_named_refusal_and_releases_the_marker(tmp_path, t
 
     reply = _detach(tmp_path, _boom)
     assert reply["ok"] is False
-    assert reply["outcome"]["error"] == f"{accept_job.RAISED_REFUSAL}:RuntimeError"
+    # NF-2026-02801: the stable prefix is kept and the message is appended.
+    error = reply["outcome"]["error"]
+    assert error == f"{accept_job.RAISED_REFUSAL}:RuntimeError:validation exploded"
     assert len(wakes) == 1
 
 
@@ -214,7 +216,8 @@ def test_an_unwritable_job_log_still_stores_the_raised_refusal(
     _detach(tmp_path, _boom)
     threads[0].join(JOIN_SECONDS)
     reply = _detach(tmp_path, _boom)
-    assert reply["outcome"]["error"] == f"{accept_job.RAISED_REFUSAL}:RuntimeError"
+    error = reply["outcome"]["error"]
+    assert error == f"{accept_job.RAISED_REFUSAL}:RuntimeError:validation exploded"
     assert len(wakes) == 1
 
 

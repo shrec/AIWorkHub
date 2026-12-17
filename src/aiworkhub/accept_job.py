@@ -67,6 +67,11 @@ RAISED_REFUSAL = "accept_job_raised"
 OUTCOME_NOT_OBJECT = "accept_job_outcome_not_object"
 RESULT_UNREADABLE = "accept_job_result_unreadable"
 MAX_ERROR_CHARS = 200
+MAX_TRACEBACK_TAIL_CHARS = 2048
+RETRY_HINT = (
+    "retry_safe: call aiworkhub_agent_accept_review again with identical parameters;"
+    " the failed attempt is set aside and the accept runs afresh"
+)
 # The callback class of the outcome wake. ``task_fsm.TERMINAL_CALLBACK_CLASSES``
 # has no accept-outcome class; ``review_ready`` is the class a card in review
 # already wakes its manager with, and the job-scoped episode keeps this wake
@@ -309,6 +314,44 @@ def _start_thread(
     return thread
 
 
+def _job_log_reference(directory: Path, log: Path) -> str:
+    """The job log path relative to the repo root; absolute when not under it."""
+    depth = len(JOB_ROOT.parts)
+    root = directory.parents[depth] if len(directory.parents) > depth else None
+    if root is not None:
+        with contextlib.suppress(ValueError):
+            return log.relative_to(root).as_posix()
+    return str(log)
+
+
+def _raised_outcome(exc: BaseException, directory: Path, token: str) -> dict[str, Any]:
+    """The named refusal of a raising accept: what raised, and that a re-call is safe.
+
+    The full traceback goes to the job log; an unwritable log must not lose the
+    refusal or its wake.
+    """
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    log = hvs.stage_child_log(directory, token)
+    with contextlib.suppress(OSError):
+        with log.open("a", encoding="utf-8") as handle:
+            handle.write(formatted)
+    error = f"{RAISED_REFUSAL}:{type(exc).__name__}"
+    try:
+        message = " ".join(str(exc).split())
+    except Exception:  # noqa: BLE001 -- a raising __str__ must not lose the refusal or its wake
+        message = ""
+    if message:
+        error = f"{error}:{message}"
+    return {
+        "ok": False,
+        "error": error[:MAX_ERROR_CHARS],
+        "raised_traceback_tail": formatted[-MAX_TRACEBACK_TAIL_CHARS:],
+        "job_log": _job_log_reference(directory, log),
+        "retry_safe": True,
+        "retry_hint": RETRY_HINT,
+    }
+
+
 def run_job(
     directory: Path,
     token: str,
@@ -336,11 +379,7 @@ def run_job(
         try:
             outcome = hvs.wait_out_host_pending(run, sleep_fn=sleep_fn, clock_fn=clock_fn)
         except Exception as exc:  # noqa: BLE001 -- recorded by name below
-            # An unwritable job log must not lose the named refusal or its wake.
-            with contextlib.suppress(OSError):
-                with hvs.stage_child_log(directory, token).open("a", encoding="utf-8") as log:
-                    traceback.print_exc(file=log)
-            outcome = {"ok": False, "error": f"{RAISED_REFUSAL}:{type(exc).__name__}"[:MAX_ERROR_CHARS]}
+            outcome = _raised_outcome(exc, directory, token)
         if not isinstance(outcome, dict):
             outcome = {"ok": False, "error": OUTCOME_NOT_OBJECT}
         outcome.setdefault("request_id", request_id)
