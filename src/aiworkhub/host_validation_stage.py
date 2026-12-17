@@ -32,7 +32,10 @@ result is refused by name after a bounded number of attempts
 implementation that wrote it (``implementation_digest``) on the canonical base
 it ran against (``canonical_base_digest`` of the selected test inputs,
 NF-2026-01129); a result stamped by another implementation or computed on
-another base is renamed aside and re-run. The review
+another base is renamed aside and re-run. NF-2026-02766: a result another
+runtime version wrote on a compatible ``STAGE_SCHEMA_VERSION`` with the same
+tree digests is adopted, anything else it wrote is refused by name
+(``host_stage_version_skew:<theirs>:<ours>``) and re-run. The review
 packet shows it as its own section, accept refuses anything but ``passed``,
 and the ready tree stays for ``aiworkhub_manager_candidate_tree``.
 """
@@ -146,6 +149,34 @@ MERGE_CONFLICT_CODE = "promotion_merge_conflict"
 MERGE_CONFLICT_DETAIL = "host_stage_merge_conflict"
 CHANGED_DIGEST_FIELD = "canonical_changed_paths_digest"
 CHANGED_DIGEST_SCHEMA = b"aiworkhub.host_stage_canonical_changed_paths.v1"
+# NF-2026-02766: a detached stage child started by runtime N can outlive an
+# upgrade to N+1. result.json, the running marker and launch.json carry the
+# stage schema version and the runtime version that wrote them. A record of
+# another runtime is adopted only on a compatible schema (a result: with the
+# same tree digests), otherwise refused by name
+# ``host_stage_version_skew:<theirs>:<ours>`` and the stage restarted; every
+# adoption and refusal is recorded in HANDOVER_FILE. An unversioned record
+# (written before this change) keeps the rules it had: a result is final only
+# while all its existing digest fields match, otherwise it re-runs.
+STAGE_SCHEMA_VERSION = 1
+COMPATIBLE_STAGE_SCHEMA_VERSIONS = frozenset({STAGE_SCHEMA_VERSION})
+SCHEMA_VERSION_FIELD = "stage_schema_version"
+RUNTIME_VERSION_FIELD = "runtime_version"
+VERSION_SKEW_REFUSAL = "host_stage_version_skew"
+STAMP_CURRENT = "current"
+STAMP_COMPATIBLE = "compatible"
+STAMP_INCOMPATIBLE = "incompatible"
+STAMP_UNVERSIONED = "unversioned"
+_VERSION_TEXT = re.compile(r"[A-Za-z0-9._+-]{1,64}")
+HANDOVER_FILE = "version_handover.json"
+HANDOVER_SCHEMA_ID = "aiworkhub.host_stage_version_handover.v1"
+MAX_HANDOVER_EVENTS = 16
+HANDOVER_RESULT_ADOPTED = "result_adopted"
+HANDOVER_RESULT_REFUSED = "result_refused_restarted"
+HANDOVER_MARKER_ADOPTED = "running_marker_adopted"
+HANDOVER_MARKER_RETIRED = "running_marker_retired_restarted"
+HANDOVER_LAUNCH_ADOPTED = "launch_adopted"
+HANDOVER_LAUNCH_REFUSED = "launch_refused"
 MAX_BASE_INPUT_FILES = 20000
 _BASE_WALK_SKIP_DIRS = frozenset({"__pycache__", "node_modules"})
 TREE_FILE = "tree.json"
@@ -1864,23 +1895,88 @@ def read_result(repo_root: str | os.PathLike[str], request_id: str) -> dict[str,
     return _read_json(directory / RESULT_FILE)
 
 
+def _runtime_version() -> str | None:
+    """The running aiworkhub version; ``None`` when it cannot be imported."""
+    try:
+        from ._version import __version__
+    except ImportError:
+        return None
+    return str(__version__)
+
+
 def implementation_digest() -> str:
     """sha256 over the runtime version and this module's own bytes (NF-2026-01087).
 
     ``""`` when either cannot be read: an unreadable implementation never
     matches a stamped result, so the stage reruns (fails closed).
     """
+    version = _runtime_version()
+    if version is None:
+        return ""
     try:
-        from ._version import __version__
-
         source = Path(__file__).read_bytes()
-    except (ImportError, OSError):
+    except OSError:
         return ""
     digest = hashlib.sha256()
-    digest.update(str(__version__).encode("utf-8"))
+    digest.update(version.encode("utf-8"))
     digest.update(b"\0")
     digest.update(source)
     return digest.hexdigest()
+
+
+def version_stamp() -> dict[str, Any]:
+    """The schema/runtime stamp of result.json, the running marker and launch.json.
+
+    NF-2026-02766. An unreadable runtime version stamps ``""``, which no
+    runtime reads as compatible (fails closed: refused by name, restarted).
+    """
+    return {
+        SCHEMA_VERSION_FIELD: STAGE_SCHEMA_VERSION,
+        RUNTIME_VERSION_FIELD: _runtime_version() or "",
+    }
+
+
+def _stamped_version(record: Mapping[str, Any]) -> str:
+    """How this runtime reads ``record``'s version stamp: one of the ``STAMP_*`` names.
+
+    ``unversioned`` carries neither field (written before NF-2026-02766);
+    ``incompatible`` a schema outside ``COMPATIBLE_STAGE_SCHEMA_VERSIONS``, a
+    non-int schema or an empty/non-string runtime; ``current`` exactly this
+    runtime and schema; ``compatible`` another runtime on a compatible schema.
+    """
+    if SCHEMA_VERSION_FIELD not in record and RUNTIME_VERSION_FIELD not in record:
+        return STAMP_UNVERSIONED
+    schema = record.get(SCHEMA_VERSION_FIELD)
+    runtime = record.get(RUNTIME_VERSION_FIELD)
+    if (
+        type(schema) is not int
+        or schema not in COMPATIBLE_STAGE_SCHEMA_VERSIONS
+        or not isinstance(runtime, str)
+        or not runtime
+    ):
+        return STAMP_INCOMPATIBLE
+    ours = _runtime_version()
+    if ours and runtime == ours and schema == STAGE_SCHEMA_VERSION:
+        return STAMP_CURRENT
+    return STAMP_COMPATIBLE
+
+
+def _version_label(record: Mapping[str, Any]) -> str:
+    """``<runtime>@schema<n>``; untrusted text outside ``_VERSION_TEXT`` reads ``invalid``."""
+    if SCHEMA_VERSION_FIELD not in record and RUNTIME_VERSION_FIELD not in record:
+        return STAMP_UNVERSIONED
+    runtime = record.get(RUNTIME_VERSION_FIELD)
+    schema = record.get(SCHEMA_VERSION_FIELD)
+    text = runtime if isinstance(runtime, str) and _VERSION_TEXT.fullmatch(runtime) else "invalid"
+    level = str(schema) if type(schema) is int else "invalid"
+    return f"{text}@schema{level}"
+
+
+def version_skew_refusal(record: Mapping[str, Any]) -> str:
+    """``host_stage_version_skew:<theirs>:<ours>`` for a record another runtime wrote."""
+    theirs = _version_label(record)
+    ours = _version_label(version_stamp())
+    return f"{VERSION_SKEW_REFUSAL}:{theirs}:{ours}"[:200]
 
 
 class _BaseInputsOverflow(Exception):
@@ -2080,6 +2176,26 @@ def _result_is_final(
         return False
     current = implementation_digest()
     stamped = result.get(DIGEST_FIELD)
+    return (
+        bool(current)
+        and isinstance(stamped, str)
+        and stamped == current
+        and _result_digests_current(result, base_digest, correction_digest, changed_digest)
+    )
+
+
+def _result_digests_current(
+    result: Mapping[str, Any],
+    base_digest: str,
+    correction_digest: str = "",
+    changed_digest: str = "",
+) -> bool:
+    """Every stamp of :func:`_result_is_final` but the implementation digest.
+
+    The canonical base, the manager correction and, for a merge-conflict
+    failure, the candidate-changed paths' canonical bytes -- the tree digests a
+    result written by another runtime is adopted on (NF-2026-02766).
+    """
     stamped_base = result.get(BASE_DIGEST_FIELD)
     stamped_correction = result.get(CORRECTION_DIGEST_FIELD, "")
     if _is_merge_conflict_result(result):
@@ -2091,15 +2207,46 @@ def _result_is_final(
         ):
             return False
     return (
-        bool(current)
-        and isinstance(stamped, str)
-        and stamped == current
-        and bool(base_digest)
+        bool(base_digest)
         and isinstance(stamped_base, str)
         and stamped_base == base_digest
         and isinstance(stamped_correction, str)
         and stamped_correction == correction_digest
     )
+
+
+def _result_handover(
+    result: Mapping[str, Any] | None,
+    base_digest: str,
+    correction_digest: str = "",
+    changed_digest: str = "",
+) -> tuple[bool, str]:
+    """``(final, skew)``: whether accept may judge ``result``, and the named skew.
+
+    NF-2026-02766. A result :func:`_result_is_final` accepts is final with no
+    skew. One written by this runtime (or unversioned, before NF-2026-02766)
+    that is not final re-runs exactly as before (``(False, "")``). One written
+    by ANOTHER runtime on a compatible schema is adopted -- ``(True, skew)``,
+    recorded by name -- when it is not a transient ``error`` and every tree
+    digest (:func:`_result_digests_current`) matches; the implementation digest
+    necessarily differs and is the one stamp relaxed. Anything else from another
+    runtime -- another digest, an incompatible or unreadable schema stamp -- is
+    ``(False, skew)``: refused by name and restarted, never silently trusted.
+    """
+    if _result_is_final(result, base_digest, correction_digest, changed_digest):
+        return True, ""
+    if result is None or result.get("state") == "unreadable":
+        return False, ""
+    stamp = _stamped_version(result)
+    if stamp in (STAMP_CURRENT, STAMP_UNVERSIONED):
+        return False, ""
+    skew = version_skew_refusal(result)
+    adoptable = (
+        stamp == STAMP_COMPATIBLE
+        and result.get("state") != "error"
+        and _result_digests_current(result, base_digest, correction_digest, changed_digest)
+    )
+    return adoptable, skew
 
 
 def manager_correction_digest(patch: str) -> str:
@@ -2311,7 +2458,10 @@ def claim_running(
                 marker.unlink(missing_ok=True)
             continue
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"pid": os.getpid(), "started_at": _now(), "token": token}, handle)
+            json.dump(
+                {"pid": os.getpid(), "started_at": _now(), "token": token, **version_stamp()},
+                handle,
+            )
         return token
     return None
 
@@ -2323,6 +2473,75 @@ def release_running(directory: Path, token: str) -> None:
     with _marker_lock(directory):
         if owns_running(directory, token):
             (directory / RUNNING_FILE).unlink(missing_ok=True)
+
+
+def _record_handover(directory: Path, decision: str, refusal: str, key: object = "") -> None:
+    """Append one named version-handover decision to ``HANDOVER_FILE`` (NF-2026-02766).
+
+    Bounded to the last ``MAX_HANDOVER_EVENTS``; an identical decision on the
+    same ``key`` is recorded once, so a polling accept does not grow it. Takes
+    the marker lock itself: never call it while holding :func:`_marker_lock`.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    entry = {"decision": decision, "refusal": refusal[:200], "key": str(key or "")[:128]}
+    with _marker_lock(directory):
+        record = _read_json(directory / HANDOVER_FILE)
+        rows = record.get("events") if isinstance(record, Mapping) else None
+        events = [row for row in rows if isinstance(row, Mapping)] if isinstance(rows, list) else []
+        if any(all(row.get(name) == value for name, value in entry.items()) for row in events):
+            return
+        events.append({**entry, "recorded_at": _now()})
+        _write_json(
+            directory / HANDOVER_FILE,
+            {"schema_id": HANDOVER_SCHEMA_ID, "events": events[-MAX_HANDOVER_EVENTS:]},
+        )
+
+
+def _live_marker_skew(directory: Path) -> str:
+    """The named refusal for a live running marker of an incompatible schema, else ``""``.
+
+    A live marker another runtime wrote on a compatible schema is adopted:
+    accept waits for it and judges its result when it lands; the adoption is
+    recorded by name. An unversioned one (before NF-2026-02766) is waited for
+    exactly as before.
+    """
+    payload = _read_json(directory / RUNNING_FILE)
+    if payload is None or payload.get("state") == "unreadable":
+        return ""
+    stamp = _stamped_version(payload)
+    if stamp in (STAMP_CURRENT, STAMP_UNVERSIONED):
+        return ""
+    skew = version_skew_refusal(payload)
+    if stamp == STAMP_INCOMPATIBLE:
+        return skew
+    _record_handover(directory, HANDOVER_MARKER_ADOPTED, skew, payload.get("token"))
+    return ""
+
+
+def _retire_foreign_marker(directory: Path) -> str:
+    """Remove a DEAD running marker another runtime wrote; its named refusal, else ``""``.
+
+    NF-2026-02766: a versioned marker of another runtime (compatible schema or
+    not) whose process died is no failed attempt of this runtime: it is judged
+    and removed under :func:`_marker_lock`, recorded by name, and the stage
+    restarts. Unversioned and current markers are left to the attempt count.
+    """
+    marker = directory / RUNNING_FILE
+    if not marker.exists():
+        return ""
+    with _marker_lock(directory):
+        payload = _read_json(marker)
+        if (
+            payload is None
+            or payload.get("state") == "unreadable"
+            or _stamped_version(payload) not in (STAMP_COMPATIBLE, STAMP_INCOMPATIBLE)
+            or _marker_live(marker, None)
+        ):
+            return ""
+        marker.unlink(missing_ok=True)
+    skew = version_skew_refusal(payload)
+    _record_handover(directory, HANDOVER_MARKER_RETIRED, skew, payload.get("token"))
+    return skew
 
 
 # ----------------------------------------------------------------- orchestration
@@ -2594,6 +2813,8 @@ def _run_host_stage_claimed(
     result[DIGEST_FIELD] = implementation_digest()
     result[BASE_DIGEST_FIELD] = base_digest
     result[CORRECTION_DIGEST_FIELD] = correction_digest
+    # NF-2026-02766: the schema/runtime that wrote it, for a later runtime's handover.
+    result.update(version_stamp())
     # The per-command scratch and fallback HOME live in the repository's neutral
     # temp area (``neutral_scratch_root``), outside the candidate tree and the
     # runtime; the stage owns their removal, and that of the pre-NF-2026-01081
@@ -2927,7 +3148,13 @@ def _start_detached(directory: Path, token: str, launch: Mapping[str, Any]) -> N
     try:
         _write_json(
             launch_path,
-            {**launch, "schema_id": LAUNCH_SCHEMA_ID, "token": token, "written_at": _now()},
+            {
+                **launch,
+                **version_stamp(),
+                "schema_id": LAUNCH_SCHEMA_ID,
+                "token": token,
+                "written_at": _now(),
+            },
         )
         process = isolated.spawn_with_stdin_payload(
             subprocess.Popen,
@@ -3019,6 +3246,26 @@ def stage_child_main(argv: Sequence[str]) -> int:
             if not _launch_route_matches(launch, directory):
                 print("host_stage_child launch_route_mismatch", file=log, flush=True)
                 return 2
+            # NF-2026-02766: a launch file another runtime wrote runs here only on
+            # a compatible schema (adopted by name); an incompatible one is
+            # refused by name and its marker released, so the next accept restarts.
+            # An unversioned one (before this change) passed the schema_id check.
+            stamp = _stamped_version(launch)
+            if stamp in (STAMP_COMPATIBLE, STAMP_INCOMPATIBLE):
+                skew = version_skew_refusal(launch)
+                refused = stamp == STAMP_INCOMPATIBLE
+                print(
+                    f"host_stage_child {'refused' if refused else 'adopted'} {skew}",
+                    file=log,
+                    flush=True,
+                )
+                _record_handover(
+                    directory, HANDOVER_LAUNCH_REFUSED if refused else HANDOVER_LAUNCH_ADOPTED,
+                    skew, token,
+                )
+                if refused:
+                    release_running(directory, token)
+                    return 2
             if not _adopt_running(directory, token, os.getpid()):
                 print("host_stage_child marker_not_owned", file=log, flush=True)
                 return 0
@@ -3419,7 +3666,15 @@ def accept_step(
     # NF-2026-02557: a merge-conflict failure is keyed on the canonical bytes of
     # the sealed candidate paths, the very paths the stage's tree is built from.
     changed_digest = canonical_changed_paths_digest(repo_root, _sealed_paths(evidence))
-    if _result_is_final(result, base_digest, correction_digest, changed_digest):
+    # NF-2026-02766: a result another runtime wrote is adopted (recorded by
+    # name) or refused by name and restarted below -- never silently trusted.
+    final, skew = _result_handover(result, base_digest, correction_digest, changed_digest)
+    if final:
+        if skew:
+            try:
+                _record_handover(stage_dir(repo_root, request_id), HANDOVER_RESULT_ADOPTED, skew)
+            except Exception as exc:  # noqa: BLE001 -- a named refusal, never an escaping raise
+                return f"{ERROR_REFUSAL}:{type(exc).__name__}:{exc}"[:200]
         return _final_accept(repo_root, card, request_id, evidence)
     spec, paths, refusal = _stage_spec_and_paths(card, evidence)
     if spec is None:
@@ -3427,7 +3682,12 @@ def accept_step(
     try:
         directory = stage_dir(repo_root, request_id)
         if running_marker_live(directory):
-            return PENDING_REFUSAL
+            # NF-2026-02766: a live child of an incompatible schema is waited out
+            # by name (never run beside, never killed); its result is refused
+            # and the stage restarted once it lands.
+            return _live_marker_skew(directory) or PENDING_REFUSAL
+        # A dead marker another runtime wrote is no attempt of this one.
+        marker_skew = _retire_foreign_marker(directory)
         # NF-2026-02666: a dead marker without a result is one failed attempt;
         # after MAX_STAGE_ATTEMPTS the stage is refused by name, never restarted.
         never = _never_completed_refusal(
@@ -3462,19 +3722,37 @@ def accept_step(
             return PENDING_REFUSAL
         try:
             # A stage that finished between the read above and the claim is final.
-            if _result_is_final(
-                read_result(repo_root, request_id), base_digest, correction_digest, changed_digest
-            ):
+            latest = read_result(repo_root, request_id)
+            final, skew = _result_handover(
+                latest, base_digest, correction_digest, changed_digest
+            )
+            if final:
                 release_running(directory, token)
+                if skew:
+                    _record_handover(directory, HANDOVER_RESULT_ADOPTED, skew)
                 return _final_accept(repo_root, card, request_id, evidence)
-            _archive_superseded_result(directory)
+            archived = _archive_superseded_result(directory)
+            # An unversioned result (before NF-2026-02766) keeps answering
+            # ``host_validation_pending``, but its restart is still named.
+            named = skew or (
+                version_skew_refusal(latest)
+                if archived is not None
+                and latest is not None
+                and latest.get("state") != "unreadable"
+                and _stamped_version(latest) == STAMP_UNVERSIONED
+                else ""
+            )
+            if named:
+                _record_handover(
+                    directory, HANDOVER_RESULT_REFUSED, named, archived.name if archived else ""
+                )
         except BaseException:
             release_running(directory, token)
             raise
         _start_background(directory, request_id, token, stage_kwargs, launch)
     except Exception as exc:  # noqa: BLE001 -- a named refusal, never an escaping raise
         return f"{ERROR_REFUSAL}:{type(exc).__name__}:{exc}"[:200]
-    return PENDING_REFUSAL
+    return skew or marker_skew or PENDING_REFUSAL
 
 
 def accept_gate(repo_root: Path, card: Mapping[str, Any], request_id: str) -> str:
