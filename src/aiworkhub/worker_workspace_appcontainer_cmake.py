@@ -152,10 +152,13 @@ def _short_option(args: Sequence[str], flag: str) -> str | None:
 
 
 def is_build_output_row(tokens: Sequence[str]) -> bool:
-    """Whether ``tokens`` is a cmake build/configure/workflow row or ``ninja -C``."""
+    """Whether ``tokens`` is a cmake build/configure/workflow row, ``ninja -C``,
+    or ``ctest --preset`` (a plain ctest or ``ctest --test-dir`` is not)."""
     if not tokens:
         return False
-    tool, args = _tool_name(tokens[0]), list(tokens[1:])
+    tool, args = _tool_name(tokens[0]), [str(arg) for arg in tokens[1:]]
+    if tool in _CTEST_NAMES:
+        return bool(_option_value(args, "--preset")) and not _option_value(args, "--test-dir")
     if tool in _NINJA_NAMES:
         return any(arg == "-C" or (arg.startswith("-C") and len(arg) > 2) for arg in args)
     if tool not in _CMAKE_NAMES or not args:
@@ -186,9 +189,25 @@ def _resolved(tokens: Sequence[str], cwd: str | Path) -> tuple[Path | None, str 
     try:
         if tool in _NINJA_NAMES:
             return _normalised(_ninja_dir(args, base)), None
+        if tool in _CTEST_NAMES:
+            return _normalised(_ctest_dir(args, base)), None
         return _normalised(_cmake_dir(args, base)), None
     except _Unresolved as exc:
         return None, exc.reason
+
+
+def _ctest_dir(args: Sequence[str], base: Path) -> Path:
+    """``--test-dir`` (it wins when both are given), else the binaryDir of the
+    ``--preset`` test preset's configure preset, read from ``base`` -- the same
+    tables and fail-closed rules as a cmake preset row."""
+    chosen = _option_value(args, "--test-dir")
+    if chosen:
+        return base / chosen
+    preset = _option_value(args, "--preset")
+    if not preset:
+        raise _Unresolved
+    tables = _load_presets(base)
+    return _binary_dir(tables, _field(tables["testPresets"], preset, "configurePreset"), base)
 
 
 def _normalised(path: Path) -> Path:
@@ -593,14 +612,19 @@ class OutputDirDecision:
 def _source_anchor_denial(tokens: Sequence[str], root: Path, cwd: str | Path) -> str | None:
     """Why the dir a preset row reads presets from (``-S`` or ``cwd``) is not a
     plain dir of ``root``, else ``None``.  ``_load_presets`` confines includes
-    to that anchor, so the anchor itself must not lead out of the worktree."""
+    to that anchor, so the anchor itself must not lead out of the worktree.
+    A ctest preset row always reads them from ``cwd`` (its ``-S`` is a script)."""
     args = [str(arg) for arg in tokens[1:]]
-    if _tool_name(str(tokens[0])) not in _CMAKE_NAMES or not (
+    ctest = _tool_name(str(tokens[0])) in _CTEST_NAMES
+    if ctest:
+        if not is_build_output_row(tokens):
+            return None
+    elif _tool_name(str(tokens[0])) not in _CMAKE_NAMES or not (
         (args and args[0] == "--workflow") or _option_value(args, "--preset")
     ):
         return None
     base = os.path.abspath(str(cwd))
-    source = _short_option(args, "-S")
+    source = None if ctest else _short_option(args, "-S")
     anchor = os.path.normpath(os.path.join(base, source)) if source else base
     try:
         relative = os.path.relpath(anchor, os.path.abspath(str(root)))
@@ -797,14 +821,21 @@ def cmake_cache_entries(build_dir: str | Path | None, names: Iterable[str]) -> d
 def row_build_dir(tokens: Sequence[str], *, cwd: str | Path) -> Path | None:
     """The build tree a cmake row writes or a ctest row reads, else ``None``.
 
-    ctest reads ``--test-dir <dir>`` (relative to ``cwd``) or ``cwd`` itself.
+    ctest reads ``--test-dir <dir>`` (relative to ``cwd``), else the binaryDir
+    of the ``--preset`` test preset's configure preset (``None`` when that
+    cannot be pinned down: never a guess), else ``cwd`` itself.
     """
     if not tokens:
         return None
     if _tool_name(str(tokens[0])) in _CTEST_NAMES:
         base = Path(os.path.abspath(str(cwd)))
-        chosen = _option_value([str(arg) for arg in tokens[1:]], "--test-dir")
-        return _normalised(base / chosen) if chosen else base
+        args = [str(arg) for arg in tokens[1:]]
+        chosen = _option_value(args, "--test-dir")
+        if chosen:
+            return _normalised(base / chosen)
+        if _option_value(args, "--preset"):
+            return _resolved(tokens, cwd)[0]
+        return base
     return _resolved(tokens, cwd)[0]
 
 

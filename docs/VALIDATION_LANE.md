@@ -31,6 +31,10 @@ For a validation row of the form
   `include`s, with `inherits` followed and `${sourceDir}` / `${presetName}`
   expanded)
 - `ninja -C <dir> ...`
+- `ctest --preset <name>` (or `--preset=<name>`): the test preset's
+  `configurePreset` `binaryDir` gets the same grant as `cmake --build --preset`
+  (an unresolvable test preset grants nothing, and `--test-dir` / plain `ctest`
+  are unchanged);
 
 the lane resolves that row's build output directory
 (`worker_workspace_appcontainer_cmake.resolve_build_output_dir`) and grants it
@@ -86,8 +90,9 @@ record then carries
 
 A granted dir is recorded with `"granted": true` and `"reason": null`.
 
-Commands other than these cmake/ninja forms (`cmake -E`, `cmake -P`,
-`cmake --version`, `ninja` without `-C`, every non-cmake command) are
+Commands other than these cmake/ninja/`ctest --preset` forms (`cmake -E`,
+`cmake -P`, `cmake --version`, `ninja` without `-C`, plain `ctest`,
+`ctest --test-dir <dir>`, every other command) are
 unchanged: they get no extra grant and no receipt field. `ninja` keeps only
 its **last** `-C`, relative to the command's working directory, so
 `ninja -C out -C n` builds in `n`.
