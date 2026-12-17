@@ -103,24 +103,26 @@ def test_changed_paths_callable_is_lazy_without_env_skips() -> None:
     ],
 )
 def test_candidate_authored_skip_is_still_withheld(changed: set[str]) -> None:
-    """NF-2026-02374: a changed skipping file routes, marked; a changed conftest withholds."""
+    """NF-2026-02374/02747: a changed skipping file or conftest on its path routes, marked."""
     row = audit.apply_env_skip_audit(
         _green_row(CANONICAL_SKIP_OUTPUT), CANONICAL_SKIP_OUTPUT, changed_paths=lambda: changed
     )
-    if any(path.endswith("conftest.py") for path in changed):
-        _assert_withheld(row)
-        assert audit.ENV_SKIP_CANDIDATE_CHANGED not in row
-        return
     assert row["returncode"] == 0
     assert audit.VALIDATION_ENV_SKIPPED not in row
     assert audit.ENV_SKIP_CANONICAL not in row
     assert row[audit.ENV_SKIP_CANDIDATE_CHANGED] == ["tests/test_sandbox_lane.py"]
-    assert row[audit.ENV_SKIP_CANDIDATE_AUTHORED] == ["tests/test_sandbox_lane.py"]
+    conftests = sorted(path for path in changed if path.endswith("conftest.py"))
+    if conftests:
+        assert row[audit.ENV_SKIP_CANDIDATE_AUTHORED] == conftests
+        assert row[audit.ENV_SKIP_CHANGED_CONFTESTS] == conftests
+    else:
+        assert row[audit.ENV_SKIP_CANDIDATE_AUTHORED] == ["tests/test_sandbox_lane.py"]
+        assert audit.ENV_SKIP_CHANGED_CONFTESTS not in row
     assert row[audit.HOST_STAGE_COMMAND] == COMMAND
     assert [item["kind"] for item in row["known_unknown"]] == [audit.ENV_SKIP_CANDIDATE_CHANGED]
 
 
-def test_nested_conftest_on_path_withholds() -> None:
+def test_nested_conftest_on_path_routes_marked() -> None:
     output = (
         "SKIPPED [1] tests/lane/test_a.py:3: requires host\n"
         "1 passed, 1 skipped in 0.01s\n"
@@ -128,12 +130,16 @@ def test_nested_conftest_on_path_withholds() -> None:
     row = audit.apply_env_skip_audit(
         _green_row(output), output, changed_paths=lambda: {"tests/lane/conftest.py"}
     )
-    _assert_withheld(row)
+    assert row["returncode"] == 0
+    assert audit.ENV_SKIP_CANONICAL not in row
+    assert row[audit.ENV_SKIP_CANDIDATE_CHANGED] == ["tests/lane/test_a.py"]
+    assert row[audit.ENV_SKIP_CHANGED_CONFTESTS] == ["tests/lane/conftest.py"]
     sibling = audit.apply_env_skip_audit(
         _green_row(output), output, changed_paths=lambda: {"tests/other/conftest.py"}
     )
     assert sibling["returncode"] == 0
     assert sibling[audit.ENV_SKIP_CANONICAL] == ["tests/lane/test_a.py"]
+    assert audit.ENV_SKIP_CHANGED_CONFTESTS not in sibling
 
 
 def test_non_zero_exit_is_never_excused() -> None:

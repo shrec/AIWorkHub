@@ -71,14 +71,15 @@ def test_lane_shaped_64_skip_output_with_two_path_delta_routes() -> None:
     assert audit.VALIDATION_ENV_SKIPPED not in row
 
 
-def test_conftest_delta_names_the_conftest() -> None:
+def test_conftest_delta_routes_and_names_the_conftest() -> None:
     output = _lane_output()
     row = audit.apply_env_skip_audit(
         _row(output), output, changed_paths=lambda: ("tests/conftest.py", "src/a.py")
     )
-    assert row["returncode"] is None
-    assert row[REASON] == "conftest_changed:tests/conftest.py"
-    assert audit.HOST_STAGE_COMMAND not in row
+    assert row["returncode"] == 0
+    assert row[audit.HOST_STAGE_COMMAND]
+    assert REASON not in row
+    assert row[audit.ENV_SKIP_CHANGED_CONFTESTS] == ["tests/conftest.py"]
 
 
 def test_rootdir_file_delta_names_the_file() -> None:

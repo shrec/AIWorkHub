@@ -4,8 +4,9 @@ NF-2026-02371 kept a green row whose env-skips came from canonical-unchanged
 test files and routed its command to the accept-time host stage.  A skip in a
 file the candidate itself changed was withheld, and its recovery plan was a
 lane replay that repeats the same skip forever.  That row now routes the same
-way, marked candidate-authored; a changed conftest/rootdir file, a truncated or
-unparseable report and a timed-out row stay the NF-2026-02307 withhold, and a
+way, marked candidate-authored (NF-2026-02747: so does a changed conftest on its
+path); a changed rootdir file, a truncated or unparseable report and a
+timed-out row stay the NF-2026-02307 withhold, and a
 withheld env-skip row no longer recommends a lane replay.
 """
 
@@ -134,14 +135,24 @@ def test_host_run_still_env_skipping_the_changed_file_fails() -> None:
 @pytest.mark.parametrize(
     "changed",
     [
-        (SKIP_FILE, "tests/conftest.py"),
-        (SKIP_FILE, "conftest.py"),
         (SKIP_FILE, "pyproject.toml"),
         (SKIP_FILE, "tests/pytest.ini"),
+        (SKIP_FILE, "tests/conftest.py", "pyproject.toml"),
     ],
 )
-def test_changed_conftest_or_rootdir_file_withholds(changed: tuple[str, ...]) -> None:
+def test_changed_rootdir_file_withholds(changed: tuple[str, ...]) -> None:
     _assert_withheld(_audit(changed=changed))
+
+
+@pytest.mark.parametrize("conftest", ["tests/conftest.py", "conftest.py"])
+def test_changed_conftest_routes_marked_nf02747(conftest: str) -> None:
+    row = _audit(changed=(SKIP_FILE, conftest))
+    assert row["returncode"] == 0
+    assert audit.VALIDATION_ENV_SKIPPED not in row
+    assert row[audit.ENV_SKIP_CANDIDATE_CHANGED] == [SKIP_FILE]
+    assert row[audit.ENV_SKIP_CANDIDATE_AUTHORED] == [SKIP_FILE, conftest]
+    assert row[audit.ENV_SKIP_CHANGED_CONFTESTS] == [conftest]
+    assert row[audit.HOST_STAGE_COMMAND] == COMMAND
 
 
 def test_truncated_skip_report_withholds() -> None:
@@ -179,7 +190,7 @@ def test_timed_out_missing_or_raising_changed_paths_withhold() -> None:
 
 
 def test_withheld_env_skip_recovery_has_no_lane_replay_step() -> None:
-    row = _audit(changed=(SKIP_FILE, "tests/conftest.py"))
+    row = _audit(changed=(SKIP_FILE, "pyproject.toml"))
     _assert_withheld(row)
     disposition = validation_environment_disposition(
         terminal_state="validation_failed",

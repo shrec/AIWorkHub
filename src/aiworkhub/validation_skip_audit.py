@@ -48,6 +48,8 @@ ENV_SKIP_CANONICAL = "validation_env_skip_canonical"
 # NF-2026-02374: env-skip in a test file the candidate changed; routed, marked.
 ENV_SKIP_CANDIDATE_CHANGED = "validation_env_skip_candidate_changed"
 ENV_SKIP_CANDIDATE_AUTHORED = "env_skip_candidate_authored"
+# NF-2026-02747: candidate-changed conftests on a routed skip's path (subset of the marker).
+ENV_SKIP_CHANGED_CONFTESTS = "env_skip_changed_conftests"
 # Row keys whose skipped-path list routes the row's command to the host stage.
 ENV_SKIP_ROUTED_KEYS: tuple[str, ...] = (ENV_SKIP_CANONICAL, ENV_SKIP_CANDIDATE_CHANGED)
 HOST_STAGE_COMMAND = "host_stage_command"
@@ -240,8 +242,13 @@ def env_skip_split_or_reason(
     """``(split, "")`` when routable, else ``(None, reason)`` naming the withhold branch.
 
     The one definition of the routing decision (NF-2026-01170); the reason is one
-    of ``no_env_skips``, ``report_truncated``, ``unparseable_location``,
-    ``rootdir_file_changed:<path>`` or ``conftest_changed:<path>``.
+    of ``no_env_skips``, ``report_truncated``, ``unparseable_location`` or
+    ``rootdir_file_changed:<path>``.
+
+    NF-2026-02747: a candidate-changed ``conftest.py`` on a skipping file's
+    conftest chain no longer withholds (that made every conftest-editing card
+    unwinnable in the lane); it is appended to the candidate-authored list so
+    the row routes like a candidate-changed skipping file and the host decides.
 
     NF-2026-01150: with *scan* (from :func:`scan_environment_skips`) the path set
     comes from ALL parsed env-skip locations and the report is truncated only
@@ -266,11 +273,12 @@ def env_skip_split_or_reason(
     for path in sorted(changed):
         if PurePosixPath(path).name in PYTEST_ROOTDIR_FILES:
             return None, f"rootdir_file_changed:{path}"
-    for path in paths:
-        for conftest in conftest_chain(path):
-            if conftest in changed:
-                return None, f"conftest_changed:{conftest}"
-    return (paths, [path for path in paths if path in changed]), ""
+    authored = [path for path in paths if path in changed]
+    conftests = sorted(
+        {conftest for path in paths for conftest in conftest_chain(path) if conftest in changed}
+    )
+    authored.extend(conftest for conftest in conftests if conftest not in authored)
+    return (paths, authored), ""
 
 
 def env_skip_path_split(
@@ -279,12 +287,13 @@ def env_skip_path_split(
     *,
     scan: EnvSkipScan | None = None,
 ) -> tuple[list[str], list[str]] | None:
-    """``(skipping files, candidate-changed ones)``; ``None`` when the row must be withheld.
+    """``(skipping files, candidate-authored ones)``; ``None`` when the row must be withheld.
 
-    Withheld (``None``): no skips, a truncated report, an unparseable location,
-    a changed pytest rootdir file, or a changed ``conftest.py`` on any skipping
-    file's path.  Otherwise the second list names the skipping files the
-    candidate itself changed (NF-2026-02374); it is empty for a canonical skip.
+    Withheld (``None``): no skips, a truncated report, an unparseable location
+    or a changed pytest rootdir file.  Otherwise the second list names the
+    skipping files the candidate itself changed (NF-2026-02374), followed by
+    every changed ``conftest.py`` on a skipping file's path (NF-2026-02747);
+    it is empty for a canonical skip.
     The withhold reason is :func:`env_skip_split_or_reason`'s second element.
     """
     return env_skip_split_or_reason(skips, changed_paths, scan=scan)[0]
@@ -332,28 +341,35 @@ def env_skip_candidate_fields(
     Same routing evidence as :func:`env_skip_canonical_fields`, under the
     ``validation_env_skip_candidate_changed`` kind, plus the explicit
     ``env_skip_candidate_authored`` marker listing the changed skipping files.
+    NF-2026-02747: a changed ``conftest.py`` in *authored* is also listed under
+    ``env_skip_changed_conftests`` so the review packet shows why it routed.
     The accept-time host stage decides; nothing runs here.
     """
     command = row.get("declared_command") or row.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
+    conftests = [path for path in authored if PurePosixPath(path).name == "conftest.py"]
     prior = row.get("known_unknown")
     known = [dict(item) for item in prior if isinstance(item, Mapping)] if isinstance(prior, list) else []
-    known.append(
-        {
-            "kind": ENV_SKIP_CANDIDATE_CHANGED,
-            "paths": list(paths),
-            ENV_SKIP_CANDIDATE_AUTHORED: list(authored),
-            "reason": "environment skip in candidate-changed test file; host stage decides",
-        }
-    )
-    return {
+    entry: dict[str, Any] = {
+        "kind": ENV_SKIP_CANDIDATE_CHANGED,
+        "paths": list(paths),
+        ENV_SKIP_CANDIDATE_AUTHORED: list(authored),
+        "reason": "environment skip in candidate-changed test file; host stage decides",
+    }
+    fields: dict[str, Any] = {
         ENV_SKIP_CANDIDATE_CHANGED: list(paths),
         ENV_SKIP_CANDIDATE_AUTHORED: list(authored),
         "known_unknown": known,
         "env_skipped_tests": [dict(item) for item in skips],
         HOST_STAGE_COMMAND: command,
     }
+    if conftests:
+        entry[ENV_SKIP_CHANGED_CONFTESTS] = list(conftests)
+        entry["reason"] = "environment skip under a candidate-changed conftest; host stage decides"
+        fields[ENV_SKIP_CHANGED_CONFTESTS] = list(conftests)
+    known.append(entry)
+    return fields
 
 
 def apply_env_skip_audit(
@@ -378,9 +394,12 @@ def apply_env_skip_audit(
     timed-out row, or an unparseable location, the row is withheld.
 
     NF-2026-02374: an env-skip whose skipping file the candidate changed (no
-    changed conftest on its path, no changed rootdir file) is routed to the
-    accept-time host stage the same way, marked candidate-authored, instead of
-    a withhold whose lane replay would repeat the same skip forever.
+    changed rootdir file) is routed to the accept-time host stage the same
+    way, marked candidate-authored, instead of a withhold whose lane replay
+    would repeat the same skip forever.  NF-2026-02747: so is one whose
+    conftest chain holds a candidate-changed ``conftest.py``; the row also
+    lists those conftests under ``env_skip_changed_conftests``, and the host
+    stage fails closed when a routed file still env-skips there.
     """
     updated = dict(row)
     if updated.get("returncode") != 0:
