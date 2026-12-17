@@ -420,7 +420,9 @@ def append_event(
     present) always appends. The row is returned either way.
 
     Each rotation enforces ``max_archive_bytes`` of rotated history
-    (``_enforce_archive_retention``); only pure-duplicate rows are ever removed.
+    (``_enforce_archive_retention``): pure-duplicate rows are removed, and
+    archives whose requests are all terminal are summarized when a
+    terminal-request oracle is registered (``register_archive_summary``).
     """
 
     if max_active_bytes < 1024:
@@ -888,8 +890,9 @@ def _starting_already_recorded(
 # ``latest_events`` and the launcher's ``status`` -- are unchanged; two rows
 # (not one) are kept because the launcher's lineage fold records a repeated
 # sparse ``error`` a second time as ``retention_error``. History that is not a
-# pure duplicate is never dropped, so a ledger whose old rows are all distinct
-# stays over budget (counted as ``over_budget``).
+# pure duplicate is never dropped by compaction, so a ledger whose old rows are
+# all distinct stays over budget (counted as ``over_budget``) unless its
+# archives' requests are terminal and summarized (NF-2026-02749, below).
 #
 # Each archive is compacted once (a manifest beside the checkpoints remembers
 # which), merged into its older compacted neighbour in the same step when the
@@ -939,6 +942,8 @@ _RETENTION_STATS: dict[str, int] = {
     "skipped_spill": 0,
     "over_budget": 0,
     "failed": 0,
+    "summarized": 0,
+    "summary_held": 0,
 }
 
 
@@ -1026,6 +1031,8 @@ def _load_retention_manifest(path: Path) -> dict[str, Any]:
         "pending": None,
         "order": {},
         "deferred": {},
+        "summarized": {},
+        "held": {},
     }
     target = _retention_manifest_path(path)
     try:
@@ -1041,7 +1048,7 @@ def _load_retention_manifest(path: Path) -> dict[str, Any]:
         return manifest
     if not isinstance(data, dict) or data.get("schema_id") != _RETENTION_SCHEMA_ID:
         return manifest
-    for table in ("compacted", "deferred"):
+    for table in ("compacted", "deferred", "summarized"):
         marks = data.get(table)
         if isinstance(marks, dict):
             manifest[table] = {
@@ -1049,6 +1056,17 @@ def _load_retention_manifest(path: Path) -> dict[str, Any]:
                 for name, mark in marks.items()
                 if _is_archive_name(path, name) and _is_mark(mark)
             }
+    held = data.get("held")
+    if isinstance(held, dict):
+        # [size, mtime_ns, checked at (unix seconds)] (NF-2026-02749)
+        manifest["held"] = {
+            name: entry
+            for name, entry in held.items()
+            if _is_archive_name(path, name)
+            and isinstance(entry, list)
+            and len(entry) == 3
+            and all(type(item) is int for item in entry)
+        }
     order = data.get("order")
     if isinstance(order, dict):
         manifest["order"] = {
@@ -1085,6 +1103,8 @@ def _save_retention_manifest(path: Path, manifest: Mapping[str, Any]) -> None:
             "pending": manifest["pending"],
             "order": manifest.get("order", {}),
             "deferred": manifest.get("deferred", {}),
+            "summarized": manifest.get("summarized", {}),
+            "held": manifest.get("held", {}),
         },
         ensure_ascii=True,
         sort_keys=True,
@@ -1269,6 +1289,14 @@ def _duplicate_lines(sources: Sequence[Path]) -> _CompactionPlan:
                     runs[key] = (digest, [member])
     for _digest, members in runs.values():
         settle(members)
+    _set_order_bounds(plan, first, last)
+    return plan
+
+
+def _set_order_bounds(plan: _CompactionPlan, first: str | None, last: str | None) -> None:
+    """Record the first/last merge keys a plan keeps (an order key longer than
+    the manifest records makes the order unknown)."""
+
     if first is not None and last is not None:
         if (
             len(first) > _RETENTION_ORDER_KEY_MAX_CHARS
@@ -1276,7 +1304,6 @@ def _duplicate_lines(sources: Sequence[Path]) -> _CompactionPlan:
         ):
             plan.ordered = False  # unrecordable: treated as unknown order
         plan.bounds = [first, last]
-    return plan
 
 
 def _write_compacted(
@@ -1447,6 +1474,30 @@ def _enforce_archive_retention(
         _count_retention("failed")
 
 
+def enforce_archive_retention(
+    path: Path,
+    *,
+    max_archive_bytes: int = ARCHIVE_LEDGER_MAX_BYTES,
+    merge_bytes: int = ACTIVE_LEDGER_MAX_BYTES,
+) -> bool:
+    """One bounded retention pass outside a rotation, under the single-writer
+    append lock: a periodic janitor drains a backlog (and summarizes archives
+    with the registered policy) even in a process that never rotates.
+    ``False`` when there is no rotated history or no step was due; a failure
+    is counted, never raised (a held append lock raises ``TimeoutError``)."""
+
+    if not any(item != path for item in ledger_paths(path)):
+        return False
+    with _append_lock(path):
+        try:
+            return _apply_archive_retention(
+                path, max_archive_bytes=max_archive_bytes, merge_bytes=merge_bytes
+            )
+        except (OSError, ValueError, RecursionError):
+            _count_retention("failed")
+            return False
+
+
 def _ordered_chain(order: Mapping[str, list[str]], group: Sequence[Path]) -> bool:
     """True when every member's rows are known to be in merge-key order and
     each member's last key precedes the next member's first."""
@@ -1472,10 +1523,19 @@ def _record_order(manifest: dict[str, Any], name: str, plan: _CompactionPlan) ->
 
 
 def _merge_archives(
-    path: Path, manifest: dict[str, Any], group: Sequence[Path], *, spill: bool
+    path: Path,
+    manifest: dict[str, Any],
+    group: Sequence[Path],
+    *,
+    spill: bool,
+    summarized: bool = False,
 ) -> bool:
     """Merge ``group`` (adjacent, oldest first) into its newest member's name;
-    ``False`` when a spill makes the merge unsafe (nothing was written)."""
+    ``False`` when a spill makes the merge unsafe (nothing was written).
+    ``summarized``: every member is a summary (NF-2026-02749); the target is
+    summarized again as a whole by a later step (a request's rows that were
+    each the last of their own archive collapse there), and the retired and
+    rewritten names' indexes go once the retire finishes."""
 
     plan = _duplicate_lines(group)
     if spill and not plan.ordered:
@@ -1500,9 +1560,13 @@ def _merge_archives(
     manifest["compacted"][group[-1].name] = _archive_mark(group[-1])
     for member in group:
         manifest.setdefault("deferred", {}).pop(member.name, None)
+        manifest.setdefault("summarized", {}).pop(member.name, None)
+        manifest.setdefault("held", {}).pop(member.name, None)
     _record_order(manifest, group[-1].name, plan)
-    _finish_pending_merge(path, manifest)
+    finished = _finish_pending_merge(path, manifest)
     _save_retention_manifest(path, manifest)
+    if summarized and finished:
+        _retire_archive_indexes(path, {member.name for member in group})
     return True
 
 
@@ -1545,10 +1609,350 @@ def _compact_archive(
     manifest["compacted"][archive.name] = _archive_mark(archive)
 
 
-def _retention_step(
-    path: Path, manifest: dict[str, Any], *, max_archive_bytes: int, merge_bytes: int
+# --- Terminal-request archive summaries (NF-2026-02749) ----------------------
+#
+# Compaction drops pure duplicates only, so a ledger whose old rows are
+# distinct stayed over budget (measured: 42 archives / 2.1 GB, plus 430 MB of
+# checkpoints). With a terminal-request oracle registered for the ledger
+# (``register_archive_summary``; the task store's is
+# ``task_retention.register_process_ledger_summary``), a compacted archive
+# beyond the budget, older than the window and whose every request is terminal
+# is summarized in place. Only rows are removed, never rewritten (except a
+# ``collapsed_count``): per partition (request_id, task_id, event_kind,
+# event_type), the last row carrying each top-level field stays, and so does
+# every closure row (``CLOSURE_EVENT_STATES``), every row that is not a plain
+# snapshot (``_skippable_snapshot``: errors and failure states) and every row
+# without a request id.
+#
+# Why every fold is unchanged: a merge or replace fold keyed by request_id or
+# task_id, under any skip set and any keep/drop fields, takes each field of a
+# key from the LAST folded row of that key that carries it (replace: the last
+# folded row, which carries some field). That row is the last carrier of the
+# field in its partition, because a later one would share its key and kind
+# and be folded later, so it is kept. Dropped rows add their weight to a kept
+# row of their request that is neither a closure row nor the last of its
+# partition (``_summary_plan``), so ``persisted_row_count`` (the launcher's
+# ``event_count``), its status and ``closure_events`` are unchanged and no
+# row a reader shows verbatim gains ``collapsed_count``. A summary of an
+# ordered archive stays ordered, so a spill
+# never changes ``iter_events``' merge (an unordered one waits, as above).
+#
+# Fail closed: a request whose rows name no task id, an oracle error, or any
+# request the oracle does not report terminal holds the archive byte-
+# unchanged and out of every merge; it is rechecked after
+# ``_SUMMARY_RECHECK_SECONDS``. Age is read from the rotation stamp in the
+# archive's name (a rewrite resets mtime); an unparsable name is never old
+# enough. Summarized neighbours are then merged by the pending /
+# ``_retire_member`` protocol above, and once a rewrite or retire is published
+# the key indexes and checkpoints naming that archive are unlinked (they
+# could only be rejected and rebuilt).
+
+ARCHIVE_SUMMARY_MIN_AGE_SECONDS = 24 * 60 * 60
+_SUMMARY_RECHECK_SECONDS = 60 * 60
+# The fold key fields a summary is exact for: rows are partitioned by their
+# values (stringified as the folds key them) plus event_kind/event_type.
+_SUMMARY_KEY_FIELDS = ("request_id", "task_id")
+_SUMMARY_POLICY_MAX_LEDGERS = 8
+_ARCHIVE_STAMP = re.compile(r"\.(\d{8}T\d{6}\.\d{6})Z\.")
+_CHECKPOINT_FILE_NAME = re.compile(r"[0-9a-f]{32}\.json")
+
+# ``{request_id: task ids its rows name}`` -> the terminal request ids, or
+# ``None`` when that cannot be decided.
+TerminalRequestOracle = Callable[
+    [Mapping[str, frozenset[str]]], "frozenset[str] | None"
+]
+
+
+@dataclass(frozen=True)
+class ArchiveSummaryPolicy:
+    """Who decides that a request is terminal, and how old an archive must
+    be (by its rotation stamp) before it may be summarized."""
+
+    oracle: TerminalRequestOracle
+    min_age_seconds: float = ARCHIVE_SUMMARY_MIN_AGE_SECONDS
+
+
+_SUMMARY_POLICY_LOCK = threading.Lock()
+_SUMMARY_POLICIES: OrderedDict[str, ArchiveSummaryPolicy] = OrderedDict()
+
+
+def register_archive_summary(
+    path: Path,
+    oracle: TerminalRequestOracle,
+    *,
+    min_age_seconds: float = ARCHIVE_SUMMARY_MIN_AGE_SECONDS,
+) -> None:
+    """Let this process's rotations of ``path`` summarize archives whose
+    every request ``oracle`` reports terminal. Process-local, bounded to the
+    ``_SUMMARY_POLICY_MAX_LEDGERS`` most recently registered ledgers."""
+
+    if not min_age_seconds >= 0:
+        raise ValueError("process_event_summary_min_age_invalid")
+    key = str(path.resolve(strict=False))
+    with _SUMMARY_POLICY_LOCK:
+        _SUMMARY_POLICIES[key] = ArchiveSummaryPolicy(oracle, float(min_age_seconds))
+        _SUMMARY_POLICIES.move_to_end(key)
+        while len(_SUMMARY_POLICIES) > _SUMMARY_POLICY_MAX_LEDGERS:
+            _SUMMARY_POLICIES.popitem(last=False)
+
+
+def unregister_archive_summary(path: Path) -> None:
+    """Stop summarizing ``path``'s archives in this process."""
+
+    with _SUMMARY_POLICY_LOCK:
+        _SUMMARY_POLICIES.pop(str(path.resolve(strict=False)), None)
+
+
+def _summary_policy(path: Path) -> ArchiveSummaryPolicy | None:
+    with _SUMMARY_POLICY_LOCK:
+        return _SUMMARY_POLICIES.get(str(path.resolve(strict=False)))
+
+
+def _archive_rotated_at(name: str) -> float | None:
+    """The rotation time ``_rotate`` stamped into an archive name, or ``None``."""
+
+    match = _ARCHIVE_STAMP.search(name)
+    if match is None:
+        return None
+    try:
+        stamp = datetime.strptime(match.group(1), "%Y%m%dT%H%M%S.%f")
+    except ValueError:
+        return None
+    return stamp.replace(tzinfo=timezone.utc).timestamp()
+
+
+def _is_closure_row(row: Mapping[str, Any]) -> bool:
+    state = row.get("state")
+    return isinstance(state, str) and state in CLOSURE_EVENT_STATES
+
+
+def _summary_partition(row: Mapping[str, Any]) -> tuple[str, ...]:
+    return (
+        *(str(row.get(name) or "") for name in _SUMMARY_KEY_FIELDS),
+        str(row.get("event_kind") or ""),
+        str(row.get("event_type") or ""),
+    )
+
+
+def _summary_keep(
+    archive: Path, policy: ArchiveSummaryPolicy
+) -> set[int] | None:
+    """Line indexes of ``archive``'s request rows a summary keeps, or ``None``
+    when the archive must be held (see the section comment)."""
+
+    carriers: dict[tuple[str, ...], dict[str, int]] = {}
+    keep: set[int] = set()
+    tasks: dict[str, set[str]] = {}
+    with _open_archive(archive) as handle:
+        for line_index, raw in enumerate(handle):
+            row = _parse_ledger_line(raw)
+            if row is None:
+                continue
+            request = _row_request_key(row)
+            if request is None:
+                continue
+            task = row.get("task_id")
+            named = tasks.setdefault(request, set())
+            if isinstance(task, str) and task:
+                named.add(task)
+            if not _skippable_snapshot(row) or _is_closure_row(row):
+                keep.add(line_index)
+            last = carriers.setdefault(_summary_partition(row), {})
+            for name in row:
+                if name != COLLAPSED_COUNT_FIELD:
+                    last[name] = line_index
+    # No request at all is no evidence of terminality: held, never vacuous.
+    if not tasks or not all(tasks.values()):
+        return None
+    try:
+        terminal = policy.oracle(
+            {request: frozenset(named) for request, named in tasks.items()}
+        )
+    except Exception:  # noqa: BLE001 -- any oracle failure holds the archive
+        return None
+    if terminal is None or any(request not in terminal for request in tasks):
+        return None
+    for last in carriers.values():
+        keep.update(last.values())
+    return keep
+
+
+def _summary_plan(archive: Path, keep: set[int]) -> _CompactionPlan:
+    """Drop every request row of ``archive`` outside ``keep``.
+
+    A request's dropped weight lands on its first kept row that is neither a
+    closure row nor the last row of its partition: readers that show a row
+    verbatim show the latest one of a kind (the status tail, the latest
+    ``runtime_notice``, ``closure_events``), so none of those ever carries
+    ``collapsed_count`` (compaction keeps two rows of a run for the same
+    reason). When no such row is kept, the request's latest dropped row --
+    never the last of its partition -- is kept to carry it: one more original
+    row, in ledger order, before the kept last carriers of every field it
+    holds, so it changes no fold. The merge-order bounds cover every row (any
+    subset of them is as ordered)."""
+
+    plan = _CompactionPlan(drop=set(), collapsed={}, kept_bytes=0, ordered=True, bounds=[])
+    weights: dict[str, int] = {}
+    partition_last: dict[tuple[str, ...], int] = {}
+    # request -> [(line, own count, partition)] of its kept non-closure rows
+    candidates: dict[str, list[tuple[int, int, tuple[str, ...]]]] = {}
+    # request -> (line, own count, length) of its latest dropped row
+    latest_dropped: dict[str, tuple[int, int, int]] = {}
+    first: str | None = None
+    last: str | None = None
+    with _open_archive(archive) as handle:
+        for line_index, raw in enumerate(handle):
+            length = len(raw) if raw.endswith(b"\n") else len(raw) + 1
+            row = _parse_ledger_line(raw)
+            if row is not None:
+                order_key = _merge_order_key(row)
+                if last is not None and order_key < last:
+                    plan.ordered = False
+                first = order_key if first is None else first
+                last = order_key
+            request = None if row is None else _row_request_key(row)
+            if row is None or request is None:
+                plan.kept_bytes += length
+                continue
+            own = _collapsed_count(row)
+            partition = _summary_partition(row)
+            partition_last[partition] = line_index
+            if line_index not in keep:
+                plan.drop.add((0, line_index))
+                weights[request] = weights.get(request, 0) + 1 + own
+                latest_dropped[request] = (line_index, own, length)
+                continue
+            plan.kept_bytes += length
+            if not _is_closure_row(row):
+                candidates.setdefault(request, []).append((line_index, own, partition))
+    for request, weight in weights.items():
+        anchor = next(
+            (
+                (line_index, own)
+                for line_index, own, partition in candidates.get(request, ())
+                if partition_last[partition] != line_index
+            ),
+            None,
+        )
+        if anchor is None:
+            line_index, own, length = latest_dropped[request]
+            plan.drop.discard((0, line_index))
+            plan.kept_bytes += length
+            weight -= 1 + own
+            anchor = (line_index, own)
+        if weight:
+            plan.collapsed[(0, anchor[0])] = anchor[1] + weight
+            plan.kept_bytes += _COLLAPSED_FIELD_MAX_BYTES
+    _set_order_bounds(plan, first, last)
+    return plan
+
+
+def _checkpoint_names_any(target: Path, names: set[str]) -> bool:
+    """True when checkpoint ``target``'s header covers one of ``names``."""
+
+    try:
+        if not stat.S_ISREG(target.lstat().st_mode):
+            return False
+        with target.open("rb") as handle:
+            header = json.loads(handle.readline(_CHECKPOINT_HEADER_MAX_BYTES + 1))
+    except (OSError, ValueError, RecursionError):
+        return False
+    covers = header.get("covers") if isinstance(header, dict) else None
+    return isinstance(covers, list) and any(
+        isinstance(entry, list)
+        and bool(entry)
+        and isinstance(entry[0], str)
+        and entry[0] in names
+        for entry in covers
+    )
+
+
+def _retire_archive_indexes(path: Path, names: Iterable[str]) -> None:
+    """Unlink the key indexes and archive checkpoints naming any of ``names``
+    (archives just rewritten or retired). Best effort: a file left behind is
+    still rejected by its own coverage check, never served."""
+
+    retired = set(names)
+    try:
+        candidates = list(checkpoint_dir(path).iterdir())
+    except OSError:
+        return
+    for candidate in candidates:
+        name = candidate.name
+        if name.endswith(_KEY_INDEX_SUFFIX):
+            stale = name.rsplit(".", 2)[0] in retired
+        elif _CHECKPOINT_FILE_NAME.fullmatch(name):
+            stale = _checkpoint_names_any(candidate, retired)
+        else:
+            continue
+        if stale:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
+
+
+def _summary_due(
+    manifest: dict[str, Any],
+    archive: Path,
+    mark: list[int],
+    policy: ArchiveSummaryPolicy,
+    *,
+    spill: bool,
 ) -> bool:
-    """Run the oldest pending retention step; ``False`` when none is due."""
+    if spill and archive.name not in manifest["order"]:
+        return False  # not known to be ordered: waits for a spill-free rotation
+    rotated = _archive_rotated_at(archive.name)
+    now = time.time()
+    if rotated is None or now - rotated < policy.min_age_seconds:
+        return False
+    held = manifest.setdefault("held", {}).get(archive.name)
+    return not (
+        held is not None
+        and held[:2] == mark
+        and now - held[2] < _SUMMARY_RECHECK_SECONDS
+    )
+
+
+def _summarize_archive(
+    path: Path, manifest: dict[str, Any], archive: Path, policy: ArchiveSummaryPolicy
+) -> None:
+    """One step: summarize ``archive`` in place, or record it as held."""
+
+    held: dict[str, list[int]] = manifest.setdefault("held", {})
+    keep = _summary_keep(archive, policy)
+    if keep is None:
+        held[archive.name] = [*_archive_mark(archive), int(time.time())]
+        _count_retention("summary_held")
+        return
+    plan = _summary_plan(archive, keep)
+    if plan.drop:
+        _publish_compacted(
+            _write_compacted(path, [archive], plan.drop, plan.collapsed), archive
+        )
+        _count_retention("summarized")
+        _count_retention("rows_dropped", len(plan.drop))
+    mark = _archive_mark(archive)
+    held.pop(archive.name, None)
+    manifest["compacted"][archive.name] = mark
+    manifest.setdefault("summarized", {})[archive.name] = mark
+    _record_order(manifest, archive.name, plan)
+    if plan.drop:
+        _retire_archive_indexes(path, {archive.name})
+
+
+def _retention_step(
+    path: Path,
+    manifest: dict[str, Any],
+    *,
+    max_archive_bytes: int,
+    merge_bytes: int,
+    policy: ArchiveSummaryPolicy | None = None,
+) -> bool:
+    """Run the oldest pending retention step; ``False`` when none is due.
+
+    With a summary ``policy`` an archive merges only once summarized (a held
+    archive is never rewritten) and compaction never merges on its own."""
 
     segments = [item for item in ledger_paths(path) if item != path]
     archives = [item for item in segments if not _is_spill(path, item)]
@@ -1562,9 +1966,14 @@ def _retention_step(
     dropped = archives[:split]
     compacted: dict[str, list[int]] = manifest["compacted"]
     deferred: dict[str, list[int]] = manifest.setdefault("deferred", {})
+    summarized: dict[str, list[int]] = manifest.setdefault("summarized", {})
     marks = [_archive_mark(item) for item in dropped]
     done = [
         compacted.get(item.name) == mark for item, mark in zip(dropped, marks)
+    ]
+    mergeable = [
+        policy is None or summarized.get(item.name) == mark
+        for item, mark in zip(dropped, marks)
     ]
     for position, archive in enumerate(dropped):
         if not done[position]:
@@ -1572,17 +1981,31 @@ def _retention_step(
                 # Recorded beside a spill and left byte-identical; it is
                 # compacted once the spill is gone. Never a merge member.
                 continue
-            older = dropped[position - 1] if position and done[position - 1] else None
+            older = (
+                dropped[position - 1]
+                if position and done[position - 1] and policy is None
+                else None
+            )
             _compact_archive(
                 path, manifest, archive, older, spill=spill, merge_bytes=merge_bytes
             )
             return True
+        if not mergeable[position]:
+            assert policy is not None
+            if _summary_due(manifest, archive, marks[position], policy, spill=spill):
+                _summarize_archive(path, manifest, archive, policy)
+                return True
+            continue
         # Greedy: the oldest run of adjacent compacted archives that fits one
         # active file is merged; a lone one moves the window on.
         group = [archive]
         group_bytes = sizes[position]
         for offset in range(position + 1, len(dropped)):
-            if not done[offset] or group_bytes + sizes[offset] > merge_bytes:
+            if (
+                not done[offset]
+                or not mergeable[offset]
+                or group_bytes + sizes[offset] > merge_bytes
+            ):
                 break
             group.append(dropped[offset])
             group_bytes += sizes[offset]
@@ -1590,28 +2013,45 @@ def _retention_step(
             continue
         if spill and not _ordered_chain(manifest["order"], group):
             continue
-        if _merge_archives(path, manifest, group, spill=spill):
+        if _merge_archives(
+            path, manifest, group, spill=spill, summarized=policy is not None
+        ):
             return True
     return False
 
 
 def _apply_archive_retention(
-    path: Path, *, max_archive_bytes: int, merge_bytes: int
+    path: Path,
+    *,
+    max_archive_bytes: int,
+    merge_bytes: int,
+    policy: ArchiveSummaryPolicy | None = None,
 ) -> bool:
     """Run at most ``_RETENTION_STEPS_PER_CALL`` retention steps; ``True``
-    when one ran (more may be due: the next rotation continues)."""
+    when one ran (more may be due: the next rotation continues). ``policy``
+    defaults to the one registered for ``path`` (``register_archive_summary``);
+    without one no archive is summarized (NF-2026-02749)."""
 
+    if policy is None:
+        policy = _summary_policy(path)
     manifest = _load_retention_manifest(path)
     before = json.dumps(manifest, sort_keys=True)
     if manifest["pending"] is not None:
+        retiring = {manifest["pending"]["target"], *manifest["pending"]["members"]}
         finished = _finish_pending_merge(path, manifest)
         _save_retention_manifest(path, manifest)
         if not finished:
             return False
+        if policy is not None:
+            _retire_archive_indexes(path, retiring)
     _remove_orphan_compactions(path)
     steps = 0
     while steps < _RETENTION_STEPS_PER_CALL and _retention_step(
-        path, manifest, max_archive_bytes=max_archive_bytes, merge_bytes=merge_bytes
+        path,
+        manifest,
+        max_archive_bytes=max_archive_bytes,
+        merge_bytes=merge_bytes,
+        policy=policy,
     ):
         steps += 1
         if manifest["pending"] is not None:
@@ -1621,13 +2061,15 @@ def _apply_archive_retention(
         manifest["compacted"],
         manifest["order"],
         manifest.setdefault("deferred", {}),
+        manifest.setdefault("summarized", {}),
+        manifest.setdefault("held", {}),
     ):
         for name in [name for name in table if name not in present]:
             del table[name]
     if json.dumps(manifest, sort_keys=True) != before:
         _save_retention_manifest(path, manifest)
     # Counted per call that ends above the budget: either work is still due
-    # or the history beyond the budget is all distinct rows.
+    # or the history beyond the budget is all distinct rows (or held).
     remaining = sum(
         _archive_mark(item)[0] for item in ledger_paths(path) if item != path
     )

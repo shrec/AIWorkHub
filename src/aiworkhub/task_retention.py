@@ -1271,6 +1271,19 @@ def run_automatic_hygiene(
     if os.environ.get("AIWORKHUB_ALLOW_WRITES") != "1":
         summary.update(ok=False, reasons={"writes_disabled": 1})
         return summary
+    # The process ledger's terminal-request archives are summarized by this
+    # process's rotations and by one bounded retention pass per hygiene run
+    # (NF-2026-02749), so a backlog drains even where nothing rotates. A
+    # failure (e.g. a held append lock) only leaves archives as they are and
+    # is counted in ``ledger_retention_stats``; it never fails hygiene.
+    try:
+        from . import process_event_ledger
+
+        process_event_ledger.enforce_archive_retention(
+            register_process_ledger_summary(root)
+        )
+    except (OSError, ValueError):
+        pass
     try:
         config = hygiene_config()
         rows = _hygiene_rows(root)
@@ -1376,6 +1389,76 @@ def _retained_task_row(root: Path | str, task_id: str) -> dict[str, Any] | None:
     return None
 
 
+# SQLite's default host-parameter limit is 999; stay well under it.
+_LEDGER_ORACLE_CHUNK = 500
+
+
+def terminal_ledger_requests(
+    root: Path | str, requests: Mapping[str, frozenset[str]]
+) -> frozenset[str] | None:
+    """The process-ledger requests whose every named task is decided here
+    (``DECIDED_TASK_STATUSES``: nothing can revive it), for archive summaries
+    (NF-2026-02749). A task missing from ``tasks`` counts as decided only
+    while a retention batch holds it (quarantine takes archived tasks only);
+    any other unknown task keeps its request out of the answer, and a store
+    error answers ``None``. Read-only; never cached."""
+
+    wanted = sorted({task for tasks in requests.values() for task in tasks})
+    decided: set[str] = set()
+    try:
+        connection = _connect(root, readonly=True)
+    except (task_store.TaskStoreError, sqlite3.Error, OSError):
+        return None
+    try:
+        live: set[str] = set()
+        for start in range(0, len(wanted), _LEDGER_ORACLE_CHUNK):
+            chunk = wanted[start : start + _LEDGER_ORACLE_CHUNK]
+            rows = connection.execute(
+                "SELECT task_id, status, worker_status, archived_at FROM tasks "
+                f"WHERE task_id IN ({', '.join('?' for _ in chunk)})",
+                chunk,
+            )
+            for row in rows:
+                task_id = str(row["task_id"])
+                live.add(task_id)
+                if task_store.canonical_status(dict(row)) in DECIDED_TASK_STATUSES:
+                    decided.add(task_id)
+        missing = {task_id for task_id in wanted if task_id not in live}
+        if missing and _table_exists(connection):
+            # One pass over the batches per call (never one payload scan per
+            # task): every quarantined task id, matched against the missing.
+            # A malformed payload is a store error: the answer is ``None``.
+            quarantined = connection.execute(
+                "SELECT json_extract(item.value, '$.task_id') "
+                "FROM task_retention_batches AS batch, "
+                "json_each(batch.payload_json, '$.tasks') AS item"
+            )
+            for (task_id,) in quarantined:
+                if isinstance(task_id, str) and task_id in missing:
+                    decided.add(task_id)
+    except sqlite3.Error:
+        return None
+    finally:
+        connection.close()
+    return frozenset(
+        request for request, tasks in requests.items() if tasks and tasks <= decided
+    )
+
+
+def register_process_ledger_summary(root: Path | str) -> Path:
+    """Let this process's rotations of ``root``'s process event ledger
+    summarize archives whose requests are all terminal in this task store
+    (NF-2026-02749). Returns the ledger path."""
+
+    from . import process_event_ledger
+
+    path = _process_event_log_path(root)
+    process_event_ledger.register_archive_summary(
+        path, lambda requests: terminal_ledger_requests(root, requests)
+    )
+    return path
+
+
 def _task_has_local_history(root: Path | str, task_id: str, *, retained_fn: Any = None) -> bool:
     """True when this host ever held ``task_id``: live events or a retention batch."""
 
@@ -1458,10 +1541,12 @@ __all__ = [
     "preview",
     "purge",
     "quarantine",
+    "register_process_ledger_summary",
     "restore",
     "hygiene_config",
     "run_automatic_hygiene",
     "run_records_janitor",
     "task_family",
+    "terminal_ledger_requests",
     "validate_accepted_cleanup_evidence",
 ]
