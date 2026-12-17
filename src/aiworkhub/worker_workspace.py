@@ -4356,12 +4356,20 @@ def create_combined_validation_workspace(
     union_card = dict(card)
     union_card.pop("rework_predecessor", None)  # never re-inherit it (NF-2026-01735)
     union_card["allowed_writes"] = union_allowed
+    # NF-2026-02772: the untracked canonical delta never seeds the import closure
+    # (one unparsable reference file failed a C-only card); the overlay below
+    # copies it byte-for-byte and the unexpected/missing check still covers it.
+    seed_card = {
+        **union_card,
+        "allowed_writes": sorted(set(source_workspace.allowed_writes) | set(canonical_tracked)),
+    }
     source_digest = hashlib.sha256(
         source_workspace.request_id.encode("utf-8")
     ).hexdigest()[:32]
     request_id = f"union2_{source_digest}_{uuid.uuid4().hex[:16]}"
-    combined = create_workspace(repo, request_id, union_card, "validation")
+    combined = create_workspace(repo, request_id, seed_card, "validation")
     try:
+        combined = replace(combined, allowed_writes=tuple(union_allowed))  # scope as before
         gate_tree_commit.require_head(combined.base_oid, head_before)  # NF-2026-02589
         # ``create_workspace`` seeds only the sparse closure, so tracked modules the
         # repo-declared checks import are absent.  Expand to the full ``HEAD`` union
