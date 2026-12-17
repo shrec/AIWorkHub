@@ -1879,6 +1879,12 @@ def launch_isolated(
             declared_dependency_materialized_inputs = [
                 str(p) for p in (card.get("dependency_materialized_inputs") or [])
             ]
+            # NF-2026-02763: audit only -- the validated globs whose live
+            # files seeded this worktree, from the very call the seed closure
+            # makes, so the record matches the overlay exactly.
+            from .worker_materialize import card_materialize_globs
+
+            declared_materialize = card_materialize_globs(card)
             immutable_input_manifest = _path_manifest(
                 self.repo, declared_immutable_inputs
             )
@@ -2111,6 +2117,7 @@ def launch_isolated(
                 ),
                 "immutable_inputs": declared_immutable_inputs,
                 "dependency_materialized_inputs": declared_dependency_materialized_inputs,
+                "materialize": declared_materialize,  # NF-2026-02763 audit
                 "immutable_input_manifest": immutable_input_manifest,
                 "residual_contract_manifest": residual_contract_manifest,
                 # NF-2026-02723: which conflicts the prompt carried and whether

@@ -294,8 +294,37 @@ def _declared_workspace_seed_closure(
         + list(required_card_inputs)
         + list(validation_inputs)
     )
+    # NF-2026-02763: sparse checkout seeds only TRACKED files at HEAD, so the
+    # card's OWN materialize globs (never the repo default) also overlay their
+    # live files, untracked or gitignored included.  Only regular files inside
+    # the repository, outside bulk/secret trees, are seeded (see
+    # materialize_overlay_seedable); directories and symlinks stay the sparse
+    # checkout's job.
+    from .worker_materialize import (
+        card_materialize_globs,
+        materialize_overlay_seedable,
+    )
+
+    materialize_seeded = [
+        relative
+        for relative in _expand_declared(
+            source_root,
+            [
+                f"{glob}/**"
+                if not any(ch in glob for ch in "*?[") and (source_root / glob).is_dir()
+                else glob
+                for glob in card_materialize_globs(card)
+            ],
+        )
+        if materialize_overlay_seedable(source_root, relative)
+    ]
     declared += repo_validation_input_paths(source_root) if __package__ else []
-    live_seeded = _expand_declared(source_root, declared)
+    # The vetted materialize paths join AFTER the expansion; expanding them
+    # again would glob a name such as ``[ab].txt`` into siblings no check
+    # ever saw.
+    live_seeded = sorted(
+        set(_expand_declared(source_root, declared)) | set(materialize_seeded)
+    )
     live_seeded = _resolve_local_quoted_includes(
         source_root,
         live_seeded,

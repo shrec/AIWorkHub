@@ -32,7 +32,7 @@ import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .dart_project import is_dart_project
@@ -371,3 +371,51 @@ def expand_full_tree(
     """Full-tree expansion for the validation and reproduction trees."""
     policy = checkout_policy(card, repo, error=failure)
     policy.expand_full_tree(path, run=run, timeout=timeout, failure=failure)
+
+
+def card_materialize_globs(card: Mapping[str, Any]) -> list[str]:
+    """NF-2026-02763: the card's OWN validated materialize globs.
+
+    Never the repository default list.  The seed overlay and the launch
+    request's audit record both read this one value, so the audit names
+    exactly the globs whose live files seeded the worktree.
+    """
+    return list(validate_card_checkout(card.get("materialize"), card.get("checkout"))[0])
+
+
+def materialize_overlay_seedable(source_root: Path, relative: str) -> bool:
+    """Whether one expanded materialize path may be seeded from the live tree.
+
+    Refuses bulk/secret trees (dependency/cache dirs, virtualenvs, runtime
+    state, scratch, ``.env`` paths) and anything that is not a regular file
+    reached through real directories inside ``source_root``: a symlink at any
+    component, or a path whose resolution leaves the repository, seeds nothing.
+    The denylist compares case-folded names, so ``.ENV`` or ``Node_Modules``
+    on a case-insensitive filesystem is refused too.  An unreadable path fails
+    closed with ``WorkspaceError``, never skipped.
+    """
+    from . import worker_workspace as _ww  # function-local: no import cycle
+
+    parts = PurePosixPath(relative.replace("\\", "/")).parts
+    folded = [part.casefold() for part in parts]
+    if not folded or any(
+        part in _ww._NPM_SUPPORT_EXCLUDED_DIRS
+        or part in (".venv", "venv", ".aiworkhub", ".scratch")
+        for part in folded
+    ):
+        return False
+    if any(part == ".env" or part.startswith(".env.") for part in folded):
+        return False
+    try:
+        current = source_root
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                return False
+        if not current.is_file():
+            return False
+        root = source_root.resolve()
+        resolved = current.resolve()
+        return resolved.is_relative_to(root) and resolved == root.joinpath(*parts)
+    except OSError as exc:
+        raise _ww.WorkspaceError(f"materialize_seed_unreadable:{relative}") from exc
