@@ -47,6 +47,7 @@ import functools
 import hashlib
 import json
 import re
+import shlex
 import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -1261,6 +1262,79 @@ def with_package_gate(
         commands.append(gate)
         roles.append("generic")
     return commands, roles
+
+
+def _required_test_path(output: str) -> str:
+    """The slash-normalized ``tests/**/test_*.py`` path, or ``""`` for any other output."""
+    path = str(output).strip().replace("\\", "/")
+    if path.startswith("./"):
+        path = path[2:]
+    parts = path.split("/")
+    if (
+        len(parts) < 2
+        or parts[0] != "tests"
+        or any(not part or part in {".", ".."} for part in parts)
+        or any(ch in path for ch in "*?[")
+    ):
+        return ""
+    name = parts[-1]
+    if not (name.startswith("test_") and name.endswith(".py")):
+        return ""
+    return path
+
+
+def _validation_row_covers(row: str, test_path: str) -> bool:
+    """True when a shlex token of ``row`` is ``test_path`` or a directory holding it."""
+    text = str(row).replace("\\", "/")
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        tokens = text.split()
+    for token in tokens:
+        token = token.split("::", 1)[0]
+        if token.startswith("./"):
+            token = token[2:]
+        token = token.rstrip("/")
+        if not token:
+            continue
+        if token == "." or token == test_path or test_path.startswith(token + "/"):
+            return True
+    return False
+
+
+def with_required_test_validation(
+    required_outputs: Sequence[str],
+    validation: Sequence[str],
+    validation_roles: Sequence[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Append ``python -m pytest -q <path>`` for each required test no row runs.
+
+    NF-2026-02780: a card whose ``required_outputs`` name a new
+    ``tests/**/test_*.py`` file but whose validation never runs it reached
+    review with that test never executed. A row covers a test file when one of
+    its shlex tokens (any ``::node`` suffix stripped, slashes normalized) equals
+    the path or is a directory prefix of it. Roles stay aligned: each appended
+    row gets ``generic`` when the card carries roles. A caller's own
+    commands/roles length mismatch is left for normalization to report.
+    Returns ``(commands, roles, appended)``; ``appended`` is empty when nothing
+    was added.
+    """
+    commands, roles = list(validation), list(validation_roles)
+    if roles and len(commands) != len(roles):
+        return commands, roles, []
+    appended: list[str] = []
+    for output in required_outputs:
+        path = _required_test_path(output)
+        if not path:
+            continue
+        if any(_validation_row_covers(row, path) for row in commands):
+            continue
+        row = f"python -m pytest -q {path}"
+        commands.append(row)
+        appended.append(row)
+        if roles:
+            roles.append("generic")
+    return commands, roles, appended
 
 
 def _caller_validation_commands(

@@ -579,6 +579,16 @@ def create_task(
             destination_grants.append(grant)
     if task_type == "code" and (writes2 or outputs2) and not validation2:
         return _lifecycle_error("code_task_validation_required", 2)
+    # NF-2026-02780: a required tests/**/test_*.py no validation row runs gets its
+    # own pytest row (roles stay aligned). A template receipt hashes its exact
+    # list, and an empty validation is an explicit exemption: both stay as bound.
+    validation_auto_appended: list[str] = []
+    if template_provenance is None and not read_only and validation2:
+        validation2, validation_roles2, validation_auto_appended = (
+            task_templates.with_required_test_validation(
+                outputs2, validation2, validation_roles2
+            )
+        )
     # The gate above is opt-in twice over: it fires only for task_type "code",
     # and only when the card has a write scope.  A "research" or
     # "data_classification" card with the same write scope declared zero
@@ -1458,6 +1468,8 @@ def create_task(
     result.update(_task_create_warnings.objective_network_advisory_fields(objective, acceptance))  # NF-2026-02514
     if validation_normalization:
         result["validation_normalization"] = validation_normalization
+    if validation_auto_appended:  # NF-2026-02780: rows already in the stored validation
+        result["validation_auto_appended"] = validation_auto_appended
     if validation_head_warnings:
         result["validation_head_warnings"] = sorted(set(validation_head_warnings))
     from .worker_materialize import checkout_create_warnings  # NF-2026-02553, advisory only
