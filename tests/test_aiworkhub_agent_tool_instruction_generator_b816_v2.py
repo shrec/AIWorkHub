@@ -124,7 +124,13 @@ def test_three_provider_projections_derive_from_same_policy_and_stay_bounded() -
     assert tuple(rendered) == instr.PROVIDERS
     for provider, text in rendered.items():
         assert provider in text
-        assert canonical in text
+        # NF-2026-02738: each provider block is its per-seat render; the full
+        # canonical is the reference document, which only a self-hosting block
+        # names (a hosted repo never has that file).
+        assert text == instr.render_seat_block(provider)
+        assert canonical not in text
+        assert instr.REFERENCE_DOC not in text
+        assert instr.REFERENCE_DOC in instr.render_seat_block(provider, self_hosting=True)
         assert text.count(instr.START) == 1
         assert text.count(instr.END) == 1
         assert len(text.encode("utf-8")) <= instr.PROJECTION_MAX_BYTES
@@ -139,14 +145,17 @@ def test_claude_projection_starts_with_manager_graph_loop() -> None:
     canonical_at = text.index("# AIWorkHub MCP tool-use policy")
     assert preamble_at < canonical_at
     for required in (
-        "Before Read, Grep, Glob, Bash or filesystem discovery",
+        # NF-2026-02738: the startup lines were tightened to fit
+        # CLAUDE_SEAT_MAX_CHARS; each rule is still stated once.
+        "First, call aiworkhub_manager_bootstrap",
         "call aiworkhub_manager_bootstrap",
-        "verified bootstrap/repository_current repository outranks host cwd",
+        "verified repository outranks cwd",
         "switch/reload the route",
-        "aiworkhub_manager_source_graph_query first with focus or slice",
-        "workflow_stage=orientation",
-        "report the MCP problem instead of silently bypassing AIWorkHub",
-        "Direct Claude chats use manager tools",
+        "aiworkhub_manager_source_graph_query first (focus/slice)",
+        # NF-2026-02738: "workflow_stage=orientation" contradicted the
+        # server-inference rule and was dropped from the per-seat block.
+        "report the MCP problem, never bypass AIWorkHub",
+        'Seat duties: the "Manager role:" rules below.',
     ):
         assert required in text
     assert 'mode="file"' in text

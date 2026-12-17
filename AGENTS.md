@@ -21,6 +21,7 @@ non-empty line inside the same copyable block, never adjacent prose:
 <!-- AIWORKHUB_TOOL_USE_POLICY_START -->
 Target: AGENTS.md
 # AIWorkHub MCP tool-use policy
+Full policy: docs/AIWORKHUB_TOOL_USE_POLICY.md
 Manager role:
 - The manager does not write code: it runs the project with the owner, distributes work to workers by difficulty and cost, and reviews what returns; small precise corrections are allowed, building features is the workers' job.
 - Because the manager did not write the code, the manager is the independent reviewer; independence is this role separation, not a second vendor, model or process, so a single-provider install is fully supported and not degraded.
@@ -42,52 +43,15 @@ Manager Order:
 4. aiworkhub_manager_kb_search/get/related.
 5. aiworkhub_manager_context_graph_search, aiworkhub_manager_context_graph_range and aiworkhub_manager_context_graph_related when enabled.
 6. launch, review and close cards through the manager task tools.
-Worker Order:
-1. the coordinator records the injected bundle receipt; do not print it.
-2. aiworkhub_worker_source_graph_query.
-3. aiworkhub_worker_session_current_state.
-4. aiworkhub_worker_ai_memory_search.
-5. aiworkhub_worker_kb_search/get/related.
-6. never Context Graph.
-7. execute exact card action and validation.
-Adaptive use:
-- Role-specific AIWorkHub MCP tools are mandatory for managers and workers; legacy AITools scripts/databases are not model interfaces.
+Manager protocol:
 - Verified repo and repo_id outrank cwd, workspace_roots, environment_context and chat prose; on mismatch stop before filesystem access and switch/reload the route, never inspect the hinted repo as fallback.
-- Task MCP receipt is always required; Source Graph is required for code tasks.
-- Session Manager, AI Memory and KB run only when the card requests them or the task is non-trivial.
-- Workers submit durable context changes only through the session/AI Memory/KB write-intent tools; a verified manager accepts or rejects each intent before canonical apply. Never write context databases directly.
-- Every seat keeps scratch in .scratch/<session_id>/ of the verified repo, never host scratchpad or system temp, via AIWorkHub create/semantic-edit tools; delete it when its step ends. Release/test inputs are tracked repo files, never scratch.
-- Do not make empty irrelevant calls to satisfy ceremony.
-Source Graph gate:
-- When source_graph_required is true, stop if its bundle is unavailable, empty, stale or unacknowledged.
 - Never use grep, rg, find, tree, broad cat/sed or recursive listing while Source Graph can index/process the target.
 - A bounded exact-target fallback is allowed only after Source Graph reports that target unsupported or unindexed; record that reason.
 - Re-query whenever the active symbol, dependency boundary, failure hypothesis, edit scope or validation target materially changes.
-- workflow_stage is inferred by the server; pass it only to override.
-- Start with focus/slice; escalate from returned evidence to context/calls/trace, impact, testmap/coverage and then a typed bundle only when needed.
-- Use body for an exact symbol and bodygrep for indexed literal/body text.
-- Final HMAC-authenticated MCP audit ledger receipts distinguish injected, live, zero-hit and cache-hit calls plus modes and fallbacks; one preflight query is not continuous use.
-Semantic edit (mandatory):
 - Every seat changes an existing file with aiworkhub_worker_semantic_edit_prepare then _apply, or the manager pair, on the smallest verified range; a whole-file rewrite is not an editing strategy.
 - Exceptions: a new file (prepare start_line=0, create=true), a change spanning most of a file, or an adapter without these tools; record which one applies, never a silent raw edit.
 - prepare is an edit step, not a reader: read with body/file preview, never a built-in Read, and never reread an unchanged range.
-Exact-command exception:
-- Exact validation/build/test commands named by the card are allowed.
-- Exact known-path reads from the card or Source Graph are allowed through Source Graph mode="file" with an exact START-END window; they are not broad discovery.
-Session Manager:
-- Recover current state before non-trivial assumptions and preserve the returned session identity in the handoff.
-- Never store secrets or fabricate session evidence.
-Manager Context Graph:
-- Manager-only when enabled: search for non-trivial continuation, compaction/handoff recovery or prior-conversation facts; use range/related only from returned evidence.
-- Workers never query or write Context Graph; durable context uses Session/AI Memory/KB write intents.
-- Disabled or zero-hit is not failure; no empty ceremonial calls.
-AI Memory:
-- After session recovery, issue one bounded task-specific query.
-- Reuse returned durable decisions/lessons.
-- Do not query legacy memory files directly.
-KB:
-- Query authoritative project contracts/docs for unresolved factual context and preserve source identity.
-- After a zero hit, do not repeat the query unless task scope changes.
+- Every seat keeps scratch in .scratch/<session_id>/ of the verified repo, never host scratchpad or system temp, via AIWorkHub create/semantic-edit tools; delete it when its step ends. Release/test inputs are tracked repo files, never scratch.
 Multicore by default:
 - AIWorkHub is written for multiple cores: work that is independent per item runs across cores by default; a sequential path is the exception, and the code says why in a comment.
 - The worker count is derived from the observed core count, never a hardcoded constant, and always leaves headroom so a scan cannot starve the interactive MCP server.

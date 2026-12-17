@@ -7,6 +7,7 @@ or writes repository files.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import re
 import tomllib
 from dataclasses import dataclass
@@ -151,6 +152,15 @@ from . import runtime_adapters
 # so its headroom stays the 19 bytes it was before this change.
 CANONICAL_MAX_BYTES = 8532
 PROJECTION_MAX_BYTES = 10532
+# NF-2026-02738: the managed blocks are per seat (render_seat_block) and the
+# full policy, render_canonical(), is written to this generated reference
+# document, which only a self-hosting block names in one line (a hosted repo
+# never has that file). The generic (hosted) Claude
+# manager block is held to CLAUDE_SEAT_MAX_CHARS by test; the renderer keeps
+# only PROJECTION_MAX_BYTES so a grown derived vocabulary cannot raise at
+# render time.
+REFERENCE_DOC = "docs/AIWORKHUB_TOOL_USE_POLICY.md"
+CLAUDE_SEAT_MAX_CHARS = 3500
 START = "<!-- AIWORKHUB_TOOL_USE_POLICY_START -->"
 END = "<!-- AIWORKHUB_TOOL_USE_POLICY_END -->"
 # Annotated with the Literal it is built from (a forward reference, resolved
@@ -169,7 +179,7 @@ Provider = Literal["AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md"]
 # (``policy_derived_writes``). Declaring it renders nothing.
 DERIVED_ARTIFACTS: tuple[str, ...] = (
     *PROVIDERS,
-    "docs/AIWORKHUB_TOOL_USE_POLICY.md",
+    REFERENCE_DOC,
     "eval/aiworkhub_agent_tool_instruction_generator_b816_v2.json",
     "eval/aiworkhub_agent_tool_instruction_activation_b821_v1.json",
 )
@@ -239,29 +249,57 @@ def aiworkhub_source_repo(root: Path) -> bool:
     return isinstance(project, dict) and project.get("name") == _AIWORKHUB_PROJECT_NAME
 
 
+# NF-2026-02738: "The manager does not correct by whole-string rewrite." restated
+# "never rewrites a file" and is cut from the per-session block.
 _MANAGER_EDIT_SCRIPT_LINE = (
-    f"- Make the seat's small corrections with {MANAGER_EDIT_SCRIPT} --path --start --end"
-    " (replacement on stdin): it replaces one hash-verified line range and never"
-    " rewrites a file. The manager does not correct by whole-string rewrite."
+    f"- Small corrections: {MANAGER_EDIT_SCRIPT} --path --start --end"
+    " (replacement on stdin) replaces one hash-verified line range and never"
+    " rewrites a file."
 )
 _MANAGER_EDIT_MCP_LINE = (
-    "- Make the seat's small corrections with aiworkhub_manager_semantic_edit_prepare"
-    " then aiworkhub_manager_semantic_edit_apply: it replaces one hash-verified line"
-    " range and never rewrites a file. The manager does not correct by whole-string"
-    " rewrite."
+    "- Small corrections: aiworkhub_manager_semantic_edit_prepare then"
+    " aiworkhub_manager_semantic_edit_apply replace one hash-verified line range"
+    " and never rewrite a file."
 )
 
-CLAUDE_MANAGER_PREAMBLE = f"""Claude Code manager role (read before the protocol below): every direct Claude chat holds this seat.
-Claude Code manager startup (mandatory when AIWorkHub MCP is available):
-- Before Read, Grep, Glob, Bash or filesystem discovery, call aiworkhub_manager_bootstrap.
-- Continue only when repository identity and manager route are verified.
-- The verified bootstrap/repository_current repository outranks host cwd, workspace_roots and environment_context; on mismatch stop before filesystem access, switch/reload the route and never inspect the hinted repository.
-- For non-trivial code, call aiworkhub_manager_source_graph_query first with focus or slice and workflow_stage=orientation. Re-query when the symbol, boundary, hypothesis or stage changes.
-- Built-in Read and Write are denied on indexed files for every seat, the manager included: read with Source Graph mode="body" for a symbol or mode="file" target=<exact path> query="START-END" for a line window (bodygrep gives line numbers); edit with semantic edit; Write only creates new files. A bounded Read is allowed only after Source Graph reports the target unsupported or unindexed; record that reason.
+# NF-2026-01928: the one scratch rule, defined once and rendered by the POLICY
+# "Adaptive use:" section, by the Claude preamble (which keeps it beside the edit
+# tool it names) and by the Codex/Copilot seat protocol: every seat is told.
+_SCRATCH_RULE = (
+    "Every seat keeps scratch in .scratch/<session_id>/ of the verified repo, never host"
+    " scratchpad or system temp, via AIWorkHub create/semantic-edit tools; delete it when its"
+    " step ends. Release/test inputs are tracked repo files, never scratch."
+)
+
+# NF-2026-02738: the derived raw-discovery prohibition is defined once and used
+# by the POLICY Source Graph gate and by the Claude preamble, whose block no
+# longer renders that gate.
+_RAW_DISCOVERY_RULE = (
+    f"Never use {RAW_DISCOVERY_COMMANDS}, broad cat/sed or recursive listing"
+    " while Source Graph can index/process the target."
+)
+
+# NF-2026-02738: this preamble is loaded on every session start and after every
+# compaction, so each rule is stated once and tersely (the hosted block is held
+# to CLAUDE_SEAT_MAX_CHARS): bootstrap and its failure report in one line,
+# repository identity, Source Graph first plus re-query (the old
+# "workflow_stage=orientation" contradicted the server-inference rule), the
+# derived raw-discovery prohibition, the built-in Read rule, the scratch rule,
+# the edit tool, the manager/worker tool split (a claude_cli worker inherits
+# this file through the parent-directory walk, and that line keeps it off
+# aiworkhub_manager_bootstrap), and the binding of the seat to the "Manager
+# role:" rules below.
+# The edit line stays the eighth line (index 7), where NF-2026-01743 pins it.
+CLAUDE_MANAGER_PREAMBLE = f"""Claude Code manager startup (mandatory):
+- First, call aiworkhub_manager_bootstrap and wait for a verified repository and manager route; if it or Source Graph fails, report the MCP problem, never bypass AIWorkHub.
+- The verified repository outranks cwd, workspace_roots and environment_context; on mismatch switch/reload the route, never inspect the hint.
+- For non-trivial code, call aiworkhub_manager_source_graph_query first (focus/slice); re-query on a new symbol, boundary, hypothesis or stage.
+- {_RAW_DISCOVERY_RULE}
+- Built-in Read/Write are denied on indexed files: use Source Graph mode="body" or mode="file" target=<path> query="START-END"; Write only creates files.
+- {_SCRATCH_RULE}
 {_MANAGER_EDIT_SCRIPT_LINE}
-- If bootstrap or required Source Graph is unavailable, report the MCP problem instead of silently bypassing AIWorkHub.
 - Direct Claude chats use manager tools; launched task workers use worker tools.
-- The seat's duties are the "Manager role:" rules of the policy below; they are stated once, there.
+- Seat duties: the "Manager role:" rules below.
 Compact instructions:
 - When compacting, keep active decisions with their event ids and open cards; drop reasoning, tool output and closed owner threads; list dropped topics as one-line archive refs.
 """
@@ -336,12 +374,12 @@ POLICY = ToolPolicy(
         "Task MCP receipt is always required; Source Graph is required for code tasks.",
         "Session Manager, AI Memory and KB run only when the card requests them or the task is non-trivial.",
         "Workers submit durable context changes only through the session/AI Memory/KB write-intent tools; a verified manager accepts or rejects each intent before canonical apply. Never write context databases directly.",
-        "Every seat keeps scratch in .scratch/<session_id>/ of the verified repo, never host scratchpad or system temp, via AIWorkHub create/semantic-edit tools; delete it when its step ends. Release/test inputs are tracked repo files, never scratch.",
+        _SCRATCH_RULE,
         "Do not make empty irrelevant calls to satisfy ceremony.",
     ),
     source_graph=(
         "When source_graph_required is true, stop if its bundle is unavailable, empty, stale or unacknowledged.",
-        f"Never use {RAW_DISCOVERY_COMMANDS}, broad cat/sed or recursive listing while Source Graph can index/process the target.",
+        _RAW_DISCOVERY_RULE,
         "A bounded exact-target fallback is allowed only after Source Graph reports that target unsupported or unindexed; record that reason.",
         "Re-query whenever the active symbol, dependency boundary, failure hypothesis, edit scope or validation target materially changes.",
         "workflow_stage is inferred by the server; pass it only to override.",
@@ -829,24 +867,38 @@ CONTRACT_CLAUSES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _lines(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> list[str]:
+def _role_lines(policy: ToolPolicy, *, self_hosting: bool) -> list[str]:
+    # Fail closed (NF-2026-02732 review): a caller that does not say the target
+    # is the AIWorkHub source repository gets the universal role only.
+    role = (*policy.role, *policy.self_hosting_role) if self_hosting else policy.role
+    return ["Manager role:", *[f"- {item}" for item in role]]
+
+
+def _manager_order_lines(policy: ToolPolicy) -> list[str]:
+    return [
+        "Manager Order:",
+        *[f"{idx}. {step}." for idx, step in enumerate(policy.manager_order, start=1)],
+    ]
+
+
+def _overlay_lines(policy: ToolPolicy, *, self_hosting: bool) -> list[str]:
     # The overlay sits only at tail positions (the last role lines, the last two
     # sections before finish), so re-inserting it reproduces the self render.
-    # Fail closed (NF-2026-02732 review): a caller that does not say the target
-    # is the AIWorkHub source repository gets the universal core only.
-    role = (*policy.role, *policy.self_hosting_role) if self_hosting else policy.role
-    overlay_sections = [
+    if not self_hosting:
+        return []
+    return [
         "Multicore by default:",
         *[f"- {item}" for item in policy.multicore],
         "Incremental by default:",
         *[f"- {item}" for item in policy.incremental],
-    ] if self_hosting else []
+    ]
+
+
+def _lines(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> list[str]:
     return [
         f"# {policy.title}",
-        "Manager role:",
-        *[f"- {item}" for item in role],
-        "Manager Order:",
-        *[f"{idx}. {step}." for idx, step in enumerate(policy.manager_order, start=1)],
+        *_role_lines(policy, self_hosting=self_hosting),
+        *_manager_order_lines(policy),
         "Worker Order:",
         *[f"{idx}. {step}." for idx, step in enumerate(policy.worker_order, start=1)],
         "Adaptive use:",
@@ -865,7 +917,51 @@ def _lines(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> list[s
         *[f"- {item}" for item in policy.memory],
         "KB:",
         *[f"- {item}" for item in policy.kb],
-        *overlay_sections,
+        *_overlay_lines(policy, self_hosting=self_hosting),
+        policy.finish,
+    ]
+
+
+# NF-2026-02738: the per-seat block. Every managed file is written for a
+# MANAGER seat, so no block carries the Worker Order, the worker receipt/bundle
+# rules or the Context Graph/Session/AI Memory/KB sections. A claude_cli worker
+# still inherits the canonical CLAUDE.md, because its worktree lives under the
+# canonical repo and Claude Code walks parent directories; it is steered by the
+# preamble's "Direct Claude chats use manager tools..." line plus
+# WORKER_RUNTIME_POLICY in its prompt. render_canonical() keeps every section
+# and is written to REFERENCE_DOC, which a self-hosting block names in one
+# line. Each protocol line is a named subset of POLICY, never restated text.
+def _seat_protocol(provider: Provider, policy: ToolPolicy) -> tuple[str, ...]:
+    if provider == "CLAUDE.md":
+        # The Claude preamble already states repository identity, Source Graph
+        # first plus re-query, the derived raw-discovery prohibition, the
+        # built-in Read rule, the scratch rule and the manager edit tool.
+        # Restating any of them here is the duplication this block was cut for.
+        return ()
+    # A Codex/Copilot manager seat has no preamble: repository identity, the
+    # derived raw-discovery prohibition, the bounded fallback, re-query, the
+    # semantic-edit mandate and the scratch rule (NF-2026-01928: every seat is
+    # told where scratch lives).
+    return (
+        policy.adaptive[1], *policy.source_graph[1:4], *policy.semantic_edit,
+        policy.adaptive[5],
+    )
+
+
+def _seat_lines(provider: Provider, policy: ToolPolicy, *, self_hosting: bool) -> list[str]:
+    # The Claude preamble's Source Graph line is step 1 of the Manager Order;
+    # the remaining steps live in REFERENCE_DOC for that seat.
+    order = [] if provider == "CLAUDE.md" else _manager_order_lines(policy)
+    protocol = _seat_protocol(provider, policy)
+    return [
+        f"# {policy.title}",
+        # REFERENCE_DOC is generated only in the AIWorkHub source repo; a
+        # hosted repo never has it, so naming it there would dangle.
+        *([f"Full policy: {REFERENCE_DOC}"] if self_hosting else []),
+        *_role_lines(policy, self_hosting=self_hosting),
+        *order,
+        *(["Manager protocol:", *[f"- {item}" for item in protocol]] if protocol else []),
+        *_overlay_lines(policy, self_hosting=self_hosting),
         policy.finish,
     ]
 
@@ -897,12 +993,15 @@ def claude_manager_preamble(*, manager_edit_script: bool = True) -> str:
     return CLAUDE_MANAGER_PREAMBLE.replace(_MANAGER_EDIT_SCRIPT_LINE, _MANAGER_EDIT_MCP_LINE, 1)
 
 
-def render_projection(
+def render_seat_block(
     provider: Provider, policy: ToolPolicy = POLICY, *, manager_edit_script: bool = True,
     self_hosting: bool = False,
 ) -> str:
-    """Render one deterministic provider projection from the same policy.
+    """Render the managed block for one instruction file, i.e. one manager seat.
 
+    NF-2026-02738: the block is loaded on every session start and after every
+    compaction, so it carries only the rules of the seat that reads the file
+    and names :data:`REFERENCE_DOC` (``render_canonical()``) for the rest.
     ``manager_edit_script`` says whether ``MANAGER_EDIT_SCRIPT`` exists in the
     target repository; without it the manager is pointed at the MCP edit pair.
     ``self_hosting`` says whether the target is the AIWorkHub source repository
@@ -912,7 +1011,7 @@ def render_projection(
 
     if provider not in PROVIDERS:
         raise ValueError(f"unsupported_provider:{provider}")
-    body = render_canonical(policy, self_hosting=self_hosting)
+    body = "\n".join(_seat_lines(provider, policy, self_hosting=self_hosting)) + "\n"
     provider_preamble = (
         claude_manager_preamble(manager_edit_script=manager_edit_script)
         if provider == "CLAUDE.md" else ""
@@ -922,9 +1021,25 @@ def render_projection(
     return text
 
 
+def render_projection(
+    provider: Provider, policy: ToolPolicy = POLICY, *, manager_edit_script: bool = True,
+    self_hosting: bool = False,
+) -> str:
+    """The provider projection: the per-seat block, under its historical name.
+
+    Kept so every caller that compares a checked-in block against
+    ``render_projection`` (the contract-consistency check, the MCP apply plan)
+    reads the one render that is written; it is not a second render.
+    """
+
+    return render_seat_block(
+        provider, policy, manager_edit_script=manager_edit_script, self_hosting=self_hosting,
+    )
+
+
 def render_all(policy: ToolPolicy = POLICY, *, self_hosting: bool = False) -> dict[str, str]:
     return {
-        provider: render_projection(provider, policy, self_hosting=self_hosting)
+        provider: render_seat_block(provider, policy, self_hosting=self_hosting)
         for provider in PROVIDERS
     }
 
@@ -985,19 +1100,103 @@ def managed_policy_rule_lines(policy: ToolPolicy = POLICY) -> frozenset[str]:
     every provider preamble), never against one document's own block.
     """
 
+    # NF-2026-02738: the per-seat blocks no longer carry the full policy, so
+    # the canonical reference document's lines join the union; a stale copy of
+    # the full policy parked outside the markers is still a copy.
+    canonical = render_canonical(policy, self_hosting=True).splitlines()
     return frozenset(
         line
-        for provider in PROVIDERS
-        # Both manager-edit variants: either is a managed rule line wherever parked.
-        # The self-hosting render is a superset of the hosted one, so it is asked
-        # for explicitly (the default is the hosted render): an overlay line
-        # parked outside a hosted repo's block is still a copy.
-        for script in (True, False)
-        for line in render_projection(
-            provider, policy, manager_edit_script=script, self_hosting=True,
-        ).splitlines()
+        for line in (
+            *canonical,
+            *(
+                seat_line
+                for provider in PROVIDERS
+                # Both manager-edit variants: either is a managed rule line
+                # wherever parked. The self-hosting render is a superset of the
+                # hosted one, so it is asked for explicitly (the default is the
+                # hosted render): an overlay line parked outside a hosted
+                # repo's block is still a copy.
+                for script in (True, False)
+                for seat_line in render_seat_block(
+                    provider, policy, manager_edit_script=script, self_hosting=True,
+                ).splitlines()
+            ),
+        )
         if line and line not in (START, END)
     )
+
+
+# NF-2026-02738: sections older AIWorkHub versions wrote OUTSIDE the markers.
+# Matched by exact heading text at any markdown level; the section runs to the
+# next heading of the same or a higher level, to owner prose after a blank line,
+# or to the end of the segment (_legacy_section_end). A hand-written section
+# whose heading is not in this tuple is never touched.
+LEGACY_SECTION_HEADINGS: tuple[str, ...] = (
+    "Continuous Source Graph Workflow (All Models)",
+)
+_MARKDOWN_HEADING = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+
+
+_LIST_OR_INDENTED = re.compile(r"^(?:[ \t]|[-*+][ \t]|\d+[.)][ \t])")
+
+
+def _heading(line: str) -> tuple[int, str] | None:
+    match = _MARKDOWN_HEADING.match(line.rstrip("\r\n"))
+    return (len(match.group(1)), match.group(2)) if match else None
+
+
+def _legacy_section_end(lines: list[str], start: int, level: int) -> int:
+    """Return the index just past the last content line of the section at ``start``.
+
+    The section stops at the next heading of the same or a higher level, and
+    at owner prose that a blank line separates from it (only a deeper heading,
+    a list item or an indented line continues the section across a blank).
+    Trailing blank lines are never part of the section.
+    """
+
+    last = start + 1
+    index = start + 1
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip():
+            index += 1
+            continue
+        heading = _heading(line)
+        if heading is not None:
+            if heading[0] <= level:
+                break
+        elif index > last and not _LIST_OR_INDENTED.match(line):
+            break
+        index += 1
+        last = index
+    return last
+
+
+def strip_legacy_sections(text: str) -> tuple[str, tuple[str, ...]]:
+    """Remove known legacy sections; return the kept text and their headings.
+
+    Each removal takes the section's own lines plus one blank separator line
+    directly adjacent to it (the one after it, else the one before it). Every
+    other byte, line endings included, is kept as it was.
+    """
+
+    lines = text.splitlines(keepends=True)
+    kept: list[str] = []
+    removed: list[str] = []
+    index = 0
+    while index < len(lines):
+        heading = _heading(lines[index])
+        if heading is None or heading[1] not in LEGACY_SECTION_HEADINGS:
+            kept.append(lines[index])
+            index += 1
+            continue
+        removed.append(heading[1])
+        index = _legacy_section_end(lines, index, heading[0])
+        if index < len(lines) and not lines[index].strip():
+            index += 1
+        elif kept and not kept[-1].strip():
+            kept.pop()
+    return "".join(kept), tuple(removed)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1008,6 +1207,9 @@ class OutsideScan:
     drifted: tuple[str, ...]
     before: str
     after: str
+    # NF-2026-02738: headings of known legacy sections removed from the owner
+    # text (``before``/``after`` already exclude them unless fail_closed).
+    legacy: tuple[str, ...] = ()
 
     @property
     def fail_closed(self) -> bool:
@@ -1087,8 +1289,17 @@ def scan_outside_block(
     rules = {line for line in block.splitlines() if line and line not in (START, END)}
     rules |= managed_policy_rule_lines(policy)
     prefixes = {line[:_DRIFT_PREFIX_CHARS] for line in rules if len(line) >= _DRIFT_PREFIX_CHARS}
-    verbatim_before, drifted_before, kept_before, dropped_before = _scan_segment(before, rules, prefixes)
-    verbatim_after, drifted_after, kept_after, dropped_after = _scan_segment(after, rules, prefixes)
+    # Known legacy sections go first: their lines read like policy and would
+    # otherwise fail the whole plan closed as drift.
+    clean_before, legacy_before = strip_legacy_sections(before)
+    # ``after`` opens with the END marker line's own terminator, which is not
+    # an owner blank line and so never counts as a legacy separator.
+    end_eol = "\r\n" if after.startswith("\r\n") else "\n" if after.startswith("\n") else ""
+    clean_after, legacy_after = strip_legacy_sections(after[len(end_eol) :])
+    clean_after = end_eol + clean_after
+    legacy = (*legacy_before, *legacy_after)
+    verbatim_before, drifted_before, kept_before, dropped_before = _scan_segment(clean_before, rules, prefixes)
+    verbatim_after, drifted_after, kept_after, dropped_after = _scan_segment(clean_after, rules, prefixes)
     drifted = (*drifted_before, *drifted_after)
     if drifted:
         return OutsideScan(
@@ -1096,7 +1307,11 @@ def scan_outside_block(
             drifted=drifted,
             before=before,
             after=after,
+            legacy=legacy,
         )
+    # Only a verbatim-line drop re-joins the owner text around the hole; a
+    # legacy strip already took exactly its own bytes plus one separator line,
+    # so every other owner byte is kept as it was.
     if dropped_before:
         kept_before = "" if not kept_before.strip() else re.sub(r"\n{3,}\Z", "\n\n", kept_before)
     if dropped_after:
@@ -1106,6 +1321,7 @@ def scan_outside_block(
         drifted=(),
         before=kept_before,
         after=kept_after,
+        legacy=legacy,
     )
 
 
@@ -1131,7 +1347,7 @@ def build_apply_plan(
 ) -> dict[str, Any]:
     """Return a non-mutating managed-block apply plan."""
 
-    block = render_projection(
+    block = render_seat_block(
         provider, policy, manager_edit_script=manager_edit_script, self_hosting=self_hosting,
     )
     inspection = inspect_document(owner_text)
@@ -1146,10 +1362,22 @@ def build_apply_plan(
         }
     before, after = _split_around_block(owner_text)
     scan = scan_outside_block(before, after, block, policy)
+    # NF-2026-02738: the block is refreshed whenever its digest differs from
+    # the current render (the replacer rewrites everything between the
+    # markers, a stale trailing "Stop at Codex review." included); the digests
+    # are reported so a caller can tell a stale block from owner-text cleanup.
+    current_block = owner_text[len(before) : len(owner_text) - len(after)]
+    expected_block = block.rstrip()
     inspection = {
         **inspection,
         "outside_verbatim_lines": len(scan.verbatim),
         "outside_drifted_lines": len(scan.drifted),
+        "outside_legacy_sections": len(scan.legacy),
+        "block_sha256_expected": hashlib.sha256(expected_block.encode("utf-8")).hexdigest(),
+        "block_sha256_current": (
+            hashlib.sha256(current_block.encode("utf-8")).hexdigest() if current_block else ""
+        ),
+        "block_current": current_block == expected_block,
     }
     if scan.fail_closed:
         return {
@@ -1170,6 +1398,7 @@ def build_apply_plan(
         "planned_text": planned,
         "inspection": inspection,
         "stripped_lines": list(scan.verbatim),
+        "stripped_legacy_sections": list(scan.legacy),
     }
 
 
@@ -1196,7 +1425,9 @@ def diff_projection(
 __all__ = [
     "CANONICAL_MAX_BYTES",
     "CLAUDE_MANAGER_PREAMBLE",
+    "CLAUDE_SEAT_MAX_CHARS",
     "END",
+    "LEGACY_SECTION_HEADINGS",
     "MANAGER_CONTEXT_GRAPH_TOOL_NAMES",
     "MANAGER_EDIT_SCRIPT",
     "OutsideScan",
@@ -1206,6 +1437,7 @@ __all__ = [
     "PROVIDERS",
     "RAW_DISCOVERY_COMMANDS",
     "RAW_DISCOVERY_NATIVE_TOOLS",
+    "REFERENCE_DOC",
     "START",
     "WORKER_CLAUDE_TOOL_SCHEMA_QUERY",
     "WORKER_MCP_SERVER_NAME",
@@ -1224,6 +1456,8 @@ __all__ = [
     "render_all",
     "render_canonical",
     "render_projection",
+    "render_seat_block",
     "render_worker_runtime_policy",
     "scan_outside_block",
+    "strip_legacy_sections",
 ]

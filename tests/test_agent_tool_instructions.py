@@ -125,7 +125,13 @@ def test_three_provider_projections_derive_from_same_policy_and_stay_bounded() -
     assert tuple(rendered) == instr.PROVIDERS
     for provider, text in rendered.items():
         assert provider in text
-        assert canonical in text
+        # NF-2026-02738: the block is the per-seat render; the full canonical
+        # lives in the reference document, which only a self-hosting block
+        # names (a hosted repo never has that file).
+        assert canonical not in text
+        assert text == instr.render_seat_block(provider)
+        assert instr.REFERENCE_DOC not in text
+        assert text.rstrip().endswith(f"{instr.POLICY.finish}\n{instr.END}")
         assert text.count(instr.START) == 1
         assert text.count(instr.END) == 1
         assert len(text.encode("utf-8")) <= instr.PROJECTION_MAX_BYTES
@@ -136,20 +142,24 @@ def test_three_provider_projections_derive_from_same_policy_and_stay_bounded() -
 
 def test_claude_projection_leads_with_role_then_startup_then_policy() -> None:
     text = instr.render_projection("CLAUDE.md")
-    role_at = text.index("Claude Code manager role")
+    # NF-2026-02738: the seat binding moved into the startup list ("Seat
+    # duties: the "Manager role:" rules below."), the startup lines were
+    # tightened to fit CLAUDE_SEAT_MAX_CHARS, and the
+    # "workflow_stage=orientation" clause that contradicted server inference
+    # is gone.
     startup_at = text.index("Claude Code manager startup")
     canonical_at = text.index("# AIWorkHub MCP tool-use policy")
-    assert role_at < startup_at < canonical_at
+    assert startup_at < canonical_at
     for required in (
-        "Before Read, Grep, Glob, Bash or filesystem discovery",
-        "call aiworkhub_manager_bootstrap",
-        "verified bootstrap/repository_current repository outranks host cwd",
-        "aiworkhub_manager_source_graph_query first with focus or slice",
-        "workflow_stage=orientation",
-        "report the MCP problem instead of silently bypassing AIWorkHub",
-        "Direct Claude chats use manager tools",
+        "First, call aiworkhub_manager_bootstrap",
+        "wait for a verified repository and manager route",
+        "verified repository outranks cwd",
+        "aiworkhub_manager_source_graph_query first (focus/slice)",
+        "report the MCP problem, never bypass AIWorkHub",
+        'Seat duties: the "Manager role:" rules below.',
     ):
         assert required in text
+    assert "workflow_stage=orientation" not in text
 
 
 def test_caps_are_declared_above_the_measured_render() -> None:
@@ -218,8 +228,10 @@ def test_claude_preamble_binds_the_shared_role_without_restating_it() -> None:
         assert text.count(sentence) == 1, sentence
         assert sentence not in instr.CLAUDE_MANAGER_PREAMBLE, sentence
     assert "different vendor" not in text
-    assert text.index("Claude Code manager role") < text.index("Claude Code manager startup")
+    # NF-2026-02738: the startup header leads the block; the binding line sits
+    # in the startup list, before the shared "Manager role:" section itself.
     assert text.index("Claude Code manager startup") < text.index("Manager role:")
+    assert text.index('"Manager role:" rules') < text.index("\nManager role:\n")
 
 
 def _stale_copy(provider: str = "CLAUDE.md") -> str:
@@ -330,12 +342,16 @@ def test_a_renamed_copy_of_another_providers_rules_fails_closed() -> None:
     """The real duplicate renamed "Claude" to "Kilo" inside the first nine
     characters of two lines, so a shared-40-character-prefix test read them as
     owner prose. Similarity catches them, and a copy that differs from the
-    rendered text is reported, never silently rewritten."""
+    rendered text is reported, never silently rewritten.
+
+    NF-2026-02738 shortened the startup header below the drift-scan length, so
+    the copy is renamed inside the first nine characters of two other long
+    preamble lines instead."""
     block = instr.render_projection("AGENTS.md")
     renamed = instr.CLAUDE_MANAGER_PREAMBLE.replace(
-        "Claude Code manager startup (mandatory",
-        "Kilo manager startup (copied from CLAUDE.md; mandatory",
-    ).replace("- Direct Claude chats", "- Direct Kilo chats")
+        "- First, call aiworkhub_manager_bootstrap",
+        "- Kilo: first, call aiworkhub_manager_bootstrap",
+    ).replace("- Seat duties:", "- Kilo seat duties:")
     owner = renamed + block
     plan = instr.build_apply_plan("AGENTS.md", owner)
     assert plan["ok"] is False
@@ -343,8 +359,8 @@ def test_a_renamed_copy_of_another_providers_rules_fails_closed() -> None:
     assert plan["planned_text"] == owner
     assert plan["current_text"] == owner
     assert len(plan["drifted_lines"]) == 2
-    assert any("Kilo manager startup" in line for line in plan["drifted_lines"])
-    assert any("- Direct Kilo chats" in line for line in plan["drifted_lines"])
+    assert any("- Kilo: first, call" in line for line in plan["drifted_lines"])
+    assert any("- Kilo seat duties:" in line for line in plan["drifted_lines"])
 
 
 def test_outside_scan_handles_crlf_copies() -> None:
@@ -372,12 +388,19 @@ def test_semantic_edit_is_mandatory_in_every_projection() -> None:
         " pair, on the smallest verified range" in canonical
     )
     assert "a whole-file rewrite is not an editing strategy" in canonical
-    for provider in instr.PROVIDERS:
+    # NF-2026-02738: per-seat blocks. A Codex/Copilot manager seat carries the
+    # shared mandate lines verbatim; the Claude seat carries its own manager
+    # edit tool line from the preamble instead of the worker-tool mandate.
+    for provider in ("AGENTS.md", ".github/copilot-instructions.md"):
         text = instr.render_projection(provider)
-        assert "Semantic edit (mandatory):" in text, provider
+        for line in instr.POLICY.semantic_edit:
+            assert f"- {line}" in text.splitlines(), provider
         assert "a whole-file rewrite is not an editing strategy" in text, provider
         assert "create=true" in text, provider
         assert "start_line=0" in text, provider
+    claude = instr.render_projection("CLAUDE.md")
+    assert "never rewrites a file" in claude
+    assert "aiworkhub_worker_semantic_edit_prepare" not in claude
 
 
 def test_semantic_edit_exceptions_are_named_so_the_rule_is_followable() -> None:

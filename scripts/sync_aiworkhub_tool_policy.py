@@ -484,7 +484,9 @@ def read_canonical(root: Path = REPO_ROOT) -> bytes:
 def generated_block(canonical: bytes, provider: Path | str | None = None) -> bytes:
     provider_name = Path(provider).as_posix() if provider is not None else ""
     if provider_name in agent_tool_instructions.PROVIDERS:
-        return agent_tool_instructions.render_projection(
+        # NF-2026-02738: each checked-in file carries its own seat's block; the
+        # full policy (``canonical``) is the reference document it names.
+        return agent_tool_instructions.render_seat_block(
             provider_name,
             self_hosting=agent_tool_instructions.aiworkhub_source_repo(REPO_ROOT),
         ).rstrip("\n").encode("utf-8")
@@ -567,6 +569,10 @@ def duplicate_error(path: Path, scan: agent_tool_instructions.OutsideScan) -> st
         )
     if scan.verbatim:
         return f"{path}: {len(scan.verbatim)} policy line(s) duplicated outside the managed block"
+    if scan.legacy:
+        # NF-2026-02738: a section older versions wrote outside the markers;
+        # --sync removes it (exact heading match only).
+        return f"{path}: {len(scan.legacy)} legacy policy section(s) outside the managed block"
     return None
 
 

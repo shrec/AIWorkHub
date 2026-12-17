@@ -251,7 +251,13 @@ def test_hosted_render_carries_no_self_hosting_overlay() -> None:
             assert statement in text, (label, statement)
         # The universal core still runs through to the finish line.
         assert text.count(instr.POLICY.finish) == 1, label
-        assert "KB:" in text, label
+        # NF-2026-02738: the canonical still ends with its KB section; a hosted
+        # per-seat block carries neither the KB section nor a reference to the
+        # policy doc, which only the AIWorkHub source repo has.
+        if label == "canonical":
+            assert "KB:" in text, label
+        else:
+            assert instr.REFERENCE_DOC not in text, label
 
 
 def test_role_precedes_the_tool_protocol_in_the_canonical() -> None:
@@ -336,10 +342,12 @@ def test_claude_preamble_states_the_role_before_the_protocol() -> None:
     direct Claude chats instead of repeating it; every load-bearing sentence
     now appears exactly once in the rendered CLAUDE.md."""
     text = instr.render_projection("CLAUDE.md")
-    role_at = text.index("Claude Code manager role")
+    # NF-2026-02738: the startup header leads; the seat binding is a startup
+    # line, so the role statement still precedes the shared body.
     startup_at = text.index("Claude Code manager startup")
+    binding_at = text.index('"Manager role:" rules')
     canonical_at = text.index("# AIWorkHub MCP tool-use policy")
-    assert role_at < startup_at < canonical_at
+    assert startup_at < binding_at < canonical_at
     assert '"Manager role:" rules' in instr.CLAUDE_MANAGER_PREAMBLE
     for required in (
         "The manager does not write code",
@@ -359,9 +367,10 @@ def test_preamble_role_is_claude_local_but_shared_role_reaches_all_providers() -
     """The preamble block is CLAUDE.md-only; the shared role still reaches the
     other providers via the canonical body."""
     rendered = instr.render_all()
-    assert "Claude Code manager role" in rendered["CLAUDE.md"]
-    assert "Claude Code manager role" not in rendered["AGENTS.md"]
-    assert "Claude Code manager role" not in rendered[".github/copilot-instructions.md"]
+    # NF-2026-02738: the Claude block opens with its startup header.
+    assert "Claude Code manager startup" in rendered["CLAUDE.md"]
+    assert "Claude Code manager startup" not in rendered["AGENTS.md"]
+    assert "Claude Code manager startup" not in rendered[".github/copilot-instructions.md"]
     # But the model-agnostic role IS in AGENTS.md / copilot.
     assert "The manager does not write code" in rendered["AGENTS.md"]
     assert "The manager does not write code" in rendered[".github/copilot-instructions.md"]
@@ -382,12 +391,15 @@ def test_manager_corrections_use_the_manager_semantic_editor() -> None:
     assert "scripts/manager_semantic_edit.py --path --start --end" in rule
     assert "replacement on stdin" in rule
     assert "replaces one hash-verified line range and never rewrites a file" in rule
-    assert "The manager does not correct by whole-string rewrite." in rule
+    # NF-2026-02738: "The manager does not correct by whole-string rewrite."
+    # restated "never rewrites a file" and was cut from the per-session block.
+    assert "whole-string rewrite" not in rule
     assert text.count("manager_semantic_edit.py") == 1
-    # The manager rule is CLAUDE-local; the worker mandate is the shared one.
+    # The manager rule is CLAUDE-local; the Codex/Copilot seats carry the
+    # shared semantic-edit mandate in their per-seat protocol.
     for provider in ("AGENTS.md", ".github/copilot-instructions.md"):
         assert "manager_semantic_edit.py" not in instr.render_projection(provider)
-        assert "Semantic edit (mandatory):" in instr.render_projection(provider)
+        assert f"- {instr.POLICY.semantic_edit[0]}" in instr.render_projection(provider)
 
 
 def test_manager_semantic_editor_named_in_the_preamble_exists_and_says_so() -> None:

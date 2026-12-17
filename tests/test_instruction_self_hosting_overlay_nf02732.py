@@ -109,6 +109,34 @@ def test_hosted_render_is_the_self_render_minus_the_overlay_lines() -> None:
     assert not overlay_lines & set(hosted_lines)
 
 
+def test_self_hosting_claude_block_is_the_generic_block_plus_the_overlay_only() -> None:
+    """NF-2026-02738: the CLAUDE.md self-hosting render keeps the overlay (an
+    AIWorkHub-only overlay, not a worker rule) and adds nothing else to the
+    generic Claude manager block: no worker rules, no duplicate lines."""
+    overlay_lines = {
+        "Multicore by default:",
+        "Incremental by default:",
+        *(f"- {item}" for item in instr.POLICY.multicore),
+        *(f"- {item}" for item in instr.POLICY.incremental),
+        *(f"- {item}" for item in instr.POLICY.self_hosting_role),
+        # The reference doc is generated only in the source repo, so only the
+        # self-hosting block names it.
+        f"Full policy: {instr.REFERENCE_DOC}",
+    }
+    for script in (True, False):
+        self_lines = instr.render_seat_block(
+            "CLAUDE.md", manager_edit_script=script, self_hosting=True,
+        ).splitlines()
+        generic_lines = instr.render_seat_block(
+            "CLAUDE.md", manager_edit_script=script, self_hosting=False,
+        ).splitlines()
+        assert [line for line in self_lines if line not in overlay_lines] == generic_lines
+        assert overlay_lines <= set(self_lines)
+        assert len(self_lines) == len(set(self_lines)), script
+        assert "Worker Order:" not in self_lines
+        assert not any("aiworkhub_worker_" in line for line in self_lines)
+
+
 def test_self_render_equals_the_checked_in_canonical_bytes() -> None:
     """The AIWorkHub source repo renders byte-identically to today: the three
     checked-in provider documents and the canonical policy document still carry

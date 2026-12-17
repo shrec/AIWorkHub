@@ -31,11 +31,13 @@ _PATH = "src/module.py"
 _LINES = [f"line_{number:02d} = {number}\n" for number in range(1, 21)]
 _ROOT = Path(__file__).resolve().parents[1]
 # The exact preamble line every checked-in CLAUDE.md carries today.
+# NF-2026-02738 tightened it to fit the per-seat block budget and dropped
+# "The manager does not correct by whole-string rewrite.", which restated
+# "never rewrites a file"; the CLI, its flags and its behaviour are unchanged.
 _SCRIPT_LINE = (
-    "- Make the seat's small corrections with scripts/manager_semantic_edit.py"
-    " --path --start --end (replacement on stdin): it replaces one hash-verified"
-    " line range and never rewrites a file. The manager does not correct by"
-    " whole-string rewrite."
+    "- Small corrections: scripts/manager_semantic_edit.py --path --start --end"
+    " (replacement on stdin) replaces one hash-verified line range and never"
+    " rewrites a file."
 )
 
 
