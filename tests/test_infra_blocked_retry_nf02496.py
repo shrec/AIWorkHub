@@ -120,6 +120,17 @@ def test_posix_temp_paths_normalize_to_the_same_signature():
     assert "Errno 13" in one["signature"]
 
 
+def test_uuid_bearing_paths_normalize_whole_and_a_bare_uuid_stays_an_id():
+    uuid = "123e4567-e89b-12d3-a456-426614174000"
+
+    windows = rf"C:\Users\dev\AppData\Local\Temp\{uuid}\test_x0\scratch.json"
+    posix = f"/tmp/aiworkhub/{uuid}/run/state.json"
+
+    assert infra_blocked.normalize_signature(windows) == "<path>"
+    assert infra_blocked.normalize_signature(posix) == "<path>"
+    assert infra_blocked.normalize_signature(f"request {uuid} failed") == "request <id> failed"
+
+
 def test_finalization_neighbour_tests_unrunnable_is_infra_blocked(tmp_path):
     repo = _init_repo(tmp_path)
     error = FINALIZATION_UNRUNNABLE_PREFIX + json.dumps(

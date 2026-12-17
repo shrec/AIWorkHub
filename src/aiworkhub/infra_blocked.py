@@ -131,9 +131,10 @@ def normalize_signature(text: str) -> str:
 
     value = str(text or "")[:MAX_ERROR_CHARS].replace("#", " ")
     value = _CODE_RE.sub(lambda m: f"{m.group(1)}#{m.group(2)}", value)
-    value = _UUID_RE.sub("<id>", value)
     # Paths first: a redaction marker inside a path would cut the path short.
+    # So would the <id> marker, so uuids are replaced after paths as well.
     value = _strip_paths(value)
+    value = _UUID_RE.sub("<id>", value)
     value = _redact_validation_secrets(value)
     value = _HEX_RE.sub("<hex>", value)
     value = _NUMBER_RE.sub("<n>", value)
