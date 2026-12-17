@@ -179,7 +179,7 @@ def test_the_class_only_rises_and_an_unknown_class_is_refused() -> None:
     with pytest.raises(ValueError, match="host_slot_priority_unknown"):
         with hs.slot_priority("urgent"):
             pass
-    assert hs.PRIORITY_CLASSES == (hs.ACCEPT, hs.RERUN, hs.FINALIZATION)
+    assert hs.PRIORITY_CLASSES == (hs.ACCEPT, hs.RERUN, hs.FINALIZATION, hs.SWEEP)
 
 
 def _starved(monkeypatch: pytest.MonkeyPatch, seen: list[str]) -> None:
@@ -242,7 +242,7 @@ def test_status_reports_holders_and_waiters_in_service_order(tmp_path: Path) -> 
     try:
         reply = hs.status(tmp_path)
         assert reply["ok"] is True
-        assert reply["service_order"] == ["accept", "rerun", "finalization"]
+        assert reply["service_order"] == ["accept", "rerun", "finalization", "sweep"]
         assert [(row["slot"], row["priority"]) for row in reply["holders"]] == [(0, "rerun")]
         assert [row["priority"] for row in reply["waiters"]] == ["accept", "finalization"]
         for row in reply["waiters"]:

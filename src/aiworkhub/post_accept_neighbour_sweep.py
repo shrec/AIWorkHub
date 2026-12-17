@@ -946,9 +946,14 @@ def run_sweep(
         head_before = _head_oid(repo)
         tests = sorted({test for _path, _raw, entry in eligible for test in entry["tests"]})
         started = clock()
-        status, failed, cause, evidence, attempts = _execute_with_rerun(
-            execute, tuple(tests), clock
-        )
+        # NF-2026-02754: background work queues for host heavy slots behind every live
+        # card; bind_priority carries the class to the runner's pool workers.
+        from . import host_heavy_slots
+
+        with host_heavy_slots.sweep_priority():
+            status, failed, cause, evidence, attempts = _execute_with_rerun(
+                execute, tuple(tests), clock
+            )
         # After the rerun: a green rerun never excuses an entry the sweep could not read.
         if unreadable and status == STATUS_GREEN:
             status, cause = STATUS_RED, "unreadable_queue_entry"

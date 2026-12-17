@@ -72,7 +72,12 @@ def slot_count(cpu_capacity: int | None = None) -> int:
 ACCEPT = "accept"
 RERUN = "rerun"
 FINALIZATION = "finalization"
-PRIORITY_CLASSES = (ACCEPT, RERUN, FINALIZATION)  # service order
+# NF-2026-02754: background post-accept neighbour sweep work, served only when no
+# other class waits; a SWEEP waiter older than SWEEP_STARVATION_SECONDS is keyed as
+# FINALIZATION (``service_key``), so steady live load cannot starve it forever.
+SWEEP = "sweep"
+SWEEP_STARVATION_SECONDS = 1800.0
+PRIORITY_CLASSES = (ACCEPT, RERUN, FINALIZATION, SWEEP)  # service order
 _RANK = {name: rank for rank, name in enumerate(PRIORITY_CLASSES)}
 TICKETS_DIRNAME = "tickets"
 TICKET_SUFFIX = ".ticket"
@@ -112,6 +117,23 @@ def slot_priority(priority_class: str) -> Iterator[str]:
         _PRIORITY.reset(token)
 
 
+@contextmanager
+def sweep_priority() -> Iterator[str]:
+    """Bind this context to the lowest class, ``sweep``, for the block (NF-2026-02754).
+
+    The one explicit way DOWN: :func:`slot_priority` only raises, so the background
+    post-accept neighbour sweep binds here, and :func:`bind_priority` carries the
+    class to pool workers. Inside the block ``slot_priority(ACCEPT)`` still raises
+    the call back to ``accept``.
+    """
+
+    token = _PRIORITY.set(SWEEP)
+    try:
+        yield SWEEP
+    finally:
+        _PRIORITY.reset(token)
+
+
 def bind_priority(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Return ``fn`` bound to the caller's current class and priority epoch.
 
@@ -125,7 +147,8 @@ def bind_priority(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(fn)
     def bound(*args: Any, **kwargs: Any) -> Any:
-        with slot_priority(priority_class):
+        # slot_priority only raises, so it cannot re-bind the lowest class (NF-2026-02754).
+        with sweep_priority() if priority_class == SWEEP else slot_priority(priority_class):
             if epoch is None:
                 return fn(*args, **kwargs)
             with priority(epoch):
@@ -445,6 +468,23 @@ def _try_elastic(slots_dir: Path | None, busy: float | None) -> HostSlot | None:
         os.close(gate)
 
 
+def service_key(
+    priority: str, epoch_ns: int, name: str, started_ns: int, now_ns: int | None = None
+) -> tuple[int, int, str]:
+    """The one service-order key: class, then oldest priority epoch, then name (NF-2026-02541).
+
+    NF-2026-02754: a ``sweep`` waiter stamped at least SWEEP_STARVATION_SECONDS ago
+    is keyed as ``finalization``, so under steady live load it is served in FIFO
+    order with the finalizations instead of waiting behind them forever.
+    """
+
+    rank = _RANK[priority]
+    now = time.time_ns() if now_ns is None else now_ns
+    if priority == SWEEP and now - started_ns >= SWEEP_STARVATION_SECONDS * 1_000_000_000:
+        rank = _RANK[FINALIZATION]
+    return (rank, epoch_ns, name)
+
+
 class TicketInfo(NamedTuple):
     """One ticket file's parsed name.
 
@@ -469,7 +509,7 @@ class TicketInfo(NamedTuple):
     def key(self) -> tuple[int, int, str]:
         """Service order: class first, then oldest priority epoch; ties by name order."""
 
-        return (_RANK[self.priority], self.epoch_ns, self.name)
+        return service_key(self.priority, self.epoch_ns, self.name, self.started_ns)
 
 
 class _Ticket:
@@ -750,10 +790,12 @@ def wait_acquire(
         "wait", priority_class, total, started_ns, os.getpid(), token, epoch_ns,
         threading.get_ident(),
     )
-    key = (_RANK[priority_class], epoch_ns, own)
+    key = service_key(priority_class, epoch_ns, own, started_ns)
     ticket: _Ticket | None = None
     try:
         while True:
+            # Per poll: an aged SWEEP waiter's key rises (NF-2026-02754).
+            key = service_key(priority_class, epoch_ns, own, started_ns)
             ahead = _waiters_ahead(directory, key, own)
             if first_try:
                 _QUEUE.fields = {
