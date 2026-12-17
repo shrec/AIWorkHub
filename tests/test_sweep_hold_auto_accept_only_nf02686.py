@@ -187,6 +187,10 @@ def test_accept_preview_reports_the_hold_only_under_auto_accept_hold(
     clear = accept_review.accept_preview(manager, "R-HOLD", "T-HOLD")
     assert clear["evaluated"] is True
     assert clear["auto_accept_hold"] is None
+    # NF-2026-02752: no workspace evidence is a named clobber note, never a blocker.
+    assert clear["recent_accept_clobber"]["notes"] == [
+        "clobber_check_unavailable:workspace_unavailable"
+    ]
     clear_blocked, clear_blockers = clear["blocked"], copy.deepcopy(clear["blockers"])
 
     _held_repo(tmp_path)

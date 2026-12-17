@@ -4205,6 +4205,7 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
     # NF-2026-02686: it is reported under ``auto_accept_hold``, never in ``blockers``
     # (``blocked``/``blockers`` mean "refuses accept_review"; only the lane refuses on it).
     from . import post_accept_neighbour_sweep as _sweep
+    from . import recent_accept_clobber as _clobber
 
     sweep_hold = _sweep.hold_state(self.repo)
     auto_accept_hold = (
@@ -4243,6 +4244,8 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         "blockers": preview_blockers,
         # NF-2026-02686: the sweep hold refuses only the auto-accept lane, never accept_review.
         "auto_accept_hold": auto_accept_hold,
+        # NF-2026-02752: advisory, never in ``blockers``; only the auto-accept lane refuses on it.
+        _clobber.PREVIEW_KEY: _clobber.preview_section(self.repo, evidence, changed),
         # NF-2026-02080: advisory only -- warnings here never join ``blockers``.
         "base_ci": _base_ci_advisory(self.repo),
         # NF-2026-01106: present only when a correction was handed in, so a

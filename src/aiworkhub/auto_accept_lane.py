@@ -45,7 +45,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
-from . import auto_accept_earned_autonomy, host_validation_stage
+from . import auto_accept_earned_autonomy, host_validation_stage, recent_accept_clobber
 
 ACTOR = "auto_accept_lane"
 CONFIG_REL = (".aiworkhub", "config", "auto_accept.json")
@@ -99,6 +99,10 @@ REASON_EARNED_AUTONOMY_DEMOTED = "earned_autonomy_demoted"
 # NF-2026-02682: the candidate edited a test validation_auto_rework amended into
 # the card (NF-2026-01157: the worker could have weakened it): manager review.
 REASON_AUTO_SCOPE_TEST_EDITED = "auto_scope_test_edited"
+# NF-2026-02752: the candidate undoes lines a recent accept introduced, or the
+# clobber check could not be decided: manager review. Owned by recent_accept_clobber.
+REASON_RECENT_ACCEPT_CLOBBER = recent_accept_clobber.FINDING_KIND
+REASON_CLOBBER_CHECK_UNAVAILABLE = recent_accept_clobber.NOTE_UNAVAILABLE
 ELIGIBILITY_REASONS = (
     REASON_PACKET_UNAVAILABLE,
     REASON_PACKET_TRUNCATED,
@@ -116,12 +120,16 @@ ELIGIBILITY_REASONS = (
     REASON_RISK_TIER,
     REASON_EARNED_AUTONOMY_DEMOTED,
     REASON_AUTO_SCOPE_TEST_EDITED,
+    REASON_RECENT_ACCEPT_CLOBBER,
+    REASON_CLOBBER_CHECK_UNAVAILABLE,
 )
 # Packet keys build_review_packet adds from the card's amendment history.
 PACKET_AUTO_SCOPE_TESTS = "auto_scope_amended_tests"
 PACKET_AUTO_SCOPE_UNAVAILABLE = "auto_scope_amended_tests_unavailable"
 # The class verdict (auto_accept_earned_autonomy.packet_verdict); absent means today's rule.
 PACKET_EARNED_AUTONOMY = "earned_autonomy"
+# The accept preview's clobber section (recent_accept_clobber.packet_section).
+PACKET_RECENT_ACCEPT_CLOBBER = recent_accept_clobber.PREVIEW_KEY
 # Attempt failures (never eligibility reasons).
 REASON_ACCEPT_REFUSED = "accept_refused"
 REASON_INTERNAL_ERROR = "auto_accept_internal_error"
@@ -336,6 +344,12 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
         if raw_hold is not None:
             kind = str(_mapping(raw_hold).get("kind") or "") or "auto_accept_hold"
             reasons.append(f"{REASON_PREVIEW_BLOCKED}:{kind}")
+    # NF-2026-02752: a candidate that undoes a recent accept's lines, or whose
+    # clobber check could not be decided, goes to the manager (fail closed).
+    if PACKET_RECENT_ACCEPT_CLOBBER in packet:
+        refusal = recent_accept_clobber.lane_refusal(packet.get(PACKET_RECENT_ACCEPT_CLOBBER))
+        if refusal:
+            reasons.append(refusal)
 
     for row in _rows(gates.get("destructive_diff_checks")):
         if str(row.get("status") or "") == quality_evidence.STATUS_FAILED:
@@ -424,6 +438,10 @@ def build_review_packet(manager: Any, *, request_id: str, task_id: str) -> dict[
         packet["reviewer_reports_unavailable"] = True
     if isinstance(packet, dict):
         packet.update(auto_scope_packet_facts(manager, task_id))
+        # NF-2026-02752: carry the preview's clobber section so eligibility stays pure.
+        clobber_section = recent_accept_clobber.packet_section(preview)
+        if clobber_section is not None:
+            packet[PACKET_RECENT_ACCEPT_CLOBBER] = clobber_section
         # NF-2026-02751: read the class history here so eligibility stays pure.
         packet[PACKET_EARNED_AUTONOMY] = auto_accept_earned_autonomy.packet_verdict(
             manager,
