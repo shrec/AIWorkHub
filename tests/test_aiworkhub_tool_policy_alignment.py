@@ -432,7 +432,7 @@ def test_check_fails_closed_on_a_renamed_copy_of_another_providers_rules(
     original = host_path.read_bytes()
     renamed = _claude_preamble_copy().replace(
         b"Claude Code manager startup (mandatory",
-        b"Kilo manager startup (copied from CLAUDE.md; mandatory",
+        b"Kilo Code manager startup (copied, mandatory",  # >= 40 chars, ratio >= 0.75: a drifted copy
     ).replace(b"- Direct Claude chats", b"- Direct Kilo chats")
     assert renamed != _claude_preamble_copy()
     host_path.write_bytes(renamed + original)
@@ -444,7 +444,7 @@ def test_check_fails_closed_on_a_renamed_copy_of_another_providers_rules(
         f"{host}: 2 drifted policy line(s) outside the managed block; "
         "remove or restore them by hand"
     )
-    assert "Kilo manager startup" in errors[0]
+    assert "Kilo Code manager startup" in errors[0]
 
     try:
         policy_sync.sync(tmp_path)

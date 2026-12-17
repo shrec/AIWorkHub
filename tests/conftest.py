@@ -28,15 +28,22 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub.sdlc_attribution import GIT_ENV_BLOCKLIST
-
 # NF-2026-01904: a test process never takes a real host heavy-run slot;
 # tests/test_validation_host_slot_nf01904.py deletes this to exercise slots.
 os.environ.setdefault("AIWORKHUB_HOST_HEAVY_SLOT_HELD", "1")
 
-# NF-2026-02744: bisect run/hooks/rebase --exec export GIT_DIR; a fixture's `git init` then sets core.bare=true there.
-for _git_env_name in GIT_ENV_BLOCKLIST:
-    os.environ.pop(_git_env_name, None)
+
+def _scrub_inherited_git_env() -> None:
+    """NF-2026-02744: bisect run/hooks/rebase --exec export GIT_DIR; a fixture's
+    `git init` then sets core.bare=true there. The import stays in the function:
+    a module-level repository import restores the full conftest fan-out (NF-2026-02691)."""
+    from aiworkhub import sdlc_attribution
+
+    for name in sdlc_attribution.GIT_ENV_BLOCKLIST:
+        os.environ.pop(name, None)
+
+
+_scrub_inherited_git_env()
 
 # A minimal child that imports aiworkhub and reports the file it resolved to,
 # so the caller can prove WHICH tree the child loaded.

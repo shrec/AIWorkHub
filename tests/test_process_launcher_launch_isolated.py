@@ -1527,8 +1527,14 @@ def test_opencode_appcontainer_launch_uses_real_provisioning_and_sandbox_argv(
     }
     # NF-2026-01027: the chain stops at the sandbox root, which the child sees
     # as a drive letter; only that shared root's traverse is persistent.
+    # NF-2026-02768: every adapter gets XDG dirs under HOME, so HOME/.local
+    # (parent of .local/share and .local/state) gets a request-scoped traverse.
     sandbox_root = workspace.path.parent.parent.resolve()
-    assert traverse == {workspace.path.parent.resolve(): False, sandbox_root: True}
+    assert traverse == {
+        workspace.path.parent.resolve(): False,
+        workspace.home.resolve() / ".local": False,
+        sandbox_root: True,
+    }
 
 
 @pytest.mark.parametrize(

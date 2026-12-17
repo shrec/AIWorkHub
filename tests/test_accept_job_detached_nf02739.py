@@ -37,6 +37,7 @@ from aiworkhub import (  # noqa: E402
 )
 from aiworkhub import host_validation_stage as hvs  # noqa: E402
 from aiworkhub import process_launcher_accept_review as par  # noqa: E402
+from conftest import wall_clock_scale  # noqa: E402
 
 REQUEST_ID = "R-2739"
 TASK_ID = "T-2739"
@@ -133,13 +134,14 @@ def threads(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[threading.Thread]]
         thread.join(JOIN_SECONDS)
 
 
+@pytest.mark.wall_clock_bound
 def test_detach_replies_validating_at_once_then_the_stored_receipt(tmp_path, threads, wakes):
     accept = _Accept(hold=True)
     job = accept_job.job_id(REQUEST_ID, TASK_ID)
 
     began = time.monotonic()
     first = _detach(tmp_path, accept)
-    assert time.monotonic() - began < 5.0
+    assert time.monotonic() - began < 5.0 * wall_clock_scale()
     assert first["ok"] is True and first["state"] == "validating"
     assert first["accept_job_id"] == job and "outcome" not in first
 

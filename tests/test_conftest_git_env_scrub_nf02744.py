@@ -25,19 +25,17 @@ import importlib.util, json, os, subprocess, sys
 from aiworkhub import sdlc_attribution
 
 mode, conftest, empty, git = sys.argv[1:]
-same_tuple = None
 if mode == "scrub":
     spec = importlib.util.spec_from_file_location("_nf02744_conftest", conftest)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    same_tuple = module.GIT_ENV_BLOCKLIST is sdlc_attribution.GIT_ENV_BLOCKLIST
 left = [n for n in sdlc_attribution.GIT_ENV_BLOCKLIST if n in os.environ]
 subprocess.run(
     [git, "init", "-q"], cwd=empty, check=True,
     timeout=sdlc_attribution.GIT_TIMEOUT_SECONDS,
 )
-print(json.dumps({"left": left, "same_tuple": same_tuple}))
+print(json.dumps({"left": left}))
 """
 
 
@@ -119,4 +117,4 @@ def test_scrub_removes_every_blocklisted_name(tmp_path: Path, git: str) -> None:
 
     seen = _child("scrub", tmp_path, git, inherited)
 
-    assert seen == {"left": [], "same_tuple": True}
+    assert seen == {"left": []}
