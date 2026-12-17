@@ -332,6 +332,9 @@ def gc_finalized_workspace(
                         "gc": False,
                         "reason": f"retained_workspace_cleanup_failed:{exc}"[:200],
                     }
+                from . import process_launcher_ext4 as _ext4
+
+                _ext4.discard_request_journal(self.process_dir, request_id)
                 record_review_workspace_retention_audit(
                     self.process_log_path,
                     request_id=request_id,
@@ -453,6 +456,11 @@ def gc_finalized_workspace(
                 "reason": f"cleanup_failed:{exc}"[:200],
             }
 
+        # NF-2026-02799: the released worktree's correction journal can never
+        # restore anything now; best effort, never fails the pass.
+        from . import process_launcher_ext4 as _ext4
+
+        _ext4.discard_request_journal(self.process_dir, request_id)
         record_review_workspace_retention_audit(
             self.process_log_path,
             request_id=request_id,

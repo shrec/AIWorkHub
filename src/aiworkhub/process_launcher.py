@@ -9659,7 +9659,17 @@ class ProcessManager:
         except OSError as exc:
             return False, f"review_workspace_unreadable:{type(exc).__name__}"
         if observed_hashes != stored_hashes:
-            return False, "review_workspace_hash_mismatch"
+            # NF-2026-02799: only a killed correction accept's own journal may
+            # restore; anything else stays review_workspace_hash_mismatch. A
+            # live (or unprovable) accept owns those bytes: keep, never rewrite.
+            from . import process_launcher_accept_review as _accept
+            from . import process_launcher_ext4 as _journal
+
+            if _accept.accept_in_flight(self, str(card.get("task_id") or ""), request_id) is not None:
+                return True, "review_workspace_accept_in_flight"
+            return _journal.recover_interrupted_correction(
+                self.process_dir, request_id, review_workspace.path, stored_hashes, observed_hashes
+            )
         return True, "review_workspace_verified"
 
     def _seal_pinned_rework_predecessor(

@@ -2342,6 +2342,10 @@ class _CorrectionRestoreGuard:
         self._workspace: Any = None
         self._originals: Mapping[str, bytes] | None = None
         self.failed: list[str] = []
+        # NF-2026-02799: the on-disk correction journal written before the
+        # first corrected byte; deleted on disarm and after a clean restore,
+        # kept when a restore failed so a later verification can finish it.
+        self.journal: Any = None
 
     def arm(self, workspace: Any, originals: Mapping[str, bytes]) -> None:
         self._workspace = workspace
@@ -2349,6 +2353,14 @@ class _CorrectionRestoreGuard:
 
     def disarm(self) -> None:
         self._originals = None
+        self._discard_journal()
+
+    def _discard_journal(self) -> None:
+        journal, self.journal = self.journal, None
+        if journal is not None:
+            from . import process_launcher_ext4
+
+            process_launcher_ext4.discard_journal(journal)
 
     def __enter__(self) -> _CorrectionRestoreGuard:
         return self
@@ -2363,6 +2375,8 @@ class _CorrectionRestoreGuard:
                     exc.add_note(note)
                 else:
                     print(f"aiworkhub accept_review: {note}", file=sys.stderr)
+        if not self.failed:
+            self._discard_journal()
 
 
 def sealed_correction_candidate(evidence: Mapping[str, Any]) -> list[str]:
@@ -6356,6 +6370,41 @@ def accept_review(
                         {
                             "ok": False,
                             "error": str(exc)[:500],
+                            "request_id": request_id,
+                            "task_id": task_id,
+                            "promoted_paths": [],
+                        },
+                    )
+                # NF-2026-02799: persist the originals and the corrected
+                # post-image hashes BEFORE the first corrected byte, so a killed
+                # accept (server restart mid-validation) leaves a journal the
+                # review-workspace verification restores from instead of
+                # quarantining the card; the guard deletes it on every exit it sees.
+                from . import process_launcher_ext4 as _correction_journal
+
+                try:
+                    correction_restore.journal = _correction_journal.write_journal(
+                        self.process_dir,
+                        request_id,
+                        workspace.path,
+                        paths=correction_record["paths"],
+                        created_paths=correction_record.get(CREATED_PATHS_KEY) or (),
+                        deleted_paths=correction_record.get(DELETED_PATHS_KEY) or (),
+                        corrected_texts=corrected_texts,
+                        originals=correction_originals,
+                    )
+                except (OSError, ValueError) as exc:
+                    # Nothing was corrected yet: refuse by name (fail closed).
+                    return _reply_with_correction_restored(
+                        workspace,
+                        correction_originals,
+                        {
+                            "ok": False,
+                            "error": (
+                                str(exc)
+                                if isinstance(exc, _correction_journal.CorrectionJournalError)
+                                else f"correction_journal_write_failed:{type(exc).__name__}"
+                            )[:500],
                             "request_id": request_id,
                             "task_id": task_id,
                             "promoted_paths": [],

@@ -10053,7 +10053,10 @@ def recover_blocked_rework(
             f"{MAX_REWORK_FEEDBACK_BYTES}"
         )
     _readiness, db_path = _require_ready(root)
-    from .successful_rework_recovery import prepare_blocked_recovery
+    from .successful_rework_recovery import (
+        SuccessfulReworkRecoveryError,
+        prepare_blocked_recovery,
+    )
 
     # Native callers have already passed the manager/write gate. Retained
     # filesystem verification and sealing must finish before the writer lease.
@@ -10063,6 +10066,9 @@ def recover_blocked_rework(
             None if clean_root_if_predecessor_missing or scope_rejection_resolved else
             prepare_blocked_recovery(Path(root), db_path, task_id, feedback_reason)
         )
+    except SuccessfulReworkRecoveryError as exc:
+        # NF-2026-02799: the specific refusal, never the collapsed code.
+        return False, str(exc) or "successful_rework_artifacts_invalid"
     except (OSError, ValueError):
         return False, "successful_rework_artifacts_invalid"
     # NF-2026-01160: the untouched-worktree proof spawns git, so it runs here,
