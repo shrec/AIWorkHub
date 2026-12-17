@@ -69,6 +69,7 @@ VALIDATION_AUTHORITY_SEAM_NAMES: Mapping[str, tuple[str, ...]] = types.MappingPr
             "_validation_file_operands",
             "_validation_quality_support",
             "repo_validation_input_paths",
+            "subprocess",
         ),
         "probe_sandbox_lane_capabilities": (
             "_LL_REFER",
@@ -281,16 +282,20 @@ def _declared_workspace_seed_closure(
     _validation_file_operands = _ww._validation_file_operands
     _validation_quality_support = _ww._validation_quality_support
     repo_validation_input_paths = _ww.repo_validation_input_paths
+    subprocess = _ww.subprocess
     # This is the authoritative provisioning boundary.  Validate validation
     # operands first so unsafe repository paths retain their established
     # fail-closed precedence over missing exact card inputs, then add every
     # materialized input to the sparse seed set before provider launch.
     validation_inputs = _validation_file_operands(source_root, card, allowed)
     required_card_inputs = _exact_required_card_inputs(source_root, card, allowed)
+    allowed_globs = [
+        str(entry) for entry in allowed if any(ch in str(entry) for ch in "*?[")
+    ]
     declared = (
         [_READ_FIRST_RANGE.sub("", str(v)) for v in (card.get("read_first") or [])]
         + list(card.get("immutable_inputs") or [])
-        + list(allowed)
+        + [entry for entry in allowed if str(entry) not in allowed_globs]
         + list(required_card_inputs)
         + list(validation_inputs)
     )
@@ -319,11 +324,49 @@ def _declared_workspace_seed_closure(
         if materialize_overlay_seedable(source_root, relative)
     ]
     declared += repo_validation_input_paths(source_root) if __package__ else []
+    # NF-2026-02769: an allowed_writes GLOB is a write capability, not an
+    # input.  When git can say which canonical files are tracked, the glob
+    # seeds only those; an untracked or gitignored live file beneath it (a
+    # build tree's CMakeCache.txt holding the canonical absolute path) is
+    # seeded only when read_first / immutable_inputs / materialize / a
+    # required card input / a validation input names it.  Unknown tracking
+    # (no git, not a repository, git error) keeps the live expansion.
+    allowed_seeded: list[str] = []
+    if allowed_globs:
+        tracked: set[str] | None = None
+        try:
+            listed = subprocess.run(
+                ["git", "ls-files", "-z", "--cached", "--recurse-submodules"],
+                cwd=source_root,
+                capture_output=True,
+                check=False,
+                timeout=120,
+            )
+        except (OSError, subprocess.SubprocessError):
+            listed = None
+        if listed is not None and listed.returncode == 0:
+            tracked = {
+                row
+                for row in listed.stdout.decode("utf-8", "surrogateescape").split("\0")
+                if row
+            }
+        if tracked is None:
+            declared += allowed_globs
+        else:
+            # Filtered, never re-expanded: a tracked ``[ab].txt`` would glob
+            # into siblings git never tracked.
+            allowed_seeded = [
+                relative
+                for relative in _expand_declared(source_root, allowed_globs)
+                if relative in tracked
+            ]
     # The vetted materialize paths join AFTER the expansion; expanding them
     # again would glob a name such as ``[ab].txt`` into siblings no check
     # ever saw.
     live_seeded = sorted(
-        set(_expand_declared(source_root, declared)) | set(materialize_seeded)
+        set(_expand_declared(source_root, declared))
+        | set(materialize_seeded)
+        | set(allowed_seeded)
     )
     live_seeded = _resolve_local_quoted_includes(
         source_root,
