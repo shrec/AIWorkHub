@@ -846,11 +846,25 @@ def _text_of(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+# Git's die() text: it survives a helper re-raising stderr as its own type.
+_NATIVE_GIT_CWD_FATAL_TEXT = "fatal: unable to get " + NATIVE_GIT_CWD_BLOCKED_MARKER
+
+
+def _exception_message(exc: BaseException) -> str:
+    try:
+        return str(exc)
+    except Exception:
+        # A broken __str__ is no evidence: the failure stays red.
+        return ""
+
+
 def _is_git_called_process_error(exc: BaseException) -> bool:
+    message = _exception_message(exc)
+    if _NATIVE_GIT_CWD_FATAL_TEXT in message.casefold():
+        return True
     if isinstance(exc, AssertionError):
         # `assert _git(...).returncode == 0`: pytest renders the CompletedProcess.
-        text = str(exc)
-        return "CompletedProcess(" in text and native_git_cwd_blocked_by(text)
+        return "CompletedProcess(" in message and native_git_cwd_blocked_by(message)
     if not isinstance(exc, subprocess.CalledProcessError):
         return False
     if _is_git_argv0(exc.cmd):
@@ -882,7 +896,8 @@ def is_lane_git_failure(exc: BaseException, blocked: bool) -> bool:
     True only when the probe says blocked AND ``exc`` or any exception in its
     __cause__/__context__ chain is a CalledProcessError whose argv[0] is git
     or whose stderr/output carries NATIVE_GIT_CWD_BLOCKED_MARKER, or an
-    AssertionError rendering a CompletedProcess that carries that marker.
+    AssertionError rendering a CompletedProcess that carries that marker, or
+    any exception whose message carries git's fatal cwd text.
     """
 
     return bool(blocked) and _git_called_process_error_in_chain(exc)
@@ -899,7 +914,7 @@ def pytest_lane_git_failure_makereport(item: pytest.Item, call: pytest.CallInfo)
     if call.excinfo is None:
         return
     exc = call.excinfo.value
-    # Shape first: a host run with no git CalledProcessError never probes.
+    # Shape first: a host run with no git-shaped failure never probes.
     if not _git_called_process_error_in_chain(exc):
         return
     factory = getattr(item.config, "_tmp_path_factory", None)

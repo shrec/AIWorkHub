@@ -116,6 +116,31 @@ def test_string_command_line_argv0_is_git() -> None:
     assert is_lane_git_failure(other, True) is False
 
 
+_WRAPPED_GIT_CWD_MESSAGE = (
+    "git init --bare failed (128): fatal: unable to get current working "
+    "directory: Permission denied"
+)
+
+
+def test_wrapped_git_cwd_fatal_text_blocked_is_lane_failure() -> None:
+    assert is_lane_git_failure(RuntimeError(_WRAPPED_GIT_CWD_MESSAGE), True) is True
+
+
+def test_wrapped_git_cwd_fatal_text_not_blocked_is_not_lane_failure() -> None:
+    assert is_lane_git_failure(RuntimeError(_WRAPPED_GIT_CWD_MESSAGE), False) is False
+
+
+def test_unrelated_runtime_error_is_not_lane_failure() -> None:
+    assert is_lane_git_failure(RuntimeError("fixture failed"), True) is False
+
+
+def test_fatal_cwd_text_is_found_case_insensitively_in_the_chain() -> None:
+    outer = ValueError("setup failed")
+    outer.__cause__ = RuntimeError(_WRAPPED_GIT_CWD_MESSAGE.upper())
+    assert is_lane_git_failure(outer, True) is True
+    assert is_lane_git_failure(outer, False) is False
+
+
 def test_lane_git_hook_keeps_symlink_skip_hook(pytestconfig) -> None:
     hook = pytestconfig.pluginmanager.hook.pytest_runtest_makereport
     names = {impl.function.__name__ for impl in hook.get_hookimpls()}
