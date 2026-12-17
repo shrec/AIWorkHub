@@ -268,6 +268,13 @@ def _git(cwd: Path, *args: str) -> None:
         text=True,
     )
     if result.returncode != 0:
+        if "unable to get current working directory" in result.stderr:
+            # NF-2026-02778: the AppContainer lane's native git cannot read its
+            # cwd (NF-2026-01044 class); host/CI run this test.
+            pytest.skip(
+                "NF-2026-01044: native git cannot read its cwd inside the "
+                "AppContainer validation lane; host/CI run it"
+            )
         raise RuntimeError(
             f"git {' '.join(args)} failed ({result.returncode}): "
             f"{result.stderr}{result.stdout}"
