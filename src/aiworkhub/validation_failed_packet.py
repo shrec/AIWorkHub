@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import core
+from . import core, task_store
 
 SCHEMA_ID = "aiworkhub.validation_failed_packet.v1"
 MAX_PACKET_BYTES = 4096
@@ -243,8 +243,22 @@ def auto_rework_receipt(repo_root: str | Path, task_id: str, request_id: str) ->
     return payload
 
 
+def accepted_card(card: dict[str, Any]) -> bool:
+    """True when ``card`` is finished (or archived) WITH ``accept_evidence`` (NF-2026-02800).
+
+    A validation_failed card accepted through a manager correction keeps its
+    red ``terminal_review``; it renders as the accepted card, never its packet.
+    A finished card without ``accept_evidence`` is not accepted and stays red.
+    """
+    return task_store.canonical_status(card) in {"finished", "archived"} and isinstance(
+        card.get("accept_evidence"), dict
+    )
+
+
 def build_packet(card: dict[str, Any], repo_root: str | Path | None = None) -> dict[str, Any] | None:
     if not isinstance(card, dict) or _terminal_substatus(card) != "validation_failed":
+        return None
+    if accepted_card(card):
         return None
     review = card.get("terminal_review")
     review = review if isinstance(review, dict) else {}

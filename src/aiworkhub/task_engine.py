@@ -1349,6 +1349,44 @@ def _accepted_request_survived_later_request(
     return bool(terminal_request) and terminal_request != receipt_request
 
 
+def _correction_accepted_from_validation_failed(card: dict[str, Any], receipt: Any) -> bool:
+    """True when ``card`` stopped at validation_failed and ``receipt`` corrects it.
+
+    NF-2026-01845: only a receipt declaring a validation_failed-origin
+    ``manager_correction`` admits a validation_failed candidate.
+    """
+    terminal = card.get("terminal_review")
+    terminal = terminal if isinstance(terminal, dict) else {}
+    correction = receipt.get("manager_correction") if isinstance(receipt, dict) else None
+    return (
+        str(terminal.get("substatus") or "") == "validation_failed"
+        and isinstance(correction, dict)
+        and correction.get("correction_origin") == VALIDATION_FAILED_CORRECTION_ORIGIN
+    )
+
+
+def _receipt_sealed_card(
+    card: dict[str, Any], receipt: Any, attempt_artifact_manifest: Any
+) -> dict[str, Any]:
+    """The card whose sealed evidence ``receipt`` is validated against.
+
+    The one definition shared by ``accept_review`` and the readiness predicate
+    (NF-2026-02800). A validation_failed packet seals no attempt-artifact
+    manifest, so a validation_failed-origin correction-accept binds the
+    launcher-verified one -- passed to accept as ``evidence`` and persisted as
+    ``accept_evidence`` -- still hash-bound by ``attempt_artifact_manifest_id``.
+    Every other card is returned unchanged; the stored card is never mutated.
+    """
+    if not _correction_accepted_from_validation_failed(card, receipt):
+        return card
+    terminal_review = card["terminal_review"]
+    evidence = terminal_review.get("evidence")
+    sealed_evidence = dict(evidence) if isinstance(evidence, dict) else {}
+    if not isinstance(sealed_evidence.get("attempt_artifact_manifest"), dict):
+        sealed_evidence["attempt_artifact_manifest"] = attempt_artifact_manifest
+    return {**card, "terminal_review": {**terminal_review, "evidence": sealed_evidence}}
+
+
 def dependency_acceptance_refusal(
     repo: Path, dependency_id: str, dependency: dict[str, Any] | None
 ) -> str:
@@ -1391,8 +1429,18 @@ def dependency_acceptance_refusal(
     )
     if not request_id:
         return "accepted_outcome_receipt_missing"
+    # NF-2026-02800: judge the receipt against the SAME sealed evidence the
+    # accept transaction bound (a validation_failed correction-accept adds the
+    # launcher-verified manifest persisted in accept_evidence).
+    judged = _receipt_sealed_card(
+        dependency,
+        receipt,
+        accept_evidence.get("attempt_artifact_manifest")
+        if isinstance(accept_evidence, dict)
+        else None,
+    )
     validated, reason = _validate_accepted_outcome_receipt(
-        repo, dependency, dependency_id, request_id, receipt,
+        repo, judged, dependency_id, request_id, receipt,
         require_canonical_bytes=False, sealed_evidence=not later_request,
     )
     if validated is None:
@@ -1497,16 +1545,8 @@ def accept_review(
         terminal_substatus = str(terminal_review.get("substatus") or "")
         # NF-2026-01845: a validation_failed candidate is admitted only when
         # the receipt itself declares a validation_failed-origin correction.
-        correction_receipt = (
-            accepted_outcome_receipt.get("manager_correction")
-            if isinstance(accepted_outcome_receipt, dict)
-            else None
-        )
-        from_validation_failed = (
-            terminal_substatus == "validation_failed"
-            and isinstance(correction_receipt, dict)
-            and correction_receipt.get("correction_origin")
-            == VALIDATION_FAILED_CORRECTION_ORIGIN
+        from_validation_failed = _correction_accepted_from_validation_failed(
+            card, accepted_outcome_receipt
         )
         if terminal_substatus != "review_ready" and not from_validation_failed:
             conn.rollback()
@@ -1527,21 +1567,15 @@ def accept_review(
                 "ok": False, "returncode": 1, "command": command, "stdout": "",
                 "stderr": f"task_not_reviewable:status={status}:worker_status={worker_status}",
             }
-        receipt_card = card
-        if from_validation_failed:
-            # The sealed validation_failed evidence omits the attempt-artifact
-            # manifest, which the launcher verified from disk and passes here.
-            sealed_evidence = dict(terminal_review.get("evidence") or {})
-            if not isinstance(sealed_evidence.get("attempt_artifact_manifest"), dict):
-                sealed_evidence["attempt_artifact_manifest"] = (
-                    evidence.get("attempt_artifact_manifest")
-                    if isinstance(evidence, dict)
-                    else None
-                )
-            receipt_card = {
-                **card,
-                "terminal_review": {**terminal_review, "evidence": sealed_evidence},
-            }
+        # The sealed validation_failed evidence omits the attempt-artifact
+        # manifest, which the launcher verified from disk and passes here; it
+        # is persisted in accept_evidence, where the readiness predicate
+        # re-binds the very same one (NF-2026-02800).
+        receipt_card = _receipt_sealed_card(
+            card,
+            accepted_outcome_receipt,
+            evidence.get("attempt_artifact_manifest") if isinstance(evidence, dict) else None,
+        )
         receipt, receipt_error = _validate_accepted_outcome_receipt(
             repo, receipt_card, task_id, request_id, accepted_outcome_receipt
         )
