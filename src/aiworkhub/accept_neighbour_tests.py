@@ -159,6 +159,43 @@ CONTRACT_TIER_RULES: tuple[ContractTierRule, ...] = (
         ("tests/*.py",),
         ("tests/test_wall_clock_bounds_nf02548.py",),
     ),
+    # NF-2026-02784: guards that read a file as data have no import edge to it, so the
+    # neighbour set never ran them (0.13.38 cut: four accepted cards broke four guards).
+    # A changed conftest is read as source by the fan-out and git-env scrub guards.
+    ContractTierRule(
+        "conftest_shape",
+        TIER_TRIGGER_CHANGED,
+        ("tests/conftest.py",),
+        (
+            "tests/test_impact_conftest_fanout_nf02691.py",
+            "tests/test_conftest_git_env_scrub_nf02744.py",
+        ),
+    ),
+    # The rendered per-client startup text is compared with the policy source by the
+    # alignment drift test; the policy docs and the renderers feed that comparison.
+    ContractTierRule(
+        "policy_render",
+        TIER_TRIGGER_CHANGED,
+        (
+            "docs/AIWORKHUB_TOOL_USE_POLICY.md",
+            "CLAUDE.md",
+            "AGENTS.md",
+            "scripts/sync_aiworkhub_tool_policy.py",
+            "src/aiworkhub/agent_tool_instructions.py",
+        ),
+        ("tests/test_aiworkhub_tool_policy_alignment.py",),
+    ),
+    # The launch_isolated traverse/read grants are asserted by its own contract test
+    # through the grant builders, not through an import of the changed module.
+    ContractTierRule(
+        "sandbox_grant",
+        TIER_TRIGGER_CHANGED,
+        (
+            "src/aiworkhub/windows_appcontainer.py",
+            "src/aiworkhub/process_launcher_launch_isolated.py",
+        ),
+        ("tests/test_process_launcher_launch_isolated.py",),
+    ),
 )
 # A module larger than this is not parsed for its relative imports; the rule then
 # treats the import set as unknown and selects its tests (fail closed).
@@ -712,9 +749,14 @@ def _apply_dev_budget(
         if cost[file] == 0 or used + cost[file] <= budget:
             kept.add(file)
             used += cost[file]
-    # NF-2026-02777: a pinned structural reference is never cut. Kept after the fill
-    # above, so every other file is kept or deferred exactly as without the pin.
-    pinned = {_entry_file(entry) for entry in selection.structural_reference}
+    # NF-2026-02777: a pinned structural reference is never cut. NF-2026-02784: nor is a
+    # contract-tier guard (a wide reach ranked it below the budget and deferred the
+    # wall-clock guard an added test selected). Kept after the fill above, so every
+    # other file is kept or deferred exactly as without the pin.
+    pinned = {
+        _entry_file(entry)
+        for entry in (*selection.structural_reference, *selection.contract_tier)
+    }
     for file in ranked:
         if file in pinned and file not in kept:
             kept.add(file)
