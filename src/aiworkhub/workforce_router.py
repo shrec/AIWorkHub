@@ -6,7 +6,10 @@ queues, never launches a process, and never invents cost or outcome evidence.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import math
+import os
+from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import provider_route_contracts
@@ -67,6 +70,14 @@ CONSERVATIVE_PRIORS: Mapping[str, float] = {
 # withholds the one-sample and two-sample records and admits every worker with
 # a real track record (n = 5, 10, 11, 12, 14).
 MIN_OUTCOME_SAMPLES: int = 5
+# Deterministic exploration share (NF-2026-02753): the fraction of low/medium,
+# non-rework cards on which select_worker hands the card to an eligible launchable
+# runner still below MIN_OUTCOME_SAMPLES, so it can earn evidence.  Chosen by a
+# hash of the task id, never randomly.  The env value is clamped to the maximum;
+# 0 switches exploration off.
+EXPLORATION_SHARE_ENV: str = "AIWORKHUB_WORKFORCE_EXPLORATION_SHARE"
+EXPLORATION_SHARE_DEFAULT: float = 0.10
+EXPLORATION_SHARE_MAX: float = 0.25
 # Pseudo-count strength of the prior when an admissible rate is weighted: the
 # prior is worth exactly one minimum-admissible sample, so the evidence weight
 # n / (n + OUTCOME_PRIOR_STRENGTH) is 0.5 at the floor and rises monotonically.
@@ -132,6 +143,7 @@ class TaskRequirements:
     coordinator_model_pin: str | None = None
     no_providers: frozenset[str] = field(default_factory=frozenset)
     allow_parallel: bool = False
+    rework: bool = False
 
     @classmethod
     def build(
@@ -149,6 +161,7 @@ class TaskRequirements:
         coordinator_model_pin: str | None = None,
         no_providers: Iterable[str] | None = None,
         allow_parallel: bool = False,
+        rework: bool = False,
     ) -> "TaskRequirements":
         cleaned_kinds = _clean_set(kinds)
         if not task_id or not str(task_id).strip():
@@ -173,6 +186,7 @@ class TaskRequirements:
             coordinator_model_pin=coordinator_model_pin.strip() if isinstance(coordinator_model_pin, str) and coordinator_model_pin.strip() else None,
             no_providers=_clean_set(no_providers),
             allow_parallel=bool(allow_parallel),
+            rework=bool(rework),
         )
 
     @property
@@ -726,12 +740,78 @@ def economic_advisory(decision: WorkforceDecision) -> dict[str, Any]:
     }
 
 
+def exploration_share() -> float:
+    """Return the exploration share from the environment, bounded to [0, MAX].
+
+    An unset variable gives the default; an unparsable or non-finite value gives
+    0.0 (exploration off), never the default, so a typo cannot widen exploration.
+    """
+    raw = os.environ.get(EXPLORATION_SHARE_ENV)
+    if raw is None or not raw.strip():
+        return EXPLORATION_SHARE_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not math.isfinite(value):
+        return 0.0
+    return max(0.0, min(EXPLORATION_SHARE_MAX, value))
+
+
+def _exploration_pick(
+    task: TaskRequirements,
+    decision: WorkforceDecision,
+    share: float,
+) -> CandidateRecord | None:
+    """Pick an under-sampled launchable candidate for a hashed share of cards."""
+    if share <= 0.0 or task.rework or _risk_value(task.risk) > RISK_ORDER["medium"]:
+        return None
+    compatible = [candidate for candidate in decision.candidates if not candidate.excluded]
+    pool = [
+        candidate
+        for candidate in compatible[1:]
+        if int(candidate.score_components.get("sample_count") or 0) < MIN_OUTCOME_SAMPLES
+    ]
+    if not pool:
+        return None
+    digest = hashlib.sha256(task.task_id.encode("utf-8")).digest()
+    if int.from_bytes(digest[:8], "big") / float(1 << 64) >= share:
+        return None
+    return pool[int.from_bytes(digest[8:16], "big") % len(pool)]
+
+
 def select_worker(
     task: TaskRequirements,
     workers: Sequence[WorkerCapability],
 ) -> WorkforceDecision:
-    """Compatibility alias for callers that need a single decision record."""
-    return rank_workforce(task, workers)
+    """Pick the ranked best worker, except for a deterministic exploration share.
+
+    ``rank_workforce`` ordering is untouched; only the pick can change, and only
+    for low/medium non-rework cards where an eligible launchable runner has fewer
+    than MIN_OUTCOME_SAMPLES outcomes.  The choice is a hash of the task id.
+    """
+    decision = rank_workforce(task, workers)
+    share = exploration_share()
+    chosen = _exploration_pick(task, decision, share)
+    if chosen is None:
+        return decision
+    chain = (chosen.worker_id,) + tuple(
+        worker_id for worker_id in decision.fallback_chain if worker_id != chosen.worker_id
+    )
+    return replace(
+        decision,
+        selected_worker_id=chosen.worker_id,
+        selected_adapter_id=chosen.adapter_id,
+        selected_model=chosen.model,
+        selected_provider=chosen.provider,
+        fallback_chain=chain,
+        policy={
+            **decision.policy,
+            "selection_reason": "exploration",
+            "exploration_share": share,
+            "ranked_best_worker_id": decision.selected_worker_id,
+        },
+    )
 
 
 def plan_parallel_shards(
