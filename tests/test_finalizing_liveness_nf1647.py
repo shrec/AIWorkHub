@@ -563,7 +563,9 @@ def test_task_status_snapshot_shows_validating_progress_only_for_a_live_finalize
         assert entry["liveness_state"] == "finalizing"
         assert entry["validation_progress"] == PROGRESS_TEXT
     else:
-        assert entry["liveness_state"] == "lost"
+        # NF-2026-02750: display-only; the supervisor exited cleanly and awaits finalization.
+        assert entry["liveness_state"] == "exited_awaiting_finalization"
+        assert entry["exit_code"] == 0
         assert "validation_progress" not in entry
 
 
@@ -1205,8 +1207,15 @@ def test_the_phase_fields_are_additive_and_leave_every_existing_field_unchanged(
 
     assert {key: normal[key] for key in _PHASE_FIELDS} == _PHASE_FIELDS
     assert not set(_PHASE_FIELDS) & set(failed)
-    stripped = {key: value for key, value in normal.items() if key not in _PHASE_FIELDS}
-    assert _without_clock(stripped) == _without_clock(failed)
+    # NF-2026-02750 added the supervisor exit record (additive, differs by exit code).
+    exit_record = {"exit_code", "finished_at_epoch"}
+    stripped = {
+        key: value for key, value in normal.items()
+        if key not in _PHASE_FIELDS and key not in exit_record
+    }
+    rest = {key: value for key, value in failed.items() if key not in exit_record}
+    assert normal["exit_code"] == 0 and failed["exit_code"] == 1
+    assert _without_clock(stripped) == _without_clock(rest)
 
 
 @pytest.mark.parametrize("name", sorted(_DEAD_FINALIZERS))

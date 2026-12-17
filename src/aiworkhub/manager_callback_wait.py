@@ -229,6 +229,16 @@ def _claude_session_liveness_snapshot(
             "liveness_state": liveness.get("liveness_state"),
             "reconciliation_deferred": row.get("reconciliation_deferred"),
         }
+        exit_code = liveness.get("exit_code")
+        if (
+            entry["liveness_state"] == "lost"
+            and liveness.get("supervisor_state") == "exited"
+            and isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+        ):
+            # Display-only: the supervisor exited and only awaits finalization.
+            entry["liveness_state"] = "exited_awaiting_finalization"
+            entry["exit_code"] = exit_code
         progress = process_launcher.format_finalization_progress(liveness.get("finalization_progress"))
         if progress:
             entry["validation_progress"] = progress

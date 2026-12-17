@@ -11367,6 +11367,9 @@ class ProcessManager:
             "runtime_seconds": runtime_seconds,
             "stdout_bytes": supervisor_status.get("stdout_bytes"),
             "stderr_bytes": supervisor_status.get("stderr_bytes"),
+            "supervisor_state": supervisor_status.get("state"),
+            "exit_code": supervisor_status.get("exit_code"),
+            "finished_at_epoch": supervisor_status.get("finished_at_epoch"),
             "last_meaningful_progress_epoch": supervisor_status.get(
                 "last_meaningful_progress_epoch"
             ),
