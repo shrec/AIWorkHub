@@ -34,6 +34,7 @@ from . import accept_failure_cause
 from . import base_drift_proof as base_drift_proof_module
 from . import manager_console_identity, manager_mailbox, manager_reroute_identity, manager_route_probe
 from . import platform_io, repo_git_exclude, repository_state, reviewer_launch_refusal as _rlr
+from . import repo_root_scope
 from . import runtime_generation
 from . import shared_router
 from . import sqlite_readonly
@@ -1401,10 +1402,21 @@ def repo_root() -> Path:
         return _PROCESS_REPO_ROOT_OVERRIDE
     if legacy_raw:
         return _resolve_repo_root_env(legacy_raw)
-    routed = _implicit_codex_repository_root()
-    if routed is not None:
-        return routed
-    return repository_state.resolve_repository_root(require_manifest=False)
+    # NF-2026-02775: inside repo_root_scope() the first implicit resolution is
+    # reused; unscoped calls resolve afresh exactly as before (no TTL cache).
+    memo = repo_root_scope.current_memo()
+    if memo is None:
+        routed = _implicit_codex_repository_root()
+        return routed if routed is not None else repository_state.resolve_repository_root(require_manifest=False)
+    # Per-scope single flight: pool threads sharing the memo never race a miss.
+    with memo.lock:
+        cached = memo.lookup()
+        if cached is not None:
+            return cached
+        routed = _implicit_codex_repository_root()
+        root = routed if routed is not None else repository_state.resolve_repository_root(require_manifest=False)
+        memo.store(root, routed=routed is not None)
+        return root
 
 
 def taskctl_path(repo: Path | None = None) -> Path:
@@ -3048,6 +3060,10 @@ def _repository_binding_source() -> str:
         return "manager_switch"
     if os.environ.get("AIWORKHUB_REPO", "").strip():
         return "legacy_explicit"
+    memo = repo_root_scope.current_memo()
+    if memo is not None and memo.value is not None:
+        # NF-2026-02775: this scope already probed the live route once.
+        return "live_codex_route" if memo.routed else "process_cwd"
     if _implicit_codex_repository_root() is not None:
         return "live_codex_route"
     return "process_cwd"

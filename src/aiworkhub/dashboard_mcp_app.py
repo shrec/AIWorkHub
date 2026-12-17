@@ -40,6 +40,7 @@ from aiworkhub import (
     process_launcher,
     roadmap_store,
     repo_policy,
+    repo_root_scope,
     repository_bootstrap,
     shared_router,
     skill_registry_store,
@@ -2707,6 +2708,19 @@ def snapshot_view(
         previous_snapshot: optional Mapping[str, Any] (default None) alias for previous when previous is omitted.
         known_contract_sha256: str (default "") contract SHA-256 digest the caller already holds; compact mode omits the contract prose by default and re-sends it only when this digest differs from the current contract_sha256.
     """
+    # NF-2026-02775: one snapshot resolves the repository root once, not once
+    # per ``core.repo_root()`` call site; the scope dies with this request.
+    with repo_root_scope.repo_root_scope():
+        return _snapshot_view_scoped(full, previous, previous_snapshot, known_contract_sha256)
+
+
+def _snapshot_view_scoped(
+    full: bool,
+    previous: Mapping[str, Any] | None,
+    previous_snapshot: Mapping[str, Any] | None,
+    known_contract_sha256: str,
+) -> dict[str, Any]:
+    """Body of :func:`snapshot_view`, always run inside one ``repo_root_scope()``."""
     started = time.perf_counter()
     _debug_trace("snapshot.begin")
     build_kwargs: dict[str, Any] = {"summary_only": not full}

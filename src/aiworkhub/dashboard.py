@@ -9,6 +9,7 @@ owns only the pure, repository-bound snapshot/detail builders that
 
 from __future__ import annotations
 
+import contextvars
 import json
 import math
 import os
@@ -354,8 +355,11 @@ def _parallel_snapshot_reads(
         completed = {key: run_one(spec) for key, spec in operations.items()}
     else:
         executor = _snapshot_read_pool()
+        # Each read runs in a fresh copy of the caller's context so pool
+        # threads inherit the active repo_root_scope memo (NF-2026-02775);
+        # a Context cannot be entered by two threads, hence one copy per read.
         futures = {
-            key: executor.submit(run_one, spec)
+            key: executor.submit(contextvars.copy_context().run, run_one, spec)
             for key, spec in operations.items()
         }
         # Consume in declaration order so the snapshot and its error list
