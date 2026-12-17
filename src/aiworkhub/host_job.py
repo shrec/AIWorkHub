@@ -750,6 +750,12 @@ def _emit_callback(record: Mapping[str, Any]) -> dict[str, Any]:
     event_id = f"host_job:{record['job_id']}:{record.get('attempt')}:{verdict}"[:240]
     from . import callback_store, task_store
 
+    # NF-2026-02790: a job completion has its own dedup identity (job + attempt), so it is
+    # never swallowed by the bound card's own lifecycle callback in the same claim episode.
+    episode_id = callback_store.decision_outcome_episode(
+        str(record["job_id"])[:120], str(record.get("attempt"))[:40]
+    )
+
     try:
         conn = task_store._connect(Path(str(record["db_path"])))
         try:
@@ -759,6 +765,7 @@ def _emit_callback(record: Mapping[str, Any]) -> dict[str, Any]:
                 str(binding["thread_id"]),
                 transition,
                 provider=str(binding.get("provider") or ""),
+                episode_id=episode_id,
                 event_id=event_id,
                 request_id=str(record["job_id"]),
             )
