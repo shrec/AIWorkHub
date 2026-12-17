@@ -11121,6 +11121,53 @@ def settle_callbacks_after_decision(
     return reply
 
 
+def enqueue_decision_wake(
+    task_id: str,
+    request_id: str,
+    *,
+    transition: str,
+    episode_id: str,
+    event_id: str = "",
+) -> dict[str, Any]:
+    """NF-2026-02739: one callback wake for a decision that finished after the
+    manager's tool call returned (a detached accept job).
+
+    Routed like the review transition: the task's persisted origin thread (the
+    card's when none is persisted) and ``_current_chat_provider``.
+    ``episode_id`` keeps the wake apart from the card's own review wake, which
+    ``enqueue_callback`` would otherwise deduplicate it against. Best-effort and
+    never raising: ``{callback_enqueued, callback_error?}``.
+    """
+    reply: dict[str, Any] = {"callback_enqueued": False}
+    try:
+        card = task_store.get_task(repo_root(), task_id)
+        conn = _canonical_connect()
+    except Exception as exc:  # noqa: BLE001 -- a wake is a courtesy, never a gate
+        reply["callback_error"] = f"store_unavailable:{type(exc).__name__}"
+        return reply
+    card = card if isinstance(card, dict) else None
+    try:
+        callback_store.init_db(conn)
+        origin_thread_id = callback_store.read_origin_thread(conn, task_id)
+        if not origin_thread_id:
+            origin_thread_id = str((card or {}).get("origin_thread_id") or "").strip()
+        reply["callback_enqueued"] = callback_store.enqueue_callback(
+            conn,
+            task_id,
+            origin_thread_id or "",
+            transition,
+            provider=_current_chat_provider(card),
+            episode_id=episode_id,
+            event_id=event_id,
+            request_id=request_id,
+        )
+    except Exception as exc:  # noqa: BLE001 -- see above
+        reply["callback_error"] = f"enqueue_failed:{type(exc).__name__}"
+    finally:
+        conn.close()
+    return reply
+
+
 def _passive_codex_manager_context(root: Path, target: dict[str, Any]) -> dict[str, Any]:
     """Read existing validated owner metadata; never issue a child request."""
     from . import app_server_mux, codex_manager_observation as observation

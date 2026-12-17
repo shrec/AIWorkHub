@@ -2779,7 +2779,9 @@ def _attempt_identity(base_digest: str, correction_digest: str) -> str:
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
 
-def _never_completed_refusal(directory: Path, identity: str) -> str:
+def _never_completed_refusal(
+    directory: Path, identity: str, *, refusal: str = NEVER_COMPLETED_REFUSAL
+) -> str:
     """Count a dead running marker without a result; the named refusal at the bound.
 
     Called with no live marker. A marker that is still on disk then belongs to
@@ -2827,7 +2829,8 @@ def _never_completed_refusal(directory: Path, identity: str) -> str:
     lines = str(attempts[-1].get("stderr_tail") or "").splitlines()
     tail = " | ".join(line.strip() for line in lines if line.strip())[-REFUSAL_TAIL_CHARS:]
     detail = f"attempts={len(attempts)}:last_stderr={tail or 'none'}"
-    return f"{NEVER_COMPLETED_REFUSAL}:{detail}"[:200]
+    # NF-2026-02739: the accept job counts its dead runs with this same bound.
+    return f"{refusal}:{detail}"[:200]
 
 
 def _adopt_running(directory: Path, token: str, pid: int) -> bool:

@@ -10011,6 +10011,7 @@ def aiworkhub_agent_accept_review(
     no_new_lesson_reason: str | None = None,
     auto_commit: bool = True,
     commit_message: str | None = None,
+    detach: bool = False,
     detail: ReplyDetail = "summary",
 ) -> dict[str, Any]:
     """COORDINATOR/WRITE-GATED: accept one ``review_ready`` request, phase 2.
@@ -10133,6 +10134,7 @@ def aiworkhub_agent_accept_review(
         no_new_lesson_reason: Instead of a lesson, record why none is owed: duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code; refused together with lesson_candidate.
         auto_commit: Default true: after a successful accept, git-commit exactly the receipt's promoted_paths (hooks run; never amend, push or --no-verify) and report it under commit; false leaves the commit to you.
         commit_message: Commit message to use instead of the generated "<fix|feat>(<topic>): <title>"; the Resolves/AIWorkHub-Task/AIWorkHub-Request and aiworkhub.commitTrailer trailers are still appended.
+        detach: Default false: the call returns when the accept is done. True starts (or reports) one background accept job per request/task and replies at once with {accept_job_id, state: validating|done, outcome?}; the outcome also arrives as a callback wake, and an identical re-call returns the job state or the stored receipt. Refusals that need no validation, hand_promotion and inline reviewer_reports still answer synchronously.
         detail: summary (default) folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt of a successful receipt to their id fields, each listed under folded_sections as {bytes, sha256}; full returns the whole receipt. Refusals and errors are identical under both; any other value is refused before the accept runs.
     """
 
@@ -10151,6 +10153,27 @@ def aiworkhub_agent_accept_review(
     if refusal is not None:
         return refusal
     manager = process_launcher.default_manager()
+    if detach:
+        # NF-2026-02739: opt-in detached accept; the job runs this very call
+        # with detach=false (accept_job), so every gate below is unchanged.
+        from . import accept_job
+
+        call: dict[str, Any] = dict(
+            request_id=request_id, task_id=task_id,
+            confirm_destructive_change=confirm_destructive_change,
+            requested_risk_tier=requested_risk_tier, risk_signals=risk_signals,
+            reviewer_reports=reviewer_reports, reviewer_request_ids=reviewer_request_ids,
+            confirm_high_risk=confirm_high_risk, manager_correction=manager_correction,
+            hand_promotion=hand_promotion, include_card=include_card,
+            lesson_candidate=lesson_candidate, promote_ai_memory=promote_ai_memory,
+            extra_evidence_ids=extra_evidence_ids, no_new_lesson_reason=no_new_lesson_reason,
+            auto_commit=auto_commit, commit_message=commit_message, detail=detail,
+        )
+        return accept_job.detached_accept(
+            core.repo_root(), manager, call,
+            run=lambda: aiworkhub_agent_accept_review(**call),
+            in_flight=lambda: _accept_in_flight_refusal(manager, request_id, task_id),
+        )
     # NF-2026-01626: a duplicate of an accept that is still validating learns
     # what the in-flight marker already says here, before any accept lock,
     # instead of queueing on its card lock. This read is an early answer, never

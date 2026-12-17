@@ -1,0 +1,341 @@
+"""Opt-in detached accept job (NF-2026-02739).
+
+``aiworkhub_agent_accept_review(..., detach=true)`` must not hold the
+manager's tool call for the whole validation. It starts -- or reports -- ONE
+accept job per exact (request_id, task_id) and answers at once with
+``{accept_job_id, state: "validating" | "done", outcome?}``. The job runs the
+unchanged synchronous accept (``detach=false``); its final reply is stored as
+one JSON result and announced through ``callback_store.enqueue_callback``
+(``core.enqueue_decision_wake``), so the manager's callback wake fires.
+
+The job reuses the host validation stage's machinery (NF-2026-02240,
+NF-2026-02666) instead of a new one: the exclusive running marker
+(``claim_running``/``release_running``: O_CREAT|O_EXCL, judged by its pid),
+one ``result.json`` per job directory, and the never-completed bound
+(``_never_completed_refusal``): a marker whose process died before the result
+counts as one failed attempt, and after ``MAX_STAGE_ATTEMPTS`` of them the call
+is refused by name (``accept_job_never_completed``) instead of re-started.
+
+Unlike the host stage the job runs on a thread of the server process, never in
+a detached child: the accept is write-gated on the manager route, which is
+proven by this MCP server being the direct child of the manager session
+(``core._claude_manager_identity``), and it serializes on the server's
+in-process accept locks (NF-2026-02659, NF-2026-02661). A detached child would
+fail the first and escape the second. The marker therefore names the server
+pid: the server dying mid-accept is the dead-runner case the bound counts.
+
+Refusals that need no validation -- unknown request, a request of another
+task, a card not in review (already accepted included), a candidate that is
+not ``review_ready`` without a correction -- a hand promotion and a call with
+inline ``reviewer_reports`` are answered synchronously by the unchanged accept,
+even with ``detach=true``.
+
+A stored successful receipt answers every later call. A stored refusal is
+handed back once and then set aside, so the next call is a fresh attempt; a
+call with other parameters while a job validates is refused by name.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import hashlib
+import json
+import threading
+import traceback
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from . import host_validation_stage as hvs
+
+SCHEMA_ID = "aiworkhub.accept_job.v1"
+RESULT_SCHEMA_ID = "aiworkhub.accept_job_result.v1"
+JOB_SCHEMA_ID = "aiworkhub.accept_job_start.v1"
+JOB_ROOT = Path(".aiworkhub") / "runtime" / "accept_jobs"
+JOB_FILE = "job.json"
+CALLBACK_FILE = "callback.json"
+JOB_ID_PREFIX = "aj-"
+JOB_ID_HEX_CHARS = 24
+STATE_VALIDATING = "validating"
+STATE_DONE = "done"
+STATE_FAILED = "failed"
+NEVER_COMPLETED_REFUSAL = "accept_job_never_completed"
+PARAMETERS_DIFFER_REFUSAL = "accept_job_parameters_differ"
+RAISED_REFUSAL = "accept_job_raised"
+OUTCOME_NOT_OBJECT = "accept_job_outcome_not_object"
+RESULT_UNREADABLE = "accept_job_result_unreadable"
+MAX_ERROR_CHARS = 200
+# The callback class of the outcome wake. ``task_fsm.TERMINAL_CALLBACK_CLASSES``
+# has no accept-outcome class; ``review_ready`` is the class a card in review
+# already wakes its manager with, and the job-scoped episode keeps this wake
+# apart from -- never deduplicated against -- the card's own review wake.
+CALLBACK_TRANSITION = "review_ready"
+VALIDATING_HINT = (
+    "the accept validates in the background; its outcome arrives as a callback"
+    " wake -- call again with the same parameters to read it"
+)
+
+Runner = Callable[[], Any]
+
+
+def job_key(request_id: str, task_id: str) -> str:
+    """The job directory name: the accept in-flight marker's own key."""
+    from .process_launcher_accept_review import _accept_in_flight_key
+
+    return _accept_in_flight_key(str(task_id), str(request_id))
+
+
+def job_id(request_id: str, task_id: str) -> str:
+    return JOB_ID_PREFIX + job_key(request_id, task_id)[:JOB_ID_HEX_CHARS]
+
+
+def job_dir(repo_root: str | Path, request_id: str, task_id: str) -> Path:
+    return Path(repo_root) / JOB_ROOT / job_key(request_id, task_id)
+
+
+def parameters_digest(call: Mapping[str, Any]) -> str:
+    """sha256 of the accept parameters' canonical JSON; the job's identity."""
+    canonical = json.dumps(
+        dict(call), sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def answers_without_validation(
+    manager: Any, request_id: str, task_id: str, call: Mapping[str, Any]
+) -> bool:
+    """Whether the synchronous accept answers this call without validating.
+
+    A cheap read-only routing predicate over the facts the accept itself checks
+    first; the answer (the refusal, or the already-accepted receipt) always
+    comes from that unchanged accept. An input that cannot be read routes to
+    it too, and it names the refusal.
+    """
+    if call.get("hand_promotion") is not None or call.get("reviewer_reports"):
+        return True
+    from . import process_launcher as pl
+
+    try:
+        events = manager._request_events(request_id)
+        if not events or str(events[-1].get("task_id") or "") != task_id:
+            return True
+        card = pl._parse_card(manager._show_task(task_id), task_id)
+        if pl._canonical_task_status(card) != "review":
+            return True
+        terminal = card.get("terminal_review") or {}
+        substatus = str(terminal.get("substatus") or "") if isinstance(terminal, Mapping) else ""
+    except Exception:  # noqa: BLE001 -- the accept itself names this refusal
+        return True
+    if substatus == "review_ready":
+        return False
+    return not (substatus == "validation_failed" and call.get("manager_correction") is not None)
+
+
+def _reply(
+    job: str,
+    state: str,
+    request_id: str,
+    task_id: str,
+    outcome: Mapping[str, Any] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    reply: dict[str, Any] = {
+        "ok": True if outcome is None else bool(outcome.get("ok")),
+        "schema_id": SCHEMA_ID,
+        "accept_job_id": job,
+        "state": state,
+        "request_id": request_id,
+        "task_id": task_id,
+    }
+    if outcome is not None:
+        reply["outcome"] = dict(outcome)
+    reply.update(extra)
+    return reply
+
+
+def _validating(
+    directory: Path, job: str, request_id: str, task_id: str, digest: str
+) -> dict[str, Any]:
+    record = hvs._read_json(directory / JOB_FILE) or {}
+    reply = _reply(
+        job, STATE_VALIDATING, request_id, task_id,
+        started_at=record.get("started_at"), hint=VALIDATING_HINT,
+    )
+    running = record.get("parameters_digest")
+    if isinstance(running, str) and running != digest:
+        return {**reply, "ok": False, "error": PARAMETERS_DIFFER_REFUSAL}
+    return reply
+
+
+def _stored_answer(
+    directory: Path, job: str, request_id: str, task_id: str, digest: str
+) -> dict[str, Any] | None:
+    """The answer a stored result gives this call, or None to go on.
+
+    A successful receipt answers every call. A refusal of the same parameters
+    is handed back once and set aside; one of other parameters is set aside
+    unanswered. An unreadable result is never a pass: it is set aside and
+    named, and the next call starts afresh.
+    """
+    record = hvs._read_json(directory / hvs.RESULT_FILE)
+    if record is None:
+        return None
+    outcome = record.get("outcome")
+    if record.get("schema_id") != RESULT_SCHEMA_ID or not isinstance(outcome, dict):
+        hvs._archive_superseded_result(directory)
+        return {
+            **_reply(job, STATE_FAILED, request_id, task_id),
+            "ok": False,
+            "error": f"{RESULT_UNREADABLE}:{record.get('reason') or 'schema'}"[:MAX_ERROR_CHARS],
+        }
+    same = record.get("parameters_digest") == digest
+    callback = hvs._read_json(directory / CALLBACK_FILE)
+    if outcome.get("ok"):
+        return _reply(
+            job, STATE_DONE, request_id, task_id, outcome,
+            parameters_match=same, finished_at=record.get("finished_at"), callback=callback,
+        )
+    hvs._archive_superseded_result(directory)
+    if not same:
+        return None
+    return _reply(
+        job, STATE_DONE, request_id, task_id, outcome,
+        consumed=True, finished_at=record.get("finished_at"), callback=callback,
+    )
+
+
+def detached_accept(
+    repo_root: str | Path,
+    manager: Any,
+    call: Mapping[str, Any],
+    *,
+    run: Runner,
+    in_flight: Callable[[], dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Start or report the one accept job of ``call``'s (request_id, task_id).
+
+    ``run`` is the synchronous accept with exactly ``call``'s parameters;
+    ``in_flight`` the early ``accept_in_progress`` probe of a synchronous
+    accept of the same request. Answers within the reads below, never after a
+    validation.
+    """
+    from .process_launcher_accept_review import ACCEPT_PHASE_SECONDS_KEY
+
+    request_id = str(call["request_id"])
+    task_id = str(call["task_id"])
+    job = job_id(request_id, task_id)
+    directory = job_dir(repo_root, request_id, task_id)
+    digest = parameters_digest(call)
+    stored = _stored_answer(directory, job, request_id, task_id, digest)
+    if stored is not None:
+        return stored
+    if hvs.running_marker_live(directory):
+        return _validating(directory, job, request_id, task_id, digest)
+    busy = in_flight()
+    if busy is not None:
+        return {**busy, ACCEPT_PHASE_SECONDS_KEY: {}}
+    if answers_without_validation(manager, request_id, task_id, call):
+        return run()
+    refusal = hvs._never_completed_refusal(directory, digest, refusal=NEVER_COMPLETED_REFUSAL)
+    if refusal:
+        return {
+            **_reply(job, STATE_FAILED, request_id, task_id),
+            "ok": False,
+            "error": refusal,
+        }
+    token = hvs.claim_running(directory)
+    if token is None:
+        return _validating(directory, job, request_id, task_id, digest)
+    try:
+        hvs._write_json(
+            directory / JOB_FILE,
+            {
+                "schema_id": JOB_SCHEMA_ID,
+                "accept_job_id": job,
+                "request_id": request_id,
+                "task_id": task_id,
+                "parameters_digest": digest,
+                "token": token,
+                "started_at": hvs._now(),
+            },
+        )
+        _start_thread(directory, token, job, request_id, task_id, digest, run)
+    except BaseException:
+        hvs.release_running(directory, token)
+        raise
+    return _validating(directory, job, request_id, task_id, digest)
+
+
+def _start_thread(
+    directory: Path, token: str, job: str, request_id: str, task_id: str, digest: str, run: Runner
+) -> threading.Thread:
+    """One thread per claimed job; the exclusive marker bounds them.
+
+    It runs in a copy of the caller's context, as the tool's own worker thread
+    (``asyncio.to_thread``) does, and is not a daemon: a server shutting down
+    lets a running accept finish, exactly like a synchronous one.
+    """
+    context = contextvars.copy_context()
+    thread = threading.Thread(
+        target=context.run,
+        args=(run_job, directory, token, job, request_id, task_id, digest, run),
+        name=f"accept-job-{job}",
+        daemon=False,
+    )
+    thread.start()
+    return thread
+
+
+def run_job(
+    directory: Path, token: str, job: str, request_id: str, task_id: str, digest: str, run: Runner
+) -> None:
+    """Run the accept, persist its reply as the one result, wake the manager.
+
+    The marker is released on every exit. A raising accept is recorded as a
+    named refusal with its traceback in the job log, never as a pass; only the
+    server process dying leaves the marker for the attempt bound.
+    """
+    try:
+        try:
+            outcome = run()
+        except Exception as exc:  # noqa: BLE001 -- recorded by name below
+            # An unwritable job log must not lose the named refusal or its wake.
+            with contextlib.suppress(OSError):
+                with hvs.stage_child_log(directory, token).open("a", encoding="utf-8") as log:
+                    traceback.print_exc(file=log)
+            outcome = {"ok": False, "error": f"{RAISED_REFUSAL}:{type(exc).__name__}"[:MAX_ERROR_CHARS]}
+        if not isinstance(outcome, dict):
+            outcome = {"ok": False, "error": OUTCOME_NOT_OBJECT}
+        outcome.setdefault("request_id", request_id)
+        outcome.setdefault("task_id", task_id)
+        hvs._write_json(
+            directory / hvs.RESULT_FILE,
+            {
+                "schema_id": RESULT_SCHEMA_ID,
+                "accept_job_id": job,
+                "request_id": request_id,
+                "task_id": task_id,
+                "parameters_digest": digest,
+                "token": token,
+                "finished_at": hvs._now(),
+                "outcome": outcome,
+            },
+        )
+        hvs._write_json(directory / CALLBACK_FILE, deliver_outcome(task_id, request_id, job, token))
+    finally:
+        hvs.release_running(directory, token)
+
+
+def deliver_outcome(task_id: str, request_id: str, job: str, token: str) -> dict[str, Any]:
+    """Enqueue the outcome wake once per job run, in the decision-outcome episode
+    namespace delivery keeps deliverable after the card left review."""
+    from . import callback_store, core
+
+    return core.enqueue_decision_wake(
+        task_id,
+        request_id,
+        transition=CALLBACK_TRANSITION,
+        episode_id=callback_store.decision_outcome_episode(job, token),
+        event_id=job,
+    )

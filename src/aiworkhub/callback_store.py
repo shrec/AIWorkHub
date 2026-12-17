@@ -46,6 +46,18 @@ DEFAULT_CALLBACK_BATCH_MAX_MEMBERS = 25
 
 CALLBACK_ELIGIBLE_TRANSITIONS: frozenset[str] = task_fsm.TERMINAL_CALLBACK_CLASSES
 
+# NF-2026-02739: the episode namespace of a decision-outcome wake -- the outcome
+# of a decision that finished after the manager's tool call returned (a detached
+# accept job). Such a row announces a decision already made, not the card's
+# current review state, so it stays deliverable while its task row exists,
+# whatever the card's status or claim epoch now is (``_outbox_member_deliverable``).
+DECISION_OUTCOME_EPISODE_PREFIX = "decision_outcome:"
+
+
+def decision_outcome_episode(job_id: str, run_token: str) -> str:
+    """The episode of one decision-outcome wake: one per job run, never deduplicated."""
+    return f"{DECISION_OUTCOME_EPISODE_PREFIX}{job_id}:{run_token}"
+
 # Codex and Claude keep their own outbox rows. Manager Chat is a second
 # destination, not a replacement, until that mux is removed.
 MANAGER_CHAT_PROVIDER = "manager_chat"
@@ -1368,7 +1380,14 @@ def _outbox_member_deliverable(conn: sqlite3.Connection, member: sqlite3.Row) ->
     whose card was retried and relaunched.
 
     NF-2026-02503: a reviewer callback bound to a superseded worker request (or
-    to a card no longer in review) fails it too (``stale_reviewer``)."""
+    to a card no longer in review) fails it too (``stale_reviewer``).
+
+    NF-2026-02739: a decision-outcome wake (``DECISION_OUTCOME_EPISODE_PREFIX``)
+    passes while its task row exists: the decision it announces is final."""
+    if str(member["episode_id"] or "").startswith(DECISION_OUTCOME_EPISODE_PREFIX):
+        return conn.execute(
+            "SELECT 1 FROM tasks WHERE task_id=?", (member["task_id"],)
+        ).fetchone() is not None
     return _task_still_in_matching_terminal_state(
         conn, member["task_id"], member["transition"], member["episode_id"],
     ) and not _stale_reviewer_member(conn, member)
