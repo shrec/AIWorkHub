@@ -1,5 +1,19 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.38 — 2026-12-17
+
+### Added
+
+- Bundles runtime 0.13.38 (0.13.37 was a local build only): `accept_review` returns at once and reports by callback, the auto-accept lane earns autonomy from a clean-accept streak, a recent-accept clobber detector guards accepted work, and reviewer lenses can be evaluated against recorded history.
+- The extension finds or provisions Python itself instead of failing on a missing `py` launcher.
+
+### Fixed
+
+- Accept and validation: the neighbour test stage is bounded (at most 12 files per card, one wall-clock budget, finalization results reused, the size-ratchet test always included), the test-impact map stays alive, and validation trees keep canonical git state and seed only tracked files.
+- Idle cost: the MCP server no longer re-reads the process-event ledger and its archives, archives have retention, and the dashboard snapshot stops re-running full aggregates and re-resolving the repository root.
+- Dashboard: the Outcomes row counts cards with clear labels, and "! Route" no longer shows for a live Claude manager.
+- Storage and launch: stranded and long-blocked worker trees are reclaimed, launch refuses on a nearly full disk, and the Windows AppContainer lane grants the adapter's temp, state and build directories.
+
 ## 0.13.36 — 2026-12-15
 
 ### Added

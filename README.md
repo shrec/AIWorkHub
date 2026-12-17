@@ -264,12 +264,12 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.36
+## What's new in 0.13.38
 
-- The idle MCP server no longer burns CPU: the storage janitor's reviewer check was rebuilt for every finished request and re-read the process ledger each time; it is now built once per sweep, from an estimated 730 CPU-seconds per sweep to about 0.2 s on a repository with about 6,000 finished requests.
-- Fewer wasted worker rounds: the exit preflight rehearses ruff, `git diff --check` and the OS-dependency boundary ratchet before the worker exits, a base-green neighbour test is amended into the card once, and a module near its size ceiling gets a sibling destination at create time.
-- Faster, more precise test selection: accept uses the test-impact lane instead of falling back on every card, one unsettled test file no longer forces the full suite, and conftest fan-out follows import-time edges only.
-- Correct failure triage: failing test ids come from the full output stream, not a truncated tail, so a red base is reported as environment-blocked instead of sent back to the worker, and Linux validation no longer turns red when tests write to `/tmp`.
+- Accept no longer blocks the manager: `accept_review` returns at once and delivers its outcome by callback, and the neighbour test stage is bounded, with at most 12 neighbour test files per card, one wall-clock budget, reuse of finalization results, and a test that only names a module's path ranked instead of pinned.
+- A cheaper idle server: the process-event ledger is replayed by appends instead of re-read whole with every archive, archives have retention, and the dashboard snapshot no longer re-runs full aggregates over the task database or resolves the repository root 14 times per refresh.
+- Safer autonomy: the auto-accept lane earns eligibility from a per-class streak of clean accepts, a recent-accept clobber detector flags a candidate that removes lines a just-accepted card wrote, and reviewer lenses can be evaluated against recorded history.
+- Fewer stuck cards: reviewers launch, retry and release their slots without the manager, rework sees its base-drift conflicts, stranded worker trees are reclaimed, and the extension provisions Python itself.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation

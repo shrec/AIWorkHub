@@ -6,6 +6,48 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.38] - 2026-12-17
+
+Version 0.13.37 was a local build only; its changes are released here.
+
+### Added
+
+- Earned autonomy for the auto-accept lane: a per-class streak of clean accepts widens or narrows which candidates the lane may accept without the manager (NF-2026-02751).
+- A recent-accept clobber detector flags a candidate that removes lines that recently accepted cards introduced (NF-2026-02752).
+- Reviewer evaluation from history: recorded-findings recall and noise, then lens replay on historic cases with a chance margin, a held-out split and a keep / not-yet / take-back verdict (NF-2026-02714, NF-2026-02715).
+- Workforce routing gives under-sampled runners a deterministic exploration share of low and medium cards (NF-2026-02753).
+- Task create appends a pytest row for every required test output that no validation row runs, and warns when a forbidden pattern overlaps a declared read-only input (NF-2026-02780, NF-2026-02764).
+- Inventory guards that scan a tree run at the accept contract tier whenever a file under their scanned root changes; hosted repositories can declare their own (NF-2026-02698).
+
+### Changed
+
+- `accept_review` returns at once and delivers its outcome by callback instead of holding the manager's tool call for the whole validation (NF-2026-02739).
+- The accept neighbour stage is bounded: at most 12 neighbour test files per development card with the overflow sent to the post-accept sweep, one wall-clock budget with an environment-failure fast fail, no recorder double run or long serial rerun, capped flaky and base-red reruns, finalization results reused at every risk tier and after a manager correction, and the heavy slot released while the base tree builds (NF-2026-02734, NF-2026-02757, NF-2026-02740, NF-2026-02717).
+- A changed module's size-ratchet test is always in its accept neighbour set; a test that only names the module's path is ranked, not pinned (NF-2026-02777).
+- The test-impact map engages at accept when a recorded dependency moved and survives a global-invalidator commit, so accepts stop falling back to the whole-file lane (NF-2026-02707, NF-2026-02742).
+- The post-accept neighbour sweep runs in the lowest host priority class, below finalization (NF-2026-02754).
+- Idle cost: process-event ledger readers and the review drain replay appends instead of re-reading the whole ledger and every rotated archive, archives have retention, and the dashboard snapshot keys its history on the database WAL stamp and resolves the repository root once per refresh (NF-2026-02700, NF-2026-02736, NF-2026-02748, NF-2026-02749, NF-2026-02737, NF-2026-02775).
+- MCP `tasks/get` is a cheap state-only poll with a measured poll interval, and `needfix_convert` with `launch=true` runs as an MCP task (NF-2026-02701).
+- Generated agent instructions have one universal core for every repository; the per-seat managed block makes CLAUDE.md manager-only, drops duplicate Source Graph rules and removes legacy sections on upgrade (NF-2026-02732, NF-2026-02738).
+- The Stop hook arms the callback wake itself, and deciding a card settles its leased callback batch, so the manager neither starts a watcher nor acks by hand (NF-2026-02706, NF-2026-02703).
+- Compaction rehydrate injects only this session's fresh handoff, size-capped (NF-2026-02730).
+- `worker_workspace.py` is back under its 13,000-line ratchet (NF-2026-02776).
+
+### Fixed
+
+- Reviewers: required lenses launch and retry without the manager, preparation has a progress-gated deadline with a named timeout site, a blocked or failed reviewer releases its launch slot at once, an auto reviewer blocked by infrastructure is relaunched once on the next lane, and a repeat finalization no longer strands a request in review (NF-2026-02676, NF-2026-02709, NF-2026-02710, NF-2026-02712, NF-2026-02735).
+- Rework: base-drift conflicts reach the worker prompt and survive a terminal retry, an add/add path becomes a conflict notice instead of a refusal, the review packet separates the worker's change from base movement, and `recover_blocked_rework` derives the clean root itself (NF-2026-02723, NF-2026-02721, NF-2026-02720, NF-2026-02704).
+- Launch: the request id is reserved durably and returned before provisioning, expired never-launched reservations are terminalized, and overflow module names already granted to another live card are skipped (NF-2026-02711, NF-2026-02719, NF-2026-02722).
+- Storage: orphaned, stranded and long-blocked worker trees and stale Source Graph base pins are reclaimed, review quarantine of closed cards expires, and launch refuses on a nearly full disk (NF-2026-02725, NF-2026-02726, NF-2026-02727).
+- Validation trees: canonical git state is kept, the untracked canonical delta is overlaid byte for byte, materialize and `allowed_writes` globs seed only tracked files, and the candidate manifest is the net base-to-candidate diff (NF-2026-02708, NF-2026-02772, NF-2026-02763, NF-2026-02769, NF-2026-02731).
+- Windows AppContainer: the adapter's own temp and state directories are granted, a `ctest --preset` row gets its build-dir grant, exit-preflight lint runs through the contained lane, and the git-cwd skip recognizes git's error inside wrapped exceptions (NF-2026-02768, NF-2026-02770, NF-2026-02782, NF-2026-02746).
+- Workers: Source Graph answers for files the worker created or changed, `validation_run` applies the toolchain `path_prepend`, and semantic edit writes a literal backslash-u sequence byte for byte (NF-2026-02713, NF-2026-02767, NF-2026-02771).
+- Tool guard: an excluded name reached through a symlink is judged on the unresolved path, and the bounded Read has a ceiling and is allowed for every Source Graph exclusion kind (NF-2026-02741, NF-2026-02733).
+- Dashboard: the Outcomes row counts cards, labels Finished clearly and shows unknown usage as unknown, and "! Route" no longer shows for a live Claude manager (NF-2026-02724, NF-2026-02774).
+- The dependency gate and `task_list` agree on a satisfied dependency, `callback_wait` no longer reports a finished worker as lost, the host stage result carries a schema version, an environment-skipped conftest change reaches the host stage, Source Graph diff answers accepted and unknown requests correctly, and infra-blocked signatures strip UUID paths whole (NF-2026-02765, NF-2026-02750, NF-2026-02766, NF-2026-02747, NF-2026-02705, NF-2026-02743, NF-2026-02745).
+- The extension finds or provisions Python itself; runtime repair no longer falls back to a missing `py` launcher (NF-2026-02716).
+- The test suite scrubs inherited `GIT_DIR` and related variables so a fixture can never turn the canonical repository bare, and canonical main is green again (NF-2026-02744, NF-2026-02728).
+
 ## [0.13.36] - 2026-12-15
 
 ### Added
