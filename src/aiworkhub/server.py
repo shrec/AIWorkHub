@@ -9150,6 +9150,13 @@ def aiworkhub_completion_inbox(
 REVIEW_PACKET_BATCH_MAX = 8
 
 
+def _validation_failed_review_state(card: Any) -> dict[str, Any]:
+    """NF-2026-02802: ``reviewable_validation_failed`` + its named refusal, or ``{}``."""
+    from . import review_orchestrator  # local: keeps the import graph acyclic
+
+    return review_orchestrator.validation_failed_review_fields(card)
+
+
 def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[str, Any]:
     """One request's review packet: the body of a single ``aiworkhub_review_packet`` call."""
     manager = process_launcher.default_manager()
@@ -9203,6 +9210,12 @@ def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[st
         )
         if host_section is not None:
             packet["host_validation"] = host_section
+        # NF-2026-02802: a validation_failed candidate's auto-review verdict, from
+        # the ONE predicate; absent for any other card.
+        card_status = manager.status(request_id)
+        packet.update(_validation_failed_review_state(
+            card_status.get("task_card") if isinstance(card_status, dict) else None
+        ))
     return packet
 
 
@@ -9645,6 +9658,8 @@ def aiworkhub_agent_task_status(
     request_id = resolved
     result = process_launcher.default_manager().status(request_id)
     if detail == "full" or not isinstance(result, dict) or not result.get("ok"):
+        if isinstance(result, dict) and result.get("ok"):
+            result = {**result, **_validation_failed_review_state(result.get("task_card"))}
         return _with_request_id_source(result, request_id, source)
     folded = dict(result)
     summarized = detail in ("summary", "brief")
@@ -9711,6 +9726,8 @@ def aiworkhub_agent_task_status(
             # NF-2026-02241: reject depth and per-lens reviewer state, derived
             # as accept_review derives them, after the brief fold keeps them.
             folded.update(_card_review_state(raw_card))
+    # NF-2026-02802: the one predicate's verdict, after every fold so none drops it.
+    folded.update(_validation_failed_review_state(result.get("task_card")))
     folded["detail"] = detail
     requests = {
         "evidence": {"tool": "aiworkhub_agent_task_status", "request_id": request_id, "detail": "evidence"},

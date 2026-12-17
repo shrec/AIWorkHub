@@ -2923,6 +2923,27 @@ def reviewable_validation_failed(card: Any) -> bool:
     return validation_failed_review_refusal(card) == ""
 
 
+def validation_failed_review_fields(card: Any) -> dict[str, Any]:
+    """NF-2026-02802: the manager-visible verdict of the ONE predicate above.
+
+    ``{}`` unless ``card`` sits at ``terminal_substatus`` ``validation_failed``
+    (any other card has no such question). Otherwise ``reviewable_validation_failed``
+    (bool) and ``validation_failed_review_refusal`` (the named reason, ``""``
+    when reviewable) -- both read from :func:`validation_failed_review_refusal`,
+    never recomputed, so the status/packet reply cannot disagree with the
+    gates that launch the required lenses.
+    """
+    if not isinstance(card, Mapping):
+        return {}
+    if str(card.get("terminal_substatus") or "") != "validation_failed":
+        return {}
+    refusal = validation_failed_review_refusal(card)
+    return {
+        "reviewable_validation_failed": refusal == "",
+        "validation_failed_review_refusal": refusal,
+    }
+
+
 def _status_review_ready(status: Any) -> bool:
     if not isinstance(status, Mapping):
         return False
