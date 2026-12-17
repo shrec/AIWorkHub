@@ -669,7 +669,13 @@ def _load_request_process_evidence(
 
     merged: dict[str, Any] = {}
     try:
-        for event in process_event_ledger.iter_events(_process_event_log_path(root)):
+        # NF-2026-02748: the request's own rows through the ledger's
+        # append-aware request projection (exact request-id identity, the
+        # launcher writes ids verbatim), never a whole-history replay per card.
+        history = process_event_ledger.events_for_requests(
+            _process_event_log_path(root), [request_id]
+        )
+        for event in history.get(request_id, []):
             if not isinstance(event, Mapping):
                 return None, False
             if str(event.get("request_id") or "").strip() != request_id:

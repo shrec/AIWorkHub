@@ -45,6 +45,9 @@ class _LatestEventProjection:
     complete_active_offset: int
     latest: dict[str, dict[str, Any]]
     estimated_bytes: int = 0
+    # False when spill rows were folded after the active file's last row or
+    # by the heap-merge replay: appended bytes are then not the whole delta.
+    appendable: bool = True
 
 
 # A projection's identity is the ledger plus every fold option that changes
@@ -2127,18 +2130,24 @@ _MANY_TOKENS = 16
 _JSON_STRING_LITERAL = re.compile(rb'"(?:[^"\\]|\\.)*"', re.DOTALL)
 
 
+def _token_matcher(tokens: list[bytes]) -> Callable[[bytes], bool]:
+    """The one raw-line predicate "holds one of ``tokens``"."""
+
+    if len(tokens) > _MANY_TOKENS:
+        wanted = frozenset(tokens)
+        return lambda raw_line: any(
+            match.group(0) in wanted
+            for match in _JSON_STRING_LITERAL.finditer(raw_line)
+        )
+    return lambda raw_line: any(token in raw_line for token in tokens)
+
+
 def _rows_containing(lines: Iterable[bytes], tokens: list[bytes]) -> Iterator[dict[str, Any]]:
     """Parse only the raw lines that contain one of ``tokens``."""
 
-    wanted = frozenset(tokens) if len(tokens) > _MANY_TOKENS else None
+    matches = _token_matcher(tokens)
     for raw_line in lines:
-        if wanted is None:
-            if not any(token in raw_line for token in tokens):
-                continue
-        elif not any(
-            match.group(0) in wanted
-            for match in _JSON_STRING_LITERAL.finditer(raw_line)
-        ):
+        if not matches(raw_line):
             continue
         try:
             row = json.loads(raw_line.decode("utf-8", errors="replace"))
@@ -2367,17 +2376,30 @@ class _BoundedActiveRead:
     ``verified`` turns true only once every byte up to the bound came from the
     signed inode (a replaced, rotated-away or truncated file leaves it false);
     ``complete_offset`` is the end of the last newline-terminated line read
-    (``start`` when none)."""
+    (``start`` when none). ``placements`` -- ``(offset, spill line)`` in merge
+    order -- are yielded before the line starting at their offset, exactly
+    where ``iter_events``' merge yields them (NF-2026-02748); they never count
+    toward ``complete_offset``."""
 
-    def __init__(self, path: Path, signature: _FileSignature, *, start: int = 0) -> None:
+    def __init__(
+        self,
+        path: Path,
+        signature: _FileSignature,
+        *,
+        start: int = 0,
+        placements: Sequence[tuple[int, bytes]] = (),
+    ) -> None:
         self.path = path
         self.signature = signature
         self.start = start
+        self.placements = placements
         self.complete_offset = start
         self.verified = False
 
     def lines(self) -> Iterator[bytes]:
         size = int(self.signature[3])
+        placements = self.placements
+        spills = 0
         try:
             with self.path.open("rb") as handle:
                 opened = os.fstat(handle.fileno())
@@ -2393,10 +2415,15 @@ class _BoundedActiveRead:
                     line = handle.readline(size - consumed)
                     if not line:
                         return
+                    while spills < len(placements) and placements[spills][0] <= consumed:
+                        yield placements[spills][1]
+                        spills += 1
                     consumed += len(line)
                     if line.endswith(b"\n"):
                         self.complete_offset = consumed
                     yield line
+                for _offset, spill_line in placements[spills:]:
+                    yield spill_line
                 self.verified = True
         except OSError:
             return
@@ -2609,9 +2636,16 @@ def _valid_coverage(value: Any, expected: list[_ArchiveCoverage]) -> int:
 
 
 def _load_checkpoint(
-    path: Path, cache_key: _ProjectionKey, archives: tuple[_FileSignature, ...]
+    path: Path,
+    cache_key: _ProjectionKey,
+    archives: tuple[_FileSignature, ...],
+    spills: Sequence[tuple[int, int, str, int, int]] = (),
 ) -> tuple[int, dict[str, dict[str, Any]]] | None:
-    """(covered archive count, fold over exactly those archives), or ``None``."""
+    """(covered archive count, fold over exactly those archives), or ``None``.
+
+    ``spills`` are the merge plan's placements (NF-2026-02748): a checkpoint
+    is valid only when it folded exactly the placed spills inside the
+    archives it covers -- none, for one written without a spill."""
 
     if not archives:
         return None
@@ -2632,7 +2666,9 @@ def _load_checkpoint(
         and info.st_size
         <= _CHECKPOINT_PAYLOAD_MAX_BYTES + 2 * _CHECKPOINT_HEADER_MAX_BYTES
     ):
-        loaded = _decode_checkpoint(target, identity, archives, info.st_mtime_ns)
+        loaded = _decode_checkpoint(
+            target, identity, archives, info.st_mtime_ns, spills
+        )
     _count_checkpoint("rejected" if loaded is None else "loaded")
     return loaded
 
@@ -2661,12 +2697,14 @@ def _decode_checkpoint(
     identity: str,
     archives: tuple[_FileSignature, ...],
     checkpoint_mtime_ns: int,
+    spills: Sequence[tuple[int, int, str, int, int]] = (),
 ) -> tuple[int, dict[str, dict[str, Any]]] | None:
-    """Stream-decode one checkpoint: a header line naming its identity and
-    covered archives, one ``[key, row]`` line per key, and a trailer line with
-    the row count, payload length and payload sha256. The payload is decoded
-    one line at a time, so a load never holds its text and its rows at once;
-    any mismatch discards everything decoded."""
+    """Stream-decode one checkpoint: a header line naming its identity,
+    covered archives and the spills placed inside them, one ``[key, row]``
+    line per key, and a trailer line with the row count, payload length and
+    payload sha256. The payload is decoded one line at a time, so a load
+    never holds its text and its rows at once; any mismatch discards
+    everything decoded."""
 
     coverage = _archive_coverage(archives)
     latest: dict[str, dict[str, Any]] = {}
@@ -2686,6 +2724,8 @@ def _decode_checkpoint(
                 or not covered
                 # Stale: written before an archive it claims to cover.
                 or checkpoint_mtime_ns < max(item[2] for item in coverage[:covered])
+                or header.get("spills", [])
+                != [list(item) for item in spills if item[0] < covered]
             ):
                 return None
             if not _verified_payload(
@@ -2808,25 +2848,23 @@ def _write_checkpoint(
     cache_key: _ProjectionKey,
     archives: tuple[_FileSignature, ...],
     latest: Mapping[str, Mapping[str, Any]],
+    spills: Sequence[tuple[int, int, str, int, int]] = (),
 ) -> None:
-    """Atomically publish the fold over exactly ``archives``, streamed one row
-    at a time (best effort: a failure is counted and costs the next cold read
-    a full replay, never a different answer)."""
+    """Atomically publish the fold over exactly ``archives`` -- with the
+    ``spills`` a merge plan placed inside them (NF-2026-02748) -- streamed one
+    row at a time (best effort: a failure is counted and costs the next cold
+    read a full replay, never a different answer)."""
 
     identity = _checkpoint_identity(path, cache_key)
-    header = (
-        json.dumps(
-            {
-                "schema_id": _CHECKPOINT_SCHEMA_ID,
-                "rule_version": _CHECKPOINT_RULE_VERSION,
-                "identity": identity,
-                "covers": _archive_coverage(archives),
-            },
-            ensure_ascii=True,
-            sort_keys=True,
-        ).encode("ascii")
-        + b"\n"
-    )
+    fields: dict[str, Any] = {
+        "schema_id": _CHECKPOINT_SCHEMA_ID,
+        "rule_version": _CHECKPOINT_RULE_VERSION,
+        "identity": identity,
+        "covers": _archive_coverage(archives),
+    }
+    if spills:
+        fields["spills"] = [list(item) for item in spills]
+    header = json.dumps(fields, ensure_ascii=True, sort_keys=True).encode("ascii") + b"\n"
     if len(header) > _CHECKPOINT_HEADER_MAX_BYTES:
         _count_checkpoint("write_skipped_oversize")
         return
@@ -2898,31 +2936,63 @@ def _rebuild_latest_events(
         )
 
     segments = _checkpoint_segments(path, before)
+    plan: _MergePlan | None = None
+    if segments is None and before is not None:
+        # A spill no longer forces the heap-merge replay (NF-2026-02748): a
+        # settled merge plan places its rows, and the archives keep their
+        # checkpoint.
+        plan = _merge_plan(path, before)
+        if plan is not None:
+            segments = (plan.archives, plan.active)
     archives: tuple[_FileSignature, ...] = ()
+    coverage: tuple[tuple[int, int, str, int, int], ...] = ()
     archive_fold: dict[str, dict[str, Any]] | None = None
     active_read: _BoundedActiveRead | None = None
+    has_spill = before is not None and any(
+        _is_spill(path, Path(item[0])) for item in before
+    )
+    appendable = not has_spill
     if segments is None:
         full_replay()
     else:
         archives, active = segments
+        placed = plan.placed if plan is not None else {}
+        coverage = plan.coverage if plan is not None else ()
         tokens = (
             _exact_tokens([_json_token(name) for name in keep_fields if name != key_field])
             if naming
             else None
         )
         covered = 0
-        loaded = _load_checkpoint(path, cache_key, archives)
+        loaded = _load_checkpoint(path, cache_key, archives, coverage)
         if loaded is not None:
             covered, checkpoint_latest = loaded
             latest.update(checkpoint_latest)
-        for item in archives[covered:]:
-            fold(_segment_rows(Path(item[0]), tokens))
+        for position in range(covered, len(archives)):
+            item = archives[position]
+            if position not in placed:
+                fold(_segment_rows(Path(item[0]), tokens))
+                continue
+            archive_read = _BoundedActiveRead(Path(item[0]), item, placements=placed[position])
+            lines = archive_read.lines()
+            fold(
+                _parse_jsonl_lines(lines)
+                if tokens is None
+                else _rows_containing(lines, tokens)
+            )
+            if not archive_read.verified:
+                full_replay()
+                return latest
         if covered < len(archives):
             # The fold never mutates a retained row (it builds a new dict per
             # touched key), so a shallow copy freezes the archive-only state.
             archive_fold = dict(latest)
         if active is not None:
-            active_read = _BoundedActiveRead(Path(active[0]), active)
+            active_read = _BoundedActiveRead(
+                Path(active[0]),
+                active,
+                placements=plan.active_placed if plan is not None else (),
+            )
             lines = active_read.lines()
             fold(
                 _parse_jsonl_lines(lines)
@@ -2935,30 +3005,30 @@ def _rebuild_latest_events(
                 # uncached replay of what is on disk now.
                 full_replay()
                 return latest
+        if plan is not None:
+            # Spill rows ordering after every active row so far come last; a
+            # later active row may order before them, so this projection is
+            # rebuilt rather than extended by appended bytes.
+            fold(_parse_jsonl_lines(plan.pending))
+            appendable = not plan.pending
     after = _ledger_signatures(path)
 
     # Cache only a read that describes one coherent ledger state. For the
-    # bounded active read that is: archives untouched and the active file the
-    # same inode, grown or not. Otherwise (spill, no active file) the whole
-    # read must have been unchanged. A concurrent rotation/archive change
-    # seeds no stale state -- neither in memory nor as a persisted checkpoint.
+    # bounded active read that is: archives and spills untouched and the
+    # active file the same inode, grown or not. Otherwise (no active file, or
+    # a heap-merge replay) the whole read must have been unchanged. A
+    # concurrent rotation/archive change seeds no stale state -- neither in
+    # memory nor as a persisted checkpoint.
     complete_offset = 0
     if active_read is not None:
-        after_segments = _checkpoint_segments(path, after)
-        stable = bool(
-            after_segments is not None
-            and after_segments[0] == archives
-            and after_segments[1] is not None
-            and after_segments[1][1:3] == active_read.signature[1:3]
-            and after_segments[1][3] >= active_read.signature[3]
-        )
+        stable = before is not None and _segments_grew_only(path, before, after)
         complete_offset = active_read.complete_offset
     else:
         stable = before is not None and before == after
     if not stable or before is None:
         return latest
     if archive_fold is not None:
-        _write_checkpoint(path, cache_key, archives, archive_fold)
+        _write_checkpoint(path, cache_key, archives, archive_fold, coverage)
     if active_read is None and after and after[-1][0] == str(path.resolve(strict=False)):
         complete_offset = _active_complete_offset(path, size=after[-1][3])
         if _ledger_signatures(path) != after:
@@ -2972,6 +3042,7 @@ def _rebuild_latest_events(
             estimated_bytes=sum(
                 _estimate_row_bytes(key, value) for key, value in latest.items()
             ),
+            appendable=appendable,
         ),
     )
     return latest
@@ -3061,13 +3132,16 @@ def _latest_view(
             and old[-1][0] == resolved_path
             and current[-1][0] == resolved_path
         )
+        # A projection whose spill rows all sit before the active file's last
+        # row (a settled merge plan) grows by appended bytes like a spill-free
+        # one (NF-2026-02748); any other spill projection is rebuilt.
         no_spills = not any(_is_spill(path, Path(item[0])) for item in current)
         immutable_unchanged = (
             len(old) == len(current) and old[:-1] == current[:-1]
         )
         same_active = active_is_last and old[-1][1:3] == current[-1][1:3]
         active_grew = same_active and current[-1][3] > old[-1][3]
-        if no_spills and immutable_unchanged and active_grew:
+        if (no_spills or cached.appendable) and immutable_unchanged and active_grew:
             # Exactly the bytes ``current`` observed, of exactly its inode: an
             # append landing during this read neither widens it nor forces a
             # cold replay (NF-2026-02736); only a replaced/truncated active
@@ -3242,18 +3316,33 @@ def _count_key_index(outcome: str) -> None:
         _KEY_INDEX_STATS[outcome] = _KEY_INDEX_STATS.get(outcome, 0) + 1
 
 
+def _stats_snapshot(
+    stats_lock: Any,
+    stats: Mapping[str, int],
+    cache_lock: Any,
+    cache: Mapping[Any, Any],
+    budget_bytes: int,
+) -> dict[str, int]:
+    """One counter table plus the footprint of the bounded memo it describes."""
+
+    with stats_lock:
+        snapshot = dict(stats)
+    with cache_lock:
+        snapshot["entries"] = len(cache)
+        snapshot["estimated_bytes"] = sum(
+            _projection_weight(item) for item in cache.values()
+        )
+    snapshot["budget_bytes"] = budget_bytes
+    return snapshot
+
+
 def latest_event_key_index_stats() -> dict[str, int]:
     """Process-local key-index outcomes plus the in-memory index footprint."""
 
-    with _KEY_INDEX_STATS_LOCK:
-        stats = dict(_KEY_INDEX_STATS)
-    with _KEY_INDEX_CACHE_LOCK:
-        stats["entries"] = len(_KEY_INDEX_CACHE)
-        stats["estimated_bytes"] = sum(
-            _projection_weight(item) for item in _KEY_INDEX_CACHE.values()
-        )
-    stats["budget_bytes"] = _KEY_INDEX_CACHE_MAX_BYTES
-    return stats
+    return _stats_snapshot(
+        _KEY_INDEX_STATS_LOCK, _KEY_INDEX_STATS, _KEY_INDEX_CACHE_LOCK,
+        _KEY_INDEX_CACHE, _KEY_INDEX_CACHE_MAX_BYTES,
+    )
 
 
 def reset_key_index_cache() -> None:
@@ -3275,8 +3364,7 @@ def _cache_key_index(cache_key: tuple[str, str], index: _KeyIndex) -> None:
 
 
 def _key_index_path(path: Path, archive_name: str, key_field: str) -> Path:
-    digest = hashlib.sha256(key_field.encode("utf-8")).hexdigest()[:16]
-    return checkpoint_dir(path) / f"{archive_name}.{digest}{_KEY_INDEX_SUFFIX}"
+    return _sidecar_path(path, archive_name, key_field, _KEY_INDEX_SUFFIX)
 
 
 def _indexed_row(raw_line: bytes, key_field: str) -> tuple[str, dict[str, Any]] | None:
@@ -3437,17 +3525,19 @@ def _load_key_index(
 
 
 def _prune_key_indexes(path: Path) -> None:
-    """Remove persisted key indexes whose archive left the ledger (retention
-    compaction or a merge retired it), so the directory tracks live history."""
+    """Remove persisted per-segment sidecars -- key indexes, merge profiles,
+    spill placements and state rows (NF-2026-02748) -- whose segment left the
+    ledger (retention compaction or a merge retired it), so the directory
+    tracks live history."""
 
     present = {item.name for item in ledger_paths(path)}
     try:
-        candidates = list(
-            checkpoint_dir(path).glob(f"{path.stem}.*{_KEY_INDEX_SUFFIX}")
-        )
+        candidates = list(checkpoint_dir(path).glob(f"{path.stem}.*"))
     except OSError:
         return
     for candidate in candidates:
+        if not candidate.name.endswith(_SEGMENT_SIDECAR_SUFFIXES):
+            continue
         if candidate.name.rsplit(".", 2)[0] not in present:
             try:
                 candidate.unlink()
@@ -3550,21 +3640,30 @@ def _discard_key_index(path: Path, index: _KeyIndex, key_field: str) -> None:
 def _read_indexed_rows(
     path: Path,
     index: _KeyIndex,
-    key: str,
-    token: bytes,
+    keys: Sequence[str],
+    tokens: list[bytes],
     key_field: str,
     rows: list[dict[str, Any]],
     *,
     active: bool,
+    placements: Sequence[tuple[int, bytes]] = (),
 ) -> bool:
-    """Append ``key``'s indexed rows of one segment to ``rows`` -- and, for the
-    active file, every token-holding row past the index, to EOF, as the scan
-    reads it. ``False`` when the segment or an indexed line does not verify."""
+    """Append ``keys``' indexed rows of one segment to ``rows`` in file order
+    -- with each placed spill line (one holding a token) inserted before the
+    row it was placed at -- and, for the active file, every token-holding row
+    past the index, to EOF, as the scan reads it. ``False`` when the segment
+    or an indexed line does not verify."""
 
-    packed = index.offsets.get(key)
-    if packed is None and not active:
+    starts = sorted(
+        (start, key)
+        for key in keys
+        for start in array("Q", index.offsets.get(key) or b"")
+    )
+    if not starts and not active and not placements:
         return True
+    matches = _token_matcher(tokens)
     signature = index.signature
+    spills = 0
     try:
         with Path(signature[0]).open("rb") as handle:
             opened = os.fstat(handle.fileno())
@@ -3575,16 +3674,23 @@ def _read_indexed_rows(
                 or (not active and size != signature[3])
             ):
                 return False
-            for start in array("Q", packed or b""):
+            for start, key in starts:
+                while spills < len(placements) and placements[spills][0] <= start:
+                    if matches(placements[spills][1]):
+                        rows.extend(_parse_jsonl_lines((placements[spills][1],)))
+                    spills += 1
                 handle.seek(start)
                 indexed = _indexed_row(handle.readline(), key_field)
                 if indexed is None or indexed[0] != key:
                     _discard_key_index(path, index, key_field)
                     return False
                 rows.append(indexed[1])
+            for _offset, line in placements[spills:]:
+                if matches(line):
+                    rows.extend(_parse_jsonl_lines((line,)))
             if active:
                 handle.seek(index.complete_offset)
-                rows.extend(_rows_containing(handle, [token]))
+                rows.extend(_rows_containing(handle, tokens))
     except (OSError, ValueError, RecursionError):
         return False
     return True
@@ -3595,27 +3701,42 @@ def _indexed_key_rows(
 ) -> list[dict[str, Any]] | None:
     """The rows the exact single-key scan yields for ``key``, oldest first,
     read through the key indexes; ``None`` when they cannot answer exactly
-    (no exact raw token, a spill, or a segment that does not verify)."""
+    (no exact raw token, a spill without a settled merge plan, or a segment
+    that does not verify). Placed spill rows are inserted where
+    ``iter_events``' merge yields them (NF-2026-02748)."""
 
     token = _key_token(key)
     if token is None:
         return None
-    segments = _checkpoint_segments(path, _ledger_signatures(path))
+    signatures = _ledger_signatures(path)
+    segments = _checkpoint_segments(path, signatures)
+    placed: Mapping[int, tuple[tuple[int, bytes], ...]] = {}
     if segments is None:
-        return None
+        plan = _merge_plan(path, signatures)
+        if plan is None or plan.active_placed or plan.pending:
+            return None
+        segments = (plan.archives, plan.active)
+        placed = plan.placed
     archives, active = segments
     rows: list[dict[str, Any]] = []
-    for signature in archives:
+    for position, signature in enumerate(archives):
         index = _archive_key_index(path, signature, key_field)
         if index is None or not _read_indexed_rows(
-            path, index, key, token, key_field, rows, active=False
+            path,
+            index,
+            (key,),
+            [token],
+            key_field,
+            rows,
+            active=False,
+            placements=placed.get(position, ()),
         ):
             _count_key_index("fallback")
             return None
     if active is not None:
         index = _active_key_index(active, key_field)
         if index is None or not _read_indexed_rows(
-            path, index, key, token, key_field, rows, active=True
+            path, index, (key,), [token], key_field, rows, active=True
         ):
             _count_key_index("fallback")
             return None
@@ -3724,12 +3845,726 @@ def latest_event_cache_stats() -> dict[str, int]:
 
 
 def reset_latest_event_cache() -> None:
-    """Drop every retained latest-event projection and in-memory key index
-    (costs one cold replay; persisted checkpoints and key indexes stay)."""
+    """Drop every retained latest-event projection, in-memory key index and
+    merge-plan memo (costs one cold replay; persisted checkpoints, key indexes
+    and segment sidecars stay)."""
 
     reset_key_index_cache()
+    reset_merge_plan_cache()
     with _LATEST_EVENT_CACHE_LOCK:
         _LATEST_EVENT_CACHE.clear()
+
+
+# --- Spill-aware merge plan and per-archive memos (NF-2026-02748) ----------
+#
+# Measured on a hosted Linux project (0.13.35/0.13.36): an idle MCP server
+# opened all 42 rotated archives (~2.1 GB) at once and read each from byte 0
+# about every 10 s (fds 66 -> 12 -> 66, ~290 MB/s, one core pinned), and the
+# same pass ran inside review calls (16-47 minutes). Only ``iter_events``'
+# spill heap merge opens every segment at once, and one spill segment -- they
+# are never removed -- switched every incremental reader off: checkpoints, key
+# indexes, the request and state projections and the warm append replay all
+# refused it, so every read replayed the whole history.
+#
+# The heap merge is reproducible segment by segment. A spill holds one row,
+# so popping it never changes another stream's head: the merge is the ledger
+# streams' own merge with each spill row inserted before the first row that
+# orders after it ((timestamp, segment index) order; archives sort before
+# spills, the active file after). When every archive's largest merge key is
+# at most the first key of every later non-empty ledger stream, the ledger
+# streams' merge IS their concatenation. Each spill then lands at one
+# (segment, byte offset) -- a pure function of immutable bytes, persisted like
+# the key indexes -- and every reader folds segments sequentially with those
+# rows inserted: archives through checkpoints, key indexes and per-archive
+# state rows (each read once per (archive, rule)), the active file through its
+# appended tail. A ledger that does not satisfy that order, a spill holding
+# more than one row, or a segment that does not verify yields no plan, and the
+# caller keeps the full heap-merge replay: the same answer, only slower.
+
+_SIDECAR_SCHEMA_ID = "aiworkhub.process_event_segment_sidecar.v1"
+_SIDECAR_RULE_VERSION = 1
+_PROFILE_SUFFIX = ".mergekey"
+_PLACEMENT_SUFFIX = ".spillpos"
+_STATE_ROWS_SUFFIX = ".staterows"
+_SEGMENT_SIDECAR_SUFFIXES = (
+    _KEY_INDEX_SUFFIX,
+    _PROFILE_SUFFIX,
+    _PLACEMENT_SUFFIX,
+    _STATE_ROWS_SUFFIX,
+)
+_SIDECAR_SMALL_PAYLOAD_MAX_BYTES = 1024 * 1024
+_STATE_ROWS_PAYLOAD_MAX_BYTES = 64 * 1024 * 1024
+_MERGE_MEMO_MAX_ENTRIES = 4096
+_MERGE_MEMO_MAX_BYTES = 64 * 1024 * 1024
+_ACTIVE_SCAN_MAX_ENTRIES = 32
+
+
+@dataclass(frozen=True)
+class _MemoEntry:
+    value: Any
+    estimated_bytes: int = 0
+
+
+_MERGE_MEMO_LOCK = threading.RLock()
+_MERGE_MEMO: OrderedDict[tuple[Any, ...], _MemoEntry] = OrderedDict()
+_MERGE_STATS_LOCK = threading.Lock()
+_MERGE_STATS: dict[str, int] = {}
+
+
+def _count_merge(outcome: str) -> None:
+    with _MERGE_STATS_LOCK:
+        _MERGE_STATS[outcome] = _MERGE_STATS.get(outcome, 0) + 1
+
+
+def merge_plan_stats() -> dict[str, int]:
+    """Process-local merge-plan, sidecar and per-archive memo outcomes plus
+    the memo footprint (``planned`` / ``refused:<cause>`` per plan request)."""
+
+    return _stats_snapshot(
+        _MERGE_STATS_LOCK, _MERGE_STATS, _MERGE_MEMO_LOCK, _MERGE_MEMO,
+        _MERGE_MEMO_MAX_BYTES,
+    )
+
+
+def reset_merge_plan_cache() -> None:
+    """Drop every in-memory archive profile, spill row, placement, state-row
+    memo and active-file scan (persisted sidecars stay valid)."""
+
+    with _MERGE_MEMO_LOCK:
+        _MERGE_MEMO.clear()
+    with _ACTIVE_SCAN_LOCK:
+        _ACTIVE_SCANS.clear()
+
+
+def _memo_get(key: tuple[Any, ...]) -> _MemoEntry | None:
+    with _MERGE_MEMO_LOCK:
+        entry = _MERGE_MEMO.get(key)
+        if entry is not None:
+            _MERGE_MEMO.move_to_end(key)
+        return entry
+
+
+def _memo_put(key: tuple[Any, ...], value: Any, estimated_bytes: int) -> None:
+    _cache_bounded_projection(
+        _MERGE_MEMO,
+        _MERGE_MEMO_LOCK,
+        key,
+        _MemoEntry(value, estimated_bytes),
+        _MERGE_MEMO_MAX_ENTRIES,
+        max_bytes=_MERGE_MEMO_MAX_BYTES,
+    )
+
+
+def _parse_row(raw_line: bytes) -> dict[str, Any] | None:
+    """The JSON object on one raw ledger line, or ``None`` (any other line)."""
+
+    try:
+        row = json.loads(raw_line.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _splits_differently(raw_line: bytes) -> bool:
+    """True when text-mode reading (``iter_events``' merge) would split this
+    binary line in two: an inner CR. A CRLF or CR line end parses the same."""
+
+    return b"\r" in raw_line.rstrip(b"\r\n")
+
+
+def _segment_coverage(signature: _FileSignature) -> list[Any]:
+    return [Path(signature[0]).name, int(signature[3]), int(signature[4])]
+
+
+def _sidecar_path(path: Path, segment_name: str, rule: str, suffix: str) -> Path:
+    digest = hashlib.sha256(rule.encode("utf-8")).hexdigest()[:16]
+    return checkpoint_dir(path) / f"{segment_name}.{digest}{suffix}"
+
+
+def _write_sidecar(
+    path: Path,
+    target: Path,
+    fields: Mapping[str, Any],
+    entries: Iterable[Any],
+    *,
+    max_payload_bytes: int,
+) -> None:
+    """Publish one segment sidecar in the keyed-file format (best effort: a
+    failure costs the next cold read one rescan of that segment)."""
+
+    header = (
+        json.dumps(
+            {
+                "schema_id": _SIDECAR_SCHEMA_ID,
+                "rule_version": _SIDECAR_RULE_VERSION,
+                **fields,
+            },
+            ensure_ascii=True,
+            sort_keys=True,
+        ).encode("ascii")
+        + b"\n"
+    )
+    if len(header) > _CHECKPOINT_HEADER_MAX_BYTES:
+        _count_merge("sidecar_write_skipped_oversize")
+        return
+    outcome = _publish_keyed_file(
+        target, header, entries, max_payload_bytes=max_payload_bytes
+    )
+    _count_merge(f"sidecar_{outcome}")
+    if outcome == "written":
+        _prune_key_indexes(path)
+
+
+def _read_sidecar(
+    target: Path,
+    fields: Mapping[str, Any],
+    newest_mtime_ns: int,
+    *,
+    max_payload_bytes: int,
+) -> list[Any] | None:
+    """The verified payload entries of one sidecar whose header names exactly
+    ``fields``, or ``None`` (missing, stale, corrupt, other schema or rule)."""
+
+    try:
+        info = target.lstat()
+    except FileNotFoundError:
+        _count_merge("sidecar_absent")
+        return None
+    except OSError:
+        _count_merge("sidecar_rejected")
+        return None
+    entries: list[Any] | None = None
+    if (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_size <= max_payload_bytes + 2 * _CHECKPOINT_HEADER_MAX_BYTES
+        # Stale: written before a segment it describes.
+        and info.st_mtime_ns >= newest_mtime_ns
+    ):
+        entries = _decode_sidecar(target, fields)
+    _count_merge("sidecar_rejected" if entries is None else "sidecar_loaded")
+    return entries
+
+
+def _decode_sidecar(target: Path, fields: Mapping[str, Any]) -> list[Any] | None:
+    entries: list[Any] = []
+
+    def add(line: bytes) -> bool:
+        if not line.endswith(b"\n"):
+            return False
+        entries.append(json.loads(line))
+        return True
+
+    try:
+        with target.open("rb") as handle:
+            header_line = handle.readline(_CHECKPOINT_HEADER_MAX_BYTES + 1)
+            if not header_line.endswith(b"\n"):
+                return None
+            header = json.loads(header_line)
+            if (
+                not isinstance(header, dict)
+                or header.get("schema_id") != _SIDECAR_SCHEMA_ID
+                or header.get("rule_version") != _SIDECAR_RULE_VERSION
+                or any(header.get(name) != value for name, value in fields.items())
+            ):
+                return None
+            if not _verified_payload(handle, add):
+                return None
+    except (OSError, ValueError, RecursionError):
+        return None
+    return entries
+
+
+def _single_entry(entries: list[Any] | None) -> Any:
+    return entries[0] if entries is not None and len(entries) == 1 else None
+
+
+@dataclass(frozen=True)
+class _ArchiveProfile:
+    """The merge keys of one archive's first and largest row (both ``None``
+    for an archive without a row)."""
+
+    first: str | None
+    largest: str | None
+
+
+def _scan_archive_profile(signature: _FileSignature) -> _ArchiveProfile | None:
+    reader = _BoundedActiveRead(Path(signature[0]), signature)
+    first: str | None = None
+    largest: str | None = None
+    try:
+        for raw_line in reader.lines():
+            # The heap merge reads in text mode, which also splits a line on
+            # an inner bare CR; such an archive keeps the full replay.
+            if _splits_differently(raw_line):
+                return None
+            row = _parse_row(raw_line)
+            if row is None:
+                continue
+            key = _merge_order_key(row)
+            if first is None or largest is None:
+                first = largest = key
+            elif key > largest:
+                largest = key
+    except RecursionError:
+        return None
+    return _ArchiveProfile(first, largest) if reader.verified else None
+
+
+def _archive_profile(path: Path, signature: _FileSignature) -> _ArchiveProfile | None:
+    """One archive's merge keys: memo, then its persisted sidecar, then one
+    scan (persisted for every later process)."""
+
+    memo_key = ("profile", signature)
+    entry = _memo_get(memo_key)
+    if entry is not None:
+        return entry.value
+    coverage = _segment_coverage(signature)
+    target = _sidecar_path(path, coverage[0], "merge_profile", _PROFILE_SUFFIX)
+    fields = {"kind": "merge_profile", "segment": coverage}
+    stored = _single_entry(
+        _read_sidecar(
+            target,
+            fields,
+            int(signature[4]),
+            max_payload_bytes=_SIDECAR_SMALL_PAYLOAD_MAX_BYTES,
+        )
+    )
+    profile: _ArchiveProfile | None = None
+    if stored == [None, None]:
+        profile = _ArchiveProfile(None, None)
+    elif (
+        isinstance(stored, list)
+        and len(stored) == 2
+        and all(isinstance(item, str) for item in stored)
+        and stored[0] <= stored[1]
+    ):
+        profile = _ArchiveProfile(stored[0], stored[1])
+    if profile is None:
+        profile = _scan_archive_profile(signature)
+        if profile is None:
+            _count_merge("profile_unusable")
+            return None
+        _count_merge("profile_built")
+        _write_sidecar(
+            path,
+            target,
+            fields,
+            [[profile.first, profile.largest]],
+            max_payload_bytes=_SIDECAR_SMALL_PAYLOAD_MAX_BYTES,
+        )
+    _memo_put(memo_key, profile, 256)
+    return profile
+
+
+@dataclass(frozen=True)
+class _SpillRow:
+    signature: _FileSignature
+    name: str
+    # The heap index order among segments (ledger_paths order).
+    order: int
+    key: str
+    # The raw row line, newline-terminated.
+    line: bytes
+
+
+def _read_spill(signature: _FileSignature) -> tuple[bool, tuple[str, bytes] | None]:
+    """(usable, (merge key, line)) of one spill; a usable spill without a
+    valid row is an empty merge stream (``(True, None)``)."""
+
+    reader = _BoundedActiveRead(Path(signature[0]), signature)
+    found: tuple[str, bytes] | None = None
+    try:
+        for raw_line in reader.lines():
+            if _splits_differently(raw_line):
+                return False, None
+            row = _parse_row(raw_line)
+            if row is None:
+                continue
+            if found is not None:
+                # More than one row: popping it would change its own stream.
+                return False, None
+            line = raw_line if raw_line.endswith(b"\n") else raw_line + b"\n"
+            found = (_merge_order_key(row), line)
+    except RecursionError:
+        return False, None
+    return reader.verified, found
+
+
+def _spill_entry(signature: _FileSignature) -> tuple[bool, tuple[str, bytes] | None]:
+    memo_key = ("spill", signature)
+    entry = _memo_get(memo_key)
+    if entry is not None:
+        return True, entry.value
+    usable, found = _read_spill(signature)
+    if usable:
+        _memo_put(memo_key, found, 256 + (len(found[1]) if found else 0))
+    return usable, found
+
+
+def _scan_placement(signature: _FileSignature, key: str) -> int | None:
+    """Byte offset of the archive's first row whose merge key exceeds ``key``."""
+
+    reader = _BoundedActiveRead(Path(signature[0]), signature)
+    position = 0
+    try:
+        for raw_line in reader.lines():
+            start = position
+            position += len(raw_line)
+            row = _parse_row(raw_line)
+            if row is not None and _merge_order_key(row) > key:
+                return start
+    except RecursionError:
+        return None
+    return None
+
+
+def _archive_placement(
+    path: Path, archive: _FileSignature, spill: _SpillRow
+) -> int | None:
+    """Where ``spill``'s row lands inside ``archive``: memo, persisted sidecar,
+    then one scan of that archive (persisted)."""
+
+    memo_key = ("place", archive, spill.signature)
+    entry = _memo_get(memo_key)
+    if entry is not None:
+        return entry.value
+    fields = {
+        "kind": "spill_placement",
+        "segment": _segment_coverage(spill.signature),
+        "archive": _segment_coverage(archive),
+        "key": spill.key,
+    }
+    target = _sidecar_path(path, spill.name, "spill_placement", _PLACEMENT_SUFFIX)
+    stored = _single_entry(
+        _read_sidecar(
+            target,
+            fields,
+            max(int(archive[4]), int(spill.signature[4])),
+            max_payload_bytes=_SIDECAR_SMALL_PAYLOAD_MAX_BYTES,
+        )
+    )
+    offset = stored if type(stored) is int and 0 <= stored < int(archive[3]) else None
+    if offset is None:
+        offset = _scan_placement(archive, spill.key)
+        if offset is None:
+            _count_merge("placement_unusable")
+            return None
+        _count_merge("placement_built")
+        _write_sidecar(
+            path,
+            target,
+            fields,
+            [offset],
+            max_payload_bytes=_SIDECAR_SMALL_PAYLOAD_MAX_BYTES,
+        )
+    _memo_put(memo_key, offset, 128)
+    return offset
+
+
+@dataclass(frozen=True)
+class _ActiveScan:
+    identity: tuple[int, int]
+    scanned: int
+    first: str | None
+    largest: str | None
+    placed: Mapping[str, int]
+
+
+_ACTIVE_SCAN_LOCK = threading.Lock()
+_ACTIVE_SCANS: OrderedDict[str, _ActiveScan] = OrderedDict()
+
+
+def _active_scan(
+    active: _FileSignature, tail: Sequence[_SpillRow]
+) -> tuple[str | None, tuple[tuple[int, bytes], ...], tuple[bytes, ...]] | None:
+    """The active file's first merge key, the places of the ``tail`` spills
+    inside it (before its first row ordering at or after each) and the spill
+    lines that order after every row so far. Only the bytes appended since
+    the previous call are parsed. ``None`` when that cannot be told exactly
+    (a bare CR, a changed file, or a row still being written that decides the
+    head or a spill's place)."""
+
+    identity = (int(active[1]), int(active[2]))
+    with _ACTIVE_SCAN_LOCK:
+        memo = _ACTIVE_SCANS.get(active[0])
+    fresh = _ActiveScan(identity, 0, None, None, {})
+    if memo is None or memo.identity != identity or memo.scanned > int(active[3]):
+        memo = fresh
+    unplaced = [spill for spill in tail if spill.name not in memo.placed]
+    if memo.largest is not None and any(spill.key <= memo.largest for spill in unplaced):
+        # A new spill orders before a row already scanned: place from the start.
+        memo = fresh
+        unplaced = list(tail)
+    placed = dict(memo.placed)
+    first, largest = memo.first, memo.largest
+    reader = _BoundedActiveRead(Path(active[0]), active, start=memo.scanned)
+    position = memo.scanned
+    try:
+        for raw_line in reader.lines():
+            start = position
+            position += len(raw_line)
+            if not raw_line.endswith(b"\n"):
+                continue
+            if _splits_differently(raw_line):
+                return None
+            row = _parse_row(raw_line)
+            if row is None:
+                continue
+            key = _merge_order_key(row)
+            if first is None or largest is None:
+                first = largest = key
+            elif key > largest:
+                largest = key
+            while unplaced and unplaced[0].key <= key:
+                placed[unplaced.pop(0).name] = start
+    except RecursionError:
+        return None
+    if not reader.verified:
+        return None
+    scanned = reader.complete_offset
+    if scanned < int(active[3]) and (unplaced or first is None):
+        return None
+    with _ACTIVE_SCAN_LOCK:
+        _ACTIVE_SCANS[active[0]] = _ActiveScan(identity, scanned, first, largest, placed)
+        _ACTIVE_SCANS.move_to_end(active[0])
+        while len(_ACTIVE_SCANS) > _ACTIVE_SCAN_MAX_ENTRIES:
+            _ACTIVE_SCANS.popitem(last=False)
+    # Stable: spills sharing a place keep their (key, order) merge order.
+    placements = tuple(
+        sorted(
+            ((placed[spill.name], spill.line) for spill in tail if spill.name in placed),
+            key=lambda item: item[0],
+        )
+    )
+    return first, placements, tuple(spill.line for spill in unplaced)
+
+
+@dataclass(frozen=True)
+class _MergePlan:
+    archives: tuple[_FileSignature, ...]
+    active: _FileSignature | None
+    # archive index -> ((byte offset, spill line), ...) in merge order
+    placed: Mapping[int, tuple[tuple[int, bytes], ...]]
+    active_placed: tuple[tuple[int, bytes], ...]
+    # Spill lines ordering after every active row so far (folded last).
+    pending: tuple[bytes, ...]
+    # (archive index, offset, spill name, size, mtime_ns) per placed spill.
+    coverage: tuple[tuple[int, int, str, int, int], ...]
+
+
+def _split_active(
+    path: Path, signatures: tuple[_FileSignature, ...]
+) -> tuple[tuple[_FileSignature, ...], _FileSignature | None]:
+    """(immutable segments, active file signature or ``None``)."""
+
+    if signatures and signatures[-1][0] == str(path.resolve(strict=False)):
+        return signatures[:-1], signatures[-1]
+    return signatures, None
+
+
+def _merge_plan(
+    path: Path, signatures: tuple[_FileSignature, ...] | None
+) -> _MergePlan | None:
+    """The exact segment-by-segment equivalent of ``iter_events``' heap merge
+    over ``signatures``, or ``None`` when there is none (counted by cause)."""
+
+    plan, outcome = _build_merge_plan(path, signatures)
+    _count_merge(outcome)
+    return plan
+
+
+def _build_merge_plan(
+    path: Path, signatures: tuple[_FileSignature, ...] | None
+) -> tuple[_MergePlan | None, str]:
+    if signatures is None:
+        return None, "refused:undescribable"
+    immutable, active = _split_active(path, signatures)
+    archives: list[_FileSignature] = []
+    spills: list[_SpillRow] = []
+    for order, item in enumerate(immutable):
+        if not _is_spill(path, Path(item[0])):
+            if spills:
+                return None, "refused:segment_order"
+            archives.append(item)
+            continue
+        usable, found = _spill_entry(item)
+        if not usable:
+            return None, "refused:spill"
+        if found is not None:
+            spills.append(_SpillRow(item, Path(item[0]).name, order, found[0], found[1]))
+    profiles: list[_ArchiveProfile] = []
+    for item in archives:
+        profile = _archive_profile(path, item)
+        if profile is None:
+            return None, "refused:archive_profile"
+        profiles.append(profile)
+    spills.sort(key=lambda spill: (spill.key, spill.order))
+    placed: dict[int, list[tuple[int, bytes]]] = {}
+    coverage: list[tuple[int, int, str, int, int]] = []
+    tail: list[_SpillRow] = []
+    for spill in spills:
+        target = next(
+            (
+                position
+                for position, profile in enumerate(profiles)
+                if profile.largest is not None and profile.largest > spill.key
+            ),
+            None,
+        )
+        if target is None:
+            tail.append(spill)
+            continue
+        offset = _archive_placement(path, archives[target], spill)
+        if offset is None:
+            return None, "refused:placement"
+        placed.setdefault(target, []).append((offset, spill.line))
+        coverage.append(
+            (target, offset, spill.name, int(spill.signature[3]), int(spill.signature[4]))
+        )
+    first: str | None = None
+    active_placed: tuple[tuple[int, bytes], ...] = ()
+    pending = tuple(spill.line for spill in tail)
+    if active is not None:
+        scanned = _active_scan(active, tail)
+        if scanned is None:
+            return None, "refused:active_unsettled"
+        first, active_placed, pending = scanned
+    # The ledger streams' merge is their concatenation only when no archive
+    # holds a key above a later stream's head.
+    floor = first
+    for profile in reversed(profiles):
+        if profile.first is None or profile.largest is None:
+            continue
+        if floor is not None and profile.largest > floor:
+            return None, "refused:unordered"
+        if floor is None or profile.first < floor:
+            floor = profile.first
+    return (
+        _MergePlan(
+            archives=tuple(archives),
+            active=active,
+            placed={position: tuple(items) for position, items in placed.items()},
+            active_placed=active_placed,
+            pending=pending,
+            coverage=tuple(coverage),
+        ),
+        "planned",
+    )
+
+
+def _interleave_state_rows(
+    archive_rows: Sequence[tuple[int, dict[str, Any]]],
+    placements: Sequence[tuple[int, bytes]],
+    wanted_set: frozenset[str],
+) -> Iterator[dict[str, Any]]:
+    """One archive's state rows with its placed spill rows (those in a wanted
+    state) inserted before the row each was placed at."""
+
+    spills = 0
+    for offset, row in archive_rows:
+        while spills < len(placements) and placements[spills][0] <= offset:
+            spill = _parse_row(placements[spills][1])
+            spills += 1
+            if spill is not None and _row_has_state(spill, wanted_set):
+                yield spill
+        yield row
+    for _offset, line in placements[spills:]:
+        spill = _parse_row(line)
+        if spill is not None and _row_has_state(spill, wanted_set):
+            yield spill
+
+
+def _scan_state_rows(
+    signature: _FileSignature, tokens: list[bytes], wanted_set: frozenset[str]
+) -> tuple[tuple[int, dict[str, Any]], ...] | None:
+    reader = _BoundedActiveRead(Path(signature[0]), signature)
+    matches = _token_matcher(tokens)
+    position = 0
+    rows: list[tuple[int, dict[str, Any]]] = []
+    try:
+        for raw_line in reader.lines():
+            start = position
+            position += len(raw_line)
+            if not matches(raw_line):
+                continue
+            row = _parse_row(raw_line)
+            if row is not None and _row_has_state(row, wanted_set):
+                rows.append((start, row))
+    except RecursionError:
+        return None
+    return tuple(rows) if reader.verified else None
+
+
+def _stored_state_rows(
+    entries: list[Any] | None, size: int, wanted_set: frozenset[str]
+) -> tuple[tuple[int, dict[str, Any]], ...] | None:
+    if entries is None:
+        return None
+    rows: list[tuple[int, dict[str, Any]]] = []
+    previous = -1
+    for entry in entries:
+        if not (
+            isinstance(entry, list)
+            and len(entry) == 2
+            and type(entry[0]) is int
+            and previous < entry[0] < size
+            and isinstance(entry[1], dict)
+            and _row_has_state(entry[1], wanted_set)
+        ):
+            return None
+        previous = entry[0]
+        rows.append((entry[0], entry[1]))
+    return tuple(rows)
+
+
+def _archive_state_rows(
+    path: Path,
+    signature: _FileSignature,
+    wanted: tuple[str, ...],
+    tokens: list[bytes],
+) -> tuple[tuple[int, dict[str, Any]], ...] | None:
+    """(offset, row) of every row of one archive whose ``state`` is wanted:
+    memo, persisted sidecar, then one token-prefiltered scan (persisted), so
+    an archive is read once per (archive, state set)."""
+
+    memo_key = ("state_rows", signature, wanted)
+    entry = _memo_get(memo_key)
+    if entry is not None:
+        return entry.value
+    wanted_set = frozenset(wanted)
+    coverage = _segment_coverage(signature)
+    fields = {"kind": "state_rows", "segment": coverage, "states": list(wanted)}
+    target = _sidecar_path(
+        path, coverage[0], json.dumps(["state_rows", *wanted]), _STATE_ROWS_SUFFIX
+    )
+    rows = _stored_state_rows(
+        _read_sidecar(
+            target,
+            fields,
+            int(signature[4]),
+            max_payload_bytes=_STATE_ROWS_PAYLOAD_MAX_BYTES,
+        ),
+        int(signature[3]),
+        wanted_set,
+    )
+    if rows is None:
+        rows = _scan_state_rows(signature, tokens, wanted_set)
+        if rows is None:
+            _count_merge("state_rows_unusable")
+            return None
+        _count_merge("state_rows_built")
+        _write_sidecar(
+            path,
+            target,
+            fields,
+            ([offset, row] for offset, row in rows),
+            max_payload_bytes=_STATE_ROWS_PAYLOAD_MAX_BYTES,
+        )
+    _memo_put(
+        memo_key, rows, 64 + sum(_estimate_value_bytes(row) for _offset, row in rows)
+    )
+    return rows
 
 
 def sealed_request_field(path: Path, field: str) -> dict[str, Any]:
@@ -3804,6 +4639,9 @@ class _RequestEventProjection:
     # Estimated retained bytes per tracked key, and their sum (the weight).
     key_bytes: Mapping[str, int] = _dataclass_field(default_factory=dict)
     estimated_bytes: int = 0
+    # False when spill rows were folded after the active file's last row (a
+    # later active row may order before them) or the fold was a heap merge.
+    appendable: bool = True
 
 
 # (resolved ledger path, key field).  The key field joins the identity for the
@@ -3946,22 +4784,94 @@ def _complete_lines(
         yield raw_line
 
 
+def _indexed_snapshot_fold(
+    path: Path,
+    keys: list[str],
+    snapshot: tuple[_FileSignature, ...],
+    key_field: str,
+) -> tuple[dict[str, list[dict[str, Any]]], int, bool] | None:
+    """``keys``' histories of exactly ``snapshot`` through the key indexes.
+
+    Every archive answers from its persisted per-archive key index
+    (NF-2026-00966), so only the requested keys' own lines are read and an
+    archive is scanned once per (archive, key field) ever, not once per cold
+    call (NF-2026-02748). Spill rows land at their merge-plan places. Returns
+    (events, active complete offset, appendable), or ``None`` when the index
+    cannot answer exactly (a key without an exact raw token, no merge plan,
+    a segment or indexed line that does not verify).
+    """
+
+    tokens = _exact_tokens([_key_token(key) for key in keys])
+    if tokens is None:
+        return None
+    immutable, active = _split_active(path, snapshot)
+    archives = immutable
+    plan: _MergePlan | None = None
+    if any(_is_spill(path, Path(item[0])) for item in immutable):
+        plan = _merge_plan(path, snapshot)
+        if plan is None:
+            return None
+        archives = plan.archives
+    rows: list[dict[str, Any]] = []
+    for position, signature in enumerate(archives):
+        index = _archive_key_index(path, signature, key_field)
+        if index is None or not _read_indexed_rows(
+            path,
+            index,
+            keys,
+            tokens,
+            key_field,
+            rows,
+            active=False,
+            placements=plan.placed.get(position, ()) if plan is not None else (),
+        ):
+            _count_key_index("fallback")
+            return None
+    events: dict[str, list[dict[str, Any]]] = {key: [] for key in keys}
+    _fold_request_rows(events, rows, key_field)
+    offset = 0
+    if active is not None:
+        reader = _BoundedActiveRead(
+            Path(active[0]),
+            active,
+            placements=plan.active_placed if plan is not None else (),
+        )
+        complete = (line for line in reader.lines() if line.endswith(b"\n"))
+        _fold_request_rows(events, _rows_containing(complete, tokens), key_field)
+        if not reader.verified:
+            return None
+        offset = reader.complete_offset
+    pending = plan.pending if plan is not None else ()
+    _fold_request_rows(events, _rows_containing(pending, tokens), key_field)
+    return events, offset, not pending
+
+
 def _fold_request_snapshot(
     path: Path,
     events: dict[str, list[dict[str, Any]]],
     snapshot: tuple[_FileSignature, ...],
     tokens: list[bytes],
     key_field: str,
-) -> int | None:
+) -> tuple[int, bool] | None:
     """Fold exactly the bytes ``snapshot`` describes into ``events``.
 
-    Each segment is checked by device, inode and length when opened, and the
-    active file is read only up to its snapshot length, so appends made while
-    the scan runs never enter it and the result is the projection of
-    ``snapshot`` itself. Returns the active complete-row offset, or ``None``
-    when that is not exact (a spill, or a segment replaced or unreadable).
+    Archives answer through their key indexes when they can
+    (``_indexed_snapshot_fold``); otherwise each segment is checked by device,
+    inode and length when opened and scanned. The active file is read only up
+    to its snapshot length, so appends made while the scan runs never enter it
+    and the result is the projection of ``snapshot`` itself. Returns the
+    active complete-row offset and whether appended bytes may extend the
+    projection, or ``None`` when that is not exact (a spill without a merge
+    plan, or a segment replaced or unreadable).
     """
 
+    indexed = _indexed_snapshot_fold(path, list(events), snapshot, key_field)
+    if indexed is not None:
+        folded, active_offset, appendable = indexed
+        for key, rows in folded.items():
+            events[key].extend(rows)
+        _note_request_event("indexed_pass")
+        return active_offset, appendable
     if any(_is_spill(path, Path(item[0])) for item in snapshot):
         return None
     resolved_path = str(path.resolve(strict=False))
@@ -3982,7 +4892,7 @@ def _fold_request_snapshot(
                 _fold_request_rows(events, _rows_containing(lines, tokens), key_field)
     except OSError:
         return None
-    return offset[0]
+    return offset[0], True
 
 
 def _scan_request_events(
@@ -3991,14 +4901,15 @@ def _scan_request_events(
     *,
     key_field: str,
     snapshot: tuple[_FileSignature, ...] | None = None,
-) -> tuple[dict[str, list[dict[str, Any]]], int | None]:
+) -> tuple[dict[str, list[dict[str, Any]]], int | None, bool]:
     """One ledger pass collecting exactly ``keys``, plus the active offset.
 
     Only raw lines holding a key's JSON-quoted value are parsed: the fold
     buckets a row by exact string identity, so no other line can land in a
     bucket. With ``snapshot`` the pass reads exactly those bytes and returns
-    their complete-row offset; otherwise -- or when that is not exact -- it is
-    the canonical ``iter_events`` pass and the offset is ``None``.
+    their complete-row offset and whether appends may extend it; otherwise --
+    or when that is not exact -- it is the canonical ``iter_events`` pass and
+    the offset is ``None``.
     """
 
     _note_request_event("full_scan")
@@ -4007,9 +4918,9 @@ def _scan_request_events(
     exact = [token for token in tokens if token is not None]
     if snapshot is not None and len(exact) == len(tokens):
         events: dict[str, list[dict[str, Any]]] = {key: [] for key in keys}
-        offset = _fold_request_snapshot(path, events, snapshot, exact, key_field)
-        if offset is not None:
-            return events, offset
+        folded = _fold_request_snapshot(path, events, snapshot, exact, key_field)
+        if folded is not None:
+            return events, folded[0], folded[1]
         # The snapshot fold refused (spill, replaced segment): it read part of
         # the ledger and the canonical pass below reads it again.
         _note_request_event("full_scan")
@@ -4018,7 +4929,7 @@ def _scan_request_events(
     events = {key: [] for key in keys}
     rows = _iter_events_containing(path, tokens)
     _fold_request_rows(events, iter_events(path) if rows is None else rows, key_field)
-    return events, None
+    return events, None, False
 
 
 def _copy_event_value(value: Any) -> Any:
@@ -4111,7 +5022,7 @@ def _rebuild_request_events(
     snapshot = base.signatures if base is not None else _ledger_signatures(path)
     tracked = base.events if base is not None else {}
     missing = [key for key in keys if key not in tracked]
-    found, offset = _scan_request_events(
+    found, offset, appendable = _scan_request_events(
         path, missing, key_field=key_field, snapshot=snapshot
     )
     events = {key: tracked[key] if key in tracked else found[key] for key in keys}
@@ -4123,6 +5034,8 @@ def _rebuild_request_events(
     if offset is None and base is None and snapshot is not None:
         if snapshot == _ledger_signatures(path):
             offset = 0
+            # A heap-merged spill replay cannot be extended by appended bytes.
+            appendable = not any(_is_spill(path, Path(item[0])) for item in snapshot)
             if snapshot and snapshot[-1][0] == str(path.resolve(strict=False)):
                 offset = _active_complete_offset(path, size=snapshot[-1][3])
                 if _ledger_signatures(path) != snapshot:
@@ -4130,6 +5043,7 @@ def _rebuild_request_events(
     if offset is None or snapshot is None:
         _note_request_event("uncached_answer")
         return events
+    appendable = appendable and (base.appendable if base is not None else True)
     known = base.key_bytes if base is not None else {}
     key_bytes = {
         key: known[key] if key in known and key in tracked else _bucket_bytes(key, rows)
@@ -4157,6 +5071,7 @@ def _rebuild_request_events(
             events=retained,
             key_bytes=key_bytes,
             estimated_bytes=total,
+            appendable=appendable,
         ),
     )
     return events
@@ -4181,9 +5096,10 @@ def _replay_appended_request_events(
     """
 
     old = cached.signatures
-    if any(_is_spill(path, Path(item[0])) for item in current):
-        # A spill is published out of band and iter_events merges it by
-        # timestamp, so appended bytes are no longer the whole delta.
+    if not cached.appendable:
+        # Spill rows were folded after the active file's last row, and a
+        # later active row may order before them: appended bytes are not the
+        # whole delta. A plan that placed every spill stays appendable.
         _note_request_event("replay_refused:spill")
         return None
     if len(old) != len(current) or old[:-1] != current[:-1]:
@@ -4205,18 +5121,22 @@ def _replay_appended_request_events(
         _note_request_event("replay_refused:not_grown")
         return None
 
+    # Exactly the bytes ``current`` observed, of exactly its inode
+    # (NF-2026-02748, as NF-2026-02736 did for latest_events): a concurrent
+    # append neither widens the read nor sends a busy ledger to a cold scan.
     start = cached.complete_active_offset
     try:
         with path.open("rb") as handle:
             opened = os.fstat(handle.fileno())
-            if (
-                int(opened.st_dev),
-                int(opened.st_ino),
-                int(opened.st_size),
-            ) != (current[-1][1], current[-1][2], observed_size):
+            if (int(opened.st_dev), int(opened.st_ino)) != (
+                current[-1][1],
+                current[-1][2],
+            ) or int(opened.st_size) < observed_size:
                 raise OSError("process_event_ledger_changed_during_read")
             handle.seek(start)
             payload = handle.read(observed_size - start)
+        if len(payload) != observed_size - start:
+            raise OSError("process_event_ledger_short_read")
     except OSError:
         _note_request_event("replay_refused:read_identity")
         return None
@@ -4234,9 +5154,6 @@ def _replay_appended_request_events(
             key_field,
             key_bytes,
         )
-    if _ledger_signatures(path) != current:
-        _note_request_event("replay_refused:changed_during_replay")
-        return None
     projection = _RequestEventProjection(
         signatures=current,
         complete_active_offset=start + complete_length,
@@ -4352,6 +5269,9 @@ class _StateEventProjection:
     signatures: tuple[_FileSignature, ...]
     complete_active_offset: int
     rows: tuple[dict[str, Any], ...]
+    # False when spill rows were appended after the active file's last row:
+    # a later active row may order before them, so growth is not a pure tail.
+    appendable: bool = True
 
 
 _StateProjectionKey = tuple[str, tuple[str, ...]]
@@ -4407,13 +5327,14 @@ def _read_appended_rows(
     """Matching rows appended since ``cached`` and the new complete offset.
 
     ``None`` means the change was not pure growth of the same active file, so
-    the caller must replay the canonical ordering instead.
+    the caller must replay the canonical ordering instead. Only the bytes
+    ``current`` observed are read, from its inode (NF-2026-02748): an append
+    landing during the read neither widens it nor forces a cold replay, so a
+    busy ledger stays incremental.
     """
 
     old = cached.signatures
-    if not (old and current):
-        return None
-    if any(_is_spill(path, Path(item[0])) for item in current):
+    if not (old and current) or not cached.appendable:
         return None
     if len(old) != len(current) or old[:-1] != current[:-1]:
         return None
@@ -4428,15 +5349,16 @@ def _read_appended_rows(
     try:
         with path.open("rb") as handle:
             opened = os.fstat(handle.fileno())
-            if (
-                int(opened.st_dev),
-                int(opened.st_ino),
-                int(opened.st_size),
-            ) != (current[-1][1], current[-1][2], observed_size):
+            if (int(opened.st_dev), int(opened.st_ino)) != (
+                current[-1][1],
+                current[-1][2],
+            ) or int(opened.st_size) < observed_size:
                 return None
             handle.seek(start)
             payload = handle.read(observed_size - start)
     except OSError:
+        return None
+    if len(payload) != observed_size - start:
         return None
     complete_length = payload.rfind(b"\n") + 1
     rows: list[dict[str, Any]] = []
@@ -4449,6 +5371,96 @@ def _read_appended_rows(
     return rows, start + complete_length
 
 
+def _segments_grew_only(
+    path: Path,
+    before: tuple[_FileSignature, ...],
+    after: tuple[_FileSignature, ...] | None,
+) -> bool:
+    """``after`` is ``before`` with, at most, the same active file grown."""
+
+    if after is None:
+        return False
+    immutable, active = _split_active(path, before)
+    after_immutable, after_active = _split_active(path, after)
+    if after_immutable != immutable:
+        return False
+    if active is None or after_active is None:
+        return active is None and after_active is None
+    return after_active[1:3] == active[1:3] and after_active[3] >= active[3]
+
+
+def _state_projection(
+    path: Path,
+    signatures: tuple[_FileSignature, ...] | None,
+    cache_key: _StateProjectionKey,
+    wanted: tuple[str, ...],
+    wanted_set: frozenset[str],
+) -> tuple[dict[str, Any], ...] | None:
+    """The state rows of exactly ``signatures``, read without the history.
+
+    Each archive contributes its memoised (and persisted) state rows -- an
+    archive is scanned once per (archive, state set) -- spill rows land at
+    their merge-plan places, and only the active file is read, up to the size
+    ``signatures`` observed (NF-2026-02748). ``None`` when that cannot answer
+    exactly (unquotable state, no merge plan, a segment that does not verify);
+    the caller then keeps the canonical replay.
+    """
+
+    exact = _exact_tokens([_json_token(state) for state in wanted])
+    if signatures is None or exact is None:
+        return None
+    immutable, active = _split_active(path, signatures)
+    archives = immutable
+    plan: _MergePlan | None = None
+    if any(_is_spill(path, Path(item[0])) for item in immutable):
+        plan = _merge_plan(path, signatures)
+        if plan is None:
+            return None
+        archives = plan.archives
+    rows: list[dict[str, Any]] = []
+    for position, item in enumerate(archives):
+        archive_rows = _archive_state_rows(path, item, wanted, exact)
+        if archive_rows is None:
+            return None
+        placements = plan.placed.get(position, ()) if plan is not None else ()
+        rows.extend(_interleave_state_rows(archive_rows, placements, wanted_set))
+    offset = 0
+    complete = True
+    if active is not None:
+        reader = _BoundedActiveRead(
+            Path(active[0]),
+            active,
+            placements=plan.active_placed if plan is not None else (),
+        )
+        rows.extend(
+            row
+            for row in _rows_containing(reader.lines(), exact)
+            if _row_has_state(row, wanted_set)
+        )
+        if not reader.verified:
+            return None
+        offset = reader.complete_offset
+        complete = offset == active[3]
+    pending = plan.pending if plan is not None else ()
+    rows.extend(
+        row for row in _parse_jsonl_lines(pending) if _row_has_state(row, wanted_set)
+    )
+    result = tuple(rows)
+    # A projection whose active tail is not newline-terminated is answered but
+    # not retained: the next read must parse that row exactly once.
+    if complete and _segments_grew_only(path, signatures, _ledger_signatures(path)):
+        _cache_state_projection(
+            cache_key,
+            _StateEventProjection(
+                signatures=signatures,
+                complete_active_offset=offset,
+                rows=result,
+                appendable=not pending,
+            ),
+        )
+    return result
+
+
 def closure_events(
     path: Path, states: Iterable[str] = CLOSURE_EVENT_STATES
 ) -> list[dict[str, Any]]:
@@ -4456,9 +5468,10 @@ def closure_events(
 
     Equivalent to filtering a fresh ``iter_events`` replay, but append-aware:
     an unchanged ledger parses nothing and pure growth of the active segment
-    parses only the appended complete rows. Rotations, spills, truncations and
-    replacements replay the canonical ordering. Rows are copies; the cache is
-    process-local, bounded and never an authority.
+    parses only the appended complete rows. A cold read takes every archive's
+    state rows from a per-archive memo (persisted beside the checkpoints) and
+    reads only the active file, spills included (NF-2026-02748). Rows are
+    copies; the cache is process-local, bounded and never an authority.
     """
 
     wanted = tuple(sorted(set(states)))
@@ -4484,21 +5497,24 @@ def closure_events(
         if appended is not None:
             new_rows, offset = appended
             rows = cached.rows + tuple(new_rows)
-            if _ledger_signatures(path) == current:
-                _cache_state_projection(
-                    cache_key,
-                    _StateEventProjection(
-                        signatures=current,
-                        complete_active_offset=offset,
-                        rows=rows,
-                    ),
-                )
-                return _copy_state_rows(rows)
+            _cache_state_projection(
+                cache_key,
+                _StateEventProjection(
+                    signatures=current,
+                    complete_active_offset=offset,
+                    rows=rows,
+                ),
+            )
+            return _copy_state_rows(rows)
+
+    projected = _state_projection(path, current, cache_key, wanted, wanted_set)
+    if projected is not None:
+        return _copy_state_rows(projected)
 
     before = _ledger_signatures(path)
-    # Cold path: a wanted row's raw line carries the JSON-quoted state, so lines
-    # without any such token are skipped before json.loads. ``None`` (spill merge
-    # or a state JSON would escape) means the full replay is required.
+    # Canonical path: a wanted row's raw line carries the JSON-quoted state, so
+    # lines without any such token are skipped before json.loads. ``None``
+    # (spill merge or a state JSON would escape) means the full replay.
     candidates = _iter_events_containing(path, [_json_token(s) for s in wanted])
     if candidates is None:
         candidates = iter_events(path)
@@ -4517,6 +5533,7 @@ def closure_events(
                     signatures=after,
                     complete_active_offset=active_offset,
                     rows=rows,
+                    appendable=not any(_is_spill(path, Path(item[0])) for item in after),
                 ),
             )
     return _copy_state_rows(rows)

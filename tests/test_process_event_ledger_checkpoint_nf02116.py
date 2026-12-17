@@ -508,12 +508,72 @@ def test_unstable_read_neither_caches_nor_checkpoints(
     assert pel.latest_event_cache_stats()["entries"] == 0
 
 
-def test_spill_disables_checkpoint(tmp_path: Path) -> None:
+def _checkpoint_header(path: Path) -> dict[str, Any]:
+    with _checkpoint_file(path).open("rb") as handle:
+        return json.loads(handle.readline())
+
+
+def test_unplaced_spill_keeps_a_spill_free_checkpoint(tmp_path: Path) -> None:
+    # Untimestamped archives give the spill no place inside them: it merges
+    # after every archive, so the checkpoint covers the archives spill-free.
     path = _build_ledger(tmp_path)
     spill = path.with_name("process_events.spill.20260101T000500.000000Z.1.abc.jsonl")
     _write_rows(spill, [{"request_id": "req-spans", "state": "spilled", "timestamp": "2026"}])
     assert _cold_read(path, LAUNCHER) == _full_replay(path, LAUNCHER)
-    assert not pel.checkpoint_dir(path).exists()
+    assert "spills" not in _checkpoint_header(path)
+
+
+def test_checkpoint_records_spill_placement_and_refuses_a_stale_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """NF-2026-02748: a spill no longer disables the checkpoint. The header
+    records where the merge plan placed each spill inside the covered
+    archives; a checkpoint whose placements differ from the current plan's is
+    refused (and rebuilt), never reused."""
+
+    directory = tmp_path / "logs"
+    directory.mkdir(parents=True)
+    for index in range(4):
+        rows: list[dict[str, Any]] = [
+            {
+                "request_id": f"req-{index}-{number}",
+                "state": "finished",
+                "timestamp": f"2026-01-01T00:{index:02d}:{number * 10:02d}Z",
+            }
+            for number in range(6)
+        ]
+        rows.append({"request_id": "req-spans", "state": f"seen-{index}", "timestamp": f"2026-01-01T00:{index:02d}:55Z"})
+        _write_rows(directory / _archive_name(index), rows)
+    path = directory / "process_events.jsonl"
+    _write_rows(path, [{"request_id": "req-active", "state": "running", "timestamp": "2026-01-01T00:50:00Z"}])
+    first_spill = path.with_name("process_events.spill.20260101T000500.000000Z.1.abc.jsonl")
+    _write_rows(first_spill, [{"request_id": "req-spill-1", "state": "spilled", "timestamp": "2026-01-01T00:01:15Z"}])
+
+    expected = _full_replay(path, LAUNCHER)
+    assert expected["req-spill-1"]["state"] == "spilled"
+    assert _cold_read(path, LAUNCHER) == expected
+    placements = _checkpoint_header(path)["spills"]
+    assert [(entry[0], entry[2]) for entry in placements] == [(1, first_spill.name)]
+
+    outcomes = _own_checkpoint_outcomes(monkeypatch)
+    assert _cold_read(path, LAUNCHER) == expected
+    # An unchanged placement reuses the checkpoint.
+    assert outcomes.get("loaded") == 1 and "rejected" not in outcomes, outcomes
+
+    # A second spill placed inside a covered archive: the persisted header no
+    # longer matches the plan, so the checkpoint is refused and republished.
+    second_spill = path.with_name("process_events.spill.20260101T000600.000000Z.1.abd.jsonl")
+    _write_rows(second_spill, [{"request_id": "req-spill-2", "state": "spilled", "timestamp": "2026-01-01T00:02:15Z"}])
+    expected = _full_replay(path, LAUNCHER)
+    assert expected["req-spill-2"]["state"] == "spilled"
+    outcomes.clear()
+    assert _cold_read(path, LAUNCHER) == expected
+    assert outcomes.get("rejected") == 1 and "loaded" not in outcomes, outcomes
+    placements = _checkpoint_header(path)["spills"]
+    assert [(entry[0], entry[2]) for entry in placements] == [
+        (1, first_spill.name),
+        (2, second_spill.name),
+    ]
 
 
 def test_checkpoint_directory_is_never_a_ledger_segment(tmp_path: Path) -> None:

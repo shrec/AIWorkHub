@@ -6503,7 +6503,10 @@ def _validation_replay_predecessor_gate_missing(
         )
     )
     try:
-        for event in process_event_ledger.iter_events(process_log):
+        # NF-2026-02748: the predecessor's own history through the ledger's
+        # append-aware request projection, never a whole-history replay.
+        history = process_event_ledger.events_for_requests(process_log, [request_id])
+        for event in history.get(request_id, []):
             if (
                 event.get("request_id") == request_id
                 and event.get("task_id") == task_id

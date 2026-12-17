@@ -5144,7 +5144,7 @@ class ProcessManager:
         )
         predecessor_gate = None
         terminal_seen = False
-        for event in reversed(self._events()):
+        for event in reversed(self._request_events(predecessor_request_id)):
             if (
                 event.get("request_id") != predecessor_request_id
                 or event.get("task_id") != task_id
