@@ -8982,6 +8982,32 @@ def _operational_provider_reroute_authorization(
     return receipt
 
 
+def _quota_wait_parked_adapters(card: Mapping[str, Any]) -> frozenset[str]:
+    """The adapter a quota-parked card would resume on (NF-2026-02789).
+
+    The card's recorded launch adapter when it carries one; otherwise the
+    first adapter of its runner family that has a canonical route -- the one
+    launch derivation prefers.  Empty when neither resolves (the caller then
+    refuses).  It only RESTRICTS a quota-wait reroute; it never authorizes one.
+    """
+    from . import process_launcher  # local import: cycle-safe (see _reconcile_retained_workspaces)
+
+    recorded = str(card.get("adapter") or "").strip()
+    if recorded:
+        return frozenset({recorded})
+    runner = str(card.get("runner") or "").strip()
+    family = process_launcher.adapter_identity_tuple(runner)
+    preferred = next(
+        (
+            adapter
+            for adapter in family
+            if (runner, adapter) in process_launcher._CANONICAL_WORKFORCE
+        ),
+        family[0] if family else "",
+    )
+    return frozenset({preferred}) if preferred else frozenset()
+
+
 def reroute_launch_identity(
     task_id: str,
     *,
@@ -9017,6 +9043,11 @@ def reroute_launch_identity(
     (NF-2026-01674): it is authorized only by an open quota/auth failure
     circuit on the card's bound route, re-derived here, at most once per
     circuit episode, and never by any other receipt the card carries.
+
+    A manual reroute of a card parked in ``quota_wait`` on its current runner
+    is authorized by ``task_store.quota_wait_reroute_receipt`` (NF-2026-02789):
+    same task id, retained candidate kept, parking cleared; a target on the
+    quota-blocked adapter is refused with ``reroute_quota_wait_same_adapter``.
     """
     from . import process_launcher  # local import: cycle-safe (see _reconcile_retained_workspaces)
     from . import launch_replay_guard  # local import: cycle-safe (it imports core)
@@ -9113,6 +9144,18 @@ def reroute_launch_identity(
     manager_rejection_receipt: dict[str, Any] = {}
     identical_outcome_receipt: dict[str, Any] = {}
     validation_replay_receipt: dict[str, Any] = {}
+    # NF-2026-02789: a card parked in quota_wait on the runner it holds NOW.
+    # Derived from the durable quota-wait history, never from the card alone,
+    # so it cannot be forged and it stops being true once the runner changes.
+    # The automatic quota-circuit move and a review rejection keep their own
+    # authorities and never borrow this one.
+    quota_wait_receipt: dict[str, Any] = (
+        {}
+        if quota_circuit or review_rejection
+        else task_store.quota_wait_reroute_receipt(repo_root(), task_id) or {}
+    )
+    if quota_wait_receipt.get("runner") != str(card.get("runner") or ""):
+        quota_wait_receipt = {}
     if _has_retained_candidate_delta(card) and isinstance(predecessor, dict):
         # Only an unsealed, exact validation-only recovery takes this path.
         # A malformed sealed descriptor must not fall back to this authority.
@@ -9136,6 +9179,7 @@ def reroute_launch_identity(
         and not valid_terminal_retry
         and not validation_replay_receipt
         and not operational_authorization
+        and not quota_wait_receipt
     ):
         # A semantic terminal (``validation_failed``) is not an operational
         # retry and never will be: an unattended retry must not re-run a
@@ -9160,9 +9204,12 @@ def reroute_launch_identity(
     # that never received task_id/claim_epoch. That missing review receipt is
     # not authority to discard the candidate, and it must not block the
     # coordinator move. Launch materialization still rechecks the bytes.
-    # Review rejection and validation-only replay keep the sealed check.
+    # Review rejection and validation-only replay keep the sealed check.  A
+    # quota wait is an operational move too (NF-2026-02789): its carried
+    # predecessor is rechecked by launch materialization, not discarded here.
     if _has_retained_candidate_delta(card) and not (
-        operational_authorization and not validation_replay_receipt
+        (operational_authorization or quota_wait_receipt)
+        and not validation_replay_receipt
     ):
         retained_candidate_receipt, retained_error = (
             _verified_retained_predecessor_receipt(
@@ -9268,6 +9315,22 @@ def reroute_launch_identity(
         if not all(route.get(key) for key in ("enabled", "available", "launch_eligible")):
             return _lifecycle_error("reroute_target_rejected:workforce_route_unavailable")
 
+    if quota_wait_receipt:
+        # Checked on the RESOLVED target adapter: a catalog alias cannot carry
+        # the card back onto the lane whose quota parked it.
+        parked_adapters = _quota_wait_parked_adapters(card)
+        if not parked_adapters:
+            return _lifecycle_error(
+                f"reroute_quota_wait_adapter_unresolved:runner={card_runner}"
+            )
+        if to_adapter_id in parked_adapters:
+            return _lifecycle_error(
+                f"reroute_quota_wait_same_adapter:adapter={to_adapter_id}:"
+                f"provider={quota_wait_receipt.get('provider') or 'unknown'}"
+            )
+        quota_wait_receipt["from_adapter_ids"] = sorted(parked_adapters)
+        quota_wait_receipt["to_adapter_id"] = to_adapter_id
+
     if to_runner == card_runner:
         return _lifecycle_error("reroute_target_identical_to_source")
 
@@ -9311,6 +9374,16 @@ def reroute_launch_identity(
         semantic_card["identity_reroute"]["identical_outcome_refusal"] = (
             identical_outcome_receipt
         )
+    if quota_wait_receipt:
+        # NF-2026-02789: the parking belonged to the old lane.  Clearing it is
+        # what stops the card from also auto-resuming there; the retry
+        # accounting (``transient_retry_attempts``) and any retained
+        # candidate stay on the card exactly as every other reroute keeps them.
+        semantic_card["identity_reroute"]["quota_wait_authorization"] = (
+            quota_wait_receipt
+        )
+        semantic_card.pop("transient_retry", None)
+        semantic_card.pop("retry_not_before", None)
     if manager_rejection_receipt:
         semantic_card["identity_reroute"]["manager_rejection_authorization"] = (
             manager_rejection_receipt
@@ -9399,6 +9472,7 @@ def reroute_launch_identity(
                         "to_model": canonical_model,
                         "reason": bounded_reason,
                         "identical_outcome_refusal": identical_outcome_receipt,
+                        "quota_wait_authorization": quota_wait_receipt,
                         "manager_rejection_authorization": manager_rejection_receipt,
                         "operational_provider_authorization": operational_authorization or {},
                         "pristine_pending_authorization": semantic_card["identity_reroute"].get(
@@ -9423,6 +9497,8 @@ def reroute_launch_identity(
     result["to_model"] = canonical_model
     if identical_outcome_receipt:
         result["identical_outcome_refusal"] = dict(identical_outcome_receipt)
+    if quota_wait_receipt:
+        result["quota_wait_authorization"] = dict(quota_wait_receipt)
     if manager_rejection_receipt:
         result["manager_rejection_authorization"] = dict(
             manager_rejection_receipt

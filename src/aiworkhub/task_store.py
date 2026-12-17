@@ -5251,6 +5251,93 @@ def _quota_wait_plan(
     }
 
 
+QUOTA_WAIT_REROUTE_SCHEMA_ID = "aiworkhub.quota_wait_reroute.v1"
+
+
+def quota_wait_reroute_receipt(root: str | Path, task_id: str) -> dict[str, Any] | None:
+    """The live quota wait parking ``task_id`` on its CURRENT runner, or ``None``.
+
+    NF-2026-02789.  A card parked by a recoverable provider refusal carries no
+    terminal retry, so ``core.reroute_launch_identity`` had no authority to
+    move it and the only way out was a new task id.  This receipt is that
+    authority and, like the identical-outcome refusal, it is derived from
+    durable state rather than taken from the card: the stored card must be
+    pending/unclaimed with a ``QUOTA_WAIT_KIND`` record whose refusal is still
+    recoverable (``quota_wait_refusal_kind``), and the newest
+    ``transient_retry`` row in ``task_events`` must be the quota wait that
+    wrote it -- same request, quota event, provider and resume instant --
+    recorded against the runner the card holds now.  It stops being true the
+    moment the runner changes or the card is claimed again.  Anything
+    unreadable yields ``None``: no receipt, no authority.
+    """
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        return None
+    try:
+        _readiness, db_path = _require_ready(root)
+        conn = _connect(db_path, readonly=True)
+        try:
+            row = conn.execute(
+                "SELECT runner, status, worker_status, claimed_by, card_json "
+                "FROM tasks WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
+            event = conn.execute(
+                "SELECT runner, payload_json, created_at FROM task_events "
+                "WHERE task_id=? AND event='transient_retry' "
+                "ORDER BY event_id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None or event is None:
+            return None
+        card = json.loads(str(row["card_json"] or "{}"))
+        payload = json.loads(str(event["payload_json"] or "{}"))
+    except (TaskStoreError, sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(card, dict) or not isinstance(payload, dict):
+        return None
+    runner = str(row["runner"] or "")
+    transient = card.get("transient_retry")
+    if (
+        not runner
+        or canonical_status(dict(row)) != "pending"
+        or str(row["worker_status"] or "") != "unclaimed"
+        or row["claimed_by"]
+        or not isinstance(transient, Mapping)
+        or transient.get("kind") != QUOTA_WAIT_KIND
+        or payload.get("kind") != QUOTA_WAIT_KIND
+        or str(event["runner"] or "") != runner
+    ):
+        return None
+    refusal_kind = quota_wait_refusal_kind(transient.get("refusal_kind"))
+    quota_event_id = transient.get("quota_event_id")
+    if (
+        not refusal_kind
+        or type(quota_event_id) is not int
+        or payload.get("quota_event_id") != quota_event_id
+        or payload.get("refusal_kind") != transient.get("refusal_kind")
+        or payload.get("request_id") != transient.get("request_id")
+        or payload.get("provider") != transient.get("provider")
+        or payload.get("resume_at") != transient.get("resume_at")
+    ):
+        return None
+    return {
+        "schema_id": QUOTA_WAIT_REROUTE_SCHEMA_ID,
+        "authority": QUOTA_WAIT_KIND,
+        "task_id": task_id,
+        "runner": runner,
+        "provider": str(transient.get("provider") or ""),
+        "refusal_kind": refusal_kind,
+        "request_id": str(transient.get("request_id") or ""),
+        "quota_event_id": quota_event_id,
+        "resume_at": str(transient.get("resume_at") or ""),
+        "reset_at": str(transient.get("reset_at") or ""),
+        "parked_at": str(event["created_at"] or ""),
+    }
+
+
 def _record_provider_quota_event(
     conn: sqlite3.Connection,
     *,
