@@ -1,5 +1,15 @@
 # AIWorkHub for VS Code — Changelog
 
+## 0.13.39 — 2026-12-18
+
+### Added
+
+- Bundles runtime 0.13.39 (local build): neighbour tests whose inputs did not change are skipped by a per-test digest cache, repo-declared quality checks reuse their result while their inputs match, and detached accept jobs report their phase, ages and failure detail.
+
+### Fixed
+
+- A correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, the post-accept sweep lock is reclaimed from a dead owner, and the process event history no longer grows without limit.
+
 ## 0.13.38 — 2026-12-17
 
 ### Added

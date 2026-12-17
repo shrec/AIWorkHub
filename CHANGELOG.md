@@ -6,6 +6,27 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.39] - 2026-12-18
+
+Local build only; these changes ship with the next release.
+
+### Changed
+
+- Neighbour tests: a per-test input-digest green cache skips a test whose inputs did not change, accept neighbour sets include repo-wide guard tests, and `accept_neighbour_tests.py` is split into selection, evidence and runner modules (NF-2026-02758, NF-2026-02784, NF-2026-02787, NF-2026-02756).
+- Repo-declared quality checks reuse their result while the digest of their inputs matches, and hold a host slot while they run (NF-2026-02794).
+- Process event history is bounded instead of growing without limit (NF-2026-02791).
+- The workforce catalog, rank and reroute share one route-eligibility predicate (NF-2026-01185).
+
+### Fixed
+
+- Detached accept jobs wait out `host_validation_pending` like the auto-accept lane, the validating reply names the accept phase and its ages, and a raised job carries the message, a traceback tail, the job log and whether a retry is safe (NF-2026-02792, NF-2026-02795, NF-2026-02801).
+- A correction-accepted `validation_failed` card counts as done for its dependants and renders as accepted (NF-2026-02800).
+- The Source Graph candidate overlay serves `validation_failed` candidates (NF-2026-02773).
+- A card parked in `quota_wait` can be rerouted in place to another lane, and a host-job completion callback is deduped against its card's own callbacks and dropped once the card is finished (NF-2026-02789, NF-2026-02790).
+- The post-accept sweep lock is reclaimed from a dead owner, and its refusals name their kind (NF-2026-02788).
+- The worker validation toolchain memo is keyed on the content of `toolchains.json` (NF-2026-02781).
+- `release_cut`: an untracked `--allow-dirty` path no longer voids the test-impact resume, and a release whose version equals the local-VSIX working version is refused (NF-2026-02785, NF-2026-02783).
+
 ## [0.13.38] - 2026-12-17
 
 Version 0.13.37 was a local build only; its changes are released here.

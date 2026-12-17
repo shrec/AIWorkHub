@@ -94,12 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.38
+## What's new in 0.13.39
 
-- Accept no longer blocks the manager: `accept_review` returns at once and delivers its outcome by callback, and the neighbour test stage is bounded, with at most 12 neighbour test files per card, one wall-clock budget, reuse of finalization results, and a test that only names a module's path ranked instead of pinned.
-- A cheaper idle server: the process-event ledger is replayed by appends instead of re-read whole with every archive, archives have retention, and the dashboard snapshot no longer re-runs full aggregates over the task database or resolves the repository root 14 times per refresh.
-- Safer autonomy: the auto-accept lane earns eligibility from a per-class streak of clean accepts, a recent-accept clobber detector flags a candidate that removes lines a just-accepted card wrote, and reviewer lenses can be evaluated against recorded history.
-- Fewer stuck cards: reviewers launch, retry and release their slots without the manager, rework sees its base-drift conflicts, stranded worker trees are reclaimed, and the extension provisions Python itself.
+- Cheaper accepts: a neighbour test whose inputs did not change is skipped by a per-test input-digest cache, repo-declared quality checks reuse their result while their inputs match, and repo-wide guard tests are always in the neighbour set.
+- Detached accepts say more: the job waits out a pending host validation, its reply names the accept phase and its ages, and a failed job carries the message, a traceback tail, the job log and whether a retry is safe.
+- Fewer stuck cards: a correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, the post-accept sweep lock is reclaimed from a dead owner, and the Source Graph overlay reads failed candidates.
+- Bounded storage: the process event history no longer grows without limit.
 
 ## Get started
 

@@ -36,6 +36,9 @@ def test_launch_is_not_queued_behind_a_lifecycle_write(monkeypatch) -> None:  # 
     monkeypatch.setattr(
         server, "_launch_task_internal", lambda **kwargs: {"task_id": kwargs["task_id"]}
     )
+    # NF-2026-02711 reserves the request id through the live manager first; a
+    # double without reserve_launch_request keeps this test off the real store.
+    monkeypatch.setattr(server.process_launcher, "default_manager", lambda: object())
     held = threading.Event()
     release = threading.Event()
 
