@@ -57,6 +57,27 @@ def validate_successor(current: str, proposed: str) -> None:
         )
 
 
+def validate_release(current: str, proposed: str, *, tag_exists: bool) -> bool:
+    """Accept ``proposed`` as a successor of ``current`` or as the working version itself.
+
+    NF-2026-02783: a local VSIX build writes its version into the version files before the
+    cut, so the cut's own version may equal ``current`` while no tag names it yet; the
+    bump is then already done. Returns True for that working version, False for a
+    successor. Raises ValueError for a version below ``current`` or a successor rule
+    break (``validate_successor``), and for the working version once its tag exists.
+    """
+    if _release_triple(proposed, "release") == _release_triple(current, "current"):
+        if tag_exists:
+            raise ValueError(
+                f"release {proposed} is the current version {current} and tag "
+                f"v{proposed} already exists; the next release is "
+                f"{successor_version(current)}"
+            )
+        return True
+    validate_successor(current, proposed)
+    return False
+
+
 def changelog_versions(root: Path) -> set[str]:
     text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     return set(re.findall(r"^## \[([^]]+)\]", text, re.MULTILINE))
@@ -308,11 +329,18 @@ def bump(root: Path, version: str) -> dict[str, object]:
     """Make ``version`` canonical, then project it the way ``sync`` does.
 
     Anything but a successor of the current canonical version is refused
-    (``validate_successor``). Only the ``__version__`` literal changes: the rest
-    of the canonical file, its newlines included, is kept byte for byte.
+    (``validate_successor``), except the current version itself: a local VSIX build
+    already wrote it as the working version (NF-2026-02783), so the bump is done and
+    this is a no-op that only reports ``check``. Whether a tag already names that
+    version is the caller's rule (``validate_release``). Only the ``__version__``
+    literal changes: the rest of the canonical file, its newlines included, is kept
+    byte for byte.
     """
 
-    validate_successor(canonical_version(root), version)
+    current = canonical_version(root)
+    if version == current:
+        return check(root)
+    validate_successor(current, version)
     path = root / CANONICAL_VERSION_FILE
     source = path.read_bytes().decode("utf-8")
     match = VERSION_LITERAL.search(source)

@@ -16,7 +16,10 @@ step that runs.
 Preflight, read-only (``--dry-run`` prints the plan and runs only these):
 
   version         VERSION is above the canonical version and follows the
-                  rollover x.y.99 -> x.(y+1).0, never x.y.100
+                  rollover x.y.99 -> x.(y+1).0, never x.y.100; or equals it
+                  while tag vVERSION is absent (a local VSIX build already
+                  wrote the working version, NF-2026-02783: the bump is then
+                  a no-op)
   changelog       CHANGELOG.md has a non-empty [VERSION] section and the
                   extension CHANGELOG a "## VERSION —" one
   readme          README.md and vscode-extension/README.md each carry exactly
@@ -2143,10 +2146,28 @@ class ReleaseCut:
 
     # -- preflight ---------------------------------------------------------
 
+    def _tag_exists(self) -> bool:
+        """Whether refs/tags/vVERSION exists; any git answer but 0 and 1 stops the step."""
+
+        done = self._git("rev-parse", "--quiet", "--verify", f"refs/tags/{self.tag}")
+        if done.returncode not in (0, 1):
+            self._require(done, f"git rev-parse --verify refs/tags/{self.tag}")
+        return done.returncode == 0
+
     def _step_version(self) -> str:
         current = release_metadata.canonical_version(self.root)
         self.current = current
-        release_metadata.validate_successor(current, self.version)
+        # NF-2026-02783: a version equal to the working version a local VSIX build wrote is
+        # accepted while no tag names it; the bump step is then a no-op.
+        tag_exists = self._tag_exists() if self.version == current else False
+        try:
+            working = release_metadata.validate_release(
+                current, self.version, tag_exists=tag_exists
+            )
+        except ValueError as refusal:
+            raise StepFailed(str(refusal)) from refusal
+        if working:
+            return f"working version already at {self.version} (local build), no tag"
         return f"{current} -> {self.version}"
 
     def _narrative_gaps(self, *, readmes: bool) -> str:
@@ -2205,11 +2226,8 @@ class ReleaseCut:
         return f"HEAD is {MAIN_BRANCH}"
 
     def _step_tag_free(self) -> str:
-        done = self._git("rev-parse", "--quiet", "--verify", f"refs/tags/{self.tag}")
-        if done.returncode == 0:
+        if self._tag_exists():
             raise StepFailed(f"tag {self.tag} already exists")
-        if done.returncode != 1:
-            self._require(done, f"git rev-parse --verify refs/tags/{self.tag}")
         return f"tag {self.tag} is free"
 
     def _step_wsl(self) -> str:

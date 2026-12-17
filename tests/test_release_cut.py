@@ -588,8 +588,9 @@ def test_bump_changes_only_the_version_literal_and_refuses_a_non_successor(tmp_p
 
     assert result["ok"] is True, result["mismatches"]
     assert canonical.read_bytes() == b'"""Version."""\r\n\r\n__version__ = "0.13.0"\r\n'
+    assert release_metadata.bump(root, VERSION)["ok"] is True  # NF-2026-02783: working version is a no-op
     with pytest.raises(ValueError, match="not greater"):
-        release_metadata.bump(root, VERSION)
+        release_metadata.bump(root, "0.12.99")
     assert canonical.read_bytes() == b'"""Version."""\r\n\r\n__version__ = "0.13.0"\r\n'
 
 
