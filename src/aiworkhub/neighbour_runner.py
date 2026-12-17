@@ -305,7 +305,11 @@ def run_neighbour_tests(
     exception carries the resume fields under :data:`NEIGHBOUR_RESUME_ATTR`.
     NF-2026-02717: ``corrected_paths`` (an accept's manager correction) lets that
     green record narrow a corrected candidate: the corrected paths count as changed.
+    NF-2026-02758: after that plan, an import-derived entry whose input-digest key has
+    a green result from any earlier run is dropped (:mod:`neighbour_digest_cache`);
+    the evidence then carries ``digest_cache`` and a green run records its keys.
     """
+    from . import neighbour_digest_cache as _digest_cache
     from .accept_neighbour_tests import (
         NEIGHBOUR_RESUME_ATTR,
         PARTIAL_REUSE_DECLINED_KEY,
@@ -344,6 +348,24 @@ def run_neighbour_tests(
     if plan is not None and not plan["rerun"]:
         return {**_partial_evidence(selection, plan, None), **discarded}
     subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
+    # NF-2026-02758: an import-derived entry whose input-digest key already has a green
+    # result from any earlier run is not run again; a narrowed run records no impact shard.
+    cache = _digest_cache.lookup_green(
+        selection, subset.tests, kwargs.get("workspace"), kwargs.get("route_metadata")
+    )
+    if cache is not None and cache.hits:
+        if kwargs.pop("record_impact", False):
+            discarded.setdefault("impact_recording_discarded", "partial_neighbour_run")
+        cached = set(cache.hits)
+        subset = replace(subset, tests=tuple(t for t in subset.tests if t not in cached))
+        if not subset.tests:
+            reused = (
+                _partial_evidence(selection, plan, None) if plan is not None
+                else {**selection.evidence(), "duration_seconds": 0.0, "passed": True}
+            )
+            if plan is None and declined:
+                reused[PARTIAL_REUSE_DECLINED_KEY] = declined
+            return _digest_cache.with_cached({**reused, **discarded}, selection, cache)
     # NF-2026-02541: a red-resumed stage reruns only the failed nodes, so it waits
     # under the rerun class; every other stage (partial reuse too) stays finalization.
     # The class only rises: inside an accept it is the accept class either way.
@@ -388,10 +410,17 @@ def run_neighbour_tests(
         # A red subset raised inside _run_selection; one that returned is green --
         # the rule run_finalization_neighbours stamps ``passed`` by, too.
         evidence["passed"] = True
-        return {**_partial_evidence(selection, plan, evidence), **discarded}
+    if cache is not None:
+        # NF-2026-02758: a returned run records the key of every entry it proved green.
+        _digest_cache.record_green(cache, evidence, subset.tests)
+    if plan is not None:
+        result = {**_partial_evidence(selection, plan, evidence), **discarded}
+        return result if cache is None else _digest_cache.with_cached(result, selection, cache)
     if declined:
         evidence[PARTIAL_REUSE_DECLINED_KEY] = declined
-    return evidence
+    if cache is None:
+        return evidence
+    return _digest_cache.with_cached({**evidence, **discarded}, selection, cache)
 
 
 def _run_selection(
