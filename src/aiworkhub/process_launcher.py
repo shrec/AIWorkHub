@@ -264,6 +264,7 @@ from .finalization_phase_clock import (  # noqa: F401 -- re-exported for tests
 from . import reviewer_prewarm_capacity
 from . import reviewer_reservation_recovery
 from . import process_launcher_ext2  # NF-2026-02719: never-launched reservations
+from . import process_launcher_ext3  # NF-2026-02768: opencode-family XDG redirect
 from . import process_launcher_ext6  # NF-2026-02735: quality-review request state
 from . import terminal_authority
 from . import vscode_lm_bridge
@@ -689,24 +690,8 @@ def worker_launch_env(
         # boundary. A repository-local TEMP would force traversal ACL writes
         # on the repository volume before the worker can even start.
         home_root = Path(home).resolve()
-        if adapter_id == runtime_adapters.GROK_KILO_ADAPTER:
-            if Path(home).absolute() != home_root:
-                raise WorkspaceError("appcontainer_xdg_state_escaped_isolated_home")
-            xdg_homes = (
-                ("XDG_DATA_HOME", home_root / ".local" / "share"),
-                ("XDG_CONFIG_HOME", home_root / ".config"),
-                ("XDG_CACHE_HOME", home_root / ".cache"),
-                ("XDG_STATE_HOME", home_root / ".local" / "state"),
-            )
-            for _key, xdg_home in xdg_homes:
-                if xdg_home.resolve() != xdg_home:
-                    raise WorkspaceError("appcontainer_xdg_state_escaped_isolated_home")
-            for key, xdg_home in xdg_homes:
-                xdg_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-                resolved_xdg_home = xdg_home.resolve(strict=True)
-                if resolved_xdg_home != xdg_home:
-                    raise WorkspaceError("appcontainer_xdg_state_escaped_isolated_home")
-                env[key] = str(resolved_xdg_home)
+        # NF-2026-02768: opencode-family XDG redirect (kilo + opencode).
+        env.update(process_launcher_ext3.appcontainer_xdg_env(adapter_id, home))
         appcontainer_tmp = home_root / "tmp"
         appcontainer_tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
         resolved_tmp = appcontainer_tmp.resolve(strict=True)
@@ -715,10 +700,10 @@ def worker_launch_env(
         temp_env = dict.fromkeys(runtime_adapters.WORKER_TEMP_ENV_VARS, str(resolved_tmp))
     for key in runtime_adapters.WORKER_TEMP_ENV_VARS:
         env[key] = temp_env[key]
-    if adapter_id in (
-        runtime_adapters.OPENCODE_CLI_ADAPTER,
-        runtime_adapters.GROK_KILO_ADAPTER,
-    ) and sandbox_backend == "windows_appcontainer":
+    if (
+        adapter_id in process_launcher_ext3.OPENCODE_FAMILY_XDG_ADAPTERS
+        and sandbox_backend == "windows_appcontainer"
+    ):
         env["BUN_TMPDIR"] = env["TMPDIR"]
     env.update(
         worker_validation_affordance_env(

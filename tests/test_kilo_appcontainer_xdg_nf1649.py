@@ -111,4 +111,18 @@ def test_non_appcontainer_and_non_kilo_launch_envs_are_unchanged(
         sandbox_backend="windows_appcontainer",
     )
     assert opencode["BUN_TMPDIR"] == opencode["TMPDIR"]
-    assert not any(key.startswith("XDG_") for key in opencode)
+    # NF-2026-02768: opencode shares kilo's XDG path resolution, so inside
+    # AppContainer it carries the same request-local XDG redirect.
+    home_root = home.resolve()
+    for key in _XDG_KEYS:
+        assert home_root in Path(opencode[key]).parents, key
+
+    opencode_plain = process_launcher.worker_launch_env(
+        "opencode_cli",
+        repo=repo,
+        request_id="req-opencode-plain",
+        home=home,
+        sandbox_backend=None,
+    )
+    assert "BUN_TMPDIR" not in opencode_plain
+    assert not any(key.startswith("XDG_") for key in opencode_plain)
