@@ -272,10 +272,17 @@ def test_a_runner_that_raises_or_unparseable_output_never_raises(
     assert meta == {"checked": False, "reason": "lint_error:RuntimeError"}
 
 
-def test_a_contained_worker_has_no_host_lint_lane(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("backend", "adapter"),
+    [("some_other_backend", "adapter-1"), ("windows_appcontainer", "")],
+    ids=["other_backend", "no_adapter_bound"],
+)
+def test_a_contained_worker_without_a_lane_has_no_host_lint_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, adapter: str
 ) -> None:
-    ctx = dataclasses.replace(_ctx(tmp_path), contained_worker="windows_appcontainer")
+    ctx = dataclasses.replace(
+        _ctx(tmp_path), contained_worker=backend, contained_worker_adapter=adapter
+    )
     commands = _install_runner(monkeypatch, _clean)
 
     findings, meta = lint.lint_findings(ctx, ["src/a.py"])

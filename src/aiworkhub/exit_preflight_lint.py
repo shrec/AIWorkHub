@@ -52,16 +52,35 @@ def _run(ctx: Any, workspace: Any, command: str, slot: int, digest: str) -> tupl
 
     from . import worker_ai_tools_mcp as tools
 
-    receipt = tools._run_one_validation(
-        ctx,
-        workspace=workspace,
-        command=command,
-        index=slot,
-        candidate_digest=digest,
-        run_dir=tools._validation_run_dir(ctx, getattr(workspace, "repo", None)),
-        force=True,
-        timeout_seconds=LINT_TIMEOUT_SECONDS,
-    )
+    run_dir = tools._validation_run_dir(ctx, getattr(workspace, "repo", None))
+    if getattr(ctx, "contained_worker", None):
+        # An AppContainer worker's server runs on the host and never executes
+        # candidate code itself: the one command goes to the contained lane.
+        with tools._contained_validation_workspace(ctx, workspace) as lane_workspace:
+            blocker = tools._contained_validation_blocker(ctx, lane_workspace)
+            if blocker:
+                raise _Unchecked(_clip(blocker))
+            [receipt] = tools._run_contained_validations(
+                ctx,
+                workspace=lane_workspace,
+                commands=[command],
+                selected=[0],
+                candidate_digest=digest,
+                run_dir=run_dir,
+                force=True,
+                timeout_seconds=LINT_TIMEOUT_SECONDS,
+            )
+    else:
+        receipt = tools._run_one_validation(
+            ctx,
+            workspace=workspace,
+            command=command,
+            index=slot,
+            candidate_digest=digest,
+            run_dir=run_dir,
+            force=True,
+            timeout_seconds=LINT_TIMEOUT_SECONDS,
+        )
     if receipt.get("timed_out"):
         raise _Unchecked("timeout")
     returncode = receipt.get("returncode")
@@ -212,9 +231,16 @@ def lint_findings(
 
     meta: dict[str, Any] = {"checked": False, "reason": "not_run"}
     try:
-        if getattr(ctx_like, "contained_worker", None):
-            meta["reason"] = "contained_worker_has_no_lint_lane"
-            return [], meta
+        contained = getattr(ctx_like, "contained_worker", None)
+        if contained:
+            from . import worker_workspace as _backends
+
+            # Only an AppContainer worker with a bound adapter has a lint lane.
+            if contained != _backends.WINDOWS_APPCONTAINER_BACKEND or not getattr(
+                ctx_like, "contained_worker_adapter", None
+            ):
+                meta["reason"] = "contained_worker_has_no_lint_lane"
+                return [], meta
         from . import worker_ai_tools_mcp as tools
         from . import worker_workspace
 
