@@ -389,6 +389,8 @@ def test_foreign_lock_leaves_every_entry_queued(
     _enqueue(hub, "r1", ["tests/test_a.py"])
     lock = sweep.runtime_dir(hub) / "sweep.lock"
     lock.write_text(json.dumps({"pid": 1, "token": "other"}), encoding="utf-8")
+    # pid 1 is dead on Windows: the owner must read as live for this half (NF-2026-02788).
+    monkeypatch.setattr(sweep.platform_io, "process_is_alive", lambda _pid: True)
     execute = _Execute()
     assert sweep.run_sweep(hub, execute=execute) == {"ran": False, "reason": "already_running"}
     assert execute.calls == [] and len(_queue(hub)) == 1

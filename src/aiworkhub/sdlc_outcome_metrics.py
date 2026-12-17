@@ -853,6 +853,8 @@ def _compare_matched_outcomes(
 
 REFUSAL_NO_LANE_ATTEMPT = "no_lane_attempt"
 REFUSAL_REASONS_UNRECORDED = "reasons_unrecorded"
+# ``by_detail`` keeps at most this many full reason strings (most common first).
+REFUSAL_DETAIL_MAX_KEYS = 50
 
 
 def auto_accept_refusals(
@@ -864,11 +866,14 @@ def auto_accept_refusals(
     ``auto_accept_declined`` payload gives the reasons; each distinct reason prefix (before
     ``:``) counts the candidate once. A declined event with no readable reason is
     ``reasons_unrecorded`` and a refused candidate with no declined event is
-    ``no_lane_attempt``: neither is dropped nor guessed.
+    ``no_lane_attempt``: neither is dropped nor guessed. ``by_detail`` counts each distinct
+    full reason string of that newest event once per candidate, capped at
+    ``REFUSAL_DETAIL_MAX_KEYS`` (most common kept, ties by name), sorted by name.
     """
 
     candidates = [t for t in task_ids if not sdlc_phase_timeline.is_reviewer_task(t)]
     by_reason: Counter[str] = Counter()
+    by_detail: Counter[str] = Counter()
     refused = 0
     for task_id in candidates:
         history = per_task.get(task_id, ())
@@ -880,17 +885,21 @@ def auto_accept_refusals(
             by_reason[REFUSAL_NO_LANE_ATTEMPT] += 1
             continue
         reasons = _payload(declined[-1]).get("reasons")
-        prefixes = {
-            reason.split(":", 1)[0].strip()
-            for reason in (reasons if isinstance(reasons, list) else [])
+        readable = [
+            reason for reason in (reasons if isinstance(reasons, list) else [])
             if isinstance(reason, str) and reason.split(":", 1)[0].strip()
-        }
+        ]
+        prefixes = {reason.split(":", 1)[0].strip() for reason in readable}
         for prefix in prefixes or {REFUSAL_REASONS_UNRECORDED}:
             by_reason[prefix] += 1
+        for detail in set(readable):
+            by_detail[detail] += 1
+    kept = sorted(by_detail.items(), key=lambda item: (-item[1], item[0]))
     return {
         "candidates": len(candidates),
         "refused": refused,
         "by_reason": dict(sorted(by_reason.items())),
+        "by_detail": dict(sorted(kept[:REFUSAL_DETAIL_MAX_KEYS])),
         "event": EVENT_DECLINED,
     }
 

@@ -68,6 +68,10 @@ def test_refusals_are_counted_by_reason_prefix(monkeypatch) -> None:
             "reviewer_defect_findings": 1,
             "risk_tier_not_low_or_medium": 1,
         },
+        "by_detail": {
+            "reviewer_defect_findings:2": 1,
+            "risk_tier_not_low_or_medium:high": 1,
+        },
         "event": auto_accept_lane.EVENT_DECLINED,
     }
     assert result["auto_accept_refusals"]["candidates"] == result["auto_accepted"]["lane_denominator"]

@@ -1015,7 +1015,9 @@ def _single_flight(repo: Any) -> Iterator[bool]:
     try:
         lock = _lock_path(repo)
         token = uuid.uuid4().hex
-        owned = _take_lock_file(lock, token)
+        # Reaching here proves this caller holds the repository's only in-process
+        # slot, so a lock naming this pid is a leftover of an earlier failed release.
+        owned = _take_lock_file(lock, token, held_in_process=True)
         try:
             yield owned
         finally:
@@ -1026,7 +1028,7 @@ def _single_flight(repo: Any) -> Iterator[bool]:
             _ACTIVE_REPOS.discard(key)
 
 
-def _take_lock_file(lock: Path, token: str) -> bool:
+def _take_lock_file(lock: Path, token: str, *, held_in_process: bool = False) -> bool:
     try:
         lock.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -1036,7 +1038,7 @@ def _take_lock_file(lock: Path, token: str) -> bool:
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            if attempt == 0 and _lock_expired(lock):
+            if attempt == 0 and _lock_expired(lock, held_in_process=held_in_process):
                 with contextlib.suppress(FileNotFoundError):
                     lock.unlink()
                 continue
@@ -1049,7 +1051,44 @@ def _take_lock_file(lock: Path, token: str) -> bool:
     return False
 
 
-def _lock_expired(lock: Path) -> bool:
+# A sweep lock payload is a few dozen bytes; a larger file is not one we wrote.
+LOCK_MAX_BYTES = 4096
+
+
+def _lock_owner_pid(lock: Path) -> int | None:
+    """The positive int ``pid`` a sweep lock names; ``None`` when unreadable or absent."""
+    try:
+        with lock.open("rb") as handle:
+            raw = handle.read(LOCK_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > LOCK_MAX_BYTES:
+        return None
+    try:
+        record = json.loads(raw)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    pid = record.get("pid") if isinstance(record, dict) else None
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        return pid
+    return None
+
+
+def _lock_expired(lock: Path, *, held_in_process: bool = False) -> bool:
+    """A held sweep lock is stale when its owner is provably gone or its lease ran out.
+
+    Mirrors ``storage_observability._lock_is_stale``: a lock naming this pid while the
+    caller holds the in-process slot is a failed release's leftover, and a foreign pid
+    the platform proves dead cannot still be sweeping. A live or unknown owner (and an
+    unreadable payload) waits for the unchanged ``LOCK_LEASE_SECONDS`` mtime rule.
+    """
+    pid = _lock_owner_pid(lock)
+    if pid is not None:
+        if pid == os.getpid():
+            if held_in_process:
+                return True
+        elif not platform_io.process_is_alive(pid):
+            return True
     try:
         return time.time() - lock.stat().st_mtime > LOCK_LEASE_SECONDS
     except OSError:
