@@ -10,10 +10,12 @@ import math
 import os
 import posixpath
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -25,6 +27,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from . import (
     eval_artifact_gate,
     evidence_levels,
+    host_heavy_slots,
     known_bug_scanner,
     msbuild_project_check,
     parallelism,
@@ -1619,13 +1622,18 @@ class EvidenceCheck:
     error: str = ""
     timed_out: bool = False
     failure_class: str = ""
+    # NF-2026-02794: the host-slot wait of an executed declared command, as
+    # ``host_heavy_slots`` stamped it on the execution receipt (sorted items;
+    # empty / ``None`` for an immediate acquire, a light command or a reuse).
+    host_slot_wait: tuple[tuple[str, Any], ...] = ()
+    host_slot_wait_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.status not in VALID_STATUSES:
             raise MalformedConfigError(f"invalid status: {self.status!r}")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_id": SCHEMA_ID,
             "check_id": self.check_id,
             "kind": self.kind,
@@ -1645,6 +1653,12 @@ class EvidenceCheck:
             "timed_out": self.timed_out,
             "failure_class": self.failure_class,
         }
+        # Only a measured wait adds keys, so every other row stays byte-identical.
+        if self.host_slot_wait:
+            payload["host_slot_wait"] = dict(self.host_slot_wait)
+        if self.host_slot_wait_seconds is not None:
+            payload["host_slot_wait_seconds"] = self.host_slot_wait_seconds
+        return payload
 
 
 def resolve_risk_profile(
@@ -4790,6 +4804,371 @@ def declared_check_descriptors(
     return results
 
 
+# ---------------------------------------------------------------------------
+# NF-2026-02794: digest-keyed reuse of PASSED declared checks, and the host
+# heavy slot every executed declared command holds.
+#
+# review_ready, the accept union gate and the accept final fold each ran every
+# whole-project declared check, so one card paid for it three times. A passed
+# result is reused only when the check identity (the whole config entry, its
+# effective timeout, the interpreter and the toolchain root) AND the content
+# identity of the tree it runs in (every tracked and untracked, non-ignored
+# path with its bytes, taken after the sparse fill) are both unchanged. Fail
+# closed: a miss, an unreadable or mismatched entry, an identity probe that
+# errors or exceeds its bound, and a failed or timed-out result all run the
+# command; only a passed result is ever stored. The cache lives under
+# ``toolchain_root``, else ``policy_root``; with neither there is no reuse and
+# nothing is written.
+# ---------------------------------------------------------------------------
+DECLARED_CHECK_REUSE_SCHEMA_ID = "aiworkhub.declared_check_reuse.v1"
+DECLARED_CHECK_REUSE_DIR_PARTS = (".aiworkhub", "runtime", "declared-check-reuse")
+DECLARED_CHECK_REUSE_MAX_ENTRIES = 256
+DECLARED_CHECK_REUSE_TTL_SECONDS = 6 * 60 * 60
+DECLARED_CHECK_REUSE_MAX_ENTRY_BYTES = 1024 * 1024
+DECLARED_CHECK_TREE_MAX_FILES = 200_000
+DECLARED_CHECK_TREE_MAX_BYTES = 4 * 1024 ** 3
+# The reuse cache (and every other runtime artifact) never counts as tree content.
+_DECLARED_CHECK_TREE_EXCLUDED_PREFIX = ".aiworkhub/runtime/"
+_DECLARED_CHECK_HASH_CHUNK_BYTES = 1024 * 1024
+_DECLARED_CHECK_REUSE_STATS_LOCK = threading.Lock()
+_DECLARED_CHECK_REUSE_STATS: dict[str, int] = {
+    "hit": 0,
+    "miss": 0,
+    "unavailable": 0,
+    "stored": 0,
+    "store_failed": 0,
+    "evicted": 0,
+}
+
+
+class DeclaredCheckTreeIdentityError(RuntimeError):
+    """The content identity of a validation tree could not be established."""
+
+
+def declared_check_reuse_stats() -> dict[str, int]:
+    """This process's declared-check reuse counters (the measured hit rate)."""
+
+    with _DECLARED_CHECK_REUSE_STATS_LOCK:
+        return dict(_DECLARED_CHECK_REUSE_STATS)
+
+
+def _count_declared_check_reuse(event: str, amount: int = 1) -> None:
+    with _DECLARED_CHECK_REUSE_STATS_LOCK:
+        _DECLARED_CHECK_REUSE_STATS[event] = _DECLARED_CHECK_REUSE_STATS.get(event, 0) + amount
+
+
+def _declared_check_cache_dir(
+    cache_root: Path | str | None, validation_root: Path
+) -> Path | None:
+    """The reuse directory under ``cache_root``, or ``None`` (no reuse).
+
+    Refused -- never guessed -- without a cache root, when either root cannot
+    be resolved, when the directory would resolve outside its root, or when it
+    would land inside the validation tree (a sealed review worktree must not
+    gain files).
+    """
+
+    if cache_root is None:
+        return None
+    try:
+        base = Path(cache_root).resolve(strict=True)
+        tree = validation_root.resolve(strict=True)
+        directory = base.joinpath(*DECLARED_CHECK_REUSE_DIR_PARTS).resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    if base not in directory.parents:
+        return None
+    if directory == tree or tree in directory.parents:
+        return None
+    return directory
+
+
+class _TreeByteBudget:
+    """Bytes an identity probe may read, shared by its hashing threads."""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._used = 0
+        self._lock = threading.Lock()
+
+    def charge(self, size: int) -> None:
+        with self._lock:
+            self._used += size
+            if self._used > self._limit:
+                raise DeclaredCheckTreeIdentityError(f"tree_bytes_exceed_limit:{self._limit}")
+
+
+def _declared_check_member_digest(root: Path, relative: str, budget: _TreeByteBudget) -> str:
+    """One listed path's content token: ``absent``, ``link:<sha>`` or ``<mode>:<sha>``."""
+
+    path = root / relative
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return "absent"
+    if stat.S_ISLNK(info.st_mode):
+        return "link:" + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+    if not stat.S_ISREG(info.st_mode):
+        # A nested repository or a special file: its content is not hashed
+        # here, so the tree's identity is unknown rather than partial.
+        raise DeclaredCheckTreeIdentityError(f"tree_member_not_regular:{relative[:200]}")
+    budget.charge(info.st_size)
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(_DECLARED_CHECK_HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    mode = "x" if info.st_mode & stat.S_IXUSR else "f"
+    return f"{mode}:{digest.hexdigest()}"
+
+
+def declared_check_tree_identity(root: Path) -> str:
+    """``sha256:<hex>`` over every tracked and untracked, non-ignored path of ``root``.
+
+    Each path contributes its name and its bytes (a missing tracked path and a
+    symlink's target text are distinct members), so one changed byte, one new
+    untracked file or one deletion changes the identity. The root's location
+    and commit are deliberately not part of it: the same bytes in another
+    worktree are the same tree. Raises :class:`DeclaredCheckTreeIdentityError`
+    when git cannot list the tree, when ``root`` is not its own git toplevel
+    (an ignored directory inside some enclosing repository would otherwise
+    list as empty, so every such tree would share one identity), or when the
+    tree exceeds its file or byte bound.
+    """
+
+    toplevel, error = _sparse_fill_git(
+        root, ["rev-parse", "--show-toplevel"], label="declared_check_tree_toplevel"
+    )
+    if toplevel is None:
+        raise DeclaredCheckTreeIdentityError(error)
+    if toplevel.returncode != 0:
+        raise DeclaredCheckTreeIdentityError(
+            f"declared_check_tree_toplevel_exit:{toplevel.returncode}"
+        )
+    try:
+        is_toplevel = (
+            Path(os.fsdecode(toplevel.stdout.strip())).resolve(strict=True)
+            == root.resolve(strict=True)
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise DeclaredCheckTreeIdentityError(
+            f"declared_check_tree_toplevel_unresolved:{type(exc).__name__}"
+        ) from exc
+    if not is_toplevel:
+        raise DeclaredCheckTreeIdentityError("declared_check_tree_not_git_toplevel")
+    completed, error = _sparse_fill_git(
+        root,
+        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        label="declared_check_tree_ls_files",
+    )
+    if completed is None:
+        raise DeclaredCheckTreeIdentityError(error)
+    if completed.returncode != 0:
+        raise DeclaredCheckTreeIdentityError(
+            f"declared_check_tree_ls_files_exit:{completed.returncode}"
+        )
+    names = sorted({
+        name
+        for name in (os.fsdecode(raw) for raw in completed.stdout.split(b"\0") if raw)
+        if not name.startswith(_DECLARED_CHECK_TREE_EXCLUDED_PREFIX)
+    })
+    if len(names) > DECLARED_CHECK_TREE_MAX_FILES:
+        raise DeclaredCheckTreeIdentityError(
+            f"tree_files_exceed_limit:{DECLARED_CHECK_TREE_MAX_FILES}"
+        )
+    budget = _TreeByteBudget(DECLARED_CHECK_TREE_MAX_BYTES)
+    capacity = parallelism.get_cpu_capacity()
+    workers, _selection = parallelism.compute_worker_count(
+        candidate_count=len(names), reserve=max(1, capacity // 4)
+    )
+    with parallelism.worker_pool_scope(), ThreadPoolExecutor(
+        max_workers=max(1, workers)
+    ) as pool:
+        members = list(pool.map(
+            lambda name: _declared_check_member_digest(root, name, budget), names
+        ))
+    digest = hashlib.sha256(DECLARED_CHECK_REUSE_SCHEMA_ID.encode("ascii"))
+    for name, member in zip(names, members):
+        digest.update(
+            b"\0" + name.encode("utf-8", "surrogateescape") + b"\0" + member.encode("ascii")
+        )
+    return f"sha256:{digest.hexdigest()}"
+
+
+def _declared_check_reuse_key(
+    entry: Mapping[str, Any],
+    timeout_seconds: int,
+    toolchain_root: Path,
+    tree_identity: str,
+) -> str:
+    """sha256 of the check identity bound to the tree identity it runs in."""
+
+    check_identity = json.dumps(
+        {
+            "schema_id": DECLARED_CHECK_REUSE_SCHEMA_ID,
+            "entry": entry,
+            "timeout_seconds": timeout_seconds,
+            "python": sys.executable,
+            "python_version": sys.version,
+            "toolchain_root": str(toolchain_root),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=lambda value: dict(value) if isinstance(value, Mapping) else str(value),
+    )
+    return hashlib.sha256(
+        f"{check_identity}\0{tree_identity}".encode("utf-8", "surrogateescape")
+    ).hexdigest()
+
+
+def _load_declared_check_reuse(
+    directory: Path, key: str, tree_identity: str
+) -> dict[str, Any] | None:
+    """The stored PASSED result for ``key``, or ``None`` on any doubt."""
+
+    path = directory / f"{key}.json"
+    try:
+        if path.stat().st_size > DECLARED_CHECK_REUSE_MAX_ENTRY_BYTES:
+            return None
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    executed = record.get("executed_command")
+    duration = record.get("duration_seconds")
+    stored_at = record.get("stored_at")
+    if (
+        record.get("schema_id") != DECLARED_CHECK_REUSE_SCHEMA_ID
+        or record.get("key") != key
+        or record.get("tree_identity") != tree_identity
+        or record.get("status") != STATUS_PASSED
+        or record.get("timed_out") is not False
+        or not isinstance(record.get("summary"), str)
+        or not isinstance(record.get("command_resolution"), str)
+        or not isinstance(executed, list)
+        or not all(isinstance(part, str) for part in executed)
+        or isinstance(duration, bool)
+        or not isinstance(duration, (int, float))
+        or not math.isfinite(duration)
+        or isinstance(stored_at, bool)
+        or not isinstance(stored_at, (int, float))
+        or not 0 <= time.time() - stored_at <= DECLARED_CHECK_REUSE_TTL_SECONDS
+    ):
+        return None
+    return record
+
+
+def _unlink_reuse_entry(path: Path) -> int:
+    try:
+        path.unlink()
+    except OSError:
+        return 0
+    return 1
+
+
+def _evict_declared_check_reuse(directory: Path) -> None:
+    """Drop expired entries and stale temporaries, then the oldest beyond the cap."""
+
+    try:
+        candidates = list(directory.iterdir())
+    except OSError:
+        return
+    now = time.time()
+    entries: list[tuple[float, str, Path]] = []
+    evicted = 0
+    for path in candidates:
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if now - info.st_mtime > DECLARED_CHECK_REUSE_TTL_SECONDS:
+            evicted += _unlink_reuse_entry(path)
+        elif path.suffix == ".json" and not path.name.startswith("."):
+            entries.append((info.st_mtime, path.name, path))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    overflow = max(0, len(entries) - DECLARED_CHECK_REUSE_MAX_ENTRIES)
+    for _modified, _name, path in entries[:overflow]:
+        evicted += _unlink_reuse_entry(path)
+    if evicted:
+        _count_declared_check_reuse("evicted", evicted)
+
+
+def _store_declared_check_reuse(
+    directory: Path, key: str, tree_identity: str, check: EvidenceCheck
+) -> None:
+    """Record one PASSED, not timed-out result; a failed write only loses reuse."""
+
+    if check.status != STATUS_PASSED or check.timed_out:
+        return
+    record = {
+        "schema_id": DECLARED_CHECK_REUSE_SCHEMA_ID,
+        "key": key,
+        "tree_identity": tree_identity,
+        "check_id": check.check_id,
+        "status": check.status,
+        "timed_out": False,
+        "summary": _bounded_summary(check.summary, status=check.status),
+        "executed_command": list(check.executed_command),
+        "command_resolution": check.command_resolution,
+        "duration_seconds": round(float(check.duration_seconds), 6),
+        "stored_at": time.time(),
+    }
+    temporary = directory / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        os.replace(temporary, directory / f"{key}.json")
+    except OSError:
+        _count_declared_check_reuse("store_failed")
+        _unlink_reuse_entry(temporary)
+        return
+    _count_declared_check_reuse("stored")
+    _evict_declared_check_reuse(directory)
+
+
+def _declared_command_slot_text(command: Sequence[str]) -> str:
+    """The declared argv as the shell-free text ``host_heavy_slots`` classifies.
+
+    ``{python}`` reads as ``python`` so ``{python} -m ruff`` stays light; every
+    other token is quoted as-is, so an unknown program is heavy.
+    """
+
+    return shlex.join("python" if part == "{python}" else part for part in command)
+
+
+@host_heavy_slots.slotted(DEFAULT_COMMAND_TIMEOUT_SECONDS, commands_arg=(0, "commands"))
+def _run_declared_command_slotted(
+    commands: list[str],
+    *,
+    timeout_seconds: int,
+    command: tuple[str, ...],
+    cwd: Path,
+    execution_receipt: dict[str, Any],
+    toolchain_root: Path,
+    outcome: list[tuple[str, str, str, float]],
+) -> list[dict[str, Any]]:
+    """Run one declared command holding a host heavy slot (NF-2026-02794).
+
+    ``host_heavy_slots.slotted`` waits at the caller's priority class (its
+    context variable) for at most ``timeout_seconds``, takes no slot when
+    ``commands`` is light, and stamps ``host_slot_wait`` /
+    ``host_slot_wait_seconds`` onto the returned execution receipt. The wait is
+    never part of the command's own duration.
+    """
+
+    del commands  # classified by the decorator only
+    outcome.append(_run_command_array(
+        command,
+        cwd=cwd,
+        timeout_seconds=timeout_seconds,
+        execution_receipt=execution_receipt,
+        toolchain_root=toolchain_root,
+    ))
+    return [execution_receipt]
+
+
 def run_declared_checks(
     repo_root: Path | str,
     *,
@@ -4857,6 +5236,20 @@ def run_declared_checks(
         )]
     results: list[EvidenceCheck] = []
     cleanup_error: OSError | None = None
+    # NF-2026-02794: a passed result is reused only with an explicit toolchain
+    # (else policy) root to hold the cache, and never over a refused or errored
+    # fill whose tree is not the one the stored result was measured on.
+    reuse_dir = (
+        None if sparse_fill.refused or sparse_fill.error
+        else _declared_check_cache_dir(
+            toolchain_root if toolchain_root is not None else policy_root, root
+        )
+    )
+    tree_identity: str | None = None
+    base_provenance = (
+        f"repo_config:{CONFIG_RELATIVE_PATH}:cwd={root}:"
+        f"source_root={root / 'src'}{fill_provenance}"
+    )
     # NF-2026-02294: the fill exists only for the checks' lifetime. The
     # validation tree is the retained, hash-sealed review worktree, so what the
     # fill created is removed whether the commands pass, fail, time out or raise.
@@ -4896,13 +5289,54 @@ def run_declared_checks(
                 if isinstance(entry_timeout, int) and not isinstance(entry_timeout, bool)
                 else timeout_seconds
             )
-            status, stdout, stderr, duration = _run_command_array(
-                command,
-                cwd=root,
+            # NF-2026-02794: a report-producing check never reuses (its report
+            # file would be missing from a fresh tree). Unknown identity runs.
+            reuse_key = ""
+            key_tree_identity = ""
+            if reuse_dir is not None and not isinstance(entry.get("report"), Mapping):
+                if tree_identity is None:
+                    try:
+                        tree_identity = declared_check_tree_identity(root)
+                    except Exception:  # noqa: BLE001 - unknown identity runs the command
+                        _count_declared_check_reuse("unavailable")
+                if tree_identity is not None:
+                    key_tree_identity = tree_identity
+                    reuse_key = _declared_check_reuse_key(
+                        entry, check_timeout, command_toolchain_root, tree_identity
+                    )
+                    record = _load_declared_check_reuse(reuse_dir, reuse_key, tree_identity)
+                    if record is not None:
+                        _count_declared_check_reuse("hit")
+                        results.append(EvidenceCheck(
+                            check_id=check_id,
+                            kind=kind,
+                            status=STATUS_PASSED,
+                            command=command,
+                            executed_command=tuple(record["executed_command"]),
+                            command_resolution=record["command_resolution"],
+                            affected_paths=affected,
+                            summary=record["summary"],
+                            provenance=(
+                                f"{base_provenance}:declared_check_reuse=hit"
+                                f":source_tree_identity={tree_identity}"
+                                f":source_duration_seconds={record['duration_seconds']:.3f}"
+                            ),
+                        ))
+                        continue
+                    _count_declared_check_reuse("miss")
+            outcome: list[tuple[str, str, str, float]] = []
+            _run_declared_command_slotted(
+                [_declared_command_slot_text(command)],
                 timeout_seconds=check_timeout,
+                command=command,
+                cwd=root,
                 execution_receipt=execution_receipt,
                 toolchain_root=command_toolchain_root,
+                outcome=outcome,
             )
+            status, stdout, stderr, duration = outcome[0]
+            # The command may have written into the tree: the next check re-probes.
+            tree_identity = None
             timeout_line = str(execution_receipt.get("timeout_line") or "")
             timed_out = bool(timeout_line) and status == STATUS_FAILED
             summary = f"stdout:\n{stdout}\nstderr:\n{stderr}".strip()
@@ -4920,30 +5354,41 @@ def run_declared_checks(
                         limit=max(1, MAX_SUMMARY_CHARS - len(timeout_line) - 1),
                     )
                 )
-            results.append(
-                EvidenceCheck(
-                    check_id=check_id,
-                    kind=kind,
-                    status=status,
-                    command=command,
-                    executed_command=tuple(execution_receipt.get("executed_command") or ()),
-                    command_resolution=str(
-                        execution_receipt.get("command_resolution") or "declared"
-                    ),
-                    duration_seconds=duration,
-                    affected_paths=affected,
-                    summary=summary,
-                    provenance=(f"repo_config:{CONFIG_RELATIVE_PATH}:cwd={root}:"
-                                f"source_root={root / 'src'}{fill_provenance}"),
-                    error=(
-                        timeout_line if timed_out
-                        else "" if status != STATUS_NOT_AVAILABLE
-                        else stderr
-                    ),
-                    timed_out=timed_out,
-                    failure_class=FAILURE_CLASS_TIMEOUT if timed_out else "",
-                )
+            slot_wait = execution_receipt.get("host_slot_wait")
+            slot_wait_seconds = execution_receipt.get("host_slot_wait_seconds")
+            executed = EvidenceCheck(
+                check_id=check_id,
+                kind=kind,
+                status=status,
+                command=command,
+                executed_command=tuple(execution_receipt.get("executed_command") or ()),
+                command_resolution=str(
+                    execution_receipt.get("command_resolution") or "declared"
+                ),
+                duration_seconds=duration,
+                affected_paths=affected,
+                summary=summary,
+                provenance=base_provenance,
+                error=(
+                    timeout_line if timed_out
+                    else "" if status != STATUS_NOT_AVAILABLE
+                    else stderr
+                ),
+                timed_out=timed_out,
+                failure_class=FAILURE_CLASS_TIMEOUT if timed_out else "",
+                host_slot_wait=(
+                    tuple(sorted(slot_wait.items())) if isinstance(slot_wait, Mapping) else ()
+                ),
+                host_slot_wait_seconds=(
+                    float(slot_wait_seconds)
+                    if isinstance(slot_wait_seconds, (int, float))
+                    and not isinstance(slot_wait_seconds, bool)
+                    else None
+                ),
             )
+            results.append(executed)
+            if reuse_dir is not None and reuse_key and status == STATUS_PASSED and not timed_out:
+                _store_declared_check_reuse(reuse_dir, reuse_key, key_tree_identity, executed)
             if isinstance(entry.get("report"), Mapping):
                 results.append(
                     _adapt_declared_report(root, entry, affected_paths=affected)
