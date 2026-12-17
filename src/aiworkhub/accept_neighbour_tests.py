@@ -203,6 +203,15 @@ _NODE_REASON_MIN_CHARS = 40
 # NF-2026-02583: this is the prefix only; ``_rerun_plan`` appends the one reason
 # naming which early exit fired.
 RERUN_NOT_ATTEMPTED = "rerun_not_attempted:"
+# NF-2026-02757: one wall-clock ceiling (time.monotonic seconds, from the stage's first
+# candidate attempt) over the candidate run, the flaky rerun and the base-red run. Once
+# spent before the rerun or the base-red step, neither starts: the refusal names this
+# reason and the nodes it defers (``deferred_nodes``) for the post-accept sweep.
+NEIGHBOUR_STAGE_BUDGET_SECONDS = 300
+NEIGHBOUR_STAGE_BUDGET_EXHAUSTED = "neighbour_stage_budget_exhausted"
+# NF-2026-02757: every failed node of the first attempt is an environment fault; the
+# candidate command ran once and neither rerun nor base-red was started.
+ENVIRONMENT_FAILURE_NOT_RERUN = "environment_failure_not_rerun"
 # A selected path becomes one argv token of ``python -m pytest``; anything
 # needing quoting is not a test path this lane runs.
 _TEST_PATH = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.py")
@@ -2706,6 +2715,13 @@ def _fit_detail(detail: dict[str, Any]) -> str:
     def _trimmable() -> bool:
         return len(detail["failed"]) > 1 or len(detail.get("environment_suspect_nodes") or ()) > 1
 
+    # NF-2026-02757: the deferred node list shrinks from its end; ``deferred_node_count``
+    # keeps every dropped id counted.
+    deferred = detail.get("deferred_nodes")
+    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(deferred, list) and deferred:
+        deferred = deferred[:-1]
+        detail["deferred_nodes"] = deferred
+        text = json.dumps(detail)
     # NF-2026-02558: per-node reasons shrink before any failed node is dropped:
     # halve the texts down to a short head, then drop reasons from the end.
     reasons = detail.get("failure_reasons")
@@ -2750,6 +2766,7 @@ def _refusal(
     base_red_refused: str = "",
     *,
     tree: str | None = None,
+    deferred: Sequence[str] = (),
 ) -> WorkspaceError:
     """The ``neighbour_tests_failed:`` refusal naming every red node it can.
 
@@ -2792,6 +2809,11 @@ def _refusal(
         # NF-2026-02101: why the still-red nodes were not excused as base_red.
         detail["base_red"] = False
         detail["base_red_refused"] = base_red_refused[:_FIRST_FAILURE_CHARS]
+    if deferred:
+        # NF-2026-02757: the nodes left to the post-accept sweep, capped like ``failed``;
+        # the count keeps the omitted ones visible.
+        detail["deferred_nodes"] = list(deferred)[:MAX_REPORTED_FAILURES]
+        detail["deferred_node_count"] = len(deferred)
     # NF-2026-02558: each reported node's own first error line.
     reasons = _node_reasons(rows, failed)
     if reasons:
@@ -2868,6 +2890,39 @@ def _rerun_nodes(
 ) -> list[str]:
     """The failed node ids of a red run worth one serial rerun, or ``[]`` to refuse."""
     return _rerun_plan(selection, rows, rerunnable)[0]
+
+
+def _stage_budget_spent(now: float, stage_started: float) -> bool:
+    """Whether the neighbour stage has used ``NEIGHBOUR_STAGE_BUDGET_SECONDS``.
+
+    NF-2026-02757: the budget is one wall-clock ceiling over the candidate run, the
+    flaky rerun and the base-red run. ``now`` is a clock reading the stage already
+    took (no extra tick); an unreadable reading counts as spent.
+    """
+    try:
+        return float(now) - stage_started >= NEIGHBOUR_STAGE_BUDGET_SECONDS
+    except (TypeError, ValueError):
+        return True
+
+
+def _environment_only_failure(rows: Sequence[Mapping[str, Any]], tree: str | None) -> bool:
+    """Whether every failed node of a red run is an environment fault.
+
+    NF-2026-02757: the verdict is fail-closed. It needs parsed node ids, one pytest
+    red count that equals them (an unparsed failure may be a real one), no clipped
+    or truncated id, and every node named by its own summary line as an environment
+    cause (scope ``node``): a row-wide guess, a timeout or any unclassified node
+    keeps the full rerun and base-red path.
+    """
+    if any(row.get("timed_out") for row in rows) or _digest_has_clipped_test(rows):
+        return False
+    nodes, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
+    if not nodes or any(node.endswith("...") for node in nodes):
+        return False
+    if _red_totals(rows) != len(nodes):
+        return False
+    suspects, cause, _tail, scope = _environment_suspects(rows, tree)
+    return bool(cause) and scope == "node" and set(nodes) <= suspects
 
 
 def run_neighbour_tests(
@@ -3020,8 +3075,23 @@ def _run_selection(
     recorded = {"record_impact": True} if record_impact else {}
     command = neighbour_command(selection.tests, tree=tree, **recorded)
     evidence["command"] = command
-    started = clock()
+    started = stage_started = clock()  # NF-2026-02757: the stage budget runs from here
     rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
+    if (
+        not record_impact
+        and rows
+        and rerunnable
+        and _red(rows)
+        and _environment_only_failure(rows, tree)
+    ):
+        # NF-2026-02757: every failed node is an environment fault, which a rerun or a
+        # base-red run cannot change: the candidate command ran exactly once. A
+        # recorder-loaded run may be the recorder's doing (NF-2026-02560/02740) and
+        # keeps its recorder-free rerun below.
+        raise _refusal(
+            selection.tests, rows, error, base_red_refused=ENVIRONMENT_FAILURE_NOT_RERUN,
+            tree=tree,
+        )
     if record_impact:
         if rows and not error and not _red(rows):
             evidence[IMPACT_RECORDED_KEY] = True
@@ -3034,7 +3104,8 @@ def _run_selection(
                 command = neighbour_command(selection.tests, tree=tree)
                 evidence["command"] = command
                 rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
-    evidence["duration_seconds"] = round(max(0.0, clock() - started), 3)
+    candidate_ended = clock()  # one reading serves the duration and the budget check
+    evidence["duration_seconds"] = round(max(0.0, candidate_ended - started), 3)
     if rows and not error and not _red(rows):
         evidence["validation"] = rows
         return _with_unexecuted(evidence, selection, rows, tree)  # NF-2026-01130
@@ -3056,6 +3127,13 @@ def _run_selection(
             base_red_refused=RERUN_NOT_ATTEMPTED + no_rerun_reason,
             tree=tree,
         )
+    if _stage_budget_spent(candidate_ended, stage_started):
+        # NF-2026-02757: the stage's wall-clock budget is spent; no rerun or base-red
+        # is started and the failed nodes are named as deferred, never dropped.
+        raise _refusal(
+            selection.tests, rows, error,
+            base_red_refused=NEIGHBOUR_STAGE_BUDGET_EXHAUSTED, tree=tree, deferred=nodes,
+        )
     rerun_command = neighbour_command(nodes, serial=True, tree=tree)
     started = clock()
     # NF-2026-02541: a few failed nodes outrank whole finalization suites for a slot.
@@ -3063,10 +3141,11 @@ def _run_selection(
         rerun_rows, rerun_error, rerun_verdict = _attempt(
             run, workspace, card, rerun_command, route_metadata
         )
+    rerun_ended = clock()  # one reading serves the duration and the budget check
     rerun = {
         "nodes": nodes,
         "command": rerun_command,
-        "duration_seconds": round(max(0.0, clock() - started), 3),
+        "duration_seconds": round(max(0.0, rerun_ended - started), 3),
         "validation": rerun_rows,
     }
     evidence["validation"] = rows
@@ -3074,6 +3153,12 @@ def _run_selection(
         evidence["neighbour_flaky_rerun"] = rerun
         return _with_unexecuted(evidence, selection, rows, tree)
     still_red = _rerun_nodes(selection, rerun_rows, rerun_verdict and _red(rerun_rows))
+    if still_red and _stage_budget_spent(rerun_ended, stage_started):
+        # NF-2026-02757: the stage's wall-clock budget is spent; base-red is not started.
+        raise _refusal(
+            selection.tests, rerun_rows, rerun_error, default_failed=nodes,
+            base_red_refused=NEIGHBOUR_STAGE_BUDGET_EXHAUSTED, tree=tree, deferred=still_red,
+        )
     if still_red:
         with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
             base_red, refused = _base_red(
@@ -3495,6 +3580,11 @@ def run_finalization_neighbours(
         failed["base_red_refused"] = str(detail.get("base_red_refused") or "")[
             :_FIRST_FAILURE_CHARS
         ]
+        # NF-2026-02757: the nodes a spent stage budget left to the post-accept sweep.
+        deferred_nodes = detail.get("deferred_nodes")
+        if isinstance(deferred_nodes, list):
+            failed["deferred_nodes"] = [str(name) for name in deferred_nodes]
+            failed["deferred_node_count"] = detail.get("deferred_node_count", len(deferred_nodes))
         failed["failure_kind"] = _failure_kind(cause, failed["failed"])
         if failed["failure_kind"] == FAILURE_KIND_ENVIRONMENT:
             failed["restriction"] = str(getattr(cause, "restriction", "") or "")
