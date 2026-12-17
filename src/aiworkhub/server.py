@@ -5394,8 +5394,13 @@ def aiworkhub_task_create(
         [["src/app/export.py", "tests/test_export.py"]],
     )],
     forbidden: typing.Annotated[list[str] | None, _task_create_hint(
-        "Repo-relative paths or globs the worker must not touch, up to 128. A card whose "
-        "writes, outputs, inputs, objective or validation overlap one is refused. Omit for none.",
+        "Repo-relative paths or globs the worker must not touch, up to 128. Forbidden paths are "
+        "never written AND never readable by the worker's read tools; they do not change which "
+        "files are on disk. A card whose writes, outputs, objective or validation overlap one is "
+        "refused. For inputs the worker must read but not change, use immutable_inputs: a "
+        "forbidden glob over read_first, immutable_inputs, materialize or a validation file "
+        "operand still creates the card and returns forbidden_overlaps_declared_input:<field>:<path> "
+        "in forbidden_overlap_warnings. Omit for none.",
         [["src/app/auth.py"]],
     )] = None,
     required_outputs: typing.Annotated[list[str] | None, _task_create_hint(
@@ -5899,7 +5904,7 @@ def aiworkhub_task_create_from_template(
         production_paths: Exact repo-relative production file paths the card may write, up to 128, no globs or duplicates. Whether they are required or refused depends on the template; expanded into allowed_writes.
         test_paths: Exact repo-relative test file paths the card may write, up to 128, no globs or duplicates and none shared with production_paths. Whether they are required or refused depends on the template.
         mandatory_changed_outputs: Exact paths from production_paths and test_paths that must change. An explicit list, even an empty one, replaces the template default; a path outside that scope is refused.
-        forbidden: Repo-relative paths or globs the worker must not touch, up to 128. A card whose writes, outputs, inputs, objective or validation overlap one is refused. Omit for none.
+        forbidden: Repo-relative paths or globs the worker must not touch, up to 128. Forbidden paths are never written AND never readable by the worker's read tools; they do not change which files are on disk. For inputs the worker must read but not change, use immutable_inputs: a forbidden glob over read_first, immutable_inputs, materialize or a validation file operand still creates the card and returns forbidden_overlaps_declared_input:<field>:<path> in forbidden_overlap_warnings. A card whose writes, outputs, objective or validation overlap one is refused. Omit for none.
         allow_empty_required_outputs: Exact repo-relative paths (no globs) of required outputs that may deliberately end up zero bytes, each covered by required_outputs and allowed_writes. Never inferred.
         allow_unchanged_required_outputs: Exact repo-relative paths (no globs) of required outputs that may stay byte-identical to both launch baselines, each listed exactly in required_outputs and allowed_writes. Never inferred.
         priority: Scheduling priority: low, normal (default), high or critical. Case and surrounding space are normalized.

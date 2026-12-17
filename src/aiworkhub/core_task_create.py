@@ -937,6 +937,13 @@ def create_task(
     except Exception:  # noqa: BLE001 - an unreadable repository never invents a warning
         _missing_inputs = ()
     contract_warnings = [f"{reason}:{token}" for token, reason in _missing_inputs]
+    # NF-2026-02764: a forbidden glob is a read-deny for the worker as well, so
+    # it over a declared input leaves the worker unable to read what it needs.
+    from . import task_forbidden_overlap
+
+    forbidden_overlap_warnings_found = task_forbidden_overlap.forbidden_overlap_warnings(
+        repo_root(), forbidden2, read_first2, immutable_inputs2, materialize2, validation2
+    )
 
     try:
         depends_on2 = task_plan.normalize_depends_on(depends_on)
@@ -1476,6 +1483,8 @@ def create_task(
 
     if create_warnings := [*title_warnings, *checkout_create_warnings(checkout2, repo_root())]:
         result["warnings"] = create_warnings
+    if forbidden_overlap_warnings_found:  # NF-2026-02764: advisory, the card is already created
+        result["forbidden_overlap_warnings"] = forbidden_overlap_warnings_found
     if contract_warnings:
         # Same vocabulary the launcher uses, so the manager reads one wording at
         # creation and at launch. Advisory: see the note at the check.
