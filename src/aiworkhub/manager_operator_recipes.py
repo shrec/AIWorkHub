@@ -10,6 +10,8 @@ would form an import cycle. Drift against the catalogue is a test's job
 from __future__ import annotations
 
 RECIPE_RUN_TOOL = "aiworkhub_manager_recipe_run"
+# NF-2026-02742: enqueues the whole-suite test-impact map refresh; the hub runs it.
+TEST_IMPACT_REFRESH_RECIPE_ID = "aiworkhub.operator.test_impact_refresh"
 
 # The hand-typed command each operator recipe replaces, as (command, recipe_id).
 HAND_COMMAND_RECIPES: tuple[tuple[str, str], ...] = (
@@ -23,6 +25,10 @@ HAND_COMMAND_RECIPES: tuple[tuple[str, str], ...] = (
     ("pid / 'is it running' checks", "aiworkhub.operator.process_liveness"),
     ("cost roll-ups", "aiworkhub.operator.usage_rollup"),
     ("ad-hoc pytest", "aiworkhub.operator.repo_test_subset"),
+    (
+        "whole-suite pytest -p aiworkhub.test_impact_recorder map rebuild",
+        TEST_IMPACT_REFRESH_RECIPE_ID,
+    ),
 )
 
 # Every ``aiworkhub.operator.*`` recipe in CANONICAL_RECIPES, in catalogue order.
@@ -40,6 +46,7 @@ OPERATOR_RECIPE_IDS: tuple[str, ...] = (
     "aiworkhub.operator.request_forensics",
     "aiworkhub.operator.repo_test_subset",
     "aiworkhub.operator.reviewer_eval_replay",
+    TEST_IMPACT_REFRESH_RECIPE_ID,
 )
 
 OPERATOR_RECIPES_CONTRACT: dict[str, object] = {
@@ -57,4 +64,5 @@ __all__ = [
     "OPERATOR_RECIPES_CONTRACT",
     "OPERATOR_RECIPE_IDS",
     "RECIPE_RUN_TOOL",
+    "TEST_IMPACT_REFRESH_RECIPE_ID",
 ]

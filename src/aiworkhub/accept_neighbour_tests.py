@@ -3325,6 +3325,20 @@ def relay_missing_in_candidate(candidate_root: Path | str | None) -> str:
     return relative.as_posix()
 
 
+def request_impact_refresh(repo_root: Path | str, lane_reason: str) -> dict[str, Any]:
+    """NF-2026-02742: a stale or unavailable impact lane enqueues one whole-suite map refresh.
+
+    ``test_impact_refresh.request_refresh`` decides (one refresh per global-invalidator
+    digest and HEAD, run below every heavy slot holder) and never raises; an import failure
+    is named in the reply too, so the neighbour stage never fails on its refresh.
+    """
+    try:
+        from . import test_impact_refresh
+    except Exception as exc:  # noqa: BLE001 -- the stage decides without a refresh
+        return {"enqueued": False, "reason": f"refresh_import_failed:{type(exc).__name__}"}
+    return test_impact_refresh.request_refresh(Path(repo_root), lane_reason)
+
+
 def run_finalization_neighbours(
     repo_root: Path | str,
     candidate_changed_paths: Iterable[Any],
@@ -3361,6 +3375,7 @@ def run_finalization_neighbours(
     selection = select_neighbour_tests(
         repo_root, candidate, declared_commands, candidate_root=candidate_root
     )
+    request_impact_refresh(repo_root, getattr(selection, "lane_reason", ""))
     if not selection.tests:
         return None
     missing = relay_missing_in_candidate(candidate_root)

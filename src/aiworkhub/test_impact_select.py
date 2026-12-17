@@ -217,6 +217,13 @@ def is_global_invalidator(path: str) -> bool:
 SHARD_REPORT_PREFIX = "aiworkhub-test-impact-shards: "
 FALLBACK_SHARD_PARENT = "aiworkhub-test-impact"
 _SHARD_REPORT_MAX_CHARS = 64 * 1024
+# NF-2026-02742: the recorder's terminal line when a session leaves the map as it was,
+# ``f"{MAP_NOT_WRITTEN_PREFIX}{reason}{MAP_NOT_WRITTEN_SUFFIX}"``; the automatic refresh
+# (test_impact_refresh) reads the reason back from the run's output.
+MAP_NOT_WRITTEN_PREFIX = "test_impact: map not written ("
+MAP_NOT_WRITTEN_SUFFIX = "); the previous map is unchanged"
+# The reason prefix of a session that ran less than the whole suite (``merge_shards``).
+PARTIAL_SESSION_REASON = "partial_session"
 
 
 def shard_root_key(root: str | os.PathLike[str]) -> str:

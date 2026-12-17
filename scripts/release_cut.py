@@ -237,6 +237,26 @@ def _impact_modules() -> tuple[ModuleType, ModuleType]:
     return neighbours, impact
 
 
+def stamp_impact_head(root: Path, commit: str) -> tuple[str | None, str]:
+    """NF-2026-02742: ``recorded_head`` for the map once the release commit exists.
+
+    The whole-suite run records after the bump rewrote the release files, so its merge
+    found them differing from the commit then checked out and wrote no ``recorded_head``:
+    the accept lane's since-recorded-head selection stayed off until a manual rebuild.
+    Re-verified against the release commit (``test_impact_recorder.stamp_recorded_head``)
+    the recorded tree is that commit. Returns ``(commit or None, reason)``; a map that
+    does not match (a narrowed cut keeps the old one) is ``not_verified``, and an import
+    or I/O failure is named, never raised: the commit step's verdict stands.
+    """
+
+    try:
+        recorder = _src_module(TEST_IMPACT_RECORDER_PLUGIN)
+        head = recorder.stamp_recorded_head(Path(root), commit)
+    except Exception as exc:  # noqa: BLE001 -- named in the step summary, never a raise
+        return None, f"recorded_head_failed:{type(exc).__name__}"
+    return head, "stamped" if head else "not_verified"
+
+
 def _node_progress() -> ModuleType:
     """NODE_PROGRESS_PLUGIN in-process (_src_module), the one reader and writer of a record."""
 
@@ -3071,9 +3091,17 @@ class ReleaseCut:
         self.release_commit = f"'release: {self.version}'"
         head = self._require(self._git(*HEAD_COMMIT_ARGS), "git rev-parse HEAD")
         self.release_commit = head.stdout.strip()
+        # NF-2026-02742: the map this cut's whole-suite run recorded describes the release
+        # commit, which exists only now; re-verified against it, it gets recorded_head.
+        stamped, why = stamp_impact_head(self.root, self.release_commit)
+        note = ""
+        if stamped:
+            note = f"; test-impact map recorded_head {stamped}"
+        elif why != "not_verified":
+            note = f"; test-impact map recorded_head not stamped ({why})"
         return (
             f"{self.release_commit} 'release: {self.version}' of "
-            f"{len(self._release_files())} release path(s)"
+            f"{len(self._release_files())} release path(s){note}"
         )
 
     def _wsl_scratch(self) -> PurePosixPath:

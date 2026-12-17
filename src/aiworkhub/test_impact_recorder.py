@@ -589,7 +589,7 @@ def merge_shards(
     if unrecorded:
         partial.add(f"unrecorded_tests:{len(unrecorded)}")
     if partial:
-        return MergeResult(None, "partial_session:" + ",".join(sorted(partial)))
+        return MergeResult(None, f"{_select.PARTIAL_SESSION_REASON}:" + ",".join(sorted(partial)))
     objects = sorted({item for sink in rows.values() for item in sink.code})
     index = {item: position for position, item in enumerate(objects)}
     referenced: set[str] = {item.split("::", 1)[0] for item in read.import_time} | set(read.import_reads)
@@ -622,6 +622,43 @@ def merge_shards(
     with map_lock(root):
         _write_json(map_path, merged)
     return MergeResult(map_path, None)
+
+
+def stamp_recorded_head(root: Path, commit: str | None = None) -> str | None:
+    """Write ``commit`` as the map's ``recorded_head`` when the recorded tree is it (NF-2026-02742).
+
+    ``commit`` defaults to ``root``'s ``HEAD``. A release cut records before its release
+    commit exists, so the merge's ``verified_head`` saw the bumped files differ from the
+    commit it had checked out and wrote no ``recorded_head``; once the release commit
+    exists the same check (:func:`test_impact_select.verified_head`) is run against it.
+    When it holds, ``recorded_commit`` and ``recorded_head`` both become that commit (the
+    recorded content is then at that commit); the map is otherwise left byte-identical.
+    Returns the stamped commit, or None for a missing or foreign map, a tree that is not
+    that commit, or any git error.
+    """
+    root = Path(root)
+    target = _select.head_commit(root) if commit is None else commit
+    if target is None:
+        return None
+    map_path = _select.map_directory(root) / _select.MAP_FILE_NAME
+    if not map_path.is_file():
+        return None
+    with map_lock(root):
+        payload, _problem = _select.load_map(map_path)
+        digests = payload.get("digests") if payload is not None else None
+        if payload is None or not isinstance(digests, Mapping):
+            return None
+        head = _select.verified_head(root, target, digests)
+        if head is None:
+            return None
+        if (
+            payload.get(_select.RECORDED_HEAD_KEY) != head
+            or payload.get(_select.RECORDED_COMMIT_KEY) != head
+        ):
+            payload[_select.RECORDED_COMMIT_KEY] = head
+            payload[_select.RECORDED_HEAD_KEY] = head
+            _write_json(map_path, payload)
+    return head
 
 
 # -- NF-2026-02560: incremental refresh from finalization neighbour runs ------------------
@@ -1411,7 +1448,7 @@ class ImpactRecorder:
         result = self.merge_result
         if result is not None and result.reason is not None:
             terminalreporter.write_line(
-                f"test_impact: map not written ({result.reason}); the previous map is unchanged"
+                f"{_select.MAP_NOT_WRITTEN_PREFIX}{result.reason}{_select.MAP_NOT_WRITTEN_SUFFIX}"
             )
 
 

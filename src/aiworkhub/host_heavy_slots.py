@@ -222,6 +222,15 @@ class HostSlot:
         if ticket is not None:
             ticket.close()
 
+    @property
+    def ticket_name(self) -> str:
+        """This holder's ticket file name, ``""`` without one (NF-2026-02742).
+
+        A caller that must see every OTHER holder passes it as ``live_tickets(exclude=)``.
+        """
+        ticket = self._ticket
+        return "" if ticket is None else ticket.info.name
+
     def __enter__(self) -> HostSlot:
         return self
 

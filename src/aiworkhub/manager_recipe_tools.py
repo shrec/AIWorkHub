@@ -57,7 +57,11 @@ from . import recipe_runner
 from . import task_templates
 from . import tool_recipes as tr
 from . import tool_recipes_store as store
-from .manager_operator_recipes import HAND_COMMAND_RECIPES, OPERATOR_RECIPE_IDS
+from .manager_operator_recipes import (
+    HAND_COMMAND_RECIPES,
+    OPERATOR_RECIPE_IDS,
+    TEST_IMPACT_REFRESH_RECIPE_ID,
+)
 
 # Bound every read surface so a caller can never receive an unbounded result.
 DEFAULT_LIST_LIMIT = 100
@@ -571,6 +575,12 @@ def run(
         }
     if detach:
         return {"ok": True, **started, "manager": manager, "surface": "manager_mcp"}
+    if recipe.id == TEST_IMPACT_REFRESH_RECIPE_ID and (params or {}).get("action") == "start":
+        # NF-2026-02742: the recipe process only enqueued and exited at once; the hub runs
+        # the queued whole-suite refresh on a thread it owns, below every slot holder.
+        from . import test_impact_refresh
+
+        digest = {**digest, **test_impact_refresh.schedule_drain(root)}
     return {"ok": True, **digest, "manager": manager, "surface": "manager_mcp"}
 
 
@@ -1834,12 +1844,57 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
             tr.slot("workers"),
         ),
     ),
+    # ---- Test-impact map refresh (NF-2026-02742) ----------------------------
+    #
+    # Like the reviewer-eval entry, the module is its owner, aiworkhub.test_impact_refresh.
+    # The recipe process never runs the suite: action=start enqueues the current
+    # (global invalidators, HEAD) key and exits; ``run`` above then starts the hub's own
+    # drain thread, which runs the whole suite only while no heavy slot is held or awaited.
+    tr.Recipe(
+        id=TEST_IMPACT_REFRESH_RECIPE_ID,
+        version="1.0.0",
+        purpose=(
+            "Rebuild the test-impact map (.aiworkhub/runtime/test_impact/map.json) "
+            "with one whole-suite recorded run, the release cut's 'pytest -p "
+            "aiworkhub.test_impact_recorder' command, so a manager never types it. "
+            "action=start enqueues it (one per global-invalidator digest and HEAD) "
+            "and returns the status at once; the hub runs it below every heavy-slot "
+            "holder, with workers from the core count less headroom, and a partial "
+            "or failed run leaves the map untouched. action=status reads the "
+            "pending keys and the last receipt. Runs "
+            "src/aiworkhub/test_impact_refresh.py as a package module; declares "
+            "CAPABILITY_WRITE because it queues a run of repository code. "
+            "Catalogue: src/aiworkhub/manager_recipe_tools.py."
+        ),
+        task_kind=tr.TaskKind.TEST,
+        parameters=(
+            tr.ParamSpec(
+                name="action",
+                type=tr.ParamType.ENUM,
+                values=("start", "status"),
+                default="status",
+            ),
+        ),
+        outputs=(_STDOUT_JSON,),
+        capabilities=(tr.CAPABILITY_WRITE,),
+        risk_class=tr.RiskClass.MEDIUM,
+        resource_bounds=tr.ResourceBounds(max_runtime_seconds=120),
+        cache_policy=tr.CachePolicy.NEVER,
+        argv=(
+            tr.lit("python"),
+            tr.lit("-m"),
+            tr.lit("aiworkhub.test_impact_refresh"),
+            tr.lit("--action"),
+            tr.slot("action"),
+        ),
+    ),
 )
 
 # The operator recipes whose module is a package module outside
 # OPERATOR_MODULE_PREFIX, mapped to that module (see the reviewer-eval entry).
 OPERATOR_PACKAGE_MODULES: tuple[tuple[str, str], ...] = (
     ("aiworkhub.operator.reviewer_eval_replay", "aiworkhub.reviewer_eval_replay"),
+    (TEST_IMPACT_REFRESH_RECIPE_ID, "aiworkhub.test_impact_refresh"),
 )
 
 # The module path prefix every packaged operator recipe runs through. A recipe
