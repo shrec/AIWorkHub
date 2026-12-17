@@ -1155,6 +1155,7 @@ def _validate_accepted_outcome_receipt(
     receipt: dict[str, Any] | None,
     *,
     require_canonical_bytes: bool = True,
+    sealed_evidence: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(receipt, dict):
         return None, "accepted_outcome_receipt_missing"
@@ -1201,6 +1202,18 @@ def _validate_accepted_outcome_receipt(
         )
     ):
         return None, "accepted_outcome_receipt_malformed"
+    if not sealed_evidence:
+        # NF-2026-02765: a LATER request now owns ``terminal_review`` and the
+        # claim epoch, so the accepting request's sealed packet is gone. The
+        # receipt was validated against that packet in the accept transaction;
+        # here it must bind this task and request and recompute its own digests.
+        if receipt.get("task_id") != task_id or receipt.get("request_id") != request_id:
+            return None, "accepted_outcome_receipt_identity_mismatch"
+        own_hashes = dict(receipt["changed_path_hashes"])
+        if sorted(own_hashes) != promoted_paths:
+            return None, "accepted_outcome_receipt_promoted_set_mismatch"
+        own_reason = _receipt_digest_refusal(receipt, receipt["base_oid"], own_hashes)
+        return (None, own_reason) if own_reason else (dict(receipt), "")
     terminal = card.get("terminal_review") or {}
     sealed = terminal.get("evidence") or {}
     paths = sorted(str(path) for path in (sealed.get("changed_paths") or []))
@@ -1282,16 +1295,58 @@ def _validate_accepted_outcome_receipt(
             )
         if canonical_hashes != expected_hashes:
             return None, "accepted_outcome_receipt_canonical_hash_mismatch"
+    digest_reason = _receipt_digest_refusal(receipt, expected["base_oid"], canonical_hashes)
+    if digest_reason:
+        return None, digest_reason
+    return dict(receipt), ""
+
+
+def _receipt_digest_refusal(
+    receipt: dict[str, Any], base_oid: str, changed_path_hashes: dict[str, Any]
+) -> str:
+    """``""`` when the receipt's own revision and id digests recompute, else the named reason."""
     revision = "sha256:" + _canonical_json_hash({
-        "base_oid": expected["base_oid"], "changed_path_hashes": canonical_hashes,
+        "base_oid": base_oid, "changed_path_hashes": changed_path_hashes,
     })
     if receipt.get("repository_revision") != revision:
-        return None, "accepted_outcome_receipt_revision_mismatch"
+        return "accepted_outcome_receipt_revision_mismatch"
     unsigned = dict(receipt)
     receipt_id = str(unsigned.pop("receipt_id", ""))
     if receipt_id != "sha256:" + _canonical_json_hash(unsigned):
-        return None, "accepted_outcome_receipt_id_mismatch"
-    return dict(receipt), ""
+        return "accepted_outcome_receipt_id_mismatch"
+    return ""
+
+
+def _accepted_request_survived_later_request(
+    dependency: dict[str, Any], receipt: Any
+) -> bool:
+    """True when ``receipt`` is the card's recorded accept and a LATER request holds the card.
+
+    NF-2026-02765: an accepted card that was re-claimed (an auto-returned or
+    ``validation_failed`` retry) no longer carries the accepting request's
+    sealed ``terminal_review`` packet, and its lifecycle left ``finished``.
+    Its accepted outcome is still recorded: ``accepted_request_id`` names the
+    request the receipt was minted for. A card that was never accepted has no
+    receipt and is never matched here.
+    """
+    if not isinstance(receipt, dict):
+        return False
+    accepted_request = str(dependency.get("accepted_request_id") or "").strip()
+    receipt_request = str(receipt.get("request_id") or "").strip()
+    if not accepted_request or accepted_request != receipt_request:
+        return False
+    if task_store.canonical_status(dependency) not in {"finished", "archived"}:
+        return True
+    terminal = dependency.get("terminal_review")
+    terminal = terminal if isinstance(terminal, dict) else {}
+    evidence = terminal.get("evidence")
+    identity = evidence.get("request_identity") if isinstance(evidence, dict) else None
+    terminal_request = str(
+        terminal.get("request_id")
+        or (identity.get("request_id") if isinstance(identity, dict) else "")
+        or ""
+    ).strip()
+    return bool(terminal_request) and terminal_request != receipt_request
 
 
 def dependency_acceptance_refusal(
@@ -1300,11 +1355,16 @@ def dependency_acceptance_refusal(
     """Return ``""`` when ``dependency`` carries an accepted outcome, else the named reason.
 
     The one dependency-readiness predicate (NF-2026-02569): the launch gate,
-    the collision scan and the retention archive fence all reach it through
-    ``core._card_dependencies_have_accepted_outcomes``. A bare ``finished``
-    projection is not acceptance; the receipt must validate against the
-    dependency's own sealed evidence. Live canonical bytes are NOT required to
-    still equal the promoted hashes -- a later accept may have rewritten them.
+    the plan snapshot, the collision scan and the retention archive fence all
+    reach it through ``core._card_dependencies_have_accepted_outcomes`` or
+    ``launch_dependency_gate``. A bare ``finished`` projection is not
+    acceptance; the receipt must validate against the dependency's own sealed
+    evidence. Live canonical bytes are NOT required to still equal the
+    promoted hashes -- a later accept may have rewritten them.
+
+    NF-2026-02765: a card accepted by request R and later re-claimed by a
+    request R2 is judged by R's receipt (``accepted_request_id``), never by
+    R2's packet or the card's current lifecycle.
     """
     if not isinstance(dependency, dict):
         return "dependency_unknown"
@@ -1317,21 +1377,23 @@ def dependency_acceptance_refusal(
         return dependency_successor.successor_refusal(
             repo, dependency_id, dependency, dependency_acceptance_refusal
         )
-    if status != "finished" and not archived_accept:
-        return f"dependency_not_finished:{status}"
     accept_evidence = dependency.get("accept_evidence")
     receipt = (
         accept_evidence.get("accepted_outcome_receipt")
         if isinstance(accept_evidence, dict)
         else None
     )
+    later_request = _accepted_request_survived_later_request(dependency, receipt)
+    if status != "finished" and not archived_accept and not later_request:
+        return f"dependency_not_finished:{status}"
     request_id = (
         str(receipt.get("request_id") or "").strip() if isinstance(receipt, dict) else ""
     )
     if not request_id:
         return "accepted_outcome_receipt_missing"
     validated, reason = _validate_accepted_outcome_receipt(
-        repo, dependency, dependency_id, request_id, receipt, require_canonical_bytes=False
+        repo, dependency, dependency_id, request_id, receipt,
+        require_canonical_bytes=False, sealed_evidence=not later_request,
     )
     if validated is None:
         return reason or "accepted_outcome_receipt_invalid"
