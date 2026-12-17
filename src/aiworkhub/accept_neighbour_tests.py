@@ -43,7 +43,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from itertools import islice
 from pathlib import Path
@@ -52,17 +52,49 @@ from typing import Any
 from . import accept_neighbour_direct as _direct
 from . import accept_neighbour_nodes as _nodes
 from . import card_contract_advice as _advice
-from . import finalize_retry_dispatch as _finalizer
-from . import host_heavy_slots
+# The runner's module objects stay facade attributes (``neighbours._finalizer``,
+# ``neighbours.host_heavy_slots.hold``): the same objects neighbour_runner holds.
+from . import finalize_retry_dispatch as _finalizer  # noqa: F401
+from . import host_heavy_slots  # noqa: F401
 from . import test_impact_select as _impact
 from . import worker_workspace as _workspace
+# NF-2026-02756: the evidence (phase 2.1) and runner (phase 2.2) extractions. This
+# module stays the facade: every moved name is re-exported here, and the moved code
+# resolves neighbour-lane names through this module at call time (see either
+# module's docstring), so a monkeypatch on this module still intercepts its calls.
+from .neighbour_evidence import MAX_REPORTED_FAILURES as MAX_REPORTED_FAILURES
+from .neighbour_evidence import _digest_entries as _digest_entries
+from .neighbour_evidence import _environment_cause as _environment_cause
+from .neighbour_evidence import _environment_suspects as _environment_suspects
+from .neighbour_evidence import _failed_tests as _failed_tests
+from .neighbour_evidence import _failure_kind as _failure_kind
+from .neighbour_evidence import _fit_detail as _fit_detail
+from .neighbour_evidence import _node_reasons as _node_reasons
+from .neighbour_evidence import _output_tail as _output_tail
+from .neighbour_evidence import _outside_tree as _outside_tree
+from .neighbour_evidence import _refusal as _refusal
+from .neighbour_evidence import finalization_neighbour_refusal as finalization_neighbour_refusal
+from .neighbour_evidence import red_neighbour_view as red_neighbour_view
+from .neighbour_runner import _attempt as _attempt
+from .neighbour_runner import _base_red as _base_red
+from .neighbour_runner import _digest_has_clipped_test as _digest_has_clipped_test
+from .neighbour_runner import _env_skipped_only as _env_skipped_only
+from .neighbour_runner import _environment_only_failure as _environment_only_failure
+from .neighbour_runner import _neighbour_config_args as _neighbour_config_args
+from .neighbour_runner import _rerun_nodes as _rerun_nodes
+from .neighbour_runner import _rerun_plan as _rerun_plan
+from .neighbour_runner import _run_selection as _run_selection
+from .neighbour_runner import _stage_budget_spent as _stage_budget_spent
+from .neighbour_runner import neighbour_command as neighbour_command
+from .neighbour_runner import neighbour_width as neighbour_width
+from .neighbour_runner import run_neighbour_tests as run_neighbour_tests
 from .platform_io import is_windows
 from .sdlc_attribution import is_test_path
 from .task_templates import split_command_argv
 from .toolchain_authority import RECEIPT_CARD_KEY
 from .validation_skip_audit import (
     SKIP_REASONS_UNREADABLE,
-    VALIDATION_ENV_SKIPPED,
+    VALIDATION_ENV_SKIPPED,  # noqa: F401 -- kept a facade attribute after the runner split
     is_environment_reason,
     parse_skip_line,
     skip_location_path,
@@ -222,7 +254,7 @@ NEIGHBOUR_FAILURE_PREFIX = "neighbour_tests_failed:"
 # stage routes exactly these to the host (host_validation_stage).
 ENV_SKIPPED_KEY = "env_skipped"
 NEIGHBOUR_FAILURE_DETAIL_CHARS = 4000
-MAX_REPORTED_FAILURES = 20
+# MAX_REPORTED_FAILURES is owned by neighbour_evidence (a signature default binds it).
 # NF-2026-01037: how many red node ids are parsed from a run (validation_runner's
 # digest carries at least this many); MAX_REPORTED_FAILURES caps only what a
 # refusal reports.
@@ -2264,79 +2296,6 @@ def _with_nodes(
     )
 
 
-def neighbour_width(tests: Sequence[str]) -> int:
-    """xdist workers for one neighbour run (NF-2026-02069, NF-2026-02434, NF-2026-02489).
-
-    ``max(1, min(distinct test files, elastic_run_cores(cores),
-    bounded_xdist_workers()))`` with ``cores`` sampled now. On a busy or
-    unmeasured host ``host_heavy_slots.elastic_run_cores`` is one heavy slot's
-    core budget (``per_run_cores``), so ``slot_count`` concurrent runs together
-    stay within ``cores - per_run_cores``; on an idle host it widens to the cores
-    measured idle less a headroom fraction (NF-2026-02617). Host CPU is sampled
-    only when the file count and the memory bound both exceed ``per_run_cores``,
-    since widening cannot change a smaller result. A run never starts more
-    workers than it has files, and the result never exceeds
-    ``validation_runner.bounded_xdist_workers()`` for the same host facts, so the
-    memory bound of the worker lane applies here too. Width changes only speed:
-    which tests run and their verdicts do not depend on it.
-    """
-    from . import host_heavy_slots
-    from .validation_runner import bounded_xdist_workers
-
-    files = {str(test).split("::", 1)[0] for test in tests}
-    cores = os.cpu_count() or 1
-    ceiling = min(len(files), bounded_xdist_workers())
-    budget = host_heavy_slots.per_run_cores(cores)
-    if ceiling > budget:
-        budget = host_heavy_slots.elastic_run_cores(cores)
-    return max(1, min(ceiling, budget))
-
-
-def _neighbour_config_args(tree: str | os.PathLike[str] | None) -> str:
-    """The rootdir/config pin for a run in ``tree`` (NF-2026-01001).
-
-    ``None`` keeps ``NEIGHBOUR_CONFIG_ARGS``. Otherwise the first config file
-    present in ``tree`` in pytest's own lookup order is pinned, relative to the
-    tree; a tree with none pins only ``--rootdir=.``, never a missing file.
-    """
-    if tree is None:
-        return NEIGHBOUR_CONFIG_ARGS
-    root = Path(tree)
-    for name in _PYTEST_CONFIG_FILES:
-        if (root / name).is_file():
-            return f"--rootdir=. --config-file={name}"
-    return "--rootdir=."
-
-
-def neighbour_command(
-    tests: Sequence[str],
-    *,
-    serial: bool = False,
-    tree: str | os.PathLike[str] | None = None,
-    record_impact: bool = False,
-) -> str:
-    """One ``python -m pytest`` over ``tests`` with an explicit ``-n`` width.
-
-    The width is always stated, so the repository's ``-n auto`` addopts never
-    decides it; ``serial`` is ``-n 0``. ``-rfEs`` keeps the FAILED/ERROR summary
-    lines even when a consumer ``addopts`` sets a narrower ``-r`` (NF-2026-02435)
-    and the SKIPPED reasons the lane's env-skip audit reads: a command-line ``-r``
-    replaces the lane's ``-rs`` addopts, so it must ask for ``s`` (NF-2026-02598).
-    The config pin (:func:`_neighbour_config_args`) ties rootdir and config to
-    ``tree``, the tree the command runs in, never an enclosing checkout's
-    (NF-2026-01001); candidate, rerun and base pass the same ``tree``.
-    ``record_impact`` loads the test-impact recorder (NF-2026-02560), as one
-    dash token so no argv parser takes the plugin name for a test path.
-    """
-    width = 0 if serial else neighbour_width(tests)
-    plugin = f" {IMPACT_RECORDER_ARG}" if record_impact else ""
-    return (
-        f"python -m pytest -n {width} -rfEs{plugin} {_neighbour_config_args(tree)} "
-        + " ".join(tests)
-        + " -q"
-    )
-
-
 def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]:
     """The card with ``command`` as its only validation and no card-bound keys."""
     authority = {key: value for key, value in card.items() if key not in _CARD_ONLY_KEYS}
@@ -2346,128 +2305,6 @@ def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]
 
 def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE.sub("", text)
-
-
-def _digest_entries(row: Mapping[str, Any]) -> tuple[list[tuple[str, str]], int]:
-    """``(test, short-summary line)`` pairs and the omitted count of a row's digest.
-
-    The line mirrors the pytest short-summary format the tail regex captures:
-    ``FAILED|ERROR <node>[ - <message>]``, from the digest item's own kind/message.
-    """
-    digest = row.get("pytest_failure_digest")
-    if not isinstance(digest, Mapping):
-        return [], 0
-    failures = digest.get("failures")
-    if not isinstance(failures, (list, tuple)):
-        return [], 0
-    omitted = digest.get("omitted")
-    omitted_count = omitted if isinstance(omitted, int) and omitted > 0 else 0
-    entries: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for item in failures:
-        if not isinstance(item, Mapping):
-            continue
-        name = item.get("test")
-        if not isinstance(name, str) or not name.strip() or name in seen:
-            continue
-        seen.add(name)
-        kind = "ERROR" if str(item.get("kind") or "").lower() == "error" else "FAILED"
-        message = item.get("message")
-        line = f"{kind} {name}"
-        if isinstance(message, str) and message.strip():
-            line = f"{line} - {message.strip()}"
-        entries.append((name, line))
-    # NF-2026-01037: a digest over its message cap also lists the bare node ids,
-    # so a red set up to MAX_RERUN_NODES can be matched against the totals.
-    nodeids = digest.get("nodeids")
-    for name in nodeids if isinstance(nodeids, (list, tuple)) else ():
-        if isinstance(name, str) and name.strip() and name not in seen:
-            seen.add(name)
-            entries.append((name, f"FAILED {name}"))
-            omitted_count = max(0, omitted_count - 1)
-    return entries, omitted_count
-
-
-def _digest_has_clipped_test(rows: Iterable[Mapping[str, Any]]) -> bool:
-    """NF-2026-01166: whether any row's digest carries an item flagged ``test_clipped``."""
-    for row in rows:
-        digest = row.get("pytest_failure_digest")
-        failures = digest.get("failures") if isinstance(digest, Mapping) else None
-        if not isinstance(failures, (list, tuple)):
-            continue
-        if any(isinstance(item, Mapping) and item.get("test_clipped") for item in failures):
-            return True
-    return False
-
-
-def _failed_tests(
-    rows: Iterable[Mapping[str, Any]], limit: int = MAX_REPORTED_FAILURES
-) -> tuple[list[str], str]:
-    """Failed test names: the digest first, the tail regex as fallback and top-up.
-
-    The 4 KB output tails can miss the summary lines of a large run, while every
-    row carries a digest parsed from the full stdout. A row whose digest names no
-    test, or whose digest dropped some (``omitted > 0``), is also scanned with
-    ``_PYTEST_FAILURE``; new names are merged deduped. At most ``limit`` names
-    are returned.
-    """
-    failed: list[str] = []
-    first_line = ""
-    for row in rows:
-        entries, omitted = _digest_entries(row)
-        for node, line in entries:
-            if not first_line:
-                first_line = line
-            if node not in failed and len(failed) < limit:
-                failed.append(node)
-        if entries and not omitted:
-            continue
-        for key in ("stdout_tail", "stderr_tail"):
-            raw = row.get(key)
-            if not isinstance(raw, str):
-                continue
-            text = _strip_ansi(raw)
-            for match in _PYTEST_FAILURE.finditer(text):
-                node = match.group(1)
-                if not first_line:
-                    first_line = text[match.start() :].split("\n", 1)[0]
-                if node not in failed and len(failed) < limit:
-                    failed.append(node)
-    return failed[:limit], first_line[:_FIRST_FAILURE_CHARS]
-
-
-def _node_reasons(rows: Iterable[Mapping[str, Any]], nodes: Sequence[str]) -> dict[str, str]:
-    """NF-2026-02558: each of ``nodes``' first error line, bounded, in ``nodes`` order.
-
-    Read from the same summary lines :func:`_failed_tests` parses (the digest
-    first, the ANSI-stripped tails after); a line with a ``- <message>`` part
-    beats a bare ``FAILED <node>`` one. The reason is that message, else the bare
-    line, so a node with no recorded message is still named, never invented.
-    """
-    wanted = [str(node) for node in nodes][:MAX_REPORTED_FAILURES]
-    lines: dict[str, str] = {}
-
-    def offer(node: str, line: str) -> None:
-        if node in wanted and (node not in lines or (" - " in line and " - " not in lines[node])):
-            lines[node] = line
-
-    for row in rows:
-        for node, line in _digest_entries(row)[0]:
-            offer(node, line)
-        for key in ("stdout_tail", "stderr_tail"):
-            raw = row.get(key)
-            if not isinstance(raw, str):
-                continue
-            text = _strip_ansi(raw)
-            for match in _PYTEST_FAILURE.finditer(text):
-                offer(match.group(1), text[match.start() :].split("\n", 1)[0].strip())
-    reasons: dict[str, str] = {}
-    for node in wanted:
-        head, sep, message = lines.get(node, "").partition(" - ")
-        reason = (message if sep else head).strip()
-        if reason:
-            reasons[node] = reason[:_NODE_REASON_CHARS]
-    return reasons
 
 
 def _reasons_of(value: Any) -> dict[str, str]:
@@ -2483,23 +2320,6 @@ def _reasons_of(value: Any) -> dict[str, str]:
 
 def _red(rows: Sequence[Mapping[str, Any]]) -> bool:
     return any(row.get("returncode") != 0 or row.get("timed_out") for row in rows)
-
-
-def _env_skipped_only(rows: Sequence[Mapping[str, Any]]) -> bool:
-    """True when every red row is a sandbox env-skip row whose pytest exit was 0.
-
-    NF-2026-02319: an AppContainer-skipped neighbour test rewrites its green row to
-    ``returncode`` None (NF-2026-02307), but pytest itself exited 0, so every
-    collected non-skipped test passed. A timed-out row, a real non-zero returncode,
-    or an env-skip row whose ``pytest_returncode`` is not 0 is never excused.
-    """
-    red = [row for row in rows if row.get("returncode") != 0 or row.get("timed_out")]
-    return bool(red) and all(
-        row.get(VALIDATION_ENV_SKIPPED)
-        and row.get("pytest_returncode") == 0
-        and not row.get("timed_out")
-        for row in red
-    )
 
 
 # NF-2026-01130: 9c900786 added a real-OS test that skipped wherever it ran, and the green
@@ -2673,45 +2493,6 @@ def _record_unexecuted(
     return evidence
 
 
-def _attempt(
-    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
-    workspace: Any,
-    card: Mapping[str, Any],
-    command: str,
-    route_metadata: Mapping[str, Any],
-) -> tuple[list[dict[str, Any]], str, bool]:
-    """One run: its rows, its error text, and whether a red result may be re-run.
-
-    Only a plain red run -- returned rows, or a bare ``ValidationRunError``
-    carrying them -- is a test verdict; any other refusal is not re-run.
-    """
-    try:
-        authority = neighbour_authority(card, command)
-        return [dict(row) for row in run(workspace, authority, route_metadata)], "", True
-    except WorkspaceError as exc:
-        rows = [dict(row) for row in getattr(exc, "results", None) or []]
-        return rows, str(exc) or type(exc).__name__, type(exc) is ValidationRunError
-
-
-def _output_tail(rows: Sequence[Mapping[str, Any]]) -> str:
-    """The last ``_OUTPUT_TAIL_CHARS`` of the first red row that names no node id.
-
-    NF-2026-02408: stdout_tail then stderr_tail, ANSI stripped, so a refusal whose
-    ``failed`` list is empty still shows what pytest printed.
-    """
-    for row in rows:
-        if row.get("returncode") == 0 and not row.get("timed_out"):
-            continue
-        parts = [
-            _strip_ansi(text)
-            for text in (row.get("stdout_tail"), row.get("stderr_tail"))
-            if isinstance(text, str) and text
-        ]
-        if parts and not any(_PYTEST_FAILURE.search(part) for part in parts):
-            return "\n".join(parts)[-_OUTPUT_TAIL_CHARS:]
-    return ""
-
-
 # Lexically absolute: POSIX ``/x``, Windows ``C:\x`` / ``C:/x``, or a UNC ``\\x``.
 _ABSOLUTE_PATH = re.compile(r"(?:[A-Za-z]:)?[\\/]")
 
@@ -2722,232 +2503,9 @@ def _tree_root(workspace: Any) -> str | None:
     return os.fspath(path) if isinstance(path, (str, os.PathLike)) and str(path) else None
 
 
-def _outside_tree(value: str, tree: str | None) -> bool:
-    """Whether pytest's reported ``value`` path is absolute and not within ``tree``.
-
-    Lexical and case-folded on both separators; an unknown tree judges nothing.
-    """
-    raw = value.strip().strip("'\"")
-    if not tree or not _ABSOLUTE_PATH.match(raw):
-        return False
-
-    def key(text: str) -> str:
-        return text.replace("\\", "/").rstrip("/").casefold()
-
-    path, root = key(raw), key(tree)
-    return path != root and not path.startswith(root + "/")
-
-
-def _environment_cause(text: str, tree: str | None) -> str:
-    """The first environment cause ``text`` names, or ``""``."""
-    for marker in ENVIRONMENT_MARKERS:
-        if marker in text:
-            return marker
-    for match in _PYTEST_CONFIG_PATH.finditer(text):
-        if _outside_tree(match.group(2), tree):
-            return f"{match.group(1)}_outside_tree:{match.group(2).strip()}"
-    return ""
-
-
-def _environment_suspects(
-    rows: Sequence[Mapping[str, Any]], tree: str | None
-) -> tuple[set[str], str, str, str]:
-    """``(nodes, cause, output tail, scope)`` of the red rows naming an environment cause.
-
-    NF-2026-01001: a node is suspect when its own summary line names a cause; when
-    no node line does, every red node of that row is. ``cause`` and the tail are
-    the first such row's; ``("", "")`` means no red row named one. ``scope`` is
-    ``"node"`` when node lines named the cause, ``"row"`` when any row fell back
-    to all of its red nodes, ``""`` when nothing is suspect.
-    """
-    nodes: set[str] = set()
-    cause = tail = scope = ""
-    for row in rows:
-        if row.get("returncode") == 0 and not row.get("timed_out"):
-            continue
-        texts = [
-            _strip_ansi(text)
-            for text in (row.get("stdout_tail"), row.get("stderr_tail"))
-            if isinstance(text, str) and text
-        ]
-        lines = list(_digest_entries(row)[0])
-        for text in texts:
-            lines += [
-                (match.group(1), text[match.start() :].split("\n", 1)[0])
-                for match in _PYTEST_FAILURE.finditer(text)
-            ]
-        whole = "\n".join([*texts, *(line for _node, line in lines)])
-        row_cause = _environment_cause(whole, tree)
-        if not row_cause:
-            continue
-        named = {node for node, line in lines if _environment_cause(line, tree)}
-        if named:
-            nodes |= named
-            scope = scope or "node"
-        else:
-            nodes |= {node for node, _line in lines}
-            scope = "row"
-        if not cause:
-            cause, tail = row_cause, whole[-_OUTPUT_TAIL_CHARS:]
-    return nodes, cause, tail, scope
-
-
 # NF-2026-02574: the cause keys ``_view_detail`` emits before everything else, so the
 # 500-char head of the stored error text always carries them.
 _DETAIL_HEAD_KEYS = ("failure_kind", "cause", "exit_code")
-
-
-def _fit_detail(detail: dict[str, Any]) -> str:
-    """``detail`` as JSON within ``NEIGHBOUR_FAILURE_DETAIL_CHARS``, trimming the
-    output tail first and then the test list, never the JSON structure."""
-    text = json.dumps(detail)
-    # NF-2026-02488: a neighbour command lists every selected test file and alone can
-    # exceed the bound, which used to empty first_failure and output_tail. Shorten it
-    # to its head plus a ``...(+N more)`` marker first, then give the test list up
-    # before the tail, so the cause (first_failure, output_tail) survives.
-    command = detail.get("command")
-    command_cap = NEIGHBOUR_FAILURE_DETAIL_CHARS // 8
-    shortened = False
-    if len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(command, str):
-        tokens = command.split()
-        if len(command) > command_cap and len(tokens) > 1:
-            kept = len(tokens) - 1
-            while kept > 1 and len(json.dumps(" ".join(tokens[:kept]))) > command_cap:
-                kept -= 1
-            detail["command"] = " ".join(tokens[:kept]) + f" ...(+{len(tokens) - kept} more)"
-            text = json.dumps(detail)
-            shortened = True
-    while shortened and len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and detail["tests"]:
-        detail["tests"] = detail["tests"][:-1]
-        text = json.dumps(detail)
-    tail = detail.get("output_tail")
-    if len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and tail:
-        # JSON escaping makes the cost per char vary: keep the longest suffix that fits.
-        low, high = 0, len(tail)
-        while low < high:
-            mid = (low + high + 1) // 2
-            detail["output_tail"] = tail[-mid:]
-            if len(json.dumps(detail)) <= NEIGHBOUR_FAILURE_DETAIL_CHARS:
-                low = mid
-            else:
-                high = mid - 1
-        if low:
-            detail["output_tail"] = tail[-low:]
-        else:
-            del detail["output_tail"]
-        text = json.dumps(detail)
-    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and detail["tests"]:
-        detail["tests"] = detail["tests"][:-1]
-        text = json.dumps(detail)
-    # Long node ids in ``failed`` or a JSON-escaped (non-ASCII) base_red_refused /
-    # first_failure can still overflow: keep the first failure name, halve the texts.
-    def _trimmable() -> bool:
-        return len(detail["failed"]) > 1 or len(detail.get("environment_suspect_nodes") or ()) > 1
-
-    # NF-2026-02757: the deferred node list shrinks from its end; ``deferred_node_count``
-    # keeps every dropped id counted.
-    deferred = detail.get("deferred_nodes")
-    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(deferred, list) and deferred:
-        deferred = deferred[:-1]
-        detail["deferred_nodes"] = deferred
-        text = json.dumps(detail)
-    # NF-2026-02558: per-node reasons shrink before any failed node is dropped:
-    # halve the texts down to a short head, then drop reasons from the end.
-    reasons = detail.get("failure_reasons")
-    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and isinstance(reasons, dict) and reasons:
-        if max(len(value) for value in reasons.values()) > _NODE_REASON_MIN_CHARS:
-            reasons = {
-                node: value[: max(_NODE_REASON_MIN_CHARS, len(value) // 2)]
-                for node, value in reasons.items()
-            }
-        else:
-            reasons = dict(list(reasons.items())[:-1])
-        detail["failure_reasons"] = reasons
-        text = json.dumps(detail)
-    if isinstance(reasons, dict) and not reasons:
-        del detail["failure_reasons"]
-        text = json.dumps(detail)
-    while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and _trimmable():
-        if len(detail["failed"]) > 1:
-            detail["failed"] = detail["failed"][:-1]
-        # NF-2026-01001: the omitted count follows the trimmed list; the suspect list
-        # is trimmed on its own, never emptied, so environment_suspect keeps a node.
-        if "failed_count" in detail:
-            detail["failed_omitted"] = max(0, detail["failed_count"] - len(detail["failed"]))
-        if len(detail.get("environment_suspect_nodes") or ()) > 1:
-            detail["environment_suspect_nodes"] = detail["environment_suspect_nodes"][:-1]
-        text = json.dumps(detail)
-    for key in ("base_red_refused", "first_failure"):
-        value = detail.get(key)
-        while len(text) > NEIGHBOUR_FAILURE_DETAIL_CHARS and value:
-            value = value[: len(value) // 2]
-            detail[key] = value
-            text = json.dumps(detail)
-    # Backstop for one node id longer than the bound on its own.
-    return text[:NEIGHBOUR_FAILURE_DETAIL_CHARS]
-
-
-def _refusal(
-    tests: Sequence[str],
-    rows: Sequence[Mapping[str, Any]],
-    error: str,
-    default_failed: Sequence[str] = (),
-    base_red_refused: str = "",
-    *,
-    tree: str | None = None,
-    deferred: Sequence[str] = (),
-) -> WorkspaceError:
-    """The ``neighbour_tests_failed:`` refusal naming every red node it can.
-
-    NF-2026-01001: ``failed`` holds only real pytest node ids, at most
-    ``MAX_REPORTED_FAILURES``; ``failed_count`` is the run's red count and
-    ``failed_omitted`` how many of those ``failed`` does not list. A red row whose
-    output names an environment cause (``ENVIRONMENT_MARKERS``, or a pytest
-    rootdir/configfile outside ``tree``) adds ``environment_suspect`` with the
-    cause, its nodes and the output tail -- the refusal still stands.
-    """
-    parsed, first_line = _failed_tests(rows, MAX_RERUN_NODES + 1)
-    real = [node for node in parsed if _REPORTED_NODE.fullmatch(node)]
-    failed = real[:MAX_REPORTED_FAILURES] or [
-        node for node in default_failed if _REPORTED_NODE.fullmatch(node)
-    ][:MAX_REPORTED_FAILURES]
-    failed_count = max(len(parsed) or len(default_failed), _red_totals(rows) or 0)
-    fallback = "neighbour_validation_failed" if rows else "neighbour_validation_returned_no_rows"
-    detail: dict[str, Any] = {
-        "tests": list(tests),
-        "failed": failed,
-        "failed_count": failed_count,
-        "failed_omitted": max(0, failed_count - len(failed)),
-        "first_failure": (first_line or error or fallback)[:_FIRST_FAILURE_CHARS],
-    }
-    suspects, cause, suspect_tail, scope = _environment_suspects(rows, tree)
-    if cause:
-        detail["environment_suspect"] = True
-        detail["environment_cause"] = cause[:_FIRST_FAILURE_CHARS]
-        # Not intersected with the capped ``failed``: a suspect beyond it still shows.
-        detail["environment_suspect_nodes"] = sorted(
-            node for node in suspects if _REPORTED_NODE.fullmatch(node)
-        )[:MAX_REPORTED_FAILURES]
-        detail["environment_suspect_scope"] = scope
-        detail["output_tail"] = suspect_tail
-    elif not real:
-        tail = _output_tail(rows)
-        if tail:
-            detail["output_tail"] = tail
-    if base_red_refused:
-        # NF-2026-02101: why the still-red nodes were not excused as base_red.
-        detail["base_red"] = False
-        detail["base_red_refused"] = base_red_refused[:_FIRST_FAILURE_CHARS]
-    if deferred:
-        # NF-2026-02757: the nodes left to the post-accept sweep, capped like ``failed``;
-        # the count keeps the omitted ones visible.
-        detail["deferred_nodes"] = list(deferred)[:MAX_REPORTED_FAILURES]
-        detail["deferred_node_count"] = len(deferred)
-    # NF-2026-02558: each reported node's own first error line.
-    reasons = _node_reasons(rows, failed)
-    if reasons:
-        detail["failure_reasons"] = reasons
-    return WorkspaceError(NEIGHBOUR_FAILURE_PREFIX + _fit_detail(detail))
 
 
 def _red_totals(rows: Sequence[Mapping[str, Any]]) -> int | None:
@@ -2972,338 +2530,6 @@ def _red_totals(rows: Sequence[Mapping[str, Any]]) -> int | None:
         for number, _kind in _PYTEST_RED_COUNT.findall(totals):
             count += int(number)
     return count
-
-
-def _rerun_plan(
-    selection: NeighbourSelection, rows: Sequence[Mapping[str, Any]], rerunnable: bool
-) -> tuple[list[str], str]:
-    """The failed node ids of a red run worth one serial rerun, and why not.
-
-    NF-2026-01037: up to ``MAX_RERUN_NODES`` nodes parse (NF-2026-02740: at most
-    ``MAX_FLAKY_RERUN_NODES`` rerun, any more refuse), independent of the
-    ``MAX_REPORTED_FAILURES`` reporting cap. Above that reporting cap the parsed
-    node count must equal the run's failed+errors totals (a truncated digest or
-    tail refuses). A collection ``ERROR tests/x.py`` row is the file's own node.
-    NF-2026-02583: a refusal returns ``([], reason)`` with exactly one reason per
-    early exit: ``not_rerunnable``, ``no_rows``, ``clipped_node``, ``no_failed_nodes``,
-    ``truncated_node``, ``over_max_nodes:<n>``, ``totals_mismatch`` or
-    ``node_outside_selection:<node>``; a rerun returns ``(nodes, "")``.
-    """
-    if not rerunnable:
-        return [], "not_rerunnable"
-    if not rows:
-        return [], "no_rows"
-    # NF-2026-01166: a clipped node id is an identifier pytest cannot find; refuse
-    # the whole rerun rather than hand a mangled id to argv.
-    if _digest_has_clipped_test(rows):
-        return [], "clipped_node"
-    nodes, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
-    if not nodes:
-        return [], "no_failed_nodes"
-    if any(node.endswith("...") for node in nodes):
-        return [], "truncated_node"
-    if len(nodes) > MAX_RERUN_NODES:
-        return [], f"over_max_nodes:{len(nodes)}"
-    if len(nodes) > MAX_REPORTED_FAILURES and _red_totals(rows) != len(nodes):
-        return [], "totals_mismatch"
-    if len(nodes) > MAX_FLAKY_RERUN_NODES:
-        return [], f"over_max_nodes:{len(nodes)}"
-    outside = _node_outside_selection(nodes, selection.tests)
-    if outside:
-        return [], f"node_outside_selection:{outside}"
-    return nodes, ""
-
-
-def _rerun_nodes(
-    selection: NeighbourSelection, rows: Sequence[Mapping[str, Any]], rerunnable: bool
-) -> list[str]:
-    """The failed node ids of a red run worth one serial rerun, or ``[]`` to refuse."""
-    return _rerun_plan(selection, rows, rerunnable)[0]
-
-
-def _stage_budget_spent(now: float, stage_started: float) -> bool:
-    """Whether the neighbour stage has used ``NEIGHBOUR_STAGE_BUDGET_SECONDS``.
-
-    NF-2026-02757: the budget is one wall-clock ceiling over the candidate run, the
-    flaky rerun and the base-red run. ``now`` is a clock reading the stage already
-    took (no extra tick); an unreadable reading counts as spent.
-    """
-    try:
-        return float(now) - stage_started >= NEIGHBOUR_STAGE_BUDGET_SECONDS
-    except (TypeError, ValueError):
-        return True
-
-
-def _environment_only_failure(rows: Sequence[Mapping[str, Any]], tree: str | None) -> bool:
-    """Whether every failed node of a red run is an environment fault.
-
-    NF-2026-02757: the verdict is fail-closed. It needs parsed node ids, one pytest
-    red count that equals them (an unparsed failure may be a real one), no clipped
-    or truncated id, and every node named by its own summary line as an environment
-    cause (scope ``node``): a row-wide guess, a timeout or any unclassified node
-    keeps the full rerun and base-red path.
-    """
-    if any(row.get("timed_out") for row in rows) or _digest_has_clipped_test(rows):
-        return False
-    nodes, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
-    if not nodes or any(node.endswith("...") for node in nodes):
-        return False
-    if _red_totals(rows) != len(nodes):
-        return False
-    suspects, cause, _tail, scope = _environment_suspects(rows, tree)
-    return bool(cause) and scope == "node" and set(nodes) <= suspects
-
-
-def run_neighbour_tests(
-    selection: NeighbourSelection,
-    card: Mapping[str, Any],
-    *,
-    finalization_reuse: Mapping[str, Any] | None = None,
-    combined_tree: Mapping[str, Any] | None = None,
-    request_id: str | None = None,
-    candidate_paths: Iterable[Any] | None = None,
-    red_resume: Mapping[str, Any] | None = None,
-    corrected_paths: Iterable[Any] | None = None,
-    **kwargs: Any,
-) -> dict[str, Any]:
-    """:func:`_run_selection` holding one host slot for the whole stage.
-
-    NF-2026-02551: the run, its serial rerun and the base-red run each queued for
-    a slot of their own (81% of one 6257s neighbour stage was queueing); now they
-    share one thread-local hold, and the batches inside take no slot of their
-    own, so their rows report ``host_slot_wait_seconds`` 0.0 and time only their
-    commands. The stage's single wait still counts in the stage-level
-    ``duration_seconds``, as it did when it happened inside the first run.
-    NF-2026-02582: given the accept's ``combined_tree``, a green finalization
-    record of ``request_id`` whose candidate digests equal ``candidate_paths``'
-    in this tree narrows the run to the tests whose inputs changed since
-    finalization (:func:`_partial_reuse_plan`); any doubt runs them all and names
-    why under ``partial_reuse_declined``. A red subset refuses as usual.
-    NF-2026-02607: ``red_resume`` (a finalization replay's prior reuse) narrows the
-    run the same way from a prior red record (:func:`_red_resume_plan`) and never
-    from a green one. A narrowed run records no impact shard, and a red run's
-    exception carries the resume fields under :data:`NEIGHBOUR_RESUME_ATTR`.
-    NF-2026-02717: ``corrected_paths`` (an accept's manager correction) lets that
-    green record narrow a corrected candidate: the corrected paths count as changed.
-    """
-    if not selection.tests:
-        return selection.evidence()
-    plan: dict[str, Any] | None = None
-    declined = ""
-    if red_resume is not None or combined_tree is not None:
-        try:
-            if red_resume is not None:
-                plan = _red_resume_plan(
-                    selection, red_resume, combined_tree,
-                    workspace=kwargs.get("workspace"), request_id=request_id,
-                    candidate_paths=candidate_paths,
-                )
-            else:
-                plan = _partial_reuse_plan(
-                    selection, finalization_reuse, combined_tree or {},
-                    workspace=kwargs.get("workspace"), request_id=request_id,
-                    candidate_paths=candidate_paths, corrected_paths=corrected_paths,
-                )
-        except _PartialReuseDeclined as exc:
-            declined = str(exc)
-    discarded: dict[str, Any] = {}
-    if plan is not None and kwargs.pop("record_impact", False):
-        # A subset run would record a partial impact shard: none is recorded.
-        discarded["impact_recording_discarded"] = "partial_neighbour_run"
-    if plan is not None and not plan["rerun"]:
-        return {**_partial_evidence(selection, plan, None), **discarded}
-    subset = selection if plan is None else replace(selection, tests=tuple(plan["rerun"]))
-    # NF-2026-02541: a red-resumed stage reruns only the failed nodes, so it waits
-    # under the rerun class; every other stage (partial reuse too) stays finalization.
-    # The class only rises: inside an accept it is the accept class either way.
-    stage_class = (
-        host_heavy_slots.RERUN if plan is not None and red_resume is not None
-        else host_heavy_slots.FINALIZATION
-    )
-    # NF-2026-02604: a finalizer publishes that it queues for a host slot (and, via
-    # on_wait, that every slot was held), then that it runs; no-ops off a finalizer,
-    # where hold is called exactly as before.
-    on_wait = _finalizer.slot_wait_stage_callback()
-    hold_kwargs: dict[str, Any] = {} if on_wait is None else {"on_wait": on_wait}
-    _finalizer.note_stage(_finalizer.FINALIZER_STAGE_NEIGHBOURS_WAITING_SLOT)
-    try:
-        with host_heavy_slots.slot_priority(stage_class), host_heavy_slots.hold(
-            _workspace.MAX_VALIDATION_SECONDS, **hold_kwargs
-        ) as slot_wait:
-            _finalizer.note_stage(
-                _finalizer.FINALIZER_STAGE_NEIGHBOURS_RUNNING,
-                len(subset.tests),
-                slot_wait_seconds=0.0 if slot_wait is None else slot_wait["waited_seconds"],
-            )
-            evidence = _run_selection(subset, card, **kwargs)
-    except Exception as exc:
-        note = (
-            _plan_fields(plan) if plan is not None
-            else {PARTIAL_REUSE_DECLINED_KEY: declined} if declined else {}
-        )
-        if note:
-            try:
-                setattr(exc, NEIGHBOUR_RESUME_ATTR, note)
-            except AttributeError:  # an exception without a __dict__ keeps its text
-                pass
-        raise
-    finally:
-        _finalizer.note_stage("")
-    if slot_wait is not None and "duration_seconds" in evidence:
-        evidence["duration_seconds"] = round(
-            evidence["duration_seconds"] + slot_wait["waited_seconds"], 3
-        )
-    if plan is not None:
-        # A red subset raised inside _run_selection; one that returned is green --
-        # the rule run_finalization_neighbours stamps ``passed`` by, too.
-        evidence["passed"] = True
-        return {**_partial_evidence(selection, plan, evidence), **discarded}
-    if declined:
-        evidence[PARTIAL_REUSE_DECLINED_KEY] = declined
-    return evidence
-
-
-def _run_selection(
-    selection: NeighbourSelection,
-    card: Mapping[str, Any],
-    *,
-    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
-    workspace: Any,
-    route_metadata: Mapping[str, Any],
-    clock: Callable[[], float] = time.monotonic,
-    base_workspace: Callable[[Any, Mapping[str, Any]], AbstractContextManager[Any]] | None = None,
-    record_impact: bool = False,
-) -> dict[str, Any]:
-    """Run the selection through ``run`` and return its evidence.
-
-    ``run`` is the accept's own declared-validation runner, called as
-    ``run(workspace, authority, route_metadata)``. A failing, erroring or
-    evidence-free run raises ``WorkspaceError("neighbour_tests_failed:" + json)``
-    naming the selected and failed tests, so the card stays in review.
-    NF-2026-02070: a red run whose failed node ids parse (at most
-    ``MAX_FLAKY_RERUN_NODES``, NF-2026-01037/02740) re-runs only those nodes once,
-    serially; an all-green rerun is recorded as ``neighbour_flaky_rerun`` and does
-    not refuse. NF-2026-02101: nodes still red after that rerun (at most
-    ``MAX_BASE_RED_NODES``) run once more on
-    a full checkout of canonical HEAD as it is now (``base_workspace``, default
-    :func:`base_commit_workspace`); when every one of them fails there too the
-    failure is not the candidate's and is recorded as ``base_red`` instead of
-    refusing. A base that cannot be built or judged refuses as before.
-    NF-2026-02560: ``record_impact`` loads the test-impact recorder in the first
-    candidate attempt only; a green one sets ``impact_recorded``. Any other result
-    may be the recorder's doing: a red set the serial node rerun re-decides goes
-    straight to that rerun, which runs without the recorder (NF-2026-02740);
-    anything else runs the plain command once more, which decides everything above
-    exactly as without the recorder (``impact_recording_discarded``).
-    """
-    evidence = selection.evidence()
-    if not selection.tests:
-        return evidence
-    # NF-2026-01001: candidate, rerun and base all pin the candidate tree's config.
-    tree = _tree_root(workspace)
-    recorded = {"record_impact": True} if record_impact else {}
-    command = neighbour_command(selection.tests, tree=tree, **recorded)
-    evidence["command"] = command
-    started = stage_started = clock()  # NF-2026-02757: the stage budget runs from here
-    rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
-    if (
-        not record_impact
-        and rows
-        and rerunnable
-        and _red(rows)
-        and _environment_only_failure(rows, tree)
-    ):
-        # NF-2026-02757: every failed node is an environment fault, which a rerun or a
-        # base-red run cannot change: the candidate command ran exactly once. A
-        # recorder-loaded run may be the recorder's doing (NF-2026-02560/02740) and
-        # keeps its recorder-free rerun below.
-        raise _refusal(
-            selection.tests, rows, error, base_red_refused=ENVIRONMENT_FAILURE_NOT_RERUN,
-            tree=tree,
-        )
-    if record_impact:
-        if rows and not error and not _red(rows):
-            evidence[IMPACT_RECORDED_KEY] = True
-        elif not (rows and rerunnable and _env_skipped_only(rows)):
-            evidence["impact_recording_discarded"] = "recorded_run_not_green"
-            # NF-2026-02740: a red set the serial node rerun below re-decides (that rerun
-            # never loads the recorder) is not first rerun in full; only a run without
-            # one may be the recorder's doing, and only that reruns plain.
-            if not _rerun_plan(selection, rows, rerunnable and _red(rows))[0]:
-                command = neighbour_command(selection.tests, tree=tree)
-                evidence["command"] = command
-                rows, error, rerunnable = _attempt(run, workspace, card, command, route_metadata)
-    candidate_ended = clock()  # one reading serves the duration and the budget check
-    evidence["duration_seconds"] = round(max(0.0, candidate_ended - started), 3)
-    if rows and not error and not _red(rows):
-        evidence["validation"] = rows
-        return _with_unexecuted(evidence, selection, rows, tree)  # NF-2026-01130
-    if rows and rerunnable and _env_skipped_only(rows):
-        # NF-2026-02319: an env-skipped green row is evidence, not a refusal.
-        evidence["validation"] = rows
-        evidence[ENV_SKIPPED_KEY] = [
-            dict(item) for row in rows for item in row.get("env_skipped_tests") or ()
-        ]
-        return _with_unexecuted(evidence, selection, rows, tree)
-    nodes, no_rerun_reason = _rerun_plan(selection, rows, rerunnable and _red(rows))
-    if not nodes:
-        # NF-2026-02558: the base_red rule never ran -- say so instead of nothing.
-        # NF-2026-02583: and say which early exit of the rerun planner fired.
-        raise _refusal(
-            selection.tests,
-            rows,
-            error,
-            base_red_refused=RERUN_NOT_ATTEMPTED + no_rerun_reason,
-            tree=tree,
-        )
-    if _stage_budget_spent(candidate_ended, stage_started):
-        # NF-2026-02757: the stage's wall-clock budget is spent; no rerun or base-red
-        # is started and the failed nodes are named as deferred, never dropped.
-        raise _refusal(
-            selection.tests, rows, error,
-            base_red_refused=NEIGHBOUR_STAGE_BUDGET_EXHAUSTED, tree=tree, deferred=nodes,
-        )
-    rerun_command = neighbour_command(nodes, serial=True, tree=tree)
-    started = clock()
-    # NF-2026-02541: a few failed nodes outrank whole finalization suites for a slot.
-    with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
-        rerun_rows, rerun_error, rerun_verdict = _attempt(
-            run, workspace, card, rerun_command, route_metadata
-        )
-    rerun_ended = clock()  # one reading serves the duration and the budget check
-    rerun = {
-        "nodes": nodes,
-        "command": rerun_command,
-        "duration_seconds": round(max(0.0, rerun_ended - started), 3),
-        "validation": rerun_rows,
-    }
-    evidence["validation"] = rows
-    if not rerun_error and rerun_rows and not _red(rerun_rows):
-        evidence["neighbour_flaky_rerun"] = rerun
-        return _with_unexecuted(evidence, selection, rows, tree)
-    still_red = _rerun_nodes(selection, rerun_rows, rerun_verdict and _red(rerun_rows))
-    if still_red and _stage_budget_spent(rerun_ended, stage_started):
-        # NF-2026-02757: the stage's wall-clock budget is spent; base-red is not started.
-        raise _refusal(
-            selection.tests, rerun_rows, rerun_error, default_failed=nodes,
-            base_red_refused=NEIGHBOUR_STAGE_BUDGET_EXHAUSTED, tree=tree, deferred=still_red,
-        )
-    if still_red:
-        with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
-            base_red, refused = _base_red(
-                still_red, card, run=run, workspace=workspace, route_metadata=route_metadata,
-                clock=clock, base_workspace=base_workspace or base_commit_workspace,
-            )
-    else:
-        base_red, refused = None, "rerun_not_a_parseable_test_verdict"
-    if not base_red:
-        raise _refusal(
-            selection.tests, rerun_rows, rerun_error, default_failed=nodes,
-            base_red_refused=refused, tree=_tree_root(workspace),
-        )
-    evidence["neighbour_rerun"] = rerun
-    evidence["base_red"] = base_red
-    return evidence
 
 
 @contextmanager
@@ -3348,63 +2574,6 @@ def base_commit_workspace(workspace: Any, card: Mapping[str, Any]) -> Iterator[A
         _workspace.cleanup_workspace(base.repo, base.path, base.home)
 
 
-def _base_red(
-    nodes: Sequence[str],
-    card: Mapping[str, Any],
-    *,
-    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
-    workspace: Any,
-    route_metadata: Mapping[str, Any],
-    clock: Callable[[], float],
-    base_workspace: Callable[[Any, Mapping[str, Any]], AbstractContextManager[Any]],
-) -> tuple[dict[str, Any] | None, str]:
-    """The base-commit record when every one of ``nodes`` fails there too.
-
-    Unknown is never base_red: an unbuildable base, a refusal that is not a
-    plain test verdict, or a node that passes or goes unreported all yield
-    ``(None, reason)``, and the reason names which of those it was so the
-    refusal states its cause instead of swallowing it.
-    """
-    if len(nodes) > MAX_BASE_RED_NODES:
-        # NF-2026-02740: the base run checks out and expands a full canonical tree under
-        # the stage's heavy slot; past a handful of still-red nodes the candidate is
-        # refused instead of proven node by node.
-        return None, f"over_max_base_red_nodes:{len(nodes)}"
-    # The candidate tree's pin, so the base command is byte-identical to the rerun's.
-    command = neighbour_command(nodes, serial=True, tree=_tree_root(workspace))
-    # NF-2026-02604: a PROCESSING card says it is rerunning on the base (no-op off a finalizer).
-    _finalizer.note_stage(_finalizer.FINALIZER_STAGE_BASE_RED_RERUN, len(nodes))
-    try:
-        with ExitStack() as stack:
-            # Neighbour refactor Phase 0.4: the base tree is built (disk IO, no tests)
-            # with the stage's heavy slot given back; it is queued for before the run.
-            with host_heavy_slots.released(_workspace.MAX_VALIDATION_SECONDS):
-                base = stack.enter_context(base_workspace(workspace, card))
-            # Timed once the base exists: an unbuildable base reads no clock.
-            started = clock()
-            rows, error, verdict = _attempt(run, base, card, command, route_metadata)
-            seconds = round(max(0.0, clock() - started), 3)
-    except Exception as exc:  # an unbuildable base is unknown, and unknown never excuses a failure
-        return None, f"base_unavailable:{type(exc).__name__}:{exc}"
-    finally:
-        _finalizer.note_stage("")  # the base rerun is over: its stage must not outlive it
-    if not verdict:
-        return None, f"base_not_a_test_verdict:{error or 'no_rows'}"
-    failed, _first = _failed_tests(rows, MAX_RERUN_NODES + 1)
-    green = [node for node in nodes if node not in failed] if _red(rows) else list(nodes)
-    if green:
-        return None, "base_green:" + ",".join(green)
-    return {
-        "nodes": list(nodes),
-        # The commit the base run actually checked out: canonical HEAD at this run.
-        "base_oid": getattr(base, "base_oid", None),
-        "base_source": "canonical_head",
-        "command": command,
-        "duration_seconds": seconds,
-        "validation": rows,
-    }, ""
-
-
 # NF-2026-02069: the neighbour run moves to finalization, on the same sealed
 # combined tree the declared validations ran in; accept reuses a green record
 # only when its own validation reuse matched that tree.
@@ -3428,20 +2597,6 @@ def _refusal_detail(error: str) -> dict[str, Any]:
     except ValueError:
         return {}
     return detail if isinstance(detail, dict) else {}
-
-
-def _failure_kind(cause: BaseException | None, failed_names: Sequence[str]) -> str:
-    """Name what a red neighbour run proved (NF-2026-02436).
-
-    Only a run whose refusal (or candidate rows) names failed tests is a test
-    verdict; a refusal with no named failure is ``unrunnable``, never a test
-    failure, so it is not routed to ``validation_failed`` without evidence.
-    """
-    if isinstance(cause, _workspace.ValidationEnvironmentBlocked):
-        return FAILURE_KIND_ENVIRONMENT
-    if failed_names:
-        return FAILURE_KIND_TEST
-    return FAILURE_KIND_UNRUNNABLE
 
 
 # NF-2026-02637: pytest's "no tests were collected" exit code.
@@ -3827,41 +2982,6 @@ def discard_impact_shard(repo_root: Path | str, request_id: str) -> dict[str, An
     return _impact_result(None, None if removed else "no_request_shard")
 
 
-def red_neighbour_view(recorded: Any) -> dict[str, Any] | None:
-    """NF-2026-02436: the named view of a red neighbour record, else ``None``.
-
-    Only ``passed is False`` is red; a green, absent or malformed record is not.
-    A record written before ``failed`` was stored falls back to its refusal text.
-    """
-    if not isinstance(recorded, Mapping) or recorded.get("passed") is not False:
-        return None
-    error = str(recorded.get("error") or "")
-    detail = _refusal_detail(error)
-    names = recorded.get("failed")
-    if not isinstance(names, list):
-        names = detail.get("failed")
-    selected = recorded.get("selected")
-    return {
-        "selected": [str(test) for test in selected] if isinstance(selected, list) else [],
-        "failed": (
-            [str(name) for name in names][:MAX_REPORTED_FAILURES]
-            if isinstance(names, list) else []
-        ),
-        "failure_kind": str(recorded.get("failure_kind") or ""),
-        "first_failure": str(
-            recorded.get("first_failure") or detail.get("first_failure") or error
-        )[:_FIRST_FAILURE_CHARS],
-        # NF-2026-02558: why each node was charged, and why base_red did not excuse it.
-        "failure_reasons": _reasons_of(
-            recorded.get("failure_reasons") or detail.get("failure_reasons")
-        ),
-        "base_red": bool(recorded.get("base_red") or detail.get("base_red")),
-        "base_red_refused": str(
-            recorded.get("base_red_refused") or detail.get("base_red_refused") or ""
-        )[:_FIRST_FAILURE_CHARS],
-    }
-
-
 def _view_detail(view: Mapping[str, Any], **extra: Any) -> str:
     named: dict[str, Any] = {}
     if view.get("failure_reasons"):
@@ -3881,59 +3001,6 @@ def _view_detail(view: Mapping[str, Any], **extra: Any) -> str:
         "tests": list(view["selected"]),
     }
     return _fit_detail(detail)
-
-
-def finalization_neighbour_refusal(
-    recorded: Any, validations: Sequence[Mapping[str, Any]]
-) -> WorkspaceError | None:
-    """The error a red finalization record finalizes with, ``None`` when it is not red.
-
-    A test verdict is a ``ValidationRunError`` (``validation_failed``, the
-    declared-validation failure route), an environment block a
-    ``ValidationEnvironmentBlocked`` (as a declared one), and a run with no
-    verdict a plain ``WorkspaceError`` (``finalize_failed``). The rows are the
-    declared ``validations`` then the neighbour run's own, stamped
-    ``finalization_neighbour``, whose digests name the failed tests.
-    """
-    view = red_neighbour_view(recorded)
-    if view is None:
-        return None
-    rows = [dict(row) for row in validations] + [
-        {**dict(row), "finalization_neighbour": True}
-        for row in recorded.get("validation") or ()
-        if isinstance(row, Mapping)
-    ]
-    text = _view_detail(view, failure_kind=view["failure_kind"])
-    error: WorkspaceError
-    if view["failure_kind"] == FAILURE_KIND_TEST:
-        error = ValidationRunError(
-            "validation_failed:" + FINALIZATION_FAILURE_PREFIX + text, rows
-        )
-    elif view["failure_kind"] == FAILURE_KIND_ENVIRONMENT:
-        error = _workspace.ValidationEnvironmentBlocked(
-            "validation_environment_blocked:" + FINALIZATION_FAILURE_PREFIX + text, rows,
-            restriction=str(recorded.get("restriction") or "") or "finalization_neighbour_tests",
-        )
-    else:
-        # NF-2026-01025: no verdict still names its cause -- the named refusal reason,
-        # the exit code, the exact neighbour command and the tail of what it printed.
-        cause = {
-            key: recorded.get(key)
-            for key in ("cause", "exit_code", "command", "output_tail")
-            if recorded.get(key) not in (None, "")
-        }
-        error = WorkspaceError(
-            FINALIZATION_UNRUNNABLE_PREFIX
-            + _view_detail(view, failure_kind=view["failure_kind"], **cause)
-        )
-        # NF-2026-02488: the finalizer persists ``getattr(exc, "results", None)`` as the
-        # attempt's validation rows; carry them so the cause is not lost with the error text.
-        error.results = rows  # type: ignore[attr-defined]
-    # NF-2026-02471: the error text is cut at ~500 chars by the store; the full record
-    # (cause, exit_code, full command, output_tail, rows, selected tests) rides on the
-    # refusal so the finalizer persists it uncut into the attempt artifact.
-    error.neighbour_record = dict(recorded)  # type: ignore[attr-defined]
-    return error
 
 
 def _matched_finalization_record(
