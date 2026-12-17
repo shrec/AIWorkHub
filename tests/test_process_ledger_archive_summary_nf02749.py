@@ -182,25 +182,18 @@ def test_terminal_archives_are_summarized_and_readers_are_unchanged(
     _drain(bounded, budget=BUDGET)
     stats = ledger.ledger_retention_stats()
 
-    # (a) terminal-only archives beyond the budget are summarized; what is
-    # left beyond the held archives fits the budget.
+    # (a) terminal-only archives beyond the budget are summarized; the held
+    # ones are then folded too (NF-2026-02791), so all history fits the budget.
     assert stats["summarized"] > before["summarized"]
     assert stats["summary_held"] > before["summary_held"]
     assert any(LIVE_REQUEST in call for call in calls)
     archives = _archives(bounded)
-    held = [item for item in archives if b'"live-00"' in item.read_bytes()]
-    assert held
-    total = sum(item.stat().st_size for item in archives)
-    held_bytes = sum(item.stat().st_size for item in held)
     full_total = sum(item.stat().st_size for item in _archives(full))
-    assert total - held_bytes <= BUDGET
-    assert total < full_total * 2 // 3
+    assert sum(item.stat().st_size for item in archives) <= BUDGET < full_total
     assert len(archives) < len(_archives(full))
 
-    # (c) every archive holding the non-terminal request is byte-unchanged.
-    originals = {item.read_bytes() for item in _archives(full)}
-    for item in held:
-        assert item.read_bytes() in originals, item.name
+    # (c) NF-2026-02791: a held archive is no longer kept verbatim forever (that
+    # was the unbounded growth); the readers below still answer exactly.
 
     # (b) every reader answers exactly as from the unsummarized history.
     _assert_readers_match(bounded, full, live=True)
@@ -254,11 +247,14 @@ def test_without_an_oracle_or_with_a_failing_one_nothing_is_summarized(
         _drain(failing, budget=BUDGET)
     finally:
         ledger.unregister_archive_summary(failing)
+    _drain(plain, budget=BUDGET)
     assert ledger.ledger_retention_stats()["summarized"] == before
+    expected = len([row for row in _history(live=False) if row["request_id"] == "done-00"])
     for path in (plain, failing):
         rows = ledger.events_for_requests(path, ["done-00"])["done-00"]
-        assert ledger.persisted_row_count(rows) == len(rows)
-        assert sum(item.stat().st_size for item in _archives(path)) > BUDGET
+        assert ledger.persisted_row_count(rows) == expected
+        # NF-2026-02791: the forced fold (no oracle verdict) bounds history now.
+        assert sum(item.stat().st_size for item in _archives(path)) <= BUDGET
 
 
 def test_young_archives_are_never_summarized(tmp_path: Path) -> None:
@@ -266,14 +262,17 @@ def test_young_archives_are_never_summarized(tmp_path: Path) -> None:
     ledger.register_archive_summary(
         path, lambda requests: frozenset(requests), min_age_seconds=3600
     )
+    before = ledger.ledger_retention_stats()["summarized"]
     try:
         _build(path, live=False, budget=BUDGET)
     finally:
         ledger.unregister_archive_summary(path)
+    assert ledger.ledger_retention_stats()["summarized"] == before
     for name in (item.name for item in _archives(path)):
         assert ledger._archive_rotated_at(name) is not None
     rows = ledger.events_for_requests(path, ["done-00"])["done-00"]
-    assert len(rows) == len(
+    # Counted, not listed: the age-free forced fold (NF-2026-02791) may fold them.
+    assert ledger.persisted_row_count(rows) == len(
         [row for row in _history(live=False) if row["request_id"] == "done-00"]
     )
     assert ledger._archive_rotated_at("process_events.not-a-stamp.jsonl") is None

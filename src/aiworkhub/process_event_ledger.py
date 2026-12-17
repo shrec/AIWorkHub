@@ -947,6 +947,8 @@ _RETENTION_STATS: dict[str, int] = {
     "failed": 0,
     "summarized": 0,
     "summary_held": 0,
+    # Archives the forced fold rewrote (NF-2026-02791).
+    "folded": 0,
 }
 
 
@@ -1649,6 +1651,32 @@ def _compact_archive(
 # ``_retire_member`` protocol above, and once a rewrite or retire is published
 # the key indexes and checkpoints naming that archive are unlinked (they
 # could only be rejected and rebuilt).
+#
+# The forced fold (NF-2026-02791). Held archives were kept verbatim forever:
+# one request stuck in ``starting`` (or any request the oracle cannot call
+# terminal, or a process that never registered an oracle) kept a whole
+# archive, so history grew past ``max_archive_bytes`` without limit (measured:
+# 1076 MiB against a 384 MiB bound) and every reader fallback that streams
+# all archives paid for it. The summary's exactness argument above never used
+# terminality: a row appended later folds after every archived row, so
+# keeping the last carrier of each field per partition is exact for live
+# requests too. So once no ordinary step is due and the rotated history is
+# still over ``max_archive_bytes`` (``_fold_step``), the OLDEST archive not
+# folded at its current mark is summarized without oracle, task or age gate;
+# when the two oldest are both folded they are merged (beyond ``merge_bytes``
+# if need be: one step still reads two archives) and the merged target is
+# folded again, which collapses a request's rows spread over both. The fold
+# is recorded in the manifest's ``summarized`` table at the archive's mark,
+# so a pass over an unchanged, folded set reads and rewrites nothing (an
+# archive already folded at its mark is never rewritten again) and every
+# untouched archive keeps its checkpoint and key index. What a fold cannot
+# drop -- one latest row per partition and field, closure, error and
+# failure rows, rows without a request id -- is the floor: a single folded
+# archive still above the bound stops the fold and is counted ``over_budget``.
+# Beside a spill only archives known to be ordered are folded, as above.
+# Every reader fallback (``iter_events``, ``_iter_events_containing``)
+# streams the rotated archives, so once retention drains it reads at most
+# ``max_archive_bytes`` of them (plus that floor) instead of all history.
 
 ARCHIVE_SUMMARY_MIN_AGE_SECONDS = 24 * 60 * 60
 _SUMMARY_RECHECK_SECONDS = 60 * 60
@@ -1738,10 +1766,12 @@ def _summary_partition(row: Mapping[str, Any]) -> tuple[str, ...]:
 
 
 def _summary_keep(
-    archive: Path, policy: ArchiveSummaryPolicy
+    archive: Path, policy: ArchiveSummaryPolicy | None
 ) -> set[int] | None:
     """Line indexes of ``archive``'s request rows a summary keeps, or ``None``
-    when the archive must be held (see the section comment)."""
+    when the archive must be held (see the section comment). ``policy=None``
+    is the forced fold (NF-2026-02791): the same rows are kept whatever the
+    requests' states, so it is never held."""
 
     carriers: dict[tuple[str, ...], dict[str, int]] = {}
     keep: set[int] = set()
@@ -1764,6 +1794,10 @@ def _summary_keep(
             for name in row:
                 if name != COLLAPSED_COUNT_FIELD:
                     last[name] = line_index
+    if policy is None:
+        for last in carriers.values():
+            keep.update(last.values())
+        return keep
     # No request at all is no evidence of terminality: held, never vacuous.
     if not tasks or not all(tasks.values()):
         return None
@@ -1918,9 +1952,13 @@ def _summary_due(
 
 
 def _summarize_archive(
-    path: Path, manifest: dict[str, Any], archive: Path, policy: ArchiveSummaryPolicy
+    path: Path,
+    manifest: dict[str, Any],
+    archive: Path,
+    policy: ArchiveSummaryPolicy | None,
 ) -> None:
-    """One step: summarize ``archive`` in place, or record it as held."""
+    """One step: summarize ``archive`` in place, or record it as held.
+    ``policy=None`` is the forced fold (NF-2026-02791): never held."""
 
     held: dict[str, list[int]] = manifest.setdefault("held", {})
     keep = _summary_keep(archive, policy)
@@ -1933,7 +1971,7 @@ def _summarize_archive(
         _publish_compacted(
             _write_compacted(path, [archive], plan.drop, plan.collapsed), archive
         )
-        _count_retention("summarized")
+        _count_retention("summarized" if policy is not None else "folded")
         _count_retention("rows_dropped", len(plan.drop))
     mark = _archive_mark(archive)
     held.pop(archive.name, None)
@@ -1955,12 +1993,16 @@ def _retention_step(
     """Run the oldest pending retention step; ``False`` when none is due.
 
     With a summary ``policy`` an archive merges only once summarized (a held
-    archive is never rewritten) and compaction never merges on its own."""
+    archive is never rewritten) and compaction never merges on its own. When
+    no such step is due and the history is still over ``max_archive_bytes``,
+    the oldest archives are folded whatever their requests' states
+    (``_fold_step``, NF-2026-02791)."""
 
     segments = [item for item in ledger_paths(path) if item != path]
     archives = [item for item in segments if not _is_spill(path, item)]
     spill = len(archives) != len(segments)
-    sizes = [_archive_mark(item)[0] for item in archives]
+    all_marks = [_archive_mark(item) for item in archives]
+    sizes = [mark[0] for mark in all_marks]
     kept_bytes = 0
     split = len(archives)
     while split and kept_bytes + sizes[split - 1] <= max_archive_bytes:
@@ -1970,7 +2012,7 @@ def _retention_step(
     compacted: dict[str, list[int]] = manifest["compacted"]
     deferred: dict[str, list[int]] = manifest.setdefault("deferred", {})
     summarized: dict[str, list[int]] = manifest.setdefault("summarized", {})
-    marks = [_archive_mark(item) for item in dropped]
+    marks = all_marks[:split]
     done = [
         compacted.get(item.name) == mark for item, mark in zip(dropped, marks)
     ]
@@ -2017,9 +2059,52 @@ def _retention_step(
         if spill and not _ordered_chain(manifest["order"], group):
             continue
         if _merge_archives(
-            path, manifest, group, spill=spill, summarized=policy is not None
+            path,
+            manifest,
+            group,
+            spill=spill,
+            summarized=policy is not None
+            or all(summarized.get(item.name) is not None for item in group),
         ):
             return True
+    return _fold_step(path, manifest, archives, all_marks, spill=spill,
+                      max_archive_bytes=max_archive_bytes, merge_bytes=merge_bytes)
+
+
+def _fold_step(
+    path: Path,
+    manifest: dict[str, Any],
+    archives: Sequence[Path],
+    marks: Sequence[list[int]],
+    *,
+    spill: bool,
+    max_archive_bytes: int,
+    merge_bytes: int,
+) -> bool:
+    """The last-resort step (NF-2026-02791): ``True`` when it folded or
+    merged one archive. See the section comment above. A merge never grows
+    past ``merge_bytes``, so one step rewrites at most one active file's
+    worth even when the folded history alone stays over the bound."""
+
+    if sum(mark[0] for mark in marks) <= max_archive_bytes:
+        return False
+    summarized: dict[str, list[int]] = manifest.setdefault("summarized", {})
+    for position, archive in enumerate(archives):
+        if spill and archive.name not in manifest["order"]:
+            return False  # not known to be ordered: waits for a spill-free rotation
+        if summarized.get(archive.name) != marks[position]:
+            _summarize_archive(path, manifest, archive, None)
+            return True
+        following = position + 1
+        if (
+            following < len(archives)
+            and summarized.get(archives[following].name) == marks[following]
+            and marks[position][0] + marks[following][0] <= merge_bytes
+        ):
+            group = [archive, archives[following]]
+            if spill and not _ordered_chain(manifest["order"], group):
+                return False
+            return _merge_archives(path, manifest, group, spill=spill, summarized=True)
     return False
 
 
@@ -2045,8 +2130,10 @@ def _apply_archive_retention(
         _save_retention_manifest(path, manifest)
         if not finished:
             return False
-        if policy is not None:
-            _retire_archive_indexes(path, retiring)
+        # A finished merge rewrote its target and retired its members, with
+        # or without a summary policy (a forced fold, NF-2026-02791, has none):
+        # their indexes and checkpoints could only be rejected and rebuilt.
+        _retire_archive_indexes(path, retiring)
     _remove_orphan_compactions(path)
     steps = 0
     while steps < _RETENTION_STEPS_PER_CALL and _retention_step(

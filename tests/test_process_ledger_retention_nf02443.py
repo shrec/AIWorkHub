@@ -645,7 +645,8 @@ def test_failed_retire_after_published_merge_never_shows_rows_twice(
 
     # Once a retire succeeds the merge finishes, still without a change.
     monkeypatch.undo()
-    _drain(path, max_archive_bytes=2048, merge_bytes=10**6)
+    # Unbounded here: a 2048 bound now folds rows on (NF-2026-02791), changing literal rows.
+    _drain(path, max_archive_bytes=10**12, merge_bytes=10**6)
     assert ledger._load_retention_manifest(path)["pending"] is None
     assert not any(item.exists() for item in members)
     ledger.reset_request_event_cache()
