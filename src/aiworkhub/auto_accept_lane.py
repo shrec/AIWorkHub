@@ -145,12 +145,11 @@ OWNER_DEAD = "dead"
 OWNER_UNKNOWN = "unknown"
 # The accept itself measured ~3 min; an unknown owner's claim older than this 10x headroom is stale.
 ATTEMPT_STALE_SECONDS = 1800
-# ``accept_step`` refuses the FIRST accept with ``host_validation_pending`` while it starts the
-# background host validation; run_attempt waits that out. The wait stays below
-# ATTEMPT_STALE_SECONDS so the running row is never reclaimed as interrupted mid-wait.
-HOST_PENDING_WAIT_SECONDS = 1500
-HOST_PENDING_POLL_SECONDS = 15
-REASON_HOST_PENDING_TIMEOUT = "host_validation_pending_timeout"
+# The host-pending wait lives in host_validation_stage (one definition); these are aliases.
+# The wait stays below ATTEMPT_STALE_SECONDS so the running row is never reclaimed mid-wait.
+HOST_PENDING_WAIT_SECONDS = host_validation_stage.HOST_PENDING_WAIT_SECONDS
+HOST_PENDING_POLL_SECONDS = host_validation_stage.HOST_PENDING_POLL_SECONDS
+REASON_HOST_PENDING_TIMEOUT = host_validation_stage.REASON_HOST_PENDING_TIMEOUT
 
 # The manager wake an auto-accepted chain enqueues: the one the manager already consumes.
 CALLBACK_TRANSITION = "review_ready"
@@ -582,14 +581,7 @@ def _disposition_facts(value: Any) -> dict[str, Any]:
     }
 
 
-def _host_pending(accepted: Any) -> bool:
-    """True for the transient refusal ``accept_step`` answers while host validation starts."""
-
-    return (
-        isinstance(accepted, Mapping)
-        and accepted.get("ok") is not True
-        and str(accepted.get("error") or "") == host_validation_stage.PENDING_REFUSAL
-    )
+_host_pending = host_validation_stage.host_pending
 
 
 def run_attempt(
@@ -626,20 +618,11 @@ def run_attempt(
         }
         if not eligible:
             return {**outcome, "state": STATE_REFUSED, "reasons": reasons}
-        accepted = accept_fn(manager, repo=repo, task_id=task_id, request_id=request_id)
-        if _host_pending(accepted):
-            deadline = clock_fn() + HOST_PENDING_WAIT_SECONDS
-            while _host_pending(accepted):
-                if clock_fn() >= deadline:
-                    return {
-                        **outcome,
-                        "state": STATE_FAILED,
-                        "reasons": [f"{REASON_ACCEPT_REFUSED}:{REASON_HOST_PENDING_TIMEOUT}"],
-                    }
-                sleep_fn(HOST_PENDING_POLL_SECONDS)
-                accepted = accept_fn(
-                    manager, repo=repo, task_id=task_id, request_id=request_id
-                )
+        accepted = host_validation_stage.wait_out_host_pending(
+            lambda: accept_fn(manager, repo=repo, task_id=task_id, request_id=request_id),
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
     except Exception as exc:  # noqa: BLE001 -- every failure returns to the manager
         return {
             **outcome,

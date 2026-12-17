@@ -75,6 +75,49 @@ GENERATED_JOINED_EVENT = "host_stage_generated_joined"
 GENERATED_REVERTED_EVENT = "host_stage_generated_join_reverted"
 PENDING_REFUSAL = "host_validation_pending"
 ERROR_REFUSAL = "host_validation_error"
+# ``accept_step`` refuses the FIRST accept with ``host_validation_pending`` while it starts the
+# background host validation; every caller that must reach a final answer waits that out with
+# ``wait_out_host_pending``. The wait stays below the auto-accept lane's ATTEMPT_STALE_SECONDS
+# (1800) so its running row is never reclaimed as interrupted mid-wait.
+HOST_PENDING_WAIT_SECONDS = 1500
+HOST_PENDING_POLL_SECONDS = 15
+REASON_HOST_PENDING_TIMEOUT = "host_validation_pending_timeout"
+
+
+def host_pending(accepted: Any) -> bool:
+    """True for the transient refusal ``accept_step`` answers while host validation starts."""
+
+    return (
+        isinstance(accepted, Mapping)
+        and accepted.get("ok") is not True
+        and str(accepted.get("error") or "") == PENDING_REFUSAL
+    )
+
+
+def wait_out_host_pending(
+    run: Callable[[], Any],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+) -> Any:
+    """Call ``run`` until its answer is not the host-pending refusal.
+
+    A pending answer is retried every ``HOST_PENDING_POLL_SECONDS`` until a
+    non-pending answer (returned unchanged) or the ``HOST_PENDING_WAIT_SECONDS``
+    deadline, which answers ``{"ok": False, "error": REASON_HOST_PENDING_TIMEOUT}``.
+    An exception from ``run`` propagates to the caller.
+    """
+
+    accepted = run()
+    if not host_pending(accepted):
+        return accepted
+    deadline = clock_fn() + HOST_PENDING_WAIT_SECONDS
+    while host_pending(accepted):
+        if clock_fn() >= deadline:
+            return {"ok": False, "error": REASON_HOST_PENDING_TIMEOUT}
+        sleep_fn(HOST_PENDING_POLL_SECONDS)
+        accepted = run()
+    return accepted
 DISCARD_REFUSED = "discard_refused_outside_root"
 HOST_FIELDS = ("host_commands", "host_sweep")
 MAX_HOST_COMMANDS = 16

@@ -42,6 +42,7 @@ import contextvars
 import hashlib
 import json
 import threading
+import time
 import traceback
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -288,17 +289,31 @@ def _start_thread(
 
 
 def run_job(
-    directory: Path, token: str, job: str, request_id: str, task_id: str, digest: str, run: Runner
+    directory: Path,
+    token: str,
+    job: str,
+    request_id: str,
+    task_id: str,
+    digest: str,
+    run: Runner,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> None:
     """Run the accept, persist its reply as the one result, wake the manager.
 
-    The marker is released on every exit. A raising accept is recorded as a
-    named refusal with its traceback in the job log, never as a pass; only the
-    server process dying leaves the marker for the attempt bound.
+    The accept answers ``host_validation_pending`` while it starts the host
+    stage (always, for candidate bytes without a final stage result); that
+    transient refusal is waited out like the auto-accept lane does
+    (``hvs.wait_out_host_pending``) with the marker held, and only the final
+    outcome is stored and announced once. The marker is released on every exit.
+    A raising accept is recorded as a named refusal with its traceback in the
+    job log, never as a pass; only the server process dying leaves the marker
+    for the attempt bound.
     """
     try:
         try:
-            outcome = run()
+            outcome = hvs.wait_out_host_pending(run, sleep_fn=sleep_fn, clock_fn=clock_fn)
         except Exception as exc:  # noqa: BLE001 -- recorded by name below
             # An unwritable job log must not lose the named refusal or its wake.
             with contextlib.suppress(OSError):
