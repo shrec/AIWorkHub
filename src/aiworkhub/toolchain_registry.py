@@ -301,6 +301,25 @@ def load_registry(root: Path | None = None) -> ToolchainRegistry:
     return parse_registry(raw, root)
 
 
+def registry_digest(root: Path | None = None) -> str:
+    """Content digest of the registry file under ``root``, for keying memos (NF-2026-02781).
+
+    ``absent`` for a missing file or unbound root, else the sha256 of the same
+    bounded bytes :func:`load_registry` parses -- no parse, so an invalid
+    registry still yields a digest and the launch path names the refusal.
+    An unreadable or oversized file yields a never-repeating token, so an
+    error state is re-checked on the next run and never served from a memo.
+    """
+    resolved = _registry_root(root)
+    if resolved is None:
+        return "absent"
+    try:
+        raw = _read_registry_bytes(resolved)
+    except Exception:  # fail closed: unknown registry state never matches a memo
+        return f"unreadable:{os.urandom(8).hex()}"
+    return "absent" if raw is None else hashlib.sha256(raw).hexdigest()
+
+
 REGISTRY_DOC_RELPATH = "docs/GETTING_STARTED.md#toolchain-registry"
 REGISTRY_ABSENT_HINT = (  # <= 160 chars: the bootstrap block caps hint/reason text there
     f"Register compilers outside system trees in {REGISTRY_RELATIVE_PATH.as_posix()} "

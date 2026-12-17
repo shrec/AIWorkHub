@@ -10596,7 +10596,9 @@ MAX_VALIDATION_OUTPUT_PAGE_BYTES = 8 * 1024
 # candidate-bytes half is what makes it safe: an edit to ANY allowed_writes path
 # changes the key, so a stale pass can never be served after a change.
 MAX_VALIDATION_MEMO_ENTRIES = 32
-_VALIDATION_MEMO: dict[tuple[str, str, str], dict[str, Any]] = {}
+# (request_id, command_sha256, candidate_bytes_sha256, toolchain_registry_digest)
+_ValidationMemoKey = tuple[str, str, str, str]
+_VALIDATION_MEMO: dict[_ValidationMemoKey, dict[str, Any]] = {}
 _VALIDATION_MEMO_LOCK = threading.Lock()
 # The auto-attached exit preflight is one-shot per (task, request): a worker
 # that finishes a green validation gets the contract diagnostics in that same
@@ -10633,7 +10635,7 @@ def _validation_memo_reset() -> None:
 
 
 def _cached_validation_receipt(
-    ctx: WorkerToolContext, memo_key: tuple[str, str, str], index: int
+    ctx: WorkerToolContext, memo_key: _ValidationMemoKey, index: int
 ) -> dict[str, Any] | None:
     """The memoised receipt for ``memo_key``, audited as a memo hit, or None."""
 
@@ -10654,8 +10656,28 @@ def _cached_validation_receipt(
     return {**cached, "unchanged_since_last_run": True, "index": index}
 
 
+def _validation_memo_key(
+    ctx: WorkerToolContext,
+    command_sha256: str,
+    candidate_digest: str,
+    registry_root: Any,
+) -> _ValidationMemoKey:
+    """The memo key for one validation row (NF-2026-02781).
+
+    The toolchain registry's content digest is part of the key: the resolved
+    ``path_prepend``/env a row runs with derives from ``toolchains.json``, so an
+    edit under this running server must miss the memo instead of replaying a
+    receipt produced under the old PATH.  ``candidate_digest`` stays at index 2.
+    """
+
+    from .toolchain_registry import registry_digest
+
+    root = Path(registry_root) if registry_root is not None else None
+    return (str(ctx.request_id), command_sha256, candidate_digest, registry_digest(root))
+
+
 def _remember_validation_receipt(
-    memo_key: tuple[str, str, str], receipt: Mapping[str, Any]
+    memo_key: _ValidationMemoKey, receipt: Mapping[str, Any]
 ) -> None:
     with _VALIDATION_MEMO_LOCK:
         _VALIDATION_MEMO[memo_key] = dict(receipt)
@@ -11078,7 +11100,9 @@ def _run_one_validation(
     from . import worker_workspace
 
     command_sha256 = hashlib.sha256(command.encode("utf-8")).hexdigest()
-    memo_key = (str(ctx.request_id), command_sha256, candidate_digest)
+    memo_key = _validation_memo_key(
+        ctx, command_sha256, candidate_digest, getattr(workspace, "repo", None)
+    )
     if not force:
         cached = _cached_validation_receipt(ctx, memo_key, index)
         if cached is not None:
@@ -11304,10 +11328,12 @@ def _run_contained_validations(
     from . import worker_workspace
 
     receipts: dict[int, dict[str, Any]] = {}
-    pending: list[tuple[int, str, tuple[str, str, str]]] = []
+    pending: list[tuple[int, str, _ValidationMemoKey]] = []
     for position in selected:
         command_sha256 = hashlib.sha256(commands[position].encode("utf-8")).hexdigest()
-        memo_key = (str(ctx.request_id), command_sha256, candidate_digest)
+        memo_key = _validation_memo_key(
+            ctx, command_sha256, candidate_digest, getattr(workspace, "repo", None)
+        )
         cached = None if force else _cached_validation_receipt(ctx, memo_key, position)
         if cached is None:
             pending.append((position, command_sha256, memo_key))
@@ -11398,7 +11424,7 @@ def _contained_validation_receipt(
     index: int,
     command: str,
     command_sha256: str,
-    memo_key: tuple[str, str, str],
+    memo_key: _ValidationMemoKey,
     row: Mapping[str, Any] | None,
     failure: str,
     run_dir: Path,
