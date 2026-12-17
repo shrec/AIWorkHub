@@ -150,8 +150,11 @@ _CANDIDATE_OVERLAY_DIR = (
 _CANDIDATE_OVERLAY_SCHEMA = "aiworkhub.manager_candidate_overlay.v1"
 
 
+_READABLE_CANDIDATE_STATES = ("review_ready", "validation_failed")
+
+
 def _resolve_review_candidate(request_id: str) -> _ReviewCandidate:
-    """Resolve a review_ready request to its verified, sealed candidate worktree.
+    """Resolve a review_ready or validation_failed request to its sealed candidate worktree.
 
     Read-only: nothing is written, staged or touched in the worktree, and any
     identity, state, shape or hash discrepancy raises instead of degrading.
@@ -167,9 +170,12 @@ def _resolve_review_candidate(request_id: str) -> _ReviewCandidate:
     task_id = str(split_lifecycle_tail(events)[0].get("task_id") or "")
     if not task_id:
         raise _CandidateOverlayError("candidate_task_missing")
+    # NF-2026-02773: same two-state rule as the quality-review target
+    # (NF-2026-01845); a validation_failed candidate is readable for rework
+    # diagnosis, every later identity/hash check is unchanged.
     if not any(
         str(event.get("task_id") or "") == task_id
-        and str(event.get("state") or "") == "review_ready"
+        and str(event.get("state") or "") in _READABLE_CANDIDATE_STATES
         for event in events
     ):
         raise _CandidateOverlayError("candidate_not_review_ready")
@@ -180,7 +186,7 @@ def _resolve_review_candidate(request_id: str) -> _ReviewCandidate:
     if not (
         str(card.get("status") or "") == "review"
         and str(card.get("worker_status") or "") == "review"
-        and str(card.get("terminal_substatus") or "") == "review_ready"
+        and str(card.get("terminal_substatus") or "") in _READABLE_CANDIDATE_STATES
     ):
         raise _CandidateOverlayError("candidate_not_review_ready")
     evidence = (card.get("terminal_review") or {}).get("evidence") or {}
