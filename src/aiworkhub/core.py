@@ -9249,9 +9249,18 @@ def reroute_launch_identity(
         )
         if len(route_matches) != 1:
             reason = "workforce_route_absent" if not route_matches else "workforce_route_ambiguous"
+            # NF-2026-01185: a row advertising this adapter but launching on a
+            # fallback names the runner+adapter rank lists for it.
+            hint = (
+                workforce_catalog.advertised_route_hint(
+                    catalog.get("workers") or [], to_runner, to_adapter_id
+                )
+                if not route_matches
+                else ""
+            )
             return _lifecycle_error(
                 f"reroute_target_rejected:{reason}:"
-                f"runner={to_runner}:adapter={to_adapter_id}"
+                f"runner={to_runner}:adapter={to_adapter_id}{hint}"
             )
         catalog_route = route_matches[0]
         to_adapter_id = str(catalog_route.get("effective_adapter_id") or "")
@@ -9262,14 +9271,11 @@ def reroute_launch_identity(
                 f"runner={to_runner}:adapter={to_adapter_id}:"
                 f"expected={expected_model}:got={to_model}"
             )
-        if not catalog_route.get("enabled"):
+        # NF-2026-01185: the one eligibility rule rank and the catalog call.
+        eligibility = workforce_catalog.route_eligibility(catalog_route, card=card)
+        if eligibility:
             return _lifecycle_error(
-                "reroute_target_rejected:workforce_route_disabled:"
-                f"runner={to_runner}:model={to_model}"
-            )
-        if not catalog_route.get("launch_eligible") or not catalog_route.get("available"):
-            return _lifecycle_error(
-                "reroute_target_rejected:workforce_route_unavailable:"
+                f"reroute_target_rejected:{eligibility}:"
                 f"runner={to_runner}:model={to_model}"
             )
         risk_order = {"low": 0, "medium": 1, "high": 2, "critical": 3}
@@ -9303,8 +9309,15 @@ def reroute_launch_identity(
             return _lifecycle_error(
                 f"reroute_target_rejected:workforce_catalog_unreadable:{type(exc).__name__}"
             )
+        # NF-2026-01185: duplicate runner+adapter losers are resolved once in
+        # workforce_catalog; only the row rank offers can be matched here.
+        reroutable = [
+            row
+            for row in workforce_catalog.resolve_duplicate_routes(catalog.get("workers", []))
+            if not row.get("duplicate_route_of")
+        ]
         route, match_error = match_reroute_route(  # NF-2026-02303
-            catalog.get("workers", []), to_runner=to_runner, to_adapter_id=to_adapter_id,
+            reroutable, to_runner=to_runner, to_adapter_id=to_adapter_id,
             canonical_model=canonical_model,
             normalize_model=process_launcher._normalize_workforce_model,
         )
@@ -9312,8 +9325,11 @@ def reroute_launch_identity(
             return _lifecycle_error(match_error)
         # The card stores the launchable identity, never the worker_id alias.
         to_runner = str(route.get("execution_runner") or to_runner)
-        if not all(route.get(key) for key in ("enabled", "available", "launch_eligible")):
+        eligibility = workforce_catalog.route_eligibility(route, card=card)
+        if eligibility in ("workforce_route_disabled", "workforce_route_unavailable"):
             return _lifecycle_error("reroute_target_rejected:workforce_route_unavailable")
+        if eligibility:
+            return _lifecycle_error(f"reroute_target_rejected:{eligibility}")
 
     if quota_wait_receipt:
         # Checked on the RESOLVED target adapter: a catalog alias cannot carry

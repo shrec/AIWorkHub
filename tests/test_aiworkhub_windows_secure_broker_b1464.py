@@ -389,6 +389,10 @@ def test_windows_workforce_allocation_uses_only_launchable_editor_routes(
         owner_model_pin="glm-5.2",
         tool_needs=["source-graph"],
     )
+    # The stubbed storage readiness names no task database; model the real
+    # case, where this task id has no card in a ready store (rank refuses
+    # vscode_lm routes only for an UNREADABLE card, NF-2026-01185).
+    monkeypatch.setattr(workforce_catalog.task_store, "get_task", lambda *_args, **_kwargs: None)
     decision = workforce_catalog.rank_task(root, task, catalog=zero_history)
     assert decision["selected_worker_id"] == "glm-5.2"
     assert decision["selected_adapter_id"] == "glm_vscode_lm"

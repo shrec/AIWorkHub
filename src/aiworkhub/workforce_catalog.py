@@ -22,6 +22,7 @@ from threading import Lock
 from typing import Any, Iterable, Iterator, Mapping
 
 from . import (
+    adapter_capability,
     cli_model_discovery,
     core,
     cost_ledger,
@@ -218,7 +219,12 @@ def match_reroute_routes(
     returned.  Zero or several rows stay the caller's refusal.
     """
 
-    rows = list(workers)
+    # NF-2026-01185: a duplicate runner+adapter is resolved once, by
+    # resolve_duplicate_routes, so reroute matches the row rank offers.
+    rows = [
+        row for row in resolve_duplicate_routes(workers)
+        if not row.get("duplicate_route_of")
+    ]
     runner_routes = [
         route for route in rows if str(route.get("execution_runner") or "") == to_runner
     ]
@@ -245,6 +251,124 @@ def match_reroute_routes(
     if len(route_matches) != 1:
         return route_matches, to_runner
     return route_matches, str(route_matches[0].get("execution_runner") or "") or to_runner
+
+
+def route_identity(route: Mapping[str, Any]) -> tuple[str, str]:
+    """The launch identity a catalog row advertises: ``(runner, adapter)``.
+
+    The adapter is the EFFECTIVE one (a codex_cli row that fell back to
+    vscode_lm launches on vscode_lm), and the runner is the row's own
+    ``execution_runner`` -- the value reroute matches and the card stores.
+    """
+
+    adapter = str(route.get("effective_adapter_id") or route.get("adapter_id") or "")
+    runner = str(route.get("execution_runner") or "") or (
+        execution_runner(str(route.get("worker_id") or ""), adapter) if adapter else ""
+    )
+    return runner, adapter
+
+
+def route_eligibility(
+    route: Mapping[str, Any],
+    *,
+    card: Mapping[str, Any] | None = None,
+    card_unreadable: str = "",
+) -> str:
+    """NF-2026-01185: THE route-eligibility rule; ``""`` or the named blocker.
+
+    The catalog's ``launch_eligible``, rank's availability and reroute's
+    acceptance all call this, so a route rank offers is one reroute and launch
+    accept.  With a ``card``, a vscode_lm-family route is refused FIRST (as
+    launch consults capability before bridge readiness) when the card's
+    validation needs a native toolchain or shell -- the exact check launch
+    applies (``adapter_capability.reject_incapable``); ``card_unreadable``
+    names a card that could not be read and refuses those routes too.
+    ``enabled`` and ``available`` (the catalog's published startability-and-
+    circuit verdict) must be present and true.  ``launch_eligible`` is only
+    refused when explicitly false: build_catalog publishes it equal to
+    ``available`` and flips both together, while rank fixtures carry only
+    ``available``.  A duplicate runner+adapter loser
+    (see :func:`resolve_duplicate_routes`) is never eligible.
+    """
+
+    if card is not None or card_unreadable:
+        from . import process_launcher  # local import: cycle-safe (launcher -> catalog)
+
+        if route_identity(route)[1] in process_launcher._VSCODE_LM_IN_PROCESS_ADAPTERS:
+            if card_unreadable:
+                return f"capability:card_unreadable:{card_unreadable}"
+            blocker = adapter_capability.card_capability_blocker(card or {})
+            if blocker:
+                return f"capability:{blocker}"
+    if not route.get("enabled"):
+        return "workforce_route_disabled"
+    if not route.get("available") or route.get("launch_eligible") is False:
+        return "workforce_route_unavailable"
+    duplicate_of = str(route.get("duplicate_route_of") or "")
+    if duplicate_of:
+        return f"workforce_route_duplicate:winner={duplicate_of}"
+    return ""
+
+
+def resolve_duplicate_routes(workers: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Copy ``workers`` marking every row whose launch identity another owns.
+
+    Rows sharing one :func:`route_identity` are one launch identity (the card
+    stores only the runner), so exactly one is kept: an eligible row first,
+    then one launching on its declared adapter, then the lexical
+    ``(worker_id, model)``.  Each loser gets ``duplicate_route_of=<winner>``.
+    Idempotent: earlier marks are recomputed, never trusted.
+    """
+
+    rows = [dict(item) for item in workers if isinstance(item, Mapping)]
+    groups: dict[tuple[str, str], list[int]] = {}
+    for index, row in enumerate(rows):
+        row.pop("duplicate_route_of", None)
+        identity = route_identity(row)
+        if all(identity):
+            groups.setdefault(identity, []).append(index)
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        winner = min(
+            members,
+            key=lambda index: (
+                bool(route_eligibility(rows[index])),
+                bool(rows[index].get("adapter_fallback_used")),
+                str(rows[index].get("worker_id") or ""),
+                str(rows[index].get("model") or ""),
+                index,
+            ),
+        )
+        for index in members:
+            if index != winner:
+                rows[index]["duplicate_route_of"] = str(rows[winner].get("worker_id") or "")
+    return rows
+
+
+def advertised_route_hint(
+    workers: Iterable[Mapping[str, Any]], to_runner: str, to_adapter_id: str
+) -> str:
+    """Name the route a row advertises when it launches on another adapter.
+
+    A codex_cli row whose effective adapter fell back to vscode_lm still
+    carries ``adapter_id=codex_cli``; a reroute naming that declared pair is
+    absent, and this names the runner+adapter rank lists for the same row.
+    """
+
+    for row in workers:
+        if not isinstance(row, Mapping):
+            continue
+        declared = str(row.get("adapter_id") or "")
+        runner, adapter = route_identity(row)
+        worker_id = str(row.get("worker_id") or "")
+        if (
+            declared == to_adapter_id
+            and adapter != to_adapter_id
+            and to_runner in {worker_id, execution_runner(worker_id, declared)}
+        ):
+            return f":advertised_route=runner={runner}:adapter={adapter}"
+    return ""
 
 
 _ANSI_ESCAPE_RE = re.compile(
@@ -2487,6 +2611,16 @@ def build_catalog(
             "observed_score": observed_score,
             "effective_score": round(effective_score, 2),
         })
+    # NF-2026-01185: the published launch_eligible/available pass through the
+    # same rule rank and reroute call, so a duplicate runner+adapter loser is
+    # never advertised as launchable.
+    rows = resolve_duplicate_routes(rows)
+    for row in rows:
+        blocker = route_eligibility(row)
+        if blocker and row["launch_eligible"]:
+            row["launch_eligible"] = False
+            row["available"] = False
+            row["availability_reason"] = blocker
     unattributed = [
         process for index, process in enumerate(processes)
         if index not in attributed_process_ids
@@ -2612,11 +2746,37 @@ def build_routing_catalog(
         preflight=preflight,
         now_epoch=now_epoch,
     )
+
+
+def _rank_card(repo_root: Path | str, task_id: str) -> tuple[Mapping[str, Any] | None, str]:
+    """Load the ranked card by task_id; ``(None, state)`` keeps the old ranking.
+
+    The state is published on the decision, so an unknown or unreadable card
+    is a named fact, never a silent capability pass.
+    """
+
+    if not str(task_id or "").strip():
+        return None, "no_task_id"
+    try:
+        card = task_store.get_task(Path(repo_root), str(task_id))
+    except task_store.StorageNotReadyError:
+        # No task store at all: no card can be named, exactly an unknown id.
+        return None, "unknown_task_id:store_not_ready"
+    except Exception as exc:  # noqa: BLE001 - refuses vscode_lm routes in rank_task
+        return None, f"card_unreadable:{type(exc).__name__}"
+    if not isinstance(card, Mapping):
+        return None, "unknown_task_id"
+    return card, "loaded"
+
+
 def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *, catalog: Mapping[str, Any] | None = None) -> dict[str, Any]:
     snapshot = dict(catalog or build_catalog(repo_root))
+    card, card_lookup = _rank_card(repo_root, task.task_id)
     workers_prior: list[workforce_router.WorkerCapability] = []
     workers_measured: list[workforce_router.WorkerCapability] = []
-    outcome_evidence_by_worker: dict[str, dict[str, Any]] = {}
+    outcome_evidence_by_route: dict[tuple[str, str, str], dict[str, Any]] = {}
+    item_by_route: dict[tuple[str, str, str], tuple[Mapping[str, Any], str]] = {}
+    excluded_routes: list[dict[str, Any]] = []
     requested_families = [
         family
         for family in ("code", "research", "linguistic", "review", "mechanical")
@@ -2625,7 +2785,41 @@ def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *,
     requested_family = (
         requested_families[0] if len(requested_families) == 1 else "unknown"
     )
-    for item in snapshot.get("workers") or []:
+    # NF-2026-01185: rank resolves duplicates and judges availability with the
+    # very rule reroute and the catalog call; a route the card's validation
+    # rules out (native toolchain/shell on vscode_lm) is dropped BEFORE
+    # ranking, so scores and tie-breaks of the remaining routes are untouched.
+    routes = resolve_duplicate_routes(snapshot.get("workers") or [])
+    winner_keys = {
+        (str(row.get("worker_id") or ""), route_identity(row)[1], str(row.get("model") or ""))
+        for row in routes
+        if not row.get("duplicate_route_of")
+    }
+    for item in routes:
+        eligibility = route_eligibility(
+            item,
+            card=card,
+            card_unreadable=card_lookup.partition(":")[2]
+            if card_lookup.startswith("card_unreadable:")
+            else "",
+        )
+        runner, adapter = route_identity(item)
+        route_key = (str(item.get("worker_id") or ""), adapter, str(item.get("model") or ""))
+        # A duplicate loser with its winner's exact key (the codex_cli fallback
+        # onto vscode_lm) is the same launch identity: ranking it as well would
+        # overwrite the winner's annotations, so it is listed as excluded.
+        if eligibility.startswith("capability:") or (
+            item.get("duplicate_route_of") and route_key in winner_keys
+        ):
+            excluded_routes.append({
+                "worker_id": route_key[0],
+                "adapter_id": adapter,
+                "execution_runner": runner,
+                "model": route_key[2],
+                "reason": eligibility,
+            })
+            continue
+        item_by_route[route_key] = (item, eligibility)
         outcomes = item.get("outcomes") if isinstance(item, Mapping) else {}
         if not isinstance(outcomes, Mapping):
             outcomes = {}
@@ -2689,10 +2883,10 @@ def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *,
             economic_cost_coverage=economics.get("cost_coverage"),
         )
         common = dict(
-            worker_id=item["worker_id"], adapter_id=item.get("effective_adapter_id") or item["adapter_id"], model=item["model"], provider=item["provider"],
+            worker_id=item["worker_id"], adapter_id=adapter, model=item["model"], provider=item["provider"],
             supports=item["supports"], tools=item["tools"], max_context_tokens=item["max_context_tokens"],
             max_risk=item["max_risk"], quality_ceiling=item["quality_ceiling"],
-            available=bool(item["available"]), credential_ok=bool(item["available"]), quota_available=None,
+            available=not eligibility, credential_ok=not eligibility, quota_available=None,
             manager_score_adjustment=float(item.get("manager_score_adjustment") or 0.0),
         )
         # The prior keeps its own reported sample_count; the measured candidate
@@ -2707,7 +2901,7 @@ def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *,
             **common,
             evidence=workforce_router.OutcomeEvidence(accepted_rate=reported_accepted_rate, sample_count=evidence_sample_count, **shared_evidence),
         ))
-        outcome_evidence_by_worker[str(item.get("worker_id") or "")] = {
+        outcome_evidence_by_route[route_key] = {
             "accepted_rate": reported_accepted_rate,
             "accepted_rate_source": accepted_rate_source,
             "accepted_rate_basis": accepted_rate_basis,
@@ -2732,48 +2926,52 @@ def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *,
     decision["economic_advisory"] = workforce_router.economic_advisory(prior_decision)
     decision["economic_advisory"]["task_family"] = requested_family
     decision["economic_advisory"]["risk_tier"] = task.risk
-    by_worker = {
-        str(item.get("worker_id") or ""): item
-        for item in snapshot.get("workers") or []
-        if isinstance(item, Mapping)
-    }
     for candidate in decision.get("candidates") or []:
-        item = by_worker.get(str(candidate.get("worker_id") or ""), {})
         worker_id = str(candidate.get("worker_id") or "")
-        measured = measured_components.get(
-            (worker_id, str(candidate.get("adapter_id") or ""), str(candidate.get("model") or ""))
+        route_key = (
+            worker_id,
+            str(candidate.get("adapter_id") or ""),
+            str(candidate.get("model") or ""),
         )
+        item, eligibility = item_by_route.get(route_key, ({}, ""))
+        measured = measured_components.get(route_key)
         if isinstance(measured, Mapping):
             components = dict(measured)
-            outcome_evidence = outcome_evidence_by_worker.get(worker_id, {})
+            outcome_evidence = outcome_evidence_by_route.get(route_key, {})
             evidence_sources = dict(components.get("evidence_sources") or {})
             if outcome_evidence.get("accepted_rate_source") == "measured_cost_per_accepted_outcome_partition":
                 evidence_sources["accepted_rate"] = "measured_cost_per_accepted_outcome_partition"
             components["evidence_sources"] = evidence_sources
             components["outcome_evidence"] = outcome_evidence
             candidate["score_components"] = components
-        candidate["execution_runner"] = execution_runner(
-            worker_id,
-            str(candidate.get("adapter_id") or item.get("effective_adapter_id") or item.get("adapter_id") or ""),
-        )
+        # The row's own advertised runner: the exact value reroute matches.
+        candidate["execution_runner"] = route_identity(
+            {**item, "worker_id": worker_id, "effective_adapter_id": route_key[1]}
+        )[0]
         # The router can only say `worker_unavailable`; it never saw why.
         # Carry the catalog's exact reason and its round-trip verdict onto the
         # candidate so an excluded route is actionable at the point a human or
         # a router reads the decision, instead of sending them back to the
         # catalog to find out what "unavailable" meant.
-        if isinstance(item, Mapping):
-            candidate["availability_reason"] = str(
-                item.get("availability_reason") or ""
+        if item:
+            candidate["availability_reason"] = (
+                str(item.get("availability_reason") or "") or eligibility
             )
             observation = item.get("route_observation")
             if isinstance(observation, Mapping):
                 candidate["route_observation"] = dict(observation)
-    selected_worker_id = str(decision.get("selected_worker_id") or "")
     selected_runner = ""
-    if selected_worker_id:
-        selected_runner = execution_runner(
-            selected_worker_id,
-            str(decision.get("selected_adapter_id") or ""),
+    if decision.get("selected_worker_id"):
+        selected_runner = next(
+            (
+                str(candidate.get("execution_runner") or "")
+                for candidate in decision.get("candidates") or []
+                if not candidate.get("excluded")
+                and candidate.get("worker_id") == decision.get("selected_worker_id")
+                and candidate.get("adapter_id") == decision.get("selected_adapter_id")
+                and candidate.get("model") == decision.get("selected_model")
+            ),
+            "",
         )
     decision["selected_execution_runner"] = selected_runner or None
     decision["launch_contract"] = (
@@ -2787,6 +2985,12 @@ def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *,
         if selected_runner
         else None
     )
+    decision["excluded_routes"] = excluded_routes
+    decision["card_capability"] = {
+        "task_id": task.task_id,
+        "card_lookup": card_lookup,
+        "blocker": adapter_capability.card_capability_blocker(card) if card is not None else "",
+    }
     return decision
 
 
