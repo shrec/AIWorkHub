@@ -151,6 +151,10 @@ def _run_inner_session(work: Path) -> _InnerSession:
     env["NF01163_GUARD_CONFTEST"] = str(GUARD_CONFTEST)
     env["PYTEST_DEBUG_TEMPROOT"] = str(temproot)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    # The guard conftest imports aiworkhub at load (NF-2026-02744 scrub); a relative
+    # PYTHONPATH such as the WSL release run's "src" does not resolve from cwd=inner.
+    src = str(GUARD_CONFTEST.parents[1] / "src")
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (src, env.get("PYTHONPATH", "")) if p)
 
     completed = subprocess.run(
         [
