@@ -156,7 +156,12 @@ def _reply(
 
 
 def _validating(
-    directory: Path, job: str, request_id: str, task_id: str, digest: str
+    directory: Path,
+    job: str,
+    request_id: str,
+    task_id: str,
+    digest: str,
+    in_flight: Callable[[], dict[str, Any] | None],
 ) -> dict[str, Any]:
     record = hvs._read_json(directory / JOB_FILE) or {}
     reply = _reply(
@@ -166,7 +171,23 @@ def _validating(
     running = record.get("parameters_digest")
     if isinstance(running, str) and running != digest:
         return {**reply, "ok": False, "error": PARAMETERS_DIFFER_REFUSAL}
-    return reply
+    return {**reply, **_accept_phase(in_flight())}
+
+
+def _accept_phase(marker_reply: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The phase and ages of the in-flight accept marker, read from the probe.
+
+    The probe is the existing ``accept_in_progress`` shape (NF-2026-02263); no
+    marker -- or none yet, before the job's accept has written it -- reads as
+    phase ``unreported``, never as a pass or a guessed phase.
+    """
+    source = marker_reply if isinstance(marker_reply, Mapping) else {}
+    return {
+        "phase": source.get("phase") or "unreported",
+        "updated_at": source.get("updated_at"),
+        "age_seconds": source.get("age_seconds"),
+        "updated_age_seconds": source.get("updated_age_seconds"),
+    }
 
 
 def _stored_answer(
@@ -232,7 +253,7 @@ def detached_accept(
     if stored is not None:
         return stored
     if hvs.running_marker_live(directory):
-        return _validating(directory, job, request_id, task_id, digest)
+        return _validating(directory, job, request_id, task_id, digest, in_flight)
     busy = in_flight()
     if busy is not None:
         return {**busy, ACCEPT_PHASE_SECONDS_KEY: {}}
@@ -247,7 +268,7 @@ def detached_accept(
         }
     token = hvs.claim_running(directory)
     if token is None:
-        return _validating(directory, job, request_id, task_id, digest)
+        return _validating(directory, job, request_id, task_id, digest, in_flight)
     try:
         hvs._write_json(
             directory / JOB_FILE,
@@ -265,7 +286,7 @@ def detached_accept(
     except BaseException:
         hvs.release_running(directory, token)
         raise
-    return _validating(directory, job, request_id, task_id, digest)
+    return _validating(directory, job, request_id, task_id, digest, in_flight)
 
 
 def _start_thread(
