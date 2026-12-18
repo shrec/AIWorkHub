@@ -1355,11 +1355,66 @@ def start_reply(repo_root: str | os.PathLike[str], **kwargs: Any) -> dict[str, A
         return _refusal(exc)
 
 
-def status_reply(repo_root: str | os.PathLike[str], job_id: str, wait_seconds: float = 0) -> dict[str, Any]:
+DETAIL_BRIEF = "brief"
+DETAIL_FULL = "full"
+DETAIL_VALUES: frozenset[str] = frozenset({DETAIL_BRIEF, DETAIL_FULL})
+_LOG_HASH_CHUNK = 1024 * 1024
+_BRIEF_TOP_KEYS = (
+    "ok", "schema_id", "job_id", "state", "repository", "requested_commit", "pinned_commit",
+    "tree", "on_fail", "start_step", "attempt", "failed_step", "error", "verdict",
+    "changed_files", "changed_files_error", "callback_result", "cancelled_step",
+    "queued_at", "started_at", "resumed_at", "cancelled_at", "finished_at", "tree_discarded_at",
+    "record_path", "receipt_path",
+)
+_BRIEF_CURRENT_STEP_KEYS = ("name", "pid", "started_at")
+_BRIEF_ROW_KEYS = (
+    "name", "kind", "attempt", "role", "rc", "started_at", "finished_at", "wall_seconds",
+    "value", "next", "promoted", "error", "spawn_error", "log_path",
+)
+
+
+def _log_digest(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """``{bytes, sha256}`` of the row's step log, streamed; sha256 is None when unreadable."""
+    log_path, recorded = row.get("log_path"), row.get("log_bytes")
+    if not log_path and recorded is None:
+        return None
+    fallback = recorded if isinstance(recorded, int) and not isinstance(recorded, bool) else 0
+    digest, size = hashlib.sha256(), 0
     try:
-        return status(repo_root, job_id, wait_seconds=wait_seconds)
+        with open(str(log_path), "rb") as handle:
+            while chunk := handle.read(_LOG_HASH_CHUNK):
+                digest.update(chunk)
+                size += len(chunk)
+    except (OSError, ValueError):
+        return {"bytes": fallback, "sha256": None}
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def brief_record(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The poll projection of a status payload: no log excerpts, no step spec/argv."""
+    brief = {key: record[key] for key in _BRIEF_TOP_KEYS if key in record}
+    current = record.get("current_step")
+    if isinstance(current, Mapping):
+        brief["current_step"] = {k: current[k] for k in _BRIEF_CURRENT_STEP_KEYS if k in current}
+    rows: list[dict[str, Any]] = []
+    for row in record.get("rows") or []:
+        item = {key: row[key] for key in _BRIEF_ROW_KEYS if key in row}
+        item["log"] = _log_digest(row)  # None when the step wrote no log (decide, promote)
+        rows.append(item)
+    brief["rows"] = rows
+    return brief
+
+
+def status_reply(
+    repo_root: str | os.PathLike[str], job_id: str, wait_seconds: float = 0, detail: str = DETAIL_BRIEF
+) -> dict[str, Any]:
+    if detail not in DETAIL_VALUES:
+        return _refusal(HostJobError(f"host_job_detail_invalid:{str(detail)[:40]}"))
+    try:
+        payload = status(repo_root, job_id, wait_seconds=wait_seconds)
     except (HostJobError, OSError) as exc:
         return _refusal(exc)
+    return payload if detail == DETAIL_FULL else brief_record(payload)
 
 
 def cancel_reply(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, Any]:

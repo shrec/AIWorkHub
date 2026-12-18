@@ -5109,15 +5109,18 @@ def aiworkhub_manager_host_job_start(
 
 @mcp.tool()
 def aiworkhub_manager_host_job_status(
-    job_id: str = "", wait_seconds: float = 0, limit: int = 0,
+    job_id: str = "", wait_seconds: float = 0, limit: int = 0, detail: str = "brief",
 ) -> dict[str, Any]:
     """MANAGER READ: one host job's durable record, or the list of jobs when job_id is empty.
 
     Use this after aiworkhub_manager_host_job_start to follow a job: state
     (queued, waiting_resource, running, completed, failed, cancelled or lost),
-    the pinned commit, every step row with its rc, start/end, wall time and a
-    bounded log head/tail, the decide verdict, changed files and the callback
+    the pinned commit, every step row with its rc, start/end, wall time and its
+    log as {bytes, sha256}, the decide verdict, changed files and the callback
     outcome. A job whose processes died before finishing reads as lost.
+    detail='brief' (the default) keeps polls small: the log excerpts and the
+    step spec/argv are left out. detail='full' returns the whole durable record,
+    including each row's bounded log head/tail.
 
     Without job_id it lists the repository's jobs, most recently updated first,
     to find a lost job_id or see what a restart left behind: observed state,
@@ -5129,13 +5132,14 @@ def aiworkhub_manager_host_job_status(
         job_id: The 32-character lowercase hex job_id returned by aiworkhub_manager_host_job_start; empty lists jobs.
         wait_seconds: Seconds to wait for a terminal state before returning the current one; clamped to 0-300; ignored when listing.
         limit: Maximum jobs to list, capped at 200; 0 means the default of 50; ignored with a job_id.
+        detail: 'brief' (default) folds each step log to {bytes, sha256}; 'full' returns the whole record with log head/tail; ignored when listing.
     """
 
     from . import host_job
 
     if not job_id.strip():
         return host_job.list_reply(core.repo_root(), limit=limit or host_job.DEFAULT_LIST_JOBS)
-    return host_job.status_reply(core.repo_root(), job_id, wait_seconds=wait_seconds)
+    return host_job.status_reply(core.repo_root(), job_id, wait_seconds=wait_seconds, detail=detail)
 
 
 @mcp.tool()
