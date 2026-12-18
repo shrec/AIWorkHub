@@ -33,6 +33,10 @@ even with ``detach=true``.
 A stored successful receipt answers every later call. A stored refusal is
 handed back once and then set aside, so the next call is a fresh attempt; a
 call with other parameters while a job validates is refused by name.
+
+The call itself is stored beside ``job.json`` as ``params.json``, the canonical
+JSON its digest names, so ``restart_accept`` (NF-2026-02827) starts a refused
+job again by its id, without the parameters being sent again.
 """
 
 from __future__ import annotations
@@ -44,7 +48,7 @@ import json
 import threading
 import time
 import traceback
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +59,7 @@ RESULT_SCHEMA_ID = "aiworkhub.accept_job_result.v1"
 JOB_SCHEMA_ID = "aiworkhub.accept_job_start.v1"
 JOB_ROOT = Path(".aiworkhub") / "runtime" / "accept_jobs"
 JOB_FILE = "job.json"
+PARAMS_FILE = "params.json"
 CALLBACK_FILE = "callback.json"
 JOB_ID_PREFIX = "aj-"
 JOB_ID_HEX_CHARS = 24
@@ -66,6 +71,13 @@ PARAMETERS_DIFFER_REFUSAL = "accept_job_parameters_differ"
 RAISED_REFUSAL = "accept_job_raised"
 OUTCOME_NOT_OBJECT = "accept_job_outcome_not_object"
 RESULT_UNREADABLE = "accept_job_result_unreadable"
+# NF-2026-02827: the refusals of a restart by job id.
+ID_UNKNOWN_REFUSAL = "accept_job_id_unknown"
+RESTART_MISMATCH_REFUSAL = "accept_job_restart_request_mismatch"
+RESTART_CONFLICT_REFUSAL = "accept_job_restart_params_conflict"
+PARAMS_NOT_STORED_REFUSAL = "accept_job_params_not_stored"
+PARAMS_DIGEST_REFUSAL = "accept_job_params_digest_mismatch"
+PARAMS_UNREADABLE_REFUSAL = "accept_job_params_unreadable"
 MAX_ERROR_CHARS = 200
 MAX_TRACEBACK_TAIL_CHARS = 2048
 RETRY_HINT = (
@@ -114,12 +126,17 @@ def job_dir(repo_root: str | Path, request_id: str, task_id: str) -> Path:
     return Path(repo_root) / JOB_ROOT / job_key(request_id, task_id)
 
 
-def parameters_digest(call: Mapping[str, Any]) -> str:
-    """sha256 of the accept parameters' canonical JSON; the job's identity."""
+def _canonical_call(call: Mapping[str, Any]) -> bytes:
+    """The accept parameters' canonical JSON: what is stored and what is digested."""
     canonical = json.dumps(
         dict(call), sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
     )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical.encode("utf-8")
+
+
+def parameters_digest(call: Mapping[str, Any]) -> str:
+    """sha256 of the accept parameters' canonical JSON; the job's identity."""
+    return hashlib.sha256(_canonical_call(call)).hexdigest()
 
 
 def answers_without_validation(
@@ -299,6 +316,13 @@ def peek(
     return None
 
 
+def _refusal_stored(directory: Path) -> bool:
+    """Whether a readable refusal is stored; never true for an unreadable result."""
+    record = hvs._read_json(directory / hvs.RESULT_FILE)
+    outcome = None if record is None else _stored_outcome(record)
+    return outcome is not None and not outcome.get("ok")
+
+
 def detached_accept(
     repo_root: str | Path,
     manager: Any,
@@ -306,24 +330,29 @@ def detached_accept(
     *,
     run: Runner,
     in_flight: Callable[[], dict[str, Any] | None],
+    restart: bool = False,
 ) -> dict[str, Any]:
     """Start or report the one accept job of ``call``'s (request_id, task_id).
 
     ``run`` is the synchronous accept with exactly ``call``'s parameters;
     ``in_flight`` the early ``accept_in_progress`` probe of a synchronous
     accept of the same request. Answers within the reads below, never after a
-    validation.
+    validation. ``restart`` (NF-2026-02827) sets a stored refusal aside instead
+    of handing it back, and only once this call holds the running marker: every
+    answer that starts nothing leaves the refusal stored.
     """
     from .process_launcher_accept_review import ACCEPT_PHASE_SECONDS_KEY
+    from .provider_tool_guards import _atomic_write
 
     request_id = str(call["request_id"])
     task_id = str(call["task_id"])
     job = job_id(request_id, task_id)
     directory = job_dir(repo_root, request_id, task_id)
     digest = parameters_digest(call)
-    stored = _stored_answer(directory, job, request_id, task_id, digest)
-    if stored is not None:
-        return stored
+    if not (restart and _refusal_stored(directory)):
+        stored = _stored_answer(directory, job, request_id, task_id, digest)
+        if stored is not None:
+            return stored
     if hvs.running_marker_live(directory):
         return _validating(directory, job, request_id, task_id, digest, in_flight)
     busy = in_flight()
@@ -342,6 +371,19 @@ def detached_accept(
     if token is None:
         return _validating(directory, job, request_id, task_id, digest, in_flight)
     try:
+        if restart:
+            # Read again under the marker: a concurrent restart may have
+            # finished in between, and its success is answered, not archived.
+            if _refusal_stored(directory):
+                hvs._archive_superseded_result(directory)
+            else:
+                stored = _stored_answer(directory, job, request_id, task_id, digest)
+                if stored is not None:
+                    hvs.release_running(directory, token)
+                    return stored
+        # Bytes, so no platform translates them away from their digest; before
+        # job.json, so a job without stored parameters is a legacy one.
+        _atomic_write(directory / PARAMS_FILE, _canonical_call(call))
         hvs._write_json(
             directory / JOB_FILE,
             {
@@ -359,6 +401,88 @@ def detached_accept(
         hvs.release_running(directory, token)
         raise
     return _validating(directory, job, request_id, task_id, digest, in_flight)
+
+
+class StoredCallRefused(Exception):
+    """A stored accept call that cannot be used; ``str()`` is the refusal's name."""
+
+
+def _find_job(repo_root: str | Path, accept_job_id: str) -> tuple[Path, dict[str, Any]]:
+    """The directory and ``job.json`` of a job id, matched by the recorded id only.
+
+    The id is compared, never joined into a path, so no caller text selects a file.
+    """
+    for job_file in sorted((Path(repo_root) / JOB_ROOT).glob(f"*/{JOB_FILE}")):
+        record = hvs._read_json(job_file)
+        if record is not None and record.get("accept_job_id") == accept_job_id:
+            return job_file.parent, record
+    raise StoredCallRefused(ID_UNKNOWN_REFUSAL)
+
+
+def _load_call(directory: Path, record: Mapping[str, Any]) -> dict[str, Any]:
+    """The call stored beside ``job.json``, only when its bytes match the digest there."""
+    try:
+        with (directory / PARAMS_FILE).open("rb") as handle:
+            raw = handle.read(hvs.MAX_STATE_FILE_BYTES + 1)
+    except FileNotFoundError:
+        raise StoredCallRefused(PARAMS_NOT_STORED_REFUSAL) from None
+    except OSError as exc:
+        raise StoredCallRefused(f"{PARAMS_UNREADABLE_REFUSAL}:{type(exc).__name__}") from exc
+    if len(raw) > hvs.MAX_STATE_FILE_BYTES:
+        raise StoredCallRefused(
+            f"{PARAMS_UNREADABLE_REFUSAL}:too_large:limit={hvs.MAX_STATE_FILE_BYTES}"
+        )
+    if hashlib.sha256(raw).hexdigest() != record.get("parameters_digest"):
+        raise StoredCallRefused(PARAMS_DIGEST_REFUSAL)
+    call: dict[str, Any] = json.loads(raw)
+    return call
+
+
+def stored_call(repo_root: str | Path, accept_job_id: str) -> dict[str, Any]:
+    """The exact accept call stored with a job id; raises ``StoredCallRefused`` by name."""
+    return _load_call(*_find_job(repo_root, accept_job_id))
+
+
+def restart_accept(
+    repo_root: str | Path,
+    accept_job_id: str,
+    request_id: str,
+    task_id: str,
+    *,
+    conflicts: Sequence[str],
+    manager: Callable[[], Any],
+    run: Callable[[dict[str, Any]], Any],
+    in_flight: Callable[[Any], dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Start a refused job again with its stored call, in one call (NF-2026-02827).
+
+    ``conflicts`` names the parameters the caller set beside the job id. Every
+    refusal here precedes the first write and the manager itself; from there
+    on ``detached_accept`` decides exactly as for the re-sent call.
+    """
+
+    def _refused(error: str, **extra: Any) -> dict[str, Any]:
+        reply = _reply(
+            str(accept_job_id)[:MAX_ERROR_CHARS], STATE_FAILED, request_id, task_id, **extra
+        )
+        return {**reply, "ok": False, "error": error}
+
+    if conflicts:
+        return _refused(RESTART_CONFLICT_REFUSAL, conflicting_parameters=list(conflicts))
+    try:
+        directory, record = _find_job(repo_root, accept_job_id)
+        if (record.get("request_id"), record.get("task_id")) != (request_id, task_id):
+            return _refused(RESTART_MISMATCH_REFUSAL)
+        call = _load_call(directory, record)
+    except StoredCallRefused as exc:
+        return _refused(str(exc))
+    if (call.get("request_id"), call.get("task_id")) != (request_id, task_id):
+        return _refused(RESTART_MISMATCH_REFUSAL)
+    live = manager()
+    return detached_accept(
+        repo_root, live, call,
+        run=lambda: run(call), in_flight=lambda: in_flight(live), restart=True,
+    )
 
 
 def _start_thread(

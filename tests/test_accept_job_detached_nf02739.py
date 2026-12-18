@@ -323,7 +323,11 @@ def test_detach_true_hands_every_parameter_to_the_job(tmp_path, monkeypatch):
 
     monkeypatch.setattr(accept_job, "detached_accept", _detached)
     tool = server.aiworkhub_agent_accept_review
-    expected = [name for name in inspect.signature(tool).parameters if name != "detach"]
+    # NF-2026-02827: the restart id selects a stored call; it is never part of one.
+    expected = [
+        name for name in inspect.signature(tool).parameters
+        if name not in ("detach", "restart_accept_job_id")
+    ]
 
     reply = tool(request_id=REQUEST_ID, task_id=TASK_ID, confirm_high_risk=True, detach=True)
 

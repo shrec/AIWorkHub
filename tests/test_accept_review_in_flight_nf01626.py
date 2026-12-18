@@ -55,6 +55,7 @@ _ACCEPT_PARAMETERS = [
     "risk_signals", "reviewer_reports", "reviewer_request_ids", "confirm_high_risk",
     "manager_correction", "hand_promotion", "include_card", "lesson_candidate", "promote_ai_memory",
     "extra_evidence_ids", "no_new_lesson_reason", "auto_commit", "commit_message",
+    "restart_accept_job_id",  # NF-2026-02827: restart a stored detached accept by its id
     "detach", "detail",  # NF-2026-02739: opt-in detached accept, default false
 ]
 _PAYLOAD_PREFIX = "NF01626_PAYLOAD="

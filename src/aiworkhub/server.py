@@ -10064,6 +10064,7 @@ def aiworkhub_agent_accept_review(
     no_new_lesson_reason: str | None = None,
     auto_commit: bool = True,
     commit_message: str | None = None,
+    restart_accept_job_id: str = "",
     detach: bool = False,
     detail: ReplyDetail = "summary",
 ) -> dict[str, Any]:
@@ -10187,10 +10188,25 @@ def aiworkhub_agent_accept_review(
         no_new_lesson_reason: Instead of a lesson, record why none is owed: duplicate_of_recorded_lesson, no_generalizable_cause, mechanical_change_only, evidence_insufficient or decision_not_about_code; refused together with lesson_candidate.
         auto_commit: Default true: after a successful accept, git-commit exactly the receipt's promoted_paths (hooks run; never amend, push or --no-verify) and report it under commit; false leaves the commit to you.
         commit_message: Commit message to use instead of the generated "<fix|feat>(<topic>): <title>"; the Resolves/AIWorkHub-Task/AIWorkHub-Request and aiworkhub.commitTrailer trailers are still appended.
+        restart_accept_job_id: Restart a detached accept after its refusal with the parameters stored under this accept_job_id: pass only request_id and task_id with it, any other non-default parameter is refused (accept_job_restart_params_conflict). A stored success or a validating job is reported, never re-run. Omit for a normal accept.
         detach: Default false: the call returns when the accept is done. True starts (or reports) one background accept job per request/task and replies at once with {accept_job_id, state: validating|done, outcome?}; the outcome also arrives as a callback wake, and an identical re-call returns the job state or the stored receipt. Refusals that need no validation, hand_promotion and inline reviewer_reports still answer synchronously.
         detail: summary (default) folds reviewer_finalization, acceptance_evidence_record and accepted_outcome_receipt of a successful receipt to their id fields, each listed under folded_sections as {bytes, sha256}; full returns the whole receipt. Refusals and errors are identical under both; any other value is refused before the accept runs.
     """
 
+    if restart_accept_job_id:
+        # NF-2026-02827: nothing is bound yet, so locals() is exactly the call.
+        given = dict(locals())
+        from . import accept_job
+
+        return accept_job.restart_accept(
+            core.repo_root(), restart_accept_job_id, request_id, task_id,
+            conflicts=[
+                name for name, default in _ACCEPT_REVIEW_DEFAULTS.items() if given[name] != default
+            ],
+            manager=process_launcher.default_manager,
+            run=lambda stored: aiworkhub_agent_accept_review(**stored),
+            in_flight=lambda manager: _accept_in_flight_refusal(manager, request_id, task_id),
+        )
     # Refuse a bad render mode or a contradictory learning close-out BEFORE the
     # accept runs: checking afterwards would answer ``ok: False`` for a promotion
     # that already landed and throw the receipt away.
@@ -10403,6 +10419,15 @@ def aiworkhub_agent_accept_review(
         return _reply_at_detail(
             closed_out, detail, manager_reply_compact.compact_accept_receipt
         )
+
+
+# NF-2026-02827: what "every other parameter at its default" means for
+# ``restart_accept_job_id``, read from the one signature, never restated.
+_ACCEPT_REVIEW_DEFAULTS: dict[str, Any] = {
+    name: parameter.default
+    for name, parameter in inspect.signature(aiworkhub_agent_accept_review).parameters.items()
+    if parameter.default is not inspect.Parameter.empty and name != "restart_accept_job_id"
+}
 
 
 # NF-2026-02518: the packet bound close_card builds its own decision under. It
