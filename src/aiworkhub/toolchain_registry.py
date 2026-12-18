@@ -15,6 +15,7 @@ backends report ``backend_not_probed`` and never refuse.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -41,7 +42,14 @@ if TYPE_CHECKING:
 REGISTRY_SCHEMA_ID = "aiworkhub.toolchains.v1"
 REGISTRY_RELATIVE_PATH = Path(".aiworkhub") / "config" / "toolchains.json"
 REQUEST_TEMP_TOKEN = "{request_temp}"
+# NF-2026-02847: the worker contract packet key holding ``seal_registry_bundle``'s
+# result, the digest of "no registry file", and the refusal for a registry that
+# existed at launch but that the sandbox can neither verify nor read.
+REGISTRY_BUNDLE_PACKET_KEY = "toolchain_registry"
+REGISTRY_ABSENT_DIGEST = "absent"
+REGISTRY_UNAVAILABLE_IN_SANDBOX = "toolchain_registry_unavailable_in_sandbox"
 MAX_REGISTRY_BYTES = 64 * 1024
+_MAX_BUNDLE_B64_CHARS = 4 * ((MAX_REGISTRY_BYTES + 2) // 3)
 MAX_TOOLCHAINS = 64
 MAX_LIST_ITEMS = 64
 MAX_ENV_VALUE_CHARS = 4096
@@ -249,27 +257,123 @@ def parse_registry(raw: bytes, repo: Path) -> ToolchainRegistry:
     return ToolchainRegistry(hashlib.sha256(raw).hexdigest(), toolchains)
 
 
-def _registry_root(root: Path | None) -> Path | None:
+@dataclass(frozen=True)
+class LaunchBoundRegistry:
+    """The registry the coordinator read at launch, as a worker sees it (NF-2026-02847).
+
+    A worker inside the AppContainer cannot read ``root``'s registry file, and
+    the open can fail exactly like an absent file does.  So the coordinator
+    seals the bytes it read with their digest (:func:`seal_registry_bundle`),
+    and this value stands in for ``registry_root`` wherever one is accepted.
+    The bytes are used only when they match ``digest``; a registry that was
+    there at launch but is unavailable now is refused, never read as empty.
+    """
+
+    root: Path
+    digest: str
+    registry_b64: str | None = None
+
+    def bundled_bytes(self) -> tuple[bytes | None, str]:
+        """``(verified bytes, "")``, or ``(None, why the bundle is not usable)``."""
+        if self.registry_b64 is None:
+            return None, "bundle_missing"
+        if len(self.registry_b64) > _MAX_BUNDLE_B64_CHARS:
+            return None, "bundle_too_large"
+        try:
+            raw = base64.b64decode(self.registry_b64, validate=True)
+        except ValueError:
+            return None, "bundle_undecodable"
+        if hashlib.sha256(raw).hexdigest() != self.digest:
+            return None, "bundle_digest_mismatch"
+        return raw, ""
+
+    def registry_bytes(self) -> bytes | None:
+        """Verified bundled bytes, else the canonical file, else a named refusal.
+
+        ``None`` only when the coordinator itself saw no registry file.
+        """
+        if self.digest == REGISTRY_ABSENT_DIGEST and self.registry_b64 is None:
+            return None
+        raw, cause = self.bundled_bytes()
+        if raw is not None:
+            return raw
+        try:
+            raw = _read_registry_bytes(Path(self.root).resolve())
+        except Exception as exc:
+            raise _refusal(f"{REGISTRY_UNAVAILABLE_IN_SANDBOX}:{cause}:{exc}") from exc
+        if raw is None:
+            raise _refusal(f"{REGISTRY_UNAVAILABLE_IN_SANDBOX}:{cause}:canonical_file_not_visible")
+        return raw
+
+
+def seal_registry_bundle(root: Path) -> dict[str, Any]:
+    """Coordinator side: ``root``'s registry bytes and digest from ONE read; never raises."""
+    try:
+        raw = _read_registry_bytes(Path(root).resolve())
+    except Exception:  # state unknown: the worker refuses instead of assuming empty
+        return {"digest": "unreadable", "registry_b64": None}
+    return {
+        "digest": _content_digest(raw),
+        "registry_b64": None if raw is None else base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def workspace_registry(workspace: Any) -> Path | LaunchBoundRegistry | None:
+    """The ``registry_root`` an in-sandbox worker passes for ``workspace``.
+
+    The sealed bundle when the launch bound one; plain ``workspace.repo`` for a
+    packet sealed before bundles existed; ``None`` without a repository.  A
+    malformed bundle keeps its place and so refuses rather than disappearing.
+    """
+    repo = getattr(workspace, "repo", None)
+    if repo is None:
+        return None
+    bundle = getattr(workspace, "toolchain_registry_bundle", None)
+    if bundle is None:
+        return Path(repo)
+    fields = bundle if isinstance(bundle, Mapping) else {}
+    digest, encoded = fields.get("digest"), fields.get("registry_b64")
+    return LaunchBoundRegistry(
+        root=Path(repo),
+        digest=digest if isinstance(digest, str) else "malformed",
+        registry_b64=encoded if isinstance(encoded, str) else None,
+    )
+
+
+def _registry_root(root: Path | LaunchBoundRegistry | None) -> Path | None:
     """``root`` when the caller bound one at launch, else :func:`canonical_repo_root`.
 
     NF-2026-02554: a worker's in-sandbox MCP process has no canonical-root env
     binding and runs from the worktree, so it passes the coordinator-bound
     canonical repo (``WorkerWorkspace.repo``) explicitly instead.
     """
+    if isinstance(root, LaunchBoundRegistry):
+        root = root.root
     return Path(root).resolve() if root is not None else canonical_repo_root()
 
 
-def registry_consulted(root: Path | None = None) -> dict[str, Any]:
-    """Which registry file ``root`` (or the canonical default) reads, and whether it exists."""
+def registry_consulted(root: Path | LaunchBoundRegistry | None = None) -> dict[str, Any]:
+    """Which registry ``root`` (or the canonical default) reads, and whether it exists.
+
+    For a launch-bound registry, ``launch_bundle`` also says whether the sealed
+    bytes decided (``valid``), there was no registry at launch (``absent``), or
+    why they were not usable.
+    """
     resolved = _registry_root(root)
     if resolved is None:
         return {"path": None, "found": False}
     path = resolved / REGISTRY_RELATIVE_PATH
+    row: dict[str, Any] = {"path": str(path), "found": False}
     try:
-        found = path.is_file()
+        row["found"] = path.is_file()
     except OSError as exc:  # unreadable is named, never reported as absent
-        return {"path": str(path), "found": False, "unreadable": type(exc).__name__}
-    return {"path": str(path), "found": found}
+        row["unreadable"] = type(exc).__name__
+    if isinstance(root, LaunchBoundRegistry):
+        if root.digest == REGISTRY_ABSENT_DIGEST and root.registry_b64 is None:
+            row["launch_bundle"] = REGISTRY_ABSENT_DIGEST
+        else:
+            row["launch_bundle"] = root.bundled_bytes()[1] or "valid"
+    return row
 
 
 def _read_registry_bytes(root: Path) -> bytes | None:
@@ -286,23 +390,35 @@ def _read_registry_bytes(root: Path) -> bytes | None:
     return raw
 
 
-def load_registry(root: Path | None = None) -> ToolchainRegistry:
+def _registry_bytes(source: Path | LaunchBoundRegistry | None, resolved: Path) -> bytes | None:
+    """The bytes that decide for ``source``, whose resolved root is ``resolved``."""
+    if isinstance(source, LaunchBoundRegistry):
+        return source.registry_bytes()
+    return _read_registry_bytes(resolved)
+
+
+def _content_digest(raw: bytes | None) -> str:
+    return REGISTRY_ABSENT_DIGEST if raw is None else hashlib.sha256(raw).hexdigest()
+
+
+def load_registry(root: Path | LaunchBoundRegistry | None = None) -> ToolchainRegistry:
     """Read ONLY the canonical registry; absent means empty, malformed refuses.
 
     ``root`` must be a coordinator-bound canonical repository, never a worktree
-    or candidate; ``None`` keeps the process's canonical root.
+    or candidate; ``None`` keeps the process's canonical root.  A
+    :class:`LaunchBoundRegistry` reads the bytes the coordinator sealed.
     """
-    root = _registry_root(root)
-    if root is None:
+    resolved = _registry_root(root)
+    if resolved is None:
         return _EMPTY_REGISTRY
-    raw = _read_registry_bytes(root)
+    raw = _registry_bytes(root, resolved)
     if raw is None:
         return _EMPTY_REGISTRY
-    return parse_registry(raw, root)
+    return parse_registry(raw, resolved)
 
 
-def registry_digest(root: Path | None = None) -> str:
-    """Content digest of the registry file under ``root``, for keying memos (NF-2026-02781).
+def registry_digest(root: Path | LaunchBoundRegistry | None = None) -> str:
+    """Content digest of the registry ``root`` reads, for keying memos (NF-2026-02781).
 
     ``absent`` for a missing file or unbound root, else the sha256 of the same
     bounded bytes :func:`load_registry` parses -- no parse, so an invalid
@@ -312,12 +428,11 @@ def registry_digest(root: Path | None = None) -> str:
     """
     resolved = _registry_root(root)
     if resolved is None:
-        return "absent"
+        return REGISTRY_ABSENT_DIGEST
     try:
-        raw = _read_registry_bytes(resolved)
+        return _content_digest(_registry_bytes(root, resolved))
     except Exception:  # fail closed: unknown registry state never matches a memo
         return f"unreadable:{os.urandom(8).hex()}"
-    return "absent" if raw is None else hashlib.sha256(raw).hexdigest()
 
 
 REGISTRY_DOC_RELPATH = "docs/GETTING_STARTED.md#toolchain-registry"
@@ -382,7 +497,9 @@ def registry_status(repo_root: Path) -> dict[str, Any]:
     return status
 
 
-def registered_toolchain(name: str, registry_root: Path | None = None) -> Toolchain | None:
+def registered_toolchain(
+    name: str, registry_root: Path | LaunchBoundRegistry | None = None
+) -> Toolchain | None:
     if not name or name in PYTHON_VALIDATION_EXECUTABLES:
         return None
     registry = load_registry() if registry_root is None else load_registry(registry_root)
@@ -390,13 +507,13 @@ def registered_toolchain(name: str, registry_root: Path | None = None) -> Toolch
 
 
 def toolchain_for_launch(
-    executable: str, *, registry_root: Path | None = None
+    executable: str, *, registry_root: Path | LaunchBoundRegistry | None = None
 ) -> Toolchain | None:
     """The entry an absolute launch ``executable`` resolves through, else ``None``.
 
     ``registry_root`` is the launch-bound canonical repo (NF-2026-02767): the
     worker's in-sandbox ``validation_run`` has no canonical-root binding, so it
-    passes ``WorkerWorkspace.repo`` and applies the SAME entry's
+    passes :func:`workspace_registry` and applies the SAME entry's
     :meth:`Toolchain.launch_env` the coordinator lane applies.
     """
     path = Path(executable)
@@ -442,7 +559,7 @@ def toolchain_row_env(
     toolchain: Toolchain | None,
     env: Mapping[str, str],
     *,
-    registry_root: Path | None = None,
+    registry_root: Path | LaunchBoundRegistry | None = None,
 ) -> dict[str, str]:
     """The row env both validation lanes launch ``toolchain``'s head with (NF-2026-02811).
 
@@ -513,12 +630,16 @@ def validation_executable_refusal_code(message: str) -> str:
         *VALIDATION_EXECUTABLE_REFUSAL_PREFIXES,
         "validation_executable_repository_owned:",
         "validation_executable_outside_toolchain_roots:",
+        f"{REGISTRY_UNAVAILABLE_IN_SANDBOX}:",  # NF-2026-02847: no registry could decide
     )
     return text if text.startswith(prefixes) else ""
 
 
 def _resolve_trusted_system_validation_executable(
-    name: str, repo: Path | None = None, *, registry_root: Path | None = None
+    name: str,
+    repo: Path | None = None,
+    *,
+    registry_root: Path | LaunchBoundRegistry | None = None,
 ) -> Path:
     """Resolve one explicitly approved host tool to an immutable absolute path.
 

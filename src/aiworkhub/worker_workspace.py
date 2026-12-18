@@ -662,6 +662,10 @@ class WorkerWorkspace:
     # Path -> reason for rows ``changed_paths`` dropped as no net change
     # (absent at base and in the candidate, NF-2026-02731); never sealed.
     net_noop_drops: dict[str, str] = field(default_factory=dict)
+    # ``toolchain_registry.seal_registry_bundle`` as read back from the contract
+    # packet (NF-2026-02847).  Set only on the worker's in-sandbox view; a
+    # coordinator workspace reads the live registry, so metadata omits it.
+    toolchain_registry_bundle: Mapping[str, Any] | None = None
 
     def as_metadata(self) -> dict[str, Any]:
         return {
@@ -2355,6 +2359,8 @@ def seal_worker_contract_packet(
     behaviour that existed before it.  It never fails a launch.
     """
 
+    from .toolchain_registry import REGISTRY_BUNDLE_PACKET_KEY, seal_registry_bundle
+
     try:
         path = worker_contract_packet_path(workspace.home)
         payload = {
@@ -2375,6 +2381,8 @@ def seal_worker_contract_packet(
             "workspace_baseline": dict(workspace.workspace_baseline),
             "inherited_rework_paths": list(workspace.inherited_rework_paths),
             "residual_contract_manifest": [],
+            # NF-2026-02847: the sandbox cannot read the canonical toolchains.json.
+            REGISTRY_BUNDLE_PACKET_KEY: seal_registry_bundle(workspace.repo),
         }
         write_json_0600(path, payload)
     except (OSError, TypeError, ValueError):
@@ -6445,11 +6453,13 @@ _TRUSTED_VALIDATION_BARE_EXECUTABLES = frozenset({"pytest", "ruff", "mypy"})
 # Landlock wrapper has no package context and trusts no host tool (fail closed).
 if __package__:
     from .toolchain_registry import (  # NF-2026-01843: registered compilers
+        LaunchBoundRegistry,
         _resolve_trusted_system_validation_executable,
         registered_toolchain,
         toolchain_for_launch,
         toolchain_row_env,
         toolchain_unreachable_reason,
+        workspace_registry,
     )
     from .validation_toolchains import (
         CMAKE_FAMILY_SYSTEM_EXECUTABLES as _CMAKE_FAMILY_SYSTEM_EXECUTABLES,
@@ -6460,7 +6470,9 @@ else:
     _CMAKE_FAMILY_SYSTEM_EXECUTABLES = _NODE_FAMILY_SYSTEM_EXECUTABLES = frozenset()
     _TRUSTED_VALIDATION_SYSTEM_EXECUTABLES = frozenset()
 
-    def registered_toolchain(_name: str, registry_root: Path | None = None) -> None:
+    def registered_toolchain(
+        _name: str, registry_root: Path | LaunchBoundRegistry | None = None
+    ) -> None:
         return None
 SANDBOX_VALIDATION_EXECUTABLE_ROOT = "/validation-executable-root"
 
@@ -6787,9 +6799,10 @@ def resolve_worker_validation_argv(
     # from the worktree, so the registry is read from the launch-bound
     # canonical repo (workspace.repo, the coordinator's authority repo) --
     # never from a toolchains.json inside the worktree/candidate.
+    # NF-2026-02847: through the bytes sealed at launch when the packet has them.
     tokens, _validation_executable_roots, module_interpreter_authority = (
         _normalize_trusted_validation_executable_argv_with_authority(
-            tokens, workspace.repo, registry_root=Path(workspace.repo)
+            tokens, workspace.repo, registry_root=workspace_registry(workspace)
         )
     )
     if module_interpreter_authority is not None:
@@ -7514,7 +7527,10 @@ def _normalize_trusted_validation_executable_argv_with_roots(
 
 
 def _normalize_trusted_validation_executable_argv_with_authority(
-    argv: list[str], repo: Path | None = None, *, registry_root: Path | None = None
+    argv: list[str],
+    repo: Path | None = None,
+    *,
+    registry_root: Path | LaunchBoundRegistry | None = None,
 ) -> tuple[list[str], tuple[Path, ...], dict[str, Any] | None]:
     if not argv:
         return [], (), None

@@ -10668,12 +10668,18 @@ def _validation_memo_key(
     ``path_prepend``/env a row runs with derives from ``toolchains.json``, so an
     edit under this running server must miss the memo instead of replaying a
     receipt produced under the old PATH.  ``candidate_digest`` stays at index 2.
+    ``registry_root`` is whatever registry the row itself reads: the live
+    canonical repo, or the launch-sealed bundle in the sandbox (NF-2026-02847).
     """
 
     from .toolchain_registry import registry_digest
 
-    root = Path(registry_root) if registry_root is not None else None
-    return (str(ctx.request_id), command_sha256, candidate_digest, registry_digest(root))
+    return (
+        str(ctx.request_id),
+        command_sha256,
+        candidate_digest,
+        registry_digest(registry_root),
+    )
 
 
 def _remember_validation_receipt(
@@ -10714,6 +10720,7 @@ def _packet_workspace(ctx: WorkerToolContext, packet: Mapping[str, Any]) -> Any:
     """
 
     from . import worker_workspace
+    from .toolchain_registry import REGISTRY_BUNDLE_PACKET_KEY
 
     home = (
         ctx.contract_packet_path.parent
@@ -10739,6 +10746,7 @@ def _packet_workspace(ctx: WorkerToolContext, packet: Mapping[str, Any]) -> Any:
         inherited_rework_paths=tuple(
             str(v) for v in (packet.get("inherited_rework_paths") or ())
         ),
+        toolchain_registry_bundle=packet.get(REGISTRY_BUNDLE_PACKET_KEY),
     )
 
 
@@ -10907,14 +10915,19 @@ def _validation_child_env(
     # PATH cannot win here while the same row passes at finalization.
     # NF-2026-02811: ``toolchain_row_env`` also puts every registered root ahead
     # of the ambient PATH, exactly as the coordinator lane does.
-    from .toolchain_registry import toolchain_for_launch, toolchain_row_env
+    # NF-2026-02847: ``workspace_registry`` reads the bytes sealed at launch; the
+    # sandbox cannot open the canonical file and must not mistake that for empty.
+    from .toolchain_registry import (
+        toolchain_for_launch,
+        toolchain_row_env,
+        workspace_registry,
+    )
     from .validation_row_env import apply_resolved_overlay
 
     overlay = resolution.get("row_env_overlay")
     env = apply_resolved_overlay(env, overlay if isinstance(overlay, Mapping) else None)
     argv = resolution.get("argv") or ()
-    repo = getattr(workspace, "repo", None)
-    registry_root = Path(repo) if repo is not None else None
+    registry_root = workspace_registry(workspace)
     toolchain = (
         toolchain_for_launch(str(argv[0]), registry_root=registry_root)
         if argv and _coordinator_lane_applies_toolchain_env()
@@ -11101,11 +11114,11 @@ def _run_one_validation(
     timeout_seconds: int,
 ) -> dict[str, Any]:
     from . import worker_workspace
+    from .toolchain_registry import workspace_registry
 
     command_sha256 = hashlib.sha256(command.encode("utf-8")).hexdigest()
-    memo_key = _validation_memo_key(
-        ctx, command_sha256, candidate_digest, getattr(workspace, "repo", None)
-    )
+    registry_source = workspace_registry(workspace)
+    memo_key = _validation_memo_key(ctx, command_sha256, candidate_digest, registry_source)
     if not force:
         cached = _cached_validation_receipt(ctx, memo_key, index)
         if cached is not None:
@@ -11146,9 +11159,7 @@ def _run_one_validation(
             # NF-2026-02164: the same typed reason and toolchains.json remedy
             # the AppContainer lane returns, on every non-AppContainer lane.
             refusal["spawn_diagnosis"] = _validation_spawn_diagnosis(
-                refused_head,
-                str(exc),
-                registry_root=getattr(workspace, "repo", None),
+                refused_head, str(exc), registry_root=registry_source
             )
         return refusal
 
@@ -11179,7 +11190,7 @@ def _run_one_validation(
         argv = [str(token) for token in resolution["argv"]]
         head = (resolution.get("declared_argv") or argv or [""])[0]
         diagnosis = _validation_spawn_diagnosis(
-            str(head), str(exc), registry_root=getattr(workspace, "repo", None)
+            str(head), str(exc), registry_root=registry_source
         )
         _append_audit(
             ctx,
@@ -11392,12 +11403,13 @@ def _refused_validation_executable_name(message: str) -> str:
 
 
 def _validation_spawn_diagnosis(
-    declared_head: str, launch_message: str, registry_root: Path | None = None
+    declared_head: str, launch_message: str, registry_root: Any = None
 ) -> dict[str, Any]:
     """Typed reason and remedy for one failed validation launch (NF-2026-01936).
 
-    ``registry_root`` is the launch-bound canonical repo the resolution read
-    (NF-2026-02554), so the diagnosis never re-reads a different registry.
+    ``registry_root`` is the launch-bound registry the resolution read
+    (``toolchain_registry.workspace_registry``, NF-2026-02554/02847), so the
+    diagnosis never re-reads a different registry.
     """
     from .validation_spawn_diagnosis import diagnose_validation_spawn_failure
 
@@ -11412,12 +11424,15 @@ def _validation_spawn_diagnosis(
 
 def _validation_registry_receipt(workspace: Any, message: str) -> dict[str, Any]:
     """Exact refusal code plus the registry consulted for it (NF-2026-02554)."""
-    from .toolchain_registry import registry_consulted, validation_executable_refusal_code
+    from .toolchain_registry import (
+        registry_consulted,
+        validation_executable_refusal_code,
+        workspace_registry,
+    )
 
-    repo = getattr(workspace, "repo", None)
     return {
         "refusal_code": validation_executable_refusal_code(message),
-        "toolchain_registry": registry_consulted(Path(repo) if repo is not None else None),
+        "toolchain_registry": registry_consulted(workspace_registry(workspace)),
     }
 
 

@@ -20,6 +20,8 @@ from typing import Any
 
 from .toolchain_registry import (
     REGISTRY_RELATIVE_PATH,
+    REGISTRY_UNAVAILABLE_IN_SANDBOX,
+    LaunchBoundRegistry,
     ToolchainRegistry,
     _under,
     load_registry,
@@ -30,6 +32,7 @@ SPAWN_DIAGNOSIS_REASONS = (
     "windows_batch_wrapper",
     "toolchain_not_registered",
     "toolchain_registered_launch_failed",
+    REGISTRY_UNAVAILABLE_IN_SANDBOX,
     "unknown",
 )
 MAX_MESSAGE_CHARS = 300
@@ -110,7 +113,7 @@ def diagnose_validation_spawn_failure(
     path: str,
     pathext: str,
     registry: ToolchainRegistry | None = None,
-    registry_root: Path | None = None,
+    registry_root: Path | LaunchBoundRegistry | None = None,
 ) -> dict[str, Any]:
     """Return ``{reason, resolved_path, remedy}`` for one failed validation launch.
 
@@ -158,6 +161,18 @@ def diagnose_validation_spawn_failure(
         try:
             registry = load_registry() if registry_root is None else load_registry(registry_root)
         except Exception as exc:  # a malformed registry is reported, never ignored
+            if str(exc).startswith(REGISTRY_UNAVAILABLE_IN_SANDBOX):
+                # NF-2026-02847: registered or not is unknown here, so never
+                # advise adding an entry the operator may already have.
+                return {
+                    "reason": REGISTRY_UNAVAILABLE_IN_SANDBOX,
+                    "resolved_path": str(resolved_path),
+                    "remedy": (
+                        f"{_REGISTRY_PATH_TEXT} existed at launch but this sandbox has "
+                        f"neither verified bundled bytes nor a readable file ({exc}); "
+                        f"relaunch the worker; launch error: {message}"
+                    ),
+                }
             return {
                 "reason": "unknown",
                 "resolved_path": str(resolved_path),

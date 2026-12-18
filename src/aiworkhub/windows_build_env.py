@@ -615,6 +615,92 @@ def _cached_tool_on_path(value: str, path: str) -> str:
     return value
 
 
+def _preset_cache_variable(preset: Mapping[str, object], key: str) -> dict[str, object]:
+    """``preset`` reduced to ``inherits`` and its own ``key`` cache variable, if set.
+
+    CMake inherits cache variables one by one, and an explicit ``null`` unsets
+    an inherited one, so each is looked up as a field of its own.
+    """
+    view: dict[str, object] = {"inherits": preset.get("inherits", [])}
+    variables = preset.get("cacheVariables")
+    if isinstance(variables, Mapping) and key in variables:
+        value = variables[key]
+        view[key] = value.get("value") if isinstance(value, Mapping) else value
+    return view
+
+
+def _preset_registered_tools(
+    tokens: Sequence[str], path: str, cwd: str | Path
+) -> dict[str, str]:
+    """``{cache key: tool}`` the row's active CMake preset names under a registered root.
+
+    NF-2026-02847.  The candidate writes ``CMakePresets.json`` and a tool named
+    here gets a persistent ``read_execute`` grant on its root, so a tool counts
+    only when its resolved path lies under a root the operator registered in the
+    canonical ``toolchains.json``.  A preset that cannot be pinned down, a value
+    holding a macro, and a registry that cannot be read all add nothing.
+    """
+    try:
+        from .worker_workspace_appcontainer_cmake import (
+            _configure_preset,
+            _field,
+            _load_presets,
+            _option_value,
+            _Unresolved,
+        )
+    except ImportError:  # direct-script entrypoint
+        from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
+            _configure_preset,
+            _field,
+            _load_presets,
+            _option_value,
+            _Unresolved,
+        )
+
+    args = list(tokens[1:])
+    base = Path(os.path.abspath(str(cwd)))
+    try:
+        if PureWindowsPath(tokens[0]).stem.casefold() == "ctest":
+            preset = _option_value(args, "--preset")
+            if not preset or _option_value(args, "--test-dir"):
+                return {}
+            tables = _load_presets(base)
+            configure = _field(tables["testPresets"], preset, "configurePreset")
+        else:
+            chosen = _configure_preset(args, base)
+            if chosen is None:
+                return {}
+            tables, configure, _source_dir = chosen
+    except _Unresolved:
+        return {}
+    named: dict[str, str] = {}
+    for key, _variable, _defaults in _NATIVE_TOOLS:
+        presets = {
+            name: _preset_cache_variable(preset, key)
+            for name, preset in tables["configurePresets"].items()
+        }
+        try:
+            value = _field(presets, configure, key)
+        except _Unresolved:  # not set, unset by null, or not a string
+            continue
+        if "$" in value or "\0" in value:
+            continue  # $env{}, ${sourceDir}, ...: not expanded, not guessed
+        if value.startswith(("\\\\", "//")):
+            continue  # UNC/device path: never probed, so no remote host is contacted
+        found = shutil.which(_row_anchored(value, cwd), path=path)
+        if found:
+            named[key] = found
+    if not named:
+        return {}
+    try:
+        from .toolchain_registry import _under, load_registry
+
+        roots = [root for toolchain in load_registry().toolchains for root in toolchain.roots]
+    except Exception:  # no readable registry vouches for a tool, so none is added
+        return {}
+    return {key: tool for key, tool in named.items() if _under(Path(tool), roots)}
+
+
 def native_toolchain_tools(
     argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
 ) -> list[str]:
@@ -624,10 +710,12 @@ def native_toolchain_tools(
     itself, and for cmake and ctest the C and C++ compilers and the make
     program as well -- from ``-D``, else the build tree's ``CMakeCache.txt``
     (``cmake --build`` and ctest run what the configure cached, and ctest's
-    test binaries load the compiler's runtime DLLs), else, for a configure
-    with no cache yet, ``CC``/``CXX`` or the first of CMake's default names on
-    ``PATH``.  A name that resolves nowhere is skipped: the build itself then
-    names what it could not find.  Off Windows nothing is planned.
+    test binaries load the compiler's runtime DLLs) plus whatever the active
+    preset names under a registered root (:func:`_preset_registered_tools`),
+    else, for a configure with no cache yet, ``CC``/``CXX`` or the first of
+    CMake's default names on ``PATH``.  A name that resolves nowhere is
+    skipped: the build itself then names what it could not find.  Off Windows
+    nothing is planned.
     """
     tokens = [str(arg) for arg in argv]
     if not is_windows() or not tokens:
@@ -655,11 +743,16 @@ def native_toolchain_tools(
                 row_build_dir(tokens, cwd=cwd), (key for key, _env, _names in _NATIVE_TOOLS)
             )
             configure = head == "cmake" and tokens[1:2] != ["--build"] and not cached
+            preset_tools = _preset_registered_tools(tokens, path, cwd)
             for key, variable, defaults in _NATIVE_TOOLS:
-                chosen = _row_anchored(_defined(tokens[1:], key), cwd) or _cached_tool_on_path(
+                defined = _row_anchored(_defined(tokens[1:], key), cwd)
+                preset_tool = "" if defined else preset_tools.get(key, "")  # -D wins in CMake
+                if preset_tool:
+                    names.append(preset_tool)
+                chosen = defined or _cached_tool_on_path(
                     _row_anchored(cached.get(key, ""), cwd), path
                 )
-                if not chosen and configure:
+                if not chosen and configure and not preset_tool:
                     chosen = (_env_text(env, variable) if variable else "") or next(
                         (name for name in defaults if shutil.which(name, path=path)), ""
                     )
