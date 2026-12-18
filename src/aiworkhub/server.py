@@ -15,7 +15,7 @@ import threading
 import time
 import types
 import typing
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -2838,6 +2838,7 @@ def aiworkhub_manager_bootstrap(
     )
     if not isinstance(reply, dict):
         return reply
+    reply = _with_recovered_accept_jobs(reply)
     # Built here, never in core.manager_bootstrap: that function is the route
     # gate behind most manager tools and must stay free of extra file reads.
     repository_rules = _bootstrap_repository_rules()
@@ -2962,6 +2963,33 @@ def aiworkhub_manager_call(tool: str, arguments: dict[str, Any] | None = None) -
     """
 
     return manager_call_dispatch(tool, arguments)
+
+
+def _with_recovered_accept_jobs(reply: dict[str, Any]) -> dict[str, Any]:
+    """NF-2026-02831: restart the accept jobs a server kill orphaned; report them.
+
+    Only a verified manager route with the write gate open restarts anything,
+    because the restarted accept is gated on both. A failure is reported under
+    ``accept_jobs_recovered.error`` and never fails bootstrap.
+    """
+
+    if reply.get("ok") is not True or reply.get("manager_verified") is not True:
+        return reply
+    report: dict[str, Any] = {"restarted": [], "skipped": []}
+    try:
+        if core.writes_allowed():
+            from . import accept_job
+
+            report = accept_job.recover_orphaned_jobs(
+                core.repo_root(),
+                manager=process_launcher.default_manager,
+                restart=_restart_stored_accept,
+            )
+        else:
+            report["reason"] = "write_gate_closed"
+    except Exception as exc:  # noqa: BLE001 -- recovery never fails bootstrap
+        report["error"] = f"accept_job_recovery_failed:{type(exc).__name__}"
+    return {**reply, "accept_jobs_recovered": report}
 
 
 def _with_bootstrap_provider_quota(reply: dict[str, Any]) -> dict[str, Any]:
@@ -10325,16 +10353,11 @@ def aiworkhub_agent_accept_review(
     if restart_accept_job_id:
         # NF-2026-02827: nothing is bound yet, so locals() is exactly the call.
         given = dict(locals())
-        from . import accept_job
-
-        return accept_job.restart_accept(
-            core.repo_root(), restart_accept_job_id, request_id, task_id,
+        return _restart_stored_accept(
+            restart_accept_job_id, request_id, task_id,
             conflicts=[
                 name for name, default in _ACCEPT_REVIEW_DEFAULTS.items() if given[name] != default
             ],
-            manager=process_launcher.default_manager,
-            run=lambda stored: aiworkhub_agent_accept_review(**stored),
-            in_flight=lambda manager: _accept_in_flight_refusal(manager, request_id, task_id),
         )
     # Refuse a bad render mode or a contradictory learning close-out BEFORE the
     # accept runs: checking afterwards would answer ``ok: False`` for a promotion
@@ -10548,6 +10571,21 @@ def aiworkhub_agent_accept_review(
         return _reply_at_detail(
             closed_out, detail, manager_reply_compact.compact_accept_receipt
         )
+
+
+def _restart_stored_accept(
+    accept_job_id: str, request_id: str, task_id: str, conflicts: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Restart a detached accept by id: the tool's and the bootstrap recovery's one path."""
+    from . import accept_job
+
+    return accept_job.restart_accept(
+        core.repo_root(), accept_job_id, request_id, task_id,
+        conflicts=conflicts,
+        manager=process_launcher.default_manager,
+        run=lambda stored: aiworkhub_agent_accept_review(**stored),
+        in_flight=lambda manager: _accept_in_flight_refusal(manager, request_id, task_id),
+    )
 
 
 # NF-2026-02827: what "every other parameter at its default" means for

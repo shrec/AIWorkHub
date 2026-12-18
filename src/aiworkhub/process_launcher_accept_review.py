@@ -2550,6 +2550,8 @@ class _CorrectionRestoreGuard:
         # first corrected byte; deleted on disarm and after a clean restore,
         # kept when a restore failed so a later verification can finish it.
         self.journal: Any = None
+        # NF-2026-02831: a detached job's own copy, in its job directory.
+        self.job_journal: Any = None
 
     def arm(self, workspace: Any, originals: Mapping[str, bytes]) -> None:
         self._workspace = workspace
@@ -2560,11 +2562,13 @@ class _CorrectionRestoreGuard:
         self._discard_journal()
 
     def _discard_journal(self) -> None:
-        journal, self.journal = self.journal, None
-        if journal is not None:
-            from . import process_launcher_ext4
+        journals = (self.journal, self.job_journal)
+        self.journal = self.job_journal = None
+        for journal in journals:
+            if journal is not None:
+                from . import process_launcher_ext4
 
-            process_launcher_ext4.discard_journal(journal)
+                process_launcher_ext4.discard_journal(journal)
 
     def __enter__(self) -> _CorrectionRestoreGuard:
         return self
@@ -2581,6 +2585,92 @@ class _CorrectionRestoreGuard:
                     print(f"aiworkhub accept_review: {note}", file=sys.stderr)
         if not self.failed:
             self._discard_journal()
+
+
+def restore_orphaned_correction(
+    self: Any, task_id: str, request_id: str, job_directory: Path
+) -> str:
+    """Undo a killed detached accept's correction; ``""`` when nothing is left to undo.
+
+    NF-2026-02831: the caller proved the job's process dead. The journal of its
+    job directory is tried first, then the review-workspace verification's copy
+    in the process dir. The sealed hashes must hold again before either is
+    deleted; a named reason leaves both, and the caller then starts nothing.
+    Without a journal no corrected byte was written. The request lock is the one
+    an accept holds while it corrects, so a live accept's bytes are never undone.
+    """
+    from . import process_launcher as _pl
+    from . import process_launcher_ext4 as _journal
+
+    directories = [
+        directory
+        for directory in (Path(job_directory), Path(self.process_dir))
+        if _journal.journal_path(directory, request_id).is_file()
+    ]
+    if not directories:
+        return ""
+    # Asked before the lock too: a live accept holds it for its whole validation,
+    # and the bootstrap that called this must not wait that out.
+    if accept_in_flight(self, task_id, request_id) is not None:
+        return "accept_in_flight"
+    with self._request_lock(request_id):
+        if accept_in_flight(self, task_id, request_id) is not None:
+            return "accept_in_flight"
+        card = _pl._parse_card(self._show_task(task_id), task_id)
+        evidence = (card.get("terminal_review") or {}).get("evidence") or {}
+        sealed = evidence.get("changed_path_hashes")
+        if not isinstance(sealed, dict) or not sealed:
+            return "evidence_changed_hashes_missing"
+        reason = ""
+        try:
+            workspace = _pl.WorkerWorkspace.from_metadata(evidence["workspace"])
+            if workspace.repo != self.repo or workspace.request_id != request_id:
+                return "workspace_identity_mismatch"
+            for directory in directories:
+                reason = _restore_from_journal(
+                    directory, request_id, Path(workspace.path), sealed, Path(self.repo)
+                )
+                if not reason:
+                    break
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            return f"correction_journal_unusable:{type(exc).__name__}"
+        if not reason:
+            for directory in directories:
+                _journal.discard_request_journal(directory, request_id)
+        return reason
+
+
+def _restore_from_journal(
+    directory: Path, request_id: str, root: Path, sealed: Mapping[str, Any], repo: Path
+) -> str:
+    """Put ``root`` back to its pre-correction state from one journal; else the reason.
+
+    Compared are the sealed paths AND every path the journal names: an amended
+    or created path is outside the sealed hashes, so a kill that only reached
+    such a path would otherwise read as nothing to restore.
+    """
+    from . import manager_card_amend
+    from . import process_launcher_ext4 as _journal
+
+    loaded = _journal._load(_journal.journal_path(directory, request_id), request_id, root)
+    if loaded is None:
+        return "correction_journal_missing"
+    entries, created = loaded
+    for relative in created:
+        # Seeded, but killed before its corrected bytes: still canonical's copy.
+        seeded, canonical = root / relative, repo / relative
+        if relative in entries and seeded.is_file() and canonical.is_file():
+            if seeded.read_bytes() == canonical.read_bytes():
+                seeded.unlink()
+    expected = {**{key: pre_sha for key, (_, pre_sha, _) in entries.items()}, **sealed}
+    observed = _journal._hashes(root, list(expected))
+    if observed != expected:
+        restored, reason = _journal.recover_interrupted_correction(
+            directory, request_id, root, expected, observed
+        )
+        return "" if restored else reason
+    manager_card_amend.remove_created_paths([root / relative for relative in created])
+    return ""
 
 
 def sealed_correction_candidate(evidence: Mapping[str, Any]) -> list[str]:
@@ -6675,19 +6765,30 @@ def accept_review(
                 # accept (server restart mid-validation) leaves a journal the
                 # review-workspace verification restores from instead of
                 # quarantining the card; the guard deletes it on every exit it sees.
+                from . import accept_job
                 from . import process_launcher_ext4 as _correction_journal
 
+                journal_inputs: dict[str, Any] = {
+                    "paths": correction_record["paths"],
+                    "created_paths": correction_record.get(CREATED_PATHS_KEY) or (),
+                    "deleted_paths": correction_record.get(DELETED_PATHS_KEY) or (),
+                    "corrected_texts": corrected_texts,
+                    "originals": correction_originals,
+                }
                 try:
                     correction_restore.journal = _correction_journal.write_journal(
-                        self.process_dir,
-                        request_id,
-                        workspace.path,
-                        paths=correction_record["paths"],
-                        created_paths=correction_record.get(CREATED_PATHS_KEY) or (),
-                        deleted_paths=correction_record.get(DELETED_PATHS_KEY) or (),
-                        corrected_texts=corrected_texts,
-                        originals=correction_originals,
+                        self.process_dir, request_id, workspace.path, **journal_inputs
                     )
+                    if accept_job.in_detached_job():
+                        # NF-2026-02831: a detached job keeps the same journal in
+                        # its own directory, where the bootstrap recovery pass
+                        # restores it before it restarts the killed job.
+                        correction_restore.job_journal = _correction_journal.write_journal(
+                            accept_job.job_dir(self.repo, request_id, task_id),
+                            request_id,
+                            workspace.path,
+                            **journal_inputs,
+                        )
                 except (OSError, ValueError) as exc:
                     # Nothing was corrected yet: refuse by name (fail closed).
                     return _reply_with_correction_restored(

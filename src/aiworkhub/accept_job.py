@@ -37,6 +37,11 @@ call with other parameters while a job validates is refused by name.
 The call itself is stored beside ``job.json`` as ``params.json``, the canonical
 JSON its digest names, so ``restart_accept`` (NF-2026-02827) starts a refused
 job again by its id, without the parameters being sent again.
+
+``job.json`` also names the owning server process (pid plus start ticks), so a
+reused pid is never taken for a running job. ``recover_orphaned_jobs``
+(NF-2026-02831), called by the manager bootstrap, restarts every job whose owner
+is gone, after undoing the manager correction the kill interrupted.
 """
 
 from __future__ import annotations
@@ -45,6 +50,7 @@ import contextlib
 import contextvars
 import hashlib
 import json
+import os
 import threading
 import time
 import traceback
@@ -53,6 +59,7 @@ from pathlib import Path
 from typing import Any
 
 from . import host_validation_stage as hvs
+from . import platform_io, process_identity
 
 SCHEMA_ID = "aiworkhub.accept_job.v1"
 RESULT_SCHEMA_ID = "aiworkhub.accept_job_result.v1"
@@ -78,6 +85,13 @@ RESTART_CONFLICT_REFUSAL = "accept_job_restart_params_conflict"
 PARAMS_NOT_STORED_REFUSAL = "accept_job_params_not_stored"
 PARAMS_DIGEST_REFUSAL = "accept_job_params_digest_mismatch"
 PARAMS_UNREADABLE_REFUSAL = "accept_job_params_unreadable"
+# NF-2026-02831: why the bootstrap recovery pass left an unfinished job alone.
+RECOVERY_OWNER_ALIVE = "owner_alive"
+RECOVERY_UNBOUND = "accept_job_record_not_of_this_run"
+RECOVERY_NOT_IN_REVIEW = "answered_without_validation"
+RECOVERY_RESTORE_REFUSED = "correction_restore_refused"
+RECOVERY_NOT_STARTED = "accept_job_not_started"
+RECOVERY_RAISED = "accept_job_recovery_raised"
 MAX_ERROR_CHARS = 200
 MAX_TRACEBACK_TAIL_CHARS = 2048
 RETRY_HINT = (
@@ -311,9 +325,50 @@ def peek(
             finished_at=record.get("finished_at"),
             callback=hvs._read_json(directory / CALLBACK_FILE),
         )
-    if hvs.running_marker_live(directory):
+    if _job_running(directory):
         return _validating(directory, job, request_id, task_id, None, in_flight)
     return None
+
+
+def _marker_owner(directory: Path) -> dict[str, Any] | None:
+    """The process that holds the running marker; None when no job record is its own.
+
+    A job started before NF-2026-02831 recorded no owner: the marker's own pid
+    stands in, whose reuse then cannot be told, so it reads as alive.
+    """
+    marker = hvs._read_json(directory / hvs.RUNNING_FILE) or {}
+    record = hvs._read_json(directory / JOB_FILE) or {}
+    if not marker.get("token") or marker.get("token") != record.get("token"):
+        return None
+    owner = record.get("owner")
+    return dict(owner) if isinstance(owner, Mapping) else {"pid": marker.get("pid")}
+
+
+def _owner_gone(owner: Mapping[str, Any]) -> bool:
+    """Only a process proven gone: no such pid, or another process wearing it."""
+    pid = owner.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    return not platform_io.process_is_alive(pid) or process_identity._process_proven_dead(
+        pid, owner.get("pid_start_ticks")
+    )
+
+
+def _job_running(directory: Path) -> bool:
+    """Whether a live process runs the job; a reused pid is not its owner."""
+    if not hvs.running_marker_live(directory):
+        return False
+    owner = _marker_owner(directory)
+    return owner is None or not _owner_gone(owner)
+
+
+def _claim(directory: Path) -> str | None:
+    """Claim the running marker, also from a dead owner whose pid was reused."""
+    owner = _marker_owner(directory)
+    if owner is None or not _owner_gone(owner) or not hvs.running_marker_live(directory):
+        return hvs.claim_running(directory)
+    # Judged again under the marker lock, so a claim made meanwhile stays live.
+    return hvs.claim_running(directory, is_alive=lambda _pid: _job_running(directory))
 
 
 def _refusal_stored(directory: Path) -> bool:
@@ -353,7 +408,7 @@ def detached_accept(
         stored = _stored_answer(directory, job, request_id, task_id, digest)
         if stored is not None:
             return stored
-    if hvs.running_marker_live(directory):
+    if _job_running(directory):
         return _validating(directory, job, request_id, task_id, digest, in_flight)
     busy = in_flight()
     if busy is not None:
@@ -367,7 +422,7 @@ def detached_accept(
             "ok": False,
             "error": refusal,
         }
-    token = hvs.claim_running(directory)
+    token = _claim(directory)
     if token is None:
         return _validating(directory, job, request_id, task_id, digest, in_flight)
     try:
@@ -384,6 +439,7 @@ def detached_accept(
         # Bytes, so no platform translates them away from their digest; before
         # job.json, so a job without stored parameters is a legacy one.
         _atomic_write(directory / PARAMS_FILE, _canonical_call(call))
+        pid = os.getpid()
         hvs._write_json(
             directory / JOB_FILE,
             {
@@ -393,6 +449,9 @@ def detached_accept(
                 "task_id": task_id,
                 "parameters_digest": digest,
                 "token": token,
+                # NF-2026-02831: the start ticks tell this server process from a
+                # later one the OS gave the same pid.
+                "owner": {"pid": pid, "pid_start_ticks": process_identity._pid_start_ticks(pid)},
                 "started_at": hvs._now(),
             },
         )
@@ -483,6 +542,82 @@ def restart_accept(
         repo_root, live, call,
         run=lambda: run(call), in_flight=lambda: in_flight(live), restart=True,
     )
+
+
+def recover_orphaned_jobs(
+    repo_root: str | Path,
+    *,
+    manager: Callable[[], Any],
+    restart: Callable[[str, str, str], Any],
+) -> dict[str, Any]:
+    """Restart every job whose server process died mid-accept (NF-2026-02831).
+
+    A job is unfinished only while its running marker exists: a finished one
+    released it, also after its refusal was read and set aside. ``restart`` is
+    the existing restart by job id. One OS lock serializes the passes of every
+    server of this repository, so a second pass finds the restarted job owned
+    by a live process. A job that raises is reported and never stops the rest.
+    """
+    report: dict[str, Any] = {"restarted": [], "skipped": []}
+    root = Path(repo_root) / JOB_ROOT
+    if not any(root.glob(f"*/{hvs.RUNNING_FILE}")):
+        return report
+    with hvs._marker_lock(root):
+        for marker in sorted(root.glob(f"*/{hvs.RUNNING_FILE}")):
+            directory = marker.parent
+            if (directory / hvs.RESULT_FILE).exists():
+                continue
+            record = hvs._read_json(directory / JOB_FILE) or {}
+            job = str(record.get("accept_job_id") or directory.name)
+            try:
+                reason = _recover_job(directory, record, job, manager, restart)
+            except StoredCallRefused as exc:
+                reason = str(exc)
+            except Exception as exc:  # noqa: BLE001 -- one job never stops the pass
+                reason = f"{RECOVERY_RAISED}:{type(exc).__name__}"
+            if reason:
+                report["skipped"].append({"job_id": job, "reason": reason[:MAX_ERROR_CHARS]})
+            else:
+                report["restarted"].append(job)
+    return report
+
+
+def _recover_job(
+    directory: Path,
+    record: Mapping[str, Any],
+    job: str,
+    manager: Callable[[], Any],
+    restart: Callable[[str, str, str], Any],
+) -> str:
+    """Restart one unfinished job; ``""`` when it started, else why it did not."""
+    from .process_launcher_accept_review import restore_orphaned_correction
+
+    owner = _marker_owner(directory)
+    if owner is None:
+        # Killed between the claim and its job.json: no call is stored for it.
+        return RECOVERY_UNBOUND
+    if not _owner_gone(owner):
+        return RECOVERY_OWNER_ALIVE
+    request_id = str(record.get("request_id") or "")
+    task_id = str(record.get("task_id") or "")
+    call = _load_call(directory, record)
+    if (call.get("request_id"), call.get("task_id")) != (request_id, task_id):
+        return RESTART_MISMATCH_REFUSAL
+    live = manager()
+    if answers_without_validation(live, request_id, task_id, call):
+        # E.g. the accept landed before the kill: nothing is left to validate.
+        return RECOVERY_NOT_IN_REVIEW
+    refusal = restore_orphaned_correction(live, task_id, request_id, directory)
+    if refusal:
+        return f"{RECOVERY_RESTORE_REFUSED}:{refusal}"
+    reply = restart(job, request_id, task_id)
+    # The reply of a job somebody else runs looks the same: the record decides.
+    started = hvs._read_json(directory / JOB_FILE) or {}
+    # An unreadable job.json proves nothing started: fall through to the reply.
+    if started.get("token") and started.get("token") != record.get("token"):
+        return ""
+    error = reply.get("error") if isinstance(reply, Mapping) else None
+    return str(error or RECOVERY_NOT_STARTED)
 
 
 def _start_thread(
