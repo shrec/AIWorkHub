@@ -4204,16 +4204,17 @@ class ReviewOrchestrator:
             # to project into.  The authenticated outbox remains testable in
             # isolation without fabricating a callback destination.
             return 0
+        projection_table = review_lifecycle.MANAGER_READY_PROJECTION_TABLE
         with closing(_side_table_connection(self.db_path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS review_manager_ready_projection "
+                f"CREATE TABLE IF NOT EXISTS {projection_table} "
                 "(chain_id INTEGER PRIMARY KEY, projected_at TEXT NOT NULL)"
             )
             projected = {
                 int(row[0])
                 for row in conn.execute(
-                    "SELECT chain_id FROM review_manager_ready_projection"
+                    f"SELECT chain_id FROM {projection_table}"
                 ).fetchall()
             }
             attempted = auto_accept_lane.attempted_chain_ids(conn)
@@ -4221,13 +4222,15 @@ class ReviewOrchestrator:
             with closing(_side_table_connection(self.db_path)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
-                    "INSERT OR IGNORE INTO review_manager_ready_projection"
+                    f"INSERT OR IGNORE INTO {projection_table}"
                     "(chain_id, projected_at) VALUES (?, ?)",
                     (chain_id, datetime.now(timezone.utc).isoformat()),
                 )
 
         published = 0
         lane_enabled = bool(auto_accept_lane.load_config(self.manager.repo)["enabled"])
+        # NF-2026-02849: the query leaves out every chain in the projection table
+        # created above, so a settled chain is never hydrated again.
         for receipt in review_lifecycle.completed_manager_ready_receipts(self.db_path):
             aggregate = receipt["manager_ready"]
             chain_id = int(aggregate["chain_id"])
@@ -4304,7 +4307,7 @@ class ReviewOrchestrator:
                 )
                 if decision.action == auto_accept_lane.ACTION_AUTO_ACCEPTED:
                     conn.execute(
-                        "INSERT OR IGNORE INTO review_manager_ready_projection"
+                        f"INSERT OR IGNORE INTO {review_lifecycle.MANAGER_READY_PROJECTION_TABLE}"
                         "(chain_id, projected_at) VALUES (?, ?)",
                         (chain_id, datetime.now(timezone.utc).isoformat()),
                     )

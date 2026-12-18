@@ -4571,6 +4571,48 @@ def _stored_receipt_is_authenticated(
     return _receipt_canonical_json(receipt) == _receipt_canonical_json(authenticated)
 
 
+def _authenticated_prior_receipt_json(
+    db_path: Path,
+    task_id: str,
+    receipt: Mapping[str, Any],
+    current_episode: tuple[str, str],
+) -> str | None:
+    """Canonical bytes of the card's stored receipt when it may be replaced.
+
+    Runs on a read-only connection, outside the write lease.  ``None`` means no
+    stored receipt is replaceable: absent, already current, malformed, bound to
+    the current episode, or not authenticated.  The caller treats any distinct
+    receipt it then finds inside its transaction as a conflict.
+    """
+
+    conn = _connect(db_path, readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (task_id,)
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    try:
+        card = json.loads(str(row["card_json"] or "{}"))
+    except json.JSONDecodeError:
+        return None
+    existing = card.get("manager_ready_receipt") if isinstance(card, dict) else None
+    if existing == receipt:
+        return None
+    prior_episode = _prior_receipt_episode(existing)
+    if (
+        prior_episode is None
+        or prior_episode == current_episode
+        or not _stored_receipt_is_authenticated(
+            db_path, task_id, existing, prior_episode
+        )
+    ):
+        return None
+    return _receipt_canonical_json(existing)
+
+
 def _stamp_manager_ready_at(
     card: dict[str, Any], *, request_id: str, claim_epoch: str | int, now: str
 ) -> bool:
@@ -4666,6 +4708,11 @@ def publish_manager_ready(
     history: once the checks below bind the card to the current episode, that
     stale receipt is replaced inside this same transaction, while a distinct
     receipt bound to the current episode remains a fail-closed conflict.
+
+    Every ``review_lifecycle`` read happens before the write lease is taken
+    (NF-2026-02849).  The transaction only re-checks that the stored receipt is
+    still byte-identical to the one authenticated; one that changed in between
+    is a conflict, never re-authenticated under the lease.
     """
 
     _readiness, db_path = _require_ready(root)
@@ -4683,6 +4730,9 @@ def publish_manager_ready(
             receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         ).encode("utf-8")
     ).hexdigest()
+    prior_receipt_json = _authenticated_prior_receipt_json(
+        db_path, task_id, receipt, (request_id, str(claim_epoch))
+    )
     with _write_connection(db_path) as conn:
         _begin_immediate(conn)
         row = conn.execute(
@@ -4717,17 +4767,12 @@ def publish_manager_ready(
         ):
             conn.rollback()
             return False, "manager_ready_target_identity_mismatch", False
-        if existing not in (None, {}) and existing != receipt:
-            prior_episode = _prior_receipt_episode(existing)
-            if (
-                prior_episode is None
-                or prior_episode == (request_id, str(claim_epoch))
-                or not _stored_receipt_is_authenticated(
-                    db_path, task_id, existing, prior_episode
-                )
-            ):
-                conn.rollback()
-                return False, "manager_ready_receipt_conflict", False
+        if existing not in (None, {}) and (
+            prior_receipt_json is None
+            or _receipt_canonical_json(existing) != prior_receipt_json
+        ):
+            conn.rollback()
+            return False, "manager_ready_receipt_conflict", False
         now = datetime.now(timezone.utc).isoformat()
         card["manager_ready_receipt"] = receipt
         card["manager_ready_receipt_sha256"] = receipt_sha256

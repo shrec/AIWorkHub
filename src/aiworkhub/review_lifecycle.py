@@ -77,6 +77,12 @@ LENS_PHASES: frozenset[str] = frozenset(phase for _, phase, _, lens in PLAN if l
 
 MANAGER_READY_SCHEMA_ID = "aiworkhub.manager_ready_receipt.v1"
 MANAGER_READY_ACTION_TYPES = frozenset({"target_accept"})
+# Chains the orchestrator already projected into a task card. The orchestrator
+# creates and fills the table; the name is owned here so both sides share it.
+MANAGER_READY_PROJECTION_TABLE = "review_manager_ready_projection"
+_MANAGER_READY_ACTION_PREDICATE = (
+    "action_index=9 AND state='completed' AND action_type='target_accept'"
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_chains (
@@ -1686,60 +1692,82 @@ def completed_receipts_for_chain(
         conn.close()
 
 
+def _manager_ready_receipt_for_chain(
+    conn: sqlite3.Connection, chain_id: int
+) -> dict[str, Any] | None:
+    """Authenticate one chain and return its manager-ready receipt.
+
+    The single validity check behind both the bulk and the exact-target reader.
+    ``None`` means authenticated history that predates the manager-ready
+    aggregate; every inconsistency raises.
+    """
+
+    chain = _hydrate_chain_by_id(conn, chain_id)
+    action_rows = conn.execute(
+        "SELECT receipt_json FROM review_action_outbox "
+        f"WHERE chain_id=? AND {_MANAGER_READY_ACTION_PREDICATE}",
+        (chain.chain_id,),
+    ).fetchall()
+    if len(action_rows) != 1:
+        raise ReviewLifecycleError("manager_ready_action_ambiguous")
+    receipt = json.loads(str(action_rows[0]["receipt_json"]))
+    aggregate = receipt.get("manager_ready")
+    if aggregate is None:
+        # A completed descriptor from releases before the manager-ready
+        # boundary is authenticated history, not a pending manager wake.
+        return None
+    identity = chain.chain_identity
+    if (
+        not isinstance(aggregate, dict)
+        or aggregate.get("schema_id") != MANAGER_READY_SCHEMA_ID
+        or aggregate.get("chain_id") != chain.chain_id
+        or aggregate.get("chain_identity_sha256") != chain.chain_identity_sha256
+        or aggregate.get("target_task_id") != identity["target_task_id"]
+        or aggregate.get("target_request_id") != identity["target_request_id"]
+        or str(aggregate.get("claim_epoch")) != identity["claim_epoch"]
+        or aggregate.get("packet_sha256") != identity["packet_sha256"]
+        or aggregate.get("candidate_sha256") != identity["candidate_sha256"]
+        or not isinstance(aggregate.get("reviews"), list)
+    ):
+        raise ReviewLifecycleError("manager_ready_receipt_invalid")
+    return receipt
+
+
 def completed_manager_ready_receipts(
     db_path: str | Path,
 ) -> tuple[dict[str, Any], ...]:
-    """Return authenticated manager-ready receipts awaiting a human decision.
+    """Return authenticated manager-ready receipts awaiting projection.
 
     ``target_accept`` is retained as a legacy action identity because action
     descriptors are immutable.  A legacy row is manager-ready only when its
     completed receipt carries the new aggregate schema; old automatic-accept
     receipts never satisfy this predicate.
+
+    Chains already recorded in ``MANAGER_READY_PROJECTION_TABLE`` are settled:
+    they are left out by the query itself, so a drain pays to authenticate only
+    the chains it can still publish (NF-2026-02849).
     """
 
     conn = _read_connection(db_path)
     try:
+        unprojected = ""
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (MANAGER_READY_PROJECTION_TABLE,),
+        ).fetchone() is not None:
+            unprojected = (
+                f"AND chain_id NOT IN (SELECT chain_id FROM {MANAGER_READY_PROJECTION_TABLE}) "
+            )
         rows = conn.execute(
             "SELECT DISTINCT chain_id FROM review_action_outbox "
-            "WHERE action_index=9 AND state='completed' "
-            "AND action_type='target_accept' "
+            f"WHERE {_MANAGER_READY_ACTION_PREDICATE} {unprojected}"
             "ORDER BY chain_id"
         ).fetchall()
         receipts: list[dict[str, Any]] = []
         for row in rows:
-            chain = _hydrate_chain_by_id(conn, int(row["chain_id"]))
-            action_rows = conn.execute(
-                "SELECT receipt_json FROM review_action_outbox "
-                "WHERE chain_id=? AND action_index=9 AND state='completed' "
-                "AND action_type='target_accept'",
-                (chain.chain_id,),
-            ).fetchall()
-            if len(action_rows) != 1:
-                raise ReviewLifecycleError("manager_ready_action_ambiguous")
-            receipt = json.loads(str(action_rows[0]["receipt_json"]))
-            aggregate = receipt.get("manager_ready")
-            if aggregate is None:
-                # A completed descriptor from releases before the manager-ready
-                # boundary is authenticated history, not a pending manager wake.
-                continue
-            identity = chain.chain_identity
-            if (
-                not isinstance(aggregate, dict)
-                or aggregate.get("schema_id") != MANAGER_READY_SCHEMA_ID
-                or aggregate.get("chain_id") != chain.chain_id
-                or aggregate.get("chain_identity_sha256")
-                != chain.chain_identity_sha256
-                or aggregate.get("target_task_id") != identity["target_task_id"]
-                or aggregate.get("target_request_id")
-                != identity["target_request_id"]
-                or str(aggregate.get("claim_epoch")) != identity["claim_epoch"]
-                or aggregate.get("packet_sha256") != identity["packet_sha256"]
-                or aggregate.get("candidate_sha256")
-                != identity["candidate_sha256"]
-                or not isinstance(aggregate.get("reviews"), list)
-            ):
-                raise ReviewLifecycleError("manager_ready_receipt_invalid")
-            receipts.append(receipt)
+            receipt = _manager_ready_receipt_for_chain(conn, int(row["chain_id"]))
+            if receipt is not None:
+                receipts.append(receipt)
         return tuple(receipts)
     finally:
         conn.close()
@@ -1752,20 +1780,30 @@ def manager_ready_receipt_for_target(
     target_request_id: str,
     claim_epoch: str | int,
 ) -> dict[str, Any] | None:
-    """Return the one authenticated receipt for an exact target episode."""
+    """Return the one authenticated receipt for an exact target episode.
 
-    matches = []
-    for receipt in completed_manager_ready_receipts(db_path):
-        aggregate = receipt["manager_ready"]
-        if (
-            aggregate["target_task_id"] == str(target_task_id)
-            and aggregate["target_request_id"] == str(target_request_id)
-            and str(aggregate["claim_epoch"]) == str(claim_epoch)
-        ):
-            matches.append(receipt)
-    if len(matches) > 1:
-        raise ReviewLifecycleError("manager_ready_receipt_ambiguous")
-    return matches[0] if matches else None
+    The episode is the chain table's UNIQUE key, so exactly one chain is
+    authenticated however many completed chains the store holds.  A chain whose
+    manager-ready action has not completed yet is absent, not an error.
+    """
+
+    conn = _read_connection(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT chain_id FROM review_chains "
+            "WHERE target_task_id=? AND target_request_id=? AND claim_epoch=? "
+            "AND EXISTS (SELECT 1 FROM review_action_outbox "
+            "WHERE review_action_outbox.chain_id=review_chains.chain_id "
+            f"AND {_MANAGER_READY_ACTION_PREDICATE})",
+            (str(target_task_id), str(target_request_id), str(claim_epoch)),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ReviewLifecycleError("manager_ready_receipt_ambiguous")
+        if not rows:
+            return None
+        return _manager_ready_receipt_for_chain(conn, int(rows[0]["chain_id"]))
+    finally:
+        conn.close()
 
 
 def replay_sources(
