@@ -1368,6 +1368,7 @@ def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[s
     NF-2026-02371: a command routed from a canonical env-skip also fails when
     the host still env-skipped a test in one of the files it was routed to run,
     or reported a skip whose reason or location it cannot read (fail closed).
+    NF-2026-02630: a marker-less sandbox-hint skip in a routed file counts too.
     Every other command keeps the plain returncode judgment.
     """
     if _row_failed(row):
@@ -1380,9 +1381,10 @@ def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[s
     output = f"{row.get('stdout_tail') or ''}\n{row.get('stderr_tail') or ''}"
     outcomes = validation_runner.pytest_validation_evidence(output, 0).get("pytest_outcomes")
     expected = outcomes.get("skipped") if isinstance(outcomes, Mapping) else None
-    for item in validation_skip_audit.environment_skips(
-        output, expected if isinstance(expected, int) else None
-    ):
+    scan = validation_skip_audit.scan_environment_skips(
+        output, expected if isinstance(expected, int) else None, hint_scope=routed
+    )
+    for item in scan.skips:
         path = validation_skip_audit.skip_location_path(str(item.get("location") or ""))
         if path is None or path in routed:
             return True

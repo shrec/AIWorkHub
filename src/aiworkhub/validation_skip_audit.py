@@ -35,6 +35,9 @@ ENVIRONMENT_SKIP_MARKERS: tuple[str, ...] = (
     "not available in the lane",
     "requires host",
 )
+# NF-2026-02630: the word the sandbox markers share.  Not a marker: it names an
+# environment skip only in a test file the candidate changed.
+SANDBOX_SKIP_HINT = "sandbox"
 
 SKIP_REPORT_FLAG = "-rs"
 # Files whose presence decides pytest's rootdir (NF-2026-02371 F1).
@@ -81,6 +84,11 @@ def is_environment_reason(reason: str) -> bool:
     return any(marker in lowered for marker in ENVIRONMENT_SKIP_MARKERS)
 
 
+def has_sandbox_hint(reason: str) -> bool:
+    """True when *reason* mentions the sandbox; alone this never makes an env skip."""
+    return SANDBOX_SKIP_HINT in reason.lower()
+
+
 def parse_skip_line(raw_line: str) -> tuple[int, str, str] | None:
     """``(count, location, reason)`` of one ``SKIPPED [n] loc: reason`` line.
 
@@ -107,19 +115,38 @@ class EnvSkipScan(NamedTuple):
     file of ALL parsed env-skip locations, uncapped by the stored list, or
     ``None`` when some location is unparseable.  ``truncated`` is true only when
     an env-skip entry was actually dropped: an unparseable location or fewer
-    parsed skips than pytest reported.
+    parsed skips than pytest reported.  ``hinted`` (NF-2026-02630) is every
+    distinct file of the marker-less sandbox-hint skips, ``None`` standing for
+    an unparseable location, whether or not they were counted as env skips.
     """
 
     skips: list[dict[str, Any]]
     paths: list[str] | None
     truncated: bool
+    hinted: tuple[str | None, ...] = ()
 
 
-def scan_environment_skips(output: str, expected_skipped: int | None = None) -> EnvSkipScan:
-    """Parse *output* once: stored env-skip entries plus the full routing path set."""
+def _normalized_paths(paths: Iterable[str]) -> frozenset[str]:
+    """Candidate changed paths in the form :func:`skip_location_path` returns."""
+    return frozenset(posixpath.normpath(str(item).replace("\\", "/")) for item in paths)
+
+
+def scan_environment_skips(
+    output: str,
+    expected_skipped: int | None = None,
+    *,
+    hint_scope: Collection[str | None] | None = None,
+) -> EnvSkipScan:
+    """Parse *output* once: stored env-skip entries plus the full routing path set.
+
+    NF-2026-02630: with *hint_scope* (normalized paths) a marker-less skip whose
+    reason carries the sandbox hint is an env skip too when its file is in the
+    scope or its location is unparseable.  Without it only markers count.
+    """
     found: list[dict[str, Any]] = []
     paths: list[str] = []
     seen: set[str] = set()
+    hinted: dict[str | None, None] = {}  # ordered set
     truncated = False
     parsed_total = 0
     for raw_line in str(output or "").splitlines():
@@ -128,9 +155,14 @@ def scan_environment_skips(output: str, expected_skipped: int | None = None) -> 
             continue
         count, location, reason = parsed
         parsed_total += count
-        if not is_environment_reason(reason):
+        marked = is_environment_reason(reason)
+        if not marked and not has_sandbox_hint(reason):
             continue
         path = skip_location_path(location)
+        if not marked:
+            hinted[path] = None
+            if hint_scope is None or (path is not None and path not in hint_scope):
+                continue
         if path is None:
             truncated = True
         elif path not in seen:
@@ -149,7 +181,8 @@ def scan_environment_skips(output: str, expected_skipped: int | None = None) -> 
                 "reason": SKIP_REASONS_UNREADABLE,
             }
         )
-    return EnvSkipScan(found, None if truncated or not paths else paths, truncated)
+    routable = None if truncated or not paths else paths
+    return EnvSkipScan(found, routable, truncated, tuple(hinted))
 
 
 def environment_skips(output: str, expected_skipped: int | None = None) -> list[dict[str, Any]]:
@@ -268,7 +301,7 @@ def env_skip_split_or_reason(
         return None, "report_truncated"  # an unlisted skip could be candidate-authored
     if paths is None:
         return None, "unparseable_location"
-    changed = {posixpath.normpath(str(item).replace("\\", "/")) for item in changed_paths}
+    changed = _normalized_paths(changed_paths)
     # A changed ini file can move pytest's rootdir, so skip locations stop being repo-relative.
     for path in sorted(changed):
         if PurePosixPath(path).name in PYTEST_ROOTDIR_FILES:
@@ -400,16 +433,20 @@ def apply_env_skip_audit(
     conftest chain holds a candidate-changed ``conftest.py``; the row also
     lists those conftests under ``env_skip_changed_conftests``, and the host
     stage fails closed when a routed file still env-skips there.
+
+    NF-2026-02630: a marker-less skip whose reason carries the sandbox hint
+    joins the env skips when the candidate changed its file, and is an ordinary
+    skip otherwise.  When the changed paths are unknown, or its location cannot
+    be compared to them, it counts as candidate-authored (fail closed).
     """
     updated = dict(row)
     if updated.get("returncode") != 0:
         return updated
     outcomes = updated.get("pytest_outcomes")
-    expected = outcomes.get("skipped") if isinstance(outcomes, Mapping) else None
-    scan = scan_environment_skips(output, expected if isinstance(expected, int) else None)
-    skips = scan.skips
-    if skips:
-        updated.pop(ENV_SKIP_ROUTE_WITHHELD_REASON, None)  # a routed row carries no reason
+    skipped = outcomes.get("skipped") if isinstance(outcomes, Mapping) else None
+    expected = skipped if isinstance(skipped, int) else None
+    scan = scan_environment_skips(output, expected)
+    if scan.skips or scan.hinted:
         delta: frozenset[str] | None = None
         reason = ""
         if changed_paths is None:
@@ -422,6 +459,13 @@ def apply_env_skip_audit(
             # Broad on purpose: WorkspaceError cannot be imported (circular) and any failure must withhold.
             except Exception as exc:
                 reason = f"changed_paths_error:{type(exc).__name__}:{' '.join(str(exc).split())[:200]}"
+        if scan.hinted:
+            hint_scope = scan.hinted if delta is None else _normalized_paths(delta)
+            scan = scan_environment_skips(output, expected, hint_scope=hint_scope)
+        skips = scan.skips
+        if not skips:
+            return updated  # only hint skips in files the candidate did not change
+        updated.pop(ENV_SKIP_ROUTE_WITHHELD_REASON, None)  # a routed row carries no reason
         fields: dict[str, Any] | None = None
         if delta is not None:
             split, reason = env_skip_split_or_reason(skips, delta, scan=scan)
@@ -466,16 +510,20 @@ def routed_env_skip_explains(row: Mapping[str, Any], tally: Mapping[str, int]) -
     entries = row.get("env_skipped_tests")
     if not isinstance(entries, list) or not entries:
         return False
+    authored = row.get(ENV_SKIP_CANDIDATE_AUTHORED)
+    hint_scope = authored if isinstance(authored, list) else []
     total = 0
     for item in entries:
         if not isinstance(item, Mapping):
             return False
         reason, count = item.get("reason"), item.get("count")
+        path = skip_location_path(str(item.get("location") or ""))
         if (
             not isinstance(reason, str)
             or reason == SKIP_REASONS_UNREADABLE
-            or not is_environment_reason(reason)
-            or skip_location_path(str(item.get("location") or "")) not in routed
+            # NF-2026-02630: a sandbox hint explains a skip only in a candidate-changed file.
+            or not (is_environment_reason(reason) or (has_sandbox_hint(reason) and path in hint_scope))
+            or path not in routed
             or isinstance(count, bool)
             or not isinstance(count, int)
             or count < 1
