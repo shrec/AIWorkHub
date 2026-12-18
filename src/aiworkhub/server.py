@@ -9162,6 +9162,7 @@ def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[st
     manager = process_launcher.default_manager()
     resolved_task_id = str(task_id or "")
     task_id_source = "caller" if resolved_task_id else ""
+    status_card: Any = None
     if not resolved_task_id:
         # The packet is request-scoped; resolving the task id from the same
         # read-only status path ``aiworkhub_agent_task_status`` uses keeps the
@@ -9169,6 +9170,7 @@ def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[st
         status = manager.status(request_id)
         if isinstance(status, dict):
             card = status.get("task_card")
+            status_card = card
             resolved_task_id = str(
                 status.get("task_id")
                 or (card.get("task_id") if isinstance(card, dict) else "")
@@ -9203,18 +9205,20 @@ def _review_packet_one(request_id: str, task_id: str, max_bytes: int) -> dict[st
         # NF-2026-02240: the host validation stage is its own section, only for an
         # opted-in card whose stage ran. NF-2026-02492: the card is the stored one
         # joined with its review_ready evidence's env-skip routes, as accept sees it.
+        stored_card = host_validation_stage.review_packet_card(
+            core.repo_root(), resolved_task_id, request_id
+        )
         host_section = host_validation_stage.review_packet_section(
-            core.repo_root(),
-            request_id,
-            host_validation_stage.review_packet_card(core.repo_root(), resolved_task_id, request_id),
+            core.repo_root(), request_id, stored_card
         )
         if host_section is not None:
             packet["host_validation"] = host_section
         # NF-2026-02802: a validation_failed candidate's auto-review verdict, from
-        # the ONE predicate; absent for any other card.
-        card_status = manager.status(request_id)
+        # the ONE predicate; absent for any other card. The card is the stored one
+        # read above (a caller-supplied task_id never costs a status call); the
+        # task-id-less path reuses the status reply it already fetched.
         packet.update(_validation_failed_review_state(
-            card_status.get("task_card") if isinstance(card_status, dict) else None
+            status_card if status_card is not None else stored_card
         ))
     return packet
 

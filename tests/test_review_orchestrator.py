@@ -2010,6 +2010,7 @@ def test_default_route_real_rank_falls_back_from_unavailable_critical_route(
             "quality_ceiling": 0.97,
             "manager_score_adjustment": 0.0,
             "available": available,
+            "enabled": True,
             "outcomes": {"sample_count": 0},
         }
 

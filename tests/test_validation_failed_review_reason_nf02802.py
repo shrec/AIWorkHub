@@ -190,8 +190,9 @@ def test_review_packet_tool_carries_the_fields(monkeypatch, tmp_path, make_card)
         lambda request_id, **_kwargs: {"ok": True, "request_id": request_id},
     )
     monkeypatch.setattr(server.core, "repo_root", lambda: tmp_path)
+    # A caller-supplied task_id reads the stored card, never manager.status.
     monkeypatch.setattr(
-        server.host_validation_stage, "review_packet_card", lambda *_args, **_kw: {}
+        server.host_validation_stage, "review_packet_card", lambda *_args, **_kw: card
     )
     monkeypatch.setattr(
         server.host_validation_stage, "review_packet_section", lambda *_args, **_kw: None
