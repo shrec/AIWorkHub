@@ -85,10 +85,14 @@ _MANAGER_CHAT_SESSION_RE = re.compile(r"^mls-[0-9a-f]{32}$", re.I)
 # caught up with it.
 MANAGER_CHAT_SEAT_LEASE = timedelta(hours=12)
 MANAGER_CHAT_SEAT_CLOCK_SKEW = timedelta(minutes=5)
-# How long seed_missing_review_callbacks holds back a review card whose manager
-# wake was deferred to the quality-review chain (NF-2026-01220). Past this the
-# seed wakes the manager anyway, so a dead or held chain cannot strand the card.
+# How long the seed, the claim and the peek hold back a review card whose manager
+# wake was deferred to a quality-review chain that does not exist yet
+# (NF-2026-01220). Past this the manager is woken anyway, so a chain that is
+# never created cannot strand the card.
 DEFERRED_REVIEW_WAKE_GRACE = timedelta(minutes=30)
+# NF-2026-02820: a live chain holds the wake past the grace, until it finishes or
+# dies. This ceiling is the last resort for a chain stuck in pending/leased.
+DEFERRED_REVIEW_LIVE_CHAIN_CEILING = timedelta(hours=4)
 _MANAGER_CHAT_ACTIVITY_FIELDS = ("last_turn_at", "updated_at", "created_at")
 # ``manager_loop.SessionStore.append_event`` logs each event as one ASCII-escaped JSON line
 # and keeps it at or below ``manager_loop.MAX_EVENT_LINE_BYTES`` (this tail minus one):
@@ -1393,6 +1397,61 @@ def _outbox_member_deliverable(conn: sqlite3.Connection, member: sqlite3.Row) ->
     ) and not _stale_reviewer_member(conn, member)
 
 
+def _outbox_member_held(conn: sqlite3.Connection, member: sqlite3.Row) -> bool:
+    """Must this queued ``review_ready`` member wait for its review chain?
+
+    NF-2026-02820: the claim and the peek leave such a member queued (no lease,
+    no ack owed) until publish_manager_ready writes the receipt, the chain dies
+    or the hold expires -- ``_deferred_review_wake_held``, the predicate the
+    seed uses. A member that is no longer deliverable is not held: the claim
+    supersedes it as before. An unreadable card is not held. Read-only."""
+    if str(member["transition"] or "") != "review_ready" or str(
+        member["episode_id"] or ""
+    ).startswith(DECISION_OUTCOME_EPISODE_PREFIX):
+        return False
+    try:
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (member["task_id"],)
+        ).fetchone()
+    except sqlite3.Error:  # e.g. a callback-only DB without ``tasks``
+        return False
+    try:
+        card = json.loads(row["card_json"] or "{}") if row is not None else {}
+    except (TypeError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(card, dict)
+        and _deferred_review_wake_held(conn, member["task_id"], card)
+        and _outbox_member_deliverable(conn, member)
+    )
+
+
+def _open_batch_members(conn: sqlite3.Connection, batch_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT outbox_id, task_id, transition, episode_id FROM callback_outbox "
+        "WHERE batch_id=? AND state IN ('pending', 'inflight')",
+        (batch_id,),
+    ).fetchall()
+
+
+def _detach_held_batch_members(conn: sqlite3.Connection, batch_id: str) -> int:
+    """Return the held members of a batch about to be claimed to the unassigned
+    queue, so the batch is delivered without them (NF-2026-02820). Runs inside
+    the claim's write transaction; returns the number detached."""
+    held = [row for row in _open_batch_members(conn, batch_id) if _outbox_member_held(conn, row)]
+    for row in held:
+        conn.execute(
+            "UPDATE callback_outbox SET state='pending', batch_id='', updated_at=? WHERE outbox_id=?",
+            (utc_now(), row["outbox_id"]),
+        )
+    if held:
+        conn.execute(
+            "UPDATE callback_batches SET member_count=MAX(0, member_count-?) WHERE batch_id=?",
+            (len(held), batch_id),
+        )
+    return len(held)
+
+
 def _supersede_stale_batch_members(conn: sqlite3.Connection, batch_id: str) -> int:
     """Mark any member of ``batch_id`` that fails ``_outbox_member_deliverable``
     as superseded. Returns the count of members still eligible after pruning."""
@@ -1704,9 +1763,10 @@ def _pick_claim_target(
     unassigned outbox rows a new batch would coalesce.  ``expired_batch_ids``
     are inflight batches whose lease expired and that the caller has not
     reverted yet (peek) -- they are treated as pending and not-inflight.
-    ``excluded_batch_ids``/``excluded_outbox_ids`` are targets peek found with
-    no deliverable member (NF-2026-02261): the claim would supersede them, so
-    they are treated as already gone.  The claim never passes them."""
+    ``excluded_batch_ids``/``excluded_outbox_ids`` are treated as already gone:
+    targets peek found with no deliverable member (NF-2026-02261, the claim
+    would supersede them) and targets held for a live review chain, which both
+    the claim and peek pass over (``_pick_unheld_claim_target``)."""
     provider_where = " AND provider=?" if provider else ""
     thread_where = " AND origin_thread_id=?" if origin_thread_id else ""
     scope_params = tuple(p for p in (provider, origin_thread_id) if p)
@@ -1761,6 +1821,62 @@ def _pick_claim_target(
         if candidate["outbox_id"] not in excluded_outbox_ids
     ][:limit]
     return "", thread_id, [candidate["outbox_id"] for candidate in candidates]
+
+
+def _pick_unheld_claim_target(
+    conn: sqlite3.Connection,
+    *,
+    provider: str,
+    origin_thread_id: str,
+    now_iso: str,
+    max_members: int,
+    expired_batch_ids: frozenset[str] = frozenset(),
+    excluded_batch_ids: frozenset[str] = frozenset(),
+    excluded_outbox_ids: frozenset[Any] = frozenset(),
+) -> tuple[str, str, list[Any]] | None:
+    """``_pick_claim_target`` minus the members held for a review chain
+    (``_outbox_member_held``, NF-2026-02820). Read-only; the claim and the peek
+    both pick through it.
+
+    Unassigned held rows are never coalesced, so polling a held card creates
+    no batch. A pending batch whose every member is held is passed over as it
+    stands (its lease history, and so a late ack, stays valid) and blocks
+    nothing queued behind it; a mixed one is returned and the claim detaches
+    its held members. Each pass excludes at least one row or batch, so it ends."""
+    while True:
+        target = _pick_claim_target(
+            conn,
+            provider=provider,
+            origin_thread_id=origin_thread_id,
+            now_iso=now_iso,
+            max_members=max_members,
+            expired_batch_ids=expired_batch_ids,
+            excluded_batch_ids=excluded_batch_ids,
+            excluded_outbox_ids=excluded_outbox_ids,
+        )
+        if target is None:
+            return None
+        batch_id, _thread_id, outbox_ids = target
+        if batch_id:
+            members = _open_batch_members(conn, batch_id)
+            if not members or not all(_outbox_member_held(conn, row) for row in members):
+                return target
+            excluded_batch_ids |= {batch_id}
+            continue
+        if not outbox_ids:
+            return target
+        held = {
+            row["outbox_id"]
+            for row in conn.execute(
+                "SELECT outbox_id, task_id, transition, episode_id FROM callback_outbox "
+                "WHERE outbox_id IN (%s)" % ",".join("?" * len(outbox_ids)),
+                tuple(outbox_ids),
+            ).fetchall()
+            if _outbox_member_held(conn, row)
+        }
+        if not held:
+            return target
+        excluded_outbox_ids |= held
 
 
 # NF-2026-01112: the only transitions a callback watch may treat as stale once
@@ -1870,7 +1986,7 @@ def peek_claimable_callback(
     skipped_batch_ids: set[str] = set()
     skipped_outbox_ids: set[Any] = set()
     while True:
-        target = _pick_claim_target(
+        target = _pick_unheld_claim_target(
             conn,
             provider=provider,
             origin_thread_id=origin_thread_id,
@@ -1911,7 +2027,11 @@ def peek_claimable_callback(
             # The rows vanished between two reads (a concurrent claim); there
             # is nothing to exclude, so stop and let the next poll re-read.
             return None
-        rows = [row for row in rows if _outbox_member_deliverable(conn, row)]
+        rows = [
+            row
+            for row in rows
+            if _outbox_member_deliverable(conn, row) and not _outbox_member_held(conn, row)
+        ]
         if rows and not (
             skip_decided and all(_outbox_member_decided(conn, row) for row in rows)
         ):
@@ -2162,7 +2282,7 @@ def _claim_pending_callback_batch(
             )
             _reclaim_expired_batches(conn, now_iso)
 
-            target = _pick_claim_target(
+            target = _pick_unheld_claim_target(
                 conn,
                 provider=provider,
                 origin_thread_id=origin_thread_id,
@@ -2189,6 +2309,7 @@ def _claim_pending_callback_batch(
                     (batch_id, provider, thread_id, now_iso, now_iso, len(new_outbox_ids)),
                 )
 
+            _detach_held_batch_members(conn, batch_id)
             remaining = _supersede_stale_batch_members(conn, batch_id)
             if remaining == 0:
                 conn.execute(
@@ -3295,9 +3416,9 @@ def _settle_expired_decided_batches(
 
 
 # NF-2026-02109: review_action_outbox states after which an action can never
-# run again. A deferred manager wake is held only while the target's newest
-# review chain has an action outside this set (pending/leased, or an unknown
-# state, which stays held fail-closed and bounded by DEFERRED_REVIEW_WAKE_GRACE).
+# run again. A chain with an action outside this set (pending/leased, or an
+# unknown state) is live: it holds the deferred manager wake, bounded by
+# DEFERRED_REVIEW_LIVE_CHAIN_CEILING.
 _REVIEW_CHAIN_TERMINAL_ACTION_STATES = frozenset({"completed", "failed", "retired"})
 
 
@@ -3315,14 +3436,15 @@ class _SeedDecision(NamedTuple):
     recover_row: Any
 
 
-def _deferred_review_chain_dead(conn: sqlite3.Connection, task_id: str, card: dict) -> bool:
-    """True only when the target's newest review chain exists, has at least
-    one action, and every action is terminal (NF-2026-02109).
+def _deferred_review_chain_state(conn: sqlite3.Connection, task_id: str, card: dict) -> str:
+    """The target's newest review chain: ``dead``, ``live`` or ``missing``.
 
+    ``dead`` only when the chain exists, has at least one action, and every
+    action is terminal (NF-2026-02109); ``live`` when any action is not.
     The chain is matched on target_task_id + any request id the card records.
     No request id, no review_lifecycle tables, no chain row or a chain with no
-    actions yet is NOT evidence of death: the chain may still be created, so
-    the caller keeps the grace. Read-only."""
+    actions yet is ``missing``, NOT evidence of death: the chain may still be
+    created, so the caller keeps the grace. Read-only."""
     terminal_review = card.get("terminal_review")
     terminal_review = terminal_review if isinstance(terminal_review, dict) else {}
     evidence = terminal_review.get("evidence")
@@ -3340,37 +3462,62 @@ def _deferred_review_chain_dead(conn: sqlite3.Connection, task_id: str, card: di
         }
     )
     if not request_ids:
-        return False
+        return "missing"
     if not (_table_exists(conn, "review_chains") and _table_exists(conn, "review_action_outbox")):
-        return False
+        return "missing"
     chain = conn.execute(
         "SELECT chain_id FROM review_chains WHERE target_task_id=? AND target_request_id IN (%s) "
         "ORDER BY chain_id DESC LIMIT 1" % ",".join("?" * len(request_ids)),
         (task_id, *request_ids),
     ).fetchone()
     if chain is None:
-        return False
+        return "missing"
     states = {
         str(state_row[0] or "")
         for state_row in conn.execute(
             "SELECT DISTINCT state FROM review_action_outbox WHERE chain_id=?", (chain[0],)
         ).fetchall()
     }
-    return bool(states) and states <= _REVIEW_CHAIN_TERMINAL_ACTION_STATES
+    if not states:
+        return "missing"
+    return "dead" if states <= _REVIEW_CHAIN_TERMINAL_ACTION_STATES else "live"
+
+
+def _review_wake_released(conn: sqlite3.Connection, task_id: str, episode_id: str) -> bool:
+    """Was this claim episode's deferred wake explicitly released
+    (``release_deferred_review_wake``)? Read-only (NF-2026-02820)."""
+    if not _table_exists(conn, "task_events"):
+        return False
+    for row in conn.execute(
+        "SELECT payload_json FROM task_events WHERE task_id=? AND event='review_wake_released'",
+        (task_id,),
+    ).fetchall():
+        try:
+            payload = json.loads(row[0] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and str(payload.get("episode_id") or "") == episode_id:
+            return True
+    return False
 
 
 def _deferred_review_wake_held(conn: sqlite3.Connection, task_id: str, card: dict) -> bool:
     """Is this review card's manager wake still deliberately deferred?
 
-    A review whose manager wake was deferred until the quality-review chain
-    finishes must not be pre-empted by a seeded review_ready row
-    (NF-2026-01220): publish_manager_ready announces it. Only a young deferral
-    is held back; a missing/unparseable or old recorded_at falls through to
-    the last-resort wake. NF-2026-02109: a young deferral is released at once
-    when the newest review chain is dead (every action terminal), since that
-    chain will never publish manager_ready.
-    ponytail: a chain that is live but stuck (pending/leased forever), or one
-    not created yet, still surfaces only after DEFERRED_REVIEW_WAKE_GRACE."""
+    The one hold predicate, shared by the seed, the claim and the peek
+    (NF-2026-02820). A wake deferred to the quality-review chain must not be
+    announced before publish_manager_ready writes the receipt (NF-2026-01220).
+
+    - dead chain: released at once, it will never publish manager_ready
+      (NF-2026-02109);
+    - live chain: held until it finishes, bounded by
+      DEFERRED_REVIEW_LIVE_CHAIN_CEILING so a chain stuck in pending/leased
+      cannot strand the card;
+    - missing chain (not created, or without actions yet): held only for
+      DEFERRED_REVIEW_WAKE_GRACE.
+
+    A missing/unparseable recorded_at, or an explicit
+    ``release_deferred_review_wake`` for this episode, is never held."""
     terminal_review = card.get("terminal_review")
     terminal_evidence = (
         terminal_review.get("evidence") if isinstance(terminal_review, dict) else None
@@ -3382,9 +3529,19 @@ def _deferred_review_wake_held(conn: sqlite3.Connection, task_id: str, card: dic
     ):
         return False
     deferred_at = _parse_instant(terminal_review.get("recorded_at"))
-    if deferred_at is None or datetime.now(timezone.utc) - deferred_at >= DEFERRED_REVIEW_WAKE_GRACE:
-        return False
-    return not _deferred_review_chain_dead(conn, task_id, card)
+    chain_state = _deferred_review_chain_state(conn, task_id, card)
+    # A live chain holds past the grace, but is itself bounded by the ceiling.
+    hold_for = (
+        DEFERRED_REVIEW_LIVE_CHAIN_CEILING
+        if chain_state == "live"
+        else DEFERRED_REVIEW_WAKE_GRACE
+    )
+    return (
+        chain_state != "dead"
+        and deferred_at is not None
+        and datetime.now(timezone.utc) - deferred_at < hold_for
+        and not _review_wake_released(conn, task_id, str(card.get("claim_epoch") or 0))
+    )
 
 
 def _seed_candidate_rows(conn: sqlite3.Connection) -> list:
@@ -3781,7 +3938,10 @@ def release_deferred_review_wake(
         provider=str(card.get("coordinator_provider") or "").strip().lower(),
         episode_id=episode_id,
     )
-    if released:
+    # NF-2026-02820: the wake may already be queued and held for its review
+    # chain. The enqueue is then a no-op, but the release must still be recorded
+    # (once per episode): that event is what unholds the queued row.
+    if released or not _review_wake_released(conn, task_id, episode_id):
         append_event(
             conn, task_id, "review_wake_released", "",
             {"episode_id": episode_id, "reason": str(reason or "")[:500]},
