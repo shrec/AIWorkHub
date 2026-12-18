@@ -119,11 +119,26 @@ def test_bugfix_with_its_required_roles_stays_convertible(accepted: dict[str, An
     assert "refusal_reason" not in preview
 
 
-def test_bugfix_without_its_required_roles_names_the_allowed_roles(accepted: dict[str, Any]) -> None:
-    preview = core.needfix_preview_convert(accepted["id"], task_plan=_bugfix_plan(None))
+def test_bugfix_with_explicit_roles_missing_a_required_role_names_the_allowed_roles(
+    accepted: dict[str, Any],
+) -> None:
+    # NF-2026-02817: omitted roles are derived, so the refusal needs explicit roles
+    # (one per validation row) that lack a required bugfix role.
+    required = quality_evidence._REQUIRED_BEHAVIORAL_ROLES["bugfix"]
+    roles = [quality_evidence.VALIDATION_ROLE_REGRESSION] * len(required)
+
+    preview = core.needfix_preview_convert(accepted["id"], task_plan=_bugfix_plan(roles))
 
     assert preview["convertible"] is False
     reason = preview["refusal_reason"]
     assert reason.startswith("behavioral_validation_roles_missing")
     for role in quality_evidence.VALIDATION_ROLES:
         assert role in reason
+
+
+def test_bugfix_with_omitted_roles_derives_them(accepted: dict[str, Any]) -> None:
+    preview = core.needfix_preview_convert(accepted["id"], task_plan=_bugfix_plan(None))
+
+    assert preview["convertible"] is True
+    assert "refusal_reason" not in preview
+    assert "validation_roles" in preview["derived_fields"]

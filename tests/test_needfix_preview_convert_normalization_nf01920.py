@@ -47,7 +47,7 @@ class _Store:
         self.built_cards: list[dict[str, Any]] = []
 
     def preview_convert(self, repo_root: Any, needfix_id: str, task_plan: Any = None) -> dict[str, Any]:
-        card = needfix_store.normalize_task_plan(ROW, task_plan)
+        card, derived_fields = needfix_store.normalize_task_plan_with_derived(ROW, task_plan)
         return {
             "needfix_id": needfix_id,
             "already_converted": False,
@@ -55,6 +55,7 @@ class _Store:
             "convertible": True,
             "task_plan": needfix_store._signed_task_plan(card),
             "plan_digest": needfix_store.plan_digest(card),
+            "derived_fields": derived_fields,
             "task_id": card["task_id"],
         }
 
@@ -118,15 +119,15 @@ def test_shape_errors_preview_ok_list_each_normalization_and_convert_commits(
             "warning": "task_plan.task_id is not a plan field and was ignored",
         },
         {"field": "runner", "normalization": "filled", "filled_from": "workforce_rank:top1"},
-        {"field": "topic", "normalization": "filled", "filled_from": "needfix_conversion_default"},
     ]
-    assert preview["filled_from"] == {
-        "runner": "workforce_rank:top1",
-        "topic": "needfix_conversion_default",
-    }
+    assert preview["filled_from"] == {"runner": "workforce_rank:top1"}
     assert len(preview["warnings"]) == 2
     assert preview["task_plan"]["runner"] == RANKED_RUNNER
-    assert preview["task_plan"]["topic"] == "needfix_conversion"
+    # NF-2026-02817: an omitted topic is derived from scope/title by the store, never
+    # filled with the 'needfix_conversion' default.
+    assert "topic" in preview["derived_fields"]
+    derived_topic = preview["task_plan"]["topic"]
+    assert derived_topic and derived_topic != "needfix_conversion"
     assert rank_calls == [
         {"task_id": f"needfix-{NEEDFIX_ID}", "kinds": ["code"], "risk": "medium"}
     ]
@@ -139,7 +140,7 @@ def test_shape_errors_preview_ok_list_each_normalization_and_convert_commits(
     card = store.built_cards[-1]
     assert card["acceptance"] == ["plan shapes normalize"]
     assert card["runner"] == RANKED_RUNNER
-    assert card["topic"] == "needfix_conversion"
+    assert card["topic"] == preview["task_plan"]["topic"]
     assert "action" not in card
 
 
@@ -151,7 +152,7 @@ def test_digest_binds_the_normalized_plan(store: _Store, rank_calls: list[dict[s
             "required_outputs": [SCOPE],
             "acceptance": ["plan shapes normalize"],
             "runner": RANKED_RUNNER,
-            "topic": "needfix_conversion",
+            "topic": shaped["task_plan"]["topic"],
         },
     )
 
