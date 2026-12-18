@@ -1250,7 +1250,10 @@ def workforce_rank(
             quality_floor=quality_floor,
         )
         snapshot = workforce_catalog.build_routing_catalog(ctx.authority_repo)
-        return workforce_catalog.rank_task(ctx.authority_repo, task, catalog=snapshot)
+        # NF-2026-02830: the manager rank offers only routes it can prove serve the card.
+        return workforce_catalog.rank_task(
+            ctx.authority_repo, task, catalog=snapshot, require_capability_evidence=True
+        )
 
     return _invoke(call)
 

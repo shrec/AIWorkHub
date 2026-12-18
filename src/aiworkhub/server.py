@@ -3655,6 +3655,10 @@ def aiworkhub_manager_workforce_rank(
 ) -> dict[str, Any]:
     """MANAGER READ: explainable cheapest-capable routing from current evidence.
 
+    A vscode_lm-family route whose task card is not loaded (unknown task id) is
+    excluded with reason ``capability:capability_unknown:<lookup>``: the rank
+    never offers an adapter it cannot prove serves the card.
+
     ``detail="summary"`` (default) keeps every top-level selection field
     (selected_*, economic_advisory, etc.) exact; the selected compatible
     candidate and the next two keep their full row, every other compatible

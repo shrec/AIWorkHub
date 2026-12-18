@@ -273,6 +273,7 @@ def route_eligibility(
     *,
     card: Mapping[str, Any] | None = None,
     card_unreadable: str = "",
+    card_unknown: str = "",
 ) -> str:
     """NF-2026-01185: THE route-eligibility rule; ``""`` or the named blocker.
 
@@ -283,6 +284,9 @@ def route_eligibility(
     validation needs a native toolchain or shell -- the exact check launch
     applies (``adapter_capability.reject_incapable``); ``card_unreadable``
     names a card that could not be read and refuses those routes too.
+    NF-2026-02830: ``card_unknown`` (the lookup state of a card that was not
+    found) refuses those routes as ``capability:capability_unknown:<lookup>``
+    when no card is loaded; it is empty unless the caller requires evidence.
     ``enabled`` and ``available`` (the catalog's published startability-and-
     circuit verdict) must be present and true.  ``launch_eligible`` is only
     refused when explicitly false: build_catalog publishes it equal to
@@ -291,13 +295,18 @@ def route_eligibility(
     (see :func:`resolve_duplicate_routes`) is never eligible.
     """
 
-    if card is not None or card_unreadable:
+    if card is not None or card_unreadable or card_unknown:
         from . import process_launcher  # local import: cycle-safe (launcher -> catalog)
 
         if route_identity(route)[1] in process_launcher._VSCODE_LM_IN_PROCESS_ADAPTERS:
             if card_unreadable:
                 return f"capability:card_unreadable:{card_unreadable}"
-            blocker = adapter_capability.card_capability_blocker(card or {})
+            if card is None:
+                # NF-2026-02830: no loaded card means no proof this adapter
+                # serves the card; only a caller that asked for evidence
+                # passes ``card_unknown``, so every other caller is unchanged.
+                return f"capability:capability_unknown:{card_unknown}"
+            blocker = adapter_capability.card_capability_blocker(card)
             if blocker:
                 return f"capability:{blocker}"
     if not route.get("enabled"):
@@ -2843,7 +2852,13 @@ def _rank_card(repo_root: Path | str, task_id: str) -> tuple[Mapping[str, Any] |
     return card, "loaded"
 
 
-def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *, catalog: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def rank_task(
+    repo_root: Path | str,
+    task: workforce_router.TaskRequirements,
+    *,
+    catalog: Mapping[str, Any] | None = None,
+    require_capability_evidence: bool = False,
+) -> dict[str, Any]:
     snapshot = dict(catalog or build_catalog(repo_root))
     card, card_lookup = _rank_card(repo_root, task.task_id)
     workers_prior: list[workforce_router.WorkerCapability] = []
@@ -2876,6 +2891,9 @@ def rank_task(repo_root: Path | str, task: workforce_router.TaskRequirements, *,
             card_unreadable=card_lookup.partition(":")[2]
             if card_lookup.startswith("card_unreadable:")
             else "",
+            # NF-2026-02830: a manager rank must prove the adapter serves the
+            # card; a card that was never loaded proves nothing.
+            card_unknown=card_lookup if require_capability_evidence and card is None else "",
         )
         runner, adapter = route_identity(item)
         route_key = (str(item.get("worker_id") or ""), adapter, str(item.get("model") or ""))
