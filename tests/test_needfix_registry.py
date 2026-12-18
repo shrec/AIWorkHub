@@ -742,7 +742,11 @@ class TestNeedFixConversionPublicPlanContract:
     def test_writable_preview_without_required_outputs_fails_before_task_creation(
         self, init_store: Path
     ):
-        """NF-62: preview must reject the same card launch would reject."""
+        """NF-62: preview must reject the same card launch would reject.
+
+        NF-2026-02817: an *omitted* required_outputs is now derived from
+        allowed_writes, so the refusal is pinned with an explicit empty list.
+        """
 
         r = self._accepted_with_scope(init_store, ["src/aiworkhub/foo.py"])
         with pytest.raises(
@@ -755,6 +759,7 @@ class TestNeedFixConversionPublicPlanContract:
                 {
                     "runner": "deepseek_v4-pro",
                     "topic": "needfix_fix",
+                    "required_outputs": [],
                 },
             )
         unchanged = needfix_store.get_needfix(init_store, r["id"])

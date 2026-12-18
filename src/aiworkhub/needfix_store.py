@@ -4103,7 +4103,7 @@ def preview_convert(
         }
     promotable = _verified_manager_add_promotable(row)
     claimable = row["status"] in CLAIMABLE_STATUSES or promotable
-    card = normalize_task_plan(row, task_plan)
+    card, derived_fields = normalize_task_plan_with_derived(row, task_plan)
     input_refusal = _card_input_refusal_reason(repo_root, card)
     signed = _signed_task_plan(card)
     preview: dict[str, Any] = {
@@ -4119,6 +4119,7 @@ def preview_convert(
         "triaged": row["status"] == "triaged" and not promotable,
         "task_plan": signed,
         "plan_digest": plan_digest(card),
+        "derived_fields": derived_fields,
     }
     if not claimable:
         status_refusal = _conversion_refusal_reason(needfix_id, row["status"])
@@ -4395,19 +4396,61 @@ def coerce_task_plan_shape(
     return plan, normalizations
 
 
-def normalize_task_plan(
-    needfix_snapshot: Mapping[str, Any], task_plan: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
-    """Build the exact normalized, executable conversion card for one NeedFix.
+_DERIVED_TOPIC_MAX_CHARS = 48
+_DERIVED_TOPIC_FALLBACK = "needfix"
 
-    ``task_plan`` (validated via ``validate_task_plan``) overrides the
-    scope-derived defaults from ``default_task_card`` field by field; any
-    field it omits keeps its scope-derived default. ``task_id`` is never
-    caller-controlled (always ``needfix-{needfix_id}``) and
-    ``max_live_tokens`` is never inferred -- only a caller-supplied plan may
-    set an explicit cap (uncapped otherwise).
+
+def _derived_topic(needfix_snapshot: Mapping[str, Any]) -> str:
+    """Default launch topic: the NeedFix scope, else a bounded title slug."""
+    scope = str(needfix_snapshot.get("scope") or "").strip()
+    if scope:
+        return scope
+    slug = re.sub(r"[^a-z0-9_]+", "_", str(needfix_snapshot.get("title") or "").lower())
+    slug = slug[:_DERIVED_TOPIC_MAX_CHARS].strip("_")
+    return slug or _DERIVED_TOPIC_FALLBACK
+
+
+def _derived_required_outputs(allowed_writes: Sequence[str]) -> list[str]:
+    """Default required outputs: allowed writes outside ``tests/``.
+
+    When every allowed write is a test, all of them are required.
+    """
+    entries = [str(item) for item in allowed_writes if str(item).strip()]
+    non_tests = [
+        item
+        for item in entries
+        if not item.replace("\\", "/").lstrip("./").startswith("tests/")
+    ]
+    return non_tests or entries
+
+
+def _derived_validation_roles(work_kind: Any, validation: Sequence[Any]) -> list[str]:
+    """Default roles: one per validation row, bugfix rows cover both roles."""
+    from . import quality_evidence
+
+    if str(work_kind or "").strip().lower() == quality_evidence.WORK_KIND_BUGFIX:
+        role = quality_evidence.VALIDATION_ROLE_SEPARATOR.join(
+            (
+                quality_evidence.VALIDATION_ROLE_REPRODUCTION,
+                quality_evidence.VALIDATION_ROLE_REGRESSION,
+            )
+        )
+    else:
+        role = quality_evidence.VALIDATION_ROLE_REGRESSION
+    return [role for _ in validation]
+
+
+def normalize_task_plan_with_derived(
+    needfix_snapshot: Mapping[str, Any], task_plan: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any], list[str]]:
+    """Build the normalized conversion card and name the fields derived for it.
+
+    ``topic``, ``required_outputs`` and ``validation_roles`` are derived only
+    when the plan omits them; an explicit value always wins unchanged and
+    keeps every existing refusal. ``runner`` is never derived.
     """
     validated = validate_task_plan(task_plan)
+    derived: list[str] = []
     # Report contradictory authority before missing routing fields so callers
     # get the most fundamental contract error first.
     if validated.get("read_only") is True and (
@@ -4417,17 +4460,17 @@ def normalize_task_plan(
             "task_plan cannot combine read_only=True with a non-empty "
             "allowed_writes/required_outputs -- contradictory read/write intent"
         )
-    missing_launch_fields = [
-        field for field in ("runner", "topic") if field not in validated
-    ]
-    if missing_launch_fields:
+    if "runner" not in validated:
         raise NeedFixValidationError(
             "needfix conversion requires an explicit workforce launch contract; "
-            f"missing task_plan fields: {missing_launch_fields}"
+            "missing task_plan fields: ['runner']"
         )
     card = default_task_card(needfix_snapshot)
     for field, value in validated.items():
         card[field] = value
+    if "topic" not in validated:
+        card["topic"] = _derived_topic(needfix_snapshot)
+        derived.append("topic")
     if needfix_snapshot.get("kind") == "bug":
         card.setdefault("skill_task_family", "bugfix")
 
@@ -4448,12 +4491,40 @@ def normalize_task_plan(
         card.pop("allowed_writes", None)
         card.pop("required_outputs", None)
         card.pop("validation", None)
-    elif not card.get("required_outputs"):
+        return card, derived
+    if "required_outputs" not in validated and not card.get("required_outputs"):
+        outputs = _derived_required_outputs(card.get("allowed_writes") or [])
+        if outputs:
+            card["required_outputs"] = outputs
+            derived.append("required_outputs")
+    if not card.get("required_outputs"):
         raise NeedFixValidationError(
             "writable needfix conversion requires explicit non-empty "
             "task_plan.required_outputs"
         )
-    return card
+    if "validation_roles" not in validated and card.get("validation"):
+        card["validation_roles"] = _derived_validation_roles(
+            card.get("work_kind"), card["validation"]
+        )
+        derived.append("validation_roles")
+    return card, derived
+
+
+def normalize_task_plan(
+    needfix_snapshot: Mapping[str, Any], task_plan: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build the exact normalized, executable conversion card for one NeedFix.
+
+    ``task_plan`` (validated via ``validate_task_plan``) overrides the
+    scope-derived defaults from ``default_task_card`` field by field; any
+    field it omits keeps its scope-derived default. ``topic``,
+    ``required_outputs`` and ``validation_roles`` that it omits are derived
+    (see ``normalize_task_plan_with_derived``); ``runner`` is mandatory.
+    ``task_id`` is never caller-controlled (always ``needfix-{needfix_id}``)
+    and ``max_live_tokens`` is never inferred -- only a caller-supplied plan
+    may set an explicit cap (uncapped otherwise).
+    """
+    return normalize_task_plan_with_derived(needfix_snapshot, task_plan)[0]
 
 def plan_digest(card: Mapping[str, Any]) -> str:
     """Deterministic digest binding a preview to its exact confirmed card."""

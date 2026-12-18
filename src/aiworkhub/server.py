@@ -1811,10 +1811,6 @@ def _needfix_plan_receipt(reply: Any, *, include_plan: bool, tool: str) -> Any:
 _WORKFORCE_RANK_KINDS = frozenset({"mechanical", "code", "research", "linguistic", "review"})
 _WORKFORCE_RANK_RISKS = frozenset({"low", "medium", "high", "critical"})
 _NEEDFIX_FILL_SOURCE_RANK = "workforce_rank:top1"
-# The topic core.needfix_convert's create already falls back to; a workforce
-# ranking names a runner but never a topic.
-_NEEDFIX_DEFAULT_TOPIC = "needfix_conversion"
-_NEEDFIX_FILL_SOURCE_DEFAULT_TOPIC = "needfix_conversion_default"
 
 
 def _needfix_merged_card(needfix_id: str, plan: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1996,31 +1992,24 @@ def _normalize_needfix_task_plan(
     omitted ``runner`` is filled from the workforce_rank top-1 launch contract
     (``workforce_rank:top1``), or, when that ranking rests on the conservative
     prior only, from the best candidate above the cheapest cost tier
-    (``workforce_rank:prior_only_mid_tier``). An omitted ``topic`` is filled
-    from that contract, else the conversion default. An explicit runner is never
+    (``workforce_rank:prior_only_mid_tier``). An explicit runner is never
     touched. A runner the ranking cannot name stays missing, so validation
-    still refuses.
+    still refuses. A ranking never names a topic: an omitted ``topic`` is left
+    to ``needfix_store``, which derives it from the NeedFix scope or title and
+    lists it under ``derived_fields`` (NF-2026-02817).
     """
 
     plan, normalizations = needfix_store.coerce_task_plan_shape(task_plan)
     filled_from: dict[str, str] = {}
-    if not isinstance(plan, dict):
-        return plan, normalizations, filled_from
-    missing = [field for field in ("runner", "topic") if field not in plan]
-    if not missing:
+    if not isinstance(plan, dict) or "runner" in plan:
         return plan, normalizations, filled_from
     contract = _needfix_rank_launch_contract(needfix_id, plan)
-    for field in missing:
-        value = contract.get(field)
-        source = _NEEDFIX_FILL_SOURCE_RANK
-        if field == "runner":
-            source = contract.get(_NEEDFIX_CONTRACT_FILL_SOURCE_KEY) or source
-        if field == "topic" and not (isinstance(value, str) and value.strip()):
-            value, source = _NEEDFIX_DEFAULT_TOPIC, _NEEDFIX_FILL_SOURCE_DEFAULT_TOPIC
-        if isinstance(value, str) and value.strip():
-            plan[field] = value
-            filled_from[field] = source
-            normalizations.append({"field": field, "normalization": "filled", "filled_from": source})
+    value = contract.get("runner")
+    if isinstance(value, str) and value.strip():
+        source = contract.get(_NEEDFIX_CONTRACT_FILL_SOURCE_KEY) or _NEEDFIX_FILL_SOURCE_RANK
+        plan["runner"] = value
+        filled_from["runner"] = source
+        normalizations.append({"field": "runner", "normalization": "filled", "filled_from": source})
     return plan, normalizations, filled_from
 
 
@@ -12205,7 +12194,7 @@ def needfix_preview_convert(
 
     Args:
         needfix_id: NeedFix id, e.g. NF-2026-01447.
-        task_plan: Task card fields that override the scope-derived default; a writable card needs required_outputs. Omitted runner/topic are filled from aiworkhub_manager_workforce_rank top-1 (reply filled_from), an acceptance string becomes a one-item list, and stray action/task_id keys are dropped with a warning; every change is listed under plan_normalizations and plan_digest binds the normalized plan. Other unknown fields are refused. An optional evidence string (up to 16000 characters) is carried onto the created card; it is not part of plan_digest and a digest-only convert reuses the evidence this preview held.
+        task_plan: Task card fields that override the scope-derived default. An omitted runner is filled from aiworkhub_manager_workforce_rank top-1 (reply filled_from) and refused when the ranking names none. An omitted required_outputs defaults to the non-tests/ allowed_writes (all of them when every entry is a test), an omitted topic to the NeedFix scope or a title slug, and omitted validation_roles to one role per validation row (reproduction+regression for work_kind bugfix, else regression); the preview lists these under derived_fields and an explicit value always wins. An acceptance string becomes a one-item list, and stray action/task_id keys are dropped with a warning; every change is listed under plan_normalizations and plan_digest binds the normalized plan. Other unknown fields are refused. An optional evidence string (up to 16000 characters) is carried onto the created card; it is not part of plan_digest and a digest-only convert reuses the evidence this preview held.
         include_plan: Return the signed plan body verbatim instead of a summary of its identity and counts; default false.
     """
     task_plan, evidence = manager_card_amend.split_plan_evidence(task_plan)
