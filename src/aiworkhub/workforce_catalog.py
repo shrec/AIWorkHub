@@ -1680,8 +1680,15 @@ def _resolve_effective_adapter(
         unavailable["transport_launchable"] = True
     unavailable["launchable"] = False
     if declared == "codex_cli":
-        unavailable["status"] = "model_access_unverified"
-        unavailable["reason"] = "codex_model_capability_not_observed"
+        complete_models = _codex_complete_models(unavailable)
+        if complete_models is not None and str(worker.get("model") or "") not in complete_models:
+            # The authenticated probe returned its whole catalog and this seed
+            # is not in it: a definite answer, not an unverified one.
+            unavailable["status"] = "model_not_listed"
+            unavailable["reason"] = "codex_model_not_listed"
+        else:
+            unavailable["status"] = "model_access_unverified"
+            unavailable["reason"] = "codex_model_capability_not_observed"
     return declared, unavailable
 
 
@@ -1766,7 +1773,74 @@ def _expand_discovered_workers(
                 preserved["discovered_from_editor"] = False
                 expanded.append(preserved)
                 emitted_identities.add(identity)
-    return _attach_opencode_discovered_workers(expanded, ready_by_adapter)
+    expanded = _attach_opencode_discovered_workers(expanded, ready_by_adapter)
+    return _attach_codex_discovered_workers(expanded, ready_by_adapter)
+
+
+def _codex_complete_models(readiness: Mapping[str, Any]) -> list[str] | None:
+    """Return the authenticated Codex model list, or None when not complete.
+
+    Only a probe that observed access and declared its catalog complete may
+    treat an absent model as definitively unlisted; anything else stays
+    unverified.
+    """
+
+    if readiness.get("access_observed") is not True:
+        return None
+    if readiness.get("model_catalog_complete") is not True:
+        return None
+    observed = readiness.get("observed_models")
+    if not isinstance(observed, list):
+        return None
+    return [value for value in observed if isinstance(value, str)]
+
+
+def _attach_codex_discovered_workers(
+    expanded: list[dict[str, Any]],
+    ready_by_adapter: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Project one codex_cli row per model the authenticated probe listed.
+
+    Models already declared by a configured codex_cli row keep that row; every
+    other listed model is copied from the first codex_cli seed.
+    """
+
+    listed = _codex_complete_models(ready_by_adapter.get("codex_cli", {}))
+    if not listed:
+        return expanded
+    seed = next(
+        (worker for worker in expanded if worker.get("adapter_id") == "codex_cli"),
+        None,
+    )
+    if seed is None:
+        return expanded
+    declared = {
+        str(worker.get("model") or "")
+        for worker in expanded
+        if worker.get("adapter_id") == "codex_cli"
+    }
+    worker_ids = {str(worker.get("worker_id") or "") for worker in expanded}
+    for model in listed:
+        # The launch gate compares the listed strings verbatim: never strip them.
+        if not model.strip() or model in declared:
+            continue
+        worker_id = _opencode_worker_id(model)
+        if worker_id in worker_ids:
+            # Editor discovery may already own the bare id: qualify it.
+            worker_id = _opencode_worker_id(f"codex_cli:{model}")
+        if worker_id in worker_ids:
+            continue
+        expanded.append(
+            dict(
+                seed,
+                model=model,
+                worker_id=worker_id,
+                discovered_from_codex=True,
+            )
+        )
+        declared.add(model)
+        worker_ids.add(worker_id)
+    return expanded
 
 
 def _opencode_worker_id(identity: str) -> str:
