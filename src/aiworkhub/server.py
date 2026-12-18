@@ -9687,7 +9687,9 @@ def aiworkhub_agent_task_status(
     if detail == "full" or not isinstance(result, dict) or not result.get("ok"):
         if isinstance(result, dict) and result.get("ok"):
             result = {**result, **_validation_failed_review_state(result.get("task_card"))}
-        return _with_request_id_source(result, request_id, source)
+        return _with_accept_job(
+            _with_request_id_source(result, request_id, source), request_id, task_id, result
+        )
     folded = dict(result)
     summarized = detail in ("summary", "brief")
     if summarized:
@@ -9769,7 +9771,9 @@ def aiworkhub_agent_task_status(
     if page_meta.get("continuation_cursor"):
         requests["evidence_next"] = {**requests["evidence"], "cursor": page_meta["continuation_cursor"]}
     folded["detail_request"] = requests
-    return _with_request_id_source(folded, request_id, source)
+    return _with_accept_job(
+        _with_request_id_source(folded, request_id, source), request_id, task_id, result
+    )
 
 
 # NF-2026-01988: process_launcher.MAX_LOG_TAIL_BYTES, mirrored so this default
@@ -10530,6 +10534,34 @@ def _accept_in_flight_refusal(
         )
     except (AttributeError, OSError, TypeError):
         return None
+
+
+def _with_accept_job(
+    reply: dict[str, Any], request_id: str, task_id: str, status: Any
+) -> dict[str, Any]:
+    """NF-2026-02818: add the detached accept job's state under ``accept_job``.
+
+    A read of the job directory by request/task alone (``accept_job.peek``):
+    nothing is consumed or archived, and the key is absent when no job exists.
+    The task comes from the status card, else from the caller's task_id.
+    """
+    from . import accept_job
+
+    card = status.get("task_card") if isinstance(status, dict) else None
+    latest = status.get("latest_event") if isinstance(status, dict) else None
+    resolved = ""
+    for source in (card, latest):
+        if not resolved and isinstance(source, dict):
+            resolved = str(source.get("task_id") or "")
+    resolved = resolved or str(task_id or "")
+    if not resolved:
+        return reply
+    manager = process_launcher.default_manager()
+    peeked = accept_job.peek(
+        core.repo_root(), request_id, resolved,
+        lambda: _accept_in_flight_refusal(manager, request_id, resolved),
+    )
+    return reply if peeked is None else {**reply, "accept_job": peeked}
 
 
 @mcp.tool()

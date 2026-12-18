@@ -179,16 +179,17 @@ def _validating(
     job: str,
     request_id: str,
     task_id: str,
-    digest: str,
+    digest: str | None,
     in_flight: Callable[[], dict[str, Any] | None],
 ) -> dict[str, Any]:
+    """The running job's reply; ``digest=None`` (a read) compares no parameters."""
     record = hvs._read_json(directory / JOB_FILE) or {}
     reply = _reply(
         job, STATE_VALIDATING, request_id, task_id,
         started_at=record.get("started_at"), hint=VALIDATING_HINT,
     )
     running = record.get("parameters_digest")
-    if isinstance(running, str) and running != digest:
+    if digest is not None and isinstance(running, str) and running != digest:
         return {**reply, "ok": False, "error": PARAMETERS_DIFFER_REFUSAL}
     return {**reply, **_accept_phase(in_flight())}
 
@@ -209,6 +210,25 @@ def _accept_phase(marker_reply: Mapping[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _stored_outcome(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The outcome of a readable stored result; None when the result is unreadable."""
+    outcome = record.get("outcome")
+    if record.get("schema_id") != RESULT_SCHEMA_ID or not isinstance(outcome, dict):
+        return None
+    return outcome
+
+
+def _unreadable_reply(
+    job: str, request_id: str, task_id: str, record: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The named failure of an unreadable stored result; never a pass."""
+    return {
+        **_reply(job, STATE_FAILED, request_id, task_id),
+        "ok": False,
+        "error": f"{RESULT_UNREADABLE}:{record.get('reason') or 'schema'}"[:MAX_ERROR_CHARS],
+    }
+
+
 def _stored_answer(
     directory: Path, job: str, request_id: str, task_id: str, digest: str
 ) -> dict[str, Any] | None:
@@ -222,14 +242,10 @@ def _stored_answer(
     record = hvs._read_json(directory / hvs.RESULT_FILE)
     if record is None:
         return None
-    outcome = record.get("outcome")
-    if record.get("schema_id") != RESULT_SCHEMA_ID or not isinstance(outcome, dict):
+    outcome = _stored_outcome(record)
+    if outcome is None:
         hvs._archive_superseded_result(directory)
-        return {
-            **_reply(job, STATE_FAILED, request_id, task_id),
-            "ok": False,
-            "error": f"{RESULT_UNREADABLE}:{record.get('reason') or 'schema'}"[:MAX_ERROR_CHARS],
-        }
+        return _unreadable_reply(job, request_id, task_id, record)
     same = record.get("parameters_digest") == digest
     callback = hvs._read_json(directory / CALLBACK_FILE)
     if outcome.get("ok"):
@@ -244,6 +260,43 @@ def _stored_answer(
         job, STATE_DONE, request_id, task_id, outcome,
         consumed=True, finished_at=record.get("finished_at"), callback=callback,
     )
+
+
+def peek(
+    repo_root: str | Path,
+    request_id: str,
+    task_id: str,
+    in_flight: Callable[[], dict[str, Any] | None],
+) -> dict[str, Any] | None:
+    """Read-only view of the accept job of (request_id, task_id), or None.
+
+    NF-2026-02818: the state and outcome of a detached accept, readable by the
+    request/task alone. Nothing is consumed, archived or started here: a stored
+    refusal is shown as stored (no ``consumed`` flag) and a later identical
+    accept call still receives it once. A running job reads as ``validating``
+    with the phase of the in-flight probe and no parameters comparison; an
+    unreadable result reads as ``failed`` by name, never as a pass. None when
+    there is no job directory, or no stored result and no live runner.
+    """
+    request_id = str(request_id)
+    task_id = str(task_id)
+    directory = job_dir(repo_root, request_id, task_id)
+    if not directory.is_dir():
+        return None
+    job = job_id(request_id, task_id)
+    record = hvs._read_json(directory / hvs.RESULT_FILE)
+    if record is not None:
+        outcome = _stored_outcome(record)
+        if outcome is None:
+            return _unreadable_reply(job, request_id, task_id, record)
+        return _reply(
+            job, STATE_DONE, request_id, task_id, outcome,
+            finished_at=record.get("finished_at"),
+            callback=hvs._read_json(directory / CALLBACK_FILE),
+        )
+    if hvs.running_marker_live(directory):
+        return _validating(directory, job, request_id, task_id, None, in_flight)
+    return None
 
 
 def detached_accept(
