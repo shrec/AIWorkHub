@@ -10240,6 +10240,7 @@ def aiworkhub_agent_accept_review(
     # spans the sub-phases it reports itself, so its remainder is the unattributed part.
     phase_key = process_launcher_accept_review.ACCEPT_PHASE_SECONDS_KEY
     accept_phase = process_launcher_accept_review.accept_phase
+    with_residual = process_launcher_accept_review.phases_with_unattributed
     recorded_phases = process_launcher_accept_review.accept_phases_recorded()
     promotion_section_bound = process_launcher_accept_review.promotion_section_bound
     # NF-2026-02659: wait a bounded time for another accept of THIS card, never
@@ -10258,6 +10259,7 @@ def aiworkhub_agent_accept_review(
     section = _CanonicalTreeSection(task_id, lock_wait)
     commit_enabled = auto_commit and hand_promotion is None
     with claim, _TaskAcceptRegistration(task_id), section, recorded_phases as phases:
+        accept_started = process_launcher_accept_review.accept_total_started()
         snapshot_root = core.repo_root()
         # NF-2026-02661: the snapshot the accept commit is judged against is
         # retaken INSIDE the canonical-tree section, when the bound hook enters
@@ -10283,7 +10285,10 @@ def aiworkhub_agent_accept_review(
                     )
             return refusal
 
-        with accept_phase("accept_review"), promotion_section_bound(_enter_section_then_snapshot):
+        with (
+            accept_phase(process_launcher_accept_review.ACCEPT_CONTAINER_PHASE),
+            promotion_section_bound(_enter_section_then_snapshot),
+        ):
             if hand_promotion is None:
                 result = manager.accept_review(
                     request_id,
@@ -10315,7 +10320,9 @@ def aiworkhub_agent_accept_review(
                     manager_correction=manager_correction,
                 )
         if not isinstance(result, dict) or not result.get("ok"):
-            return {**result, phase_key: dict(phases)} if isinstance(result, dict) else result
+            if not isinstance(result, dict):
+                return result
+            return {**result, phase_key: with_residual(phases, accept_started)}
         receipt: dict[str, Any] = {"schema_id": "aiworkhub.accept_review_receipt.v1", **result}
         _with_runtime_generation(receipt)  # NF-2026-02495
         # The accept reply never carried the card; its identity is one bounded
@@ -10334,7 +10341,8 @@ def aiworkhub_agent_accept_review(
         receipt["include_card"] = include_card
         # NF-2026-02703: the accept is committed; settle this card's leased
         # callback batch (best-effort, never fails the accept).
-        receipt.update(core.settle_callbacks_after_decision(task_id))
+        with accept_phase("settle_callbacks"):
+            receipt.update(core.settle_callbacks_after_decision(task_id))
         with accept_phase("commit_promoted"):
             # NF-2026-02661: the commit runs inside the canonical-tree section
             # the promotion entered, against the snapshot taken there. An ok
@@ -10371,7 +10379,7 @@ def aiworkhub_agent_accept_review(
                             "paths": list(receipt.get("promoted_paths") or []),
                             "message_subject": "",
                         },
-                        phase_key: dict(phases),
+                        phase_key: with_residual(phases, accept_started),
                     }
                 receipt["commit"] = accept_commit.commit_promoted(
                     snapshots[-1], receipt, card if isinstance(card, dict) else None,
@@ -10379,7 +10387,7 @@ def aiworkhub_agent_accept_review(
                 )
         # Promotion and commit are done: leave the section before the close-out.
         section.leave()
-        receipt[phase_key] = dict(phases)
+        receipt[phase_key] = with_residual(phases, accept_started)
         closed_out = _with_learning_closeout(
             receipt,
             task_id=task_id,

@@ -4541,8 +4541,23 @@ def _stored_hash_mismatch_refusal(
 # ``ACCEPT_PHASE_SECONDS_KEY``. With no recorder bound every phase runs untimed,
 # so ``accept_review``'s own reply, refusals and receipts never change.
 ACCEPT_PHASE_SECONDS_KEY = "accept_phase_seconds"
+# NF-2026-02815: the phase map also carries ``unattributed``, the accept's total
+# seconds minus the seconds its named phases cover (never negative). The phase
+# that wraps the whole manager call is a container, not a step: it is recorded
+# but its own remainder is exactly what is unattributed.
+ACCEPT_UNATTRIBUTED_KEY = "unattributed"
+ACCEPT_CONTAINER_PHASE = "accept_review"
 _ACCEPT_PHASE_RECORDER: contextvars.ContextVar[dict[str, float] | None] = (
     contextvars.ContextVar("aiworkhub_accept_phase_seconds", default=None)
+)
+# Seconds the named (non-container) phases cover, each counted once: a phase
+# nested in another contributes only its own exclusive seconds. One cell per recorder.
+_ACCEPT_NAMED_SECONDS: contextvars.ContextVar[list[float] | None] = (
+    contextvars.ContextVar("aiworkhub_accept_named_seconds", default=None)
+)
+# The innermost open phase's cell: seconds spent in the phases nested inside it.
+_ACCEPT_PHASE_FRAME: contextvars.ContextVar[list[float] | None] = (
+    contextvars.ContextVar("aiworkhub_accept_phase_frame", default=None)
 )
 
 
@@ -4551,9 +4566,13 @@ def accept_phases_recorded() -> Iterator[dict[str, float]]:
     """Bind a fresh ``{phase: seconds}`` recorder for the accept run inside the block."""
     phases: dict[str, float] = {}
     token = _ACCEPT_PHASE_RECORDER.set(phases)
+    named_token = _ACCEPT_NAMED_SECONDS.set([0.0])
+    frame_token = _ACCEPT_PHASE_FRAME.set(None)
     try:
         yield phases
     finally:
+        _ACCEPT_PHASE_FRAME.reset(frame_token)
+        _ACCEPT_NAMED_SECONDS.reset(named_token)
         _ACCEPT_PHASE_RECORDER.reset(token)
 
 
@@ -4566,12 +4585,45 @@ def accept_phase(name: str) -> Iterator[None]:
     refused accept reports exactly the phases it reached. No recorder: a no-op.
     """
     phases = _ACCEPT_PHASE_RECORDER.get()
+    named = _ACCEPT_NAMED_SECONDS.get()
+    parent = _ACCEPT_PHASE_FRAME.get()
+    frame = [0.0]
+    frame_token = _ACCEPT_PHASE_FRAME.set(frame)
     started = time.monotonic()
     try:
         yield
     finally:
+        elapsed = max(0.0, time.monotonic() - started)
+        _ACCEPT_PHASE_FRAME.reset(frame_token)
         if phases is not None:
-            phases[name] = phases.get(name, 0.0) + max(0.0, time.monotonic() - started)
+            phases[name] = phases.get(name, 0.0) + elapsed
+            if parent is not None:
+                parent[0] += elapsed
+            if named is not None and name != ACCEPT_CONTAINER_PHASE:
+                named[0] += max(0.0, elapsed - frame[0])
+
+
+def accept_total_started() -> float:
+    """The clock reading an accept's total seconds are measured from."""
+    return time.monotonic()
+
+
+def phases_with_unattributed(phases: dict[str, float], started: float) -> dict[str, float]:
+    """A copy of ``phases`` plus ``unattributed``: total since ``started`` minus named seconds.
+
+    Named seconds count each moment once (a phase nested in another adds only
+    its own remainder) and leave out the container phase. Never negative. The
+    recorder itself is not changed.
+    """
+    total = max(0.0, time.monotonic() - started)
+    named = _ACCEPT_NAMED_SECONDS.get()
+    if named is not None:
+        covered = named[0]
+    else:
+        covered = sum(
+            seconds for phase, seconds in phases.items() if phase != ACCEPT_CONTAINER_PHASE
+        )
+    return {**phases, ACCEPT_UNATTRIBUTED_KEY: max(0.0, total - covered)}
 
 
 # NF-2026-02661: the caller's in-process canonical-tree section. The MCP accept
@@ -7591,62 +7643,63 @@ def accept_review(
             # combined tree validated them; canonical now holds their MERGED bytes.
             merged_paths = combined_tree.get("merged_paths") or {}
             try:
-                accepted_outcome_receipt = _accepted_outcome_receipt(
-                    self.repo,
-                    task_id=task_id,
-                    request_id=request_id,
-                    claim_epoch=int(card.get("claim_epoch") or 0),
-                    base_oid=str(workspace_meta.get("base_oid") or ""),
-                    promoted_paths=promoted,
-                    changed_path_hashes=accepted_path_hashes,
-                    attempt_artifact_manifest=attempt_artifact_receipt,
-                    # Named only when a correction landed, so an accept without one
-                    # calls exactly the receipt builder it always called. A
-                    # correction that deletes a path is spliced in below instead
-                    # (NF-2026-01104): the builder cannot express a removed path.
-                    **(
-                        {"manager_correction": correction_record}
-                        if correction_record is not None
-                        and not correction_record.get(DELETED_PATHS_KEY)
-                        else {}
-                    ),
-                    # Likewise named only when a merge landed: each merge consumed
-                    # its path's accepted (sealed or corrected) bytes.
-                    **(
-                        {
-                            "promotion_merge": {
-                                "paths": sorted(merged_paths),
-                                "candidate_path_hashes": {
-                                    relative: accepted_path_hashes.get(relative)
-                                    for relative in merged_paths
-                                },
-                                "merged_path_hashes": dict(merged_paths),
+                with accept_phase("accepted_outcome_receipt"):
+                    accepted_outcome_receipt = _accepted_outcome_receipt(
+                        self.repo,
+                        task_id=task_id,
+                        request_id=request_id,
+                        claim_epoch=int(card.get("claim_epoch") or 0),
+                        base_oid=str(workspace_meta.get("base_oid") or ""),
+                        promoted_paths=promoted,
+                        changed_path_hashes=accepted_path_hashes,
+                        attempt_artifact_manifest=attempt_artifact_receipt,
+                        # Named only when a correction landed, so an accept without one
+                        # calls exactly the receipt builder it always called. A
+                        # correction that deletes a path is spliced in below instead
+                        # (NF-2026-01104): the builder cannot express a removed path.
+                        **(
+                            {"manager_correction": correction_record}
+                            if correction_record is not None
+                            and not correction_record.get(DELETED_PATHS_KEY)
+                            else {}
+                        ),
+                        # Likewise named only when a merge landed: each merge consumed
+                        # its path's accepted (sealed or corrected) bytes.
+                        **(
+                            {
+                                "promotion_merge": {
+                                    "paths": sorted(merged_paths),
+                                    "candidate_path_hashes": {
+                                        relative: accepted_path_hashes.get(relative)
+                                        for relative in merged_paths
+                                    },
+                                    "merged_path_hashes": dict(merged_paths),
+                                }
                             }
-                        }
-                        if merged_paths
-                        else {}
-                    ),
-                )
-                if correction_record is not None and correction_record.get(
-                    DELETED_PATHS_KEY
-                ):
-                    accepted_outcome_receipt = receipt_with_correction(
-                        accepted_outcome_receipt,
-                        correction_record,
-                        _acceptance._correction_identity,
+                            if merged_paths
+                            else {}
+                        ),
                     )
-                # NF-2026-02241: corrected paths admitted by an allowed_writes
-                # amendment were never sealed, so the receipt names them
-                # (``manager_correction.amended_paths``); without one it is unchanged.
-                # NF-2026-01104: a created path is unsealed the same way.
-                unsealed = unsealed_correction_paths(correction_record)
-                if correction_record is not None and unsealed:
-                    from . import manager_card_amend
+                    if correction_record is not None and correction_record.get(
+                        DELETED_PATHS_KEY
+                    ):
+                        accepted_outcome_receipt = receipt_with_correction(
+                            accepted_outcome_receipt,
+                            correction_record,
+                            _acceptance._correction_identity,
+                        )
+                    # NF-2026-02241: corrected paths admitted by an allowed_writes
+                    # amendment were never sealed, so the receipt names them
+                    # (``manager_correction.amended_paths``); without one it is unchanged.
+                    # NF-2026-01104: a created path is unsealed the same way.
+                    unsealed = unsealed_correction_paths(correction_record)
+                    if correction_record is not None and unsealed:
+                        from . import manager_card_amend
 
-                    accepted_outcome_receipt = manager_card_amend.receipt_with_amended_paths(
-                        accepted_outcome_receipt,
-                        {**correction_record, "paths_outside_candidate": unsealed},
-                    )
+                        accepted_outcome_receipt = manager_card_amend.receipt_with_amended_paths(
+                            accepted_outcome_receipt,
+                            {**correction_record, "paths_outside_candidate": unsealed},
+                        )
             except (OSError, TypeError, ValueError, WorkspaceError) as exc:
                 # NF-2026-01008: the accept is atomic. Every promoted canonical
                 # path goes back to its pre-image, so a failure here leaves the
@@ -7689,45 +7742,47 @@ def accept_review(
                     )[:20]
                 return receipt_failure
 
-            acceptance_evidence_record = self._canonical_outcome_evidence(
-                request_id,
-                attempt_artifact_receipt,
-                level=evidence_levels.EvidenceLevel.FIXED_AND_VERIFIED,
-                verified_by=(
-                    str(manager_identity.get("provider") or "").strip()[:60]
-                    or "manager_unverified"
-                ),
-                message=(
-                    "Manager revalidated, promoted, and accepted the exact sealed candidate."
-                ),
-            )
-
-            accept_result = task_engine.accept_review(
-                self.repo,
-                task_id,
-                runner=runner,
-                topic=topic,
-                request_id=request_id,
-                evidence={
-                    "started_at": accept_started_at,
-                    "promoted_paths": promoted,
-                    "validation": validations,
-                    "required_outputs": required_output_records,
-                    "quality_gate": quality_gate,
-                    "source_evidence_record": terminal_evidence_record.to_dict(),
-                    "acceptance_evidence_record": acceptance_evidence_record,
-                    "attempt_artifact_manifest": attempt_artifact_receipt,
-                    # Named only when a drift in a frozen input the candidate never
-                    # changed was rebased in place, so an accept without one records
-                    # exactly what it always recorded (NF-2026-01543).
-                    **(
-                        {"stale_input_rebased": stale_input_rebased}
-                        if stale_input_rebased
-                        else {}
+            with accept_phase("acceptance_evidence_record"):
+                acceptance_evidence_record = self._canonical_outcome_evidence(
+                    request_id,
+                    attempt_artifact_receipt,
+                    level=evidence_levels.EvidenceLevel.FIXED_AND_VERIFIED,
+                    verified_by=(
+                        str(manager_identity.get("provider") or "").strip()[:60]
+                        or "manager_unverified"
                     ),
-                },
-                accepted_outcome_receipt=accepted_outcome_receipt,
-            )
+                    message=(
+                        "Manager revalidated, promoted, and accepted the exact sealed candidate."
+                    ),
+                )
+
+            with accept_phase("card_finalize"):
+                accept_result = task_engine.accept_review(
+                    self.repo,
+                    task_id,
+                    runner=runner,
+                    topic=topic,
+                    request_id=request_id,
+                    evidence={
+                        "started_at": accept_started_at,
+                        "promoted_paths": promoted,
+                        "validation": validations,
+                        "required_outputs": required_output_records,
+                        "quality_gate": quality_gate,
+                        "source_evidence_record": terminal_evidence_record.to_dict(),
+                        "acceptance_evidence_record": acceptance_evidence_record,
+                        "attempt_artifact_manifest": attempt_artifact_receipt,
+                        # Named only when a drift in a frozen input the candidate never
+                        # changed was rebased in place, so an accept without one records
+                        # exactly what it always recorded (NF-2026-01543).
+                        **(
+                            {"stale_input_rebased": stale_input_rebased}
+                            if stale_input_rebased
+                            else {}
+                        ),
+                    },
+                    accepted_outcome_receipt=accepted_outcome_receipt,
+                )
             if not accept_result.get("ok"):
                 # NF-2026-01008: the card was not finalized, so canonical must not
                 # keep the promoted bytes either -- roll every promoted path back.
@@ -7767,70 +7822,77 @@ def accept_review(
         # card only now, add-only, so a refused accept amends nothing.
         from . import manager_card_amend
 
-        allowed_writes_amendment = manager_card_amend.record_accept_amendment(
-            self.repo, task_id=task_id, request_id=request_id, record=correction_record
-        )
+        with accept_phase("allowed_writes_amendment"):
+            allowed_writes_amendment = manager_card_amend.record_accept_amendment(
+                self.repo, task_id=task_id, request_id=request_id, record=correction_record
+            )
 
         # NF-2026-01828: only AFTER the accept landed, so a refused or failed
         # accept records nothing. The accept is never undone by a failure here.
-        auto_finding_dispositions = record_accept_finding_dispositions(
-            self,
-            task_id=task_id,
-            request_id=request_id,
-            card=card,
-            reviewer_ids=reviewer_ids,
-            reviewer_reports=verified_reviewer_reports,
-            reviewer_tasks=verified_reviewer_tasks,
-            receipt_sha256_by_reviewer=verified_receipt_sha256,
-            correction_record=correction_record,
-            accepted_outcome_receipt=accepted_outcome_receipt,
-        )
-
-        needfix_closure = self._close_accepted_task_needfix(task_id, request_id)
-
-        verified_reviewer_ids = [
-            tid for tid, _ws, _accepted in verified_reviewer_tasks
-        ]
-        disposition_result = task_engine.disposition_reviewer_children(
-            self.repo,
-            task_id,
-            verified_reviewer_task_ids=verified_reviewer_ids,
-            parent_request_id=request_id,
-            disposition="accepted",
-        )
-        try:
-            disposition_payload = json.loads(
-                str(disposition_result.get("stdout") or "{}")
+        with accept_phase("finding_dispositions"):
+            auto_finding_dispositions = record_accept_finding_dispositions(
+                self,
+                task_id=task_id,
+                request_id=request_id,
+                card=card,
+                reviewer_ids=reviewer_ids,
+                reviewer_reports=verified_reviewer_reports,
+                reviewer_tasks=verified_reviewer_tasks,
+                receipt_sha256_by_reviewer=verified_receipt_sha256,
+                correction_record=correction_record,
+                accepted_outcome_receipt=accepted_outcome_receipt,
             )
-        except (TypeError, json.JSONDecodeError):
-            disposition_payload = {}
-        finalized_set = set(disposition_payload.get("finalized") or [])
-        reviewer_finalization: list[dict[str, Any]] = []
-        for reviewer_task_id, reviewer_workspace, already_accepted in verified_reviewer_tasks:
-            row = {
-                "task_id": reviewer_task_id,
-                "finished": already_accepted or reviewer_task_id in finalized_set,
-                "cleanup_error": "",
-            }
-            if reviewer_workspace is None:
-                reviewer_finalization.append(row)
-                continue
+
+        with accept_phase("needfix_closure"):
+            needfix_closure = self._close_accepted_task_needfix(task_id, request_id)
+
+        with accept_phase("reviewer_finalization"):
+            verified_reviewer_ids = [
+                tid for tid, _ws, _accepted in verified_reviewer_tasks
+            ]
+            disposition_result = task_engine.disposition_reviewer_children(
+                self.repo,
+                task_id,
+                verified_reviewer_task_ids=verified_reviewer_ids,
+                parent_request_id=request_id,
+                disposition="accepted",
+            )
             try:
-                cleanup_workspace(
-                    reviewer_workspace.repo,
-                    reviewer_workspace.path,
-                    reviewer_workspace.home,
+                disposition_payload = json.loads(
+                    str(disposition_result.get("stdout") or "{}")
                 )
-            except WorkspaceError as exc:
-                row["cleanup_error"] = str(exc)[:300]
-            reviewer_finalization.append(row)
+            except (TypeError, json.JSONDecodeError):
+                disposition_payload = {}
+            finalized_set = set(disposition_payload.get("finalized") or [])
+            reviewer_finalization: list[dict[str, Any]] = []
+            for reviewer_task_id, reviewer_workspace, already_accepted in (
+                verified_reviewer_tasks
+            ):
+                row = {
+                    "task_id": reviewer_task_id,
+                    "finished": already_accepted or reviewer_task_id in finalized_set,
+                    "cleanup_error": "",
+                }
+                if reviewer_workspace is None:
+                    reviewer_finalization.append(row)
+                    continue
+                try:
+                    cleanup_workspace(
+                        reviewer_workspace.repo,
+                        reviewer_workspace.path,
+                        reviewer_workspace.home,
+                    )
+                except WorkspaceError as exc:
+                    row["cleanup_error"] = str(exc)[:300]
+                reviewer_finalization.append(row)
 
         # One reply definition, so the cleanup-failed path cannot drift.
-        learning_owed = learning_commit.commit_owed(
-            task_id=task_id, request_id=request_id, outcome="accepted",
-            changed_paths=list(promoted), evidence_reference=str(
-                (acceptance_evidence_record or {}).get("reference") or ""),
-        )
+        with accept_phase("learning_commit_owed"):
+            learning_owed = learning_commit.commit_owed(
+                task_id=task_id, request_id=request_id, outcome="accepted",
+                changed_paths=list(promoted), evidence_reference=str(
+                    (acceptance_evidence_record or {}).get("reference") or ""),
+            )
         # One evidence row per skill this card actually received, with the
         # actor DERIVED from the card's own runner. Measured 2026-09-08: across
         # 3,383 recorded decisions there were 0 evidence rows, because the only
@@ -7838,9 +7900,10 @@ def accept_review(
         # and the one "active" record had 5 rows from a single canonical actor
         # under two spellings. Deriving the actor is what makes two independent
         # actors mean two. Never raises; activation stays a manager decision.
-        manager_skill_tools.record_decision_evidence(
-            self.repo, task_id=task_id, request_id=request_id, outcome="accepted"
-        )
+        with accept_phase("decision_evidence"):
+            manager_skill_tools.record_decision_evidence(
+                self.repo, task_id=task_id, request_id=request_id, outcome="accepted"
+            )
         # Imported here, not at module scope: the seam guard treats a function
         # -body import as a binding, and neither module is a ``process_launcher``
         # seam a test could patch.
@@ -7855,60 +7918,65 @@ def accept_review(
         # from the reports this accept actually verified; the manager files one
         # with needfix_add, or lets it land through capture_proposal as
         # captured/unverified. The DESCRIPTION stays the manager's.
-        surviving_findings = _needfix_store.fold_draft_for_receipt(
-            _needfix_store.draft_from_review_evidence(
-                {
-                    "task_id": task_id,
-                    "terminal_review": {
-                        "evidence": {
-                            "request_identity": {
-                                "request_id": request_id, "task_id": task_id,
-                            },
-                            "changed_paths": list(promoted),
-                            "attempt_artifact_manifest": attempt_artifact_receipt,
-                            "quality_gate": {
-                                "quality_verdict": {
-                                    "reviewer_reports": verified_reviewer_reports,
+        with accept_phase("needfix_candidates"):
+            surviving_findings = _needfix_store.fold_draft_for_receipt(
+                _needfix_store.draft_from_review_evidence(
+                    {
+                        "task_id": task_id,
+                        "terminal_review": {
+                            "evidence": {
+                                "request_identity": {
+                                    "request_id": request_id, "task_id": task_id,
+                                },
+                                "changed_paths": list(promoted),
+                                "attempt_artifact_manifest": attempt_artifact_receipt,
+                                "quality_gate": {
+                                    "quality_verdict": {
+                                        "reviewer_reports": verified_reviewer_reports,
+                                    },
                                 },
                             },
                         },
                     },
-                },
-                request_id=request_id,
-            )
-        )
-        # NF-2026-02664: a finding the manager already disposed for this request
-        # (the pre-accept read above), or named in the accepted correction, is
-        # decided -- not a candidate. Folded in place: the draft is local.
-        if isinstance(surviving_findings, dict):
-            surviving_findings.update(
-                drop_decided_needfix_candidates(
-                    surviving_findings,
-                    manager_dispositions=accepted_finding_dispositions,
-                    corrected_finding_ids=(correction_record or {}).get("finding_ids") or (),
+                    request_id=request_id,
                 )
             )
+            # NF-2026-02664: a finding the manager already disposed for this request
+            # (the pre-accept read above), or named in the accepted correction, is
+            # decided -- not a candidate. Folded in place: the draft is local.
+            if isinstance(surviving_findings, dict):
+                surviving_findings.update(
+                    drop_decided_needfix_candidates(
+                        surviving_findings,
+                        manager_dispositions=accepted_finding_dispositions,
+                        corrected_finding_ids=(correction_record or {}).get("finding_ids") or (),
+                    )
+                )
         # Measured 2026-09-08: 3,383 accept/reject decisions produced 130
         # session documents, and the injected bundle's session section read
         # evidence_count 0 in 743 of 743 requests -- every mandated session
         # query was empty by construction. One event document per decision,
         # through the same context_writes path the learning-commit projection
         # uses. No model call; learning_commit still owns the lesson text.
-        session_decision_event = _learning_store.record_decision_event(
-            self.repo,
-            task_id=task_id,
-            request_id=request_id,
-            decision="accepted",
-            changed_path_hashes=accepted_path_hashes,
-            changed_paths=list(promoted),
-            failure_category="",
-        )
+        with accept_phase("decision_event"):
+            session_decision_event = _learning_store.record_decision_event(
+                self.repo,
+                task_id=task_id,
+                request_id=request_id,
+                decision="accepted",
+                changed_path_hashes=accepted_path_hashes,
+                changed_paths=list(promoted),
+                failure_category="",
+            )
         # NF-2026-02621: one coalesced background sweep of the queued drift remainders.
         from . import post_accept_neighbour_sweep as _sweep
 
-        neighbour_sweep = _sweep.after_promotion(self.repo, request_id, execute=(
-            _sweep.neighbour_executor(self.repo, card, _run_declared_validations, latest)
-        ))
+        with accept_phase("neighbour_sweep"):
+            neighbour_sweep = _sweep.after_promotion(self.repo, request_id, execute=(
+                _sweep.neighbour_executor(self.repo, card, _run_declared_validations, latest)
+            ))
+        with accept_phase("test_impact_refresh"):
+            test_impact_refresh = merge_accepted_impact_shard(self.repo, request_id)  # never raises
         accepted_reply = {
             "ok": True, "request_id": request_id, "task_id": task_id,
             "promoted_paths": promoted,
@@ -7928,7 +7996,7 @@ def accept_review(
             ),
             "needfix_candidates": surviving_findings,
             "session_decision_event": session_decision_event,
-            "test_impact_refresh": merge_accepted_impact_shard(self.repo, request_id),  # never raises
+            "test_impact_refresh": test_impact_refresh,
             # The same provenance the accept EVENT carries, in the reply, so a
             # caller can see which reviewer ids were used and who supplied them
             # without re-reading the card it just finished.
@@ -7952,8 +8020,30 @@ def accept_review(
             ),
         }
         try:
-            cleanup_workspace(workspace.repo, workspace.path, workspace.home)
+            with accept_phase("workspace_cleanup"):
+                cleanup_workspace(workspace.repo, workspace.path, workspace.home)
         except WorkspaceError as exc:
+            with accept_phase("retention_event"):
+                self._retention_event({
+                    "request_id": request_id,
+                    "task_id": task_id,
+                    "runner": runner,
+                    "topic": topic,
+                    "adapter_id": latest.get("adapter_id"),
+                    "state": "accepted",
+                    "accepted": True,
+                    "promoted_paths": promoted,
+                    "cleanup_error": str(exc)[:500],
+                    "reviewer_finalization": reviewer_finalization,
+                    "acceptance_evidence_record": acceptance_evidence_record,
+                    "accepted_outcome_receipt": accepted_outcome_receipt,
+                    "needfix_closure": needfix_closure,
+                    "learning_commit_owed": learning_owed,
+                    "finished_at": _utcnow(),
+                }, disposition="retained_in_place")
+            return {**accepted_reply, "cleanup_error": str(exc)[:500]}
+
+        with accept_phase("retention_event"):
             self._retention_event({
                 "request_id": request_id,
                 "task_id": task_id,
@@ -7963,32 +8053,13 @@ def accept_review(
                 "state": "accepted",
                 "accepted": True,
                 "promoted_paths": promoted,
-                "cleanup_error": str(exc)[:500],
+                "learning_commit_owed": learning_owed,
                 "reviewer_finalization": reviewer_finalization,
                 "acceptance_evidence_record": acceptance_evidence_record,
                 "accepted_outcome_receipt": accepted_outcome_receipt,
                 "needfix_closure": needfix_closure,
-                "learning_commit_owed": learning_owed,
                 "finished_at": _utcnow(),
-            }, disposition="retained_in_place")
-            return {**accepted_reply, "cleanup_error": str(exc)[:500]}
-
-        self._retention_event({
-            "request_id": request_id,
-            "task_id": task_id,
-            "runner": runner,
-            "topic": topic,
-            "adapter_id": latest.get("adapter_id"),
-            "state": "accepted",
-            "accepted": True,
-            "promoted_paths": promoted,
-            "learning_commit_owed": learning_owed,
-            "reviewer_finalization": reviewer_finalization,
-            "acceptance_evidence_record": acceptance_evidence_record,
-            "accepted_outcome_receipt": accepted_outcome_receipt,
-            "needfix_closure": needfix_closure,
-            "finished_at": _utcnow(),
-        }, disposition="removed")
+            }, disposition="removed")
         return accepted_reply
 
 

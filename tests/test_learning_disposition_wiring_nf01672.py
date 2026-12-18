@@ -814,7 +814,12 @@ def test_a_refused_accept_attempts_no_closeout(decisions):
         request_id=REQUEST_ID, task_id=TASK_ID, lesson_candidate=LESSON
     )
 
-    assert set(reply.pop("accept_phase_seconds")) == {"snapshot_before_accept", "accept_review"}
+    # NF-2026-02815: the phase map also carries the ``unattributed`` residual.
+    assert set(reply.pop("accept_phase_seconds")) == {
+        "snapshot_before_accept",
+        "accept_review",
+        "unattributed",
+    }
     assert reply == {"ok": False, "error": "accept_refused"}
     _assert_nothing_recorded(decisions.root)
 

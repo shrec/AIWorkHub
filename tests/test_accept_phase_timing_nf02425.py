@@ -23,6 +23,7 @@ from aiworkhub import server
 from aiworkhub import task_store
 
 KEY = accept_module.ACCEPT_PHASE_SECONDS_KEY
+UNATTRIBUTED = accept_module.ACCEPT_UNATTRIBUTED_KEY  # NF-2026-02815: the residual entry
 REQUEST_ID = "R-NF02425"
 TASK_ID = "T-NF02425"
 # The sub-phases the real ``accept_review`` body times, in the order it reaches them.
@@ -92,7 +93,8 @@ def test_a_successful_accept_reports_every_phase_it_ran(through_server) -> None:
     assert receipt["ok"] is True
     phases = receipt[KEY]
     assert set(phases) == {
-        "snapshot_before_accept", "accept_review", *LAUNCHER_PHASES, "commit_promoted",
+        "snapshot_before_accept", "accept_review", *LAUNCHER_PHASES, "settle_callbacks",
+        "commit_promoted", UNATTRIBUTED,
     }
     _assert_seconds(phases)
     # ``accept_review`` spans the sub-phases it reported itself.
@@ -116,7 +118,7 @@ def test_a_refused_accept_reports_only_the_phases_it_reached(through_server) -> 
 
     reply = server.aiworkhub_agent_accept_review(request_id=REQUEST_ID, task_id=TASK_ID)
 
-    assert set(reply[KEY]) == {"snapshot_before_accept", "accept_review", *reached}
+    assert set(reply[KEY]) == {"snapshot_before_accept", "accept_review", UNATTRIBUTED, *reached}
     _assert_seconds(reply[KEY])
     assert {key: value for key, value in reply.items() if key != KEY} == refusal
     assert commits == []
@@ -128,7 +130,7 @@ def test_a_refusal_before_any_sub_phase_still_reports_what_it_reached(through_se
 
     reply = server.aiworkhub_agent_accept_review(request_id=REQUEST_ID, task_id=TASK_ID)
 
-    assert set(reply[KEY]) == {"snapshot_before_accept", "accept_review"}
+    assert set(reply[KEY]) == {"snapshot_before_accept", "accept_review", UNATTRIBUTED}
     assert {key: value for key, value in reply.items() if key != KEY} == refusal
 
 
@@ -183,4 +185,5 @@ def test_the_real_accept_body_times_exactly_the_launcher_phases() -> None:
         and call.args
         and isinstance(call.args[0], ast.Constant)
     }
-    assert timed == set(LAUNCHER_PHASES)
+    # NF-2026-02815 adds post-promotion phases (pinned in its own test); these stay.
+    assert set(LAUNCHER_PHASES) <= timed
