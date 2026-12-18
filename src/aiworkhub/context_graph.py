@@ -89,7 +89,13 @@ CREATE TABLE IF NOT EXISTS context_query_telemetry(
     call_count INTEGER NOT NULL,
     hit_count INTEGER NOT NULL,
     returned_bytes INTEGER NOT NULL,
-    last_called_at TEXT NOT NULL
+    last_called_at TEXT NOT NULL,
+    followed_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS context_last_search_refs(
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    PRIMARY KEY(kind,ref)
 );
 """
 
@@ -127,6 +133,17 @@ def is_valid_token(value: Any) -> bool:
     except ContextGraphError:
         return False
     return True
+
+
+# NF-2026-02822: providers a test or stub names itself; the canonical ledger takes no row from them.
+TEST_PROVIDERS = frozenset({"fake", "test", "mock", "stub"})
+TEST_PROVIDER_PREFIXES = ("fake_", "test_")
+
+
+def is_test_provider(provider: Any) -> bool:
+    """True when ``provider`` names a fake, test, mock or stub writer (case-insensitive)."""
+    name = str(provider or "").strip().lower()
+    return name in TEST_PROVIDERS or name.startswith(TEST_PROVIDER_PREFIXES)
 
 
 def _metadata(value: Mapping[str, Any] | None) -> str:
@@ -200,19 +217,25 @@ def status(repo: Path | str) -> dict[str, Any]:
         row = con.execute(
             "SELECT value FROM context_projection_meta WHERE key='last_event_id'"
         ).fetchone()
-        telemetry_rows = (
-            con.execute(
-                "SELECT operation,call_count,hit_count,returned_bytes,last_called_at "
-                "FROM context_query_telemetry ORDER BY operation"
+        telemetry_rows: list[sqlite3.Row] = []
+        if "context_query_telemetry" in tables:
+            # A table written before followed_count existed reads as zero follows;
+            # this connection is read-only, so the column is never added here.
+            has_followed = any(
+                str(column[1]) == "followed_count"
+                for column in con.execute("PRAGMA table_info(context_query_telemetry)")
+            )
+            telemetry_rows = con.execute(
+                "SELECT operation,call_count,hit_count,returned_bytes,last_called_at,"
+                + ("followed_count" if has_followed else "0 AS followed_count")
+                + " FROM context_query_telemetry ORDER BY operation"
             ).fetchall()
-            if "context_query_telemetry" in tables
-            else []
-        )
         by_operation = {
             str(item["operation"]): {
                 "calls": int(item["call_count"]),
                 "hits": int(item["hit_count"]),
                 "bytes": int(item["returned_bytes"]),
+                "followed": int(item["followed_count"]),
                 "last_called_at": str(item["last_called_at"]),
             }
             for item in telemetry_rows
@@ -232,6 +255,7 @@ def status(repo: Path | str) -> dict[str, Any]:
                 "calls": sum(item["calls"] for item in by_operation.values()),
                 "hits": sum(item["hits"] for item in by_operation.values()),
                 "bytes": sum(item["bytes"] for item in by_operation.values()),
+                "followed": sum(item["followed"] for item in by_operation.values()),
                 "by_operation": by_operation,
             },
         }
@@ -241,10 +265,53 @@ def status(repo: Path | str) -> dict[str, Any]:
         con.close()
 
 
+def _ensure_telemetry_tables(con: sqlite3.Connection) -> None:
+    """Create the telemetry tables and add ``followed_count`` to a table that predates it."""
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS context_query_telemetry("
+        "operation TEXT PRIMARY KEY,call_count INTEGER NOT NULL,"
+        "hit_count INTEGER NOT NULL,returned_bytes INTEGER NOT NULL,"
+        "last_called_at TEXT NOT NULL,followed_count INTEGER NOT NULL DEFAULT 0)"
+    )
+    columns = {str(row[1]) for row in con.execute("PRAGMA table_info(context_query_telemetry)")}
+    if "followed_count" not in columns:
+        try:
+            con.execute(
+                "ALTER TABLE context_query_telemetry "
+                "ADD COLUMN followed_count INTEGER NOT NULL DEFAULT 0"
+            )
+        except sqlite3.OperationalError as exc:
+            # A concurrent client may win the ALTER; that is success only once the column shows.
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS context_last_search_refs("
+        "kind TEXT NOT NULL,ref TEXT NOT NULL,PRIMARY KEY(kind,ref))"
+    )
+
+
+def _search_refs(result: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """The event ids and node ids a search returned, at most ``MAX_RESULTS`` events."""
+    refs: list[tuple[str, str]] = []
+    rows = result.get("results")
+    for item in (rows if isinstance(rows, list) else [])[:MAX_RESULTS]:
+        if not isinstance(item, Mapping):
+            continue
+        if item.get("event_id") is not None:
+            refs.append(("event", str(item["event_id"])))
+        if item.get("event_uid"):
+            refs.append(("node", f"event:{item['event_uid']}"))
+    return refs
+
+
 def record_query_telemetry(
     repo: Path | str, *, operation: str, result: Mapping[str, Any]
 ) -> bool:
-    """Best-effort durable accounting for manager Context Graph reads."""
+    """Best-effort durable accounting for manager Context Graph reads.
+
+    A ``search`` also replaces the set of event and node ids it returned, which
+    :func:`record_followup` matches a later range or related call against.
+    """
     if operation not in {"search", "range", "related"}:
         raise ContextGraphError("invalid_context_graph_telemetry_operation")
     hits = max(0, int(result.get("count") or 0))
@@ -254,12 +321,7 @@ def record_query_telemetry(
     try:
         con, _repo_id = _connect(repo)
         try:
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS context_query_telemetry("
-                "operation TEXT PRIMARY KEY,call_count INTEGER NOT NULL,"
-                "hit_count INTEGER NOT NULL,returned_bytes INTEGER NOT NULL,"
-                "last_called_at TEXT NOT NULL)"
-            )
+            _ensure_telemetry_tables(con)
             con.execute(
                 "INSERT INTO context_query_telemetry("
                 "operation,call_count,hit_count,returned_bytes,last_called_at"
@@ -269,12 +331,50 @@ def record_query_telemetry(
                 "last_called_at=excluded.last_called_at",
                 (operation, hits, returned_bytes, datetime.now(timezone.utc).isoformat()),
             )
+            if operation == "search":
+                con.execute("DELETE FROM context_last_search_refs")
+                con.executemany(
+                    "INSERT OR IGNORE INTO context_last_search_refs(kind,ref) VALUES(?,?)",
+                    _search_refs(result),
+                )
             con.commit()
         finally:
             con.close()
     except (OSError, sqlite3.Error):
         return False
     return True
+
+
+def record_followup(
+    repo: Path | str, *, event_id: int | None = None, node_id: str | None = None
+) -> bool:
+    """Count one follow-up of the last search when ``event_id`` or ``node_id`` was returned by it.
+
+    Best-effort like :func:`record_query_telemetry`: never raises, and a request
+    for an id the last search did not return counts nothing.
+    """
+    if event_id is not None:
+        kind, ref = "event", str(event_id)
+    elif node_id is not None:
+        kind, ref = "node", str(node_id)
+    else:
+        return False
+    try:
+        con, _repo_id = _connect(repo)
+        try:
+            _ensure_telemetry_tables(con)
+            cur = con.execute(
+                "UPDATE context_query_telemetry SET followed_count=followed_count+1 "
+                "WHERE operation='search' AND EXISTS("
+                "SELECT 1 FROM context_last_search_refs WHERE kind=? AND ref=?)",
+                (kind, ref),
+            )
+            con.commit()
+            return cur.rowcount == 1
+        finally:
+            con.close()
+    except (OSError, sqlite3.Error, ContextGraphError):
+        return False
 
 
 def _node(con: sqlite3.Connection, node_id: str, node_type: str, label: str,
@@ -750,6 +850,6 @@ def related(repo: Path | str, *, node_id: str, limit: int = 20) -> dict[str, Any
 __all__ = [
     "ContextGraphError", "SCHEMA", "SCHEMA_ID", "append_event",
     "append_session_document_in_transaction", "ensure_schema", "get_range",
-    "is_valid_token", "rebuild_projection", "related", "search", "status",
-    "thread_event_counts",
+    "is_test_provider", "is_valid_token", "rebuild_projection", "record_followup",
+    "related", "search", "status", "thread_event_counts",
 ]

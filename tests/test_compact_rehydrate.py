@@ -147,7 +147,13 @@ def test_seeded_repo_reminder_is_one_session_start_object_with_the_brief(
     assert "## handoff" in context
     assert f"- [pending] {CARD_ID} " in context
     assert HANDOFF in context
-    assert manager_loop.COMPACTION_STATE_NOTE in context
+    # NF-2026-02822: the state section is the live state, not "not loaded".
+    assert manager_loop.COMPACTION_STATE_NOTE not in context
+    assert "## state\nin-flight accept jobs: 0\n" in context
+    assert "review cards waiting: 0\n" in context
+    assert "pending callbacks: 0\n" in context
+    assert "aiworkhub_manager_session_current_state" in context
+    assert manager_loop.COMPACTION_CONTEXT_NOTE in context
     assert len(context.encode("utf-8")) <= CONTEXT_MAX_BYTES
 
 

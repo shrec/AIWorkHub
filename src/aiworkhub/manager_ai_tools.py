@@ -1110,6 +1110,8 @@ def context_graph_range(
         context_graph.record_query_telemetry(
             context.authority_repo, operation="range", result=result
         )
+        if result.get("ok"):
+            context_graph.record_followup(context.authority_repo, event_id=around_event_id)
     except (context_graph.ContextGraphError, OSError, sqlite3.Error) as exc:
         result = {"ok": False, "error": str(exc)[:240]}
     return {**result, "manager": manager, "surface": "manager_mcp"}
@@ -1119,11 +1121,14 @@ def context_graph_related(*, node_id: str, limit: int = 20) -> dict[str, Any]:
     context, manager = _manager_context()
     if context is None:
         return manager
+    node_id = str(node_id).strip()
     try:
         result = context_graph.related(context.authority_repo, node_id=node_id, limit=limit)
         context_graph.record_query_telemetry(
             context.authority_repo, operation="related", result=result
         )
+        if result.get("ok"):
+            context_graph.record_followup(context.authority_repo, node_id=node_id)
     except (context_graph.ContextGraphError, OSError, sqlite3.Error) as exc:
         result = {"ok": False, "error": str(exc)[:240]}
     return {**result, "manager": manager, "surface": "manager_mcp"}
@@ -1142,6 +1147,15 @@ def context_graph_event_write(
     bound_thread = thread_id.strip() or str(manager["session_id"])
     bound_session = session_id.strip() or bound_thread
     bound_provider = provider.strip() or str(manager["provider"])
+    # NF-2026-02822: this tool always writes to the canonical authority ledger; a fake,
+    # test, mock or stub provider belongs to no real session and leaves no row there.
+    if context_graph.is_test_provider(bound_provider):
+        return {
+            "ok": False,
+            "error": f"context_graph_test_provider_refused:{bound_provider}"[:240],
+            "manager": manager,
+            "surface": "manager_mcp",
+        }
     try:
         result = context_graph.append_event(
             context.authority_repo,

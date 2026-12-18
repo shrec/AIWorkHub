@@ -1052,15 +1052,20 @@ class BriefBuilder:
 
     @classmethod
     def for_compaction(cls, repo: Path, *, max_bytes: int = DEFAULT_BRIEF_BYTES) -> BriefBuilder:
-        """Read-only sources for a hook process: the task store and the role policy.
+        """Read-only sources for a hook process: the task store, live state and the role policy.
 
         Session state and Context Graph need a verified manager MCP identity
-        (``_manager_authority``) that a compaction hook does not have, so those
-        sections name the manager call that loads them instead of failing.
+        (``_manager_authority``) that a compaction hook does not have. The state
+        section is therefore the identity-free live state of the repository
+        (:func:`compact_rehydrate.live_state`: in-flight accept jobs, cards in
+        review, pending callbacks); the context section names the manager call
+        that loads Context Graph facts instead of failing.
         """
+        from . import compact_rehydrate
+
         return cls(
             open_cards=lambda: _open_cards(repo),
-            state=lambda: COMPACTION_STATE_NOTE,
+            state=lambda: compact_rehydrate.live_state(repo),
             context=lambda: COMPACTION_CONTEXT_NOTE,
             rules=_manager_rules,
             max_bytes=max_bytes,
