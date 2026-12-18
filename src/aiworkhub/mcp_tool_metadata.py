@@ -993,3 +993,51 @@ TOOL_APPROVAL_CLASS: Mapping[str, str] = MappingProxyType({
     # Pairs/unpairs LAN WorkHub Mail peers: a trust change, not a storage delete.
     "aiworkhub_dashboard_hub_mail_peers": "security_sensitive_change",
 })
+
+
+# NF-2026-02814: Claude Code defers every MCP tool behind ToolSearch, but loads
+# a tools/list entry carrying ``_meta["anthropic/alwaysLoad"] = true`` upfront
+# (2.1.285+; other clients ignore the vendor-prefixed key). One table names the
+# small hot set per surface; ``with_always_load`` is the one place that stamps
+# it, so the manager (server._stdio_tools_list) and worker/reviewer
+# (stdio_fastmcp tools/list) builders cannot drift.
+ALWAYS_LOAD_META_KEY = "anthropic/alwaysLoad"
+MCP_HOT_SURFACE_MANAGER = "manager"
+MCP_HOT_SURFACE_WORKER = "worker"
+MCP_ALWAYS_LOAD_HOT_SET: Mapping[str, frozenset[str]] = MappingProxyType({
+    MCP_HOT_SURFACE_MANAGER: frozenset({
+        "aiworkhub_manager_source_graph_query",
+        "aiworkhub_review_packet",
+        "aiworkhub_claude_callback_wait",
+        "aiworkhub_claude_callback_ack",
+        "aiworkhub_manager_callback_wait",
+        "aiworkhub_manager_callback_ack",
+        "aiworkhub_task_show",
+        "aiworkhub_agent_task_status",
+    }),
+    MCP_HOT_SURFACE_WORKER: frozenset({
+        "aiworkhub_worker_source_graph_query",
+        "aiworkhub_worker_semantic_edit_prepare",
+        "aiworkhub_worker_semantic_edit_apply",
+        "aiworkhub_worker_validation_run",
+    }),
+})
+# Byte budget for the compact-JSON of one surface's hot entries.
+MCP_ALWAYS_LOAD_BUDGET_BYTES = 32768
+
+
+def with_always_load(entry: dict[str, Any], hot_surface: str) -> dict[str, Any]:
+    """Stamp ``_meta["anthropic/alwaysLoad"] = True`` on a hot tools/list entry.
+
+    Only an entry whose ``name`` is in ``hot_surface``'s hot set is touched; any
+    other ``_meta`` keys are preserved. Every other entry, and an unknown
+    surface, is returned unchanged. Mutates and returns ``entry``.
+    """
+    name = entry.get("name")
+    if not isinstance(name, str) or name not in MCP_ALWAYS_LOAD_HOT_SET.get(hot_surface, ()):
+        return entry
+    meta = entry.get("_meta")
+    entry["_meta"] = {**meta, ALWAYS_LOAD_META_KEY: True} if isinstance(meta, dict) else {
+        ALWAYS_LOAD_META_KEY: True
+    }
+    return entry

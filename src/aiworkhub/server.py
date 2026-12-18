@@ -466,7 +466,11 @@ except ModuleNotFoundError:
             )
             if annotations is not None:
                 entry["annotations"] = annotations
-            entries.append(entry)
+            entries.append(
+                _stdio_tool_metadata.with_always_load(
+                    entry, _stdio_tool_metadata.MCP_HOT_SURFACE_MANAGER
+                )
+            )
         return _stdio_tools_list_result(entries)
 
     def _stdio_tools_call(tools: dict[str, Any], params: Any) -> dict[str, Any]:

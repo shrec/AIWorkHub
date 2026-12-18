@@ -450,7 +450,7 @@ def _legacy_dispatch(
             doc = (inspect.getdoc(function) or "").strip()
             description = doc.splitlines()[0] if doc else ""
             schema = _schema_for(function)
-            entries.append({
+            entries.append(_tool_metadata.with_always_load({
                 "name": name,
                 "description": description,
                 "inputSchema": schema
@@ -460,7 +460,7 @@ def _legacy_dispatch(
                 "annotations": _tool_metadata.derive_annotations(
                     _tool_metadata.canonical_tool_name(name), description
                 ),
-            })
+            }, _tool_metadata.MCP_HOT_SURFACE_WORKER))
         return tools_list_result(entries)
     if method == "tools/call":
         return _tool_result(tools, params)
