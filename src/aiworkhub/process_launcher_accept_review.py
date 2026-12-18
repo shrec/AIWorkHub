@@ -1064,6 +1064,12 @@ def _refinement_blockers(
         str(value)
         for value in ((manager_correction or {}).get("finding_ids") or ())
     )
+    implicitly_confirmed_ids = frozenset(
+        str(value)
+        for value in (
+            (manager_correction or {}).get("implicitly_confirmed_finding_ids") or ()
+        )
+    )
     by_finding = {
         (
             str(row.get("reviewer_request_id") or ""),
@@ -1124,10 +1130,16 @@ def _refinement_blockers(
             # NF-2026-01105: a confirmed HIGH finding is lifted the same way;
             # a CRITICAL one falls through to the blocking branch below and is
             # never lifted by either surface.
+            # NF-2026-02821: an undisposed finding the validated correction
+            # confirms counts as confirmed, so a preview (which stores no row)
+            # predicts the lift the accept performs.
             corrected = (
                 not lifted
                 and finding_id in corrected_finding_ids
-                and disposition == "confirmed"
+                and (
+                    disposition == "confirmed"
+                    or (stored is None and finding_id in implicitly_confirmed_ids)
+                )
                 and severity not in quality_evidence.NON_DISMISSABLE_SEVERITIES
                 and liftable
                 and finding_id_counts.get(finding_id) == 1
@@ -1895,6 +1907,110 @@ def _lens_not_correctable_reason(
     return f"{prefix}{finding_id[:room]}{suffix}"
 
 
+def _correctable_findings(
+    reviewers: list[dict[str, Any]], reviewer_request_ids: list[str] | None
+) -> tuple[dict[str, dict[str, Any]], dict[str, int]]:
+    """The findings a manager correction may name, and how often each id occurs.
+
+    The findings in play are the ``defect`` and ``observation`` findings on the
+    SELECTED, usable reviewers' already-sealed receipts (``_refinement_blockers``
+    reads the defects; a confirmed observation is accepted too, NF-2026-01869,
+    and lifts nothing there). Counting ids over every finding is what makes an
+    ambiguous id refuse in the validator rather than lift the wrong blocker.
+    """
+    selected, _unresolved, _source = _selected_reviewer_rows(
+        reviewers, reviewer_request_ids
+    )
+    findings: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
+    for row in selected:
+        if not row.get("usable"):
+            continue
+        receipt = row.get("receipt")
+        report = receipt.get("report") if isinstance(receipt, Mapping) else None
+        if not isinstance(report, Mapping):
+            continue
+        lens = str(report.get("lens") or row.get("lens") or "")
+        reported = report.get("findings")
+        for finding in reported if isinstance(reported, list) else []:
+            if not isinstance(finding, Mapping):
+                continue
+            finding_id = f"reviewer:{lens}:{str(finding.get('id') or '')}"
+            counts[finding_id] = counts.get(finding_id, 0) + 1
+            if finding.get("disposition") not in {"defect", "observation"}:
+                continue
+            findings[finding_id] = {
+                "lens": lens,
+                "severity": str(finding.get("severity") or ""),
+                "reviewer_request_id": str(row.get("request_id") or ""),
+                "reviewer_receipt": receipt,
+                # Set only by ``carried_reviewer_evidence``.
+                "carried": bool(row.get("carried_from_request_id")),
+            }
+    return findings, counts
+
+
+def record_implicit_confirmations(
+    self: Any,
+    correction_record: Mapping[str, Any],
+    *,
+    task_id: str,
+    request_id: str,
+    card: Mapping[str, Any],
+    reviewers: list[dict[str, Any]],
+    reviewer_request_ids: list[str] | None,
+    finding_dispositions: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str]:
+    """Confirm the undisposed findings a VALIDATED correction names (NF-2026-02821).
+
+    Accept path only; a preview never calls it. Returns the dispositions the
+    fold must read and ``""``, or an error that refuses the accept. The rows are
+    read back through :func:`bound_finding_dispositions`, so a confirmation that
+    is not bound to this candidate and receipt refuses here by name. Without an
+    implicitly confirmed id nothing is written and the rows return unchanged.
+    """
+    from . import review_orchestrator
+
+    ids = list(correction_record.get("implicitly_confirmed_finding_ids") or ())
+    if not ids:
+        return finding_dispositions, ""
+    failed = "manager_correction_confirmation_failed"
+    review_db = review_orchestrator.canonical_review_db(self)
+    if review_db is None:
+        return finding_dispositions, f"{failed}:{ids[0]}:review_storage_unavailable"[:500]
+    findings, _counts = _correctable_findings(reviewers, reviewer_request_ids)
+    candidate_sha256 = _disposition_candidate_sha256(card, task_id, request_id)
+    result = review_orchestrator.ReviewOrchestrator(
+        self, db_path=review_db
+    ).confirm_corrected_findings(
+        task_id=task_id,
+        request_id=request_id,
+        findings=[{**findings[finding_id], "finding_id": finding_id} for finding_id in ids],
+        actor=str(correction_record.get("actor") or ""),
+        candidate_sha256=candidate_sha256,
+    )
+    if result.get("ok") is not True:
+        return finding_dispositions, (
+            f"{failed}:{result.get('finding_id')}:{result.get('error')}"[:500]
+        )
+    rebound = bound_finding_dispositions(
+        self,
+        task_id,
+        request_id,
+        candidate_sha256=candidate_sha256,
+        receipt_sha256_by_reviewer=_sealed_receipt_sha256(reviewers),
+    )
+    confirmed = {
+        (str(row.get("reviewer_request_id") or ""), str(row.get("finding_id") or ""))
+        for row in rebound
+        if row.get("disposition") == "confirmed"
+    }
+    for finding_id in ids:
+        if (findings[finding_id]["reviewer_request_id"], finding_id) not in confirmed:
+            return finding_dispositions, f"{failed}:{finding_id}:not_bound"[:500]
+    return rebound, ""
+
+
 def validate_manager_correction(
     self: Any,
     correction: Any,
@@ -1925,7 +2041,14 @@ def validate_manager_correction(
     ``accepted_outcome_receipt`` binds; ``schema_id`` and ``actor`` stay here,
     on the accept path, and are not part of the receipt identity.
 
-    Each named reviewer finding must be unique, ``confirmed``, and correctable
+    A named finding with NO stored disposition is admitted and listed under the
+    record's ``implicitly_confirmed_finding_ids`` (NF-2026-02821); nothing is
+    written here, :func:`record_implicit_confirmations` records it on the accept
+    path only. A ``dismissed`` one is refused ``finding_dismissed:<id>``, and an
+    undisposed one of a reviewer carried from the identical-bytes predecessor
+    ``finding_requires_explicit_confirmation:<id>``.
+
+    Each named reviewer finding must be unique, not dismissed, and correctable
     under ``quality_evidence.MANAGER_CORRECTABLE_LENS_SEVERITIES`` (NF-2026-02530),
     the one lens/severity policy this function alone enforces; a pair the table
     marks ``confirm_high_risk`` is admitted only when ``confirm_high_risk`` is
@@ -1980,46 +2103,16 @@ def validate_manager_correction(
     if amendment_reason:
         return None, {}, amendment_reason
 
-    # The findings in play are the ``defect`` and ``observation`` findings on the
-    # SELECTED, usable reviewers' already-sealed receipts (``_refinement_blockers``
-    # reads the defects; a confirmed observation is accepted too, NF-2026-01869,
-    # and lifts nothing there). Counting ids over every finding is what makes an
-    # ambiguous id refuse here rather than lift the wrong blocker there.
-    selected, _unresolved, _source = _selected_reviewer_rows(
-        reviewers, reviewer_request_ids
-    )
-    findings: dict[str, dict[str, str]] = {}
-    counts: dict[str, int] = {}
-    for row in selected:
-        if not row.get("usable"):
-            continue
-        receipt = row.get("receipt")
-        report = receipt.get("report") if isinstance(receipt, Mapping) else None
-        if not isinstance(report, Mapping):
-            continue
-        lens = str(report.get("lens") or row.get("lens") or "")
-        reported = report.get("findings")
-        for finding in reported if isinstance(reported, list) else []:
-            if not isinstance(finding, Mapping):
-                continue
-            finding_id = f"reviewer:{lens}:{str(finding.get('id') or '')}"
-            counts[finding_id] = counts.get(finding_id, 0) + 1
-            if finding.get("disposition") not in {"defect", "observation"}:
-                continue
-            findings[finding_id] = {
-                "lens": lens,
-                "severity": str(finding.get("severity") or ""),
-                "reviewer_request_id": str(row.get("request_id") or ""),
-            }
-    confirmed = {
+    findings, counts = _correctable_findings(reviewers, reviewer_request_ids)
+    stored_dispositions = {
         (
             str(row.get("reviewer_request_id") or ""),
             str(row.get("finding_id") or ""),
-        )
+        ): str(row.get("disposition") or "")
         for row in finding_dispositions
         if isinstance(row, Mapping)
-        and str(row.get("disposition") or "") == "confirmed"
     }
+    implicitly_confirmed: list[str] = []
     finding_ids = sorted({str(value) for value in raw_ids})
     # NF-2026-01845: on a validation_failed origin ``validation:<index>`` names
     # a declared-validation row that failed in the sealed evidence. On any
@@ -2091,7 +2184,23 @@ def validate_manager_correction(
                     finding_id, finding["lens"], finding["severity"], requirement
                 ),
             )
-        if (finding["reviewer_request_id"], finding_id) not in confirmed:
+        # NF-2026-02821: naming an UNDISPOSED finding confirms it; a dismissal
+        # contradicts the correction, and any other stored value is not a
+        # confirmation. A carried reviewer's receipt is sealed to the predecessor
+        # request, so no confirmation of it can bind to this one: refused here,
+        # where preview and accept both decide.
+        stored = stored_dispositions.get((finding["reviewer_request_id"], finding_id))
+        if stored is None:
+            if finding["carried"]:
+                return (
+                    None,
+                    {},
+                    f"finding_requires_explicit_confirmation:{finding_id}"[:200],
+                )
+            implicitly_confirmed.append(finding_id)
+        elif stored == "dismissed":
+            return None, {}, f"finding_dismissed:{finding_id}"[:200]
+        elif stored != "confirmed":
             return None, {}, f"finding_not_confirmed:{finding_id}"[:200]
 
     own_allowed = [
@@ -2228,6 +2337,9 @@ def validate_manager_correction(
         "reason": str(reason or "")[:2000],
         "actor": actor,
     }
+    if implicitly_confirmed:
+        # NF-2026-02821: named only when present; the accept confirms these.
+        record["implicitly_confirmed_finding_ids"] = implicitly_confirmed
     if measured_sha256:
         # NF-2026-02304: the manager's own measured failure, bound by digest.
         record["manager_measured_sha256"] = measured_sha256
@@ -2294,6 +2406,7 @@ def manager_correction_refusal_error(reason: str) -> str:
 _PREVIEW_CORRECTION_FIELDS = (
     "patch_sha256",
     "finding_ids",
+    "implicitly_confirmed_finding_ids",
     "paths",
     "candidate_path_hashes",
     "corrected_path_hashes",
@@ -2323,10 +2436,12 @@ def preview_manager_correction(
 
     NF-2026-01106: the same :func:`validate_manager_correction` over the same
     sealed workspace, reviewers and bound dispositions, so an out-of-scope
-    path, a stale hunk or an unconfirmed finding is named before a full accept
+    path, a stale hunk or a dismissed finding is named before a full accept
     is paid for. Returns ``(report, record)``; ``record`` is the validated
     correction for the preview fold, ``None`` when refused. Nothing is written
-    and the corrected texts are never returned. Never raises.
+    -- the findings accept would confirm are only listed, under
+    ``implicitly_confirmed_finding_ids`` (NF-2026-02821) -- and the corrected
+    texts are never returned. Never raises.
     ``confirm_high_risk`` is the preview caller's own, handed on unchanged so
     the lens/severity policy (NF-2026-02530) decides exactly as accept would.
     """
@@ -4888,6 +5003,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "server_derived_risk_tier",
     "supplemental_rounds_completed",
     "validate_manager_correction",
+    # NF-2026-02821: confirms the undisposed findings a correction names.
+    "record_implicit_confirmations",
     "VALIDATION_ROW_ID_PREFIX",
     "MANAGER_EVIDENCE_ID_PREFIX",
     "validation_failed_source_evidence",
@@ -6391,6 +6508,29 @@ def accept_review(
                         "host_stage": host_validation_stage.refusal_detail(
                             self.repo, request_id
                         ),
+                    }
+                # NF-2026-02821: only now, with the correction and its host stage
+                # both clear, are the named undisposed findings confirmed, and the
+                # fold below reads the re-bound rows.
+                sealed_finding_dispositions, confirmation_error = (
+                    record_implicit_confirmations(
+                        self,
+                        correction_record,
+                        task_id=task_id,
+                        request_id=request_id,
+                        card=card,
+                        reviewers=reviewers,
+                        reviewer_request_ids=reviewer_request_ids,
+                        finding_dispositions=sealed_finding_dispositions,
+                    )
+                )
+                if confirmation_error:
+                    return {
+                        "ok": False,
+                        "error": confirmation_error,
+                        "request_id": request_id,
+                        "task_id": task_id,
+                        "promoted_paths": [],
                     }
             # NF-2026-01068: the SAME verdict function accept_preview returns.
             accept_fold = accept_reviewer_verdict(

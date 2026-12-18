@@ -3,9 +3,9 @@
 ``validate_manager_correction`` used to index only ``defect`` findings, so a
 real defect a reviewer filed as an ``observation`` and the manager confirmed was
 refused ``finding_not_found``. It now indexes ``defect`` and ``observation``
-findings; every other guard (confirmation, severity, lens, ambiguity) is the
-same, so an unconfirmed observation is refused ``finding_not_confirmed`` and any
-other disposition or unknown id is still ``finding_not_found``.
+findings; every other guard (dismissal, severity, lens, ambiguity) is the same.
+An undisposed observation is implicitly confirmed (NF-2026-02821); any other
+reviewer disposition or unknown id is still ``finding_not_found``.
 """
 
 from __future__ import annotations
@@ -126,14 +126,15 @@ def test_confirmed_defect_is_still_accepted(tmp_path: Path) -> None:
     assert record is not None
 
 
-def test_unconfirmed_observation_is_refused_as_not_confirmed(tmp_path: Path) -> None:
+def test_undisposed_observation_is_implicitly_confirmed(tmp_path: Path) -> None:
     record, texts, error = _validate(
         tmp_path, disposition="observation", confirmed=False
     )
 
-    assert record is None
-    assert texts == {}
-    assert error == f"finding_not_confirmed:{FINDING_ID}"
+    assert error == ""
+    assert record is not None
+    assert record["implicitly_confirmed_finding_ids"] == [FINDING_ID]
+    assert texts[TARGET] == "alpha\ngamma\n"
 
 
 def test_unknown_id_is_still_not_found(tmp_path: Path) -> None:

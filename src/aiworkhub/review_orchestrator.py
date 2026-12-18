@@ -2535,6 +2535,9 @@ FINDING_DISPOSITIONS = frozenset({"confirmed", "dismissed"})
 # no manager decided. The manager tool never accepts them.
 SYSTEM_FINDING_DISPOSITIONS = frozenset({"fixed_by_correction", "accepted_nonblocking"})
 SYSTEM_ACCEPT_ACTOR = "system:accept"
+# NF-2026-02821: the reason on a confirmation the accept records for an
+# undisposed finding its validated manager_correction names.
+CORRECTION_CONFIRMATION_REASON = "confirmed_by_manager_correction"
 MAX_FINDING_DISPOSITION_TEXT = 4000
 _CONTRACT_CITATION_RE = re.compile(
     r"(?<![\w./\\-])[\w./\\-]+\.\w+:\d+(?:-\d+)?(?!\w)"
@@ -4964,6 +4967,32 @@ class ReviewOrchestrator:
         receipt = stored.get("reproduction_receipt") if isinstance(stored, dict) else None
         return dict(receipt) if isinstance(receipt, dict) else None
 
+    def _current_finding_disposition(
+        self, request_id: str, reviewer_request_id: str, finding_id: str
+    ) -> str | None:
+        """This finding's current stored disposition, whatever it is bound to.
+
+        ``None`` only when there provably is no row: no store file, no table
+        yet, or no row under the key :meth:`dispose_review_finding` writes. Any
+        other failure raises, so a caller cannot mistake it for "undisposed".
+        """
+        if not Path(self.db_path).exists():
+            return None
+        with closing(_side_table_connection(self.db_path, readonly=True)) as conn:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name='review_orchestrator_finding_dispositions'"
+            ).fetchone()
+            if table is None:
+                return None
+            row = conn.execute(
+                "SELECT disposition FROM review_orchestrator_finding_dispositions "
+                "WHERE target_request_id=? AND reviewer_request_id=? "
+                "AND finding_id=?",
+                (str(request_id), str(reviewer_request_id), str(finding_id)),
+            ).fetchone()
+        return None if row is None else str(row[0])
+
     def dispose_review_finding(
         self,
         *,
@@ -5319,6 +5348,67 @@ class ReviewOrchestrator:
             **receipt,
             "receipt_sha256": receipt_sha256,
         }
+
+    def confirm_corrected_findings(
+        self,
+        *,
+        task_id: str,
+        request_id: str,
+        findings: list[Mapping[str, Any]],
+        actor: str,
+        candidate_sha256: str,
+    ) -> dict[str, Any]:
+        """Confirm the undisposed findings a validated correction names (NF-2026-02821).
+
+        Each ``findings`` entry carries ``finding_id``, ``reviewer_request_id``
+        and the sealed ``reviewer_receipt``. Every one goes through
+        :meth:`dispose_review_finding`, so no gate is bypassed; the first refusal
+        stops the batch and is returned with the ``finding_id`` it refused. A
+        replay is idempotent. Sequential on purpose: each call is its own write
+        transaction on the one disposition table.
+
+        The caller saw only dispositions bound to this candidate and receipt, so
+        the CURRENT row is read here whatever it is bound to: a stored dismissal
+        is refused ``finding_dismissed`` and never superseded from this implicit
+        path, and a store that cannot be read is ``disposition_store_unreadable``.
+        Every such guard runs before any write, so a refusal leaves no partial
+        ``confirmed`` rows behind.
+        """
+        for entry in findings:
+            finding_id = str(entry.get("finding_id") or "")
+            try:
+                stored = self._current_finding_disposition(
+                    request_id, str(entry.get("reviewer_request_id") or ""), finding_id
+                )
+            except Exception:  # noqa: BLE001 -- unknown is never undisposed
+                return {
+                    "ok": False,
+                    "error": "disposition_store_unreadable",
+                    "finding_id": finding_id,
+                }
+            if stored == "dismissed":
+                return {"ok": False, "error": "finding_dismissed", "finding_id": finding_id}
+        for entry in findings:
+            finding_id = str(entry.get("finding_id") or "")
+            result = self.dispose_review_finding(
+                task_id=task_id,
+                request_id=request_id,
+                reviewer_request_id=str(entry.get("reviewer_request_id") or ""),
+                finding_id=finding_id,
+                disposition="confirmed",
+                counter_evidence="",
+                reason=CORRECTION_CONFIRMATION_REASON,
+                actor=actor,
+                reviewer_receipt=entry.get("reviewer_receipt"),
+                candidate_sha256=candidate_sha256,
+            )
+            if result.get("ok") is not True:
+                return {
+                    "ok": False,
+                    "error": str(result.get("error") or "disposition_not_recorded"),
+                    "finding_id": finding_id,
+                }
+        return {"ok": True}
 
     def record_accept_system_dispositions(
         self,

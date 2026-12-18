@@ -26,6 +26,7 @@ from aiworkhub import (  # noqa: E402
     process_launcher,
     process_launcher_accept_review as par,
     quality_evidence,
+    review_orchestrator,
     server,
     task_store,
 )
@@ -54,6 +55,7 @@ REVIEWERS = [
 CONFIRMED = [
     {"reviewer_request_id": "rq-c", "finding_id": FINDING, "disposition": "confirmed"}
 ]
+DISMISSED = [{**CONFIRMED[0], "disposition": "dismissed"}]
 
 
 class _Manager:
@@ -199,14 +201,14 @@ def test_valid_correction_reports_ok_and_mutates_nothing(
          "manager_correction_invalid:unknown_field:extra"),
         ({"patch": PATCH, "finding_ids": ["reviewer:correctness:NOPE"]}, CONFIRMED,
          "manager_correction_invalid:finding_not_found:reviewer:correctness:NOPE"),
-        ({"patch": PATCH, "finding_ids": [FINDING]}, [],
-         f"manager_correction_invalid:finding_not_confirmed:{FINDING}"),
+        ({"patch": PATCH, "finding_ids": [FINDING]}, DISMISSED,
+         f"manager_correction_invalid:finding_dismissed:{FINDING}"),
         ({"patch": PATCH.replace(TARGET, "docs/other.md"), "finding_ids": [FINDING]}, CONFIRMED,
          "manager_correction_invalid:path_outside_allowed_writes:docs/other.md"),
         ({"patch": PATCH.replace("-beta", "-stale"), "finding_ids": [FINDING]}, CONFIRMED,
          "manager_correction_invalid:patch_"),
     ],
-    ids=["empty", "unknown_field", "not_found", "unconfirmed", "out_of_scope", "stale_hunk"],
+    ids=["empty", "unknown_field", "not_found", "dismissed", "out_of_scope", "stale_hunk"],
 )
 def test_invalid_correction_names_accepts_own_error(
     monkeypatch: pytest.MonkeyPatch,
@@ -234,6 +236,30 @@ def test_invalid_correction_names_accepts_own_error(
     assert "manager_correction" not in folds[-1]
     assert candidate.read_bytes() == ORIGINAL.encode("utf-8")
     assert manager._card == card_before
+
+
+def test_undisposed_finding_is_reported_as_implicitly_confirmed_and_not_written(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manager, folds, _candidate = _setup(monkeypatch, tmp_path, dispositions=[])
+
+    def _must_not_write(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("a preview must not write a disposition")
+
+    for name in ("dispose_review_finding", "confirm_corrected_findings"):
+        monkeypatch.setattr(review_orchestrator.ReviewOrchestrator, name, _must_not_write)
+
+    preview = par.accept_preview(
+        manager, "R-1", "T-1", manager_correction={"patch": PATCH, "finding_ids": [FINDING]}
+    )
+
+    report = preview["manager_correction"]
+    assert report["ok"] is True, report
+    assert report["implicitly_confirmed_finding_ids"] == [FINDING]
+    assert preview["blocked"] is False
+    # No stored row is invented for the fold; it reads the validated record.
+    assert "finding_dispositions" not in folds[-1]
+    assert folds[-1]["manager_correction"]["implicitly_confirmed_finding_ids"] == [FINDING]
 
 
 def test_refusal_error_is_the_one_accept_review_uses() -> None:

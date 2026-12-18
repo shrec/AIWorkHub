@@ -815,19 +815,21 @@ def test_without_manager_correction_the_confirmed_finding_still_refuses(
             f"manager_correction_invalid:finding_blocking_severity:{BLOCKING_FINDING_ID}",
             id="blocking_severity_is_never_correctable",
         ),
-        pytest.param(
-            {"patch": _patch(), "finding_ids": [FINDING_ID]},
-            None,
-            [],
-            f"manager_correction_invalid:finding_not_confirmed:{FINDING_ID}",
-            id="finding_without_a_confirmed_disposition",
-        ),
+        # NF-2026-02821: an UNDISPOSED finding is confirmed by the accept itself
+        # (tests/test_dispose_batch_implicit_confirm_nf02821.py).
         pytest.param(
             {"patch": _patch(), "finding_ids": [FINDING_ID]},
             None,
             [_disposition(disposition="dismissed")],
+            f"manager_correction_invalid:finding_dismissed:{FINDING_ID}",
+            id="dismissed_is_not_correctable",
+        ),
+        pytest.param(
+            {"patch": _patch(), "finding_ids": [FINDING_ID]},
+            None,
+            [_disposition(disposition="accepted_nonblocking")],
             f"manager_correction_invalid:finding_not_confirmed:{FINDING_ID}",
-            id="dismissed_is_not_confirmed",
+            id="any_other_stored_disposition_is_not_confirmed",
         ),
         pytest.param(
             {"patch": _patch(context="    assert widget() == 2"), "finding_ids": [FINDING_ID]},

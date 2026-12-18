@@ -307,16 +307,43 @@ def test_an_unknown_severity_is_never_correctable(
     ) == (None, {}, _refusal(qe.LENS_CORRECTNESS, severity))
 
 
-def test_an_unconfirmed_correctable_finding_is_still_finding_not_confirmed(
+def test_an_undisposed_correctable_finding_is_implicitly_confirmed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert _validate(
+    record, corrected, reason = _validate(
         tmp_path,
         monkeypatch,
         lens=qe.LENS_CODE_QUALITY,
         severity=qe.SEVERITY_LOW,
         confirmed=False,
-    ) == (None, {}, f"finding_not_confirmed:{_finding_id(qe.LENS_CODE_QUALITY)}")
+    )
+
+    assert reason == "" and record is not None
+    assert record["implicitly_confirmed_finding_ids"] == [_finding_id(qe.LENS_CODE_QUALITY)]
+    assert corrected == {_PATH: "value = 2\n"}
+
+
+def test_an_undisposed_finding_outside_the_policy_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _validate(
+        tmp_path,
+        monkeypatch,
+        lens=qe.LENS_SECURITY,
+        severity=qe.SEVERITY_HIGH,
+        confirmed=False,
+    ) == (
+        None,
+        {},
+        _refusal(qe.LENS_SECURITY, qe.SEVERITY_HIGH, requires="confirm_high_risk"),
+    )
+    assert _validate(
+        tmp_path,
+        monkeypatch,
+        lens=qe.LENS_CORRECTNESS,
+        severity=qe.SEVERITY_CRITICAL,
+        confirmed=False,
+    ) == (None, {}, f"finding_blocking_severity:{_finding_id(qe.LENS_CORRECTNESS)}")
 
 
 def test_a_long_finding_id_never_truncates_the_policy_out_of_the_refusal(

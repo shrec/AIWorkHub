@@ -9912,16 +9912,82 @@ def aiworkhub_manager_review_hold_resolve(
     )
 
 
+_MAX_DISPOSE_BATCH_ITEMS = 32
+_DISPOSE_ITEM_FIELDS = (
+    "finding_id", "disposition", "counter_evidence", "reason", "reviewer_request_id",
+)
+
+
+def _dispose_findings_batch(
+    findings: list[dict[str, Any]],
+    *,
+    task_id: str,
+    request_id: str,
+    reviewer_request_id: str,
+    top_level: dict[str, str],
+) -> dict[str, Any]:
+    """Dispose each item through the one single-finding path (NF-2026-02821).
+
+    The batch shape is refused by name before anything is written. After that
+    every item stands alone: a malformed, refused or raising item fails only
+    itself, and ``results`` keeps the order of ``findings``.
+    """
+    conflicting = sorted(name for name, value in top_level.items() if value)
+    if conflicting:
+        return {"ok": False, "error": "batch_top_level_fields_set:" + ",".join(conflicting)}
+    if not findings:
+        return {"ok": False, "error": "batch_empty"}
+    if len(findings) > _MAX_DISPOSE_BATCH_ITEMS:
+        return {
+            "ok": False,
+            "error": "batch_too_large",
+            "items": len(findings),
+            "max_items": _MAX_DISPOSE_BATCH_ITEMS,
+        }
+    manager = process_launcher.default_manager()
+
+    def _dispose(item: Any) -> dict[str, Any]:
+        if not isinstance(item, dict):
+            return {"ok": False, "error": "batch_item_not_an_object"}
+        unknown = sorted(str(name) for name in set(item) - set(_DISPOSE_ITEM_FIELDS))
+        if unknown:
+            return {"ok": False, "error": ("batch_item_unknown_field:" + ",".join(unknown))[:300]}
+        values = {
+            name: "" if item.get(name) is None else item[name] for name in _DISPOSE_ITEM_FIELDS
+        }
+        for name, value in values.items():
+            if not isinstance(value, str):
+                return {"ok": False, "error": f"batch_item_field_not_a_string:{name}"}
+        for name in ("finding_id", "disposition"):
+            if not values[name]:
+                return {"ok": False, "error": f"review_finding_disposition_{name}_required"}
+        values["reviewer_request_id"] = values["reviewer_request_id"] or reviewer_request_id
+        try:
+            return manager.dispose_review_finding(
+                task_id=task_id, request_id=request_id, **values
+            )
+        except Exception as exc:  # noqa: BLE001 -- earlier items are already stored
+            return {"ok": False, "error": f"batch_item_failed:{type(exc).__name__}"}
+
+    # Sequential on purpose: every item writes the same card's receipt store in
+    # its own BEGIN IMMEDIATE transaction, so parallel items would only contend
+    # for that one SQLite writer (and run their reproductions side by side).
+    results = [_dispose(item) for item in findings]
+    failed = sum(1 for result in results if result.get("ok") is not True)
+    return {"ok": failed == 0, "results": results, "failed": failed}
+
+
 @mcp.tool()
 @_serialize_task_lifecycle_write
 def aiworkhub_manager_review_finding_dispose(
     task_id: str,
     request_id: str,
     reviewer_request_id: str,
-    finding_id: str,
-    disposition: Literal["confirmed", "dismissed"],
+    finding_id: str = "",
+    disposition: Literal["confirmed", "dismissed", ""] = "",
     counter_evidence: str = "",
     reason: str = "",
+    findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """MANAGER WRITE: record one audited disposition of one reviewer finding.
 
@@ -9953,12 +10019,29 @@ def aiworkhub_manager_review_finding_dispose(
         task_id: Id of the target task card whose reviewer finding is being disposed.
         request_id: Id of the target worker request the reviewer examined.
         reviewer_request_id: Id of the verified reviewer request that reported the finding; it must be bound to the target request.
-        finding_id: Id of the reviewer finding to dispose, e.g. reviewer:<lens>:<id>.
-        disposition: confirmed keeps the finding as a real defect; dismissed rejects it, needs counter_evidence, and lifts that finding's refinement_required blocker at accept (HIGH needs a contract citation; CRITICAL never).
+        finding_id: Id of the reviewer finding to dispose, e.g. reviewer:<lens>:<id>. Required unless findings is given.
+        disposition: confirmed keeps the finding as a real defect; dismissed rejects it, needs counter_evidence, and lifts that finding's refinement_required blocker at accept (HIGH needs a contract citation; CRITICAL never). Required unless findings is given.
         counter_evidence: Evidence that the finding is wrong; must be non-empty when disposition is dismissed, unless a not_reproduced or pre_existing reproduction receipt stands in for a LOW/MEDIUM finding.
         reason: Free-text reason recorded with the disposition; required to change an existing disposition.
+        findings: Dispose several findings in one call: up to 32 items {finding_id, disposition, counter_evidence?, reason?, reviewer_request_id? (defaults to the top-level one)}; the four top-level finding fields must then be empty. Each item passes the same gates alone, so one refusal fails only that item. Reply: {ok, results (one reply per item, in order), failed (count)}.
     """
 
+    if findings is not None:
+        return _dispose_findings_batch(
+            findings,
+            task_id=task_id,
+            request_id=request_id,
+            reviewer_request_id=reviewer_request_id,
+            top_level={
+                "finding_id": finding_id,
+                "disposition": disposition,
+                "counter_evidence": counter_evidence,
+                "reason": reason,
+            },
+        )
+    if not finding_id or not disposition:
+        missing = "disposition" if finding_id else "finding_id"
+        return {"ok": False, "error": f"review_finding_disposition_{missing}_required"}
     return process_launcher.default_manager().dispose_review_finding(
         task_id=task_id,
         request_id=request_id,
@@ -10005,7 +10088,7 @@ def aiworkhub_agent_accept_preview(
         reviewer_request_ids: Reviewer request ids to verify; omit to use every verified reviewer bound to this request and task, and pass [] to exclude all reviewers.
         confirm_high_risk: Set true to give the explicit human approval that high or critical risk tiers require; default false.
         confirm_destructive_change: Set true to accept a candidate whose diff failed a destructive-change check; otherwise accept is refused with destructive_diff_requires_manager_confirmation. Default false.
-        manager_correction: The same correction object aiworkhub_agent_accept_review takes; validated read-only and reported under manager_correction (ok, error naming accept's exact refusal); omit for an unchanged preview.
+        manager_correction: The same correction object aiworkhub_agent_accept_review takes; validated read-only and reported under manager_correction (ok, error naming accept's exact refusal, implicitly_confirmed_finding_ids the accept would confirm); omit for an unchanged preview.
     """
 
     resolved, source, refusal = _request_id_for_tool(
@@ -10089,8 +10172,9 @@ def aiworkhub_agent_accept_review(
     (``allowed_writes_amendment`` and ``manager_measured`` are optional). Each
     ``finding_ids`` entry is one of:
     ``reviewer:<lens>:<id>`` -- lifts the ``refinement_required`` blocker of a
-    reviewer finding that ``aiworkhub_manager_review_finding_dispose`` recorded
-    as ``confirmed`` and that is not blocking;
+    correctable reviewer finding. No separate dispose call is needed: naming an
+    undisposed finding confirms it, recorded with reason
+    ``confirmed_by_manager_correction``; a dismissed one is refused;
     ``manager:<repo-relative path>@<sha256>`` -- evidence the manager's own gate
     or test run measured, in ``.scratch/`` or ``.aiworkhub/runtime/`` of the
     canonical repo; it lifts no finding, it only lets the correction ride
@@ -10109,7 +10193,8 @@ def aiworkhub_agent_accept_review(
     patch does not apply to the sealed candidate bytes, a touched path is
     outside the card's ``allowed_writes`` or not part of the candidate, no
     finding is named and no ``manager_measured`` is given, or a named finding is
-    unconfirmed, critical (``finding_blocking_severity``) or not correctable.
+    dismissed (``finding_dismissed:<id>``), critical
+    (``finding_blocking_severity``) or not correctable.
     Correctable confirmed reviewer findings, by lens and severity:
     @@MANAGER_CORRECTION_LENS_POLICY@@.
     Any other pair refuses
