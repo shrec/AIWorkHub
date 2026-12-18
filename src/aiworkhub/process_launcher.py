@@ -4735,6 +4735,12 @@ class ProcessManager:
     ) -> int:
         retired = 0
         if resolved and snapshot is not None:
+            # NF-2026-02594: a proven-dead owner retires its row before expiry.
+            retired += process_launcher_ext2.retire_orphaned_starting_reservations(
+                self, snapshot, parse_durable_pid=_parse_durable_pid,
+                pid_identity_evidence=_pid_identity_evidence,
+                identity_mismatch=PidIdentityVerdict.MISMATCH,
+            )
             # NF-2026-02719: provider-free reservations carry no reviewer claim
             # epoch, so the intent-backed path below can never retire them.
             retired += process_launcher_ext2.retire_expired_never_launched_reservations(
@@ -5473,6 +5479,8 @@ class ProcessManager:
                 "sandbox_backend": "deterministic_validation",
                 "execution_mode": "validation_only_replay",
                 "provider_launched": False,
+                "owner_pid": os.getpid(),  # NF-2026-02594
+                "owner_pid_start_ticks": _pid_start_ticks(os.getpid()),
             }):
                 self.process_dir.mkdir(parents=True, exist_ok=True)
                 chmod_path(self.process_dir, 0o700)

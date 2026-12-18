@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 EXPIRED_RESERVATION_REASON = "expired_reservation"
+ORPHANED_RESERVATION_REASON = "orphaned_reservation"  # NF-2026-02594
 DECIDED_NEVER_LAUNCHED_REASON = "task_decided_never_launched"
 _TERMINAL_STATE = "blocked"
 _ERROR_MAX_CHARS = 160
@@ -67,14 +68,65 @@ def _append_terminal(
         "blocked_reason": reason,
         "reservation_expires_at_epoch": event.get("reservation_expires_at_epoch"),
         "execution_mode": event.get("execution_mode"),
-        "provider_launched": False,
     }
+    if "provider_launched" in event:
+        # Carried, never invented: a worker reservation does not record it.
+        row["provider_launched"] = event["provider_launched"]
     appended = manager._append_event(row)
     if isinstance(appended, Mapping) and appended.get("recorded") is False:
         # A fenced finalizer owns this request; it writes the terminal row.
         return False
     latest[request_id] = {**event, "state": _TERMINAL_STATE, "blocked_reason": reason}
     return True
+
+
+def retire_orphaned_starting_reservations(
+    manager: Any,
+    snapshot: tuple[dict[str, dict[str, Any]], Any],
+    *,
+    parse_durable_pid: ParseDurablePid,
+    pid_identity_evidence: Callable[[Any, Any], Any],
+    identity_mismatch: object,
+) -> int:
+    """Terminalize pid-null reservations whose recorded owner is proven gone.
+
+    NF-2026-02594.  The proof is the shared PID identity evidence: MISMATCH
+    means the owner pid is dead or now belongs to a process with other start
+    ticks.  It overrides the lease, so the card can relaunch at once.  MATCH,
+    UNKNOWN, an ambiguous pid and a legacy row without an owner all preserve
+    the row for the expiry rules.  Ledger-only: no process is ever signaled.
+
+    Reviewer rows are excluded because the reviewer reconciliation already
+    applies this owner check and must record a terminal intent first.
+
+    Runs under the caller's registry lock on a proven snapshot, and returns
+    the number of rows retired.
+    """
+
+    latest, generation = snapshot
+    if generation is None:
+        return 0
+    retired = 0
+    for request_id, event in list(latest.items()):
+        if event.get("state") != "starting" or event.get("topic") == "quality_review":
+            continue
+        if not _pid_null(event, parse_durable_pid):
+            continue
+        owner_pid, owner_ambiguous = parse_durable_pid(event.get("owner_pid"))
+        if owner_ambiguous or not owner_pid:
+            continue
+        try:
+            verdict = pid_identity_evidence(
+                owner_pid, event.get("owner_pid_start_ticks")
+            ).verdict
+        except (TypeError, ValueError, OverflowError):
+            # Malformed persisted identity proves nothing: preserve the row.
+            continue
+        if verdict is not identity_mismatch:
+            continue
+        if _append_terminal(manager, latest, request_id, event, ORPHANED_RESERVATION_REASON):
+            retired += 1
+    return retired
 
 
 def retire_expired_never_launched_reservations(

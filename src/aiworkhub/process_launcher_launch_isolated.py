@@ -1221,6 +1221,10 @@ def launch_isolated(
                 "timeout_seconds": timeout_seconds,
                 "authority": f"coordinator_claim_isolated_worktree_{sandbox_backend}",
                 "sandbox_backend": sandbox_backend,
+                # NF-2026-02594: if this process dies before the spawn, the
+                # next reconcile retires the row instead of waiting for expiry.
+                "owner_pid": os.getpid(),
+                "owner_pid_start_ticks": _pid_start_ticks(os.getpid()),
                 "project_context": (
                     context_result.metadata if context_result is not None else None
                 ),
