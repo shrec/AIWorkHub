@@ -4,10 +4,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import datetime
 import hashlib
 import json
 from pathlib import Path
 import re
+import sqlite3
+import subprocess
 import sys
 from typing import Iterable
 
@@ -382,6 +386,276 @@ def write_release_notes(root: Path, tag: str, output: Path) -> None:
     _write_text_preserving_newlines(output, notes)
 
 
+# NF-2026-02824: draft the release notes of one version from the commits since the last
+# release. The source of a bullet is a commit's ``Resolves: NF-...`` trailer, never its
+# subject; the title and kind come from the NeedFix ledger, opened read-only.
+NEEDFIX_DB = ".aiworkhub/tasking/needfix.sqlite"
+EXTENSION_CHANGELOG = "vscode-extension/CHANGELOG.md"
+EXTENSION_README = "vscode-extension/README.md"
+GIT_TIMEOUT_SECONDS = 60
+# The NeedFix kinds listed under "### Fixed"; every other kind is listed under "### Changed".
+FIXED_KINDS = frozenset({"bug", "regression", "security_risk"})
+DRAFT_GROUPS: tuple[str, ...] = ("Fixed", "Changed")
+NEEDFIX_ID = re.compile(r"(?<![0-9A-Za-z-])NF-[0-9]{4}-[0-9]{5}(?![0-9A-Za-z])")
+RESOLVES_LINE = re.compile(r"^Resolves:[ \t]*(.*)$", re.IGNORECASE)
+PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\n")
+DATE_LITERAL = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+def _git(root: Path, *args: str) -> str:
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"git {args[0]} exceeded {GIT_TIMEOUT_SECONDS}s") from exc
+    if done.returncode != 0:
+        raise ValueError(f"git {' '.join(args)} failed: {done.stderr.strip()}")
+    return done.stdout
+
+
+def newest_release_tag(root: Path) -> str:
+    """The nearest ``v*`` tag reachable from HEAD, or raise."""
+    try:
+        return _git(root, "describe", "--tags", "--abbrev=0", "--match", "v*", "HEAD").strip()
+    except ValueError as exc:
+        raise ValueError(f"no v* tag is reachable from HEAD; pass --since ({exc})") from exc
+
+
+def resolves_trailer_ids(message: str) -> list[str]:
+    """The NeedFix ids in the ``Resolves:`` lines of a commit message's trailer block.
+
+    The trailer block is the last paragraph of the message and never its first one, so a
+    subject line that mentions ``Resolves: NF-...`` does not count.
+    """
+    paragraphs = PARAGRAPH_BREAK.split(message.replace("\r\n", "\n").strip("\n"))
+    if len(paragraphs) < 2:
+        return []
+    found: list[str] = []
+    for line in paragraphs[-1].split("\n"):
+        match = RESOLVES_LINE.match(line)
+        if match is not None:
+            found.extend(NEEDFIX_ID.findall(match.group(1)))
+    return found
+
+
+def commits_since(root: Path, since: str) -> list[dict[str, object]]:
+    """Each commit in ``since..HEAD``, newest first, with the NeedFix ids it resolves."""
+    if not since or since.startswith("-"):
+        raise ValueError(f"--since {since!r} is not a tag or commit")
+    try:
+        _git(root, "rev-parse", "--verify", "--quiet", f"{since}^{{commit}}")
+    except ValueError as exc:
+        raise ValueError(f"--since {since!r} is not a commit in this repository") from exc
+    out = _git(root, "log", "--format=%H%x1f%s%x1f%B%x1e", f"{since}..HEAD")
+    commits: list[dict[str, object]] = []
+    for record in out.split("\x1e"):
+        record = record.lstrip("\n")
+        if not record.strip():
+            continue
+        sha, subject, body = record.split("\x1f", 2)
+        commits.append({"sha": sha, "subject": subject, "ids": resolves_trailer_ids(body)})
+    return commits
+
+
+def needfix_titles(root: Path, ids: Iterable[str]) -> dict[str, tuple[str, str]]:
+    """``{id: (title, kind)}`` read from the NeedFix ledger opened read-only; unknown ids raise."""
+    wanted = sorted(set(ids))
+    if not wanted:
+        return {}
+    db = root / NEEDFIX_DB
+    if not db.is_file():
+        raise ValueError(f"{NEEDFIX_DB} is missing; cannot title {len(wanted)} resolved NeedFix")
+    found: dict[str, tuple[str, str]] = {}
+    try:
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            for needfix_id in wanted:
+                row = conn.execute(
+                    "SELECT title, kind FROM needfix WHERE id = ?", (needfix_id,)
+                ).fetchone()
+                if row is not None:
+                    found[needfix_id] = (str(row[0]), str(row[1]))
+    except sqlite3.Error as exc:
+        raise ValueError(f"{NEEDFIX_DB} could not be read: {exc}") from exc
+    unknown = [needfix_id for needfix_id in wanted if needfix_id not in found]
+    if unknown:
+        raise ValueError(f"commits resolve NeedFix absent from {NEEDFIX_DB}: {', '.join(unknown)}")
+    return found
+
+
+def _draft_groups(resolved: list[dict[str, object]]) -> list[tuple[str, list[str]]]:
+    """The non-empty ``(group, bullets)`` pairs of ``resolved``, Fixed first."""
+    bullets: dict[str, list[str]] = {group: [] for group in DRAFT_GROUPS}
+    for entry in resolved:
+        bullets[str(entry["section"])].append(f"- {entry['title']} ({entry['needfix_id']})")
+    return [(group, bullets[group]) for group in DRAFT_GROUPS if bullets[group]]
+
+
+def _section_text(heading: str, groups: list[tuple[str, list[str]]], *, bold: bool) -> str:
+    lines = [heading, ""]
+    if not groups:
+        lines += ["No NeedFix record is resolved by these commits.", ""]
+    for group, bullets in groups:
+        lines += [f"**{group}**" if bold else f"### {group}", "", *bullets, ""]
+    return "\n".join(lines)
+
+
+def _with_newlines_of(original: str, text: str) -> str:
+    return text.replace("\n", "\r\n") if "\r\n" in original else text
+
+
+def _insert_section(text: str, section: str, before: "re.Pattern[str] | None") -> str:
+    """Put ``section`` (LF text ending in a newline) before the first line ``before`` matches."""
+    lines = text.split("\n")
+    new_lines = section.split("\n")
+    if before is not None:
+        for index, line in enumerate(lines):
+            if before.match(line):
+                lines[index:index] = new_lines
+                return "\n".join(lines)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join([*lines, "", *new_lines])
+
+
+def _replace_whats_new(text: str, section: str) -> str:
+    """Replace the one ``## What's new in`` section; with none, add it before the first ``## ``."""
+    lines = text.split("\n")
+    starts = [index for index, line in enumerate(lines) if WHATS_NEW_HEADING.match(line)]
+    if len(starts) > 1:
+        raise ValueError("more than one '## What's new in' section; refusing to guess which to replace")
+    if not starts:
+        return _insert_section(text, section, re.compile(r"^## "))
+    start = starts[0]
+    end = next(
+        (index for index in range(start + 1, len(lines)) if lines[index].startswith("## ")),
+        len(lines),
+    )
+    lines[start:end] = section.split("\n")
+    return "\n".join(lines)
+
+
+def draft_notes(
+    root: Path,
+    version: str,
+    *,
+    since: str = "",
+    write: bool = False,
+    date: str = "",
+) -> dict[str, object]:
+    """Draft (and with ``write`` insert) the release notes of ``version`` from its commits."""
+    if VALID_VERSION.fullmatch(version) is None:
+        raise ValueError(f"release version is not release-safe: {version!r}")
+    stamp = date or datetime.date.today().isoformat()
+    try:
+        if DATE_LITERAL.fullmatch(stamp) is None:
+            raise ValueError(stamp)
+        datetime.date.fromisoformat(stamp)
+    except ValueError:
+        raise ValueError(f"--date {stamp!r} is not a real YYYY-MM-DD date") from None
+    base = since or newest_release_tag(root)
+    commits = commits_since(root, base)
+    titles = needfix_titles(root, (i for commit in commits for i in commit["ids"]))  # type: ignore[union-attr]
+    by_id: dict[str, list[str]] = {}
+    for commit in commits:
+        for needfix_id in commit["ids"]:  # type: ignore[union-attr]
+            shas = by_id.setdefault(needfix_id, [])
+            if commit["sha"] not in shas:
+                shas.append(str(commit["sha"]))
+    resolved: list[dict[str, object]] = []
+    for needfix_id in sorted(by_id):
+        title, kind = titles[needfix_id]
+        resolved.append(
+            {
+                "needfix_id": needfix_id,
+                "title": " ".join(title.split()),
+                "kind": kind,
+                "section": "Fixed" if kind in FIXED_KINDS else "Changed",
+                "commits": by_id[needfix_id],
+            }
+        )
+    unresolved = [
+        {"sha": commit["sha"], "subject": commit["subject"]}
+        for commit in commits
+        if not commit["ids"]
+    ]
+    groups = _draft_groups(resolved)
+    templates = dict(NARRATIVE_PROJECTIONS)
+    readme_heading = "## " + templates["README.md"].format(version=version)
+    extension_heading = f"{templates[EXTENSION_CHANGELOG].format(version=version)} {stamp}"
+    sections = {
+        "CHANGELOG.md": _section_text(
+            f"{CHANGELOG_HEADING.format(version=version)} - {stamp}", groups, bold=False
+        ),
+        EXTENSION_CHANGELOG: _section_text(extension_heading, groups, bold=False),
+        "README.md": _section_text(readme_heading, groups, bold=True),
+        EXTENSION_README: _section_text(readme_heading, groups, bold=True),
+    }
+    result: dict[str, object] = {
+        "version": version,
+        "since": base,
+        "sections": sections,
+        "resolved": resolved,
+        "unresolved_commits": unresolved,
+    }
+    if write:
+        result["written"] = _write_draft(root, version, sections, bool(resolved))
+    return result
+
+
+def _write_draft(
+    root: Path, version: str, sections: dict[str, str], has_notes: bool
+) -> list[str]:
+    """Insert the drafted sections; refuse, writing nothing, when the version already has one."""
+    if not has_notes:
+        raise ValueError("no commit resolves a NeedFix; refusing to write empty release notes")
+    if version in changelog_versions(root):
+        raise ValueError(f"CHANGELOG.md already has a section for {version}; nothing written")
+    originals: dict[str, str] = {}
+    for relative in sections:
+        try:
+            originals[relative] = (root / relative).read_bytes().decode("utf-8")
+        except OSError as exc:
+            raise ValueError(f"{relative} is unreadable: {exc}") from exc
+    extension_marker = dict(NARRATIVE_PROJECTIONS)[EXTENSION_CHANGELOG].format(version=version)
+    if extension_marker in originals[EXTENSION_CHANGELOG]:
+        raise ValueError(f"{EXTENSION_CHANGELOG} already has a section for {version}; nothing written")
+    updated: dict[str, str] = {}
+    for relative, original in originals.items():
+        if "\r\n" in original and "\n" in original.replace("\r\n", ""):
+            raise ValueError(f"{relative} mixes CRLF and LF line endings; nothing written")
+        text = original.replace("\r\n", "\n")
+        if relative == "CHANGELOG.md":
+            text = _insert_section(
+                text, sections[relative], re.compile(r"^## \[(?!Unreleased\])")
+            )
+        elif relative == EXTENSION_CHANGELOG:
+            text = _insert_section(text, sections[relative], re.compile(r"^## "))
+        else:
+            text = _replace_whats_new(text, sections[relative])
+        updated[relative] = _with_newlines_of(original, text)
+    written: list[str] = []
+    try:
+        for relative, text in updated.items():
+            written.append(relative)  # before the write, so a partial write is restored too
+            _write_text_preserving_newlines(root / relative, text)
+        leftover = narrative_mismatches(root, version)
+        if leftover:
+            raise ValueError(f"drafted notes do not satisfy the release check: {leftover}")
+    except (OSError, ValueError):
+        for relative in written:
+            _write_text_preserving_newlines(root / relative, originals[relative])
+        raise
+    return written
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
@@ -397,6 +671,11 @@ def _parser() -> argparse.ArgumentParser:
     notes_parser = subparsers.add_parser("notes")
     notes_parser.add_argument("--tag", required=True)
     notes_parser.add_argument("--output", type=Path, required=True)
+    draft_parser = subparsers.add_parser("draft-notes")
+    draft_parser.add_argument("--version", required=True)
+    draft_parser.add_argument("--since", default="")
+    draft_parser.add_argument("--date", default="")
+    draft_parser.add_argument("--write", action="store_true")
     return parser
 
 
@@ -410,6 +689,16 @@ def main(argv: list[str] | None = None) -> int:
             result = sync(root)
         elif args.command == "bump":
             result = bump(root, args.version)
+        elif args.command == "draft-notes":
+            drafted = draft_notes(
+                root,
+                args.version,
+                since=args.since,
+                write=args.write,
+                date=args.date,
+            )
+            print(json.dumps(drafted, indent=2, sort_keys=True))
+            return 0
         elif args.command == "notes":
             write_release_notes(root, args.tag, args.output)
             result = {"ok": True, "output": str(args.output), "release_tag": args.tag}
