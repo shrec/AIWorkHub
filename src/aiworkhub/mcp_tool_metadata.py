@@ -475,7 +475,8 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_recipe_run": _MANAGER,
     "aiworkhub_manager_recipe_run_status": _MANAGER,
     "aiworkhub_manager_resource_status": _MANAGER,
-    # NF-2026-02500: the host job primitive (resume is a start argument).
+    # NF-2026-02500: the host job primitive (resume is a start argument; NF-2026-02832:
+    # status without a job_id lists the jobs, so the listing needs no row of its own).
     "aiworkhub_manager_host_job_start": _MANAGER,
     "aiworkhub_manager_host_job_status": _MANAGER,
     "aiworkhub_manager_host_job_cancel": _MANAGER,

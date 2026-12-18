@@ -5079,8 +5079,10 @@ def aiworkhub_manager_host_job_start(
 
 
 @mcp.tool()
-def aiworkhub_manager_host_job_status(job_id: str, wait_seconds: float = 0) -> dict[str, Any]:
-    """MANAGER READ: one host job's durable record, optionally waiting for it to finish.
+def aiworkhub_manager_host_job_status(
+    job_id: str = "", wait_seconds: float = 0, limit: int = 0,
+) -> dict[str, Any]:
+    """MANAGER READ: one host job's durable record, or the list of jobs when job_id is empty.
 
     Use this after aiworkhub_manager_host_job_start to follow a job: state
     (queued, waiting_resource, running, completed, failed, cancelled or lost),
@@ -5088,13 +5090,22 @@ def aiworkhub_manager_host_job_status(job_id: str, wait_seconds: float = 0) -> d
     bounded log head/tail, the decide verdict, changed files and the callback
     outcome. A job whose processes died before finishing reads as lost.
 
+    Without job_id it lists the repository's jobs, most recently updated first,
+    to find a lost job_id or see what a restart left behind: observed state,
+    running or last step, timestamps, owner_task_id, whether the job is
+    resumable, and needs_manual_resume (why the automatic resume after a restart
+    refused it). truncated says older jobs were left out. Writes nothing.
+
     Args:
-        job_id: The 32-character lowercase hex job_id returned by aiworkhub_manager_host_job_start.
-        wait_seconds: Seconds to wait for a terminal state before returning the current one; clamped to 0-300.
+        job_id: The 32-character lowercase hex job_id returned by aiworkhub_manager_host_job_start; empty lists jobs.
+        wait_seconds: Seconds to wait for a terminal state before returning the current one; clamped to 0-300; ignored when listing.
+        limit: Maximum jobs to list, capped at 200; 0 means the default of 50; ignored with a job_id.
     """
 
     from . import host_job
 
+    if not job_id.strip():
+        return host_job.list_reply(core.repo_root(), limit=limit or host_job.DEFAULT_LIST_JOBS)
     return host_job.status_reply(core.repo_root(), job_id, wait_seconds=wait_seconds)
 
 
@@ -11542,6 +11553,30 @@ def _start_task_reconciler_safely(root: Path) -> None:
         })
 
 
+def _reconcile_host_jobs_safely(root: Path) -> None:
+    """Resume host jobs a crash or power cut left without a runner; never fail MCP.
+
+    Only a write-enabled manager process may spawn job children, so a read-only
+    dashboard child leaves lost jobs alone (they still read as ``lost``).
+    """
+
+    if not core.writes_allowed():
+        return
+    try:
+        from . import host_job
+
+        outcomes = host_job.reconcile_after_restart(root)["jobs"]
+        problems = [item for item in outcomes if item["outcome"] == "error"]
+    except Exception as exc:  # noqa: BLE001 - MCP must stay up; the failure is logged
+        problems = [{"outcome": "error", "reason": f"{type(exc).__name__}:{exc}"[:240]}]
+    if problems:
+        print(
+            f"aiworkhub: host job reconcile failed: {json.dumps(problems)[:2000]}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _detach_inheritable_stdin() -> None:
     """Keep the JSON-RPC request pipe out of every child process.
 
@@ -11691,6 +11726,16 @@ def main() -> None:
         target=_start_task_reconciler_safely,
         args=(root,),
         name=f"aiworkhub-task-reconciler-{abs(hash(str(root))) & 0xffff:x}",
+        daemon=True,
+    ).start()
+    # NF-2026-02832: a crash or power cut leaves host jobs with a dead runner and
+    # nothing else restarts them. Off the stdio thread for the same reason as the
+    # reconciler above: it reads every job record and may spawn children, and
+    # `initialize` must not wait for that.
+    threading.Thread(
+        target=_reconcile_host_jobs_safely,
+        args=(root,),
+        name=f"aiworkhub-host-job-reconcile-{abs(hash(str(root))) & 0xffff:x}",
         daemon=True,
     ).start()
     try:

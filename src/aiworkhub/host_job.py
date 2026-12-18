@@ -34,6 +34,7 @@ record (``record.json``) and the ONE receipt (``receipt.json``) live under
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -43,9 +44,10 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from . import hub_resource_queue, platform_io, recipe_runner
 from ._platform_process import _valid_pid
@@ -65,6 +67,8 @@ RECORD_FILE = "record.json"
 RECEIPT_FILE = "receipt.json"
 LAUNCHER_FILE = "launcher.json"
 CHILD_LOG_FILE = "child.log"
+RECONCILE_LOCK_FILE = ".reconcile.lock"
+JOB_LOCK_FILE = ".job.lock"
 LOG_DIR = "logs"
 
 KIND_RUN = "run"
@@ -99,6 +103,11 @@ MAX_ARG_CHARS = 8192
 MAX_PATHS = 200
 MAX_ROWS = 400
 MAX_CHANGED_FILES = 500
+DEFAULT_LIST_JOBS = 50
+MAX_LIST_JOBS = 200
+# A launch takes well under a second; a job still queued with no recorded runner after
+# this long was abandoned by a server that died before it spawned the child.
+QUEUED_LAUNCH_SECONDS = 120.0
 MAX_DECIDE_FILE_BYTES = 1024 * 1024
 # The bounded per-row log excerpt: the same cap a recipe digest uses per stream.
 LOG_EXCERPT_BYTES = recipe_runner.MAX_TAIL_CHARS
@@ -313,6 +322,15 @@ def _default_next(steps: Sequence[Mapping[str, Any]], index: int, on_fail: str |
     return END
 
 
+def _next_after(
+    steps: Sequence[Mapping[str, Any]], index: int, row: Mapping[str, Any], on_fail: str | None
+) -> str:
+    """The step that follows ``steps[index]`` once ``row`` finished it with rc 0."""
+    if steps[index]["kind"] == KIND_DECIDE:
+        return str(row["next"])
+    return str(steps[index].get("next") or _default_next(steps, index, on_fail))
+
+
 # --- git helpers ---------------------------------------------------------------
 
 
@@ -426,6 +444,32 @@ def _load_path(path: Path) -> dict[str, Any]:
     return loaded
 
 
+def _checkpoint_digest(record: Mapping[str, Any]) -> str:
+    """What the finished rows were produced by: same digest, same commit and step graph."""
+    identity = {key: record.get(key) for key in ("pinned_commit", "steps", "on_fail", "promote_allowed")}
+    canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+@contextmanager
+def _job_lock(root: Path, job_id: str) -> Iterator[None]:
+    """One cancel, manual resume or restart reconcile at a time, across processes.
+
+    Not reentrant. The wait is ``lock_fd``'s own bound; a holder that outlasts it
+    surfaces as ``AdvisoryLockTimeout`` (an OSError), never as a second owner.
+    """
+    _load(root, job_id)  # an unknown job is refused before the lock file creates its directory
+    lock = platform_io.open_lock_file(job_dir(root, job_id) / JOB_LOCK_FILE)
+    try:
+        platform_io.lock_fd(lock, blocking=True)
+        try:
+            yield
+        finally:
+            platform_io.unlock_fd(lock)
+    finally:
+        os.close(lock)
+
+
 # --- start / resume --------------------------------------------------------------
 
 
@@ -484,7 +528,10 @@ def start(
         raise HostJobError(f"host_job_repository_invalid:{root}")
     root = root.resolve()
     if resume_job_id is not None or resume_from is not None:
-        return _resume(root, resume_job_id, resume_from, spawn=spawn)
+        if not isinstance(resume_job_id, str) or not isinstance(resume_from, str):
+            raise HostJobError("host_job_resume_needs_job_id_and_from")
+        with _job_lock(root, resume_job_id):
+            return _resume(root, resume_job_id, resume_from, spawn=spawn)
     spec = parse_spec(steps, on_fail=on_fail, promote_allowed=promote_allowed)
     binding = _callback_binding(callback)
     if resource_wait_seconds is None:
@@ -521,6 +568,7 @@ def start(
         "record_path": str(path),
         "receipt_path": str(path.with_name(RECEIPT_FILE)),
     }
+    record["checkpoint_digest"] = _checkpoint_digest(record)
     if binding is not None:
         record["callback"] = binding
     _write(path, record)
@@ -544,23 +592,30 @@ def _spawn_or_fail(root: Path, path: Path, record: dict[str, Any]) -> int:
         raise HostJobError(f"host_job_spawn_failed:{type(exc).__name__}") from exc
 
 
-def _resume(root: Path, job_id: object, step: object, *, spawn: bool) -> dict[str, Any]:
-    if not isinstance(job_id, str) or not isinstance(step, str):
-        raise HostJobError("host_job_resume_needs_job_id_and_from")
-    record = _load(root, _job_id(job_id))
-    state = _observed_state(root, record)
+def _resume_block(state: str, record: Mapping[str, Any]) -> str | None:
+    """Why a job in observed ``state`` cannot be resumed, or None when it can."""
     if state not in TERMINAL_STATES:
-        raise HostJobError(f"host_job_still_active:{state}")
+        return f"host_job_still_active:{state}"
+    tree = str(record.get("tree") or "")
+    if not tree or record.get("tree_discarded_at") or not Path(tree).is_dir():
+        return "host_job_tree_missing"
+    return None
+
+
+def _resume(root: Path, job_id: str, step: str, *, spawn: bool) -> dict[str, Any]:
+    """Queue a new attempt from ``step``; the caller holds the job's ``_job_lock``."""
+    record = _load(root, job_id)
+    blocked = _resume_block(_observed_state(root, record), record)
+    if blocked:
+        raise HostJobError(blocked)
     names = [str(item["name"]) for item in record.get("steps") or []]
     if step not in names:
         raise HostJobError(f"host_job_resume_step_unknown:{step[:64]}")
-    tree = Path(str(record.get("tree") or ""))
-    if record.get("tree_discarded_at") or not tree.is_dir():
-        raise HostJobError("host_job_tree_missing")
+    tree = Path(str(record["tree"]))
     # The previous attempt's terminal fields go, so this attempt reports only itself.
     for key in ("finished_at", "error", "current_step", "failed_step", "verdict", "lease", "pid",
                 "pid_start_ticks", "cancelled_at", "cancelled_step", "cancelled_pids",
-                "cancelled_pids_skipped", "changed_files_error"):
+                "cancelled_pids_skipped", "changed_files_error", "needs_manual_resume"):
         record.pop(key, None)
     record.update(
         state=STATE_QUEUED,
@@ -616,7 +671,8 @@ def _step_env(record: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _run_step(
-    step: Mapping[str, Any], tree: Path, log_path: Path, record: dict[str, Any], path: Path
+    step: Mapping[str, Any], tree: Path, log_path: Path, record: dict[str, Any], path: Path,
+    role: str = "step",
 ) -> dict[str, Any]:
     cwd = _beneath(tree, str(step.get("cwd") or ".")) if step.get("cwd") else tree
     argv = list(step["argv"])
@@ -640,7 +696,7 @@ def _run_step(
             row.update(rc=None, spawn_error=f"{type(exc).__name__}:{exc}"[:240])
             return row
     with proc:
-        record["current_step"] = {"name": step["name"], "pid": proc.pid,
+        record["current_step"] = {"name": step["name"], "role": role, "pid": proc.pid,
                                   "start_ticks": _start_ticks(proc.pid),
                                   "started_at": _utcnow_iso()}
         _write(path, record)
@@ -859,7 +915,7 @@ def _execute(
         if step["kind"] == KIND_RUN:
             runs = sum(1 for item in record.get("rows") or [] if item.get("name") == step["name"])
             log_path = path.parent / LOG_DIR / f"{step['name']}.{runs + 1}.log"
-            row.update(_run_step(step, tree, log_path, record, path))
+            row.update(_run_step(step, tree, log_path, record, path, role))
             row.update(_excerpt(log_path))
         elif step["kind"] == KIND_DECIDE:
             row["value"], row["next"] = _decide(step, tree)
@@ -915,10 +971,7 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
                 if row.get("rc") != 0:
                     failed = row
                     break
-                if steps[index]["kind"] == KIND_DECIDE:
-                    current = str(row["next"])
-                else:
-                    current = str(steps[index].get("next") or _default_next(steps, index, on_fail))
+                current = _next_after(steps, index, row, on_fail)
             if failed is not None:
                 record["failed_step"] = failed.get("name")
                 if on_fail and on_fail != failed.get("name"):
@@ -936,7 +989,7 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
 def _launcher_record(root: Path, job_id: str) -> Mapping[str, Any]:
     try:
         loaded = recipe_runner._load_status(job_dir(root, job_id) / LAUNCHER_FILE)
-    except FileNotFoundError:
+    except OSError:  # unreadable reads as absent, as _load_status already treats PermissionError
         return {}
     return loaded or {}
 
@@ -962,14 +1015,48 @@ def _pid(value: object) -> int | None:
     return value if _valid_pid(value) else None
 
 
+def _recorded_process_alive(pid: int, recorded_ticks: object) -> bool:
+    """Alive unless ``pid`` is proven dead or proven recycled.
+
+    After a reboot an unrelated process can own the dead runner's PID; only the
+    creation time recorded at spawn tells them apart. Anything unproven is alive.
+    """
+    if not platform_io.process_is_alive(pid):
+        return False
+    if not isinstance(recorded_ticks, int) or isinstance(recorded_ticks, bool):
+        return True
+    from . import process_identity
+
+    evidence = process_identity._pid_identity_evidence(pid, recorded_ticks)
+    return evidence.verdict is not process_identity.PidIdentityVerdict.MISMATCH
+
+
+def _launch_overdue(record: Mapping[str, Any]) -> bool:
+    """Queued longer than any launch takes; an unreadable time proves nothing, so False."""
+    # A resumed job keeps its first queued_at, so only resumed_at dates this launch.
+    stamp = record.get("resumed_at") or record.get("queued_at")
+    try:
+        age = datetime.now(timezone.utc) - datetime.fromisoformat(str(stamp))
+    except (TypeError, ValueError):
+        return False
+    return age.total_seconds() > QUEUED_LAUNCH_SECONDS
+
+
 def _observed_state(root: Path, record: Mapping[str, Any]) -> str:
     """The recorded state, or ``lost`` when no process that could advance it is alive."""
     state = str(record.get("state") or "")
     if state in TERMINAL_STATES:
         return state
-    pids = [pid for pid in (_pid(record.get("pid")), _launcher_pid(root, str(record["job_id"])))
-            if pid is not None]
-    if pids and not any(platform_io.process_is_alive(pid) for pid in pids):
+    job_id = str(record["job_id"])
+    runners = [(_pid(record.get("pid")), record.get("pid_start_ticks")),
+               (_launcher_pid(root, job_id), _launcher_ticks(root, job_id))]
+    known = [(pid, ticks) for pid, ticks in runners if pid is not None]
+    if known:
+        alive = any(_recorded_process_alive(pid, ticks) for pid, ticks in known)
+        return state if alive else STATE_LOST
+    # No runner was ever recorded: the server died between queueing the job and
+    # launching its child, so nothing will ever advance it.
+    if state == STATE_QUEUED and _launch_overdue(record):
         return STATE_LOST
     return state
 
@@ -1020,6 +1107,11 @@ def _fenced_terminate(
 def cancel(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, Any]:
     """Kill the job's process trees, mark it cancelled and keep its record and tree."""
     root = Path(repo_root).resolve()
+    with _job_lock(root, job_id):  # no resume may spawn a new child behind these kills
+        return _cancel_locked(root, job_id)
+
+
+def _cancel_locked(root: Path, job_id: str) -> dict[str, Any]:
     record = _load(root, job_id)
     if record.get("state") in TERMINAL_STATES:
         raise HostJobError(f"host_job_already_terminal:{record.get('state')}")
@@ -1064,6 +1156,188 @@ def cancel(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, Any]:
     return {"ok": True, **finished}
 
 
+# --- list / restart reconcile ----------------------------------------------------------
+
+
+def _job_records(root: Path) -> list[tuple[float, str]]:
+    """``(record mtime, job_id)`` newest first; a directory without a record is not a job."""
+    found: list[tuple[float, str]] = []
+    try:
+        names = os.listdir(root.joinpath(*HOST_JOBS_REL))
+    except FileNotFoundError:
+        return []
+    for name in names:
+        if not _JOB_ID_RE.fullmatch(name):
+            continue
+        try:
+            found.append((record_path(root, name).stat().st_mtime, name))
+        except OSError:  # one unreadable record must not hide every other job
+            continue
+    return sorted(found, reverse=True)
+
+
+def _list_row(root: Path, job_id: str, mtime: float) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "job_id": job_id, "state": None, "step": None, "queued_at": None, "started_at": None,
+        "finished_at": None, "updated_at": datetime.fromtimestamp(mtime, timezone.utc).isoformat(),
+        "owner_task_id": None, "resumable": False, "needs_manual_resume": None,
+    }
+    try:
+        record = recipe_runner._load_status(record_path(root, job_id))
+    except OSError:
+        record = None
+    if record is None:  # named, never dropped: a hidden job would read as no job
+        row["error"] = "host_job_record_unreadable"
+        return row
+    state = _observed_state(root, {**record, "job_id": job_id})
+    current, rows, binding = record.get("current_step"), record.get("rows"), record.get("callback")
+    if isinstance(current, Mapping):
+        row["step"] = current.get("name")
+    elif rows:
+        row["step"] = rows[-1].get("name")
+    if isinstance(binding, Mapping):
+        row["owner_task_id"] = binding.get("task_id")
+    for key in ("queued_at", "started_at", "finished_at", "needs_manual_resume"):
+        row[key] = record.get(key)
+    row.update(state=state, resumable=_resume_block(state, record) is None)
+    return row
+
+
+def list_jobs(repo_root: str | os.PathLike[str], limit: int = DEFAULT_LIST_JOBS) -> dict[str, Any]:
+    """The newest ``limit`` jobs as one bounded row each; reads only, writes nothing."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise HostJobError(f"host_job_list_limit_invalid:{limit!r}"[:80])
+    root = Path(repo_root).resolve()
+    found = _job_records(root)
+    shown = found[: min(limit, MAX_LIST_JOBS)]
+    return {"ok": True, "schema_id": SCHEMA_ID, "total": len(found),
+            "truncated": len(found) > len(shown),
+            "jobs": [_list_row(root, job_id, mtime) for mtime, job_id in shown]}
+
+
+def _first_unfinished_step(record: Mapping[str, Any]) -> str:
+    """Replay the current attempt's rows over the step graph; ``$end`` when all finished.
+
+    Only an rc 0 row finishes a step, so a step whose row failed is itself the
+    first unfinished one. Rows the graph cannot explain, or an on_fail step that
+    already ran (it may have rolled the tree back), are refused, never guessed.
+    """
+    steps = list(record.get("steps") or [])
+    by_name = {str(step["name"]): index for index, step in enumerate(steps)}
+    current = str(record.get("start_step"))
+    for row in record.get("rows") or []:
+        if row.get("attempt") != record.get("attempt"):
+            continue
+        if row.get("role") == "on_fail":
+            raise HostJobError("host_job_on_fail_already_ran")
+        if row.get("name") != current or current not in by_name:
+            raise HostJobError("host_job_rows_do_not_match_steps")
+        if row.get("rc") == 0:
+            current = _next_after(steps, by_name[current], row, record.get("on_fail"))
+    return current
+
+
+def _awaits_reconcile(root: Path, record: Mapping[str, Any]) -> bool:
+    return not record.get("needs_manual_resume") and _observed_state(root, record) == STATE_LOST
+
+
+def _on_fail_interrupted(record: Mapping[str, Any]) -> bool:
+    """The runner died inside on_fail, so the tree may be half rolled back."""
+    current = record.get("current_step")
+    if not isinstance(current, Mapping):
+        return False
+    if current.get("role"):
+        return current["role"] == "on_fail"
+    # A record written before the role was stored names only the step.
+    return current.get("name") is not None and current.get("name") == record.get("on_fail")
+
+
+def _reconcile_job(root: Path, job_id: str) -> dict[str, Any] | None:
+    """Resume, finish or mark one lost job; ``None`` when there is nothing to do."""
+    if not _awaits_reconcile(root, _load(root, job_id)):
+        return None
+    with _job_lock(root, job_id):
+        # A cancel, a manual resume or the runner's own last write may have landed since
+        # that read. Everything below is decided from this one: the runner is dead and
+        # the lock keeps every other writer out, so it cannot go stale.
+        record = _load(root, job_id)
+        if not _awaits_reconcile(root, record):
+            return None
+        return _reconcile_locked(root, job_id, record)
+
+
+def _reconcile_locked(root: Path, job_id: str, record: dict[str, Any]) -> dict[str, Any]:
+    path = record_path(root, job_id)
+    # The runner died but its step may live on: a second copy must not share the tree.
+    # Not marked, because the step ends by itself and the next start can then resume.
+    current = record.get("current_step")
+    step_pid = _pid(current.get("pid")) if isinstance(current, Mapping) else None
+    if step_pid is not None and _recorded_process_alive(step_pid, current.get("start_ticks")):
+        return {"job_id": job_id, "outcome": "skipped", "reason": "host_job_step_still_running"}
+    step = ""
+    stored = record.get("checkpoint_digest")
+    if not stored:
+        reason = "host_job_checkpoint_digest_missing"
+    elif stored != _checkpoint_digest(record):
+        reason = "host_job_checkpoint_digest_mismatch"
+    elif _on_fail_interrupted(record):
+        reason = "host_job_on_fail_interrupted"
+    else:
+        reason = _resume_block(STATE_LOST, record) or ""
+        if not reason:
+            try:
+                step = _first_unfinished_step(record)
+            except HostJobError as exc:
+                reason = exc.reason
+    if reason:
+        record["needs_manual_resume"] = reason
+        _write(path, record)
+        return {"job_id": job_id, "outcome": "needs_manual_resume", "reason": reason}
+    if step == END:
+        # Every step has its rc 0 row; only the receipt and callback were lost. The
+        # attempt is unchanged, so the outbox drops a callback it already holds.
+        record.pop("current_step", None)
+        record["state"] = STATE_COMPLETED
+        _finish(record, path)
+        return {"job_id": job_id, "outcome": "finished"}
+    _resume(root, job_id, step, spawn=True)
+    return {"job_id": job_id, "outcome": "resumed", "step": step}
+
+
+def reconcile_after_restart(repo_root: str | os.PathLike[str]) -> dict[str, Any]:
+    """Resume every job whose runner died (crash, power cut) from its first unfinished step.
+
+    Every MCP client has its own server process, so one non-blocking
+    cross-process lock keeps two of them from spawning the same job twice; the
+    loser leaves the pass to the holder. The loop is sequential on purpose:
+    jobs are few, and a resumed one only spawns a child that queues for cpu_heavy.
+    """
+    root = Path(repo_root).resolve()
+    reply: dict[str, Any] = {"ok": True, "schema_id": SCHEMA_ID, "jobs": []}
+    if not _job_records(root):
+        return reply
+    lock = platform_io.open_lock_file(root.joinpath(*HOST_JOBS_REL, RECONCILE_LOCK_FILE))
+    try:
+        try:
+            platform_io.lock_fd(lock, blocking=False)
+        except OSError:
+            return {**reply, "coalesced": True, "reason": "host_job_reconcile_owner_active"}
+        try:
+            for _mtime, job_id in reversed(_job_records(root)):  # oldest first: FIFO lease order
+                try:
+                    outcome = _reconcile_job(root, job_id)
+                except Exception as exc:  # noqa: BLE001 - named; one bad record never stops the rest
+                    outcome = {"job_id": job_id, "outcome": "error",
+                               "reason": f"{type(exc).__name__}:{exc}"[:240]}
+                if outcome is not None:
+                    reply["jobs"].append(outcome)
+        finally:
+            platform_io.unlock_fd(lock)
+    finally:
+        os.close(lock)
+    return reply
+
+
 # --- manager tool replies ------------------------------------------------------------
 
 
@@ -1092,6 +1366,13 @@ def cancel_reply(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, An
     try:
         return cancel(repo_root, job_id)
     except (HostJobError, hub_resource_queue.ResourceQueueError, OSError) as exc:
+        return _refusal(exc)
+
+
+def list_reply(repo_root: str | os.PathLike[str], limit: int = DEFAULT_LIST_JOBS) -> dict[str, Any]:
+    try:
+        return list_jobs(repo_root, limit=limit)
+    except (HostJobError, OSError) as exc:
         return _refusal(exc)
 
 
@@ -1130,8 +1411,11 @@ __all__ = [
     "cancel_reply",
     "discard_tree",
     "job_dir",
+    "list_jobs",
+    "list_reply",
     "parse_spec",
     "receipt_path",
+    "reconcile_after_restart",
     "record_path",
     "resolve_commit",
     "run_job",
