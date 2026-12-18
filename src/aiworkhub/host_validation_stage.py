@@ -3944,6 +3944,37 @@ def task_card(repo_root: str | os.PathLike[str], task_id: str) -> Mapping[str, A
     return nested if card_requests_host_stage(nested) else detail
 
 
+def _fold_passing_env_path(row: Any) -> Any:
+    """*row* with ``env_path`` folded to ``{entries, bytes, sha256}`` when it PASSED.
+
+    NF-2026-02664: the whole host PATH (about 5 KB) rode every review_packet
+    call even for a passing command. A failing row (non-zero returncode,
+    ``spawn_error``, ``timed_out`` or ``stalled``) keeps the verbatim string
+    NF-2026-01090 made visible; a row that does not state ``returncode == 0``
+    is never treated as passing. Pure: the stored row is not mutated.
+    """
+    if not isinstance(row, Mapping):
+        return row
+    env_path = row.get("env_path")
+    passed = (
+        row.get("returncode") == 0
+        and row.get("returncode") is not False
+        and not row.get("spawn_error")
+        and not row.get("timed_out")
+        and not row.get("stalled")
+    )
+    if not passed or not isinstance(env_path, str):
+        return row
+    return {
+        **row,
+        "env_path": {
+            "entries": sum(1 for entry in env_path.split(os.pathsep) if entry),
+            "bytes": len(env_path),
+            "sha256": hashlib.sha256(env_path.encode("utf-8", "surrogateescape")).hexdigest(),
+        },
+    }
+
+
 def review_packet_section(
     repo_root: str | os.PathLike[str], request_id: str, card: object = None
 ) -> dict[str, Any] | None:
@@ -3970,7 +4001,7 @@ def review_packet_section(
         "error": result.get("error") or result.get("detail") or result.get("reason"),
         "resource": result.get("resource"),
         "failed_step": result.get("failed_step"),
-        "host_commands": list(result.get("host_commands") or []),
+        "host_commands": [_fold_passing_env_path(row) for row in result.get("host_commands") or []],
         "generated": result.get("generated"),
         "sweep": (
             {

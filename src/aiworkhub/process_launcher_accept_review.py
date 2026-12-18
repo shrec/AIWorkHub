@@ -1354,6 +1354,56 @@ def record_accept_finding_dispositions(
         }
 
 
+def drop_decided_needfix_candidates(
+    draft: Any,
+    *,
+    manager_dispositions: Any,
+    corrected_finding_ids: Any,
+) -> Any:
+    """``draft`` without the reviewer findings the manager already decided (NF-2026-02664).
+
+    Decided means a stored disposition row bound to this candidate that is not
+    the system's own ``system:accept`` row (the one read the accept already
+    does, taken before the system rows are written), or an id named in the
+    accepted correction's ``finding_ids``. Both use the ``reviewer:<lens>:<id>``
+    form. Pure and total: anything unreadable returns ``draft`` unchanged, and an
+    undisposed finding stays exactly as drafted.
+    """
+    from . import review_orchestrator
+
+    try:
+        if not isinstance(draft, Mapping) or not isinstance(draft.get("candidates"), list):
+            return draft
+        named = (
+            corrected_finding_ids
+            if isinstance(corrected_finding_ids, (list, tuple, set, frozenset))
+            else ()
+        )
+        decided = {str(value) for value in named}
+        for row in manager_dispositions if isinstance(manager_dispositions, list) else []:
+            if (
+                isinstance(row, Mapping)
+                and str(row.get("actor") or "") != review_orchestrator.SYSTEM_ACCEPT_ACTOR
+            ):
+                decided.add(str(row.get("finding_id") or ""))
+        decided.discard("")
+        if not decided:
+            return draft
+        kept = [
+            candidate
+            for candidate in draft["candidates"]
+            if not (
+                isinstance(candidate, Mapping)
+                and candidate.get("source") == "reviewer_finding"
+                and f"reviewer:{candidate.get('lens')}:{candidate.get('finding_id')}"
+                in decided
+            )
+        ]
+        return {**draft, "candidates": kept, "candidate_count": len(kept)}
+    except Exception:  # noqa: BLE001 -- receipt shaping must never raise
+        return draft
+
+
 def _reviewer_row_refusal(row: Mapping[str, Any]) -> str:
     """Why one usable reviewer row is not evidence for its bound lens, or ``""``.
 
@@ -4701,6 +4751,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     # NF-2026-02667: the certain blind-lens refusal that skips the neighbour stage.
     "certain_blind_refusal",
     "NEIGHBOUR_PATH_SKIPPED",
+    # NF-2026-02664: the already-decided finding filter for needfix_candidates.
+    "drop_decided_needfix_candidates",
     # NF-2026-02661: the bound canonical-tree section, entered before promotion.
     "promotion_section_enter",
     "_reply_with_correction_restored",
@@ -7774,6 +7826,17 @@ def accept_review(
                 request_id=request_id,
             )
         )
+        # NF-2026-02664: a finding the manager already disposed for this request
+        # (the pre-accept read above), or named in the accepted correction, is
+        # decided -- not a candidate. Folded in place: the draft is local.
+        if isinstance(surviving_findings, dict):
+            surviving_findings.update(
+                drop_decided_needfix_candidates(
+                    surviving_findings,
+                    manager_dispositions=accepted_finding_dispositions,
+                    corrected_finding_ids=(correction_record or {}).get("finding_ids") or (),
+                )
+            )
         # Measured 2026-09-08: 3,383 accept/reject decisions produced 130
         # session documents, and the injected bundle's session section read
         # evidence_count 0 in 743 of 743 requests -- every mandated session
