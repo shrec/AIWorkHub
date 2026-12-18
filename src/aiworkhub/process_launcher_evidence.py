@@ -276,6 +276,18 @@ def _terminal_retry_bytes_never_rejected(
     return rejected is not None and rejected != carried
 
 
+def _validation_amended_since_predecessor(
+    workspace: WorkerWorkspace, metadata: Mapping[str, Any]
+) -> bool:
+    from . import process_launcher_ext7
+
+    return process_launcher_ext7.validation_amended_since_predecessor(
+        metadata,
+        task_id=metadata.get("task_id"),
+        process_dir=process_launcher_ext7.launch_process_dir(metadata, workspace.repo),
+    )
+
+
 def rework_no_delta_refusal(
     workspace: WorkerWorkspace,
     metadata: Mapping[str, Any],
@@ -340,6 +352,18 @@ def rework_no_delta_refusal(
     rejected at all (no disposition and ``review_feedback_present`` is False).
     Unresolvable rejected bytes and bytes identical to them keep the refusal,
     so reject -> no-delta worker_failed -> retry -> carry launders nothing.
+
+    NF-2026-02812. A correct delta can fail only because the manager-authored
+    declared validation was incomplete; after the manager amends it, re-running
+    the same sealed bytes under the amended validation IS the recovery, not
+    ignored feedback. Nothing is minted when the launch metadata's declared
+    ``validation`` differs from the ``validation`` recorded in the predecessor's
+    own request packet -- the packet of ``rework_predecessor.request_id``, the
+    record that pins the sealed bytes, whose ``request_id`` and ``task_id`` must
+    match -- read through ``process_launcher_ext7`` (the single owner). An
+    absent, unreadable, oversized or malformed predecessor validation is no
+    amendment and keeps the refusal; UNCHANGED validation keeps it too. The
+    ordinary validation, quality and reviewer gates still decide the attempt.
     """
     if validation_only_replay or not is_rework_attempt(metadata):
         return ""
@@ -364,6 +388,9 @@ def rework_no_delta_refusal(
         return ""
     # Last, so the ledger is read only for an attempt that really reproduced.
     if _terminal_retry_bytes_never_rejected(workspace, metadata, predecessor):
+        return ""
+    # NF-2026-02812: the predecessor packet is read only for a reproduction.
+    if _validation_amended_since_predecessor(workspace, metadata):
         return ""
     reproduced = ",".join(sorted(inherited))
     return (

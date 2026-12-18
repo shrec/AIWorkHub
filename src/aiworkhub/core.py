@@ -6524,26 +6524,46 @@ def _validation_replay_predecessor_gate_missing(
             str(repo_root() / process_launcher.PROCESS_LOG_DEFAULT_REL),
         )
     )
+    terminal_seen: bool | None = None  # None: the ledger was unreadable
     try:
         # NF-2026-02748: the predecessor's own history through the ledger's
         # append-aware request projection, never a whole-history replay.
         history = process_event_ledger.events_for_requests(process_log, [request_id])
+        terminal_seen = False
         for event in history.get(request_id, []):
             if (
                 event.get("request_id") == request_id
                 and event.get("task_id") == task_id
                 and event.get("state") in process_launcher.TERMINAL_PROCESS_STATES
-                and isinstance(event.get("worker_mcp_gate"), dict)
             ):
-                return False
+                terminal_seen = True
+                if isinstance(event.get("worker_mcp_gate"), dict):
+                    return False
     except Exception:  # noqa: BLE001 - unreadable process authority has no gate
         pass
-    process_dir = Path(
-        os.environ.get(
-            process_launcher.PROCESS_DIR_ENV,
-            str(repo_root() / process_launcher.PROCESS_DIR_DEFAULT_REL),
-        )
-    )
+    if terminal_seen is False:
+        # The launcher refuses validation_only_replay_predecessor_terminal_event_missing
+        # before any other hop, so no amended or packet gate can admit this replay.
+        return True
+    from . import process_launcher_ext7
+
+    process_dir = process_launcher_ext7.default_process_dir(repo_root())
+    # NF-2026-02812: after a validation amend, the rejected request that pinned
+    # exactly the sealed bytes may carry the gate (the launcher mirrors this).
+    try:
+        if process_launcher_ext7.amended_replay_gate(
+            card,
+            task_id=task_id,
+            predecessor_request_id=request_id,
+            process_dir=process_dir,
+            request_events=lambda rid: process_event_ledger.events_for_requests(
+                process_log, [rid]
+            ).get(rid, []),
+            terminal_states=process_launcher.TERMINAL_PROCESS_STATES,
+        ) is not None:
+            return False
+    except Exception:  # noqa: BLE001 - unreadable evidence admits nothing
+        pass
     try:
         metadata = json.loads(
             (process_dir / f"{request_id}.request.json").read_text(encoding="utf-8")

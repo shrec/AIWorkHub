@@ -5145,6 +5145,14 @@ class ProcessManager:
             raise LaunchRejected(
                 "validation_only_replay_predecessor_terminal_event_missing"
             )
+        if predecessor_gate is None:  # NF-2026-02812: mirrors core's amended-replay rule
+            from . import process_launcher_ext7
+
+            predecessor_gate = process_launcher_ext7.amended_replay_gate(
+                card, task_id=task_id, predecessor_request_id=predecessor_request_id,
+                process_dir=self.process_dir, request_events=self._request_events,
+                terminal_states=TERMINAL_PROCESS_STATES,
+            )
         if predecessor_gate is None:
             # A provider-free replay can fail before its finalizer projects the
             # inherited gate onto the terminal event.  Its coordinator-owned
@@ -10527,6 +10535,8 @@ class ProcessManager:
                         blocker = None if validation_only_replay or _metadata_is_readonly_research(metadata, workspace) else _worker_blocker_report(metadata, request_id)
                         if blocker is not None:
                             raise _WorkerBlockerReported(blocker)
+                        # NF-2026-02812: measured before any output/validation raise, so their terminals keep the gate.
+                        worker_mcp_gate = _worker_mcp_live_call_gate(metadata, request_id)
                         required_output_records = validate_required_outputs(
                             workspace,
                             metadata.get("required_outputs") or [],
@@ -10566,7 +10576,6 @@ class ProcessManager:
                                 if rec.get("replay_evidence")
                             }
                         )
-                        worker_mcp_gate = _worker_mcp_live_call_gate(metadata, request_id)
                         validations = _run_finalization_validations(
                             validation_candidate_paths
                         )
