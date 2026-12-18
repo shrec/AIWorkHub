@@ -473,6 +473,14 @@ def _job_lock(root: Path, job_id: str) -> Iterator[None]:
 # --- start / resume --------------------------------------------------------------
 
 
+def _wait_limit(value: object) -> float:
+    """The queue's own limit check, refused under this module's stable code."""
+    try:
+        return hub_resource_queue.wait_limit(value)
+    except hub_resource_queue.ResourceQueueError as exc:
+        raise HostJobError(f"host_job_resource_wait_invalid:{value!r}"[:80]) from exc
+
+
 def _callback_binding(callback: object) -> dict[str, str] | None:
     if callback is None:
         return None
@@ -527,21 +535,18 @@ def start(
     if not root.is_dir():
         raise HostJobError(f"host_job_repository_invalid:{root}")
     root = root.resolve()
+    wait = None if resource_wait_seconds is None else _wait_limit(resource_wait_seconds)
     if resume_job_id is not None or resume_from is not None:
         if not isinstance(resume_job_id, str) or not isinstance(resume_from, str):
             raise HostJobError("host_job_resume_needs_job_id_and_from")
         with _job_lock(root, resume_job_id):
-            return _resume(root, resume_job_id, resume_from, spawn=spawn)
+            return _resume(root, resume_job_id, resume_from, spawn=spawn, wait=wait)
     spec = parse_spec(steps, on_fail=on_fail, promote_allowed=promote_allowed)
     binding = _callback_binding(callback)
-    if resource_wait_seconds is None:
+    if wait is None:
         from . import host_validation_stage
 
         wait = float(host_validation_stage.DEFAULT_RESOURCE_WAIT_SECONDS)
-    else:
-        wait = float(resource_wait_seconds)
-    if not wait > 0:
-        raise HostJobError(f"host_job_resource_wait_invalid:{resource_wait_seconds!r}"[:80])
     database = Path(db_path) if db_path is not None else hub_resource_queue.default_db_path(root)
     oid = resolve_commit(root, commit)
     job_id = uuid.uuid4().hex
@@ -602,8 +607,13 @@ def _resume_block(state: str, record: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _resume(root: Path, job_id: str, step: str, *, spawn: bool) -> dict[str, Any]:
-    """Queue a new attempt from ``step``; the caller holds the job's ``_job_lock``."""
+def _resume(
+    root: Path, job_id: str, step: str, *, spawn: bool, wait: float | None = None
+) -> dict[str, Any]:
+    """Queue a new attempt from ``step``; the caller holds the job's ``_job_lock``.
+
+    ``wait`` replaces the recorded resource wait; ``None`` keeps it.
+    """
     record = _load(root, job_id)
     blocked = _resume_block(_observed_state(root, record), record)
     if blocked:
@@ -615,8 +625,11 @@ def _resume(root: Path, job_id: str, step: str, *, spawn: bool) -> dict[str, Any
     # The previous attempt's terminal fields go, so this attempt reports only itself.
     for key in ("finished_at", "error", "current_step", "failed_step", "verdict", "lease", "pid",
                 "pid_start_ticks", "cancelled_at", "cancelled_step", "cancelled_pids",
-                "cancelled_pids_skipped", "changed_files_error", "needs_manual_resume"):
+                "cancelled_pids_skipped", "changed_files_error", "needs_manual_resume",
+                "failure_reason"):
         record.pop(key, None)
+    if wait is not None:
+        record["resource_wait_seconds"] = wait
     record.update(
         state=STATE_QUEUED,
         start_step=step,
@@ -867,6 +880,8 @@ def _finish(record: dict[str, Any], path: Path) -> dict[str, Any]:
         record["changed_files"] = None
         record["changed_files_error"] = f"{type(exc).__name__}:{exc}"[:240]
     record["callback_result"] = _emit_callback(record)
+    if "failure_reason" in record:
+        record["callback_result"]["failure_reason"] = record["failure_reason"]
     _write(path, record)
     _write(path.with_name(RECEIPT_FILE), _receipt(record))
     return record
@@ -887,6 +902,7 @@ def _receipt(record: Mapping[str, Any]) -> dict[str, Any]:
         "attempts": record.get("attempt"),
         "failed_step": record.get("failed_step"),
         "error": record.get("error"),
+        **{key: record[key] for key in ("failure_reason",) if key in record},
         "steps": [
             {key: row[key] for key in keep if key in row} for row in record.get("rows") or []
         ],
@@ -952,7 +968,7 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
             Path(str(record["db_path"])),
             hub_resource_queue.CPU_HEAVY,
             f"host_job:{record['job_id']}",
-            max_wait_seconds=float(record.get("resource_wait_seconds") or 1),
+            max_wait_seconds=record.get("resource_wait_seconds", 1),  # 0 means no deadline
         ) as lease:
             record.update(lease=lease.as_record(), state=STATE_RUNNING,
                           started_at=_utcnow_iso())
@@ -980,6 +996,8 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - any failure must reach the record
         record["state"] = STATE_FAILED
         record["error"] = f"{type(exc).__name__}:{exc}"[:300]
+        if isinstance(exc, hub_resource_queue.ResourceWaitTimeout):
+            record["failure_reason"] = hub_resource_queue.WAIT_TIMEOUT_REASON
     return _finish(record, path)
 
 

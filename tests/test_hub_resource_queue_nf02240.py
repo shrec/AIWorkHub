@@ -165,7 +165,11 @@ def test_bad_inputs_are_refused_by_name(db, kwargs, code):
 def test_unknown_resource_status_and_bad_wait_limit_are_refused(db):
     with pytest.raises(hrq.ResourceQueueError, match="resource_unknown"):
         hrq.status(db, "gpu")
-    with pytest.raises(hrq.ResourceQueueError, match="resource_wait_limit_invalid"):
-        hrq.acquire(db, CPU, "req", max_wait_seconds=0)
+    for bad in (-1, float("nan"), "soon", None):
+        with pytest.raises(hrq.ResourceQueueError, match="resource_wait_limit_invalid"):
+            hrq.acquire(db, CPU, "req", max_wait_seconds=bad)
+    # NF-2026-02857: 0 is a valid limit and means no deadline.
+    lease = hrq.acquire(db, CPU, "req", max_wait_seconds=0)
+    assert hrq.release(db, lease.entry_id) is True
     with pytest.raises(hrq.ResourceQueueError, match="resource_queue_entry_missing"):
         hrq.try_take(db, 12345)

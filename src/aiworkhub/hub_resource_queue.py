@@ -55,8 +55,11 @@ class ResourceQueueError(RuntimeError):
     """A refused queue operation; ``str(exc)`` is a stable ``cause:detail`` code."""
 
 
+WAIT_TIMEOUT_REASON = "resource_wait_timeout"
+
+
 class ResourceWaitTimeout(ResourceQueueError):
-    """The bounded wait for a resource elapsed; the waiter row was withdrawn."""
+    """The queue made no progress for the whole limit; the waiter row was withdrawn."""
 
 
 @dataclass(frozen=True)
@@ -129,6 +132,17 @@ def _priority(priority: object) -> int:
     return priority
 
 
+def wait_limit(value: object) -> float:
+    """The no-progress limit in seconds, ``0`` for none; anything else is refused."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 0 <= value < float("inf")
+    ):
+        raise ResourceQueueError(f"resource_wait_limit_invalid:{value!r}"[:80])
+    return float(value)
+
+
 def _ensure_table(conn: sqlite3.Connection) -> None:
     for statement in _TABLE_STATEMENTS:
         conn.execute(statement)
@@ -172,6 +186,17 @@ def try_take(
     clock: Callable[[], float] = time.time,
 ) -> bool:
     """Make ``entry_id`` the holder if it heads a free queue; idempotent."""
+    return not _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=clock)
+
+
+def _take_or_ahead(
+    db_path: str | os.PathLike[str],
+    entry_id: int,
+    *,
+    is_alive: Callable[[int], bool] | None,
+    clock: Callable[[], float],
+) -> list[tuple[int, str]]:
+    """Take the resource (empty list), or the live ``(entry_id, state)`` rows ahead."""
     alive = is_alive or _process_is_alive
     with task_store._write_connection(Path(db_path)) as conn:
         task_store._begin_immediate(conn)
@@ -185,7 +210,7 @@ def try_take(
             raise ResourceQueueError(f"resource_queue_entry_missing:{entry_id}")
         if row["state"] == "holding":
             conn.rollback()
-            return True
+            return []
         rows = conn.execute(
             "SELECT entry_id, state, pid FROM hub_resource_queue WHERE resource = ?"
             f" ORDER BY {_QUEUE_ORDER}",
@@ -201,18 +226,22 @@ def try_take(
                 "DELETE FROM hub_resource_queue WHERE entry_id = ?",
                 [(value,) for value in sorted(dead)],
             )
-        live = [other for other in rows if int(other["entry_id"]) not in dead]
-        head = live[0] if live else None
-        if head is None or head["state"] == "holding" or int(head["entry_id"]) != int(entry_id):
+        live = [
+            (int(other["entry_id"]), str(other["state"]))
+            for other in rows
+            if int(other["entry_id"]) not in dead
+        ]
+        ahead = live[: live.index((int(entry_id), "waiting"))]
+        if ahead:
             conn.commit()
-            return False
+            return ahead
         conn.execute(
             "UPDATE hub_resource_queue SET state = 'holding', acquired_at = ?"
             " WHERE entry_id = ?",
             (float(clock()), int(entry_id)),
         )
         conn.commit()
-        return True
+        return []
 
 
 def release(db_path: str | os.PathLike[str], entry_id: int) -> bool:
@@ -241,29 +270,41 @@ def acquire(
     is_alive: Callable[[int], bool] | None = None,
     pid: int | None = None,
 ) -> ResourceLease:
-    """Wait in FIFO order for ``resource``; the waiter row never outlives a failure."""
-    limit = float(max_wait_seconds)
-    if not limit > 0:
-        raise ResourceQueueError(f"resource_wait_limit_invalid:{max_wait_seconds!r}"[:80])
+    """Wait in FIFO order for ``resource``; the waiter row never outlives a failure.
+
+    NF-2026-02857: ``max_wait_seconds`` bounds the time WITHOUT queue progress, not
+    the total wait: the clock restarts whenever the front entry changes or this
+    waiter moves up. ``0`` means no deadline; dead holders are still reaped.
+    """
+    limit = wait_limit(max_wait_seconds)
     entry_id = enqueue(
         db_path, resource, owner, priority=priority, pid=pid, clock=wall_clock
     )
-    started = clock()
+    started = progressed = clock()
+    seen: list[tuple[int, str]] = []
     try:
         while True:
-            if try_take(db_path, entry_id, is_alive=is_alive, clock=wall_clock):
+            ahead = _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=wall_clock)
+            now = clock()
+            if not ahead:
                 return ResourceLease(
                     db_path=Path(db_path),
                     resource=resource,
                     owner=_owner(owner),
                     entry_id=entry_id,
                     priority=priority,
-                    waited_seconds=round(max(0.0, clock() - started), 3),
+                    waited_seconds=round(max(0.0, now - started), 3),
                 )
-            waited = clock() - started
-            if waited >= limit:
-                raise ResourceWaitTimeout(f"resource_wait_timeout:{resource}:{limit:g}s")
-            sleep(max(0.0, min(float(poll_seconds), limit - waited)))
+            if seen and (ahead[0] != seen[0] or len(ahead) < len(seen)):
+                progressed = now
+            seen = ahead
+            pause = float(poll_seconds)
+            if limit:
+                idle = now - progressed
+                if idle >= limit:
+                    raise ResourceWaitTimeout(f"{WAIT_TIMEOUT_REASON}:{resource}:{limit:g}s")
+                pause = min(pause, limit - idle)
+            sleep(max(0.0, pause))
     except BaseException:
         release(db_path, entry_id)
         raise
