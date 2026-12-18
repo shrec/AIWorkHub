@@ -577,6 +577,37 @@ def create_task(
                 continue
             writes2 = [*writes2, granted_path]
             destination_grants.append(grant)
+    # NF-2026-02837: a tracked file that stores the sha256 of a file this card
+    # writes must change with it, so it joins the scope here (add-only). One that
+    # cannot join makes the card unwinnable, so creation refuses and names it.
+    from . import digest_pin_dependents as digest_pins
+
+    pin_dependents: dict[str, list[str]] = {}
+    pin_scan_truncated: list[str] = []
+    if template_provenance is None and not read_only:
+        # A retry for an existing card rebuilds the scope stored at its create (the
+        # provenance digest hashes it) and never re-widens, so reconcile_existing
+        # decides it. An unreadable store takes the new-card path here; the
+        # transaction below reports it and repeats this lookup with authority.
+        try:
+            stored_card = task_store.get_task(repo_root(), task_id)
+        except (task_store.TaskStoreError, sqlite3.Error):
+            stored_card = None
+        widening = (
+            digest_pins.widen_allowed_writes(repo_root(), writes2, forbidden2)
+            if stored_card is None
+            else digest_pins.stored_widening(stored_card, writes2)
+        )
+        if widening.refused_path is not None:
+            return {
+                **_lifecycle_error(
+                    f"digest_pin_dependent_outside_allowed_writes:{widening.refused_path}", 2
+                ),
+                **widening.refusal_fields,
+            }
+        writes2 = widening.allowed_writes
+        pin_dependents = widening.appended
+        pin_scan_truncated = widening.truncation_causes
     if task_type == "code" and (writes2 or outputs2) and not validation2:
         return _lifecycle_error("code_task_validation_required", 2)
     # NF-2026-02780: a required tests/**/test_*.py no validation row runs gets its
@@ -1238,6 +1269,8 @@ def create_task(
         card["allowed_writes_derived"] = derived_writes2
     if destination_grants:
         card[MODULE_DESTINATION_GRANTS_KEY] = destination_grants
+    if pin_dependents:
+        card[digest_pins.DEPENDENTS_KEY] = pin_dependents
     requested_payload["template_provenance"] = bound_provenance
 
     def reconcile_existing(existing_row: Any) -> dict[str, Any]:
@@ -1292,8 +1325,11 @@ def create_task(
             })
             return result
         existing_payload = _create_payload_from_card(existing_card)
-        # NF-2026-02683: compare the declared scope; create appended the grants itself.
-        existing_payload["allowed_writes"] = declared_allowed_writes(existing_card)
+        # NF-2026-02683/02837: compare the declared scope; create appended the
+        # grants and the digest-pin dependents itself.
+        existing_payload["allowed_writes"] = digest_pins.without_appended_dependents(
+            declared_allowed_writes(existing_card), existing_card
+        )
         if existing_payload == requested_payload:
             result = _canonical_result(
                 ok=True,
@@ -1310,6 +1346,11 @@ def create_task(
                 result[MODULE_DESTINATION_GRANTS_KEY] = existing_card[
                     MODULE_DESTINATION_GRANTS_KEY
                 ]
+            result[digest_pins.DEPENDENTS_KEY] = (
+                existing_card.get(digest_pins.DEPENDENTS_KEY) or {}
+            )
+            if pin_scan_truncated:
+                result[digest_pins.SCAN_TRUNCATED_KEY] = pin_scan_truncated
             if wave_binding is not None:
                 # A retry after an interrupted cross-store write converges on
                 # the same verdict; an applied binding is never applied twice.
@@ -1462,6 +1503,10 @@ def create_task(
     })
     if destination_grants:  # NF-2026-02683: already in the stored allowed_writes
         result[MODULE_DESTINATION_GRANTS_KEY] = destination_grants
+    # NF-2026-02837: always present; the named files are already in allowed_writes.
+    result[digest_pins.DEPENDENTS_KEY] = pin_dependents
+    if pin_scan_truncated:
+        result[digest_pins.SCAN_TRUNCATED_KEY] = pin_scan_truncated
     # Advisory-only test-scope evidence. ``suggested_allowed_writes`` is a
     # SUGGESTION: the card was stored with the declared scope and nothing here
     # widened it. The manager decides whether to recreate with a wider scope.
