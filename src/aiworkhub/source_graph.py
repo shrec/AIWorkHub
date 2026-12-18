@@ -5935,6 +5935,16 @@ def _bodygrep_indexed_file_count(repo_root: Path) -> int:
         conn.close()
 
 
+BODYGREP_REGEX_PREFIX_HINT = "query looks like a regex; prefix it with re: (e.g. re:a|b)"
+_BODYGREP_REGEX_MARKERS = ("|", ".*", ".+", "\\d", "\\w", "\\s", "\\b", "(?")
+
+
+def _bodygrep_term_looks_like_regex(term: str) -> bool:
+    """True when a literal bodygrep term holds a common regex construct (NF-2026-02836)."""
+
+    return any(marker in term for marker in _BODYGREP_REGEX_MARKERS)
+
+
 def bodygrep_query(
     repo_root: Path,
     term: str,
@@ -6050,6 +6060,19 @@ def bodygrep_query(
             )
         existing = page.get("hint")
         page["hint"] = f"{existing}; {hint}" if existing else hint
+    if (
+        cursor is None
+        and not page.get("matches")
+        and match_kind != "regex"
+        and bodygrep_regex_pattern(term) is None
+        and _bodygrep_term_looks_like_regex(term)
+    ):
+        # NF-2026-02836: a literal 'a|b' query that finds nothing is not proof of
+        # absence; name the re: prefix instead of leaving the caller to guess.
+        existing = page.get("hint")
+        page["hint"] = (
+            f"{existing}; {BODYGREP_REGEX_PREFIX_HINT}" if existing else BODYGREP_REGEX_PREFIX_HINT
+        )
     return page
 
 

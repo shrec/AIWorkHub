@@ -3051,7 +3051,7 @@ def aiworkhub_manager_source_graph_query(
     workflow_stage: worker_ai_tools_mcp.WorkflowStage = "unspecified",
     request_id: str | None = None,
 ) -> dict[str, Any]:
-    """MANAGER CODE DISCOVERY: use first and continuously before built-in file search.
+    """MANAGER CODE DISCOVERY: use first and continuously before built-in file search; bodygrep is literal unless the query starts with re: (e.g. re:a|b).
 
     Args:
         mode: Lookup to run: focus, slice, context, file, lines (lean numbered read of one exact file target: query START-END, reply {ok, file_path, line_start, line_end, total_lines, source_hash, text}; no range reads the first 400 lines and sets capped), function, class, body, bodygrep, impact, trace, deps, bundle, diff (a registered worker worktree's changed files, symbols and paged hunks), or an analytic report (hotspots, churn, testmap, calls, ...).

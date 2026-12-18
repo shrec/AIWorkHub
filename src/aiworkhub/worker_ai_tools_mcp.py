@@ -12487,7 +12487,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         bundle_type: SourceGraphBundleType = "explore",
         workflow_stage: WorkflowStage = "unspecified",
     ) -> dict[str, Any]:
-        """Bounded Source Graph discovery for this task."""
+        """Bounded Source Graph discovery for this task; bodygrep is literal unless the query starts with re: (e.g. re:a|b)."""
         # NF-2026-02012: a wall-clock deadline at the tool boundary, so a
         # blocked engine returns a typed source_graph_timeout instead of
         # silencing the worker until the client aborts.
