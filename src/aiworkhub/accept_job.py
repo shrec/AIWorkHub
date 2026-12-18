@@ -84,6 +84,20 @@ VALIDATING_HINT = (
 
 Runner = Callable[[], Any]
 
+# NF-2026-02825: true only while ``run_job`` runs a detached accept -- on the
+# job's own thread, in its copied context -- so the accept waits for its card
+# lock and the canonical-tree section without the tool's ``accept_busy`` bound
+# (no caller waits on the reply; discarding the finished validation after 60 s
+# wasted it). Never a tool parameter: the public schema cannot select it.
+_IN_DETACHED_JOB: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aiworkhub_accept_job_detached", default=False
+)
+
+
+def in_detached_job() -> bool:
+    """Whether the current context is a detached accept job's run."""
+    return _IN_DETACHED_JOB.get()
+
 
 def job_key(request_id: str, task_id: str) -> str:
     """The job directory name: the accept in-flight marker's own key."""
@@ -375,6 +389,7 @@ def run_job(
     job log, never as a pass; only the server process dying leaves the marker
     for the attempt bound.
     """
+    detached = _IN_DETACHED_JOB.set(True)
     try:
         try:
             outcome = hvs.wait_out_host_pending(run, sleep_fn=sleep_fn, clock_fn=clock_fn)
@@ -399,6 +414,7 @@ def run_job(
         )
         hvs._write_json(directory / CALLBACK_FILE, deliver_outcome(task_id, request_id, job, token))
     finally:
+        _IN_DETACHED_JOB.reset(detached)
         hvs.release_running(directory, token)
 
 

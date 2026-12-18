@@ -1221,7 +1221,8 @@ _ACCEPTING_TASK_ARGUMENTS = ("task_id", "target_task_id")
 # -- its card's, then the canonical-tree section -- and then answers
 # ``accept_busy`` naming the holder.  Measured: a hung combined-tree validation
 # held the accept lock 3.6 h and every later accept_review queued on it with no
-# reply.  The auto-accept lane still waits: it has no caller.
+# reply.  The auto-accept lane and a detached accept job (NF-2026-02825) still
+# wait without bound: neither has a caller waiting on the reply.
 ACCEPT_LOCK_WAIT_SECONDS = 60.0
 # task_id -> time.time() its accept registration began; reported by accept_busy.
 _ACCEPT_SCOPE_SINCE: dict[str, float] = {}
@@ -1405,7 +1406,7 @@ class _AcceptLockClaim:
     takes it again at once; leaving the claim gives the claim back.
     """
 
-    def __init__(self, task_id: str, wait_seconds: float) -> None:
+    def __init__(self, task_id: str, wait_seconds: float | None) -> None:
         started = time.monotonic()
         self._card = _CardAcceptLock(task_id, wait_seconds)
         self.busy: dict[str, Any] | None = None
@@ -1438,7 +1439,7 @@ class _CanonicalTreeSection:
     in the thread that entered it.
     """
 
-    def __init__(self, task_id: str, wait_seconds: float) -> None:
+    def __init__(self, task_id: str, wait_seconds: float | None) -> None:
         self._task_id = str(task_id)
         self._wait_seconds = wait_seconds
         self.held = False
@@ -10211,11 +10212,17 @@ def aiworkhub_agent_accept_review(
     # NF-2026-02659: wait a bounded time for another accept of THIS card, never
     # silently for hours.  NF-2026-02661: accepts of other cards are not waited
     # on here; they validate concurrently and serialize only from promotion
-    # through the accept commit, in ``section``.
-    claim = _AcceptLockClaim(task_id, ACCEPT_LOCK_WAIT_SECONDS)
+    # through the accept commit, in ``section``.  NF-2026-02825: a detached
+    # accept job has no caller to answer, so on its own thread it waits for the
+    # claim and the section without bound, like the auto-accept lane, instead of
+    # discarding the validation it already ran.
+    from . import accept_job
+
+    lock_wait = None if accept_job.in_detached_job() else ACCEPT_LOCK_WAIT_SECONDS
+    claim = _AcceptLockClaim(task_id, lock_wait)
     if claim.busy is not None:
         return {**claim.busy, phase_key: {}}
-    section = _CanonicalTreeSection(task_id, ACCEPT_LOCK_WAIT_SECONDS)
+    section = _CanonicalTreeSection(task_id, lock_wait)
     commit_enabled = auto_commit and hand_promotion is None
     with claim, _TaskAcceptRegistration(task_id), section, recorded_phases as phases:
         snapshot_root = core.repo_root()
