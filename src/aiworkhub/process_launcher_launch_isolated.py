@@ -219,6 +219,7 @@ LAUNCH_ISOLATED_SEAM_NAMES: tuple[str, ...] = (
     "launch_admission",
     "launch_gates_open",
     "launch_release_failures",
+    "make_request_dir",
     "nullcontext",
     "os",
     "preparation_stall_seconds",
@@ -861,6 +862,7 @@ def launch_isolated(
     kilo_auth = _pl.kilo_auth
     launch_admission = _pl.launch_admission
     launch_gates_open = _pl.launch_gates_open
+    make_request_dir = _pl.make_request_dir
     nullcontext = _pl.nullcontext
     os = _pl.os
     preparation_stall_seconds = _pl.preparation_stall_seconds
@@ -1231,7 +1233,7 @@ def launch_isolated(
             })
         )
         with reservation_ctx:
-            self.process_dir.mkdir(parents=True, exist_ok=True)
+            make_request_dir(self.process_dir, parents=True, exist_ok=True)
             chmod_path(self.process_dir, 0o700)
             stdout_path = self.process_dir / f"{request_id}.stdout.log"
             stderr_path = self.process_dir / f"{request_id}.stderr.log"

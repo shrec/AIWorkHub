@@ -113,8 +113,10 @@ from typing import Any, Literal, Mapping, NamedTuple, Sequence
 
 try:
     from .platform_io import chmod_fd
+    from .process_launcher_ext9 import make_request_dir
 except ImportError:  # minimal copied worker package / direct-script mode
     from platform_io import chmod_fd
+    from process_launcher_ext9 import make_request_dir  # type: ignore[no-redef]
 
 from .repository_state import RepositoryStateError
 from . import output_spill_store
@@ -10865,7 +10867,7 @@ def _validation_run_dir(ctx: WorkerToolContext, repo: Any = None) -> Path:
             # it once this server is gone.
             owner = str(getattr(ctx, "request_id", None) or f"mcp-{os.getpid()}")
             base = runtime_temp.request_dir(known, owner, "mcp")
-            base.mkdir(parents=True, exist_ok=True, mode=0o700)
+            make_request_dir(base, parents=True, exist_ok=True)
             # Re-stamp a dir inherited from an earlier process with this request id.
             stamp = runtime_temp.read_owner_manifest(base)
             if stamp is None or stamp.get("pid") != os.getpid():
@@ -10873,7 +10875,7 @@ def _validation_run_dir(ctx: WorkerToolContext, repo: Any = None) -> Path:
         else:
             base = Path(tempfile.gettempdir())  # NO_REPO: no repository is known
     run_dir = base / "validation_runs"
-    run_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_request_dir(run_dir, parents=True, exist_ok=True)
     return run_dir
 
 
@@ -12157,6 +12159,9 @@ def generate_worker_mcp_runtime(
     """
 
     runtime_dir = (home / "task_mcp_worker_runtime").resolve()
+    # NF-2026-02828: not a container-reachable request dir -- it holds the audit
+    # HMAC key and ledger the AppContainer bridge withholds, so it keeps the
+    # owner-only protected DACL that mkdir(mode=0o700) applies on Windows.
     runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(runtime_dir, 0o700)
 
@@ -12215,7 +12220,7 @@ def generate_worker_mcp_runtime(
     _write_json_0600(copilot_path, mcp_config)
 
     kilo_config_root = (home / ".config").resolve()
-    kilo_config_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_request_dir(kilo_config_root, parents=True, exist_ok=True)
     os.chmod(kilo_config_root, 0o700)
     kilo_path = (kilo_config_root / "kilo" / "kilo.json").resolve()
     kilo_config = {
@@ -12237,7 +12242,8 @@ def generate_worker_mcp_runtime(
         )
     )
     codex_home = (home / ".codex").resolve()
-    codex_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # NF-2026-02828: CODEX_HOME must inherit the container's modify ACE.
+    make_request_dir(codex_home, parents=True, exist_ok=True)
     os.chmod(codex_home, 0o700)
     codex_config_path = codex_home / "config.toml"
     lines = [

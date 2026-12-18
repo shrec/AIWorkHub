@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Union
 
 from . import platform_io
+from .process_launcher_ext9 import make_request_dir
 
 __all__ = [
     "AUTH_FILENAME",
@@ -173,7 +174,8 @@ def _prepare_isolated_home(home: Path) -> Path:
             "isolated HOME must not contain '..' components", home
         )
     try:
-        os.makedirs(home, mode=0o700, exist_ok=True)
+        # NF-2026-02828: no mode on Windows, 0o700 on POSIX (make_request_dir).
+        make_request_dir(home, parents=True, exist_ok=True)
         info = os.lstat(home)
     except OSError:
         raise KiloAuthDestinationError(
@@ -199,7 +201,7 @@ def _prepare_kilo_data_dir(home: Path) -> Path:
     for component in KILO_AUTH_RELATIVE_PATH.parts[:-1]:
         current = current / component
         try:
-            os.mkdir(current, mode=0o700)
+            make_request_dir(current)
         except FileExistsError:
             pass
         except OSError:
@@ -226,7 +228,7 @@ def _prepare_kilo_data_dir(home: Path) -> Path:
 
     state_dir = home / ".local" / "state"
     try:
-        os.mkdir(state_dir, mode=0o700)
+        make_request_dir(state_dir)
         state_info = os.lstat(state_dir)
     except FileExistsError:
         try:

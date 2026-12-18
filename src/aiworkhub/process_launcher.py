@@ -86,6 +86,7 @@ from .process_launcher_accept_review import _accept_manager_identity as _calling
 from .process_launcher_accept_review import accept_preview as _accept_preview_impl
 from .process_launcher_accept_review import accept_review as _accept_review_impl
 from .process_launcher_husk_gc import gc_husk_without_metadata
+from .process_launcher_ext9 import make_request_dir
 from . import process_launcher_launch_isolated as _launch_isolated_mod
 from .process_launcher_launch_isolated import bind_review_contract as _bind_review_contract
 from .process_launcher_launch_isolated import launch_isolated as _launch_isolated_impl
@@ -693,7 +694,7 @@ def worker_launch_env(
         # NF-2026-02768: opencode-family XDG redirect (kilo + opencode).
         env.update(process_launcher_ext3.appcontainer_xdg_env(adapter_id, home))
         appcontainer_tmp = home_root / "tmp"
-        appcontainer_tmp.mkdir(mode=0o700, parents=True, exist_ok=True)
+        make_request_dir(appcontainer_tmp, parents=True, exist_ok=True)  # NF-2026-02828
         resolved_tmp = appcontainer_tmp.resolve(strict=True)
         if resolved_tmp.parent != home_root:
             raise WorkspaceError("appcontainer_temp_escaped_isolated_home")
@@ -7704,7 +7705,7 @@ class ProcessManager:
                         ):
                             raise LaunchRejected(f"duplicate_persisted_task:{event.get('request_id')}")
 
-                self.process_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                make_request_dir(self.process_dir, parents=True, exist_ok=True)
                 chmod_path(self.process_dir, 0o700)
                 stdout_path = self.process_dir / f"{request_id}.stdout.log"
                 stderr_path = self.process_dir / f"{request_id}.stderr.log"

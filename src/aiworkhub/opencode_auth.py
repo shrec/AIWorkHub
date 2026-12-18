@@ -33,6 +33,7 @@ from .platform_io import (
     posix_path_modes_supported,
     stat_owned_by_current_user,
 )
+from .process_launcher_ext9 import make_request_dir
 
 __all__ = [
     "MAX_SOURCE_BYTES",
@@ -228,10 +229,8 @@ def _read_credential_store(database: Path) -> bytes | None:
 
 def _private_directory(path: Path, *, create_parents: bool = False) -> None:
     try:
-        if create_parents:
-            path.mkdir(parents=True, mode=0o700, exist_ok=True)
-        else:
-            path.mkdir(mode=0o700, exist_ok=True)
+        # NF-2026-02828: no mode on Windows, 0o700 on POSIX (make_request_dir).
+        make_request_dir(path, parents=create_parents, exist_ok=True)
         metadata = path.lstat()
     except OSError:
         raise OpenCodeAuthDestinationError(

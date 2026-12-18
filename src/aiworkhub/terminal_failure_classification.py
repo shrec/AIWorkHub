@@ -324,6 +324,19 @@ _WORKSPACE_SEED_FORBIDDEN = "workspace_seed_forbidden"
 # ``windows_appcontainer.AppContainerReason.FILESYSTEM_GRANT_FAILED``, reached
 # here inside the launcher-minted ``AppContainerError:<reason>: <detail>``.
 _FILESYSTEM_GRANT_FAILED_REASON = "filesystem_grant_failed"
+# NF-2026-02828: the launcher's own pre-spawn refusal of a launcher-set home or
+# temp path no modify grant covers, ``appcontainer_path_unreachable:<KEY>`` --
+# ``AppContainerReason.PATH_UNREACHABLE`` and ``LAUNCHER_PATH_ENV_KEYS``, named
+# (not imported) like the reason above; a test asserts they are identical. The
+# same missing-grant fact as ``filesystem_grant_failed``, so the same code.
+APPCONTAINER_PATH_UNREACHABLE = "appcontainer_path_unreachable"
+APPCONTAINER_PATH_UNREACHABLE_KEYS: tuple[str, ...] = (
+    "HOME",
+    "USERPROFILE",
+    "TMP",
+    "TEMP",
+    "CODEX_HOME",
+)
 
 _OS_FILESYSTEM_DENIAL = re.compile(
     r"(?<![A-Za-z0-9_])(?:eperm|eacces|permissionerror)(?![A-Za-z0-9_])"
@@ -343,6 +356,14 @@ _SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     for code in _VSCODE_LM_CODES
 ) + (
     (_whole_token_pattern(_FILESYSTEM_GRANT_FAILED_REASON), _SANDBOX_FILESYSTEM_GRANT_FAILED),
+    # NF-2026-02828: one whole token per key, so ``...:HOMEX`` never matches.
+    *(
+        (
+            _whole_token_pattern(f"{APPCONTAINER_PATH_UNREACHABLE}:{key}"),
+            _SANDBOX_FILESYSTEM_GRANT_FAILED,
+        )
+        for key in APPCONTAINER_PATH_UNREACHABLE_KEYS
+    ),
     (_OS_FILESYSTEM_DENIAL, _SANDBOX_FILESYSTEM_DENIED),
     (_whole_token_pattern("vscode_lm_in_process_validation_adapter_forbidden"), _VALIDATION_LANE_FORBIDDEN),
     # NF-2026-02480: repository-minted seed refusals contain ``forbidden``, so

@@ -1134,6 +1134,36 @@ def test_supervisor_bridges_the_worker_mcp_and_ends_it_with_the_worker(
     assert launch.close_count == 1
 
 
+def test_supervisor_declares_every_launcher_set_home_and_temp_key(
+    monkeypatch, tmp_path
+) -> None:
+    """NF-2026-02828: the supervisor names each home/temp key its launcher set,
+    so launch_appcontainer refuses an ungranted one before spawn."""
+    launches: list[windows_appcontainer.AppContainerRequest] = []
+
+    def _fake_launch(request):
+        launches.append(request)
+        return _FakeAppContainerLaunch(exit_code=0)
+
+    _patch_supervisor_seams(monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "home" / ".codex"))
+    monkeypatch.setattr(worker_supervisor.windows_appcontainer, "launch_appcontainer", _fake_launch)
+    code = worker_supervisor.supervise(
+        _supervisor_spec(
+            tmp_path,
+            execution_backend="windows_appcontainer",
+            repo_id=CANONICAL_REPO_ID,
+            worker_kind="claude_cli",
+        )
+    )
+
+    assert code == 0
+    (request,) = launches
+    expected = windows_appcontainer.launcher_set_path_keys(request.environment)
+    assert "CODEX_HOME" in expected
+    assert tuple(request.launcher_path_keys) == expected
+
+
 def test_supervisor_removes_the_pipe_when_the_launch_fails(monkeypatch, tmp_path) -> None:
     bridges = _patch_bridge_seams(monkeypatch)
 

@@ -64,8 +64,10 @@ except ImportError:  # direct-script entrypoint
     )
 
 try:
+    from .process_launcher_ext9 import make_request_dir
     from .runtime_temp import process_start_ticks
 except ImportError:  # direct-script entrypoint
+    from process_launcher_ext9 import make_request_dir  # type: ignore[no-redef]
     from runtime_temp import process_start_ticks  # type: ignore[no-redef]
 
 
@@ -161,7 +163,7 @@ class _WindowsKillOnCloseJob:
 
 
 def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_request_dir(path.parent, parents=True, exist_ok=True)
     chmod_path(path.parent, 0o700)
     data = (json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -183,7 +185,7 @@ def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _open_0600(path: Path) -> BinaryIO:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    make_request_dir(path.parent, parents=True, exist_ok=True)
     chmod_path(path.parent, 0o700)
     flags = os.O_CREAT | os.O_APPEND | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
@@ -755,6 +757,10 @@ def _launch_appcontainer_process(
             withheld_directories=tuple(
                 str(path) for path in (bridge_spec or {}).get("withheld_directories") or ()
             ),
+            # NF-2026-02828: the launcher built this environment, so every
+            # home/temp key in it must be granted modify or the launch is
+            # refused before spawn (appcontainer_path_unreachable:<KEY>).
+            launcher_path_keys=windows_appcontainer.launcher_set_path_keys(environment),
         )
         launch = windows_appcontainer.launch_appcontainer(request)
         if bridge is not None:

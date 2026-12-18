@@ -112,6 +112,9 @@ class AppContainerReason(str, enum.Enum):
     # NF-2026-02670: a validation row that starts an LLVM driver whose own path
     # needs a directory listing the container is denied; refused before spawn.
     LLVM_LONG_PATH_APPCONTAINER = "llvm_long_path_appcontainer"
+    # NF-2026-02828: a launcher-set HOME/USERPROFILE/TMP/TEMP/CODEX_HOME no
+    # modify grant covers (require_launcher_paths_reachable); refused before spawn.
+    PATH_UNREACHABLE = "appcontainer_path_unreachable"
 
 
 # Maps a low-level Win32 operation name to its structured reason.  The
@@ -302,6 +305,90 @@ _REQUEST_SCOPED_ENV_KEYS = (
     "BUN_TMPDIR",
     "CODEX_HOME",
 )
+
+
+# NF-2026-02828: the keys a provider CLI resolves its home, config and temp
+# from.  ``request_scoped_grants`` silently omits an ambient path outside a
+# sandbox root, so a launcher that SET one of these and left it ungranted used
+# to start a worker that died late with an opaque ``Access is denied``.
+LAUNCHER_PATH_ENV_KEYS: tuple[str, ...] = (
+    "HOME",
+    "USERPROFILE",
+    "TMP",
+    "TEMP",
+    "CODEX_HOME",
+)
+
+
+def _environment_values(environment: Mapping[str, str], key: str) -> list[str]:
+    """Every value ``environment`` holds for ``key``, matched as Windows does."""
+    return [value for name, value in environment.items() if name.upper() == key]
+
+
+def launcher_set_path_keys(
+    environment: Mapping[str, str] | None,
+) -> tuple[str, ...]:
+    """The :data:`LAUNCHER_PATH_ENV_KEYS` ``environment`` sets non-empty, in order."""
+    if not environment:
+        return ()
+    return tuple(
+        key
+        for key in LAUNCHER_PATH_ENV_KEYS
+        if any(_environment_values(environment, key))
+    )
+
+
+def require_launcher_paths_reachable(
+    environment: Mapping[str, str],
+    grants: Sequence[ContainerGrant],
+    keys: Sequence[str] = LAUNCHER_PATH_ENV_KEYS,
+) -> None:
+    """Refuse a launch whose launcher-set home/temp path no modify grant covers.
+
+    Pure: no filesystem or Win32 call.  For each of ``keys`` (each must be one
+    of :data:`LAUNCHER_PATH_ENV_KEYS`) every value ``environment`` holds must be
+    an absolute path equal to or beneath the path of a ``modify`` grant; a
+    read_execute or traverse grant never makes a path writable.  A declared key
+    with no value is refused too -- the launcher said it set it.  Raises
+    :class:`AppContainerError` ``PATH_UNREACHABLE`` whose detail starts with
+    the whole token ``appcontainer_path_unreachable:<KEY>``.
+    """
+    unknown = [key for key in keys if key not in LAUNCHER_PATH_ENV_KEYS]
+    if unknown:
+        raise AppContainerError(
+            AppContainerReason.INVALID_REQUEST,
+            detail=f"not a launcher path key: {unknown[0]!r}.",
+        )
+    roots = [
+        os.path.normcase(os.path.normpath(grant.path))
+        for grant in grants
+        if isinstance(grant, ContainerGrant)
+        and grant.access == "modify"
+        and isinstance(grant.path, str)
+        and os.path.isabs(grant.path)
+    ]
+    for key in LAUNCHER_PATH_ENV_KEYS:
+        if key not in keys:
+            continue
+        values = _environment_values(environment, key)
+        if values and all(
+            value
+            and os.path.isabs(value)
+            and any(
+                _within(os.path.normcase(os.path.normpath(value)), root)
+                for root in roots
+            )
+            for value in values
+        ):
+            continue
+        shown = values[0] if values else ""
+        raise AppContainerError(
+            AppContainerReason.PATH_UNREACHABLE,
+            detail=(
+                f"{AppContainerReason.PATH_UNREACHABLE.value}:{key}: {shown!r} "
+                "is not under any modify grant of this launch."
+            ),
+        )
 
 
 # The last three components of every sandbox root:
@@ -561,6 +648,11 @@ class AppContainerRequest:
     # lane runs untrusted candidate tests that need git.exe, so it passes
     # False and keeps the PATH/COMSPEC it was given.
     agent_shell: bool = True
+    # NF-2026-02828: the LAUNCHER_PATH_ENV_KEYS this launcher itself set in
+    # ``environment``; each must lie under a modify grant or the launch is
+    # refused before spawn (require_launcher_paths_reachable). Empty -- the
+    # validation lane -- checks nothing.
+    launcher_path_keys: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -2371,6 +2463,14 @@ def _launch_prepared_appcontainer(
     """Launch body for :func:`launch_appcontainer` after helper-temp binding."""
 
     _validate_request(request)
+    # NF-2026-02828: a home/temp path the launcher set that no modify grant
+    # covers is refused by name here, before any Win32 call or process.
+    if request.launcher_path_keys:
+        require_launcher_paths_reachable(
+            request.environment or {},
+            request.filesystem_grants,
+            request.launcher_path_keys,
+        )
     # NF-2026-01079: the validation lane keeps the host PATH, where bash/sh/wsl
     # cannot start in the container; refuse by name before anything is spawned.
     if not request.agent_shell:
