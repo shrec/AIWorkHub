@@ -31,6 +31,12 @@ and a reject that leaves the rework depth under
 ``launch_replay_guard.REJECT_DEPTH_CAP``. Everything else goes to the manager
 exactly as before, with the prior auto-return count on the evidence (and
 therefore on the validation_failed packet).
+
+NF-2026-02718: before such a hold is recorded, its failing tests are rerun once
+alone (``load_flake_rerun``). When all of them pass, the hold becomes a
+``load_flake_replay``: :func:`after_finalize` rejects the card as
+``validation_environment`` and starts one validation-only replay of the same
+candidate, at most once per candidate and failure signature.
 """
 
 from __future__ import annotations
@@ -41,11 +47,12 @@ import json
 import posixpath
 import re
 from pathlib import Path
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from . import (
     core,
     launch_replay_guard,
+    load_flake_rerun,
     sqlite_readonly,
     task_store,
     validation_base_triage,
@@ -61,6 +68,11 @@ EVENT = "validation_auto_rework"
 DECISION_AUTO_RETURN = "auto_return"
 DECISION_MANAGER = "manager"
 DECISION_STALE_PLAN = "stale_plan"
+# NF-2026-02718: every failing test passed alone; replay the validation once.
+DECISION_LOAD_FLAKE_REPLAY = "load_flake_replay"
+# The decisions after_finalize carries out; both defer the manager callback.
+_EXECUTED_DECISIONS = (DECISION_AUTO_RETURN, DECISION_LOAD_FLAKE_REPLAY)
+LOAD_FLAKE_REJECT_CATEGORY = "validation_environment"
 # core._resolve_reject_review_predecessor's refusal for a moved terminal review.
 STALE_PREDECESSOR_ERROR = "predecessor_request_id_stale"
 # Independent of the reject depth cap: distinct signatures alone could never
@@ -74,6 +86,11 @@ _TAIL_MAX_BYTES = 2048
 _MANAGER_FEEDBACK_MAX_BYTES = 1200
 _HEADER = "validation_auto_rework signature={signature} auto_return={count}"
 _HEADER_RE = re.compile(r"^validation_auto_rework signature=([0-9a-f]{64}) auto_return=(\d+)")
+# NF-2026-02718: the durable record that this candidate+signature spent its replay.
+_LOAD_FLAKE_HEADER = "validation_load_flake_replay signature={signature} candidate={candidate}"
+_LOAD_FLAKE_HEADER_RE = re.compile(
+    r"^validation_load_flake_replay signature=([0-9a-f]{64}) candidate=([0-9a-f]{64})"
+)
 
 # Volatile tokens stripped before hashing a failure tail. Order matters:
 # timestamps before durations (both contain colon-separated digits).
@@ -166,12 +183,12 @@ def auto_return_signatures(reject_events: list[Mapping[str, Any]]) -> list[str]:
 
 
 def _manager_feedback(reject_events: list[Mapping[str, Any]]) -> str:
-    """The latest manager-authored reject reason: the newest row that is not an auto-return."""
+    """The latest manager-authored reject reason: the newest row this module did not write."""
     for event in reversed(reject_events):
         if not isinstance(event, Mapping):
             continue
         reason = str(event.get("reason") or "").strip()
-        if reason and not _HEADER_RE.match(reason):
+        if reason and not _HEADER_RE.match(reason) and not _LOAD_FLAKE_HEADER_RE.match(reason):
             return reason
     return ""
 
@@ -609,6 +626,106 @@ def _decide(
     }
 
 
+def load_flake_replays(reject_events: list[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """(signature, candidate digest) of every load-flake replay already spent on this card."""
+    matches = (
+        _LOAD_FLAKE_HEADER_RE.match(str(event.get("reason") or "").strip())
+        for event in reject_events
+        if isinstance(event, Mapping)
+    )
+    return {(match.group(1), match.group(2)) for match in matches if match}
+
+
+# The server's replay entry ``(task_id, reject category)``, assigned by server.py while
+# it loads; None in a process that runs no server. Importing the server from here would
+# load a second copy of one started with ``python -m aiworkhub.server``.
+load_flake_replay_entry: Callable[[str, str], Mapping[str, Any]] | None = None
+
+
+def _load_flake_replay_refusal(evidence: Mapping[str, Any]) -> str:
+    """Why a replay of this candidate could not start, or ``""``.
+
+    Read before anything is rejected: a replay refused after the reject would
+    cost the card its review hold. ``core.reject_review`` drops a candidate
+    without a sealed delta, and the launcher refuses a predecessor whose worker
+    MCP gate is absent or unsatisfied.
+    """
+    if load_flake_replay_entry is None:
+        return "replay_entry_unavailable"
+    delta = evidence.get("rework_delta")
+    if not isinstance(delta, Mapping) or delta.get("sealed") is not True:
+        return "rework_delta_unsealed"
+    gate = evidence.get("worker_mcp_gate")
+    if not isinstance(gate, Mapping):
+        return "worker_mcp_gate_not_passed"
+    verification = gate.get("verification")
+    if gate.get("gated") and (
+        gate.get("satisfied") is not True
+        or not isinstance(verification, Mapping)
+        or verification.get("ok") is not True
+    ):
+        return "worker_mcp_gate_not_passed"
+    return ""
+
+
+def _with_isolated_rerun(
+    repo: Path, metadata: Mapping[str, Any], evidence: Mapping[str, Any],
+    record: dict[str, Any], reject_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """NF-2026-02718: a manager hold whose failing tests all pass alone is a load flake.
+
+    Applies only to a hold with a failure signature, i.e. one that judged a failing
+    command. Any other verdict returns ``record`` with ``isolated_rerun`` added and
+    nothing else changed. The one replay per candidate and signature, and whether a
+    replay could start at all, are checked first, so a hold that cannot become a
+    replay never even reruns.
+    """
+    signature = str(record.get("signature") or "")
+    if record.get("decision") != DECISION_MANAGER or not signature:
+        return record
+    candidate = load_flake_rerun.candidate_digest(evidence)
+    if str(metadata.get("execution_mode") or "") == "validation_only_replay":
+        rerun = load_flake_rerun.not_run("request_is_validation_only_replay")
+    elif (signature, candidate) in load_flake_replays(reject_events):
+        rerun = load_flake_rerun.not_run("load_flake_replay_already_spent")
+    elif refusal := _load_flake_replay_refusal(evidence):
+        rerun = load_flake_rerun.not_run(refusal)
+    else:
+        try:
+            card = task_store.get_task(repo, str(metadata.get("task_id") or ""))
+        except Exception as exc:  # noqa: BLE001 -- unknown is never a flake
+            card = None
+            rerun = load_flake_rerun.not_run(f"card_unreadable:{type(exc).__name__}")
+        else:
+            rerun = load_flake_rerun.not_run("card_unreadable")
+        if isinstance(card, Mapping):
+            rerun = load_flake_rerun.isolated_rerun(
+                repo, card=card, metadata=metadata, evidence=evidence
+            )
+    if rerun["outcome"] != load_flake_rerun.ISOLATED_PASSED:
+        return {**record, "isolated_rerun": rerun}
+    nodes = list(rerun["nodeids"])
+    reason = "\n".join([
+        _LOAD_FLAKE_HEADER.format(signature=signature, candidate=candidate),
+        f"reason_code={REASON_CODE} actor={ACTOR}",
+        "The declared validation failed under load, but every failing test passed when rerun "
+        "alone on this exact candidate. No code change is asked for: the candidate is "
+        "re-validated once, unchanged.",
+        f"tests: {', '.join(nodes)}",
+    ])
+    return {
+        "schema_id": SCHEMA_ID,
+        "decision": DECISION_LOAD_FLAKE_REPLAY,
+        "cause": load_flake_rerun.CLASSIFICATION,
+        "classification": load_flake_rerun.CLASSIFICATION,
+        "held_cause": record.get("cause"),
+        "prior_auto_returns": record.get("prior_auto_returns"),
+        "signature": signature,
+        "isolated_rerun": rerun,
+        "reason": validation_failed_packet._first_bytes(reason, REASON_MAX_BYTES),
+    }
+
+
 def _reject_history(repo: Path, task_id: str) -> list[dict[str, Any]]:
     """The durable reject rows, decoded by the launch guard's own reader.
 
@@ -630,7 +747,9 @@ def plan(
     """Terminal-evidence keys for a ``validation_failed`` review; ``{}`` otherwise.
 
     Never raises: an exception is recorded as a manager decision, so the card
-    reaches the manager exactly as it did before this module existed.
+    reaches the manager exactly as it did before this module existed. The one
+    exception is ``FinalizationCancelled`` from the isolated rerun (NF-2026-02718):
+    a fenced finalizer must write no terminal.
     """
     if terminal_state != "validation_failed":
         return {}
@@ -646,8 +765,9 @@ def plan(
             record = _decide(repo, metadata, terminal_state, error, evidence, reject_events)
         except Exception as exc:  # noqa: BLE001 -- unknown is never an auto-return
             record = _manager_record(f"plan_failed:{type(exc).__name__}", prior)
+        record = _with_isolated_rerun(repo, metadata, evidence, record, reject_events)
     keys: dict[str, Any] = {"validation_auto_rework": record}
-    if record["decision"] == DECISION_AUTO_RETURN:
+    if record["decision"] in _EXECUTED_DECISIONS:
         keys["manager_callback_deferred"] = {"reason": REASON_CODE}
     return keys
 
@@ -749,19 +869,22 @@ def _current_plan(card: Mapping[str, Any] | None, request_id: str) -> dict[str, 
     if not isinstance(evidence, Mapping) or str(evidence.get("request_id") or "") != request_id:
         return None
     record = evidence.get("validation_auto_rework")
-    if not isinstance(record, dict) or record.get("decision") != DECISION_AUTO_RETURN:
+    if not isinstance(record, dict) or record.get("decision") not in _EXECUTED_DECISIONS:
         return None
     return record
 
 
-def _reject_pinned(manager: Manager, task_id: str, reason: str, request_id: str) -> dict[str, Any]:
+def _reject_pinned(
+    manager: Manager, task_id: str, reason: str, request_id: str, *, failure_category: str = "",
+) -> dict[str, Any]:
     """``core.reject_review`` back to pending, pinned to the planned request.
 
     ``ProcessManager.reject_review`` forwards no ``predecessor_request_id``, so
     the pin goes to the core transition it wraps (the same code, not a copy);
     core refuses with ``predecessor_request_id_stale`` when the terminal review
     moved to another request. The manager's repository-binding check and its
-    post-commit reviewer cleanup are kept around the call.
+    post-commit reviewer cleanup are kept around the call. ``failure_category``
+    is forwarded only when set.
     """
     refusal: dict[str, Any] = {"ok": False, "task_id": task_id, "to": "pending"}
     try:
@@ -770,7 +893,10 @@ def _reject_pinned(manager: Manager, task_id: str, reason: str, request_id: str)
         return {**refusal, "error": f"repo_authority_unavailable:{type(exc).__name__}"}
     if authority != Path(manager.repo).resolve():
         return {**refusal, "error": "repo_authority_mismatch"}
-    result = core.reject_review(task_id, reason, to="pending", predecessor_request_id=request_id)
+    category = {"failure_category": failure_category} if failure_category else {}
+    result = core.reject_review(
+        task_id, reason, to="pending", predecessor_request_id=request_id, **category
+    )
     if not isinstance(result, dict):
         return {**refusal, "error": "reject_review_result_invalid"}
     if result.get("ok") is not True:
@@ -981,6 +1107,61 @@ def _wake_amend_failed(repo: Path, task_id: str, request_id: str) -> bool:
         return False
 
 
+def _reject_refused(
+    repo: Path, task_id: str, request_id: str, receipt: dict[str, Any], reject: Any
+) -> bool:
+    """Settle ``receipt`` when the pinned reject did not commit; False when it did."""
+    if isinstance(reject, Mapping) and reject.get("ok") is True:
+        return False
+    error = str((reject or {}).get("error") or "reject_review_failed")[:300]
+    receipt["error"] = error
+    if error.startswith(STALE_PREDECESSOR_ERROR):
+        # The terminal review moved to another request between the plan
+        # read and the reject: that request owns the card now, so neither
+        # a launch nor a wake on its behalf belongs to this plan.
+        receipt["state"] = DECISION_STALE_PLAN
+    else:
+        receipt["state"] = "reject_failed"
+        receipt["manager_woken"] = _wake_manager(repo, task_id, request_id)
+    _record_event(repo, task_id, receipt)
+    return True
+
+
+def _replay_load_flake(
+    manager: Manager, repo: Path, task_id: str, request_id: str,
+    record: Mapping[str, Any], receipt: dict[str, Any],
+) -> dict[str, Any]:
+    """NF-2026-02718: reject as environment, then start the one validation-only replay.
+
+    The pinned reject carries ``validation_environment``, so it never counts as a
+    candidate-code reject and the store's own one-replay-per-failure refusal
+    (``validation_replay_policy.REPEATED_REFUSAL``) applies under its lease. A
+    replay that does not start wakes the manager for the now pending card.
+    """
+    receipt.pop("auto_return", None)
+    receipt["classification"] = record.get("classification")
+    reject = _reject_pinned(
+        manager, task_id, str(record.get("reason") or ""), request_id,
+        failure_category=LOAD_FLAKE_REJECT_CATEGORY,
+    )
+    if _reject_refused(repo, task_id, request_id, receipt, reject):
+        return receipt
+    try:
+        if load_flake_replay_entry is None:
+            raise LookupError("replay_entry_unavailable")
+        replay = dict(load_flake_replay_entry(task_id, LOAD_FLAKE_REJECT_CATEGORY))
+    except Exception as exc:  # noqa: BLE001 -- the reject already committed
+        replay = {"succeeded": False, "reason": f"replay_raised:{type(exc).__name__}"}
+    receipt["automatic_validation_replay"] = dict(replay)
+    if replay.get("succeeded") is True:
+        receipt["state"] = "load_flake_replay_started"
+    else:
+        receipt["state"] = "load_flake_replay_failed"
+        receipt["manager_woken"] = _wake_amend_failed(repo, task_id, request_id)
+    _record_event(repo, task_id, receipt)
+    return receipt
+
+
 def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | None:
     repo = Path(manager.repo)
     task_id = str(event.get("task_id") or "")
@@ -1005,6 +1186,8 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
     ):
         receipt["state"] = "skipped_card_moved"
         return receipt
+    if record.get("decision") == DECISION_LOAD_FLAKE_REPLAY:
+        return _replay_load_flake(manager, repo, task_id, request_id, record, receipt)
     # NF-2026-01923: a command that fails identically on the base commit is
     # environment, never the worker's to fix: no reject, no relaunch.
     triage, packet = _base_triage(repo, card, record)
@@ -1014,19 +1197,7 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
     if triage["outcome"] == validation_base_triage.BASE_UNRUNNABLE:
         receipt["base_unrunnable_reason"] = str(triage.get("reason") or "unknown")[:200]
     reject = _reject_pinned(manager, task_id, str(record.get("reason") or ""), request_id)
-    if not isinstance(reject, Mapping) or reject.get("ok") is not True:
-        error = str((reject or {}).get("error") or "reject_review_failed")[:300]
-        receipt["error"] = error
-        if error.startswith(STALE_PREDECESSOR_ERROR):
-            # The terminal review moved to another request between the plan
-            # read and the reject: that request owns the card now, so neither
-            # a launch nor a wake on its behalf belongs to this plan.
-            receipt["state"] = DECISION_STALE_PLAN
-            _record_event(repo, task_id, receipt)
-            return receipt
-        receipt["state"] = "reject_failed"
-        receipt["manager_woken"] = _wake_manager(repo, task_id, request_id)
-        _record_event(repo, task_id, receipt)
+    if _reject_refused(repo, task_id, request_id, receipt, reject):
         return receipt
     receipt["state"] = "rejected_to_pending"
     if "auto_amend_allowed_writes" in record:

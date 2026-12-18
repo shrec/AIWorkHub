@@ -37,7 +37,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, NamedTuple, Sequence
 
 from . import validation_failed_packet
 from .worker_workspace import ValidationRunError, WorkspaceError
@@ -60,9 +60,26 @@ _TREE_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _OID_RE = re.compile(r"^[0-9a-fA-F]{4,64}$")
 
 
-def cache_dir(repo: str | Path) -> Path:
+class RunCacheSpec(NamedTuple):
+    """One digest-keyed judged-run cache: where it lives and what it may serve.
+
+    NF-2026-02718: ``load_flake_rerun`` keeps its isolated reruns in a directory
+    of its own under the same read/expire/prune rules. ``ttl_seconds`` None
+    means ``CACHE_TTL_SECONDS``.
+    """
+
+    parts: tuple[str, ...]
+    schema_id: str
+    outcomes: tuple[str, ...]
+    ttl_seconds: float | None = None
+
+
+BASE_RUN_CACHE = RunCacheSpec(CACHE_PARTS, CACHE_SCHEMA_ID, (BASE_FAILED, BASE_PASSED))
+
+
+def cache_dir(repo: str | Path, spec: RunCacheSpec = BASE_RUN_CACHE) -> Path:
     """The in-repo cache directory; never a system temp or home location."""
-    return Path(repo).joinpath(*CACHE_PARTS)
+    return Path(repo).joinpath(*spec.parts)
 
 
 def cache_key(command: str, base_tree: str, adapter_id: str) -> str:
@@ -74,12 +91,14 @@ def _last_bytes(text: str, limit: int = TAIL_MAX_BYTES) -> str:
     return validation_failed_packet._last_bytes(str(text or ""), limit)
 
 
-def _entry_path(repo: Path, key: str) -> Path:
-    return cache_dir(repo) / f"{key}.json"
+def _entry_path(repo: Path, key: str, spec: RunCacheSpec = BASE_RUN_CACHE) -> Path:
+    return cache_dir(repo, spec) / f"{key}.json"
 
 
-def _cache_read(repo: Path, key: str, now: float) -> dict[str, Any] | None:
-    path = _entry_path(repo, key)
+def _cache_read(
+    repo: Path, key: str, now: float, spec: RunCacheSpec = BASE_RUN_CACHE
+) -> dict[str, Any] | None:
+    path = _entry_path(repo, key, spec)
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -92,9 +111,9 @@ def _cache_read(repo: Path, key: str, now: float) -> dict[str, Any] | None:
         entry = None
     valid = (
         isinstance(entry, dict)
-        and entry.get("schema_id") == CACHE_SCHEMA_ID
+        and entry.get("schema_id") == spec.schema_id
         and entry.get("key") == key
-        and entry.get("outcome") in (BASE_FAILED, BASE_PASSED)
+        and entry.get("outcome") in spec.outcomes
         and isinstance(entry.get("expires_at"), (int, float))
         and float(entry["expires_at"]) > now
     )
@@ -132,17 +151,20 @@ def _prune(directory: Path, now: float) -> None:
             pass
 
 
-def _cache_write(repo: Path, key: str, entry: Mapping[str, Any], now: float) -> None:
-    directory = cache_dir(repo)
+def _cache_write(
+    repo: Path, key: str, entry: Mapping[str, Any], now: float, spec: RunCacheSpec = BASE_RUN_CACHE
+) -> None:
+    directory = cache_dir(repo, spec)
     directory.mkdir(parents=True, exist_ok=True)
+    ttl = CACHE_TTL_SECONDS if spec.ttl_seconds is None else spec.ttl_seconds
     payload = {
         **dict(entry),
-        "schema_id": CACHE_SCHEMA_ID,
+        "schema_id": spec.schema_id,
         "key": key,
         "written_at": now,
-        "expires_at": now + CACHE_TTL_SECONDS,
+        "expires_at": now + ttl,
     }
-    final = _entry_path(repo, key)
+    final = _entry_path(repo, key, spec)
     scratch = directory / f".{key}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         scratch.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")

@@ -140,6 +140,7 @@ from . import (
     skill_registry_store,
     task_store,
     tool_recipes_store,
+    validation_auto_rework,
 )
 from . import mcp_tool_metadata as _tool_metadata
 from .tool_recovery import (
@@ -7484,6 +7485,38 @@ def _automatic_validation_replay(
     if undone.get("ok") is not True:
         refusal += f";restore_refused:{undone.get('stderr') or ''}"
     return report(refusal, request_id=launch_request_id)
+
+
+def load_flake_validation_replay(task_id: str, category: str) -> dict[str, Any]:
+    """Start the validation-only replay of a proven load flake (NF-2026-02718).
+
+    ``validation_auto_rework`` calls this after its pinned ``category`` reject
+    committed, outside the lifecycle lock like its auto-return relaunch. It is
+    the replay an infrastructure reject starts, with its one-shot and
+    per-failure refusals, and reports the same record.
+    """
+    card, error = core._live_card(task_id)
+    if error or card is None:
+        return {
+            "attempted": False,
+            "succeeded": False,
+            "reason": "load_flake_replay_card_unreadable",
+            "request_id": None,
+        }
+    return _automatic_validation_replay(
+        task_id,
+        category,
+        card,
+        feedback_reason=(
+            "Automatic validation-only replay: every failing test passed when "
+            "rerun alone on this candidate (load_sensitive_flake)"
+        ),
+    )
+
+
+# An assignment, never a call: reading the module here would execute the launcher stack
+# while the server loads (NF-2026-01988); _DeferredModule keeps what was assigned first.
+validation_auto_rework.load_flake_replay_entry = load_flake_validation_replay
 
 
 @mcp.tool()

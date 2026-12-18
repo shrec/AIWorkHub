@@ -2903,8 +2903,12 @@ def validation_failed_review_refusal(card: Any) -> str:
     if decision == validation_auto_rework.DECISION_AUTO_RETURN:
         return "validation_auto_rework_scheduled"
     # Allowlist, never a denylist: only a decision that leaves the call to the
-    # manager qualifies; any other (future or forged) decision is refused.
-    if decision not in (validation_auto_rework.DECISION_MANAGER,):
+    # manager qualifies, or (NF-2026-02718) a proven load flake, whose sealed
+    # candidate is sound; any other (future or forged) decision is refused.
+    if decision not in (
+        validation_auto_rework.DECISION_MANAGER,
+        validation_auto_rework.DECISION_LOAD_FLAKE_REPLAY,
+    ):
         return "validation_auto_rework_unrecognised:" + decision[:80]
     return ""
 
