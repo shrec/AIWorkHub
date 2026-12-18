@@ -3970,11 +3970,21 @@ def _with_learning_closeout(
     extra_evidence_ids: list[str] | None,
     no_new_lesson_reason: str | None,
     skip_unresolved: bool = False,
+    default_clean_accept: bool = False,
 ) -> Any:
     """Close a LANDED accept/reject out with the learning the manager supplied.
 
     With neither ``lesson_candidate`` nor ``no_new_lesson_reason`` the receipt
-    comes back untouched: no disposition is ever defaulted. Otherwise the commit
+    comes back untouched, with ONE exception: ``default_clean_accept`` (only the
+    accept wrapper passes it) and a receipt whose own
+    ``learning_clean_accept`` is true -- no manager correction, no reviewer
+    finding of any severity among the verified reports, no rework predecessor --
+    records the typed ``no_generalizable_cause`` disposition through the same
+    ``learning_commit_store.record_disposition`` path, marked
+    ``defaulted_clean_accept`` (``recorded_by`` prefix and ``provenance``), and
+    returns it under ``learning_disposition``. Anything not clean, every reject
+    and every explicit lesson or reason behave exactly as supplied; an explicit
+    value always wins over the default. Otherwise the commit
     reply lands under ``learning_commit`` and the disposition reply under
     ``learning_disposition``. The decision has already happened, so a failure
     here is reported under its own key and never changes ``ok`` or drops
@@ -3990,6 +4000,18 @@ def _with_learning_closeout(
 
     lesson = str(lesson_candidate or "").strip()
     reason = str(no_new_lesson_reason or "").strip()
+    defaulted = False
+    if (
+        not (lesson or reason)
+        and default_clean_accept
+        and isinstance(receipt, dict)
+        and receipt.get("ok") is True
+        and receipt.get(process_launcher_accept_review.LEARNING_CLEAN_ACCEPT_KEY) is True
+    ):
+        reason = "no_generalizable_cause"
+        defaulted = True
+        if reason not in learning_commit_store.NO_NEW_LESSON_REASONS:  # fail closed
+            return receipt
     if not isinstance(receipt, dict) or receipt.get("ok") is not True or not (lesson or reason):
         return receipt
     owed = receipt.get("learning_commit_owed")
@@ -4018,6 +4040,9 @@ def _with_learning_closeout(
             )
         else:
             # Same verified-manager identity and write gate as aiworkhub_manager_learning_commit.
+            # A defaulted disposition marks itself in ``recorded_by`` (the store
+            # has no provenance column) and in the reply.
+            provenance = process_launcher_accept_review.LEARNING_DEFAULT_CLEAN_ACCEPT_PROVENANCE
             reply = manager_ai_tools._write_invoke(
                 lambda repo, actor: learning_commit_store.record_disposition(
                     repo,
@@ -4025,11 +4050,15 @@ def _with_learning_closeout(
                     request_id=decided,
                     disposition=learning_commit_store.DISPOSITION_NO_NEW_LESSON,
                     reason=reason,
-                    recorded_by=actor["actor_id"],
+                    recorded_by=(
+                        f"{provenance}:{actor['actor_id']}" if defaulted else actor["actor_id"]
+                    ),
                 ),
                 topic="learning_disposition",
                 task_id=task_id,
             )
+            if defaulted and isinstance(reply, dict):
+                reply = {**reply, "provenance": provenance}
     except Exception as exc:  # noqa: BLE001 -- the decision already landed
         reply = {"ok": False, "error": f"learning_closeout_failed:{type(exc).__name__}"}
     receipt[key] = reply
@@ -10355,6 +10384,7 @@ def aiworkhub_agent_accept_review(
             promote_ai_memory=promote_ai_memory,
             extra_evidence_ids=extra_evidence_ids,
             no_new_lesson_reason=no_new_lesson_reason,
+            default_clean_accept=True,
         )
         # NF-2026-01021: compacted last, after commit and learning close-out read
         # the full receipt; only an ok receipt folds.

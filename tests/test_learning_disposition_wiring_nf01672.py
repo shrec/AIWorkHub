@@ -563,7 +563,8 @@ def test_a_plain_accept_reply_is_exactly_what_it_was(decisions):
     _assert_nothing_recorded(root)
     measured = learning_commit_store.coverage(root)
     assert (measured["decided_cards"], measured["cards_with_disposition"]) == (1, 0), (
-        "a decision nobody closed out stays unclosed: no disposition is ever defaulted"
+        "an accept whose engine reported no clean-accept fact stays unclosed "
+        "(NF-2026-01114 defaults a disposition only for a reported-clean accept)"
     )
 
 

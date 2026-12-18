@@ -63,6 +63,8 @@ __all__ = [
     "ACCEPT_IN_FLIGHT_EVENT_SCHEMA_ID",
     "ACCEPT_IN_FLIGHT_SCHEMA_ID",
     "ACCEPT_PREVIEW_SCHEMA_ID",
+    "LEARNING_CLEAN_ACCEPT_KEY",
+    "LEARNING_DEFAULT_CLEAN_ACCEPT_PROVENANCE",
     "MANAGER_CORRECTION_SCHEMA_ID",
     "SUPPLEMENTAL_REVIEW_SCHEMA_ID",
     "VALIDATION_ROW_ID_PREFIX",
@@ -1276,6 +1278,43 @@ def bound_finding_dispositions(
             continue
         bound.append(dict(row))
     return bound
+
+
+#: Provenance of the one learning disposition recorded WITHOUT the manager
+#: naming it: a clean accept that carried neither a lesson nor a reason.
+LEARNING_DEFAULT_CLEAN_ACCEPT_PROVENANCE = "defaulted_clean_accept"
+
+#: Receipt key that carries :func:`is_clean_accept_for_learning`'s verdict.
+LEARNING_CLEAN_ACCEPT_KEY = "learning_clean_accept"
+
+
+def is_clean_accept_for_learning(
+    *,
+    card: Any,
+    correction_record: Mapping[str, Any] | None,
+    reviewer_reports: Any,
+) -> bool:
+    """True only for an accept with nothing to learn from, judged fail-closed.
+
+    Clean means: no manager correction, no reviewer finding of ANY severity in
+    the reports this accept verified, and a card with no rework predecessor.
+    Anything unreadable (a non-mapping card, a report or findings list of an
+    unexpected shape) is NOT clean, so an unknown never defaults a disposition.
+    """
+
+    if correction_record is not None or not isinstance(card, Mapping):
+        return False
+    if card.get("rework_predecessor"):
+        return False
+    if not isinstance(reviewer_reports, (list, tuple)):
+        return False
+    for report in reviewer_reports:
+        if not isinstance(report, Mapping):
+            return False
+        findings = report.get("findings")
+        if not isinstance(findings, (list, tuple)) or findings:
+            return False
+    return True
 
 
 def record_accept_finding_dispositions(
@@ -4768,6 +4807,9 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_stale_inputs_touching_candidate",
     "_disposition_candidate_sha256",
     "bound_finding_dispositions",
+    # NF-2026-01114: the clean-accept learning fact on the accept receipt.
+    "is_clean_accept_for_learning",
+    "LEARNING_CLEAN_ACCEPT_KEY",
     "contextlib",
     "create_supplemental_inspection_rounds",
     # NF-2026-02641: the one tier/lens/approval derivation, and the requested
@@ -7868,6 +7910,13 @@ def accept_review(
             "needfix_closure": needfix_closure,
             "auto_finding_dispositions": auto_finding_dispositions,
             "learning_commit_owed": learning_owed,
+            # NF-2026-01114: the one fact the inline learning close-out needs to
+            # default a disposition for a clean accept; never a caller's claim.
+            LEARNING_CLEAN_ACCEPT_KEY: is_clean_accept_for_learning(
+                card=card,
+                correction_record=correction_record,
+                reviewer_reports=verified_reviewer_reports,
+            ),
             "needfix_candidates": surviving_findings,
             "session_decision_event": session_decision_event,
             "test_impact_refresh": merge_accepted_impact_shard(self.repo, request_id),  # never raises
