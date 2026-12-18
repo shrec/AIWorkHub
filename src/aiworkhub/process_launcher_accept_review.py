@@ -8304,6 +8304,34 @@ def accept_review(
         return accepted_reply
 
 
+def dismissal_probe_skip_reason(
+    reviewer_receipt: Any, finding_id: str, counter_evidence: Any
+) -> str | None:
+    """Why the probe of one dismissal cannot change its outcome, else None.
+
+    NF-2026-02856: a LOW or MEDIUM finding whose counter_evidence already
+    carries a contract citation (path:line, ``card:`` or ``kb:`` quote) is
+    dismissable on that citation, so the coordinator skips its probe and the
+    stored reproduction receipt records the reason. Every other finding -- HIGH
+    or above, an uncited dismissal, an unknown or ambiguous id -- keeps its
+    probe. The citation and severity rules are the orchestrator's own.
+    """
+    from . import finding_reproduction, quality_evidence, review_orchestrator
+
+    report = reviewer_receipt.get("report") if isinstance(reviewer_receipt, dict) else None
+    if not isinstance(report, dict):
+        return None
+    rows = review_orchestrator._bound_findings(report, finding_id)
+    if len(rows) != 1 or str(rows[0].get("severity") or "") not in {
+        quality_evidence.SEVERITY_LOW,
+        quality_evidence.SEVERITY_MEDIUM,
+    }:
+        return None
+    return finding_reproduction.probe_skip_reason(
+        citations=review_orchestrator._contract_citations(str(counter_evidence or ""))
+    )
+
+
 def dispose_review_finding(
     self: Any,
     *,
@@ -8403,8 +8431,18 @@ def dispose_review_finding(
         # NF-2026-02095: the run is bounded by the module deadline and feeds
         # ``progress`` while it waits; past the deadline the disposition is
         # stored with an UNRUNNABLE ``timeout`` receipt instead of hanging.
+        # NF-2026-02856: a probe still running past the probe limit returns a
+        # named pending refusal (nothing stored; re-call) until it is as old as
+        # the deadline, and a LOW/MEDIUM dismissal citing the contract skips it.
         reproduction["reproduce"] = finding_reproduction.manager_reproducer(
-            self, task_id=task_id, request_id=request_id, card=card, progress=progress
+            self,
+            task_id=task_id,
+            request_id=request_id,
+            card=card,
+            progress=progress,
+            skip_reason=lambda bound_finding_id: dismissal_probe_skip_reason(
+                bound_receipt, bound_finding_id, counter_evidence
+            ),
         )
     result = review_orchestrator.ReviewOrchestrator(
         self, db_path=review_db

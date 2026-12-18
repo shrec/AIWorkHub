@@ -104,6 +104,17 @@ TIMEOUT_DETAIL = "timeout"
 # runner and had not returned.
 TIMEOUT_PHASE_SANDBOX_STARTUP = "sandbox_startup"
 TIMEOUT_PHASE_PROBE = "probe"
+# NF-2026-02856: both probe dismissals measured on one card ran the whole 120 s
+# deadline in the ``probe`` phase and were stored UNRUNNABLE anyway. This bounds
+# only how long ONE manager call waits on a probe the sandbox runner holds,
+# counted from the probe's start, before the named
+# ``finding_reproduction_pending`` refusal (the run keeps going). It decides no
+# outcome, so it needs no pass-time measurement; only a probe as old as the
+# deadline above is recorded UNRUNNABLE. Read at call time.
+DISPOSE_PROBE_LIMIT_SECONDS = 30.0
+# NF-2026-02856: a receipt for a probe the dispose skipped, and why.
+SKIPPED_DETAIL = "skipped"
+SKIP_REASON_CONTRACT_CITATION = "contract_citation"
 # At most this many dispose reproductions are in flight per process, awaited or
 # abandoned alike (a run its last waiter abandoned at the deadline keeps
 # running); past it a dispose gets a deadline receipt without starting a run.
@@ -489,17 +500,22 @@ def reproduce_finding(
     return sign_receipt(receipt, coordinator_key)
 
 
-def _deadline_seconds(value: object) -> float:
+def _seconds_bound(value: object, default: object, name: str) -> float:
     """The positive, finite wall-clock bound; anything else is refused by name."""
-    limit = DISPOSE_REPRODUCTION_DEADLINE_SECONDS if value is None else value
+    limit = default if value is None else value
     if (
         isinstance(limit, bool)
         or not isinstance(limit, (int, float))
         or not math.isfinite(limit)
         or limit <= 0
     ):
-        raise ValueError(f"finding_reproduction_deadline_invalid:{limit!r}"[:200])
+        raise ValueError(f"finding_reproduction_{name}_invalid:{limit!r}"[:200])
     return float(limit)
+
+
+def _deadline_seconds(value: object) -> float:
+    """The positive, finite wall-clock deadline; anything else is refused by name."""
+    return _seconds_bound(value, DISPOSE_REPRODUCTION_DEADLINE_SECONDS, "deadline")
 
 
 def _positive_limit(value: object, name: str) -> int:
@@ -509,17 +525,26 @@ def _positive_limit(value: object, name: str) -> int:
     return value
 
 
+_ENDED_BY_FINISHED = "finished"
+_ENDED_BY_PROBE = "probe_limit"
+_ENDED_BY_DEADLINE = "deadline"
+
+
 def _wait_with_progress(
     finished: threading.Event,
     *,
     deadline_seconds: float,
     progress: Callable[[float, float], Any] | None,
-) -> None:
+    cutoff: Callable[[], float | None] | None = None,
+) -> str:
     """Wait on ``finished`` at most ``deadline_seconds``, feeding ``progress``.
 
     ``progress`` is called every :data:`DISPOSE_PROGRESS_INTERVAL_SECONDS` with
     ``(elapsed_seconds, deadline_seconds)``; a failing progress sink is
-    reporting only and never decides the outcome.
+    reporting only and never decides the outcome. ``cutoff`` (NF-2026-02856)
+    names, as a ``time.monotonic`` value read on every slice, an earlier time
+    to stop waiting, or None. Returns what ended the wait: ``finished``,
+    ``probe_limit`` (the cutoff) or ``deadline``.
     """
     interval = DISPOSE_PROGRESS_INTERVAL_SECONDS
     if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not (
@@ -528,9 +553,16 @@ def _wait_with_progress(
         interval = deadline_seconds
     started = time.monotonic()
     while True:
-        remaining = deadline_seconds - (time.monotonic() - started)
-        if remaining <= 0 or finished.wait(min(interval, remaining)):
-            return
+        now = time.monotonic()
+        remaining = deadline_seconds - (now - started)
+        by_probe = False
+        stop_at = cutoff() if cutoff is not None else None
+        if stop_at is not None and stop_at - now < remaining:
+            remaining, by_probe = stop_at - now, True
+        if remaining <= 0:
+            return _ENDED_BY_PROBE if by_probe else _ENDED_BY_DEADLINE
+        if finished.wait(min(interval, remaining)):
+            return _ENDED_BY_FINISHED
         if progress is not None:
             try:
                 progress(round(time.monotonic() - started, 3), deadline_seconds)
@@ -550,7 +582,10 @@ class _Run:
     probe to the sandbox runner (NF-2026-02243).
     """
 
-    __slots__ = ("finished", "done", "waiters", "gave_up", "probe_started", "value", "error")
+    __slots__ = (
+        "finished", "done", "waiters", "gave_up", "probe_started", "probe_since",
+        "value", "error",
+    )
 
     def __init__(self) -> None:
         self.finished = threading.Event()
@@ -558,6 +593,8 @@ class _Run:
         self.waiters = 0
         self.gave_up = False
         self.probe_started = False
+        # NF-2026-02856: monotonic start of the probe now with the runner, else None.
+        self.probe_since: float | None = None
         self.value: Any = None
         self.error: BaseException | None = None
 
@@ -607,11 +644,36 @@ class DisposeRunRegistry:
             return sum(1 for run in self._running.values() if run.abandoned)
 
     def mark_probe_started(self, key: RunKey) -> None:
-        """Record that ``key``'s in-flight run handed its probe to the runner."""
+        """Record that ``key``'s in-flight run handed its probe to the runner.
+
+        Each probe (candidate side, then base side) restarts the probe clock
+        :meth:`run` bounds with ``probe_limit_seconds`` (NF-2026-02856).
+        """
         with self._lock:
             run = self._running.get(key)
             if run is not None:
                 run.probe_started = True
+                run.probe_since = time.monotonic()
+
+    def mark_probe_finished(self, key: RunKey) -> None:
+        """Stop ``key``'s probe clock: the runner returned or raised."""
+        with self._lock:
+            run = self._running.get(key)
+            if run is not None:
+                run.probe_since = None
+
+    def _probe_cutoff(self, run: _Run, probe_limit_seconds: float) -> float | None:
+        """Monotonic time the current probe of ``run`` runs out, None when none runs."""
+        with self._lock:
+            since = run.probe_since
+        return None if since is None else since + probe_limit_seconds
+
+    def probe_age(self, key: RunKey) -> float | None:
+        """Seconds ``key``'s current probe has been with the runner, None when none is."""
+        with self._lock:
+            run = self._running.get(key)
+            since = None if run is None else run.probe_since
+        return None if since is None else time.monotonic() - since
 
     def timeout_phase(self, key: RunKey) -> str:
         """Why a waiter on ``key`` timed out (NF-2026-02243).
@@ -634,6 +696,8 @@ class DisposeRunRegistry:
         deadline_seconds: float,
         progress: Callable[[float, float], Any] | None = None,
         accept: Callable[[Any], bool] = lambda _value: True,
+        probe_limit_seconds: float | None = None,
+        waited: dict[str, str] | None = None,
     ) -> tuple[bool, Any]:
         """``(True, result)`` once ``key``'s run finished in time, else ``(False, None)``.
 
@@ -643,6 +707,11 @@ class DisposeRunRegistry:
         ``(False, None)``. An exception the run raised is re-raised here, on
         the waiting thread. ``(False, None)`` also comes back at once, without
         starting a run, when :data:`DISPOSE_RUN_LIMIT` runs are in flight.
+
+        NF-2026-02856: with ``probe_limit_seconds`` the wait also ends that
+        long after the run's current probe was handed to the sandbox runner
+        (see :meth:`mark_probe_started`), and ``waited["ended_by"]`` names what
+        ended it: ``finished``, ``probe_limit`` or ``deadline``.
         """
         run_limit = _positive_limit(DISPOSE_RUN_LIMIT, "run_limit")
         finished_limit = _positive_limit(DISPOSE_FINISHED_RUN_LIMIT, "finished_run_limit")
@@ -679,7 +748,18 @@ class DisposeRunRegistry:
                     run.error, run.done = exc, True
                 run.finished.set()
                 raise
-        _wait_with_progress(run.finished, deadline_seconds=deadline_seconds, progress=progress)
+        ended_by = _wait_with_progress(
+            run.finished,
+            deadline_seconds=deadline_seconds,
+            progress=progress,
+            cutoff=(
+                None
+                if probe_limit_seconds is None
+                else lambda: self._probe_cutoff(run, probe_limit_seconds)
+            ),
+        )
+        if waited is not None:
+            waited["ended_by"] = ended_by
         with self._lock:
             run.waiters -= 1
             if not run.done:
@@ -799,12 +879,71 @@ def is_deadline_receipt(receipt: object) -> bool:
     )
 
 
+def skip_receipt(
+    spec: ReproductionSpec,
+    *,
+    reason: str,
+    finding_id: str,
+    candidate_sha256: str,
+    reviewer_receipt_sha256: str,
+    coordinator_key: bytes,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """The signed UNRUNNABLE receipt of a probe the dispose chose not to run.
+
+    NF-2026-02856: it records ``skipped_reason`` and nothing about the
+    candidate, so it is never counter-evidence and never reads as a deadline.
+    """
+    receipt = {
+        "schema_id": SCHEMA_ID,
+        "finding_id": str(finding_id),
+        "classification": UNRUNNABLE,
+        "spec_kind": spec.kind,
+        "spec_sha256": spec.sha256,
+        "candidate_sha256": str(candidate_sha256),
+        "reviewer_receipt_sha256": str(reviewer_receipt_sha256),
+        "base_oid": "",
+        "candidate": _side(UNRUNNABLE, SKIPPED_DETAIL, duration_seconds=0),
+        "base": _side(UNRUNNABLE, f"base_not_run:{SKIPPED_DETAIL}", duration_seconds=0),
+        "skipped_reason": str(reason)[:_MAX_DETAIL_CHARS],
+        "executed_at": (now or datetime.now(timezone.utc)).isoformat(),
+    }
+    return sign_receipt(receipt, coordinator_key)
+
+
+def is_skip_receipt(receipt: object) -> bool:
+    """Whether ``receipt`` records a probe the dispose skipped (NF-2026-02856)."""
+    candidate = receipt.get("candidate") if isinstance(receipt, Mapping) else None
+    return (
+        isinstance(receipt, Mapping)
+        and receipt.get("classification") == UNRUNNABLE
+        and bool(receipt.get("skipped_reason"))
+        and isinstance(candidate, Mapping)
+        and candidate.get("detail") == SKIPPED_DETAIL
+    )
+
+
+def probe_skip_reason(*, citations: Iterable[str]) -> str | None:
+    """Why a dismissal's probe cannot change the outcome, or None when it can.
+
+    Called only for a LOW or MEDIUM finding (the caller owns the severity
+    vocabulary): when its counter_evidence already carries a contract citation
+    the dismissal stands on that citation, and the probe could only add a
+    receipt -- a reproduced one would still need the same citation.
+    """
+    if any(str(item).strip() for item in citations):
+        return SKIP_REASON_CONTRACT_CITATION
+    return None
+
+
 def dispose_reproducer(
     *,
     coordinator_key: Callable[[], bytes],
     resolve_target: Callable[[ReproductionSpec], ReproductionTarget],
     deadline_seconds: float | None = None,
     progress: Callable[[float, float], Any] | None = None,
+    skip_reason: Callable[[str], str | None] | None = None,
+    probe_limit_seconds: float | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """The ``reproduce`` callback ``ReviewOrchestrator.dispose_review_finding`` takes.
 
@@ -825,6 +964,17 @@ def dispose_reproducer(
     receipt does not verify under the current key), which keeps a replay
     idempotent. With :data:`DISPOSE_RUN_LIMIT` runs in flight no new run
     starts at all.
+
+    NF-2026-02856: ``skip_reason(finding_id)`` names why this finding's probe
+    cannot change the outcome (see :func:`probe_skip_reason`); the callback
+    then returns a signed :func:`skip_receipt` without resolving a target or
+    running anything. Otherwise one call's wait on a probe handed to the
+    sandbox ends ``probe_limit_seconds`` (default
+    :data:`DISPOSE_PROBE_LIMIT_SECONDS`) after the probe started. While that
+    probe is younger than the deadline the callback then raises
+    ``finding_reproduction_pending``, so nothing is stored; the run is not
+    killed and a re-call joins it or replays its late receipt. A probe as old
+    as the deadline gets the UNRUNNABLE ``timeout`` receipt.
     """
 
     def _reproduce(
@@ -839,17 +989,30 @@ def dispose_reproducer(
         if spec is None:
             raise ValueError("finding_reproduction_spec_unparseable")
         limit = _deadline_seconds(deadline_seconds)
+        probe_limit = _seconds_bound(
+            probe_limit_seconds, DISPOSE_PROBE_LIMIT_SECONDS, "probe_limit"
+        )
         key = receipt_key(coordinator_key())
         binding = {
             "finding_id": finding_id,
             "candidate_sha256": candidate_sha256,
             "reviewer_receipt_sha256": reviewer_receipt_sha256,
         }
+        skipped = skip_reason(finding_id) if skip_reason is not None else None
         reusable = verify_receipt(stored, key) and receipt_binds(
             stored, spec_text=spec_text, **binding
         )
-        if reusable and not is_deadline_receipt(stored):
+        # A stored skip receipt answers only a dispose that skips again: once
+        # the citation is gone the probe has to run.
+        if reusable and not is_deadline_receipt(stored) and (
+            skipped or not is_skip_receipt(stored)
+        ):
             return dict(stored or {})
+        if skipped:
+            return skip_receipt(
+                spec, reason=skipped, coordinator_key=key, **binding
+            )
+        reusable = reusable and not is_skip_receipt(stored)
         runs = _DISPOSE_RUNS
         run_key = (
             str(finding_id), spec.sha256, str(candidate_sha256), str(reviewer_receipt_sha256)
@@ -869,7 +1032,10 @@ def dispose_reproducer(
                 # the sandbox startup's (target resolution, workspace creation).
                 probe_started.set()
                 runs.mark_probe_started(run_key)
-                return sandbox_run(workspace, commands)
+                try:
+                    return sandbox_run(workspace, commands)
+                finally:
+                    runs.mark_probe_finished(run_key)
 
             return reproduce_finding(
                 spec,
@@ -878,6 +1044,7 @@ def dispose_reproducer(
                 **binding,
             )
 
+        waited: dict[str, str] = {}
         finished, receipt = runs.run(
             run_key,
             _work,
@@ -885,11 +1052,22 @@ def dispose_reproducer(
             progress=progress,
             accept=lambda late: verify_receipt(late, key)
             and receipt_binds(late, spec_text=spec_text, **binding),
+            probe_limit_seconds=probe_limit,
+            waited=waited,
         )
         if finished:
             return receipt
         if reusable:
             return dict(stored or {})
+        if waited.get("ended_by") == _ENDED_BY_PROBE:
+            # Only this call stops waiting: a probe younger than the deadline
+            # may still reproduce, so nothing is recorded. No age means the
+            # runner returned after the cut; a retry reads that run's receipt.
+            age = runs.probe_age(run_key)
+            if age is None or age < limit:
+                raise ValueError(
+                    "finding_reproduction_pending:probe_running:retry_returns_receipt"
+                )
         return _phased_deadline_receipt(
             spec,
             timeout_phase=(
@@ -952,6 +1130,8 @@ def manager_reproducer(
     card: Mapping[str, Any],
     deadline_seconds: float | None = None,
     progress: Callable[[float, float], Any] | None = None,
+    skip_reason: Callable[[str], str | None] | None = None,
+    probe_limit_seconds: float | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Production wiring: the sandbox, workspaces and key of one ProcessManager.
 
@@ -1098,4 +1278,6 @@ def manager_reproducer(
         resolve_target=_target,
         deadline_seconds=deadline_seconds,
         progress=progress,
+        skip_reason=skip_reason,
+        probe_limit_seconds=probe_limit_seconds,
     )
