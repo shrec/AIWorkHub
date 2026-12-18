@@ -94,12 +94,12 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.39
+## What's new in 0.13.40
 
-- Cheaper accepts: a neighbour test whose inputs did not change is skipped by a per-test input-digest cache, repo-declared quality checks reuse their result while their inputs match, and repo-wide guard tests are always in the neighbour set.
-- Detached accepts say more: the job waits out a pending host validation, its reply names the accept phase and its ages, and a failed job carries the message, a traceback tail, the job log and whether a retry is safe.
-- Fewer stuck cards: a correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, the post-accept sweep lock is reclaimed from a dead owner, and the Source Graph overlay reads failed candidates.
-- Bounded storage: the process event history no longer grows without limit.
+- Cheaper accepts: a neighbour test or quality check whose inputs did not change reuses its result, accept carries over declared validation rows whose inputs did not change since finalization, and a red row is rerun in isolation to tell a host-load flake from a real failure.
+- Detached accepts are recoverable: the job waits for a pending host validation and the promotion lock, can be read and restarted by job id, and a correction survives a server restart.
+- Fewer stuck cards: a correction-accepted card unblocks its dependants, callback wakes carry only decidable work, reviewers fall back past lanes that fail authentication, and registered toolchains reach sandbox validation.
+- Durable host work: host jobs resume after a restart, and the process event history no longer grows without limit.
 
 ## Get started
 

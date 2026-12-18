@@ -6,25 +6,49 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.39] - 2026-12-18
+## [0.13.40] - 2026-12-19
 
-Local build only; these changes ship with the next release.
+Local build only, like 0.13.39 whose changes are folded in here; these changes ship with the next release.
+
+### Added
+
+- Host jobs survive a restart: a read-only host job list tool, and the server resumes a lost job at startup from its first unfinished step (NF-2026-02832).
+- Detached accept jobs can be read by request or task alone and restarted by job id from the parameters stored with the job (NF-2026-02818, NF-2026-02827).
+- Release notes are drafted from accepted commits' `Resolves:` trailers and NeedFix titles (`release_metadata.py draft-notes`) (NF-2026-02824).
+- The private-name guard also scans what a release adds to tracked files and commit messages, not only the tracked stores (NF-2026-02823).
 
 ### Changed
 
 - Neighbour tests: a per-test input-digest green cache skips a test whose inputs did not change, accept neighbour sets include repo-wide guard tests, and `accept_neighbour_tests.py` is split into selection, evidence and runner modules (NF-2026-02758, NF-2026-02784, NF-2026-02787, NF-2026-02756).
 - Repo-declared quality checks reuse their result while the digest of their inputs matches, and hold a host slot while they run (NF-2026-02794).
+- Accept carries declared validation rows over when none of their inputs changed since finalization, also across a correction plus canonical drift; detached accept jobs wait for the promotion lock instead of discarding their validation; and more of the accept wall time is attributed to named phases (NF-2026-02826, NF-2026-02825, NF-2026-02815).
+- A red declared or neighbour row at finalize reruns only its failing nodes in isolation to tell a host-load flake from a real failure, and the post-accept neighbour sweep isolates named serial failures and records their text before it holds auto-accept (NF-2026-02718, NF-2026-02805).
+- Callback wait and the wake peek hold review members whose reviewer chain is still live, so a wake carries actionable work (NF-2026-02820).
+- Finding disposition takes a batch, and an accept with a `manager_correction` confirms the findings it names (NF-2026-02821).
+- The compaction brief carries live manager state, and the Context Graph records follow-up use (NF-2026-02822).
+- `needfix_convert` derives topic, required outputs and validation roles, and card create finds files that pin the digest of a file in `allowed_writes` (NF-2026-02817, NF-2026-02837).
+- Test selection follows data files: a changed data file selects the tests that open it (NF-2026-02839).
+- A clean accept defaults its learning disposition, review and accept replies drop bytes the manager never reads, a small hot set of MCP tools loads without a ToolSearch round trip, and a zero-hit literal bodygrep query that looks like a regex gets a `re:` hint (NF-2026-01114, NF-2026-02664, NF-2026-02814, NF-2026-02836).
 - Process event history is bounded instead of growing without limit (NF-2026-02791).
 - The workforce catalog, rank and reroute share one route-eligibility predicate (NF-2026-01185).
 
 ### Fixed
 
 - Detached accept jobs wait out `host_validation_pending` like the auto-accept lane, the validating reply names the accept phase and its ages, and a raised job carries the message, a traceback tail, the job log and whether a retry is safe (NF-2026-02792, NF-2026-02795, NF-2026-02801).
+- An accept with a `manager_correction` killed by a server restart no longer quarantines the card: an on-disk correction journal restores the retained worktree, and recover names the specific refusal (NF-2026-02799).
 - A correction-accepted `validation_failed` card counts as done for its dependants and renders as accepted (NF-2026-02800).
+- Reviewers: the reason a `validation_failed` candidate is not auto-reviewed reaches the manager, a reviewer's Source Graph prewarm is judged by its heartbeat instead of a 300 s wall clock, and lane fallback skips lanes whose provider recently failed authentication (NF-2026-02802, NF-2026-02851, NF-2026-02855).
+- `task_amend_pending(cancel_live_launch=true)` keeps a `validation_failed` request's sealed delta, and a manager validation amend replays the sealed bytes instead of minting `rework_no_delta` (NF-2026-02807, NF-2026-02812).
+- Registered toolchain roots precede the ambient PATH in validation rows, and worker sandbox validation reads the canonical toolchain registry (NF-2026-02811, NF-2026-02847).
+- Manager-ready publish authenticates one review chain at a time and never under the task-store write lease (NF-2026-02849).
+- A starting reservation whose owner process died is retired as `orphaned_reservation` before it expires (NF-2026-02594).
+- Sandbox-hint skips without a marker, in test files the candidate changed, are routed to the host (NF-2026-02630).
 - The Source Graph candidate overlay serves `validation_failed` candidates (NF-2026-02773).
 - A card parked in `quota_wait` can be rerouted in place to another lane, and a host-job completion callback is deduped against its card's own callbacks and dropped once the card is finished (NF-2026-02789, NF-2026-02790).
+- A host job's relative `argv[0]` resolves against the step cwd inside the job tree (NF-2026-02809).
 - The post-accept sweep lock is reclaimed from a dead owner, and its refusals name their kind (NF-2026-02788).
 - The worker validation toolchain memo is keyed on the content of `toolchains.json` (NF-2026-02781).
+- Canonical-head test regressions after accepts are repaired (NF-2026-02810, NF-2026-02853).
 - `release_cut`: an untracked `--allow-dirty` path no longer voids the test-impact resume, and a release whose version equals the local-VSIX working version is refused (NF-2026-02785, NF-2026-02783).
 
 ## [0.13.38] - 2026-12-17

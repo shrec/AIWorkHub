@@ -1,14 +1,14 @@
 # AIWorkHub for VS Code — Changelog
 
-## 0.13.39 — 2026-12-18
+## 0.13.40 — 2026-12-19
 
 ### Added
 
-- Bundles runtime 0.13.39 (local build): neighbour tests whose inputs did not change are skipped by a per-test digest cache, repo-declared quality checks reuse their result while their inputs match, and detached accept jobs report their phase, ages and failure detail.
+- Bundles runtime 0.13.40 (local build, folding in the 0.13.39 local build): neighbour tests and quality checks reuse their results while their inputs match, accept carries over declared validation rows whose inputs did not change, detached accept jobs can be read and restarted by job id, and host jobs resume after a restart.
 
 ### Fixed
 
-- A correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, the post-accept sweep lock is reclaimed from a dead owner, and the process event history no longer grows without limit.
+- An accept interrupted by a restart keeps its correction, a correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, reviewers explain a skipped failed candidate and fall back past lanes that fail authentication, registered toolchains reach sandbox validation, and the process event history no longer grows without limit.
 
 ## 0.13.38 — 2026-12-17
 
