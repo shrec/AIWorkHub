@@ -1067,6 +1067,17 @@ def preparation_stall_seconds() -> float:
     )
 
 
+# NF-2026-02851: total age past which even a heartbeating reviewer prewarm ends.
+REVIEWER_PREWARM_MAX_ENV = "AIWORKHUB_REVIEWER_PREWARM_MAX_SECONDS"
+DEFAULT_REVIEWER_PREWARM_MAX_SECONDS = 1800.0
+
+
+def reviewer_prewarm_max_seconds() -> float:
+    return _bounded_float_env(
+        REVIEWER_PREWARM_MAX_ENV, DEFAULT_REVIEWER_PREWARM_MAX_SECONDS, minimum=300.0, maximum=14_400.0
+    )
+
+
 def _meaningful_progress_sequence(status: dict[str, Any]) -> Any:
     """Read the new semantic sequence with an old-status fallback."""
 
@@ -5786,7 +5797,8 @@ class ProcessManager:
     # owned Source Graph prewarm (e.g. a stalled MCP callback) is truthfully
     # terminalized as a pid-null ``quality_review_launch_timeout``.  A live
     # owned ``reviewer_source_graph_prewarm`` extends the owner ceiling only
-    # until it outlives ``preparation_stall_seconds`` (NF-2026-00027); the stale
+    # until its heartbeat is older than ``preparation_stall_seconds`` or its age
+    # passes ``reviewer_prewarm_max_seconds`` (NF-2026-02851); the stale
     # owner becomes ownership-aware and aborts before spawning, so no provider
     # is ever time-limited or killed by elapsed time.  Liveness of a real
     # provider still follows exact process evidence only.
@@ -6257,6 +6269,7 @@ class ProcessManager:
             ),
             "preparation_phase": phase,
             "preparation_heartbeat_epoch": time.time(),
+            **reviewer_prewarm_capacity.started_epoch_field(base, phase),
         }
         if base.get("owner_pid"):
             event["owner_pid"] = base.get("owner_pid")
@@ -7180,8 +7193,9 @@ class ProcessManager:
         """True when one event is a live, exact-owned Source Graph prewarm.
 
         A prewarm is live only when its reservation is still ``starting``, its
-        latest phase is the started prewarm phase, that phase has not outlived
-        ``preparation_stall_seconds`` (NF-2026-00027), and its exact owner
+        latest phase is the started prewarm phase, its heartbeat is younger than
+        ``preparation_stall_seconds`` (NF-2026-00027), its total age is within
+        ``reviewer_prewarm_max_seconds`` (NF-2026-02851), and its exact owner
         identity still matches.  Dead, missing, mismatched, or unknown-identity
         owners fail closed, so reconciliation still terminalizes them.
         """
@@ -7190,7 +7204,9 @@ class ProcessManager:
             return False
         if event.get("preparation_phase") != "reviewer_source_graph_prewarm_started":
             return False
-        if reviewer_prewarm_capacity.prewarm_outlived(event, preparation_stall_seconds()):
+        if reviewer_prewarm_capacity.prewarm_outlived(
+            event, preparation_stall_seconds(), reviewer_prewarm_max_seconds()
+        ):
             return False
         owner_pid, owner_pid_ambiguous = _parse_durable_pid(event.get("owner_pid"))
         if owner_pid_ambiguous:
@@ -7240,6 +7256,7 @@ class ProcessManager:
         """
 
         def _fail(reason: str) -> None:
+            heartbeat.stop()
             # NF-2026-02606: a reviewer that never spawned leaves no supervisor
             # file, so record its cause durably first (never raises, keeps a
             # cause launch_isolated already recorded, and skips a request whose
@@ -7261,10 +7278,17 @@ class ProcessManager:
 
         launched: dict[str, Any] | None = None
 
-        def _progress(phase: str, detail: str | None = None) -> None:
-            self._publish_reviewer_progress(
+        # NF-2026-02851: the started prewarm phase beats until the next phase.
+        heartbeat = reviewer_prewarm_capacity.PrewarmHeartbeat(
+            lambda phase, detail: self._publish_reviewer_progress(
                 request_id, phase, detail, adapter_id=adapter_id or None
-            )
+            ),
+            lambda: reviewer_prewarm_capacity.refresh_heartbeat(
+                self, request_id, outer_bound=reviewer_prewarm_max_seconds()
+            ),
+            preparation_stall_seconds,
+        )
+        _progress = heartbeat.progress
 
         try:
             if not self._reviewer_reservation_still_held(request_id):
@@ -7368,6 +7392,8 @@ class ProcessManager:
                         "ok": False,
                         "error": f"quality_review_launch_failed:{exc}"[:500],
                     }
+                finally:
+                    heartbeat.stop()
 
             launcher = threading.Thread(
                 target=_run_isolated_launch,
@@ -7390,6 +7416,7 @@ class ProcessManager:
                 # NF-2026-02248: the exact ``quality_review_launch_timeout``
                 # token is kept; adapter, phase and no-spawn evidence publish
                 # first so the failure is diagnosable and retryable, not silent.
+                heartbeat.stop()
                 self._publish_reviewer_launch_timeout_evidence(request_id, adapter_id)
                 _fail("quality_review_launch_timeout")
                 return

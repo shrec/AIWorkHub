@@ -22,6 +22,7 @@ import time
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import launch_admission
+from . import reviewer_prewarm_capacity
 
 if TYPE_CHECKING:
     from .process_launcher import ProcessManager
@@ -47,8 +48,10 @@ def _reviewer_launch_owner_join(
     ready), ``"provider_committed"`` when a real provider process already
     exists (never time-limited), or ``"timeout"`` when the still-live owner
     should be terminalized.  A live owned Source Graph prewarm extends the
-    owner ceiling, but only until it outlives the preparation stall ceiling,
-    so a hung build can no longer hold its owner forever.
+    owner ceiling until its heartbeat goes stale or it passes its outer bound
+    (NF-2026-02851), so a slow build is not cut short and a hung one can not
+    hold its owner forever.  The work after a prewarm gets one owner ceiling
+    from the last moment the prewarm was seen live.
 
     NF-2026-02248: a live reviewer admission wait on the launcher thread
     (capacity deferral, bounded by its own configured ceiling) is accounted
@@ -75,20 +78,30 @@ def _reviewer_launch_owner_join(
             _REVIEWER_ADMISSION_ENDED_AT.setdefault(ident, None)
     try:
         while launcher.is_alive():
-            launcher.join(max(0.0, slice_deadline - time.monotonic()))
+            # NF-2026-02851: wake at the heartbeat cadence, so the moment a
+            # prewarm was last seen live is known and the work after it gets a
+            # full owner ceiling rather than the rest of a slice.
+            launcher.join(
+                min(
+                    reviewer_prewarm_capacity.HEARTBEAT_SECONDS,
+                    max(0.0, slice_deadline - time.monotonic()),
+                )
+            )
             if not launcher.is_alive():
                 return "completed"
-            if self._reviewer_provider_committed(request_id):
-                return "provider_committed"
             now = time.monotonic()
             if self._reviewer_source_graph_prewarm_live(request_id):
-                # The prewarm is bounded by its own stall ceiling; the
-                # admission outer bound restarts after it.
+                # The prewarm is bounded by its heartbeat and its own outer
+                # bound; the admission outer bound restarts after it.
                 slice_deadline = now + ceiling
                 outer_deadline = max(
                     outer_deadline, now + ceiling + admission_span + ceiling
                 )
                 continue
+            if now < slice_deadline:
+                continue
+            if self._reviewer_provider_committed(request_id):
+                return "provider_committed"
             if now >= outer_deadline:
                 return "timeout"
             waited = self._reviewer_admission_wait_seconds(launcher)
