@@ -43,7 +43,10 @@ Preflight, read-only (``--dry-run`` prints the plan and runs only these):
   private_names   aiworkhub.private_names scans every TEXT column of the git-tracked
                   .aiworkhub/**/*.sqlite against the local deny list
                   .aiworkhub/local/private_names.json; a hit fails the step naming
-                  store, table, column and row count, never the name; no list
+                  store, table, column and row count, never the name. It also scans
+                  what the previous release tag..HEAD adds (added lines of tracked
+                  text files, added paths, commit messages), naming path or commit
+                  sha and line; no previous release tag fails the step; no list
                   skips the step
 
 The cut:
@@ -3344,10 +3347,14 @@ class ReleaseCut:
         )
 
     def _step_private_names(self) -> str:
-        """No git-tracked .aiworkhub store may name a hosted project (NF-2026-02512).
+        """No git-tracked .aiworkhub store, and nothing this release adds, may name a
+        hosted project (NF-2026-02512, NF-2026-02823).
 
-        aiworkhub.private_names owns the deny list, the scan and its failure text, which
-        names store, table, column and row count only, never a listed name. With no
+        aiworkhub.private_names owns the deny list, both scans and their failure text,
+        which names store, table, column and row count, or path / commit sha and line
+        number, never a listed name. The diff scan covers what the previous release tag
+        (_last_release_tag) ..HEAD adds to tracked text files and its commit messages, so
+        legacy lines never block; with no such tag the step fails, naming why. With no
         list there is nothing to check against, so the step is skipped, not ok.
         """
 
@@ -3368,9 +3375,26 @@ class ReleaseCut:
             hits = names.scan(self.root, stores, deny)
         except names.PrivateNamesError as exc:
             raise StepFailed(str(exc)) from None
-        if hits:
-            raise StepFailed(names.scan_failure(hits))
-        return f"{len(stores)} tracked stores name none of the {deny.count} listed names"
+        failures = [names.scan_failure(hits)] if hits else []
+        since = self._last_release_tag()
+        found: dict[str, Any] | None = None
+        if since is None:
+            failures.append(f"{names.DIFF_UNCHECKED_PREFIX}:no_previous_release_tag")
+        else:
+            try:
+                found = names.scan_diff(self.root, since, deny)
+            except names.PrivateNamesError as exc:
+                failures.append(str(exc))
+            else:
+                if found["hits"]:
+                    failures.append(names.diff_scan_failure(found["hits"]))
+        if failures or found is None:
+            raise StepFailed("; ".join(failures))
+        return (
+            f"{len(stores)} tracked stores, {found['added_lines']} added lines and "
+            f"{found['commits']} commit messages since {found['since']} name none of the "
+            f"{deny.count} listed names"
+        )
 
     def _step_store_check(self) -> str:
         """After the commit and the tag: no shared store may be behind this cut's snapshot.

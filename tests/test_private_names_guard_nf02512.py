@@ -382,7 +382,39 @@ def _release_cut() -> Any:
     return module
 
 
-def _step(release_cut: Any, repo: Path, stores: list[str]) -> Any:
+RELEASE_TAG = "v0.1.0"
+# A fixture commit never depends on the user's identity, signing, hooks or line endings.
+GIT_FIXTURE_CONFIG: tuple[str, ...] = (
+    "-c", "user.name=nf fixture",
+    "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false",
+    "-c", "tag.gpgsign=false",
+    "-c", "core.hooksPath=.nf-fixture-no-hooks",
+    "-c", "core.autocrlf=false",
+    "-c", "init.defaultBranch=main",
+)
+
+
+def git_fixture(repo: Path, *args: str) -> str:
+    """Run one git command in a fixture repository; fails the test naming git's stderr."""
+
+    done = subprocess.run(
+        ["git", "-C", str(repo), *GIT_FIXTURE_CONFIG, *args],
+        cwd=str(repo), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=60, check=False,
+    )
+    if done.returncode == 128 and "working directory: Permission denied" in done.stderr:
+        pytest.skip(
+            "validation_unsupported_in_sandbox: git cannot read its working directory "
+            f"here: {done.stderr[:200]!r}"
+        )
+    assert done.returncode == 0, f"git {args[0]} failed: {done.stderr[:400]}"
+    return done.stdout
+
+
+def _step(
+    release_cut: Any, repo: Path, stores: list[str], since: str | None = RELEASE_TAG
+) -> Any:
     listing = "".join(f"{path}\0" for path in stores)
     calls: list[tuple[str, ...]] = []
 
@@ -390,15 +422,26 @@ def _step(release_cut: Any, repo: Path, stores: list[str]) -> Any:
         calls.append(args)
         return release_cut.Completed(0, listing)
 
-    fake = SimpleNamespace(root=repo, _git=git)
+    fake = SimpleNamespace(root=repo, _git=git, _last_release_tag=lambda: since)
     return lambda: release_cut.ReleaseCut._step_private_names(fake), calls
 
 
-def test_release_step_fails_on_a_hit_and_is_skipped_without_a_list(tmp_path: Path) -> None:
+def test_release_step_fails_on_a_hit_and_is_skipped_without_a_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     release_cut = _release_cut()
     assert release_cut.PREFLIGHT_STEPS[-2:] == ("store_snapshot", "private_names")
     repo = _repo(tmp_path)
     seeded = _seed_named_rows(repo)
+
+    # The store scan is under test: the diff scan (NF-2026-02823) answers clean, without git.
+    def clean_diff(_root: Any, since: str, _deny: Any) -> dict[str, Any]:
+        return {
+            "schema_id": private_names.SCHEMA_ID, "since": since, "base": "a" * 40,
+            "commits": 0, "added_lines": 0, "hits": [],
+        }
+
+    monkeypatch.setattr(private_names, "scan_diff", clean_diff)
 
     run, calls = _step(release_cut, repo, [*_stores(seeded), "README.md"])
     with pytest.raises(release_cut.StepSkipped):

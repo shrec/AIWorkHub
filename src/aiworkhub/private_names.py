@@ -12,6 +12,10 @@ recipes) as they are. This module is the one owner of that rule:
 * ``refusal`` / ``connection_refusal`` are the write guard every store writer calls
   before it writes a row: ``private_name_in_tracked_store:<table>.<column>`` or None.
 * ``scan`` is the release preflight's check of every TEXT column of the tracked stores.
+* ``scan_diff`` (``python -m aiworkhub.private_names scan --since REF``, NF-2026-02823) is
+  its check of what ``REF..HEAD`` adds: the added lines of tracked text files, the paths
+  of added files and every commit message in the range, reported by path or commit sha
+  and line number. Pre-existing lines are never flagged, so legacy text does not block.
 * ``scrub`` (``python -m aiworkhub.private_names scrub [--dry-run]``) replaces every
   listed name with its alias, rebuilds the FTS mirrors instead of editing their shadow
   tables, and reports per ``table.column`` counts only.
@@ -65,6 +69,35 @@ MAX_WALK_ITEMS = 200_000
 MAX_CACHE_ENTRIES = 16
 GIT_TIMEOUT_SECONDS = 60.0
 SQLITE_TIMEOUT_SECONDS = 10.0
+
+# The release diff scan (NF-2026-02823): what a release adds to tracked files and commit
+# messages. Each hit kind has its own refusal prefix; none of them carries a name.
+ADDED_LINE_PREFIX = "private_name_in_added_line"
+ADDED_PATH_PREFIX = "private_name_in_added_path"
+COMMIT_MESSAGE_PREFIX = "private_name_in_commit_message"
+DIFF_UNAVAILABLE_PREFIX = "tracked_diff_unavailable"
+# The diff scan step could not run at all (no base ref to diff from).
+DIFF_UNCHECKED_PREFIX = "private_names_diff_unchecked"
+# How many diff hits one failure line lists; the rest are counted only.
+MAX_LISTED_HITS = 50
+DIFF_DST_PREFIX = "b/"
+_DIFF_HIT_PREFIXES = {
+    "line": ADDED_LINE_PREFIX,
+    "path": ADDED_PATH_PREFIX,
+    "commit": COMMIT_MESSAGE_PREFIX,
+}
+# Paths printed raw (only quotes, backslashes and control characters C-quoted), and no
+# user diff configuration (prefixes, relative paths, merged hunks) changing what the patch
+# says.
+_DIFF_CONFIG = (
+    "-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.relative=false",
+    "-c", "diff.interHunkContext=0",
+)
+# git's own buffer_is_binary rule: a NUL byte in this many leading bytes means binary.
+GIT_BINARY_SNIFF_BYTES = 8000
+_HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_C_ESCAPES = {"a": "\a", "b": "\b", "t": "\t", "n": "\n", "v": "\v", "f": "\f", "r": "\r"}
 
 # An alias is substituted inside JSON text columns by plain replacement, which stays
 # valid JSON only when the alias needs no escaping there.
@@ -348,27 +381,38 @@ def parse_tracked_stores(listing: str) -> list[str]:
     )
 
 
-def tracked_stores(root: str | Path) -> list[str]:
-    """The git-tracked stores of ``root``; refuses when git cannot list them."""
+def _git_run(
+    root: str | Path, args: Sequence[str], prefix: str
+) -> subprocess.CompletedProcess[bytes]:
+    """``git -C root <args>`` as argv, bounded by ``GIT_TIMEOUT_SECONDS``, stdout as bytes.
 
-    argv = ["git", "-C", str(root), "ls-files", "-z", "--", TRACKED_STORE_PATHSPEC]
+    The one git runner of this module: a git that cannot be started or does not finish
+    refuses as ``<prefix>:<cause>``; the exit code is the caller's to judge.
+    """
+
+    argv = ["git", "-C", str(root), *args]
     try:
-        done = subprocess.run(
+        return subprocess.run(
             argv,
             cwd=str(root),
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        raise PrivateNamesError(f"{TRACKED_UNAVAILABLE_PREFIX}:{type(exc).__name__}") from None
+        raise PrivateNamesError(f"{prefix}:{type(exc).__name__}") from None
+
+
+def tracked_stores(root: str | Path) -> list[str]:
+    """The git-tracked stores of ``root``; refuses when git cannot list them."""
+
+    done = _git_run(
+        root, ["ls-files", "-z", "--", TRACKED_STORE_PATHSPEC], TRACKED_UNAVAILABLE_PREFIX
+    )
     if done.returncode != 0:
         raise PrivateNamesError(f"{TRACKED_UNAVAILABLE_PREFIX}:git_exit_{done.returncode}")
-    return parse_tracked_stores(done.stdout)
+    return parse_tracked_stores(done.stdout.decode("utf-8", "replace"))
 
 
 @dataclass(frozen=True)
@@ -514,6 +558,274 @@ def scan_failure(hits: Sequence[Mapping[str, Any]]) -> str:
         f"{REFUSAL_PREFIX}:{hit['db']}:{hit['table']}.{hit['column']}:rows={hit['rows']}"
         for hit in hits
     )
+
+
+# -- the release diff scan (NF-2026-02823) ---------------------------------------------------
+
+
+def _shown_path(path: str, deny: DenyList) -> str:
+    """``path`` as a report may show it: a path that itself names a listed name is shown
+    with the name replaced by its alias, so no report ever echoes one."""
+
+    return deny.replace(path)[0]
+
+
+def _unquote_path(text: str) -> str:
+    """A path as ``git diff`` prints it, C-quoted when it holds a quote, a backslash or a
+    control character (``core.quotePath=false`` keeps every other byte as it is)."""
+
+    if not (len(text) >= 2 and text.startswith('"') and text.endswith('"')):
+        return text
+    body = text[1:-1]
+    out = bytearray()
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if char != "\\" or index + 1 >= len(body):
+            out.extend(char.encode("utf-8", "surrogateescape"))
+            index += 1
+            continue
+        octal = body[index + 1 : index + 4]
+        if len(octal) == 3 and all(digit in "01234567" for digit in octal):
+            out.append(int(octal, 8) & 0xFF)
+            index += 4
+            continue
+        escaped = body[index + 1]
+        out.extend(_C_ESCAPES.get(escaped, escaped).encode("utf-8", "surrogateescape"))
+        index += 2
+    return out.decode("utf-8", "replace")
+
+
+def _patch_path(text: str) -> str:
+    path = _unquote_path(text.rstrip("\t"))
+    return path[len(DIFF_DST_PREFIX):] if path.startswith(DIFF_DST_PREFIX) else path
+
+
+def parse_added_lines(patch: str) -> Iterator[tuple[str, int, str]]:
+    """(path, new-side line number, text) of every added line of a ``git diff -U0`` patch.
+
+    Header lines count only before a file's first hunk: inside a hunk every content line
+    carries its ``+``/``-`` marker, so an added line that reads ``++ x`` is content, not a
+    ``+++`` header. Binary files have no hunks and yield nothing. An old last line without
+    a newline that git prints again as added, because lines now follow it, is counted but
+    not yielded: its text is not new. A hunk header that does not parse refuses the scan
+    instead of guessing line numbers.
+    """
+
+    path = ""
+    in_header = False
+    line_no = 0
+    # The last "-" line, while the next line may still be its no-newline marker.
+    removed: str | None = None
+    # The old last line that had no newline, until its one re-emitted "+" line is seen.
+    unterminated: str | None = None
+    for raw in patch.split("\n"):
+        if raw.startswith("diff --git "):
+            path, in_header, line_no = "", True, 0
+            removed = unterminated = None
+            continue
+        if raw.startswith("@@"):
+            match = _HUNK_HEADER.match(raw)
+            if match is None:
+                raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:unparsable_hunk_header")
+            in_header, line_no = False, int(match.group(1))
+            removed = unterminated = None
+            continue
+        if in_header:
+            if raw.startswith("+++ "):
+                path = _patch_path(raw[4:])
+            continue
+        if raw.startswith("\\") and removed is not None:
+            unterminated = removed
+        removed = raw[1:] if raw.startswith("-") else None
+        if raw.startswith("+"):
+            if raw[1:] == unterminated:
+                unterminated = None
+            else:
+                yield path, line_no, raw[1:]
+            line_no += 1
+        elif raw.startswith(" "):
+            line_no += 1
+
+
+def parse_commit_messages(log: str) -> Iterator[tuple[str, str]]:
+    """(sha, full message) of every record of ``git log -z --format=%H%n%B``."""
+
+    for record in log.split("\0"):
+        record = record.lstrip("\n")
+        if not record:
+            continue
+        sha, _sep, message = record.partition("\n")
+        if _SHA.fullmatch(sha) is None:
+            raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:unparsable_commit_record")
+        yield sha, message
+
+
+def _resolve_since(root: str | Path, since_ref: str) -> str:
+    """The commit ``since_ref`` names; refuses an option-like, empty or unknown ref."""
+
+    ref = str(since_ref or "").strip()
+    if not ref or ref.startswith("-") or _CONTROL.search(ref):
+        raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:ref_refused")
+    done = _git_run(
+        root, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], DIFF_UNAVAILABLE_PREFIX
+    )
+    sha = done.stdout.decode("utf-8", "replace").strip()
+    if done.returncode != 0 or _SHA.fullmatch(sha) is None:
+        raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:ref_unresolved")
+    return sha
+
+
+def _git_text(root: str | Path, args: Sequence[str]) -> str:
+    done = _git_run(root, args, DIFF_UNAVAILABLE_PREFIX)
+    if done.returncode != 0:
+        raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:git_exit_{done.returncode}")
+    return done.stdout.decode("utf-8", "replace")
+
+
+def _patch_args(span: str, *pathspecs: str, as_text: bool = False) -> list[str]:
+    """The one ``git diff -U0`` argv whose patch ``parse_added_lines`` reads."""
+
+    return [
+        *_DIFF_CONFIG,
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+        "-U0",
+        *(["--text"] if as_text else []),
+        "--src-prefix=a/",
+        f"--dst-prefix={DIFF_DST_PREFIX}",
+        span,
+        "--",
+        *pathspecs,
+    ]
+
+
+def parse_binary_numstat(listing: str) -> list[tuple[str, str]]:
+    """(old path, new path) of every file a ``git diff --numstat -z`` listing calls binary
+    (both counts ``-``), by new path; the two are equal unless the file was renamed.
+
+    A rename record leaves its path empty and carries old and new as the next two fields.
+    A record that does not parse refuses the scan instead of leaving a file unscanned.
+    """
+
+    found: list[tuple[str, str]] = []
+    fields = iter(listing.split("\0"))
+    for field in fields:
+        if not field:
+            continue
+        added, _tab, rest = field.partition("\t")
+        deleted, tab, path = rest.partition("\t")
+        binary = added == deleted == "-"
+        old = path
+        if tab and not path:
+            old, path = next(fields, ""), next(fields, "")
+        if not old or not path or not (binary or (added.isdigit() and deleted.isdigit())):
+            raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:unparsable_numstat_record")
+        if binary:
+            found.append((old, path))
+    return sorted(found, key=lambda pair: pair[1])
+
+
+def _undiffed_text_files(root: str | Path, span: str) -> list[tuple[str, str]]:
+    """The (old, new) paths git diffs as binary although their HEAD content is text.
+
+    ``-diff``, ``binary`` or a binary diff driver in the attributes hides a text file's
+    added lines behind a "Binary files differ" marker. The content decides here, by git's
+    own rule: no NUL byte in the first ``GIT_BINARY_SNIFF_BYTES``.
+    """
+
+    listing = _git_text(
+        root,
+        [
+            *_DIFF_CONFIG, "diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv",
+            "-M", "--diff-filter=ACMRT", span, "--",
+        ],
+    )
+    found: list[tuple[str, str]] = []
+    for old, new in parse_binary_numstat(listing):
+        blob = _git_run(root, ["cat-file", "blob", f"HEAD:{new}"], DIFF_UNAVAILABLE_PREFIX)
+        if blob.returncode != 0:
+            raise PrivateNamesError(f"{DIFF_UNAVAILABLE_PREFIX}:git_exit_{blob.returncode}")
+        if b"\0" not in blob.stdout[:GIT_BINARY_SNIFF_BYTES]:
+            found.append((old, new))
+    return found
+
+
+def scan_diff(root: str | Path, since_ref: str, deny: DenyList) -> dict[str, Any]:
+    """What ``since_ref..HEAD`` adds that names a listed name, by place, never by name.
+
+    Incremental: only the added lines of ``git diff -U0`` over tracked text files (rename
+    detection keeps a moved file's old lines old), the paths of files it adds, renames or
+    copies, and the full message of every commit in the range. Binary files are skipped by
+    content, not by attribute: a text file marked ``-diff`` or ``binary`` in
+    ``.gitattributes`` is diffed again as text. A line that existed at ``since_ref`` is
+    never flagged, nor is an old last line git prints again only because it gained its
+    newline. Hits carry a path or a commit sha and a line number, never the matched text;
+    a listed name in a path or in the echoed ref is replaced by its alias. A ref that does
+    not resolve, or git that cannot answer, refuses.
+    """
+
+    base = _resolve_since(root, since_ref)
+    span = f"{base}..HEAD"
+    hits: list[dict[str, Any]] = []
+    added = _git_text(
+        root,
+        [*_DIFF_CONFIG, "diff", "--name-only", "-z", "-M", "--diff-filter=ACR", span, "--"],
+    )
+    for path in sorted({part for part in added.split("\0") if part}):
+        if deny.search(path):
+            hits.append({"kind": "path", "where": _shown_path(path, deny), "line": 0})
+    patches = [_git_text(root, _patch_args(span))]
+    for old, new in _undiffed_text_files(root, span):
+        # Both sides of a rename: limited to the new path alone, git would show the whole
+        # file as added and its old lines would be flagged.
+        pathspecs = [f":(top,literal){path}" for path in dict.fromkeys((old, new))]
+        patches.append(_git_text(root, _patch_args(span, *pathspecs, as_text=True)))
+    added_lines = 0
+    for patch in patches:
+        for path, line_no, text in parse_added_lines(patch):
+            added_lines += 1
+            if deny.search(text):
+                hits.append({"kind": "line", "where": _shown_path(path, deny), "line": line_no})
+    log = _git_text(
+        root,
+        [
+            "-c", "log.showSignature=false", "-c", "i18n.logOutputEncoding=UTF-8",
+            "log", "--no-color", "-z", "--format=%H%n%B", span, "--",
+        ],
+    )
+    commits = 0
+    for sha, message in parse_commit_messages(log):
+        commits += 1
+        for line_no, text in enumerate(message.split("\n"), start=1):
+            if deny.search(text):
+                hits.append({"kind": "commit", "where": sha, "line": line_no})
+    return {
+        "schema_id": SCHEMA_ID,
+        "since": _shown_path(str(since_ref), deny),
+        "base": base,
+        "commits": commits,
+        "added_lines": added_lines,
+        "hits": hits,
+    }
+
+
+def diff_scan_failure(hits: Sequence[Mapping[str, Any]]) -> str:
+    """One line naming each diff hit by path:line or sha:line and the hit count, never by
+    name; at most ``MAX_LISTED_HITS`` are listed, the rest only counted."""
+
+    listed = []
+    for hit in hits[:MAX_LISTED_HITS]:
+        prefix = _DIFF_HIT_PREFIXES[str(hit["kind"])]
+        place = f"{prefix}:{hit['where']}"
+        listed.append(place if hit["kind"] == "path" else f"{place}:{hit['line']}")
+    if len(hits) > MAX_LISTED_HITS:
+        listed.append(f"and_{len(hits) - MAX_LISTED_HITS}_more")
+    listed.append(f"hits={len(hits)}")
+    return "; ".join(listed)
 
 
 # -- the scrub -----------------------------------------------------------------------------
@@ -742,8 +1054,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     scrub_parser = commands.add_parser("scrub", help="replace listed names with their aliases")
     scrub_parser.add_argument("--dry-run", action="store_true", help="count, change nothing")
     scrub_parser.add_argument("--repo", default=".", help="repository root (default: .)")
-    scan_parser = commands.add_parser("scan", help="report which columns hold a listed name")
+    scan_parser = commands.add_parser(
+        "scan",
+        help="report which columns hold a listed name, or with --since which added "
+        "lines and commit messages do",
+    )
     scan_parser.add_argument("--repo", default=".", help="repository root (default: .)")
+    scan_parser.add_argument(
+        "--since",
+        default=None,
+        help="scan only what REF..HEAD adds to tracked files and its commit messages",
+    )
     args = parser.parse_args(argv)
     root = Path(args.repo).resolve()
     try:
@@ -754,6 +1075,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             deny = load(root)
             if deny is None:
                 report, code = {"schema_id": SCHEMA_ID, "state": "no_list", "hits": []}, 0
+            elif args.since is not None:
+                found = scan_diff(root, args.since, deny)
+                report = {
+                    "schema_id": SCHEMA_ID,
+                    "state": "hit" if found["hits"] else "clean",
+                    "since": found["since"],
+                    "base": found["base"],
+                    "commits": found["commits"],
+                    "added_lines": found["added_lines"],
+                    "hit_count": len(found["hits"]),
+                    "hits": [diff_scan_failure([hit]) for hit in found["hits"]],
+                }
+                code = 1 if found["hits"] else 0
             else:
                 hits = scan(root, tracked_stores(root), deny)
                 report = {
