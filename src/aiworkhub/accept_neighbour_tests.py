@@ -321,6 +321,12 @@ def _distinctive_basename(path: str) -> str:
     return name
 
 
+# NF-2026-02839: a short basename the bare rule above drops still names its file when a
+# test spells the path as segments (ROOT / 'data' / 'x.json'); the contract lane owns the
+# pattern, the structural lane (neighbour_select._with_referencing) reuses it from here.
+_path_segment_pattern = _impact.path_segment_pattern
+
+
 def _entry_file(entry: str) -> str:
     """A selected entry's file part, posix form (node ids of one file share it)."""
     return entry.partition("::")[0].replace("\\", "/")

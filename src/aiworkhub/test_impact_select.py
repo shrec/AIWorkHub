@@ -1568,6 +1568,29 @@ def _reflects_on_import(source: bytes) -> bool:
 CONTRACT_MIN_NAME_CHARS = 6
 CONTRACT_MIN_PATCHED_NAME_CHARS = 3
 CONTRACT_MIN_LITERAL_CHARS = 8
+_QUOTE = "[\"']"
+
+
+def path_segment_pattern(path: str) -> str | None:
+    """The regex source of ``path`` spelled as segments, or None without a parent (NF-2026-02839).
+
+    A test opens ``data/x.json`` as ``ROOT / 'data' / 'x.json'`` or
+    ``os.path.join(ROOT, 'data', 'x.json')``: the full path never occurs in its text and a
+    short basename alone names nothing. The parent-directory literal (or a literal holding
+    a trailing run of the parent's segments, ``'pkg/data'``) followed by the basename
+    literal, joined by ``/`` or ``,`` with optional spaces, in either quote style, names the
+    file whatever the basename's length. One definition for the static neighbour lane
+    (:func:`aiworkhub.neighbour_select._with_referencing`) and the contract lane.
+    """
+    parent, sep, name = path.rpartition("/")
+    parts = [part for part in parent.split("/") if part] if sep else []
+    if not parts or not name:
+        return None
+    suffixes = sorted(
+        {"/".join(parts[start:]) for start in range(len(parts))}, key=lambda item: (-len(item), item)
+    )
+    directory = "|".join(re.escape(item) for item in suffixes)
+    return rf"{_QUOTE}(?:{directory}){_QUOTE}\s*[/,]\s*{_QUOTE}{re.escape(name)}{_QUOTE}"
 CONTRACT_MAX_LITERAL_CHARS = 160
 CONTRACT_MAX_TERM_TEST_FILES = 24
 CONTRACT_MAX_TERMS = 512
@@ -2869,6 +2892,7 @@ class _Selector:
         new_content = self._contract_new_content(changes)
         searched: list[tuple[str, str, str, bool]] = []  # (kind, needle, reason, capped)
         symbols: list[tuple[str, str]] = []
+        segmented: list[tuple[str, str, re.Pattern[bytes]]] = []  # (path, basename, segment regex)
         patches: list[tuple[str, frozenset[str]]] = []
         for change in changes:
             path = change.path
@@ -2886,6 +2910,11 @@ class _Selector:
             searched.append(("path", path, f"names_path:{path}", False))
             if basename != path and len(basename) >= CONTRACT_MIN_LITERAL_CHARS:
                 searched.append(("path", basename, f"names_path:{path}", True))
+            # NF-2026-02839: a non-Python file opened as ROOT / 'data' / 'x.json' names its
+            # path whatever the basename's length; the bare-basename rule keeps its minimum.
+            segments = None if path.endswith(".py") else path_segment_pattern(path)
+            if segments is not None:
+                segmented.append((path, basename, re.compile(segments.encode("utf-8", "surrogateescape"))))
             searched.extend(
                 ("literal", literal, f"names_literal:{path}:{literal[:80]}", True)
                 for literal in sorted(terms.literals - {path, basename})
@@ -2897,12 +2926,17 @@ class _Selector:
             patched = frozenset(name for name in names if len(name.lstrip("_")) >= CONTRACT_MIN_PATCHED_NAME_CHARS)
             if patched and path.endswith(".py"):
                 patches.append((path, patched))
-        stats["contract_terms"] = len(searched) + len(symbols)
+        stats["contract_terms"] = len(searched) + len(symbols) + len(segmented)
         if len(searched) > CONTRACT_MAX_TERMS:
             return {}, stats, f"contract_terms_over_limit:{len(searched)}:{CONTRACT_MAX_TERMS}"
         for kind, needle, reason, capped in searched:
             raw = needle.encode("utf-8", "surrogateescape")
             stage(kind, needle, (p for p in unchanged if raw in sources[p]), reason, capped)
+        for path, name, pattern in segmented:
+            # The basename substring is the cheap filter; the regex confirms the segments.
+            raw = name.encode("utf-8", "surrogateescape")
+            hits = (p for p in unchanged if raw in sources[p] and pattern.search(sources[p]))
+            stage("path", path, hits, f"names_path:{path}", False)
         for path, name in symbols:
             hits = (p for p in unchanged if name in facts[p].identifiers)
             stage("name", name, hits, f"names_symbol:{path}::{name}", True)

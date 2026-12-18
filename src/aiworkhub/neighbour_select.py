@@ -1058,6 +1058,7 @@ def _with_referencing(
         _collected_tests,
         _distinctive_basename,
         _non_python_paths,
+        _path_segment_pattern,
         _production_paths,
         _read_test,
         _referencing_rank,
@@ -1082,6 +1083,13 @@ def _with_referencing(
         named_paths = tuple(dict.fromkeys((*selection.production_paths, *extra)))
         selection = replace(selection, production_paths=named_paths)
     basenames = sorted({name for name in map(_distinctive_basename, extra) if name})
+    # NF-2026-02839: ROOT / 'data' / 'x.json' names data/x.json at the full-path rank,
+    # whatever the basename's length; the basename is only the substring prefilter here.
+    segments = [
+        (path.rsplit("/", 1)[-1], re.compile(source))
+        for path in extra
+        if (source := _path_segment_pattern(path)) is not None
+    ]
     if not stems and not extra and not production:
         return selection
     named = _advice._command_names(
@@ -1099,6 +1107,7 @@ def _with_referencing(
         + tuple(f"{stem.upper()}_MAX_LINES" for stem in stems)
         + tuple(extra)
         + tuple(basenames)
+        + tuple(name for name, _pattern in segments)
     )
 
     def rank(text: str) -> int | None:
@@ -1109,6 +1118,8 @@ def _with_referencing(
         if found is not None:
             return found
         if any(path in text for path in extra):
+            return 2
+        if any(name in text and pattern.search(text) for name, pattern in segments):
             return 2
         return 3 if any(name in text for name in basenames) else None
 
