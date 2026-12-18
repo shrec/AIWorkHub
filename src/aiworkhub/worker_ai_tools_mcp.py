@@ -10905,21 +10905,24 @@ def _validation_child_env(
     # launch env -- the coordinator lane's own helpers in its own order, read from
     # the launch-bound canonical repo, so a package-manager compiler earlier on
     # PATH cannot win here while the same row passes at finalization.
-    from .toolchain_registry import toolchain_for_launch
+    # NF-2026-02811: ``toolchain_row_env`` also puts every registered root ahead
+    # of the ambient PATH, exactly as the coordinator lane does.
+    from .toolchain_registry import toolchain_for_launch, toolchain_row_env
     from .validation_row_env import apply_resolved_overlay
 
     overlay = resolution.get("row_env_overlay")
     env = apply_resolved_overlay(env, overlay if isinstance(overlay, Mapping) else None)
     argv = resolution.get("argv") or ()
     repo = getattr(workspace, "repo", None)
+    registry_root = Path(repo) if repo is not None else None
     toolchain = (
-        toolchain_for_launch(
-            str(argv[0]), registry_root=Path(repo) if repo is not None else None
-        )
+        toolchain_for_launch(str(argv[0]), registry_root=registry_root)
         if argv and _coordinator_lane_applies_toolchain_env()
         else None
     )
-    return toolchain.launch_env(env) if toolchain is not None else env
+    if toolchain is None:
+        return env
+    return toolchain_row_env(toolchain, env, registry_root=registry_root)
 
 
 def _coordinator_lane_applies_toolchain_env() -> bool:

@@ -6448,6 +6448,7 @@ if __package__:
         _resolve_trusted_system_validation_executable,
         registered_toolchain,
         toolchain_for_launch,
+        toolchain_row_env,
         toolchain_unreachable_reason,
     )
     from .validation_toolchains import (
@@ -11611,7 +11612,8 @@ def _run_appcontainer_validation(
         env = {**env, **build_tool_env(env, appcontainer=True)}
     toolchain = toolchain_for_launch(executable)
     if toolchain is not None:
-        env = toolchain.launch_env(env)
+        # NF-2026-02811: launch_env plus every registered root ahead of the ambient PATH.
+        env = toolchain_row_env(toolchain, env)
     launch_argv = effective_argv
     if (
         env.get("TMPDIR")

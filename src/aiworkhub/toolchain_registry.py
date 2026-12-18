@@ -419,6 +419,63 @@ def toolchain_for_launch(
     return None
 
 
+def registered_root_dirs(registry: ToolchainRegistry) -> tuple[str, ...]:
+    """The executable directory of every root ``registry`` registers (NF-2026-02811).
+
+    ``<root>/bin`` when that is a directory, else the root itself; registry
+    order (entries sorted by id, roots as declared), first occurrence wins.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for toolchain in registry.toolchains:
+        for root in toolchain.roots:
+            candidate = os.path.join(root, "bin")
+            directory = candidate if os.path.isdir(candidate) else root
+            key = _norm(directory)
+            if key not in seen:
+                seen.add(key)
+                out.append(directory)
+    return tuple(out)
+
+
+def toolchain_row_env(
+    toolchain: Toolchain | None,
+    env: Mapping[str, str],
+    *,
+    registry_root: Path | None = None,
+) -> dict[str, str]:
+    """The row env both validation lanes launch ``toolchain``'s head with (NF-2026-02811).
+
+    :meth:`Toolchain.launch_env`, then the executable directory of every root
+    registered in the ``registry_root`` registry (:func:`registered_root_dirs`)
+    after the selected entry's ``path_prepend`` and ahead of the ambient PATH,
+    so a tool the head spawns by bare name (the compiler a CMake preset names,
+    make, ninja) comes from its registered root -- even when it is registered
+    as a different entry -- and not from a copy earlier on the ambient PATH.
+    Directories already in ``path_prepend`` are not repeated; when none remain
+    the :meth:`Toolchain.launch_env` result is returned unchanged.  No toolchain
+    leaves ``env`` as it is.  ``registry_root`` is the root ``toolchain`` was
+    selected from (``None``: the canonical default).
+    """
+    if toolchain is None:
+        return dict(env)
+    out = toolchain.launch_env(env)
+    leading = {_norm(directory) for directory in toolchain.path_prepend}
+    extra = [
+        directory
+        for directory in registered_root_dirs(load_registry(registry_root))
+        if _norm(directory) not in leading
+    ]
+    if not extra:
+        return out
+    path_key = next((key for key in out if key.upper() == "PATH"), "PATH")
+    existing = env.get(path_key)
+    out[path_key] = os.pathsep.join(
+        [*toolchain.path_prepend, *extra, *([existing] if existing else [])]
+    )
+    return out
+
+
 # NF-2026-01090: the POSIX PATH the validation lane runs commands with
 # (``worker_workspace.sanitized_env``). A bare system tool is resolved on THIS
 # path first, so the executable that is resolved is the one the lane would find.
