@@ -1160,6 +1160,70 @@ def _record_lane_fallback(
     return True
 
 
+# --- provider_auth lane veto and one bounded auth relaunch (NF-2026-02855) ---
+#
+# A fallback must not land on a lane whose provider just failed authentication,
+# and a fallback that itself dies of provider_auth gets ONE relaunch on the
+# target card's own adapter.  Both read the process ledger the launcher already
+# holds (``manager._latest_by_request``); no new store.  A ledger that cannot be
+# read raises to the fail-closed wrapper, and a row whose time cannot be read
+# counts as recent.
+LANE_AUTH_FAILURE_WINDOW_SECONDS = 3600
+# The auth relaunch's task id: the fallback's own id plus "2".  Derived, so it is
+# the durable once-guard, and an id carrying it is never relaunched again.
+LANE_FALLBACK_AUTH_RETRY_TASK_SUFFIX = LANE_FALLBACK_TASK_SUFFIX + "2"
+_PROVIDER_AUTH_FAILURE_CLASS = "provider_auth"
+_PROVIDER_AUTH_ERROR_CODE = "authentication_failed"
+
+
+def lane_provider_auth_failure(row: Any) -> bool:
+    """Whether a ledger row is a worker failure typed as a provider authentication one."""
+    from .terminal_failure_classification import FAILURE_CLASS_CREDENTIAL
+
+    if not hasattr(row, "get") or row.get("state") != "worker_failed":
+        return False
+    provider_error = row.get("provider_error")
+    sources = [row, provider_error] if hasattr(provider_error, "get") else [row]
+    classes = {str(src.get("failure_class") or "").strip().lower() for src in sources}
+    codes = {str(src.get("error_code") or "").strip().lower() for src in sources}
+    return bool(
+        classes & {_PROVIDER_AUTH_FAILURE_CLASS, FAILURE_CLASS_CREDENTIAL}
+        or _PROVIDER_AUTH_ERROR_CODE in codes
+    )
+
+
+def _auth_failure_is_recent(row: Mapping[str, Any], now: Any) -> bool:
+    from datetime import timezone
+    from datetime import datetime as _datetime
+
+    try:
+        stamp = _datetime.fromisoformat(str(row.get("timestamp") or "").replace("Z", "+00:00"))
+    except ValueError:
+        return True  # an unreadable time is never read as old
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (now - stamp).total_seconds() <= LANE_AUTH_FAILURE_WINDOW_SECONDS
+
+
+def recent_provider_auth_failed_lanes(manager: Any) -> tuple[frozenset[str], frozenset[str]]:
+    """Adapter ids (and runners of rows naming no adapter) with a recent auth failure."""
+    from datetime import datetime as _datetime
+    from datetime import timezone
+
+    now = _datetime.now(timezone.utc)
+    adapters: set[str] = set()
+    runners: set[str] = set()
+    for row in manager._latest_by_request().values():
+        if not lane_provider_auth_failure(row) or not _auth_failure_is_recent(row, now):
+            continue
+        adapter = str(row.get("adapter_id") or "")
+        if adapter:
+            adapters.add(adapter)
+        elif row.get("runner"):
+            runners.add(str(row.get("runner")))
+    return frozenset(adapters), frozenset(runners)
+
+
 def _next_launchable_lane(
     manager: Any,
     target_card: Any,
@@ -1173,11 +1237,17 @@ def _next_launchable_lane(
     Workforce-ranked lanes come first (the failed route and its whole adapter
     are excluded, so the ranker cannot hand the same lane back); the target
     card's own adapter (``claude_cli`` for a claude runner) is the last resort.
-    Both go through the orchestrator's own launchability rules.
+    Both go through the orchestrator's own launchability rules, and neither may
+    be a lane with a recent provider authentication failure in the ledger.
     """
     from . import review_orchestrator as ro
 
     adapter_id = failed[1]
+    auth_adapters, auth_runners = recent_provider_auth_failed_lanes(manager)
+
+    def _auth_failed(runner: str, adapter: str) -> bool:
+        return adapter in auth_adapters or runner in auth_runners
+
     ranker_error = ""
     try:
         route = ro.select_reviewer_route(
@@ -1185,7 +1255,9 @@ def _next_launchable_lane(
             task_id,
             lens,
             excluded_routes=frozenset({failed}),
-            excluded_adapters=frozenset({adapter_id}) if adapter_id else frozenset(),
+            excluded_adapters=(
+                frozenset({adapter_id} if adapter_id else ()) | auth_adapters
+            ),
         )
     except Exception as exc:  # noqa: BLE001 -- no ranked lane: try the card's own adapter
         # The fallback stays, but the ranker's fault is named, never silent.
@@ -1199,7 +1271,10 @@ def _next_launchable_lane(
             str(route.get("adapter_id") or ""),
             str(route.get("model") or ""),
         )
-        if picked[0] and picked[1] and picked != failed and picked[1] != adapter_id:
+        if (
+            picked[0] and picked[1] and picked != failed and picked[1] != adapter_id
+            and not _auth_failed(picked[0], picked[1])
+        ):
             return {
                 "runner": picked[0], "adapter_id": picked[1], "model": picked[2],
                 "source": "workforce_ranked",
@@ -1211,12 +1286,101 @@ def _next_launchable_lane(
         folded, absent = ro.fold_reviewer_runner(own_runner)
         own_model = str(card.get("model") or "")
         candidate = {"runner": folded, "adapter_id": own_adapter, "model": own_model}
-        if not absent and not ro.reviewer_route_adapter_refusal(candidate):
+        if (
+            not absent
+            and not _auth_failed(folded, own_adapter)
+            and not ro.reviewer_route_adapter_refusal(candidate)
+        ):
             lane = {**candidate, "source": "target_card_adapter"}
             if ranker_error:
                 lane["ranker_error"] = ranker_error
             return lane
     return None
+
+
+def _relaunch_auth_failed_fallback(
+    manager: Any,
+    *,
+    latest: Mapping[str, Any],
+    event: Mapping[str, Any],
+    target_card: Any,
+    target_claim_epoch: str,
+    automatic: bool,
+    owner_kwargs: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Relaunch a fallback reviewer that died of provider_auth, once, on the card's adapter.
+
+    The new task id is the fallback's plus ``2``; a ledger row carrying it is the
+    spent slot.  Anything unproven (not automatic, not an auth failure, no
+    recorded first attempt, no card adapter, the same adapter again) does nothing.
+    """
+    from . import review_orchestrator as ro
+
+    task_id = str(owner_kwargs.get("reviewer_task_id") or "")
+    lens = str(owner_kwargs.get("lens") or "")
+    if not automatic or not lane_provider_auth_failure(event):
+        return None
+    if not task_id.endswith(LANE_FALLBACK_TASK_SUFFIX):
+        return None  # only a fallback reviewer is relaunched
+    spent = _spent_lane_record(latest, task_id)
+    if spent is None:
+        return None
+    retry_task_id = (
+        task_id[: -len(LANE_FALLBACK_TASK_SUFFIX)] + LANE_FALLBACK_AUTH_RETRY_TASK_SUFFIX
+    )
+    if any(_auth_retry_slot_spent(row, retry_task_id) for row in latest.values()):
+        return None  # this lens already spent its auth relaunch, launched or refused
+    attempt = _lane_attempt(event, owner_kwargs)
+    card = target_card if hasattr(target_card, "get") else {}
+    own_runner = str(card.get("runner") or "")
+    own_adapter = str(card.get("adapter_id") or "")
+    if not own_runner or not own_adapter or own_adapter == attempt["adapter_id"]:
+        return None
+    folded, absent = ro.fold_reviewer_runner(own_runner)
+    candidate = {"runner": folded, "adapter_id": own_adapter, "model": str(card.get("model") or "")}
+    auth_adapters, auth_runners = recent_provider_auth_failed_lanes(manager)
+    if (
+        absent
+        or own_adapter in auth_adapters
+        or folded in auth_runners
+        or ro.reviewer_route_adapter_refusal(candidate)
+    ):
+        return None
+    retry = {"task_id": retry_task_id, **candidate, "source": "target_card_adapter"}
+    record = {
+        "schema_id": LANE_FALLBACK_SCHEMA_ID,
+        "lens": lens,
+        "outcome": "auth_retry_launched",
+        "failure_class": _PROVIDER_AUTH_FAILURE_CLASS,
+        "first_attempt": dict(spent["first_attempt"]),
+        "fallback_attempt": attempt,
+        "auth_retry_attempt": retry,
+    }
+    if not _record_lane_fallback(manager, event, record):
+        return None
+    receipt = launch_quality_reviewer(
+        manager,
+        target_request_id=str(owner_kwargs.get("target_request_id") or ""),
+        target_task_id=str(owner_kwargs.get("target_task_id") or ""),
+        reviewer_task_id=retry_task_id,
+        runner=candidate["runner"],
+        adapter_id=candidate["adapter_id"],
+        lens=lens,
+        model=candidate["model"] or None,
+        timeout_seconds=int(owner_kwargs.get("timeout_seconds") or 1800),
+        target_claim_epoch=target_claim_epoch,
+    )
+    if hasattr(receipt, "get") and receipt.get("ok") is True:
+        return record
+    refused = {
+        **record,
+        "outcome": "auth_retry_launch_refused",
+        "retry_error": str(
+            (receipt.get("error") if hasattr(receipt, "get") else "") or "non_ok_receipt"
+        )[:_LANE_REASON_LIMIT],
+    }
+    _record_lane_fallback(manager, event, refused)
+    return refused
 
 
 def _spent_lane_record(
@@ -1232,6 +1396,87 @@ def _spent_lane_record(
             and hasattr(record.get("first_attempt"), "get")
         ):
             return record
+    return None
+
+
+def _auth_retry_slot_spent(row: Any, retry_task_id: str) -> bool:
+    """Whether ``row`` is the lens's auth relaunch or records one, launched or refused.
+
+    A refused launch leaves no ``retry_task_id`` row, only the fallback's
+    ``lane_fallback`` record naming it; counting that record too keeps the
+    periodic recovery pass from retrying a refused launch on every tick.
+    """
+    if not hasattr(row, "get"):
+        return False
+    if row.get("task_id") == retry_task_id:
+        return True
+    record = row.get("lane_fallback")
+    retry = record.get("auth_retry_attempt") if hasattr(record, "get") else None
+    return hasattr(retry, "get") and retry.get("task_id") == retry_task_id
+
+
+def relaunch_auth_failed_fallback_for_lens(
+    manager: Any,
+    *,
+    target_card: Any,
+    target_task_id: str,
+    target_request_id: str,
+    target_claim_epoch: str,
+    lens: str,
+) -> dict[str, Any] | None:
+    """Relaunch the lens's provider_auth-dead fallback reviewer, once, from the ledger.
+
+    The owner thread returns at provider commit, long before a fallback that
+    dies of provider_auth ends ``worker_failed``, so the periodic review-ready
+    recovery pass calls this for each lens still owed.  Every input comes from
+    the ledger row itself: the fallback is a row whose task id carries the
+    fallback suffix (never the retry suffix), bound to exactly this target
+    request, task and lens by its sealed ``quality_review_attempt``.  Only the
+    automatic path ever derives a ``-lanefb`` id and records the first attempt
+    that ``_relaunch_auth_failed_fallback`` demands, so a hand-launched or hedge
+    attempt is never relaunched.  Returns the ``auth_retry_launched`` record, or
+    ``None`` when nothing was launched.  A ledger read fault raises to the caller.
+    """
+    latest = manager._latest_by_request()
+    for row in list(latest.values()):
+        if not hasattr(row, "get") or row.get("state") != "worker_failed":
+            continue
+        task_id = str(row.get("task_id") or "")
+        if not task_id.endswith(LANE_FALLBACK_TASK_SUFFIX):
+            continue  # also excludes the retry id, which ends in the retry suffix
+        sealed = row.get("quality_review_attempt")
+        if not hasattr(sealed, "get") or (
+            str(sealed.get("target_request_id") or ""),
+            str(sealed.get("target_task_id") or ""),
+            str(sealed.get("lens") or ""),
+        ) != (str(target_request_id), str(target_task_id), str(lens)):
+            continue
+        sealed_epoch = str(sealed.get("target_claim_epoch") or "")
+        if sealed_epoch and str(target_claim_epoch or "") and sealed_epoch != str(target_claim_epoch):
+            continue  # another claim's reviewer
+        if not lane_provider_auth_failure(row):
+            continue
+        record = _relaunch_auth_failed_fallback(
+            manager,
+            latest=latest,
+            event=row,
+            target_card=target_card,
+            target_claim_epoch=str(target_claim_epoch or sealed_epoch),
+            automatic=True,
+            owner_kwargs={
+                "request_id": str(row.get("request_id") or ""),
+                "target_request_id": str(target_request_id),
+                "target_task_id": str(target_task_id),
+                "reviewer_task_id": task_id,
+                "runner": str(row.get("runner") or ""),
+                "adapter_id": str(row.get("adapter_id") or ""),
+                "model": str(row.get("model") or ""),
+                "lens": str(lens),
+                "timeout_seconds": row.get("timeout_seconds") or 1800,
+            },
+        )
+        if hasattr(record, "get") and record.get("outcome") == "auth_retry_launched":
+            return dict(record)
     return None
 
 
@@ -1258,6 +1503,18 @@ def relaunch_blocked_reviewer_on_next_lane(
     event = latest.get(request_id)
     if not request_id or not task_id or not hasattr(event, "get"):
         return None
+    if task_id.endswith(LANE_FALLBACK_AUTH_RETRY_TASK_SUFFIX):
+        return None  # the one auth relaunch is itself never relaunched
+    if event.get("state") == "worker_failed" and task_id.endswith(LANE_FALLBACK_TASK_SUFFIX):
+        return _relaunch_auth_failed_fallback(
+            manager,
+            latest=latest,
+            event=event,
+            target_card=target_card,
+            target_claim_epoch=target_claim_epoch,
+            automatic=automatic,
+            owner_kwargs=owner_kwargs,
+        )
     if event.get("state") != "blocked":
         return None
     attempt = _lane_attempt(event, owner_kwargs)

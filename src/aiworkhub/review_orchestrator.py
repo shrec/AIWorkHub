@@ -3318,6 +3318,34 @@ def _manager_lens_lookup(
     return _lookup
 
 
+def _relaunch_auth_dead_fallbacks(
+    manager: Any, identity: Mapping[str, Any], target_card: Any, lenses: Iterable[str],
+) -> bool:
+    """Whether any owed lens had its provider_auth-dead lane fallback relaunched.
+
+    NF-2026-02855: the launcher owns the rule (one relaunch on the card's own
+    adapter, only for an automatic ``-lanefb`` attempt); this only offers it each
+    still-owed lens. Fail closed: any fault leaves the lens exactly as it was.
+    """
+    from . import process_launcher_quality_reviewer as _qr
+
+    for lens in lenses:
+        try:
+            record = _qr.relaunch_auth_failed_fallback_for_lens(
+                manager,
+                target_card=target_card,
+                target_task_id=str(identity.get("target_task_id") or ""),
+                target_request_id=str(identity.get("target_request_id") or ""),
+                target_claim_epoch=str(identity.get("claim_epoch") or ""),
+                lens=lens,
+            )
+        except Exception:  # noqa: BLE001 -- the lens stays as it was
+            continue
+        if isinstance(record, Mapping) and record.get("outcome") == "auth_retry_launched":
+            return True
+    return False
+
+
 # NF-2026-02277: the prefix every recovery skip reason carries on its target.
 _RECOVERY_SKIP_PREFIX = "review_recovery_skipped:"
 
@@ -3793,6 +3821,16 @@ def recover_review_ready_targets(
         if not missing:
             skipped += 1
             _recovery_reason(reasons, "already_present")
+            continue
+        # NF-2026-02855: a lane-fallback reviewer that died of provider_auth is
+        # only seen dead HERE (its owner returned at provider commit), so this
+        # pass gives its lens the one bounded relaunch on the card's own adapter.
+        if _relaunch_auth_dead_fallbacks(
+            manager, identity, status_card if isinstance(status_card, Mapping) else card,
+            missing,
+        ):
+            ensured += 1
+            _recovery_reason(reasons, "auth_retry_launched")
             continue
         if all(coverage[lens] == _COVERAGE_EXHAUSTED for lens in missing):
             # Every lens still owed has spent its whole retry ceiling on dead
