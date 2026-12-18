@@ -933,6 +933,11 @@ class TreeIdentity(str):
     # NF-2026-02517: the digest of every identity input except the uncommitted
     # canonical delta; a receipt-reuse decision may waive only that one input.
     stable: str | None = None
+    # NF-2026-02826: the digest of what canonical drift cannot move (candidate,
+    # commands, toolchain, route, interpreter), and of canonical itself (HEAD plus
+    # its uncommitted delta outside the candidate).
+    run_inputs: str | None = None
+    canonical: str | None = None
 
     def __new__(
         cls,
@@ -942,12 +947,16 @@ class TreeIdentity(str):
         head_oid: str | None,
         closure: Iterable[str] = (),
         stable: str | None = None,
+        run_inputs: str | None = None,
+        canonical: str | None = None,
     ) -> "TreeIdentity":
         self = super().__new__(cls, digest)
         self.key = key
         self.head_oid = head_oid
         self.closure = frozenset(closure)
         self.stable = stable
+        self.run_inputs = run_inputs
+        self.canonical = canonical
         return self
 
 
@@ -1013,12 +1022,20 @@ def _identity_record_fields(identity: Any) -> dict[str, Any]:
             "moved_paths_outside_closure": None,
         }
     stable = getattr(identity, "stable", None)
+    run_inputs = getattr(identity, "run_inputs", None)
     return {
         "tree_identity_key": getattr(identity, "key", EXACT_HEAD_KEY),
         "tree_identity_head_oid": getattr(identity, "head_oid", None),
         "moved_paths_outside_closure": 0,
         # NF-2026-02517: only a snapshot carrying this may be reused by decision.
         **({"tree_identity_stable_sha256": stable} if isinstance(stable, str) else {}),
+        # NF-2026-02826: only a snapshot carrying this may lend rows across drift
+        # plus a correction.
+        **(
+            {"tree_identity_run_inputs_sha256": run_inputs}
+            if isinstance(run_inputs, str)
+            else {}
+        ),
     }
 
 
@@ -1186,19 +1203,25 @@ def combined_tree_identity(
                 if key == CLOSURE_KEY
                 else None
             ),
+            run_inputs=_semantic_digest({
+                name: value
+                for name, value in payload.items()
+                if name not in {"identity_key", "canonical_delta", *anchor}
+            }),
+            canonical=_semantic_digest(
+                {"head_oid": head_oid, "canonical_delta": canonical_delta}
+            ),
         )
     except Exception:  # noqa: BLE001 -- any doubt means "run the validations"
         return None
 
 
-def _reusable_finalizer_rows(
-    reuse: Mapping[str, Any] | None,
-    *,
-    identity: str | None,
-    workspace: WorkerWorkspace,
-    command_count: int,
-) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
-    if identity is None or not isinstance(reuse, Mapping):
+def _passing_finalizer_rows(
+    reuse: Mapping[str, Any] | None, *, workspace: WorkerWorkspace, command_count: int
+) -> tuple[Mapping[str, Any], list[Mapping[str, Any]]] | None:
+    """This request's recorded snapshot and its rows, when every row is there and passed."""
+
+    if not isinstance(reuse, Mapping):
         return None
     recorded = reuse.get("full_validation_snapshot")
     rows = reuse.get("validations")
@@ -1210,9 +1233,6 @@ def _reusable_finalizer_rows(
         or recorded.get("validations_all_passed") is not True
     ):
         return None
-    decided = recorded.get("tree_identity_sha256") != identity
-    if decided and not _receipt_decision_covers(reuse, recorded, identity, workspace):
-        return None
     if not rows or len(rows) != command_count:
         return None
     for row in rows:
@@ -1222,6 +1242,27 @@ def _reusable_finalizer_rows(
             or validation_runner._is_failing_row(row)
         ):
             return None
+    return recorded, list(rows)
+
+
+def _reusable_finalizer_rows(
+    reuse: Mapping[str, Any] | None,
+    *,
+    identity: str | None,
+    workspace: WorkerWorkspace,
+    command_count: int,
+) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
+    if identity is None or not isinstance(reuse, Mapping):
+        return None
+    passing = _passing_finalizer_rows(
+        reuse, workspace=workspace, command_count=command_count
+    )
+    if passing is None:
+        return None
+    recorded, rows = passing
+    decided = recorded.get("tree_identity_sha256") != identity
+    if decided and not _receipt_decision_covers(reuse, recorded, identity, workspace):
+        return None
     source = reuse.get("reused_from")
     named = source if source in _NAMED_REUSE_SOURCES else "finalization"
     # Rows the worker produced say so in terminal evidence and the review packet.
@@ -1325,7 +1366,7 @@ def run_full_snapshot_validations(
         _finalize_dispatch.note_validating(len(commands))
         return reused
     # NF-2026-02586: the rows a selector proof carried over are not executed.
-    proven, semantic_evidence = _semantic_proven_rows(reuse, commands)
+    proven, semantic_evidence = _semantic_proven_rows(reuse, commands, identity)
     snapshot, combined_tree = create_snapshot(workspace, authority, candidate)
     materialize_ms = int((time.monotonic() - materialize_started) * 1000)
     try:
@@ -1867,7 +1908,7 @@ def run_union_validations_once(
     # NF-2026-01043: incremental by default -- a retried accept re-executes only
     # the rows whose recorded digest is unknown, changed, or failed.
     # NF-2026-02586: and none whose earlier pass a selector proof carried over.
-    proven, semantic_evidence = _semantic_proven_rows(reuse, commands)
+    proven, semantic_evidence = _semantic_proven_rows(reuse, commands, identity)
     rows = _run_declared_incrementally(
         workspace,
         authority,
@@ -1924,6 +1965,9 @@ SEMANTIC_DECISION_REUSED = "reused"
 SEMANTIC_DECISION_RERUN = "rerun"
 SEMANTIC_TRIGGER_HEAD_MOVE = "head_move"
 SEMANTIC_TRIGGER_MANAGER_CORRECTION = "manager_correction"
+SEMANTIC_TRIGGER_DRIFT_PLUS_CORRECTION = "drift_plus_correction"
+# NF-2026-02826: the canonical state (``TreeIdentity.canonical``) a block was proven on.
+_SEMANTIC_CANONICAL_PIN_KEY = "canonical_sha256"
 # Beyond this many paths the selector is not consulted and every row runs: it
 # bounds the selector's argv and the synthetic commits' git calls.
 SEMANTIC_PATH_LIMIT = 512
@@ -2210,9 +2254,13 @@ def semantic_row_reuse(
 
 
 def _semantic_proven_rows(
-    reuse: Mapping[str, Any] | None, commands: list[str]
+    reuse: Mapping[str, Any] | None, commands: list[str], identity: Any = None
 ) -> tuple[dict[int, dict[str, Any]], dict[str, Any] | None]:
-    """``(index -> carried-over row, evidence)``; ``({}, None)`` without a semantic block."""
+    """``(index -> carried-over row, evidence)``; ``({}, None)`` without a semantic block.
+
+    A block that names the canonical state it was proven on (NF-2026-02826) carries
+    nothing over unless ``identity``, the tree about to run, was measured on it.
+    """
 
     block = reuse.get(SEMANTIC_ROW_REUSE_KEY) if isinstance(reuse, Mapping) else None
     if not isinstance(block, Mapping):
@@ -2222,17 +2270,24 @@ def _semantic_proven_rows(
         "trigger": str(block.get("trigger") or ""),
     }
     decisions, rows = block.get("decisions"), block.get("rows")
+    refusal = ""
     if not (
         isinstance(decisions, list)
         and isinstance(rows, list)
         and len(decisions) == len(rows) == len(commands)
     ):
+        refusal = "semantic_reuse_misaligned"
+    elif _SEMANTIC_CANONICAL_PIN_KEY in block:
+        pinned = block[_SEMANTIC_CANONICAL_PIN_KEY]
+        if not isinstance(pinned, str) or pinned != getattr(identity, "canonical", None):
+            refusal = "canonical_moved_since_proof"
+    if refusal:
         evidence["decisions"] = [
             {
                 "index": index,
                 "command": command,
                 "decision": SEMANTIC_DECISION_RERUN,
-                "reason": "semantic_reuse_misaligned",
+                "reason": refusal,
                 "selector_digest": "",
             }
             for index, command in enumerate(commands)
@@ -2524,6 +2579,128 @@ def correction_semantic_reuse(
     return semantic_row_reuse(
         commands, matched[0], proof, trigger=SEMANTIC_TRIGGER_MANAGER_CORRECTION
     )
+
+
+def _drifted_finalizer_base(
+    recorded: Mapping[str, Any], identity: Any, candidate: Iterable[str]
+) -> str | None:
+    """The commit the finalizer's rows ran on, when only canonical can have moved since.
+
+    The uncorrected candidate, the commands, the toolchain, the route and the
+    interpreter must be the recorded ones, and the recorded tree must hold no
+    uncommitted canonical path: the bytes of one are not recorded, so no diff can
+    show what changed in it.  ``None`` for anything else, and for an older record
+    without these facts.
+    """
+    base = recorded.get("snapshot_base_oid")
+    inputs = getattr(identity, "run_inputs", None)
+    if (
+        not isinstance(base, str)
+        or not _OID.fullmatch(base)
+        or recorded.get("tree_identity_head_oid") != base
+        or not isinstance(inputs, str)
+        or recorded.get("tree_identity_run_inputs_sha256") != inputs
+    ):
+        return None
+    combined = recorded.get("combined_tree")
+    delta = combined.get("canonical_delta_paths") if isinstance(combined, Mapping) else None
+    if not isinstance(delta, (list, tuple)) or set(delta) - set(candidate):
+        return None
+    return base
+
+
+def _drift_correction_proof(
+    workspace: WorkerWorkspace,
+    repo: Path,
+    base: str,
+    drift: Iterable[str],
+    candidate: list[str],
+    paths: list[str],
+    originals: Mapping[str, Any],
+) -> dict[str, Any]:
+    """One proof over canonical drift, the candidate and a correction together.
+
+    The HEAD-move proof diffs the finalizer's ``base`` against the accept tree, so
+    it sees the drift and every candidate or corrected line that still differs from
+    canonical.  A correction that puts a candidate line back to its canonical bytes
+    is absent from that diff although the finalizer ran the other bytes: the
+    correction proof supplies those lines.  Both must hold; the selections unite.
+    """
+    moved = _head_move_proof(workspace, repo, base, drift, {*candidate, *paths})
+    if moved.get("ok") is not True:
+        return moved
+    corrected = _correction_proof(workspace, repo, candidate, paths, originals)
+    if corrected.get("ok") is not True:
+        return corrected
+    return {
+        "ok": True,
+        "reason": "selector_proved",
+        **{
+            key: sorted({*moved[key], *corrected[key]}) for key in ("selected", "changed_paths")
+        },
+        "recorded_tests": sorted({*moved["recorded_tests"]} & {*corrected["recorded_tests"]}),
+        "selector_digest": _semantic_digest({
+            "trigger": SEMANTIC_TRIGGER_DRIFT_PLUS_CORRECTION,
+            "drift": moved["selector_digest"],
+            "correction": corrected["selector_digest"],
+        }),
+    }
+
+
+def drift_correction_semantic_reuse(
+    workspace: WorkerWorkspace,
+    authority: Mapping[str, Any],
+    finalizer: Mapping[str, Any] | None,
+    *,
+    identity: Any,
+    candidate: Iterable[str],
+    correction_paths: Iterable[str],
+    originals: Mapping[str, Any],
+    canonical_root: Path,
+) -> dict[str, Any] | None:
+    """NF-2026-02826: per-row decisions when canonical moved AND a correction landed.
+
+    ``None`` -- today's full run -- unless the finalizer's passing rows ran on a
+    known commit that the accept tree differs from only by canonical drift and the
+    correction.  ``identity`` is the combined-tree identity taken before the
+    corrected bytes were written.  The decisions name the canonical state they were
+    proven on, so a canonical that moves again before the run voids them.
+    """
+    commands = declared_validation_commands(authority)
+    passing = _passing_finalizer_rows(
+        finalizer, workspace=workspace, command_count=len(commands)
+    )
+    if not commands or passing is None:
+        return None
+    recorded, rows = passing
+    candidate_list = sorted({str(value) for value in candidate})
+    paths = sorted({str(value) for value in correction_paths})
+    base = _drifted_finalizer_base(recorded, identity, candidate_list)
+    if base is None:
+        return None
+    repo = Path(canonical_root)
+    committed = committed_delta_paths(repo, base, getattr(identity, "head_oid", None))
+    if committed is None:
+        return None
+    drift = committed.union(_worker_workspace._canonical_worktree_delta_paths(repo))
+    if not drift:
+        return None  # the identity missed for a reason that is not drift
+    try:
+        proof = _drift_correction_proof(
+            workspace, repo, base, drift, candidate_list, paths, originals
+        )
+    except Exception as exc:  # noqa: BLE001 -- any doubt runs every row
+        proof = _unproven(
+            {"trigger": SEMANTIC_TRIGGER_DRIFT_PLUS_CORRECTION, "paths": paths},
+            f"selector_error:{type(exc).__name__}",
+        )
+    reuse = semantic_row_reuse(
+        commands, rows, proof, trigger=SEMANTIC_TRIGGER_DRIFT_PLUS_CORRECTION
+    )
+    reuse[SEMANTIC_ROW_REUSE_KEY][_SEMANTIC_CANONICAL_PIN_KEY] = getattr(
+        identity, "canonical", None
+    )
+    return reuse
 
 
 def enforce_behavioral_gate(

@@ -2647,6 +2647,8 @@ def _finalizer_validation_reuse(
     before the corrected bytes were written, a correction instead yields the
     per-row ``semantic_row_reuse`` mapping, which keeps exactly the finalizer
     rows the test-impact selector proves the correction's lines cannot reach.
+    NF-2026-02826: when canonical also moved since finalization, that identity no
+    longer matches and one proof over drift, correction and candidate decides.
     Without those inputs, or on any doubt, it is ``None`` as before.
     """
     if correction_record is not None:
@@ -2665,16 +2667,23 @@ def _finalizer_validation_reuse(
         from . import process_launcher_validation as _validation
 
         try:
-            return _validation.correction_semantic_reuse(
-                workspace,
-                card,
-                recorded,
-                identity=pre_correction_identity,
-                candidate=changed,
-                correction_paths=_correction_paths(correction_record),
-                originals=correction_originals,
-                canonical_root=canonical_root,
-            )
+            for semantic_reuse in (
+                _validation.correction_semantic_reuse,
+                _validation.drift_correction_semantic_reuse,
+            ):
+                reuse = semantic_reuse(
+                    workspace,
+                    card,
+                    recorded,
+                    identity=pre_correction_identity,
+                    candidate=changed,
+                    correction_paths=_correction_paths(correction_record) or (),
+                    originals=correction_originals,
+                    canonical_root=canonical_root,
+                )
+                if reuse is not None:
+                    return reuse
+            return None
         except Exception:  # noqa: BLE001 -- any doubt runs every row
             return None
     evidence = terminal_review.get("evidence")
