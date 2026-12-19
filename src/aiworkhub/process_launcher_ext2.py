@@ -30,12 +30,21 @@ preserves the row.
 from __future__ import annotations
 
 import math
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
+
+from .task_fsm import LEGAL_SOURCE_STATUSES_FOR_TERMINAL_REVIEW
 
 EXPIRED_RESERVATION_REASON = "expired_reservation"
 ORPHANED_RESERVATION_REASON = "orphaned_reservation"  # NF-2026-02594
 DECIDED_NEVER_LAUNCHED_REASON = "task_decided_never_launched"
+EXPIRED_DECIDED_CARD_REASON = "expired_starting_reservation_decided_card"  # NF-2026-02850
+_DECIDED_STATUSES = frozenset(
+    {"archived", "superseded", "finished", "completed", "accepted", "stale_already_done"}
+)
+_DECIDED_WORKER_STATUSES = frozenset({"superseded", "done", "accepted"})
+_LIVE_STATUSES = LEGAL_SOURCE_STATUSES_FOR_TERMINAL_REVIEW  # pending/processing
 _TERMINAL_STATE = "blocked"
 _ERROR_MAX_CHARS = 160
 
@@ -129,6 +138,113 @@ def retire_orphaned_starting_reservations(
     return retired
 
 
+def _quiescent(manager: Any, event: Mapping[str, Any]) -> bool:
+    """True when no preparation progress and no live prewarm keeps the row alive."""
+
+    return not manager._starting_owner_has_progress(
+        event
+    ) and not manager._reviewer_source_graph_prewarm_live_event(event)
+
+
+def _lease_expired(event: Mapping[str, Any], now: float, grace: float) -> bool:
+    """True only for a finite positive lease that ended ``grace`` seconds ago."""
+
+    try:
+        deadline = float(event.get("reservation_expires_at_epoch"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return 0.0 < deadline < math.inf and deadline + grace < now
+
+
+def _read_card(manager: Any, task_id: str, cards: dict[str, Any]) -> Mapping[str, Any] | None:
+    """One bounded card read per task per pass; an unreadable card proves nothing."""
+
+    if task_id not in cards:
+        try:
+            from . import task_store  # local import: cycle-safe
+
+            card = task_store.get_task(manager.repo, task_id)
+        except Exception:  # noqa: BLE001 -- store ambiguity fails closed
+            card = None
+        cards[task_id] = card if isinstance(card, Mapping) else None
+    return cards[task_id]
+
+
+def _card_is_decided(card: Mapping[str, Any] | None, request_id: str) -> bool:
+    """NF-2026-02850: archived/superseded/finished, or owned by another request.
+
+    A card still pending/processing on this very request is not decided,
+    whatever its ``worker_status`` says.  A card that names no request and
+    carries no decided status proves nothing.
+    """
+
+    if card is None:
+        return False
+    status = str(card.get("status") or "").strip().lower()
+    named = {str(card.get(key) or "").strip() for key in ("launch_request_id", "request_id")}
+    named.discard("")
+    if request_id in named and status in _LIVE_STATUSES:
+        return False
+    if str(card.get("archived_at") or "").strip():
+        return True
+    worker_status = str(card.get("worker_status") or "").strip().lower()
+    if status in _DECIDED_STATUSES:
+        return True
+    if status not in _LIVE_STATUSES and worker_status in _DECIDED_WORKER_STATUSES:
+        return True
+    return bool(named) and request_id not in named
+
+
+def _legacy_row_expired(
+    manager: Any,
+    event: Mapping[str, Any],
+    *,
+    now: float,
+    grace: float,
+    parse_durable_pid: ParseDurablePid,
+) -> bool:
+    """Ledger-only half: an expired, quiescent legacy worker row.
+
+    Legacy means no ``provider_launched`` and no owner.  No task-store I/O.
+    """
+
+    if event.get("state") != "starting" or event.get("topic") == "quality_review":
+        return False
+    if "provider_launched" in event or not _pid_null(event, parse_durable_pid):
+        return False
+    owner_pid, owner_ambiguous = parse_durable_pid(event.get("owner_pid"))
+    if owner_pid or owner_ambiguous:
+        return False
+    return _lease_expired(event, now, grace) and _quiescent(manager, event)
+
+
+def decided_starting_requests(
+    manager: Any,
+    rows: Mapping[str, Mapping[str, Any]],
+    *,
+    parse_durable_pid: ParseDurablePid,
+) -> frozenset[str]:
+    """Expired legacy rows whose card is decided (NF-2026-02850).
+
+    Reads the task store, so call it BEFORE the registry lock.  ``rows`` is the
+    caller's lock-free snapshot and is only read.  No grace applies here: the
+    retire pass re-checks each row, with its grace, under the lock.
+    """
+
+    now = time.time()
+    cards: dict[str, Any] = {}
+    decided: set[str] = set()
+    for request_id, event in list(rows.items()):
+        if not _legacy_row_expired(
+            manager, event, now=now, grace=0.0, parse_durable_pid=parse_durable_pid
+        ):
+            continue
+        task_id = str(event.get("task_id") or "").strip()
+        if task_id and _card_is_decided(_read_card(manager, task_id, cards), request_id):
+            decided.add(request_id)
+    return frozenset(decided)
+
+
 def retire_expired_never_launched_reservations(
     manager: Any,
     snapshot: tuple[dict[str, dict[str, Any]], Any],
@@ -136,12 +252,20 @@ def retire_expired_never_launched_reservations(
     now_epoch: Callable[[], float],
     grace_seconds: Callable[[], float],
     parse_durable_pid: ParseDurablePid,
+    decided_requests: frozenset[str] | None = None,
 ) -> int:
-    """Terminalize expired ``provider_launched=False`` pid-null reservations.
+    """Terminalize expired pid-null reservations that can never launch.
 
-    Runs under the caller's registry lock on a proven snapshot.  Returns the
-    number of rows retired.  A snapshot without a proven generation retires
-    nothing (a concurrent append may be hidden behind it).
+    Two kinds: ``provider_launched=False`` rows (``expired_reservation``) and,
+    NF-2026-02850, legacy worker rows without that field or an owner whose
+    request id is in ``decided_requests``
+    (``expired_starting_reservation_decided_card``).  That set comes from
+    :func:`decided_starting_requests`, taken before the lock; ``None`` retires
+    no legacy row.  No card is read or mutated here: this runs under the
+    caller's registry lock on a proven snapshot, and each legacy row is
+    re-checked against it.  Returns the number of rows retired.  A snapshot
+    without a proven generation retires nothing (a concurrent append may be
+    hidden behind it).
     """
 
     latest, generation = snapshot
@@ -151,21 +275,25 @@ def retire_expired_never_launched_reservations(
     grace = grace_seconds()
     retired = 0
     for request_id, event in list(latest.items()):
-        if event.get("state") != "starting" or event.get("provider_launched") is not False:
+        if event.get("state") != "starting":
             continue
-        if not _pid_null(event, parse_durable_pid):
+        if event.get("provider_launched") is False:
+            if not _pid_null(event, parse_durable_pid):
+                continue
+            if not _lease_expired(event, now, grace) or not _quiescent(manager, event):
+                continue
+            reason = EXPIRED_RESERVATION_REASON
+        elif (
+            decided_requests is not None
+            and request_id in decided_requests
+            and _legacy_row_expired(
+                manager, event, now=now, grace=grace, parse_durable_pid=parse_durable_pid
+            )
+        ):
+            reason = EXPIRED_DECIDED_CARD_REASON
+        else:
             continue
-        try:
-            deadline = float(event.get("reservation_expires_at_epoch"))
-        except (TypeError, ValueError, OverflowError):
-            continue
-        if not (0.0 < deadline < math.inf) or deadline + grace >= now:
-            continue
-        if manager._starting_owner_has_progress(event):
-            continue
-        if manager._reviewer_source_graph_prewarm_live_event(event):
-            continue
-        if _append_terminal(manager, latest, request_id, event, EXPIRED_RESERVATION_REASON):
+        if _append_terminal(manager, latest, request_id, event, reason):
             retired += 1
     return retired
 
@@ -177,36 +305,58 @@ def close_never_launched_requests(
 
     The snapshot is taken outside the registry lock and re-proven inside it,
     the same boundary the reconciler uses, so a concurrent spawn commit is
-    never contradicted.
+    never contradicted.  Besides ``provider_launched=False`` rows, an expired
+    legacy worker row whose card is decided is closed too (NF-2026-02850); the
+    card is read before the lock and each row is re-checked inside it.
     """
 
     task_id = str(task_id or "").strip()
     if not task_id:
         return {"state": "skipped_no_task_id", "closed": []}
     candidate = manager._latest_by_request_stable()
+    # Phase one, lock-free: collect the legacy rows, then read their card.
+    now = time.time()
+    expired = {
+        request_id: event.get("reservation_expires_at_epoch")
+        for request_id, event in list(candidate[0].items())
+        if str(event.get("task_id") or "") == task_id
+        and _legacy_row_expired(
+            manager, event, now=now, grace=0.0, parse_durable_pid=parse_durable_pid
+        )
+    }
+    cards: dict[str, Any] = {}
+    card = _read_card(manager, task_id, cards) if expired else None
     with manager._lock, manager._registry_lock():
         proven = manager._resolved_reservation_snapshot(candidate)
         if proven is None or proven[1] is None:
             return {"state": "deferred_ledger_unproven", "closed": []}
         latest = proven[0]
-        closed = [
-            request_id
-            for request_id, event in list(latest.items())
-            if str(event.get("task_id") or "") == task_id
-            and event.get("state") == "starting"
-            # Same scope as the reconciler rule: a reviewer/worker reservation
-            # keeps its own intent-backed (claim-epoch) retirement.
-            and event.get("provider_launched") is False
-            and _pid_null(event, parse_durable_pid)
-            # A live reservation (unexpired or unreadable lease, fresh
-            # preparation heartbeat, live prewarm) is never closed here; the
-            # reconciler rule retires it once that progress stops.
-            and not manager._starting_owner_has_progress(event)
-            and not manager._reviewer_source_graph_prewarm_live_event(event)
-            and _append_terminal(
-                manager, latest, request_id, event, DECIDED_NEVER_LAUNCHED_REASON
-            )
-        ]
+        closed: list[str] = []
+        for request_id, event in list(latest.items()):
+            if str(event.get("task_id") or "") != task_id or event.get("state") != "starting":
+                continue
+            if event.get("provider_launched") is False:
+                # A reviewer/worker reservation without the field keeps its own
+                # intent-backed retirement unless the legacy rule below applies.
+                # A live reservation (unexpired or unreadable lease, fresh
+                # preparation heartbeat, live prewarm) is never closed here; the
+                # reconciler rule retires it once that progress stops.
+                if not _pid_null(event, parse_durable_pid) or not _quiescent(manager, event):
+                    continue
+                reason = DECIDED_NEVER_LAUNCHED_REASON
+            elif (
+                request_id in expired
+                and event.get("reservation_expires_at_epoch") == expired[request_id]
+                and _legacy_row_expired(
+                    manager, event, now=now, grace=0.0, parse_durable_pid=parse_durable_pid
+                )
+                and _card_is_decided(card, request_id)
+            ):
+                reason = EXPIRED_DECIDED_CARD_REASON
+            else:
+                continue
+            if _append_terminal(manager, latest, request_id, event, reason):
+                closed.append(request_id)
     return {"state": "closed", "closed": closed}
 
 

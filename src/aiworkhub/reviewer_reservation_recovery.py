@@ -92,6 +92,7 @@ class ReviewerReservationRecoveryManager(Protocol):
         resolved: bool = False,
         _admission_recovery_authority: object | None = None,
         _unbound_claim_resolutions: dict[str, ClaimResolution] | None = None,
+        _decided_requests: frozenset[str] | None = None,
     ) -> int: ...
 
 
@@ -756,10 +757,15 @@ def reconcile_expired_starting_reservations(
     """
 
     if not resolved:
+        from . import process_launcher_ext2  # local import: cycle-safe
+
         candidate = snapshot or manager._latest_by_request_stable()
         candidate_latest = candidate[0] if isinstance(candidate, tuple) else candidate
         unbound_claim_resolutions = manager._resolve_unbound_reviewer_claims(
             candidate_latest
+        )
+        decided = process_launcher_ext2.decided_starting_requests(  # NF-2026-02850
+            manager, candidate_latest, parse_durable_pid=parse_durable_pid
         )
         with manager._lock, manager._registry_lock():
             proven = manager._resolved_reservation_snapshot(candidate)
@@ -773,6 +779,7 @@ def reconcile_expired_starting_reservations(
                 resolved=True,
                 _admission_recovery_authority=_admission_recovery_authority,
                 _unbound_claim_resolutions=unbound_claim_resolutions,
+                _decided_requests=decided,
             )
 
     now = now_epoch()

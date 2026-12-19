@@ -3896,6 +3896,8 @@ class ProcessManager:
         # unrelated launch acknowledgement waiting on the same lock.
         snapshot = self._latest_by_request_stable()
         unbound_claim_resolutions = self._resolve_unbound_reviewer_claims(snapshot[0])
+        decided = process_launcher_ext2.decided_starting_requests(  # NF-2026-02850
+            self, snapshot[0], parse_durable_pid=_parse_durable_pid)
         try:
             def _decide(proven: Any) -> None:
                 # Decided under the registry lock from a snapshot re-proven by
@@ -3917,6 +3919,7 @@ class ProcessManager:
                         _LAUNCH_RESERVATION_ADMISSION_RECOVERY
                     ),
                     _unbound_claim_resolutions=unbound_claim_resolutions,
+                    _decided_requests=decided,
                 )
                 if self._active_count(latest) >= _configured_limit():
                     raise LaunchRejected("concurrency_limit_reached")
@@ -4758,6 +4761,7 @@ class ProcessManager:
         resolved: bool = False,
         _admission_recovery_authority: object | None = None,
         _unbound_claim_resolutions: dict[str, tuple[str, int | None]] | None = None,
+        _decided_requests: frozenset[str] | None = None,
     ) -> int:
         retired = 0
         if resolved and snapshot is not None:
@@ -4770,7 +4774,7 @@ class ProcessManager:
             # NF-2026-02719: provider-free reservations carry no reviewer claim
             # epoch, so the intent-backed path below can never retire them.
             retired += process_launcher_ext2.retire_expired_never_launched_reservations(
-                self, snapshot, now_epoch=time.time,
+                self, snapshot, now_epoch=time.time, decided_requests=_decided_requests,
                 grace_seconds=lost_recovery_grace_seconds, parse_durable_pid=_parse_durable_pid,
             )
         retired += reviewer_reservation_recovery.reconcile_expired_starting_reservations(
@@ -6689,6 +6693,8 @@ class ProcessManager:
 
         # Snapshot and seal-projection warm-up run before the registry lock.
         snapshot = self._latest_by_request_stable()
+        decided = process_launcher_ext2.decided_starting_requests(  # NF-2026-02850
+            self, snapshot[0], parse_durable_pid=_parse_durable_pid)
         process_event_ledger.sealed_request_field(
             self.process_log_path, "quality_review_attempt"
         )
@@ -6709,7 +6715,7 @@ class ProcessManager:
                 latest = proven[0]
                 # A prefetched resolution applies only to its exact row.
                 self._reconcile_expired_starting_reservations(
-                    proven, resolved=True,
+                    proven, resolved=True, _decided_requests=decided,
                     _unbound_claim_resolutions=recovery._fresh_unbound_claim_resolutions(
                         prefetched["unbound_claim_resolutions"], latest
                     ),
