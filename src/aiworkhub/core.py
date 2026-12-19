@@ -6582,6 +6582,112 @@ def _validation_replay_predecessor_gate_missing(
     )
 
 
+# NF-2026-02848: a WriteLeaseTimeout under load must not strand the automatic
+# validation-only replay or its learning close-out.  Only that exception is
+# retried; the total time spent backing off is bounded by the named constants.
+WRITE_LEASE_RETRY_ATTEMPTS = 3
+WRITE_LEASE_RETRY_BACKOFF_S = 0.25
+WRITE_LEASE_RETRY_TOTAL_BACKOFF_BOUND_S = 2.0
+REPLAY_OWED_KEY = "replay_owed"
+
+
+def retry_on_write_lease_timeout(operation: Any) -> Any:
+    """Run ``operation``; run it again after a ``WriteLeaseTimeout`` within the bound.
+
+    Any other exception propagates at once.  After the last attempt (or once the
+    next backoff would pass the total bound) the final ``WriteLeaseTimeout`` is
+    re-raised so the caller names the real failure.
+    """
+    attempt = 0
+    slept = 0.0
+    while True:
+        attempt += 1
+        try:
+            return operation()
+        except db_writer.WriteLeaseTimeout:
+            delay = WRITE_LEASE_RETRY_BACKOFF_S * attempt
+            if (
+                attempt >= WRITE_LEASE_RETRY_ATTEMPTS
+                or slept + delay > WRITE_LEASE_RETRY_TOTAL_BACKOFF_BOUND_S
+            ):
+                raise
+            time.sleep(delay)
+            slept += delay
+
+
+def _swap_replay_owed(task_id: str, owed: dict[str, Any] | None) -> str:
+    """Set (or, with ``None``, clear) ``replay_owed`` on the stored card, compare-and-swap."""
+    conn = _canonical_connect()
+    try:
+        row = conn.execute("SELECT card_json FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            return "task_missing"
+        raw = row["card_json"]
+        card = json.loads(raw)
+        if not isinstance(card, dict):
+            return "card_unreadable"
+        if owed is None:
+            if REPLAY_OWED_KEY not in card:
+                return "absent"
+            card.pop(REPLAY_OWED_KEY)
+        else:
+            card[REPLAY_OWED_KEY] = owed
+        cur = conn.execute(
+            "UPDATE tasks SET card_json=? WHERE task_id=? AND card_json=?",
+            (
+                json.dumps(
+                    task_store.persistable_card_payload(card), ensure_ascii=False, sort_keys=True
+                ),
+                task_id,
+                raw,
+            ),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return "card_changed"
+        conn.commit()
+        return "written"
+    finally:
+        conn.close()
+
+
+def record_replay_owed(task_id: str, *, category: str, feedback_reason: str) -> dict[str, Any]:
+    """Pin ``replay_owed`` ({category, reason_identity, at}) so the replay is restartable.
+
+    Needs no provider: ``recover_blocked_rework(validation_only_replay=True)``
+    (or a validation_only reject) consumes and clears it.  Never raises; a
+    record that could not be written is reported as ``ok: False`` with its cause.
+    """
+    reason_bytes = str(feedback_reason or "").encode("utf-8")
+    owed = {
+        "category": str(category),
+        "reason_identity": {
+            "bytes": len(reason_bytes),
+            "sha256": hashlib.sha256(reason_bytes).hexdigest(),
+        },
+        "at": datetime.now(timezone.utc).isoformat(),
+    }
+    try:
+        outcome = retry_on_write_lease_timeout(lambda: _swap_replay_owed(task_id, owed))
+    except Exception as exc:  # noqa: BLE001 -- reported, never raised: the reject is committed
+        return {"ok": False, "error": f"replay_owed_not_recorded:{type(exc).__name__}"}
+    if outcome != "written":
+        return {"ok": False, "error": f"replay_owed_not_recorded:{outcome}"}
+    return {"ok": True, REPLAY_OWED_KEY: owed}
+
+
+def clear_replay_owed(task_id: str) -> dict[str, Any]:
+    """Drop ``replay_owed`` once a validation-only replay has started; a no-op without it."""
+    try:
+        card = task_store.get_task(repo_root(), task_id)
+        if not isinstance(card, dict) or REPLAY_OWED_KEY not in card:
+            return {"ok": True, "cleared": False}
+        outcome = retry_on_write_lease_timeout(lambda: _swap_replay_owed(task_id, None))
+    except Exception as exc:  # noqa: BLE001 -- the recovery already committed
+        return {"ok": False, "cleared": False, "error": f"replay_owed_not_cleared:{type(exc).__name__}"}
+    return {"ok": outcome in ("written", "absent"), "cleared": outcome == "written"}
+
+
 def recover_blocked_rework(
     task_id: str,
     *,
@@ -6660,9 +6766,21 @@ def recover_blocked_rework(
     )
     if blocked is not None:
         return blocked
+    live_status = str(card.get("status") or "").strip().lower()
+    # NF-2026-02848: an infrastructure reject leaves the card pending, so a
+    # pending card that owes its replay takes the same task-store admission
+    # checks as the automatic one.  Every other card keeps the ordinary path.
+    preimage_out = infra_reject_preimage_out
+    if (
+        preimage_out is None
+        and validation_only_replay
+        and live_status == "pending"
+        and REPLAY_OWED_KEY in card
+    ):
+        preimage_out = {}
     if (
         validation_only_replay
-        and (infra_reject_preimage_out is not None or str(card.get("status") or "").strip().lower() == "blocked")
+        and (preimage_out is not None or live_status == "blocked")
         and _validation_replay_predecessor_gate_missing(card, task_id=task_id)
     ):
         # NF-2026-01112: the launcher refuses such a replay on every launch.
@@ -6686,8 +6804,8 @@ def recover_blocked_rework(
                 clean_root_if_predecessor_missing
             ),
         }
-        if infra_reject_preimage_out is not None:
-            task_store_kwargs.update(infra_reject_replay=True, infra_reject_preimage_out=infra_reject_preimage_out)
+        if preimage_out is not None:
+            task_store_kwargs.update(infra_reject_replay=True, infra_reject_preimage_out=preimage_out)
         if scope_rejection_resolved:
             # NF-2026-01169: forwarded only when set, so the default call is
             # byte-for-byte the pre-existing transaction.
@@ -6731,6 +6849,13 @@ def recover_blocked_rework(
         _report_validation_amendment_mode(result, amendment_mode, applied)
     if amendment_paths:
         result["allowed_writes_amendment_applied"] = applied_allowed_writes
+    if validation_only_replay:
+        # NF-2026-02848: the recovery has committed, so consume the marker now,
+        # before any caller launches the replay.  A failed server launch undoes
+        # the recovery from its preimage row, which still carries the marker.
+        cleared = clear_replay_owed(task_id)
+        if cleared.get("cleared") or cleared.get("ok") is not True:
+            result["replay_owed_cleared"] = cleared
     return result
 
 

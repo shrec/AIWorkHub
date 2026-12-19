@@ -4062,36 +4062,42 @@ def _with_learning_closeout(
             else {"ok": False, "error": "learning_closeout_request_id_unresolved"}
         )
         return receipt
-    try:
+    def close_out() -> Any:
         if lesson:
-            reply = aiworkhub_manager_learning_commit(
+            return aiworkhub_manager_learning_commit(
                 task_id=task_id,
                 request_id=decided,
                 lesson_candidate=lesson_candidate,
                 promote_ai_memory=promote_ai_memory,
                 extra_evidence_ids=extra_evidence_ids,
             )
-        else:
-            # Same verified-manager identity and write gate as aiworkhub_manager_learning_commit.
-            # A defaulted disposition marks itself in ``recorded_by`` (the store
-            # has no provenance column) and in the reply.
-            provenance = process_launcher_accept_review.LEARNING_DEFAULT_CLEAN_ACCEPT_PROVENANCE
-            reply = manager_ai_tools._write_invoke(
-                lambda repo, actor: learning_commit_store.record_disposition(
-                    repo,
-                    task_id=task_id,
-                    request_id=decided,
-                    disposition=learning_commit_store.DISPOSITION_NO_NEW_LESSON,
-                    reason=reason,
-                    recorded_by=(
-                        f"{provenance}:{actor['actor_id']}" if defaulted else actor["actor_id"]
-                    ),
-                ),
-                topic="learning_disposition",
+        # Same verified-manager identity and write gate as aiworkhub_manager_learning_commit.
+        # A defaulted disposition marks itself in ``recorded_by`` (the store
+        # has no provenance column) and in the reply.
+        provenance = process_launcher_accept_review.LEARNING_DEFAULT_CLEAN_ACCEPT_PROVENANCE
+        disposition_reply = manager_ai_tools._write_invoke(
+            lambda repo, actor: learning_commit_store.record_disposition(
+                repo,
                 task_id=task_id,
-            )
-            if defaulted and isinstance(reply, dict):
-                reply = {**reply, "provenance": provenance}
+                request_id=decided,
+                disposition=learning_commit_store.DISPOSITION_NO_NEW_LESSON,
+                reason=reason,
+                recorded_by=(
+                    f"{provenance}:{actor['actor_id']}" if defaulted else actor["actor_id"]
+                ),
+            ),
+            topic="learning_disposition",
+            task_id=task_id,
+        )
+        if defaulted and isinstance(disposition_reply, dict):
+            disposition_reply = {**disposition_reply, "provenance": provenance}
+        return disposition_reply
+
+    try:
+        # NF-2026-02848: a WriteLeaseTimeout is retried within core's bound;
+        # anything else (and an exhausted bound) is reported below while
+        # ``learning_commit_owed`` stays on the receipt.
+        reply = core.retry_on_write_lease_timeout(close_out)
     except Exception as exc:  # noqa: BLE001 -- the decision already landed
         reply = {"ok": False, "error": f"learning_closeout_failed:{type(exc).__name__}"}
     receipt[key] = reply
@@ -6922,6 +6928,14 @@ def aiworkhub_task_reject_review(
                 ),
             )
             _refresh_receipt_status(receipt, task_id=task_id, include_card=include_card)
+            # NF-2026-02848: the receipt names the real resulting replay state.
+            replay_report = receipt["automatic_validation_replay"]
+            if isinstance(replay_report, dict):
+                if replay_report.get("state") == "replay_owed":
+                    receipt["replay_state"] = "replay_owed"
+                    receipt["replay_owed"] = replay_report.get("replay_owed")
+                elif replay_report.get("succeeded") is True:
+                    receipt["replay_state"] = "started"
         # NF-2026-02167: after the reject is committed; a failed launch never
         # undoes it, the failure is reported under ``relaunch``.
         # NF-2026-02573: only recorded here; ``_serialize_reject_then_relaunch``
@@ -7440,19 +7454,55 @@ def _automatic_validation_replay(
         or f"Automatic validation-only replay after infrastructure reject: {category}"
     )
 
+    class TimeoutAfterCommit(Exception):
+        """A ``WriteLeaseTimeout`` raised once the recovery had taken its lease."""
+
     def validation_only_recovery(preimage_out: dict[str, Any]) -> dict[str, Any]:
-        return core.recover_blocked_rework(
-            task_id,
-            feedback_reason=replay_feedback,
-            validation_only_replay=True,
-            infra_reject_preimage_out=preimage_out,
+        # NF-2026-02848: only a WriteLeaseTimeout is retried, within the bound
+        # core owns, and only while ``preimage_out`` is empty: a filled preimage
+        # means the recovery may have committed, so it is never run again.
+        def attempt() -> dict[str, Any]:
+            try:
+                return core.recover_blocked_rework(
+                    task_id,
+                    feedback_reason=replay_feedback,
+                    validation_only_replay=True,
+                    infra_reject_preimage_out=preimage_out,
+                )
+            except core.db_writer.WriteLeaseTimeout as exc:
+                if preimage_out:
+                    raise TimeoutAfterCommit from exc
+                raise
+
+        return core.retry_on_write_lease_timeout(attempt)
+
+    def recovery_raised(exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, TimeoutAfterCommit):
+            committed = report("recovery_raised:WriteLeaseTimeout:after_commit")
+            committed["state"] = "replay_not_started"
+            committed["replay_owed"] = None
+            return committed
+        if not isinstance(exc, core.db_writer.WriteLeaseTimeout):
+            return report(f"recovery_raised:{type(exc).__name__}")
+        # The replay could not start under load: pin it on the card so it is
+        # restartable without a provider, and say so instead of "failed".
+        recorded = core.record_replay_owed(
+            task_id, category=category, feedback_reason=replay_feedback
         )
+        owed = recorded.get("ok") is True
+        reason = f"replay_owed:recovery_raised:{type(exc).__name__}" if owed else (
+            f"recovery_raised:{type(exc).__name__};{recorded.get('error')}"
+        )
+        owed_report = report(reason)
+        owed_report["state"] = "replay_owed" if owed else "replay_not_started"
+        owed_report["replay_owed"] = recorded.get(core.REPLAY_OWED_KEY) if owed else None
+        return owed_report
 
     preimage: dict[str, Any] = {}
     try:
         recovery = validation_only_recovery(preimage)
     except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
-        return report(f"recovery_raised:{type(exc).__name__}")
+        return recovery_raised(exc)
     if recovery.get("ok") is not True:
         first_refusal = _replay_recovery_refusal(recovery)
         if _replay_workspace_gone(task_id, first_refusal):
@@ -7464,7 +7514,7 @@ def _automatic_validation_replay(
             try:
                 recovery = validation_only_recovery(preimage)
             except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
-                return report(f"recovery_raised:{type(exc).__name__}")
+                return recovery_raised(exc)
             if recovery.get("ok") is not True and _replay_workspace_gone(
                 task_id, _replay_recovery_refusal(recovery)
             ):
