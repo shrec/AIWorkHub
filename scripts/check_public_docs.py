@@ -9,7 +9,6 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from urllib.parse import unquote
 
-
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -32,6 +31,7 @@ PUBLIC_DOCS = tuple(
         "docs/GETTING_STARTED.md",
         "docs/PUBLISHING.md",
         "docs/PRODUCT_ROADMAP.md",
+        "docs/REVIEW_AND_ACCEPT.md",
         "docs/generated/source-graph-modes.md",
     )
 )

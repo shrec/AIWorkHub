@@ -282,6 +282,7 @@ inherit the manager's launch capability.
 | [Source Graph](docs/SOURCE_GRAPH.md) | Index, query modes and semantic edit |
 | [Manager Context Graph](docs/CONTEXT_GRAPH.md) | Opt-in manager conversation evidence |
 | [Callbacks](docs/CALLBACKS.md) | Callback delivery per client |
+| [Review and accept](docs/REVIEW_AND_ACCEPT.md) | How a worker candidate becomes canonical code |
 | [Benchmarks](docs/BENCHMARKS.md) | Measured benefits and their limits |
 | [Publishing](docs/PUBLISHING.md) | Release channels and owner setup |
 | [Roadmap](docs/PRODUCT_ROADMAP.md) | Where the product is going |
