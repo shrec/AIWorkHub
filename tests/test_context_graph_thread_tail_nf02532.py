@@ -67,6 +67,10 @@ class RealWriterHarness(Harness):
         super().__init__(root, **options)
 
     def graph_write(self, **fields: Any) -> Any:
+        # The orchestrator keeps its fake adapter; the production writer is bound to a
+        # real-looking provider because NF-2026-02822 refuses fake/test writers.
+        if context_graph.is_test_provider(fields.get("provider")):
+            fields["provider"] = "manager_chat"
         self.graph_events.append(dict(fields))
         return ml._manager_event_write(repo=self.repo, **fields)
 
