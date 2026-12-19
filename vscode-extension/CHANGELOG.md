@@ -13,6 +13,7 @@
 - An accept interrupted by a restart keeps its correction, a correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, reviewers explain a skipped failed candidate and fall back past lanes that fail authentication, registered toolchains reach sandbox validation, and the process event history no longer grows without limit.
 - Parallel launches no longer queue behind one lock, a promotion merge keeps both sides of concurrent inserts, replays and resource polls survive a transient write-lease timeout, and a high-risk detached accept without confirmation is refused at once.
 - An expired starting reservation without a process id no longer holds a reviewer slot, and reviewer launch accepts the `worker_id` spelling of a runner.
+- OpenCode Go runs more than one process at a time (no provider is capped by default), and a recipe's optional text parameter may be empty.
 
 ## 0.13.38 — 2026-12-17
 
