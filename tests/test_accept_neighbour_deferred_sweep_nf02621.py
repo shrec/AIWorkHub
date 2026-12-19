@@ -470,7 +470,9 @@ def test_after_promotion_stamps_and_schedules_one_sweep(
     reply = sweep.after_promotion(hub, "r1", execute=execute, start=started.append)
     assert reply == {"queued_entry_promoted": True, "sweep_scheduled": True}
     [entry] = _queue(hub)
-    assert entry["promoted"] is True and entry["promoted_commit"] == _HEAD
+    # NF-2026-02854: the stamp runs before the accept's commit, so HEAD is only its parent.
+    assert entry["promoted"] is True and entry["promoted_commit"] is None
+    assert entry["canonical_head_before"] == _HEAD and entry["accept_commit_state"] == "pending"
     [job] = started
     assert job()["status"] == sweep.STATUS_GREEN and execute.calls == [("tests/test_a.py",)]
     assert _queue(hub) == []

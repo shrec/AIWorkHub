@@ -170,6 +170,17 @@ LOCK_LEASE_SECONDS = 4 * _workspace.MAX_VALIDATION_SECONDS
 # long landed on canonical HEAD, and an abandoned accept must not pin the queue.
 UNPROMOTED_GRACE_SECONDS = LOCK_LEASE_SECONDS
 _OID_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# NF-2026-02854: the accept's auto-commit writes this exact trailer line
+# (``accept_commit._trailers``; a test asserts the two agree). A queue entry's
+# ``accept_commit_state`` is pending until the commit is found, then committed; a
+# blame row reads lookup_failed when git could not answer. The trailer lookup never
+# yields not_found: it cannot tell a skipped commit from one not yet landed.
+ACCEPT_REQUEST_TRAILER = "AIWorkHub-Request: "
+ACCEPT_COMMIT_PENDING = "pending"
+ACCEPT_COMMIT_COMMITTED = "committed"
+ACCEPT_COMMIT_NOT_FOUND = "not_found"
+ACCEPT_COMMIT_LOOKUP_FAILED = "lookup_failed"
+ACCEPT_COMMIT_LOOKUP_LIMIT = 20
 
 # Repositories with a sweep running in this process (bounded by concurrent sweeps).
 _ACTIVE_GUARD = threading.Lock()
@@ -700,10 +711,19 @@ def after_promotion(
 
 
 def _stamp_promoted(repo: Any, path: Path) -> bool:
-    """Mark the entry at ``path`` promoted onto canonical HEAD; ``False`` when it cannot be."""
+    """Mark the entry at ``path`` promoted; ``False`` when it cannot be.
+
+    NF-2026-02854: this runs before the accept's auto-commit, so HEAD is the commit's
+    parent. It is kept as ``canonical_head_before``; ``promoted_commit`` stays unset and
+    ``accept_commit_state`` is ``pending`` until a sweep finds the accept's own commit
+    (:func:`accept_commit_oid`). A skipped or failed commit never gains one.
+    """
     try:
         entry = json.loads(path.read_bytes())
-        entry.update(promoted=True, promoted_commit=_head_oid(repo))
+        entry.update(
+            promoted=True, promoted_commit=None, accept_commit_state=ACCEPT_COMMIT_PENDING,
+            canonical_head_before=_head_oid(repo),
+        )
         _write_json_replace(path, entry)
     except (OSError, ValueError, AttributeError):
         return False
@@ -1264,7 +1284,12 @@ def _sweep_queue(
         sweep_head = _oid((evidence or {}).get("sweep_head")) or head_before
         check = contains or commit_contains
         covered = [row for row in eligible if _covered(repo, row[2], sweep_head, now, check)]
-        caused_by = _caused_by(entry for _path, _raw, entry in eligible)
+        # NF-2026-02854: only a non-green sweep blames, so only it looks up accept commits.
+        caused_by = _caused_by(
+            (entry for _path, _raw, entry in eligible),
+            repo=None if status == STATUS_GREEN else repo,
+            sweep_head=sweep_head,
+        )
         swept_ids = [str(entry.get("request_id") or "") for _path, _raw, entry in eligible]
         sweep_id = f"{int(now * 1000):015d}-{uuid.uuid4().hex[:8]}"
         evidence_file = _evidence_dir(repo) / f"{sweep_id}.json"
@@ -1305,6 +1330,7 @@ def _sweep_queue(
                 clear_requires=swept_ids, cause=cause, unaccounted=unaccounted,
             )
         drained = _drain(covered) if drain else set()
+        _record_accept_commits(eligible, caused_by)
         record = {
             "schema_id": SWEEP_EVIDENCE_SCHEMA_ID,
             "sweep_id": sweep_id,
@@ -1411,9 +1437,24 @@ def _stale(entry: Mapping[str, Any], now: float) -> bool:
     return now - float(queued) > UNPROMOTED_GRACE_SECONDS
 
 
+def _gate_commit(entry: Mapping[str, Any]) -> str | None:
+    """The commit the swept HEAD must contain for this promoted entry; ``None`` when unknown.
+
+    NF-2026-02854: ``promoted_commit`` is the accept's own commit once known. While the
+    accept's commit is ``pending`` the gate is the HEAD the accept started from
+    (``canonical_head_before``) -- a gate only, never recorded as ``promoted_commit``.
+    """
+    if entry.get("promoted") is not True:
+        return None
+    commit = _oid(entry.get("promoted_commit"))
+    if commit is None and entry.get("accept_commit_state") == ACCEPT_COMMIT_PENDING:
+        return _oid(entry.get("canonical_head_before"))
+    return commit
+
+
 def _eligible(entry: Mapping[str, Any], now: float) -> bool:
     """Promoted onto a known commit, or stale; a fresh unpromoted entry waits."""
-    if entry.get("promoted") is True and _oid(entry.get("promoted_commit")):
+    if _gate_commit(entry):
         return True
     return _stale(entry, now)
 
@@ -1426,7 +1467,7 @@ def _covered(
     contains: Callable[[Any, str, str], bool],
 ) -> bool:
     """Whether the swept HEAD contains this entry's promoted change."""
-    commit = _oid(entry.get("promoted_commit")) if entry.get("promoted") is True else None
+    commit = _gate_commit(entry)
     if commit is None:
         return _stale(entry, now)
     if sweep_head is None:
@@ -1946,17 +1987,74 @@ def _test_ids(rows: Any) -> list[str]:
     return sorted(dict.fromkeys(ids))
 
 
-def _caused_by(entries: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def accept_commit_oid(
+    repo: Any, request_id: str, head_before: Any, head: str
+) -> tuple[str | None, str]:
+    """NF-2026-02854: ``(oid, state)`` of this request's accept commit in ``head_before..head``.
+
+    The accept's own auto-commit carries an exact ``AIWorkHub-Request: <id>`` trailer line
+    (:data:`ACCEPT_REQUEST_TRAILER`). ``head`` is the swept HEAD, never the live one, so a
+    commit the swept tree did not have is not named. ``committed`` carries the oid;
+    ``pending`` means no such commit is in the range (it may not have landed yet);
+    ``lookup_failed`` means the lookup could not be answered. HEAD is never substituted.
+    """
+    base, tip = _oid(head_before), _oid(head)
+    if base is None or tip is None or not isinstance(request_id, str) or not request_id:
+        return None, ACCEPT_COMMIT_LOOKUP_FAILED
+    wanted = ACCEPT_REQUEST_TRAILER + request_id
+    try:
+        done = _workspace._run(
+            [
+                "git", "log", "-n", str(ACCEPT_COMMIT_LOOKUP_LIMIT), "--fixed-strings",
+                "--grep", wanted, "--format=%H%x1f%B%x1e", f"{base}..{tip}",
+            ],
+            cwd=Path(repo), timeout=60, phase="post_accept_neighbour_sweep",
+        )
+    except Exception:  # noqa: BLE001 -- reported as lookup_failed, retried next sweep
+        return None, ACCEPT_COMMIT_LOOKUP_FAILED
+    if done.returncode != 0:
+        return None, ACCEPT_COMMIT_LOOKUP_FAILED
+    out = done.stdout
+    text = out.decode("utf-8", "replace") if isinstance(out, bytes) else str(out or "")
+    for record in text.split("\x1e"):
+        oid, _sep, body = record.strip().partition("\x1f")
+        if _oid(oid) is not None and wanted in (line.strip() for line in body.splitlines()):
+            return oid, ACCEPT_COMMIT_COMMITTED
+    return None, ACCEPT_COMMIT_PENDING
+
+
+def _caused_by(
+    entries: Iterable[Mapping[str, Any]], repo: Any = None, sweep_head: str | None = None
+) -> list[dict[str, Any]]:
+    """The queued entries as blame rows.
+
+    NF-2026-02854: ``promoted_commit`` is the accept's own commit. An entry still
+    ``pending`` its commit is looked up once up to ``sweep_head`` (only when both it and
+    ``repo`` are given); found it names that sha, otherwise it names none and
+    ``accept_commit_state`` says why (:func:`accept_commit_oid`). The HEAD the accept
+    started from stays ``canonical_head_before``.
+    """
     rows: list[dict[str, Any]] = []
     for entry in entries:
         if str(entry.get("request_id") or "").startswith(RECHECK_REQUEST_ID):
             rows.extend(dict(row) for row in entry.get("caused_by") or () if isinstance(row, Mapping))
             continue
+        request_id = str(entry.get("request_id") or "")
+        commit = _oid(entry.get("promoted_commit"))
+        state = entry.get("accept_commit_state")
+        before = entry.get("canonical_head_before")
+        if (
+            commit is None and state == ACCEPT_COMMIT_PENDING
+            and repo is not None and sweep_head is not None
+        ):
+            commit, state = accept_commit_oid(repo, request_id, before, sweep_head)
         rows.append({
-            "request_id": str(entry.get("request_id") or ""),
+            "request_id": request_id,
             "task_id": str(entry.get("task_id") or ""),
             "promoted": entry.get("promoted") is True,
-            "promoted_commit": entry.get("promoted_commit"),
+            "promoted_commit": commit,
+            "accept_commit_state": state,
+            "canonical_head_before": before,
             "canonical_head": entry.get("canonical_head"),
             "changed_paths": list(entry.get("changed_paths") or ())[:50],
         })
@@ -1964,6 +2062,39 @@ def _caused_by(entries: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     for row in rows:
         unique.setdefault(str(row.get("request_id") or ""), row)
     return list(unique.values())[:MAX_REPORTED]
+
+
+def _record_accept_commits(
+    entries: Sequence[tuple[Path, bytes, Mapping[str, Any]]],
+    rows: Iterable[Mapping[str, Any]],
+) -> None:
+    """NF-2026-02854: store each found accept commit in its still-queued entry, best effort.
+
+    Call after :func:`_drain`, which removes only byte-identical entries. A drained entry
+    is gone and is not recreated; a pending or failed lookup writes nothing, so the next
+    sweep retries it.
+    """
+    found = {
+        row.get("request_id"): row.get("promoted_commit")
+        for row in rows
+        if row.get("accept_commit_state") == ACCEPT_COMMIT_COMMITTED
+    }
+    for path, _raw, entry in entries:
+        request_id = entry.get("request_id")
+        commit = found.get(request_id)
+        if commit is None:
+            continue
+        try:
+            current = json.loads(path.read_bytes())
+            if (
+                current.get("request_id") != request_id
+                or current.get("accept_commit_state") != ACCEPT_COMMIT_PENDING
+            ):
+                continue
+            current.update(promoted_commit=commit, accept_commit_state=ACCEPT_COMMIT_COMMITTED)
+            _write_json_replace(path, current)
+        except (OSError, ValueError, AttributeError):
+            continue
 
 
 def _drain(entries: Sequence[tuple[Path, bytes, Mapping[str, Any]]]) -> set[str]:
