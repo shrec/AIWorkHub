@@ -94,7 +94,7 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
   <em>Tasks, callback health, source coverage, context stores, preflight and evidence in one retained editor tab.</em>
 </div>
 
-## What's new in 0.13.41
+## What's new in 0.13.42
 
 - Cheaper accepts: a neighbour test or quality check whose inputs did not change reuses its result, accept carries over declared validation rows whose inputs did not change since finalization, and a red row is rerun in isolation to tell a host-load flake from a real failure.
 - Restart-safe accepts and host jobs: a detached accept can be read and restarted by job id, is restarted by itself after a server restart, and keeps its correction; host jobs resume from their first unfinished step.

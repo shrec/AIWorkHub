@@ -6,9 +6,9 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.41] - 2026-12-19
+## [0.13.42] - 2026-12-20
 
-Versions 0.13.39 and 0.13.40 were local builds only; their changes are released here.
+Versions 0.13.39, 0.13.40 and 0.13.41 were local builds only; their changes are released here.
 
 ### Added
 
