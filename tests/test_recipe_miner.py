@@ -196,7 +196,14 @@ def test_registry_is_unchanged_by_mining_and_proposing(tmp_path):
 
     after = tool_recipes_store.list_recipes(root)
     assert after == before
-    assert [r.id for r in after] == ["aiworkhub.validation.pytest"]
+    # Init Repo seeds the universal catalogue on purpose (NF-2026-02873); the
+    # seed plan is the same ``_universal_and_library`` it runs. Mining and
+    # proposing add nothing to it; the only other entry is the pytest recipe
+    # registered above.
+    seeded, _eligible, _library, _refused = manager_recipe_tools._universal_and_library(root)
+    seeded_ids = {recipe.id for recipe in seeded}
+    assert seeded_ids, "Init Repo must seed a non-empty universal catalogue"
+    assert sorted(r.id for r in after) == sorted(seeded_ids | {"aiworkhub.validation.pytest"})
 
 
 def test_remining_the_same_template_reports_already_proposed_with_same_recipe_id(tmp_path):

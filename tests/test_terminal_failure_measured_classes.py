@@ -265,9 +265,16 @@ def test_the_vscode_lm_block_is_the_leading_run_of_the_signature_table() -> None
         for code in codes[tfc._VSCODE_LM_SIGNATURE_COUNT:]
     )
     # The sandbox codes follow immediately, and both sit ahead of every auth code
-    # and of the ``runtime_error`` catch-all.
+    # and of the ``runtime_error`` catch-all. The run is one grant-failed row, one
+    # grant-failed row per ``appcontainer_path_unreachable:<KEY>`` (all mapped to
+    # the same code), then the denied row; it dedupes to the sandbox vocabulary.
     tail = codes[tfc._VSCODE_LM_SIGNATURE_COUNT:]
-    assert tail[:2] == list(_SANDBOX_CODES)
+    path_rows = len(tfc.APPCONTAINER_PATH_UNREACHABLE_KEYS)
+    sandbox_run = tail[: 1 + path_rows + 1]
+    assert list(dict.fromkeys(sandbox_run)) == list(_SANDBOX_CODES)
+    assert sandbox_run == (
+        [_SANDBOX_FILESYSTEM_GRANT_FAILED] * (1 + path_rows) + [_SANDBOX_FILESYSTEM_DENIED]
+    )
     assert tail.index("auth_forbidden") > tail.index(_SANDBOX_FILESYSTEM_DENIED)
     assert codes[-1] == "runtime_error"
 

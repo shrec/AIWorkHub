@@ -2804,17 +2804,34 @@ def test_coding_foundation_default_provider_is_wired_no_sample(tmp_path: Path) -
     skills = provider.get_skills_projection_input()
     assert len(list(skills)) == 0
     recipes = provider.get_tool_recipes_projection_input()
-    # The input carries the registry and, once a run exists, its receipts; an
-    # unprovisioned repository has neither, so the registry is empty and the
+    # Init Repo seeds the universal recipe catalogue on purpose (NF-2026-02873).
+    # The registry must be exactly what initialization seeds from -- the same
+    # ``_universal_and_library`` plan, which for a fresh repository without a
+    # tools/ library is the universal entries -- and no run exists, so the
     # ``receipts`` key is absent rather than an empty list claiming a zero.
-    assert len(recipes["registry"]) == 0
+    from aiworkhub import manager_recipe_tools
+
+    seeded, _eligible, _library, _refused = manager_recipe_tools._universal_and_library(root)
+    seeded_ids = sorted(recipe.id for recipe in seeded)
+    assert seeded_ids, "Init Repo must seed a non-empty universal catalogue"
+    assert sorted(recipe.id for recipe in recipes["registry"]) == seeded_ids
     assert "receipts" not in recipes
     snapshot = dashboard.build_snapshot(provider)
-    for key in ("development_rules", "skills", "tool_recipes"):
+    for key in ("development_rules", "skills"):
         projection = snapshot[key]
         assert projection["state"] == "no_sample"
         assert projection["availability"] == "no_sample"
         assert projection["state"] != "not_wired"
+    # tool_recipes: the seeded catalogue is a measured registry in which every
+    # recipe is unused (no receipts, no run), so the run-derived invocation and
+    # context evidence stays no_sample while the registry itself is measured.
+    recipes_projection = snapshot["tool_recipes"]
+    assert recipes_projection["state"] == "measured"
+    assert recipes_projection["state"] != "not_wired"
+    assert recipes_projection["invocation"]["state"] == "no_sample"
+    assert recipes_projection["context"]["state"] == "no_sample"
+    assert recipes["usage_totals"]["used_count"] == 0
+    assert recipes["usage_totals"]["registered_count"] == len(seeded_ids)
 
 
 def test_coding_foundation_projects_real_invocation_receipt_and_cache_decision() -> None:

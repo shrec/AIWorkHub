@@ -3177,7 +3177,8 @@ def aiworkhub_manager_correction_prepare(
     Each edit's range is read where accept reads it: the sealed worktree for a
     candidate-changed path, canonical otherwise. All edits compose into ONE
     unified diff, re-applied by accept's own applier before it is returned, so
-    accept_review(manager_correction={patch: ...}) applies it byte-exactly.
+    aiworkhub_agent_accept_review(manager_correction={patch: ...}) applies it
+    byte-exactly.
     Reply: patch, patch_sha256, paths, created, deleted, paths_outside_candidate
     (each needs an allowed_writes_amendment). Overlapping edits, an out-of-bounds
     range or a mismatching anchor refuse by name and nothing is written.

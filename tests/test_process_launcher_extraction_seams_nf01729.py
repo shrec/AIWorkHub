@@ -168,6 +168,32 @@ def _module_globals(tree: ast.Module) -> set[str]:
     return names
 
 
+def _module_defs(tree: ast.Module) -> set[str]:
+    """Names bound by a def or class at the top level of the extracted module."""
+    return {
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+
+
+def _runtime_free(fn: ast.FunctionDef, local_names: set[str], own_defs: set[str]) -> set[str]:
+    """Runtime (non-annotation) loads the moved body takes from its module.
+
+    A name the extracted module defines itself is not an escape and is removed;
+    an imported ``process_launcher`` name is still returned, so the seam check
+    keeps failing on it.
+    """
+    annotation_ids = _annotation_node_ids(fn)
+    loads = {
+        node.id for node in ast.walk(fn)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and id(node) not in annotation_ids
+    }
+    return loads - local_names - set(dir(builtins)) - own_defs
+
+
 def _seam_rebinds(fn: ast.FunctionDef) -> list[str]:
     """Names re-bound as ``name = _pl.name`` in the function's top-level body."""
     rebinds: list[str] = []
@@ -259,13 +285,9 @@ def test_seam_tuple_is_the_complete_free_name_set_of_the_moved_body(
     # Stronger: every runtime (non-annotation) load that is not a body local
     # or a builtin must be a seam -- a module-level import of a
     # ``process_launcher`` name in the new module would otherwise escape.
-    annotation_ids = _annotation_node_ids(fn)
-    runtime_free = {
-        node.id for node in ast.walk(fn)
-        if isinstance(node, ast.Name)
-        and isinstance(node.ctx, ast.Load)
-        and id(node) not in annotation_ids
-    } - local_names - builtin_names
+    # A def/class the extracted module defines itself is not an import, so it
+    # is not an escape (see _runtime_free).
+    runtime_free = _runtime_free(fn, local_names, _module_defs(tree))
     assert runtime_free <= seams, sorted(runtime_free - seams)
     # No stale seam: every declared name is actually used by the body.
     assert seams <= loads | {"_pl"}, sorted(seams - loads)
@@ -565,3 +587,21 @@ def test_promotion_guard_reads_no_process_launcher_global() -> None:
         elif isinstance(node, (ast.ExceptHandler, ast.FunctionDef, ast.ClassDef)) and node.name:
             bound.add(node.name)
     assert loads - module_names - bound == set()
+
+
+def test_runtime_free_check_rejects_an_imported_name_but_not_an_own_def() -> None:
+    """A module-level def of the extracted module passes the stronger check; a
+    module-level import of a ``process_launcher`` name still fails it."""
+    source = (
+        "from aiworkhub.process_launcher import ImportedHelper\n"
+        "def own_helper():\n"
+        "    return 1\n"
+        "def moved(self):\n"
+        "    return ImportedHelper(own_helper())\n"
+    )
+    tree = ast.parse(source)
+    fn = _function_node(tree, "moved")
+    own_defs = _module_defs(tree)
+    assert "own_helper" in own_defs
+    assert "ImportedHelper" not in own_defs
+    assert _runtime_free(fn, _body_locals(fn, set()), own_defs) == {"ImportedHelper"}
