@@ -30,8 +30,10 @@ __all__ = [
     "LAUNCH_QUALITY_REVIEWER_SEAM_NAMES",
     "PREPARED_QUALITY_REVIEW_SEAM_NAMES",
     "QUALITY_REVIEW_PRIOR_FINDINGS_SEAM_NAMES",
+    "REVIEWER_RUNNER_ROUTE_REFUSED",
     "cancel_disposed_reviewer_processes",
     "ensure_quality_reviewer_card_bound",
+    "fold_reviewer_runner",
     "lane_fallback_infrastructure_reason",
     "launch_quality_reviewer",
     "prepared_quality_review",
@@ -76,6 +78,7 @@ LAUNCH_QUALITY_REVIEWER_SEAM_NAMES: tuple[str, ...] = (
     "_launch_isolated_mod",
     "_legacy_timeout_fields",
     "_parse_card",
+    "core",
     "quality_evidence",
     "quality_review",
     "threading",
@@ -461,6 +464,29 @@ def prepared_quality_review(
         clock=time.monotonic,
     )
 
+REVIEWER_RUNNER_ROUTE_REFUSED = "quality_review_runner_route_refused"
+
+
+def fold_reviewer_runner(core: Any, runner: str) -> tuple[str, str]:
+    """The runner spelling ``core.create_task`` stores, and its refusal or ``""``.
+
+    NF-2026-02875: ``core.create_task`` strips the runner and folds it with
+    ``core.resolve_create_time_runner`` before storing ``card["runner"]``; this
+    applies that exact fold (no second normalizer), so the worker_id form
+    ``glm-5.3`` names its stored ``glm_5.3`` card.  A route error -- the slot
+    ``create_task`` refuses on -- is returned as a named refusal reason.
+    """
+
+    folded, route_error = core.resolve_create_time_runner(str(runner or "").strip())
+    if route_error is None:
+        return folded, ""
+    detail = str(
+        route_error.get("stderr") or route_error.get("error") or ""
+        if isinstance(route_error, dict) else route_error
+    )
+    return folded, f"{REVIEWER_RUNNER_ROUTE_REFUSED}:{detail}"[:500]
+
+
 def ensure_quality_reviewer_card_bound(
     self,
     *,
@@ -493,6 +519,24 @@ def ensure_quality_reviewer_card_bound(
     runtime_adapters = _pl.runtime_adapters
     task_engine = _pl.task_engine
 
+    # NF-2026-02875: fold the runner ONCE, exactly as ``core.create_task``
+    # folds it before storing ``card["runner"]`` (``fold_reviewer_runner``), so
+    # every comparison below -- create, ``card_identity_mismatch``,
+    # ``claim_start_exact``, the claim receipt, terminalize/retain and the
+    # reply -- names the stored spelling.  The worker_id form ``glm-5.3`` thus
+    # binds its own ``glm_5.3`` card instead of refusing it as a runner
+    # mismatch; a genuinely different runner folds to itself and still refuses.
+    runner, runner_route_refusal = fold_reviewer_runner(core, runner)
+    if runner_route_refusal:
+        # ``create_task`` would refuse this identity; nothing was created yet.
+        return _refusal.refusal(
+            _refusal.refusal_identity(
+                request_id=request_id, task_id=reviewer_task_id,
+                target_request_id=target_request_id,
+                target_task_id=target_task_id, adapter_id=adapter_id,
+            ),
+            runner_route_refusal,
+        )
     worker_adapter_id = str((target_card or {}).get("adapter_id") or "")
     independence = quality_review.resolve_independence_rung(
         worker_provider=runtime_adapters.provider_for_adapter(
@@ -700,6 +744,7 @@ def ensure_quality_reviewer_card_bound(
         "task_id": reviewer_task_id,
         "target_request_id": target_request_id,
         "launch_request_id": request_id,
+        "runner": runner,
     }
 
 def launch_quality_reviewer(
@@ -737,12 +782,23 @@ def launch_quality_reviewer(
     _launch_isolated_mod = _pl._launch_isolated_mod
     _legacy_timeout_fields = _pl._legacy_timeout_fields
     _parse_card = _pl._parse_card
+    core = _pl.core
     quality_evidence = _pl.quality_evidence
     quality_review = _pl.quality_review
     threading = _pl.threading
 
     if lens not in quality_evidence.JUDGMENT_LENSES:
         return {"ok": False, "error": "quality_review_lens_invalid"}
+    # NF-2026-02875: the reservation row, the reviewer card and the claim all
+    # carry the one spelling ``core.create_task`` stores, so the retain and
+    # terminalize paths that match the reservation's runner still match it.
+    runner, runner_route_refusal = fold_reviewer_runner(core, runner)
+    if runner_route_refusal:
+        return {
+            "ok": False, "error": runner_route_refusal,
+            "task_id": reviewer_task_id, "target_task_id": target_task_id,
+            "adapter_id": adapter_id, "request_created": False,
+        }
     try:
         _target_card: dict[str, Any] | None = _parse_card(
             self._show_task(target_task_id), target_task_id

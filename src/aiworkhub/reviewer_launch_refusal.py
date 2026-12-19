@@ -211,7 +211,15 @@ def card_identity_mismatch(
     request_id: str,
     require_launch_request: bool,
 ) -> str:
-    """The identity-mismatch refusal of a durable reviewer card, or ``""``."""
+    """The identity-mismatch refusal of a durable reviewer card, or ``""``.
+
+    The runner comparison is strict equality by design (NF-2026-02875): the
+    caller passes the runner already folded once by
+    ``core.resolve_create_time_runner`` -- the same fold ``core.create_task``
+    applies before storing ``card["runner"]`` -- so a spelling variant such as
+    ``glm-5.3`` matches its stored ``glm_5.3`` while a genuinely different
+    runner still refuses ``quality_review_card_identity_mismatch:runner``.
+    """
 
     allowed_writes = card.get("allowed_writes")
     mismatches: list[str] = []
