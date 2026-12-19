@@ -6,9 +6,9 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.40] - 2026-12-19
+## [0.13.41] - 2026-12-19
 
-Local build only, like 0.13.39 whose changes are folded in here; these changes ship with the next release.
+Versions 0.13.39 and 0.13.40 were local builds only; their changes are released here.
 
 ### Added
 
@@ -16,6 +16,9 @@ Local build only, like 0.13.39 whose changes are folded in here; these changes s
 - Detached accept jobs can be read by request or task alone and restarted by job id from the parameters stored with the job (NF-2026-02818, NF-2026-02827).
 - Release notes are drafted from accepted commits' `Resolves:` trailers and NeedFix titles (`release_metadata.py draft-notes`) (NF-2026-02824).
 - The private-name guard also scans what a release adds to tracked files and commit messages, not only the tracked stores (NF-2026-02823).
+- A manager tool builds a hash-verified `manager_correction` patch from line edits of the sealed candidate (NF-2026-02819).
+- Repository policy `low_confirmed_is_debt`: a confirmed LOW finding can be recorded as debt instead of sending the card back (NF-2026-02834).
+- Detached accept jobs killed by a server restart are restarted on the next manager bootstrap (NF-2026-02831).
 
 ### Changed
 
@@ -31,6 +34,11 @@ Local build only, like 0.13.39 whose changes are folded in here; these changes s
 - A clean accept defaults its learning disposition, review and accept replies drop bytes the manager never reads, a small hot set of MCP tools loads without a ToolSearch round trip, and a zero-hit literal bodygrep query that looks like a regex gets a `re:` hint (NF-2026-01114, NF-2026-02664, NF-2026-02814, NF-2026-02836).
 - Process event history is bounded instead of growing without limit (NF-2026-02791).
 - The workforce catalog, rank and reroute share one route-eligibility predicate (NF-2026-01185).
+- The launch lock covers only the atomic admission decision; worktree provisioning runs outside it, so parallel launches no longer queue behind each other (NF-2026-02861).
+- Host jobs wait for resources by a progress-based, configurable deadline, and `host_job_status` defaults to `detail=brief` (NF-2026-02857, NF-2026-02844).
+- Workforce: `codex_cli` catalog rows come from the authenticated codex model list, and rank excludes a route whose adapter capability is unknown (NF-2026-02829, NF-2026-02830).
+- Auto-rework records why it did or did not relaunch, and a review-complete wake names the target card when its last required reviewer finishes (NF-2026-02835, NF-2026-02858).
+- The manager router is listed, so callable-only manager tools are reachable (NF-2026-02842).
 
 ### Fixed
 
@@ -50,6 +58,11 @@ Local build only, like 0.13.39 whose changes are folded in here; these changes s
 - The worker validation toolchain memo is keyed on the content of `toolchains.json` (NF-2026-02781).
 - Canonical-head test regressions after accepts are repaired (NF-2026-02810, NF-2026-02853).
 - `release_cut`: an untracked `--allow-dirty` path no longer voids the test-impact resume, and a release whose version equals the local-VSIX working version is refused (NF-2026-02785, NF-2026-02783).
+- A promotion merge keeps both sides when two accepted candidates only insert lines at the same place (NF-2026-02838).
+- `validation_only_replay` binds to the latest `review_ready` candidate, and the reject-review automatic replay and the resource-queue poll survive a transient write-lease timeout (NF-2026-02843, NF-2026-02848, NF-2026-02862).
+- A detached accept of a high-tier candidate without `confirm_high_risk` is refused at once instead of after validation (NF-2026-02852).
+- The post-accept sweep names the accept's own commit as `caused_by`, and a finding dismissal never blocks for the full probe deadline (NF-2026-02854, NF-2026-02856).
+- The Windows AppContainer lane refuses before spawn when the codex home is unreachable (NF-2026-02828).
 
 ## [0.13.38] - 2026-12-17
 

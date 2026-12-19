@@ -264,12 +264,13 @@ inherit the manager's launch capability.
 - **semantic-edit-historical-cap-boundary**: historical capped a/b observation at 20k/200k ops shows a 29.329% reduction; this is a capped historical sample, not eligible as a live guarantee.
 - **context-bundle-v2-structural-only**: structural-only validation; live fleet remeasurement pending.
 
-## What's new in 0.13.40
+## What's new in 0.13.41
 
 - Cheaper accepts: a neighbour test or quality check whose inputs did not change reuses its result, accept carries over declared validation rows whose inputs did not change since finalization, and a red row is rerun in isolation to tell a host-load flake from a real failure.
-- Detached accepts are recoverable: the job waits for a pending host validation and the promotion lock, can be read and restarted by job id, and a correction survives a server restart.
-- Fewer stuck cards: a correction-accepted card unblocks its dependants, callback wakes carry only decidable work, reviewers fall back past lanes that fail authentication, and registered toolchains reach sandbox validation.
-- Durable host work: host jobs resume after a restart, and the process event history no longer grows without limit.
+- Restart-safe accepts and host jobs: a detached accept can be read and restarted by job id, is restarted by itself after a server restart, and keeps its correction; host jobs resume from their first unfinished step.
+- Faster launches: the launch lock covers only the admission decision, so parallel cards no longer queue behind each other's worktree setup.
+- Easier review decisions: a manager tool builds a hash-verified correction patch, a confirmed LOW finding can be recorded as debt, and a correction-accepted card unblocks its dependants.
+- Fewer stuck cards: callback wakes carry only decidable work, reviewers fall back past lanes that fail authentication, a card waiting on quota moves to another lane in place, and replays survive a transient write-lease timeout.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
