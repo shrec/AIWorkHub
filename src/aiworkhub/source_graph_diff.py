@@ -525,6 +525,8 @@ def _classify(
                     "line_endings_only": True,
                 }
             continue
+        # A created file is "added" and still gets its hunks (pinned by
+        # tests/test_manager_correction_prepare_nf02819.py, NF-2026-02819).
         status = "added" if before is None else "deleted" if after is None else "modified"
         rows[relative] = {"status": status, "path": relative, "old_path": relative}
         if unreadable:

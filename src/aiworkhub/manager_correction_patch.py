@@ -20,7 +20,9 @@ NF-2026-01104 it may also:
   ``task_engine`` receipt verifier reads as "canonical holds no file here".
 
 Nothing here touches the filesystem except :func:`write_corrected_candidate`,
-which the accept path calls only once every cheap refusal has cleared.
+which the accept path calls only once every cheap refusal has cleared, and
+the NF-2026-02819 dry run (:func:`dry_run_correction`), which writes only its
+own copy under ``.aiworkhub/runtime/correction_dry_runs`` and removes it.
 """
 
 from __future__ import annotations
@@ -28,9 +30,13 @@ from __future__ import annotations
 import copy
 import dataclasses
 import fnmatch
+import os
 import re
+import shutil
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Mapping, MutableMapping, NamedTuple
+from typing import Any, Callable, Mapping, MutableMapping, NamedTuple, Sequence
 
 __all__ = [
     "CREATED_PATHS_KEY",
@@ -500,3 +506,583 @@ def receipt_with_correction(
         **unsigned,
         "receipt_id": "sha256:" + task_engine._canonical_json_hash(unsigned),
     }
+
+
+# ---- NF-2026-02819: aiworkhub_manager_correction_prepare -----------------------
+#
+# The manager builds a correction from line-range edits instead of a hand-made
+# diff. Each range is read from the sealed candidate frame accept itself reads,
+# all edits compose into ONE unified diff, and that diff is re-applied by this
+# module's own strict applier before it is returned, so it is byte-exactly what
+# ``accept_review(manager_correction=...)`` applies.
+
+CORRECTION_PREPARE_SCHEMA_ID = "aiworkhub.manager_correction_prepare.v1"
+CORRECTION_DRY_RUNS_RELATIVE = Path(".aiworkhub") / "runtime" / "correction_dry_runs"
+# Bounds of the dry-run copy and of what one validation row reports back.
+MAX_DRY_RUN_COPY_FILES = 200_000
+_DRY_RUN_TAIL_CHARS = 2000
+_DRY_RUN_FAILED_TESTS = 20
+_DRY_RUN_GIT_TIMEOUT_SECONDS = 120
+_RUNTIME_PREFIX = ".aiworkhub/runtime/"
+_EDIT_FIELDS = frozenset(
+    {"path", "start", "end", "replacement", "expected_first_line", "expected_last_line"}
+)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+class SealedFrame(NamedTuple):
+    """Where each correction preimage is read: accept's own frame.
+
+    ``changed`` is the sealed candidate set (``sealed_correction_candidate``).
+    A path in it is read from ``sealed_root`` (the retained worker worktree),
+    any other path from ``repo_root`` (canonical), exactly as accept's
+    ``validate_manager_correction`` reads it.
+    """
+
+    repo_root: Path
+    sealed_root: Path
+    changed: frozenset[str]
+
+
+class _Edit(NamedTuple):
+    index: int
+    start: int
+    end: int
+    lines: list[str]
+    first: str | None
+    last: str | None
+
+
+def _text_lines(text: str) -> list[str]:
+    """``text`` split the way :func:`_apply` splits a preimage (no final ``""``)."""
+    return text.removesuffix("\n").split("\n") if text else []
+
+
+def _edit_path(index: int, raw: Any) -> str:
+    if not isinstance(raw, str) or any(char in raw for char in "\t\r\n"):
+        raise ManagerCorrectionError(f"edit_path_invalid:{index}")
+    # ``b/`` is the one prefix the applier strips, so a path that itself starts
+    # with ``a/`` or ``b/`` comes back unchanged; every other rule is the header's.
+    return str(_manager_correction_path(f"b/{raw}"))
+
+
+def _parse_edit(index: int, edit: Any) -> tuple[str, _Edit]:
+    if not isinstance(edit, Mapping):
+        raise ManagerCorrectionError(f"edit_invalid:{index}")
+    unknown = sorted(set(edit) - _EDIT_FIELDS)
+    if unknown:
+        raise ManagerCorrectionError(f"edit_unknown_field:{index}:{unknown[0]}"[:200])
+    relative = _edit_path(index, edit.get("path"))
+    start, end = edit.get("start"), edit.get("end")
+    if any(isinstance(value, bool) or not isinstance(value, int) for value in (start, end)):
+        raise ManagerCorrectionError(f"edit_range_invalid:{index}")
+    replacement = edit.get("replacement")
+    if not isinstance(replacement, str):
+        raise ManagerCorrectionError(f"edit_replacement_invalid:{index}")
+    first, last = edit.get("expected_first_line"), edit.get("expected_last_line")
+    if any(value is not None and not isinstance(value, str) for value in (first, last)):
+        raise ManagerCorrectionError(f"edit_anchor_invalid:{index}")
+    lines = _text_lines(replacement.replace("\r\n", "\n"))
+    return relative, _Edit(index, int(str(start)), int(str(end)), lines, first, last)
+
+
+def _frame_text(frame: SealedFrame, relative: str) -> str | None:
+    """The LF text accept anchors ``relative`` on; ``None`` when absent in its frame.
+
+    Same refusals as accept's ``_read_candidate``: a link or non-file, a file
+    over the target cap, undecodable bytes, mixed line endings. A uniform-CRLF
+    file is matched LF-normalised, as accept matches it.
+    """
+    root = frame.sealed_root if relative in frame.changed else frame.repo_root
+    source = root / relative
+    if not source.parent.resolve().is_relative_to(Path(root).resolve()):
+        raise ManagerCorrectionError(f"patch_path_invalid:{relative}"[:200])
+    if source.is_symlink():
+        raise ManagerCorrectionError(f"patch_target_missing:{relative}"[:200])
+    if not source.exists():
+        return None
+    if not source.is_file():
+        raise ManagerCorrectionError(f"patch_target_missing:{relative}"[:200])
+    if source.stat().st_size > MAX_MANAGER_CORRECTION_TARGET_BYTES:
+        raise ManagerCorrectionError(f"patch_target_too_large:{relative}"[:200])
+    try:
+        text = source.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ManagerCorrectionError(f"patch_target_unreadable:{relative}"[:200]) from exc
+    if "\r\n" in text:
+        if text.count("\r\n") != text.count("\n"):
+            raise ManagerCorrectionError(f"patch_target_line_endings_mixed:{relative}"[:200])
+        text = text.replace("\r\n", "\n")
+    return text
+
+
+def _created_section(
+    frame: SealedFrame, relative: str, group: list[_Edit], allowed_writes: Sequence[str]
+) -> list[str]:
+    """The ``/dev/null`` entry of a path absent in both frames: ``start = end = 0``."""
+    edit = group[0]
+    if len(group) != 1 or edit.start != 0 or edit.end != 0:
+        raise ManagerCorrectionError(f"patch_target_missing:{relative}"[:200])
+    if edit.first is not None or edit.last is not None:
+        raise ManagerCorrectionError(f"edit_anchor_on_created_file:{relative}"[:200])
+    if not edit.lines:
+        raise ManagerCorrectionError(f"edit_create_empty:{relative}"[:200])
+    check_create_target(
+        relative,
+        allowed_writes=list(allowed_writes),
+        in_candidate=set(frame.changed),
+        workspace_root=frame.sealed_root,
+        repo_root=frame.repo_root,
+    )
+    return [
+        f"--- {_DEV_NULL}",
+        f"+++ b/{relative}",
+        f"@@ -0,0 +1,{len(edit.lines)} @@",
+        *(f"+{line}" for line in edit.lines),
+    ]
+
+
+def _modified_section(relative: str, text: str, group: list[_Edit]) -> tuple[list[str], str]:
+    """One file's ``---``/``+++`` entry and its corrected LF text.
+
+    Ranges are 1-based and inclusive and the anchors compare as
+    ``scripts/manager_semantic_edit.py`` compares them (``semantic_edit``'s
+    stripped line), but a range never moves: a mismatch refuses by name. Each
+    edit is one zero-context hunk at the line it states; the applier places a
+    hunk by its own ``-start``, so no context is needed.
+    """
+    from .semantic_edit import _anchor_text
+
+    lines = _text_lines(text)
+    section = [f"--- a/{relative}", f"+++ b/{relative}"]
+    result: list[str] = []
+    cursor = 0
+    shift = 0
+    previous: _Edit | None = None
+    for edit in group:
+        if not 1 <= edit.start <= edit.end <= len(lines):
+            raise ManagerCorrectionError(
+                f"edit_range_out_of_bounds:{relative}:{edit.start}-{edit.end}"
+                f":lines={len(lines)}"[:200]
+            )
+        if previous is not None and edit.start <= previous.end:
+            raise ManagerCorrectionError(
+                f"edits_overlap:{relative}:{previous.start}-{previous.end}"
+                f":{edit.start}-{edit.end}"[:200]
+            )
+        for anchor, number, side in ((edit.first, edit.start, "first"), (edit.last, edit.end, "last")):
+            if anchor is not None and _anchor_text(lines[number - 1]) != _anchor_text(anchor):
+                raise ManagerCorrectionError(
+                    f"edit_expected_{side}_line_mismatch:{relative}:{number}"[:200]
+                )
+        old = lines[edit.start - 1:edit.end]
+        new = edit.lines
+        # A hunk that adds nothing states the new-side line BEFORE its position.
+        new_start = edit.start + shift - (0 if new else 1)
+        section.append(f"@@ -{edit.start},{len(old)} +{new_start},{len(new)} @@")
+        section.extend(f"-{line}" for line in old)
+        section.extend(f"+{line}" for line in new)
+        result.extend(lines[cursor:edit.start - 1])
+        result.extend(new)
+        cursor = edit.end
+        shift += len(new) - len(old)
+        previous = edit
+    result.extend(lines[cursor:])
+    trailing = text == "" or text.endswith("\n")
+    corrected = "\n".join(result) + ("\n" if trailing else "")
+    if corrected == text:
+        raise ManagerCorrectionError(f"patch_changes_nothing:{relative}"[:200])
+    return section, corrected
+
+
+def _self_checked(
+    patch: str, preimages: Mapping[str, str], expected: Mapping[str, str], created: set[str]
+) -> CorrectedCandidate:
+    """Re-apply ``patch`` with the one strict applier; any difference refuses."""
+
+    def _read(relative: str) -> str:
+        if relative not in preimages:
+            raise ManagerCorrectionError(f"patch_self_check_failed:{relative}"[:200])
+        return preimages[relative]
+
+    def _read_created(relative: str) -> str:
+        if relative not in created:
+            raise ManagerCorrectionError(f"patch_self_check_failed:{relative}"[:200])
+        return ""
+
+    changes = corrected_candidate_changes(patch, _read, read_created=_read_created)
+    if changes.texts != dict(expected) or set(changes.created) != created or changes.deleted:
+        raise ManagerCorrectionError("patch_self_check_failed")
+    return changes
+
+
+def build_correction_patch(
+    frame: SealedFrame, edits: Any, *, allowed_writes: Sequence[str] = ()
+) -> dict[str, Any]:
+    """Compose line-range ``edits`` on the sealed frame into ONE verified patch.
+
+    ``edits`` is a list of ``{path, start, end, replacement,
+    expected_first_line?, expected_last_line?}``; ``replacement`` replaces the
+    whole range (``""`` deletes it). A path absent in its frame is CREATED by
+    one edit with ``start = end = 0``, under the card's own ``allowed_writes``
+    (:func:`check_create_target`). Overlapping edits in one file, a range out
+    of bounds or a mismatching anchor refuse by name; nothing is written. The
+    diff is re-applied by :func:`corrected_candidate_changes` -- the
+    :func:`corrected_candidate_texts` applier with creation admitted, which is
+    what accept runs -- and must yield exactly the composed texts.
+    """
+    from .host_validation_stage import manager_correction_digest
+
+    if not isinstance(edits, (list, tuple)) or not edits:
+        raise ManagerCorrectionError("edits_empty")
+    if len(edits) > MAX_MANAGER_CORRECTION_HUNKS:
+        raise ManagerCorrectionError("patch_too_many_hunks")
+    grouped: dict[str, list[_Edit]] = {}
+    for index, raw in enumerate(edits):
+        relative, edit = _parse_edit(index, raw)
+        grouped.setdefault(relative, []).append(edit)
+    if len(grouped) > MAX_MANAGER_CORRECTION_FILES:
+        raise ManagerCorrectionError("patch_too_many_files")
+    out: list[str] = []
+    preimages: dict[str, str] = {}
+    expected: dict[str, str] = {}
+    created: set[str] = set()
+    for relative in sorted(grouped):
+        group = sorted(grouped[relative], key=lambda edit: (edit.start, edit.end))
+        text = _frame_text(frame, relative)
+        if text is None:
+            out.extend(_created_section(frame, relative, group, allowed_writes))
+            expected[relative] = "\n".join(group[0].lines) + "\n"
+            created.add(relative)
+            continue
+        section, corrected = _modified_section(relative, text, group)
+        out.extend(section)
+        preimages[relative] = text
+        expected[relative] = corrected
+    patch = "\n".join(out) + "\n"
+    if len(patch.encode("utf-8")) > MAX_MANAGER_CORRECTION_PATCH_BYTES:
+        raise ManagerCorrectionError("patch_too_large")
+    changes = _self_checked(patch, preimages, expected, created)
+    paths = sorted(expected)
+    return {
+        "patch": patch,
+        "patch_sha256": manager_correction_digest(patch),
+        "paths": paths,
+        "created": sorted(created),
+        "deleted": list(changes.deleted),
+        # Accept admits these only with an allowed_writes_amendment naming them.
+        "paths_outside_candidate": [
+            relative for relative in paths
+            if relative not in frame.changed and relative not in created
+        ],
+    }
+
+
+def sealed_frame(repo_root: Any, request_id: str, task_id: str) -> SealedFrame:
+    """The retained worktree plus the sealed candidate set accept decides against."""
+    from . import host_validation_stage, source_graph_diff
+    from .process_launcher_accept_review import sealed_correction_candidate
+
+    try:
+        root, worktree, _head = source_graph_diff.registered_worktree(
+            Path(repo_root), request_id
+        )
+    except (source_graph_diff.SourceGraphDiffError, OSError) as exc:
+        raise ManagerCorrectionError(f"sealed_candidate_unavailable:{exc}"[:200]) from exc
+    evidence = host_validation_stage._review_ready_evidence(root, task_id, request_id)
+    if evidence is None:
+        raise ManagerCorrectionError("sealed_candidate_evidence_missing")
+    return SealedFrame(root, worktree, frozenset(sealed_correction_candidate(evidence)))
+
+
+def _card_value(card: Mapping[str, Any], key: str) -> Any:
+    if key in card:
+        return card.get(key)
+    nested = card.get("card")
+    return nested.get(key) if isinstance(nested, Mapping) else None
+
+
+def _card_strings(card: Mapping[str, Any], key: str) -> list[str]:
+    raw = _card_value(card, key)
+    return [value for value in raw if isinstance(value, str)] if isinstance(raw, (list, tuple)) else []
+
+
+def prepare_manager_correction(
+    repo_root: Any,
+    request_id: str,
+    edits: Any,
+    *,
+    run_validation: bool = False,
+    task_id: str = "",
+    runner: Callable[[Sequence[str], Path], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """``aiworkhub_manager_correction_prepare``: the patch, and optionally its dry run.
+
+    Reply: ``{ok, patch, patch_sha256, paths, created, deleted,
+    paths_outside_candidate}``, plus ``validation`` (:func:`dry_run_correction`)
+    when ``run_validation``. A refusal is ``{ok: false, error: <reason>}``.
+    """
+    from . import host_validation_stage
+
+    base: dict[str, Any] = {"schema_id": CORRECTION_PREPARE_SCHEMA_ID, "request_id": request_id}
+    try:
+        if not isinstance(task_id, str) or not task_id:
+            raise ManagerCorrectionError("task_id_unknown")
+        frame = sealed_frame(repo_root, request_id, task_id)
+        card = host_validation_stage.task_card(frame.repo_root, task_id)
+        if card is None:
+            raise ManagerCorrectionError("task_card_unknown")
+        prepared = build_correction_patch(
+            frame, edits, allowed_writes=_card_strings(card, "allowed_writes")
+        )
+    except ManagerCorrectionError as exc:
+        return {**base, "ok": False, "error": str(exc)[:200]}
+    reply: dict[str, Any] = {**base, "ok": True, **prepared}
+    if run_validation:
+        reply["validation"] = dry_run_correction(
+            frame,
+            request_id,
+            prepared["patch"],
+            prepared["patch_sha256"],
+            commands=_card_value(card, "validation"),
+            read_roots=_card_strings(card, "read_roots"),
+            runner=runner,
+        )
+    return reply
+
+
+_WALK_SKIPPED_DIRS = frozenset(
+    {".git", ".aiworkhub", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+
+
+def _walked_files(root: Path) -> list[str]:
+    """Every regular file under a tree that is not a git checkout, minus caches."""
+    files: list[str] = []
+    for current, dirs, names in os.walk(root):
+        dirs[:] = sorted(name for name in dirs if name not in _WALK_SKIPPED_DIRS)
+        base = Path(current)
+        files.extend((base / name).relative_to(root).as_posix() for name in names)
+        if len(files) > MAX_DRY_RUN_COPY_FILES:
+            raise ManagerCorrectionError(
+                f"dry_run_tree_too_large:limit={MAX_DRY_RUN_COPY_FILES}"
+            )
+    return sorted(files)
+
+
+def _tree_listing(root: Path) -> tuple[list[str], str]:
+    """``(files, listing)``: ``git ls-files`` for a checkout, else a named walk."""
+    if (Path(root) / ".git").exists():
+        return _listed_files(root), "git_ls_files"
+    return _walked_files(root), "walk"
+
+
+def _listed_files(root: Path) -> list[str]:
+    """Tracked plus untracked-not-ignored files of ``root``, never runtime state."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others",
+             "--exclude-standard"],
+            capture_output=True,
+            timeout=_DRY_RUN_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ManagerCorrectionError(f"dry_run_tree_unlistable:{type(exc).__name__}") from exc
+    if completed.returncode != 0:
+        raise ManagerCorrectionError("dry_run_tree_unlistable:git_ls_files_failed")
+    files = sorted({
+        name
+        for name in completed.stdout.decode("utf-8", "surrogateescape").split("\0")
+        if name and not name.startswith((_RUNTIME_PREFIX, ".git/"))
+    })
+    if len(files) > MAX_DRY_RUN_COPY_FILES:
+        raise ManagerCorrectionError(f"dry_run_tree_too_large:limit={MAX_DRY_RUN_COPY_FILES}")
+    return files
+
+
+def _copy_files(source: Path, dest: Path, files: Sequence[str]) -> int:
+    """Copy regular files (content only) in parallel; returns how many were copied."""
+
+    def _one(relative: str) -> bool:
+        origin = source / relative
+        # A tracked path deleted from the working tree, or a link, is not copied.
+        if origin.is_symlink() or not origin.is_file():
+            return False
+        target = dest / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(origin, target)
+        return True
+
+    # I/O-bound: the stdlib default worker count, derived from the core count.
+    with ThreadPoolExecutor() as pool:
+        return sum(1 for copied in pool.map(_one, files) if copied)
+
+
+def _overlay_sealed(frame: SealedFrame, tree: Path) -> None:
+    """Lay the sealed candidate's changed paths over a canonical copy."""
+    for relative in sorted(frame.changed):
+        normalized = str(_manager_correction_path(f"b/{relative}"))
+        origin, target = frame.sealed_root / normalized, tree / normalized
+        if origin.is_file() and not origin.is_symlink():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(origin, target)
+        elif target.is_file():
+            # The candidate deleted it.
+            target.unlink()
+
+
+def _dry_run_row(index: int, command: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    from .host_validation_stage import _row_failed
+
+    error = row.get("argv_error") or row.get("spawn_error") or row.get("stall_reason")
+    return {
+        "index": index,
+        "command": command,
+        "passed": not _row_failed(row),
+        "returncode": row.get("returncode"),
+        "timed_out": bool(row.get("timed_out")),
+        "stalled": bool(row.get("stalled")),
+        "error": str(error)[:300] if error else None,
+        "failed_tests": [
+            str(value)[:300] for value in list(row.get("failed_tests") or [])[:_DRY_RUN_FAILED_TESTS]
+        ],
+        "stdout_tail": str(row.get("stdout_tail") or "")[-_DRY_RUN_TAIL_CHARS:],
+        "stderr_tail": str(row.get("stderr_tail") or "")[-_DRY_RUN_TAIL_CHARS:],
+    }
+
+
+def _dry_run_claimed(
+    frame: SealedFrame,
+    request_id: str,
+    patch: str,
+    claim: Path,
+    commands: Sequence[str],
+    read_roots: Sequence[str],
+    runner: Callable[[Sequence[str], Path], Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    from . import host_validation_stage, worker_workspace
+
+    tree, scratch = claim / "tree", claim / "scratch"
+    tree.mkdir()
+    (scratch / "home").mkdir(parents=True)
+    view = host_validation_stage.candidate_tree(frame.repo_root, request_id)
+    host_path = view.get("path") if view.get("ready") is True else None
+    if isinstance(host_path, str) and Path(host_path).is_dir():
+        source, origin = "host_stage_tree", Path(host_path)
+    else:
+        source, origin = "canonical_plus_sealed_overlay", Path(frame.repo_root)
+    files, listing = _tree_listing(origin)
+    copied = _copy_files(origin, tree, files)
+    if source == "canonical_plus_sealed_overlay":
+        _overlay_sealed(frame, tree)
+    host_validation_stage.apply_correction_to_tree(tree, patch, candidate_root=frame.sealed_root)
+    workspace = worker_workspace.WorkerWorkspace(
+        request_id=request_id, repo=frame.repo_root, path=tree, home=scratch / "home",
+        allowed_writes=(), parent_baseline={}, workspace_baseline={},
+    )
+    run = runner if runner is not None else host_validation_stage.host_runner(workspace, scratch)
+    if isinstance(run, host_validation_stage.HostRunner):
+        run.read_roots = tuple(read_roots)
+    rows: list[dict[str, Any]] = []
+    # One row after another, as the card's validation lane runs them: each is
+    # CPU-bound and all of them share the one copy.
+    for index, command in enumerate(commands):
+        try:
+            argv = worker_workspace.validation_argv(command)
+        except worker_workspace.WorkspaceError as exc:
+            row: Mapping[str, Any] = {"returncode": None, "argv_error": str(exc)}
+        else:
+            row = run(argv, tree)
+        rows.append(_dry_run_row(index, command, row))
+    failed = sum(1 for row_result in rows if not row_result["passed"])
+    return {
+        "ok": failed == 0,
+        "source": source,
+        "listing": listing,
+        "copied_files": copied,
+        "rows": rows,
+        "passed": len(rows) - failed,
+        "failed": failed,
+    }
+
+
+def dry_run_correction(
+    frame: SealedFrame,
+    request_id: str,
+    patch: str,
+    patch_sha256: str,
+    *,
+    commands: Any,
+    read_roots: Sequence[str] = (),
+    runner: Callable[[Sequence[str], Path], Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Run the card's declared validation rows on an isolated corrected copy.
+
+    The copy is ``.aiworkhub/runtime/correction_dry_runs/<request_id>/
+    <patch_sha256>/tree``: the ready host-stage candidate tree, else canonical
+    plus the sealed overlay, with ``patch`` applied by
+    ``host_validation_stage.apply_correction_to_tree`` anchored on the sealed
+    worktree. Rows run through the host lane's own runner (canonical
+    interpreter, ``PYTHONPATH`` pinned to the copy). The sealed worktree,
+    canonical and the host-stage tree are only read; the copy is deleted in
+    ``finally``. No declared row is a failure, never a vacuous pass.
+    """
+    from . import host_validation_stage, process_launcher_validation, worker_workspace
+
+    try:
+        declared = process_launcher_validation.declared_validation_commands(
+            {"validation": commands}
+        )
+    except Exception as exc:  # noqa: BLE001 -- a malformed contract is a named failure
+        return {"ok": False, "error": f"validation_commands_invalid:{exc}"[:200], "rows": []}
+    if not declared:
+        return {"ok": False, "error": "validation_rows_absent", "rows": []}
+    if not (
+        isinstance(request_id, str)
+        and worker_workspace._REQUEST_ID_RE.fullmatch(request_id)
+        and _SHA256_RE.fullmatch(patch_sha256)
+    ):
+        return {"ok": False, "error": "dry_run_identity_invalid", "rows": []}
+    parent = Path(frame.repo_root) / CORRECTION_DRY_RUNS_RELATIVE / request_id
+    claim = parent / patch_sha256
+    result: dict[str, Any] = {
+        "ok": False,
+        "copy_path": (CORRECTION_DRY_RUNS_RELATIVE / request_id / patch_sha256).as_posix(),
+        "rows": [],
+    }
+    try:
+        # The atomic claim: one dry run per (request, patch) at a time. Another
+        # dry run of this request may rmdir the shared parent (its finally
+        # below) between the two mkdirs, so a vanished parent is recreated.
+        # Bounded at 3 tries; a third consecutive race reads as copy_unavailable.
+        for attempt in range(3):
+            parent.mkdir(parents=True, exist_ok=True)
+            try:
+                claim.mkdir()
+                break
+            except FileNotFoundError:
+                if attempt == 2:
+                    raise
+    except FileExistsError:
+        return {**result, "error": "dry_run_in_progress"}
+    except OSError as exc:
+        return {**result, "error": f"dry_run_copy_unavailable:{type(exc).__name__}"}
+    try:
+        result.update(
+            _dry_run_claimed(frame, request_id, patch, claim, declared, read_roots, runner)
+        )
+    except host_validation_stage.HostStageCorrectionError as exc:
+        result["error"] = f"correction_not_applicable:{exc}"[:200]
+    except (ManagerCorrectionError, host_validation_stage.HostStageError, OSError) as exc:
+        result["error"] = f"dry_run_failed:{type(exc).__name__}:{exc}"[:200]
+    finally:
+        shutil.rmtree(claim, ignore_errors=True)
+        try:
+            parent.rmdir()
+        except OSError:
+            pass  # another dry run of this request still holds its own copy
+        result["copy_removed"] = not claim.exists()
+    if not result["copy_removed"]:
+        result.update(ok=False, cleanup_error="dry_run_copy_not_removed")
+    return result

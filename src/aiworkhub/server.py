@@ -3160,6 +3160,46 @@ def aiworkhub_manager_candidate_tree(request_id: str) -> dict[str, Any]:
     )
 
 
+@mcp.tool()
+def aiworkhub_manager_correction_prepare(
+    request_id: str,
+    edits: list[dict[str, Any]],
+    run_validation: bool = False,
+    confirm: bool = False,
+) -> dict[str, Any]:
+    """MANAGER: build one hash-verified manager_correction patch on the sealed candidate.
+
+    Each edit's range is read where accept reads it: the sealed worktree for a
+    candidate-changed path, canonical otherwise. All edits compose into ONE
+    unified diff, re-applied by accept's own applier before it is returned, so
+    accept_review(manager_correction={patch: ...}) applies it byte-exactly.
+    Reply: patch, patch_sha256, paths, created, deleted, paths_outside_candidate
+    (each needs an allowed_writes_amendment). Overlapping edits, an out-of-bounds
+    range or a mismatching anchor refuse by name and nothing is written.
+
+    Args:
+        request_id: Id of the worker request whose sealed candidate the patch corrects.
+        edits: List of {path, start, end, replacement, expected_first_line?, expected_last_line?}; 1-based inclusive lines, replacement replaces the whole range ("" deletes it); start=end=0 on an absent path creates it.
+        run_validation: Also apply the patch to an isolated copy and run the card's declared validation rows there; returns per-row passed/failed and output tails, then deletes the copy.
+        confirm: Must be true with run_validation=true, which executes the card's validation commands on the host.
+    """
+
+    if run_validation and confirm is not True:
+        return {"ok": False, "request_id": request_id, "error": "dry_run_requires_confirm"}
+    from . import manager_correction_patch
+
+    task_id = ""
+    try:
+        status = process_launcher.default_manager().status(request_id)
+        if isinstance(status, Mapping):
+            task_id = str(status.get("task_id") or "")
+    except Exception:  # noqa: BLE001 - an unknown request refuses task_id_unknown below.
+        task_id = ""
+    return manager_correction_patch.prepare_manager_correction(
+        core.repo_root(), request_id, edits, run_validation=run_validation, task_id=task_id
+    )
+
+
 _DEVELOPMENT_RULES_REPORT_SCHEMA = "aiworkhub.development_rules_report.v1"
 _DEVELOPMENT_RULES_MANIFEST_RELPATH = ".aiworkhub/config/development_rules.json"
 # Same bound the dashboard applies before parsing a repository manifest.

@@ -481,6 +481,9 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_host_job_status": _MANAGER,
     "aiworkhub_manager_host_job_cancel": _MANAGER,
     "aiworkhub_manager_candidate_tree": _MANAGER,
+    # NF-2026-02819: builds the manager_correction patch on the sealed candidate;
+    # callable by exact name because MANAGER_LISTED_CEILING may only fall.
+    "aiworkhub_manager_correction_prepare": _MANAGER_CALLABLE,
     # NF-2026-02533: listed; the bootstrap hint tells the manager to call it, and clients that
     # expose only tools/list could not reach a callable-only row.
     "aiworkhub_manager_development_rules": _MANAGER,
@@ -993,6 +996,9 @@ TOOL_APPROVAL_CLASS: Mapping[str, str] = MappingProxyType({
     "aiworkhub_dashboard_needfix_reopen_superseded_task_link": _DESTRUCTIVE_STORAGE,
     # Pairs/unpairs LAN WorkHub Mail peers: a trust change, not a storage delete.
     "aiworkhub_dashboard_hub_mail_peers": "security_sensitive_change",
+    # NF-2026-02819: confirm gates run_validation, which executes the card's
+    # declared validation commands on the host against a corrected copy.
+    "aiworkhub_manager_correction_prepare": "security_sensitive_change",
 })
 
 
