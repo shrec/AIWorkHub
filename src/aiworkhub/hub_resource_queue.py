@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import task_store
+from . import db_writer, task_store
 
 STATUS_SCHEMA_ID = "aiworkhub.hub_resource_status.v1"
 CPU_HEAVY = "cpu_heavy"
@@ -284,20 +284,28 @@ def acquire(
     seen: list[tuple[int, str]] = []
     try:
         while True:
-            ahead = _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=wall_clock)
+            # NF-2026-02862: a poll that loses the write lease is "not taken this
+            # round", never a failure of the wait: the row keeps its FIFO place,
+            # the round counts as no progress, and the deadline below still bounds it.
+            polled: list[tuple[int, str]] | None
+            try:
+                polled = _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=wall_clock)
+            except db_writer.WriteLeaseTimeout:
+                polled = None
             now = clock()
-            if not ahead:
-                return ResourceLease(
-                    db_path=Path(db_path),
-                    resource=resource,
-                    owner=_owner(owner),
-                    entry_id=entry_id,
-                    priority=priority,
-                    waited_seconds=round(max(0.0, now - started), 3),
-                )
-            if seen and (ahead[0] != seen[0] or len(ahead) < len(seen)):
-                progressed = now
-            seen = ahead
+            if polled is not None:
+                if not polled:
+                    return ResourceLease(
+                        db_path=Path(db_path),
+                        resource=resource,
+                        owner=_owner(owner),
+                        entry_id=entry_id,
+                        priority=priority,
+                        waited_seconds=round(max(0.0, now - started), 3),
+                    )
+                if seen and (polled[0] != seen[0] or len(polled) < len(seen)):
+                    progressed = now
+                seen = polled
             pause = float(poll_seconds)
             if limit:
                 idle = now - progressed
@@ -306,7 +314,12 @@ def acquire(
                 pause = min(pause, limit - idle)
             sleep(max(0.0, pause))
     except BaseException:
-        release(db_path, entry_id)
+        try:
+            release(db_path, entry_id)
+        except db_writer.WriteLeaseTimeout:
+            # NF-2026-02862: never let the cleanup's lease timeout replace the
+            # original error; a later acquirer's dead-pid sweep reclaims the row.
+            pass
         raise
 
 
