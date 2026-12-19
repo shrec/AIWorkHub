@@ -436,7 +436,12 @@ def _reviewer_target_fields(conn: sqlite3.Connection, task_id: str) -> dict[str,
     if not target_task_id:
         return unknown
     target_request_id = str(binding.get("target_request_id") or "").strip()
-    return {"target_task_id": target_task_id, "target_request_id": target_request_id or None}
+    return {
+        "target_task_id": target_task_id,
+        "target_request_id": target_request_id or None,
+        # NF-2026-02858: the one pair a manager needs to open the target card.
+        "reviewer_of": {"task_id": target_task_id, "request_id": target_request_id or None},
+    }
 
 
 def _callback_review_waiting(

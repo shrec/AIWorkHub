@@ -288,9 +288,21 @@ def test_reviewer_target_fields_read_the_binding_and_never_guess():
     )
     try:
         fields = manager_callback_wait._reviewer_target_fields
-        assert fields(conn, "QUALITY_REVIEW_ROOT") == {"target_task_id": "T-A", "target_request_id": "R-A"}
-        assert fields(conn, "QUALITY_REVIEW_TERMINAL") == {"target_task_id": "T-B", "target_request_id": "R-B"}
-        assert fields(conn, "QUALITY_REVIEW_NO_REQUEST") == {"target_task_id": "T-C", "target_request_id": None}
+        assert fields(conn, "QUALITY_REVIEW_ROOT") == {
+            "target_task_id": "T-A",
+            "target_request_id": "R-A",
+            "reviewer_of": {"task_id": "T-A", "request_id": "R-A"},
+        }
+        assert fields(conn, "QUALITY_REVIEW_TERMINAL") == {
+            "target_task_id": "T-B",
+            "target_request_id": "R-B",
+            "reviewer_of": {"task_id": "T-B", "request_id": "R-B"},
+        }
+        assert fields(conn, "QUALITY_REVIEW_NO_REQUEST") == {
+            "target_task_id": "T-C",
+            "target_request_id": None,
+            "reviewer_of": {"task_id": "T-C", "request_id": None},
+        }
         unknown = {"target_task_id": None, "target_request_id": None}
         assert fields(conn, "QUALITY_REVIEW_UNBOUND") == unknown
         assert fields(conn, "QUALITY_REVIEW_BAD_JSON") == unknown

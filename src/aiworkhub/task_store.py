@@ -4816,13 +4816,17 @@ def publish_manager_ready(
             # A premature review_ready row of this episode (seeded before the
             # deferral existed, or after its grace window) already delivered
             # and blocks the insert above. Re-arm the delivered rows so the
-            # manager-ready wake is still announced (NF-2026-01220).
+            # manager-ready wake is still announced (NF-2026-01220). The row
+            # is bound to the target request the aggregate was authenticated
+            # for (NF-2026-02858): a premature row may carry no request id, and
+            # the member would then never read as review_complete.
             rearmed = conn.execute(
                 "UPDATE callback_outbox SET state='pending', batch_id='', lease_id='', "
-                "lease_expires_at='', attempts=0, last_error='', updated_at=? "
+                "lease_expires_at='', attempts=0, last_error='', request_id=?, "
+                "updated_at=? "
                 "WHERE task_id=? AND episode_id=? AND transition='review_ready' "
-                "AND state='delivered'",
-                (now, task_id, str(claim_epoch)),
+                "AND state='delivered' AND COALESCE(request_id,'') IN ('', ?)",
+                (request_id, now, task_id, str(claim_epoch), request_id),
             ).rowcount
             if rearmed:
                 conn.execute(
