@@ -182,7 +182,8 @@ def test_manager_ceiling_is_the_measured_listed_count() -> None:
     ]
     # NF-2026-02518: 119 -> 120, aiworkhub_manager_close_card is listed.
     # NF-2026-02533: 120 -> 121, aiworkhub_manager_development_rules is listed.
-    assert len(listed) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 121
+    # NF-2026-02842: 121 -> 122, aiworkhub_manager_call (the router) is listed.
+    assert len(listed) == mcp_tool_metadata.MANAGER_LISTED_CEILING == 122
 
 
 def test_no_listed_manager_docstring_names_a_folded_alias() -> None:

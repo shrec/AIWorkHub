@@ -406,10 +406,10 @@ _WORKER = MappingProxyType({MCP_PROFILE_WORKER: MCP_VISIBILITY_LISTED})
 # pins every one of those sources against this table.
 MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_bootstrap": _MANAGER,
-    # NF-2026-02521: MANAGER_ROUTER_TOOL (a literal key: this table stays one literal).
-    # Callable-only on manager so MANAGER_LISTED_CEILING does not rise; manager_lean
-    # lists it through MANAGER_LEAN_LISTED.
-    "aiworkhub_manager_call": _MANAGER_CALLABLE,
+    # NF-2026-02842: MANAGER_ROUTER_TOOL (a literal key: this table stays one literal) is
+    # listed so every callable-only manager tool is reachable through it from tools/list.
+    # It stays deferred: not in MCP_ALWAYS_LOAD_HOT_SET.
+    "aiworkhub_manager_call": _MANAGER,
     "aiworkhub_manager_semantic_edit_prepare": _MANAGER,
     "aiworkhub_manager_semantic_edit_apply": _MANAGER,
     "aiworkhub_manager_source_graph_query": _MANAGER,
@@ -747,7 +747,9 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
 # call chain (measured ~12.8 hub calls per accepted card) with one call per green card.
 # NF-2026-02533: 120 -> 121, aiworkhub_manager_development_rules is listed: the bootstrap
 # hint names it, and a client that exposes only tools/list cannot reach a callable-only tool.
-MANAGER_LISTED_CEILING = 121
+# NF-2026-02842: 121 -> 122, aiworkhub_manager_call (the router) is listed: one listed row
+# makes every callable-only manager tool reachable for a client that exposes only tools/list.
+MANAGER_LISTED_CEILING = 122
 
 # Duplicate tool names: callable by exact name on the manager profile, absent from its tools/list.
 # Each canonical must be listed on every profile that lists the alias. Verified same delegate and parameters.

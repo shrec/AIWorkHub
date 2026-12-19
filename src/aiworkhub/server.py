@@ -2950,7 +2950,7 @@ def aiworkhub_manager_call(tool: str, arguments: dict[str, Any] | None = None) -
     """Call any tool the manager profile can call, by its exact name, with its own arguments.
 
     Use it when the tool you need is callable on this server but absent from
-    tools/list (the lean manager profile lists only a short core set). The reply
+    tools/list: every callable-only manager tool is reachable through it. The reply
     is the named tool's own reply, unchanged. Refused, with ok=false, a stable
     reason and nothing run: a name that is not a string, unknown, worker-only,
     dashboard-only or switched off because writes are disabled; this router's
