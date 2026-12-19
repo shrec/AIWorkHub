@@ -8951,43 +8951,60 @@ REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON = (
 )
 
 
-def _quarantined_replay_candidate(
-    repo: Path, request_id: str, hashes: Mapping[Any, Any]
-) -> Path | None:
-    """The newest quarantined worktree of ``request_id``, if it holds ``hashes``.
+def _newest_quarantined_replay_copy(
+    repo: Path, request_id: str
+) -> tuple[Path, Path] | None:
+    """``(quarantine_root, newest copy)`` of ``request_id``; None when none exists.
 
     NF-2026-02843: ``quarantine_review_workspace`` keeps copies at
     ``<request_id>[.n]/worktree``.  Retention may free a lower name while a
     higher one remains, so the newest copy is the last one written, with the
-    suffix breaking ties.  Only that copy is checked: an older one is never
-    substituted, and a copy reached through a link is refused.
+    suffix breaking ties.  A missing quarantine root holds no copy; any other
+    unreadable state raises ``OSError`` so callers fail closed.
     """
     from . import process_launcher
 
     if re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
         return None
     name_shape = re.compile(rf"{request_id}(?:\.([1-9][0-9]*))?")
-    try:
-        quarantine_root = Path(
-            os.path.abspath(
-                process_launcher.review_workspace_quarantine_root(
-                    process_launcher._process_log_path(repo)
-                )
+    quarantine_root = Path(
+        os.path.abspath(
+            process_launcher.review_workspace_quarantine_root(
+                process_launcher._process_log_path(repo)
             )
         )
-        newest: tuple[int, int, Path] | None = None
-        with os.scandir(quarantine_root) as entries:
-            for entry in entries:
-                match = name_shape.fullmatch(entry.name)
-                if match is None:
-                    continue
-                copy_path = Path(entry.path)
-                ranked = (copy_path.lstat().st_mtime_ns, int(match[1] or 0), copy_path)
-                if newest is None or ranked > newest:
-                    newest = ranked
+    )
+    newest: tuple[int, int, Path] | None = None
+    try:
+        entries = os.scandir(quarantine_root)
+    except FileNotFoundError:
+        return None
+    with entries:
+        for entry in entries:
+            match = name_shape.fullmatch(entry.name)
+            if match is None:
+                continue
+            copy_path = Path(entry.path)
+            ranked = (copy_path.lstat().st_mtime_ns, int(match[1] or 0), copy_path)
+            if newest is None or ranked > newest:
+                newest = ranked
+    return None if newest is None else (quarantine_root, newest[2])
+
+
+def _quarantined_replay_candidate(
+    repo: Path, request_id: str, hashes: Mapping[Any, Any]
+) -> Path | None:
+    """The newest quarantined worktree of ``request_id``, if it holds ``hashes``.
+
+    NF-2026-02843: only the newest copy is checked: an older one is never
+    substituted, and a copy reached through a link is refused.
+    """
+    try:
+        newest = _newest_quarantined_replay_copy(repo, request_id)
         if newest is None:
             return None
-        worktree = newest[2] / "worktree"
+        quarantine_root, copy_path = newest
+        worktree = copy_path / "worktree"
         if (
             _workspace_has_link_component(quarantine_root.parent, worktree)
             or not worktree.is_dir()
@@ -8997,6 +9014,17 @@ def _quarantined_replay_candidate(
     except (OSError, RuntimeError, ValueError):
         return None
     return resolved if _replay_candidate_tree_refusal(resolved, hashes) is None else None
+
+
+def _replay_quarantine_copy_absent(repo: Path, request_id: str) -> bool:
+    """Whether provably no quarantined copy of ``request_id`` exists.
+
+    NF-2026-02879: an unreadable quarantine is unknown, never absent (False).
+    """
+    try:
+        return _newest_quarantined_replay_copy(repo, request_id) is None
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _recorded_baseline_hash(recorded_baseline: object) -> str | None:
@@ -11403,7 +11431,15 @@ def recover_blocked_rework(
                     quarantined_candidate = _quarantined_replay_candidate(
                         expected_repo, predecessor_request_id, predecessor_hashes
                     )
-                    if quarantined_candidate is None:
+                    # NF-2026-02879: only a copy that exists yet does not verify
+                    # answers here.  With no copy at all (retention collected
+                    # the worktree), the strict resolve below refuses through
+                    # the nf01655 sealed-delta gate with workspace_invalid.
+                    if quarantined_candidate is None and not (
+                        _replay_quarantine_copy_absent(
+                            expected_repo, predecessor_request_id
+                        )
+                    ):
                         return False, REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON
                 # Identity is always the recorded location; a quarantined copy
                 # only supplies the bytes.

@@ -7414,11 +7414,18 @@ def _replay_workspace_gone(task_id: str, refused: str) -> bool:
     ``validation_only_replay_workspace_invalid`` counts only when the live
     card's recorded predecessor workspace path is no longer a directory; an
     unreadable card or an unrecorded path fails closed (False).
+    ``validation_only_replay_candidate_bytes_unverified`` (NF-2026-02843) never
+    counts: task_store returns it only when a quarantined copy exists but does
+    not hold the sealed bytes, which is tampering, not a collected worktree;
+    a collected worktree with no copy still answers workspace_invalid
+    (NF-2026-02879).
     """
     code = refused.strip().removeprefix(_REPLAY_RECOVERY_FAILED_PREFIX)
     head, _sep, rest = code.partition(":")
     if head == "validation_only_replay_candidate_invalid":
         return rest.partition(":")[0] in _REPLAY_WORKSPACE_GONE_CANDIDATE_REFUSALS
+    if code == task_store.REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON:
+        return False
     if code != "validation_only_replay_workspace_invalid":
         return False
     try:

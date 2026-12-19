@@ -79,6 +79,10 @@ def _validation(repo: Path) -> str:
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.delenv(worker_workspace.RUNTIME_ROOT_ENV, raising=False)
+    # NF-2026-02879: the quarantine root follows the process log; a host one
+    # must never answer for this repository's replay.
+    monkeypatch.delenv(process_launcher.PROCESS_LOG_ENV, raising=False)
+    monkeypatch.delenv(process_launcher.PROCESS_DIR_ENV, raising=False)
     monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
     root = (tmp_path / "repo").resolve()
     root.mkdir()
@@ -713,6 +717,47 @@ def test_unremoved_rebuild_keeps_its_marker_and_is_never_trusted(
         # Still present and still marked: refused without being trusted.
         assert worktree.exists()
         assert marker.exists()
+
+
+@pytest.mark.parametrize("copy", ["no_copy", "tampered_copy"])
+def test_quarantine_answers_only_when_a_copy_exists(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, copy: str
+) -> None:
+    """NF-2026-02879: a gone worktree with no quarantined copy reaches this
+    gate's own refusal; only a copy that exists yet does not hold the sealed
+    bytes answers with NF-2026-02843's code.  Neither one launches anything."""
+    from aiworkhub import server
+
+    predecessor = _predecessor(repo, collected=copy == "no_copy")
+    # No sealed delta: nothing can rebuild, so only the gates answer.
+    del predecessor["rework_delta"], predecessor["delta_artifact"]
+    worktree = Path(predecessor["workspace"]["path"])
+    expected = REFUSAL
+    if copy == "tampered_copy":
+        (worktree / OUTPUT).write_bytes(b"half-corrected\n")
+        process_launcher.quarantine_review_workspace(
+            process_launcher._process_log_path(repo),
+            request_id=PREDECESSOR,
+            path=worktree,
+            home=Path(predecessor["workspace"].get("home") or worktree.parent / "home"),
+        )
+        expected = (False, task_store.REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON)
+    assert not worktree.exists()
+    _blocked_replay(repo, predecessor)
+    before = _state(repo)
+    attempts = _spy_rebuilds(monkeypatch)
+
+    assert _recover(repo) == expected
+
+    assert attempts == []
+    assert _state(repo) == before
+    card = task_store.get_task(repo, TASK_ID)
+    assert card is not None and card["status"] == "blocked"
+    assert process_launcher._validation_only_replay_authorization(card, TASK_ID) is None
+    # A tampered quarantine copy is never mistaken for a collected worktree.
+    assert not server._replay_workspace_gone(
+        TASK_ID, task_store.REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON
+    )
 
 
 def test_recovered_replay_runs_its_declared_validation_without_a_provider(
