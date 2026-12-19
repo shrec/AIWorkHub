@@ -6940,14 +6940,20 @@ def aiworkhub_task_reject_review(
         # undoes it, the failure is reported under ``relaunch``.
         # NF-2026-02573: only recorded here; ``_serialize_reject_then_relaunch``
         # launches once the lifecycle lock is released, with a bounded reply.
-        if relaunch:
+        # NF-2026-02835: one decision; a reject that does not relaunch says so on the card.
+        decision = validation_auto_rework.relaunch_decision(requested=relaunch)
+        if decision["relaunch"]:
             receipt[_PENDING_RELAUNCH_KEY] = (task_id, relaunch_adapter_id)
-        elif to == "pending" and card is not None:
-            # NF-2026-01111: without relaunch a reject that reached the cap
-            # names the continuation instead of leaving it to the next launch.
-            continuation_next = _continuation_next_after_reject(task_id, card)
-            if continuation_next is not None:
-                receipt["continuation_next"] = continuation_next
+        else:
+            validation_auto_rework.record_decline(
+                None, task_id, str((extra or {}).get("request_id") or ""), decision["reason"]
+            )
+            if to == "pending" and card is not None:
+                # NF-2026-01111: without relaunch a reject that reached the cap
+                # names the continuation instead of leaving it to the next launch.
+                continuation_next = _continuation_next_after_reject(task_id, card)
+                if continuation_next is not None:
+                    receipt["continuation_next"] = continuation_next
     return receipt
 
 

@@ -317,11 +317,15 @@ def test_manager_decision_and_other_events_do_nothing(monkeypatch: pytest.Monkey
     card = {**_CARD, "worker_status": "review", "terminal_substatus": "validation_failed",
             "terminal_review": {"request_id": _REQ, "evidence": evidence}}
     monkeypatch.setattr(task_store, "get_task", lambda repo, task_id: card)
+    declines: list[tuple[str, str]] = []
+    monkeypatch.setattr(auto, "record_decline", lambda repo, task_id, rid, reason: declines.append((rid, reason)))
     manager = _FakeManager()
     assert auto.after_finalize(manager, _EVENT) is None
     assert auto.after_finalize(manager, {**_EVENT, "state": "review_ready"}) is None
     assert auto.after_finalize(manager, None) is None
     assert manager.rejects == [] and manager.launches == [] and recorded["events"] == []
+    # NF-2026-02835: only the validation_failed call declines, with the manager hold the plan recorded.
+    assert declines == [(_REQ, "environmental")]
 
 
 def test_after_finalize_never_raises(monkeypatch: pytest.MonkeyPatch, recorded: dict) -> None:

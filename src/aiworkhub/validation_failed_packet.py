@@ -212,15 +212,11 @@ def _dirty_at_seed(evidence: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def auto_rework_receipt(repo_root: str | Path, task_id: str, request_id: str) -> dict[str, Any] | None:
-    """The latest validation_auto_rework receipt for ``request_id``, read-only.
+def _latest_event_payload(repo_root: str | Path, task_id: str, event: str) -> dict[str, Any] | None:
+    """The card's newest ``event`` payload, read-only; ``None`` when absent or unreadable."""
+    from . import sqlite_readonly
 
-    ``None`` when the store is absent or unreadable, or the latest receipt
-    belongs to another request: the packet then simply carries no state.
-    """
-    from . import sqlite_readonly, task_store, validation_auto_rework
-
-    if not task_id or not request_id:
+    if not task_id:
         return None
     try:
         db_path = task_store.canonical_db_path(Path(repo_root))
@@ -231,16 +227,38 @@ def auto_rework_receipt(repo_root: str | Path, task_id: str, request_id: str) ->
             row = conn.execute(
                 "SELECT payload_json FROM task_events WHERE task_id = ? AND event = ?"
                 " ORDER BY event_id DESC LIMIT 1",
-                (str(task_id), validation_auto_rework.EVENT),
+                (str(task_id), event),
             ).fetchone()
         finally:
             conn.close()
         payload = json.loads(row[0]) if row else None
-    except Exception:  # noqa: BLE001 -- an unreadable receipt is absent, never a state
+    except Exception:  # noqa: BLE001 -- an unreadable event is absent, never a state
         return None
-    if not isinstance(payload, dict) or str(payload.get("request_id") or "") != request_id:
+    return payload if isinstance(payload, dict) else None
+
+
+def auto_rework_receipt(repo_root: str | Path, task_id: str, request_id: str) -> dict[str, Any] | None:
+    """The latest validation_auto_rework receipt for ``request_id``, read-only.
+
+    ``None`` when the store is absent or unreadable, or the latest receipt
+    belongs to another request: the packet then simply carries no state.
+    """
+    from . import validation_auto_rework
+
+    if not request_id:
+        return None
+    payload = _latest_event_payload(repo_root, task_id, validation_auto_rework.EVENT)
+    if payload is None or str(payload.get("request_id") or "") != request_id:
         return None
     return payload
+
+
+def last_decline_reason(repo_root: str | Path, task_id: str) -> str | None:
+    """Why the card was last not relaunched (any request), or ``None``."""
+    from . import validation_auto_rework
+
+    payload = _latest_event_payload(repo_root, task_id, validation_auto_rework.DECLINE_EVENT)
+    return str((payload or {}).get("reason") or "") or None
 
 
 def accepted_card(card: dict[str, Any]) -> bool:
@@ -269,6 +287,11 @@ def build_packet(card: dict[str, Any], repo_root: str | Path | None = None) -> d
         if repo_root is not None
         else None
     )
+    decline_reason = (
+        last_decline_reason(repo_root, str(card.get("task_id") or ""))
+        if repo_root is not None
+        else None
+    )
     return packet_from_evidence(
         task_id=card.get("task_id"),
         request_id=request_id,
@@ -276,6 +299,7 @@ def build_packet(card: dict[str, Any], repo_root: str | Path | None = None) -> d
         roles=card.get("validation_roles"),
         repo_root=repo_root,
         auto_rework_receipt=receipt,
+        decline_reason=decline_reason,
     )
 
 
@@ -287,6 +311,7 @@ def packet_from_evidence(
     roles: Any,
     repo_root: str | Path | None = None,
     auto_rework_receipt: dict[str, Any] | None = None,
+    decline_reason: str | None = None,
 ) -> dict[str, Any]:
     """The packet from terminal evidence alone (also used before the card is written)."""
     validation = evidence.get("validation")
@@ -324,6 +349,9 @@ def packet_from_evidence(
         packet["auto_rework_state"] = str(auto_rework_receipt.get("state"))[:64]
         needfix_id = auto_rework_receipt.get("needfix_id")
         packet["needfix_id"] = str(needfix_id)[:64] if needfix_id else None
+    # NF-2026-02835: why the card was last not relaunched.
+    if decline_reason:
+        packet["auto_rework_decline_reason"] = str(decline_reason)[:64]
     # NF-2026-01042: canonical files that held the owner's uncommitted edits
     # when the workspace was seeded may be what fails; say so.
     dirty = _dirty_at_seed(evidence)

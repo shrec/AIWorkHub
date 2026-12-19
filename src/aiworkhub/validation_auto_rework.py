@@ -65,6 +65,8 @@ SCHEMA_ID = "aiworkhub.validation_auto_rework.v1"
 REASON_CODE = "validation_auto_rework"
 ACTOR = "aiworkhub_validation_auto_rework"
 EVENT = "validation_auto_rework"
+# NF-2026-02835: kept apart from EVENT, whose latest row is the receipt the packet reads.
+DECLINE_EVENT = "validation_auto_rework_declined"
 DECISION_AUTO_RETURN = "auto_return"
 DECISION_MANAGER = "manager"
 DECISION_STALE_PLAN = "stale_plan"
@@ -537,6 +539,70 @@ def auto_scope_paragraph(paths: list[str]) -> str:
     )
 
 
+# NF-2026-02835: why a card is or is not relaunched, one closed vocabulary.
+RELAUNCH_REQUESTED = "relaunch_requested"
+RELAUNCH_NOT_REQUESTED = "relaunch_not_requested"
+NO_CURRENT_PLAN = "no_current_plan"
+ENVIRONMENTAL_HOLD = "environmental"
+CARD_UNREADABLE_HOLD = "card_unreadable"
+NO_FAILING_COMMAND_HOLD = "no_failing_declared_command"
+SCOPE_CHANGE_HOLD = "scope_change_needed"
+NO_PROGRESS_HOLD = "no_progress"
+REPEAT_SIGNATURE_HOLD = "repeat_signature"
+AUTO_RETURN_CAP_HOLD = "auto_return_cap"
+REWORK_DEPTH_CAP_HOLD = "rework_depth_cap"
+LAUNCH_IDENTITY_HOLD = "launch_identity_missing"
+# The causes a manager hold records.
+_PLAN_HOLDS = (
+    ENVIRONMENTAL_HOLD,
+    CARD_UNREADABLE_HOLD,
+    NO_FAILING_COMMAND_HOLD,
+    SCOPE_CHANGE_HOLD,
+    OUT_OF_SCOPE_CAUSE,
+    NO_PROGRESS_HOLD,
+    REPEAT_SIGNATURE_HOLD,
+    AUTO_RETURN_CAP_HOLD,
+    REWORK_DEPTH_CAP_HOLD,
+    LAUNCH_IDENTITY_HOLD,
+)
+RELAUNCH_REASONS = (RELAUNCH_REQUESTED, RELAUNCH_NOT_REQUESTED, NO_CURRENT_PLAN, *_PLAN_HOLDS)
+
+
+def relaunch_decision(
+    *,
+    requested: bool = True,
+    current_plan: bool = True,
+    hold: str = "",
+    no_progress: bool = False,
+    repeat_signature: bool = False,
+    prior_auto_returns: int = 0,
+    counted_rejects: int = 0,
+    launch_identity: bool = True,
+) -> dict[str, Any]:
+    """``{relaunch, reason}`` from facts alone; ``reason`` is in ``RELAUNCH_REASONS``.
+
+    ``hold`` is the cause an earlier step recorded; one outside the vocabulary
+    (``plan_failed:...``) is no current plan. The first condition that applies wins.
+    """
+    conditions = (
+        (not requested, RELAUNCH_NOT_REQUESTED),
+        (hold in _PLAN_HOLDS, hold),
+        (bool(hold) or not current_plan, NO_CURRENT_PLAN),
+        (no_progress, NO_PROGRESS_HOLD),
+        (repeat_signature, REPEAT_SIGNATURE_HOLD),
+        (prior_auto_returns >= MAX_AUTO_RETURNS, AUTO_RETURN_CAP_HOLD),
+        (counted_rejects + 1 >= launch_replay_guard.REJECT_DEPTH_CAP, REWORK_DEPTH_CAP_HOLD),
+        (not launch_identity, LAUNCH_IDENTITY_HOLD),
+    )
+    reason = next((name for applies, name in conditions if applies), RELAUNCH_REQUESTED)
+    return {"relaunch": reason == RELAUNCH_REQUESTED, "reason": reason}
+
+
+def _held(hold: str, prior: int, signature: str = "") -> dict[str, Any]:
+    """The manager record for a ``hold`` that is known before the rest is computed."""
+    return _manager_record(relaunch_decision(hold=hold)["reason"], prior, signature)
+
+
 def _decide(
     repo: Path, metadata: Mapping[str, Any], terminal_state: str, error: str,
     evidence: Mapping[str, Any], reject_events: list[dict[str, Any]],
@@ -547,10 +613,10 @@ def _decide(
     if evidence.get("validation_environment_disposition") or is_operational_validation_failure(
         terminal_state, error
     ):
-        return _manager_record("environmental", prior)
+        return _held(ENVIRONMENTAL_HOLD, prior)
     card = task_store.get_task(repo, task_id)
     if not isinstance(card, dict):
-        return _manager_record("card_unreadable", prior)
+        return _held(CARD_UNREADABLE_HOLD, prior)
     packet = validation_failed_packet.packet_from_evidence(
         task_id=task_id,
         request_id=str(evidence.get("request_id") or ""),
@@ -560,14 +626,14 @@ def _decide(
     )
     failing = [entry for entry in packet["failing"] if entry.get("command")]
     if not failing:
-        return _manager_record("no_failing_declared_command", prior)
+        return _held(NO_FAILING_COMMAND_HOLD, prior)
     signature = failure_signature(packet)
     if any(
         marker.search(str(entry.get("tail") or ""))
         for entry in failing
         for marker in _SCOPE_CHANGE_MARKERS
     ):
-        return _manager_record("scope_change_needed", prior, signature)
+        return _held(SCOPE_CHANGE_HOLD, prior, signature)
     out_of_scope = failing_tests_outside_allowed_writes(packet, evidence, error, card.get("allowed_writes"))
     auto_scope: dict[str, Any] = {}
     if out_of_scope:
@@ -575,7 +641,7 @@ def _decide(
         refused = auto_scope_refusal(card, out_of_scope, comparison)
         if refused:
             return {
-                **_manager_record(OUT_OF_SCOPE_CAUSE, prior, signature),
+                **_held(OUT_OF_SCOPE_CAUSE, prior, signature),
                 "proposed_allowed_writes_amendment": out_of_scope,
                 "base_comparison": comparison,
                 "auto_scope_refused": refused,
@@ -584,30 +650,27 @@ def _decide(
         # below still win, the amendment rides on the auto-return record.
         auto_scope = {"auto_amend_allowed_writes": out_of_scope, "base_comparison": comparison}
     predecessor = card.get("rework_predecessor")
-    if isinstance(predecessor, dict):
-        predecessor_hashes = predecessor.get("changed_path_hashes")
-        current_hashes = evidence.get("changed_path_hashes")
-        if (
-            isinstance(predecessor_hashes, dict)
-            and predecessor_hashes
-            and isinstance(current_hashes, dict)
-            and current_hashes
-            and current_hashes == predecessor_hashes
-        ):
-            return _manager_record("no_progress", prior, signature)
-    if signature in prior_signatures:
-        return _manager_record("repeat_signature", prior, signature)
-    if prior >= MAX_AUTO_RETURNS:
-        return _manager_record("auto_return_cap", prior, signature)
+    predecessor_hashes = predecessor.get("changed_path_hashes") if isinstance(predecessor, dict) else None
+    current_hashes = evidence.get("changed_path_hashes")
     counted = launch_replay_guard.counted_candidate_code_rejects(
         reject_events, launch_replay_guard.task_contract_identity(card)
     )
-    if len(counted) + 1 >= launch_replay_guard.REJECT_DEPTH_CAP:
-        return _manager_record("rework_depth_cap", prior, signature)
     adapter_id = str(metadata.get("adapter_id") or "").strip()
     model = str(metadata.get("model") or "").strip()
-    if not adapter_id or not model:
-        return _manager_record("launch_identity_missing", prior, signature)
+    decision = relaunch_decision(
+        no_progress=(
+            isinstance(predecessor_hashes, dict)
+            and bool(predecessor_hashes)
+            and isinstance(current_hashes, dict)
+            and current_hashes == predecessor_hashes
+        ),
+        repeat_signature=signature in prior_signatures,
+        prior_auto_returns=prior,
+        counted_rejects=len(counted),
+        launch_identity=bool(adapter_id and model),
+    )
+    if not decision["relaunch"]:
+        return _manager_record(decision["reason"], prior, signature)
     reason, carried = reason_with_feedback(
         packet, signature, prior + 1, manager_feedback=_manager_feedback(reject_events),
         extra=auto_scope_paragraph(out_of_scope) if auto_scope else "",
@@ -777,14 +840,37 @@ def _write_connection(repo: Path) -> Any:
     return task_store._connect(task_store.canonical_db_path(repo))
 
 
-def _record_event(repo: Path, task_id: str, payload: dict[str, Any]) -> None:
+def _record_event(repo: Path, task_id: str, payload: dict[str, Any], event: str = EVENT) -> None:
     from . import callback_store
 
     conn = _write_connection(repo)
     try:
-        callback_store.append_event(conn, task_id, EVENT, ACTOR, payload)
+        callback_store.append_event(conn, task_id, event, ACTOR, payload)
     finally:
         conn.close()
+
+
+def record_decline(repo: Path | None, task_id: str, request_id: str, reason: str) -> bool:
+    """Append one "no relaunch" event to the card; False when none was written.
+
+    ``repo`` None means ``core.repo_root()``. A task the store has no card for
+    gets no event. Never raises: it only explains a decision already made, so a
+    failed write must not change that decision or wake the manager.
+    """
+    payload = {"schema_id": SCHEMA_ID, "actor": ACTOR, "request_id": request_id, "reason": reason}
+    try:
+        root = core.repo_root() if repo is None else repo
+        conn = _write_connection(root)
+        try:
+            known = conn.execute("SELECT 1 FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        finally:
+            conn.close()
+        if known is None:
+            return False
+        _record_event(root, task_id, payload, event=DECLINE_EVENT)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
 
 
 def _enqueue_wake(repo: Path, task_id: str, card: Mapping[str, Any], substatus: str, request_id: str) -> bool:
@@ -861,17 +947,21 @@ def _wake_relaunch_failed(repo: Path, task_id: str, request_id: str) -> bool:
     return _enqueue_wake(repo, task_id, card, "launch_failed", request_id)
 
 
-def _current_plan(card: Mapping[str, Any] | None, request_id: str) -> dict[str, Any] | None:
+def _bound_record(card: Mapping[str, Any] | None, request_id: str) -> dict[str, Any]:
+    """The auto-rework record stored with ``request_id``'s terminal review, or ``{}``."""
     if not isinstance(card, Mapping):
-        return None
+        return {}
     review = card.get("terminal_review")
     evidence = review.get("evidence") if isinstance(review, Mapping) else None
     if not isinstance(evidence, Mapping) or str(evidence.get("request_id") or "") != request_id:
-        return None
+        return {}
     record = evidence.get("validation_auto_rework")
-    if not isinstance(record, dict) or record.get("decision") not in _EXECUTED_DECISIONS:
-        return None
-    return record
+    return record if isinstance(record, dict) else {}
+
+
+def _current_plan(card: Mapping[str, Any] | None, request_id: str) -> dict[str, Any] | None:
+    record = _bound_record(card, request_id)
+    return record if record.get("decision") in _EXECUTED_DECISIONS else None
 
 
 def _reject_pinned(
@@ -1169,6 +1259,13 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
     card = task_store.get_task(repo, task_id)
     record = _current_plan(card, request_id)
     if record is None:
+        if isinstance(card, Mapping):
+            # A manager hold _decide recorded for this request is the reason; a
+            # missing or failed plan stays no_current_plan.
+            held = _bound_record(card, request_id)
+            hold = str(held.get("cause") or "") if held.get("decision") == DECISION_MANAGER else ""
+            declined = relaunch_decision(current_plan=False, hold=hold)
+            record_decline(repo, task_id, request_id, declined["reason"])
         return None
     assert isinstance(card, Mapping)
     receipt: dict[str, Any] = {
