@@ -1534,16 +1534,16 @@ def _configured_limit() -> int:
     return int(repo_policy.resolve_workforce_cap()["effective_cap"])
 
 
-_PROVIDER_LAUNCH_LIMITS_DEFAULT: dict[str, int] = {"opencode-go": 1}
+_PROVIDER_LAUNCH_LIMITS_DEFAULT: dict[str, int] = {}
 _PROVIDER_LAUNCH_LIMITS_MAX_ENTRIES = 32
 
 
 def _provider_launch_limits() -> dict[str, int]:
-    """Per-provider launch limits: the defaults, overridden entry by entry.
+    """Per-provider launch limits: no provider is capped by default.
 
-    ``AIWORKHUB_PROVIDER_LAUNCH_LIMITS="opencode-go=1,xai=2"``.  A malformed or
-    non-positive entry is ignored, so a bad value can leave a default in force
-    but never removes one.
+    ``AIWORKHUB_PROVIDER_LAUNCH_LIMITS="opencode-go=1,xai=2"`` is the only
+    source of a cap.  A malformed or non-positive entry is ignored and caps
+    nothing.
     """
 
     limits = dict(_PROVIDER_LAUNCH_LIMITS_DEFAULT)

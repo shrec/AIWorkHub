@@ -45,7 +45,7 @@ def _isolated_launch_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
         str(tmp_path / "isolated-runtime" / "process_logs" / "audit.jsonl"),
     )
     monkeypatch.setenv("AIWORKHUB_TOOLCHAIN_AUTHORITY_HMAC_KEY", "hex:" + ("5a" * 32))
-    monkeypatch.delenv(process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, raising=False)
+    monkeypatch.setenv(process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, "opencode-go=1")
 
 
 @pytest.fixture

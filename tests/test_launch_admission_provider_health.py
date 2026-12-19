@@ -54,7 +54,7 @@ def _isolated_launch_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> N
     monkeypatch.setenv(process_launcher.ALLOW_LAUNCH_ENV, "1")
     monkeypatch.setenv(process_launcher.ALLOW_WRITES_ENV, "1")
     monkeypatch.setenv(process_launcher.MAX_PROCESSES_ENV, "8")
-    monkeypatch.delenv(process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, raising=False)
+    monkeypatch.setenv(process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, "opencode-go=1")
     monkeypatch.setattr(
         process_launcher,
         "_available_memory_bytes",
@@ -483,12 +483,20 @@ def test_env_override_raises_a_limit_and_adds_a_provider(
     )
 
 
-def test_default_limit_is_one_opencode_go_request() -> None:
-    assert process_launcher._PROVIDER_LAUNCH_LIMITS_DEFAULT == {"opencode-go": 1}
+def test_default_is_uncapped_and_admits_any_number_of_opencode_go_launches(
+    make_rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, raising=False)
+    assert process_launcher._PROVIDER_LAUNCH_LIMITS_DEFAULT == {}
     limits = process_launcher._provider_launch_limits()
-    assert limits == {"opencode-go": 1}
+    assert limits == {}
     limits["opencode-go"] = 99
-    assert process_launcher._provider_launch_limits() == {"opencode-go": 1}
+    assert process_launcher._provider_launch_limits() == {}
+
+    rig = make_rig(_OPENCODE_RUNNER)
+    for request_id in ("run-1", "run-2", "run-3"):
+        rig.seed_active(_OPENCODE_MODEL, request_id=request_id)
+        assert rig.manager._provider_launch_refusal(_OPENCODE_MODEL) == ""
 
 
 def test_env_override_parses_valid_entries_and_ignores_junk(
@@ -526,7 +534,7 @@ def test_malformed_or_non_positive_override_entries_leave_the_defaults(
 ) -> None:
     monkeypatch.setenv(process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, raw)
 
-    assert process_launcher._provider_launch_limits() == {"opencode-go": 1}
+    assert process_launcher._provider_launch_limits() == {}
 
 
 def test_override_entries_past_the_bound_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -535,7 +543,7 @@ def test_override_entries_past_the_bound_are_ignored(monkeypatch: pytest.MonkeyP
         process_launcher.PROVIDER_LAUNCH_LIMITS_ENV, ",".join([*junk, "xai=2"])
     )
 
-    assert process_launcher._provider_launch_limits() == {"opencode-go": 1}
+    assert process_launcher._provider_launch_limits() == {}
 
 
 @pytest.mark.parametrize(
