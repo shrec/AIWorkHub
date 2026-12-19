@@ -504,6 +504,8 @@ def _validate_value(spec: ParamSpec, value: Any, name: str) -> Any:
     if spec.type is ParamType.STR:
         if not isinstance(value, str):
             raise RecipeError(REASON_INVALID_TYPE, f"parameter {name!r} must be str")
+        if value == "" and not spec.required:
+            return value
         _require_shell_safe(value, REASON_UNSAFE_VALUE, f"parameter {name!r} is not shell-safe")
         return value
     if spec.type is ParamType.PATH:
@@ -762,6 +764,10 @@ def render_argv(recipe: Recipe, normalized: Mapping[str, Any]) -> tuple[str, ...
                 spec = next((p for p in recipe.parameters if p.name == token.param), None)
                 if spec is not None and spec.type is ParamType.LIST:
                     # An omitted optional list slot expands to zero arguments.
+                    continue
+                if spec is not None and spec.type is ParamType.STR and not spec.required:
+                    # An omitted optional str slot keeps its position as "".
+                    out.append("")
                     continue
                 raise RecipeError(
                     REASON_MISSING_PARAMETER, f"slot parameter {token.param!r} has no value"

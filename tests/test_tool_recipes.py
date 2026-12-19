@@ -297,33 +297,77 @@ def test_platform_gating_is_skipped_when_recipe_has_no_platforms():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "bad_value",
-    [
-        "hello; rm -rf /",
-        "hello && echo pwned",
-        "hello | cat /etc/passwd",
-        "hello $(whoami)",
-        "hello `id`",
-        "hello > /tmp/x",
-        "hello < /etc/passwd",
-        'hello"',
-        "hello'",
-        "hello\\",
-        "hello;",
-        "hello$HOME",
-        "hello*",
-        "hello?",
-        "hello!",
-        "hello[0]",
-        "hello{x}",
-        "hello\n",
-        "hello\x00",
-    ],
-)
+MALICIOUS_STRINGS = [
+    "hello; rm -rf /",
+    "hello && echo pwned",
+    "hello | cat /etc/passwd",
+    "hello $(whoami)",
+    "hello `id`",
+    "hello > /tmp/x",
+    "hello < /etc/passwd",
+    'hello"',
+    "hello'",
+    "hello\\",
+    "hello;",
+    "hello$HOME",
+    "hello*",
+    "hello?",
+    "hello!",
+    "hello[0]",
+    "hello{x}",
+    "hello\n",
+    "hello\x00",
+]
+
+
+@pytest.mark.parametrize("bad_value", MALICIOUS_STRINGS)
 def test_malicious_string_parameter_rejected(bad_value):
     with pytest.raises(RecipeError):
         validate_parameters(make_echo_recipe(), {"message": bad_value})
+
+
+def _name_recipe(**spec_overrides):
+    return Recipe(
+        id="named",
+        version="1.0.0",
+        parameters=(ParamSpec("name", ParamType.STR, **spec_overrides),),
+        argv=(lit("tool"), lit("--name"), slot("name")),
+    )
+
+
+def test_optional_str_accepts_and_renders_empty_value():
+    recipe = _name_recipe()
+    assert validate_parameters(recipe, {"name": ""}) == (("name", ""),)
+    assert build_argv(recipe, {"name": ""}) == ("tool", "--name", "")
+
+
+def test_omitted_optional_str_renders_empty_argument():
+    assert build_argv(_name_recipe(), {}) == ("tool", "--name", "")
+
+
+def test_optional_str_accepts_empty_manifest_default():
+    recipe = _name_recipe(default="")
+    assert validate_parameters(recipe, {}) == (("name", ""),)
+    assert build_argv(recipe, {}) == ("tool", "--name", "")
+
+
+def test_required_str_refuses_empty_value():
+    with pytest.raises(RecipeError) as exc:
+        validate_parameters(_name_recipe(required=True), {"name": ""})
+    assert exc.value.reason == REASON_UNSAFE_VALUE
+
+
+def test_omitted_required_str_slot_still_refused_by_render():
+    with pytest.raises(RecipeError) as exc:
+        render_argv(_name_recipe(required=True), {})
+    assert exc.value.reason == REASON_MISSING_PARAMETER
+
+
+@pytest.mark.parametrize("bad_value", MALICIOUS_STRINGS)
+def test_malicious_optional_string_parameter_rejected(bad_value):
+    with pytest.raises(RecipeError) as exc:
+        validate_parameters(_name_recipe(), {"name": bad_value})
+    assert exc.value.reason == REASON_UNSAFE_VALUE
 
 
 @pytest.mark.parametrize(
