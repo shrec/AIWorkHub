@@ -5223,8 +5223,23 @@ def _declared_command_slot_text(command: Sequence[str]) -> str:
     return shlex.join("python" if part == "{python}" else part for part in command)
 
 
-@host_heavy_slots.slotted(DEFAULT_COMMAND_TIMEOUT_SECONDS, commands_arg=(0, "commands"))
-def _run_declared_command_slotted(
+def _run_declared_command_slotted(commands: list[str], **kwargs: Any) -> list[dict[str, Any]]:
+    """:func:`_run_declared_command_in_slot` under ``host_heavy_slots.slotted``.
+
+    NF-2026-02876: the wrapper is built per call rather than by an import-time
+    decorator, so importing this module (reached by ``import aiworkhub.server``)
+    does not execute ``host_heavy_slots``. ``slotted`` keeps no state outside
+    its closure and reads the slot module's globals at call time, so the
+    behaviour and every monkeypatch seam are unchanged.
+    """
+
+    slotted = host_heavy_slots.slotted(
+        DEFAULT_COMMAND_TIMEOUT_SECONDS, commands_arg=(0, "commands")
+    )
+    return slotted(_run_declared_command_in_slot)(commands, **kwargs)
+
+
+def _run_declared_command_in_slot(
     commands: list[str],
     *,
     timeout_seconds: int,

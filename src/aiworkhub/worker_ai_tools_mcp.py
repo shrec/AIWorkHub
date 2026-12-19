@@ -112,11 +112,11 @@ _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 from typing import Any, Literal, Mapping, NamedTuple, Sequence
 
 try:
-    from .platform_io import chmod_fd
-    from .process_launcher_ext9 import make_request_dir
+    # make_request_dir's owner is platform_io (NF-2026-02876): the minimal copied
+    # worker package ships it, and this module imports no process_launcher*.
+    from .platform_io import chmod_fd, make_request_dir
 except ImportError:  # minimal copied worker package / direct-script mode
-    from platform_io import chmod_fd
-    from process_launcher_ext9 import make_request_dir  # type: ignore[no-redef]
+    from platform_io import chmod_fd, make_request_dir  # type: ignore[no-redef]
 
 from .repository_state import RepositoryStateError
 from . import output_spill_store

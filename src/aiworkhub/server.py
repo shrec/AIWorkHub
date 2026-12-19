@@ -944,6 +944,10 @@ _WORKER_TOOL_REEXPORTS = frozenset({"validate_provider_call_id", "validate_prove
 def __getattr__(name: str) -> Any:
     if name in _WORKER_TOOL_REEXPORTS:
         return getattr(worker_ai_tools_mcp, name)
+    if name == "_TASK_LAUNCH_LOCK":
+        # NF-2026-02876: read on first access so a bare import does not execute
+        # process_launcher_ext8 (and launch_phase_timing with it).
+        return process_launcher_ext8.TASK_LAUNCH_LOCK
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
@@ -1489,7 +1493,9 @@ class _CanonicalTreeSection:
 # that holds this lock takes the lifecycle lock, so the pair cannot deadlock.
 # ponytail: a launch may now overlap an amend of the same pending card; the
 # claim's state check decides which one wins.
-_TASK_LAUNCH_LOCK = process_launcher_ext8.TASK_LAUNCH_LOCK
+# NF-2026-02876: ``_TASK_LAUNCH_LOCK`` is served by this module's ``__getattr__``
+# (it is process_launcher_ext8.TASK_LAUNCH_LOCK) so a bare import does not
+# execute ext8 and launch_phase_timing; no code here reads it as a bare global.
 
 
 # NF-2026-02573: aiworkhub_task_reject_review(relaunch=true) blocked ~30 min to an

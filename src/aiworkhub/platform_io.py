@@ -3119,6 +3119,40 @@ def posix_path_modes_supported(platform_name: str | None = None) -> bool:
     return (platform_name or os.name) != "nt"
 
 
+# The one owner of request-directory creation (NF-2026-02828; moved here from
+# ``process_launcher_ext9`` by NF-2026-02876 so the worker MCP server, whose
+# minimal copied package already ships this module, needs no launcher module).
+# On POSIX a request directory is created owner-only, ``0o700``.  On Windows
+# ``mkdir(mode=0o700)`` is not a no-op: CPython 3.13+ turns it into a protected,
+# owner-only DACL that blocks inheritance, so an AppContainer's inherited modify
+# ACE on the request HOME never reaches the new directory.  There the directory
+# is created without a mode and inherits the ACL of its parent.
+REQUEST_DIR_MODE = 0o700
+
+
+def make_request_dir(
+    path: str | os.PathLike[str],
+    *,
+    parents: bool = False,
+    exist_ok: bool = False,
+    platform_name: str | None = None,
+) -> Path:
+    """Create ``path`` with :meth:`Path.mkdir` semantics and return it.
+
+    ``parents`` and ``exist_ok`` mean exactly what they mean to ``mkdir``, so a
+    caller relying on ``FileExistsError`` or ``FileNotFoundError`` keeps it.
+    ``REQUEST_DIR_MODE`` is applied only where POSIX modes are enforceable
+    (:func:`posix_path_modes_supported`); ``platform_name`` overrides
+    ``os.name`` for that decision only.
+    """
+    target = Path(path)
+    if posix_path_modes_supported(platform_name):
+        target.mkdir(mode=REQUEST_DIR_MODE, parents=parents, exist_ok=exist_ok)
+    else:
+        target.mkdir(parents=parents, exist_ok=exist_ok)
+    return target
+
+
 def chmod_path(
     path: str | os.PathLike[str],
     mode: int,
