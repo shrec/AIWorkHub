@@ -2846,8 +2846,20 @@ class _Selector:
 
         staged: dict[str, set[str]] = {}
 
-        def stage(kind: str, label: str, hits: Iterable[str], reason: str, capped: bool) -> None:
-            reached = [(hit, *targets(hit)) for hit in sorted(hits)]
+        def stage(
+            kind: str,
+            label: str,
+            hits: Iterable[str],
+            reason: str,
+            capped: bool,
+            exclude: frozenset[str] = frozenset(),
+        ) -> None:
+            # ``exclude``: test files a complete recorded node-level read already attributes, which
+            # the file-level rule must not widen (NF-2026-01154). Dropped before any count.
+            reached: list[tuple[str, frozenset[str], bool]] = []
+            for hit in sorted(hits):
+                found, fanned = targets(hit)
+                reached.append((hit, found - exclude, fanned))
             total = {test for _hit, found, _fanned in reached for test in found}
             if not total:
                 return
@@ -2894,6 +2906,7 @@ class _Selector:
         symbols: list[tuple[str, str]] = []
         segmented: list[tuple[str, str, re.Pattern[bytes]]] = []  # (path, basename, segment regex)
         patches: list[tuple[str, frozenset[str]]] = []
+        covered: dict[str, frozenset[str]] = {}  # names_path reason -> test files a node-level read covers
         for change in changes:
             path = change.path
             old = None if change.status == "added" else base_blobs.get(path)
@@ -2907,6 +2920,12 @@ class _Selector:
                 return {}, stats, f"contract_base_unreadable:{path}"
             terms = change_terms(change, old, new)
             basename = path.rsplit("/", 1)[-1]
+            if not path.endswith(".py"):
+                # A complete recorded row that read this data file already attributes it at node
+                # level (``reads:``); its file is not widened to the whole file by the names rule.
+                covered[f"names_path:{path}"] = frozenset(
+                    row.file for row in self.tests.values() if path in row.reads and not row.incomplete
+                )
             searched.append(("path", path, f"names_path:{path}", False))
             if basename != path and len(basename) >= CONTRACT_MIN_LITERAL_CHARS:
                 searched.append(("path", basename, f"names_path:{path}", True))
@@ -2931,12 +2950,12 @@ class _Selector:
             return {}, stats, f"contract_terms_over_limit:{len(searched)}:{CONTRACT_MAX_TERMS}"
         for kind, needle, reason, capped in searched:
             raw = needle.encode("utf-8", "surrogateescape")
-            stage(kind, needle, (p for p in unchanged if raw in sources[p]), reason, capped)
+            stage(kind, needle, (p for p in unchanged if raw in sources[p]), reason, capped, covered.get(reason, frozenset()))
         for path, name, pattern in segmented:
             # The basename substring is the cheap filter; the regex confirms the segments.
             raw = name.encode("utf-8", "surrogateescape")
             hits = (p for p in unchanged if raw in sources[p] and pattern.search(sources[p]))
-            stage("path", path, hits, f"names_path:{path}", False)
+            stage("path", path, hits, f"names_path:{path}", False, covered.get(f"names_path:{path}", frozenset()))
         for path, name in symbols:
             hits = (p for p in unchanged if name in facts[p].identifiers)
             stage("name", name, hits, f"names_symbol:{path}::{name}", True)
