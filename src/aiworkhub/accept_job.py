@@ -183,6 +183,67 @@ def answers_without_validation(
     return not (substatus == "validation_failed" and call.get("manager_correction") is not None)
 
 
+APPROVAL_MISSING_REFUSAL = "explicit_human_approval_missing"
+
+
+def high_risk_approval_refusal(
+    repo_root: str | Path,
+    manager: Any,
+    request_id: str,
+    task_id: str,
+    call: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """The accept's own ``explicit_human_approval_missing`` refusal, or ``None``.
+
+    NF-2026-02852. The tier is the one the accept starts from (the finalizer's
+    measured tier, raised by a requested one, ``effective_requested_risk_tier``);
+    the accept only ever raises it, so a high/critical tier here is high/critical
+    there. The approval is the accept's one predicate over the same inputs: no
+    owner approval exists on this route, the manager's ``confirm_high_risk``
+    counts only while the canonical repository policy does not require an owner.
+    A call that confirms is never refused here, and anything that cannot be read
+    returns ``None``: the job then runs the unchanged accept, which names it.
+    Only this one refusal is predicted; a reviewer blocker the accept would name
+    first still comes from the accept when the call confirms.
+    """
+    if call.get("confirm_high_risk"):
+        return None
+    from . import process_launcher as pl
+    from . import process_launcher_accept_review as par
+    from . import quality_evidence as qe
+
+    try:
+        card = pl._parse_card(manager._show_task(task_id), task_id)
+        tier = par.effective_requested_risk_tier(card, call.get("requested_risk_tier"))
+        profile = qe.resolve_risk_profile(tier)
+        if not profile.get("explicit_human_approval_required"):
+            return None
+        if qe.high_risk_approval_satisfied(
+            explicit_human_approval=False,
+            manager_high_risk_confirmed=False,
+            repository_requires_explicit_human_approval=(
+                qe.repository_requires_explicit_human_approval(
+                    getattr(manager, "repo", repo_root)
+                )
+            ),
+        ):
+            return None
+    except Exception:  # noqa: BLE001 -- the accept itself names this refusal
+        return None
+    blocker = par._blocker(APPROVAL_MISSING_REFUSAL)
+    return {
+        "ok": False,
+        "error": str(blocker["error"]),
+        "request_id": request_id,
+        "task_id": task_id,
+        "accept_blockers": [blocker],
+        "effective_risk_tier": str(profile["effective_tier"]),
+        "requested_risk_tier": tier,
+        "combined_tree_materialized": False,
+        par.ACCEPT_PHASE_SECONDS_KEY: {},
+    }
+
+
 def _reply(
     job: str,
     state: str,
@@ -415,6 +476,11 @@ def detached_accept(
         return {**busy, ACCEPT_PHASE_SECONDS_KEY: {}}
     if answers_without_validation(manager, request_id, task_id, call):
         return run()
+    # NF-2026-02852: the tier and the flag are known now; a refusal that names
+    # them starts no job, no marker and no callback.
+    approval = high_risk_approval_refusal(repo_root, manager, request_id, task_id, call)
+    if approval is not None:
+        return approval
     refusal = hvs._never_completed_refusal(directory, digest, refusal=NEVER_COMPLETED_REFUSAL)
     if refusal:
         return {
