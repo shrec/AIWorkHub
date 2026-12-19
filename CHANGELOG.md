@@ -61,7 +61,7 @@ Versions 0.13.39 and 0.13.40 were local builds only; their changes are released 
 - A host job's relative `argv[0]` resolves against the step cwd inside the job tree (NF-2026-02809).
 - The post-accept sweep lock is reclaimed from a dead owner, and its refusals name their kind (NF-2026-02788).
 - The worker validation toolchain memo is keyed on the content of `toolchains.json` (NF-2026-02781).
-- Canonical-head test regressions after accepts are repaired (NF-2026-02810, NF-2026-02853).
+- Canonical-head test regressions after accepts are repaired (NF-2026-02810, NF-2026-02853, NF-2026-02876, NF-2026-02877, NF-2026-02878, NF-2026-02879, NF-2026-02880).
 - `release_cut`: an untracked `--allow-dirty` path no longer voids the test-impact resume, and a release whose version equals the local-VSIX working version is refused (NF-2026-02785, NF-2026-02783).
 - A promotion merge keeps both sides when two accepted candidates only insert lines at the same place (NF-2026-02838).
 - `validation_only_replay` binds to the latest `review_ready` candidate, and the reject-review automatic replay and the resource-queue poll survive a transient write-lease timeout (NF-2026-02843, NF-2026-02848, NF-2026-02862).
@@ -70,6 +70,8 @@ Versions 0.13.39 and 0.13.40 were local builds only; their changes are released 
 - The Windows AppContainer lane refuses before spawn when the codex home is unreachable (NF-2026-02828).
 - An expired starting reservation without a process id on an already decided card is retired instead of blocking its reviewer slot (NF-2026-02850).
 - Reviewer launch accepts the `worker_id` spelling of a runner and folds it to the execution runner (NF-2026-02875).
+- OpenCode Go is no longer capped at one running process by default; `AIWORKHUB_PROVIDER_LAUNCH_LIMITS` is the only source of a per-provider cap (NF-2026-02882).
+- A recipe's optional text parameter may be empty: an empty value is accepted, and an omitted optional text slot renders as an empty argument; a required one still refuses it (NF-2026-02883).
 
 ## [0.13.38] - 2026-12-17
 
