@@ -3121,13 +3121,20 @@ def aiworkhub_manager_resource_status(resource: str = "") -> dict[str, Any]:
     Returns the holder, the waiters in the order they will be served, and each
     entry's priority and wait time, from the runtime database; ``host_slots``
     adds the host heavy-slot holders and queued waiters with their priority
-    class (accept > rerun > finalization) and wait start.
+    class (accept > rerun > finalization) and wait start. ``safe_to_reload``
+    lists the accept jobs, workers, reviewers and host jobs a restart would
+    kill now; ``safe`` is true only when all four are readable and empty.
 
     Args:
         resource: Hub resource name, e.g. cpu_heavy; empty returns every known resource.
     """
 
-    return hub_resource_queue.status_reply(core.repo_root(), resource)
+    from . import restart_recovery
+
+    root = core.repo_root()
+    reply = hub_resource_queue.status_reply(root, resource)
+    reply["safe_to_reload"] = restart_recovery.safe_to_reload(root)
+    return reply
 
 
 @mcp.tool()
@@ -11741,6 +11748,18 @@ def _start_task_reconciler_safely(root: Path) -> None:
     # and then fail every system-owned review action at the write gate.
     if not core.writes_allowed():
         return
+    try:  # NF-2026-02859: before the reconciler settles a lost worker as worker_failed.
+        from . import restart_recovery
+
+        problems = restart_recovery.mark_lost_workers(root).get("errors")
+    except Exception as exc:  # noqa: BLE001 -- MCP must stay available
+        problems = [f"{type(exc).__name__}:{exc}"[:240]]
+    if problems:
+        print(
+            f"aiworkhub: lost worker marking failed: {json.dumps(problems)[:2000]}",
+            file=sys.stderr,
+            flush=True,
+        )
     try:
         task_reconciler.ensure_started(root)
     except Exception as exc:  # noqa: BLE001 -- MCP must stay available

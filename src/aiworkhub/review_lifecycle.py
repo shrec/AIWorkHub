@@ -1675,6 +1675,24 @@ def actions_for_chain(db_path: str | Path, chain_id: int) -> tuple[ReviewAction,
         conn.close()
 
 
+def chain_id_for_target(
+    db_path: str | Path, target_task_id: str, target_request_id: str, claim_epoch: str | int
+) -> int | None:
+    """The review chain of one exact target claim, or ``None``. Read-only."""
+    if not _schema_is_current(db_path):
+        return None
+    conn = _read_connection(db_path)
+    try:
+        row = conn.execute(
+            "SELECT chain_id FROM review_chains WHERE target_task_id=? "
+            "AND target_request_id=? AND claim_epoch=?",
+            (str(target_task_id), str(target_request_id), str(claim_epoch)),
+        ).fetchone()
+        return None if row is None else int(row["chain_id"])
+    finally:
+        conn.close()
+
+
 def completed_receipts_for_chain(
     db_path: str | Path, chain_id: int
 ) -> tuple[dict[str, Any], ...]:

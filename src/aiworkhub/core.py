@@ -3110,6 +3110,16 @@ def _bootstrap_task_health(root: Path, readiness: Any) -> dict[str, Any]:
             "ok": False,
             "last_error": f"learning_coverage_unavailable:{type(exc).__name__}",
         }
+    try:  # NF-2026-02859: relaunch what the last restart killed, once each.
+        from . import restart_recovery  # local import: cycle-safe
+
+        health["restart_recovery"] = restart_recovery.bootstrap_pass(root)
+    except Exception as exc:  # noqa: BLE001 -- bootstrap must remain available
+        health["restart_recovery"] = {
+            "ok": False,
+            "state": "error",
+            "errors": [f"restart_recovery_unavailable:{type(exc).__name__}:{exc}"[:200]],
+        }
     return health
 
 

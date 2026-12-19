@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
@@ -89,6 +90,89 @@ def reconcile_dead_processing_claim(
         root, task_id, request_id=request_id, claim_epoch=claim_epoch,
         terminal_evidence=evidence, actor=actor,
     )
+
+
+PROCESS_LOST_SUBSTATUS = "process_lost"
+
+
+def mark_process_lost(
+    root: str | Path, task_id: str, *, runner: str, request_id: str,
+    claim_epoch: int, evidence: Mapping[str, Any],
+) -> tuple[bool, str]:
+    """Block one exact processing claim as ``process_lost`` (NF-2026-02859).
+
+    ``task_store.mark_terminal_failure`` refuses this substatus
+    (``task_fsm.MARK_TERMINAL_FAILURE_SUBSTATUSES`` does not list it) although
+    ``core.retry_terminal_task`` retries it, so this is its one writer. The
+    record is ``task_store``'s own ``_terminal_failure_record`` and the event is
+    the same ``terminal_failure``, which the retry's predecessor carry reads.
+    The claim is fenced on runner, request id, claim epoch and the card bytes:
+    a card that was re-claimed, reviewed or already marked is never touched.
+    """
+    if not request_id or not task_store.is_bool_safe_int(claim_epoch):
+        return False, "process_lost_identity_invalid"
+    _readiness, db_path = task_store._require_ready(root)
+    with task_store._write_connection(db_path) as conn:
+        task_store._begin_immediate(conn)
+        row = conn.execute(
+            "SELECT runner, status, worker_status, claimed_by, card_json "
+            "FROM tasks WHERE task_id=?",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return False, "task_not_found"
+        if task_store.canonical_status(dict(row)) != "processing":
+            return False, "task_not_processing"
+        if str(row["runner"] or "") != runner or str(row["claimed_by"] or "") != runner:
+            return False, "claim_owner_mismatch"
+        raw_card_json = str(row["card_json"] or "{}")
+        try:
+            card = json.loads(raw_card_json)
+        except json.JSONDecodeError:
+            return False, "card_json_invalid"
+        if not isinstance(card, dict):
+            return False, "card_json_invalid"
+        if str(card.get("launch_request_id") or "") != request_id:
+            return False, "launch_request_mismatch"
+        if card.get("claim_epoch") != claim_epoch:
+            return False, "claim_epoch_mismatch"
+        now = datetime.now(timezone.utc).isoformat()
+        payload = {**evidence, "request_id": request_id}
+        terminal, verification = task_store._terminal_failure_record(
+            card, PROCESS_LOST_SUBSTATUS, payload, runner=runner,
+            card_claim_epoch=claim_epoch, attached_request_id=request_id, now=now,
+        )
+        card.update(
+            status="blocked",
+            worker_status=PROCESS_LOST_SUBSTATUS,
+            terminal_substatus=PROCESS_LOST_SUBSTATUS,
+            terminal_failure=terminal,
+            deterministic_verification=verification,
+            blocker_reason=str(payload.get("error") or PROCESS_LOST_SUBSTATUS)[:500],
+            blocked_at=now,
+            blocked_by=runner,
+        )
+        card.pop("infra_blocked", None)
+        cur = conn.execute(
+            "UPDATE tasks SET status='blocked', worker_status=?, completed_at=?, "
+            "updated_at=?, card_json=? WHERE task_id=? AND status='processing' "
+            "AND claimed_by=? AND card_json=?",
+            (
+                PROCESS_LOST_SUBSTATUS, now, now,
+                json.dumps(card, ensure_ascii=False, sort_keys=True),
+                task_id, runner, raw_card_json,
+            ),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return False, "process_lost_transition_conflict"
+        conn.execute(
+            "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
+            "VALUES (?, 'terminal_failure', ?, ?, ?)",
+            (task_id, runner, json.dumps(terminal, ensure_ascii=False, sort_keys=True), now),
+        )
+        conn.commit()
+    return True, "blocked"
 
 
 def _open_entries_by_task(launch_log: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
