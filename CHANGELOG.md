@@ -22,6 +22,7 @@ Versions 0.13.39 and 0.13.40 were local builds only; their changes are released 
 - After an MCP server restart, dead required reviewers are relaunched once, lost pre-review workers are retried once, and bootstrap reports whether a window reload is safe (NF-2026-02859).
 - Repository-registered SQLite tools in `tools/`: `sqlite_index_audit` lists duplicate and prefix-redundant indexes, and `sqlite_explain` shows a read-only query plan (NF-2026-02874).
 - A review-and-accept lifecycle guide (`docs/REVIEW_AND_ACCEPT.md`), linked from the README and the Pages site.
+- Init Repo installs the universal tool recipes and the project's own `tools/` recipes, and the manager bootstrap seeds the full catalogue on a background thread once per catalogue or `tools/` change; a host whose toolchain cannot be measured is retried, not recorded (NF-2026-02873).
 
 ### Changed
 

@@ -6,7 +6,7 @@
 
 - Bundles runtime 0.13.41 (0.13.39 and 0.13.40 were local builds only): neighbour tests and quality checks reuse their results while their inputs match, accept carries over declared validation rows whose inputs did not change, detached accept jobs can be read and restarted by job id and restart by themselves after a server restart, and host jobs resume after a restart.
 - A manager tool builds a hash-verified correction patch, and a repository can record a confirmed LOW finding as debt instead of sending the card back.
-- Faster task store reads (new indexes, duplicate indexes dropped), repository-registered SQLite index-audit and query-plan tools, reviewer and worker recovery after an MCP server restart, and a review-and-accept lifecycle guide.
+- Faster task store reads (new indexes, duplicate indexes dropped), repository-registered SQLite index-audit and query-plan tools, reviewer and worker recovery after an MCP server restart, tool recipes seeded at Init Repo and on the first manager bootstrap, and a review-and-accept lifecycle guide.
 
 ### Fixed
 

@@ -103,6 +103,7 @@ Source Graph coverage and bounded viewers for logs, sessions, AI Memory and KB.
 - Fewer stuck cards: callback wakes carry only decidable work, reviewers fall back past lanes that fail authentication, a card waiting on quota moves to another lane in place, and replays survive a transient write-lease timeout.
 - Faster task store reads: per-task callback lookups and the earned-autonomy history use indexes, duplicate indexes are dropped, and the repository registers its own SQLite index-audit and query-plan tools.
 - Restart recovery: after an MCP server restart, dead required reviewers are relaunched and lost workers retried once, and bootstrap says whether a window reload is safe.
+- Recipes from the first run: Init Repo installs the universal tool recipes and the project's `tools/` recipes, and the manager bootstrap seeds the rest of the catalogue in the background.
 
 ## Get started
 
