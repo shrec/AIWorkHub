@@ -6,11 +6,13 @@
 
 - Bundles runtime 0.13.41 (0.13.39 and 0.13.40 were local builds only): neighbour tests and quality checks reuse their results while their inputs match, accept carries over declared validation rows whose inputs did not change, detached accept jobs can be read and restarted by job id and restart by themselves after a server restart, and host jobs resume after a restart.
 - A manager tool builds a hash-verified correction patch, and a repository can record a confirmed LOW finding as debt instead of sending the card back.
+- Faster task store reads (new indexes, duplicate indexes dropped), repository-registered SQLite index-audit and query-plan tools, reviewer and worker recovery after an MCP server restart, and a review-and-accept lifecycle guide.
 
 ### Fixed
 
 - An accept interrupted by a restart keeps its correction, a correction-accepted card unblocks its dependants, a card waiting on quota can move to another lane in place, reviewers explain a skipped failed candidate and fall back past lanes that fail authentication, registered toolchains reach sandbox validation, and the process event history no longer grows without limit.
 - Parallel launches no longer queue behind one lock, a promotion merge keeps both sides of concurrent inserts, replays and resource polls survive a transient write-lease timeout, and a high-risk detached accept without confirmation is refused at once.
+- An expired starting reservation without a process id no longer holds a reviewer slot, and reviewer launch accepts the `worker_id` spelling of a runner.
 
 ## 0.13.38 — 2026-12-17
 

@@ -19,6 +19,9 @@ Versions 0.13.39 and 0.13.40 were local builds only; their changes are released 
 - A manager tool builds a hash-verified `manager_correction` patch from line edits of the sealed candidate (NF-2026-02819).
 - Repository policy `low_confirmed_is_debt`: a confirmed LOW finding can be recorded as debt instead of sending the card back (NF-2026-02834).
 - Detached accept jobs killed by a server restart are restarted on the next manager bootstrap (NF-2026-02831).
+- After an MCP server restart, dead required reviewers are relaunched once, lost pre-review workers are retried once, and bootstrap reports whether a window reload is safe (NF-2026-02859).
+- Repository-registered SQLite tools in `tools/`: `sqlite_index_audit` lists duplicate and prefix-redundant indexes, and `sqlite_explain` shows a read-only query plan (NF-2026-02874).
+- A review-and-accept lifecycle guide (`docs/REVIEW_AND_ACCEPT.md`), linked from the README and the Pages site.
 
 ### Changed
 
@@ -39,6 +42,7 @@ Versions 0.13.39 and 0.13.40 were local builds only; their changes are released 
 - Workforce: `codex_cli` catalog rows come from the authenticated codex model list, and rank excludes a route whose adapter capability is unknown (NF-2026-02829, NF-2026-02830).
 - Auto-rework records why it did or did not relaunch, and a review-complete wake names the target card when its last required reviewer finishes (NF-2026-02835, NF-2026-02858).
 - The manager router is listed, so callable-only manager tools are reachable (NF-2026-02842).
+- Task store indexes: per-task callback outbox lookups and the earned-autonomy history read use indexes instead of a full scan, and the duplicate callback state indexes are dropped (NF-2026-02872).
 
 ### Fixed
 
@@ -63,6 +67,8 @@ Versions 0.13.39 and 0.13.40 were local builds only; their changes are released 
 - A detached accept of a high-tier candidate without `confirm_high_risk` is refused at once instead of after validation (NF-2026-02852).
 - The post-accept sweep names the accept's own commit as `caused_by`, and a finding dismissal never blocks for the full probe deadline (NF-2026-02854, NF-2026-02856).
 - The Windows AppContainer lane refuses before spawn when the codex home is unreachable (NF-2026-02828).
+- An expired starting reservation without a process id on an already decided card is retired instead of blocking its reviewer slot (NF-2026-02850).
+- Reviewer launch accepts the `worker_id` spelling of a runner and folds it to the execution runner (NF-2026-02875).
 
 ## [0.13.38] - 2026-12-17
 

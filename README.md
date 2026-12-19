@@ -271,6 +271,8 @@ inherit the manager's launch capability.
 - Faster launches: the launch lock covers only the admission decision, so parallel cards no longer queue behind each other's worktree setup.
 - Easier review decisions: a manager tool builds a hash-verified correction patch, a confirmed LOW finding can be recorded as debt, and a correction-accepted card unblocks its dependants.
 - Fewer stuck cards: callback wakes carry only decidable work, reviewers fall back past lanes that fail authentication, a card waiting on quota moves to another lane in place, and replays survive a transient write-lease timeout.
+- Faster task store reads: per-task callback lookups and the earned-autonomy history use indexes, duplicate indexes are dropped, and the repository registers its own SQLite index-audit and query-plan tools.
+- Restart recovery: after an MCP server restart, dead required reviewers are relaunched and lost workers retried once, and bootstrap says whether a window reload is safe.
 - The full release history is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Documentation
