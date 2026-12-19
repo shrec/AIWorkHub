@@ -6,7 +6,8 @@ recorded parent baseline nor the second candidate's bytes.  This module records
 parent blob OIDs at workspace creation and merges drifted paths with
 ``git merge-file`` against that recorded base, so disjoint edits from two
 worktrees promote sequentially and overlapping edits fail closed with a named
-conflict error (NF-2026-01381).
+conflict error (NF-2026-01381).  Two sides that only insert lines at the same
+point keep both inserts, canonical first (NF-2026-02838).
 
 It also owns the rework base-drift rebase, which merges one predecessor
 worktree onto a newer successor base and prefers those same recorded blobs as
@@ -203,6 +204,7 @@ def _merge_file(
     base: bytes,
     candidate_path: Path,
     union: bool = False,
+    diff3: bool = False,
 ) -> tuple[int | None, bytes]:
     """Run ``git merge-file -p``; ``(None, b"")`` means skip this path."""
 
@@ -216,6 +218,7 @@ def _merge_file(
                 "merge-file",
                 "-p",
                 *(["--union"] if union else []),
+                *(["--diff3"] if diff3 else []),
                 "-L",
                 "canonical",
                 "-L",
@@ -247,6 +250,71 @@ def _merge_file(
     return result.returncode, result.stdout
 
 
+# A line git could have written as a conflict marker: exactly seven marker
+# characters, then whitespace or the end of the data.
+_CONFLICT_MARKER_RE = re.compile(
+    rb"^(?:<{7}|\|{7}|={7}|>{7})(?=\s|\Z)", re.MULTILINE
+)
+# The four marker lines ``_merge_file(diff3=True)`` writes, in block order.
+_DIFF3_MARKERS = (
+    b"<<<<<<< canonical",
+    b"||||||| base",
+    b"=======",
+    b">>>>>>> candidate",
+)
+
+
+def _insert_only_conflicts(diff3_output: bytes) -> int | None:
+    """Count the conflict blocks when every base section is empty, else None.
+
+    None also covers unbalanced or unexpected markers and an output without
+    any block, so nothing unproven counts as insert-only (NF-2026-02838).
+    """
+
+    blocks = 0
+    expected = 0  # index in _DIFF3_MARKERS of the next marker
+    for raw in diff3_output.split(b"\n"):
+        if _CONFLICT_MARKER_RE.match(raw):
+            if raw.rstrip(b"\r") != _DIFF3_MARKERS[expected]:
+                return None
+            expected = (expected + 1) % len(_DIFF3_MARKERS)
+            blocks += expected == 0
+        elif expected == 2:  # a line between the base and ======= markers
+            return None
+    return blocks if blocks and expected == 0 else None
+
+
+def _merge_concurrent_inserts(
+    home: Path, parent_path: Path, base: bytes, candidate_path: Path
+) -> bytes | None:
+    """Keep both sides when every conflict is two inserts at one point.
+
+    Returns canonical's lines then the candidate's for each block, or None
+    when any block touches a base line, an input already holds a marker line
+    (the blocks could not be told apart) or git fails (NF-2026-02838).
+    """
+
+    try:
+        inputs = (base, parent_path.read_bytes(), candidate_path.read_bytes())
+    except OSError:
+        return None
+    if any(_CONFLICT_MARKER_RE.search(data) for data in inputs):
+        return None
+    conflicts, marked = _merge_file(
+        home, parent_path, base, candidate_path, diff3=True
+    )
+    # git caps the exit code at 127 conflicts.
+    blocks = _insert_only_conflicts(marked) if conflicts else None
+    if blocks is None or min(blocks, 127) != conflicts:
+        return None
+    # diff3 here too: it stops git's default refinement from collapsing lines
+    # both inserts share (a blank separator, a closing brace) into one copy.
+    returncode, merged_bytes = _merge_file(
+        home, parent_path, base, candidate_path, union=True, diff3=True
+    )
+    return merged_bytes if returncode == 0 else None
+
+
 def plan_merges(
     workspace: WorkerWorkspace,
     changed: Iterable[str],
@@ -257,9 +325,11 @@ def plan_merges(
     Only paths whose canonical hash matches neither the recorded parent
     baseline nor the candidate worktree are considered.  A path additionally
     needs a recorded blob OID whose verified digest equals the parent baseline
-    and regular parent and candidate files.  A conflict exit code raises
-    ``promotion_merge_conflict`` before any canonical write; binary or failed
-    merges leave the path for ``promote``'s existing parent-changed refusal.
+    and regular parent and candidate files.  Conflicts that are all inserts at
+    the same point keep both sides, canonical first (NF-2026-02838).  Any other
+    conflict exit code raises ``promotion_merge_conflict`` before any canonical
+    write; binary or failed merges leave the path for ``promote``'s existing
+    parent-changed refusal.
     """
 
     repo = workspace.repo.resolve()
@@ -292,15 +362,20 @@ def plan_merges(
         )
         if returncode is None:
             continue
-        if returncode != 0 and _merge_attribute_is_union(
-            workspace.home, repo, rel
-        ):
-            # NF-2026-02452: ``merge=union`` keeps both sides' inserts.
-            returncode, merged_bytes = _merge_file(
-                workspace.home, parent_path, base, candidate_path, union=True
-            )
-            if returncode is None:
-                continue
+        if returncode != 0:
+            if _merge_attribute_is_union(workspace.home, repo, rel):
+                # NF-2026-02452: ``merge=union`` keeps both sides' inserts.
+                returncode, merged_bytes = _merge_file(
+                    workspace.home, parent_path, base, candidate_path, union=True
+                )
+                if returncode is None:
+                    continue
+            else:
+                both_inserts = _merge_concurrent_inserts(
+                    workspace.home, parent_path, base, candidate_path
+                )
+                if both_inserts is not None:
+                    returncode, merged_bytes = 0, both_inserts
         if returncode != 0:
             raise WorkspaceError(
                 f"promotion_merge_conflict:{rel}:conflicts={returncode}"
