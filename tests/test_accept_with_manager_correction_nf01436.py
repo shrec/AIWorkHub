@@ -257,6 +257,8 @@ def _fake_quality_evidence(
         # NF-2026-01742: the default profile does not require explicit human
         # approval; the high-risk approval predicate itself stays real.
         repository_requires_explicit_human_approval=lambda _repo: False,
+        # NF-2026-02834: the low-finding debt policy stays real (absent = off).
+        low_debt_policy_refusal=quality_evidence.low_debt_policy_refusal,
         high_risk_approval_satisfied=quality_evidence.high_risk_approval_satisfied,
     )
 

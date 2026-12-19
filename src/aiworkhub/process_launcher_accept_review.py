@@ -1037,6 +1037,7 @@ def _refinement_blockers(
     finding_dispositions: list[Mapping[str, Any]] | None = None,
     disposition_rows: list[dict[str, Any]] | None = None,
     manager_correction: Mapping[str, Any] | None = None,
+    debt_lifts_low: bool = False,
 ) -> list[dict[str, Any]]:
     """Findings on ALREADY-VERIFIED reports that will refuse this acceptance.
 
@@ -1059,6 +1060,9 @@ def _refinement_blockers(
     finding is liftable this way (NF-2026-01105): without that correction it
     keeps blocking. A CRITICAL finding is never lifted and no other blocker is
     affected.
+
+    ``debt_lifts_low`` is the canonical repository's policy, resolved by the
+    caller: only then does a ``debt`` row lift a LOW finding (NF-2026-02834).
     """
     corrected_finding_ids = frozenset(
         str(value)
@@ -1080,6 +1084,11 @@ def _refinement_blockers(
     }
     dismissed_by_finding = quality_evidence.dismissed_finding_receipts(
         finding_dispositions
+    )
+    debt_by_finding = (
+        quality_evidence.debt_finding_receipts(finding_dispositions)
+        if debt_lifts_low
+        else {}
     )
     reports: list[tuple[dict[str, Any], str, list[Any]]] = []
     # Ids are counted across EVERY report given, exactly as the fold counts
@@ -1144,7 +1153,20 @@ def _refinement_blockers(
                 and liftable
                 and finding_id_counts.get(finding_id) == 1
             )
-            lifted = lifted or corrected
+            # NF-2026-02834: a LOW finding the manager keeps as debt, by the
+            # fold's own rule and only while the canonical policy is on.
+            debt_lifted = (
+                debt_lifts_low
+                and disposition == "debt"
+                and liftable
+                and quality_evidence.debt_lifts_finding(
+                    finding_id,
+                    severity=severity,
+                    finding_id_counts=finding_id_counts,
+                    debt_by_finding=debt_by_finding,
+                )
+            )
+            lifted = lifted or corrected or debt_lifted
             if stored is not None and disposition_rows is not None:
                 disposition_rows.append(
                     {
@@ -1155,9 +1177,11 @@ def _refinement_blockers(
                         "disposition": disposition,
                         "receipt_sha256": str(stored.get("receipt_sha256") or ""),
                         "blocker_lifted": lifted,
-                        # Named only for a manager correction or a contract-citing
-                        # HIGH dismissal, so any other row keeps its shape.
+                        # Named only for a manager correction, recorded debt or a
+                        # contract-citing HIGH dismissal, so any other row keeps
+                        # its shape.
                         **({"lifted_by": "manager_correction"} if corrected else {}),
+                        **({"lifted_by": "manager_recorded_debt"} if debt_lifted else {}),
                         **(
                             {"lifted_by": "manager_contract_dismissal"}
                             if lifted
@@ -1329,6 +1353,72 @@ def is_clean_accept_for_learning(
     return True
 
 
+def file_debt_needfixes(
+    *, task_id: str, request_id: str, recorded_debt: Any, reviewer_reports: Any
+) -> dict[str, Any]:
+    """One ``technical_debt`` NeedFix per finding the gate recorded as debt.
+
+    ``recorded_debt`` is the authoritative verdict's ``manager_recorded_debt``
+    (NF-2026-02834); none means ``{}``, so any other accept keeps its receipt.
+    The title, description and scope are built only from the sealed finding and
+    its ids, so filing the same row again hits the store's dedupe key and gets
+    the same id back. The accept already landed: a row that cannot be filed is
+    named in ``debt_needfix_errors`` and never raises; that receipt is its only
+    record, since a retried accept answers already_accepted and files nothing.
+    """
+    if not isinstance(recorded_debt, list) or not recorded_debt:
+        return {}
+    from . import needfix_store
+    from . import process_launcher as _pl
+
+    sealed: dict[str, Mapping[str, Any]] = {}
+    for report in reviewer_reports if isinstance(reviewer_reports, (list, tuple)) else ():
+        rows = report.get("findings") if isinstance(report, Mapping) else None
+        for finding in rows if isinstance(rows, list) else []:
+            if isinstance(finding, Mapping):
+                sealed[f"reviewer:{report.get('lens')}:{finding.get('id')}"] = finding
+    needfix_ids: list[str] = []
+    errors: list[dict[str, str]] = []
+    for row in recorded_debt:
+        finding_id = str(row.get("finding_id") or "") if isinstance(row, Mapping) else ""
+        try:
+            finding = sealed[finding_id]
+            path, line = needfix_store._draft_location(finding)
+            summary = str(finding.get("summary") or finding_id)[:500]
+            filed = _pl.core.needfix_add(
+                title=f"LOW review finding kept as debt: {summary}"[:300],
+                description=(
+                    f"{summary}\n\nFinding {finding_id} of task {task_id} "
+                    f"(request {request_id}) was confirmed and accepted as "
+                    "technical debt."
+                ),
+                scope=f"{task_id}:{request_id}:{finding_id}",
+                kind="technical_debt",
+                severity=quality_evidence.SEVERITY_LOW,
+                scope_files=[path] if path else None,
+                evidence={
+                    "task_id": task_id,
+                    "request_id": request_id,
+                    "finding_id": finding_id,
+                    "lens": str(row.get("lens") or ""),
+                    "location": f"{path}:{line}" if path and line else path,
+                    "disposition_receipt_sha256": str(row.get("receipt_sha256") or ""),
+                },
+            )
+            needfix_ids.append(str(filed["id"]))
+        except Exception as exc:  # noqa: BLE001 -- the accept already landed
+            errors.append(
+                {
+                    "finding_id": finding_id,
+                    "error": f"{type(exc).__name__}: {exc}"[:300],
+                }
+            )
+    return {
+        "debt_needfix_ids": needfix_ids,
+        **({"debt_needfix_errors": errors} if errors else {}),
+    }
+
+
 def record_accept_finding_dispositions(
     self: Any,
     *,
@@ -1341,6 +1431,7 @@ def record_accept_finding_dispositions(
     receipt_sha256_by_reviewer: Mapping[str, str],
     correction_record: Mapping[str, Any] | None,
     accepted_outcome_receipt: Mapping[str, Any],
+    recorded_debt: Any = None,
 ) -> dict[str, Any]:
     """System dispositions for every finding this ACCEPTED request left undecided.
 
@@ -1350,16 +1441,25 @@ def record_accept_finding_dispositions(
     index-aligned: the accept loop appends exactly one of each per verified
     reviewer. A failure here never undoes the accept; it is reported in the
     returned receipt instead.
+
+    ``recorded_debt`` is the gate's ``manager_recorded_debt``; each row is filed
+    by :func:`file_debt_needfixes` and the ids join this receipt (NF-2026-02834).
     """
     from . import review_orchestrator
 
+    debt_receipt = file_debt_needfixes(
+        task_id=task_id,
+        request_id=request_id,
+        recorded_debt=recorded_debt,
+        reviewer_reports=reviewer_reports,
+    )
     try:
         ids = list(reviewer_ids)
         reports = list(reviewer_reports)
         reviewer_task_ids = [str(entry[0]) for entry in reviewer_tasks]
         review_db = review_orchestrator.canonical_review_db(self)
         if review_db is None:
-            return {"ok": False, "error": "review_storage_unavailable"}
+            return {"ok": False, "error": "review_storage_unavailable", **debt_receipt}
         corrected_ids = frozenset(
             str(value) for value in ((correction_record or {}).get("finding_ids") or ())
         )
@@ -1387,7 +1487,7 @@ def record_accept_finding_dispositions(
                         "corrected": finding_id in corrected_ids,
                     }
                 )
-        return review_orchestrator.ReviewOrchestrator(
+        recorded = review_orchestrator.ReviewOrchestrator(
             self, db_path=review_db
         ).record_accept_system_dispositions(
             task_id=task_id,
@@ -1398,10 +1498,12 @@ def record_accept_finding_dispositions(
             ).removeprefix("sha256:"),
             findings=findings,
         )
+        return {**recorded, **debt_receipt}
     except Exception as exc:  # noqa: BLE001 -- the accept already landed
         return {
             "ok": False,
             "error": f"system_disposition_failed:{type(exc).__name__}",
+            **debt_receipt,
         }
 
 
@@ -3502,6 +3604,7 @@ def fold_accept_blockers(
     queued_reviewer_actions: Mapping[str, str] | None = None,
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Any] | None = None,
+    debt_lifts_low: bool = False,
 ) -> dict[str, Any]:
     """Every acceptance blocker decidable from persisted evidence alone.
 
@@ -3634,6 +3737,7 @@ def fold_accept_blockers(
             finding_dispositions=finding_dispositions,
             disposition_rows=disposition_rows,
             manager_correction=manager_correction,
+            debt_lifts_low=debt_lifts_low,
         )
     )
     # NF-2026-01158: the refusal the accept fold WILL make for a lens nothing
@@ -4458,6 +4562,11 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
         )
     except Exception:  # noqa: BLE001 -- a preview never raises at a manager
         owner_approval_required = True
+    # NF-2026-02834: likewise canonical; an unreadable policy lifts nothing.
+    try:
+        debt_lifts_low = quality_evidence.low_debt_policy_refusal(self.repo) == ""
+    except Exception:  # noqa: BLE001 -- a preview never raises at a manager
+        debt_lifts_low = False
     # NF-2026-01068: THE reviewer verdict accept_review computes too, from the
     # same function over exactly the reviewer_request_ids the manager named
     # (including the NF-2026-01061 cross-candidate digest read).
@@ -4486,6 +4595,7 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             if preview_dispositions
             else {}
         ),
+        **({"debt_lifts_low": True} if debt_lifts_low else {}),
         # Only a VALIDATED correction reaches the fold, as in accept_review.
         **(
             {"manager_correction": correction_record}
@@ -6462,6 +6572,9 @@ def accept_review(
             owner_approval_required = (
                 quality_evidence.repository_requires_explicit_human_approval(self.repo)
             )
+            # NF-2026-02834: read once, from the CANONICAL repository, for both
+            # the early reviewer fold and the authoritative gate below.
+            debt_lifts_low = quality_evidence.low_debt_policy_refusal(self.repo) == ""
             high_risk_approval = quality_evidence.high_risk_approval_satisfied(
                 explicit_human_approval=owner_human_approval,
                 manager_high_risk_confirmed=bool(confirm_high_risk),
@@ -6641,6 +6754,7 @@ def accept_review(
                     if sealed_finding_dispositions
                     else {}
                 ),
+                **({"debt_lifts_low": True} if debt_lifts_low else {}),
                 # Only a VALIDATED correction reaches the fold, so the lift it
                 # performs can never rest on a claim nothing checked.
                 **(
@@ -7423,6 +7537,7 @@ def accept_review(
                         if accepted_finding_dispositions
                         else {}
                     ),
+                    **({"debt_lifts_low": True} if debt_lifts_low else {}),
                     # Only a VALIDATED correction reaches the authoritative gate,
                     # so the lift it performs can never rest on a caller's claim
                     # nothing checked (NF-2026-01469).
@@ -8082,6 +8197,10 @@ def accept_review(
                 receipt_sha256_by_reviewer=verified_receipt_sha256,
                 correction_record=correction_record,
                 accepted_outcome_receipt=accepted_outcome_receipt,
+                # NF-2026-02834: exactly the rows the authoritative gate lifted.
+                recorded_debt=(quality_gate.get("quality_verdict") or {}).get(
+                    "manager_recorded_debt"
+                ),
             )
 
         with accept_phase("needfix_closure"):
@@ -8457,6 +8576,12 @@ def dispose_review_finding(
         actor=f"{provider}:{session_id}",
         reviewer_receipt=(bound or {}).get("receipt"),
         candidate_sha256=bound_candidate,
+        # NF-2026-02834: the CANONICAL repository's policy, never a candidate's.
+        **(
+            {"debt_policy_refusal": quality_evidence.low_debt_policy_refusal(self.repo)}
+            if disposition == "debt"
+            else {}
+        ),
         **reproduction,
     )
     if result.get("error") != "review_finding_disposition_candidate_unavailable":

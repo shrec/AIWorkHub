@@ -2530,7 +2530,9 @@ FINDING_DISPOSITION_HISTORY_GUARDS = tuple(
 _FINDING_DISPOSITION_REPLAY_KEYS_IGNORED = frozenset(
     {"decided_at", "prior_disposition", "supersedes_receipt_sha256"}
 )
-FINDING_DISPOSITIONS = frozenset({"confirmed", "dismissed"})
+# ``debt`` is accepted only for a LOW defect while the canonical repository's
+# ``low_confirmed_is_debt`` policy is on (NF-2026-02834).
+FINDING_DISPOSITIONS = frozenset({"confirmed", "debt", "dismissed"})
 # NF-2026-01828: dispositions only a SUCCESSFUL accept may record, for findings
 # no manager decided. The manager tool never accepts them.
 SYSTEM_FINDING_DISPOSITIONS = frozenset({"fixed_by_correction", "accepted_nonblocking"})
@@ -5050,6 +5052,7 @@ class ReviewOrchestrator:
         candidate_sha256: str,
         now: datetime | None = None,
         reproduce: Callable[..., Mapping[str, Any]] | None = None,
+        debt_policy_refusal: str = "policy_off",
     ) -> dict[str, Any]:
         """Record one audited manager disposition of one non-blocking finding.
 
@@ -5076,6 +5079,11 @@ class ReviewOrchestrator:
         ``not_reproduced``/``pre_existing`` stand in for counter_evidence. The
         severity gates above apply unchanged. The stored receipt is offered
         back to the callback, so a replay never reruns the reproduction.
+
+        ``debt`` (NF-2026-02834) keeps a LOW defect as recorded technical debt.
+        ``debt_policy_refusal`` is the caller's
+        :func:`quality_evidence.low_debt_policy_refusal` of the canonical
+        repository: anything but ``""`` refuses, and so does the default.
         """
         if disposition not in FINDING_DISPOSITIONS:
             return {"ok": False, "error": "review_finding_disposition_invalid"}
@@ -5139,6 +5147,24 @@ class ReviewOrchestrator:
             # row id must store that same full form.
             finding_id = f"reviewer:{lens}:{str(finding.get('id') or '')}"
         severity = str(finding.get("severity") or "")
+        if disposition == "debt":
+            # NF-2026-02834: ahead of the blocking-severity gate, so every
+            # refused debt disposition names the debt rule it broke.
+            debt_refusal = debt_policy_refusal
+            if not debt_refusal and severity != quality_evidence.SEVERITY_LOW:
+                debt_refusal = "severity_not_low"
+            if not debt_refusal and (
+                finding.get("disposition", quality_evidence.FINDING_DISPOSITION_DEFECT)
+                != quality_evidence.FINDING_DISPOSITION_DEFECT
+            ):
+                debt_refusal = "finding_not_a_defect"
+            if not debt_refusal and not reason.strip():
+                debt_refusal = "reason_required"
+            if debt_refusal:
+                return {
+                    "ok": False,
+                    "error": f"debt_disposition_not_allowed:{debt_refusal}",
+                }
         contract_citations: list[str] = []
         # NF-2026-01105: a HIGH finding may be ``confirmed`` -- it stays a
         # blocker until a validated manager_correction repairs it in the same

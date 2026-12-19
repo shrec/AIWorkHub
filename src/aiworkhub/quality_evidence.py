@@ -1301,6 +1301,8 @@ MAX_REVIEW_REPORTS = 12
 MAX_REVIEW_FINDINGS = 50
 
 CONFIG_RELATIVE_PATH = ".aiworkhub/quality.json"
+# NF-2026-02834: opt-in, absent means false. Read by low_debt_policy_refusal.
+LOW_DEBT_POLICY_KEY = "low_confirmed_is_debt"
 MAX_AFFECTED_PATHS = 200
 MAX_SUMMARY_CHARS = 2000
 # NF-2026-02549: a quality.json check may declare its own ``timeout_seconds``
@@ -2803,20 +2805,34 @@ def _best_independence_rung(
     return best
 
 
+def _finding_receipts_for(
+    finding_dispositions: Iterable[Mapping[str, Any]] | None, disposition: str
+) -> dict[str, str]:
+    """Finding id -> disposition receipt digest for every ``disposition`` row."""
+    receipts: dict[str, str] = {}
+    for row in finding_dispositions or ():
+        if not isinstance(row, Mapping):
+            continue
+        if str(row.get("disposition") or "") != disposition:
+            continue
+        finding_id = str(row.get("finding_id") or "")
+        if finding_id:
+            receipts[finding_id] = str(row.get("receipt_sha256") or "")
+    return receipts
+
+
 def dismissed_finding_receipts(
     finding_dispositions: Iterable[Mapping[str, Any]] | None,
 ) -> dict[str, str]:
     """Finding id -> disposition receipt digest for every ``dismissed`` row."""
-    dismissed: dict[str, str] = {}
-    for row in finding_dispositions or ():
-        if not isinstance(row, Mapping):
-            continue
-        if str(row.get("disposition") or "") != "dismissed":
-            continue
-        finding_id = str(row.get("finding_id") or "")
-        if finding_id:
-            dismissed[finding_id] = str(row.get("receipt_sha256") or "")
-    return dismissed
+    return _finding_receipts_for(finding_dispositions, "dismissed")
+
+
+def debt_finding_receipts(
+    finding_dispositions: Iterable[Mapping[str, Any]] | None,
+) -> dict[str, str]:
+    """Finding id -> disposition receipt digest for every ``debt`` row."""
+    return _finding_receipts_for(finding_dispositions, "debt")
 
 
 def dismissal_lifts_finding(
@@ -2839,6 +2855,27 @@ def dismissal_lifts_finding(
     return (
         severity not in NON_DISMISSABLE_SEVERITIES
         and finding_id in dismissed_by_finding
+        and finding_id_counts.get(finding_id) == 1
+    )
+
+
+def debt_lifts_finding(
+    finding_id: str,
+    *,
+    severity: str,
+    finding_id_counts: Mapping[str, int],
+    debt_by_finding: Mapping[str, str],
+) -> bool:
+    """THE rule for whether a ``debt`` row lifts one finding (NF-2026-02834).
+
+    Only a LOW finding, never any higher severity, and only an id that occurs
+    exactly once across the counted reports. ``fold_quality_verdict`` and
+    ``accept_preview`` both call this, and only while the canonical
+    repository's policy is on (:func:`low_debt_policy_refusal`).
+    """
+    return (
+        severity == SEVERITY_LOW
+        and finding_id in debt_by_finding
         and finding_id_counts.get(finding_id) == 1
     )
 
@@ -2879,6 +2916,7 @@ def fold_quality_verdict(
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+    debt_lifts_low: bool = False,
 ) -> dict[str, Any]:
     """Purely fold mechanical and reviewer evidence into one final verdict.
 
@@ -2892,12 +2930,18 @@ def fold_quality_verdict(
     and is recorded as a manager-dismissed reviewer false positive; any other
     disposition, and any finding at a blocking severity, changes nothing. With
     no dispositions the verdict is exactly what it was before they existed.
+
+    ``debt_lifts_low`` (NF-2026-02834) is the canonical repository's policy,
+    resolved by the caller with :func:`low_debt_policy_refusal`. Only then does
+    a ``debt`` row lift a LOW finding; with it off, such a row changes nothing.
     """
 
     dismissed_by_finding = dismissed_finding_receipts(finding_dispositions)
     manager_dismissed: list[dict[str, Any]] = []
     corrected_ids = frozenset(str(value) for value in corrected_finding_ids)
     manager_corrected: list[dict[str, Any]] = []
+    debt_by_finding = debt_finding_receipts(finding_dispositions) if debt_lifts_low else {}
+    manager_debt: list[dict[str, Any]] = []
 
     profile = dict(risk_profile or resolve_risk_profile())
     effective_tier = profile.get("effective_tier")
@@ -3025,7 +3069,7 @@ def fold_quality_verdict(
     # A dismissal names a finding id, and two reports of one lens can reuse an
     # id: an id that is not unique across the reports is never suppressed.
     finding_id_counts: dict[str, int] = {}
-    if dismissed_by_finding or corrected_ids:
+    if dismissed_by_finding or corrected_ids or debt_by_finding:
         for report in normalized_reports:
             for finding in report["findings"]:
                 counted_id = f"reviewer:{report['lens']}:{finding['id']}"
@@ -3107,6 +3151,26 @@ def fold_quality_verdict(
                         "lens": lens,
                         "severity": str(finding["severity"]),
                         "classification": "manager_corrected_finding",
+                    }
+                )
+                continue
+            if debt_lifts_low and debt_lifts_finding(
+                finding_id,
+                severity=str(finding["severity"]),
+                finding_id_counts=finding_id_counts,
+                debt_by_finding=debt_by_finding,
+            ):
+                # NF-2026-02834: a real LOW defect the manager keeps as debt.
+                # The accept files one NeedFix per row recorded here, so a LOW
+                # finding on a lens that never blocked is recorded as well.
+                manager_debt.append(
+                    {
+                        "finding_id": finding_id,
+                        "lens": lens,
+                        "severity": str(finding["severity"]),
+                        "disposition": "debt",
+                        "classification": "manager_recorded_debt",
+                        "receipt_sha256": debt_by_finding[finding_id],
                     }
                 )
                 continue
@@ -3298,6 +3362,9 @@ def fold_quality_verdict(
             if manager_corrected
             else {}
         ),
+        # Present only when the canonical policy let a LOW finding be debt
+        # (NF-2026-02834), so a fold with the policy off is byte-identical.
+        **({"manager_recorded_debt": manager_debt} if manager_debt else {}),
     }
 
 
@@ -3394,7 +3461,25 @@ def load_repo_config(repo_root: Path | str) -> dict[str, Any]:
         raise MalformedConfigError("'checks' must be a JSON array")
     for entry in checks:
         _validate_declared_check(entry)
+    if not isinstance(data.get(LOW_DEBT_POLICY_KEY, False), bool):
+        raise MalformedConfigError(f"'{LOW_DEBT_POLICY_KEY}' must be a JSON boolean")
     return data
+
+
+def low_debt_policy_refusal(canonical_root: Path | str) -> str:
+    """``""`` when this repository lets a LOW finding be debt, else why not.
+
+    The one reader of ``low_confirmed_is_debt`` (NF-2026-02834). Callers pass
+    the CANONICAL repository, never a candidate tree, so a candidate cannot
+    switch the policy on for itself. Fail closed: an absent key is
+    ``policy_off`` and an unreadable config is ``quality_config_malformed``.
+    """
+
+    try:
+        enabled = load_repo_config(canonical_root).get(LOW_DEBT_POLICY_KEY, False)
+    except MalformedConfigError:
+        return "quality_config_malformed"
+    return "" if enabled is True else "policy_off"
 
 
 def repo_config_status(repo_root: Path | str) -> dict[str, Any]:
@@ -6083,6 +6168,9 @@ def run_completion_quality_gate(
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
     failure_artifact_dir: Path | None = None,
+    # NF-2026-02834: the CANONICAL repository's policy, read by the caller.
+    # ``repo_root`` here is usually the candidate tree, so it is never re-read.
+    debt_lifts_low: bool = False,
 ) -> dict[str, Any]:
     """Execute the mandatory review-quality floor for one task delta.
 
@@ -6199,6 +6287,7 @@ def run_completion_quality_gate(
             # digests reach the one blind-lens rule (blind_reviewer_lenses).
             candidate_changed_path_hashes=candidate_changed_path_hashes,
             other_candidate_digests=other_candidate_digests,
+            debt_lifts_low=debt_lifts_low,
         )
     except MalformedConfigError as exc:
         risk_profile = {}

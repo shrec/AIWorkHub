@@ -252,7 +252,7 @@ def test_manager_tool_still_refuses_the_system_dispositions(tmp_path: Path) -> N
     driver = base._driver(tmp_path)
     receipt = base._receipt(base._finding("finding-1"))
 
-    assert review_orchestrator.FINDING_DISPOSITIONS == {"confirmed", "dismissed"}
+    assert review_orchestrator.FINDING_DISPOSITIONS == {"confirmed", "debt", "dismissed"}
     assert review_orchestrator.SYSTEM_FINDING_DISPOSITIONS == {
         "fixed_by_correction",
         "accepted_nonblocking",

@@ -10067,7 +10067,7 @@ def aiworkhub_manager_review_finding_dispose(
     request_id: str,
     reviewer_request_id: str,
     finding_id: str = "",
-    disposition: Literal["confirmed", "dismissed", ""] = "",
+    disposition: Literal["confirmed", "dismissed", "debt", ""] = "",
     counter_evidence: str = "",
     reason: str = "",
     findings: list[dict[str, Any]] | None = None,
@@ -10083,6 +10083,11 @@ def aiworkhub_manager_review_finding_dispose(
     a disposition needs a ``reason`` and keeps the prior receipt in history.
     Frozen once the target is accepted. Bound server-side to the reviewer
     receipt and candidate digest; never edits the report or accepts the target.
+
+    ``debt`` keeps a LOW defect as technical debt: it lifts that finding's
+    blocker and the accept files one technical_debt NeedFix for it. It needs a
+    ``reason`` and low_confirmed_is_debt=true in the canonical
+    .aiworkhub/quality.json; otherwise debt_disposition_not_allowed:<reason>.
 
     Reproduction runs only on dismissal. When the finding's reproduction is a
     spec (pytest:<node> or probe:<source>) and the disposition is dismissed,
@@ -10103,7 +10108,7 @@ def aiworkhub_manager_review_finding_dispose(
         request_id: Id of the target worker request the reviewer examined.
         reviewer_request_id: Id of the verified reviewer request that reported the finding; it must be bound to the target request.
         finding_id: Id of the reviewer finding to dispose, e.g. reviewer:<lens>:<id>. Required unless findings is given.
-        disposition: confirmed keeps the finding as a real defect; dismissed rejects it, needs counter_evidence, and lifts that finding's refinement_required blocker at accept (HIGH needs a contract citation; CRITICAL never). Required unless findings is given.
+        disposition: confirmed keeps the finding as a real defect; dismissed rejects it, needs counter_evidence, and lifts that finding's refinement_required blocker at accept (HIGH needs a contract citation; CRITICAL never); debt keeps a LOW defect as technical debt, needs a reason and the repository's low_confirmed_is_debt policy. Required unless findings is given.
         counter_evidence: Evidence that the finding is wrong; must be non-empty when disposition is dismissed, unless a not_reproduced or pre_existing reproduction receipt stands in for a LOW/MEDIUM finding.
         reason: Free-text reason recorded with the disposition; required to change an existing disposition.
         findings: Dispose several findings in one call: up to 32 items {finding_id, disposition, counter_evidence?, reason?, reviewer_request_id? (defaults to the top-level one)}; the four top-level finding fields must then be empty. Each item passes the same gates alone, so one refusal fails only that item. Reply: {ok, results (one reply per item, in order), failed (count)}.
