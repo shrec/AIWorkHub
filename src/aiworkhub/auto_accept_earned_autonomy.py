@@ -202,22 +202,39 @@ def _card_tier(card: Mapping[str, Any]) -> str:
     return ""
 
 
+# NF-2026-02872: ``json_valid`` is what lets the planner use task_store's partial
+# (runner, work_kind) index, so tasks drive and events are reached by task_id.
+CLASS_ROWS_SQL = (
+    "SELECT e.task_id, e.event, e.payload_json, t.card_json FROM task_events e "
+    "JOIN tasks t ON t.task_id = e.task_id "
+    "WHERE e.event IN (?, ?, ?) "
+    "AND json_valid(t.card_json) "
+    "AND json_extract(t.card_json, '$.runner') = ? "
+    "AND json_extract(t.card_json, '$.work_kind') = ? "
+    "ORDER BY e.rowid DESC LIMIT ?"
+)
+# A decided task whose card cannot be read may belong to this class (and hide a
+# reject), so it makes the history unavailable instead of being filtered out.
+# CROSS JOIN keeps tasks outer: only the normally empty invalid-card index is read.
+UNREADABLE_CARD_SQL = (
+    "SELECT 1 FROM tasks t CROSS JOIN task_events e ON e.task_id = t.task_id "
+    "WHERE NOT json_valid(t.card_json) AND e.event IN (?, ?, ?) LIMIT 1"
+)
+
+
 def _class_rows(repo: str | Path, runner: str, work_kind: str) -> list[Any]:
     from . import task_store
 
     db = task_store.storage_readiness(repo, integrity_check=False).canonical_db
     if not db or not Path(str(db)).is_file():
         raise FileNotFoundError("canonical_db_missing")
+    events = (EVENT_ACCEPT, EVENT_AUTO_ACCEPTED, EVENT_REJECT)
     # The store's own opener; a read-only open stays ungated beside WAL writers.
     with contextlib.closing(task_store._connect(Path(str(db)), readonly=True)) as conn:
+        if conn.execute(UNREADABLE_CARD_SQL, events).fetchone() is not None:
+            raise ValueError("canonical_card_json_malformed")
         rows = conn.execute(
-            "SELECT e.task_id, e.event, e.payload_json, t.card_json FROM task_events e "
-            "JOIN tasks t ON t.task_id = e.task_id "
-            "WHERE e.event IN (?, ?, ?) "
-            "AND json_extract(t.card_json, '$.runner') = ? "
-            "AND json_extract(t.card_json, '$.work_kind') = ? "
-            "ORDER BY e.rowid DESC LIMIT ?",
-            (EVENT_ACCEPT, EVENT_AUTO_ACCEPTED, EVENT_REJECT, runner, work_kind, HISTORY_ROW_LIMIT),
+            CLASS_ROWS_SQL, (*events, runner, work_kind, HISTORY_ROW_LIMIT)
         ).fetchall()
     rows.reverse()
     return rows

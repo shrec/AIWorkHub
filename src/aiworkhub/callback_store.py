@@ -300,7 +300,7 @@ def _ensure_callback_outbox_table(conn: sqlite3.Connection) -> None:
                 ):
                     raise
     conn.commit()
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_callback_outbox_state ON callback_outbox(state)")
+    conn.execute(task_store.CALLBACK_OUTBOX_STATE_INDEX_SQL)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_callback_outbox_batch_id ON callback_outbox(batch_id)")
     conn.commit()
 
@@ -366,7 +366,7 @@ def _ensure_callback_batches_table(conn: sqlite3.Connection) -> None:
                 ):
                     raise
     conn.commit()
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_callback_batches_state ON callback_batches(state)")
+    conn.execute(task_store.CALLBACK_BATCHES_STATE_INDEX_SQL)
     conn.commit()
 
 

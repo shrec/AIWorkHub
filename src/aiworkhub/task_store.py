@@ -244,6 +244,16 @@ REQUIRED_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# The one owner of the callback ``(state)`` index DDL (NF-2026-02872):
+# ``SCHEMA``, ``callback_store``'s ensure path and the readiness migration all
+# use these; ``fresh_task_store``'s inline schema carries the same names.
+CALLBACK_OUTBOX_STATE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_task_store_callback_outbox_state ON callback_outbox(state)"
+)
+CALLBACK_BATCHES_STATE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_task_store_callback_batches_state ON callback_batches(state)"
+)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
   task_id TEXT PRIMARY KEY,
@@ -295,7 +305,6 @@ CREATE TABLE IF NOT EXISTS callback_outbox (
   lease_expires_at TEXT NOT NULL DEFAULT '',
   last_error TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_task_store_callback_outbox_state ON callback_outbox(state);
 
 CREATE TABLE IF NOT EXISTS callback_batches (
   batch_id TEXT PRIMARY KEY,
@@ -313,7 +322,6 @@ CREATE TABLE IF NOT EXISTS callback_batches (
   last_failure_kind TEXT NOT NULL DEFAULT '',
   last_error TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_task_store_callback_batches_state ON callback_batches(state);
 
 CREATE TABLE IF NOT EXISTS task_retention_batches (
   batch_id TEXT PRIMARY KEY,
@@ -332,6 +340,9 @@ CREATE TABLE IF NOT EXISTS task_retention_audit (
   task_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
 );
+""" + f"""
+{CALLBACK_OUTBOX_STATE_INDEX_SQL};
+{CALLBACK_BATCHES_STATE_INDEX_SQL};
 """
 
 EVENT_INDEX_SCHEMA = """
@@ -383,24 +394,28 @@ CREATE INDEX IF NOT EXISTS idx_task_store_tasks_status_lower ON tasks(lower(stat
 
 
 def _ensure_column_index(
-    conn: sqlite3.Connection, *, required_column: str, schema_sql: str
+    conn: sqlite3.Connection,
+    *,
+    required_columns: tuple[str, ...],
+    schema_sql: str,
+    table: str = "tasks",
 ) -> bool:
-    """One authoritative installer for a ``tasks``-column index pair.
+    """One authoritative installer for column-guarded index DDL.
 
-    ``ensure_task_status_index`` and ``ensure_task_worker_status_index`` are
-    call-sites of this single implementation rather than independent copies:
-    two functions with the same body and only a column name and schema
-    constant swapped is exactly the parallel-implementation shape
+    Every ``ensure_*_index`` helper below is a call-site of this single
+    implementation rather than an independent copy: functions with the same
+    body and only names and a schema constant swapped is exactly the
+    parallel-implementation shape
     ``declared_invariants.parallel_implementations_have_one_owner`` exists to
     catch, so the guard/before/after/apply logic lives here once.
     """
 
-    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-    if required_column not in columns:
+    columns = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if not set(required_columns).issubset(columns):
         return False
-    before = {str(row[1]) for row in conn.execute("PRAGMA index_list(tasks)").fetchall()}
+    before = {str(row[1]) for row in conn.execute(f"PRAGMA index_list({table})").fetchall()}
     conn.executescript(schema_sql)
-    after = {str(row[1]) for row in conn.execute("PRAGMA index_list(tasks)").fetchall()}
+    after = {str(row[1]) for row in conn.execute(f"PRAGMA index_list({table})").fetchall()}
     return before != after
 
 
@@ -412,7 +427,7 @@ def ensure_task_status_index(conn: sqlite3.Connection) -> bool:
     executed against a live database directly.
     """
 
-    return _ensure_column_index(conn, required_column="status", schema_sql=TASK_STATUS_INDEX_SCHEMA)
+    return _ensure_column_index(conn, required_columns=("status",), schema_sql=TASK_STATUS_INDEX_SCHEMA)
 
 
 # ``list_review_queue_cards`` filters on ``lower(status)``/``lower(worker_status)``
@@ -440,7 +455,7 @@ def ensure_task_worker_status_index(conn: sqlite3.Connection) -> bool:
     stores gain it on their next readiness upgrade.
     """
 
-    return _ensure_column_index(conn, required_column="worker_status", schema_sql=WORKER_STATUS_INDEX_SCHEMA)
+    return _ensure_column_index(conn, required_columns=("worker_status",), schema_sql=WORKER_STATUS_INDEX_SCHEMA)
 
 
 # NF-2026-02737: ``cost_ledger_marks`` and ``aggregate_change_mark`` run on
@@ -471,7 +486,69 @@ def ensure_task_change_mark_index(conn: sqlite3.Connection) -> bool:
     the newer of the two columns, so its presence implies ``updated_at``.
     """
 
-    return _ensure_column_index(conn, required_column="archived_at", schema_sql=TASK_CHANGE_MARK_INDEX_SCHEMA)
+    return _ensure_column_index(conn, required_columns=("archived_at",), schema_sql=TASK_CHANGE_MARK_INDEX_SCHEMA)
+
+
+# NF-2026-02872: the per-task callback lookups (``callback_store``'s duplicate
+# probe and ``callback_review_waiting``'s per-card read) planned ``SCAN
+# callback_outbox``. Not in ``SCHEMA``: ``callback_store.init_db`` runs that
+# before it adds ``provider``/``episode_id`` to a legacy outbox.
+CALLBACK_OUTBOX_TASK_INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_task_store_callback_outbox_task
+  ON callback_outbox(task_id, provider, origin_thread_id, episode_id);
+"""
+
+
+def ensure_callback_outbox_task_index(conn: sqlite3.Connection) -> bool:
+    """Install the callback_outbox task lookup index; True when it was created."""
+
+    return _ensure_column_index(
+        conn,
+        table="callback_outbox",
+        required_columns=("task_id", "provider", "origin_thread_id", "episode_id"),
+        schema_sql=CALLBACK_OUTBOX_TASK_INDEX_SCHEMA,
+    )
+
+
+# NF-2026-02872: earned autonomy filters tasks on two ``card_json`` fields. The
+# index is PARTIAL on ``json_valid`` because ``json_extract`` raises on the
+# malformed cards legacy stores can hold, which would abort the index build and
+# every later write of such a row. The second (normally empty) index lets that
+# reader still find, and refuse on, a malformed card.
+TASK_CLASS_INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_task_store_tasks_runner_work_kind
+  ON tasks(json_extract(card_json, '$.runner'), json_extract(card_json, '$.work_kind'))
+  WHERE json_valid(card_json);
+CREATE INDEX IF NOT EXISTS idx_task_store_tasks_card_invalid
+  ON tasks(task_id) WHERE NOT json_valid(card_json);
+"""
+
+
+def ensure_task_class_index(conn: sqlite3.Connection) -> bool:
+    """Install the tasks runner/work_kind indexes; True when any was created."""
+
+    return _ensure_column_index(conn, required_columns=("card_json",), schema_sql=TASK_CLASS_INDEX_SCHEMA)
+
+
+def ensure_callback_state_indexes(conn: sqlite3.Connection) -> bool:
+    """Keep exactly one ``(state)`` index per callback table; True when changed.
+
+    The kept index is created before the duplicate is dropped, so a store that
+    only had the duplicate name is never left without one.
+    """
+
+    changed = False
+    for table, keep_sql, duplicate in (
+        ("callback_outbox", CALLBACK_OUTBOX_STATE_INDEX_SQL, "idx_callback_outbox_state"),
+        ("callback_batches", CALLBACK_BATCHES_STATE_INDEX_SQL, "idx_callback_batches_state"),
+    ):
+        changed = _ensure_column_index(
+            conn,
+            table=table,
+            required_columns=("state",),
+            schema_sql=f"{keep_sql};\nDROP INDEX IF EXISTS {duplicate};",
+        ) or changed
+    return changed
 
 
 class TaskStoreError(RuntimeError):
@@ -703,6 +780,8 @@ def _task_queue_template_key() -> tuple[str, tuple[Any, ...]] | None:
             TASK_STATUS_INDEX_SCHEMA,
             WORKER_STATUS_INDEX_SCHEMA,
             TASK_CHANGE_MARK_INDEX_SCHEMA,
+            CALLBACK_OUTBOX_TASK_INDEX_SCHEMA,
+            TASK_CLASS_INDEX_SCHEMA,
         ),
         (
             sqlite3.connect,
@@ -710,6 +789,8 @@ def _task_queue_template_key() -> tuple[str, tuple[Any, ...]] | None:
             ensure_task_status_index,
             ensure_task_worker_status_index,
             ensure_task_change_mark_index,
+            ensure_callback_outbox_task_index,
+            ensure_task_class_index,
             _ensure_column_index,
             quick_check,
             _schema_probe,
@@ -741,6 +822,8 @@ def _atomic_init_schema(path: Path) -> None:
             ensure_task_status_index(conn)
             ensure_task_worker_status_index(conn)
             ensure_task_change_mark_index(conn)
+            ensure_callback_outbox_task_index(conn)
+            ensure_task_class_index(conn)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
@@ -1459,6 +1542,9 @@ def _upgrade_compatible_schema(path: Path) -> bool:
         changed = ensure_task_status_index(conn) or changed
         changed = ensure_task_worker_status_index(conn) or changed
         changed = ensure_task_change_mark_index(conn) or changed
+        changed = ensure_callback_outbox_task_index(conn) or changed
+        changed = ensure_task_class_index(conn) or changed
+        changed = ensure_callback_state_indexes(conn) or changed
         conn.commit()
     finally:
         conn.close()

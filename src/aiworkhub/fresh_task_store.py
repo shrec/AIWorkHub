@@ -92,7 +92,7 @@ CREATE TABLE IF NOT EXISTS callback_outbox (
   UNIQUE(task_id, provider, origin_thread_id, episode_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_callback_outbox_state ON callback_outbox(state);
+CREATE INDEX IF NOT EXISTS idx_task_store_callback_outbox_state ON callback_outbox(state);
 CREATE INDEX IF NOT EXISTS idx_callback_outbox_batch_id ON callback_outbox(batch_id);
 
 CREATE TABLE IF NOT EXISTS callback_batches (
@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS callback_batches (
   last_failure_kind TEXT NOT NULL DEFAULT ''
 );
 
-CREATE INDEX IF NOT EXISTS idx_callback_batches_state ON callback_batches(state);
+CREATE INDEX IF NOT EXISTS idx_task_store_callback_batches_state ON callback_batches(state);
 """
 
 
