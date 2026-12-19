@@ -30,6 +30,7 @@ from aiworkhub import (  # noqa: E402
     launch_request_reservation,
     mcp_stateless,
     process_launcher,
+    process_launcher_ext8,
     server,
     task_store,
 )
@@ -160,12 +161,9 @@ def test_a_launch_outliving_the_bound_replies_dispatching_with_the_reserved_id(
         poll = server._task_poll_status(request_id)
         assert poll["state"] == "dispatching"
         assert mcp_stateless.task_status_for(poll) == "working"
-        # The launch lock is held by the background launch, not the request thread.
-        assert launcher.lock_free_elsewhere is False
-        owned_here = server._TASK_LAUNCH_LOCK.acquire(blocking=False)
-        if owned_here:
-            server._TASK_LAUNCH_LOCK.release()
-        assert owned_here is False
+        # NF-2026-02861: a running launch does not hold the launch lock.
+        assert launcher.lock_free_elsewhere is True
+        assert _launch_lock_free_from_another_thread()
     finally:
         launcher.release.set()
         assert launcher.finished.wait(SAFETY_SECONDS)
@@ -310,18 +308,28 @@ def test_reconciliation_settles_dead_and_expired_reservations_only(manager, monk
 
     monkeypatch.setattr(process_launcher, "_pid_identity_evidence", evidence)
     fresh = _reserve(manager)
+    # An expired lease settles only a row whose owner is not proven alive.
     expired = _reserve(manager, OTHER_TASK_ID)
     manager._append_event({
-        **_latest(manager, expired), "reservation_expires_at_epoch": time.time() - 1.0,
+        **_latest(manager, expired), "owner_pid": None, "owner_pid_start_ticks": None,
+        "reservation_expires_at_epoch": time.time() - 1.0,
     })
     dead = _reserve(manager, "NF2711_V")
     manager._append_event({
         **_latest(manager, dead), "owner_pid": DEAD_PID, "owner_pid_start_ticks": "1",
     })
+    # NF-2026-02861: this live process owns it and its launch is still in flight
+    # here, so it may wait past the lease.
+    waiting = _reserve(manager, "NF2711_W")
+    manager._append_event({
+        **_latest(manager, waiting), "reservation_expires_at_epoch": time.time() - 1.0,
+    })
 
-    manager._reconcile_expired_starting_reservations()
+    with process_launcher_ext8.reservation_in_flight(waiting):
+        manager._reconcile_expired_starting_reservations()
 
     assert _latest(manager, fresh)["state"] == "dispatching"
+    assert _latest(manager, waiting)["state"] == "dispatching"
     for request_id, cause in ((expired, "reservation_expired"), (dead, "owner_dead")):
         latest = _latest(manager, request_id)
         assert latest["state"] == "blocked"
@@ -336,7 +344,9 @@ def test_reconciliation_settles_dead_and_expired_reservations_only(manager, monk
     assert _rows(manager) == before
 
 
-def test_concurrent_launches_serialize_under_the_launch_lock(manager, monkeypatch):
+def test_a_second_cards_launch_runs_while_the_first_is_still_launching(
+    manager, monkeypatch
+):
     first = _BlockingLaunch(manager, block=True)
     second = _BlockingLaunch(manager, block=False)
 
@@ -350,13 +360,12 @@ def test_concurrent_launches_serialize_under_the_launch_lock(manager, monkeypatc
         assert _launch_task(TASK_ID)["state"] == "dispatching"
         assert first.started.wait(SAFETY_SECONDS)
         other = _launch_task(OTHER_TASK_ID)
-        # The second card's launch waits on the lock the first one holds.
-        assert other["state"] == "dispatching"
-        assert not second.started.is_set()
+        # NF-2026-02861: the second card's launch does not wait for the first.
+        assert second.finished.wait(SAFETY_SECONDS)
+        assert not first.finished.is_set()
     finally:
         first.release.set()
     assert first.finished.wait(SAFETY_SECONDS)
-    assert second.finished.wait(SAFETY_SECONDS)
     assert second.calls[0]["request_id"] == other["request_id"]
 
 
@@ -516,9 +525,11 @@ def test_a_reservation_abandoned_during_preflight_is_never_resurrected(manager):
 
     def preflight_then_reserve(_manager: Any, **kwargs: Any) -> dict[str, Any]:
         # Another reconciler (outside this attempt's pin) settles the expired
-        # lease while this launch is still in preflight.
+        # lease while this launch is still in preflight.  The row names no
+        # owner: a proven-live one is never settled (NF-2026-02861).
         manager._append_event({
-            **_latest(manager, request_id), "reservation_expires_at_epoch": time.time() - 1.0,
+            **_latest(manager, request_id), "owner_pid": None, "owner_pid_start_ticks": None,
+            "reservation_expires_at_epoch": time.time() - 1.0,
         })
         settled = contextvars.Context().run(
             launch_request_reservation.settle_abandoned_dispatches,

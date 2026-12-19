@@ -49,6 +49,7 @@ from . import learning_commit
 from . import needfix_store
 from . import launch_phase_timing
 from . import launch_request_reservation
+from . import process_launcher_ext8
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -2909,7 +2910,7 @@ def _committed_claim_card(
     claim_epoch = card.get("claim_epoch")
     if type(claim_epoch) is not int or claim_epoch < 1:
         raise LaunchRejected("claim_receipt_invalid:claim_epoch")
-    launch_phase_timing.mark_claim()  # NF-2026-02570: verified claim freezes the timings
+    process_launcher_ext8.mark_claimed()  # NF-2026-02570: verified claim freezes the timings
     return card
 
 
@@ -3878,10 +3879,16 @@ class ProcessManager:
         """
 
         launch_phase_timing.lap("launch_preflight")  # NF-2026-02570: reservation starts
+        # NF-2026-02861: provisioning takes minutes, and another process has only this
+        # lease to judge a live owner by.  A dead owner's row is retired before it ends.
+        lease_seconds = (
+            launch_request_reservation.DISPATCH_RESERVATION_SECONDS
+            if event.get("owner_pid") else 120.0
+        )
         reservation = {
             **event,
             "state": "starting",
-            "reservation_expires_at_epoch": time.time() + 120.0,
+            "reservation_expires_at_epoch": time.time() + lease_seconds,
         }
         # The stable snapshot may replay the whole ledger up to
         # ``_LEDGER_SNAPSHOT_MAX_ATTEMPTS`` times.  Taking it here, before the
@@ -3940,7 +3947,8 @@ class ProcessManager:
             # ``LaunchRejected`` this block may be unwinding.
             self._settle_reviewer_terminal_intents_contained()
         launch_phase_timing.lap("launch_reservation")  # NF-2026-02570
-        yield
+        with process_launcher_ext8.reservation_in_flight(str(event.get("request_id") or "")):
+            yield
 
     @contextmanager
     def _request_lock(self, request_id: str, *, blocking: bool = True):
@@ -4012,7 +4020,7 @@ class ProcessManager:
     def _append_event(self, event: dict[str, Any]) -> dict[str, Any]:
         if finalize_retry_dispatch.active_finalizer_fenced(self, str(event.get("request_id") or "")):
             return {**event, "finalizer_fenced": True, "recorded": False}  # NF-2026-02275
-        event = launch_phase_timing.annotate_event(event)  # NF-2026-02570
+        event = process_launcher_ext8.annotate_event(event)  # NF-2026-02570/02861
         clean = {
             "schema_id": "aiworkhub.task_mcp.process_event.v1",
             "timestamp": _utcnow(),
@@ -4281,12 +4289,18 @@ class ProcessManager:
         the last round hands ``decide`` ``None``, each caller's fail-closed.
         """
 
-        rounds = self._RESERVATION_RESNAPSHOT_ROUNDS
+        rounds, sibling_rounds = self._RESERVATION_RESNAPSHOT_ROUNDS, 0
         while True:
             rounds -= 1
-            with (self._lock if process_lock else nullcontext()), self._registry_lock():
+            # NF-2026-02861: a launch admission also takes the global launch lock, per round,
+            # and parallel launches' own rows do not use up its rounds.
+            section = self._registry_lock()
+            if process_lock:
+                sibling_rounds = max(sibling_rounds, process_launcher_ext8.sibling_append_rounds())
+                section = process_launcher_ext8.decision_section(self._lock, section)
+            with section:
                 proven = self._proven_reservation_snapshot(snapshot)
-                if proven is not None or rounds <= 0:
+                if proven is not None or rounds + sibling_rounds <= 0:
                     return decide(proven)
             snapshot = self._latest_by_request_stable()
 
@@ -5049,6 +5063,8 @@ class ProcessManager:
                 active.add(request_id)
                 continue
             if state == "starting" and not pid:
+                if launch_request_reservation.owner_proven_dead(event):
+                    continue  # NF-2026-02861: a crashed owner's lease holds no slot
                 try:
                     reservation_deadline = float(
                         event.get("reservation_expires_at_epoch") or 0.0
@@ -5064,6 +5080,7 @@ class ProcessManager:
                     reservation_deadline <= 0.0
                     or reservation_deadline != reservation_deadline
                     or reservation_deadline > time.time()
+                    or process_launcher_ext8.launch_in_flight(event)  # NF-2026-02861
                 ):
                     active.add(request_id)
                     continue
@@ -6438,6 +6455,8 @@ class ProcessManager:
         evidence.
         """
 
+        if process_launcher_ext8.launch_in_flight(event):
+            return True  # NF-2026-02861: this process is still provisioning it
         now = time.time()
         try:
             deadline = float(event.get("reservation_expires_at_epoch"))
@@ -7588,9 +7607,9 @@ class ProcessManager:
             if (
                 event.get("state") == "starting"
                 and not pid
-                and _reservation_deadline_is_live(
+                and (_reservation_deadline_is_live(
                     event.get("reservation_expires_at_epoch")
-                )
+                ) or process_launcher_ext8.launch_in_flight(event))  # NF-2026-02861
             ):
                 raise LaunchRejected(
                     f"duplicate_reserved_task:{event.get('request_id')}"

@@ -920,6 +920,7 @@ from . import platform_io
 from . import process_launcher
 from . import process_launcher_accept_review
 from . import process_launcher_evidence
+from . import process_launcher_ext8
 from . import review_summarizer
 from . import runtime_generation
 from . import runtime_publish
@@ -1474,24 +1475,21 @@ class _CanonicalTreeSection:
         self.leave()
 
 
-# NF-2026-02570: launches serialize among themselves only.  Under the lifecycle
-# lock every launch queued behind an accept's validation (measured up to 15 min,
-# auto-accept lane included), so one card launched per accept.  The claim is an
-# atomic SQLite pending->processing transition, which stays the authority.
+# NF-2026-02570: launches never wait on the lifecycle lock.  Under it every
+# launch queued behind an accept's validation (measured up to 15 min, auto-accept
+# lane included), so one card launched per accept.  The claim is an atomic SQLite
+# pending->processing transition, which stays the authority.
+# NF-2026-02861: nor on each other's provisioning.  The launcher takes this lock
+# only to decide one admission (concurrency and provider slot, duplicate task)
+# and append its ``starting`` reservation; preflight, workspace provisioning,
+# packet build, claim and spawn run outside it.  The write-scope collision guard
+# stays in preflight: launched cards never collide with each other, only with an
+# in-place writer, so no concurrent launch can change its verdict.
 # Lock order is lifecycle -> launch only (needfix_convert launch=true); nothing
 # that holds this lock takes the lifecycle lock, so the pair cannot deadlock.
 # ponytail: a launch may now overlap an amend of the same pending card; the
 # claim's state check decides which one wins.
-_TASK_LAUNCH_LOCK = threading.RLock()
-
-
-def _serialize_task_launch(function: Any) -> Any:
-    @wraps(function)
-    def wrapped(*args: Any, **kwargs: Any) -> Any:
-        with _TASK_LAUNCH_LOCK:
-            return function(*args, **kwargs)
-
-    return wrapped
+_TASK_LAUNCH_LOCK = process_launcher_ext8.TASK_LAUNCH_LOCK
 
 
 # NF-2026-02573: aiworkhub_task_reject_review(relaunch=true) blocked ~30 min to an
@@ -7023,6 +7021,26 @@ def _continuation_next_after_reject(
     }
 
 
+def _launch_task_once(
+    *, task_id: str, request_id: str | None = None, **launch_kwargs: Any
+) -> Any:
+    """``_launch_task_internal``, at most one at a time per card (NF-2026-02861).
+
+    Launches of different cards run in parallel.  A second launch of a card
+    still being launched is answered with the first one's request id and
+    touches neither the card nor the ledger.  The claim covers the whole call,
+    its validation-replay retry included, and is released however it ends.
+    """
+
+    reserved = {"request_id": request_id} if request_id is not None else {}
+    with process_launcher_ext8.task_launch_claim(task_id, request_id) as holder:
+        if holder is None:
+            return _launch_task_internal(task_id=task_id, **launch_kwargs, **reserved)
+    return _with_runtime_generation(
+        process_launcher_ext8.launch_in_progress_reply(task_id, holder)
+    )
+
+
 def _relaunch_launch_reply(
     task_id: str, adapter_id: str | None, *, request_id: str | None = None
 ) -> dict[str, Any]:
@@ -7031,11 +7049,9 @@ def _relaunch_launch_reply(
     # NF-2026-02711: the reserved id is passed only when one was reserved.
     reserved = {"request_id": request_id} if request_id is not None else {}
     try:
-        # NF-2026-02573: serialized with every other launch, as
-        # aiworkhub_agent_launch_task is (NF-2026-02570), never under the
-        # lifecycle lock.
-        with _TASK_LAUNCH_LOCK:
-            launched = _launch_task_internal(task_id=task_id, adapter_id=adapter_id, **reserved)
+        # NF-2026-02573/02861: admitted like every other launch, as
+        # aiworkhub_agent_launch_task is, never under the lifecycle lock.
+        launched = _launch_task_once(task_id=task_id, adapter_id=adapter_id, **reserved)
     except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
         return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
     if not isinstance(launched, dict):
@@ -7166,7 +7182,7 @@ def _bounded_launch(
 
     The id is reserved durably (a ``dispatching`` launch-log row) before any
     slow work, and ``launch(request_id)`` runs once, in a daemon thread that
-    takes ``_TASK_LAUNCH_LOCK`` itself, never cancelled.  A launch ending
+    runs beside other cards' launches, never cancelled.  A launch ending
     within ``_RELAUNCH_REPLY_BOUND_SECONDS`` is replied exactly as before (its
     exception re-raised); past it the reply is ``dispatching`` WITH the
     reserved id, which ``aiworkhub_agent_task_status`` resolves at once.  A
@@ -7204,16 +7220,19 @@ def _bounded_launch(
     context = contextvars.copy_context()
 
     def run() -> None:
-        try:
-            outcome["reply"] = context.run(launch, request_id)
-        except BaseException as exc:  # noqa: BLE001 - re-raised on the request thread
-            outcome["raised"] = exc
-        finally:
-            raised = outcome.get("raised")
-            launch_request_reservation.settle_unrecorded(
-                manager, request_id, outcome.get("reply"),
-                f"dispatch_raised:{type(raised).__name__}" if raised is not None else "",
-            )
+        # NF-2026-02861: in flight here from the reservation until it is settled,
+        # so a live launch still waiting past its lease keeps its ``dispatching`` id.
+        with process_launcher_ext8.reservation_in_flight(str(request_id or "")):
+            try:
+                outcome["reply"] = context.run(launch, request_id)
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the request thread
+                outcome["raised"] = exc
+            finally:
+                raised = outcome.get("raised")
+                launch_request_reservation.settle_unrecorded(
+                    manager, request_id, outcome.get("reply"),
+                    f"dispatch_raised:{type(raised).__name__}" if raised is not None else "",
+                )
 
     worker = threading.Thread(
         target=run, name=f"aiworkhub-launch-{request_id}", daemon=True
@@ -7232,9 +7251,10 @@ def _bounded_relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str
 
     Runs through ``_bounded_launch`` (NF-2026-02711), so a relaunch past the
     bound replies ``dispatching`` with the retry's reserved request id.  Called
-    only after the lifecycle lock is released; the launch lock is taken per
-    launch inside ``_relaunch_launch_reply``, never around the capped
-    continuation, which re-takes the lifecycle lock (lifecycle -> launch only).
+    only after the lifecycle lock is released; the launch lock is taken inside
+    the launch, for its admission decision only (NF-2026-02861), never around
+    the capped continuation, which re-takes the lifecycle lock (lifecycle ->
+    launch only).
     """
 
     def relaunch(request_id: str) -> dict[str, Any]:
@@ -9656,19 +9676,19 @@ def aiworkhub_agent_launch_task(
     """
 
     # NF-2026-02711: the request id is reserved and returned before provisioning;
-    # the launch itself serializes under _TASK_LAUNCH_LOCK in its own thread.
+    # the launch runs in its own thread, in parallel with other cards' launches
+    # (NF-2026-02861: _TASK_LAUNCH_LOCK covers only its admission decision).
     def launch(request_id: str) -> dict[str, Any]:
-        with _TASK_LAUNCH_LOCK:
-            return _launch_task_internal(
-                task_id=task_id,
-                runner=runner,
-                topic=topic,
-                adapter_id=adapter_id,
-                model=model,
-                owner_prompt=owner_prompt,
-                timeout_seconds=timeout_seconds,
-                request_id=request_id,
-            )
+        return _launch_task_once(
+            task_id=task_id,
+            runner=runner,
+            topic=topic,
+            adapter_id=adapter_id,
+            model=model,
+            owner_prompt=owner_prompt,
+            timeout_seconds=timeout_seconds,
+            request_id=request_id,
+        )
 
     return _bounded_launch(
         task_id, launch, runner=runner, topic=topic, adapter_id=adapter_id

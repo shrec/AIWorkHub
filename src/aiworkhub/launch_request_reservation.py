@@ -11,9 +11,10 @@ outcome of that attempt ends under it.
 
 ``dispatching`` is deliberately NOT an active process state: it holds no
 process slot and is never a duplicate of the launch it reserves.  A reservation
-whose owner is proven dead, or whose lease expired with no later row, is
-settled ``blocked``/``dispatch_abandoned`` by the expired-reservation
-reconciliation (``ProcessManager._reconcile_expired_starting_reservations``).
+whose owner is proven dead, or whose lease expired while its launch is not
+proven still in flight in its owning process, is settled
+``blocked``/``dispatch_abandoned`` by the expired-reservation reconciliation
+(``ProcessManager._reconcile_expired_starting_reservations``).
 """
 
 from __future__ import annotations
@@ -33,9 +34,9 @@ DISPATCH_ABANDONED_REASON = "dispatch_abandoned"
 DISPATCH_ATTACHED_STATE = "dispatch_attached"
 # The bound on a refusal reason persisted or echoed (one line, this many chars).
 _REASON_MAX_CHARS = 200
-# The lease covers the wait on the server's launch lock plus preflight, up to
-# the launch's own ``starting`` reservation (after which this row is no longer
-# the request's latest).  Past it even a live owner's row is settled, and the
+# The lease of a launch's ``dispatching`` row, and of the ``starting`` row that
+# follows it.  Past it a ``dispatching`` row is settled unless its owner is this
+# live process and its launch is still in flight here (NF-2026-02861); the
 # pinned launch then refuses to resurrect the settled id.
 DISPATCH_RESERVATION_SECONDS = 900.0
 # The terminal states a refused launch reply carries, mirrored as-is onto the
@@ -318,16 +319,50 @@ def _append_outcome(
     })
 
 
-def settle_abandoned_dispatches(manager: Any, latest: dict[str, dict[str, Any]]) -> int:
-    """Settle ``dispatching`` rows whose owner is dead or whose lease expired.
+def owner_identity_verdict(event: Mapping[str, Any]) -> Any:
+    """The ``PidIdentityVerdict`` of a reservation row's ``owner_pid``.
 
-    Runs inside the expired-reservation reconciliation, on its proven snapshot
-    and under its registry lock; settled rows are mirrored back into
-    ``latest``.  A live owner's unexpired reservation is never touched, and an
-    unreadable owner identity or lease never counts as dead or expired.
+    ``None`` when the row names no single owner pid or its identity cannot be
+    read; ``None`` is never proof of life or death.
     """
 
     from . import process_launcher as _pl
+
+    owner_pid, ambiguous = _pl._parse_durable_pid(event.get("owner_pid"))
+    if not owner_pid or ambiguous:
+        return None
+    try:
+        return _pl._pid_identity_evidence(
+            owner_pid, event.get("owner_pid_start_ticks")
+        ).verdict
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def owner_proven_dead(event: Mapping[str, Any]) -> bool:
+    """Whether the row's owner process is proven gone (identity ``MISMATCH``)."""
+
+    from . import process_launcher as _pl
+
+    return owner_identity_verdict(event) is _pl.PidIdentityVerdict.MISMATCH
+
+
+def settle_abandoned_dispatches(manager: Any, latest: dict[str, dict[str, Any]]) -> int:
+    """Settle ``dispatching`` rows whose owner is dead, or whose lease lapsed.
+
+    Runs inside the expired-reservation reconciliation, on its proven snapshot
+    and under its registry lock; settled rows are mirrored back into
+    ``latest``.  A proven-live owner is bounded by
+    ``DISPATCH_RESERVATION_SECONDS`` too (NF-2026-02861): its owner is the
+    long-lived server, so a row its launch leaked would otherwise never settle.
+    Past the lease it is kept only while its launch is still registered in
+    flight in THIS process (``process_launcher_ext8.request_in_flight``); that
+    launch settles the id itself when it ends (``settle_unrecorded``).  An
+    unreadable identity or lease never counts as dead or expired.
+    """
+
+    from . import process_launcher as _pl
+    from . import process_launcher_ext8
 
     settled = 0
     own = pinned_request_id()
@@ -335,22 +370,19 @@ def settle_abandoned_dispatches(manager: Any, latest: dict[str, dict[str, Any]])
         # The attempt reconciling here never settles its own reservation.
         if event.get("state") != DISPATCH_RESERVATION_STATE or request_id == own:
             continue
-        owner_pid, ambiguous = _pl._parse_durable_pid(event.get("owner_pid"))
-        owner_dead = False
-        if owner_pid and not ambiguous:
-            try:
-                owner_dead = (
-                    _pl._pid_identity_evidence(
-                        owner_pid, event.get("owner_pid_start_ticks")
-                    ).verdict
-                    is _pl.PidIdentityVerdict.MISMATCH
-                )
-            except (TypeError, ValueError, OverflowError):
-                owner_dead = False
         expired = not _pl._reservation_deadline_is_live(
             event.get("reservation_expires_at_epoch")
         )
-        if not (owner_dead or expired):
+        verdict = owner_identity_verdict(event)
+        if verdict is _pl.PidIdentityVerdict.MATCH:
+            if not expired or process_launcher_ext8.request_in_flight(request_id):
+                continue
+            cause = "lease_expired_owner_alive"
+        elif verdict is _pl.PidIdentityVerdict.MISMATCH:
+            cause = "owner_dead"
+        elif expired:
+            cause = "reservation_expired"
+        else:
             continue
         row = manager._append_event({
             "request_id": request_id,
@@ -360,7 +392,7 @@ def settle_abandoned_dispatches(manager: Any, latest: dict[str, dict[str, Any]])
             "adapter_id": str(event.get("adapter_id") or ""),
             "state": "blocked",
             "blocked_reason": DISPATCH_ABANDONED_REASON,
-            "abandon_cause": "owner_dead" if owner_dead else "reservation_expired",
+            "abandon_cause": cause,
         })
         if not isinstance(row, Mapping) or row.get("recorded") is False:
             continue
