@@ -13066,6 +13066,22 @@ def initialize_repository(
     # read never reports a false missing-table error.
     needfix_storage = ensure_needfix_storage(repo.root)
 
+    # NF-2026-02873: a fresh repository receives the universal recipes and its
+    # own tools/ library here, best-effort. include_conditional=False never runs
+    # the toolchain probe; the bootstrap-scheduled seed adds the conditional
+    # entries. Measured on an empty tmp repository (Windows, warm import, one
+    # batched connection): +35..83 ms per init across two runs (min 324-337 ms
+    # vs 241-301 ms unseeded); seed_repository alone 38-45 ms -- see
+    # test_init_seed_cost_is_small, which reports the numbers as a warning.
+    try:
+        from . import manager_recipe_tools  # lazy: manager_recipe_tools imports core
+
+        recipe_seed: dict[str, Any] = manager_recipe_tools.seed_repository(
+            repo.root, include_conditional=False
+        )
+    except Exception as exc:  # noqa: BLE001 - seeding never fails or gates init
+        recipe_seed = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:240]}
+
     # NF-2026-02610: this process just wrote every readiness input, so name
     # them before the check below; it is then bracketed and memoized, and the
     # caller's next open of the unchanged store skips the full readiness walk.
@@ -13086,6 +13102,7 @@ def initialize_repository(
         "legacy_deleted": False,
         "auxiliary_storage": auxiliary,
         "needfix_storage": needfix_storage,
+        "recipe_seed": recipe_seed,
         "provider_guards": provider_guards,
         "storage": readiness.as_dict(),
         "timestamp": datetime.now(timezone.utc).isoformat(),

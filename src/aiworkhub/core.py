@@ -3589,6 +3589,17 @@ def manager_bootstrap(
                                     "the manager tool schemas.")
         reply["mailbox"] = manager_mailbox.mailbox_block(reply["manager_route"], root)  # NF-2026-00240
         reply["host_local_git_exclude"] = repo_git_exclude.bootstrap_receipt(root)  # NF-2026-01013
+        # NF-2026-02873: full recipe seed, digest-gated, on its own worker thread
+        # (the toolchain probe never runs here); route-gate calls never seed, and
+        # an uninitialized repository is never given a store by a bootstrap.
+        try:
+            from . import manager_recipe_tools  # local import: it imports this module
+            reply["recipe_seed"] = (
+                manager_recipe_tools.schedule_seed(root) if reply["storage_ready"]
+                else {"state": "skipped", "reason": "storage_not_ready"}
+            )
+        except Exception as exc:  # noqa: BLE001 -- bootstrap must remain available
+            reply["recipe_seed"] = {"state": "skipped", "reason": f"schedule_failed:{type(exc).__name__}"}
     return reply
 
 

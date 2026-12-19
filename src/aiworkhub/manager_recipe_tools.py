@@ -42,9 +42,12 @@ it is invalid.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import os
 import sqlite3
 import subprocess
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,6 +57,7 @@ from . import accept_gate
 from . import core
 from . import project_tools
 from . import recipe_runner
+from . import repository_state
 from . import task_templates
 from . import tool_recipes as tr
 from . import tool_recipes_store as store
@@ -198,19 +202,25 @@ def _summary(recipe: tr.Recipe) -> dict[str, Any]:
     }
 
 
-def _store_failure(exc: Exception, manager: dict[str, Any]) -> dict[str, Any]:
+def _store_error(exc: Exception) -> dict[str, Any]:
+    """The manager-free store-failure reply, shared by every recipe write path."""
     return {
         "ok": False,
         "error": f"tool_recipe_store_failed:{type(exc).__name__}",
         "detail": str(exc)[:240],
-        "manager": manager,
-        "surface": "manager_mcp",
     }
 
 
-def _persist(root: Path, recipe: tr.Recipe, manager: dict[str, Any]) -> dict[str, Any]:
+def _store_failure(exc: Exception, manager: dict[str, Any]) -> dict[str, Any]:
+    return {**_store_error(exc), "manager": manager, "surface": "manager_mcp"}
+
+
+def _put(
+    root: Path, recipe: tr.Recipe, *, connection: sqlite3.Connection | None = None
+) -> dict[str, Any]:
     """Insert one manifest, mapping the store's refusals onto stable reasons.
 
+    The manager-free core of :func:`_persist`, shared with :func:`seed_repository`.
     The store refuses a second write to the same ``(id, version)`` and refuses
     binding a stored digest to a different identity. Both are the same fact for
     a caller -- this exact manifest identity is already taken and immutable --
@@ -218,7 +228,10 @@ def _persist(root: Path, recipe: tr.Recipe, manager: dict[str, Any]) -> dict[str
     string for a duplicate definition, with the store's message alongside it.
     """
     try:
-        receipt = store.put_recipe(root, recipe)
+        if connection is None:
+            receipt = store.put_recipe(root, recipe)
+        else:
+            receipt = store.put_recipe(root, recipe, _connection=connection)
     except store.ToolRecipeStoreConflictError as exc:
         return {
             "ok": False,
@@ -226,20 +239,21 @@ def _persist(root: Path, recipe: tr.Recipe, manager: dict[str, Any]) -> dict[str
             "reason_code": tr.REASON_DUPLICATE,
             "recipe_id": recipe.id,
             "version": recipe.version,
-            "manager": manager,
-            "surface": "manager_mcp",
         }
     except (store.ToolRecipeStoreError, OSError, sqlite3.Error) as exc:
-        return _store_failure(exc, manager)
+        return _store_error(exc)
     return {
         "ok": True,
         "schema_id": receipt["schema_id"],
         "recipe_id": receipt["recipe_id"],
         "version": receipt["version"],
         "digest": receipt["digest"],
-        "manager": manager,
-        "surface": "manager_mcp",
     }
+
+
+def _persist(root: Path, recipe: tr.Recipe, manager: dict[str, Any]) -> dict[str, Any]:
+    """:func:`_put` bound to the verified manager route that asked for it."""
+    return {**_put(root, recipe), "manager": manager, "surface": "manager_mcp"}
 
 
 def register(*, manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -401,31 +415,219 @@ def seed_canonical() -> dict[str, Any]:
         return manager
     if not core.writes_allowed():
         return _write_gate(manager)
-    plan = seeding_plan(root)
+    return {**seed_repository(root), "manager": manager, "surface": "manager_mcp"}
+
+
+# NF-2026-02873: why the init-time seed withholds the conditional entries. It
+# never runs the toolchain probe (measured 16.9 s cold), so their verdict is
+# not measured there; the bootstrap-scheduled full seed measures them.
+REASON_CONDITIONAL_NOT_EVALUATED = "not_evaluated:include_conditional_false"
+
+
+def seed_repository(root: str | Path, *, include_conditional: bool = True) -> dict[str, Any]:
+    """Install the seeding plan into ``root``; no manager identity, no write gate.
+
+    The shared persist loop behind :func:`seed_canonical` (which adds its own
+    manager and write gates), repository initialization and the bootstrap
+    seed. ``include_conditional=False`` selects only :data:`UNIVERSAL_RECIPES`
+    plus the project's ``tools/`` library and never calls
+    :func:`_project_evidence` or lists the tree; every conditional entry is then
+    reported ``withheld`` with :data:`REASON_CONDITIONAL_NOT_EVALUATED`.
+
+    One store connection carries the whole batch. ``synchronous=NORMAL`` on
+    that connection (WAL mode) drops the per-commit fsync, which is what each
+    ``put_recipe`` commit otherwise pays; every row is immutable content that a
+    reseed reproduces exactly, so a lost tail after a power cut is re-inserted
+    by the next seed rather than lost.
+    """
+    target = Path(root).resolve()
+    if include_conditional:
+        plan = seeding_plan(target)
+        selected: Sequence[tr.Recipe] = plan["selected"]
+        withheld: list[dict[str, Any]] = plan["withheld"]
+        toolchain: dict[str, Any] = plan["toolchain"]
+    else:
+        selected, _eligible, _library, _refused = _universal_and_library(target)
+        by_id = {recipe.id: recipe for recipe in CANONICAL_RECIPES}
+        withheld = [
+            {
+                "recipe_id": requirement.recipe_id,
+                "version": by_id[requirement.recipe_id].version,
+                "reasons": [REASON_CONDITIONAL_NOT_EVALUATED],
+            }
+            for requirement in CONDITIONAL_REQUIREMENTS
+        ]
+        toolchain = {"measured": False, "error": REASON_CONDITIONAL_NOT_EVALUATED}
     registered: list[dict[str, str]] = []
     already: list[dict[str, str]] = []
     failed: list[dict[str, Any]] = []
-    for recipe in plan["selected"]:
-        result = _persist(root, recipe, manager)
-        entry = {"recipe_id": recipe.id, "version": recipe.version}
-        if result.get("ok"):
-            registered.append({**entry, "digest": str(result["digest"])})
-        elif result.get("reason_code") == tr.REASON_DUPLICATE:
-            already.append(entry)
-        else:
-            failed.append({**entry, "error": result.get("error")})
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = store._connect(target)
+        connection.execute("PRAGMA synchronous=NORMAL")
+    except (store.ToolRecipeStoreError, OSError, sqlite3.Error) as exc:
+        if connection is not None:
+            connection.close()  # the PRAGMA failed on an open handle: release the file
+            connection = None
+        failure = _store_error(exc)["error"]
+        failed = [
+            {"recipe_id": recipe.id, "version": recipe.version, "error": failure}
+            for recipe in selected
+        ]
+    if connection is not None:
+        try:
+            for recipe in selected:
+                result = _put(target, recipe, connection=connection)
+                entry = {"recipe_id": recipe.id, "version": recipe.version}
+                if result.get("ok"):
+                    registered.append({**entry, "digest": str(result["digest"])})
+                elif result.get("reason_code") == tr.REASON_DUPLICATE:
+                    already.append(entry)
+                else:
+                    failed.append({**entry, "error": result.get("error")})
+        finally:
+            connection.close()
     return {
         "ok": not failed,
         "catalogue_size": len(CANONICAL_RECIPES),
-        "selected_count": len(plan["selected"]),
+        "selected_count": len(selected),
         "registered": registered,
         "already_registered": already,
         "failed": failed,
-        "withheld": plan["withheld"],
-        "toolchain": plan["toolchain"],
-        "manager": manager,
-        "surface": "manager_mcp",
+        "withheld": withheld,
+        "toolchain": toolchain,
     }
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02873: the bootstrap-scheduled full seed
+# ---------------------------------------------------------------------------
+
+SEED_MARKER_REL = (
+    Path(repository_state.HUB_DIRNAME) / repository_state.RUNTIME_DIRNAME / "recipe_seed.json"
+)
+SEED_MARKER_SCHEMA_ID = "aiworkhub.recipe_seed_marker.v1"
+_SEED_LOCK = threading.RLock()  # reentrant: a synchronous worker seam may finish under it
+# At most one seed worker per repository, and at most this many repositories
+# with a live worker per process: the thread count is bounded by both.
+_SEED_WORKERS: dict[str, threading.Thread] = {}
+_SEED_WORKER_LIMIT = 8
+
+
+def seed_digest(root: str | Path) -> str:
+    """Content digest of what a full seed would install, minus the toolchain verdict.
+
+    ``(id, version)`` of every catalogue entry plus ``(id, version, digest)``
+    of every accepted ``tools/`` recipe. A catalogue release or a tool edit
+    changes it; an unchanged repository keeps it, so its bootstrap seeds nothing.
+    """
+    library, _refused = project_tools.scan(Path(root))
+    identity = {
+        "catalogue": sorted([recipe.id, recipe.version] for recipe in CANONICAL_RECIPES),
+        "library": sorted([recipe.id, recipe.version, recipe.digest] for recipe in library),
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _recorded_seed_digest(target: Path) -> str:
+    """The digest of the last successful full seed; ``""`` when absent or unreadable.
+
+    Unreadable reads as "never seeded", so the worst case is one idempotent reseed.
+    """
+    try:
+        payload = json.loads((target / SEED_MARKER_REL).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(payload, dict) or payload.get("schema_id") != SEED_MARKER_SCHEMA_ID:
+        return ""
+    return str(payload.get("digest") or "")
+
+
+def _seed_pass(target: Path, digest: str) -> dict[str, Any]:
+    """One full seed of ``target``; records ``digest`` only when nothing failed.
+
+    ``digest`` is the one computed when the pass was scheduled, so a tools/
+    edit made while it ran is seen as a change by the next bootstrap. A host
+    whose toolchain could not be measured withheld every conditional recipe on
+    an unknown, so no digest is recorded and the next bootstrap retries.
+    """
+    from . import task_store  # local import: task_store lazily imports this module
+
+    try:
+        result = seed_repository(target, include_conditional=True)
+        if result["ok"] and result["toolchain"].get("measured"):
+            task_store._atomic_write_json(
+                target / SEED_MARKER_REL,
+                {
+                    "schema_id": SEED_MARKER_SCHEMA_ID,
+                    "digest": digest,
+                    "registered": len(result["registered"]),
+                    "already_registered": len(result["already_registered"]),
+                    "withheld": len(result["withheld"]),
+                },
+            )
+        return result
+    except Exception as exc:  # noqa: BLE001 - a background seed fault never escapes its thread
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:240]}
+    finally:
+        with _SEED_LOCK:
+            if _SEED_WORKERS.get(str(target)) is threading.current_thread():
+                del _SEED_WORKERS[str(target)]
+
+
+def _start_seed_worker(target: Path, digest: str) -> threading.Thread:
+    """Start the full seed on its own thread; the seam tests join or replace.
+
+    Unlike task hygiene (``core._run_off_request_path``, caller's thread) this
+    must leave the request thread: the full plan runs the toolchain probe,
+    measured 16.9 s cold. ``core._run_off_request_path`` records why a thread
+    per bootstrap was a fork hazard; this one is digest-gated, so it starts
+    once per catalogue release or tools/ edit, and ends when the seed does.
+    """
+    worker = threading.Thread(
+        target=_seed_pass,
+        args=(target, digest),
+        name=f"aiworkhub-recipe-seed:{target.name}",
+        daemon=True,
+    )
+    worker.start()
+    return worker
+
+
+def seed_worker(root: str | Path) -> threading.Thread | None:
+    """The live seed worker for ``root``, if one is running."""
+    with _SEED_LOCK:
+        return _SEED_WORKERS.get(str(Path(root).resolve()))
+
+
+def schedule_seed(root: str | Path) -> dict[str, Any]:
+    """Bootstrap hook: schedule a full seed of ``root`` when its digest changed.
+
+    Returns the small ``recipe_seed`` block: ``state`` is
+    ``skipped_read_only`` (write gate closed), ``current`` (the recorded
+    digest matches; no seeding work), ``running`` (a worker is already
+    seeding), ``deferred`` (the per-process worker bound is reached) or
+    ``scheduled``. Only :func:`project_tools.scan` and one marker read run on
+    the caller's thread.
+    """
+    if not core.writes_allowed():
+        return {"state": "skipped_read_only"}
+    target = Path(root).resolve()
+    digest = seed_digest(target)
+    if _recorded_seed_digest(target) == digest:
+        return {"state": "current", "digest": digest[:16]}
+    key = str(target)
+    with _SEED_LOCK:
+        running = _SEED_WORKERS.get(key)
+        if running is not None and running.is_alive():
+            return {"state": "running", "digest": digest[:16]}
+        for stale in [name for name, worker in _SEED_WORKERS.items() if not worker.is_alive()]:
+            del _SEED_WORKERS[stale]
+        if len(_SEED_WORKERS) >= _SEED_WORKER_LIMIT:
+            return {"state": "deferred", "reason": f"seed_worker_limit:{_SEED_WORKER_LIMIT}"}
+        _SEED_WORKERS[key] = _start_seed_worker(target, digest)
+    return {"state": "scheduled", "digest": digest[:16]}
 
 
 def run(
@@ -2322,16 +2524,14 @@ def _requirement_verdict(
     return not reasons, reasons
 
 
-def seeding_plan(root: str | Path) -> dict[str, Any]:
-    """What ``seed_canonical`` would install into ``root``, and why not the rest.
+def _universal_and_library(
+    target: Path,
+) -> tuple[list[tr.Recipe], list[dict[str, Any]], list[tr.Recipe], dict[str, str]]:
+    """The unconditional part of the plan: universal entries plus the tools/ library.
 
-    Pure measurement: reads the target project's toolchain and paths and writes
-    nothing. Exposed separately from :func:`seed_canonical` so "what would a new
-    project receive" is answerable without seeding it -- and so the decision can
-    be tested for a project with and without each toolchain.
+    Returns ``(selected, eligible, library, library_refused)``. Measures no
+    toolchain and lists no tree, so repository initialization can afford it.
     """
-    target = Path(root).resolve()
-    evidence = _project_evidence(target)
     selected: list[tr.Recipe] = list(UNIVERSAL_RECIPES)
     eligible: list[dict[str, Any]] = [
         {"recipe_id": recipe.id, "version": recipe.version, "reason": "universal"}
@@ -2345,6 +2545,20 @@ def seeding_plan(root: str | Path) -> dict[str, Any]:
         eligible.append(
             {"recipe_id": recipe.id, "version": recipe.version, "reason": "project_tool"}
         )
+    return selected, eligible, library, library_refused
+
+
+def seeding_plan(root: str | Path) -> dict[str, Any]:
+    """What ``seed_canonical`` would install into ``root``, and why not the rest.
+
+    Pure measurement: reads the target project's toolchain and paths and writes
+    nothing. Exposed separately from :func:`seed_canonical` so "what would a new
+    project receive" is answerable without seeding it -- and so the decision can
+    be tested for a project with and without each toolchain.
+    """
+    target = Path(root).resolve()
+    evidence = _project_evidence(target)
+    selected, eligible, library, library_refused = _universal_and_library(target)
     withheld: list[dict[str, Any]] = []
     by_id = {recipe.id: recipe for recipe in CANONICAL_RECIPES}
     # One bounded listing of the tree for every language-marker check.
