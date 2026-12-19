@@ -6503,17 +6503,19 @@ def _validation_replay_predecessor_gate_missing(
     Mirrors where the launcher looks for the gate: a terminal process event of
     the predecessor, then that request packet's inherited replay gate.  This
     checks presence only; the launcher still authenticates the gate on launch.
+    The request checked is the one the store will bind (NF-2026-02843): a later
+    review_ready candidate supersedes the card's retained predecessor.
     """
     context = card.get("project_context")
     context = context if isinstance(context, dict) else {}
     if str(context.get("task_type") or "") != "code" and context.get("required") is not True:
         return False
-    predecessor = card.get("rework_predecessor")
-    request_id = (
-        str(predecessor.get("request_id") or "").strip()
-        if isinstance(predecessor, dict)
-        else ""
-    )
+    try:
+        request_id = task_store.validation_replay_bound_request_id(
+            repo_root(), task_id, card
+        )
+    except task_store.TaskStoreError:
+        return True  # an unreadable binding proves no gate
     if not request_id:
         return False  # task_store refuses the missing predecessor itself
     from . import process_event_ledger, process_launcher

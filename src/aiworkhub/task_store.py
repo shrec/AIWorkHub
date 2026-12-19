@@ -7538,6 +7538,125 @@ def _terminal_failure_supersedes_predecessor(
     )
 
 
+# NF-2026-02843: the newest terminal_review cannot be parsed, so whether it
+# supersedes the retained predecessor is unknown.
+REPLAY_SUPERSEDING_REVIEW_UNREADABLE_REASON = (
+    "validation_replay_superseding_review_unreadable"
+)
+
+
+def _replay_superseding_review(
+    conn: sqlite3.Connection, task_id: str, predecessor: object
+) -> tuple[sqlite3.Row, dict[str, Any]] | None:
+    """The newest terminal_review when it supersedes a replay's ``predecessor``.
+
+    NF-2026-02843: the one selection rule behind the request a validation-only
+    replay binds, shared by the store and core's predecessor-gate check.
+    Raises ``TaskStoreError`` when that review is unreadable: it may be the
+    superseding one, so the stale predecessor must not be bound instead.
+    """
+    if not isinstance(predecessor, dict):
+        return None
+    row = conn.execute(
+        "SELECT runner, payload_json, created_at FROM task_events "
+        "WHERE task_id=? AND event='terminal_review' ORDER BY rowid DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    review = _readable_terminal_review(row["payload_json"])
+    if not _terminal_failure_supersedes_predecessor(review, predecessor):
+        return None
+    return row, review
+
+
+def _readable_terminal_review(payload: object) -> dict[str, Any]:
+    """A terminal_review payload as a dict, or the named unreadable refusal."""
+    try:
+        review = json.loads(str(payload or ""))
+    except json.JSONDecodeError as exc:
+        raise TaskStoreError(REPLAY_SUPERSEDING_REVIEW_UNREADABLE_REASON) from exc
+    if not isinstance(review, dict):
+        raise TaskStoreError(REPLAY_SUPERSEDING_REVIEW_UNREADABLE_REASON)
+    return review
+
+
+def _replay_preparation_refusal(db_path: Path, task_id: str, fallback: str) -> str:
+    """Name a validation-only replay's pre-lease refusal by its root cause.
+
+    NF-2026-02843: the shared preparation also parses the newest
+    terminal_review, so an unreadable one used to surface as a collapsed
+    artifact error; it is the review the replay may have to bind.
+    """
+    try:
+        conn = _connect(db_path, readonly=True)
+        try:
+            row = conn.execute(
+                "SELECT payload_json FROM task_events WHERE task_id=? "
+                "AND event='terminal_review' ORDER BY rowid DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return fallback
+    if row is None:
+        return fallback
+    try:
+        _readable_terminal_review(row["payload_json"])
+    except TaskStoreError as exc:
+        return str(exc)
+    return fallback
+
+
+def validation_replay_bound_request_id(
+    root: str | Path, task_id: str, card: Mapping[str, Any]
+) -> str:
+    """The request id a validation-only replay of ``card`` will bind, or ``""``.
+
+    Read-only: the superseding review's request when there is one, otherwise
+    the retained predecessor's.  The store re-evaluates it under its lease.
+    """
+    predecessor = card.get("rework_predecessor")
+    if not isinstance(predecessor, dict):
+        return ""
+    _readiness, db_path = _require_ready(root)
+    try:
+        conn = _connect(db_path, readonly=True)
+        try:
+            superseding = _replay_superseding_review(conn, task_id, predecessor)
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise TaskStoreError(f"validation_replay_binding_unreadable:{exc}") from exc
+    bound = predecessor if superseding is None else superseding[1]
+    return str(bound.get("request_id") or "").strip()
+
+
+def _attested_terminal_block(
+    card: Mapping[str, Any], terminal_event: str, terminal_review: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The card's full terminal block when it attests ``terminal_review``.
+
+    NF-2026-02106: a terminal_review event row stores its bulky evidence blocks
+    as identities of the card's full blocks, so the attestation is the card
+    block bounded the same way.  None when the card does not attest the event.
+    """
+    card_terminal = card.get(terminal_event)
+    if card_terminal == terminal_review:
+        return terminal_review
+    from . import task_store_compaction  # local import: cycle-safe
+
+    if (
+        terminal_event == "terminal_review"
+        and isinstance(card_terminal, dict)
+        and task_store_compaction.bound_event_payload("terminal_review", card_terminal)
+        == terminal_review
+    ):
+        return dict(card_terminal)
+    return None
+
+
 def _os_failure_names_its_operation(function: Callable[..., Any]) -> Callable[..., Any]:
     """Re-raise an escaping ``OSError`` as a ``TaskStoreError`` naming what failed.
 
@@ -8681,6 +8800,119 @@ def _replay_sealed_absent_refusal(
     return f"{prefix}present_expected_absent:{shown}"
 
 
+def _replay_candidate_tree_refusal(
+    resolved_workspace: Path, hashes: Mapping[Any, Any]
+) -> str | None:
+    """Why ``resolved_workspace`` does not hold exactly ``hashes``; None when it does.
+
+    NF-2026-02380: same rules as the sealed-lineage loop in
+    ``recover_blocked_rework``; every refusal names the failing rule and path.
+    """
+    for raw_path, expected_hash in hashes.items():
+        shown = str(raw_path)[:300]
+        if (
+            not isinstance(raw_path, str)
+            or not raw_path
+            or raw_path.startswith("/")
+            or "\\" in raw_path
+            or any(part in {"", ".", ".."} for part in raw_path.split("/"))
+        ):
+            return f"validation_only_replay_manifest_invalid:key_shape:{shown}"
+        if expected_hash is not None and (
+            not isinstance(expected_hash, str)
+            or len(expected_hash) != 64
+            or any(ch not in "0123456789abcdef" for ch in expected_hash)
+        ):
+            return f"validation_only_replay_manifest_invalid:hash_shape:{shown}"
+        prefix = "validation_only_replay_candidate_invalid:"
+        path_parts = raw_path.split("/")
+        if _replay_path_has_symlink_parent(resolved_workspace, path_parts):
+            return f"{prefix}symlink_parent:{shown}"
+        candidate = resolved_workspace.joinpath(*path_parts)
+        if expected_hash is None:
+            absent_refusal = _replay_sealed_absent_refusal(
+                resolved_workspace, candidate, shown
+            )
+            if absent_refusal is not None:
+                return absent_refusal
+            continue
+        try:
+            candidate_stat = candidate.lstat()
+            resolved_candidate = candidate.resolve(strict=True)
+        except FileNotFoundError:
+            return f"{prefix}absent_expected_present:{shown}"
+        except OSError:
+            return f"{prefix}unreadable:{shown}"
+        if (
+            candidate.is_symlink()
+            or not candidate.is_file()
+            or candidate_stat.st_nlink != 1
+            or not resolved_candidate.is_relative_to(resolved_workspace)
+        ):
+            return f"{prefix}not_regular_file:{shown}"
+        candidate_digest, digest_refusal = _replay_candidate_sha256(candidate)
+        if candidate_digest is None:
+            return f"{prefix}{digest_refusal}:{shown}"
+        if candidate_digest != expected_hash:
+            return f"validation_only_replay_hash_mismatch:hash_mismatch:{shown}"
+    return None
+
+
+# NF-2026-02843: the replayed candidate's live worktree is gone and its newest
+# quarantined copy is absent or does not hold exactly the sealed bytes.
+REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON = (
+    "validation_only_replay_candidate_bytes_unverified"
+)
+
+
+def _quarantined_replay_candidate(
+    repo: Path, request_id: str, hashes: Mapping[Any, Any]
+) -> Path | None:
+    """The newest quarantined worktree of ``request_id``, if it holds ``hashes``.
+
+    NF-2026-02843: ``quarantine_review_workspace`` keeps copies at
+    ``<request_id>[.n]/worktree``.  Retention may free a lower name while a
+    higher one remains, so the newest copy is the last one written, with the
+    suffix breaking ties.  Only that copy is checked: an older one is never
+    substituted, and a copy reached through a link is refused.
+    """
+    from . import process_launcher
+
+    if re.fullmatch(r"[0-9a-f]{32}", request_id) is None:
+        return None
+    name_shape = re.compile(rf"{request_id}(?:\.([1-9][0-9]*))?")
+    try:
+        quarantine_root = Path(
+            os.path.abspath(
+                process_launcher.review_workspace_quarantine_root(
+                    process_launcher._process_log_path(repo)
+                )
+            )
+        )
+        newest: tuple[int, int, Path] | None = None
+        with os.scandir(quarantine_root) as entries:
+            for entry in entries:
+                match = name_shape.fullmatch(entry.name)
+                if match is None:
+                    continue
+                copy_path = Path(entry.path)
+                ranked = (copy_path.lstat().st_mtime_ns, int(match[1] or 0), copy_path)
+                if newest is None or ranked > newest:
+                    newest = ranked
+        if newest is None:
+            return None
+        worktree = newest[2] / "worktree"
+        if (
+            _workspace_has_link_component(quarantine_root.parent, worktree)
+            or not worktree.is_dir()
+        ):
+            return None
+        resolved = worktree.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved if _replay_candidate_tree_refusal(resolved, hashes) is None else None
+
+
 def _recorded_baseline_hash(recorded_baseline: object) -> str | None:
     """sha256 of a ``file:<size>:<sha256>`` parent_baseline token; None when recorded absent."""
     if recorded_baseline is None:
@@ -9062,6 +9294,7 @@ def retained_terminal_rework_predecessor(
     terminal_runner: str,
     committed_drift_proof: Mapping[tuple[str, str], str],
     refuse_sealed_delta: bool = False,
+    workspace_override: Path | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Authenticate one terminal attempt's retained candidate as a predecessor.
 
@@ -9075,6 +9308,9 @@ def retained_terminal_rework_predecessor(
     or ``(None, reason)`` naming the first check that failed; the card is never
     mutated here.  ``refuse_sealed_delta`` refuses a collected candidate whose
     sealed bytes authenticate, which a clean-root recovery would discard.
+    ``workspace_override`` is the directory the candidate bytes are read from
+    when the recorded worktree is gone (NF-2026-02843); the descriptor keeps
+    the recorded path.
     """
     terminal_claim_epoch = terminal_review.get("claim_epoch")
     if (
@@ -9198,7 +9434,7 @@ def retained_terminal_rework_predecessor(
         # review's worktree that a failed accept emptied of every
         # candidate path is collected too; one surviving path, or a
         # symlink or junction on any component above one, is not.
-        collected = evidence.get("rework_delta") is not None and (
+        collected = workspace_override is None and evidence.get("rework_delta") is not None and (
             not os.path.lexists(workspace_path)
             or (
                 terminal_event == "terminal_review"
@@ -9214,17 +9450,20 @@ def retained_terminal_rework_predecessor(
             )
         )
         resolved_workspace = (
-            workspace_path if collected else workspace_path.resolve(strict=True)
+            workspace_path
+            if collected
+            else (workspace_override or workspace_path).resolve(strict=True)
         )
     except (OSError, RuntimeError, ValueError):
         return None, "retained_terminal_candidate_workspace_invalid"
+    # An override supplies bytes only: the recorded path is still the one pinned.
     if not _pinned_runtime_worktree(
         authority_repo,
         expected_repo,
         workspace_path,
-        resolved_workspace,
+        resolved_workspace if workspace_override is None else workspace_path,
         request_id,
-        collected=collected,
+        collected=collected or workspace_override is not None,
     ):
         return None, "retained_terminal_candidate_workspace_invalid"
     sealed_delta: dict[str, Any] | None = None
@@ -10115,11 +10354,16 @@ def recover_blocked_rework(
             None if clean_root_if_predecessor_missing or scope_rejection_resolved else
             prepare_blocked_recovery(Path(root), db_path, task_id, feedback_reason)
         )
-    except SuccessfulReworkRecoveryError as exc:
+    except (SuccessfulReworkRecoveryError, OSError, ValueError) as exc:
         # NF-2026-02799: the specific refusal, never the collapsed code.
-        return False, str(exc) or "successful_rework_artifacts_invalid"
-    except (OSError, ValueError):
-        return False, "successful_rework_artifacts_invalid"
+        refusal = (
+            str(exc) or "successful_rework_artifacts_invalid"
+            if isinstance(exc, SuccessfulReworkRecoveryError)
+            else "successful_rework_artifacts_invalid"
+        )
+        if validation_only_replay:
+            refusal = _replay_preparation_refusal(db_path, task_id, refusal)
+        return False, refusal
     # NF-2026-01160: the untouched-worktree proof spawns git, so it runs here,
     # before the lease; under the lease nothing is spawned: its HEAD anchor is
     # re-read and its worktree stat fingerprint recomputed and compared.
@@ -10860,6 +11104,63 @@ def recover_blocked_rework(
         retained_predecessor = card.get("rework_predecessor")
         if not isinstance(retained_predecessor, dict):
             retained_predecessor = {}
+        # NF-2026-02843: a replay binds the newest review_ready candidate, not
+        # the predecessor an earlier failure pinned.  It is rebuilt before the
+        # reviewer-transport checks below, which must authenticate that
+        # candidate; one that cannot be rebuilt refuses the replay.
+        superseding_row: sqlite3.Row | None = None
+        quarantined_candidate: Path | None = None
+        if validation_only_replay and not successful_preparation:
+            try:
+                superseding = _replay_superseding_review(
+                    conn, task_id, retained_predecessor
+                )
+            except TaskStoreError as exc:
+                return False, str(exc)
+            if superseding is not None:
+                superseding_row, superseding_review = superseding
+                attested_review = _attested_terminal_block(
+                    card, "terminal_review", superseding_review
+                )
+                if attested_review is None:
+                    return False, "retained_terminal_candidate_event_mismatch"
+                # A review whose worktree is gone is rebuilt from its exact
+                # quarantined copy; malformed evidence is left to the rebuild,
+                # which names the failing check.
+                review_evidence = attested_review.get("evidence")
+                if not isinstance(review_evidence, dict):
+                    review_evidence = {}
+                review_workspace = review_evidence.get("workspace")
+                review_hashes = review_evidence.get("changed_path_hashes")
+                if (
+                    isinstance(review_workspace, dict)
+                    and isinstance(review_hashes, dict)
+                    and review_hashes
+                    and not os.path.lexists(
+                        Path(str(review_workspace.get("path") or ""))
+                    )
+                ):
+                    quarantined_candidate = _quarantined_replay_candidate(
+                        Path(root).resolve(strict=True),
+                        str(attested_review.get("request_id") or ""),
+                        review_hashes,
+                    )
+                    if quarantined_candidate is None:
+                        return False, REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON
+                replay_predecessor, refusal = retained_terminal_rework_predecessor(
+                    root,
+                    task_id,
+                    card,
+                    terminal_event="terminal_review",
+                    terminal_review=attested_review,
+                    terminal_runner=str(superseding_row["runner"] or ""),
+                    committed_drift_proof=committed_drift_proof,
+                    workspace_override=quarantined_candidate,
+                )
+                if replay_predecessor is None:
+                    return False, refusal
+                retained_predecessor = replay_predecessor
+                card["rework_predecessor"] = retained_predecessor
         has_reviewer_transport = isinstance(
             retained_predecessor.get("workspace"), dict
         )
@@ -10991,7 +11292,10 @@ def recover_blocked_rework(
                 return False, "validation_only_replay_predecessor_invalid"
             if str(predecessor_workspace.get("request_id") or "").strip() != predecessor_request_id:
                 return False, "validation_only_replay_predecessor_identity_mismatch"
-            if not _replay_rebuild_holds(
+            # NF-2026-02843: the pre-lease rebuild describes the superseded
+            # predecessor, so it says nothing about a superseding candidate,
+            # whose own bytes are hashed below.
+            if superseding_row is None and not _replay_rebuild_holds(
                 rebuild_state, root, task_id, retained_predecessor
             ):
                 return False, "validation_only_replay_workspace_invalid"
@@ -11001,97 +11305,43 @@ def recover_blocked_rework(
                     str(predecessor_workspace.get("repo") or "")
                 ).resolve(strict=True)
                 workspace_path = Path(str(predecessor_workspace.get("path") or ""))
-                resolved_workspace = workspace_path.resolve(strict=True)
+                if (
+                    authority_repo != expected_repo
+                    or not workspace_path.is_absolute()
+                    or workspace_path.is_symlink()
+                ):
+                    return False, "validation_only_replay_workspace_invalid"
+                # NF-2026-02843: the crash that quarantined a worktree may have
+                # taken a superseding candidate's or the retained predecessor's.
+                if quarantined_candidate is None and not os.path.lexists(workspace_path):
+                    quarantined_candidate = _quarantined_replay_candidate(
+                        expected_repo, predecessor_request_id, predecessor_hashes
+                    )
+                    if quarantined_candidate is None:
+                        return False, REPLAY_CANDIDATE_BYTES_UNVERIFIED_REASON
+                # Identity is always the recorded location; a quarantined copy
+                # only supplies the bytes.
+                recorded_workspace = workspace_path.resolve(
+                    strict=quarantined_candidate is None
+                )
+                resolved_workspace = quarantined_candidate or recorded_workspace
             except (OSError, RuntimeError, ValueError):
                 return False, "validation_only_replay_workspace_invalid"
             if (
-                authority_repo != expected_repo
-                or not workspace_path.is_absolute()
-                or workspace_path.is_symlink()
-                or not resolved_workspace.is_dir()
+                not resolved_workspace.is_dir()
                 or _validation_only_replay_configured_workspace_rejected(
                     expected_repo,
                     predecessor_request_id,
-                    resolved_workspace,
+                    recorded_workspace,
                 )
             ):
                 return False, "validation_only_replay_workspace_invalid"
-            # NF-2026-02380: same rules as the sealed-lineage loop above.
-            for raw_path, expected_hash in predecessor_hashes.items():
-                shown = str(raw_path)[:300]
-                if (
-                    not isinstance(raw_path, str)
-                    or not raw_path
-                    or raw_path.startswith("/")
-                    or "\\" in raw_path
-                    or any(part in {"", ".", ".."} for part in raw_path.split("/"))
-                ):
-                    return (
-                        False,
-                        f"validation_only_replay_manifest_invalid:key_shape:{shown}",
-                    )
-                if expected_hash is not None and (
-                    not isinstance(expected_hash, str)
-                    or len(expected_hash) != 64
-                    or any(ch not in "0123456789abcdef" for ch in expected_hash)
-                ):
-                    return (
-                        False,
-                        f"validation_only_replay_manifest_invalid:hash_shape:{shown}",
-                    )
-                path_parts = raw_path.split("/")
-                if _replay_path_has_symlink_parent(resolved_workspace, path_parts):
-                    return (
-                        False,
-                        "validation_only_replay_candidate_invalid:"
-                        f"symlink_parent:{shown}",
-                    )
-                candidate = resolved_workspace.joinpath(*path_parts)
-                if expected_hash is None:
-                    absent_refusal = _replay_sealed_absent_refusal(
-                        resolved_workspace, candidate, shown
-                    )
-                    if absent_refusal is not None:
-                        return False, absent_refusal
-                    continue
-                try:
-                    candidate_stat = candidate.lstat()
-                    resolved_candidate = candidate.resolve(strict=True)
-                except FileNotFoundError:
-                    return (
-                        False,
-                        "validation_only_replay_candidate_invalid:"
-                        f"absent_expected_present:{shown}",
-                    )
-                except OSError:
-                    return (
-                        False,
-                        "validation_only_replay_candidate_invalid:"
-                        f"unreadable:{shown}",
-                    )
-                if (
-                    candidate.is_symlink()
-                    or not candidate.is_file()
-                    or candidate_stat.st_nlink != 1
-                    or not resolved_candidate.is_relative_to(resolved_workspace)
-                ):
-                    return (
-                        False,
-                        "validation_only_replay_candidate_invalid:"
-                        f"not_regular_file:{shown}",
-                    )
-                candidate_digest, digest_refusal = _replay_candidate_sha256(candidate)
-                if candidate_digest is None:
-                    return (
-                        False,
-                        "validation_only_replay_candidate_invalid:"
-                        f"{digest_refusal}:{shown}",
-                    )
-                if candidate_digest != expected_hash:
-                    return (
-                        False,
-                        f"validation_only_replay_hash_mismatch:hash_mismatch:{shown}",
-                    )
+            if quarantined_candidate is None:
+                tree_refusal = _replay_candidate_tree_refusal(
+                    resolved_workspace, predecessor_hashes
+                )
+                if tree_refusal is not None:
+                    return False, tree_refusal
 
             terminal_row = None
             for candidate_row in terminal_rows:
@@ -11221,7 +11471,7 @@ def recover_blocked_rework(
                         and candidate_identity.get("repo") == str(expected_repo)
                         and candidate_workspace.get("repo") == str(expected_repo)
                         and candidate_workspace.get("path")
-                        == str(resolved_workspace)
+                        == str(recorded_workspace)
                         and candidate_evidence.get("changed_path_hashes")
                         == predecessor_hashes
                         and type(current_claim_epoch) is int
@@ -11305,24 +11555,13 @@ def recover_blocked_rework(
                 terminal_review, retained_predecessor
             )
         ):
-            card_terminal = card.get(terminal_event)
-            if card_terminal != terminal_review:
-                # NF-2026-02106: a terminal_review event row stores its bulky
-                # evidence blocks as identities of the card's full blocks, so
-                # the attestation is the card block bounded the same way.
-                from . import task_store_compaction  # local import: cycle-safe
-
-                if not (
-                    terminal_event == "terminal_review"
-                    and isinstance(card_terminal, dict)
-                    and task_store_compaction.bound_event_payload(
-                        "terminal_review", card_terminal
-                    )
-                    == terminal_review
-                ):
-                    return False, "retained_terminal_candidate_event_mismatch"
-                # Downstream derivation reads the card's full, attested block.
-                terminal_review = dict(card_terminal)
+            attested_terminal = _attested_terminal_block(
+                card, terminal_event, terminal_review
+            )
+            if attested_terminal is None:
+                return False, "retained_terminal_candidate_event_mismatch"
+            # Downstream derivation reads the card's full, attested block.
+            terminal_review = attested_terminal
             superseding_predecessor, refusal = retained_terminal_rework_predecessor(
                 root,
                 task_id,
@@ -11531,6 +11770,12 @@ def recover_blocked_rework(
                 )
             ),
             "request_id": str(retained_predecessor.get("request_id") or ""),
+            # NF-2026-02843: recorded only when a quarantined copy proved the bytes.
+            **(
+                {"candidate_bytes_source": str(quarantined_candidate)}
+                if quarantined_candidate is not None
+                else {}
+            ),
         }
 
         # NF-2026-01196: a recovery that KEEPS the manager-rejected candidate
