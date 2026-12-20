@@ -55,6 +55,7 @@ from . import card_contract_advice as _advice
 # ``neighbours.host_heavy_slots.hold``): the same objects neighbour_runner holds.
 from . import finalize_retry_dispatch as _finalizer  # noqa: F401
 from . import host_heavy_slots  # noqa: F401
+from . import native_test_impact as _native
 from . import test_impact_select as _impact
 from . import worker_workspace as _workspace
 # NF-2026-02756: the evidence (phase 2.1) and runner (phase 2.2) extractions. This
@@ -344,7 +345,10 @@ def _with_dev_budget(
     is spent; a file a declared run collects whole costs nothing. The kept entries
     keep their selection order; every other entry is in ``deferred_tests``. Never
     raises: a failure keeps the uncut selection and names why (nothing is dropped).
+    NF-2026-02584: the native plan's tests join first, pinned like the contract tier,
+    and the selection names the method that decided it.
     """
+    selection = _native.with_native_entries(selection, declared_commands)
     try:
         return _apply_dev_budget(selection, changed_paths, declared_commands)
     except Exception as exc:  # an unknown cost never drops a test: the selection runs uncut
@@ -552,7 +556,83 @@ def _with_invariants(
     return replace(selection, tests=selection.tests + invariant, invariant=invariant)
 
 
+def _native_paths(changed_paths: Iterable[Any]) -> list[str]:
+    """Changed paths no Python lane owns: not ``.py``, documentation or runtime state.
+
+    Unlike :func:`_non_python_paths` a test path stays in: a changed ``test_x.c`` must run.
+    """
+    paths = {_advice._normalize_path(path) for path in changed_paths}
+    return sorted(
+        path
+        for path in paths
+        if path
+        and not path.endswith((".py", *_DOC_SUFFIXES))
+        and not path.startswith(_NON_SOURCE_PREFIXES)
+    )
+
+
+def _recorder_decided(root: Path, selection: NeighbourSelection, paths: Sequence[str]) -> set[str]:
+    """The ``paths`` the recorded map answered for in ``selection``'s impact lane."""
+    if selection.lane != LANE_IMPACT_MAP:
+        return set()
+    payload, _problem = _impact.load_map(_impact.map_directory(root) / _impact.MAP_FILE_NAME)
+    digests = payload.get("digests") if payload is not None else None
+    if not isinstance(digests, Mapping):
+        return set()
+    # A selection diffed from the recorded head covers content that moved since as well.
+    since = selection.lane_reason.startswith("impact_map_since_recorded_head:")
+    return {
+        path for path in paths
+        if path in digests and (since or not _map_state(root, digests, path))
+    }
+
+
+def _with_native_plan(
+    root: Path,
+    selection: NeighbourSelection,
+    changed_paths: Iterable[Any],
+    candidate_root: Path | str | None,
+) -> NeighbourSelection:
+    """NF-2026-02584: attach the native plan of the changed non-Python paths; never raises.
+
+    :func:`_with_dev_budget` adds the plan's tests once every Python tier has run.
+    """
+    paths = _native_paths(changed_paths)
+    if selection.limit == 0 or not paths:
+        return selection
+    try:
+        recorded = _recorder_decided(root, selection, paths)
+    except Exception:  # an unreadable map covers nothing: every path needs a native answer
+        recorded = set()
+    deleted = [
+        path for path in paths
+        if candidate_root is not None and not os.path.lexists(Path(candidate_root) / path)
+    ]
+    return _native.with_plan(selection, _native.plan_native(root, paths, recorded, deleted))
+
+
 def _with_contract_tier(
+    root: Path,
+    selection: NeighbourSelection,
+    changed_paths: Iterable[Any],
+    declared_commands: Sequence[str],
+    candidate_root: Path | str | None,
+) -> NeighbourSelection:
+    """:func:`_contract_tier` over the selection with its native plan attached.
+
+    The plan is attached first and a failing tier is named here, with the reason the
+    caller would give it, so that failure never drops the native tests.
+    """
+    changed = tuple(changed_paths)
+    selection = _with_native_plan(root, selection, changed, candidate_root)
+    try:
+        return _contract_tier(root, selection, changed, declared_commands, candidate_root)
+    except Exception as exc:
+        failed = f"{CONTRACT_TIER_PREFIX}_failed:{type(exc).__name__}"
+        return replace(selection, contract_tier_reason=failed)
+
+
+def _contract_tier(
     root: Path,
     selection: NeighbourSelection,
     changed_paths: Iterable[Any],
@@ -1057,9 +1137,16 @@ def _with_nodes(
 
 
 def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]:
-    """The card with ``command`` as its only validation and no card-bound keys."""
+    """The card with ``command`` as its only validation and no card-bound keys.
+
+    NF-2026-02584: native entries among the command's tests become their own commands; a
+    refused one (a malformed declaration) raises, so the stage refuses and names it.
+    """
     authority = {key: value for key, value in card.items() if key not in _CARD_ONLY_KEYS}
-    authority["validation"] = [command]
+    try:
+        authority["validation"] = _native.expand_command(command)
+    except _native.NativeRefusal as exc:
+        raise WorkspaceError(str(exc)) from exc
     return authority
 
 
@@ -1181,6 +1268,8 @@ def _with_unexecuted(
 ) -> dict[str, Any]:
     """:func:`_record_unexecuted`, whose own failure is named instead of raised."""
     try:
+        # NF-2026-02584: a native command's row says nothing about a skipped pytest file.
+        rows = _native.pytest_rows(rows, selection.tests)
         return _record_unexecuted(evidence, selection, rows, tree)
     except Exception as exc:  # unknown is never passed: every changed test is then unknown
         ran = {test.split("::", 1)[0] for test in selection.tests}
@@ -2091,10 +2180,16 @@ def _red_resume_basis(
 
 
 def _node_outside_selection(nodes: Iterable[str], tests: Iterable[str]) -> str:
-    """The first of ``nodes`` that is no selected test nor a node of one, else ``""``."""
+    """The first of ``nodes`` that is no selected test nor a node of one, else ``""``.
+
+    NF-2026-02584: with a native entry selected every node counts as outside. The runner
+    runs every row, so a native command may be red beside the pytest nodes, and a rerun or
+    resume of the nodes alone would turn green without it.
+    """
     selected = set(tests)
+    mixed = any(_native.is_native_entry(test) for test in selected)
     for node in nodes:
-        if not (
+        if mixed or not (
             _NODE_ID.fullmatch(node)
             and (node in selected or node.split("::", 1)[0] in selected)
         ):
