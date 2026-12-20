@@ -43,7 +43,7 @@ Versions 0.13.39, 0.13.40 and 0.13.41 were local builds only; their changes are 
 - Workforce: `codex_cli` catalog rows come from the authenticated codex model list, and rank excludes a route whose adapter capability is unknown (NF-2026-02829, NF-2026-02830).
 - Auto-rework records why it did or did not relaunch, and a review-complete wake names the target card when its last required reviewer finishes (NF-2026-02835, NF-2026-02858).
 - The manager router is listed, so callable-only manager tools are reachable (NF-2026-02842).
-- Task store indexes: per-task callback outbox lookups and the earned-autonomy history read use indexes instead of a full scan, and the duplicate callback state indexes are dropped (NF-2026-02872).
+- Task store indexes: per-task callback outbox lookups and the earned-autonomy history read use indexes instead of a full scan, the duplicate callback state indexes are dropped, and indexes a release adds are installed on an existing store at its first writable open instead of only at Initialize (NF-2026-02872, NF-2026-02885).
 
 ### Fixed
 
@@ -72,6 +72,8 @@ Versions 0.13.39, 0.13.40 and 0.13.41 were local builds only; their changes are 
 - Reviewer launch accepts the `worker_id` spelling of a runner and folds it to the execution runner (NF-2026-02875).
 - OpenCode Go is no longer capped at one running process by default; `AIWORKHUB_PROVIDER_LAUNCH_LIMITS` is the only source of a per-provider cap (NF-2026-02882).
 - A recipe's optional text parameter may be empty: an empty value is accepted, and an omitted optional text slot renders as an empty argument; a required one still refuses it (NF-2026-02883).
+- The dashboard snapshot memo is keyed on content marks of the task, NeedFix, roadmap and skill stores instead of file timestamps, so bookkeeping-only writes no longer force a rebuild every few seconds (NF-2026-02886).
+- A reviewer parked in `quota_wait` is relaunched when its quota resets, also when the quality-review orchestrator owns it (NF-2026-02884).
 
 ## [0.13.38] - 2026-12-17
 
