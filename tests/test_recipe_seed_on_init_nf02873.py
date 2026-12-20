@@ -325,6 +325,7 @@ def light_bootstrap(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "writes_allowed", lambda: True)
     monkeypatch.setattr(core, "_live_manager_identity", lambda: None)
     monkeypatch.setattr(core, "_active_manager_chat_record", lambda: None)
+    monkeypatch.setattr(core, "_claude_manager_identity", lambda: None)  # both platforms: the POSIX probe is stubbed below, the Windows one is not
     monkeypatch.setattr(core, "_bootstrap_task_health", lambda *_a, **_k: {})
     monkeypatch.setattr(core, "_bootstrap_dispatcher", lambda *_a, **_k: {})
     monkeypatch.setattr(core, "_adopt_callbacks_on_bootstrap", lambda *_a, **_k: {})
