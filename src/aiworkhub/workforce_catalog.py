@@ -2137,14 +2137,281 @@ def _deterministic_verification_failed(card: Mapping[str, Any]) -> bool:
     return isinstance(verification, Mapping) and verification.get("passed") is False
 
 
+def _card_accepted(card: Mapping[str, Any]) -> bool:
+    """THE manager-acceptance predicate for one decided card (NF-2026-02901).
+
+    An accepted card is ``finished`` until it is archived; archiving moves the
+    canonical status to ``archived`` but keeps ``accepted_at``.  A status-only
+    test therefore counted every archived accepted card (2,734 Opus cards when
+    measured) as not accepted.  The published ``status:finished`` numerator
+    class covers both halves of that one lifecycle.
+    """
+    return str(card.get("status") or "") == "finished" or bool(
+        str(card.get("accepted_at") or "").strip()
+    )
+
+
 def _inconclusive_unattributed(card: Mapping[str, Any]) -> bool:
     """True when no published rate can attribute this card's outcome."""
     return (
         str(card.get("status") or "") not in _RATE_SUCCESS_STATUSES
+        and not _card_accepted(card)
         and not _deterministic_verification_failed(card)
         and core.classify_terminal_disposition(card)
         == learning_commit.FailureCategory.INCONCLUSIVE
     )
+
+
+def _outcome_bucket(card: Mapping[str, Any]) -> str:
+    """``quality``, ``infrastructure`` or ``inconclusive`` for one card.
+
+    The canonical taxonomy (aiworkhub.learning_commit.FailureCategory) is the
+    single source of truth for "this finalized task's failure is
+    infrastructure, not a candidate-code failure": classification reuses
+    core.classify_terminal_disposition, the exact function the learning-commit
+    path calls, so code-quality rates and learning-commit classification can
+    never disagree, and a sealed provider diagnostic hidden behind an
+    otherwise-successful terminal substatus is excluded here too.
+    Inconclusive, unattributed outcomes leave every rate's denominator and are
+    published as their own count (see _inconclusive_unattributed).
+    """
+
+    if (
+        core.classify_terminal_disposition(card)
+        in learning_commit.INFRASTRUCTURE_FAILURE_CATEGORIES
+    ):
+        return "infrastructure"
+    return "inconclusive" if _inconclusive_unattributed(card) else "quality"
+
+
+# The published numerator count behind each card rate.
+_RATE_COUNT_KEYS: dict[str, str] = {
+    "accepted_rate": "accepted_count",
+    "review_ready_rate": "review_ready_count",
+    "validation_failure_rate": "validation_failure_count",
+}
+
+
+def _card_rates(quality_cards: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Counts and rates over quality cards; a rate with no sample is None."""
+
+    sample_count = accepted = review_ready = failed = 0
+    for card in quality_cards:
+        sample_count += 1
+        card_accepted = _card_accepted(card)
+        accepted += int(card_accepted)
+        review_ready += int(
+            card_accepted or str(card.get("status") or "") in _RATE_SUCCESS_STATUSES
+        )
+        # Same single source of truth as _outcome_bucket: a quality card only
+        # counts as a code-quality failure when the canonical taxonomy
+        # classifies it CANDIDATE_CODE and it was not itself manager-accepted
+        # (an accepted review_ready card is a success, not a failure) -- never
+        # a private literal here.
+        failed += int(
+            _deterministic_verification_failed(card)
+            or (
+                not card_accepted
+                and core.classify_terminal_disposition(card)
+                in learning_commit.CODE_QUALITY_FAILURE_CATEGORIES
+            )
+        )
+    rates: dict[str, Any] = {
+        "sample_count": sample_count,
+        "accepted_count": accepted,
+        "review_ready_count": review_ready,
+        "validation_failure_count": failed,
+    }
+    for rate_key, count_key in _RATE_COUNT_KEYS.items():
+        rates[rate_key] = rates[count_key] / sample_count if sample_count else None
+    return rates
+
+
+def _card_decided(card: Mapping[str, Any]) -> bool:
+    """A card that reached an outcome: accepted, or terminally reviewed/failed."""
+    return (
+        _card_accepted(card)
+        or isinstance(card.get("terminal_review"), Mapping)
+        or isinstance(card.get("terminal_failure"), Mapping)
+        or (
+            bool(card.get("terminal_substatus"))
+            and card.get("status") not in ("pending", "processing")
+        )
+    )
+
+
+def _model_family(model: str) -> str:
+    """The alias a model spelling belongs to, or the spelling itself.
+
+    The inverse of :func:`route_model_identities`, read from the same two alias
+    owners, so ``opus``, ``claude-opus-5`` and the pinned launcher id are one
+    family in both directions.
+    """
+
+    name = str(model or "").strip()
+    for alias in (*_EDITOR_MODEL_ALIASES, *cli_model_discovery.CLAUDE_CLI_PINNED_MODELS):
+        if name in route_model_identities(alias):
+            return alias
+    return name
+
+
+def _route_runner_keys(worker: Mapping[str, Any], adapter_ids: Iterable[str]) -> set[str]:
+    """Every runner spelling a card launched on this route may carry, folded.
+
+    The one runner-to-worker mapping: ``execution_runner`` over the worker id
+    and each model identity (so a renamed worker keeps the runners its model
+    was launched under), folded by the runner policy's own spelling key.
+    """
+
+    worker_id = str(worker.get("worker_id") or "")
+    names = {worker_id, *route_model_identities(str(worker.get("model") or ""))}
+    spellings = {worker_id} | {
+        execution_runner(name, adapter) for name in names for adapter in adapter_ids
+    }
+    return {
+        key
+        for key in (runner_topic_policy.runner_id_fold_key(name) for name in spellings)
+        if key
+    }
+
+
+def _attribute_decided_cards(
+    cards: Iterable[Mapping[str, Any]],
+    claims: list[tuple[Mapping[str, Any], set[str]]],
+    processes: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Attribute each decided canonical card to the catalog route that owns it.
+
+    Outcomes are read from the canonical card store, not from the rotating
+    process ledger (which held 22 processes while the store held 5,000 decided
+    cards).  ``claims`` holds each catalog row with the adapters it answers
+    for.  A card resolves, in order, to:
+
+    1. the rows owning its exact ``terminal_review.evidence`` adapter+model;
+    2. when no row does, the rows of its model family, so history survives a
+       route moving to a new adapter;
+    3. when it names no model, the rows its ``runner`` names;
+    4. when it records no route at all, the rows its ``processes`` ran on.
+
+    Steps 2 to 4 are inferences, so they count only when they settle on ONE
+    route (the runner breaks a tie); otherwise the card is counted as
+    unattributed instead of guessed.  One pass over a materialized list.
+    """
+
+    route_owners: dict[tuple[str, str], list[int]] = {}
+    family_owners: dict[str, list[int]] = {}
+    runner_owners: dict[str, list[int]] = {}
+    route_of: list[tuple[str, str]] = []
+    for position, (worker, adapter_ids) in enumerate(claims):
+        model = str(worker.get("model") or "")
+        family = _model_family(model)
+        route_of.append((str(worker.get("adapter_id") or ""), family))
+        family_owners.setdefault(family, []).append(position)
+        for adapter in adapter_ids:
+            for name in route_model_identities(model):
+                route_owners.setdefault((adapter, name), []).append(position)
+        for key in _route_runner_keys(worker, adapter_ids):
+            runner_owners.setdefault(key, []).append(position)
+
+    process_routes: dict[str, set[tuple[str, str]]] = {}
+    for process in processes:
+        process_routes.setdefault(str(process.get("task_id") or ""), set()).add(
+            (str(process.get("adapter_id") or ""), str(process.get("model") or ""))
+        )
+
+    attributed: list[list[Mapping[str, Any]]] = [[] for _ in claims]
+    decided = unattributed = 0
+    for card in cards:
+        if not _card_decided(card):
+            continue
+        decided += 1
+        terminal = card.get("terminal_review")
+        evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+        if not isinstance(evidence, Mapping):
+            evidence = {}
+        adapter, model = route_evidence_identity(
+            evidence.get("adapter_id"), evidence.get("model")
+        )
+        owners = route_owners.get((adapter, model), []) if adapter and model else []
+        if not owners:
+            named = runner_owners.get(
+                runner_topic_policy.runner_id_fold_key(str(card.get("runner") or "")), []
+            )
+            owners = family_owners.get(_model_family(model), []) if model else named
+            if len({route_of[position] for position in owners}) > 1:
+                owners = [position for position in owners if position in named]
+            if len({route_of[position] for position in owners}) != 1:
+                owners = []
+        if not owners and not (adapter and model):
+            # A card retried on another route names two owners (an undeclared
+            # route is an empty one), so it is credited to neither.
+            ran_on = {
+                tuple(route_owners.get(route, ()))
+                for route in process_routes.get(str(card.get("task_id") or ""), ())
+            }
+            owners = list(ran_on.pop()) if len(ran_on) == 1 else []
+        for position in owners:
+            attributed[position].append(card)
+        if not owners:
+            unattributed += 1
+    return {
+        "cards": attributed,
+        "decided_cards": decided,
+        "unattributed_decided_cards": unattributed,
+    }
+
+
+def _outcomes_by_class(
+    quality_cards: Iterable[Mapping[str, Any]],
+    inconclusive_cards: Iterable[Mapping[str, Any]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Card rates per task family and risk tier.
+
+    Raw per-model rates carry routing selection bias (the easy cards go to the
+    cheap model, the rework to the strong one), so history-based ranking must
+    compare models within one family/risk class.  Family and risk are read by
+    their single owners, ``cost_ledger._task_family``/``_task_risk``, the same
+    partition ``cost_per_accepted_outcome`` publishes.  Numerator, denominator
+    and excluded classes are those of the overall ``rate_basis``.
+    """
+
+    cells: dict[tuple[str, str], tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]] = {}
+    for slot, cards in enumerate((quality_cards, inconclusive_cards)):
+        for card in cards:
+            record = dict(card)
+            key = (cost_ledger._task_family(record), cost_ledger._task_risk(record))
+            cells.setdefault(key, ([], []))[slot].append(card)
+    published: dict[str, dict[str, dict[str, Any]]] = {}
+    for (family, risk), (quality, inconclusive) in sorted(
+        cells.items(), key=lambda cell: cell[0]
+    ):
+        published.setdefault(family, {})[risk] = {
+            **_card_rates(quality),
+            "inconclusive_outcome_count": len(inconclusive),
+        }
+    return published
+
+
+CARD_CLASS_RATE_SOURCE = "canonical_cards_same_task_family_and_risk"
+
+
+def _class_outcomes(
+    outcomes: Mapping[str, Any], family: str, risk: str
+) -> tuple[Mapping[str, Any], bool]:
+    """``(rates, class_matched)`` a rank may compare for one family/risk class.
+
+    A row that publishes ``by_class`` is read only from the requested cell; a
+    missing cell, or a request that names no single family, is no evidence.  A
+    row without the partition (a snapshot not built here) keeps its overall
+    rates and is reported as not class-matched.
+    """
+
+    by_class = outcomes.get("by_class")
+    if not isinstance(by_class, Mapping):
+        return outcomes, False
+    risks = by_class.get(family) if family != "unknown" else None
+    cell = risks.get(risk) if isinstance(risks, Mapping) else None
+    return (cell, True) if isinstance(cell, Mapping) else ({}, True)
 
 
 def _rate_basis(
@@ -2242,16 +2509,26 @@ def build_catalog(
     retained_observations = retained_route_observations(task_cards, usage)
     rows: list[dict[str, Any]] = []
     attributed_process_ids: set[int] = set()
-    for worker in _expand_discovered_workers(catalog["workers"], ready_by_adapter):
-        effective_adapter, adapter_ready = _resolve_effective_adapter(
-            worker, ready_by_adapter, model_policy
-        )
+    resolved_workers = [
+        (worker, *_resolve_effective_adapter(worker, ready_by_adapter, model_policy))
+        for worker in _expand_discovered_workers(catalog["workers"], ready_by_adapter)
+    ]
+    attribution = _attribute_decided_cards(
+        task_cards,
+        [
+            (worker, {worker["adapter_id"], effective_adapter})
+            for worker, effective_adapter, _ready in resolved_workers
+        ],
+        processes,
+    )
+    for row_index, (worker, effective_adapter, adapter_ready) in enumerate(resolved_workers):
         adapter_ids_to_match = {worker["adapter_id"], effective_adapter}
+        model_identities = route_model_identities(worker["model"])
         matched: list[dict[str, Any]] = []
         for index, process in enumerate(processes):
             if str(process.get("adapter_id") or "") not in adapter_ids_to_match:
                 continue
-            if str(process.get("model") or "") != worker["model"]:
+            if str(process.get("model") or "") not in model_identities:
                 continue
             matched.append(process)
             attributed_process_ids.add(index)
@@ -2262,7 +2539,7 @@ def build_catalog(
             if str(item.get("task_id") or "") in task_ids
             and (
                 not str(item.get("model") or "")
-                or str(item.get("model") or "") == worker["model"]
+                or str(item.get("model") or "") in model_identities
             )
             and (
                 not runners
@@ -2270,61 +2547,31 @@ def build_catalog(
                 or str(item.get("runner") or "") in runners
             )
         ]
-        matched_cards = [card_by_task[task_id] for task_id in task_ids if task_id in card_by_task]
-        # The canonical taxonomy (aiworkhub.learning_commit.FailureCategory) is
-        # the single source of truth for "this finalized task's failure is
-        # infrastructure, not a candidate-code failure" -- classification
-        # reuses core.classify_terminal_disposition (the exact function the
-        # learning-commit path calls) so code-quality rates and
-        # learning-commit classification can never disagree, and so a sealed
-        # provider diagnostic (e.g. a dependency/route failure hidden behind
-        # an otherwise-successful terminal substatus) is excluded here too.
-        infrastructure_cards = [
-            item for item in matched_cards
-            if core.classify_terminal_disposition(item)
-            in learning_commit.INFRASTRUCTURE_FAILURE_CATEGORIES
-        ]
-        # Inconclusive, unattributed outcomes leave every rate's denominator
-        # and are published as their own count (see _inconclusive_unattributed).
-        inconclusive_cards = [
-            item for item in matched_cards
-            if item not in infrastructure_cards and _inconclusive_unattributed(item)
-        ]
-        quality_cards = [
-            item for item in matched_cards
-            if item not in infrastructure_cards and item not in inconclusive_cards
-        ]
-        sample_count = len(quality_cards)
-        accepted = sum(
-            1 for item in quality_cards
-            if str(item.get("status") or "") == "finished"
-        )
-        review_ready = sum(
-            1 for item in quality_cards
-            if str(item.get("status") or "") in _RATE_SUCCESS_STATUSES
-        )
-        failed = 0
-        for item in quality_cards:
-            verification_failed = _deterministic_verification_failed(item)
-            # Same single source of truth as infrastructure_cards above: a
-            # quality card only counts as a code-quality failure when the
-            # canonical taxonomy classifies it CANDIDATE_CODE and it was not
-            # itself manager-accepted (an accepted review_ready card is a
-            # success, not a failure) -- never a private literal here.
-            code_quality_failure = (
-                str(item.get("status") or "") != "finished"
-                and core.classify_terminal_disposition(item)
-                in learning_commit.CODE_QUALITY_FAILURE_CATEGORIES
-            )
-            if code_quality_failure or verification_failed:
-                failed += 1
+        # Cards the process ledger links to this route: attempts, retries and
+        # the process-log observation count only.
+        process_cards = [card_by_task[task_id] for task_id in task_ids if task_id in card_by_task]
+        # Outcomes come only from the decided canonical cards this route owns.
+        outcome_cards = attribution["cards"][row_index]
+        quality_cards: list[Mapping[str, Any]] = []
+        inconclusive_cards: list[Mapping[str, Any]] = []
+        infrastructure_count = 0
+        for card in outcome_cards:
+            bucket = _outcome_bucket(card)
+            if bucket == "infrastructure":
+                infrastructure_count += 1
+            elif bucket == "inconclusive":
+                inconclusive_cards.append(card)
+            else:
+                quality_cards.append(card)
+        rates = _card_rates(quality_cards)
+        sample_count = rates["sample_count"]
         latencies = [
             value
             for value in (_iso_seconds(item.get("started_at"), item.get("finished_at")) for item in matched)
             if value is not None
         ]
         attempts = len(matched)
-        retries = max(0, attempts - len(matched_cards))
+        retries = max(0, attempts - len(process_cards))
         usage_source = matched_usage or matched
         tokens = sum(int(item.get("total_tokens") or 0) for item in usage_source)
         def cost_known(item: Mapping[str, Any]) -> bool:
@@ -2343,37 +2590,35 @@ def build_catalog(
             for item in usage_source
             if not cost_known(item)
         )
-        accepted_rate = accepted / sample_count if sample_count else None
-        review_rate = review_ready / sample_count if sample_count else None
-        failure_rate = failed / sample_count if sample_count else None
+        accepted_rate = rates["accepted_rate"]
+        review_rate = rates["review_ready_rate"]
+        failure_rate = rates["validation_failure_rate"]
         # Attempts on an inconclusive, unattributed card leave the retry
         # denominator too; the raw attempt/retry counts above stay unchanged.
         inconclusive_task_ids = {
-            str(item.get("task_id") or "") for item in inconclusive_cards
+            str(item.get("task_id") or "")
+            for item in process_cards
+            if _outcome_bucket(item) == "inconclusive"
         }
         rated_attempts = sum(
             1 for item in matched
             if str(item.get("task_id") or "") not in inconclusive_task_ids
         )
         rated_retries = max(
-            0, rated_attempts - (len(matched_cards) - len(inconclusive_cards))
+            0, rated_attempts - (len(process_cards) - len(inconclusive_task_ids))
         )
         retry_rate = rated_retries / rated_attempts if rated_attempts else None
         rate_basis = {
             key: _rate_basis(
-                numerator,
+                rates[_RATE_COUNT_KEYS[key]],
                 sample_count,
                 unit="task_card",
-                numerator_classes=_RATE_NUMERATOR_CLASSES[key],
+                numerator_classes=numerator_classes,
                 denominator_classes=_RATE_DENOMINATOR_CLASSES,
                 excluded_classes=_RATE_EXCLUDED_CLASSES,
                 excluded_inconclusive_count=len(inconclusive_cards),
             )
-            for key, numerator in (
-                ("accepted_rate", accepted),
-                ("review_ready_rate", review_ready),
-                ("validation_failure_rate", failed),
-            )
+            for key, numerator_classes in _RATE_NUMERATOR_CLASSES.items()
         }
         rate_basis["retry_rate"] = _rate_basis(
             rated_retries,
@@ -2506,7 +2751,7 @@ def build_catalog(
             if isinstance(partition, Mapping)
         )
         prior_observation_sources = {
-            "process_log_cards": len(matched_cards),
+            "process_log_cards": len(process_cards),
             "process_log_terminal_events": route_terminal_executions,
             "cost_ledger_decided_tasks": cost_ledger_decided_tasks,
             "retained_decided_task_cards": retained_decided_tasks,
@@ -2660,8 +2905,8 @@ def build_catalog(
             "quota_state": "unavailable_from_provider_api",
             "outcomes": {
                 "sample_count": sample_count,
-                "attempted_task_count": len(matched_cards),
-                "infrastructure_failure_count": len(infrastructure_cards),
+                "attempted_task_count": len(outcome_cards),
+                "infrastructure_failure_count": infrastructure_count,
                 "inconclusive_outcome_count": len(inconclusive_cards),
                 "attempt_count": attempts,
                 "retry_count": retries,
@@ -2670,6 +2915,7 @@ def build_catalog(
                 "validation_failure_rate": failure_rate,
                 "retry_rate": retry_rate,
                 "rate_basis": rate_basis,
+                "by_class": _outcomes_by_class(quality_cards, inconclusive_cards),
                 "p50_latency_seconds": median(latencies) if latencies else None,
                 "p95_latency_seconds": _percentile(latencies, 0.95),
                 "total_tokens": tokens,
@@ -2751,6 +2997,10 @@ def build_catalog(
             "unattributed_missing_model_rows": missing_model,
             "unattributed_unknown_adapter_or_model_rows": len(unattributed) - missing_model,
             "process_identity_recovered_rows": identity_recovered,
+            # Decided canonical cards, and those no single catalog route owns:
+            # a zero sample_count is checkable against both.
+            "decided_cards": attribution["decided_cards"],
+            "unattributed_decided_cards": attribution["unattributed_decided_cards"],
         },
         "truth_contract": {
             "provider_quota_fabricated": False,
@@ -2806,6 +3056,9 @@ def build_routing_catalog(
     total tie on the lexical ``(provider, model, worker_id)`` tie-break -- a
     routing decision reached on no evidence at all, and one that looks
     successful from the outside.
+
+    Outcome rates come from the canonical cards (NF-2026-02901); the process
+    ledger supplies attempts, latency and live route state.
 
     This is the single place that joins the process ledger and the cost ledger
     onto the catalog, so no caller has to remember to assemble three arguments
@@ -2928,9 +3181,14 @@ def rank_task(
         # decided tasks on the SAME task family and risk tier resolved here, so
         # its acceptance rate is the outcome evidence for this exact population.
         # A partition with a matched population is scored on its measured rate;
-        # one with none keeps the labelled conservative prior, so a caller can
+        # one with none reads the canonical cards of the same class, and a route
+        # with neither keeps the labelled conservative prior, so a caller can
         # always tell a ranked-on-evidence decision from a ranked-on-nothing one.
-        prior_accepted_rate = outcomes.get("accepted_rate")
+        class_outcomes, class_matched = _class_outcomes(
+            outcomes, requested_family, task.risk
+        )
+        prior_accepted_rate = class_outcomes.get("accepted_rate")
+        prior_sample_count = int(class_outcomes.get("sample_count") or 0)
         matched_decided_tasks = int(economics.get("matched_decided_tasks") or 0)
         accepted_outcomes = int(economics.get("accepted_outcomes") or 0)
         measured_acceptance_rate = economics.get("acceptance_rate")
@@ -2951,18 +3209,33 @@ def rank_task(
                 excluded_classes=(),
                 excluded_inconclusive_count=None,
             )
+        elif class_matched and prior_sample_count > 0:
+            reported_accepted_rate = prior_accepted_rate
+            accepted_rate_source = CARD_CLASS_RATE_SOURCE
+            evidence_sample_count = prior_sample_count
+            accepted_rate_basis = _rate_basis(
+                int(class_outcomes.get("accepted_count") or 0),
+                prior_sample_count,
+                unit="task_card",
+                numerator_classes=_RATE_NUMERATOR_CLASSES["accepted_rate"],
+                denominator_classes=_RATE_DENOMINATOR_CLASSES,
+                excluded_classes=_RATE_EXCLUDED_CLASSES,
+                excluded_inconclusive_count=int(
+                    class_outcomes.get("inconclusive_outcome_count") or 0
+                ),
+            )
         else:
             reported_accepted_rate = prior_accepted_rate
             accepted_rate_source = "conservative_prior"
             evidence_sample_count = 0
-            prior_basis = outcomes.get("rate_basis")
+            prior_basis = class_outcomes.get("rate_basis")
             accepted_rate_basis = (
                 prior_basis.get("accepted_rate")
                 if isinstance(prior_basis, Mapping) else None
             )
         shared_evidence = dict(
-            review_ready_rate=outcomes.get("review_ready_rate"),
-            validation_failure_rate=outcomes.get("validation_failure_rate"),
+            review_ready_rate=class_outcomes.get("review_ready_rate"),
+            validation_failure_rate=class_outcomes.get("validation_failure_rate"),
             p50_latency_seconds=outcomes.get("p50_latency_seconds"),
             p95_latency_seconds=outcomes.get("p95_latency_seconds"),
             cost_usd_per_1k_tokens=outcomes.get("cost_usd_per_1k_tokens"),
@@ -2984,7 +3257,6 @@ def rank_task(
         # The prior keeps its own reported sample_count; the measured candidate
         # carries the matched-population count so its score_components can never
         # show a measured accepted_rate beside a zero sample_count (NF-2026-00585).
-        prior_sample_count = int(outcomes.get("sample_count") or 0)
         workers_prior.append(workforce_router.WorkerCapability.build(
             **common,
             evidence=workforce_router.OutcomeEvidence(accepted_rate=prior_accepted_rate, sample_count=prior_sample_count, **shared_evidence),
@@ -3004,11 +3276,13 @@ def rank_task(
             "accepted_outcomes": accepted_outcomes,
             "economic_evidence_state": str(economics.get("state") or "UNMEASURED"),
         }
-    # Which worker policy selects is computed only from the conservative-prior
-    # evidence, so this card changes what the score reports -- never selection.
-    # Reading the measured acceptance rate into the reported score is "use your
-    # own data"; letting it drive selection is a separate, still-gated routing
-    # decision (economic_routing_is_advisory_only stays true).
+    # Which worker policy selects is computed from the canonical card outcomes
+    # of the requested family/risk class (or the conservative prior when that
+    # class has none), never from a route's overall rate, which only records
+    # which cards routing gave it.  The cost_per_accepted_outcome partition
+    # changes what the score reports, never selection: letting it select is a
+    # separate, still-gated routing decision (economic_routing_is_advisory_only
+    # stays true).
     prior_decision = workforce_router.rank_workforce(task, workers_prior)
     decision = prior_decision.as_dict()
     measured_components = {
