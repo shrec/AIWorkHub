@@ -8059,3 +8059,155 @@ class ReviewOrchestrator:
                               sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         digest = hashlib.sha256(preimage.encode()).hexdigest()[:24].upper()
         return sdlc_phase_timeline.REVIEWER_TASK_ID_PREFIX + digest
+
+
+# NF-2026-02896: a reviewer card whose subject is closed has nothing left to
+# decide, yet a blocked one stayed on the open-card list forever.
+# ``blocked`` is deliberately absent: a blocked subject can still be reworked.
+SUBJECT_CLOSED_STATUSES = frozenset({"finished", "archived", "superseded"})
+# The reviewer states that are archived. A pending or processing reviewer may
+# still run and is never archived here.
+ORPHAN_REVIEWER_STATUSES = ("blocked", "review")
+ORPHAN_REVIEWER_SCAN_LIMIT = 5000
+ORPHAN_REVIEWER_ARCHIVE_LIMIT = 200
+
+
+def _reviewer_title_subject(card: Mapping[str, Any]) -> str:
+    """The subject an older reviewer card names only in its canonical title."""
+    from . import quality_reviewer
+
+    title = str(card.get("title") or "")
+    # A title at the bound may be truncated, and a cut id is never guessed.
+    if len(title) >= quality_reviewer.REVIEWER_CARD_TITLE_MAX_CHARS:
+        return ""
+    subject = title.rpartition(" review for ")[2]
+    canonical = subject and any(
+        title == quality_reviewer.reviewer_card_title(lens=lens, target_task_id=subject)
+        for lens in LENSES
+    )
+    return subject if canonical else ""
+
+
+def reviewer_subject_task_id(card: Mapping[str, Any]) -> str:
+    """The one subject a reviewer card is bound to; "" when it names none or two."""
+    if str(card.get("topic") or "") != "quality_review":
+        return ""
+    named = {str(card.get("review_target_task_id") or "")}
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    for holder in (card, evidence):
+        binding = holder.get("quality_review") if isinstance(holder, Mapping) else None
+        if isinstance(binding, Mapping):
+            named.add(str(binding.get("target_task_id") or ""))
+    named.discard("")
+    if not named:
+        return _reviewer_title_subject(card)
+    return named.pop() if len(named) == 1 else ""
+
+
+def closed_subject_status(repo: Path, subject_task_id: str) -> str:
+    """The subject's status when it is closed, else "".
+
+    A missing or unreadable subject is not closed: its reviewers stay as they are.
+    """
+    if not subject_task_id:
+        return ""
+    try:
+        card = task_store.get_task(repo, subject_task_id)
+        status = task_store.canonical_status(card) if card else ""
+    except Exception:  # noqa: BLE001 - unreadable is never "closed"
+        return ""
+    return status if status in SUBJECT_CLOSED_STATUSES else ""
+
+
+def is_orphan_reviewer_row(repo: Path, row: Mapping[str, Any]) -> bool:
+    """Whether a listed card is a reviewer of a closed subject."""
+    if str(row.get("topic") or "") != "quality_review":
+        return False
+    try:
+        card = task_store.get_task(repo, str(row.get("task_id") or ""))
+    except Exception:  # noqa: BLE001 - an unreadable card is left listed
+        return False
+    return bool(card) and bool(closed_subject_status(repo, reviewer_subject_task_id(card)))
+
+
+def archive_orphan_reviewer_cards(
+    repo: Path, *, subject_task_id: str | None = None,
+    limit: int = ORPHAN_REVIEWER_ARCHIVE_LIMIT,
+) -> dict[str, list[str]]:
+    """Archive blocked and review reviewer cards whose subject is closed.
+
+    ``subject_task_id`` narrows the pass to the card just decided; ``None``
+    sweeps every subject. Bounded, idempotent and never raising. The archive
+    keeps the card and its events, and itself refuses a running reviewer.
+    """
+    outcome: dict[str, list[str]] = {"archived": [], "errors": []}
+    if subject_task_id is not None and not closed_subject_status(repo, subject_task_id):
+        return outcome
+    try:
+        rows = [
+            row
+            for status in ORPHAN_REVIEWER_STATUSES
+            for row in task_store.list_tasks(
+                repo, status=status, limit=ORPHAN_REVIEWER_SCAN_LIMIT
+            )
+            if row.get("topic") == "quality_review"
+        ]
+    except Exception as exc:  # noqa: BLE001 - reported, the caller's work stands
+        outcome["errors"].append(f"reviewer_scan_failed:{type(exc).__name__}")
+        return outcome
+    for row in rows:
+        if len(outcome["archived"]) >= limit:
+            break
+        task_id = str(row.get("task_id") or "")
+        try:
+            card = task_store.get_task(repo, task_id)
+            # A reviewer relaunched since the scan is running: never archived.
+            if not card or str(card.get("status") or "") not in ORPHAN_REVIEWER_STATUSES:
+                continue
+            subject = reviewer_subject_task_id(card)
+            if subject_task_id is not None and subject != subject_task_id:
+                continue
+            status = closed_subject_status(repo, subject)
+            if not status:
+                continue
+            result = task_engine.archive_task(
+                repo, task_id, actor="system",
+                reason=f"reviewer_subject_closed:{subject}:{status}",
+            )
+        except Exception as exc:  # noqa: BLE001 - one card's failure is not the pass's
+            outcome["errors"].append(f"{task_id}:{type(exc).__name__}")
+            continue
+        if result.get("ok") is True:
+            outcome["archived"].append(task_id)
+        else:
+            outcome["errors"].append(f"{task_id}:{result.get('stderr') or 'archive_refused'}")
+    return outcome
+
+
+def archive_closed_subject_reviewers(
+    task_id: str, repo: str | Path | None, default_repo: Callable[[], Path]
+) -> dict[str, Any]:
+    """Archive the reviewers of a decided card that is now closed.
+
+    Never raises; ``{}`` when there was nothing to report. ``default_repo``
+    resolves the process repository when ``repo`` is ``None``.
+    """
+    try:
+        root = default_repo() if repo is None else Path(repo)
+        outcome = archive_orphan_reviewer_cards(root, subject_task_id=str(task_id or ""))
+        return {"orphan_reviewer_cards": outcome} if any(outcome.values()) else {}
+    except Exception as exc:  # noqa: BLE001 - the decision already committed
+        return {"orphan_reviewer_error": type(exc).__name__}
+
+
+def orphan_reviewer_hygiene_fields(repo: Path) -> dict[str, Any]:
+    """The hygiene-pass result fields for one bounded orphan reviewer sweep.
+
+    NF-2026-02896: archives reviewers orphaned before their subject's close
+    archived them, and reviewers of subjects the same pass just archived.
+    ``{}`` when nothing was archived; a sweep failure is raised to the caller,
+    whose hygiene pass reports it.
+    """
+    orphans = archive_orphan_reviewer_cards(repo)
+    return {"orphan_reviewer_cards": orphans} if any(orphans.values()) else {}

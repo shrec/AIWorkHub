@@ -33,6 +33,7 @@ import sqlite3
 import threading
 import uuid
 from datetime import datetime, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, runtime_checkable
 
@@ -700,18 +701,24 @@ class SessionStore:
 
 
 def _open_cards(repo: Path) -> str:
-    from . import task_store
+    from . import review_orchestrator, task_store
 
     lines: list[str] = []
     for status in OPEN_CARD_STATUSES:
+        # NF-2026-02896: read past the reviewers of closed subjects, so dropping
+        # them never pushes a live card off the brief.
         rows = sorted(
-            task_store.list_tasks(repo, status=status, limit=MAX_BRIEF_CARDS),
+            task_store.list_tasks(
+                repo, status=status,
+                limit=MAX_BRIEF_CARDS + review_orchestrator.ORPHAN_REVIEWER_ARCHIVE_LIMIT,
+            ),
             key=lambda row: (str(row.get("updated_at") or ""), str(row.get("task_id") or "")),
             reverse=True,
         )
+        live = (row for row in rows if not review_orchestrator.is_orphan_reviewer_row(repo, row))
         lines += [
             f"- [{status}] {row.get('task_id')} ({row.get('topic') or '?'}, {row.get('runner') or '?'})"
-            for row in rows
+            for row in islice(live, MAX_BRIEF_CARDS)
         ]
     return "\n".join(lines) or "(no open cards)"
 

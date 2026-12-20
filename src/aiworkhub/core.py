@@ -2961,6 +2961,8 @@ def _task_hygiene_pass(canonical_root: Path) -> dict[str, Any]:
         result["reasons"] = dict(list((hygiene.get("reasons") or {}).items())[:12])
         result["state"] = "completed" if hygiene.get("ok") else "skipped"
         result["callback_prune"] = prune
+        from . import review_orchestrator  # NF-2026-02896; local import: cycle-safe
+        result.update(review_orchestrator.orphan_reviewer_hygiene_fields(canonical_root))
     except Exception as exc:  # noqa: BLE001 -- a hygiene fault is reported, never raised
         result = {"state": "skipped", "reasons": {type(exc).__name__: 1}}
     result["completed_at"] = datetime.now(timezone.utc).isoformat()
@@ -11391,6 +11393,8 @@ def settle_callbacks_after_decision(
     the process repo.
     """
     reply: dict[str, Any] = {"callback_settled": []}
+    from . import review_orchestrator  # NF-2026-02896: before settling, so those wakes count
+    reply.update(review_orchestrator.archive_closed_subject_reviewers(task_id, repo, repo_root))
     try:
         conn = _canonical_connect() if repo is None else _canonical_connect(repo=repo)
     except Exception as exc:  # noqa: BLE001 -- settling is a courtesy, never a gate
