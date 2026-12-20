@@ -2,22 +2,27 @@
 
 The server runs on 127.0.0.1 port 0 in a thread and is exercised through urllib.
 http.client is used only where urllib cannot express the request (a declared
-oversized Content-Length with no body, or no Content-Length at all).
+oversized Content-Length with no body, or no Content-Length at all). Redirects are
+never followed, so every 303 of the browser login is asserted directly.
 """
 
 from __future__ import annotations
 
 import ast
 import base64
+import functools
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
+import re
 import secrets
 import sqlite3
 import sys
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -44,8 +49,26 @@ def _load_module() -> Any:
 
 exchange = _load_module()
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Surface every 303 as an HTTPError so tests see the redirect itself."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any,
+                         newurl: str) -> None:
+        return None
+
+
 # No proxy handler: a system proxy must never see loopback test traffic.
-OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+OWNER = "owner"
+OWNER_PASSWORD = "correct horse battery staple"
+CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
+
+
+@functools.cache
+def _owner_record() -> dict[str, Any]:
+    # One real PBKDF2 record (>= 600000 iterations) per test session, reused by every fixture.
+    return exchange.hash_password(OWNER_PASSWORD)
 
 
 def _basic(user: str, password: str) -> str:
@@ -57,6 +80,8 @@ class Client:
     host: str
     port: int
     token: str
+    server: Any = None
+    session: str | None = None
 
     @property
     def base(self) -> str:
@@ -70,17 +95,21 @@ class Client:
         *,
         raw: bytes | None = None,
         auth: str | None = "bearer",
+        cookie: str | None = None,
+        content_type: str = "application/json",
     ) -> tuple[int, Any, bytes]:
         data = raw if raw is not None else (
             None if payload is None else json.dumps(payload).encode("utf-8")
         )
         req = urllib.request.Request(self.base + path, data=data, method=method)
         if data is not None:
-            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Type", content_type)
         if auth == "bearer":
             req.add_header("Authorization", f"Bearer {self.token}")
         elif auth is not None:
             req.add_header("Authorization", auth)
+        if cookie is not None:
+            req.add_header("Cookie", cookie)
         try:
             with OPENER.open(req, timeout=5) as resp:
                 return resp.status, resp.headers, resp.read()
@@ -93,8 +122,32 @@ class Client:
         assert status == expect, body
         return json.loads(body)
 
-    def page(self) -> str:
-        status, headers, body = self.request("GET", "/")
+    def form(
+        self, path: str, fields: dict[str, str], *, cookie: str | None = None
+    ) -> tuple[int, Any, bytes]:
+        return self.request(
+            "POST",
+            path,
+            raw=urllib.parse.urlencode(fields).encode("ascii"),
+            auth=None,
+            cookie=cookie,
+            content_type="application/x-www-form-urlencoded",
+        )
+
+    def login(
+        self, username: str = OWNER, password: str = OWNER_PASSWORD
+    ) -> tuple[int, Any, bytes]:
+        return self.form("/login", {"username": username, "password": password})
+
+    def session_cookie(self) -> str:
+        if self.session is None:
+            status, headers, body = self.login()
+            assert status == 303, body
+            self.session = headers["Set-Cookie"].split(";", 1)[0].split("=", 1)[1]
+        return f"aiwh_session={self.session}"
+
+    def page(self, path: str = "/") -> str:
+        status, headers, body = self.request("GET", path, auth=None, cookie=self.session_cookie())
         assert status == 200, body
         assert headers["Content-Type"].startswith("text/html")
         return body.decode("utf-8")
@@ -115,14 +168,17 @@ class Client:
 @pytest.fixture
 def client(tmp_path: Path) -> Iterator[Client]:
     token = "test-" + secrets.token_hex(16)
-    server = exchange.build_server("127.0.0.1", 0, tmp_path / "data", token)
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "users.json").write_text(json.dumps({OWNER: _owner_record()}), encoding="utf-8")
+    server = exchange.build_server("127.0.0.1", 0, data, token)
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
     thread.start()
     try:
         host, port = server.server_address[:2]
-        yield Client(host, port, token)
+        yield Client(host, port, token, server)
     finally:
         server.shutdown()
         server.server_close()
@@ -372,7 +428,7 @@ def test_status_and_confirmation_refusals(client: Client) -> None:
 # --------------------------------------------------------------------------- security
 
 
-def test_token_required_on_api_and_page(client: Client) -> None:
+def test_token_required_on_api(client: Client) -> None:
     wrong = [
         None,
         "Bearer wrong-token-value-0000",
@@ -380,14 +436,16 @@ def test_token_required_on_api_and_page(client: Client) -> None:
         f"bearer{client.token}",
         _basic("anyone", "wrong-password"),
         _basic("anyone", client.token + "x"),
+        _basic("anyone", client.token),  # HTTP Basic is no longer accepted at all
         "Basic " + base64.b64encode(client.token.encode()).decode("ascii"),  # no colon
         "Basic not-base64!",
     ]
-    for path in ("/", "/api/v1/problems", "/api/v1/hubs"):
+    for path in ("/api/v1/problems", "/api/v1/hubs"):
         for auth in wrong:
             status, headers, _body = client.request("GET", path, auth=auth)
             assert status == 401, (path, auth)
-            assert headers["WWW-Authenticate"].startswith("Basic realm=")
+            # A Bearer challenge: a Basic one would pop up a browser login dialog.
+            assert headers["WWW-Authenticate"].startswith("Bearer realm=")
     status, _headers, _body = client.request(
         "POST", "/api/v1/hello", {"hub_id": "hub-a", "label": "a", "version": "1.0.0"}, auth=None
     )
@@ -397,23 +455,26 @@ def test_token_required_on_api_and_page(client: Client) -> None:
 
 def test_token_in_query_string_is_not_accepted(client: Client) -> None:
     for path in (
-        f"/?token={client.token}",
         f"/api/v1/problems?token={client.token}",
         f"/api/v1/problems?access_token={client.token}",
     ):
         assert client.request("GET", path, auth=None)[0] == 401
-    # Even beside a valid header the query-string token is refused, not ignored.
+    status, headers, _body = client.request("GET", f"/?token={client.token}", auth=None)
+    assert status == 303 and headers["Location"] == "/login"
+    # Even beside a valid header or session the query-string token is refused, not ignored.
     assert client.request("GET", f"/api/v1/problems?token={client.token}")[0] == 400
+    cookie = client.session_cookie()
+    assert client.request("GET", f"/?token={client.token}", auth=None, cookie=cookie)[0] == 400
 
 
-def test_basic_auth_with_token_password_opens_the_page(client: Client) -> None:
-    status, headers, body = client.request("GET", "/", auth=_basic("anyone", client.token))
-    assert status == 200
-    assert headers["Content-Type"] == "text/html; charset=utf-8"
-    assert "default-src 'none'" in headers["Content-Security-Policy"]
-    page = body.decode("utf-8")
-    assert "<h1>AIWorkHub Exchange</h1>" in page and "<script" not in page.lower()
-    assert client.request("GET", "/api/v1/problems", auth=_basic("", client.token))[0] == 200
+def test_basic_auth_no_longer_opens_anything(client: Client) -> None:
+    basic = _basic("anyone", client.token)
+    for path in ("/api/v1/problems", "/api/v1/hubs"):
+        status, headers, _body = client.request("GET", path, auth=basic)
+        assert status == 401 and "Basic" not in headers["WWW-Authenticate"]
+    status, headers, _body = client.request("GET", "/", auth=basic)
+    assert status == 303 and headers["Location"] == "/login"
+    assert "WWW-Authenticate" not in headers
 
 
 def test_rendered_values_are_escaped(client: Client) -> None:
@@ -493,33 +554,48 @@ def test_unknown_routes_answer_404(client: Client) -> None:
         ("GET", "/api/v1/nope"),
         ("POST", "/api/v1/nope"),
         ("GET", "/api/v1/hello"),
-        ("GET", "/index.html"),
         ("POST", "/api/v1/problems/1/delete"),
     ):
         payload = {} if method == "POST" else None
         status, _headers, body = client.request(method, path, payload)
         assert status == 404, (method, path)
         assert json.loads(body)["error"] == "not_found"
+    # Outside /api/ a login session is the gate; behind it unknown pages answer 404.
+    cookie = client.session_cookie()
+    for method, path in (("GET", "/index.html"), ("POST", "/"), ("GET", "/logout")):
+        payload = {} if method == "POST" else None
+        status, _headers, body = client.request(method, path, payload, auth=None, cookie=cookie)
+        assert status == 404, (method, path)
+        assert json.loads(body)["error"] == "not_found"
 
 
 def test_other_methods_pass_the_token_gate_then_404(client: Client) -> None:
-    for method, path in (("PUT", "/api/v1/reports"), ("DELETE", "/"), ("PATCH", "/api/v1/hello"),
-                         ("OPTIONS", "/"), ("HEAD", "/")):
+    for method, path in (("PUT", "/api/v1/reports"), ("DELETE", "/api/v1/problems"),
+                         ("PATCH", "/api/v1/hello"), ("OPTIONS", "/api/v1/hubs"),
+                         ("HEAD", "/api/v1/hubs")):
         payload = {} if method in ("PUT", "PATCH") else None
         status, headers, _body = client.request(method, path, payload, auth=None)
         assert status == 401, (method, path)
-        assert headers["WWW-Authenticate"].startswith("Basic realm=")
+        assert headers["WWW-Authenticate"].startswith("Bearer realm=")
         status, _headers, body = client.request(method, path, payload)
         assert status == 404, (method, path)
         if method != "HEAD":
             assert json.loads(body)["error"] == "not_found"
         else:
             assert body == b""
+    cookie = client.session_cookie()
+    for method in ("PUT", "DELETE", "OPTIONS", "HEAD"):
+        payload = {} if method == "PUT" else None
+        status, headers, _body = client.request(method, "/", payload, auth=None)
+        assert status == 303 and headers["Location"] == "/login", method
+        status, _headers, body = client.request(method, "/", payload, auth=None, cookie=cookie)
+        assert status == 404, method
+        assert (body == b"") if method == "HEAD" else json.loads(body)["error"] == "not_found"
 
 
 def test_post_refuses_basic_auth_and_requires_bearer(client: Client) -> None:
     # A browser re-sends cached Basic credentials cross-site, so Basic must never
-    # authorize a state change (CSRF); it stays valid for GET only.
+    # authorize anything (CSRF); the API takes an explicit Bearer header only.
     problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("csrf")))["problem_id"]
     status_path = f"/api/v1/problems/{problem_id}/status"
     basic = _basic("anyone", client.token)
@@ -531,15 +607,15 @@ def test_post_refuses_basic_auth_and_requires_bearer(client: Client) -> None:
     ):
         status, headers, body = client.request("POST", path, payload, auth=basic)
         assert status == 401, (path, body)
-        assert headers["WWW-Authenticate"].startswith("Basic realm=")
+        assert headers["WWW-Authenticate"].startswith("Bearer realm=")
         assert "Bearer" in json.loads(body)["reason"]
     problem = client.call("GET", "/api/v1/problems")["problems"][0]
     assert problem["status"] == "new"
     assert problem["confirmations"]["confirmed_fixed"] == 0
     assert [hub["hub_id"] for hub in client.call("GET", "/api/v1/hubs")["hubs"]] == ["hub-a"]
-    # Basic still opens GET requests; Bearer still drives the same POST.
-    assert client.request("GET", "/api/v1/problems", auth=basic)[0] == 200
-    assert client.request("GET", "/", auth=basic)[0] == 200
+    # Basic opens no GET either; Bearer still drives the same POST.
+    assert client.request("GET", "/api/v1/problems", auth=basic)[0] == 401
+    assert client.request("GET", "/", auth=basic)[0] == 303
     assert client.call("POST", status_path, {"status": "rejected"})["status"] == "rejected"
 
 
@@ -599,3 +675,250 @@ def test_summed_cost_never_overflows(client: Client, tmp_path: Path) -> None:
     assert f"20 s / {2**63} tokens" in row_with(page, "huge cost")
     blank_row = row_with(page, "no measure")
     assert "<td>unmeasured</td>" in blank_row and "0 s" not in blank_row
+
+
+# --------------------------------------------------------------------------- browser login
+
+
+def test_pages_redirect_to_login_without_a_session(client: Client) -> None:
+    for path in ("/", "/?status=new", f"/?token={client.token}", "/index.html"):
+        status, headers, body = client.request("GET", path, auth=None)
+        assert status == 303, (path, body)
+        assert headers["Location"] == "/login"
+        assert "WWW-Authenticate" not in headers
+    # The hub token is for hubs only and never opens a page.
+    status, headers, _body = client.request("GET", "/")
+    assert status == 303 and headers["Location"] == "/login"
+    for cookie in ("aiwh_session=" + "A" * 43, "aiwh_session=short", "other=1", "aiwh_session"):
+        status, headers, _body = client.request("GET", "/", auth=None, cookie=cookie)
+        assert status == 303 and headers["Location"] == "/login", cookie
+
+
+def test_login_sets_a_strict_session_cookie_and_opens_the_page(client: Client) -> None:
+    status, headers, body = client.login()
+    assert status == 303, body
+    assert headers["Location"] == "/"
+    parts = [part.strip() for part in headers["Set-Cookie"].split(";")]
+    name, _, value = parts[0].partition("=")
+    assert name == "aiwh_session" and re.fullmatch(r"[A-Za-z0-9_-]{43}", value)
+    assert set(parts[1:]) == {"HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800"}
+    # Sessions are keyed by sha256 of the cookie value, never by the value itself.
+    keys = set(client.server.sessions._sessions)
+    assert keys == {hashlib.sha256(value.encode("ascii")).hexdigest()}
+    cookie = f"aiwh_session={value}"
+    status, headers, body = client.request("GET", "/", auth=None, cookie=cookie)
+    assert status == 200
+    page = body.decode("utf-8")
+    assert "AIWorkHub Exchange" in page and f"Signed in as <strong>{OWNER}</strong>" in page
+    assert '<form method="post" action="/logout">' in page
+    for tile in ("Known hubs", "Open problems", "Measured lost time", "Lost tokens"):
+        assert tile in page
+    status, headers, _body = client.request("GET", "/login", auth=None, cookie=cookie)
+    assert status == 303 and headers["Location"] == "/"
+    # A login session never opens the machine API.
+    status, headers, _body = client.request("GET", "/api/v1/problems", auth=None, cookie=cookie)
+    assert status == 401
+
+
+def test_wrong_password_and_unknown_user_get_one_generic_401(client: Client) -> None:
+    replies = [
+        client.login(password="wrong-password"),
+        client.login(username="nobody", password=OWNER_PASSWORD),
+        client.login(username="<script>x", password=""),
+    ]
+    for status, headers, body in replies:
+        assert status == 401, body
+        assert headers.get("Set-Cookie") is None
+        assert headers["Content-Type"] == "text/html; charset=utf-8"
+        page = body.decode("utf-8")
+        assert '<p class="alert" role="alert">wrong username or password</p>' in page
+        assert "<script" not in page.lower()
+    assert "&lt;script&gt;x" in replies[2][2].decode("utf-8")
+    assert len(client.server.sessions) == 0
+
+
+def test_sixth_failed_login_within_the_window_answers_429(client: Client) -> None:
+    for _ in range(5):
+        assert client.login(password="wrong-password")[0] == 401
+    status, headers, body = client.login()  # even the right password is refused now
+    assert status == 429, body
+    assert 14 * 60 < int(headers["Retry-After"]) <= 15 * 60
+    assert headers.get("Set-Cookie") is None
+    assert "Too many failed logins" in body.decode("utf-8")
+    assert "default-src 'none'" in headers["Content-Security-Policy"]
+
+
+def test_login_throttle_window_lockout_and_reset() -> None:
+    now = [1000.0]
+    throttle = exchange.LoginThrottle(clock=lambda: now[0])
+    for _ in range(4):
+        throttle.record_failure("10.0.0.1")
+    now[0] += 15 * 60 + 1  # the four failures leave the window
+    throttle.record_failure("10.0.0.1")
+    assert throttle.retry_after("10.0.0.1") == 0
+    for _ in range(4):
+        throttle.record_failure("10.0.0.1")
+    assert throttle.retry_after("10.0.0.1") == 15 * 60
+    assert throttle.retry_after("10.0.0.2") == 0
+    now[0] += 15 * 60 - 1
+    assert throttle.retry_after("10.0.0.1") == 1
+    now[0] += 1
+    assert throttle.retry_after("10.0.0.1") == 0
+    throttle.record_failure("10.0.0.2")
+    throttle.reset("10.0.0.2")
+    assert throttle.retry_after("10.0.0.2") == 0
+
+
+def test_session_store_expires_and_stays_bounded() -> None:
+    now = [0.0]
+    store = exchange.SessionStore(max_age_seconds=10, capacity=2, clock=lambda: now[0])
+    first = store.create("u1")
+    assert store.lookup(first) == "u1"
+    now[0] = 10.0
+    assert store.lookup(first) is None
+    second, _third, fourth = store.create("u2"), store.create("u3"), store.create("u4")
+    assert len(store) == 2
+    assert store.lookup(second) is None and store.lookup(fourth) == "u4"
+    store.drop(fourth)
+    assert store.lookup(fourth) is None
+
+
+def test_logout_invalidates_the_session(client: Client) -> None:
+    cookie = client.session_cookie()
+    assert client.request("GET", "/", auth=None, cookie=cookie)[0] == 200
+    status, headers, _body = client.form("/logout", {}, cookie=cookie)
+    assert status == 303 and headers["Location"] == "/login"
+    assert "Max-Age=0" in headers["Set-Cookie"]
+    status, headers, _body = client.request("GET", "/", auth=None, cookie=cookie)
+    assert status == 303 and headers["Location"] == "/login"
+
+
+def test_login_page_without_accounts_shows_the_set_password_command(client: Client) -> None:
+    users = client.server.store.data_dir / "users.json"
+    users.unlink()
+    status, headers, body = client.request("GET", "/login", auth=None)
+    assert status == 200
+    page = body.decode("utf-8")
+    assert "No account exists yet" in page
+    assert "set-password &lt;username&gt;" in page
+    assert client.login()[0] == 401
+    users.write_text("{not json", encoding="utf-8")
+    page = client.request("GET", "/login", auth=None)[2].decode("utf-8")
+    assert "cannot be read" in page and "No account exists yet" not in page
+    assert client.login()[0] == 401
+
+
+def test_html_responses_carry_security_headers_and_no_script(client: Client) -> None:
+    cookie = client.session_cookie()
+    responses = [
+        client.request("GET", "/login", auth=None),
+        client.request("GET", "/", auth=None, cookie=cookie),
+        client.request("GET", "/", auth=None),
+        client.login(password="wrong-password"),
+    ]
+    for status, headers, body in responses:
+        assert headers["Content-Security-Policy"] == CSP, status
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Content-Type"] == "text/html; charset=utf-8"
+        assert "<script" not in body.decode("utf-8").lower()
+    login_page = responses[0][2].decode("utf-8")
+    assert 'method="post" action="/login"' in login_page
+    assert 'name="username"' in login_page and 'type="password"' in login_page
+
+
+def test_dashboard_tiles_status_pills_and_severity_chips(client: Client) -> None:
+    kept = client.call("POST", "/api/v1/reports", report("hub-a", sig("kept"), title="kept one"))
+    dropped = client.call(
+        "POST", "/api/v1/reports",
+        report("hub-b", sig("dropped"), title="dropped one", severity='"><i>odd'),
+    )
+    client.call("POST", f"/api/v1/problems/{dropped['problem_id']}/status", {"status": "rejected"})
+    assert kept["merged"] is False
+
+    page = client.page()
+    assert "kept one" in page and "dropped one" in page
+    assert 'Open problems</div><div class="tile-value">1</div>' in page
+    assert 'Known hubs</div><div class="tile-value">2</div>' in page
+    assert 'Measured lost time</div><div class="tile-value">20 s</div>' in page
+    assert 'Lost tokens</div><div class="tile-value">200</div>' in page
+    for name in ("new", "pulled", "converted", "rejected", "fixed", "all"):
+        assert f'href="/?status={name}"' in page
+    assert 'href="/?status=all" aria-current="page"' in page
+    assert '<span class="chip sev-high">high</span>' in page
+    assert '<span class="chip sev-other">&quot;&gt;&lt;i&gt;odd</span>' in page
+    assert '<span class="chip badge-measured">measured</span>' in page
+
+    rejected = client.page("/?status=rejected")
+    assert "dropped one" in rejected and "kept one" not in rejected
+    assert 'href="/?status=rejected" aria-current="page"' in rejected
+    cookie = client.session_cookie()
+    for path in ("/?status=bogus", "/?status=new&status=fixed"):
+        assert client.request("GET", path, auth=None, cookie=cookie)[0] == 400
+
+
+# --------------------------------------------------------------------------- set-password
+
+
+def test_set_password_from_stdin_stores_only_a_pbkdf2_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "data"
+    monkeypatch.setattr(sys, "stdin", io.StringIO("s3cret-pass\n"))
+    assert exchange.main(["set-password", "alice", "--data", str(data)]) == 0
+    text = (data / "users.json").read_text(encoding="utf-8")
+    assert "s3cret-pass" not in text
+    record = json.loads(text)["alice"]
+    assert set(record) == {"salt", "iterations", "hash"}
+    assert record["iterations"] >= 600_000
+    expected = hashlib.pbkdf2_hmac(
+        "sha256", b"s3cret-pass", bytes.fromhex(record["salt"]), record["iterations"]
+    )
+    assert record["hash"] == expected.hex()
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO("another-pass\r\n"))
+    assert exchange.main(["set-password", "bob", "--data", str(data)]) == 0
+    users = json.loads((data / "users.json").read_text(encoding="utf-8"))
+    assert users["alice"] == record and set(users) == {"alice", "bob"}
+    assert sorted(path.name for path in data.iterdir()) == ["users.json"]
+    assert exchange.verify_login(users, "bob", "another-pass")
+    assert not exchange.verify_login(users, "bob", "s3cret-pass")
+
+
+def test_set_password_refuses_short_passwords_and_bad_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    data = tmp_path / "data"
+    for username, line in (
+        ("alice", "short7c\n"),
+        ("alice", ""),
+        ("alice", "x" * 1025 + "\n"),
+        ("bad name", "long-enough-pass\n"),
+    ):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(line))
+        assert exchange.main(["set-password", username, "--data", str(data)]) == 2, line
+    err = capsys.readouterr().err
+    assert "8..1024 characters; got 7" in err and "username must be" in err
+    assert not (data / "users.json").exists()
+    data.mkdir()
+    (data / "users.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO("long-enough-pass\n"))
+    assert exchange.main(["set-password", "alice", "--data", str(data)]) == 1
+    assert (data / "users.json").read_text(encoding="utf-8") == "{not json"
+
+
+class _Tty(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def test_set_password_on_a_tty_asks_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / "data"
+    answers = iter(["first-password", "other-password", "same-password", "same-password"])
+    monkeypatch.setattr(sys, "stdin", _Tty(""))
+    monkeypatch.setattr(exchange.getpass, "getpass", lambda prompt="": next(answers))
+    assert exchange.main(["set-password", "alice", "--data", str(data)]) == 2
+    assert not (data / "users.json").exists()
+    assert exchange.main(["set-password", "alice", "--data", str(data)]) == 0
+    assert "alice" in json.loads((data / "users.json").read_text(encoding="utf-8"))

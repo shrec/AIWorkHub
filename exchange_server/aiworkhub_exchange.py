@@ -5,13 +5,15 @@ A standalone, standard-library-only app. Hubs say hello and report problems.
 Reports that carry the same signature merge into one problem: the first report
 creates it and every later one attaches as an evidence case. Problems are ranked
 by the summed *measured* cost of their reports, and hubs confirm fixes once per
-problem, hub and version. A token-gated JSON API and one server-rendered HTML
-page with no JavaScript serve the data.
+problem, hub and version. Hubs use a JSON API behind `Authorization: Bearer <token>`;
+people sign in with a username and password (session cookie) to one server-rendered
+HTML dashboard with no JavaScript.
 
 This file is deliberately NOT part of the aiworkhub Python package or the VS Code
 extension, and it imports nothing from aiworkhub. Run it as:
 
     python exchange_server/aiworkhub_exchange.py --host H --port P --data DIR --token-file F
+    python exchange_server/aiworkhub_exchange.py set-password USERNAME [--data DIR]
 
 It makes no outbound network calls, spawns no subprocess and evaluates no input.
 """
@@ -19,20 +21,25 @@ It makes no outbound network calls, spawns no subprocess and evaluates no input.
 from __future__ import annotations
 
 import argparse
-import base64
-import binascii
 import contextlib
+import getpass
+import hashlib
 import hmac
 import html
 import json
 import math
+import os
 import re
+import secrets
 import sqlite3
 import sys
+import threading
+import time
 import traceback
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -80,19 +87,184 @@ VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
 PROBLEM_ID_RE = re.compile(r"[1-9][0-9]{0,17}")
 PROBLEM_ACTION_RE = re.compile(r"/api/v1/problems/([^/]+)/(status|confirmations)")
 CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,12}")
-# Printable ASCII without whitespace, so the token survives a header and a Basic password.
+# Printable ASCII without whitespace, so the token survives an Authorization header.
 TOKEN_RE = re.compile(r"[\x21-\x7e]{16,4096}")
 TOKEN_RULE = "16..4096 printable ASCII characters without whitespace"
 
-AUTH_REALM_HEADER = 'Basic realm="AIWorkHub Exchange", charset="UTF-8"'
+# A Bearer challenge: a Basic one would make browsers pop up a login dialog.
+AUTH_CHALLENGE_HEADER = 'Bearer realm="AIWorkHub Exchange"'
 HTML_SECURITY_HEADERS = {
     "Content-Security-Policy": (
-        "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
-        "form-action 'none'; frame-ancestors 'none'"
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+        "frame-ancestors 'none'"
     ),
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
 }
+
+# Browser login: accounts in <data>/users.json, sessions in memory only.
+USERS_FILENAME = "users.json"
+MAX_USERS_FILE_BYTES = 1024 * 1024
+USERNAME_MAX_CHARS = 64
+USERNAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,63}")
+USERNAME_RULE = (
+    "1..64 characters of letters, digits, '.', '_', '@' or '-', "
+    "starting with a letter or digit"
+)
+MIN_PASSWORD_CHARS = 8
+MAX_PASSWORD_CHARS = 1024
+PBKDF2_ITERATIONS = 600_000
+MAX_PBKDF2_ITERATIONS = 10_000_000
+PBKDF2_SALT_BYTES = 16
+SALT_HEX_RE = re.compile(r"[0-9a-f]{32,128}")
+HASH_HEX_RE = re.compile(r"[0-9a-f]{64}")
+SESSION_COOKIE = "aiwh_session"
+SESSION_VALUE_RE = re.compile(r"[A-Za-z0-9_-]{43}")  # secrets.token_urlsafe(32)
+SESSION_MAX_AGE_SECONDS = 604800
+MAX_SESSIONS = 4096
+LOGIN_FAILURE_LIMIT = 5
+LOGIN_WINDOW_SECONDS = 15 * 60
+LOGIN_LOCK_SECONDS = 15 * 60
+MAX_THROTTLED_ADDRESSES = 4096
+MAX_FORM_BYTES = 8 * 1024
+MAX_FORM_FIELDS = 8
+LOGIN_FAILED_MESSAGE = "wrong username or password"
+SET_PASSWORD_COMMAND = (
+    "python exchange_server/aiworkhub_exchange.py set-password <username> [--data DIR]"
+)
+ACCOUNTS_PRESENT = "present"
+ACCOUNTS_MISSING = "missing"
+ACCOUNTS_UNREADABLE = "unreadable"
+
+STATUS_FILTER_ALL = "all"
+STATUS_FILTERS = (*PROBLEM_STATUSES, STATUS_FILTER_ALL)
+OPEN_STATUSES = ("new", "pulled", "converted")
+SEVERITY_CHIP_CLASSES = {
+    "critical": "sev-critical",
+    "blocker": "sev-critical",
+    "high": "sev-high",
+    "major": "sev-high",
+    "medium": "sev-medium",
+    "moderate": "sev-medium",
+    "low": "sev-low",
+    "minor": "sev-low",
+    "info": "sev-info",
+}
+
+# Inline CSS only (no fonts, CDN or script), so the page works offline under the CSP.
+# Colour pairs meet WCAG AA in both the light and the dark scheme.
+PAGE_CSS = (
+    ":root{color-scheme:light dark;--bg:#f4f6f9;--panel:#ffffff;--text:#1b1f24;"
+    "--muted:#555f6b;--border:#d5dbe2;--field:#6e7781;--accent:#0b57d0;--on-accent:#ffffff;"
+    "--crit-bg:#fde2e4;--crit:#8a0c1e;--high-bg:#ffe6d1;--high:#7f3500;"
+    "--med-bg:#fff1bf;--med:#5f4500;--low-bg:#e1efff;--low:#0b4a8a;"
+    "--info-bg:#efe7fb;--info:#4f2a8a;--other-bg:#eceff3;--other:#363f4a;"
+    "--ok-bg:#dcf3e2;--ok:#11552a}"
+    "@media (prefers-color-scheme:dark){:root{--bg:#0e1116;--panel:#171b22;--text:#e7eaee;"
+    "--muted:#a7b0bb;--border:#2e3540;--field:#7d8693;--accent:#8ab4f8;--on-accent:#0a1324;"
+    "--crit-bg:#4b141c;--crit:#ffb8c1;--high-bg:#4a2810;--high:#ffc896;"
+    "--med-bg:#3d3310;--med:#f3d778;--low-bg:#112f4e;--low:#a6d0ff;"
+    "--info-bg:#2f2147;--info:#d6c2ff;--other-bg:#262c35;--other:#cdd4dc;"
+    "--ok-bg:#123620;--ok:#97e3ae}}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;background:var(--bg);color:var(--text);"
+    "font:15px/1.5 system-ui,-apple-system,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif}"
+    "a{color:var(--accent)}"
+    "a:focus-visible,button:focus-visible,input:focus-visible"
+    "{outline:3px solid var(--accent);outline-offset:2px}"
+    "code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,'Liberation Mono',"
+    "monospace;font-size:.85em}"
+    ".muted{color:var(--muted)}.small{font-size:.85rem}"
+    ".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;"
+    "gap:.5rem 1rem;padding:.75rem 1.25rem;background:var(--panel);"
+    "border-bottom:1px solid var(--border)}"
+    ".brand{margin:0;font-size:1.15rem;font-weight:700;letter-spacing:-.01em}"
+    ".who{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem .75rem;color:var(--muted)}"
+    ".who strong{color:var(--text)}.who form{margin:0}"
+    ".btn{font:inherit;font-weight:600;cursor:pointer;border-radius:8px;padding:.45rem .95rem;"
+    "border:1px solid var(--field);background:var(--panel);color:var(--text)}"
+    ".btn:hover{background:var(--bg)}"
+    ".btn-primary{width:100%;margin-top:1.25rem;padding:.6rem 1rem;background:var(--accent);"
+    "border-color:var(--accent);color:var(--on-accent)}"
+    ".btn-primary:hover{background:var(--accent);filter:brightness(1.08)}"
+    "main{max-width:1240px;margin:0 auto;padding:1.25rem}"
+    ".tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr));"
+    "gap:1rem;margin-bottom:1.25rem}"
+    ".tile,.panel,.card{background:var(--panel);border:1px solid var(--border);"
+    "border-radius:12px}"
+    ".tile{padding:1rem 1.1rem}"
+    ".tile-label{color:var(--muted);font-size:.85rem;font-weight:600}"
+    ".tile-value{font-size:1.7rem;font-weight:700;line-height:1.2;margin:.3rem 0 .2rem;"
+    "overflow-wrap:anywhere}"
+    ".tile-note{color:var(--muted);font-size:.8rem}"
+    ".panel{padding:1rem 1.1rem;margin-bottom:1.25rem}"
+    ".panel h2{margin:0 0 .75rem;font-size:1.1rem}"
+    ".pills{display:flex;flex-wrap:wrap;gap:.5rem;margin:0 0 1rem;padding:0;list-style:none}"
+    ".pill{display:inline-flex;align-items:center;gap:.4rem;padding:.3rem .8rem;"
+    "border-radius:999px;border:1px solid var(--field);color:var(--text);"
+    "text-decoration:none;font-size:.9rem}"
+    ".pill:hover{background:var(--bg)}"
+    ".pill[aria-current=page]{background:var(--accent);border-color:var(--accent);"
+    "color:var(--on-accent);font-weight:600}"
+    ".table-wrap{overflow-x:auto}"
+    "table{width:100%;border-collapse:collapse}"
+    "th,td{text-align:left;vertical-align:top;padding:.6rem .55rem;"
+    "border-bottom:1px solid var(--border)}"
+    "th{font-size:.75rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;"
+    "color:var(--muted);white-space:nowrap}"
+    "tbody tr:last-child td{border-bottom:0}"
+    ".title{font-weight:600;overflow-wrap:anywhere}"
+    "td code{color:var(--muted)}"
+    ".chip{display:inline-block;padding:.1rem .6rem;border-radius:999px;font-size:.78rem;"
+    "font-weight:700;white-space:nowrap;border:1px solid transparent}"
+    ".sev-critical{background:var(--crit-bg);color:var(--crit)}"
+    ".sev-high{background:var(--high-bg);color:var(--high)}"
+    ".sev-medium{background:var(--med-bg);color:var(--med)}"
+    ".sev-low{background:var(--low-bg);color:var(--low)}"
+    ".sev-info{background:var(--info-bg);color:var(--info)}"
+    ".sev-other{background:var(--other-bg);color:var(--other)}"
+    ".badge-measured{background:var(--ok-bg);color:var(--ok)}"
+    ".badge-unmeasured{color:var(--muted);border:1px dashed var(--field)}"
+    "footer{padding:.5rem 0 1.5rem}"
+    "body.center{min-height:100vh;display:grid;place-items:center}"
+    ".login{width:100%;max-width:25rem;padding:1.25rem}"
+    ".card{padding:1.75rem 1.5rem}"
+    ".card .brand{font-size:1.35rem;margin-bottom:.25rem}"
+    ".login-form label{display:block;font-weight:600;margin:1rem 0 .35rem}"
+    ".login-form input{display:block;width:100%;font:inherit;padding:.55rem .7rem;"
+    "border-radius:8px;border:1px solid var(--field);background:var(--bg);color:var(--text)}"
+    ".alert{margin:1rem 0 0;padding:.6rem .8rem;border-radius:8px;background:var(--crit-bg);"
+    "color:var(--crit);font-weight:600}"
+    ".notice{margin:1rem 0 0;padding:.75rem .9rem;border-radius:8px;background:var(--low-bg);"
+    "color:var(--low)}"
+    ".notice p{margin:0 0 .5rem}"
+    ".notice pre{margin:0;padding:.5rem .6rem;border-radius:6px;background:var(--panel);"
+    "color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}"
+    "@media (max-width:760px){main{padding:.85rem}.top{padding:.75rem .85rem}"
+    ".grid-table thead{position:absolute;width:1px;height:1px;overflow:hidden;"
+    "clip:rect(0 0 0 0);white-space:nowrap}"
+    ".grid-table,.grid-table tbody,.grid-table tr,.grid-table td{display:block;width:100%}"
+    ".grid-table tr{border:1px solid var(--border);border-radius:10px;padding:.4rem .75rem;"
+    "margin-bottom:.75rem}"
+    ".grid-table td,tbody tr:last-child td{border:0;padding:.3rem 0}"
+    ".grid-table td::before{display:block;color:var(--muted);font-size:.72rem;"
+    "font-weight:700;text-transform:uppercase;letter-spacing:.05em}"
+    ".problems td:nth-child(1)::before{content:'Problem'}"
+    ".problems td:nth-child(2)::before{content:'Tool'}"
+    ".problems td:nth-child(3)::before{content:'Kind'}"
+    ".problems td:nth-child(4)::before{content:'Severity'}"
+    ".problems td:nth-child(5)::before{content:'Data'}"
+    ".problems td:nth-child(6)::before{content:'Measured cost'}"
+    ".problems td:nth-child(7)::before{content:'Evidence'}"
+    ".problems td:nth-child(8)::before{content:'Status'}"
+    ".problems td:nth-child(9)::before{content:'Fixed in'}"
+    ".problems td:nth-child(10)::before{content:'Confirmations'}"
+    ".hubs td:nth-child(1)::before{content:'Label'}"
+    ".hubs td:nth-child(2)::before{content:'Hub'}"
+    ".hubs td:nth-child(3)::before{content:'Version'}"
+    ".hubs td:nth-child(4)::before{content:'Last seen'}"
+    ".grid-table td[colspan]::before{content:none}}"
+)
 
 
 def _sql_in_list(values: Sequence[str]) -> str:
@@ -605,6 +777,276 @@ class ExchangeStore:
             "truncated": len(rows) > MAX_LISTED_PROBLEMS,
         }
 
+    def summary(self) -> dict[str, Any]:
+        """Exact totals for the page tiles, independent of the listing caps and filters."""
+        with self._connect() as conn:
+            hub_count = int(conn.execute("SELECT COUNT(*) FROM hubs").fetchone()[0])
+            by_status = {status: 0 for status in PROBLEM_STATUSES}
+            for row in conn.execute("SELECT status, COUNT(*) AS n FROM problems GROUP BY status"):
+                by_status[row["status"]] = int(row["n"])
+            cost = conn.execute(
+                "SELECT COALESCE(SUM(unmeasured = 0), 0) AS n_measured, "
+                "TOTAL(lost_seconds) AS lost_seconds, TOTAL(lost_tokens) AS lost_tokens "
+                "FROM reports"
+            ).fetchone()
+        measured = int(cost["n_measured"])
+        return {
+            "hubs": hub_count,
+            "problems_by_status": by_status,
+            "problem_count": sum(by_status.values()),
+            "open_problems": sum(by_status[status] for status in OPEN_STATUSES),
+            "measured_reports": measured,
+            # Same rule as list_problems: no measured report means None, never 0.
+            "lost_seconds": float(cost["lost_seconds"]) if measured else None,
+            "lost_tokens": int(round(cost["lost_tokens"])) if measured else None,
+        }
+
+
+# --------------------------------------------------------------------------- accounts
+
+
+class AccountError(ValueError):
+    """A username or new password that does not satisfy the account rules."""
+
+
+class UsersFileError(Exception):
+    """users.json exists but cannot be read, parsed or written; every login fails closed."""
+
+
+def validate_username(value: Any) -> str:
+    if not isinstance(value, str) or USERNAME_RE.fullmatch(value) is None:
+        raise AccountError(f"the username must be {USERNAME_RULE}")
+    return value
+
+
+def validate_new_password(value: Any) -> str:
+    if not isinstance(value, str):
+        raise AccountError("the password must be text")
+    if not MIN_PASSWORD_CHARS <= len(value) <= MAX_PASSWORD_CHARS:
+        raise AccountError(
+            f"the password must be {MIN_PASSWORD_CHARS}..{MAX_PASSWORD_CHARS} characters; "
+            f"got {len(value)}"
+        )
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise AccountError("the password is not valid Unicode text") from None
+    return value
+
+
+def _pbkdf2(password: str, salt: bytes, iterations: int) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+
+
+def hash_password(password: str) -> dict[str, Any]:
+    """One users.json record: random salt, iteration count and PBKDF2-HMAC-SHA256 hash."""
+    salt = secrets.token_bytes(PBKDF2_SALT_BYTES)
+    return {
+        "salt": salt.hex(),
+        "iterations": PBKDF2_ITERATIONS,
+        "hash": _pbkdf2(password, salt, PBKDF2_ITERATIONS).hex(),
+    }
+
+
+def _record_parts(record: Any) -> tuple[bytes, int, bytes] | None:
+    """(salt, iterations, hash) of a well-formed record; None for anything else."""
+    if not isinstance(record, dict) or set(record) != {"salt", "iterations", "hash"}:
+        return None
+    salt, iterations, digest = record["salt"], record["iterations"], record["hash"]
+    if isinstance(iterations, bool) or not isinstance(iterations, int):
+        return None
+    # Below the minimum is a weak record and is refused; the maximum bounds the work.
+    if not PBKDF2_ITERATIONS <= iterations <= MAX_PBKDF2_ITERATIONS:
+        return None
+    if not isinstance(salt, str) or SALT_HEX_RE.fullmatch(salt) is None:
+        return None
+    if not isinstance(digest, str) or HASH_HEX_RE.fullmatch(digest) is None:
+        return None
+    return bytes.fromhex(salt), iterations, bytes.fromhex(digest)
+
+
+# Compared against when the user is unknown or the record unusable, so a failed login
+# costs one PBKDF2 run either way and timing does not reveal which names exist.
+_DUMMY_SALT = secrets.token_bytes(PBKDF2_SALT_BYTES)
+_DUMMY_HASH = secrets.token_bytes(32)
+
+
+def verify_login(users: Mapping[str, Any], username: str, password: str) -> bool:
+    parts = _record_parts(users.get(username)) if USERNAME_RE.fullmatch(username) else None
+    salt, iterations, expected = parts or (_DUMMY_SALT, PBKDF2_ITERATIONS, _DUMMY_HASH)
+    candidate = _pbkdf2(password, salt, iterations)
+    return hmac.compare_digest(candidate, expected) and parts is not None
+
+
+def users_path(data_dir: Path) -> Path:
+    return Path(data_dir) / USERS_FILENAME
+
+
+def load_users(path: Path) -> dict[str, Any] | None:
+    """Read users.json: None when it does not exist, UsersFileError when it is unusable."""
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(MAX_USERS_FILE_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise UsersFileError(f"cannot read {path}: {exc.strerror or exc}") from None
+    if len(raw) > MAX_USERS_FILE_BYTES:
+        raise UsersFileError(f"{path} exceeds {MAX_USERS_FILE_BYTES} bytes")
+    try:
+        users = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise UsersFileError(f"{path} is not valid UTF-8 JSON: {exc}") from None
+    if not isinstance(users, dict):
+        raise UsersFileError(f"{path} must hold one JSON object of username to record")
+    return users
+
+
+def _write_users(path: Path, users: Mapping[str, Any]) -> None:
+    """Write atomically: a temp file in the same directory, then os.replace."""
+    body = (json.dumps(users, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(tmp, flags, 0o600), "wb") as handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise UsersFileError(f"cannot write {path}: {exc.strerror or exc}") from None
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+def set_password(data_dir: Path, username: str, password: str) -> Path:
+    """Create or replace one account; every other account stays as it is."""
+    username = validate_username(username)
+    password = validate_new_password(password)
+    path = users_path(data_dir)
+    # An unreadable users.json is refused, never silently replaced by a one-user file.
+    users = load_users(path) or {}
+    users[username] = hash_password(password)
+    _write_users(path, users)
+    return path
+
+
+def _form_value(form: Mapping[str, list[str]], name: str) -> str:
+    values = form.get(name) or []
+    return values[0] if len(values) == 1 else ""
+
+
+class SessionStore:
+    """Login sessions in memory, keyed by sha256 of the cookie value, with an expiry.
+
+    A restart logs everyone out by design. The store is bounded: expired sessions are
+    pruned on every create and, at capacity, the oldest session is evicted.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_age_seconds: float = SESSION_MAX_AGE_SECONDS,
+        capacity: int = MAX_SESSIONS,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self._max_age = float(max_age_seconds)
+        self._capacity = capacity
+        self._clock = clock
+        self._lock = threading.Lock()
+        # Insertion order equals expiry order, because every session lives max_age.
+        self._sessions: dict[str, tuple[str, float]] = {}
+
+    @staticmethod
+    def _key(value: str) -> str:
+        return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._sessions)
+
+    def create(self, username: str) -> str:
+        value = secrets.token_urlsafe(32)
+        key = self._key(value)
+        now = self._clock()
+        with self._lock:
+            while self._sessions:
+                oldest = next(iter(self._sessions))
+                if self._sessions[oldest][1] > now and len(self._sessions) < self._capacity:
+                    break
+                del self._sessions[oldest]
+            self._sessions[key] = (username, now + self._max_age)
+        return value
+
+    def lookup(self, value: str) -> str | None:
+        key = self._key(value)
+        now = self._clock()
+        with self._lock:
+            entry = self._sessions.get(key)
+            if entry is None:
+                return None
+            if entry[1] <= now:
+                del self._sessions[key]
+                return None
+            return entry[0]
+
+    def drop(self, value: str) -> None:
+        key = self._key(value)
+        with self._lock:
+            self._sessions.pop(key, None)
+
+
+class LoginThrottle:
+    """Failed logins per client address: `limit` failures within `window` lock it out.
+
+    The lockout lasts `lock_seconds` from the failure that reached the limit. The table
+    is bounded: at capacity the address that failed least recently is dropped.
+    """
+
+    def __init__(
+        self,
+        *,
+        limit: int = LOGIN_FAILURE_LIMIT,
+        window_seconds: float = LOGIN_WINDOW_SECONDS,
+        lock_seconds: float = LOGIN_LOCK_SECONDS,
+        capacity: int = MAX_THROTTLED_ADDRESSES,
+        clock: Any = time.monotonic,
+    ) -> None:
+        self._limit = limit
+        self._window = float(window_seconds)
+        self._lock_seconds = float(lock_seconds)
+        self._capacity = capacity
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[list[float], float]] = {}
+
+    def retry_after(self, address: str) -> int:
+        """Whole seconds until the address may try again; 0 when it is not locked out."""
+        now = self._clock()
+        with self._lock:
+            entry = self._entries.get(address)
+            if entry is None or entry[1] <= now:
+                return 0
+            return max(1, math.ceil(entry[1] - now))
+
+    def record_failure(self, address: str) -> None:
+        now = self._clock()
+        with self._lock:
+            failures, locked_until = self._entries.pop(address, ([], 0.0))
+            failures = [moment for moment in failures if now - moment < self._window]
+            failures.append(now)
+            if len(failures) >= self._limit:
+                failures, locked_until = [], now + self._lock_seconds
+            self._entries[address] = (failures, locked_until)
+            while len(self._entries) > self._capacity:
+                del self._entries[next(iter(self._entries))]
+
+    def reset(self, address: str) -> None:
+        with self._lock:
+            self._entries.pop(address, None)
+
 
 # --------------------------------------------------------------------------- page
 
@@ -617,6 +1059,23 @@ def _format_number(value: float | int) -> str:
     if isinstance(value, float) and not value.is_integer():
         return f"{value:.3f}".rstrip("0").rstrip(".")
     return str(int(value))
+
+
+def _format_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{_format_number(round(seconds, 1))} s"
+    minutes, secs = divmod(int(round(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    days, hours = divmod(hours, 24)
+    if days:
+        return f"{days} d {hours} h"
+    if hours:
+        return f"{hours} h {minutes} min"
+    return f"{minutes} min {secs} s"
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}{'' if count == 1 else 's'}"
 
 
 def _cost_text(problem: Mapping[str, Any]) -> str:
@@ -646,83 +1105,213 @@ def _confirmation_html(problem: Mapping[str, Any]) -> str:
     return f"<div>{counts}</div><div>{'<br>'.join(lines)}</div>"
 
 
-def render_page(hubs: Mapping[str, Any], problems: Mapping[str, Any], now: str) -> str:
-    hub_rows = "".join(
+def _severity_chip(severity: str) -> str:
+    # The class comes from a fixed table, never from the stored value itself.
+    css_class = SEVERITY_CHIP_CLASSES.get(severity.strip().lower(), "sev-other")
+    return f'<span class="chip {css_class}">{_esc(severity)}</span>'
+
+
+def _measured_badge(problem: Mapping[str, Any]) -> str:
+    if problem["measured_count"]:
+        return '<span class="chip badge-measured">measured</span>'
+    return '<span class="chip badge-unmeasured">unmeasured</span>'
+
+
+def _problem_row(problem: Mapping[str, Any]) -> str:
+    signature = problem["signature"]
+    hubs = _plural(problem["hub_count"], "hub")
+    return (
         "<tr>"
-        f"<td>{_esc(hub['label'])}</td><td><code>{_esc(hub['hub_id'])}</code></td>"
+        f'<td><div class="title">{_esc(problem["title"])}</div>'
+        f'<code title="{_esc(signature)}">{_esc(signature[:12])}</code></td>'
+        f"<td>{_esc(problem['tool'])}</td><td>{_esc(problem['kind'])}</td>"
+        f"<td>{_severity_chip(problem['severity'])}</td><td>{_measured_badge(problem)}</td>"
+        f"<td>{_esc(_cost_text(problem))}</td>"
+        f'<td>{_esc(problem["evidence_count"])} <span class="muted">from {_esc(hubs)}</span></td>'
+        f"<td>{_esc(problem['status'])}</td><td>{_esc(problem['fixed_in_version'] or '')}</td>"
+        f"<td>{_confirmation_html(problem)}</td>"
+        "</tr>"
+    )
+
+
+def _hub_row(hub: Mapping[str, Any]) -> str:
+    return (
+        "<tr>"
+        f"<td><strong>{_esc(hub['label'])}</strong></td><td><code>{_esc(hub['hub_id'])}</code></td>"
         f"<td>{_esc(hub['version'])}</td><td>{_esc(hub['last_seen'])}</td>"
         "</tr>"
-        for hub in hubs["hubs"]
-    ) or '<tr><td colspan="4" class="muted">No hubs yet.</td></tr>'
-    problem_rows = "".join(
-        "<tr>"
-        f'<td><code title="{_esc(p["signature"])}">{_esc(p["signature"][:12])}</code></td>'
-        f"<td>{_esc(p['title'])}</td><td>{_esc(p['tool'])}</td>"
-        f"<td>{_esc(p['evidence_count'])}</td><td>{_esc(p['hub_count'])}</td>"
-        f"<td>{_esc(_cost_text(p))}</td><td>{_esc(p['status'])}</td>"
-        f"<td>{_esc(p['fixed_in_version'] or '')}</td><td>{_confirmation_html(p)}</td>"
-        "</tr>"
-        for p in problems["problems"]
-    ) or '<tr><td colspan="9" class="muted">No problems reported yet.</td></tr>'
-    hubs_note = " (list truncated)" if hubs["truncated"] else ""
-    problems_note = " (list truncated)" if problems["truncated"] else ""
+    )
+
+
+def _tile(label: str, value: str, note: str) -> str:
+    return (
+        f'<div class="tile"><div class="tile-label">{_esc(label)}</div>'
+        f'<div class="tile-value">{_esc(value)}</div>'
+        f'<div class="tile-note">{_esc(note)}</div></div>'
+    )
+
+
+def _summary_tiles(summary: Mapping[str, Any]) -> str:
+    measured = summary["measured_reports"]
+    lost_seconds = summary["lost_seconds"]
+    lost_tokens = summary["lost_tokens"]
+    tiles = (
+        _tile("Known hubs", str(summary["hubs"]), "hubs that said hello or reported"),
+        _tile(
+            "Open problems",
+            str(summary["open_problems"]),
+            f"new, pulled or converted; {summary['problem_count']} in total",
+        ),
+        _tile(
+            "Measured lost time",
+            "none measured" if lost_seconds is None else _format_duration(lost_seconds),
+            f"summed over {_plural(measured, 'measured report')}",
+        ),
+        _tile(
+            "Lost tokens",
+            "none measured" if lost_tokens is None else f"{lost_tokens:,}",
+            "summed over measured reports only",
+        ),
+    )
+    return f'<section class="tiles" aria-label="Summary">{"".join(tiles)}</section>'
+
+
+def _status_pills(active: str, summary: Mapping[str, Any]) -> str:
+    counts = {**summary["problems_by_status"], STATUS_FILTER_ALL: summary["problem_count"]}
+    links = []
+    for name in STATUS_FILTERS:
+        current = ' aria-current="page"' if name == active else ""
+        links.append(
+            f'<li><a class="pill" href="/?status={_esc(name)}"{current}>'
+            f'{_esc(name.capitalize())} <span>{_esc(counts.get(name, 0))}</span></a></li>'
+        )
+    return (
+        '<nav aria-label="Filter problems by status">'
+        f'<ul class="pills">{"".join(links)}</ul></nav>'
+    )
+
+
+def _top_bar(user: str) -> str:
+    return (
+        '<header class="top"><h1 class="brand">AIWorkHub Exchange</h1>'
+        f'<div class="who"><span>Signed in as <strong>{_esc(user)}</strong></span>'
+        '<form method="post" action="/logout">'
+        '<button class="btn" type="submit">Log out</button></form></div></header>'
+    )
+
+
+def _html_document(title: str, body: str, *, body_class: str = "") -> str:
+    class_attr = f' class="{_esc(body_class)}"' if body_class else ""
     return (
         "<!DOCTYPE html>\n"
         '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        "<title>AIWorkHub Exchange</title><style>"
-        "body{font-family:system-ui,sans-serif;margin:1.5rem}"
-        "table{border-collapse:collapse;width:100%;margin-bottom:2rem}"
-        "th,td{border:1px solid #ccc;padding:.3rem .5rem;text-align:left;vertical-align:top}"
-        "th{background:#f3f3f3}.muted{color:#777}"
-        "</style></head><body>"
-        "<h1>AIWorkHub Exchange</h1>"
-        f'<p class="muted">Rendered {_esc(now)}. Problems are ranked by summed measured lost '
-        "seconds, then lost tokens, then evidence count. Unmeasured reports are counted, "
-        "never summed.</p>"
-        f"<h2>Connected hubs ({len(hubs['hubs'])}){hubs_note}</h2>"
-        "<table><thead><tr><th>Label</th><th>Hub</th><th>Version</th><th>Last seen</th>"
-        f"</tr></thead><tbody>{hub_rows}</tbody></table>"
-        f"<h2>Problems ({len(problems['problems'])}){problems_note}</h2>"
-        "<table><thead><tr><th>Signature</th><th>Title</th><th>Tool</th><th>Evidence</th>"
-        "<th>Hubs</th><th>Measured cost</th><th>Status</th><th>Fixed in</th>"
-        f"<th>Confirmations</th></tr></thead><tbody>{problem_rows}</tbody></table>"
-        "</body></html>\n"
+        '<meta name="color-scheme" content="light dark">'
+        f"<title>{_esc(title)}</title><style>{PAGE_CSS}</style></head>"
+        f"<body{class_attr}>{body}</body></html>\n"
     )
+
+
+def render_page(
+    hubs: Mapping[str, Any],
+    problems: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    now: str,
+    *,
+    user: str,
+    status_filter: str = STATUS_FILTER_ALL,
+) -> str:
+    empty = (
+        "No problems reported yet."
+        if status_filter == STATUS_FILTER_ALL
+        else f"No problems with status {status_filter}."
+    )
+    problem_rows = "".join(_problem_row(problem) for problem in problems["problems"]) or (
+        f'<tr><td colspan="10" class="muted">{_esc(empty)}</td></tr>'
+    )
+    hub_rows = "".join(_hub_row(hub) for hub in hubs["hubs"]) or (
+        '<tr><td colspan="4" class="muted">No hubs yet.</td></tr>'
+    )
+    hubs_note = ", list truncated" if hubs["truncated"] else ""
+    problems_note = ", list truncated" if problems["truncated"] else ""
+    shown = "all statuses" if status_filter == STATUS_FILTER_ALL else f"status {status_filter}"
+    body = (
+        _top_bar(user)
+        + "<main>"
+        + _summary_tiles(summary)
+        + '<section class="panel" aria-labelledby="problems-heading">'
+        f'<h2 id="problems-heading">Problems <span class="muted">'
+        f"({len(problems['problems'])}, {_esc(shown)}{problems_note})</span></h2>"
+        + _status_pills(status_filter, summary)
+        + '<div class="table-wrap"><table class="grid-table problems"><thead><tr>'
+        "<th>Problem</th><th>Tool</th><th>Kind</th><th>Severity</th><th>Data</th>"
+        "<th>Measured cost</th><th>Evidence</th><th>Status</th><th>Fixed in</th>"
+        f"<th>Confirmations</th></tr></thead><tbody>{problem_rows}</tbody></table></div>"
+        '<p class="muted small">Ranked by summed measured lost seconds, then lost tokens, '
+        "then evidence count. Unmeasured reports are counted, never summed.</p></section>"
+        '<section class="panel" aria-labelledby="hubs-heading">'
+        f'<h2 id="hubs-heading">Hubs <span class="muted">({len(hubs["hubs"])}{hubs_note})'
+        "</span></h2>"
+        '<div class="table-wrap"><table class="grid-table hubs"><thead><tr>'
+        "<th>Label</th><th>Hub</th><th>Version</th><th>Last seen</th>"
+        f"</tr></thead><tbody>{hub_rows}</tbody></table></div></section>"
+        f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
+    )
+    return _html_document("AIWorkHub Exchange", body)
+
+
+def render_login_page(*, accounts: str, error: str | None = None, username: str = "") -> str:
+    notice = ""
+    if accounts == ACCOUNTS_MISSING:
+        notice = (
+            '<div class="notice"><p><strong>No account exists yet.</strong> Create one on '
+            "the server machine, then sign in here:</p>"
+            f"<pre><code>{_esc(SET_PASSWORD_COMMAND)}</code></pre></div>"
+        )
+    elif accounts == ACCOUNTS_UNREADABLE:
+        notice = (
+            '<div class="notice"><p><strong>The account file cannot be read.</strong> '
+            "Every login is refused until it is fixed; the server log names the cause.</p>"
+            "</div>"
+        )
+    alert = f'<p class="alert" role="alert">{_esc(error)}</p>' if error else ""
+    body = (
+        '<main class="login"><div class="card">'
+        '<h1 class="brand">AIWorkHub Exchange</h1>'
+        '<p class="muted">Sign in to see the problems your hubs report.</p>'
+        f"{notice}{alert}"
+        '<form class="login-form" method="post" action="/login">'
+        '<label for="username">Username</label>'
+        '<input id="username" name="username" type="text" autocomplete="username" '
+        f'autocapitalize="none" spellcheck="false" maxlength="{USERNAME_MAX_CHARS}" '
+        f'required autofocus value="{_esc(username[:USERNAME_MAX_CHARS])}">'
+        '<label for="password">Password</label>'
+        '<input id="password" name="password" type="password" '
+        f'autocomplete="current-password" maxlength="{MAX_PASSWORD_CHARS}" required>'
+        '<button class="btn btn-primary" type="submit">Sign in</button></form>'
+        '<p class="muted small">The hub token is for hubs only; it never opens this page.</p>'
+        "</div></main>"
+    )
+    return _html_document("Sign in - AIWorkHub Exchange", body, body_class="center")
 
 
 # --------------------------------------------------------------------------- HTTP
 
 
-def token_matches(
-    header_values: Sequence[str] | None, token: bytes, *, allow_basic: bool
-) -> bool:
-    """Accept exactly one Authorization header: Bearer <token>, or Basic with password = token
-    only when allow_basic is set.
+def token_matches(header_values: Sequence[str] | None, token: bytes) -> bool:
+    """Accept exactly one Authorization header of the form Bearer <token>.
 
-    A browser caches Basic credentials and re-sends them on cross-site requests, so
-    Basic is ambient authority; callers allow it for safe (GET) requests only, which
-    keeps a foreign page from driving state changes through a cached login (CSRF).
+    HTTP Basic is refused: a browser caches Basic credentials and re-sends them on
+    cross-site requests (ambient authority), and the token is for hubs, never people.
     """
     if not header_values or len(header_values) != 1:
         return False
     scheme, _, credentials = header_values[0].strip().partition(" ")
-    credentials = credentials.strip()
     try:
-        credential_bytes = credentials.encode("ascii")
+        credential_bytes = credentials.strip().encode("ascii")
     except UnicodeEncodeError:
         return False
-    scheme = scheme.lower()
-    if scheme == "bearer":
-        return hmac.compare_digest(credential_bytes, token)
-    if scheme == "basic" and allow_basic:
-        try:
-            decoded = base64.b64decode(credential_bytes, validate=True)
-        except (binascii.Error, ValueError):
-            return False
-        _user, separator, password = decoded.partition(b":")
-        return bool(separator) and hmac.compare_digest(password, token)
-    return False
+    return scheme.lower() == "bearer" and hmac.compare_digest(credential_bytes, token)
 
 
 def _reject_constant(name: str) -> Any:
@@ -741,8 +1330,9 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - http.server naming
         self._dispatch("POST")
 
-    # Every other method still passes the token gate first and then answers 404,
-    # instead of http.server's unauthenticated 501.
+    # Every other method still passes the gate first (the Bearer token under /api/, a
+    # login session elsewhere) and then answers 404, instead of http.server's
+    # unauthenticated 501.
     def do_HEAD(self) -> None:  # noqa: N802 - http.server naming
         self._dispatch("HEAD")
 
@@ -780,47 +1370,37 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
             )
 
     def _route(self, method: str) -> None:
-        # Basic is accepted for GET only: a browser re-sends cached Basic credentials
-        # cross-site, so every state-changing method requires an explicit Bearer header.
-        allow_basic = method == "GET"
-        if not token_matches(
-            self.headers.get_all("Authorization"), self.server.token, allow_basic=allow_basic
-        ):
-            reason = (
-                "a valid token is required: 'Authorization: Bearer <token>' or HTTP Basic "
-                "with password = token; tokens in the query string are never accepted"
-                if allow_basic
-                else f"{method[:MAX_ROUTE_ECHO_CHARS]} requires 'Authorization: Bearer <token>'; "
-                "HTTP Basic is accepted for GET only and tokens in the query string are "
-                "never accepted"
-            )
+        parts = urlsplit(self.path)
+        route = parts.path
+        if route == "/api" or route.startswith("/api/"):
+            self._route_api(method, route, parts.query)
+        else:
+            self._route_html(method, route, parts.query)
+
+    @staticmethod
+    def _parse_query(raw: str) -> dict[str, list[str]]:
+        try:
+            return parse_qs(raw, keep_blank_values=True, max_num_fields=MAX_QUERY_FIELDS)
+        except ValueError as exc:
+            raise _bad(f"invalid query string: {exc}") from None
+
+    def _route_api(self, method: str, route: str, raw_query: str) -> None:
+        # The machine API takes the hub token as an explicit Bearer header only. A browser
+        # never attaches that header by itself, so no cross-site request can carry it, and
+        # a login session cookie never opens the API.
+        if not token_matches(self.headers.get_all("Authorization"), self.server.token):
             raise RequestError(
                 HTTPStatus.UNAUTHORIZED,
                 "unauthorized",
-                reason,
-                {"WWW-Authenticate": AUTH_REALM_HEADER},
+                "a valid token is required: 'Authorization: Bearer <token>'; tokens in the "
+                "query string and session cookies are never accepted here",
+                {"WWW-Authenticate": AUTH_CHALLENGE_HEADER},
             )
-        parts = urlsplit(self.path)
-        route = parts.path
-        try:
-            query = parse_qs(parts.query, keep_blank_values=True, max_num_fields=MAX_QUERY_FIELDS)
-        except ValueError as exc:
-            raise _bad(f"invalid query string: {exc}") from None
+        query = self._parse_query(raw_query)
         store = self.server.store
-        if method == "GET" and route == "/":
-            self._only_query(query, ())
-            now = _utc_now()
-            page = render_page(store.list_hubs(), store.list_problems(None), now)
-            self._send(HTTPStatus.OK, "text/html; charset=utf-8", page.encode("utf-8"),
-                       HTML_SECURITY_HEADERS)
-        elif method == "GET" and route == "/api/v1/problems":
+        if method == "GET" and route == "/api/v1/problems":
             self._only_query(query, ("status",))
-            status = None
-            if "status" in query:
-                values = query["status"]
-                if len(values) != 1:
-                    raise _bad("status may be given once")
-                status = _choice(values[0], "status", PROBLEM_STATUSES)
+            status = self._single_choice(query, "status", PROBLEM_STATUSES)
             self._send_json(HTTPStatus.OK, store.list_problems(status))
         elif method == "GET" and route == "/api/v1/hubs":
             self._only_query(query, ())
@@ -845,6 +1425,143 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
         else:
             raise _not_found(f"no route for {method} {route[:MAX_ROUTE_ECHO_CHARS]}")
 
+    def _route_html(self, method: str, route: str, raw_query: str) -> None:
+        if route == "/login" and method in ("GET", "POST"):
+            self._only_query(self._parse_query(raw_query), ())
+            if method == "POST":
+                self._login()
+            elif self._session_user() is not None:
+                self._redirect("/")
+            else:
+                self._send_html(HTTPStatus.OK, render_login_page(accounts=self._users()[1]))
+            return
+        if route == "/logout" and method == "POST":
+            self._only_query(self._parse_query(raw_query), ())
+            self._logout()
+            return
+        user = self._session_user()
+        if user is None:
+            # Every other page needs a login session; the hub token never opens HTML.
+            self._redirect("/login")
+            return
+        if method == "GET" and route == "/":
+            query = self._parse_query(raw_query)
+            self._only_query(query, ("status",))
+            status_filter = self._single_choice(query, "status", STATUS_FILTERS)
+            status_filter = status_filter or STATUS_FILTER_ALL
+            store = self.server.store
+            problems = store.list_problems(
+                None if status_filter == STATUS_FILTER_ALL else status_filter
+            )
+            page = render_page(
+                store.list_hubs(),
+                problems,
+                store.summary(),
+                _utc_now(),
+                user=user,
+                status_filter=status_filter,
+            )
+            self._send_html(HTTPStatus.OK, page)
+        else:
+            raise _not_found(f"no route for {method} {route[:MAX_ROUTE_ECHO_CHARS]}")
+
+    # -- browser login
+
+    def _session_cookie(self) -> str | None:
+        raw = self.headers.get_all("Cookie") or []
+        if not raw:
+            return None
+        jar: SimpleCookie = SimpleCookie()
+        try:
+            jar.load("; ".join(raw))
+        except CookieError:
+            return None
+        morsel = jar.get(SESSION_COOKIE)
+        if morsel is None or SESSION_VALUE_RE.fullmatch(morsel.value) is None:
+            return None
+        return morsel.value
+
+    def _session_user(self) -> str | None:
+        cookie = self._session_cookie()
+        return None if cookie is None else self.server.sessions.lookup(cookie)
+
+    def _users(self) -> tuple[Mapping[str, Any], str]:
+        """users.json and its state; an unusable file fails closed (no account matches)."""
+        try:
+            users = load_users(users_path(self.server.store.data_dir))
+        except UsersFileError as exc:
+            sys.stderr.write(f"aiworkhub_exchange: every login is refused: {exc}\n")
+            return {}, ACCOUNTS_UNREADABLE
+        if users is None:
+            return {}, ACCOUNTS_MISSING
+        return users, ACCOUNTS_PRESENT
+
+    def _login(self) -> None:
+        form = self._read_form()
+        username = _form_value(form, "username")
+        password = _form_value(form, "password")
+        address = str(self.client_address[0])
+        throttle = self.server.throttle
+        accepted = False
+        accounts = ACCOUNTS_PRESENT
+        with self.server.login_lock:
+            retry_after = throttle.retry_after(address)
+            if not retry_after:
+                users, accounts = self._users()
+                accepted = verify_login(users, username, password)
+                if accepted:
+                    throttle.reset(address)
+                else:
+                    throttle.record_failure(address)
+        if retry_after:
+            minutes = math.ceil(retry_after / 60)
+            self._send_html(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                render_login_page(
+                    accounts=ACCOUNTS_PRESENT,
+                    error=f"Too many failed logins from this address. Try again in "
+                    f"{minutes} minute{'' if minutes == 1 else 's'}.",
+                ),
+                {"Retry-After": str(retry_after)},
+            )
+            return
+        if not accepted:
+            self._send_html(
+                HTTPStatus.UNAUTHORIZED,
+                render_login_page(
+                    accounts=accounts, error=LOGIN_FAILED_MESSAGE, username=username
+                ),
+            )
+            return
+        cookie = self.server.sessions.create(username)
+        self._redirect(
+            "/",
+            {
+                "Set-Cookie": f"{SESSION_COOKIE}={cookie}; HttpOnly; SameSite=Strict; "
+                f"Path=/; Max-Age={SESSION_MAX_AGE_SECONDS}"
+            },
+        )
+
+    def _logout(self) -> None:
+        cookie = self._session_cookie()
+        if cookie is not None:
+            self.server.sessions.drop(cookie)
+        self._redirect(
+            "/login",
+            {"Set-Cookie": f"{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"},
+        )
+
+    @staticmethod
+    def _single_choice(
+        query: Mapping[str, list[str]], name: str, choices: Sequence[str]
+    ) -> str | None:
+        if name not in query:
+            return None
+        values = query[name]
+        if len(values) != 1:
+            raise _bad(f"{name} may be given once")
+        return _choice(values[0], name, choices)
+
     @staticmethod
     def _only_query(query: Mapping[str, Any], allowed: Sequence[str]) -> None:
         unknown = sorted(set(query) - set(allowed))
@@ -856,7 +1573,8 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
 
     # -- request body
 
-    def _read_json(self) -> Any:
+    def _read_body(self, media_type: str, max_bytes: int) -> bytes:
+        """Read one Content-Length body of the given media type, at most max_bytes long."""
         if self.headers.get("Transfer-Encoding") is not None:
             raise RequestError(
                 HTTPStatus.LENGTH_REQUIRED,
@@ -871,22 +1589,18 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
         if len(lengths) != 1 or CONTENT_LENGTH_RE.fullmatch(lengths[0].strip()) is None:
             raise _bad("Content-Length must be one non-negative integer")
         length = int(lengths[0].strip())
-        if length > MAX_BODY_BYTES:
+        if length > max_bytes:
             raise RequestError(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 "payload_too_large",
-                f"request body is {length} bytes; the limit is {MAX_BODY_BYTES}",
+                f"request body is {length} bytes; the limit is {max_bytes}",
             )
-        # Defense in depth against cross-site form posts: a browser form can only send
-        # urlencoded, multipart or text/plain bodies, so anything but application/json
-        # (parameters such as charset allowed) is refused, a missing Content-Type too.
         content_type = self.headers.get("Content-Type") or ""
-        media_type = content_type.split(";", 1)[0].strip().lower()
-        if media_type != "application/json":
+        if content_type.split(";", 1)[0].strip().lower() != media_type:
             raise RequestError(
                 HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                 "unsupported_media_type",
-                f"Content-Type must be application/json, got "
+                f"Content-Type must be {media_type}, got "
                 f"{content_type[:MAX_ROUTE_ECHO_CHARS]!r}",
             )
         self._body_consumed = True
@@ -894,6 +1608,13 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
         if len(body) != length:
             self.close_connection = True
             raise _bad(f"request body ended after {len(body)} of {length} bytes")
+        return body
+
+    def _read_json(self) -> Any:
+        # Defense in depth against cross-site form posts: a browser form can only send
+        # urlencoded, multipart or text/plain bodies, so anything but application/json
+        # (parameters such as charset allowed) is refused, a missing Content-Type too.
+        body = self._read_body("application/json", MAX_BODY_BYTES)
         try:
             return json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
         except UnicodeDecodeError:
@@ -902,6 +1623,19 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
             raise _bad("malformed JSON: nested too deeply") from None
         except ValueError as exc:
             raise _bad(f"malformed JSON: {exc}") from None
+
+    def _read_form(self) -> dict[str, list[str]]:
+        body = self._read_body("application/x-www-form-urlencoded", MAX_FORM_BYTES)
+        try:
+            return parse_qs(
+                body.decode("ascii"),
+                keep_blank_values=True,
+                max_num_fields=MAX_FORM_FIELDS,
+                encoding="utf-8",
+                errors="strict",
+            )
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise _bad(f"malformed form body: {exc}") from None
 
     def _discard_body(self) -> None:
         """Drain an unread body within the cap so the reply is not lost to a TCP reset."""
@@ -955,6 +1689,25 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
         body = json.dumps(payload, sort_keys=True, ensure_ascii=True).encode("ascii")
         self._send(status, "application/json", body, headers)
 
+    def _send_html(
+        self, status: HTTPStatus, page: str, headers: Mapping[str, str] | None = None
+    ) -> None:
+        self._send(
+            status,
+            "text/html; charset=utf-8",
+            page.encode("utf-8"),
+            {**HTML_SECURITY_HEADERS, **(headers or {})},
+        )
+
+    def _redirect(self, location: str, headers: Mapping[str, str] | None = None) -> None:
+        self._discard_body()
+        self._send(
+            HTTPStatus.SEE_OTHER,
+            "text/html; charset=utf-8",
+            b"",
+            {**HTML_SECURITY_HEADERS, "Location": location, **(headers or {})},
+        )
+
     def _send_error(self, exc: RequestError) -> None:
         if self._responded:
             self.close_connection = True
@@ -995,6 +1748,13 @@ class ExchangeServer(ThreadingHTTPServer):
         self.token = validate_token(token).encode("ascii")
         self.store = store
         self.access_log = access_log
+        # Browser login state lives in this process only: a restart logs everyone out.
+        self.sessions = SessionStore()
+        self.throttle = LoginThrottle()
+        # One login check at a time: the throttle decision, the PBKDF2 run and the
+        # failure count form one step, so parallel guesses cannot pass the limit, and
+        # login floods cost one CPU core at most.
+        self.login_lock = threading.Lock()
         super().__init__(address, ExchangeRequestHandler)
 
 
@@ -1076,8 +1836,60 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def parse_set_password_args(argv: Sequence[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="aiworkhub_exchange set-password",
+        description="Create or replace one login account in <data>/users.json.",
+    )
+    parser.add_argument("username", help=f"account name: {USERNAME_RULE}")
+    parser.add_argument(
+        "--data",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help="data directory that holds users.json (default: exchange_server/data/)",
+    )
+    return parser.parse_args(argv)
+
+
+def _read_new_password() -> str:
+    """Ask twice with getpass on a TTY; otherwise read exactly one line of stdin."""
+    stdin = sys.stdin
+    if stdin is None:
+        raise AccountError("there is no stdin to read the password from")
+    if stdin.isatty():
+        try:
+            first = getpass.getpass("New password: ")
+            second = getpass.getpass("Repeat the password: ")
+        except EOFError:
+            raise AccountError("stdin closed before the password was entered") from None
+        if first != second:
+            raise AccountError("the two passwords do not match")
+        return first
+    # One line only, bounded: a longer line fails the length rule instead of being cut.
+    return stdin.readline(MAX_PASSWORD_CHARS + 2).rstrip("\r\n")
+
+
+def set_password_main(argv: Sequence[str]) -> int:
+    args = parse_set_password_args(argv)
+    try:
+        username = validate_username(args.username)
+        password = validate_new_password(_read_new_password())
+        path = set_password(args.data, username, password)
+    except AccountError as exc:
+        print(f"aiworkhub_exchange set-password: refused: {exc}", file=sys.stderr)
+        return 2
+    except UsersFileError as exc:
+        print(f"aiworkhub_exchange set-password: failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"aiworkhub_exchange set-password: saved account {username!r} in {path}", file=sys.stderr)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = parse_args(argv)
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["set-password"]:
+        return set_password_main(arguments[1:])
+    args = parse_args(arguments)
     try:
         token = load_token(args.token_file)
     except TokenError as exc:
