@@ -40,8 +40,12 @@ from . import workforce_router
 from . import worker_ai_tools_mcp as worker_tools
 
 
-def _manager_context(*, topic: str = "management", target: str | None = None) -> tuple[worker_tools.WorkerToolContext | None, dict[str, Any]]:
-    route = core.manager_bootstrap()
+def _manager_context(
+    *, topic: str = "management", target: str | None = None,
+    route: dict[str, Any] | None = None,
+) -> tuple[worker_tools.WorkerToolContext | None, dict[str, Any]]:
+    # ``route`` lets a caller that already resolved the verified route reuse it.
+    route = core.manager_bootstrap() if route is None else route
     identity = route.get("manager_route") if isinstance(route, dict) else None
     if route.get("role") != "manager" or not isinstance(identity, dict):
         return None, {"ok": False, "error": "verified_manager_identity_required"}
@@ -759,11 +763,39 @@ def source_graph_query(
     return _invoke(call, target=target)
 
 
+def _own_decision_source_ids(route: dict[str, Any]) -> tuple[str, ...]:
+    """Every ``source_id`` this verified route's review decisions are stored under.
+
+    The decision writer names a session ``session_id or thread_id`` while
+    ``_manager_context`` prefers ``thread_id``, and an open Manager Chat seat
+    moves the Codex identity to ``codex_route``.  All of them are this caller.
+    """
+    source_ids: list[str] = []
+    for identity in (route.get("manager_route"), route.get("codex_route")):
+        if not isinstance(identity, dict):
+            continue
+        provider = str(identity.get("provider") or route.get("provider") or "").strip()[:64]
+        for key in ("session_id", "thread_id"):
+            session_id = str(identity.get(key) or "").strip()[:256]
+            if provider and session_id:
+                source_ids.append(
+                    f"manager:{provider}:{session_id}:{learning_commit_store.DECISION_EVENT_TOPIC}"
+                )
+    return tuple(dict.fromkeys(source_ids))
+
+
 def session_current_state(*, topic: str = "management", limit: int = 12) -> dict[str, Any]:
-    return _invoke(
-        lambda ctx: worker_tools.session_current_state(ctx, limit=limit),
-        topic=topic,
-    )
+    route = core.manager_bootstrap()
+    context, manager = _manager_context(topic=topic, route=route)
+    if context is None:
+        return manager
+    result = dict(worker_tools.session_current_state(
+        context, limit=limit, decision_source_ids=_own_decision_source_ids(route),
+    ))
+    result["session_id"] = manager["session_id"]
+    result["manager"] = manager
+    result["surface"] = "manager_mcp"
+    return result
 
 
 def _repair_memory_fts(repo: Path) -> dict[str, Any]:

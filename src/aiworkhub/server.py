@@ -3125,6 +3125,11 @@ def aiworkhub_manager_session_current_state(
 ) -> dict[str, Any]:
     """MANAGER READ: bounded canonical Session Manager current state.
 
+    ``freshness.state`` judges only the topic's own returned rows: current, stale (with
+    age and threshold in seconds) or unknown, which every fallback match reports.
+    ``review_decisions`` lists this session's own newest decisions; ``session_id`` is
+    the verified manager route's.
+
     Args:
         topic: Session topic to read, cut at 128 characters; default management. Falls back to the manager's own thread, then to documents that mention the topic.
         limit: Maximum session documents to return, newest first; default 12, clamped to 1-20.

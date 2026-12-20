@@ -375,6 +375,11 @@ MAX_REWORK_OVERLAY_FILES = 512
 MAX_QUALITY_REVIEW_FINDINGS = 50
 SQLITE_QUERY_TIMEOUT_SECONDS = 5
 SESSION_SNIPPET_CHARS = 280
+# A topic nobody wrote to for a day is history, not the state of current work.
+SESSION_STALE_AFTER_SECONDS = 24 * 60 * 60
+# A newest write further ahead than this is an unusable clock, not a fresh write.
+SESSION_CLOCK_SKEW_SECONDS = 5 * 60
+SESSION_REVIEW_DECISION_LIMIT = 10
 
 
 class WorkerToolError(RuntimeError):
@@ -8022,8 +8027,77 @@ def source_graph_recommendation_roundtrip_gate(
     }
 
 
-def session_current_state(ctx: WorkerToolContext, *, limit: int = 12) -> dict[str, Any]:
+def _session_timestamp(value: Any) -> datetime | None:
+    """A stored document timestamp as aware UTC, or ``None`` when unreadable."""
+    try:
+        parsed = datetime.fromisoformat(str(value or "").strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _session_freshness(timestamps: Sequence[Any]) -> dict[str, Any]:
+    """Judge the newest readable write among exactly the rows a reply returns.
+
+    ``unknown`` covers no rows, no readable timestamp and a newest write further
+    in the future than clock skew explains: none of those proves currency.
+    """
+    dated = [
+        (parsed, str(value)) for value in timestamps
+        if (parsed := _session_timestamp(value)) is not None
+    ]
+    freshness: dict[str, Any] = {
+        "state": "unknown", "last_write_at": None, "age_seconds": None,
+        "stale_after_seconds": SESSION_STALE_AFTER_SECONDS,
+        "unreadable_timestamp_count": len(timestamps) - len(dated),
+    }
+    if not dated:
+        freshness["reason"] = "no_readable_timestamp" if timestamps else "no_rows"
+        return freshness
+    newest, freshness["last_write_at"] = max(dated)
+    age = (datetime.now(timezone.utc) - newest).total_seconds()
+    if age < -SESSION_CLOCK_SKEW_SECONDS:
+        freshness["reason"] = "newest_timestamp_in_future"
+        return freshness
+    freshness["age_seconds"] = max(0, int(age))
+    freshness["state"] = (
+        "stale" if freshness["age_seconds"] > SESSION_STALE_AFTER_SECONDS else "current"
+    )
+    return freshness
+
+
+def _session_decision_item(row: sqlite3.Row) -> dict[str, Any]:
+    """The bounded identity of one stored review decision.
+
+    The path list sorts first in the stored JSON and can fill a whole snippet,
+    so the fields are read by name; an unreadable document says so.
+    """
+    keys = row.keys()
+    item: dict[str, Any] = {
+        "source_id": row["source_id"],
+        "timestamp": row["timestamp"] if "timestamp" in keys else None,
+    }
+    try:
+        stored = json.loads(row["content"] or "")
+    except ValueError:
+        stored = None
+    if not isinstance(stored, dict):
+        return {**item, "decision": "unreadable", "snippet": str(row["content"] or "")[:SESSION_SNIPPET_CHARS]}
+    for name in ("decision", "task_id", "request_id", "failure_category"):
+        item[name] = str(stored.get(name) or "")[:SESSION_SNIPPET_CHARS]
+    return item
+
+
+def session_current_state(
+    ctx: WorkerToolContext, *, limit: int = 12, decision_source_ids: Sequence[str] = (),
+) -> dict[str, Any]:
     """Bounded Session Manager current-state, scoped to this task's topic.
+
+    ``freshness`` judges only the returned rows.  ``decision_source_ids`` names
+    the calling manager session's own review-decision documents; it comes from
+    the verified manager route and is ignored for any non-manager context.
 
     Self-contained (B878): reads the canonical transcript-graph database
     directly (``documents`` / ``documents_fts``) in-process, bounded to
@@ -8121,11 +8195,25 @@ def session_current_state(ctx: WorkerToolContext, *, limit: int = 12) -> dict[st
             ).fetchall()
             if rows:
                 match_kind = "content_substring"
+        # A separate section with its own timestamps: a decision is another topic's
+        # write, so it must not refresh this topic's evidence or freshness.
+        manager_fields: dict[str, Any] = {}
+        if manager_identity is not None:
+            own_ids = tuple(decision_source_ids)
+            decision_rows = con.execute(
+                select_sql
+                + f"WHERE source_id IN ({','.join('?' * len(own_ids))}) "
+                + f"ORDER BY {order_by} LIMIT ?",
+                (*own_ids, SESSION_REVIEW_DECISION_LIMIT + 1),
+            ).fetchall() if own_ids else []
+            manager_fields = {
+                "review_decisions": [
+                    _session_decision_item(row)
+                    for row in decision_rows[:SESSION_REVIEW_DECISION_LIMIT]
+                ],
+                "review_decisions_truncated": len(decision_rows) > SESSION_REVIEW_DECISION_LIMIT,
+            }
         store_rows = int(con.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
-        last_write_at: str | None = None
-        if "timestamp" in doc_columns:
-            last_write = con.execute("SELECT MAX(timestamp) FROM documents").fetchone()
-            last_write_at = str(last_write[0]) if last_write and last_write[0] else None
     except sqlite3.Error as exc:
         return _violation(ctx, tool, f"tool_query_failed:{tool}:{exc}"[:160])
     except WorkerToolError as exc:
@@ -8151,13 +8239,22 @@ def session_current_state(ctx: WorkerToolContext, *, limit: int = 12) -> dict[st
         ).hexdigest()
         evidence_rows.append((item, identity))
     evidence = [item for item, _identity in evidence_rows]
-    state = "unknown" if not evidence else "current"
+    freshness = _session_freshness([item["timestamp"] for item in evidence])
+    if evidence and match_kind != "exact_source":
+        # Broadened rows are other topics' writes: they date themselves, and say
+        # nothing about whether the requested topic is current.
+        freshness.update(
+            state="unknown", age_seconds=None, reason=f"broadened_match:{match_kind}",
+        )
+    state = freshness["state"]
+    last_write_at = freshness["last_write_at"]
     payload = {
         "topic": ctx.session_topic, "state": state, "evidence_count": len(evidence),
         "evidence": evidence,
         "match_kind": match_kind,
         "store_rows": store_rows,
         "last_write_at": last_write_at,
+        "stale_after_seconds": SESSION_STALE_AFTER_SECONDS,
         "authority": {
             "source": session_binding.authority_source,
             "state": session_binding.authority_state,
@@ -8253,9 +8350,13 @@ def session_current_state(ctx: WorkerToolContext, *, limit: int = 12) -> dict[st
         },
     )
     return {
+        **manager_fields,
         "ok": True, "tool": tool, "topic": ctx.session_topic, "limit": limit,
         "truncated": truncated, "hit_count": hit_count, "bytes": bytes_returned,
         "match_kind": match_kind, "store_rows": store_rows, "last_write_at": last_write_at,
+        # The age moves on every call, so it stays out of the hashed content: there
+        # it would defeat the unchanged-reference replay, and a delta would omit it.
+        "freshness": freshness,
         "content": returned_text, "cache_hit": delta_applied,
         "delta_receipt": delta_applied,
         "unchanged_reference": unchanged_reference,
