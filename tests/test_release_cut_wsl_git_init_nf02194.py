@@ -54,7 +54,15 @@ EXTRACT = release_cut._wsl_guarded_script(
 )
 CLEAR = release_cut._wsl_guarded_script(
     PurePosixPath(SCRATCH),
-    ("rm", "-rf", "--", TREE, f"{SCRATCH}/head.tar", f"{release_cut.WSL_BASETEMP_PREFIX}{VERSION}"),
+    (
+        "rm",
+        "-rf",
+        "--",
+        TREE,
+        f"{SCRATCH}/head.tar",
+        f"{release_cut.WSL_BASETEMP_PREFIX}{VERSION}",
+        f"{release_cut.WSL_BASETEMP_PREFIX}{VERSION}-shims",
+    ),
 )
 
 

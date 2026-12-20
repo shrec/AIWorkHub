@@ -76,6 +76,11 @@ WSL_IMPORT_PROBE = "import pytest, xdist, pytest_timeout"
 WSL_VENV_PYTHON = "/root/aiwh-ci-venv/bin/python"
 RELEASE_SHA = "0123456789abcdef0123456789abcdef01234567"
 BUMPED = [release_metadata.CANONICAL_VERSION_FILE, *release_metadata.PROJECTION_FILES]
+# NF-2026-02900: what every WSL suite run starts with, before its own env and pytest;
+# tests/test_release_wsl_real_cli_nf02900.py asserts what it holds.
+WSL_SHIMS = release_cut._wsl_shimmed(
+    PurePosixPath(f"{WSL_BASETEMP}-shims"), release_cut._wsl_shim_names(), []
+)
 
 STEP_ORDER = [
     "version",
@@ -784,7 +789,8 @@ def test_every_wsl_tree_command_is_guarded_and_names_only_absolute_linux_paths(
     ]
     tree, archive = WSL_TREE, f"{LINUX_SCRATCH}/head.tar"
     assert guarded[0][4] == (
-        f"cd -- {LINUX_SCRATCH} || exit 97; exec rm -rf -- {tree} {archive} {WSL_BASETEMP}"
+        f"cd -- {LINUX_SCRATCH} || exit 97; "
+        f"exec rm -rf -- {tree} {archive} {WSL_BASETEMP} {WSL_BASETEMP}-shims"
     )
     assert _guarded(guarded[1]) == (LINUX_SCRATCH, ["mkdir", "--", tree])
     assert _guarded(guarded[2]) == (LINUX_SCRATCH, ["tar", "-xf", archive, "-C", tree])
@@ -887,7 +893,9 @@ def test_wsl_python_names_the_interpreter_of_the_preflight_the_wsl_suite_and_the
     (preflight,) = [call.argv for call in runner.calls if call.argv[:2] == ("wsl", "--cd")]
     assert preflight[2:] == (str(root), "-e", python, "-c", WSL_IMPORT_PROBE)
     (suite,) = runner.argv_of("wsl pytest")
-    assert _guarded(suite)[1][:5] == ["env", "PYTHONPATH=src", python, "-m", "pytest"]
+    run = _guarded(suite)[1]
+    assert run[: len(WSL_SHIMS)] == WSL_SHIMS
+    assert run[len(WSL_SHIMS) :][:5] == ["env", "PYTHONPATH=src", python, "-m", "pytest"]
 
 
 @pytest.mark.parametrize(
@@ -940,7 +948,15 @@ def test_the_wsl_basetemp_is_under_wsl_tmp_and_removed_after_the_run_pass_or_fai
     assert before == after
     assert _guarded(after) == (
         LINUX_SCRATCH,
-        ["rm", "-rf", "--", WSL_TREE, f"{LINUX_SCRATCH}/head.tar", WSL_BASETEMP],
+        [
+            "rm",
+            "-rf",
+            "--",
+            WSL_TREE,
+            f"{LINUX_SCRATCH}/head.tar",
+            WSL_BASETEMP,
+            f"{WSL_BASETEMP}-shims",
+        ],
     )
 
 
@@ -1071,7 +1087,8 @@ def test_a_green_first_run_makes_no_rerun_and_both_suite_commands_stay_byte_iden
             "-e",
             "sh",
             "-c",
-            f"cd -- {WSL_TREE} || exit 97; exec env PYTHONPATH=src python3 -m pytest "
+            f"cd -- {WSL_TREE} || exit 97; exec {shlex.join(WSL_SHIMS)} "
+            "env PYTHONPATH=src python3 -m pytest "
             f"-q -rfE {PYTEST_TIMEOUT} {HANG} -p no:cacheprovider -o pythonpath= -n 12 "
             f"{NO_RESTART} "
             f"-p {PROGRESS_PLUGIN} {PROGRESS_OPTION}={LINUX_SCRATCH}/wsl_tests_progress.jsonl "
@@ -1194,6 +1211,7 @@ def test_a_wsl_node_that_passes_alone_continues_the_cut_and_the_report_names_it(
     assert _guarded(rerun) == (
         WSL_TREE,
         [
+            *WSL_SHIMS,
             "env",
             "PYTHONPATH=src",
             "python3",

@@ -127,7 +127,11 @@ The cut:
                   suite, git init, add -A and commit (identity given with -c)
                   make the extracted tree a one-commit repository, which the
                   tests that run git against the checkout need, and a failing
-                  git command stops the cut with its stderr
+                  git command stops the cut with its stderr. Every run of the
+                  suite finds failing shims of the provider CLIs first on PATH
+                  (NF-2026-02900), written to
+                  /tmp/aiworkhub-release-VERSION-shims, so no test starts a
+                  real one
   receipt         scripts/release_receipt.py record
   tag             git tag vVERSION
   store_check     the four tracked stores are not behind this cut's snapshot;
@@ -308,6 +312,18 @@ WSL_TREE_GIT_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("git", "init", "-q"),
     ("git", *WSL_TREE_GIT_IDENTITY, "add", "-A"),
     ("git", *WSL_TREE_GIT_IDENTITY, "commit", "-q", "-m", "release-tree"),
+)
+# NF-2026-02900: in WSL a provider CLI name can resolve to the Windows CLI through interop,
+# so a test that reached a probe (``opencode models``) started a real session. Every WSL
+# suite run puts failing shims first on PATH (_wsl_shimmed): the names the adapters resolve
+# (_wsl_shim_names) and these two, which no adapter resolves today. Only the cut does this.
+WSL_EXTRA_SHIM_NAMES: tuple[str, ...] = ("glm", "kimi")
+# What a suite run exits with when a shim cannot be written, so pytest never starts.
+WSL_SHIM_FAILED = 96
+WSL_SHIM_LINES: tuple[str, ...] = (
+    "#!/bin/sh",
+    'echo "release cut: a WSL test tried to start the real CLI ${0##*/} $*" >&2',
+    "exit 1",
 )
 # parallelism_fallback in .aiworkhub/config/development_rules.json: at least a
 # quarter of the cores stays free for the MCP server and editor on this host.
@@ -1106,6 +1122,37 @@ def _wsl_guarded_script(directory: PurePosixPath, inner: Sequence[str]) -> str:
     return f"{guard}; exec {shlex.join(inner)}"
 
 
+def _wsl_shim_names() -> tuple[str, ...]:
+    """The provider CLI names a WSL suite run shims: every command an adapter resolves on
+    PATH (runtime_adapters.ADAPTER_EXECUTABLES, this interpreter excluded, as a shim of it
+    would end the run) and WSL_EXTRA_SHIM_NAMES."""
+
+    executables = _src_module("aiworkhub.runtime_adapters").ADAPTER_EXECUTABLES.values()
+    return tuple(sorted({*executables, *WSL_EXTRA_SHIM_NAMES} - {sys.executable}))
+
+
+def _wsl_shimmed(
+    directory: PurePosixPath, names: Sequence[str], inner: Sequence[str]
+) -> list[str]:
+    """``inner`` run with a failing shim of each of ``names`` first on PATH.
+
+    ``directory`` and ``inner`` are positional arguments of the ``sh -c`` script, so $PATH
+    expands in WSL and inner's tokens stay tokens of the guarded script, where
+    _suite_option reads them. The shims are written again before every run; one that
+    cannot be written ends the command with WSL_SHIM_FAILED before ``inner`` starts.
+    """
+
+    failed = f"|| exit {WSL_SHIM_FAILED}"
+    script = (
+        f'd=$1; shift; mkdir -p -- "$d" {failed}; '
+        f"for n in {shlex.join(names)}; do "
+        f"printf '%s\\n' {shlex.join(WSL_SHIM_LINES)} > \"$d/$n\" "
+        f'&& chmod +x "$d/$n" {failed}; done; '
+        'PATH="$d:$PATH"; export PATH; exec "$@"'
+    )
+    return ["sh", "-c", script, "sh", str(directory), *inner]
+
+
 def _summary_node_id(line: str) -> str | None:
     """The node id on one ``FAILED``/``ERROR`` short-summary line, else None."""
 
@@ -1764,6 +1811,14 @@ class ReleaseCut:
 
         return PurePosixPath(f"{WSL_BASETEMP_PREFIX}{self.version}-tree")
 
+    @property
+    def wsl_shim_dir(self) -> PurePosixPath:
+        """Where a WSL suite run writes its failing CLI shims (_wsl_shimmed): a sibling of
+        wsl_basetemp, which pytest clears, and of wsl_tree, whose checkout the suite's git
+        tests inspect."""
+
+        return PurePosixPath(f"{WSL_BASETEMP_PREFIX}{self.version}-shims")
+
     # -- the run -----------------------------------------------------------
 
     def run(self) -> int:
@@ -2033,11 +2088,13 @@ class ReleaseCut:
         # any other run, each serial rerun included, an in-flight record of its own. That
         # path is derived here, never passed in, so the step, the plan and any later caller
         # build one and the same command.
+        # NF-2026-02900: every run, resumed and rerun ones included, goes through
+        # _wsl_shimmed, so no test reaches a real provider CLI through WSL interop.
         scratch = self.wsl_scratch
         progress: tuple[str, ...] = ()
         if scratch is not None:
             progress = _progress_args(scratch / self._record_name("wsl_tests", nodes))
-        return [
+        pytest_run = [
             "env",
             "PYTHONPATH=src",
             self.options.wsl_python,
@@ -2058,6 +2115,7 @@ class ReleaseCut:
             f"{BASETEMP_OPTION}{self.wsl_basetemp}",
             *(nodes or self.wsl_test_targets),
         ]
+        return _wsl_shimmed(self.wsl_shim_dir, _wsl_shim_names(), pytest_run)
 
     @staticmethod
     def _package_argv() -> list[str]:
@@ -2131,8 +2189,9 @@ class ReleaseCut:
             "Linux filesystem, committed there by "
             f"{', then '.join(shlex.join(argv) for argv in WSL_TREE_GIT_COMMANDS)}, "
             f"each WSL command behind 'cd -- DIR || exit {WSL_CD_FAILED}'; MSYS_NO_PATHCONV=1 "
-            f"{shlex.join(self._wsl_test_command())} in {self.wsl_tree}; the tree, head.tar and "
-            f"{self.wsl_basetemp} removed before and after; baseline {baseline}",
+            f"{shlex.join(self._wsl_test_command())} in {self.wsl_tree}; the tree, head.tar, "
+            f"{self.wsl_shim_dir} and {self.wsl_basetemp} removed before and after; "
+            f"baseline {baseline}",
             "receipt": shlex.join(self._receipt_argv()),
             "tag": f"git tag {self.tag}",
             "store_snapshot": "aiworkhub.shared_store_guard.snapshot copies the four tracked "
@@ -3197,7 +3256,15 @@ class ReleaseCut:
         # in for the whole run lies on the Linux filesystem (wsl_tree).
         scratch = self._wsl_scratch()
         tree, archive = self.wsl_tree, scratch / "head.tar"
-        clear = ("rm", "-rf", "--", str(tree), str(archive), str(self.wsl_basetemp))
+        clear = (
+            "rm",
+            "-rf",
+            "--",
+            str(tree),
+            str(archive),
+            str(self.wsl_basetemp),
+            str(self.wsl_shim_dir),
+        )
         self._require(self._wsl_in(scratch, clear), "clearing the previous WSL tree")
         try:
             output = self.scratch / "head.tar"
@@ -3266,6 +3333,11 @@ class ReleaseCut:
         if done.returncode == 0:
             self._verdict("wsl_tests", ())
             return f"WSL suite passed: {summary}"
+        if done.returncode == WSL_SHIM_FAILED:
+            raise StepFailed(
+                f"the failing CLI shims could not be written to {self.wsl_shim_dir}, so the "
+                f"WSL suite did not start (exit {done.returncode}): {summary} (log {log})"
+            )
         if done.returncode != 1:
             raise StepFailed(f"WSL pytest exited {done.returncode}: {summary} (log {log})")
         failing = failing_node_ids(done.output)

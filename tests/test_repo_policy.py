@@ -19,6 +19,18 @@ def _initialized_root(tmp_path: Path) -> Path:
     return root
 
 
+def _stub_opencode_models_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NF-2026-02900: ``build_preflight`` probes every adapter, whatever it was asked for.
+
+    With ``resolve_executable`` stubbed to "claude" for all of them, the OpenCode row ran
+    ``claude models``: a real Claude Code session with the prompt "models".
+    """
+
+    monkeypatch.setattr(
+        repo_policy, "_cached_opencode_models", lambda *args, **kwargs: ([], None)
+    )
+
+
 def _native_cli_sandbox_backend() -> str:
     """A sandbox_backend value that does NOT itself fail-close a native CLI.
 
@@ -554,6 +566,7 @@ def test_preflight_filters_disabled_observed_models_without_hiding_reachability(
 def _reconciler_ready_preflight_deps(monkeypatch: pytest.MonkeyPatch) -> None:
     """Everything except the reconciler is healthy, so it alone moves status."""
 
+    _stub_opencode_models_probe(monkeypatch)
     monkeypatch.setattr(repo_policy, "_is_windows_host", lambda: False)
     monkeypatch.setattr(
         repo_policy.task_store,
@@ -1060,6 +1073,7 @@ def _preflight_on_host(
             "blocker_reason": "",
         },
     )
+    _stub_opencode_models_probe(monkeypatch)
     return repo_policy.build_preflight(root, adapter_id="claude_cli")
 
 
@@ -1470,6 +1484,7 @@ def test_a_credential_blocker_is_never_published_as_a_sandbox_reason(
         },
     )
 
+    _stub_opencode_models_probe(monkeypatch)
     report = repo_policy.build_preflight(root, adapter_id="claude_cli")
     row = {item["adapter_id"]: item for item in report["providers"]}["claude_cli"]
 
@@ -1714,7 +1729,9 @@ def test_an_unvouched_identifier_is_emptied_rather_than_given_a_reason_token() -
     )
 
 
-def test_build_preflight_warms_the_settings_catalog_handoff(tmp_path: Path) -> None:
+def test_build_preflight_warms_the_settings_catalog_handoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """NF-2026-... (OpenCode never appeared in model settings, take two).
 
     workforce_catalog.cached_preflight_snapshot / _settings_preflight_
@@ -1732,6 +1749,7 @@ def test_build_preflight_warms_the_settings_catalog_handoff(tmp_path: Path) -> N
     so warming the handoff there closes the gap regardless of call order.
     """
 
+    _stub_opencode_models_probe(monkeypatch)
     root = _initialized_root(tmp_path)
     assert workforce_catalog.cached_preflight_snapshot(root) is None
 
