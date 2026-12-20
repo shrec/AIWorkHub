@@ -1488,8 +1488,14 @@ def network_reachable() -> bool:
 _QUALITY_REVIEW_OWNED = "quality_review_owned_by_review_orchestrator"
 
 
+def is_quota_wait_parked(card: Any) -> bool:
+    """NF-2026-02884: whether a card is parked by a provider quota refusal (``quota_wait``)."""
+    transient = card.get("transient_retry") if isinstance(card, dict) else None
+    return isinstance(transient, dict) and str(transient.get("kind") or "") == "quota_wait"
+
+
 def _reviewer_relaunch_refusal(
-    db: Path, task_id: str, reviewer_launch: LaunchFn | None,
+    db: Path, task_id: str, reviewer_launch: LaunchFn | None, *, quota_wait: bool = False,
 ) -> str:
     """Why a due reviewer card is not relaunched by this scan, or ``""``.
 
@@ -1497,6 +1503,10 @@ def _reviewer_relaunch_refusal(
     reviewer at all; a card among the review orchestrator's own route attempts
     is retried by the orchestrator, never twice. An unreadable owner fails
     closed under a named reason.
+
+    NF-2026-02884: the one owned-card exception is a ``quota_wait`` park. The
+    orchestrator's NF-2026-02277 same-route retry does not cover a child parked
+    by a provider quota refusal, so the resume belongs to this scan.
     """
     if reviewer_launch is None:
         return _QUALITY_REVIEW_OWNED
@@ -1506,7 +1516,7 @@ def _reviewer_relaunch_refusal(
         owned = review_orchestrator.orchestrator_owns_reviewer_task(db, task_id)
     except Exception as exc:  # noqa: BLE001 -- unknown owner is never "nobody"
         return "quality_review_owner_unreadable:" + type(exc).__name__[:80]
-    return _QUALITY_REVIEW_OWNED if owned else ""
+    return _QUALITY_REVIEW_OWNED if owned and not quota_wait else ""
 
 
 def reconcile_transient_due(
@@ -1611,13 +1621,18 @@ def reconcile_transient_due(
         # owner, so it is relaunched here through ``reviewer_launch`` -- same
         # lens, target request, runner and adapter -- inside this same
         # transient budget. A card the review orchestrator launched stays its
-        # own: its same-route retry (NF-2026-02277) buys the successor.
+        # own: its same-route retry (NF-2026-02277) buys the successor. The one
+        # exception is a quota_wait park (NF-2026-02884): that same-route retry
+        # does not cover a child parked by a provider quota refusal, so this
+        # scan owns its resume through the same bound reviewer path.
         launch_fn = launch
         if (child.topic or "") == "quality_review" or (
             isinstance(child.card, dict)
             and child.card.get("topic") == "quality_review"
         ):
-            refusal = _reviewer_relaunch_refusal(db, child.task_id, reviewer_launch)
+            refusal = _reviewer_relaunch_refusal(
+                db, child.task_id, reviewer_launch, quota_wait=is_quota_wait_parked(child.card),
+            )
             if refusal or reviewer_launch is None:
                 outcome["skipped"].append(
                     {"task_id": child.task_id, "reason": refusal or _QUALITY_REVIEW_OWNED}
