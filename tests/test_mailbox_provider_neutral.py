@@ -629,6 +629,18 @@ def test_health_without_a_mailbox_route_is_never_green(repo, monkeypatch):
     assert health["mailbox_subscription"] == "passive_mailbox"
     assert health["mailbox_subscription_reason"] == "mailbox_route_unverified"
     assert health["mailbox_route"] == {}
+    assert health["wake_path"] == {"state": "unknown", "reason": "mailbox_route_unverified"}
+    assert "blockers" not in health
+
+
+def test_a_missing_wake_path_is_a_blocker_only_on_a_claude_route(repo, monkeypatch):
+    # NF-2026-02905: an OpenCode route reports the gap but never the Claude blocker.
+    _publish_opencode(repo)
+    _review_task("T-OC-WAIT", "opencode", _SES)
+    health = _health(monkeypatch)
+    assert health["wake_path"]["state"] == "missing"
+    assert health["wake_path"]["waiting_cards"] == 1
+    assert "blockers" not in health
 
 
 # --- 4. metadata and guard classification --------------------------------------------

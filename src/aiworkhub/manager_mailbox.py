@@ -15,10 +15,13 @@ loop without assembling it by hand:
 * :func:`opencode_manager_identity` -- the fail-closed OpenCode manager
   identity, bound to the exact repository and OpenCode session.
 * :func:`mailbox_block` -- the ``mailbox`` block ``manager_bootstrap``
-  returns: delivery mode, the exact watcher argv, and the wait/ack tool names.
+  returns: delivery mode, the exact watcher argv, the wait/ack tool names and
+  the ``owner_escalations`` of ``review_wait_escalation``.
 * :func:`subscription_health` -- ``subscribed`` only while a live watcher
   lease (the ``manager_callback_watch`` heartbeat naming this route's
-  provider) exists for the route, ``passive_mailbox`` otherwise.
+  provider) exists for the route, ``passive_mailbox`` otherwise.  Both carry
+  ``wake_path``; on a Claude route with waiting work and no lease they also
+  carry ``blockers: ["wake_path_missing"]`` (NF-2026-02905).
 
 OpenCode route descriptor (the OpenCode side of the contract): the process
 that owns an OpenCode session -- the OpenCode CLI/TUI, through its AIWorkHub
@@ -50,6 +53,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from . import callback_store
+from . import review_wait_escalation
 from . import tool_guard_hook
 # The single cross-platform pid-identity primitive (pid reuse fencing).
 from .runtime_temp import process_start_ticks
@@ -60,6 +64,9 @@ CLAUDE_PROVIDER = "claude"
 # The routes that receive callbacks through this mailbox (wait/ack + watcher).
 MAILBOX_PROVIDERS: tuple[str, ...] = (CLAUDE_PROVIDER, OPENCODE_PROVIDER)
 SUBSCRIBED_DELIVERY = "subscribed"
+WATCHER_LEASE_ABSENT = "watcher_lease_absent"
+# The blocker health names while callbacks or cards wait and nothing can wake the manager.
+WAKE_PATH_MISSING = "wake_path_missing"
 WATCH_TIMEOUT_SECONDS = 86400
 
 OPENCODE_ROUTE_DIR_PARTS = (".aiworkhub", "runtime", "manager_routes", "opencode")
@@ -408,7 +415,67 @@ def _subscription(root: str | Path, route: MailboxRoute | None) -> dict[str, str
         return {"delivery_mode": _passive_delivery(), "reason": f"watcher_lease_unreadable:{type(exc).__name__}"}
     if live:
         return {"delivery_mode": SUBSCRIBED_DELIVERY, "reason": ""}
-    return {"delivery_mode": _passive_delivery(), "reason": "watcher_lease_absent"}
+    return {"delivery_mode": _passive_delivery(), "reason": WATCHER_LEASE_ABSENT}
+
+
+def _oldest_instant(stamps: Sequence[str]) -> str:
+    """The earliest of ``stamps`` as ISO-8601, else '' (none, or one is unreadable)."""
+
+    parsed = [callback_store.parse_utc_timestamp(stamp) for stamp in stamps]
+    known = [stamp for stamp in parsed if stamp is not None]
+    return min(known).isoformat() if known and len(known) == len(parsed) else ""
+
+
+def _wake_path(root: str | Path, route: MailboxRoute | None, state: Mapping[str, str]) -> dict[str, Any]:
+    """``wake_path``, plus ``blockers`` when nothing can wake a Claude manager.
+
+    ``state`` is the route's :func:`_subscription`.  ``missing`` means callbacks
+    or cards of this route wait while no watcher lease exists; only a Claude
+    route makes that a blocker (NF-2026-02905).  An unreadable lease is no lease,
+    as in :func:`_subscription`, and its ``reason`` is named; an unreadable store
+    is ``unknown``, never ``idle``.  Read-only; never raises.
+    """
+
+    if state["delivery_mode"] == SUBSCRIBED_DELIVERY:
+        return {"wake_path": {"state": "live"}}
+    if route is None:
+        return {"wake_path": {"state": "unknown", "reason": state["reason"]}}
+    try:
+        from . import core  # lazy: core imports this module
+
+        conn = core._canonical_connect(readonly=True, repo=root)
+        try:
+            backlog = callback_store.manager_inbox_backlog(
+                conn, provider=route.provider, origin_thread_id=route.origin,
+            )
+            waiting = review_wait_escalation.read_waiting_cards(conn)
+        finally:
+            conn.close()
+        callbacks = int(backlog["backlog_count"])
+        cards = [
+            card for card in waiting
+            if card.origin_thread_id == route.origin and card.provider in ("", route.provider)
+        ]
+        if not callbacks and not cards:
+            return {"wake_path": {"state": "idle"}}
+        stamps = [card.waiting_since for card in cards]
+        if callbacks:
+            stamps.append(str(backlog["oldest_pending_at"]))
+        missing: dict[str, Any] = {
+            "wake_path": {
+                "state": "missing",
+                "waiting_callbacks": callbacks,
+                "waiting_cards": len(cards),
+                "oldest_waiting_at": _oldest_instant(stamps),
+            }
+        }
+    except Exception as exc:  # noqa: BLE001 -- health must never raise
+        return {"wake_path": {"state": "unknown", "reason": type(exc).__name__}}
+    if state["reason"] != WATCHER_LEASE_ABSENT:
+        missing["wake_path"]["reason"] = state["reason"]
+    if route.provider == CLAUDE_PROVIDER:
+        missing["blockers"] = [WAKE_PATH_MISSING]
+    return missing
 
 
 def subscription_health(root: str | Path, identity: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -416,6 +483,8 @@ def subscription_health(root: str | Path, identity: Mapping[str, Any] | None) ->
 
     ``identity`` is the route health already verified (Claude); without one
     the OpenCode route is resolved.  Never raises; never green by default.
+    ``dispatcher_health`` merges these keys over its own, so this never returns
+    ``ok`` or ``problems``: a missing wake path is named in ``blockers``.
     """
 
     try:
@@ -429,6 +498,7 @@ def subscription_health(root: str | Path, identity: Mapping[str, Any] | None) ->
         "mailbox_subscription": state["delivery_mode"],
         "mailbox_subscription_reason": state["reason"],
         "mailbox_route": {"provider": route.provider, "origin_thread_id": route.origin} if route else {},
+        **_wake_path(root, route, state),
     }
 
 
@@ -485,4 +555,9 @@ def mailbox_block(manager_route: Mapping[str, Any] | None, root: str | Path) -> 
     }
     if route.provider == CLAUDE_PROVIDER:
         block["alias_tools"] = list(waiting.CLAUDE_CALLBACK_TOOLS)
+    block.update(_wake_path(root, route, state))
+    try:
+        block.update(review_wait_escalation.check_escalations(root))
+    except Exception as exc:  # noqa: BLE001 -- the block must stay available
+        block.update(owner_escalations=[], owner_escalations_error=f"unavailable:{type(exc).__name__}")
     return block

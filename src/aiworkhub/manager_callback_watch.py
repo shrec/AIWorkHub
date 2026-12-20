@@ -22,7 +22,10 @@ it emits one ``callback_pending`` JSON line per batch identity (the peek's
 ``batch_id``, else the batch's canonical JSON) not yet emitted by this process,
 then keeps polling until ``--timeout``.  The same batch peeked on later polls is
 never re-emitted; the seen-set keeps only the last ``FOLLOW_SEEN_LIMIT`` ids.
-It still only peeks.
+It still only peeks.  Expiry at ``--timeout`` is normal, even while a batch is
+pending: the watcher never re-arms itself.  On a Claude route the Stop hook
+does (``tool_guard_hook.watch_wake``), and until then ``manager_mailbox`` health
+names the gap as ``wake_path_missing`` (NF-2026-02905).
 
 Exit codes: 0 callback pending, 3 timeout, 2 store error.  With ``--follow``
 the process ends only on timeout (3) or a store error (2).  A not-ready store
