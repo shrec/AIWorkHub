@@ -292,6 +292,31 @@ def evaluate_state(
             return opencode_identity_default_enabled(model)
     return True
 
+
+def disabled_policy_keys(
+    state: Mapping[str, Any], *, provider: str, adapter: str, model: str
+) -> list[str]:
+    """Return the policy keys that keep one launch route off; empty means enabled.
+
+    A route passes two gates: the repository-policy owner identity
+    (:func:`policy_route_identity`) and the vendor spelling of the same
+    transport.  Each closed gate is named by the outermost switch that is off.
+    """
+    keys: list[str] = []
+    for owner, transport in (policy_route_identity(provider, adapter), (provider, adapter)):
+        if evaluate_state(state, provider=owner, adapter=transport, model=model):
+            continue
+        if not state["providers"].get(owner, DEFAULT_ENABLED):
+            key = f"providers.{owner}"
+        elif not state["adapters"].get(owner, {}).get(transport, DEFAULT_ENABLED):
+            key = f"adapters.{owner}.{transport}"
+        else:
+            key = f"models.{owner}.{transport}.{model}"
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
 @contextmanager
 def _update_lock(path: Path):
     """Serialize revision compare-and-swap across editor host processes."""

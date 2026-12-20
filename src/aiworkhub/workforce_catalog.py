@@ -506,6 +506,110 @@ def policy_route_identity(provider: str, adapter_id: str) -> tuple[str, str]:
     return model_settings.policy_route_identity(provider, adapter_id)
 
 
+POLICY_BLOCKER = "repository_model_policy"
+WORKER_DISABLED_BLOCKER = "worker_disabled_in_workforce_catalog"
+
+
+def _policy_identity(provider: str, adapter_id: str, model: str) -> dict[str, str]:
+    """The exact repository-policy leaf that owns one launch route."""
+    owner, transport = policy_route_identity(provider, adapter_id)
+    return {"provider": owner, "adapter": transport, "model": model}
+
+
+def _set_model_policy(
+    root: Path,
+    worker: Mapping[str, Any],
+    enabled: bool,
+    *,
+    actor: Mapping[str, str],
+    revision: int,
+) -> None:
+    """Toggle ``worker``'s models.json leaf through the dashboard's own path.
+
+    An enable also opens the vendor spelling of the same route: the launcher
+    checks both gates, and this worker's reply names both.
+    """
+    provider, adapter_id, model = worker["provider"], worker["adapter_id"], worker["model"]
+    try:
+        owner, transport = model_settings.policy_identity_for_adapter(adapter_id)
+        if policy_route_identity(provider, adapter_id) != (owner, transport):
+            raise WorkforceCatalogError(
+                f"worker_policy_provider_unknown:{provider}:adapter={adapter_id}:expected={owner}"
+            )
+        state = model_settings.update(
+            root,
+            provider=owner,
+            adapter=transport,
+            model=model,
+            enabled=enabled,
+            expected_revision=model_settings.load(root)["revision"],
+        )
+        if enabled and not model_settings.evaluate_state(
+            state, provider=provider, adapter=adapter_id, model=model
+        ):
+            state = model_settings.update(
+                root,
+                provider=provider,
+                adapter=adapter_id,
+                model=model,
+                enabled=True,
+                expected_revision=state["revision"],
+            )
+    except model_settings.ModelSettingsError as exc:
+        raise WorkforceCatalogError(f"repository_model_policy_update_failed:{exc}") from exc
+    _append_audit(
+        root,
+        actor,
+        "policy_enabled" if enabled else "policy_disabled",
+        worker["worker_id"],
+        revision,
+        detail={
+            "policy_identity": {"provider": owner, "adapter": transport, "model": model},
+            "policy_revision": state["revision"],
+        },
+    )
+
+
+def _upsert_launch_report(root: Path, worker: Mapping[str, Any]) -> dict[str, Any]:
+    """Configuration-level launch verdict for one just-written worker.
+
+    Host readiness and failure circuits are the catalog's to report; this names
+    only what the repository's own files decide, for the DECLARED adapter.  The
+    catalog row follows the adapter a ready host falls back to, so a blocked
+    worker also lists the fallbacks the policy leaves open.
+    """
+    provider, adapter_id, model = worker["provider"], worker["adapter_id"], worker["model"]
+    report: dict[str, Any] = {
+        "adapter_id": adapter_id,
+        "policy_identity": None,
+        "blocked_policy_keys": [],
+        "policy_open_fallbacks": [],
+    }
+    try:
+        report["policy_identity"] = _policy_identity(provider, adapter_id, model)
+        state = model_settings.load(root)
+        report["blocked_policy_keys"] = model_settings.disabled_policy_keys(
+            state, provider=provider, adapter=adapter_id, model=model
+        )
+        policy_blocked = bool(report["blocked_policy_keys"])
+        if policy_blocked:
+            report["policy_open_fallbacks"] = [
+                fallback
+                for fallback in _WORKER_ADAPTER_FALLBACKS.get(adapter_id, ())
+                if not model_settings.disabled_policy_keys(
+                    state, provider=provider, adapter=fallback, model=model
+                )
+            ]
+    except model_settings.ModelSettingsError as exc:
+        report["policy_error"] = str(exc)
+        policy_blocked = True
+    if policy_blocked:
+        blocked_by = POLICY_BLOCKER
+    else:
+        blocked_by = "" if worker["enabled"] else WORKER_DISABLED_BLOCKER
+    return {**report, "launchable": not blocked_by, "blocked_by": blocked_by}
+
+
 def model_identity_valid(value: str) -> bool:
     """Return whether a discovered model id is safe for policy persistence."""
 
@@ -720,10 +824,18 @@ def _catalog_update_lock(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _append_audit(root: Path, actor: Mapping[str, str], action: str, worker_id: str, revision: int) -> None:
+def _append_audit(
+    root: Path,
+    actor: Mapping[str, str],
+    action: str,
+    worker_id: str,
+    revision: int,
+    detail: Mapping[str, Any] | None = None,
+) -> None:
     path = root / AUDIT_RELATIVE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
     event = {
+        **(detail or {}),
         "schema_id": "aiworkhub.workforce_audit.v1",
         "timestamp": datetime.now().astimezone().isoformat(),
         "action": action,
@@ -761,6 +873,14 @@ def _upsert_worker_locked(repo_root: Path | str, worker: Mapping[str, Any], *, a
     catalog = load_catalog(root)
     workers = [dict(item) for item in catalog["workers"]]
     incoming = dict(worker)
+    # A catalog row sent back carries policy_enabled as its verdict, next to
+    # blocked_policy_keys; only a bare field is a request to write the policy.
+    has_policy_request = (
+        "policy_enabled" in incoming and "blocked_policy_keys" not in incoming
+    )
+    policy_request = incoming.pop("policy_enabled", None)
+    if has_policy_request and not isinstance(policy_request, bool):
+        raise WorkforceCatalogError("worker_policy_enabled_must_be_bool")
     provided_roles = {
         role
         for role in ("manager", "implementation_worker", "reviewer")
@@ -823,9 +943,25 @@ def _upsert_worker_locked(repo_root: Path | str, worker: Mapping[str, Any], *, a
         workers[index] = normalized
     revision = int(catalog["revision"]) + 1
     payload = validate_catalog({"schema_id": SCHEMA_ID, "revision": revision, "workers": workers})
-    _atomic_write(catalog_path(root), payload)
+    path = catalog_path(root)
+    previous = json.loads(path.read_text(encoding="utf-8"))
+    _atomic_write(path, payload)
+    if has_policy_request:
+        try:
+            _set_model_policy(root, normalized, policy_request, actor=actor, revision=revision)
+        except Exception:
+            # The catalog lock is still held, so the prior revision goes back
+            # whole: a refused or failed toggle leaves both files as they were.
+            _atomic_write(path, previous)
+            raise
     _append_audit(root, actor, action, normalized["worker_id"], revision)
-    return {"ok": True, "action": action, "worker_id": normalized["worker_id"], "revision": revision}
+    return {
+        "ok": True,
+        "action": action,
+        "worker_id": normalized["worker_id"],
+        "revision": revision,
+        **_upsert_launch_report(root, normalized),
+    }
 
 
 def _iso_seconds(start: Any, finish: Any) -> float | None:
@@ -1620,23 +1756,11 @@ def _resolve_effective_adapter(
     model_policy: Mapping[str, Any],
 ) -> tuple[str, Mapping[str, Any]]:
     def policy_enabled(adapter_id: str) -> bool:
-        provider, adapter = policy_route_identity(
-            str(worker.get("provider") or ""), adapter_id
-        )
-        model = str(worker.get("model") or "")
-        return bool(
-            model_settings.evaluate_state(
-                model_policy,
-                provider=provider,
-                adapter=adapter,
-                model=model,
-            )
-            and model_settings.evaluate_state(
-                model_policy,
-                provider=str(worker.get("provider") or ""),
-                adapter=adapter_id,
-                model=model,
-            )
+        return not model_settings.disabled_policy_keys(
+            model_policy,
+            provider=str(worker.get("provider") or ""),
+            adapter=adapter_id,
+            model=str(worker.get("model") or ""),
         )
 
     def launchable(adapter_id: str, readiness: Mapping[str, Any]) -> bool:
@@ -2671,12 +2795,6 @@ def build_catalog(
         policy_provider, policy_adapter = policy_route_identity(
             worker["provider"], effective_adapter
         )
-        route_policy_enabled = model_settings.evaluate_state(
-            model_policy,
-            provider=policy_provider,
-            adapter=policy_adapter,
-            model=worker["model"],
-        )
         # Preserve 0.10.24 vendor-level settings while adding the explicit
         # transport-owner gate.  A legacy disabled vendor remains fail-closed;
         # a newly disabled Copilot group now also blocks every editor route.
@@ -2686,7 +2804,13 @@ def build_catalog(
             adapter=effective_adapter,
             model=worker["model"],
         )
-        policy_enabled = route_policy_enabled and vendor_policy_enabled
+        blocked_policy_keys = model_settings.disabled_policy_keys(
+            model_policy,
+            provider=worker["provider"],
+            adapter=effective_adapter,
+            model=worker["model"],
+        )
+        policy_enabled = not blocked_policy_keys
         effective_enabled = bool(worker["enabled"] and policy_enabled)
         launch_eligible = bool(
             effective_enabled
@@ -2842,7 +2966,7 @@ def build_catalog(
         if available:
             availability_reason = ""
         elif not worker["enabled"]:
-            availability_reason = "worker_disabled_in_workforce_catalog"
+            availability_reason = WORKER_DISABLED_BLOCKER
         elif not policy_enabled:
             availability_reason = "route_disabled_by_repository_model_settings"
         elif sandbox_start_failure_streak["tripped"]:
@@ -2864,6 +2988,10 @@ def build_catalog(
             "policy_provider": policy_provider,
             "policy_adapter": policy_adapter,
             "vendor_policy_enabled": vendor_policy_enabled,
+            "policy_identity": _policy_identity(
+                worker["provider"], effective_adapter, worker["model"]
+            ),
+            "blocked_policy_keys": blocked_policy_keys,
             "effective_adapter_id": effective_adapter,
             "adapter_fallback_used": effective_adapter != worker["adapter_id"],
             "launch_eligible": launch_eligible,
@@ -2950,6 +3078,12 @@ def build_catalog(
             row["launch_eligible"] = False
             row["available"] = False
             row["availability_reason"] = blocker
+        # NF-2026-02908: the same fields an upsert reply carries, after the
+        # final eligibility verdict so the two can never disagree.
+        row["launchable"] = bool(row["launch_eligible"])
+        row["blocked_by"] = "" if row["launchable"] else (
+            POLICY_BLOCKER if not row["policy_enabled"] else row["availability_reason"]
+        )
     unattributed = [
         process for index, process in enumerate(processes)
         if index not in attributed_process_ids

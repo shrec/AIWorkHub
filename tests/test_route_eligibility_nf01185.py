@@ -326,3 +326,57 @@ def test_codex_fallback_loser_does_not_overwrite_the_winner_annotation(repo):
     assert [r["reason"] for r in decision["excluded_routes"]] == [
         "workforce_route_duplicate:winner=gpt-5.3-codex"
     ]
+
+
+def test_enabling_a_policy_disabled_route_through_upsert_makes_reroute_succeed(monkeypatch, repo):
+    """NF-2026-02908: the reported symptom, over the real catalog and policy file."""
+    model = "gpt-5.5-nf02908"
+    worker = {
+        "worker_id": "copilot-nf02908",
+        "adapter_id": "vscode_lm",
+        "model": model,
+        "provider": "openai",
+        "supports": ["code"],
+        "tools": ["filesystem"],
+        "max_context_tokens": 1_000_000,
+        "max_risk": "critical",
+        "implementation_worker": True,
+    }
+    preflight = {
+        "providers": [{"adapter_id": "vscode_lm", "launchable": True, "observed_models": [model]}]
+    }
+    build = workforce_catalog.build_catalog
+    monkeypatch.setattr(
+        workforce_catalog,
+        "build_catalog",
+        lambda root, **kw: build(
+            root, preflight=preflight, cards=[], process_rows=[], usage_rows=[]
+        ),
+    )
+    _insert_pristine(repo, "NF02908_REROUTE")
+
+    def upsert(enabled: bool) -> dict:
+        return workforce_catalog.upsert_worker(
+            repo,
+            {**worker, "policy_enabled": enabled},
+            actor={"role": "manager", "actor_id": _MANAGER},
+        )
+
+    def reroute() -> dict:
+        return core.reroute_launch_identity(
+            "NF02908_REROUTE",
+            from_runner=_FROM_RUNNER,
+            to_runner=workforce_catalog.execution_runner(worker["worker_id"], "vscode_lm"),
+            to_adapter_id="vscode_lm",
+            to_model=model,
+            reason="nf02908 policy toggle",
+        )
+
+    assert upsert(False)["blocked_by"] == "repository_model_policy"
+    refused = reroute()
+    assert refused["ok"] is False
+    assert "workforce_route_" in json.dumps(refused)
+
+    assert upsert(True)["launchable"] is True
+    accepted = reroute()
+    assert accepted["ok"] is True, accepted

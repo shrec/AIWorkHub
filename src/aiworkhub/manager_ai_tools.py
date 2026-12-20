@@ -1283,6 +1283,18 @@ def task_decomposition_preview(
 
 
 def workforce_upsert(*, worker: dict[str, Any]) -> dict[str, Any]:
+    """Create or update one worker and report whether the repository lets it launch.
+
+    The reply carries ``launchable``, ``blocked_by``, ``policy_identity`` and
+    ``blocked_policy_keys``.  ``blocked_by="repository_model_policy"`` means
+    ``.aiworkhub/config/models.json`` keeps the route off; pass
+    ``worker["policy_enabled"]`` (true/false) to switch this worker's model leaf
+    through the audited model-settings path.  A provider-level switch that is
+    off stays off and keeps being reported.  ``launchable`` covers repository
+    configuration of the declared adapter only, not host readiness or failure
+    circuits; ``policy_open_fallbacks`` names the adapters a blocked worker can
+    still launch through.
+    """
     return _write_invoke(
         lambda repo, actor: workforce_catalog.upsert_worker(repo, worker, actor=actor),
         topic="workforce",
