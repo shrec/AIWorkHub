@@ -40,10 +40,12 @@ _DEFERRED_IMPORT_LOADERS = (
     importlib.machinery.SourcelessFileLoader,
 )
 # Tool bodies run on worker threads, so two calls may each be first to touch a
-# deferred module. LazyLoader gives every module its own lock; two modules
-# that reference each other could then deadlock A->B against B->A. One shared
-# re-entrant lock orders every deferred execution instead.
-_DEFERRED_EXECUTION_LOCK = threading.RLock()
+# deferred module, and other threads import normally meanwhile. Each deferred
+# module therefore takes CPython's own import lock type: its deadlock detector
+# then sees every wait, deferred or not. One shared RLock did not -- a thread
+# importing X and reading a deferred module waited forever on a thread executing
+# a deferred module that imports X, and every later tool call hung (NF-2026-02909).
+_import_bootstrap: Any = importlib._bootstrap  # type: ignore[attr-defined]
 
 
 class _DeferredModule(importlib.util._LazyModule):
@@ -58,13 +60,21 @@ class _DeferredModule(importlib.util._LazyModule):
     replacement (NF-2026-02728).  Unlike an eager import, module code that reads
     ``sys.modules[__name__]`` while it runs sees the replacement; no deferred
     aiworkhub module does.  A failed execution restores the namespace it found,
-    so a retry starts clean.  Every first execution takes the one shared lock.
+    so a retry starts clean.  Every first execution takes the module's own lock.
     """
 
     def __getattribute__(self, attr: str) -> Any:
         spec = object.__getattribute__(self, "__spec__")
         state = spec.loader_state
-        with _DEFERRED_EXECUTION_LOCK:
+        lock = state["lock"]
+        try:
+            lock.acquire()
+        except _import_bootstrap._DeadlockError:
+            # The thread executing this module waits for a module this thread is
+            # importing. Waiting back can never end, so read the partly
+            # initialised module, as a single-threaded circular import does.
+            return state["__class__"].__getattribute__(self, attr)
+        try:
             if object.__getattribute__(self, "__class__") is _DeferredModule:
                 module_class = state["__class__"]
                 if state["is_loading"]:
@@ -91,18 +101,21 @@ class _DeferredModule(importlib.util._LazyModule):
                 namespace.update(assigned)
                 if object.__getattribute__(self, "__class__") is _DeferredModule:
                     object.__setattr__(self, "__class__", module_class)
+        finally:
+            lock.release()
         return getattr(self, attr)
 
 
 class _SerializedLazyLoader(importlib.util.LazyLoader):
-    """LazyLoader whose deferred module executions share one re-entrant lock."""
+    """LazyLoader whose deferred modules execute under a ``_ModuleLock`` of their own."""
 
     def exec_module(self, module: types.ModuleType) -> None:
         super().exec_module(module)
         # Plain attribute access on the lazy module would execute it now.
-        state = object.__getattribute__(module, "__spec__").loader_state
+        spec = object.__getattribute__(module, "__spec__")
+        state = spec.loader_state
         if isinstance(state, dict):
-            state["lock"] = _DEFERRED_EXECUTION_LOCK
+            state["lock"] = _import_bootstrap._ModuleLock(spec.name)
             state.setdefault("is_loading", False)
         object.__setattr__(module, "__class__", _DeferredModule)
 

@@ -50,9 +50,10 @@ import aiworkhub.server as server
 after_import = executed()
 launcher = sys.modules["aiworkhub.process_launcher"]
 launcher_deferred = isinstance(launcher, lazy_type)
-shared_lock = (
-    object.__getattribute__(launcher, "__spec__").loader_state.get("lock")
-    is server._DEFERRED_EXECUTION_LOCK
+# NF-2026-02909: CPython's deadlock detector must see every deferred execution.
+own_module_lock = (
+    type(object.__getattribute__(launcher, "__spec__").loader_state.get("lock"))
+    is importlib._bootstrap._ModuleLock
 ) if launcher_deferred else None
 attribute_is_canonical = server.process_launcher is launcher
 mirrored_default = server.process_launcher.MAX_LOG_TAIL_BYTES
@@ -60,7 +61,7 @@ from aiworkhub import worker_ai_tools_mcp
 print(json.dumps({
     "executed": after_import,
     "launcher_deferred": launcher_deferred,
-    "shared_lock": shared_lock,
+    "own_module_lock": own_module_lock,
     "attribute_is_canonical": attribute_is_canonical,
     "launcher_executed_on_use": not isinstance(launcher, lazy_type),
     "mirrored_default_matches": mirrored_default == server._COLLECT_RESULT_MAX_LOG_TAIL_BYTES,
@@ -163,7 +164,7 @@ def test_bare_import_stays_within_the_module_budget() -> None:
         f"(ceiling {EAGER_AIWORKHUB_MODULE_CEILING}): {executed}"
     )
     assert report["launcher_deferred"] is True
-    assert report["shared_lock"] is True
+    assert report["own_module_lock"] is True
     assert report["attribute_is_canonical"] is True
     assert report["launcher_executed_on_use"] is True
     assert report["mirrored_default_matches"] is True
