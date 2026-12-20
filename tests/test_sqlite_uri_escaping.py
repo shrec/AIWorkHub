@@ -85,7 +85,8 @@ def test_raw_fstring_uri_is_broken_by_hash_the_helper_avoids(tmp_path):
 
 def test_dashboard_readonly_opens_use_canonical_helper():
     src = (SRC / "aiworkhub" / "dashboard_mcp_app.py").read_text(encoding="utf-8")
-    # Every in-scope read-only open was migrated to the canonical helper...
-    assert src.count("sqlite_readonly.connect_readonly(") == 3
+    # Every in-scope read-only open was migrated to the canonical helper (the fourth is the
+    # snapshot memo's content-mark read of NF-2026-02886)...
+    assert src.count("sqlite_readonly.connect_readonly(") == 4
     # ... and no bare f-string read-only URI construction remains.
     assert '.as_uri()}?mode=ro"' not in src

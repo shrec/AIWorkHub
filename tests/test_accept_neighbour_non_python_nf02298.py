@@ -123,9 +123,10 @@ def test_a_changed_extension_selects_the_test_that_reads_it(tmp_path: Path) -> N
     selection = _select(root, candidate, [EXT])
     assert selection.lane == neighbours.LANE_IMPACT_MAP
     assert selection.lane_reason == "impact_map_fresh:1"
-    # Both files also name the changed path (test_bare by its basename), so the
-    # path-naming lane of NF-2026-02645 widens the reading node to whole files.
-    assert selection.tests == (TEST_BARE, TEST_X)
+    # Both files also name the changed path (test_bare by its basename). The path-naming lane
+    # of NF-2026-02645 widens test_bare to its whole file; test_x keeps its recorded
+    # node-level read, which the names rule no longer widens (NF-2026-02880).
+    assert selection.tests == (TEST_BARE, NODE_X)
     assert selection.production_paths == (EXT,)
     evidence = selection.evidence()
     assert evidence["lane"] == "impact_map" and evidence["production_paths"] == [EXT]
