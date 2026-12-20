@@ -321,9 +321,12 @@ def test_exclusions_and_secret_redaction(tmp_path: Path) -> None:
 def test_redaction_covers_the_whole_message_in_linear_time() -> None:
     plain = "line one\nline two\n" * 500
     assert redact_spans(plain) == plain
-    # One quoted value over many lines is one span, wherever it falls.
+    # A quoted value is one span wherever it falls, but a quote never swallows the next lines.
+    assert redact_spans(f'{plain}password = "{"alpha " * 400}tail" done') == f"{plain}password = [redacted] done"
     body = "secretline alpha\n" * 400
-    assert redact_spans(f'{plain}password = "{body}tail" done') == f"{plain}password = [redacted] done"
+    assert redact_spans(f'{plain}password = "{body}tail" done') == (
+        f'{plain}password = [redacted] alpha\n{body[17:]}tail" done'
+    )
     # A 64 KiB unbroken run took the quadratic patterns longer than the hook timeout.
     started = time.monotonic()
     for blob in ("x" * 65536, "token" * 13107):

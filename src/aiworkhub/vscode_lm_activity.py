@@ -2,6 +2,7 @@
 
 Recognized credential keys, assignments, bearer/API tokens and URL credentials
 are redacted again at relay. Arbitrary secrets cannot reliably be detected.
+The same redactor serves both manager-chat capture paths.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import json
 import os
 import re
 import stat
+import string
 from pathlib import Path
 from typing import Any
 
@@ -20,14 +22,35 @@ ACTIVITY_FILENAME = ".aiworkhub_vscode_lm_activity.jsonl"
 MAX_JOURNAL_BYTES = 1024 * 1024
 MAX_ROW_BYTES = 16 * 1024
 MAX_PREVIEW_BYTES = 4096
-_SECRET = r"authorization|api[_-]?key|token|secret|password|credential|cookie|prompt|model_context"
+REDACTED = "[redacted]"
+_CREDENTIAL = r"authorization|api[_-]?key|token|secret|password|credential|cookie"
+_SECRET = rf"{_CREDENTIAL}|prompt|model_context"
 _KEY = re.compile(_SECRET, re.I)
-# Tried only at the start of a key run: one try per keyword made a long unbroken
-# run quadratic.
-_ASSIGNMENT = re.compile(
-    rf"(?<![\w-])((?=[\w-]*?(?:{_SECRET}))[\w-]+[\"']?\s*[:=]\s*)"
-    r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s&,}]+)''', re.I
+# A key *names* a secret when the word ends it: api_key and AWS_SECRET_ACCESS_KEY
+# do, tokenizer and max_tokens do not.
+_CREDENTIAL_NAME = re.compile(
+    rf"(?:{_CREDENTIAL}|passwords|credentials|cookies)(?:[_-]?(?:access|base|hash|key|value|\d))*$", re.I
 )
+_SECRET_NAME = re.compile(rf"{_CREDENTIAL_NAME.pattern}|(?:prompt|model_context)$", re.I)
+# Key and separator only, never across a newline. Tried only at the start of a key
+# run: one try per keyword made a long unbroken run quadratic.
+_ASSIGNMENT = re.compile(
+    rf"(?<![\w-])(?=[\w-]*?(?:{_SECRET}))([\w-]+)([\"']?)[ \t]*(:=|=>|==?|:(?!:))[ \t]*", re.I
+)
+_ASSIGNING = frozenset({"=", ":=", "=>"})
+# A quoted value ends on its own line; an unbalanced quote starts an unquoted value.
+_VALUE = re.compile(r'''"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])*'|[^\s&,}]+''')
+_LITERAL_VALUE = re.compile(r"(?:none|null|nil|true|false|undefined|bearer|basic|\d{1,3})[;.)\]]*", re.I)
+_SCHEME = re.compile(r"\b(Bearer|Basic)[ \t]+(?!(?:Bearer|Basic)[ \t])[\"'\\]*([^\s\"']+)", re.I)
+_SCHEMED_VALUE = re.compile(r"[\"']?(?:Bearer|Basic)[ \t]+([^\s\"']+)", re.I)
+# Tried only at the start of a run, so searching a long run of dots stays linear.
+_TOKEN_SHAPE = re.compile(r"(?<![A-Za-z0-9._~%+/=-])[A-Za-z0-9._~%+/=-]{16,}(?<!\.)")
+_SK_KEY = re.compile(r"\bsk-([A-Za-z0-9_-]{8,})\b")
+_URL_CREDENTIAL = re.compile(r"(?<=[A-Za-z0-9+.-])://([^/\s@]+)@")
+_OPTION = re.compile(rf"--(?:{_CREDENTIAL})[ \t]+", re.I)
+_WORD_JOINER = re.compile(r"[-'’/._–—]")
+_WORD_EDGE = string.punctuation + "“”‘’«»„…–—"
+_SENTENCE_END = ".,;:!?)]}>*`\\”’»…"
 _ALLOWED = {
     "schema_id", "request_id", "repo_id", "sequence", "kind", "text", "call_id", "tool_name",
     "tool_state", "tool_transport", "updated_at", "input_preview", "output_preview",
@@ -51,28 +74,168 @@ def _redact_json(value: Any, depth: int = 0) -> Any:
     return redact_text(value, parse_json=False) if isinstance(value, str) else value
 
 
-def redact_spans(text: str) -> str:
-    """Recognized secrets in the whole of ``text``: linear time, never truncated."""
-    text = re.sub(r"\b(?:Bearer|Basic)\s+[^\s\"']+", "Bearer [redacted]", text, flags=re.I)
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]{8,}\b", "[redacted]", text)
-    text = re.sub(r"(?<=[A-Za-z0-9+.-])://[^/\s@]+@", "://[redacted]@", text)
-    text = re.sub(
-        r'''(--(?:authorization|api[_-]?key|token|secret|password|credential|cookie)(?:\s+|=))'''
-        r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s]+)''',
-        r"\1[redacted]", text, flags=re.I,
+def _plain_word(word: str) -> bool:
+    """Letters only, and not a long mixed-case run such as base64."""
+    letters = all(char.isalpha() or (not char.isascii() and not char.isdigit()) for char in word)
+    return letters and (len(word) < 16 or word[1:] == word[1:].lower())
+
+
+def _is_prose(text: str) -> bool:
+    """Only ordinary words; one short number such as ``16-char`` or ``v2`` is allowed."""
+    short_numbers = 0
+    for word in text.split():
+        for part in _WORD_JOINER.split(word.strip(_WORD_EDGE)):
+            if not part or _plain_word(part):
+                continue
+            short_numbers += 1
+            if short_numbers > 1 or len(part) > 3:
+                return False
+    return True
+
+
+def _is_single_word(value: str) -> bool:
+    """One plain word or ``either/or``; unlike prose, ``short-secret`` is not one."""
+    return all(_plain_word(part) for part in value.strip(_WORD_EDGE).split("/"))
+
+
+def _is_sentence_word(value: str) -> bool:
+    """An unquoted word as written after a spaced ``=``: letters only, not ``xKqPz``."""
+    if value[0] in "\"'":
+        return False
+    parts = re.split(r"[/'’]", value.lstrip("([{<*`“‘«").rstrip(_SENTENCE_END + "\"'"))
+    return any(parts) and all(
+        _plain_word(part) and part[1:] in (part[1:].lower(), part[1:].upper()) for part in parts
     )
-    return _ASSIGNMENT.sub(lambda match: match[1] + "[redacted]", text)
+
+
+def _secret_assignment(key: str, separator: str, value: str, *, json_pair: bool, spaced: bool) -> bool:
+    """A secret key name with a non-prose value, or a secret-shaped value."""
+    body = value.strip("\"'")
+    if not body or _LITERAL_VALUE.fullmatch(body):
+        return False
+    if _SECRET_NAME.search(key) and (json_pair or separator in _ASSIGNING):
+        return not (spaced and _is_sentence_word(value))
+    if _CREDENTIAL_NAME.search(key):
+        # After ':' an ordinary word stays prose ("password: required"), but a quoted
+        # value or a mixed-case letter run is a value, as on the '=' path above.
+        if value[0] in "\"'" or (body.isalpha() and not _is_sentence_word(value)):
+            return True
+        return not _is_prose(body)
+    return bool(_TOKEN_SHAPE.fullmatch(body.strip(_WORD_EDGE))) and not _is_prose(body)
+
+
+def _secret_spans(text: str, *, relay: bool) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _SCHEME.finditer(text):
+        value = match[2]
+        if relay and not _is_single_word(value):
+            spans.append(match.span(2))
+            continue
+        token = _TOKEN_SHAPE.search(value)
+        if token is None:
+            continue
+        # From the first character after leading punctuation, so "1|<token>" goes whole.
+        start = min(token.start(), len(value) - len(value.lstrip(_WORD_EDGE)))
+        # Basic credentials are base64, so "basic responsibilities" is not one; nor is
+        # a bearer value whose token-shaped run only follows other ordinary words.
+        if match[1].lower() == "bearer":
+            secret = start == token.start() or not _is_prose(value)
+        else:
+            secret = not _is_prose(token[0])
+        if secret:
+            end = len(value.rstrip(_SENTENCE_END))
+            spans.append((match.start(2) + start, match.start(2) + end))
+    for match in _SK_KEY.finditer(text):
+        if "-" not in match[1] or not _is_prose(match[1]):
+            spans.append(match.span())
+    spans.extend(match.span(1) for match in _URL_CREDENTIAL.finditer(text))
+    for match in _OPTION.finditer(text):
+        if schemed := _SCHEMED_VALUE.match(text, match.end()):
+            spans.append(schemed.span(1))
+        elif (found := _VALUE.match(text, match.end())) and not found[0].startswith("-") and (
+            relay or found[0][0] in "\"'" or not _is_single_word(found[0])
+        ):
+            spans.append(found.span())
+    # Nested keys share the tail of one long value; examining it again for each of
+    # them is quadratic. A value that is not secret itself can still quote a real
+    # credential, and such a key is decided once: its value is redacted or is prose.
+    examined = redacted = 0
+    for match in _ASSIGNMENT.finditer(text):
+        key, key_quote, separator = match.groups()
+        if match.start() < redacted or (match.start() < examined and not _CREDENTIAL_NAME.search(key)):
+            continue
+        spaced = match.end(2) < match.start(3) and match.end(3) < match.end()
+        if schemed := _SCHEMED_VALUE.match(text, match.end()):
+            start, end = schemed.span(1)
+            secret = "authorization" in key.lower() or _secret_assignment(
+                key, separator, schemed[1], json_pair=False, spaced=spaced
+            )
+        elif found := _VALUE.match(text, match.end()):
+            start, end = found.span()
+            json_pair = bool(key_quote) and found[0][0] in "\"'"
+            secret = _secret_assignment(key, separator, found[0], json_pair=json_pair, spaced=spaced)
+        else:
+            continue
+        examined = max(examined, end)
+        if secret:
+            spans.append((start, end))
+            redacted = end
+    return sorted(
+        (start, end) for start, end in spans if text[start:end].strip("\"'.,;)") != REDACTED
+    )
+
+
+def _redact(text: str, *, relay: bool) -> tuple[str, int]:
+    """Replace each recognized secret once; overlapping matches are one secret."""
+    merged: list[tuple[int, int]] = []
+    for start, end in _secret_spans(text, relay=relay):
+        if merged and start < merged[-1][1]:
+            merged[-1] = merged[-1][0], max(end, merged[-1][1])
+        else:
+            merged.append((start, end))
+    pieces: list[str] = []
+    position = 0
+    for start, end in merged:
+        pieces += text[position:start], REDACTED
+        position = end
+    pieces.append(text[position:])
+    return "".join(pieces), len(merged)
+
+
+def redact_spans(text: str) -> str:
+    """Recognized secrets in the whole of ``text``: linear time, never truncated.
+
+    Ordinary prose stays byte-identical. ``Bearer``/``Basic`` is kept and its
+    value is redacted only after ``Authorization:``, another secret key, or when
+    the value has 16 or more token characters.
+    """
+    return _redact(text, relay=False)[0]
+
+
+def redact_captured_message(text: str) -> tuple[str, dict[str, int]]:
+    """Chat content for storage plus the event metadata naming how often it was redacted.
+
+    The one entry point of every chat capture path. The metadata is empty when
+    nothing was redacted.
+    """
+    redacted, count = _redact(text, relay=False)
+    return redacted, {"redaction_count": count} if count else {}
 
 
 def redact_text(value: str, *, parse_json: bool = True) -> str:
-    """Recognized secrets only, before stdout; preserve valid bounded Unicode."""
+    """Recognized secrets only, before stdout; preserve valid bounded Unicode.
+
+    Logs and tool metadata are not stored chat, so this relay also redacts a
+    short ``Bearer``/``Basic`` value unless it is a plain word.
+    """
     text = str(value)
     if parse_json and text.lstrip().startswith(("{", "[")):
         try:
             text = json.dumps(_redact_json(json.loads(text)), ensure_ascii=False)
         except (ValueError, RecursionError):
             pass
-    bounded = redact_spans(text).encode("utf-8", errors="replace")[:MAX_PREVIEW_BYTES]
+    redacted, _count = _redact(text, relay=True)
+    bounded = redacted.encode("utf-8", errors="replace")[:MAX_PREVIEW_BYTES]
     return bounded.decode("utf-8", errors="ignore")
 
 

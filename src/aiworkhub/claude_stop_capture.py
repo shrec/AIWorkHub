@@ -7,8 +7,8 @@ append-only Claude transcript JSONL from a per-session cursor and hands the
 completed final user/assistant messages to :mod:`aiworkhub.context_capture`,
 the one Claude projection, with the same exclusions as the Codex adapter: no
 reasoning/thinking, tool calls, tool output, commands, approvals, deltas,
-sidechain or meta records.  Every message is redacted with
-:func:`aiworkhub.vscode_lm_activity.redact_spans` before it is appended.
+sidechain or meta records.  ``context_capture`` redacts every message with
+:func:`aiworkhub.vscode_lm_activity.redact_captured_message` as it appends it.
 
 Contract:
 
@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
-from . import context_capture, context_graph, feature_settings, platform_io, vscode_lm_activity
+from . import context_capture, context_graph, feature_settings, platform_io
 from .tool_guard_hook import (
     _TRANSCRIPT_CHUNK_BYTES,
     _TRANSCRIPT_SCAN_MAX_BYTES,
@@ -357,9 +357,7 @@ def capture_transcript(
         if index and clock() >= deadline:
             stop_cause = "time_bound"
             break
-        summary = context_capture.capture_claude_records(
-            root, [item.record], redact=vscode_lm_activity.redact_spans
-        )
+        summary = context_capture.capture_claude_records(root, [item.record])
         if not summary.get("ok") or summary.get("seen") != 1:
             stop_cause = "capture_unavailable"
             break

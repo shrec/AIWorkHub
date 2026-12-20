@@ -4,7 +4,8 @@ The adapter consumes only authoritative completed user/assistant message items
 already passing through a verified Codex App Server mux.  It never records
 reasoning, tool output, commands, approvals or streaming deltas, and all SQLite
 work happens on a bounded background queue so transparent chat transport is
-never blocked by repository storage.
+never blocked by repository storage.  Recognized secrets are redacted before a
+message is stored, by the redactor the Claude capture uses.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from . import context_graph, feature_settings, shared_router, storage_registry
+from . import context_graph, feature_settings, shared_router, storage_registry, vscode_lm_activity
 
 
 MAX_CAPTURE_QUEUE = 256
@@ -118,6 +119,10 @@ def write_completed_message(
     digest = hashlib.sha256(
         f"{repo_id}\0{message.thread_id}\0{message.turn_id}\0{message.item_id}".encode()
     ).hexdigest()
+    content, redaction = vscode_lm_activity.redact_captured_message(message.content)
+    if len(content.encode("utf-8")) > MAX_CAPTURE_CONTENT_BYTES:
+        # Redaction can grow a short secret; append_event would raise on it.
+        return {"ok": False, "error": "redacted_content_too_large"}
     return context_graph.append_event(
         repo,
         thread_id=message.thread_id,
@@ -125,7 +130,7 @@ def write_completed_message(
         provider="codex",
         role=message.role,
         event_type="chat_message",
-        content=message.content,
+        content=content,
         source_ref=f"codex_app_server:item/completed:{message.turn_id}:{message.item_id}",
         idempotency_key=f"codex-item-{digest}",
         metadata={
@@ -133,6 +138,7 @@ def write_completed_message(
             "message_type": message.message_type,
             "turn_id": message.turn_id,
             "item_id": message.item_id,
+            **redaction,
         },
         occurred_at=message.occurred_at,
     )
