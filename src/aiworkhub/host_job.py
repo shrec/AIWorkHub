@@ -270,6 +270,8 @@ def parse_spec(
             step["argv"] = validate_argv(raw.get("argv"), step=name)
             if raw.get("cwd") not in (None, "", "."):
                 step["cwd"] = _relative(raw.get("cwd"), "cwd")
+            if raw.get("resources") is not None:
+                step["resources"] = _declared_resources(raw["resources"])
         elif kind == KIND_DECIDE:
             step["file"] = _relative(raw.get("file"), "decide_file")
             step["path"] = _json_path(raw.get("path"), name)
@@ -570,6 +572,30 @@ def _spawn(root: Path, path: Path) -> int:
     return int(process.pid)
 
 
+def _declared_resources(value: object) -> dict[str, Any]:
+    """The queue's own declaration check, refused under this module's stable code."""
+    try:
+        return hub_resource_queue.resource_request(value).as_record()
+    except hub_resource_queue.ResourceQueueError as exc:
+        raise HostJobError(f"host_job_resources_invalid:{exc}"[:200]) from exc
+
+
+def _step_resources(steps: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """The job's need from its ``run`` steps' own ``resources``: the largest of each.
+
+    Steps run one at a time, so the largest covers them all -- but only when
+    every ``run`` step declared; a partial declaration is refused by name.
+    """
+    runs = [step for step in steps if step["kind"] == KIND_RUN]
+    declared = [step["resources"] for step in runs if "resources" in step]
+    if not declared:
+        return None
+    silent = next((step["name"] for step in runs if "resources" not in step), None)
+    if silent is not None:
+        raise HostJobError(f"host_job_resources_undeclared_step:{silent}")
+    return {key: max(item[key] for item in declared) for key in hub_resource_queue.REQUEST_KEYS}
+
+
 def start(
     repo_root: str | os.PathLike[str],
     steps: object = None,
@@ -582,20 +608,31 @@ def start(
     resume_from: str | None = None,
     db_path: str | os.PathLike[str] | None = None,
     resource_wait_seconds: float | None = None,
+    resources: object = None,
     spawn: bool = True,
 ) -> dict[str, Any]:
-    """Queue a new job (or resume one in its same tree) and return at once."""
+    """Queue a new job (or resume one in its same tree) and return at once.
+
+    NF-2026-01003: ``resources`` declares the job's ``{ram_gb, cores, gpu}``;
+    without it the ``run`` steps' own ``resources`` count (``_step_resources``).
+    A job that declares neither holds cpu_heavy exclusively.
+    """
     root = Path(repo_root)
     if not root.is_dir():
         raise HostJobError(f"host_job_repository_invalid:{root}")
     root = root.resolve()
     wait = None if resource_wait_seconds is None else _wait_limit(resource_wait_seconds)
+    declared = None if resources is None else _declared_resources(resources)
     if resume_job_id is not None or resume_from is not None:
         if not isinstance(resume_job_id, str) or not isinstance(resume_from, str):
             raise HostJobError("host_job_resume_needs_job_id_and_from")
         with _job_lock(root, resume_job_id):
-            return _resume(root, resume_job_id, resume_from, spawn=spawn, wait=wait)
+            return _resume(
+                root, resume_job_id, resume_from, spawn=spawn, wait=wait, resources=declared
+            )
     spec = parse_spec(steps, on_fail=on_fail, promote_allowed=promote_allowed)
+    if declared is None:
+        declared = _step_resources(spec["steps"])
     binding = _callback_binding(callback)
     if wait is None:
         from . import host_validation_stage
@@ -635,6 +672,8 @@ def start(
     if artifacts:
         record["artifacts"] = artifacts
     record["checkpoint_digest"] = _checkpoint_digest(record)
+    if declared is not None:
+        record["resources"] = declared
     if binding is not None:
         record["callback"] = binding
     _write(path, record)
@@ -669,11 +708,13 @@ def _resume_block(state: str, record: Mapping[str, Any]) -> str | None:
 
 
 def _resume(
-    root: Path, job_id: str, step: str, *, spawn: bool, wait: float | None = None
+    root: Path, job_id: str, step: str, *, spawn: bool, wait: float | None = None,
+    resources: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Queue a new attempt from ``step``; the caller holds the job's ``_job_lock``.
 
-    ``wait`` replaces the recorded resource wait; ``None`` keeps it.
+    ``wait`` replaces the recorded value; ``None`` keeps it. The recorded
+    ``resources`` always stay: an equal ``resources`` is accepted, any other refused.
     """
     record = _load(root, job_id)
     blocked = _resume_block(_observed_state(root, record), record)
@@ -691,6 +732,9 @@ def _resume(
         record.pop(key, None)
     if wait is not None:
         record["resource_wait_seconds"] = wait
+    if resources is not None and dict(resources) != record.get("resources"):
+        # The job keeps the declaration it queued with; a different one is refused, not applied.
+        raise HostJobError("host_job_resume_resources_conflict")
     record.update(
         state=STATE_QUEUED,
         start_step=step,
@@ -894,6 +938,9 @@ def _emit_callback(record: Mapping[str, Any]) -> dict[str, Any]:
     transition = CALLBACK_TRANSITIONS.get(state)
     if transition is None:
         return {"state": "refused", "reason": f"host_job_state_not_terminal:{state}"}
+    if record.get("failure_reason") == hub_resource_queue.RESOURCE_EXHAUSTED:
+        # NF-2026-01003: the host killed the step, so nothing failed validation.
+        transition = CALLBACK_TRANSITIONS[STATE_LOST]
     event_id = f"host_job:{record['job_id']}:{record.get('attempt')}:{verdict}"[:240]
     from . import callback_store, task_store
 
@@ -951,7 +998,8 @@ def _finish(record: dict[str, Any], path: Path) -> dict[str, Any]:
 def _receipt(record: Mapping[str, Any]) -> dict[str, Any]:
     keep = ("name", "kind", "attempt", "role", "rc", "started_at", "finished_at",
             "wall_seconds", "log_head", "log_tail", "log_truncated", "log_path",
-            "value", "next", "promoted", "error", "spawn_error")
+            "value", "next", "promoted", "error", "spawn_error",
+            *hub_resource_queue.CLASSIFICATION_KEYS)
     return {
         "schema_id": RECEIPT_SCHEMA_ID,
         "job_id": record.get("job_id"),
@@ -993,6 +1041,7 @@ def _execute(
             runs = sum(1 for item in record.get("rows") or [] if item.get("name") == step["name"])
             log_path = path.parent / LOG_DIR / f"{step['name']}.{runs + 1}.log"
             row.update(_run_step(step, tree, log_path, record, path, role))
+            row.update(hub_resource_queue.sigkill_classification(row.get("rc")))
             row.update(_excerpt(log_path))
         elif step["kind"] == KIND_DECIDE:
             row["value"], row["next"] = _decide(step, tree)
@@ -1024,12 +1073,14 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
     steps = list(record.get("steps") or [])
     by_name = {str(step["name"]): index for index, step in enumerate(steps)}
     on_fail = record.get("on_fail")
+    declared = record.get("resources")
     try:
         with hub_resource_queue.held(
             Path(str(record["db_path"])),
             hub_resource_queue.CPU_HEAVY,
             f"host_job:{record['job_id']}",
             max_wait_seconds=record.get("resource_wait_seconds", 1),  # 0 means no deadline
+            **({} if declared is None else {"resources": declared}),
         ) as lease:
             record.update(lease=lease.as_record(), state=STATE_RUNNING,
                           started_at=_utcnow_iso())
@@ -1056,6 +1107,8 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
                 current = _next_after(steps, index, row, on_fail)
             if failed is not None:
                 record["failed_step"] = failed.get("name")
+                if failed.get("failure_class"):  # NF-2026-01003: infra, not the step's own verdict
+                    record["failure_reason"] = failed["failure_class"]
                 if on_fail and on_fail != failed.get("name"):
                     _execute(steps[by_name[on_fail]], record, path, root, tree, "on_fail")
             record["state"] = STATE_FAILED if failed is not None else STATE_COMPLETED
@@ -1445,8 +1498,8 @@ DETAIL_VALUES: frozenset[str] = frozenset({DETAIL_BRIEF, DETAIL_FULL})
 _LOG_HASH_CHUNK = 1024 * 1024
 _BRIEF_TOP_KEYS = (
     "ok", "schema_id", "job_id", "state", "repository", "requested_commit", "pinned_commit",
-    "tree", "on_fail", "start_step", "attempt", "failed_step", "error", "verdict",
-    "changed_files", "changed_files_error", "callback_result", "cancelled_step",
+    "tree", "on_fail", "start_step", "attempt", "failed_step", "error", "failure_reason", "verdict",
+    "changed_files", "changed_files_error", "callback_result", "cancelled_step", "resources",
     "queued_at", "started_at", "resumed_at", "cancelled_at", "finished_at", "tree_discarded_at",
     "record_path", "receipt_path", "artifact_mounts",
 )
@@ -1454,6 +1507,7 @@ _BRIEF_CURRENT_STEP_KEYS = ("name", "pid", "started_at")
 _BRIEF_ROW_KEYS = (
     "name", "kind", "attempt", "role", "rc", "started_at", "finished_at", "wall_seconds",
     "value", "next", "promoted", "error", "spawn_error", "log_path",
+    *hub_resource_queue.CLASSIFICATION_KEYS,
 )
 
 

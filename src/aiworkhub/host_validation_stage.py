@@ -746,12 +746,76 @@ def card_with_env_skip_host_commands(
 
 
 def sweep_process_bound(cpu_capacity: int | None = None) -> int:
-    """Most sweep processes allowed: observed cores minus 25% headroom, at least 1."""
+    """Most sweep processes the cores allow: observed cores minus 25% headroom, at least 1."""
     from . import parallelism
 
     capacity = parallelism.get_cpu_capacity() if cpu_capacity is None else int(cpu_capacity)
     headroom = max(1, math.ceil(capacity * HEADROOM_FRACTION))
     return max(1, capacity - headroom)
+
+
+def stage_worker_bound(cpu_capacity: int | None = None, *, spare: bool = False) -> int:
+    """Most pytest workers this host allows now, by cores AND free memory (NF-2026-01003).
+
+    Free RAM minus the queue's reserve, divided by the lane's own per-worker
+    budget; ``spare`` takes that reserve a second time. Unmeasured memory
+    leaves the core bound alone, as ``validation_runner.bounded_xdist_workers`` does.
+    """
+    from . import platform_io
+    from .validation_runner import xdist_worker_memory_budget_bytes
+
+    bound = sweep_process_bound(cpu_capacity)
+    available = platform_io.available_memory_bytes()
+    if available is None:
+        return bound
+    usable = hub_resource_queue.ram_budget_bytes(available)
+    if spare:
+        usable = hub_resource_queue.ram_budget_bytes(usable)
+    return max(1, min(bound, usable // xdist_worker_memory_budget_bytes()))
+
+
+def stage_resources(
+    spec: HostStageSpec, cpu_capacity: int | None = None
+) -> tuple[int, dict[str, Any]]:
+    """``(workers, declaration)`` the stage queues with and then stays within.
+
+    Sized with ``spare``: free RAM that moves a little between this sizing and
+    the admission check must not leave the stage waiting for its own estimate.
+    A host command may itself be ``-n auto``, so commands count at the full bound.
+    The declared RAM never exceeds the host's RAM capacity budget when it is
+    known, so the one-worker floor stays admissible on an idle host even where
+    one worker's budget is larger than the whole host allows.
+    """
+    from . import platform_io
+    from .validation_runner import xdist_worker_memory_budget_bytes
+
+    workers = stage_worker_bound(cpu_capacity, spare=True)
+    if not spec.commands:
+        workers = max(1, min(workers, spec.sweep_processes, len(spec.sweep_tests)))
+    ram_bytes = workers * xdist_worker_memory_budget_bytes()
+    total = platform_io.total_memory_bytes()
+    if total is not None:
+        capacity = hub_resource_queue.ram_budget_bytes(total)
+        if capacity > 0:
+            ram_bytes = min(ram_bytes, capacity)
+    available = platform_io.available_memory_bytes()
+    if available is not None:
+        # Admission compares against free RAM, so the one-worker floor never
+        # declares more than that, with the same spare as the worker bound.
+        free = hub_resource_queue.ram_budget_bytes(
+            hub_resource_queue.ram_budget_bytes(available)
+        )
+        if free > 0:
+            ram_bytes = min(ram_bytes, free)
+    ram_gb = ram_bytes / hub_resource_queue.GIB
+    return workers, {"ram_gb": ram_gb, "cores": workers, "gpu": 0}
+
+
+def _xdist_capped(runner: Runner, workers: int) -> Runner:
+    """*runner* with its ``-n auto`` width capped; a runner without a lane env is unchanged."""
+    if isinstance(runner, HostRunner):
+        runner.xdist_workers = workers
+    return runner
 
 
 # ------------------------------------------------------------------- execution
@@ -1276,12 +1340,20 @@ class HostRunner:
         self.scratch_root = scratch_root
         self.log_dir: Path | None = None
         self.read_roots: tuple[str, ...] = ()
+        # NF-2026-01003: the stage's cap on ``-n auto``; ``None`` keeps the lane's own.
+        self.xdist_workers: int | None = None
 
     def __call__(self, argv: Sequence[str], cwd: Path) -> Row:
+        from .validation_runner import XDIST_AUTO_NUM_WORKERS_ENV
+
         try:
             built, env = validation_command(
                 self.workspace, argv, self.scratch_root, read_roots=self.read_roots
             )
+            if self.xdist_workers is not None:
+                lane = env.get(XDIST_AUTO_NUM_WORKERS_ENV, "")
+                cap = min(int(lane), self.xdist_workers) if lane.isdecimal() else self.xdist_workers
+                env[XDIST_AUTO_NUM_WORKERS_ENV] = str(cap)
         except Exception as exc:  # noqa: BLE001 -- a failed row naming the cause, never a pass
             return {
                 "argv": list(argv),
@@ -1391,10 +1463,32 @@ def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[s
     return False
 
 
+def _classified(row: Row) -> Row:
+    """*row* with the queue's SIGKILL classification (NF-2026-01003), if it has one.
+
+    A row the stage itself killed (timeout, stall) already names its cause.
+    """
+    row.update(
+        hub_resource_queue.sigkill_classification(
+            row.get("returncode"), hub_killed=bool(row.get("timed_out") or row.get("stalled"))
+        )
+    )
+    return row
+
+
+def _exhausted_row(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """The classification of the first row the host killed, or ``None``."""
+    for row in rows:
+        if row.get("failure_class") == hub_resource_queue.RESOURCE_EXHAUSTED:
+            return {key: row[key] for key in hub_resource_queue.CLASSIFICATION_KEYS if key in row}
+    return None
+
+
 _SUMMARY_KEYS = (
     "argv", "declared_argv", "returncode", "timed_out", "duration_seconds", "spawn_error",
     "argv_error", "failed_tests", "executable", "env_path", "stdout_log", "stderr_log",
     "log_error", "stalled", "stall_reason", "stall_limits_error",
+    *hub_resource_queue.CLASSIFICATION_KEYS,
 )
 
 
@@ -1510,10 +1604,15 @@ def run_sweep(
                 "detail": f"sweep_test_outside_tree:{test}"[:200],
                 "passed": False,
             }
-    bound = sweep_process_bound(cpu_capacity)
+    bound = stage_worker_bound(cpu_capacity)
     effective = max(1, min(int(processes), bound, len(tests)))
     shards = [tuple(tests[index::effective]) for index in range(effective)]
-    rows = _run_parallel([(pytest_argv(python, shard), tree) for shard in shards], runner, effective)
+    rows = [
+        _classified(row)
+        for row in _run_parallel(
+            [(pytest_argv(python, shard), tree) for shard in shards], runner, effective
+        )
+    ]
     record: dict[str, Any] = {
         "requested_processes": int(processes),
         "process_bound": bound,
@@ -1524,6 +1623,11 @@ def run_sweep(
             for index, row in enumerate(rows)
         ],
     }
+    killed = _exhausted_row(rows)
+    if killed is not None:
+        # NF-2026-01003: a shard the host killed reported nothing to judge on base.
+        record.update({hub_resource_queue.RESOURCE_EXHAUSTED: killed, "passed": False})
+        return record
     failing = [index for index, row in enumerate(rows) if _row_failed(row)]
     unparsed: list[int] = []
     candidate_ids: dict[int, frozenset[str]] = {}
@@ -1560,9 +1664,14 @@ def run_sweep(
                     jobs.append((pytest_argv(python, present), base.path))
             on_base = base_runner(base) if base_runner is not None else runner
             for index, row in zip(order, _run_parallel(jobs, on_base, effective)):
-                base_rows[index] = row
+                base_rows[index] = _classified(row)
         finally:
             base.cleanup()
+        killed = _exhausted_row(base_rows.values())
+        if killed is not None:
+            # A killed base shard judges nothing, so the candidate is not judged either.
+            record.update({hub_resource_queue.RESOURCE_EXHAUSTED: killed, "passed": False})
+            return record
         for index in set(unparsed) & set(candidate_ids):
             del candidate_ids[index]
     new: set[str] = set()
@@ -2712,12 +2821,13 @@ def _run_host_stage_claimed(
     changed_digest = ""
     step = "resource_wait"
     try:
+        workers, declared = stage_resources(spec, cpu_capacity)
         with hub_resource_queue.held(
             db_path,
             hub_resource_queue.CPU_HEAVY,
             request_id,
             max_wait_seconds=resource_wait_seconds,
-            **dict(resource_kwargs or {}),
+            **{"resources": declared, **dict(resource_kwargs or {})},
         ) as lease:
             result["resource"] = lease.as_record()
             step = "previous_tree_discard"
@@ -2769,8 +2879,11 @@ def _run_host_stage_claimed(
                 sealed_hashes = sealed_candidate_snapshot(candidate_root, sealed)
                 step = "host_commands"
                 command_rows: list[Row] = []
+                command_runner = _xdist_capped(tree_runner, workers)
                 for argv in spec.commands:
-                    command_rows.append(tree_runner(host_command_argv(spec, argv), tree.path))
+                    command_rows.append(
+                        _classified(command_runner(host_command_argv(spec, argv), tree.path))
+                    )
                     if host_command_failed(spec, argv, command_rows[-1]):
                         break
                 commands_ok = len(command_rows) == len(spec.commands) and not any(
@@ -2805,17 +2918,21 @@ def _run_host_stage_claimed(
                 sweep = None
                 if spec.sweep_tests and commands_ok and mutated is None:
                     step = "sweep"
+                    # The shards are the parallelism: an ``-n auto`` inside one adds none.
                     sweep = run_sweep(
                         tree.path,
                         spec.sweep_tests,
-                        spec.sweep_processes,
-                        runner=tree_runner,
+                        min(spec.sweep_processes, workers),
+                        runner=_xdist_capped(tree_runner, 1),
                         python=python,
                         build_base=tree_ops.build_base,
                         base_oid=base_oid,
                         cpu_capacity=cpu_capacity,
-                        base_runner=None if runner else _handle_runner,
+                        base_runner=(
+                            None if runner else lambda base: _xdist_capped(_handle_runner(base), 1)
+                        ),
                     )
+                    sweep["requested_processes"] = spec.sweep_processes
                 result["sweep"] = sweep
                 if sweep is not None and sweep.get("detail"):
                     result["detail"] = sweep["detail"]
@@ -2828,6 +2945,20 @@ def _run_host_stage_claimed(
                     commands_ok and mutated is None and (sweep is None or bool(sweep["passed"]))
                 )
                 result["state"] = "passed" if passed else "failed"
+                killed = _exhausted_row(command_rows) or (sweep or {}).get(
+                    hub_resource_queue.RESOURCE_EXHAUSTED
+                )
+                if killed is not None and mutated is None:
+                    # NF-2026-01003: the host killed the row, so the candidate was
+                    # never judged: a transient error the next accept re-runs.
+                    result["state"] = "error"
+                    result["error"] = (
+                        f"{hub_resource_queue.RESOURCE_EXHAUSTED}:sigkill:"
+                        f"peak_rss_bytes={killed.get('peak_rss_bytes')}"
+                    )
+                    result.update(
+                        {key: killed[key] for key in hub_resource_queue.CLASSIFICATION_KEYS if key in killed}
+                    )
             except BaseException:
                 _write_tree_state(directory, request_id, "failed", tree)
                 tree.cleanup()

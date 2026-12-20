@@ -32,6 +32,15 @@ def _alive(_pid: int) -> bool:
     return True
 
 
+@pytest.fixture(autouse=True)
+def _ample_memory(monkeypatch):
+    """NF-2026-01003: worker counts here follow the stated cores, not this host's free RAM."""
+    from aiworkhub import platform_io
+
+    monkeypatch.setattr(platform_io, "available_memory_bytes", lambda *_a: 256 << 30)
+    monkeypatch.setattr(platform_io, "total_memory_bytes", lambda *_a: 256 << 30)
+
+
 def _never(_changes, _event):
     raise AssertionError("reseal must not be reached")
 

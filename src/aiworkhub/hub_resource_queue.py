@@ -8,16 +8,23 @@ it. A row whose process is provably dead is removed by the next acquirer that
 looks, so a crashed holder never wedges the queue. Liveness is the runtime's
 single answer, ``platform_io.process_is_alive`` (alive unless proven dead).
 
+NF-2026-01003: an entry may declare ``{ram_gb, cores, gpu}``. A declared head
+may then join current holders that all declared too, while its RAM plus theirs
+stays within the observed free RAM minus the reserve and its GPUs plus theirs
+within the observed GPU count. An undeclared entry is exclusive, as before.
+
 Writes go through ``task_store``'s one cross-process writer lease and are short
 ``BEGIN IMMEDIATE`` transactions; nothing waits while holding the database.
 """
 
 from __future__ import annotations
 
+import importlib
 import os
 import sqlite3
+import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +40,16 @@ MAX_OWNER_CHARS = 200
 MAX_STATUS_ROWS = 200
 MIN_PRIORITY = -100
 MAX_PRIORITY = 100
+GIB = 1 << 30
+REQUEST_KEYS = ("ram_gb", "cores", "gpu")
+# Upper bounds of one declaration: far above any host, low enough that no
+# arithmetic on a declaration can overflow (``resource_request``).
+MAX_REQUEST_RAM_GB = 65536
+MAX_REQUEST_CORES = 4096
+MAX_REQUEST_GPU = 64
+GPU_PROBE_TIMEOUT_SECONDS = 10.0
+# The checkout this module runs from (``src/aiworkhub/..``): never a source of the GPU probe.
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
 
 _TABLE_STATEMENTS = (
     "CREATE TABLE IF NOT EXISTS hub_resource_queue ("
@@ -47,7 +64,10 @@ _TABLE_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_hub_resource_queue_order"
     " ON hub_resource_queue(resource, state, priority, entry_id)",
 )
-# Holder first, then the waiters in the exact order they will be served.
+# Added to any table that lacks them (one an older runtime created included);
+# NULL is an undeclared entry.
+_DECLARATION_COLUMNS = (("ram_gb", "REAL"), ("cores", "INTEGER"), ("gpu", "INTEGER"))
+# Holders first, then the waiters in the exact order they will be served.
 _QUEUE_ORDER = "CASE state WHEN 'holding' THEN 0 ELSE 1 END, priority DESC, entry_id ASC"
 
 
@@ -62,6 +82,72 @@ class ResourceWaitTimeout(ResourceQueueError):
     """The queue made no progress for the whole limit; the waiter row was withdrawn."""
 
 
+# NF-2026-01003: the class of a process the host killed (OOM killer, ``kill -9``):
+# an infrastructure outcome, never the candidate's or the step's own verdict.
+RESOURCE_EXHAUSTED = "resource_exhausted"
+SIGKILL_RETURNCODE = -9
+PEAK_RSS_BASIS = "largest_waited_descendant"
+CLASSIFICATION_KEYS = ("failure_class", "peak_rss_bytes", "peak_rss_basis")
+
+
+def children_peak_rss_bytes() -> int | None:
+    """Peak RSS of the largest child this process has waited for; ``None`` when unmeasured.
+
+    An upper bound for one child: the kernel keeps a single high-water mark for
+    all of them. Windows has no such counter.
+    """
+    try:
+        posix_resource: Any = importlib.import_module("resource")
+        peak = int(posix_resource.getrusage(posix_resource.RUSAGE_CHILDREN).ru_maxrss)
+    except (ImportError, AttributeError, OSError, ValueError):
+        return None
+    if peak <= 0:
+        return None
+    from . import platform_io
+
+    return peak if platform_io.is_macos() else peak * 1024  # bytes on macOS, else KiB
+
+
+def sigkill_classification(returncode: object, *, hub_killed: bool = False) -> dict[str, Any]:
+    """The :data:`CLASSIFICATION_KEYS` of a SIGKILLed process, ``{}`` for any other exit.
+
+    ``hub_killed`` marks a process the hub itself killed (timeout, stall): that
+    row already names its own cause.
+    """
+    if hub_killed or type(returncode) is not int or returncode != SIGKILL_RETURNCODE:
+        return {}
+    found: dict[str, Any] = {"failure_class": RESOURCE_EXHAUSTED}
+    peak = children_peak_rss_bytes()
+    if peak is not None:
+        found.update(peak_rss_bytes=peak, peak_rss_basis=PEAK_RSS_BASIS)
+    return found
+
+
+@dataclass(frozen=True)
+class ResourceRequest:
+    """What one entry declares it will use; built by :func:`resource_request`."""
+
+    ram_gb: float
+    cores: int = 1
+    gpu: int = 0
+
+    def as_record(self) -> dict[str, Any]:
+        return {"ram_gb": self.ram_gb, "cores": self.cores, "gpu": self.gpu}
+
+
+@dataclass(frozen=True)
+class HostBudget:
+    """One observation of the host; ``None`` is unmeasured, never unlimited.
+
+    ``ram_bytes`` is free RAM and ``ram_capacity_bytes`` installed RAM, both
+    already minus the reserve (:func:`ram_budget_bytes`).
+    """
+
+    ram_bytes: int | None = None
+    gpu_count: int | None = None
+    ram_capacity_bytes: int | None = None
+
+
 @dataclass(frozen=True)
 class ResourceLease:
     db_path: Path
@@ -70,15 +156,19 @@ class ResourceLease:
     entry_id: int
     priority: int
     waited_seconds: float
+    resources: ResourceRequest | None = None
 
     def as_record(self) -> dict[str, Any]:
-        return {
+        record: dict[str, Any] = {
             "resource": self.resource,
             "owner": self.owner,
             "entry_id": self.entry_id,
             "priority": self.priority,
             "waited_seconds": self.waited_seconds,
         }
+        if self.resources is not None:
+            record["resources"] = self.resources.as_record()
+        return record
 
 
 def default_db_path(repo_root: str | os.PathLike[str]) -> Path:
@@ -143,9 +233,170 @@ def wait_limit(value: object) -> float:
     return float(value)
 
 
+def resource_request(value: object) -> ResourceRequest:
+    """One validated ``{ram_gb, cores, gpu}`` declaration; a refusal names the bad key.
+
+    ``ram_gb`` (GiB, above 0) is required: co-running rests on it. ``cores``
+    defaults to 1 and ``gpu`` to 0.
+    """
+    if isinstance(value, ResourceRequest):
+        return value
+    if not isinstance(value, Mapping):
+        raise ResourceQueueError("resource_request_invalid:not_an_object")
+    unknown = sorted(str(key) for key in value if key not in REQUEST_KEYS)
+    if unknown:
+        raise ResourceQueueError(f"resource_request_invalid:unknown_key:{unknown[0][:40]}")
+    ram, cores, gpu = value.get("ram_gb"), value.get("cores", 1), value.get("gpu", 0)
+    if (
+        isinstance(ram, bool)
+        or not isinstance(ram, (int, float))
+        or not 0 < ram <= MAX_REQUEST_RAM_GB
+    ):
+        raise ResourceQueueError(_request_refusal("ram_gb", ram, MAX_REQUEST_RAM_GB))
+    if type(cores) is not int or not 1 <= cores <= MAX_REQUEST_CORES:
+        raise ResourceQueueError(_request_refusal("cores", cores, MAX_REQUEST_CORES))
+    if type(gpu) is not int or not 0 <= gpu <= MAX_REQUEST_GPU:
+        raise ResourceQueueError(_request_refusal("gpu", gpu, MAX_REQUEST_GPU))
+    return ResourceRequest(ram_gb=float(ram), cores=cores, gpu=gpu)
+
+
+def _request_refusal(key: str, value: object, limit: int) -> str:
+    """``resource_request_invalid:<key>:<value>`` with the limit, bounded for any value.
+
+    ``repr`` of a huge int can itself raise (Python's int string-digit limit).
+    """
+    try:
+        shown = repr(value)
+    except ValueError:
+        shown = f"<{type(value).__name__}>"
+    return f"resource_request_invalid:{key}:{shown[:40]}:limit={limit}"
+
+
+def ram_budget_bytes(memory_bytes: int) -> int:
+    """``memory_bytes`` minus the reserve that is never handed out (xdist's own fraction)."""
+    from .validation_runner import XDIST_MEMORY_RESERVE_FRACTION
+
+    return int(int(memory_bytes) * (1.0 - XDIST_MEMORY_RESERVE_FRACTION))
+
+
+def nvidia_smi_path() -> str | None:
+    """The one ``nvidia-smi`` this module will run, or ``None`` when none is trusted.
+
+    Never ``shutil.which``: on Windows it searches the current directory first and
+    honours PATHEXT (``.bat``/``.cmd``), and a host job's cwd is the repository.
+    Only absolute ``PATH`` entries count, only the exact executable name, only a
+    regular executable file whose resolved path is outside the cwd and the
+    repository root.
+    """
+    from . import platform_io
+
+    name = "nvidia-smi.exe" if platform_io.is_windows() else "nvidia-smi"
+    try:
+        fenced = (Path.cwd().resolve(), _SOURCE_ROOT)
+    except (OSError, RuntimeError):
+        return None
+    for entry in os.get_exec_path():
+        if not entry or not Path(entry).is_absolute():
+            continue
+        try:
+            resolved = (Path(entry) / name).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            continue
+        if any(resolved == root or resolved.is_relative_to(root) for root in fenced):
+            continue
+        return str(resolved)
+    return None
+
+
+def observed_gpu_count() -> int | None:
+    """GPUs ``nvidia-smi`` lists, or ``None`` when they cannot be counted."""
+    executable = nvidia_smi_path()
+    if executable is None:
+        return None
+    try:
+        listed = subprocess.run(  # noqa: S603 - fixed argv, shell=False
+            [executable, "--query-gpu=index", "--format=csv,noheader"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=GPU_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed.returncode != 0:
+        return None
+    return sum(1 for line in listed.stdout.splitlines() if line.strip())
+
+
+def host_observer(request: ResourceRequest) -> Callable[[], HostBudget]:
+    """Samples the host for ``request``: free RAM on every call, fixed hardware once."""
+    from . import platform_io
+
+    gpus = observed_gpu_count() if request.gpu else None
+    total = platform_io.total_memory_bytes()
+    capacity = None if total is None else ram_budget_bytes(total)
+
+    def observe() -> HostBudget:
+        available = platform_io.available_memory_bytes()
+        return HostBudget(
+            ram_bytes=None if available is None else ram_budget_bytes(available),
+            gpu_count=gpus,
+            ram_capacity_bytes=capacity,
+        )
+
+    return observe
+
+
+def _refuse_impossible(request: ResourceRequest, budget: HostBudget) -> None:
+    """Refuse what this host can never grant, so it never blocks the queue behind it."""
+    capacity = budget.ram_capacity_bytes
+    if capacity is not None and request.ram_gb * GIB > capacity:
+        raise ResourceQueueError(
+            f"resource_request_exceeds_host:ram_gb:{request.ram_gb:g}>{capacity / GIB:.2f}"
+        )
+    if request.gpu:
+        if budget.gpu_count is None:
+            raise ResourceQueueError("resource_request_unobservable:gpu")
+        if request.gpu > budget.gpu_count:
+            raise ResourceQueueError(
+                f"resource_request_exceeds_host:gpu:{request.gpu}>{budget.gpu_count}"
+            )
+
+
+def _fits(request: ResourceRequest, held: list[ResourceRequest], budget: HostBudget) -> bool:
+    """Whether ``request`` beside the declared holders stays inside the observed budget.
+
+    Unmeasured RAM admits only a lone holder; an unmeasured GPU count admits
+    no GPU request. ``cores`` is recorded, never a reason to wait.
+    """
+    if request.gpu:
+        gpus = request.gpu + sum(item.gpu for item in held)
+        if budget.gpu_count is None or gpus > budget.gpu_count:
+            return False
+    if budget.ram_bytes is None:
+        return not held
+    return (request.ram_gb + sum(item.ram_gb for item in held)) * GIB <= budget.ram_bytes
+
+
+def _row_request(row: sqlite3.Row) -> ResourceRequest | None:
+    """The declaration stored on a queue row; ``None`` for an undeclared entry."""
+    if "ram_gb" not in row.keys() or row["ram_gb"] is None:
+        return None
+    return ResourceRequest(
+        ram_gb=float(row["ram_gb"]), cores=int(row["cores"]), gpu=int(row["gpu"])
+    )
+
+
 def _ensure_table(conn: sqlite3.Connection) -> None:
     for statement in _TABLE_STATEMENTS:
         conn.execute(statement)
+    present = {str(row["name"]) for row in conn.execute("PRAGMA table_info(hub_resource_queue)")}
+    for column, kind in _DECLARATION_COLUMNS:
+        if column not in present:
+            conn.execute(f"ALTER TABLE hub_resource_queue ADD COLUMN {column} {kind}")
 
 
 def _process_is_alive(pid: int) -> bool:
@@ -162,17 +413,27 @@ def enqueue(
     priority: int = 0,
     pid: int | None = None,
     clock: Callable[[], float] = time.time,
+    resources: object = None,
 ) -> int:
     """Append one waiter and return its enqueue id."""
     name, who, rank = _resource(resource), _owner(owner), _priority(priority)
+    request = None if resources is None else resource_request(resources)
+    declared = (None, None, None) if request is None else (request.ram_gb, request.cores, request.gpu)
     with task_store._write_connection(Path(db_path)) as conn:
         task_store._begin_immediate(conn)
         _ensure_table(conn)
         cursor = conn.execute(
             "INSERT INTO hub_resource_queue"
-            " (resource, owner, priority, state, pid, enqueued_at)"
-            " VALUES (?, ?, ?, 'waiting', ?, ?)",
-            (name, who, rank, int(os.getpid() if pid is None else pid), float(clock())),
+            " (resource, owner, priority, state, pid, enqueued_at, ram_gb, cores, gpu)"
+            " VALUES (?, ?, ?, 'waiting', ?, ?, ?, ?, ?)",
+            (
+                name,
+                who,
+                rank,
+                int(os.getpid() if pid is None else pid),
+                float(clock()),
+                *declared,
+            ),
         )
         conn.commit()
         return int(cursor.lastrowid or 0)
@@ -184,9 +445,14 @@ def try_take(
     *,
     is_alive: Callable[[int], bool] | None = None,
     clock: Callable[[], float] = time.time,
+    budget: HostBudget | None = None,
 ) -> bool:
-    """Make ``entry_id`` the holder if it heads a free queue; idempotent."""
-    return not _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=clock)
+    """Make ``entry_id`` a holder if it may take the resource now; idempotent.
+
+    Without a ``budget`` the host counts as unmeasured: a declared entry then
+    takes the resource only alone, like an undeclared one.
+    """
+    return not _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=clock, budget=budget)
 
 
 def _take_or_ahead(
@@ -195,14 +461,19 @@ def _take_or_ahead(
     *,
     is_alive: Callable[[int], bool] | None,
     clock: Callable[[], float],
+    budget: HostBudget | None = None,
 ) -> list[tuple[int, str]]:
-    """Take the resource (empty list), or the live ``(entry_id, state)`` rows ahead."""
+    """Take the resource (empty list), or the ``(entry_id, state)`` rows it waits for.
+
+    Those are the live rows ahead, or, for a declared head that is over the
+    observed budget with no holder left to wait for, its own row.
+    """
     alive = is_alive or _process_is_alive
     with task_store._write_connection(Path(db_path)) as conn:
         task_store._begin_immediate(conn)
         _ensure_table(conn)
         row = conn.execute(
-            "SELECT resource, state FROM hub_resource_queue WHERE entry_id = ?",
+            "SELECT resource, state, ram_gb, cores, gpu FROM hub_resource_queue WHERE entry_id = ?",
             (int(entry_id),),
         ).fetchone()
         if row is None:
@@ -212,8 +483,8 @@ def _take_or_ahead(
             conn.rollback()
             return []
         rows = conn.execute(
-            "SELECT entry_id, state, pid FROM hub_resource_queue WHERE resource = ?"
-            f" ORDER BY {_QUEUE_ORDER}",
+            "SELECT entry_id, state, pid, ram_gb, cores, gpu FROM hub_resource_queue"
+            f" WHERE resource = ? ORDER BY {_QUEUE_ORDER}",
             (row["resource"],),
         ).fetchall()
         dead = {
@@ -226,12 +497,19 @@ def _take_or_ahead(
                 "DELETE FROM hub_resource_queue WHERE entry_id = ?",
                 [(value,) for value in sorted(dead)],
             )
-        live = [
-            (int(other["entry_id"]), str(other["state"]))
-            for other in rows
-            if int(other["entry_id"]) not in dead
-        ]
+        live_rows = [other for other in rows if int(other["entry_id"]) not in dead]
+        live = [(int(other["entry_id"]), str(other["state"])) for other in live_rows]
         ahead = live[: live.index((int(entry_id), "waiting"))]
+        request = _row_request(row)
+        if request is not None and all(state == "holding" for _entry, state in ahead):
+            # NF-2026-01003: a declared head may join holders that all declared.
+            holders = [_row_request(other) for other in live_rows[: len(ahead)]]
+            held_requests = [item for item in holders if item is not None]
+            if len(held_requests) == len(holders):
+                if _fits(request, held_requests, budget or HostBudget()):
+                    ahead = []
+                elif not ahead:
+                    ahead = [(int(entry_id), "waiting")]
         if ahead:
             conn.commit()
             return ahead
@@ -269,16 +547,28 @@ def acquire(
     wall_clock: Callable[[], float] = time.time,
     is_alive: Callable[[int], bool] | None = None,
     pid: int | None = None,
+    resources: object = None,
+    observe: Callable[[], HostBudget] | None = None,
 ) -> ResourceLease:
     """Wait in FIFO order for ``resource``; the waiter row never outlives a failure.
 
     NF-2026-02857: ``max_wait_seconds`` bounds the time WITHOUT queue progress, not
     the total wait: the clock restarts whenever the front entry changes or this
     waiter moves up. ``0`` means no deadline; dead holders are still reaped.
+
+    NF-2026-01003: ``resources`` declares ``{ram_gb, cores, gpu}``. The host is
+    sampled (``observe``, default :func:`host_observer`) before each poll, never
+    inside the write transaction. A declaration the host can never satisfy is
+    refused by name before it is queued.
     """
     limit = wait_limit(max_wait_seconds)
+    request = None if resources is None else resource_request(resources)
+    sample: Callable[[], HostBudget | None] = lambda: None  # noqa: E731
+    if request is not None:
+        sample = observe or host_observer(request)
+        _refuse_impossible(request, sample() or HostBudget())
     entry_id = enqueue(
-        db_path, resource, owner, priority=priority, pid=pid, clock=wall_clock
+        db_path, resource, owner, priority=priority, pid=pid, clock=wall_clock, resources=request
     )
     started = progressed = clock()
     seen: list[tuple[int, str]] = []
@@ -288,8 +578,11 @@ def acquire(
             # round", never a failure of the wait: the row keeps its FIFO place,
             # the round counts as no progress, and the deadline below still bounds it.
             polled: list[tuple[int, str]] | None
+            budget = sample()
             try:
-                polled = _take_or_ahead(db_path, entry_id, is_alive=is_alive, clock=wall_clock)
+                polled = _take_or_ahead(
+                    db_path, entry_id, is_alive=is_alive, clock=wall_clock, budget=budget
+                )
             except db_writer.WriteLeaseTimeout:
                 polled = None
             now = clock()
@@ -302,6 +595,7 @@ def acquire(
                         entry_id=entry_id,
                         priority=priority,
                         waited_seconds=round(max(0.0, now - started), 3),
+                        resources=request,
                     )
                 if seen and (polled[0] != seen[0] or len(polled) < len(seen)):
                     progressed = now
@@ -344,9 +638,9 @@ def _read_rows(path: Path, names: list[str], limit: int) -> list[sqlite3.Row]:
     conn = task_store._connect(path, readonly=True)
     try:
         placeholders = ",".join("?" for _ in names)
+        # ``*``: a table an older runtime created has no declaration columns yet.
         return conn.execute(
-            "SELECT entry_id, resource, owner, priority, state, pid, enqueued_at,"
-            f" acquired_at FROM hub_resource_queue WHERE resource IN ({placeholders})"
+            f"SELECT * FROM hub_resource_queue WHERE resource IN ({placeholders})"
             f" ORDER BY resource, {_QUEUE_ORDER} LIMIT ?",
             (*names, int(limit)),
         ).fetchall()
@@ -365,7 +659,12 @@ def status(
     clock: Callable[[], float] = time.time,
     limit: int = MAX_STATUS_ROWS,
 ) -> dict[str, Any]:
-    """Read-only queue view: holder, ordered waiters, priority and wait time."""
+    """Read-only queue view: holder, ordered waiters, priority and wait time.
+
+    An entry that declared resources carries them as ``resources``; holders
+    admitted beside ``holder`` (NF-2026-01003) are listed in ``co_holders``,
+    a key that is absent while there is at most one holder.
+    """
     names = [_resource(resource)] if resource else sorted(KNOWN_RESOURCES)
     bound = max(1, min(int(limit), MAX_STATUS_ROWS))
     rows = _read_rows(Path(db_path), names, bound + 1)
@@ -388,12 +687,18 @@ def status(
                 max(0.0, (float(acquired) if acquired is not None else now) - enqueued), 3
             ),
         }
+        declared = _row_request(row)
+        if declared is not None:
+            entry["resources"] = declared.as_record()
         if row["state"] == "holding":
             entry["acquired_at"] = float(acquired) if acquired is not None else None
             entry["held_seconds"] = round(
                 max(0.0, now - (float(acquired) if acquired is not None else now)), 3
             )
-            view["holder"] = entry
+            if view["holder"] is None:
+                view["holder"] = entry
+            else:
+                view.setdefault("co_holders", []).append(entry)
         else:
             entry["position"] = len(view["waiters"]) + 1
             view["waiters"].append(entry)

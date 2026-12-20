@@ -5207,6 +5207,7 @@ def aiworkhub_manager_host_job_start(
     resume_job_id: str | None = None,
     resume_from: str | None = None,
     resource_wait_seconds: float | None = None,
+    resources: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """MANAGER EXECUTE: start (or resume) one detached host job of ordered argv steps.
 
@@ -5232,6 +5233,7 @@ def aiworkhub_manager_host_job_start(
         resume_job_id: Job id to resume in its same tree instead of starting a new job.
         resume_from: Step name the resumed job restarts from; required with resume_job_id.
         resource_wait_seconds: Longest wait for the cpu_heavy lease without queue progress, in seconds; 0 means no deadline; omit for the hub default (6 hours). On resume, replaces the job's recorded value when given; omitted keeps it. An expiry fails the job with failure_reason resource_wait_timeout.
+        resources: The job's declared {ram_gb, cores, gpu}; admission never overcommits declared RAM/GPUs. Omit for the run steps' own declarations or an exclusive lease. On resume the recorded value stays; a different one is refused.
     """
 
     from . import host_job
@@ -5253,6 +5255,7 @@ def aiworkhub_manager_host_job_start(
         resume_job_id=resume_job_id,
         resume_from=resume_from,
         resource_wait_seconds=resource_wait_seconds,
+        resources=resources,
     )
 
 
