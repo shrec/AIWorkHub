@@ -306,12 +306,12 @@ def test_exclusions_and_secret_redaction(tmp_path: Path) -> None:
     for excluded in ("thinkingalpha", "toolusealpha", "toolresultalpha", "sidechainalpha", "metaalpha"):
         assert context_graph.search(repo, excluded)["count"] == 0, excluded
 
-    deploy = context_graph.search(repo, "deployalpha")["results"][0]["content"]
+    deploy = context_graph.search(repo, "deployalpha", full=True)["results"][0]["content"]
     assert "supersecretvalue123" not in deploy and "sk-abcdefghijklmnop0123" not in deploy
     assert "[redacted]" in deploy
 
     # A message longer than the redactor's output cap is redacted, not truncated.
-    long_text = context_graph.search(repo, "longalpha")["results"][0]["content"]
+    long_text = context_graph.search(repo, "longalpha", full=True)["results"][0]["content"]
     assert "hunter2zeta" not in long_text
     assert long_text.endswith("endmarkeromega")
     assert len(long_text) > len(long_tail) - 64
@@ -359,7 +359,7 @@ def test_lone_surrogate_is_replaced_and_captured(tmp_path: Path) -> None:
     _set_context_graph(repo, True)
     transcript = _write(tmp_path / "session.jsonl", [_message("e1", "user", "cutalpha \ud83d", repo)])
     assert capture.capture_transcript(repo, str(transcript), SESSION)["captured"] == 1
-    assert context_graph.search(repo, "cutalpha")["results"][0]["content"] == "cutalpha ?"
+    assert context_graph.search(repo, "cutalpha", full=True)["results"][0]["content"] == "cutalpha ?"
 
 
 def test_malformed_record_stops_capture_before_it_and_logs_once(tmp_path: Path) -> None:
