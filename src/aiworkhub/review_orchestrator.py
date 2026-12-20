@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
+from bisect import bisect_left
+from collections import Counter
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -533,6 +537,247 @@ def _zero_acceptance_demotion(candidate: Mapping[str, Any]) -> dict[str, Any] | 
     }
 
 
+# NF-2026-01202: a high/critical candidate, or one above either size, does not
+# get a cheapest-tier reviewer while a stronger route is available.
+REVIEW_STRONG_FILE_BYTES = 200 * 1024
+REVIEW_STRONG_DIFF_BYTES = 64 * 1024
+_CHEAPEST_REVIEWER_TIER = "haiku"
+_BELOW_REVIEWER_TIER = "below_reviewer_tier_floor"
+# Bounds on measuring one candidate; past either the size is a floor, not a total.
+_REVIEW_SIZE_PATH_LIMIT = 200
+_REVIEW_SIZE_READ_LIMIT = 8 * 1024 * 1024
+# Bytes read across both sides of all paths; one selection reads no more.
+_REVIEW_SIZE_TOTAL_LIMIT = 32 * 1024 * 1024
+
+
+def _route_cheapest_tier(route: Mapping[str, Any]) -> bool:
+    """Whether ``route`` serves a haiku-class model, under either spelling."""
+    model = str(route.get("model") or "")
+    canonical = _canonical_route_model(
+        str(route.get("runner") or ""), str(route.get("adapter_id") or ""), model,
+    )
+    return _CHEAPEST_REVIEWER_TIER in f"{model} {canonical}".lower()
+
+
+def _measured_side(path: Path) -> tuple[int, bytes | None]:
+    """Size and line-ending-neutral bytes of one side; an absent file is empty.
+
+    Anything but a regular file is refused: the worker writes this tree, and a
+    link to a device or a pipe would stall the drain that routes reviewers. The
+    check is on the opened descriptor (no-follow, non-blocking), so the path
+    cannot be swapped between check and read. A host without O_NOFOLLOW keeps a
+    link pre-check, since its open would follow one.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if not nofollow and not stat.S_ISREG(path.lstat().st_mode):
+            raise OSError("review_size_not_a_regular_file")
+        fd = os.open(
+            path,
+            os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0),
+        )
+    except FileNotFoundError:
+        return 0, b""
+    handle = None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("review_size_not_a_regular_file")
+        if info.st_size <= _REVIEW_SIZE_READ_LIMIT:
+            handle = os.fdopen(fd, "rb")
+    finally:
+        if handle is None:
+            os.close(fd)
+    if handle is None:
+        return info.st_size, None
+    with handle:
+        data = handle.read(_REVIEW_SIZE_READ_LIMIT + 1)
+    if len(data) > _REVIEW_SIZE_READ_LIMIT:
+        return len(data), None
+    return info.st_size, data.replace(b"\r\n", b"\n")
+
+
+def _changed_line_bytes(old: bytes, new: bytes) -> int:
+    """Bytes of the lines that differ between two sides, order included.
+
+    Lines on one side only count by multiset difference. Order is judged on
+    anchors, the lines occurring exactly once on each side: the anchors outside
+    a longest increasing run of new-side positions (taken in old-side order)
+    moved, and count once per side. Duplicated lines count only through the
+    multiset difference. O(n log n) in the line count.
+    """
+    old_lines = old.splitlines(keepends=True)
+    new_lines = new.splitlines(keepends=True)
+    before = Counter(old_lines)
+    after = Counter(new_lines)
+    changed = sum(
+        len(line) * count
+        for side in (after - before, before - after)
+        for line, count in side.items()
+    )
+    position = {
+        line: index
+        for index, line in enumerate(new_lines)
+        if after[line] == 1 and before[line] == 1
+    }
+    anchors = [line for line in old_lines if line in position]
+    tails: list[int] = []
+    tail_index: list[int] = []
+    previous = [-1] * len(anchors)
+    for index, line in enumerate(anchors):
+        key = position[line]
+        slot = bisect_left(tails, key)
+        if slot:
+            previous[index] = tail_index[slot - 1]
+        if slot == len(tails):
+            tails.append(key)
+            tail_index.append(index)
+        else:
+            tails[slot] = key
+            tail_index[slot] = index
+    in_order = bytearray(len(anchors))
+    index = tail_index[-1] if tail_index else -1
+    while index >= 0:
+        in_order[index] = 1
+        index = previous[index]
+    moved = sum(len(line) for line, kept in zip(anchors, in_order) if not kept)
+    return changed + 2 * moved
+
+
+def _candidate_byte_sizes(
+    repo: Path, worktree: Any, paths: Any
+) -> tuple[int | None, int | None]:
+    """``(largest touched file, changed bytes)``; ``None`` where unknown.
+
+    Changed bytes are the lines present on one side only, comparing the retained
+    candidate with the canonical checkout. A path that cannot be measured, that
+    resolves outside its tree, or that would pass the total read budget leaves a
+    total unknown unless what was measured already exceeds its threshold.
+    """
+    if not str(worktree or "") or not isinstance(paths, list) or not paths:
+        return None, None
+    root = Path(str(worktree))
+    if not root.is_dir():
+        return None, None
+    try:
+        root_real, repo_real = root.resolve(), Path(repo).resolve()
+    except (OSError, RuntimeError):
+        return None, None
+    largest = changed = spent = 0
+    partial = len(paths) > _REVIEW_SIZE_PATH_LIMIT
+    for raw in paths[:_REVIEW_SIZE_PATH_LIMIT]:
+        if largest > REVIEW_STRONG_FILE_BYTES and changed > REVIEW_STRONG_DIFF_BYTES:
+            partial = True  # both floors already decide routing; stop reading
+            break
+        relative = Path(str(raw or ""))
+        if not relative.parts or relative.anchor or ".." in relative.parts:
+            partial = True
+            continue
+        old_path, new_path = repo_real / relative, root_real / relative
+        try:
+            # An intermediate symlink or junction directory escapes its tree.
+            if not (
+                old_path.resolve(strict=False).is_relative_to(repo_real)
+                and new_path.resolve(strict=False).is_relative_to(root_real)
+            ):
+                partial = True
+                continue
+            old_size, old = _measured_side(old_path)
+            new_size, new = _measured_side(new_path)
+        except (OSError, ValueError, RuntimeError):  # ValueError: embedded NUL
+            partial = True
+            continue
+        spent += sum(
+            len(data) if data is not None else min(size, _REVIEW_SIZE_READ_LIMIT + 1)
+            for size, data in ((old_size, old), (new_size, new))
+        )
+        if spent > _REVIEW_SIZE_TOTAL_LIMIT:
+            partial = True  # this file passes the budget: uncounted, read no more
+            break
+        largest = max(largest, old_size, new_size)
+        if old is None or new is None:
+            changed += max(old_size, new_size)
+            continue
+        changed += _changed_line_bytes(old, new)
+    if not partial:
+        return largest, changed
+    return (
+        largest if largest > REVIEW_STRONG_FILE_BYTES else None,
+        changed if changed > REVIEW_STRONG_DIFF_BYTES else None,
+    )
+
+
+def candidate_review_profile(repo: Path, card: Any) -> dict[str, Any]:
+    """Risk tier and byte sizes of the candidate on one target card. Never raises."""
+    card = card if isinstance(card, Mapping) else {}
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    evidence = evidence if isinstance(evidence, Mapping) else {}
+    gate = evidence.get("quality_gate")
+    gate = gate if isinstance(gate, Mapping) else {}
+    recorded = [card.get("risk_tier")]
+    for key in ("review_risk_profile", "risk_profile"):
+        if isinstance(gate.get(key), Mapping):
+            recorded.append(gate[key].get("effective_tier"))
+    tiers = [str(value or "").strip().lower() for value in recorded]
+    workspace = evidence.get("workspace")
+    largest, changed = _candidate_byte_sizes(
+        Path(repo),
+        workspace.get("path") if isinstance(workspace, Mapping) else "",
+        evidence.get("changed_paths"),
+    )
+    return {
+        "risk_tier": max(
+            (tier for tier in tiers if tier in quality_evidence.RISK_TIERS),
+            key=quality_evidence.RISK_TIERS.index, default="",
+        ),
+        "largest_file_bytes": largest,
+        "changed_bytes": changed,
+    }
+
+
+def reviewer_floor_signals(profile: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Why the cheapest reviewer tier is not enough for ``profile``, or ``()``.
+
+    ``None`` states no candidate. In a stated profile an unknown risk or size is
+    never read as low or small.
+    """
+    if profile is None:
+        return ()
+    signals: list[str] = []
+    tier = str(profile.get("risk_tier") or "").strip().lower()
+    if tier in (quality_evidence.RISK_HIGH, quality_evidence.RISK_CRITICAL):
+        signals.append("risk:" + tier)
+    elif tier not in quality_evidence.RISK_TIERS:
+        signals.append("risk_unknown")
+    for key, limit, name in (
+        ("largest_file_bytes", REVIEW_STRONG_FILE_BYTES, "large_file"),
+        ("changed_bytes", REVIEW_STRONG_DIFF_BYTES, "large_diff"),
+    ):
+        size = profile.get(key)
+        if type(size) is not int or size < 0:
+            signals.append(name + "_unknown")
+        elif size > limit:
+            signals.append(f"{name}:{size}")
+    return tuple(signals)
+
+
+def _reviewer_downgrade(
+    signals: Iterable[str], skipped: Iterable[Mapping[str, Any]]
+) -> dict[str, Any]:
+    """The record of a forced cheapest-tier reviewer: why no stronger one ran."""
+    refused = [
+        str(row.get("skip") or "") for row in skipped if not _route_cheapest_tier(row)
+    ]
+    return {
+        # ``policy_disabled`` is the owner's model settings: a choice, not an outage.
+        "reason": "cost_policy" if "policy_disabled" in refused else "route_unavailable",
+        "signals": list(signals),
+        "stronger_route_refusals": sorted({why[:80] for why in refused if why})[:8],
+    }
+
+
 def select_reviewer_route(
     repo: Path,
     reviewer_task_id: str,
@@ -543,6 +788,68 @@ def select_reviewer_route(
     started_routes: tuple[tuple[str, str, str], ...] = (),
     excluded_models: frozenset[str] = frozenset(),
     capability_floor_strict: bool = False,
+    candidate_profile: Mapping[str, Any] | None = None,
+) -> Mapping[str, Any]:
+    """Select a reviewer route sized to the candidate (NF-2026-01202).
+
+    When ``candidate_profile`` calls for more than the cheapest tier, those
+    routes are set aside first. They are taken only when nothing else can be,
+    and the route then carries ``route_downgrade`` naming why.
+    """
+    options: dict[str, Any] = {
+        "excluded_routes": excluded_routes,
+        "excluded_adapters": excluded_adapters,
+        "started_routes": started_routes,
+        "excluded_models": excluded_models,
+        "capability_floor_strict": capability_floor_strict,
+    }
+    signals = reviewer_floor_signals(candidate_profile)
+    if not signals:
+        return _select_reviewer_route_once(repo, reviewer_task_id, lens, **options)
+    skipped: list[dict[str, Any]] = []
+    stronger: Mapping[str, Any] | None = None
+    try:
+        first = _select_reviewer_route_once(
+            repo, reviewer_task_id, lens, avoid_cheapest_tier=True,
+            skipped_out=skipped, **options,
+        )
+    except ReviewRouteUnavailable as exc:
+        skipped = list(exc.skipped)
+    else:
+        fallback = first.get("route_fallback") or {}
+        if fallback.get("reason") != "credential_unrecovered_last_resort":
+            return first
+        stronger = first
+    try:
+        route = _select_reviewer_route_once(repo, reviewer_task_id, lens, **options)
+    except ReviewRouteUnavailable:
+        if stronger is None:
+            raise
+        return stronger
+    if not _route_cheapest_tier(route):
+        return route
+    if (
+        stronger is not None
+        and (route.get("route_fallback") or {}).get("reason")
+        == "credential_unrecovered_last_resort"
+    ):
+        # Both are half-open: the stronger one wins and nothing was downgraded.
+        return stronger
+    return {**route, "route_downgrade": _reviewer_downgrade(signals, skipped)}
+
+
+def _select_reviewer_route_once(
+    repo: Path,
+    reviewer_task_id: str,
+    lens: str,
+    *,
+    excluded_routes: frozenset[tuple[str, str, str]] = frozenset(),
+    excluded_adapters: frozenset[str] = frozenset(),
+    started_routes: tuple[tuple[str, str, str], ...] = (),
+    excluded_models: frozenset[str] = frozenset(),
+    capability_floor_strict: bool = False,
+    avoid_cheapest_tier: bool = False,
+    skipped_out: list[dict[str, str]] | None = None,
 ) -> Mapping[str, Any]:
     """Select one currently available review worker through canonical policy.
 
@@ -659,9 +966,12 @@ def select_reviewer_route(
             return route, absent
         if _route_model_excluded(route, excluded_models):
             return route, "excluded_model"
-        return route, _review_route_refusal(
+        refusal = _review_route_refusal(
             repo, route, identity, model_policy, excluded_routes, excluded_adapters,
         )
+        if not refusal and avoid_cheapest_tier and _route_cheapest_tier(route):
+            refusal = _BELOW_REVIEWER_TIER
+        return route, refusal
 
     # NF-2026-02356: with a recorded start on this host, a ranked route that
     # has started beats a ranked one that never has; with none, the first
@@ -672,7 +982,12 @@ def select_reviewer_route(
 
     def _refuse(route: Mapping[str, str], why: str) -> None:
         _record_skip(route, why)
-        if why == CREDENTIAL_UNRECOVERED_REASON and not demoted:
+        # NF-2026-01202: the pass that avoids the cheapest tier never keeps one
+        # as its last resort, or it would outrank an equally half-open stronger route.
+        if (
+            why == CREDENTIAL_UNRECOVERED_REASON and not demoted
+            and not (avoid_cheapest_tier and _route_cheapest_tier(route))
+        ):
             demoted.append(dict(route))
 
     started = frozenset(started_routes)
@@ -765,6 +1080,8 @@ def select_reviewer_route(
             "route_fallback": last_fallback,
         })
     if demoted:
+        if skipped_out is not None:
+            skipped_out.extend(skipped)
         return {
             **demoted[0],
             "route_fallback": {"reason": "credential_unrecovered_last_resort"},
@@ -1206,12 +1523,21 @@ def manager_ready_reviews(
     for lens in lenses:
         accepted = accept_receipts.get(lens) or {}
         reviewer_request_id = str(accepted.get("reviewer_request_id") or "")
+        # NF-2026-01202: the review packet copies these rows, so each lens names
+        # its reviewer model and, when one was forced, why it is the cheap tier.
+        route = accepted.get("reviewer_route")
+        model = str(route.get("model") or "") if isinstance(route, Mapping) else ""
+        downgrade = accepted.get("route_downgrade")
+        routing: dict[str, Any] = {"reviewer_model": model} if model else {}
+        if isinstance(downgrade, Mapping):
+            routing["route_downgrade"] = dict(downgrade)
         if accept_receipt_could_not_inspect(accepted):
             could_not_inspect.append(
                 {
                     "lens": lens,
                     "state": quality_evidence.REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
                     "reviewer_request_id": reviewer_request_id,
+                    **routing,
                     "missing_paths": [
                         str(path) for path in (accepted.get("missing_paths") or ())
                     ],
@@ -1236,6 +1562,7 @@ def manager_ready_reviews(
                 "reviewer_task_id": reviewer_task_id,
                 "reviewer_request_id": reviewer_request_id,
                 "reviewer_provider": str(accepted.get("reviewer_provider") or ""),
+                **routing,
                 "report_sha256": report_sha256,
                 "quality_review_receipt_sha256": receipt_sha256,
                 "submission_id": submission_id,
@@ -2431,6 +2758,15 @@ ROUTE_FALLBACK_TABLE = (
     "CREATE TABLE IF NOT EXISTS review_orchestrator_route_fallbacks ("
     "chain_id INTEGER NOT NULL, lens TEXT NOT NULL, attempt_index INTEGER NOT NULL, "
     "fallback_json TEXT NOT NULL, "
+    "PRIMARY KEY (chain_id, lens, attempt_index))"
+)
+
+# NF-2026-01202: a cheapest-tier attempt launched although the candidate called
+# for more, with why, keyed by its reviewer task.
+ROUTE_DOWNGRADE_TABLE = (
+    "CREATE TABLE IF NOT EXISTS review_orchestrator_route_downgrades ("
+    "chain_id INTEGER NOT NULL, lens TEXT NOT NULL, attempt_index INTEGER NOT NULL, "
+    "reviewer_task_id TEXT NOT NULL, downgrade_json TEXT NOT NULL, "
     "PRIMARY KEY (chain_id, lens, attempt_index))"
 )
 
@@ -5692,6 +6028,7 @@ class ReviewOrchestrator:
         started_routes: tuple[tuple[str, str, str], ...] = (),
         excluded_models: frozenset[str] = frozenset(),
         capability_floor_strict: bool = False,
+        candidate_profile: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self.route_selector is select_reviewer_route:
             selected = select_reviewer_route(
@@ -5701,6 +6038,7 @@ class ReviewOrchestrator:
                 started_routes=started_routes,
                 excluded_models=excluded_models,
                 capability_floor_strict=capability_floor_strict,
+                candidate_profile=candidate_profile,
             )
         else:
             selected = self.route_selector(self.manager.repo, reviewer_task_id, lens)
@@ -5731,6 +6069,9 @@ class ReviewOrchestrator:
         fallback = selected.get("route_fallback")
         if isinstance(fallback, Mapping):
             route["route_fallback"] = dict(fallback)
+        downgrade = selected.get("route_downgrade")
+        if isinstance(downgrade, Mapping):
+            route["route_downgrade"] = dict(downgrade)
         # NF-2026-01056: why a measured-zero-acceptance reviewer was passed over.
         demotions = selected.get("route_demotions")
         if isinstance(demotions, list) and demotions:
@@ -5952,6 +6293,41 @@ class ReviewOrchestrator:
         )
         return str(attempt.get("reviewer_task_id") or "") != canonical
 
+    def _candidate_profile(
+        self, identity: Mapping[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """The target's risk and size for routing; ``None`` for an injected selector."""
+        if identity is None or self.route_selector is not select_reviewer_route:
+            return None
+        try:
+            card = self.manager.status(str(identity["target_request_id"])).get("task_card")
+        except Exception:  # noqa: BLE001 -- unreadable is unknown, which routes strong
+            card = None
+        return candidate_review_profile(self.manager.repo, card)
+
+    def _route_downgrade_fields(
+        self, action: review_lifecycle.ReviewAction, attempt: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``{"route_downgrade": ...}`` when this cheapest-tier attempt recorded one."""
+        if not _route_cheapest_tier(attempt):
+            return {}
+        try:
+            with closing(_side_table_connection(self.db_path, readonly=True)) as conn:
+                row = conn.execute(
+                    "SELECT downgrade_json FROM review_orchestrator_route_downgrades "
+                    "WHERE chain_id=? AND lens=? AND attempt_index=? "
+                    "AND reviewer_task_id=?",
+                    (
+                        int(action.chain_id), action.lens,
+                        int(attempt["attempt_index"]),
+                        str(attempt["reviewer_task_id"]),
+                    ),
+                ).fetchone()
+            downgrade = json.loads(str(row[0])) if row else None
+        except (sqlite3.Error, OSError, ValueError):  # no table: none was recorded
+            return {}
+        return {"route_downgrade": downgrade} if isinstance(downgrade, dict) else {}
+
     def _select_successor_route(
         self,
         reviewer_task_id: str,
@@ -5959,6 +6335,7 @@ class ReviewOrchestrator:
         attempts: Iterable[Mapping[str, Any]],
         *,
         started_routes: tuple[tuple[str, str, str], ...] = (),
+        target: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """The next route for a lens given its attempts -- the ONE selection.
 
@@ -5981,6 +6358,10 @@ class ReviewOrchestrator:
             "excluded_models": _timeout_excluded_models(timed_out),
             "capability_floor_strict": timed_out is not None,
         }
+        # NF-2026-01202: the candidate's size and risk, read once per selection.
+        profile = self._candidate_profile(target)
+        if profile is not None:
+            floor["candidate_profile"] = profile
         try:
             route = self._select_attempt_route(
                 reviewer_task_id, lens, excluded,
@@ -6055,8 +6436,9 @@ class ReviewOrchestrator:
             route = self._select_successor_route(
                 reviewer_task_id, action.lens, attempts,
                 started_routes=self._started_routes() if attempts else (),
+                target=identity,
             )
-        except ReviewRouteUnavailable:
+        except ReviewRouteUnavailable as exc:
             # NF-2026-02359: a distinct route is still preferred, but a reviewer
             # retired on a transient or credential-reset signature may take its
             # own route again when no other one exists. The successor is a new
@@ -6065,6 +6447,12 @@ class ReviewOrchestrator:
             if same_route is None:
                 raise
             route = same_route
+            signals = reviewer_floor_signals(self._candidate_profile(identity))
+            if signals and _route_cheapest_tier(route):
+                route = {
+                    **route,
+                    "route_downgrade": _reviewer_downgrade(signals, exc.skipped),
+                }
         with closing(_side_table_connection(self.db_path)) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(ROUTE_ATTEMPT_TABLE)
@@ -6079,6 +6467,19 @@ class ReviewOrchestrator:
                     route["model"],
                 ),
             )
+            if route.get("route_downgrade"):
+                # NF-2026-01202: the forced downgrade, keyed by the reviewer task.
+                conn.execute(ROUTE_DOWNGRADE_TABLE)
+                conn.execute(
+                    "INSERT OR IGNORE INTO review_orchestrator_route_downgrades "
+                    "(chain_id,lens,attempt_index,reviewer_task_id,downgrade_json) "
+                    "VALUES (?,?,?,?,?)",
+                    (
+                        int(action.chain_id), action.lens, attempt_index,
+                        reviewer_task_id,
+                        json.dumps(route["route_downgrade"], sort_keys=True),
+                    ),
+                )
             if route.get("route_fallback"):
                 conn.execute(ROUTE_FALLBACK_TABLE)
                 conn.execute(
@@ -6159,6 +6560,7 @@ class ReviewOrchestrator:
                 ),
                 action.lens, attempts,
                 started_routes=self._started_routes(),
+                target=action.descriptor["chain_identity"],
             )
         except RuntimeError as exc:
             if str(exc).startswith("review_route_unavailable:"):
@@ -6314,6 +6716,8 @@ class ReviewOrchestrator:
                 ),
                 **({"hedge_incumbent_request_id": hedge_incumbent_request_id}
                    if hedge_incumbent_request_id else {}),
+                # NF-2026-01202: only a recorded forced downgrade is sent.
+                **self._route_downgrade_fields(action, attempt),
             )
         except Exception as exc:  # noqa: BLE001 -- reconcile the pre-bound task on retry
             exception_reason = reviewer_launch_refusal.launch_exception_reason(exc)
@@ -6992,6 +7396,7 @@ class ReviewOrchestrator:
                     },
                     route_attempt_index=int(attempt["attempt_index"]),
                     reviewer_provider=str(status.get("adapter_id") or ""),
+                    **self._route_downgrade_fields(action, attempt),
                     review_report_sha256=report_sha256,
                     quality_review_receipt_sha256=quality_receipt_sha256,
                     submission_id=str(receipt.get("submission_id") or ""),
@@ -7023,6 +7428,7 @@ class ReviewOrchestrator:
                 },
                 route_attempt_index=int(attempt["attempt_index"]),
                 reviewer_provider=str(status.get("adapter_id") or ""),
+                **self._route_downgrade_fields(action, attempt),
                 review_report_sha256=report_sha256,
                 quality_review_receipt_sha256=quality_receipt_sha256,
                 submission_id=str(receipt.get("submission_id") or ""),

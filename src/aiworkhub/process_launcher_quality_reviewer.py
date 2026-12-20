@@ -500,6 +500,7 @@ def ensure_quality_reviewer_card_bound(
     lens: str,
     target_card: dict[str, Any] | None,
     terminalize_on_failure: bool,
+    route_downgrade: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create, claim and bind the exact reviewer card before acknowledgement."""
     # Every module-level name this function used while it lived in
@@ -559,6 +560,10 @@ def ensure_quality_reviewer_card_bound(
             "Exactly one authenticated quality_review_submit receipt",
             "No repository mutation",
             quality_review.independence_acceptance_line(independence),
+            *(
+                [f"Reviewer route downgraded to {runner}: {str(route_downgrade['reason'])[:80]}"]
+                if route_downgrade and route_downgrade.get("reason") else []
+            ),
         ],
         allowed_writes=[],
         forbidden=[
@@ -761,6 +766,7 @@ def launch_quality_reviewer(
     refuse_live_lens: bool = False,
     target_claim_epoch: str = "",
     hedge_incumbent_request_id: str = "",
+    route_downgrade: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Create and launch one independent packet-bound reviewer task.
 
@@ -849,6 +855,8 @@ def launch_quality_reviewer(
             lens=lens,
             target_card=_target_card,
             terminalize_on_failure=terminalize_on_failure,
+            # NF-2026-01202: sent only when a forced downgrade was recorded.
+            **({"route_downgrade": route_downgrade} if route_downgrade else {}),
         )
 
     existing = self._live_reviewer_receipt(

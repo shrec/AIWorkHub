@@ -7470,13 +7470,14 @@ class ProcessManager:
         self, *, request_id: str, target_request_id: str, target_task_id: str,
         reviewer_task_id: str, runner: str, adapter_id: str, lens: str,
         target_card: dict[str, Any] | None, terminalize_on_failure: bool,
+        route_downgrade: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create, claim and bind the exact reviewer card before acknowledgement."""
         return _qr_ensure_quality_reviewer_card_bound(
             self, request_id=request_id, target_request_id=target_request_id,
             target_task_id=target_task_id, reviewer_task_id=reviewer_task_id, runner=runner,
             adapter_id=adapter_id, lens=lens, target_card=target_card,
-            terminalize_on_failure=terminalize_on_failure,
+            terminalize_on_failure=terminalize_on_failure, route_downgrade=route_downgrade,
         )
 
     def _exact_quality_review_target_refusal(
@@ -7538,7 +7539,7 @@ class ProcessManager:
         self, *, target_request_id: str, target_task_id: str, reviewer_task_id: str, runner: str,
         adapter_id: str, lens: str, model: str | None = None, timeout_seconds: int = 1800,
         refuse_live_lens: bool = False, target_claim_epoch: str = "",
-        hedge_incumbent_request_id: str = "",
+        hedge_incumbent_request_id: str = "", route_downgrade: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create and launch one independent packet-bound reviewer task."""
         return _qr_launch_quality_reviewer(
@@ -7547,6 +7548,7 @@ class ProcessManager:
             model=model, timeout_seconds=timeout_seconds, refuse_live_lens=refuse_live_lens,
             target_claim_epoch=target_claim_epoch,
             hedge_incumbent_request_id=hedge_incumbent_request_id,
+            route_downgrade=route_downgrade,
         )
 
     def _launch_isolated(

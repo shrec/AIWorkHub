@@ -343,6 +343,7 @@ def test_blind_report_does_not_auto_accept_its_reviewer_card(
             "lens": LENS,
             "state": qe.REVIEWER_LENS_STATE_COULD_NOT_INSPECT,
             "reviewer_request_id": first["reviewer_request_id"],
+            "reviewer_model": first["model"],
             "missing_paths": ["src/util.py"],
         }
     ]
