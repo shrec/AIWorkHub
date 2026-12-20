@@ -120,7 +120,7 @@ def _read_job_record(job_file: Path) -> dict[str, object]:
 
 
 def pending_accept_jobs(root: Path) -> list[tuple[Path, dict[str, object] | Exception, bool]]:
-    """Accept job directories with a ``job.json`` and no result yet, in name order.
+    """The accept job directories ``accept_job.job_in_flight`` names, in name order.
 
     Each entry is ``(directory, record, live)``: ``record`` is the bounded
     ``job.json`` or the error that made it unusable, ``live`` the liveness test
@@ -132,19 +132,18 @@ def pending_accept_jobs(root: Path) -> list[tuple[Path, dict[str, object] | Exce
         return []
     pending: list[tuple[Path, dict[str, object] | Exception, bool]] = []
     for directory in sorted(jobs_dir.iterdir()):
-        job_file = directory / accept_job.JOB_FILE
-        if not job_file.is_file() or (directory / accept_job.hvs.RESULT_FILE).exists():
+        if not accept_job.job_in_flight(directory):
             continue
         try:
-            record: dict[str, object] | Exception = _read_job_record(job_file)
+            record: dict[str, object] | Exception = _read_job_record(directory / accept_job.JOB_FILE)
         except (OSError, ValueError) as exc:
             record = exc
-        pending.append((directory, record, bool(accept_job.hvs.running_marker_live(directory))))
+        pending.append((directory, record, accept_job._job_running(directory)))
     return pending
 
 
 def _accept_jobs(root: Path) -> tuple[str, list[str]]:
-    """Accept job directories with a ``job.json`` and no result yet: decided, not landed.
+    """The in-flight accept jobs (``accept_job.job_in_flight``): decided, not landed.
 
     A job whose runner is gone (an MCP restart kills the thread) is ``stale``,
     never ``validating``: the liveness test is the one ``accept_job.peek`` uses.

@@ -41,7 +41,9 @@ job again by its id, without the parameters being sent again.
 ``job.json`` also names the owning server process (pid plus start ticks), so a
 reused pid is never taken for a running job. ``recover_orphaned_jobs``
 (NF-2026-02831), called by the manager bootstrap, restarts every job whose owner
-is gone, after undoing the manager correction the kill interrupted.
+is gone, after undoing the manager correction the kill interrupted. A dead job
+whose card left review is not restarted: it gets a terminal ``not_in_review``
+result (NF-2026-02895). ``job_in_flight`` says which jobs are still unfinished.
 """
 
 from __future__ import annotations
@@ -85,13 +87,19 @@ RESTART_CONFLICT_REFUSAL = "accept_job_restart_params_conflict"
 PARAMS_NOT_STORED_REFUSAL = "accept_job_params_not_stored"
 PARAMS_DIGEST_REFUSAL = "accept_job_params_digest_mismatch"
 PARAMS_UNREADABLE_REFUSAL = "accept_job_params_unreadable"
-# NF-2026-02831: why the bootstrap recovery pass left an unfinished job alone.
+# NF-2026-02831: why the bootstrap recovery pass did not restart an unfinished job.
 RECOVERY_OWNER_ALIVE = "owner_alive"
 RECOVERY_UNBOUND = "accept_job_record_not_of_this_run"
 RECOVERY_NOT_IN_REVIEW = "answered_without_validation"
 RECOVERY_RESTORE_REFUSED = "correction_restore_refused"
 RECOVERY_NOT_STARTED = "accept_job_not_started"
 RECOVERY_RAISED = "accept_job_recovery_raised"
+# NF-2026-02895: the terminal outcome of a dead job whose card left review, the
+# name ``hvs._archive_superseded_result`` gives a set-aside result, and the age
+# past which a lock with no live owner is released.
+OUTCOME_NOT_IN_REVIEW = "not_in_review"
+SUPERSEDED_RESULT_GLOB = "result.superseded.*.json"
+ACCEPT_LOCK_TTL_SECONDS = 15 * 60
 MAX_ERROR_CHARS = 200
 MAX_TRACEBACK_TAIL_CHARS = 2048
 RETRY_HINT = (
@@ -423,6 +431,21 @@ def _job_running(directory: Path) -> bool:
     return owner is None or not _owner_gone(owner)
 
 
+def job_in_flight(directory: Path) -> bool:
+    """Whether the accept job of ``directory`` is in flight (NF-2026-02895).
+
+    The one predicate of the compaction brief and the recovery sweep. A stored
+    result is terminal, and so is a superseded one (a refusal set aside) --
+    unless a running marker stands: a restart archives the old result and may
+    then be killed. Only reads.
+    """
+    if not (directory / JOB_FILE).is_file() or (directory / hvs.RESULT_FILE).exists():
+        return False
+    if (directory / hvs.RUNNING_FILE).exists():
+        return True
+    return not any(directory.glob(SUPERSEDED_RESULT_GLOB))
+
+
 def _claim(directory: Path) -> str | None:
     """Claim the running marker, also from a dead owner whose pid was reused."""
     owner = _marker_owner(directory)
@@ -618,33 +641,52 @@ def recover_orphaned_jobs(
 ) -> dict[str, Any]:
     """Restart every job whose server process died mid-accept (NF-2026-02831).
 
-    A job is unfinished only while its running marker exists: a finished one
-    released it, also after its refusal was read and set aside. ``restart`` is
+    The pass looks at the jobs ``job_in_flight`` names and at a marker claimed
+    before its ``job.json``. NF-2026-02895: a job with no live runner whose card
+    left review gets its terminal result instead of a restart, and a dead lock
+    with nothing left to restart is released once past its TTL. ``restart`` is
     the existing restart by job id. One OS lock serializes the passes of every
     server of this repository, so a second pass finds the restarted job owned
-    by a live process. A job that raises is reported and never stops the rest.
+    by a live process. A job that raises is reported and never stops the rest,
+    nor does a dead lock that cannot be released (``locks_kept``).
     """
     report: dict[str, Any] = {"restarted": [], "skipped": []}
     root = Path(repo_root) / JOB_ROOT
-    if not any(root.glob(f"*/{hvs.RUNNING_FILE}")):
+
+    def _candidates() -> list[Path]:
+        found = sorted(root.iterdir()) if root.is_dir() else []
+        return [
+            path for path in found
+            if (path / hvs.RUNNING_FILE).exists() or job_in_flight(path)
+        ]
+
+    if not _candidates():
         return report
     with hvs._marker_lock(root):
-        for marker in sorted(root.glob(f"*/{hvs.RUNNING_FILE}")):
-            directory = marker.parent
-            if (directory / hvs.RESULT_FILE).exists():
-                continue
-            record = hvs._read_json(directory / JOB_FILE) or {}
-            job = str(record.get("accept_job_id") or directory.name)
+        for directory in _candidates():
+            marked = (directory / hvs.RUNNING_FILE).exists()
+            unbound = not any((directory / name).exists() for name in (JOB_FILE, hvs.RESULT_FILE))
+            if job_in_flight(directory) or (marked and unbound):
+                record = hvs._read_json(directory / JOB_FILE) or {}
+                job = str(record.get("accept_job_id") or directory.name)
+                try:
+                    reason = _recover_job(directory, record, job, manager, restart)
+                except StoredCallRefused as exc:
+                    reason = str(exc)
+                except Exception as exc:  # noqa: BLE001 -- one job never stops the pass
+                    reason = f"{RECOVERY_RAISED}:{type(exc).__name__}"
+                if not reason:
+                    report["restarted"].append(job)
+                # A job without a marker holds no lock: unbound is nothing to report.
+                elif marked or reason != RECOVERY_UNBOUND:
+                    report["skipped"].append({"job_id": job, "reason": reason[:MAX_ERROR_CHARS]})
             try:
-                reason = _recover_job(directory, record, job, manager, restart)
-            except StoredCallRefused as exc:
-                reason = str(exc)
-            except Exception as exc:  # noqa: BLE001 -- one job never stops the pass
-                reason = f"{RECOVERY_RAISED}:{type(exc).__name__}"
-            if reason:
-                report["skipped"].append({"job_id": job, "reason": reason[:MAX_ERROR_CHARS]})
-            else:
-                report["restarted"].append(job)
+                _release_dead_lock(directory)
+            except OSError as exc:
+                # The dead lock stays for the next pass; the other jobs go on.
+                report.setdefault("locks_kept", []).append(
+                    {"job_id": directory.name, "reason": f"{RECOVERY_RAISED}:{type(exc).__name__}"}
+                )
     return report
 
 
@@ -659,19 +701,29 @@ def _recover_job(
     from .process_launcher_accept_review import restore_orphaned_correction
 
     owner = _marker_owner(directory)
+    if owner is not None and not _owner_gone(owner):
+        return RECOVERY_OWNER_ALIVE
+    if _job_running(directory):
+        # A live claim that no job record is bound to yet.
+        return RECOVERY_UNBOUND
+    request_id = str(record.get("request_id") or "")
+    task_id = str(record.get("task_id") or "")
+    live = None
+    if request_id and task_id:
+        live = manager()
+        if _card_left_review(live, request_id, task_id):
+            _store_not_in_review(directory, record, job, request_id, task_id)
+            return RECOVERY_NOT_IN_REVIEW
     if owner is None:
         # Killed between the claim and its job.json: no call is stored for it.
         return RECOVERY_UNBOUND
-    if not _owner_gone(owner):
-        return RECOVERY_OWNER_ALIVE
-    request_id = str(record.get("request_id") or "")
-    task_id = str(record.get("task_id") or "")
     call = _load_call(directory, record)
     if (call.get("request_id"), call.get("task_id")) != (request_id, task_id):
         return RESTART_MISMATCH_REFUSAL
-    live = manager()
+    if live is None:
+        live = manager()
     if answers_without_validation(live, request_id, task_id, call):
-        # E.g. the accept landed before the kill: nothing is left to validate.
+        # Still in review, but the accept would answer without a validation.
         return RECOVERY_NOT_IN_REVIEW
     refusal = restore_orphaned_correction(live, task_id, request_id, directory)
     if refusal:
@@ -684,6 +736,89 @@ def _recover_job(
         return ""
     error = reply.get("error") if isinstance(reply, Mapping) else None
     return str(error or RECOVERY_NOT_STARTED)
+
+
+def _card_left_review(manager: Any, request_id: str, task_id: str) -> bool:
+    """Whether the card is read as no longer in review for ``request_id``.
+
+    Positive evidence only: a card that cannot be read is unknown, never left.
+    """
+    from . import process_launcher as pl
+
+    try:
+        card = pl._parse_card(manager._show_task(task_id), task_id)
+        if pl._canonical_task_status(card) != "review":
+            return True
+        terminal = card.get("terminal_review")
+        reviewed = str(terminal.get("request_id") or "") if isinstance(terminal, Mapping) else ""
+    except Exception:  # noqa: BLE001 -- unknown keeps the job in flight
+        return False
+    return bool(reviewed) and reviewed != request_id
+
+
+def _store_not_in_review(
+    directory: Path, record: Mapping[str, Any], job: str, request_id: str, task_id: str
+) -> None:
+    """Store the terminal result of a dead job whose card left review (NF-2026-02895).
+
+    A refusal, never a receipt: a later accept call is handed it once and the
+    unchanged accept answers from then on. The job's own dead lock goes with it.
+    """
+    token = str(record.get("token") or "")
+    with hvs._marker_lock(directory):
+        # Judged again under the marker lock, so a claim made meanwhile is kept.
+        current = hvs._read_json(directory / JOB_FILE) or {}
+        if (
+            _job_running(directory)
+            or (directory / hvs.RESULT_FILE).exists()
+            or current.get("token") != record.get("token")
+        ):
+            return
+        hvs._write_json(
+            directory / hvs.RESULT_FILE,
+            {
+                "schema_id": RESULT_SCHEMA_ID,
+                "accept_job_id": job,
+                "request_id": request_id,
+                "task_id": task_id,
+                "parameters_digest": record.get("parameters_digest"),
+                "token": token,
+                "finished_at": hvs._now(),
+                "outcome": {
+                    "ok": False,
+                    "outcome": OUTCOME_NOT_IN_REVIEW,
+                    "error": OUTCOME_NOT_IN_REVIEW,
+                    "request_id": request_id,
+                    "task_id": task_id,
+                },
+            },
+        )
+    hvs.release_running(directory, token)
+
+
+def _release_dead_lock(directory: Path) -> None:
+    """Release a running marker with no live owner, once older than its TTL.
+
+    Only when nothing can be restarted from it: the job has its result, or no
+    job record is the marker's own. An unfinished job's marker stays for its
+    restart. A live owner's lock is never touched, at any age.
+    """
+    marker = directory / hvs.RUNNING_FILE
+
+    def _releasable() -> bool:
+        try:
+            age = time.time() - marker.stat().st_mtime
+        except OSError:
+            return False
+        if age <= ACCEPT_LOCK_TTL_SECONDS or _job_running(directory):
+            return False
+        return (directory / hvs.RESULT_FILE).exists() or _marker_owner(directory) is None
+
+    if not _releasable():
+        return
+    with hvs._marker_lock(directory):
+        if _releasable():
+            marker.unlink(missing_ok=True)
 
 
 def _start_thread(
