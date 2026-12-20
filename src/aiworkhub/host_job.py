@@ -380,6 +380,54 @@ def _create_tree(root: Path, job_id: str, oid: str) -> Path:
     return path
 
 
+def _pin_artifacts(root: Path, job_id: str) -> dict[str, str]:
+    """The artifact manifest as it is now (NF-2026-02906), pinned like the commit.
+
+    Read from the canonical tree, because the manifest may be untracked there.
+    The digests are pinned in the store under ``job_id`` before the presence
+    check, so a gc after a manifest change cannot remove a blob this job mounts
+    on a later attempt or resume; :func:`discard_tree` unpins.  Only an absent
+    blob is refused here; the job child verifies the bytes.
+    """
+    from . import artifact_store
+
+    try:
+        entries = artifact_store.load_manifest(root)
+        if entries:
+            artifact_store.pin(root, job_id, entries.values())
+            try:
+                artifact_store.require_present(root, entries)
+            except artifact_store.ArtifactStoreError:
+                artifact_store.unpin(root, job_id)
+                raise
+    except artifact_store.ArtifactStoreError as exc:
+        raise HostJobError(str(exc)) from exc
+    return entries
+
+
+def _unpin_artifacts(root: Path, job_id: str) -> None:
+    """Release the gc pin :func:`_pin_artifacts` took; absent is fine."""
+    from . import artifact_store
+
+    try:
+        artifact_store.unpin(root, job_id)
+    except artifact_store.ArtifactStoreError as exc:
+        raise HostJobError(str(exc)) from exc
+
+
+def _mount_artifacts(root: Path, tree: Path, entries: Mapping[str, str]) -> list[dict[str, str]]:
+    """Verify and mount the pinned artifacts read-only; any defect fails the job."""
+    from . import artifact_store, worker_workspace
+
+    try:
+        return artifact_store.mount(
+            root, tree, entries, run=worker_workspace._run,
+            timeout=worker_workspace.WORKTREE_CREATE_TIMEOUT_SECONDS,
+        )
+    except artifact_store.ArtifactStoreError as exc:
+        raise HostJobError(str(exc)) from exc
+
+
 def discard_tree(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, Any]:
     """Remove a finished job's scratch tree; the record and receipt stay."""
     from . import worker_workspace
@@ -392,6 +440,10 @@ def discard_tree(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, An
     residue = worker_workspace.cleanup_workspace(root, path, home)
     record["tree_discarded_at"] = _utcnow_iso()
     _write(record_path(root, job_id), record)
+    # A terminal job with its tree can still be resumed (_resume_block), and a
+    # resume mounts the digests pinned at start; discarding the tree is the one
+    # point after which it never mounts again, so its gc pin ends here.
+    _unpin_artifacts(root, job_id)
     return {"ok": True, "job_id": job_id, "residue": residue}
 
 
@@ -447,6 +499,8 @@ def _load_path(path: Path) -> dict[str, Any]:
 def _checkpoint_digest(record: Mapping[str, Any]) -> str:
     """What the finished rows were produced by: same digest, same commit and step graph."""
     identity = {key: record.get(key) for key in ("pinned_commit", "steps", "on_fail", "promote_allowed")}
+    if "artifacts" in record:  # absent in a job without artifacts: its digest is unchanged
+        identity["artifacts"] = record["artifacts"]
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -550,7 +604,12 @@ def start(
     database = Path(db_path) if db_path is not None else hub_resource_queue.default_db_path(root)
     oid = resolve_commit(root, commit)
     job_id = uuid.uuid4().hex
-    tree = _create_tree(root, job_id, oid)
+    artifacts = _pin_artifacts(root, job_id)
+    try:
+        tree = _create_tree(root, job_id, oid)
+    except BaseException:
+        _unpin_artifacts(root, job_id)  # no record will ever name this pin
+        raise
     path = record_path(root, job_id)
     record: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
@@ -573,6 +632,8 @@ def start(
         "record_path": str(path),
         "receipt_path": str(path.with_name(RECEIPT_FILE)),
     }
+    if artifacts:
+        record["artifacts"] = artifacts
     record["checkpoint_digest"] = _checkpoint_digest(record)
     if binding is not None:
         record["callback"] = binding
@@ -626,7 +687,7 @@ def _resume(
     for key in ("finished_at", "error", "current_step", "failed_step", "verdict", "lease", "pid",
                 "pid_start_ticks", "cancelled_at", "cancelled_step", "cancelled_pids",
                 "cancelled_pids_skipped", "changed_files_error", "needs_manual_resume",
-                "failure_reason"):
+                "failure_reason", "artifact_mounts"):
         record.pop(key, None)
     if wait is not None:
         record["resource_wait_seconds"] = wait
@@ -902,7 +963,7 @@ def _receipt(record: Mapping[str, Any]) -> dict[str, Any]:
         "attempts": record.get("attempt"),
         "failed_step": record.get("failed_step"),
         "error": record.get("error"),
-        **{key: record[key] for key in ("failure_reason",) if key in record},
+        **{key: record[key] for key in ("failure_reason", "artifact_mounts") if key in record},
         "steps": [
             {key: row[key] for key in keep if key in row} for row in record.get("rows") or []
         ],
@@ -973,6 +1034,11 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
             record.update(lease=lease.as_record(), state=STATE_RUNNING,
                           started_at=_utcnow_iso())
             _write(path, record)
+            if record.get("artifacts"):
+                # Here, not in ``start``: hashing gigabytes must not hold the caller.
+                # Every attempt verifies again, so a resume never trusts an old mount.
+                record["artifact_mounts"] = _mount_artifacts(root, tree, record["artifacts"])
+                _write(path, record)
             current = str(record.get("start_step") or steps[0]["name"])
             failed: dict[str, Any] | None = None
             transitions = 0
@@ -1382,7 +1448,7 @@ _BRIEF_TOP_KEYS = (
     "tree", "on_fail", "start_step", "attempt", "failed_step", "error", "verdict",
     "changed_files", "changed_files_error", "callback_result", "cancelled_step",
     "queued_at", "started_at", "resumed_at", "cancelled_at", "finished_at", "tree_discarded_at",
-    "record_path", "receipt_path",
+    "record_path", "receipt_path", "artifact_mounts",
 )
 _BRIEF_CURRENT_STEP_KEYS = ("name", "pid", "started_at")
 _BRIEF_ROW_KEYS = (

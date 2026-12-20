@@ -31,7 +31,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -254,6 +254,8 @@ class CheckoutPolicy:
 
     materialize: tuple[str, ...] = ()
     checkout: str = DEFAULT_CHECKOUT
+    # Where ``finish`` reads the artifact manifest; not part of the card's rule.
+    repo: str | os.PathLike[str] | None = field(default=None, compare=False, repr=False)
 
     @property
     def opted_in(self) -> bool:
@@ -299,9 +301,11 @@ class CheckoutPolicy:
             raise failure(str(result.stderr or "")[-500:])
 
     def finish(self, path: Path, *, run: RunGit, timeout: float, failure: Failure) -> None:
-        """Post-sparse step of worker provisioning: full expansion when asked."""
+        """Post-sparse step: full expansion when asked, then the artifact mounts."""
         if self.checkout == "full":
             self.expand_full_tree(path, run=run, timeout=timeout, failure=failure)
+        if self.repo is not None:
+            mount_artifacts(path, self.repo, run=run, timeout=timeout, failure=failure)
 
 
 def checkout_policy(
@@ -328,8 +332,8 @@ def checkout_policy(
         if len(globs) > 2 * MAX_MATERIALIZE:
             raise CardCheckoutError("materialize", "too_many", len(globs))
         if not globs and checkout == DEFAULT_CHECKOUT:
-            return CheckoutPolicy()  # neither option in effect: the legacy rule
-        return CheckoutPolicy(globs, checkout)
+            return CheckoutPolicy(repo=repo)  # neither option in effect: the legacy rule
+        return CheckoutPolicy(globs, checkout, repo)
     except CardCheckoutError as exc:
         if error is None:
             raise
@@ -371,6 +375,37 @@ def expand_full_tree(
     """Full-tree expansion for the validation and reproduction trees."""
     policy = checkout_policy(card, repo, error=failure)
     policy.expand_full_tree(path, run=run, timeout=timeout, failure=failure)
+    mount_artifacts(path, repo, run=run, timeout=timeout, failure=failure)
+
+
+def mount_artifacts(
+    path: Path,
+    repo: str | os.PathLike[str],
+    *,
+    run: RunGit,
+    timeout: float,
+    failure: Failure,
+) -> None:
+    """Mount the repo's artifact manifest read-only into ``path`` (NF-2026-02906).
+
+    The manifest and the blobs come from the canonical ``repo``: a sparse tree
+    does not hold the manifest.  The mounted digests go to the tree's receipt
+    (``artifact_store.receipt_path``).  No manifest entry means no Git call, no
+    mount and no receipt.  Any defect refuses through ``failure``.
+    """
+    from . import artifact_store, worker_workspace  # function-local: no import cycle
+
+    try:
+        entries = artifact_store.load_manifest(repo)
+        if not entries:
+            return
+        mounts = artifact_store.mount(
+            repo, path, entries, run=run, timeout=timeout,
+            progress=worker_workspace._note_materialization_progress,
+        )
+        artifact_store.write_receipt(repo, path, mounts)
+    except artifact_store.ArtifactStoreError as exc:
+        raise failure(str(exc)) from exc
 
 
 def card_materialize_globs(card: Mapping[str, Any]) -> list[str]:
