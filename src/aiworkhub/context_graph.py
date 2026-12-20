@@ -410,10 +410,13 @@ def record_followup(
 
 def _node(con: sqlite3.Connection, node_id: str, node_type: str, label: str,
           event_id: int, timestamp: str, metadata: str = "{}") -> None:
+    # NF-2026-02892: a node keeps the first event that named it, so an incremental
+    # projection and a rebuild in event order agree whichever event projects last.
     con.execute(
         "INSERT INTO context_nodes(node_id,node_type,label,state,source_event_id,metadata_json,updated_at) "
         "VALUES(?,?,?,'active',?,?,?) ON CONFLICT(node_id) DO UPDATE SET "
-        "label=excluded.label,state='active',source_event_id=excluded.source_event_id,"
+        "label=excluded.label,state='active',"
+        "source_event_id=min(context_nodes.source_event_id,excluded.source_event_id),"
         "metadata_json=excluded.metadata_json,updated_at=excluded.updated_at",
         (node_id, node_type, label[:500], event_id, metadata, timestamp),
     )
@@ -427,6 +430,63 @@ def _edge(con: sqlite3.Connection, src: str, relation: str, dst: str,
         "source_event_id,metadata_json,created_at) VALUES(?,?,?,?,?,'{}',?)",
         (edge_id, src, relation, dst, event_id, timestamp),
     )
+
+
+def _reconcile_nodes_of_event(con: sqlite3.Connection, event_id: int, keep_node_id: str) -> None:
+    """Re-derive the nodes ``event_id`` first named, once its edges were removed or re-added.
+
+    Every ``_node`` call in ``_project_row`` comes with an edge of the same event touching that
+    node, so a node no edge touches any more is gone, and one still touched belongs to the
+    earliest event whose edge touches it -- what ``rebuild_projection`` would store.  Delete
+    before update, so no row is ever set to NULL.  ``keep_node_id`` is the caller's own event
+    node, which it keeps (amend) or deletes itself (redaction).
+    """
+    con.execute(
+        "DELETE FROM context_nodes WHERE source_event_id=? AND node_id<>? AND NOT EXISTS ("
+        "SELECT 1 FROM context_edges e WHERE e.src_node_id=context_nodes.node_id "
+        "OR e.dst_node_id=context_nodes.node_id)",
+        (event_id, keep_node_id),
+    )
+    con.execute(
+        "UPDATE context_nodes SET source_event_id=(SELECT min(e.source_event_id) "
+        "FROM context_edges e WHERE e.src_node_id=context_nodes.node_id "
+        "OR e.dst_node_id=context_nodes.node_id) WHERE source_event_id=? AND node_id<>?",
+        (event_id, keep_node_id),
+    )
+
+
+# NF-2026-02892: ids that captured text names, each linked from its event by one MENTIONS
+# edge. A commit counts only after the word commit or sha (``commit/<sha>`` in a URL too), so
+# a bare hex word or a version number never is one; an id glued to more word characters or a
+# hyphen is no id. Roadmap ids are minted with five digits (roadmap_store), older ones three.
+MAX_MENTIONS_PER_EVENT = 16
+_MENTION_RE = re.compile(
+    r"(?<![\w-])(?:(?P<task>needfix-NF-\d{4}-\d{5})|(?P<needfix>NF-\d{4}-\d{5})"
+    r"|(?P<roadmap>RM-\d{4}-\d{3,5}))(?![\w-])"
+    r"|(?i:\bcommit(?:\s+(?:id|sha|hash))?|\bsha)\b\s*[:=#/]?\s*`?"
+    r"(?P<commit>[0-9A-Fa-f]{7,40})(?![\w-])"
+)
+_COMMIT_DIGIT_RE = re.compile(r"[0-9]")
+_COMMIT_LETTER_RE = re.compile(r"[a-f]")
+
+
+def _mentioned_ids(content: str) -> list[tuple[str, str, str]]:
+    """``(node_id, node_type, label)`` of each distinct id ``content`` names, first named first.
+
+    The node type is the group that matched: ``task``, ``needfix``, ``roadmap`` or ``commit``.
+    A commit needs a digit and a letter, so ``commit 1234567`` or ``commit defaced`` is none.
+    """
+    found: dict[str, tuple[str, str, str]] = {}
+    for match in _MENTION_RE.finditer(content):
+        node_type = str(match.lastgroup)
+        value = match.group(node_type)
+        if node_type == "commit":
+            value = value.lower()
+            if not (_COMMIT_DIGIT_RE.search(value) and _COMMIT_LETTER_RE.search(value)):
+                continue
+        node_id = f"{node_type}:{value}"
+        found.setdefault(node_id, (node_id, node_type, value))
+    return list(found.values())
 
 
 def _project_row(con: sqlite3.Connection, row: sqlite3.Row) -> None:
@@ -444,10 +504,21 @@ def _project_row(con: sqlite3.Connection, row: sqlite3.Row) -> None:
     for node_id, node_type, label, relation in identities:
         _node(con, node_id, node_type, label, event_id, timestamp)
         _edge(con, event_node, relation, node_id, event_id, timestamp)
-    if row["task_id"]:
-        task_node = f"task:{row['task_id']}"
-        _node(con, task_node, "task", str(row["task_id"]), event_id, timestamp)
+    mentions = _mentioned_ids(str(row["content"]))
+    task_id = str(row["task_id"] or "")
+    if not task_id:
+        # An event without a task of its own is FOR the one task its text names, never a guess
+        # among several.
+        named_tasks = [label for _node_id, node_type, label in mentions if node_type == "task"]
+        if len(named_tasks) == 1:
+            task_id = named_tasks[0]
+    if task_id:
+        task_node = f"task:{task_id}"
+        _node(con, task_node, "task", task_id, event_id, timestamp)
         _edge(con, event_node, "FOR_TASK", task_node, event_id, timestamp)
+    for node_id, node_type, label in mentions[:MAX_MENTIONS_PER_EVENT]:
+        _node(con, node_id, node_type, label, event_id, timestamp)
+        _edge(con, event_node, "MENTIONS", node_id, event_id, timestamp)
     if row["event_type"] == "learning_commit":
         try:
             learning_metadata = json.loads(str(row["metadata_json"] or "{}"))
@@ -675,7 +746,11 @@ def rewrite_session_document_in_transaction(
     )
     updated = con.execute("SELECT * FROM conversation_events WHERE event_id=?", (event_id,)).fetchone()
     assert updated is not None
+    # The amended text may no longer name an id: its edges are derived again from scratch, and
+    # a node it alone named goes while one a later event names moves to that event.
+    con.execute("DELETE FROM context_edges WHERE source_event_id=?", (event_id,))
     _project_row(con, updated)
+    _reconcile_nodes_of_event(con, event_id, f"event:{event_uid}")
     return {"ok": True, "mirrored": True, "event_id": event_id}
 
 
@@ -698,14 +773,35 @@ def remove_session_document_in_transaction(
     if row is None:
         return {"ok": False, "mirrored": False, "source_ref": source_ref}
     event_id = int(row["event_id"])
+    event = con.execute(
+        "SELECT event_uid,thread_id FROM conversation_events WHERE event_id=?", (event_id,)
+    ).fetchone()
+    event_node = f"event:{event['event_uid']}"
+    thread_id = str(event["thread_id"])
     con.execute("DELETE FROM conversation_events_fts WHERE rowid=?", (event_id,))
+    # Its own edges go, and so does the PRECEDES edge its successor drew from its event node.
     con.execute(
-        "DELETE FROM context_edges WHERE source_event_id=?", (event_id,)
-    )
-    con.execute(
-        "DELETE FROM context_nodes WHERE source_event_id=?", (event_id,)
+        "DELETE FROM context_edges WHERE source_event_id=? OR src_node_id=? OR dst_node_id=?",
+        (event_id, event_node, event_node),
     )
     con.execute("DELETE FROM conversation_events WHERE event_id=?", (event_id,))
+    # The successor in its thread now follows the event before it, as a rebuild would link it.
+    successor = con.execute(
+        "SELECT event_id,event_uid,occurred_at FROM conversation_events "
+        "WHERE thread_id=? AND event_id>? ORDER BY event_id LIMIT 1",
+        (thread_id, event_id),
+    ).fetchone()
+    if successor is not None:
+        previous = con.execute(
+            "SELECT event_uid FROM conversation_events WHERE thread_id=? AND event_id<? "
+            "ORDER BY event_id DESC LIMIT 1",
+            (thread_id, int(successor["event_id"])),
+        ).fetchone()
+        if previous is not None:
+            _edge(con, f"event:{previous['event_uid']}", "PRECEDES", f"event:{successor['event_uid']}",
+                  int(successor["event_id"]), str(successor["occurred_at"]))
+    _reconcile_nodes_of_event(con, event_id, event_node)
+    con.execute("DELETE FROM context_nodes WHERE node_id=?", (event_node,))
     return {"ok": True, "mirrored": True, "event_id": event_id}
 
 
