@@ -481,3 +481,27 @@ def test_decode_keeps_utf8_with_a_stray_nul_and_reads_wsl_utf16():
     assert pr._decode("გამარჯობა\x00".encode()) == "გამარჯობა"
     message = "There is no distribution installed."
     assert pr._decode(message.encode("utf-16-le")) == message
+
+
+@needs_git
+def test_replay_resolves_the_named_repo_never_the_current_directory(
+    tmp_path, monkeypatch, scratch_root
+):
+    """NF-2026-02904: a background replay passes ``repo`` and never depends on cwd."""
+    repo = tmp_path / "repo"
+    sha = _init_repo(repo, _FILES)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(pr, "_is_windows", lambda: False)
+
+    def stop(root, commit, target):
+        raise pr.Refusal("error", "git_archive_failed", "stopped by the test")
+
+    monkeypatch.setattr(pr, "export_archive", stop)
+    assert pr.resolve_commit("HEAD", repo=repo)[1] == sha
+    payload = pr.replay("HEAD", "tests/test_ok.py", "python3", "all", repo=repo)
+    assert (payload["state"], payload["reason"]) == ("error", "git_archive_failed")
+    assert payload["commit_sha"] == sha
+    assert payload["temp_removed"] is True
+    assert list(scratch_root.iterdir()) == []

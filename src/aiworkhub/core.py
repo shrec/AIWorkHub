@@ -11407,6 +11407,13 @@ def settle_callbacks_after_decision(
     return reply
 
 
+def schedule_posix_replay_after_accept(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """NF-2026-02904: ``posix_card_replay.schedule_accept_commit``, imported on first use."""
+    from . import posix_card_replay
+
+    return posix_card_replay.schedule_accept_commit(*args, **kwargs)
+
+
 def enqueue_decision_wake(
     task_id: str,
     request_id: str,

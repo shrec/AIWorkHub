@@ -506,6 +506,24 @@ def _settle_callbacks(repo: str | Path, task_id: str) -> dict[str, Any]:
         return {"callback_settled": [], "callback_settle_error": f"settle_failed:{type(exc).__name__}"}
 
 
+def _schedule_posix_replay(
+    repo: str | Path, task_id: str, request_id: str, commit: Any, card: Any
+) -> dict[str, Any]:
+    """NF-2026-02904: queue the background POSIX replay of the lane's accept commit.
+
+    Bound to the lane's own ``repo``; never waits, never raises, and its
+    result is not part of the accept reply.
+    """
+    try:
+        from . import core
+
+        return core.schedule_posix_replay_after_accept(
+            task_id, request_id, commit, card if isinstance(card, Mapping) else None, repo=repo
+        )
+    except Exception as exc:  # noqa: BLE001 -- the accept already landed
+        return {"scheduled": False, "reason": f"schedule_failed:{type(exc).__name__}"}
+
+
 def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str) -> dict[str, Any]:
     """``aiworkhub_agent_accept_review`` with its defaults, as the lane actor.
 
@@ -538,6 +556,7 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
             task_id=task_id,
             request_id=request_id,
         )
+    _schedule_posix_replay(repo, task_id, request_id, commit, card)
     settle = _settle_callbacks(repo, task_id)
     try:
         disposition: Any = learning_commit_store.record_disposition(

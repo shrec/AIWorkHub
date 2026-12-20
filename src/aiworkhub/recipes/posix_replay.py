@@ -207,11 +207,14 @@ def _git(top: Path | None, *args: str) -> Completed:
         raise Refusal("error", "git_unavailable", str(exc)) from exc
 
 
-def resolve_commit(ref: str) -> tuple[Path, str]:
-    """``(repository top-level, commit sha)`` for ``ref`` in the current repository."""
+def resolve_commit(ref: str, *, repo: str | Path | None = None) -> tuple[Path, str]:
+    """``(repository top-level, commit sha)`` for ``ref``.
+
+    ``repo`` names the repository; ``None`` keeps the current directory's.
+    """
     if not ref or ref.startswith("-") or any(ch.isspace() for ch in ref):
         raise Refusal("error", "invalid_ref", ref[:80])
-    top = _git(None, "rev-parse", "--show-toplevel")
+    top = _git(Path(repo) if repo is not None else None, "rev-parse", "--show-toplevel")
     if top.rc != 0 or not top.out.strip():
         raise Refusal("error", "not_a_git_repository", top.err[:400])
     root = Path(top.out.strip())
@@ -355,7 +358,18 @@ def _run_in_wsl(
             pass
 
 
-def replay(ref: str, tests_raw: str, interpreter: str, wsl_user_raw: str) -> dict[str, Any]:
+def replay(
+    ref: str,
+    tests_raw: str,
+    interpreter: str,
+    wsl_user_raw: str,
+    *,
+    repo: str | Path | None = None,
+) -> dict[str, Any]:
+    """One replay of ``ref``; ``repo`` names the repository (``None``: the cwd's).
+
+    A background caller passes ``repo`` so the replay never depends on cwd.
+    """
     started = time.monotonic()
     payload: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
@@ -378,7 +392,7 @@ def replay(ref: str, tests_raw: str, interpreter: str, wsl_user_raw: str) -> dic
         windows = _is_windows()
         if windows and shutil.which("wsl") is None:
             raise Refusal("unavailable", "wsl_not_found")
-        root, sha = resolve_commit(ref)
+        root, sha = resolve_commit(ref, repo=repo)
         payload["commit_sha"] = sha
         scratch = Path(tempfile.mkdtemp(prefix="aiworkhub-posix-replay-")).resolve()
         if scratch == root.resolve() or root.resolve() in scratch.parents:

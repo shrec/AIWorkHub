@@ -10719,6 +10719,12 @@ def aiworkhub_agent_accept_review(
                     snapshots[-1], receipt, card if isinstance(card, dict) else None,
                     task_id=task_id, request_id=request_id, commit_message=commit_message,
                 )
+                # NF-2026-02904: queue the background POSIX replay of the accept
+                # commit; it never waits and never changes this reply.
+                core.schedule_posix_replay_after_accept(
+                    task_id, request_id, receipt["commit"],
+                    card if isinstance(card, dict) else None,
+                )
         # Promotion and commit are done: leave the section before the close-out.
         section.leave()
         receipt[phase_key] = with_residual(phases, accept_started)
