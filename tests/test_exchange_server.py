@@ -1,0 +1,601 @@
+"""AIWorkHub Exchange server (RM-2026-00070 / RM-2026-00071), driven over loopback only.
+
+The server runs on 127.0.0.1 port 0 in a thread and is exercised through urllib.
+http.client is used only where urllib cannot express the request (a declared
+oversized Content-Length with no body, or no Content-Length at all).
+"""
+
+from __future__ import annotations
+
+import ast
+import base64
+import hashlib
+import http.client
+import importlib.util
+import json
+import secrets
+import sqlite3
+import sys
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MODULE_PATH = REPO_ROOT / "exchange_server" / "aiworkhub_exchange.py"
+MODULE_NAME = "aiworkhub_exchange_under_test"
+
+
+def _load_module() -> Any:
+    if MODULE_NAME in sys.modules:
+        return sys.modules[MODULE_NAME]
+    spec = importlib.util.spec_from_file_location(MODULE_NAME, MODULE_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[MODULE_NAME] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+exchange = _load_module()
+
+# No proxy handler: a system proxy must never see loopback test traffic.
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+
+
+@dataclass
+class Client:
+    host: str
+    port: int
+    token: str
+
+    @property
+    def base(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        payload: Any = None,
+        *,
+        raw: bytes | None = None,
+        auth: str | None = "bearer",
+    ) -> tuple[int, Any, bytes]:
+        data = raw if raw is not None else (
+            None if payload is None else json.dumps(payload).encode("utf-8")
+        )
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        if auth == "bearer":
+            req.add_header("Authorization", f"Bearer {self.token}")
+        elif auth is not None:
+            req.add_header("Authorization", auth)
+        try:
+            with OPENER.open(req, timeout=5) as resp:
+                return resp.status, resp.headers, resp.read()
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, err.headers, err.read()
+
+    def call(self, method: str, path: str, payload: Any = None, *, expect: int = 200) -> Any:
+        status, _headers, body = self.request(method, path, payload)
+        assert status == expect, body
+        return json.loads(body)
+
+    def page(self) -> str:
+        status, headers, body = self.request("GET", "/")
+        assert status == 200, body
+        assert headers["Content-Type"].startswith("text/html")
+        return body.decode("utf-8")
+
+    def raw_post(self, path: str, headers: list[tuple[str, str]]) -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        try:
+            conn.putrequest("POST", path)
+            for name, value in headers:
+                conn.putheader(name, value)
+            conn.endheaders()
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[Client]:
+    token = "test-" + secrets.token_hex(16)
+    server = exchange.build_server("127.0.0.1", 0, tmp_path / "data", token)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    try:
+        host, port = server.server_address[:2]
+        yield Client(host, port, token)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def sig(label: str) -> str:
+    return hashlib.sha256(f"tool-x|failure-class|trigger-{label}".encode()).hexdigest()
+
+
+def report(hub: str, signature: str, **overrides: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "hub_id": hub,
+        "signature": signature,
+        "title": f"problem {signature[:6]}",
+        "tool": "tool-x",
+        "kind": "failure-class",
+        "severity": "high",
+        "aiworkhub_version": "1.0.0",
+        "conditions": {"os": "linux"},
+        "measured": {
+            "occurrences": 2,
+            "window_seconds": 3600,
+            "lost_seconds": 10,
+            "lost_tokens": 100,
+        },
+        "opinion": "",
+        "related_signatures": [],
+    }
+    payload.update(overrides)
+    return payload
+
+
+def unmeasured(hub: str, signature: str, **overrides: Any) -> dict[str, Any]:
+    payload = report(hub, signature, **overrides)
+    del payload["measured"]
+    payload["unmeasured"] = True
+    return payload
+
+
+def measured(lost_seconds: float, lost_tokens: int) -> dict[str, Any]:
+    return {
+        "occurrences": 1,
+        "window_seconds": 60,
+        "lost_seconds": lost_seconds,
+        "lost_tokens": lost_tokens,
+    }
+
+
+def row_with(page: str, text: str) -> str:
+    rows = [row for row in page.split("<tr>") if text in row]
+    assert len(rows) == 1, f"expected one row containing {text!r}"
+    return rows[0]
+
+
+# --------------------------------------------------------------------------- standalone
+
+
+def test_module_is_standalone_stdlib_only() -> None:
+    tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+    modules: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module
+            modules.add(node.module)
+    roots = {name.split(".")[0] for name in modules} - {"__future__"}
+    assert roots and roots <= set(sys.stdlib_module_names), roots - set(sys.stdlib_module_names)
+    assert not any(name.startswith("aiworkhub") for name in modules)
+    assert not roots & {"subprocess", "ctypes", "multiprocessing", "socket", "ssl"}
+    assert not modules & {"urllib.request", "http.client"}
+    called = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert not called & {"eval", "exec", "compile", "__import__"}
+
+
+def test_not_shipped_by_package_or_vsix_and_data_is_gitignored() -> None:
+    assert not MODULE_PATH.is_relative_to(REPO_ROOT / "src")
+    assert "exchange_server" not in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    vsix = (REPO_ROOT / "vscode-extension" / "test" / "package-vsix.js").read_text(
+        encoding="utf-8"
+    )
+    assert "exchange_server" not in vsix
+    ignored = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "/exchange_server/data/" in ignored
+
+
+def test_refuses_to_start_without_token(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
+    data = tmp_path / "data"
+    empty = tmp_path / "empty"
+    empty.write_text("", encoding="utf-8")
+    blank = tmp_path / "blank"
+    blank.write_text("  \n", encoding="utf-8")
+    short = tmp_path / "short"
+    short.write_text("abc", encoding="utf-8")
+    for token_file in (tmp_path / "missing", empty, blank, short):
+        argv = ["--port", "0", "--data", str(data), "--token-file", str(token_file)]
+        assert exchange.main(argv) == 2
+    assert "refusing to start" in capsys.readouterr().err
+    assert not data.exists(), "refused before opening storage or binding"
+    with pytest.raises(SystemExit):
+        exchange.main(["--port", "0", "--data", str(data)])
+    with pytest.raises(exchange.TokenError):
+        exchange.build_server("127.0.0.1", 0, data, "")
+    assert not data.exists()
+
+
+def test_binds_loopback_by_default() -> None:
+    assert exchange.parse_args(["--token-file", "unused"]).host == "127.0.0.1"
+
+
+# --------------------------------------------------------------------------- merge and rank
+
+
+def test_same_signature_merges_other_signature_separates(client: Client) -> None:
+    first_sig, other_sig = sig("one"), sig("two")
+    first = client.call("POST", "/api/v1/reports", report("hub-a", first_sig, title="first"))
+    assert first["merged"] is False
+    second = client.call(
+        "POST", "/api/v1/reports", report("hub-b", first_sig, title="other wording")
+    )
+    assert second == {"problem_id": first["problem_id"], "merged": True}
+    third = client.call("POST", "/api/v1/reports", report("hub-a", other_sig))
+    assert third["merged"] is False and third["problem_id"] != first["problem_id"]
+
+    listed = client.call("GET", "/api/v1/problems")["problems"]
+    assert len(listed) == 2
+    by_sig = {problem["signature"]: problem for problem in listed}
+    merged = by_sig[first_sig]
+    assert merged["evidence_count"] == 2 and merged["hub_count"] == 2
+    assert merged["title"] == "first" and merged["status"] == "new"
+    assert by_sig[other_sig]["evidence_count"] == 1
+
+
+def test_ranking_sums_only_measured_reports(client: Client) -> None:
+    big, mixed, small, none = sig("big"), sig("mixed"), sig("small"), sig("none")
+    posts = [
+        report("hub-a", small, title="small cost", measured=measured(10, 100),
+               opinion="rewrite everything " * 200),
+        report("hub-a", big, title="big cost", measured=measured(60, 50)),
+        report("hub-b", big, title="big cost", measured=measured(50.5, 50)),
+        report("hub-a", mixed, title="mixed cost", measured=measured(30, 1000)),
+        unmeasured("hub-b", mixed, title="mixed cost"),
+        unmeasured("hub-a", none, title="never measured"),
+        unmeasured("hub-b", none, title="never measured"),
+    ]
+    for payload in posts:
+        client.call("POST", "/api/v1/reports", payload)
+
+    listed = client.call("GET", "/api/v1/problems")["problems"]
+    assert [problem["signature"] for problem in listed] == [big, mixed, small, none]
+    by_sig = {problem["signature"]: problem for problem in listed}
+    assert by_sig[big]["lost_seconds"] == 110.5 and by_sig[big]["lost_tokens"] == 100
+    assert by_sig[mixed]["lost_seconds"] == 30 and by_sig[mixed]["lost_tokens"] == 1000
+    assert by_sig[mixed]["unmeasured_count"] == 1 and by_sig[mixed]["evidence_count"] == 2
+    assert by_sig[none]["lost_seconds"] is None and by_sig[none]["lost_tokens"] is None
+    assert by_sig[none]["measured_count"] == 0 and by_sig[none]["unmeasured_count"] == 2
+
+    page = client.page()
+    never = row_with(page, "never measured")
+    assert "<td>unmeasured</td>" in never and "0 s" not in never
+    assert "110.5 s / 100 tokens" in row_with(page, "big cost")
+    assert "30 s / 1000 tokens (+1 unmeasured)" in row_with(page, "mixed cost")
+
+
+def test_hello_upserts_hub_and_page_lists_it(client: Client) -> None:
+    client.call("POST", "/api/v1/hello", {"hub_id": "hub-a", "label": "Hub A", "version": "1.0.0"})
+    client.call("POST", "/api/v1/hello", {"hub_id": "hub-a", "label": "Hub A2", "version": "1.1.0"})
+    hubs = client.call("GET", "/api/v1/hubs")["hubs"]
+    assert len(hubs) == 1
+    assert hubs[0]["label"] == "Hub A2" and hubs[0]["version"] == "1.1.0"
+    hub_row = row_with(client.page(), "Hub A2")
+    assert "hub-a" in hub_row and "1.1.0" in hub_row
+
+
+# --------------------------------------------------------------------------- status and confirm
+
+
+def test_status_and_per_hub_confirmations_are_stored_and_shown(client: Client) -> None:
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("fix")))["problem_id"]
+    base = f"/api/v1/problems/{problem_id}"
+    changed = client.call(
+        "POST", f"{base}/status", {"status": "fixed", "fixed_in_version": "1.2.0"}
+    )
+    assert changed == {"problem_id": problem_id, "status": "fixed", "fixed_in_version": "1.2.0"}
+
+    for hub, version, verdict in (
+        ("hub-a", "1.2.0", "confirmed_fixed"),
+        ("hub-b", "1.2.0", "still_present"),
+        ("hub-b", "1.2.0", "confirmed_fixed"),  # same problem, hub and version: replaces
+        ("hub-a", "1.3.0", "not_observed"),
+    ):
+        client.call(
+            "POST", f"{base}/confirmations", {"hub_id": hub, "version": version, "verdict": verdict}
+        )
+
+    fixed = client.call("GET", "/api/v1/problems?status=fixed")["problems"]
+    assert len(fixed) == 1
+    problem = fixed[0]
+    assert problem["fixed_in_version"] == "1.2.0"
+    assert problem["confirmations"] == {
+        "confirmed_fixed": 2,
+        "still_present": 0,
+        "not_observed": 1,
+    }
+    assert [(c["hub_id"], c["version"], c["verdict"]) for c in problem["confirmation_details"]] == [
+        ("hub-a", "1.2.0", "confirmed_fixed"),
+        ("hub-a", "1.3.0", "not_observed"),
+        ("hub-b", "1.2.0", "confirmed_fixed"),
+    ]
+    assert client.call("GET", "/api/v1/problems?status=new")["problems"] == []
+
+    row = row_with(client.page(), sig("fix")[:12])
+    for text in ("<td>fixed</td>", "<td>1.2.0</td>", "hub-b@1.2.0: confirmed_fixed",
+                 "hub-a@1.3.0: not_observed"):
+        assert text in row
+
+    reopened = client.call("POST", f"{base}/status", {"status": "pulled"})
+    assert reopened["fixed_in_version"] is None
+
+
+def test_status_and_confirmation_refusals(client: Client) -> None:
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("x")))["problem_id"]
+    base = f"/api/v1/problems/{problem_id}"
+    bad = [
+        (f"{base}/status", {"status": "done"}),
+        (f"{base}/status", {"status": "new", "fixed_in_version": "1.0.0"}),
+        (f"{base}/status", {"status": "fixed", "extra": 1}),
+        (f"{base}/confirmations", {"hub_id": "hub-a", "version": "1.0.0", "verdict": "maybe"}),
+        (f"{base}/confirmations", {"hub_id": "hub-a", "version": 1, "verdict": "not_observed"}),
+    ]
+    for path, payload in bad:
+        status, _headers, body = client.request("POST", path, payload)
+        assert status == 400, (path, payload, body)
+        assert json.loads(body)["reason"]
+    for path in ("/api/v1/problems/999/status", "/api/v1/problems/abc/status"):
+        assert client.request("POST", path, {"status": "fixed"})[0] == 404
+    confirm = {"hub_id": "hub-a", "version": "1.0.0", "verdict": "confirmed_fixed"}
+    assert client.request("POST", "/api/v1/problems/999/confirmations", confirm)[0] == 404
+    assert client.request("GET", "/api/v1/problems?status=bogus")[0] == 400
+
+
+# --------------------------------------------------------------------------- security
+
+
+def test_token_required_on_api_and_page(client: Client) -> None:
+    wrong = [
+        None,
+        "Bearer wrong-token-value-0000",
+        f"Bearer {client.token}x",
+        f"bearer{client.token}",
+        _basic("anyone", "wrong-password"),
+        _basic("anyone", client.token + "x"),
+        "Basic " + base64.b64encode(client.token.encode()).decode("ascii"),  # no colon
+        "Basic not-base64!",
+    ]
+    for path in ("/", "/api/v1/problems", "/api/v1/hubs"):
+        for auth in wrong:
+            status, headers, _body = client.request("GET", path, auth=auth)
+            assert status == 401, (path, auth)
+            assert headers["WWW-Authenticate"].startswith("Basic realm=")
+    status, _headers, _body = client.request(
+        "POST", "/api/v1/hello", {"hub_id": "hub-a", "label": "a", "version": "1.0.0"}, auth=None
+    )
+    assert status == 401
+    assert client.call("GET", "/api/v1/hubs")["hubs"] == []
+
+
+def test_token_in_query_string_is_not_accepted(client: Client) -> None:
+    for path in (
+        f"/?token={client.token}",
+        f"/api/v1/problems?token={client.token}",
+        f"/api/v1/problems?access_token={client.token}",
+    ):
+        assert client.request("GET", path, auth=None)[0] == 401
+    # Even beside a valid header the query-string token is refused, not ignored.
+    assert client.request("GET", f"/api/v1/problems?token={client.token}")[0] == 400
+
+
+def test_basic_auth_with_token_password_opens_the_page(client: Client) -> None:
+    status, headers, body = client.request("GET", "/", auth=_basic("anyone", client.token))
+    assert status == 200
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    assert "default-src 'none'" in headers["Content-Security-Policy"]
+    page = body.decode("utf-8")
+    assert "<h1>AIWorkHub Exchange</h1>" in page and "<script" not in page.lower()
+    assert client.request("GET", "/api/v1/problems", auth=_basic("", client.token))[0] == 200
+
+
+def test_rendered_values_are_escaped(client: Client) -> None:
+    client.call("POST", "/api/v1/hello", {
+        "hub_id": "hub-a", "label": "<img src=x onerror=alert(1)>", "version": "1.0.0",
+    })
+    client.call("POST", "/api/v1/reports", report(
+        "hub-a", sig("xss"), title="<script>alert(1)</script>", tool='tool"><b>x</b>',
+    ))
+    page = client.page()
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "&lt;img src=x onerror=alert(1)&gt;" in page
+    assert "tool&quot;&gt;&lt;b&gt;x&lt;/b&gt;" in page
+    assert "<script" not in page.lower() and "<img" not in page and "<b>" not in page
+
+
+def test_oversized_and_unsized_bodies_are_refused(client: Client) -> None:
+    auth = ("Authorization", f"Bearer {client.token}")
+    oversized = str(exchange.MAX_BODY_BYTES + 1)
+    status, body = client.raw_post("/api/v1/reports", [auth, ("Content-Length", oversized)])
+    assert status == 413
+    assert json.loads(body)["error"] == "payload_too_large"
+    status, body = client.raw_post("/api/v1/reports", [auth])
+    assert status == 411
+    # Exactly at the cap is read and validated, not refused for size.
+    at_cap = b" " * (exchange.MAX_BODY_BYTES - 2) + b"{}"
+    status, _headers, body = client.request("POST", "/api/v1/hello", raw=at_cap)
+    assert status == 400 and "missing field" in json.loads(body)["reason"]
+
+
+def test_malformed_and_invalid_reports_answer_400(client: Client) -> None:
+    good = sig("valid")
+    upper = good.upper()
+    cases: list[Any] = [
+        b"{not json",
+        b'{"hub_id": NaN}',
+        b"\xff\xfe",
+        b"[1, 2]",
+        report("hub-a", upper),
+        report("hub-a", good[:63]),
+        report("hub-a", "g" * 64),
+        report("hub-a", good, title=5),
+        report("hub-a", good, title=""),
+        report("hub-a", good, title="t" * (exchange.MAX_TITLE_CHARS + 1)),
+        report("hub-a", good, conditions={"os": 1}),
+        report("hub-a", good, conditions=["os"]),
+        report("hub-a", good, measured={**measured(1, 1), "lost_tokens": True}),
+        report("hub-a", good, measured={**measured(1, 1), "lost_seconds": "10"}),
+        report("hub-a", good, measured={**measured(1, 1), "lost_tokens": 1.5}),
+        report("hub-a", good, measured={**measured(1, 1), "lost_seconds": -1}),
+        report("hub-a", good, measured={"occurrences": 1}),
+        report("hub-a", good, unmeasured=True),
+        {k: v for k, v in report("hub-a", good).items() if k != "measured"},
+        {**unmeasured("hub-a", good), "unmeasured": False},
+        report("hub-a", good, extra="field"),
+        report("hub-a", good, related_signatures=["nope"]),
+        report("hub-a", good, opinion=7),
+        report("bad hub id", good),
+    ]
+    for case in cases:
+        raw = case if isinstance(case, bytes) else json.dumps(case).encode("utf-8")
+        status, _headers, body = client.request("POST", "/api/v1/reports", raw=raw)
+        assert status == 400, (case, body)
+        reply = json.loads(body)
+        assert reply["error"] == "invalid_request" and reply["reason"]
+    # 1e999 parses to float('inf'); a non-finite measured value is refused.
+    infinite = json.dumps(report("hub-a", good)).replace('"lost_seconds": 10', '"lost_seconds": 1e999')
+    assert "1e999" in infinite
+    status, _headers, body = client.request("POST", "/api/v1/reports", raw=infinite.encode())
+    assert status == 400 and "finite" in json.loads(body)["reason"]
+    assert client.call("GET", "/api/v1/problems")["problems"] == []
+    assert client.request("POST", "/api/v1/hello", {"hub_id": "hub-a", "version": "1"})[0] == 400
+
+
+def test_unknown_routes_answer_404(client: Client) -> None:
+    for method, path in (
+        ("GET", "/api/v1/nope"),
+        ("POST", "/api/v1/nope"),
+        ("GET", "/api/v1/hello"),
+        ("GET", "/index.html"),
+        ("POST", "/api/v1/problems/1/delete"),
+    ):
+        payload = {} if method == "POST" else None
+        status, _headers, body = client.request(method, path, payload)
+        assert status == 404, (method, path)
+        assert json.loads(body)["error"] == "not_found"
+
+
+def test_other_methods_pass_the_token_gate_then_404(client: Client) -> None:
+    for method, path in (("PUT", "/api/v1/reports"), ("DELETE", "/"), ("PATCH", "/api/v1/hello"),
+                         ("OPTIONS", "/"), ("HEAD", "/")):
+        payload = {} if method in ("PUT", "PATCH") else None
+        status, headers, _body = client.request(method, path, payload, auth=None)
+        assert status == 401, (method, path)
+        assert headers["WWW-Authenticate"].startswith("Basic realm=")
+        status, _headers, body = client.request(method, path, payload)
+        assert status == 404, (method, path)
+        if method != "HEAD":
+            assert json.loads(body)["error"] == "not_found"
+        else:
+            assert body == b""
+
+
+def test_post_refuses_basic_auth_and_requires_bearer(client: Client) -> None:
+    # A browser re-sends cached Basic credentials cross-site, so Basic must never
+    # authorize a state change (CSRF); it stays valid for GET only.
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("csrf")))["problem_id"]
+    status_path = f"/api/v1/problems/{problem_id}/status"
+    basic = _basic("anyone", client.token)
+    for path, payload in (
+        (status_path, {"status": "rejected"}),
+        (f"/api/v1/problems/{problem_id}/confirmations",
+         {"hub_id": "hub-a", "version": "1.0.0", "verdict": "confirmed_fixed"}),
+        ("/api/v1/hello", {"hub_id": "hub-z", "label": "z", "version": "1.0.0"}),
+    ):
+        status, headers, body = client.request("POST", path, payload, auth=basic)
+        assert status == 401, (path, body)
+        assert headers["WWW-Authenticate"].startswith("Basic realm=")
+        assert "Bearer" in json.loads(body)["reason"]
+    problem = client.call("GET", "/api/v1/problems")["problems"][0]
+    assert problem["status"] == "new"
+    assert problem["confirmations"]["confirmed_fixed"] == 0
+    assert [hub["hub_id"] for hub in client.call("GET", "/api/v1/hubs")["hubs"]] == ["hub-a"]
+    # Basic still opens GET requests; Bearer still drives the same POST.
+    assert client.request("GET", "/api/v1/problems", auth=basic)[0] == 200
+    assert client.request("GET", "/", auth=basic)[0] == 200
+    assert client.call("POST", status_path, {"status": "rejected"})["status"] == "rejected"
+
+
+def test_post_requires_json_content_type(client: Client) -> None:
+    body = json.dumps({"hub_id": "hub-a", "label": "a", "version": "1.0.0"}).encode("utf-8")
+
+    def post(content_type: str) -> tuple[int, bytes]:
+        req = urllib.request.Request(client.base + "/api/v1/hello", data=body, method="POST")
+        req.add_header("Authorization", f"Bearer {client.token}")
+        req.add_header("Content-Type", content_type)
+        try:
+            with OPENER.open(req, timeout=5) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as err:
+            with err:
+                return err.code, err.read()
+
+    for content_type in ("text/plain", "text/plain; charset=utf-8",
+                         "application/x-www-form-urlencoded", "multipart/form-data; boundary=x"):
+        status, reply = post(content_type)
+        assert status == 415, (content_type, reply)
+        assert json.loads(reply)["error"] == "unsupported_media_type"
+    assert client.call("GET", "/api/v1/hubs")["hubs"] == []
+    status, reply = post("Application/JSON; charset=utf-8")
+    assert status == 200, reply
+    assert [hub["hub_id"] for hub in client.call("GET", "/api/v1/hubs")["hubs"]] == ["hub-a"]
+
+
+def test_summed_cost_never_overflows(client: Client, tmp_path: Path) -> None:
+    huge_sig = sig("huge")
+    problem_id = client.call(
+        "POST", "/api/v1/reports", report("hub-a", huge_sig, title="huge cost")
+    )["problem_id"]
+    client.call("POST", "/api/v1/reports", report("hub-b", huge_sig))
+    client.call("POST", "/api/v1/reports", unmeasured("hub-a", sig("blank"), title="no measure"))
+    # Bypass validation (MAX_MEASURED_VALUE) so the test stays fast: two rows of 2**62
+    # already sum past 2**63-1, where SQLite SUM() raises "integer overflow".
+    conn = sqlite3.connect(tmp_path / "data" / exchange.DB_FILENAME)
+    try:
+        with conn:
+            updated = conn.execute(
+                "UPDATE reports SET lost_tokens = ? WHERE problem_id = ?", (2**62, problem_id)
+            ).rowcount
+    finally:
+        conn.close()
+    assert updated == 2
+
+    listed = client.call("GET", "/api/v1/problems")["problems"]
+    assert [problem["signature"] for problem in listed] == [huge_sig, sig("blank")]
+    huge, blank = listed
+    assert isinstance(huge["lost_tokens"], int) and huge["lost_tokens"] == 2**63
+    assert huge["lost_seconds"] == 20
+    assert blank["lost_seconds"] is None and blank["lost_tokens"] is None
+    assert blank["measured_count"] == 0 and blank["unmeasured_count"] == 1
+
+    page = client.page()
+    assert f"20 s / {2**63} tokens" in row_with(page, "huge cost")
+    blank_row = row_with(page, "no measure")
+    assert "<td>unmeasured</td>" in blank_row and "0 s" not in blank_row

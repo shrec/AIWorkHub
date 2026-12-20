@@ -104,3 +104,6 @@ node_modules/
 /eval/aiworkhub_p0_context_lifecycle_gap_*.json
 /eval/aiworkhub_self_hosted_roadmap_rebase_audit_*.json
 /eval/aiworkhub_verified_codex_dispatch_expected_rework_*.json
+
+# AIWorkHub Exchange server store (sqlite + WAL files) and any local token file kept beside it.
+/exchange_server/data/
