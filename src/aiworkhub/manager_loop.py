@@ -762,7 +762,7 @@ def _manager_rules() -> str:
             # NF-2026-01873: in-turn polling held turns open for the whole turn timeout.
             "- Launched workers survive the end of your turn and their callbacks wake this session: after launching, or while waiting on workers, end the turn; never poll or sleep inside a turn.",
             *(f"- {rule}" for rule in rules),
-            "Anything listed under archive: is not in your context. Before acting on it, call aiworkhub_manager_context_graph_range with its event ids.",
+            "Anything listed under archive: is not in your context. Before acting on it, call aiworkhub_manager_context_graph_range with its event ids (full=true for whole bodies).",
         ]
     )
 

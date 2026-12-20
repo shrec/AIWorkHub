@@ -110,13 +110,13 @@ def test_claude_route_records_only_final_user_and_assistant_messages(tmp_path: P
 
     user_hit = context_graph.search(repo, "useralpha")
     assert user_hit["count"] == 1
-    assert user_hit["results"][0]["content"] == "useralpha please summarize"
+    assert user_hit["results"][0]["excerpt"] == "useralpha please summarize"
     assert user_hit["results"][0]["source_ref"] == "claude_transcript:u1"
 
     # The assistant text is captured with tool_use stripped out (final_items only).
     assistant_hit = context_graph.search(repo, "assistantalpha")
     assert assistant_hit["count"] == 1
-    assert assistant_hit["results"][0]["content"] == "assistantalpha decision recorded"
+    assert assistant_hit["results"][0]["excerpt"] == "assistantalpha decision recorded"
 
     # Non-final records never enter the ledger.
     assert context_graph.search(repo, "toolonly")["count"] == 0

@@ -8,10 +8,13 @@ No caller supplies a database path or repository identity.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -26,6 +29,13 @@ MAX_METADATA_BYTES = 16 * 1024
 MAX_SOURCE_REF_BYTES = 2048
 MAX_RESULTS = 50
 MAX_RANGE_SIDE = 50
+# One search, range or related reply, serialized as JSON, cursor included.
+REPLY_MAX_BYTES = 32 * 1024
+EXCERPT_CHARS = 400
+MAX_FILTER_VALUES = 50
+# Holds MAX_RESULTS 19-digit ids in base64, the longest cursor a reply can carry.
+_CURSOR_MAX_BYTES = 2048
+_WORD_RE = re.compile(r"[^\W_]+")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,191}$")
 ROLES = frozenset({"user", "assistant", "tool", "system", "manager", "worker"})
@@ -98,6 +108,7 @@ CREATE TABLE IF NOT EXISTS context_last_search_refs(
     PRIMARY KEY(kind,ref)
 );
 """
+_SCHEMA_SHA256 = hashlib.sha256(SCHEMA.encode("utf-8")).hexdigest()
 
 
 class ContextGraphError(RuntimeError):
@@ -175,15 +186,35 @@ def _connect(repo: Path | str, *, read_only: bool = False) -> tuple[sqlite3.Conn
     return con, registry.repo.manifest.repo_id
 
 
+def _prepare_schema(con: sqlite3.Connection) -> None:
+    """Run :data:`SCHEMA` on a writer connection only when the database does not already hold it.
+
+    The database records the digest of the schema it was given, written after the DDL, so one
+    read settles it: a missing, replaced or older database is created or migrated, and an
+    append to a current one executes no DDL.
+    """
+    try:
+        row = con.execute(
+            "SELECT value FROM context_projection_meta WHERE key='schema_sha256'"
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc).lower():
+            raise
+        row = None
+    if row is not None and str(row[0]) == _SCHEMA_SHA256:
+        return
+    con.executescript(SCHEMA)
+    con.executemany(
+        "INSERT OR REPLACE INTO context_projection_meta(key,value) VALUES(?,?)",
+        (("schema_id", SCHEMA_ID), ("schema_sha256", _SCHEMA_SHA256)),
+    )
+    con.commit()
+
+
 def ensure_schema(repo: Path | str) -> dict[str, Any]:
     con, repo_id = _connect(repo)
     try:
-        con.executescript(SCHEMA)
-        con.execute(
-            "INSERT OR REPLACE INTO context_projection_meta(key,value) VALUES('schema_id',?)",
-            (SCHEMA_ID,),
-        )
-        con.commit()
+        _prepare_schema(con)
     finally:
         con.close()
     return {"ok": True, "schema_id": SCHEMA_ID, "repo_id": repo_id, "ready": True}
@@ -305,19 +336,18 @@ def _search_refs(result: Mapping[str, Any]) -> list[tuple[str, str]]:
 
 
 def record_query_telemetry(
-    repo: Path | str, *, operation: str, result: Mapping[str, Any]
+    repo: Path | str, *, operation: str, result: Mapping[str, Any], continued: bool = False
 ) -> bool:
     """Best-effort durable accounting for manager Context Graph reads.
 
     A ``search`` also replaces the set of event and node ids it returned, which
-    :func:`record_followup` matches a later range or related call against.
+    :func:`record_followup` matches a later range or related call against. A
+    ``continued`` one, read from a cursor, adds its ids to the pages before it.
     """
     if operation not in {"search", "range", "related"}:
         raise ContextGraphError("invalid_context_graph_telemetry_operation")
     hits = max(0, int(result.get("count") or 0))
-    returned_bytes = len(
-        json.dumps(result, ensure_ascii=False, default=str).encode("utf-8")
-    )
+    returned_bytes = json_bytes(result)
     try:
         con, _repo_id = _connect(repo)
         try:
@@ -332,7 +362,8 @@ def record_query_telemetry(
                 (operation, hits, returned_bytes, datetime.now(timezone.utc).isoformat()),
             )
             if operation == "search":
-                con.execute("DELETE FROM context_last_search_refs")
+                if not continued:
+                    con.execute("DELETE FROM context_last_search_refs")
                 con.executemany(
                     "INSERT OR IGNORE INTO context_last_search_refs(kind,ref) VALUES(?,?)",
                     _search_refs(result),
@@ -495,7 +526,7 @@ def append_event(
 
     con, repo_id = _connect(repo)
     try:
-        con.executescript(SCHEMA)
+        _prepare_schema(con)
         event_uid = hashlib.sha256(f"{repo_id}\0{idempotency_key}".encode()).hexdigest()
         con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
@@ -683,7 +714,7 @@ def rebuild_projection(repo: Path | str) -> dict[str, Any]:
         return feature_settings.disabled_result("context_graph")
     con, _repo_id = _connect(repo)
     try:
-        con.executescript(SCHEMA)
+        _prepare_schema(con)
         con.execute("BEGIN IMMEDIATE")
         con.execute("DELETE FROM context_edges")
         con.execute("DELETE FROM context_nodes")
@@ -704,43 +735,174 @@ def rebuild_projection(repo: Path | str) -> dict[str, Any]:
         con.close()
 
 
-def search(repo: Path | str, query: str, *, limit: int = 12) -> dict[str, Any]:
-    if not feature_settings.enabled(repo, "context_graph"):
-        return feature_settings.disabled_result("context_graph")
-    query = _bounded(query, "query", 2048)
-    try:
-        limit = max(1, min(int(limit), MAX_RESULTS))
-    except (TypeError, ValueError):
-        raise ContextGraphError("invalid_limit") from None
-    con, _repo_id = _connect(repo, read_only=True)
-    try:
-        terms = [term for term in re.findall(r"[\w.-]+", query, re.UNICODE) if term]
-        rows: list[sqlite3.Row] = []
-        if terms:
-            expression = " AND ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms[:12])
-            try:
-                rows = con.execute(
-                    "SELECT e.* FROM conversation_events_fts f JOIN conversation_events e ON e.event_id=f.rowid "
-                    "WHERE conversation_events_fts MATCH ? ORDER BY bm25(conversation_events_fts),e.event_id DESC LIMIT ?",
-                    (expression, limit),
-                ).fetchall()
-            except sqlite3.OperationalError:
-                rows = []
-        if not rows:
-            rows = con.execute(
-                "SELECT * FROM conversation_events WHERE content LIKE ? OR source_ref LIKE ? "
-                "ORDER BY event_id DESC LIMIT ?",
-                (f"%{query}%", f"%{query}%", limit),
-            ).fetchall()
-        results = [_event_result(row) for row in rows]
-        return {"ok": True, "schema_id": SCHEMA_ID, "query": query, "count": len(results), "results": results}
-    except sqlite3.Error as exc:
-        raise ContextGraphError(f"context_graph_search_failed:{type(exc).__name__}") from exc
-    finally:
-        con.close()
+def json_bytes(value: Any) -> int:
+    """UTF-8 size of ``value`` serialized as JSON, the unit every reply cap counts in."""
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
 
 
-def _event_result(row: sqlite3.Row) -> dict[str, Any]:
+class ReplyBudget:
+    """Bytes left for the rows of one JSON reply after its envelope is counted."""
+
+    def __init__(self, envelope: Mapping[str, Any], max_bytes: int) -> None:
+        self.left = max_bytes - json_bytes(envelope)
+
+    def take(self, row: Mapping[str, Any]) -> bool:
+        """Count ``row`` (and its separator) when it still fits; False leaves the budget as it was."""
+        cost = json_bytes(row) + 2
+        if cost > self.left:
+            return False
+        self.left -= cost
+        return True
+
+
+def _filter_values(values: Sequence[str] | None, field: str) -> list[str]:
+    """The distinct sorted values of one filter; a value that cannot be a token is named."""
+    if values is None:
+        return []
+    if not isinstance(values, (list, tuple, set, frozenset)) or len(values) > MAX_FILTER_VALUES:
+        raise ContextGraphError(f"invalid_{field}")
+    for value in values:
+        if not isinstance(value, str) or not _TOKEN_RE.fullmatch(value):
+            raise ContextGraphError(f"unknown_{field}:{str(value)[:80]}")
+    return sorted(set(values))
+
+
+def _event_filter(
+    con: sqlite3.Connection, *, roles: Sequence[str] | None, event_types: Sequence[str] | None,
+    exclude_event_types: Sequence[str] | None, since: str, thread_id: str,
+) -> tuple[str, list[Any]]:
+    """The shared event filters as `` AND ...`` SQL over alias ``e``, with its parameters.
+
+    A role outside :data:`ROLES`, an event type or thread the ledger never recorded, and a
+    ``since`` that is no ISO 8601 time are refused by name instead of matching nothing.
+    """
+    sql, params = "", []
+    wanted_roles = _filter_values(roles, "roles")
+    for role in wanted_roles:
+        if role not in ROLES:
+            raise ContextGraphError(f"unknown_roles:{role}")
+    if wanted_roles:
+        sql += f" AND e.role IN ({','.join('?' * len(wanted_roles))})"
+        params += wanted_roles
+    for field, values, operator in (
+        ("event_types", event_types, "IN"),
+        ("exclude_event_types", exclude_event_types, "NOT IN"),
+    ):
+        names = _filter_values(values, field)
+        for name in names:
+            if con.execute(
+                "SELECT 1 FROM conversation_events WHERE event_type=? LIMIT 1", (name,)
+            ).fetchone() is None:
+                raise ContextGraphError(f"unknown_{field}:{name}")
+        if names:
+            sql += f" AND e.event_type {operator} ({','.join('?' * len(names))})"
+            params += names
+    if since:
+        try:
+            moment = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            bound = moment.astimezone(timezone.utc).isoformat()
+        except (AttributeError, OverflowError, ValueError):
+            raise ContextGraphError(f"invalid_since:{str(since)[:80]}") from None
+        # Recorded times carry any UTC offset, so instants are compared, never their text.
+        # julianday holds milliseconds: a finer difference is not seen.
+        sql += " AND julianday(e.occurred_at) >= julianday(?)"
+        params.append(bound)
+    if thread_id:
+        if not isinstance(thread_id, str) or con.execute(
+            "SELECT 1 FROM conversation_events WHERE thread_id=? LIMIT 1", (thread_id,)
+        ).fetchone() is None:
+            raise ContextGraphError(f"unknown_thread_id:{str(thread_id)[:80]}")
+        sql += " AND e.thread_id=?"
+        params.append(thread_id)
+    return sql, params
+
+
+def _cursor_binding(operation: str, subject: list[Any], where: str, params: list[Any]) -> str:
+    """Digest of the request a cursor continues, so it cannot resume a different one."""
+    request = json.dumps([operation, subject, where, params], ensure_ascii=False)
+    return hashlib.sha256(request.encode("utf-8")).hexdigest()[:12]
+
+
+def _encode_cursor(binding: str, full: bool, offset: int, position: list[Any]) -> str:
+    payload = json.dumps([binding, full, offset, position], separators=(",", ":"))
+    return base64.urlsafe_b64encode(payload.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def _is_row_id(value: Any) -> bool:
+    return type(value) is int and 0 <= value < 2**63
+
+
+def _decode_cursor(cursor: str, binding: str) -> tuple[bool, int, list[Any]]:
+    """``(full, body offset of the first row, position)``; the operation checks its own position."""
+    try:
+        if not isinstance(cursor, str) or len(cursor) > _CURSOR_MAX_BYTES:
+            raise ValueError("cursor")
+        payload = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        bound, full, offset, position = json.loads(payload)
+        if type(full) is not bool or not _is_row_id(offset) or not isinstance(position, list):
+            raise ValueError("cursor")
+    except (RecursionError, TypeError, ValueError):
+        raise ContextGraphError("invalid_cursor") from None
+    if bound != binding:
+        raise ContextGraphError("cursor_request_mismatch:repeat the query and filters it came from")
+    return full, offset, position
+
+
+def _search_terms(query: str) -> list[str]:
+    """The words an FTS query ANDs together; a run without a letter or digit is no term."""
+    return [term for term in re.findall(r"[\w.-]+", query) if _WORD_RE.search(term)][:12]
+
+
+def _fold_marks(text: str) -> str:
+    """``text`` without diacritics, as the FTS tokenizer reads it; every character keeps its index."""
+    return "".join(unicodedata.normalize("NFD", char)[0] for char in text)
+
+
+def _match_span(content: str, query: str) -> tuple[int, int]:
+    """Where ``query`` matched ``content``; ``(0, 0)`` when only the source_ref did.
+
+    Whole words first, as FTS matches them: the literal query, else its longest term when
+    every term is there. Otherwise the row came from the substring search.
+    """
+    def words_at(pattern: str, text: str) -> re.Match[str] | None:
+        return re.search(rf"(?<![^\W_]){pattern}(?![^\W_])", text, re.IGNORECASE)
+
+    literal = re.escape(query)
+    match = words_at(literal, content)
+    if match is not None:
+        return match.span()
+    terms = sorted(_search_terms(query), key=len, reverse=True)
+    partial: re.Match[str] | None = None
+    for fold in (str, _fold_marks):
+        text = fold(content)
+        found = [
+            words_at(r"[\W_]+".join(re.escape(word) for word in _WORD_RE.findall(fold(term))), text)
+            for term in terms
+        ]
+        first = next((item for item in found if item is not None), None)
+        if first is not None and all(found):
+            return first.span()
+        partial = partial or first
+    match = re.search(literal, content, re.IGNORECASE) or partial
+    return match.span() if match is not None else (0, 0)
+
+
+def _excerpt(content: str, query: str = "") -> str:
+    """At most ``EXCERPT_CHARS`` of ``content``, centred on the match; ``…`` marks a cut side."""
+    if len(content) <= EXCERPT_CHARS:
+        return content
+    first, last = _match_span(content, query) if query else (0, 0)
+    start = first - max(0, (EXCERPT_CHARS - (last - first)) // 2)
+    start = max(0, min(start, len(content) - EXCERPT_CHARS))
+    end = start + EXCERPT_CHARS
+    return f"{'…' if start else ''}{content[start:end]}{'…' if end < len(content) else ''}"
+
+
+def _event_result(row: sqlite3.Row, query: str = "") -> dict[str, Any]:
+    """One event's identity, size and excerpt; never its body."""
+    content = str(row["content"])
     return {
         "event_id": int(row["event_id"]),
         "event_uid": str(row["event_uid"]),
@@ -750,17 +912,177 @@ def _event_result(row: sqlite3.Row) -> dict[str, Any]:
         "provider": str(row["provider"]),
         "role": str(row["role"]),
         "event_type": str(row["event_type"]),
-        "content": str(row["content"]),
         "source_ref": str(row["source_ref"]),
         "occurred_at": str(row["occurred_at"]),
         "content_sha256": str(row["content_sha256"]),
+        "content_bytes": len(content.encode("utf-8")),
+        "excerpt": _excerpt(content, query),
     }
+
+
+def _load_event(
+    con: sqlite3.Connection, event_id: int, query: str = ""
+) -> tuple[dict[str, Any], str] | None:
+    row = con.execute("SELECT * FROM conversation_events WHERE event_id=?", (event_id,)).fetchone()
+    return None if row is None else (_event_result(row, query), str(row["content"]))
+
+
+def _fitting_chars(text: str, max_bytes: int) -> int:
+    """How many leading characters of ``text`` take at most ``max_bytes`` inside a JSON string."""
+    low, high = 0, max(0, min(len(text), max_bytes))
+    while low < high:
+        middle = (low + high + 1) // 2
+        if json_bytes(text[:middle]) - 2 <= max_bytes:
+            low = middle
+        else:
+            high = middle - 1
+    return low
+
+
+def _fill_reply(
+    reply: dict[str, Any],
+    field: str,
+    keys: Sequence[Any],
+    load: Callable[[Any], tuple[dict[str, Any], str] | None],
+    cursor_at: Callable[[int, int], str],
+    *,
+    full: bool = False,
+    offset: int = 0,
+    max_bytes: int,
+) -> dict[str, Any]:
+    """Add the rows of ``keys`` to ``reply`` in order until ``max_bytes`` of JSON is reached.
+
+    ``load`` gives a row and its body, or None for an event deleted since the window was
+    taken. ``cursor_at(index, offset)`` resumes at ``keys[index]``. A body too big for a
+    reply of its own is returned in consecutive slices: ``content_complete`` is False and
+    ``next_cursor`` continues the same event at the next character.
+    """
+    rows: list[dict[str, Any]] = []
+    budget = ReplyBudget(
+        {**reply, "count": len(keys), "truncated": False, "next_cursor": "", field: []},
+        max_bytes - _CURSOR_MAX_BYTES,
+    )
+    next_cursor = ""
+    for index, key in enumerate(keys):
+        loaded = load(key)
+        if loaded is None:
+            offset = 0
+            continue
+        row, content = loaded
+        body = content[offset:]
+        if full:
+            row["content"] = body
+            if offset:
+                row["content_offset"] = offset
+        if budget.take(row):
+            rows.append(row)
+            offset = 0
+            continue
+        if not rows:
+            part = 0
+            if full:
+                row.update(content="", content_offset=offset, content_complete=False)
+                part = _fitting_chars(body, budget.left - json_bytes(row) - 2)
+            if part < 1:
+                raise ContextGraphError("context_graph_row_exceeds_reply_cap")
+            row["content"] = body[:part]
+            rows.append(row)
+            offset += part
+        next_cursor = cursor_at(index, offset)
+        break
+    return {
+        **reply, "count": len(rows), "truncated": bool(next_cursor),
+        "next_cursor": next_cursor, field: rows,
+    }
+
+
+def search(
+    repo: Path | str, query: str, *, limit: int = 12,
+    roles: Sequence[str] | None = None, event_types: Sequence[str] | None = None,
+    exclude_event_types: Sequence[str] | None = None, since: str = "", thread_id: str = "",
+    cursor: str = "", full: bool = False, max_bytes: int = REPLY_MAX_BYTES,
+) -> dict[str, Any]:
+    """The ``limit`` best matching events as excerpts; ``full`` adds each whole body.
+
+    ``limit`` bounds the whole result. The byte cap only splits it: the cursor carries the
+    ids still to return, because a bm25 rank moves whenever another event is appended.
+    """
+    if not feature_settings.enabled(repo, "context_graph"):
+        return feature_settings.disabled_result("context_graph")
+    query = _bounded(query, "query", 2048)
+    try:
+        limit = max(1, min(int(limit), MAX_RESULTS))
+    except (TypeError, ValueError):
+        raise ContextGraphError("invalid_limit") from None
+    full = bool(full)
+    con, _repo_id = _connect(repo, read_only=True)
+    try:
+        where, params = _event_filter(
+            con, roles=roles, event_types=event_types,
+            exclude_event_types=exclude_event_types, since=since, thread_id=thread_id,
+        )
+        binding = _cursor_binding("search", [query], where, params)
+        offset = 0
+        if cursor:
+            full, offset, position = _decode_cursor(cursor, binding)
+            if not 2 <= len(position) <= MAX_RESULTS + 1 or not all(map(_is_row_id, position)):
+                raise ContextGraphError("invalid_cursor")
+            fallback, ids = bool(position[0]), position[1:]
+        else:
+            fallback, ids = _matching_ids(con, query, where, params, limit)
+        return _fill_reply(
+            {"ok": True, "schema_id": SCHEMA_ID, "query": query, "fallback": fallback},
+            "results", ids, lambda event_id: _load_event(con, event_id, query),
+            lambda index, at: _encode_cursor(binding, full, at, [int(fallback), *ids[index:]]),
+            full=full, offset=offset, max_bytes=max_bytes,
+        )
+    except sqlite3.Error as exc:
+        raise ContextGraphError(f"context_graph_search_failed:{type(exc).__name__}") from exc
+    finally:
+        con.close()
+
+
+def _matching_ids(
+    con: sqlite3.Connection, query: str, where: str, params: list[Any], limit: int
+) -> tuple[bool, list[int]]:
+    """``(fallback, event ids)``: the ranked FTS matches, else the newest literal substring matches."""
+    rows: list[sqlite3.Row] = []
+    terms = _search_terms(query)
+    if terms:
+        try:
+            rows = con.execute(
+                "SELECT e.event_id FROM conversation_events_fts f "
+                "JOIN conversation_events e ON e.event_id=f.rowid "
+                f"WHERE conversation_events_fts MATCH ?{where} "
+                "ORDER BY bm25(conversation_events_fts),e.event_id DESC LIMIT ?",
+                (" AND ".join(f'"{term}"' for term in terms), *params, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+    fallback = not rows
+    if fallback:
+        literal = re.sub(r"([\\%_])", r"\\\1", query)
+        rows = con.execute(
+            "SELECT e.event_id FROM conversation_events e "
+            f"WHERE (e.content LIKE ? ESCAPE '\\' OR e.source_ref LIKE ? ESCAPE '\\'){where} "
+            "ORDER BY e.event_id DESC LIMIT ?",
+            (f"%{literal}%", f"%{literal}%", *params, limit),
+        ).fetchall()
+    return fallback, [int(row["event_id"]) for row in rows]
 
 
 def get_range(
     repo: Path | str, *, thread_id: str, around_event_id: int,
     before: int = 5, after: int = 5,
+    roles: Sequence[str] | None = None, event_types: Sequence[str] | None = None,
+    exclude_event_types: Sequence[str] | None = None, since: str = "",
+    cursor: str = "", full: bool = False, max_bytes: int = REPLY_MAX_BYTES,
 ) -> dict[str, Any]:
+    """Events of one thread around a center, oldest first, as excerpts.
+
+    ``before`` and ``after`` count events that pass the filters, and the center is filtered
+    like any other row. ``full``, or a range of the center alone, adds the whole bodies.
+    """
     if not feature_settings.enabled(repo, "context_graph"):
         return feature_settings.disabled_result("context_graph")
     thread_id = _token(thread_id, "thread_id")
@@ -768,24 +1090,49 @@ def get_range(
         raise ContextGraphError("invalid_around_event_id")
     before = max(0, min(int(before), MAX_RANGE_SIDE))
     after = max(0, min(int(after), MAX_RANGE_SIDE))
+    full = bool(full) or before == after == 0
     con, _repo_id = _connect(repo, read_only=True)
     try:
-        center = con.execute(
-            "SELECT * FROM conversation_events WHERE event_id=? AND thread_id=?",
+        if con.execute(
+            "SELECT 1 FROM conversation_events WHERE event_id=? AND thread_id=?",
             (around_event_id, thread_id),
-        ).fetchone()
-        if center is None:
+        ).fetchone() is None:
             return {"ok": False, "error": "event_not_found", "events": []}
-        prior = con.execute(
-            "SELECT * FROM conversation_events WHERE thread_id=? AND event_id<? "
-            "ORDER BY event_id DESC LIMIT ?", (thread_id, around_event_id, before),
-        ).fetchall()[::-1]
-        following = con.execute(
-            "SELECT * FROM conversation_events WHERE thread_id=? AND event_id>? "
-            "ORDER BY event_id LIMIT ?", (thread_id, around_event_id, after),
-        ).fetchall()
-        events = [_event_result(row) for row in (*prior, center, *following)]
-        return {"ok": True, "thread_id": thread_id, "center_event_id": around_event_id, "count": len(events), "events": events}
+        where, params = _event_filter(
+            con, roles=roles, event_types=event_types,
+            exclude_event_types=exclude_event_types, since=since, thread_id=thread_id,
+        )
+        binding = _cursor_binding("range", [thread_id, around_event_id], where, params)
+
+        def ids_where(condition: str, values: tuple[int, ...], order: str, limit: int) -> list[int]:
+            return [int(row["event_id"]) for row in con.execute(
+                f"SELECT e.event_id FROM conversation_events e WHERE {condition}{where} "
+                f"ORDER BY e.event_id {order} LIMIT ?", (*values, *params, limit),
+            )]
+
+        offset = 0
+        if cursor:
+            full, offset, position = _decode_cursor(cursor, binding)
+            if len(position) != 2 or not all(map(_is_row_id, position)):
+                raise ContextGraphError("invalid_cursor")
+            ids = ids_where(
+                "e.event_id BETWEEN ? AND ?", (position[0], position[1]), "ASC", 2 * MAX_RANGE_SIDE + 1
+            )
+        else:
+            ids = [
+                *ids_where("e.event_id<?", (around_event_id,), "DESC", before)[::-1],
+                *ids_where("e.event_id=?", (around_event_id,), "ASC", 1),
+                *ids_where("e.event_id>?", (around_event_id,), "ASC", after),
+            ]
+        return _fill_reply(
+            {"ok": True, "thread_id": thread_id, "center_event_id": around_event_id},
+            "events", ids, lambda event_id: _load_event(con, event_id),
+            # The window's last id stays in the cursor, so a later page never grows past it.
+            lambda index, at: _encode_cursor(binding, full, at, [ids[index], ids[-1]]),
+            full=full, offset=offset, max_bytes=max_bytes,
+        )
+    except sqlite3.Error as exc:
+        raise ContextGraphError(f"context_graph_range_failed:{type(exc).__name__}") from exc
     finally:
         con.close()
 
@@ -827,29 +1174,76 @@ def thread_event_counts(
         con.close()
 
 
-def related(repo: Path | str, *, node_id: str, limit: int = 20) -> dict[str, Any]:
+def related(
+    repo: Path | str, *, node_id: str, limit: int = 20,
+    roles: Sequence[str] | None = None, event_types: Sequence[str] | None = None,
+    exclude_event_types: Sequence[str] | None = None, since: str = "", thread_id: str = "",
+    cursor: str = "", max_bytes: int = REPLY_MAX_BYTES,
+) -> dict[str, Any]:
+    """Relations of one node, newest source event first, each with that event's identity and excerpt.
+
+    The filters select on the source event. Its whole body is read with :func:`get_range`.
+    """
     if not feature_settings.enabled(repo, "context_graph"):
         return feature_settings.disabled_result("context_graph")
     node_id = _bounded(node_id, "node_id", 512)
     limit = max(1, min(int(limit), MAX_RESULTS))
     con, _repo_id = _connect(repo, read_only=True)
     try:
-        rows = con.execute(
-            "SELECT e.src_node_id,e.relation,e.dst_node_id,e.source_event_id,"
-            "s.node_type AS src_type,s.label AS src_label,d.node_type AS dst_type,d.label AS dst_label "
-            "FROM context_edges e LEFT JOIN context_nodes s ON s.node_id=e.src_node_id "
-            "LEFT JOIN context_nodes d ON d.node_id=e.dst_node_id "
-            "WHERE e.src_node_id=? OR e.dst_node_id=? ORDER BY e.source_event_id DESC LIMIT ?",
-            (node_id, node_id, limit),
+        where, params = _event_filter(
+            con, roles=roles, event_types=event_types,
+            exclude_event_types=exclude_event_types, since=since, thread_id=thread_id,
+        )
+        binding = _cursor_binding("related", [node_id], where, params)
+        resume, resume_params = "", []
+        if cursor:
+            _full, _offset, position = _decode_cursor(cursor, binding)
+            if (
+                len(position) != 3 or not _is_row_id(position[0])
+                or not isinstance(position[1], str) or not _is_row_id(position[2])
+            ):
+                raise ContextGraphError("invalid_cursor")
+            # One event asserts several edges, so the edge id breaks the tie.
+            resume = " AND (g.source_event_id,g.edge_id) <= (?,?)"
+            resume_params = position[:2]
+            limit = max(1, min(position[2], MAX_RESULTS))
+        edges = con.execute(
+            "SELECT g.edge_id,g.src_node_id,g.relation,g.dst_node_id,g.source_event_id,"
+            "s.node_type AS src_type,s.label AS src_label,d.node_type AS dst_type,d.label AS dst_label,"
+            "g.source_event_id AS event_id,e.thread_id,e.role,e.event_type,e.occurred_at,"
+            "COALESCE(length(CAST(e.content AS BLOB)),0) AS content_bytes,"
+            "COALESCE(substr(e.content,1,?),'') AS excerpt "
+            "FROM context_edges g LEFT JOIN context_nodes s ON s.node_id=g.src_node_id "
+            "LEFT JOIN context_nodes d ON d.node_id=g.dst_node_id "
+            "LEFT JOIN conversation_events e ON e.event_id=g.source_event_id "
+            f"WHERE (g.src_node_id=? OR g.dst_node_id=?){where}{resume} "
+            "ORDER BY g.source_event_id DESC,g.edge_id DESC LIMIT ?",
+            (EXCERPT_CHARS + 1, node_id, node_id, *params, *resume_params, limit),
         ).fetchall()
-        return {"ok": True, "node_id": node_id, "count": len(rows), "relations": [dict(row) for row in rows]}
+
+        def load(edge: sqlite3.Row) -> tuple[dict[str, Any], str]:
+            row = dict(edge)
+            del row["edge_id"]
+            row["excerpt"] = _excerpt(str(row["excerpt"]))
+            return row, ""
+
+        return _fill_reply(
+            {"ok": True, "node_id": node_id}, "relations", edges, load,
+            lambda index, offset: _encode_cursor(
+                binding, False, offset,
+                [edges[index]["source_event_id"], edges[index]["edge_id"], len(edges) - index],
+            ),
+            max_bytes=max_bytes,
+        )
+    except sqlite3.Error as exc:
+        raise ContextGraphError(f"context_graph_related_failed:{type(exc).__name__}") from exc
     finally:
         con.close()
 
 
 __all__ = [
-    "ContextGraphError", "SCHEMA", "SCHEMA_ID", "append_event",
+    "ContextGraphError", "REPLY_MAX_BYTES", "ReplyBudget", "SCHEMA", "SCHEMA_ID", "append_event",
     "append_session_document_in_transaction", "ensure_schema", "get_range",
-    "is_test_provider", "is_valid_token", "rebuild_projection", "record_followup",
+    "is_test_provider", "is_valid_token", "json_bytes", "rebuild_projection", "record_followup",
     "related", "search", "status", "thread_event_counts",
 ]

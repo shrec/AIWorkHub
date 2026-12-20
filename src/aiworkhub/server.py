@@ -3534,45 +3534,111 @@ def aiworkhub_manager_kb_related(key: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def aiworkhub_manager_context_graph_search(query: str, limit: int = 12) -> dict[str, Any]:
+def aiworkhub_manager_context_graph_search(
+    query: str,
+    limit: int = 12,
+    roles: list[str] | None = None,
+    event_types: list[str] | None = None,
+    exclude_event_types: list[str] | None = None,
+    since: str = "",
+    thread_id: str = "",
+    cursor: str = "",
+    full: bool = False,
+) -> dict[str, Any]:
     """MANAGER READ: search exact transcript-backed Context Graph evidence.
 
-    Args:
-        query: Words to find in recorded conversation events, non-blank, at most 2048 bytes; all terms (up to 12) must match, with a substring fallback on content and source_ref.
-        limit: Maximum matching events to return; default 12, clamped to 1-50.
-    """
-
-    return manager_ai_tools.context_graph_search(query=query, limit=limit)
-
-
-@mcp.tool()
-def aiworkhub_manager_context_graph_range(
-    thread_id: str, around_event_id: int, before: int = 5, after: int = 5,
-) -> dict[str, Any]:
-    """MANAGER READ: retrieve an exact bounded transcript range around one event.
+    Returns an excerpt centred on the match per event. A reply at the 32 KiB cap has
+    truncated=true: repeat the call with its next_cursor.
 
     Args:
-        thread_id: Conversation thread the event belongs to: letters, digits and _ . : -, starting with a letter or digit, at most 256 characters.
-        around_event_id: Positive integer id of the center event within thread_id.
-        before: Events to include before the center; default 5, clamped to 0-50.
-        after: Events to include after the center; default 5, clamped to 0-50.
+        query: Words to find in recorded conversation events, non-blank, at most 2048 bytes; all terms (up to 12) must match, else the literal text is searched in content and source_ref and the reply says fallback=true.
+        limit: Maximum matching events over all pages; default 12, clamped to 1-50.
+        roles: Keep only these speaker roles: user, assistant, tool, system, manager or worker; default all.
+        event_types: Keep only these recorded event types; default all.
+        exclude_event_types: Drop these recorded event types; default none.
+        since: Keep only events at or after this ISO 8601 time, compared to the millisecond (UTC when it has no offset); default empty for all.
+        thread_id: Keep only this recorded thread; default empty for all.
+        cursor: next_cursor of a truncated reply, sent with the same query and filters; default empty for the first page.
+        full: True returns each event's whole content beside its excerpt; default false. A body over the cap comes in slices with content_complete=false.
     """
 
-    return manager_ai_tools.context_graph_range(
-        thread_id=thread_id, around_event_id=around_event_id, before=before, after=after,
+    return manager_ai_tools.context_graph_search(
+        query=query, limit=limit, roles=roles, event_types=event_types,
+        exclude_event_types=exclude_event_types, since=since, thread_id=thread_id,
+        cursor=cursor, full=full,
     )
 
 
 @mcp.tool()
-def aiworkhub_manager_context_graph_related(node_id: str, limit: int = 20) -> dict[str, Any]:
+def aiworkhub_manager_context_graph_range(
+    thread_id: str,
+    around_event_id: int,
+    before: int = 5,
+    after: int = 5,
+    roles: list[str] | None = None,
+    event_types: list[str] | None = None,
+    exclude_event_types: list[str] | None = None,
+    since: str = "",
+    cursor: str = "",
+    full: bool = False,
+) -> dict[str, Any]:
+    """MANAGER READ: retrieve an exact bounded transcript range around one event.
+
+    Returns an excerpt per event; use before=0, after=0 to read one whole event. A reply
+    at the 32 KiB cap has truncated=true: repeat the call with its next_cursor.
+
+    Args:
+        thread_id: Conversation thread the event belongs to: letters, digits and _ . : -, starting with a letter or digit, at most 256 characters.
+        around_event_id: Positive integer id of the center event within thread_id.
+        before: Events passing the filters to include before the center; default 5, clamped to 0-50.
+        after: Events passing the filters to include after the center; default 5, clamped to 0-50.
+        roles: Keep only these speaker roles: user, assistant, tool, system, manager or worker; default all.
+        event_types: Keep only these recorded event types; default all.
+        exclude_event_types: Drop these recorded event types; default none.
+        since: Keep only events at or after this ISO 8601 time, compared to the millisecond (UTC when it has no offset); default empty for all.
+        cursor: next_cursor of a truncated reply, sent with the same event and filters; default empty for the first page.
+        full: True returns each event's whole content beside its excerpt; default false. A body over the cap comes in slices with content_complete=false.
+    """
+
+    return manager_ai_tools.context_graph_range(
+        thread_id=thread_id, around_event_id=around_event_id, before=before, after=after,
+        roles=roles, event_types=event_types, exclude_event_types=exclude_event_types,
+        since=since, cursor=cursor, full=full,
+    )
+
+
+@mcp.tool()
+def aiworkhub_manager_context_graph_related(
+    node_id: str,
+    limit: int = 20,
+    roles: list[str] | None = None,
+    event_types: list[str] | None = None,
+    exclude_event_types: list[str] | None = None,
+    since: str = "",
+    thread_id: str = "",
+    cursor: str = "",
+) -> dict[str, Any]:
     """MANAGER READ: retrieve bounded deterministic relations for one graph node.
+
+    Each relation carries its source event's id, thread and excerpt; use the range tool to
+    read that event whole. A reply at the 32 KiB cap has truncated=true: repeat the call
+    with its next_cursor.
 
     Args:
         node_id: Context Graph node id to list relations for, non-blank, at most 512 bytes.
-        limit: Maximum relations to return, newest source event first; default 20, clamped to 1-50.
+        limit: Maximum relations over all pages, newest source event first; default 20, clamped to 1-50.
+        roles: Keep only source events of these speaker roles: user, assistant, tool, system, manager or worker; default all.
+        event_types: Keep only source events of these recorded types; default all.
+        exclude_event_types: Drop source events of these recorded types; default none.
+        since: Keep only source events at or after this ISO 8601 time, compared to the millisecond (UTC when it has no offset); default empty for all.
+        thread_id: Keep only source events of this recorded thread; default empty for all.
+        cursor: next_cursor of a truncated reply, sent with the same node and filters; default empty for the first page.
     """
 
-    return manager_ai_tools.context_graph_related(node_id=node_id, limit=limit)
+    return manager_ai_tools.context_graph_related(
+        node_id=node_id, limit=limit, roles=roles, event_types=event_types,
+        exclude_event_types=exclude_event_types, since=since, thread_id=thread_id, cursor=cursor,
+    )
 
 
 @mcp.tool()

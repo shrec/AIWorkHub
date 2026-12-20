@@ -1068,15 +1068,19 @@ def memory_review_from_connection(
     counts["near_duplicate"] = len(ordered_duplicates)
     candidates.extend(ordered_duplicates)
 
-    report["candidates"] = candidates[:limit]
-    report["candidates_omitted"] = max(0, len(candidates) - limit)
+    budget = context_graph.ReplyBudget(
+        {**report, "candidates": [], "candidates_omitted": len(candidates), "truncated": False},
+        _MEMORY_REVIEW_MAX_BYTES,
+    )
+    kept: list[dict[str, Any]] = []
+    for candidate in candidates[:limit]:
+        if not budget.take(candidate):
+            report["truncated"] = True
+            break
+        kept.append(candidate)
+    report["candidates"] = kept
+    report["candidates_omitted"] = len(candidates) - len(kept)
     report["truncated"] = report["truncated"] or value_truncated
-    while report["candidates"] and len(
-        json.dumps(report, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ) > _MEMORY_REVIEW_MAX_BYTES:
-        report["candidates"].pop()
-        report["candidates_omitted"] += 1
-        report["truncated"] = True
     return report
 
 
@@ -1111,14 +1115,30 @@ def kb_related(*, key: str) -> dict[str, Any]:
     return _invoke(_synced_read("kb", lambda ctx: worker_tools.kb_related(ctx, key=key)))
 
 
-def context_graph_search(*, query: str, limit: int = 12) -> dict[str, Any]:
+def _context_graph_reply_bytes(manager: dict[str, Any]) -> int:
+    """The Context Graph reply cap less the manager identity this surface adds to the reply."""
+    return context_graph.REPLY_MAX_BYTES - context_graph.json_bytes(
+        {"manager": manager, "surface": "manager_mcp"}
+    )
+
+
+def context_graph_search(
+    *, query: str, limit: int = 12,
+    roles: list[str] | None = None, event_types: list[str] | None = None,
+    exclude_event_types: list[str] | None = None, since: str = "", thread_id: str = "",
+    cursor: str = "", full: bool = False,
+) -> dict[str, Any]:
     context, manager = _manager_context()
     if context is None:
         return manager
     try:
-        result = context_graph.search(context.authority_repo, query, limit=limit)
+        result = context_graph.search(
+            context.authority_repo, query, limit=limit, roles=roles, event_types=event_types,
+            exclude_event_types=exclude_event_types, since=since, thread_id=thread_id,
+            cursor=cursor, full=full, max_bytes=_context_graph_reply_bytes(manager),
+        )
         context_graph.record_query_telemetry(
-            context.authority_repo, operation="search", result=result
+            context.authority_repo, operation="search", result=result, continued=bool(cursor)
         )
     except (context_graph.ContextGraphError, OSError, sqlite3.Error) as exc:
         result = {"ok": False, "error": str(exc)[:240]}
@@ -1127,6 +1147,9 @@ def context_graph_search(*, query: str, limit: int = 12) -> dict[str, Any]:
 
 def context_graph_range(
     *, thread_id: str, around_event_id: int, before: int = 5, after: int = 5,
+    roles: list[str] | None = None, event_types: list[str] | None = None,
+    exclude_event_types: list[str] | None = None, since: str = "",
+    cursor: str = "", full: bool = False,
 ) -> dict[str, Any]:
     context, manager = _manager_context()
     if context is None:
@@ -1138,28 +1161,45 @@ def context_graph_range(
             around_event_id=around_event_id,
             before=before,
             after=after,
+            roles=roles,
+            event_types=event_types,
+            exclude_event_types=exclude_event_types,
+            since=since,
+            cursor=cursor,
+            full=full,
+            max_bytes=_context_graph_reply_bytes(manager),
         )
         context_graph.record_query_telemetry(
             context.authority_repo, operation="range", result=result
         )
-        if result.get("ok"):
+        # A later page continues a read that was already counted as a follow-up.
+        if result.get("ok") and not cursor:
             context_graph.record_followup(context.authority_repo, event_id=around_event_id)
     except (context_graph.ContextGraphError, OSError, sqlite3.Error) as exc:
         result = {"ok": False, "error": str(exc)[:240]}
     return {**result, "manager": manager, "surface": "manager_mcp"}
 
 
-def context_graph_related(*, node_id: str, limit: int = 20) -> dict[str, Any]:
+def context_graph_related(
+    *, node_id: str, limit: int = 20,
+    roles: list[str] | None = None, event_types: list[str] | None = None,
+    exclude_event_types: list[str] | None = None, since: str = "", thread_id: str = "",
+    cursor: str = "",
+) -> dict[str, Any]:
     context, manager = _manager_context()
     if context is None:
         return manager
     node_id = str(node_id).strip()
     try:
-        result = context_graph.related(context.authority_repo, node_id=node_id, limit=limit)
+        result = context_graph.related(
+            context.authority_repo, node_id=node_id, limit=limit, roles=roles,
+            event_types=event_types, exclude_event_types=exclude_event_types, since=since,
+            thread_id=thread_id, cursor=cursor, max_bytes=_context_graph_reply_bytes(manager),
+        )
         context_graph.record_query_telemetry(
             context.authority_repo, operation="related", result=result
         )
-        if result.get("ok"):
+        if result.get("ok") and not cursor:
             context_graph.record_followup(context.authority_repo, node_id=node_id)
     except (context_graph.ContextGraphError, OSError, sqlite3.Error) as exc:
         result = {"ok": False, "error": str(exc)[:240]}

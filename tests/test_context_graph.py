@@ -85,7 +85,7 @@ def test_event_ingestion_is_idempotent_searchable_and_repo_local(tmp_path: Path)
     assert duplicate["event_id"] == first["event_id"]
     local = context_graph.search(first_repo, "alpha")
     assert local["count"] == 1
-    assert local["results"][0]["content"] == "alpha routing decision"
+    assert local["results"][0]["excerpt"] == "alpha routing decision"
     runtime = context_graph.status(first_repo)
     assert runtime["ready"] is True
     assert runtime["capture_scope"] == "manager_only"
@@ -131,7 +131,7 @@ def test_exact_range_related_edges_and_deterministic_rebuild(tmp_path: Path) -> 
         before=1,
         after=1,
     )
-    assert [item["content"] for item in exact["events"]] == [
+    assert [item["excerpt"] for item in exact["events"]] == [
         "message 1",
         "message 2",
         "message 3",
