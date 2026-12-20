@@ -70,6 +70,15 @@ CHILD_LOG_FILE = "child.log"
 RECONCILE_LOCK_FILE = ".reconcile.lock"
 JOB_LOCK_FILE = ".job.lock"
 LOG_DIR = "logs"
+# NF-2026-01018: a candidate job's declared outputs are copied here, outside its tree.
+OUTPUT_DIR = "outputs"
+MAX_OUTPUTS = 32
+MAX_OUTPUT_BYTES = 64 * 1024 * 1024
+# One registration file per gating job, under a directory keyed by its task.
+GATES_REL = (".aiworkhub", "runtime", "host_job_gates")
+HOST_CHECK_PENDING = "host_check_pending"
+HOST_CHECK_FAILED = "host_check_failed"
+HOST_JOB_EVIDENCE_EVENT = "host_job_evidence"
 
 KIND_RUN = "run"
 KIND_DECIDE = "decide"
@@ -430,6 +439,360 @@ def _mount_artifacts(root: Path, tree: Path, entries: Mapping[str, str]) -> list
         raise HostJobError(str(exc)) from exc
 
 
+# --- the sealed candidate (NF-2026-01018) ---------------------------------------------
+
+_IDENTITY_KEYS = ("request_id", "task_id", "candidate_sha256")
+_CANDIDATE_IDENTITY_SCHEMA = "aiworkhub.host_job_candidate.v1"
+_EVIDENCE_SCHEMA_ID = "aiworkhub.host_job_evidence.v1"
+_REVIEW_READY = "review_ready"
+_GATE_FILE_RE = re.compile(r"^[0-9]{20}_([0-9a-f]{32})\.json$")
+
+
+def _candidate_refused(reason: str) -> HostJobError:
+    return HostJobError(f"host_job_candidate_refused:{reason}")
+
+
+def _candidate_identity(request_id: str, task_id: str, files: Mapping[str, Any]) -> dict[str, Any]:
+    """The candidate's identity: its request, its task and its sealed path hashes."""
+    rows = [{"path": str(path), "sha256": str(digest or "")} for path, digest in sorted(files.items())]
+    canonical = json.dumps(
+        {"schema": _CANDIDATE_IDENTITY_SCHEMA, "request_id": request_id, "task_id": task_id,
+         "files": rows},
+        sort_keys=True, separators=(",", ":"),
+    )
+    return {"request_id": request_id, "task_id": task_id,
+            "candidate_sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest()}
+
+
+def review_candidate_identity(
+    task_id: str, *, repo: str | os.PathLike[str] | None = None
+) -> dict[str, Any]:
+    """The identity of ``task_id``'s current sealed candidate, read from its card.
+
+    Read through the task store only, so the accept gate never depends on the
+    process manager; a card that does not name one sealed candidate refuses.
+    """
+    from . import core, task_store
+
+    root = Path(repo) if repo is not None else Path(core.repo_root())
+    try:
+        card = task_store.get_task(root, task_id)
+    except Exception as exc:  # noqa: BLE001 - an unreadable card is named, never a pass
+        raise HostJobError(f"host_job_candidate_card_unreadable:{type(exc).__name__}") from exc
+    review = card.get("terminal_review") if isinstance(card, Mapping) else None
+    evidence = review.get("evidence") if isinstance(review, Mapping) else None
+    workspace = evidence.get("workspace") if isinstance(evidence, Mapping) else None
+    files = evidence.get("changed_path_hashes") if isinstance(evidence, Mapping) else None
+    request_id = str(workspace.get("request_id") or "") if isinstance(workspace, Mapping) else ""
+    if not request_id or not isinstance(files, Mapping) or not files:
+        raise HostJobError("host_job_candidate_identity_missing")
+    return _candidate_identity(request_id, str(task_id), files)
+
+
+def _sealed_candidate(root: Path, request_id: object) -> dict[str, Any]:
+    """The review_ready candidate of ``request_id``, resolved and hash-checked.
+
+    The resolver is the one Source Graph uses for ``candidate_overlay``; it also
+    reads a validation_failed candidate, which a host job never measures.
+    """
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise _candidate_refused("request_id_required")
+    from . import manager_ai_tools, process_launcher
+
+    request_id = request_id.strip()
+    try:
+        resolved = manager_ai_tools._resolve_review_candidate(request_id)
+    except manager_ai_tools._CandidateOverlayError as exc:
+        raise _candidate_refused(exc.reason) from exc
+    manager = process_launcher.default_manager()
+    if Path(manager.repo).resolve() != root:
+        raise _candidate_refused("candidate_repository_mismatch")
+    try:
+        card = process_launcher._parse_card(manager._show_task(resolved.task_id), resolved.task_id)
+    except Exception as exc:  # noqa: BLE001 - a named refusal, never a pass
+        raise _candidate_refused("candidate_task_lookup_failed") from exc
+    if str(card.get("terminal_substatus") or "") != _REVIEW_READY:
+        raise _candidate_refused("candidate_not_review_ready")
+    files = {str(path): digest for path, digest in resolved.hashes.items()}
+    return {**_candidate_identity(request_id, resolved.task_id, files),
+            "path": str(resolved.path), "files": files}
+
+
+def _candidate_options(
+    spec: Mapping[str, Any], *, candidate: object, gate: object, outputs: object, commit: object
+) -> list[str]:
+    """The declared output paths; every contradictory option is refused by name."""
+    if not isinstance(gate, bool):
+        raise HostJobError("host_job_gate_invalid")
+    if candidate is None:
+        if gate or outputs is not None:
+            raise HostJobError("host_job_gate_and_outputs_need_candidate")
+        return []
+    if not isinstance(commit, str) or commit.strip() != "HEAD":
+        raise HostJobError("host_job_candidate_excludes_commit")
+    if any(step["kind"] == KIND_PROMOTE for step in spec["steps"]):
+        raise HostJobError("host_job_candidate_cannot_promote")
+    if outputs is None:
+        return []
+    if not isinstance(outputs, (list, tuple)) or len(outputs) > MAX_OUTPUTS:
+        raise HostJobError(f"host_job_outputs_invalid:max={MAX_OUTPUTS}")
+    return sorted({_relative(item, "output_path") for item in outputs})
+
+
+def _canonical_delta(root: Path) -> list[str]:
+    """Canonical's uncommitted delta, listed by the combined validation tree's own reader."""
+    from . import worker_workspace
+
+    try:
+        tracked, untracked = worker_workspace._canonical_worktree_delta_split(root)
+    except worker_workspace.WorkspaceError as exc:
+        raise HostJobError(f"host_job_canonical_delta_unreadable:{exc}"[:300]) from exc
+    return sorted(set(tracked) | set(untracked))
+
+
+def _file_digest(path: Path) -> str | None:
+    """sha256 of a regular file, None when absent; a link or directory never matches a hash."""
+    if path.is_symlink():
+        return "symlink"
+    if not path.exists():
+        return None
+    if not path.is_file():
+        return "not_a_regular_file"
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(_LOG_HASH_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _candidate_drift(tree: Path, files: Mapping[str, Any]) -> str | None:
+    """The first sealed path whose bytes in ``tree`` differ from its sealed hash."""
+    for relative, digest in sorted(files.items()):
+        if _file_digest(tree / str(relative)) != (digest or None):
+            return str(relative)
+    return None
+
+
+def _compose_candidate(root: Path, tree: Path, sealed: Mapping[str, Any]) -> None:
+    """HEAD, then canonical's uncommitted delta, then the candidate's paths last.
+
+    The overlay of ``worker_workspace.create_combined_validation_workspace``;
+    every candidate path is re-hashed in the tree after the copy.
+    """
+    from . import worker_workspace
+
+    delta = _canonical_delta(root)
+    if len(delta) > worker_workspace.MAX_SEED_FILES:
+        raise HostJobError(
+            f"host_job_canonical_delta_too_large:{len(delta)}>{worker_workspace.MAX_SEED_FILES}"
+        )
+    source = Path(str(sealed["path"]))
+    try:
+        for relative in delta:
+            worker_workspace._overlay_regular_path(root, tree, relative)
+        for relative in sorted(sealed["files"]):
+            worker_workspace._overlay_regular_path(source, tree, str(relative))
+    except worker_workspace.WorkspaceError as exc:
+        raise HostJobError(f"host_job_candidate_compose_failed:{exc}"[:300]) from exc
+    drifted = _candidate_drift(tree, sealed["files"])
+    if drifted is not None:
+        raise HostJobError(f"host_job_candidate_drifted:{drifted}")
+
+
+def _collect_output(root: Path, job_id: str, tree: Path, relative: str) -> dict[str, Any]:
+    source = tree / relative
+    if source.is_symlink() or not source.is_file():
+        raise HostJobError(f"host_job_output_missing:{relative[:120]}")
+    _beneath(tree, relative)
+    size = source.stat().st_size
+    if size > MAX_OUTPUT_BYTES:
+        raise HostJobError(f"host_job_output_too_large:{relative[:120]}:{size}>{MAX_OUTPUT_BYTES}")
+    stored = job_dir(root, job_id) / OUTPUT_DIR / relative
+    stored.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, stored)
+    return {"path": relative, "bytes": stored.stat().st_size, "sha256": _file_digest(stored),
+            "stored_path": str(stored)}
+
+
+def _settle_candidate(record: dict[str, Any], root: Path, tree: Path) -> None:
+    """A green run counts only on the candidate bytes it measured, with its outputs filed."""
+    drifted = _candidate_drift(tree, record["candidate"].get("files") or {})
+    if drifted is not None:
+        raise HostJobError(f"host_job_candidate_tree_changed:{drifted}")
+    record["candidate_outputs"] = [
+        _collect_output(root, str(record["job_id"]), tree, str(relative))
+        for relative in record.get("outputs") or []
+    ]
+
+
+# --- the accept gate (NF-2026-01018) ---------------------------------------------------
+
+
+def _gate_dir(root: Path, task_id: str) -> Path:
+    return Path(root).joinpath(*GATES_REL, hashlib.sha256(str(task_id).encode("utf-8")).hexdigest()[:32])
+
+
+def _gate_files(root: str | os.PathLike[str], task_id: str) -> list[Path]:
+    """The task's gate registrations, oldest first; an unreadable directory raises OSError."""
+    try:
+        names = os.listdir(_gate_dir(Path(root), task_id))
+    except FileNotFoundError:
+        return []
+    return [_gate_dir(Path(root), task_id) / name for name in sorted(names) if _GATE_FILE_RE.match(name)]
+
+
+def gate_registered(repo_root: str | os.PathLike[str], task_id: str) -> bool:
+    try:
+        return bool(_gate_files(repo_root, task_id))
+    except OSError:  # unreadable is never "no gate"
+        return True
+
+
+def _register_gate(root: Path, job_id: str, record: Mapping[str, Any]) -> None:
+    """Make ``job_id`` the newest host check of its candidate (a resume re-registers)."""
+    candidate = record["candidate"]
+    task_id = str(candidate["task_id"])
+    directory = _gate_dir(root, task_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{time.time_ns():020d}_{job_id}.json"
+    _write(target, {"schema_id": SCHEMA_ID, "job_id": job_id, "registered_at": _utcnow_iso(),
+                    **{key: candidate[key] for key in _IDENTITY_KEYS}})
+    for old in _gate_files(root, task_id):  # written first: never a moment with no registration
+        if old != target and old.name.endswith(f"_{job_id}.json"):
+            old.unlink(missing_ok=True)
+
+
+def _gate_resume_steps(record: Mapping[str, Any], step: str) -> None:
+    """A gating job resumes only at or before its first unfinished step, never past it."""
+    if not record.get("gate"):
+        return
+    names = [str(item["name"]) for item in record.get("steps") or []
+             if item["name"] != record.get("on_fail")]
+    try:
+        first = _first_unfinished_step(record)
+    except HostJobError:  # the rows cannot be replayed: only a full rerun measures it
+        first = names[0] if names else END
+    if first == END:
+        return
+    if step not in names or first not in names or names.index(step) > names.index(first):
+        raise HostJobError(f"host_job_gate_resume_skips_steps:{step[:64]}>{first[:64]}")
+
+
+def _host_check(
+    error: str, task_id: str, detail: str, identity: Mapping[str, Any] | None = None,
+    job_id: str | None = None,
+) -> dict[str, Any]:
+    return {"ok": False, "error": error, "detail": detail[:300], "task_id": task_id,
+            "request_id": (identity or {}).get("request_id"),
+            "candidate_sha256": (identity or {}).get("candidate_sha256"), "job_id": job_id,
+            "hint": "start or rerun aiworkhub_manager_host_job_start(candidate=<request_id>,"
+                    " gate=true) and accept once it finished green on this candidate"}
+
+
+def _host_check_state(root: Path, task_id: str) -> dict[str, Any] | None:
+    files = _gate_files(root, task_id)
+    if not files:
+        return None
+    try:
+        identity = review_candidate_identity(task_id, repo=root)
+    except HostJobError as exc:
+        return _host_check(HOST_CHECK_FAILED, task_id, str(exc))
+    latest: str | None = None
+    for path in files:
+        try:
+            registration = json.loads(path.read_text(encoding="utf-8"))
+            job_id = _job_id(registration.get("job_id") if isinstance(registration, Mapping) else None)
+        except (OSError, ValueError, HostJobError):
+            return _host_check(HOST_CHECK_FAILED, task_id,
+                               f"host_job_gate_registration_unreadable:{path.name}", identity)
+        if registration.get("candidate_sha256") == identity["candidate_sha256"]:
+            latest = job_id
+    if latest is None:
+        return _host_check(HOST_CHECK_PENDING, task_id, "no_host_check_on_this_candidate", identity)
+    try:
+        record = _load(root, latest)
+    except (HostJobError, OSError) as exc:
+        return _host_check(HOST_CHECK_FAILED, task_id, str(exc), identity, latest)
+    state = _observed_state(root, record)
+    if state not in TERMINAL_STATES:
+        return _host_check(HOST_CHECK_PENDING, task_id, state, identity, latest)
+    measured = record.get("candidate")
+    if state == STATE_COMPLETED and isinstance(measured, Mapping) \
+            and measured.get("candidate_sha256") == identity["candidate_sha256"]:
+        return None
+    cause = record.get("failed_step") or record.get("error") or ""
+    return _host_check(HOST_CHECK_FAILED, task_id, f"{state}:{cause}", identity, latest)
+
+
+def host_check_refusal(
+    task_id: str, *, repo: str | os.PathLike[str] | None = None
+) -> dict[str, Any] | None:
+    """Why the accept of ``task_id`` must wait for its host check, or None.
+
+    None when no gating job was ever registered for the task, or when the newest
+    one on the CURRENT candidate digest finished green; a new digest, a running
+    or red job and any unreadable state refuse.
+    """
+    from . import core
+
+    try:
+        root = Path(repo) if repo is not None else Path(core.repo_root())
+        return _host_check_state(root, str(task_id))
+    except Exception as exc:  # noqa: BLE001 - an unreadable gate refuses, never passes
+        return _host_check(HOST_CHECK_FAILED, str(task_id), f"host_check_unreadable:{type(exc).__name__}")
+
+
+def gate_refusal(
+    task_id: str, request_id: str = "", *, manager_correction: object = None,
+    repo: str | os.PathLike[str] | None = None,
+) -> dict[str, Any] | None:
+    """The accept-side check: :func:`host_check_refusal`, plus corrected bytes no job measured."""
+    from . import core
+
+    refusal = host_check_refusal(task_id, repo=repo)
+    if refusal is None and manager_correction is not None:
+        root = Path(repo) if repo is not None else Path(core.repo_root())
+        if gate_registered(root, task_id):
+            refusal = _host_check(HOST_CHECK_FAILED, str(task_id), "manager_correction_bytes_not_measured")
+    if refusal is not None and request_id:
+        refusal["request_id"] = request_id
+    return refusal
+
+
+def attach_host_job_evidence(
+    repo_root: str | os.PathLike[str], task_id: str, payload: Mapping[str, Any]
+) -> None:
+    """File one host-job evidence event on the candidate's task."""
+    from . import callback_store, core
+
+    conn = core._canonical_connect(repo=Path(repo_root))
+    try:
+        callback_store.append_event(conn, str(task_id), HOST_JOB_EVIDENCE_EVENT, "host_job", dict(payload))
+    finally:
+        conn.close()
+
+
+def _attach_candidate_evidence(record: dict[str, Any], path: Path) -> None:
+    """Bind the receipt's bytes and the outputs to the candidate; a failure is named, not raised."""
+    candidate = record["candidate"]
+    receipt = path.with_name(RECEIPT_FILE)
+    try:
+        reference = {"path": str(receipt), "sha256": _file_digest(receipt)}
+        payload = {
+            "schema_id": _EVIDENCE_SCHEMA_ID, "job_id": record.get("job_id"),
+            "attempt": record.get("attempt"), **{key: candidate.get(key) for key in _IDENTITY_KEYS},
+            "gate": bool(record.get("gate")), "state": record.get("state"),
+            "verdict": record.get("verdict"), "error": record.get("error"), "receipt": reference,
+            "outputs": list(record.get("candidate_outputs") or []),
+        }
+        attach_host_job_evidence(str(record["repository"]), str(candidate["task_id"]), payload)
+    except Exception as exc:  # noqa: BLE001 - the job's own verdict stands
+        record["candidate_evidence"] = {"state": "error", "error": f"{type(exc).__name__}:{exc}"[:240]}
+        return
+    record["candidate_evidence"] = {"state": "attached", "event": HOST_JOB_EVIDENCE_EVENT,
+                                    "receipt": reference}
+
+
 def discard_tree(repo_root: str | os.PathLike[str], job_id: str) -> dict[str, Any]:
     """Remove a finished job's scratch tree; the record and receipt stay."""
     from . import worker_workspace
@@ -501,8 +864,9 @@ def _load_path(path: Path) -> dict[str, Any]:
 def _checkpoint_digest(record: Mapping[str, Any]) -> str:
     """What the finished rows were produced by: same digest, same commit and step graph."""
     identity = {key: record.get(key) for key in ("pinned_commit", "steps", "on_fail", "promote_allowed")}
-    if "artifacts" in record:  # absent in a job without artifacts: its digest is unchanged
-        identity["artifacts"] = record["artifacts"]
+    for key in ("artifacts", "candidate", "outputs"):
+        if key in record:  # absent in a job without them: its digest is unchanged
+            identity[key] = record[key]
     canonical = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -609,6 +973,9 @@ def start(
     db_path: str | os.PathLike[str] | None = None,
     resource_wait_seconds: float | None = None,
     resources: object = None,
+    candidate: str | None = None,
+    gate: bool = False,
+    outputs: object = None,
     spawn: bool = True,
 ) -> dict[str, Any]:
     """Queue a new job (or resume one in its same tree) and return at once.
@@ -616,6 +983,12 @@ def start(
     NF-2026-01003: ``resources`` declares the job's ``{ram_gb, cores, gpu}``;
     without it the ``run`` steps' own ``resources`` count (``_step_resources``).
     A job that declares neither holds cpu_heavy exclusively.
+
+    NF-2026-01018: ``candidate=<request_id>`` runs the job on that review_ready
+    request's sealed candidate composed over canonical (HEAD, its uncommitted
+    delta, then the candidate's paths, digest-verified); ``gate=True`` makes
+    the job a host check the accept of that exact candidate waits for, and
+    ``outputs`` names tree files filed with the candidate's evidence.
     """
     root = Path(repo_root)
     if not root.is_dir():
@@ -624,6 +997,8 @@ def start(
     wait = None if resource_wait_seconds is None else _wait_limit(resource_wait_seconds)
     declared = None if resources is None else _declared_resources(resources)
     if resume_job_id is not None or resume_from is not None:
+        if candidate is not None or gate or outputs is not None:
+            raise HostJobError("host_job_resume_excludes_candidate_options")
         if not isinstance(resume_job_id, str) or not isinstance(resume_from, str):
             raise HostJobError("host_job_resume_needs_job_id_and_from")
         with _job_lock(root, resume_job_id):
@@ -631,6 +1006,8 @@ def start(
                 root, resume_job_id, resume_from, spawn=spawn, wait=wait, resources=declared
             )
     spec = parse_spec(steps, on_fail=on_fail, promote_allowed=promote_allowed)
+    output_paths = _candidate_options(spec, candidate=candidate, gate=gate, outputs=outputs,
+                                      commit=commit)
     if declared is None:
         declared = _step_resources(spec["steps"])
     binding = _callback_binding(callback)
@@ -639,6 +1016,7 @@ def start(
 
         wait = float(host_validation_stage.DEFAULT_RESOURCE_WAIT_SECONDS)
     database = Path(db_path) if db_path is not None else hub_resource_queue.default_db_path(root)
+    sealed = None if candidate is None else _sealed_candidate(root, candidate)
     oid = resolve_commit(root, commit)
     job_id = uuid.uuid4().hex
     artifacts = _pin_artifacts(root, job_id)
@@ -647,6 +1025,17 @@ def start(
     except BaseException:
         _unpin_artifacts(root, job_id)  # no record will ever name this pin
         raise
+    if sealed is not None:
+        try:
+            _compose_candidate(root, tree, sealed)
+        except BaseException:
+            from . import worker_workspace
+
+            try:  # the refusal stands; a cleanup residue must not replace its cause
+                worker_workspace.cleanup_workspace(root, *_tree_paths(root, job_id))
+            finally:
+                _unpin_artifacts(root, job_id)
+            raise
     path = record_path(root, job_id)
     record: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
@@ -671,6 +1060,8 @@ def start(
     }
     if artifacts:
         record["artifacts"] = artifacts
+    if sealed is not None:
+        record.update(candidate=sealed, gate=bool(gate), outputs=output_paths)
     record["checkpoint_digest"] = _checkpoint_digest(record)
     if declared is not None:
         record["resources"] = declared
@@ -679,6 +1070,16 @@ def start(
     _write(path, record)
     reply = {"ok": True, "schema_id": SCHEMA_ID, "job_id": job_id, "state": STATE_QUEUED,
              "pinned_commit": oid, "tree": str(tree), "record_path": str(path)}
+    if sealed is not None:
+        reply.update(candidate={key: sealed[key] for key in _IDENTITY_KEYS}, gate=bool(gate))
+        if gate:
+            try:
+                _register_gate(root, job_id, record)
+            except OSError as exc:  # never a queued gating job the accept cannot see
+                record.update(state=STATE_FAILED, finished_at=_utcnow_iso(),
+                              error=f"host_job_gate_register_failed:{type(exc).__name__}"[:240])
+                _write(path, record)
+                raise HostJobError(f"host_job_gate_register_failed:{type(exc).__name__}") from exc
     if spawn:
         reply["pid"] = _spawn_or_fail(root, path, record)
     return reply
@@ -723,12 +1124,13 @@ def _resume(
     names = [str(item["name"]) for item in record.get("steps") or []]
     if step not in names:
         raise HostJobError(f"host_job_resume_step_unknown:{step[:64]}")
+    _gate_resume_steps(record, step)
     tree = Path(str(record["tree"]))
     # The previous attempt's terminal fields go, so this attempt reports only itself.
     for key in ("finished_at", "error", "current_step", "failed_step", "verdict", "lease", "pid",
                 "pid_start_ticks", "cancelled_at", "cancelled_step", "cancelled_pids",
                 "cancelled_pids_skipped", "changed_files_error", "needs_manual_resume",
-                "failure_reason", "artifact_mounts"):
+                "failure_reason", "artifact_mounts", "candidate_outputs", "candidate_evidence"):
         record.pop(key, None)
     if wait is not None:
         record["resource_wait_seconds"] = wait
@@ -745,6 +1147,8 @@ def _resume(
     # The previous attempt's dead launcher would make this queued record read as lost (resumable twice).
     path.with_name(LAUNCHER_FILE).unlink(missing_ok=True)
     _write(path, record)
+    if record.get("gate"):  # the new attempt is the newest check of its candidate
+        _register_gate(root, job_id, record)
     reply = {"ok": True, "schema_id": SCHEMA_ID, "job_id": job_id, "state": STATE_QUEUED,
              "resumed_from": step, "attempt": record["attempt"],
              "pinned_commit": record.get("pinned_commit"), "tree": str(tree),
@@ -992,6 +1396,10 @@ def _finish(record: dict[str, Any], path: Path) -> dict[str, Any]:
         record["callback_result"]["failure_reason"] = record["failure_reason"]
     _write(path, record)
     _write(path.with_name(RECEIPT_FILE), _receipt(record))
+    if isinstance(record.get("candidate"), Mapping):
+        # After the receipt, so the evidence binds the receipt's own bytes.
+        _attach_candidate_evidence(record, path)
+        _write(path, record)
     return record
 
 
@@ -1011,7 +1419,8 @@ def _receipt(record: Mapping[str, Any]) -> dict[str, Any]:
         "attempts": record.get("attempt"),
         "failed_step": record.get("failed_step"),
         "error": record.get("error"),
-        **{key: record[key] for key in ("failure_reason", "artifact_mounts") if key in record},
+        **{key: record[key] for key in ("failure_reason", "artifact_mounts", "candidate", "gate",
+                                        "candidate_outputs") if key in record},
         "steps": [
             {key: row[key] for key in keep if key in row} for row in record.get("rows") or []
         ],
@@ -1112,6 +1521,11 @@ def run_job(path: str | os.PathLike[str]) -> dict[str, Any]:
                 if on_fail and on_fail != failed.get("name"):
                     _execute(steps[by_name[on_fail]], record, path, root, tree, "on_fail")
             record["state"] = STATE_FAILED if failed is not None else STATE_COMPLETED
+            if failed is None and isinstance(record.get("candidate"), Mapping):
+                try:  # NF-2026-01018: green only on the measured candidate bytes
+                    _settle_candidate(record, root, tree)
+                except HostJobError as exc:
+                    record.update(state=STATE_FAILED, error=str(exc)[:300])
     except Exception as exc:  # noqa: BLE001 - any failure must reach the record
         record["state"] = STATE_FAILED
         record["error"] = f"{type(exc).__name__}:{exc}"[:300]
@@ -1502,6 +1916,7 @@ _BRIEF_TOP_KEYS = (
     "changed_files", "changed_files_error", "callback_result", "cancelled_step", "resources",
     "queued_at", "started_at", "resumed_at", "cancelled_at", "finished_at", "tree_discarded_at",
     "record_path", "receipt_path", "artifact_mounts",
+    "gate", "candidate", "outputs", "candidate_outputs", "candidate_evidence",
 )
 _BRIEF_CURRENT_STEP_KEYS = ("name", "pid", "started_at")
 _BRIEF_ROW_KEYS = (
@@ -1588,8 +2003,16 @@ if __name__ == "__main__":
 
 __all__ = [
     "END",
+    "HOST_CHECK_FAILED",
+    "HOST_CHECK_PENDING",
     "HOST_JOBS_REL",
+    "HOST_JOB_EVIDENCE_EVENT",
     "HostJobError",
+    "attach_host_job_evidence",
+    "gate_refusal",
+    "gate_registered",
+    "host_check_refusal",
+    "review_candidate_identity",
     "KIND_DECIDE",
     "KIND_PROMOTE",
     "KIND_RUN",

@@ -11411,6 +11411,8 @@ def settle_callbacks_after_decision(
     return reply
 
 
+# NF-2026-01018: the accept host-check gate (host_check_refusal, review_candidate_identity,
+# attach_host_job_evidence) lives in host_job, which imports core lazily.
 def schedule_posix_replay_after_accept(*args: Any, **kwargs: Any) -> dict[str, Any]:
     """NF-2026-02904: ``posix_card_replay.schedule_accept_commit``, imported on first use."""
     from . import posix_card_replay

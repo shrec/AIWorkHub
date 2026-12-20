@@ -1370,6 +1370,14 @@ def _leave_canonical_section(task_id: str) -> None:
         _TASK_ACCEPT_LOCK.release()
 
 
+class HostCheckRefused(RuntimeError):
+    """NF-2026-01018: the auto-accept lane's accept is held by the task's host check."""
+
+    def __init__(self, refusal: dict[str, Any]) -> None:
+        super().__init__(f"{refusal.get('error')}:{refusal.get('detail')}")
+        self.refusal = refusal
+
+
 class _TaskAcceptScope:
     """The auto-accept lane's scope: its card's lock, the canonical-tree section
     for the whole accept, and the card announced to lifecycle writes."""
@@ -1391,6 +1399,13 @@ class _TaskAcceptScope:
             card.release()
             raise
         self._card = card
+        from . import host_job
+
+        # NF-2026-01018: checked holding the section, so no gate can slip in after it.
+        held = host_job.host_check_refusal(self._task_id)
+        if held is not None:
+            self.__exit__(None, None, None)
+            raise HostCheckRefused(held)
 
     def __exit__(self, *exc_info: Any) -> None:
         card, self._card = self._card, None
@@ -5208,6 +5223,9 @@ def aiworkhub_manager_host_job_start(
     resume_from: str | None = None,
     resource_wait_seconds: float | None = None,
     resources: dict[str, Any] | None = None,
+    candidate: str | None = None,
+    gate: bool = False,
+    outputs: list[str] | None = None,
 ) -> dict[str, Any]:
     """MANAGER EXECUTE: start (or resume) one detached host job of ordered argv steps.
 
@@ -5234,6 +5252,9 @@ def aiworkhub_manager_host_job_start(
         resume_from: Step name the resumed job restarts from; required with resume_job_id.
         resource_wait_seconds: Longest wait for the cpu_heavy lease without queue progress, in seconds; 0 means no deadline; omit for the hub default (6 hours). On resume, replaces the job's recorded value when given; omitted keeps it. An expiry fails the job with failure_reason resource_wait_timeout.
         resources: The job's declared {ram_gb, cores, gpu}; admission never overcommits declared RAM/GPUs. Omit for the run steps' own declarations or an exclusive lease. On resume the recorded value stays; a different one is refused.
+        candidate: Request id of a review_ready candidate to run on instead of a commit: HEAD, canonical's uncommitted delta, then the sealed candidate paths, digest-verified; an unknown, drifted or non-review_ready request is refused. Excludes commit and promote steps.
+        gate: Set true with candidate to register this job as a host check: aiworkhub_agent_accept_review of that task refuses (host_check_pending / host_check_failed) until a gating job finished green on that exact candidate digest. Default false.
+        outputs: Relative tree paths (with candidate) copied out of the job tree when it finishes green and filed with the receipt on the candidate's evidence; a missing one fails the job.
     """
 
     from . import host_job
@@ -5256,6 +5277,9 @@ def aiworkhub_manager_host_job_start(
         resume_from=resume_from,
         resource_wait_seconds=resource_wait_seconds,
         resources=resources,
+        candidate=candidate,
+        gate=gate,
+        outputs=outputs,
     )
 
 
@@ -10418,6 +10442,12 @@ def aiworkhub_agent_accept_preview(
         confirm_destructive_change=confirm_destructive_change,
         manager_correction=manager_correction,
     )
+    from . import host_job
+
+    held = host_job.gate_refusal(task_id, resolved, manager_correction=manager_correction)
+    if held is not None and isinstance(result, dict):  # NF-2026-01018: the host check
+        blocker = {"kind": held["error"], "detail": held.get("detail"), "job_id": held.get("job_id")}
+        result = {**result, "blocked": True, "blockers": [*(result.get("blockers") or []), blocker]}
     return _with_request_id_source(result, resolved, source)
 
 
@@ -10613,6 +10643,13 @@ def aiworkhub_agent_accept_review(
     )
     if refusal is not None:
         return refusal
+    from . import host_job
+
+    # NF-2026-01018: a registered host check holds the accept until a gating job
+    # finished green on this exact candidate digest; answered before detach.
+    held = host_job.gate_refusal(task_id, request_id, manager_correction=manager_correction)
+    if held is not None:
+        return held
     manager = process_launcher.default_manager()
     if detach:
         # NF-2026-02739: opt-in detached accept; the job runs this very call
@@ -10682,6 +10719,11 @@ def aiworkhub_agent_accept_review(
         entered_by_hook: list[bool] = []
 
         def _enter_section_then_snapshot() -> dict[str, Any] | None:
+            # NF-2026-01018: a gating host job started while this accept validated
+            # still holds the promotion; checked before the section is entered.
+            held = host_job.gate_refusal(task_id, request_id, manager_correction=manager_correction)
+            if held is not None:
+                return held
             refusal = section.enter()
             if refusal is None and not entered_by_hook:
                 entered_by_hook.append(True)
