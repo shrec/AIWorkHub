@@ -345,3 +345,43 @@ def test_compact_instructions_are_in_the_claude_block_only() -> None:
         recorded = json.loads((_REPO_ROOT / artifact).read_text(encoding="utf-8"))
         assert recorded["projections"]["CLAUDE.md"]["bytes"] == measured, artifact
         assert recorded["projections"]["CLAUDE.md"]["sha256"] == digest, artifact
+
+
+# --- NF-2026-02902: the accept-job walk the brief and the truth gate share ---
+
+
+def test_accept_jobs_block_renders_the_shared_pending_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiworkhub import accept_job
+
+    jobs = tmp_path / accept_job.JOB_ROOT
+    for name, record in (
+        ("job-a", {"accept_job_id": "job-a", "task_id": "t1", "request_id": "r1",
+                   "started_at": "2026-12-18T08:35:00+00:00", "phase": "pytest"}),
+        ("job-b", {"accept_job_id": "job-b", "task_id": "t2", "request_id": "r2",
+                   "started_at": "2026-12-18T19:45:00+00:00"}),
+        ("job-landed", {"accept_job_id": "job-landed"}),
+    ):
+        (jobs / name).mkdir(parents=True)
+        (jobs / name / accept_job.JOB_FILE).write_text(json.dumps(record), encoding="utf-8")
+    (jobs / "job-landed" / accept_job.hvs.RESULT_FILE).write_text("{}", encoding="utf-8")
+    (jobs / "job-bad").mkdir()
+    (jobs / "job-bad" / accept_job.JOB_FILE).write_text("[1]", encoding="utf-8")
+    monkeypatch.setattr(accept_job.hvs, "running_marker_live", lambda d: Path(d).name == "job-a")
+
+    pending = compact_rehydrate.pending_accept_jobs(tmp_path)
+
+    assert [(d.name, live) for d, _record, live in pending] == [
+        ("job-a", True), ("job-b", False), ("job-bad", False),
+    ]
+    assert isinstance(pending[2][1], ValueError)
+    count, lines = compact_rehydrate._accept_jobs(tmp_path)
+    assert count == "3"
+    assert lines == [
+        f"- job-a task=t1 request=r1 state={accept_job.STATE_VALIDATING} phase=pytest"
+        " started=2026-12-18T08:35:00+00:00",
+        "- job-b task=t2 request=r2 state=stale (no live runner) started=2026-12-18T19:45:00+00:00",
+        "- job-bad unavailable: ValueError: job_record_not_object",
+    ]
+    assert compact_rehydrate._accept_jobs(tmp_path / "no-repo") == ("0", [])

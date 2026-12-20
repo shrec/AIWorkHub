@@ -21,6 +21,9 @@ import conftest
 from aiworkhub import manager_recipe_tools as mrt
 from aiworkhub import task_store
 from aiworkhub import tool_recipes_store as store
+from aiworkhub import truth_gate
+
+_REAL_TRUTH_GATE_SCHEDULE = truth_gate.schedule
 
 
 def _unmeasured_evidence() -> dict:
@@ -336,6 +339,8 @@ def light_bootstrap(tmp_path, monkeypatch):
         raise RuntimeError("route probe stubbed")
 
     monkeypatch.setattr(core.manager_route_probe, "probe_claude_route", no_probe)
+    # NF-2026-02902: no real gate thread touches the tmp repo unless a test asks for it.
+    monkeypatch.setattr(truth_gate, "schedule", lambda _root: {"state": "stubbed"})
     return root
 
 
@@ -346,6 +351,7 @@ def test_route_gate_calls_never_seed(light_bootstrap, monkeypatch):
     reply = core.manager_bootstrap()
 
     assert "recipe_seed" not in reply
+    assert "truth_gate" not in reply
     assert calls == []
 
 
@@ -366,3 +372,51 @@ def test_bootstrap_schedules_the_full_seed_off_the_request_path(
 
     assert again["recipe_seed"]["state"] == "current"
     assert len(workers) == 1
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02902: the truth gate rides the same bootstrap branch
+# ---------------------------------------------------------------------------
+
+
+def test_bootstrap_never_waits_for_the_truth_gate(light_bootstrap, monkeypatch):
+    monkeypatch.setattr(mrt, "schedule_seed", lambda root: {"state": "stubbed"})
+    monkeypatch.setattr(truth_gate, "schedule", _REAL_TRUTH_GATE_SCHEDULE)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_run(root):
+        entered.set()
+        assert release.wait(timeout=60)
+        return {}
+
+    monkeypatch.setattr(truth_gate, "run", blocking_run)
+    try:
+        reply = core.manager_bootstrap(bootstrap_call=True)
+
+        assert reply["ok"] is True
+        assert reply["truth_gate"]["state"] == "scheduled"
+        # Nothing is cached yet: an unknown result is never reported as zero drifts.
+        assert reply["truth_gate"]["drifts"] is None
+        assert entered.wait(timeout=60)
+        again = core.manager_bootstrap(bootstrap_call=True)
+        assert again["truth_gate"]["state"] == "running"
+    finally:
+        release.set()
+        worker = truth_gate._GATE_WORKERS.get(str(Path(light_bootstrap).resolve()))
+        if worker is not None:
+            worker.join(timeout=60)
+
+
+def test_a_truth_gate_failure_never_fails_bootstrap(light_bootstrap, monkeypatch):
+    monkeypatch.setattr(mrt, "schedule_seed", lambda root: {"state": "stubbed"})
+
+    def broken(_root):
+        raise RuntimeError("gate exploded")
+
+    monkeypatch.setattr(truth_gate, "schedule", broken)
+
+    reply = core.manager_bootstrap(bootstrap_call=True)
+
+    assert reply["ok"] is True
+    assert reply["truth_gate"] == {"state": "skipped", "reason": "schedule_failed:RuntimeError"}

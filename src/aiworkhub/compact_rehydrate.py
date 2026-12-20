@@ -119,6 +119,30 @@ def _read_job_record(job_file: Path) -> dict[str, object]:
     return record
 
 
+def pending_accept_jobs(root: Path) -> list[tuple[Path, dict[str, object] | Exception, bool]]:
+    """Accept job directories with a ``job.json`` and no result yet, in name order.
+
+    Each entry is ``(directory, record, live)``: ``record`` is the bounded
+    ``job.json`` or the error that made it unusable, ``live`` the liveness test
+    ``accept_job.peek`` uses. The one walk this brief and ``truth_gate`` share.
+    """
+
+    jobs_dir = root / accept_job.JOB_ROOT
+    if not jobs_dir.is_dir():
+        return []
+    pending: list[tuple[Path, dict[str, object] | Exception, bool]] = []
+    for directory in sorted(jobs_dir.iterdir()):
+        job_file = directory / accept_job.JOB_FILE
+        if not job_file.is_file() or (directory / accept_job.hvs.RESULT_FILE).exists():
+            continue
+        try:
+            record: dict[str, object] | Exception = _read_job_record(job_file)
+        except (OSError, ValueError) as exc:
+            record = exc
+        pending.append((directory, record, bool(accept_job.hvs.running_marker_live(directory))))
+    return pending
+
+
 def _accept_jobs(root: Path) -> tuple[str, list[str]]:
     """Accept job directories with a ``job.json`` and no result yet: decided, not landed.
 
@@ -126,20 +150,12 @@ def _accept_jobs(root: Path) -> tuple[str, list[str]]:
     never ``validating``: the liveness test is the one ``accept_job.peek`` uses.
     """
 
-    jobs_dir = root / accept_job.JOB_ROOT
-    if not jobs_dir.is_dir():
-        return "0", []
     lines: list[str] = []
-    for directory in sorted(jobs_dir.iterdir()):
-        job_file = directory / accept_job.JOB_FILE
-        if not job_file.is_file() or (directory / accept_job.hvs.RESULT_FILE).exists():
+    for directory, record, live in pending_accept_jobs(root):
+        if isinstance(record, Exception):
+            lines.append(_one_line(f"- {directory.name} unavailable: {type(record).__name__}: {record}"))
             continue
-        try:
-            record = _read_job_record(job_file)
-        except (OSError, ValueError) as exc:
-            lines.append(_one_line(f"- {directory.name} unavailable: {type(exc).__name__}: {exc}"))
-            continue
-        if accept_job.hvs.running_marker_live(directory):
+        if live:
             state = accept_job.STATE_VALIDATING
             if record.get("phase"):
                 state += f" phase={record['phase']}"
@@ -255,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-__all__ = ["build_brief", "latest_handoff", "live_state", "main"]
+__all__ = ["build_brief", "latest_handoff", "live_state", "main", "pending_accept_jobs"]
 
 
 if __name__ == "__main__":
