@@ -551,6 +551,141 @@ def ensure_callback_state_indexes(conn: sqlite3.Connection) -> bool:
     return changed
 
 
+# NF-2026-02885: ``list_tasks``' unfiltered ``ORDER BY updated_at DESC LIMIT ?``
+# and ``exact_status_counts``' ``SELECT archived_at, status, worker_status`` both
+# full-scanned ``tasks`` -- every ~85 KB ``card_json`` -- on each dashboard
+# rebuild. ``_order`` lets the first walk an index backwards and stop at the
+# limit; ``_status_counts`` covers the second, so it reads index pages only.
+# Neither name contains ``_mark``: the NF-02737 partial mark indexes stay the
+# only ones the ``col > ''`` mark queries seek (a partial index is estimated
+# at half the rows, so it wins that tie), and ``_status_counts`` leads with
+# ``archived_at`` so status-only/worker_status-only filters keep their indexes.
+TASK_LISTING_INDEX_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_task_store_tasks_updated_at_order ON tasks(updated_at);
+CREATE INDEX IF NOT EXISTS idx_task_store_tasks_status_counts
+  ON tasks(archived_at, status, worker_status);
+"""
+
+
+def ensure_task_listing_indexes(conn: sqlite3.Connection) -> bool:
+    """Install the list-order and status-count indexes; True when any was created."""
+
+    return _ensure_column_index(
+        conn,
+        required_columns=("updated_at", "archived_at", "status", "worker_status"),
+        schema_sql=TASK_LISTING_INDEX_SCHEMA,
+    )
+
+
+# The one owner of the additive canonical index set: fresh stores
+# (``_atomic_init_schema`` and its template key), explicit upgrade and the
+# open-time ensure below all run exactly this tuple, so they cannot diverge.
+_ADDITIVE_INDEX_ENSURES: tuple[Callable[[sqlite3.Connection], bool], ...] = (
+    ensure_event_indexes,
+    ensure_task_status_index,
+    ensure_task_worker_status_index,
+    ensure_task_change_mark_index,
+    ensure_callback_outbox_task_index,
+    ensure_task_class_index,
+    ensure_callback_state_indexes,
+    ensure_task_listing_indexes,
+)
+
+
+def ensure_additive_indexes(conn: sqlite3.Connection) -> bool:
+    """Run every idempotent, column-guarded canonical index ensure; True when any changed."""
+
+    changed = False
+    for ensure in _ADDITIVE_INDEX_ENSURES:
+        changed = ensure(conn) or changed
+    return changed
+
+
+# NF-2026-02885: ``_upgrade_compatible_schema`` -- the only other installer for
+# an existing store -- runs only from the explicit Initialize action, and
+# ``_schema_probe`` checks tables/columns only, so a release adding only
+# indexes left them dormant on every existing store. The first writable
+# ``_connect`` of a database in a process now runs the set once; read-only
+# opens never do. Keyed by resolved path and file identity (a replaced file
+# is a new store), bounded LRU, set only after the DDL succeeded.
+_ADDITIVE_INDEX_MEMO: OrderedDict[tuple[str, int, int], None] = OrderedDict()
+_ADDITIVE_INDEX_MEMO_MAX_ENTRIES = 64
+_ADDITIVE_INDEX_LOCK = threading.Lock()
+# A lock held by another writer defers the ensure to a later open instead of
+# stalling this caller for the full busy timeout.
+_ADDITIVE_INDEX_BUSY_MS = 250
+ADDITIVE_INDEX_STATS: dict[str, int] = {"hits": 0, "ensured": 0, "deferred": 0}
+
+
+def _additive_index_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        info = path.stat()
+        return (str(path.resolve()), int(info.st_dev), int(info.st_ino))
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _record_additive_indexes(path: Path) -> None:
+    key = _additive_index_key(path)
+    if key is None:
+        return
+    with _ADDITIVE_INDEX_LOCK:
+        _ADDITIVE_INDEX_MEMO[key] = None
+        _ADDITIVE_INDEX_MEMO.move_to_end(key)
+        while len(_ADDITIVE_INDEX_MEMO) > _ADDITIVE_INDEX_MEMO_MAX_ENTRIES:
+            _ADDITIVE_INDEX_MEMO.popitem(last=False)
+
+
+def reset_additive_index_memo() -> None:
+    """Forget which stores were ensured this process (tests, store replacement)."""
+
+    with _ADDITIVE_INDEX_LOCK:
+        _ADDITIVE_INDEX_MEMO.clear()
+        for name in ADDITIVE_INDEX_STATS:
+            ADDITIVE_INDEX_STATS[name] = 0
+
+
+def _ensure_additive_indexes_once(conn: sqlite3.Connection, path: Path, *, restore_busy_ms: int) -> None:
+    """Install missing canonical indexes on a fresh WRITABLE connection, once.
+
+    Never raises ``sqlite3.OperationalError`` (busy/locked/read-only media):
+    the open succeeds, nothing is memoized and a later writable open retries.
+    A store without a ``tasks`` table (not yet built) is not memoized either.
+    Inside ``read_only_readiness`` (the dashboard reader's scope) it never runs.
+    """
+
+    if _READ_ONLY_READINESS.get():
+        return
+    key = _additive_index_key(path)
+    if key is None:
+        return
+    with _ADDITIVE_INDEX_LOCK:
+        if key in _ADDITIVE_INDEX_MEMO:
+            _ADDITIVE_INDEX_MEMO.move_to_end(key)
+            ADDITIVE_INDEX_STATS["hits"] += 1
+            return
+    if conn.in_transaction:
+        return
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone() is None:
+            return
+        conn.execute(f"PRAGMA busy_timeout={_ADDITIVE_INDEX_BUSY_MS}")
+        try:
+            ensure_additive_indexes(conn)
+        finally:
+            conn.execute(f"PRAGMA busy_timeout={max(0, int(restore_busy_ms))}")
+    except sqlite3.OperationalError as exc:
+        with _ADDITIVE_INDEX_LOCK:
+            ADDITIVE_INDEX_STATS["deferred"] += 1
+        logging.getLogger(__name__).warning(
+            "task_store_additive_indexes_deferred:%s:%s", path, _sqlite_error_detail(exc)
+        )
+        return
+    with _ADDITIVE_INDEX_LOCK:
+        ADDITIVE_INDEX_STATS["ensured"] += 1
+    _record_additive_indexes(path)
+
+
 class TaskStoreError(RuntimeError):
     """Base class for canonical task-store failures. Always fail closed."""
 
@@ -615,6 +750,7 @@ def _connect(
     readonly: bool = False,
     busy_timeout_ms: int = 5000,
     explicit_txn: bool = False,
+    ensure_indexes: bool = True,
 ) -> sqlite3.Connection:
     """Open the canonical store; every write-capable open takes the lease.
 
@@ -675,6 +811,8 @@ def _connect(
         leased.execute("PRAGMA temp_store=MEMORY")
         leased.row_factory = sqlite3.Row
         leased._lease_stack = stack  # type: ignore[attr-defined]
+        if ensure_indexes:
+            _ensure_additive_indexes_once(leased, path, restore_busy_ms=bounded_busy)
         return leased
     except BaseException:
         # Release in the reverse order of acquisition. ``close()`` is a no-op
@@ -782,15 +920,12 @@ def _task_queue_template_key() -> tuple[str, tuple[Any, ...]] | None:
             TASK_CHANGE_MARK_INDEX_SCHEMA,
             CALLBACK_OUTBOX_TASK_INDEX_SCHEMA,
             TASK_CLASS_INDEX_SCHEMA,
+            TASK_LISTING_INDEX_SCHEMA,
         ),
         (
             sqlite3.connect,
-            ensure_event_indexes,
-            ensure_task_status_index,
-            ensure_task_worker_status_index,
-            ensure_task_change_mark_index,
-            ensure_callback_outbox_task_index,
-            ensure_task_class_index,
+            ensure_additive_indexes,
+            *_ADDITIVE_INDEX_ENSURES,
             _ensure_column_index,
             quick_check,
             _schema_probe,
@@ -818,12 +953,7 @@ def _atomic_init_schema(path: Path) -> None:
         try:
             conn.executescript(SCHEMA)
             conn.executescript(review_lifecycle.SCHEMA)
-            ensure_event_indexes(conn)
-            ensure_task_status_index(conn)
-            ensure_task_worker_status_index(conn)
-            ensure_task_change_mark_index(conn)
-            ensure_callback_outbox_task_index(conn)
-            ensure_task_class_index(conn)
+            ensure_additive_indexes(conn)
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.commit()
         finally:
@@ -1475,7 +1605,9 @@ def _schema_ok(path: Path) -> bool:
 
 def _upgrade_compatible_schema(path: Path) -> bool:
     """Apply additive, data-preserving upgrades during explicit initialize."""
-    conn = _connect(path)
+    # Opts out of the open-time index ensure so the ensure calls below see,
+    # and report, the indexes this upgrade itself installs.
+    conn = _connect(path, ensure_indexes=False)
     changed = False
     try:
         task_columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(tasks)").fetchall()}
@@ -1538,16 +1670,11 @@ def _upgrade_compatible_schema(path: Path) -> bool:
                 )
                 changed = True
         changed = review_lifecycle.ensure_schema(conn) or changed
-        changed = ensure_event_indexes(conn) or changed
-        changed = ensure_task_status_index(conn) or changed
-        changed = ensure_task_worker_status_index(conn) or changed
-        changed = ensure_task_change_mark_index(conn) or changed
-        changed = ensure_callback_outbox_task_index(conn) or changed
-        changed = ensure_task_class_index(conn) or changed
-        changed = ensure_callback_state_indexes(conn) or changed
+        changed = ensure_additive_indexes(conn) or changed
         conn.commit()
     finally:
         conn.close()
+    _record_additive_indexes(path)
     return changed
 
 
@@ -1891,6 +2018,10 @@ def canonical_db_path(root: str | Path) -> Path:
     return path
 
 
+# Served by the covering ``idx_task_store_tasks_status_counts`` (NF-2026-02885).
+EXACT_STATUS_COUNTS_SQL = "SELECT archived_at, status, worker_status FROM tasks"
+
+
 def exact_status_counts(root: str | Path) -> dict[str, int]:
     """Exact per-canonical-status totals across the whole canonical queue.
 
@@ -1901,7 +2032,7 @@ def exact_status_counts(root: str | Path) -> dict[str, int]:
     counts = {status: 0 for status in CANONICAL_STATUSES}
     conn = _connect(db_path, readonly=True)
     try:
-        rows = conn.execute("SELECT archived_at, status, worker_status FROM tasks").fetchall()
+        rows = conn.execute(EXACT_STATUS_COUNTS_SQL).fetchall()
     finally:
         conn.close()
     for row in rows:
@@ -1928,22 +2059,27 @@ _CANONICAL_STATUS_CASE_SQL = """
 """
 
 
+LIST_TASKS_SELECT_SQL = (
+    "SELECT task_id, runner, "
+    "COALESCE(NULLIF(topic, ''), json_extract(card_json, '$.topic'), '') AS topic, "
+    "mode, status, worker_status, priority, objective, "
+    "created_at, updated_at, claimed_by, claimed_at, started_at, completed_at, archived_at "
+    "FROM tasks"
+)
+# Walks ``idx_task_store_tasks_updated_at_order`` backwards (NF-2026-02885).
+LIST_TASKS_ORDER_SQL = " ORDER BY updated_at DESC LIMIT ?"
+
+
 def list_tasks(root: str | Path, *, status: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
     """List canonical tasks, optionally filtered to one canonical status."""
     _readiness, db_path = _require_ready(root)
     bounded_limit = max(1, min(int(limit), 5000))
-    query = (
-        "SELECT task_id, runner, "
-        "COALESCE(NULLIF(topic, ''), json_extract(card_json, '$.topic'), '') AS topic, "
-        "mode, status, worker_status, priority, objective, "
-        "created_at, updated_at, claimed_by, claimed_at, started_at, completed_at, archived_at "
-        "FROM tasks"
-    )
+    query = LIST_TASKS_SELECT_SQL
     params: list[Any] = []
     if status and status != "all":
         query += f" WHERE ({_CANONICAL_STATUS_CASE_SQL}) = ?"
         params.append(status)
-    query += " ORDER BY updated_at DESC LIMIT ?"
+    query += LIST_TASKS_ORDER_SQL
     params.append(bounded_limit)
     conn = _connect(db_path, readonly=True)
     try:
