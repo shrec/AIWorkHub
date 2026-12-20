@@ -19,7 +19,7 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import core, needfix_store, task_engine, task_store  # noqa: E402
+from aiworkhub import core, needfix_store, storage_retention, task_engine, task_store  # noqa: E402
 
 
 def _insert_card(repo: Path, task_id: str, *, status: str = "blocked") -> None:
@@ -133,7 +133,11 @@ def test_terminal_needfix_does_not_hold_card(store, terminal):
     assert _archived_at(store, "done") != ""
 
 
-def test_repo_without_needfix_store_archives_as_before(repo):
+def test_repo_without_needfix_store_archives_as_before(repo, monkeypatch):
+    # archive_task hands cleanup to the background janitor, which may file its
+    # own NeedFix (and so create the store) on a fast host; this test pins the
+    # archive lookup only, so keep the janitor out of it.
+    monkeypatch.setattr(storage_retention, "schedule_repository_cleanup", lambda *a, **k: False)
     db = needfix_store._db_path(repo)
     for suffix in ("", "-wal", "-shm"):
         db.with_name(db.name + suffix).unlink(missing_ok=True)
