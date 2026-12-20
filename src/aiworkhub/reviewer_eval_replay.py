@@ -1,6 +1,10 @@
 """Reviewer eval phase 2: rerun reviewers on historic cases to test ONE change.
 
-``python -m aiworkhub.reviewer_eval_replay --mode plan|baseline|tune|compare [...]``
+``python -m aiworkhub.reviewer_eval_replay --mode plan|baseline|tune|compare|seeded [...]``
+
+``--mode seeded --model M`` runs the lenses over the synthetic fixtures of
+``reviewer_seeded_defects`` through the same runner, cache and cost gate and
+reports caught / missed / false alarms per lens for that model.
 
 Phase 1 (``reviewer_eval``) scores what reviewers said back then. This module
 reruns reviewer lenses on the same historic cases -- phase 1's scored bug cases
@@ -45,7 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from aiworkhub import quality_reviewer, reviewer_eval, task_store
+from aiworkhub import quality_reviewer, reviewer_eval, reviewer_seeded_defects, task_store
 from aiworkhub.sdlc_attribution import _digest
 from aiworkhub.system_reviewer_identity import QUALITY_REVIEW_TOPIC
 
@@ -79,7 +83,9 @@ TEXT_SECTIONS: tuple[str, ...] = ("lens_instructions", "development_rules")
 _CHANGE_KIND = {"lens_instructions": "lens_instruction", "development_rules": "development_rule"}
 # --runner / --judge may only name a callable inside the installed package.
 RUNNER_MODULE_PREFIX = "aiworkhub."
-MODES: tuple[str, ...] = ("plan", "baseline", "tune", "compare")
+MODES: tuple[str, ...] = ("plan", "baseline", "tune", "compare", "seeded")
+SEEDED_SCHEMA_ID = "reviewer_eval_replay.seeded.v1"
+MAX_MODEL_CHARS = 200
 _NONE = "none"
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _RUNS_SUBDIR = ("reviewer_eval", "replay_runs")
@@ -375,8 +381,17 @@ def _case_identity(case: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _cases_digest(cases: Sequence[Mapping[str, Any]]) -> str:
+    """Which version of the cases a run reviewed; an edited fixture keeps its id."""
+    return _digest([_case_identity(case) for case in cases])
+
+
 def case_result_key(
-    case: Mapping[str, Any], lenses: Sequence[str], texts: Mapping[str, Any], replicate: int
+    case: Mapping[str, Any],
+    lenses: Sequence[str],
+    texts: Mapping[str, Any],
+    replicate: int,
+    model: str | None = None,
 ) -> str:
     return _digest(
         {
@@ -387,6 +402,8 @@ def case_result_key(
             "replicate": replicate,
             "matching_rule_version": reviewer_eval.MATCHING_RULE_VERSION,
             "replay_rule_version": REPLAY_RULE_VERSION,
+            # Another model's reviews are never reused; unnamed keys are unchanged.
+            **({} if model is None else {"model": model}),
         }
     )
 
@@ -407,6 +424,8 @@ def build_case_packet(case: Mapping[str, Any], *, texts: Mapping[str, Any]) -> d
             if rules
             else None
         ),
+        # Seeded fixtures carry their diff; historic cases have none (key absent).
+        source_evidence=case.get("source_evidence"),
     )
 
 
@@ -496,6 +515,7 @@ def _replay_case(
     runner: Runner,
     judge: Runner | None,
     verdicts: Any,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """One case: cached result or one runner call per lens, then the judge. Never writes."""
     case, key, cached = job
@@ -531,6 +551,7 @@ def _replay_case(
                             "request_id": case["request_id"],
                             "base_oid": str(case["receipt"].get("base_oid") or ""),
                             "packet": lens_packet, "prompt": prompt,
+                            **({} if model is None else {"model": model}),
                         }
                     )
                 )
@@ -653,12 +674,13 @@ def _jobs(
     texts: Mapping[str, Any],
     lenses: Sequence[str],
     replicate: int,
+    model: str | None = None,
 ) -> list[tuple[Mapping[str, Any], str, dict[str, Any] | None]]:
     jobs = []
     for case in selected:
         if case["case_id"] in finished:
             continue
-        key = case_result_key(case, lenses, texts, replicate)
+        key = case_result_key(case, lenses, texts, replicate, model)
         jobs.append((case, key, workspace.results.load(key)))
     return jobs
 
@@ -718,6 +740,8 @@ def run_replay(
     resume: bool = False,
     against: str | None = None,
     max_workers: int | None = None,
+    model: str | None = None,
+    mode: str | None = None,
 ) -> dict[str, Any]:
     """Run (or ``resume``) one replay and return its summary; refusals raise ReplayError."""
     run_id = _check_run_id(run_id)
@@ -725,6 +749,9 @@ def run_replay(
         state = load_run(workspace, run_id)
         if state["status"] == RUN_COMPLETE:
             raise ReplayError("run_already_complete", run_id)
+        if model is not None and model != state.get("model"):
+            raise ReplayError("model_mismatch", f"run={state.get('model')} requested={model}")
+        model = state.get("model")
         by_id = {case["case_id"]: case for case in cases}
         missing = [case_id for case_id in state["case_ids"] if case_id not in by_id]
         if missing:
@@ -732,6 +759,9 @@ def run_replay(
         selected = [by_id[case_id] for case_id in state["case_ids"]]
         for case in selected:
             _check_case(case)
+        # A run stored before the digest existed has none and resumes as before.
+        if state.get("cases_digest") not in (None, _cases_digest(selected)):
+            raise ReplayError("corpus_changed", f"run={run_id} reviewed other versions of its cases")
         chosen_texts, chosen_lenses = state["texts"], tuple(state["lenses"])
     else:
         if isinstance(replicate, bool) or not isinstance(replicate, int) or replicate < 0:
@@ -750,7 +780,7 @@ def run_replay(
         state = {
             "schema_id": RUN_SCHEMA_ID,
             "run_id": run_id,
-            "mode": "tune" if against is not None else "baseline",
+            "mode": mode or ("tune" if against is not None else "baseline"),
             "against": against,
             "change": change,
             "replicate": replicate,
@@ -759,15 +789,20 @@ def run_replay(
             "texts": chosen_texts,
             "texts_digest": _digest(chosen_texts),
             "case_ids": [case["case_id"] for case in selected],
+            "cases_digest": _cases_digest(selected),
             "holdout_ids": holdout_ids(selected),
             "results": {},
             "spend_usd": 0.0,
             "status": RUN_PARTIAL,
             "reason": "not_started",
         }
+        if model is not None:
+            state["model"] = model
     if runner is None:
         raise ReplayError("reviewer_runner_unconfigured", "pass a reviewer runner (--runner module:callable)")
-    jobs = _jobs(selected, set(state["results"]), workspace, chosen_texts, chosen_lenses, int(state["replicate"]))
+    jobs = _jobs(
+        selected, set(state["results"]), workspace, chosen_texts, chosen_lenses, int(state["replicate"]), model
+    )
     gate = cost_gate(_pending_reviews(jobs, chosen_lenses), unit_costs, max_cost)  # before any launch
     workers = reviewer_eval.default_worker_count() if max_workers is None else max(1, int(max_workers))
     invocation = {"workers": workers, "hits": 0, "misses": 0, "excluded": 0, "failed": 0,
@@ -776,7 +811,7 @@ def run_replay(
     def work(job: tuple[Mapping[str, Any], str, dict[str, Any] | None]) -> dict[str, Any]:
         return _replay_case(
             job, lenses=chosen_lenses, texts=chosen_texts, replicate=int(state["replicate"]),
-            runner=runner, judge=judge, verdicts=workspace.verdicts,
+            runner=runner, judge=judge, verdicts=workspace.verdicts, model=model,
         )
 
     def absorb(record: dict[str, Any]) -> str | None:
@@ -849,6 +884,91 @@ def run_replay(
 
 
 # ---------------------------------------------------------------------------
+# Seeded mode: the tracked synthetic fixtures through the same replay
+# ---------------------------------------------------------------------------
+
+
+def seeded_scorecard(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Caught / missed / false alarms per lens of one seeded run.
+
+    Every fixture counts (they are tracked files, so there is no held-out
+    split). Counts are always reported; rates are None unless the run is
+    complete and no fixture was excluded, so partial evidence never reads 100%.
+    """
+    rows = [(case_id, state["results"][case_id]) for case_id in state["case_ids"] if case_id in state["results"]]
+    excluded = [{"case_id": case_id, "reason": row["reason"]} for case_id, row in rows if row["outcome"] is None]
+    complete = state["status"] == RUN_COMPLETE and not excluded
+    lenses: dict[str, Any] = {}
+    for lens in state["lenses"]:
+        scored = [(case_id, row["kind"], row["by_lens"][lens]) for case_id, row in rows if lens in row["by_lens"]]
+        bugs = [(case_id, outcome) for case_id, kind, outcome in scored if kind == "bug"]
+        controls = [(case_id, outcome) for case_id, kind, outcome in scored if kind == "control"]
+        missed = [(case_id, outcome) for case_id, outcome in bugs if outcome != "caught"]
+        alarms = [case_id for case_id, outcome in controls if outcome == "noisy"]
+        caught = len(bugs) - len(missed)
+        lenses[lens] = {
+            "caught": caught,
+            "missed": len(missed),
+            "false_alarms": len(alarms),
+            "catch_rate": reviewer_eval._rate(caught, len(bugs)) if complete else None,
+            "false_alarm_rate": reviewer_eval._rate(len(alarms), len(controls)) if complete else None,
+            "missed_cases": [
+                {
+                    "case_id": case_id,
+                    "defect_class": reviewer_seeded_defects.DEFECT_CLASS_BY_ID.get(case_id),
+                    "outcome": outcome,
+                }
+                for case_id, outcome in missed
+            ],
+            "false_alarm_cases": alarms,
+        }
+    return {
+        "schema_id": SEEDED_SCHEMA_ID,
+        "run_id": state["run_id"],
+        "model": state.get("model"),
+        "status": state["status"],
+        "reason": state["reason"],
+        "complete": complete,
+        "replicate": state["replicate"],
+        "texts_digest": state["texts_digest"],
+        "selected": len(state["case_ids"]),
+        "finished": len(rows),
+        "excluded": excluded,
+        "spend_usd": state["spend_usd"],
+        "lenses": lenses,
+    }
+
+
+def run_seeded(
+    *,
+    workspace: Workspace,
+    run_id: str,
+    runner: Runner | None,
+    model: str | None,
+    texts: Mapping[str, Any] | None = None,
+    lenses: Sequence[str] | None = None,
+    replicate: int = 0,
+    sample: int = 0,
+    max_cost: float | None = None,
+    unit_costs: Sequence[float] = (),
+    resume: bool = False,
+    max_workers: int | None = None,
+) -> dict[str, Any]:
+    """Run the seeded-defect fixtures and return the per-lens scorecard of ``model``."""
+    label = str(model or "").strip()
+    if not label:
+        raise ReplayError("model_missing", "--model (the reviewer model the runner launches)")
+    if len(label) > MAX_MODEL_CHARS:
+        raise ReplayError("model_invalid", f"over_{MAX_MODEL_CHARS}_chars")
+    summary = run_replay(
+        reviewer_seeded_defects.seeded_cases(), workspace=workspace, run_id=run_id, runner=runner,
+        texts=texts, lenses=lenses, replicate=replicate, sample=sample, max_cost=max_cost,
+        unit_costs=unit_costs, resume=resume, max_workers=max_workers, model=label, mode="seeded",
+    )
+    return {**seeded_scorecard(load_run(workspace, run_id)), "invocation": summary["invocation"]}
+
+
+# ---------------------------------------------------------------------------
 # Summary, chance margin, verdict
 # ---------------------------------------------------------------------------
 
@@ -877,6 +997,7 @@ def summarize(state: Mapping[str, Any]) -> dict[str, Any]:
         "against": state.get("against"),
         "change": state.get("change"),
         "replicate": state["replicate"],
+        **({"model": state["model"]} if state.get("model") else {}),
         "lenses": list(state["lenses"]),
         "texts_digest": state["texts_digest"],
         "sample": state["sample"],
@@ -966,6 +1087,9 @@ def compare_runs(workspace: Workspace, *, baseline: str, replicate: str, candida
             )
         states[role] = state
     base, rep, cand = states["baseline"], states["replicate"], states["candidate"]
+    if len({state.get("model") for state in states.values()}) != 1:
+        # A text change measured across two models would be confounded.
+        raise ReplayError("model_mismatch", ",".join(f"{role}={state.get('model')}" for role, state in states.items()))
     if text_changes(base["texts"], rep["texts"]):
         raise ReplayError("replicate_changed_texts", ids["replicate"])
     if rep["replicate"] == base["replicate"]:
@@ -974,6 +1098,8 @@ def compare_runs(workspace: Workspace, *, baseline: str, replicate: str, candida
     for role in ("replicate", "candidate"):
         if states[role]["case_ids"] != base["case_ids"] or states[role]["lenses"] != base["lenses"]:
             raise ReplayError("case_set_mismatch", f"{role}={ids[role]}")
+    if len({state.get("cases_digest") for state in states.values()}) != 1:
+        raise ReplayError("case_set_mismatch", "the runs reviewed different versions of their cases")
     summaries = {role: summarize(state) for role, state in states.items()}
     if summaries["baseline"]["recall"]["overall"]["rate"] is None:
         raise ReplayError("comparison_unscorable", "no scored bug case outside the test split")
@@ -1071,6 +1197,20 @@ def _cli(args: argparse.Namespace) -> dict[str, Any]:
         )
     overrides = _read_texts_file(args.texts) if _optional(args.texts) else None
     against = _optional(args.against)
+    if args.mode == "seeded":
+        # The tracked fixtures, never the repository's history: no corpus load.
+        for flag, value in (("--against", against), ("--judge", _optional(args.judge))):
+            if value is not None:
+                raise ReplayError("argument_unexpected", f"{flag} with --mode seeded")
+        return run_seeded(
+            workspace=workspace, run_id=_required(args.run_id, "--run-id"),
+            runner=_import_callable(_optional(args.runner), "runner"), model=_optional(args.model),
+            texts=merge_texts(default_texts(), overrides), lenses=_parse_lenses(args.lenses),
+            replicate=args.replicate, sample=args.sample, max_cost=_parse_cost(args.max_cost),
+            unit_costs=ledger_unit_costs(target.root), resume=args.resume == "yes", max_workers=workers,
+        )
+    if _optional(args.model) is not None:
+        raise ReplayError("argument_unexpected", f"--model with --mode {args.mode}")
     if args.mode == "tune":
         if against is None:
             raise ReplayError("argument_missing", "--against (the baseline run a tuning run changes)")
@@ -1115,6 +1255,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lenses", default="all", help="comma-separated lenses or 'all'")
     parser.add_argument("--texts", default=_NONE, help="JSON {lens_instructions, development_rules} overrides")
     parser.add_argument("--runner", default=_NONE, help="reviewer runner as module:callable")
+    parser.add_argument("--model", default=_NONE, help="reviewer model the runner launches (seeded)")
     parser.add_argument("--judge", default=_NONE, help="optional judge as module:callable")
     parser.add_argument("--resume", choices=("no", "yes"), default="no")
     parser.add_argument("--continue", dest="resume", action="store_const", const="yes",
