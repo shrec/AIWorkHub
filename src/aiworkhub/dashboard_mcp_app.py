@@ -158,23 +158,42 @@ SNAPSHOT_BUILD_CACHE_TTL_SECONDS = 60.0
 _SNAPSHOT_BUILD_CACHE: dict[bool, tuple[Any, tuple[Any, ...], float, dict[str, Any]]] = {}
 _SNAPSHOT_BUILD_CACHE_STATS: dict[str, int] = {"hit": 0, "miss": 0, "key_error": 0}
 _TASK_QUEUE_DB_REL: tuple[str, ...] = (".aiworkhub", "tasking", "task_queue.sqlite")
-# Directory mtimes move when a process run's status/log files are created or removed.
-_SNAPSHOT_KEY_DIRS_REL: tuple[tuple[str, ...], ...] = (
-    (".aiworkhub", "runtime", "process_logs"),
-    (".aiworkhub", "runtime", "process_logs", "processes"),
+# NF-2026-02886: the key is a CONTENT mark of the rows a snapshot renders, not
+# a file stamp of the stores. Bookkeeping-only writers (callback_route_seen,
+# review reconciliation state, lens blockers, needfix_meta, a process_logs
+# directory entry) moved the old DB/-wal/-shm/directory stamp ~8 times a
+# minute on an idle store, and each move cost a 1.7 s rebuild. Every statement
+# is a rowid/index seek or a narrow count; bookkeeping tables are absent on
+# purpose. Their drift, process liveness and heartbeat ages stay with the TTL.
+_TASK_QUEUE_MARK_SQL: tuple[str, ...] = (
+    task_store.COST_LEDGER_TASKS_MARK_SQL,
+    task_store.TASK_EVENTS_HIGH_WATER_SQL,
 )
-# The other stores and config a full build projects from (stat identity only).
+# Each auxiliary store the build projects from, with the statements marking
+# the rows it renders. NeedFix/roadmap rows bump ``updated_at`` on change;
+# skill rows are counted with their newest rowid (an upsert re-inserts).
+_SNAPSHOT_STORE_MARK_SQL: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        tuple(needfix_store.NEEDFIX_DB_REL),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM needfix",),
+    ),
+    (
+        tuple(roadmap_store.ROADMAP_DB_REL),
+        ("SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM roadmap_items",),
+    ),
+    (
+        tuple(skill_registry_store.SKILLS_DB_REL),
+        (
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MAX(created_at), '') "
+            "FROM skill_records",
+            "SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM skill_selection_receipts",
+        ),
+    ),
+)
+# Config a full build projects from (stat identity only).
 _SNAPSHOT_KEY_FILES_REL: tuple[tuple[str, ...], ...] = (
-    tuple(needfix_store.NEEDFIX_DB_REL),
-    tuple(roadmap_store.ROADMAP_DB_REL),
-    tuple(skill_registry_store.SKILLS_DB_REL),
     (".aiworkhub", "config", "development_rules.json"),
 )
-# SQLite wal-index header (mxFrame, iChange, salts, checksums): it changes on
-# every WAL commit, so it stands in for ``PRAGMA data_version`` without holding
-# a connection open -- on Windows a held handle blocks a replace/delete of the
-# database file by retention or re-initialization.
-_WAL_INDEX_HEADER_BYTES = 48
 
 # Delta channel (NF-2026-01731): a full-mode caller that passes
 # ``previous={"section_digests": {...}}`` -- one sha256 per top-level section
@@ -2446,36 +2465,61 @@ def _stat_identity(path: Path) -> tuple[int, int, int] | None:
     return (stat.st_ino, stat.st_size, stat.st_mtime_ns)
 
 
-def _wal_index_header(path: Path) -> bytes | None:
-    try:
-        with open(path, "rb") as handle:
-            return handle.read(_WAL_INDEX_HEADER_BYTES)
-    except FileNotFoundError:
+def _sqlite_content_mark(path: Path, statements: tuple[str, ...]) -> tuple[Any, ...] | None:
+    """Content mark of one store: its inode plus each mark statement's row.
+
+    None when the store is absent: its panel renders as unavailable, and
+    creating it changes the mark. A store this process cannot read normally
+    -- an SQLite error, a missing table, or the degraded ``immutable`` open
+    that cannot see WAL frames -- raises, so the caller rebuilds instead of
+    trusting a mark it could not take (fail closed). The connection is closed
+    before returning: on Windows a held handle blocks retention's replace.
+    """
+    identity = _stat_identity(path)
+    if identity is None:
         return None
+    conn = sqlite_readonly.connect_readonly(path)
+    try:
+        degraded = sqlite_readonly.fallback_mode(conn)
+        if degraded is not None:
+            raise sqlite3.OperationalError(f"snapshot_key_degraded_read:{degraded}:{path.name}")
+        rows = tuple(tuple(conn.execute(sql).fetchone() or ()) for sql in statements)
+    finally:
+        conn.close()
+    return (identity[0], rows)
+
+
+def _process_event_log_path(root: Path) -> Path:
+    """The process event log ``dashboard.read_process_runs`` renders rows from."""
+    return Path(
+        os.environ.get(
+            process_launcher.PROCESS_LOG_ENV,
+            str(root / process_launcher.PROCESS_LOG_DEFAULT_REL),
+        )
+    )
 
 
 def _snapshot_generation_key(root: Path) -> tuple[Any, ...] | None:
-    """Cheap identity of every store a snapshot build reads.
+    """Cheap content identity of every input a snapshot build renders.
 
     None when the canonical queue does not exist: an uninitialized build is
     cheap and is never cached. Any other read failure raises, and the caller
-    rebuilds rather than serve a cache it cannot prove current.
+    rebuilds rather than serve a cache it cannot prove current. Bookkeeping
+    writes (other task-DB tables, ``needfix_meta``, a process_logs directory
+    entry) leave every term unchanged (NF-2026-02886).
     """
-    db = root.joinpath(*_TASK_QUEUE_DB_REL)
-    db_identity = _stat_identity(db)
-    if db_identity is None:
+    queue = _sqlite_content_mark(root.joinpath(*_TASK_QUEUE_DB_REL), _TASK_QUEUE_MARK_SQL)
+    if queue is None:
         return None
     return (
         str(root),
-        db_identity,
-        _stat_identity(Path(f"{db}-wal")),
-        _wal_index_header(Path(f"{db}-shm")),
-        tuple(_stat_identity(root.joinpath(*rel)) for rel in _SNAPSHOT_KEY_DIRS_REL),
-        tuple(_stat_identity(root.joinpath(*rel)) for rel in _SNAPSHOT_KEY_FILES_REL),
+        queue,
         tuple(
-            _stat_identity(Path(f"{root.joinpath(*rel)}-wal"))
-            for rel in _SNAPSHOT_KEY_FILES_REL
+            _sqlite_content_mark(root.joinpath(*rel), statements)
+            for rel, statements in _SNAPSHOT_STORE_MARK_SQL
         ),
+        _stat_identity(_process_event_log_path(root)),
+        tuple(_stat_identity(root.joinpath(*rel)) for rel in _SNAPSHOT_KEY_FILES_REL),
     )
 
 

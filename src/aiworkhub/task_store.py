@@ -12527,6 +12527,10 @@ COST_LEDGER_OTHER_MARK_SQL = (
     "SELECT event_id FROM task_events WHERE event != 'usage_record' "
     "ORDER BY event_id DESC LIMIT 1"
 )
+# Newest ``task_events`` row of any kind: a rowid max (``event_id`` is the
+# AUTOINCREMENT key), one seek. Moves on every append and never on a write to
+# another table (NF-2026-02886 snapshot memo key).
+TASK_EVENTS_HIGH_WATER_SQL = "SELECT COALESCE(MAX(event_id), 0) FROM task_events"
 # Bound on how many event kinds one aggregate mark may name.
 MAX_AGGREGATE_MARK_EVENTS = 32
 

@@ -9,6 +9,7 @@ receives only the changed sections; any digest miss returns the full snapshot.
 from __future__ import annotations
 
 import copy
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ _SRC = _TOOL_ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from aiworkhub import core, dashboard, dashboard_mcp_app  # noqa: E402
+from aiworkhub import core, dashboard, dashboard_mcp_app, task_store  # noqa: E402
 
 # Pinned in vscode-extension/test/dashboard-delta-channel.test.js as well: the
 # extension's canonicalSnapshotJson/snapshotSectionDigest must agree byte-for-byte.
@@ -216,13 +217,34 @@ def test_late_storage_refresh_never_mutates_the_memoized_build(monkeypatch):
 
 
 def _make_store(root: Path) -> Path:
+    """A real canonical store: the key reads row marks, not file stamps."""
+    task_store.initialize_repository(root)
+    task_store.reset_storage_readiness_cache()
     db = root.joinpath(*dashboard_mcp_app._TASK_QUEUE_DB_REL)  # noqa: SLF001
-    db.parent.mkdir(parents=True)
-    db.write_bytes(b"SQLite format 3\x00" + b"\x00" * 84)
+    assert db.is_file()
     return db
 
 
-def test_generation_key_tracks_queue_commits_process_logs_and_stores(tmp_path):
+def _commit(db: Path, statement: str, params: tuple[Any, ...] = ()) -> None:
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.execute(statement, params)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _append_event(db: Path, event: str) -> None:
+    _commit(
+        db,
+        "INSERT INTO task_events(task_id, event, runner, payload_json, created_at) "
+        "VALUES ('T-NF01731', ?, 'codex', '{}', '2026-10-27T10:00:00+00:00')",
+        (event,),
+    )
+
+
+def test_generation_key_tracks_rendered_rows_not_store_stamps(monkeypatch, tmp_path):
+    monkeypatch.delenv(dashboard_mcp_app.process_launcher.PROCESS_LOG_ENV, raising=False)
     key = dashboard_mcp_app._snapshot_generation_key  # noqa: SLF001
     assert key(tmp_path) is None  # no queue: never cached
 
@@ -231,24 +253,20 @@ def test_generation_key_tracks_queue_commits_process_logs_and_stores(tmp_path):
     assert baseline is not None
     assert key(tmp_path) == baseline
 
-    # A WAL commit rewrites the wal-index header in place at the same size.
-    shm = Path(f"{db}-shm")
-    shm.write_bytes(b"\x01" * 48)
-    after_first_commit = key(tmp_path)
-    assert after_first_commit != baseline
-    shm.write_bytes(b"\x02" * 48)
-    assert key(tmp_path) != after_first_commit
-
-    with_shm = key(tmp_path)
+    # NF-2026-02886: a bookkeeping commit moves the DB/-wal stamps, not the key.
+    _commit(db, "CREATE TABLE IF NOT EXISTS nf01731_probe(x INTEGER)")
+    _commit(db, "INSERT INTO nf01731_probe(x) VALUES (1)")
     processes = tmp_path / ".aiworkhub" / "runtime" / "process_logs" / "processes"
     processes.mkdir(parents=True)
-    assert key(tmp_path) != with_shm
+    assert key(tmp_path) == baseline
 
-    with_logs = key(tmp_path)
-    needfix = tmp_path.joinpath(*dashboard_mcp_app.needfix_store.NEEDFIX_DB_REL)
-    needfix.parent.mkdir(parents=True, exist_ok=True)
-    needfix.write_bytes(b"needfix")
-    assert key(tmp_path) != with_logs
+    # A new task event and a new process event are rendered inputs.
+    _append_event(db, "note")
+    with_event = key(tmp_path)
+    assert with_event != baseline
+    log = tmp_path / ".aiworkhub" / "runtime" / "process_logs" / "process_events.jsonl"
+    log.write_text('{"request_id": "r1"}\n', encoding="utf-8")
+    assert key(tmp_path) != with_event
 
 
 def test_snapshot_view_rebuilds_after_a_real_store_change(monkeypatch, tmp_path):
@@ -261,7 +279,7 @@ def test_snapshot_view_rebuilds_after_a_real_store_change(monkeypatch, tmp_path)
     dashboard_mcp_app.snapshot_view(full=True)
     assert len(builder.calls) == 1
 
-    Path(f"{db}-shm").write_bytes(b"\x07" * 48)
+    _append_event(db, "note")
     dashboard_mcp_app.snapshot_view(full=True)
     assert len(builder.calls) == 2
 
