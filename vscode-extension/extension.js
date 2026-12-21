@@ -385,6 +385,8 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "requestSettings",
   "updateFeatureSetting",
   "updateClaudeAdvisorModel",
+  "updateExchangeSettings",
+  "exchangeSetToken",
   "updateModelSetting",
   "updateSourceGraphLanguage",
   "requestStorageCleanup",
@@ -11325,16 +11327,25 @@ function claudeAdvisorModelSetting() {
 // Mirrors runtime_adapters.CLAUDE_ADVISOR_SETTING_MAX_BYTES: a larger file is "off".
 const CLAUDE_ADVISOR_SETTING_MAX_BYTES = 4096;
 
+/** The bound repository's root once it is initialized -- its manifest names a
+ * real repo_id -- else null: nothing is bound, or B850, an uninitialized
+ * repository is never written and this is not a bootstrap. The one guard of
+ * every per-repository settings file the dashboard writes: claude_advisor.json
+ * (NF-2026-01075) and the exchange client.json (NF-2026-02935). */
+function initializedRepositoryRoot(repoIdentity) {
+  const root = repoIdentity && repoIdentity.root;
+  if (!root || !REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)) return null;
+  return root;
+}
+
 /** The bound repository's host-local .aiworkhub/config/claude_advisor.json
  * (git-ignored by .aiworkhub/config/*): the per-project advisor choice every
  * claude_cli worker launch re-reads from the canonical repository root, so a
  * change needs no MCP restart and no window reload. null when nothing is
- * bound or the repository is uninitialized -- B850: such a repository is never
- * written, this is not a bootstrap. */
+ * bound or the repository is uninitialized (initializedRepositoryRoot). */
 function claudeAdvisorSettingFile(repoIdentity) {
-  const root = repoIdentity && repoIdentity.root;
-  if (!root || !REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)) return null;
-  return path.join(root, ".aiworkhub", "config", "claude_advisor.json");
+  const root = initializedRepositoryRoot(repoIdentity);
+  return root ? path.join(root, ".aiworkhub", "config", "claude_advisor.json") : null;
 }
 
 /** One bounded read of a claude_advisor.json, judged like
@@ -11428,13 +11439,15 @@ function claudeAdvisorConfigurationChanged(event) {
   return seedClaudeAdvisorSetting(activeRepoIdentity);
 }
 
-// NF-2026-02841: the LAN exchange client reads <folder>/.aiworkhub/runtime/
-// exchange/client.json = {url, label, token, hub_id}, git-ignored with the rest
-// of .aiworkhub/runtime. The extension keeps url and label in step with the
-// aiworkhub.exchange.serverUrl / aiworkhub.exchange.label settings and the token
-// with VS Code secret storage; hub_id belongs to the Python client and is kept.
-// An empty serverUrl turns the exchange off.
-const EXCHANGE_TOKEN_SECRET_KEY = "aiworkhub.exchange.token";
+// NF-2026-02935 (NF-2026-02841's client file): the LAN exchange client reads
+// <repo>/.aiworkhub/runtime/exchange/client.json = {url, label, token, hub_id},
+// git-ignored with the rest of .aiworkhub/runtime. That file is the only home of
+// a repository's exchange url, label and token, so every repository keeps its
+// own: the dashboard's Exchange server block edits the bound repository's url
+// and label, and AIWorkHub: Set Exchange Server API Key writes its token. Nothing
+// lives in VS Code settings.json or SecretStorage. hub_id belongs to the Python
+// client; every write keeps it and every other key the file holds. An empty url
+// turns the exchange off.
 // The Python client's file vocabulary (exchange_client.EXCHANGE_PARTS, CONFIG_NAME,
 // FILE_MODE, MAX_CONFIG_BYTES, ACL_TIMEOUT_SECONDS): tests/fixtures/
 // exchange_url_cases.json records it once and both test suites assert it.
@@ -11442,6 +11455,9 @@ const EXCHANGE_DIR_PARTS = Object.freeze([".aiworkhub", "runtime", "exchange"]);
 const EXCHANGE_CLIENT_FILE_NAME = "client.json";
 const EXCHANGE_CLIENT_FILE_MODE = 0o600;
 const EXCHANGE_CLIENT_MAX_BYTES = 64 * 1024;
+// A url past this is refused before any write, so client.json never outgrows
+// EXCHANGE_CLIENT_MAX_BYTES and turns unrepairable from the dashboard.
+const EXCHANGE_URL_MAX_CHARS = 2048;
 const EXCHANGE_ACL_TIMEOUT_MS = 5000;
 // The Python client's own rules (exchange_client._base_url and its token check):
 // tests/fixtures/exchange_url_cases.json is the one table of cases both test
@@ -11449,18 +11465,21 @@ const EXCHANGE_ACL_TIMEOUT_MS = 5000;
 const EXCHANGE_TOKEN_RE = /^[\x21-\x7e]{16,4096}$/;
 const EXCHANGE_URL_TEXT_RE = /^[\x21-\x7e]+$/;
 const EXCHANGE_URL_SCHEME_RE = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/;
-const EXCHANGE_QUIET_RESULTS = Object.freeze(["written", "unchanged", "skipped", "not_initialized", "superseded"]);
-const EXCHANGE_RESULT_LOG_LINES = Object.freeze({
-  reset_invalid_url: "[exchange] client.json reset to off: invalid server URL",
-  unsafe_path: "[exchange] client.json not written: unsafe path",
-});
+// The dashboard's label rule: at most 64 characters, none a control character.
+// The Python client accepts up to MAX_LABEL_CHARS (200), so every label written
+// here is one it reads.
+const EXCHANGE_LABEL_RE = /^[^\x00-\x1f\x7f-\x9f]{0,64}$/u;
+// The writer's answers that leave client.json as the caller asked: stored,
+// already equal, or nothing to store in a repository with no client.json yet.
+const EXCHANGE_WRITE_OK = Object.freeze(["written", "unchanged", "skipped"]);
 
 /** True when the Python client accepts `url` as its server base: printable
  * ASCII with no "?" or "#" anywhere, an http or https scheme, a host, an
  * optional numeric port up to 65535, an optional path and no userinfo -- read
  * the way urllib.parse.urlsplit reads it, IPv6 brackets included. */
 function exchangeUrlUsable(url) {
-  if (typeof url !== "string" || !EXCHANGE_URL_TEXT_RE.test(url) || /[?#]/.test(url)) return false;
+  if (typeof url !== "string" || url.length > EXCHANGE_URL_MAX_CHARS) return false;
+  if (!EXCHANGE_URL_TEXT_RE.test(url) || /[?#]/.test(url)) return false;
   const scheme = EXCHANGE_URL_SCHEME_RE.exec(url);
   if (!scheme || !["http", "https"].includes(scheme[1].toLowerCase())) return false;
   if (!scheme[2].startsWith("//")) return false;
@@ -11494,11 +11513,10 @@ function exchangeErrorCode(err) {
     : "io_failed";
 }
 
-/** One trimmed string setting; anything else reads as "". */
-function exchangeSettingText(config, key) {
-  if (!config || typeof config.get !== "function") return "";
-  const value = config.get(key, "");
-  return typeof value === "string" ? value.trim() : "";
+/** The dashboard's label rule (EXCHANGE_LABEL_RE); "" keeps the Python client's
+ * default label, hub- plus the first 8 characters of hub_id. */
+function exchangeLabelValid(label) {
+  return typeof label === "string" && EXCHANGE_LABEL_RE.test(label);
 }
 
 /** The current client.json as {exists, value} or {exists, error}: a file that is
@@ -11648,23 +11666,33 @@ function writeExchangeClientFile(file, payload) {
   }
 }
 
-/** Write one folder's client.json: {url, label, token} merged over what the file
- * holds (hub_id and every other key kept), atomically, owner-only and only
- * inside a real <folder>/.aiworkhub/runtime/exchange directory. A token of
- * undefined (no secret storage) keeps the file's token. An empty url turns the
- * exchange off and empties the token, so it leaves the disk; a url the Python
- * client would refuse turns an existing file off the same way
- * ("reset_invalid_url") and creates none ("invalid_url"). No file is created
- * while off, and a file whose parsed content already equals the merged payload
- * is not rewritten: no temp file, icacls spawn, fsync or rename ("unchanged",
- * or "reset_invalid_url" while an unusable url keeps it off). Returns "written",
- * "unchanged", "skipped", "not_initialized", "invalid_url", "reset_invalid_url",
- * "unsafe_path", "acl_failed:<cause>", "existing_<cause>" or an fs error code --
- * never a path or the token. */
-function writeExchangeClientConfig(root, { url, label, token }) {
+/** Merge `updates` -- any of url, label and token -- into one repository's
+ * client.json. Every key the file already holds (hub_id included) is kept, and a
+ * key `updates` does not name keeps its value: a url/label write never touches
+ * the token, a token write never touches url or label, and an empty url turns
+ * the exchange off with the token still stored. Each named value is checked
+ * before anything is read or written, and a refused one writes nothing: url ""
+ * or one the Python client accepts ("invalid_url"), a label exchangeLabelValid
+ * accepts ("invalid_label"), token "" (removed) or one exchangeTokenValid
+ * accepts ("invalid_token"). The file is written atomically, owner-only and
+ * only inside a real <root>/.aiworkhub/runtime/exchange directory; none is
+ * created to hold only empty values ("skipped"), and one whose parsed content
+ * already equals the merged payload is not rewritten: no temp file, icacls
+ * spawn, fsync or rename ("unchanged"). Returns "written", "unchanged",
+ * "skipped", "not_initialized", "invalid_url", "invalid_label",
+ * "invalid_token", "unsafe_path", "acl_failed:<cause>", "existing_<cause>" or an
+ * fs error code -- never a path or the token. */
+function writeExchangeClientConfig(root, updates) {
   if (!root || !fs.existsSync(path.join(root, ".aiworkhub"))) return "not_initialized";
-  const usable = !url || exchangeUrlUsable(url);
-  const effectiveUrl = usable ? url : "";
+  const values = {};
+  for (const key of ["url", "label", "token"]) {
+    if (updates && Object.prototype.hasOwnProperty.call(updates, key) && updates[key] !== undefined) {
+      values[key] = updates[key];
+    }
+  }
+  if ("url" in values && values.url !== "" && !exchangeUrlUsable(values.url)) return "invalid_url";
+  if ("label" in values && !exchangeLabelValid(values.label)) return "invalid_label";
+  if ("token" in values && values.token !== "" && !exchangeTokenValid(values.token)) return "invalid_token";
   try {
     const found = exchangeClientDir(root, false);
     if (found.state === "unsafe") return "unsafe_path";
@@ -11672,143 +11700,60 @@ function writeExchangeClientConfig(root, { url, label, token }) {
       ? readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME))
       : { exists: false, value: {} };
     if (existing.error) return `existing_${existing.error}`;
-    if (!effectiveUrl && !existing.exists) return usable ? "skipped" : "invalid_url";
-    const payload = { ...existing.value, url: effectiveUrl, label };
-    if (!effectiveUrl) payload.token = "";
-    else if (token !== undefined) payload.token = token;
+    if (!existing.exists && Object.values(values).every((value) => value === "")) return "skipped";
     // The spread keeps the file's key order, so equal content serializes equal.
-    if (existing.exists && JSON.stringify(payload) === JSON.stringify(existing.value)) {
-      return usable ? "unchanged" : "reset_invalid_url";
-    }
+    const payload = { ...existing.value, ...values };
+    if (existing.exists && JSON.stringify(payload) === JSON.stringify(existing.value)) return "unchanged";
     const target = exchangeClientDir(root, true);
     if (target.state !== "ok") return "unsafe_path";
-    const written = writeExchangeClientFile(path.join(target.dir, EXCHANGE_CLIENT_FILE_NAME), payload);
-    if (written !== "written") return written;
-    return usable ? "written" : "reset_invalid_url";
+    return writeExchangeClientFile(path.join(target.dir, EXCHANGE_CLIENT_FILE_NAME), payload);
   } catch (err) {
     return exchangeErrorCode(err);
   }
 }
 
-// root -> the generation of the newest sync that claimed it. A sync that awaited
-// the token writes only the roots no later sync has claimed meanwhile, so an older
-// ON sync can never write its url and token back over a newer OFF one; an entry
-// lives only while the sync that claimed it is in flight.
-const exchangeSyncClaims = new Map();
-let exchangeSyncGeneration = 0;
-
-/** The one entry point the node test drives: read the two settings from
- * `config` and the token from `secrets` (only while a usable url is set), then
- * write each root's client.json. Resolves to {root: result}; a root that a later
- * sync claimed while this one awaited the token is left to that sync and answers
- * "superseded", nothing written. */
-async function syncExchangeClientConfigs({ roots, config, secrets }) {
-  const generation = ++exchangeSyncGeneration;
-  const claimed = [...new Set(roots || [])];
-  for (const root of claimed) exchangeSyncClaims.set(root, generation);
-  try {
-    const url = exchangeSettingText(config, "exchange.serverUrl");
-    const label = exchangeSettingText(config, "exchange.label");
-    let token;
-    if (url && exchangeUrlUsable(url) && secrets && typeof secrets.get === "function") {
-      token = String((await secrets.get(EXCHANGE_TOKEN_SECRET_KEY)) || "").trim();
-    }
-    const results = {};
-    for (const root of claimed) {
-      results[root] = exchangeSyncClaims.get(root) === generation
-        ? writeExchangeClientConfig(root, { url, label, token })
-        : "superseded";
-    }
-    return results;
-  } finally {
-    for (const root of claimed) {
-      if (exchangeSyncClaims.get(root) === generation) exchangeSyncClaims.delete(root);
-    }
-  }
+/** The bound repository's exchange settings as the dashboard may see them:
+ * {server_url, label, token_stored, repository_bound}, read from its own
+ * client.json through the writer's checked directory walk and reader and
+ * stripped the way the Python client strips them. The token never leaves this
+ * function -- token_stored only says whether the file holds one. Nothing bound,
+ * or an uninitialized repository, is repository_bound false (B850). A
+ * client.json that cannot be read adds file_error (unsafe_path or
+ * existing_<cause>, the writer's own refusal) and shows empty values, which the
+ * writer then refuses to overwrite. */
+function exchangeDashboardSettings(repoIdentity) {
+  const settings = { server_url: "", label: "", token_stored: false, repository_bound: false };
+  const root = initializedRepositoryRoot(repoIdentity);
+  if (!root) return settings;
+  settings.repository_bound = true;
+  const found = exchangeClientDir(root, false);
+  if (found.state === "unsafe") return { ...settings, file_error: "unsafe_path" };
+  if (found.state !== "ok") return settings;
+  const existing = readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME));
+  if (existing.error) return { ...settings, file_error: `existing_${existing.error}` };
+  const text = (key) => (typeof existing.value[key] === "string" ? existing.value[key].trim() : "");
+  return { ...settings, server_url: text("url"), label: text("label"), token_stored: text("token") !== "" };
 }
 
-/** The filesystem roots of `folders` (workspace folders or an event's added ones). */
-function exchangeFolderRoots(folders) {
-  return (folders || [])
-    .map((folder) => (folder && folder.uri && typeof folder.uri.fsPath === "string" ? folder.uri.fsPath : ""))
-    .filter(Boolean);
-}
-
-function exchangeWorkspaceRoots() {
-  return exchangeFolderRoots(vscode.workspace && vscode.workspace.workspaceFolders);
-}
-
-/** The output-channel lines one sync's {root: result} map earns: none for the
- * quiet results, a line of its own for a reset to off or an unsafe path, and one
- * summary line naming every other result code. */
-function exchangeSyncLogLines(results) {
-  const named = new Set();
-  const failed = new Set();
-  for (const result of Object.values(results || {})) {
-    if (EXCHANGE_QUIET_RESULTS.includes(result)) continue;
-    if (Object.prototype.hasOwnProperty.call(EXCHANGE_RESULT_LOG_LINES, result)) {
-      named.add(EXCHANGE_RESULT_LOG_LINES[result]);
-    } else {
-      failed.add(result);
-    }
-  }
-  const lines = [...named].sort();
-  if (failed.size) lines.push(`[exchange] client.json not updated: ${[...failed].sort().join(", ")}`);
-  return lines;
-}
-
-/** Activation, a change of either exchange setting, the token command, a token
- * change in another window, an added workspace folder and a folder initialized
- * from the dashboard all land here; `roots` defaults to every workspace folder.
- * Failures are logged as codes. */
-function runExchangeClientSync(context, reason, roots = exchangeWorkspaceRoots()) {
-  let pending;
-  try {
-    const config = vscode.workspace && typeof vscode.workspace.getConfiguration === "function"
-      ? vscode.workspace.getConfiguration(EXT_ID)
-      : null;
-    pending = syncExchangeClientConfigs({ roots, config, secrets: context && context.secrets });
-  } catch (err) {
-    pending = Promise.reject(err);
-  }
-  return pending.then((results) => {
-    const counts = {};
-    for (const result of Object.values(results)) counts[result] = (counts[result] || 0) + 1;
-    debugTrace("exchange_client.synced", { reason, counts });
-    if (outputChannel) {
-      for (const line of exchangeSyncLogLines(results)) outputChannel.appendLine(line);
-    }
-    return results;
-  }, (err) => {
-    const code = exchangeErrorCode(err);
-    debugTrace("exchange_client.sync_failed", { reason, code });
-    if (outputChannel) outputChannel.appendLine(`[exchange] could not update client.json (${code})`);
-    return null;
-  });
-}
-
-/** onDidChangeWorkspaceFolders: each added folder gets its client.json now, not
- * at the next activation. Resolves to the sync's {root: result}, or null when
- * the event added no folder. */
-function exchangeWorkspaceFoldersChanged(context, event) {
-  const added = exchangeFolderRoots(event && event.added);
-  if (!added.length) return Promise.resolve(null);
-  return runExchangeClientSync(context, "workspace_folders", added);
-}
-
-/** aiworkhub.exchangeSetToken: ask for the token (masked) and keep it in VS Code
- * secret storage only; an empty entry removes it. client.json follows. */
-async function setExchangeTokenCommand(context) {
-  const secrets = context && context.secrets;
-  if (!secrets || typeof secrets.store !== "function" || typeof secrets.delete !== "function") {
+/** aiworkhub.exchangeSetToken, also the dashboard's "Set API key": ask for the
+ * token (masked) and write it into the BOUND repository's client.json, its only
+ * home -- never VS Code SecretStorage; an empty entry removes it. url, label,
+ * hub_id and every other key the file holds are kept, and a token may be
+ * stored before any url. Nothing bound, or an uninitialized repository, is
+ * refused before the prompt and nothing is written (B850). Returns "stored",
+ * "removed", "cancelled", "repository_uninitialized" or the writer's refusal
+ * code -- never the token. */
+async function setExchangeTokenCommand() {
+  const root = initializedRepositoryRoot(activeRepoIdentity);
+  if (!root) {
     vscode.window.showErrorMessage(
-      "AIWorkHub: VS Code secret storage is unavailable, so the exchange token cannot be stored.",
+      "AIWorkHub: no initialized repository is bound to this window, so there is no exchange client.json to hold the API key.",
     );
-    return "secrets_unavailable";
+    return "repository_uninitialized";
   }
   const entered = await vscode.window.showInputBox({
-    title: "AIWorkHub: Set Exchange Server Token",
-    prompt: "Paste the exchange server's token. Leave it empty to remove the stored token.",
+    title: "AIWorkHub: Set Exchange Server API Key",
+    prompt: "Paste this repository's Exchange server API key. Leave it empty to remove the stored API key.",
     password: true,
     ignoreFocusOut: true,
     validateInput: (value) => {
@@ -11818,11 +11763,15 @@ async function setExchangeTokenCommand(context) {
   });
   if (entered === undefined) return "cancelled";
   const token = String(entered).trim();
-  if (token) await secrets.store(EXCHANGE_TOKEN_SECRET_KEY, token);
-  else await secrets.delete(EXCHANGE_TOKEN_SECRET_KEY);
-  await runExchangeClientSync(context, "token_command");
+  // The repository resolved before the prompt is the one the token was asked for.
+  const result = writeExchangeClientConfig(root, { token });
+  debugTrace("exchange_client.token_update", { result });
+  if (!EXCHANGE_WRITE_OK.includes(result)) {
+    vscode.window.showErrorMessage(`AIWorkHub: the Exchange API key was not stored (${result}).`);
+    return result;
+  }
   vscode.window.setStatusBarMessage(
-    token ? "AIWorkHub: exchange token stored." : "AIWorkHub: exchange token removed.",
+    token ? "AIWorkHub: Exchange API key stored for this repository." : "AIWorkHub: Exchange API key removed for this repository.",
     3000,
   );
   return token ? "stored" : "removed";
@@ -13661,15 +13610,23 @@ async function pushSettings(view) {
     const payload = await client.callTool(DASHBOARD_TOOLS.settings, {});
     if (view.stillBoundTo(client)) {
       // The advisor choice is the bound repository's own claude_advisor.json
-      // (NF-2026-01075), read after the client above bound this window's
-      // repository -- never the user-global VS Code setting.
+      // (NF-2026-01075) and the exchange block its own exchange client.json
+      // (NF-2026-02935), the token reduced to token_stored -- both read after the
+      // client above bound this window's repository, never a VS Code setting.
       const withAdvisor = payload && typeof payload === "object" && !Array.isArray(payload)
         ? {
           ...payload,
           claude_advisor: { model: claudeAdvisorRepositoryModel(activeRepoIdentity), options: [...CLAUDE_ADVISOR_MODELS] },
         }
         : payload;
-      view.postMessage({ type: OUTBOUND_TYPES.settings, payload: sanitizeWebviewPayload(withAdvisor) });
+      // The exchange url and label are the user's own editable values, so they
+      // skip the host-path redaction: a path-like label would otherwise come back
+      // from the next Save as "<redacted-host-path>". The block holds no token.
+      const sanitized = sanitizeWebviewPayload(withAdvisor);
+      const outbound = sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)
+        ? { ...sanitized, exchange: exchangeDashboardSettings(activeRepoIdentity) }
+        : sanitized;
+      view.postMessage({ type: OUTBOUND_TYPES.settings, payload: outbound });
     }
   } catch (err) {
     view.postMessage({ type: OUTBOUND_TYPES.error, message: sanitizeErrorMessage(err) });
@@ -13697,6 +13654,55 @@ async function updateClaudeAdvisorModel(view, model, options = {}) {
   }
   await pushSettings(view, options);
   view.postMessage({ type: OUTBOUND_TYPES.notification, message: `Claude advisor set to ${model} for this repository` });
+}
+
+/** Dashboard Settings → the bound repository's exchange client.json url and
+ * label (NF-2026-02935): never configuration.update, never SecretStorage. The
+ * url must be "" (the exchange off) or an address the Python client accepts
+ * (exchangeUrlUsable) and the label at most 64 characters with no control
+ * character (exchangeLabelValid); anything else, a non-string included, is
+ * refused as invalid_exchange_settings_update before any file is touched.
+ * Nothing bound, or an uninitialized repository, is refused as
+ * repository_uninitialized (B850), never bootstrapped. The token, hub_id and
+ * every other key client.json holds are kept. `options` is forwarded to
+ * pushSettings (options.client binds a test client). */
+async function updateExchangeSettings(view, serverUrl, label, options = {}) {
+  const url = typeof serverUrl === "string" ? serverUrl.trim() : null;
+  const name = typeof label === "string" ? label.trim() : null;
+  if (url === null || (url !== "" && !exchangeUrlUsable(url)) || !exchangeLabelValid(name)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: "invalid_exchange_settings_update" });
+    return;
+  }
+  const root = initializedRepositoryRoot(activeRepoIdentity);
+  const result = root ? writeExchangeClientConfig(root, { url, label: name }) : "repository_uninitialized";
+  debugTrace("exchange_client.settings_update", { result });
+  if (!EXCHANGE_WRITE_OK.includes(result)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `exchange_settings_update_failed: ${result}` });
+    await pushSettings(view, options);
+    return;
+  }
+  await pushSettings(view, options);
+  view.postMessage({
+    type: OUTBOUND_TYPES.notification,
+    message: url ? "Exchange server saved for this repository" : "Exchange turned off for this repository",
+  });
+}
+
+/** Dashboard "Set API key" (inbound exchangeSetToken): the masked
+ * AIWorkHub: Set Exchange Server API Key prompt for the bound repository, then
+ * the settings pushed again so "API key: stored/not stored" follows. Only VS
+ * Code's prompt ever holds the key; the webview learns token_stored alone.
+ * Resolves to the command's result. */
+async function exchangeSetTokenFromDashboard(view, options = {}) {
+  let result;
+  try {
+    result = await setExchangeTokenCommand();
+  } catch (err) {
+    result = exchangeErrorCode(err);
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `exchange_token_update_failed: ${result}` });
+  }
+  await pushSettings(view, options);
+  return result;
 }
 
 async function updateFeatureSetting(view, feature, enabled, expectedRevision) {
@@ -14330,9 +14336,6 @@ async function pushInitializeStorage(view) {
     // the VS Code setting unless it already has its own, so a freshly
     // initialized repository's next claude_cli worker sees it, no reload.
     seedClaudeAdvisorSetting(activeRepoIdentity);
-    // NF-2026-02841: the folder has .aiworkhub now, so its exchange client.json
-    // follows the settings at once instead of at the next activation.
-    if (refreshedRepo.root) runExchangeClientSync(extensionContext, "initialize", [refreshedRepo.root]);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
     if (vscodeLmBridgeHost) {
       await vscodeLmBridgeHost.start(activeRepoIdentity);
@@ -14662,6 +14665,12 @@ function handleInboundMessage(view, message) {
       break;
     case "updateClaudeAdvisorModel":
       updateClaudeAdvisorModel(view, message.model);
+      break;
+    case "updateExchangeSettings":
+      updateExchangeSettings(view, message.server_url, message.label);
+      break;
+    case "exchangeSetToken":
+      exchangeSetTokenFromDashboard(view);
       break;
     case "updateFeatureSetting":
       updateFeatureSetting(
@@ -17951,8 +17960,6 @@ async function activate(context) {
       // A user-global setting change reaches every window: it only seeds a
       // bound repository with no claude_advisor.json yet (NF-2026-01075).
       claudeAdvisorConfigurationChanged(event);
-      // NF-2026-02841: either exchange setting rewrites every folder's client.json.
-      if (event.affectsConfiguration(`${EXT_ID}.exchange`)) runExchangeClientSync(context, "configuration");
       if (!event.affectsConfiguration(`${EXT_ID}.enableVscodeLmBridge`)) return;
       const enabled = aiworkhubFeatureEnabled("enableVscodeLmBridge");
       debugTrace("vscode_lm_bridge.configuration", { enabled });
@@ -18060,24 +18067,12 @@ async function activate(context) {
     vscode.commands.registerCommand(`${EXT_ID}.selectRepository`, () => selectRepositoryCommand())
   );
   debugTrace("activation.providers_registered");
-  // NF-2026-02841: the exchange token command, and every workspace folder's
-  // exchange client.json kept in step with the two settings and the stored token --
-  // including a folder added after activation (and one initialized from the
-  // dashboard, see the initialize handler).
+  // NF-2026-02935: the exchange token command writes the bound repository's own
+  // client.json (setExchangeTokenCommand); no setting, secret store or folder
+  // event feeds a repository's exchange settings.
   context.subscriptions.push(
-    vscode.commands.registerCommand(`${EXT_ID}.exchangeSetToken`, () => setExchangeTokenCommand(context)),
+    vscode.commands.registerCommand(`${EXT_ID}.exchangeSetToken`, () => setExchangeTokenCommand()),
   );
-  if (context.secrets && typeof context.secrets.onDidChange === "function") {
-    context.subscriptions.push(context.secrets.onDidChange((event) => {
-      if (event && event.key === EXCHANGE_TOKEN_SECRET_KEY) runExchangeClientSync(context, "secret_change");
-    }));
-  }
-  if (typeof vscode.workspace.onDidChangeWorkspaceFolders === "function") {
-    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(
-      (event) => exchangeWorkspaceFoldersChanged(context, event),
-    ));
-  }
-  runExchangeClientSync(context, "activation");
   // After the serializer: a dashboard tab this host never revived is orphaned.
   context.subscriptions.push(startOrphanedDashboardRecovery(context));
   context.subscriptions.push(startHubMailRequestWatcher());
@@ -18202,13 +18197,16 @@ module.exports = {
     claudeAdvisorModelSetting, claudeAdvisorSettingFile, readClaudeAdvisorSettingFile,
     claudeAdvisorRepositoryModel, seedClaudeAdvisorSetting, claudeAdvisorConfigurationChanged,
     updateClaudeAdvisorModel,
-    // NF-2026-02841: the exchange client.json writer, its URL and token rules, the
-    // folder-change handler, the sync's log lines, the token command, the win32 ACL
-    // step the node test probes once to recognize the validation lane, the hook that
-    // swaps the owner-only step, and the file vocabulary the shared fixture records.
-    syncExchangeClientConfigs, writeExchangeClientConfig, setExchangeTokenCommand,
-    exchangeUrlUsable, exchangeTokenValid, exchangeWorkspaceFoldersChanged, exchangeSyncLogLines,
-    restrictExchangeFileAcl, EXCHANGE_TOKEN_SECRET_KEY,
+    // NF-2026-02935: the per-repository exchange client.json -- the B850 guard it
+    // shares with claude_advisor.json, its one writer, the dashboard's reader, its
+    // url/label update and "Set API key" paths, the token command, the URL, token and
+    // label rules, the win32 ACL step the node test probes once to recognize the
+    // validation lane, the hook that swaps the owner-only step, and the file
+    // vocabulary the shared fixture records.
+    initializedRepositoryRoot, writeExchangeClientConfig, exchangeDashboardSettings,
+    updateExchangeSettings, exchangeSetTokenFromDashboard, setExchangeTokenCommand,
+    exchangeUrlUsable, exchangeTokenValid, exchangeLabelValid,
+    restrictExchangeFileAcl,
     EXCHANGE_DIR_PARTS, EXCHANGE_CLIENT_FILE_NAME, EXCHANGE_CLIENT_FILE_MODE,
     EXCHANGE_CLIENT_MAX_BYTES, EXCHANGE_ACL_TIMEOUT_MS,
     setExchangeAclStepForTest: (step) => {

@@ -46,6 +46,19 @@ assert.strictEqual(pkg.contributes.views.aiworkhub[0].id, "aiworkhub.view");
 assert.ok(pkg.contributes.configuration.properties["aiworkhub.refreshIntervalMs"]);
 assert.strictEqual(pkg.contributes.configuration.properties["aiworkhub.enableCodexCallbackMux"], undefined);
 assert.strictEqual(pkg.contributes.configuration.properties["aiworkhub.enableVscodeLmBridge"].default, true);
+// NF-2026-02935: a repository's Exchange url, label and token live only in its own
+// .aiworkhub/runtime/exchange/client.json -- no configuration key, no SecretStorage
+// and no settings sync remain; only the token command stays contributed.
+for (const key of ["aiworkhub.exchange.serverUrl", "aiworkhub.exchange.label"]) {
+  assert.strictEqual(pkg.contributes.configuration.properties[key], undefined, `${key} must not be contributed`);
+}
+absent(ext, [
+  "context.secrets",
+  "affectsConfiguration(`${EXT_ID}.exchange`)",
+  "runExchangeClientSync",
+  "syncExchangeClientConfigs",
+  "EXCHANGE_TOKEN_SECRET_KEY",
+], "exchange settings kept outside the repository's client.json");
 assert.ok(ext.includes('onDidChangeConfiguration(async (event) =>'));
 assert.ok(ext.includes('event.affectsConfiguration(`${EXT_ID}.enableVscodeLmBridge`)'));
 assert.ok(app.includes("editor models"));

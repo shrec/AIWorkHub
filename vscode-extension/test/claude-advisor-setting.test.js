@@ -89,11 +89,25 @@ assert.ok(
   rebindSeed > rebindStart && rebindSeed < ext.indexOf("getDashboardClient();", rebindStart),
   "the initialize rebind must seed the freshly initialized repository",
 );
+// NF-2026-02935: neither the initialize rebind nor the configuration listener syncs
+// exchange settings any more -- a repository's exchange client.json is written only
+// by the dashboard's Exchange server block and the token command.
+assert.ok(!ext.includes("runExchangeClientSync"), "no exchange settings sync may remain");
+assert.ok(!listenerBody.includes(".exchange"), "the configuration listener must not watch an exchange setting");
 assert.ok(ext.includes('const CLAUDE_ADVISOR_SETTING_SCHEMA_ID = "aiworkhub.claude_advisor_setting.v1"'));
 // One B850-guarded locator, one bounded reader, one writer; a seed never replaces.
+// The guard is initializedRepositoryRoot, which the exchange client.json shares
+// (NF-2026-02935), so the two per-repository files never disagree on "bound".
+const guardBody = bodyOf("function initializedRepositoryRoot(repoIdentity) {");
+assert.ok(guardBody.includes('REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)'), "the B850 guard");
 const locatorBody = bodyOf("function claudeAdvisorSettingFile(repoIdentity) {");
-assert.ok(locatorBody.includes('REAL_REPO_ID_RE.test(readRepositoryManifestInfo(root, "").repoId)'), "the B850 guard");
+assert.ok(locatorBody.includes("const root = initializedRepositoryRoot(repoIdentity);"), "the locator uses the shared guard");
 assert.ok(locatorBody.includes('path.join(root, ".aiworkhub", "config", "claude_advisor.json")'));
+assert.ok(
+  bodyOf("function exchangeDashboardSettings(repoIdentity) {").includes("initializedRepositoryRoot(repoIdentity)")
+    && bodyOf("async function setExchangeTokenCommand() {").includes("initializedRepositoryRoot(activeRepoIdentity)"),
+  "the exchange reader and token command resolve the bound repository through the same guard",
+);
 const seedBody = bodyOf("function seedClaudeAdvisorSetting(repoIdentity) {");
 assert.ok(seedBody.includes('if (readClaudeAdvisorSettingFile(file).exists) return "kept";'), "a seed never replaces a file");
 // A failed write logs a literal error code, never the fs error: its message
@@ -275,6 +289,10 @@ const app = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
 assert.ok(app.includes('type: "updateClaudeAdvisorModel"'), "app.js must post updateClaudeAdvisorModel");
 assert.ok(app.includes("payload.claude_advisor"), "app.js must render from the payload's claude_advisor");
 assert.ok(app.includes('createElement("strong", "", "Claude advisor")'), "the select row must be labelled Claude advisor");
+assert.ok(
+  app.indexOf('createElement("strong", "", "Exchange server")') > app.indexOf('createElement("strong", "", "Claude advisor")'),
+  "the per-repository Exchange server block sits beside the advisor in the Features tab (NF-2026-02935)",
+);
 assert.ok(ext.includes('  "updateClaudeAdvisorModel",\n'), "the inbound type must be registered");
 assert.ok(ext.includes('case "updateClaudeAdvisorModel":'), "the message switch must route the update");
 const updaterBody = bodyOf("async function updateClaudeAdvisorModel(view, model, options = {}) {");
@@ -292,6 +310,12 @@ assert.ok(
   "the settings payload must report the bound repository's file",
 );
 assert.ok(!pushSettingsBody.includes("claudeAdvisorModelSetting()"), "the settings payload must not report the VS Code setting");
+// NF-2026-02935: beside the advisor, the payload reports the bound repository's own
+// exchange client.json (url, label, token_stored) through the same B850 guard.
+assert.ok(
+  pushSettingsBody.includes("exchange: exchangeDashboardSettings(activeRepoIdentity)"),
+  "the settings payload must report the bound repository's exchange client.json beside the advisor",
+);
 
 const { updateClaudeAdvisorModel, pushSettings } = internals;
 assert.strictEqual(typeof updateClaudeAdvisorModel, "function");
@@ -349,6 +373,18 @@ assert.strictEqual(typeof pushSettings, "function");
     assert.ok(settingsMessage, "pushSettings must post the settings payload");
     assert.deepStrictEqual(settingsMessage.payload.claude_advisor, { model: "sonnet", options: ["off", "opus", "sonnet"] });
     assert.strictEqual(settingsMessage.payload.revision, 3);
+    // NF-2026-02935: the same payload carries the repository's own exchange block
+    // beside the advisor -- never a token -- and reading it creates no file.
+    assert.deepStrictEqual(settingsMessage.payload.exchange, {
+      server_url: "",
+      label: "",
+      token_stored: false,
+      repository_bound: true,
+    });
+    assert.ok(
+      !fs.existsSync(path.join(repo, ".aiworkhub", "runtime", "exchange")),
+      "reading the settings must not create an exchange directory",
+    );
 
     // A valid choice writes the bound repository's file and republishes the
     // settings. configuration.update is never called -- at Global or any target.
@@ -411,6 +447,12 @@ assert.strictEqual(typeof pushSettings, "function");
     await updateClaudeAdvisorModel(view, "opus", { client });
     assert.ok(view.posted.some((message) => message.type === "error" && message.message === uninitialized));
     assert.strictEqual(advisorPayload(view).model, "off");
+    // NF-2026-02935: the exchange block shares the B850 guard -- nothing to edit here.
+    assert.strictEqual(
+      view.posted.find((message) => message.payload && message.payload.exchange).payload.exchange.repository_bound,
+      false,
+      "an uninitialized repository has no exchange settings to edit",
+    );
     assert.ok(!fs.existsSync(path.join(bare, ".aiworkhub")), "an uninitialized repository must not be written");
     bindActiveRepoIdentityForTest(null);
     view = makeView();

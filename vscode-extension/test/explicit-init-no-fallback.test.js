@@ -172,6 +172,39 @@ assert.ok(
     < pushInitializeMatch[0].indexOf("const initializedClient = getMcpClient()"),
   "post-init storage snapshot must render on the initializing child before Windows MCP process rebind",
 );
+// NF-2026-02935: initializing a repository writes no exchange client.json -- only
+// the dashboard's Exchange server block and the token command write it -- and no
+// exchange settings path initializes or bootstraps a repository: with nothing
+// initialized bound it is refused as repository_uninitialized.
+assertAbsent(
+  pushInitializeMatch[0],
+  ["runExchangeClientSync", "writeExchangeClientConfig", "setExchangeTokenCommand", "updateExchangeSettings"],
+  "the initialize handler must not write exchange settings",
+);
+for (const signature of [
+  "function writeExchangeClientConfig(root, updates) {",
+  "function exchangeDashboardSettings(repoIdentity) {",
+  "async function setExchangeTokenCommand() {",
+  "async function updateExchangeSettings(view, serverUrl, label, options = {}) {",
+  "async function exchangeSetTokenFromDashboard(view, options = {}) {",
+]) {
+  const start = ext.indexOf(signature);
+  assert.ok(start >= 0, `${signature} not found`);
+  const body = ext.slice(start, ext.indexOf("\n}\n", start));
+  assertAbsent(
+    body,
+    ["bootstrapRepository", "initializeStorage", "pushInitializeStorage", "INITIALIZE_TOOL", "storage_ready", "fs.mkdirSync"],
+    `${signature} must never initialize or bootstrap a repository`,
+  );
+}
+for (const signature of ["async function setExchangeTokenCommand() {", "async function updateExchangeSettings("]) {
+  const start = ext.indexOf(signature);
+  assert.ok(
+    ext.slice(start, ext.indexOf("\n}\n", start)).includes("initializedRepositoryRoot(activeRepoIdentity)")
+      && ext.slice(start, ext.indexOf("\n}\n", start)).includes('"repository_uninitialized"'),
+    `${signature} must refuse an uninitialized repository through the B850 guard`,
+  );
+}
 // The initialize tool must be excluded from the read-only contract list
 // checked by pushRuntimeInfo (EXPECTED_DASHBOARD_TOOL_NAMES), i.e. it must
 // not be one of the DASHBOARD_TOOLS values.

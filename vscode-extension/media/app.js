@@ -6514,6 +6514,56 @@ function renderSettings(payload, options = {}) {
     row.append(copy, select);
     sections.features.append(row);
   }
+  // NF-2026-02935: the Exchange server is a per-repository setting too.
+  // extension.js attaches the bound repository's own
+  // .aiworkhub/runtime/exchange/client.json url and label, and only whether it
+  // holds a token -- never the token -- and writes only that file. Every value
+  // is set through .value or textContent, never parsed as markup.
+  const exchange = payload.exchange && typeof payload.exchange === "object" ? payload.exchange : null;
+  if (exchange) {
+    const bound = exchange.repository_bound === true;
+    const fileError = typeof exchange.file_error === "string" ? exchange.file_error : "";
+    const row = createElement("div", "settings-row");
+    row.dataset.exchangeSettings = "true";
+    const copy = createElement("span", "settings-copy");
+    copy.append(
+      createElement("strong", "", "Exchange server"),
+      createElement("small", "", bound
+        ? "This repository's AIWorkHub Exchange server, kept in its git-ignored .aiworkhub/runtime/exchange/client.json. An empty URL turns the exchange off; an empty label uses hub- and the hub id."
+        : "Initialize AIWorkHub in this repository to set its Exchange server: the URL, label and API key live in the repository's own .aiworkhub."),
+    );
+    if (fileError) {
+      copy.append(createElement("small", "", `client.json could not be read (${fileError}); nothing is saved until it is repaired.`));
+    }
+    const controls = createElement("span", "settings-copy");
+    const urlInput = document.createElement("input");
+    urlInput.type = "text";
+    urlInput.dataset.exchangeUrl = "true";
+    urlInput.value = String(exchange.server_url || "");
+    urlInput.placeholder = "http://exchange-host:port";
+    urlInput.spellcheck = false;
+    urlInput.setAttribute("aria-label", "Exchange server URL");
+    const labelInput = document.createElement("input");
+    labelInput.type = "text";
+    labelInput.dataset.exchangeLabel = "true";
+    labelInput.value = String(exchange.label || "");
+    labelInput.maxLength = 64;
+    labelInput.placeholder = "Hub label (optional)";
+    labelInput.setAttribute("aria-label", "Exchange hub label");
+    const save = createElement("button", "secondary-button", "Save");
+    save.type = "button";
+    save.dataset.exchangeSave = "true";
+    const tokenState = createElement("small", "", fileError
+      ? "API key: unknown"
+      : `API key: ${exchange.token_stored === true ? "stored" : "not stored"}`);
+    const setToken = createElement("button", "secondary-button", "Set API key");
+    setToken.type = "button";
+    setToken.dataset.exchangeSetToken = "true";
+    for (const control of [urlInput, labelInput, save, setToken]) control.disabled = !bound;
+    controls.append(urlInput, labelInput, save, tokenState, setToken);
+    row.append(copy, controls);
+    sections.features.append(row);
+  }
   const modelPolicy = payload.model_policy && payload.model_policy.ok === true
     ? payload.model_policy
     : null;
@@ -10270,6 +10320,27 @@ elements.settingsList.addEventListener("change", (event) => {
 });
 
 elements.settingsList.addEventListener("click", (event) => {
+  // NF-2026-02935: the Exchange server block posts only these two fixed
+  // messages. extension.js validates them and writes the bound repository's
+  // client.json; the token is typed into VS Code's masked prompt, never here.
+  const exchangeSave = event.target.closest("[data-exchange-save]");
+  if (exchangeSave) {
+    const row = exchangeSave.closest("[data-exchange-settings]");
+    const urlInput = row ? row.querySelector("[data-exchange-url]") : null;
+    const labelInput = row ? row.querySelector("[data-exchange-label]") : null;
+    if (urlInput && labelInput && !exchangeSave.disabled) {
+      vscode.postMessage({
+        type: "updateExchangeSettings",
+        server_url: String(urlInput.value || "").trim(),
+        label: String(labelInput.value || "").trim(),
+      });
+    }
+    return;
+  }
+  if (event.target.closest("[data-exchange-set-token]")) {
+    vscode.postMessage({ type: "exchangeSetToken" });
+    return;
+  }
   const familyToggle = event.target.closest("[data-model-family-toggle]");
   if (familyToggle) {
     const family = familyToggle.dataset.modelFamilyToggle || "";
