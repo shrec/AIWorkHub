@@ -11458,7 +11458,7 @@ const EXCHANGE_CLIENT_MAX_BYTES = 64 * 1024;
 // A url past this is refused before any write, so client.json never outgrows
 // EXCHANGE_CLIENT_MAX_BYTES and turns unrepairable from the dashboard.
 const EXCHANGE_URL_MAX_CHARS = 2048;
-const EXCHANGE_ACL_TIMEOUT_MS = 5000;
+const EXCHANGE_ACL_TIMEOUT_MS = 30000;
 // The Python client's own rules (exchange_client._base_url and its token check):
 // tests/fixtures/exchange_url_cases.json is the one table of cases both test
 // suites assert, so the two cannot drift apart.

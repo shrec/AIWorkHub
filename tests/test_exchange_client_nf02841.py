@@ -298,9 +298,7 @@ def test_client_file_vocabulary_matches_the_shared_fixture() -> None:
     assert exchange_client.CONFIG_NAME == vocabulary["name"]
     assert exchange_client.MAX_CONFIG_BYTES == vocabulary["max_bytes"]
     assert exchange_client.FILE_MODE == vocabulary["file_mode"] == 0o600
-    # NF-2026-02947: the client's icacls bound was raised for loaded hosts; the fixture
-    # records the floor the extension restates, so the client may only be at least that.
-    assert exchange_client.ACL_TIMEOUT_SECONDS >= vocabulary["acl_timeout_seconds"]
+    assert exchange_client.ACL_TIMEOUT_SECONDS == vocabulary["acl_timeout_seconds"]
 
 
 def test_url_and_token_rules_answer_the_shared_fixture() -> None:
