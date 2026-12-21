@@ -77,6 +77,9 @@ DECISION_LOAD_FLAKE_REPLAY = "load_flake_replay"
 # The decisions after_finalize carries out; both defer the manager callback.
 _EXECUTED_DECISIONS = (DECISION_AUTO_RETURN, DECISION_LOAD_FLAKE_REPLAY)
 LOAD_FLAKE_REJECT_CATEGORY = "validation_environment"
+# NF-2026-02944: a manager accept job of this request is in flight; the manager's
+# decision wins, so the auto-return neither rejects nor relaunches.
+DEFERRED_MANAGER_ACCEPT_IN_FLIGHT = "deferred_manager_accept_in_flight"
 # core._resolve_reject_review_predecessor's refusal for a moved terminal review.
 STALE_PREDECESSOR_ERROR = "predecessor_request_id_stale"
 # Independent of the reject depth cap: distinct signatures alone could never
@@ -1389,6 +1392,17 @@ def _replay_load_flake(
     return receipt
 
 
+def _manager_accept_in_flight(repo: Path, request_id: str, task_id: str) -> bool:
+    """Whether a manager accept job of this (request, task) is unfinished (NF-2026-02944).
+
+    Read-only: ``accept_job.job_in_flight`` only inspects the job directory.
+    Imported here because ``accept_job`` pulls in the host validation stage.
+    """
+    from . import accept_job
+
+    return accept_job.job_in_flight(accept_job.job_dir(repo, request_id, task_id))
+
+
 def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | None:
     repo = Path(manager.repo)
     task_id = str(event.get("task_id") or "")
@@ -1430,6 +1444,13 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
         return _environment_blocked(repo, task_id, request_id, receipt, triage, packet)
     if triage["outcome"] == validation_base_triage.BASE_UNRUNNABLE:
         receipt["base_unrunnable_reason"] = str(triage.get("reason") or "unknown")[:200]
+    # NF-2026-02944: base triage is the long window; a manager accept (with its
+    # correction) that started meanwhile owns the card, so neither a reject to
+    # pending nor a relaunch may race it. The manager's decision wins.
+    if _manager_accept_in_flight(repo, request_id, task_id):
+        receipt["state"] = DEFERRED_MANAGER_ACCEPT_IN_FLIGHT
+        _record_event(repo, task_id, receipt)
+        return receipt
     reject = _reject_pinned(manager, task_id, str(record.get("reason") or ""), request_id)
     if _reject_refused(repo, task_id, request_id, receipt, reject):
         return receipt
