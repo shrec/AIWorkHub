@@ -81,21 +81,22 @@ def test_budget_spent_after_candidate_run_defers_the_failed_nodes() -> None:
     stage = _Stage([([_row([(node, "boom") for node in nodes])], _PAST)])
     detail = stage.refusal()
     assert len(stage.commands) == 1  # no rerun
-    assert stage.base_runs == []  # no base-red
-    assert detail["base_red_refused"] == "neighbour_stage_budget_exhausted"
+    # NF-2026-02946: base-red still runs once; the stub base fails only node 0.
+    assert len(stage.base_runs) == 1
+    assert detail["base_red_refused"] == f"neighbour_stage_budget_exhausted;base_green:{_node(1)}"
     assert detail["deferred_nodes"] == nodes
     assert detail["deferred_node_count"] == 2
     assert detail["failed"] == nodes  # the red nodes stay charged: fail closed
 
 
-def test_budget_spent_after_the_rerun_skips_base_red() -> None:
+def test_budget_spent_after_the_rerun_still_runs_base_red() -> None:
     red = [_row([(_node(0), "boom")])]
     stage = _Stage([(red, 10.0), (red, _PAST)])
-    detail = stage.refusal()
+    evidence = stage.call()
     assert len(stage.commands) == 2  # the candidate run and one rerun
-    assert stage.base_runs == []  # no base-red
-    assert detail["base_red_refused"] == "neighbour_stage_budget_exhausted"
-    assert detail["deferred_nodes"] == [_node(0)]
+    assert len(stage.base_runs) == 1  # NF-2026-02946: base-red still runs once
+    assert evidence["base_red"]["nodes"] == [_node(0)]
+    assert evidence["neighbour_rerun"]["nodes"] == [_node(0)]
 
 
 def test_environment_only_failure_runs_the_candidate_once() -> None:

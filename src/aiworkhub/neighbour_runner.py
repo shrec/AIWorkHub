@@ -449,6 +449,10 @@ def _run_selection(
     :func:`base_commit_workspace`); when every one of them fails there too the
     failure is not the candidate's and is recorded as ``base_red`` instead of
     refusing. A base that cannot be built or judged refuses as before.
+    NF-2026-02946: a spent stage budget (NF-2026-02757) skips only the serial rerun,
+    and a red set the rerun planner declines as ``not_rerunnable`` but whose every red
+    node parses goes to the same base-red run; either refusal names its early exit,
+    then ``;`` and the base-red reason (``base_green:<nodes>`` and so on).
     NF-2026-02560: ``record_impact`` loads the test-impact recorder in the first
     candidate attempt only; a green one sets ``impact_recorded``. Any other result
     may be the recorder's doing: a red set the serial node rerun re-decides goes
@@ -467,6 +471,7 @@ def _run_selection(
         _env_skipped_only,
         _environment_only_failure,
         _red,
+        _red_totals,
         _refusal,
         _rerun_nodes,
         _rerun_plan,
@@ -527,23 +532,45 @@ def _run_selection(
         ]
         return _with_unexecuted(evidence, selection, rows, tree)
     nodes, no_rerun_reason = _rerun_plan(selection, rows, rerunnable and _red(rows))
+    early_exit = ""
     if not nodes:
         # NF-2026-02558: the base_red rule never ran -- say so instead of nothing.
         # NF-2026-02583: and say which early exit of the rerun planner fired.
-        raise _refusal(
-            selection.tests,
-            rows,
-            error,
-            base_red_refused=RERUN_NOT_ATTEMPTED + no_rerun_reason,
-            tree=tree,
-        )
-    if _stage_budget_spent(candidate_ended, stage_started):
-        # NF-2026-02757: the stage's wall-clock budget is spent; no rerun or base-red
-        # is started and the failed nodes are named as deferred, never dropped.
-        raise _refusal(
-            selection.tests, rows, error,
-            base_red_refused=NEIGHBOUR_STAGE_BUDGET_EXHAUSTED, tree=tree, deferred=nodes,
-        )
+        # NF-2026-02946: a red run that is not a plain verdict but whose every red node
+        # parses (a structurally valid set, no timeout, pytest's red count equal to it)
+        # still goes to base-red once; anything less refuses as before (fail closed).
+        if rows and _red(rows) and not any(row.get("timed_out") for row in rows):
+            nodes = _rerun_plan(selection, rows, True)[0]
+        if not nodes or _red_totals(rows) != len(nodes):
+            raise _refusal(
+                selection.tests,
+                rows,
+                error,
+                base_red_refused=RERUN_NOT_ATTEMPTED + no_rerun_reason,
+                tree=tree,
+            )
+        early_exit = RERUN_NOT_ATTEMPTED + no_rerun_reason
+    elif _stage_budget_spent(candidate_ended, stage_started):
+        # NF-2026-02757: the stage's wall-clock budget is spent; no serial rerun starts.
+        early_exit = NEIGHBOUR_STAGE_BUDGET_EXHAUSTED
+    if early_exit:
+        # NF-2026-02946: the base-red comparison still runs once for the failed nodes
+        # (bounded by MAX_BASE_RED_NODES and the base run's own timeout): all red on
+        # canonical HEAD is base_red; any node green there stays charged and is named.
+        with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
+            base_red, refused = _base_red(
+                nodes, card, run=run, workspace=workspace, route_metadata=route_metadata,
+                clock=clock, base_workspace=base_workspace or base_commit_workspace,
+            )
+        if not base_red:
+            budget = early_exit == NEIGHBOUR_STAGE_BUDGET_EXHAUSTED
+            raise _refusal(
+                selection.tests, rows, error, base_red_refused=f"{early_exit};{refused}",
+                tree=tree, deferred=nodes if budget else (),
+            )
+        evidence["validation"] = rows
+        evidence["base_red"] = base_red
+        return evidence
     rerun_command = neighbour_command(nodes, serial=True, tree=tree)
     started = clock()
     # NF-2026-02541: a few failed nodes outrank whole finalization suites for a slot.
@@ -563,12 +590,10 @@ def _run_selection(
         evidence["neighbour_flaky_rerun"] = rerun
         return _with_unexecuted(evidence, selection, rows, tree)
     still_red = _rerun_nodes(selection, rerun_rows, rerun_verdict and _red(rerun_rows))
-    if still_red and _stage_budget_spent(rerun_ended, stage_started):
-        # NF-2026-02757: the stage's wall-clock budget is spent; base-red is not started.
-        raise _refusal(
-            selection.tests, rerun_rows, rerun_error, default_failed=nodes,
-            base_red_refused=NEIGHBOUR_STAGE_BUDGET_EXHAUSTED, tree=tree, deferred=still_red,
-        )
+    # NF-2026-02757/02946: a spent stage budget no longer skips base-red -- the base run
+    # is bounded by MAX_BASE_RED_NODES and its own timeout; a refusal still names the
+    # budget and the still-red nodes as deferred.
+    budget_spent = bool(still_red) and _stage_budget_spent(rerun_ended, stage_started)
     if still_red:
         with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
             base_red, refused = _base_red(
@@ -580,7 +605,10 @@ def _run_selection(
     if not base_red:
         raise _refusal(
             selection.tests, rerun_rows, rerun_error, default_failed=nodes,
-            base_red_refused=refused, tree=_tree_root(workspace),
+            base_red_refused=(
+                f"{NEIGHBOUR_STAGE_BUDGET_EXHAUSTED};{refused}" if budget_spent else refused
+            ),
+            tree=_tree_root(workspace), deferred=still_red if budget_spent else (),
         )
     evidence["neighbour_rerun"] = rerun
     evidence["base_red"] = base_red
