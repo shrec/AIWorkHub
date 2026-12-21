@@ -16,6 +16,7 @@ imported there lazily, so the direct-script seed import closure is unchanged.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
@@ -27,6 +28,9 @@ COMBINED_TREE_HEAD_MOVED_ERROR = (
     f"combined_tree_head_moved:attempts={COMBINED_TREE_HEAD_ATTEMPTS}"
 )
 COMBINED_TREE_HEAD_UNAVAILABLE_ERROR = "combined_tree_head_unavailable"
+PROMOTION_IN_FLIGHT_PREFIX = "worktree_seed_refused_promotion_in_flight"
+PROMOTION_OWNER_UNKNOWN_MARKER = "owner_unknown"
+PROMOTION_WAIT_POLL_SECONDS = 0.25
 
 
 class _HeadMoved(Exception):
@@ -62,6 +66,57 @@ def canonical_head(repo: Path) -> str:
     return head
 
 
+def _is_live_promotion_refusal(exc: BaseException) -> bool:
+    """True for the in-flight refusal naming a LIVE owner (waitable).
+
+    ``owner_unknown`` and every other error are not waitable: fail closed.
+    """
+
+    text = str(exc)
+    return text.startswith(PROMOTION_IN_FLIGHT_PREFIX) and (
+        PROMOTION_OWNER_UNKNOWN_MARKER not in text
+    )
+
+
+def _promotion_wait_budget_seconds() -> float:
+    """The accept promotion lock wait budget (``server.ACCEPT_LOCK_WAIT_SECONDS``).
+
+    Read at call time; an unreadable budget is zero, i.e. refuse at once.
+    """
+
+    try:
+        from . import server
+
+        return max(0.0, float(server.ACCEPT_LOCK_WAIT_SECONDS))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def wait_for_promotion_clear(repo: Path) -> None:
+    """Poll until no live promotion marker remains, within the lock wait budget.
+
+    Only the accept combined-tree path waits; the worker seed callers of
+    ``_refuse_if_promotion_in_flight`` still refuse at once. A marker still
+    live after the budget re-raises that refusal; an unknown/dead-unprovable
+    owner (``owner_unknown``) refuses immediately.
+    """
+
+    from . import worker_workspace as ws
+
+    deadline = time.monotonic() + _promotion_wait_budget_seconds()
+    while True:
+        try:
+            ws._refuse_if_promotion_in_flight(repo)
+            return
+        except ws.WorkspaceError as exc:
+            if not _is_live_promotion_refusal(exc):
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(PROMOTION_WAIT_POLL_SECONDS, remaining))
+
+
 def restart_on_head_move(
     source_workspace: WorkerWorkspace,
     card: Mapping[str, Any],
@@ -82,6 +137,9 @@ def restart_on_head_move(
     repo = source_workspace.repo.resolve()
     candidate = tuple(candidate_changed_paths)  # replayable across attempts
     for _attempt in range(COMBINED_TREE_HEAD_ATTEMPTS):
+        # NF-2026-02942: another accept may be promoting; wait (bounded) for it
+        # to finish instead of refusing the whole accept.
+        wait_for_promotion_clear(repo)
         head_before = canonical_head(repo)
         try:
             combined, evidence = ws.create_combined_validation_workspace(
@@ -89,10 +147,19 @@ def restart_on_head_move(
             )
         except _HeadMoved:
             continue  # the attempt already removed its worktree
+        except ws.WorkspaceError as exc:
+            if _is_live_promotion_refusal(exc):
+                continue  # a promotion began mid-build; wait and rebuild
+            raise
         try:
             if canonical_head(repo) == head_before:
-                ws._refuse_if_promotion_in_flight(repo)
-                return combined, evidence
+                try:
+                    ws._refuse_if_promotion_in_flight(repo)
+                    return combined, evidence
+                except ws.WorkspaceError as exc:
+                    if not _is_live_promotion_refusal(exc):
+                        raise
+                    # a promotion began during the build: discard, wait, retry
         except BaseException:
             ws.cleanup_workspace(repo, combined.path, combined.home)
             raise
