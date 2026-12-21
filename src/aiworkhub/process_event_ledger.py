@@ -64,6 +64,9 @@ _LATEST_EVENT_CACHE_LOCK = threading.RLock()
 _LATEST_EVENT_CACHE: OrderedDict[
     _ProjectionKey, _LatestEventProjection
 ] = OrderedDict()
+# Projections ``_cache_projection`` refused for exceeding the byte bound
+# (guarded by ``_LATEST_EVENT_CACHE_LOCK``; NF-2026-02915).
+_LATEST_EVENT_CACHE_REFUSALS: dict[str, int] = {"refused_oversize": 0}
 
 
 def _archive_pattern(path: Path) -> str:
@@ -2529,20 +2532,22 @@ def _cache_bounded_projection(
     *,
     max_bytes: int | None = None,
     on_evict: Callable[[Any, Any], None] | None = None,
-) -> None:
+) -> bool:
     """Store ``projection`` and evict least-recently-used entries until the
     cache is within ``max_entries`` and, when given, ``max_bytes`` of retained
     ``estimated_bytes``. A single projection heavier than ``max_bytes`` is not
     retained at all (and displaces any stale entry for its key). ``on_evict``,
     when given, is called under ``lock`` with each ``(key, projection)`` the
-    cache lets go of, the unretained heavy projection included."""
+    cache lets go of, the unretained heavy projection included. Returns
+    whether ``projection`` was retained (``False`` only for that oversize
+    refusal), so a caller can make refusals visible."""
 
     with lock:
         if max_bytes is not None and _projection_weight(projection) > max_bytes:
             cache.pop(cache_key, None)
             if on_evict is not None:
                 on_evict(cache_key, projection)
-            return
+            return False
         cache[cache_key] = projection
         cache.move_to_end(cache_key)
         while len(cache) > max_entries or (
@@ -2553,12 +2558,13 @@ def _cache_bounded_projection(
             evicted_key, evicted = cache.popitem(last=False)
             if on_evict is not None:
                 on_evict(evicted_key, evicted)
+        return True
 
 
 def _cache_projection(
     cache_key: _ProjectionKey, projection: _LatestEventProjection
 ) -> None:
-    _cache_bounded_projection(
+    retained = _cache_bounded_projection(
         _LATEST_EVENT_CACHE,
         _LATEST_EVENT_CACHE_LOCK,
         cache_key,
@@ -2566,6 +2572,11 @@ def _cache_projection(
         _LATEST_EVENT_CACHE_MAX_ENTRIES,
         max_bytes=_LATEST_EVENT_CACHE_MAX_BYTES,
     )
+    if not retained:
+        # NF-2026-02915: a refused projection used to leave no trace, so a hot
+        # projection over the bound cold-rebuilt on every call unnoticed.
+        with _LATEST_EVENT_CACHE_LOCK:
+            _LATEST_EVENT_CACHE_REFUSALS["refused_oversize"] += 1
 
 
 def _estimate_value_bytes(value: Any) -> int:
@@ -3918,7 +3929,10 @@ def latest_events_where(
 
 def latest_event_cache_stats() -> dict[str, int]:
     """Entry count, estimated retained bytes and the configured bounds of the
-    latest-event projection cache."""
+    latest-event projection cache, plus ``refused_oversize``: how many built
+    projections the cache refused to retain because a single one exceeded
+    ``budget_bytes`` (each such refusal means the next read is a cold rebuild,
+    NF-2026-02915)."""
 
     with _LATEST_EVENT_CACHE_LOCK:
         return {
@@ -3928,18 +3942,20 @@ def latest_event_cache_stats() -> dict[str, int]:
             ),
             "budget_bytes": _LATEST_EVENT_CACHE_MAX_BYTES,
             "max_entries": _LATEST_EVENT_CACHE_MAX_ENTRIES,
+            "refused_oversize": _LATEST_EVENT_CACHE_REFUSALS["refused_oversize"],
         }
 
 
 def reset_latest_event_cache() -> None:
     """Drop every retained latest-event projection, in-memory key index and
-    merge-plan memo (costs one cold replay; persisted checkpoints, key indexes
-    and segment sidecars stay)."""
+    merge-plan memo, and zero the refusal counter (costs one cold replay;
+    persisted checkpoints, key indexes and segment sidecars stay)."""
 
     reset_key_index_cache()
     reset_merge_plan_cache()
     with _LATEST_EVENT_CACHE_LOCK:
         _LATEST_EVENT_CACHE.clear()
+        _LATEST_EVENT_CACHE_REFUSALS["refused_oversize"] = 0
 
 
 # --- Spill-aware merge plan and per-archive memos (NF-2026-02748) ----------

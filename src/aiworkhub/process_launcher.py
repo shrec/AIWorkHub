@@ -50,6 +50,7 @@ from . import needfix_store
 from . import launch_phase_timing
 from . import launch_request_reservation
 from . import process_launcher_ext8
+from . import process_launcher_ext10
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -3623,26 +3624,25 @@ def _sealed_lens_attempts(
     return rows
 
 
-# NF-2026-01929: the replace-fold projection weighed 113 MiB against the 64 MiB
-# cache bound, so it was never retained and every call was a 12-16 s cold
-# replay. These heavy fields are dropped from the CACHED rows because no reader
-# of ``_latest_by_request`` / ``_latest_by_request_stable`` /
-# ``_resolved_reservation_snapshot`` results reads them (Source Graph bodygrep
-# of this module; every other key, incl. quality_review_receipt and
-# worker_mcp_gate, which are read, is kept):
-#   validation   -- every ``get("validation")`` here reads the task card or
-#                   terminal_review evidence; the finalizer's prior-usage and
-#                   host-lane reads walk per-request ``events``, not this map.
-#   usage        -- ``row.get("usage")`` reads the per-request ``events`` list;
-#                   spend is recorded from the provider log, not this map.
-#   token_budget -- written from ``supervisor_status``, never read from rows.
-#   accepted_outcome_receipt -- only the ``_accepted_outcome_receipt`` builder
-#                   is referenced; no row key lookup exists.
+# NF-2026-01929 / NF-2026-02915: the replace-fold projection must fit the 64 MiB
+# cache bound or it is never retained and every call is a cold replay (113 MiB,
+# 12-16 s; then 93.8 MB, ~4 s GIL-bound per call during launch). Dropped from
+# the CACHED rows (Source Graph bodygrep of every module reading these rows):
+#   validation / usage -- read from per-request ``events`` or terminal_review
+#                   evidence, never from this map; token_budget is never read;
+#                   accepted_outcome_receipt has no row key lookup.
+#   process_launcher_ext10.HOT_REQUEST_PROJECTION_HEAVY_FIELDS -- evidence
+#                   (quality_review_receipt alone 44.5 % of the weight) whose
+#                   readers walk the request's own ``events`` or the card; a
+#                   path re-appending a projected row restores them first from
+#                   the one request's key-indexed full row (``with_heavy_fields``).
+_LATEST_BY_REQUEST_SKIP_KINDS = (RUNTIME_NOTICE_EVENT_KIND, *sorted(ORCHESTRATOR_ADVISORY_EVENT_TYPES))
 _LATEST_BY_REQUEST_DROP_FIELDS = (
     "accepted_outcome_receipt",
     "token_budget",
     "usage",
     "validation",
+    *process_launcher_ext10.HOT_REQUEST_PROJECTION_HEAVY_FIELDS,
 )
 
 # NF-2026-02116: thread-local scope in which ``_latest_by_request`` reuses one
@@ -4148,7 +4148,7 @@ class ProcessManager:
         latest = process_event_ledger.latest_events(
             self.process_log_path,
             key_field="request_id",
-            skip_event_kinds=(RUNTIME_NOTICE_EVENT_KIND, *sorted(ORCHESTRATOR_ADVISORY_EVENT_TYPES)),
+            skip_event_kinds=_LATEST_BY_REQUEST_SKIP_KINDS,
             replace=True,
             drop_fields=_LATEST_BY_REQUEST_DROP_FIELDS,
         )
@@ -9439,8 +9439,10 @@ class ProcessManager:
             automation_result = dict(automation_retried=0, automation_seeded=0,
                 automation_failed=0, automation_failures=[], automation_unavailable=True)
         else:
-            automation_result = review_orchestrator.retry_pending_registrations(
-                self, db_path=review_db, events=self._latest_by_request())
+            automation_result = review_orchestrator.retry_pending_registrations(  # NF-2026-02915
+                self, db_path=review_db, events=process_launcher_ext10.pending_review_automation_rows(
+                    self.process_log_path, self._latest_by_request(),
+                    skip_event_kinds=_LATEST_BY_REQUEST_SKIP_KINDS))
             driver = review_orchestrator.ReviewOrchestrator(self, db_path=review_db)
             # One action per reconcile pass could not work off an outbox holding
             # 627 chains and 12 actions each: measured, 30 launches completed

@@ -119,6 +119,17 @@ def test_every_kept_field_equals_a_cold_replay(tmp_path: Path) -> None:
     for request_id, row in cold.items():
         expected = {k: v for k, v in row.items() if k not in _DROPPED}
         assert projected[request_id] == expected
-        assert projected[request_id]["quality_review_receipt"]
-        assert projected[request_id]["worker_mcp_gate"]
+        # NF-2026-02915: the heavy evidence left the hot rows; a reader that
+        # needs it reads the one request's full row by key instead.
+        assert "quality_review_receipt" not in projected[request_id]
+        assert "worker_mcp_gate" not in projected[request_id]
+        full = ledger.latest_event(
+            path,
+            request_id,
+            skip_event_kinds=process_launcher._LATEST_BY_REQUEST_SKIP_KINDS,
+            replace=True,
+        )
+        assert full is not None
+        assert full["quality_review_receipt"] == row["quality_review_receipt"]
+        assert full["worker_mcp_gate"] == row["worker_mcp_gate"]
         assert not set(_DROPPED) & projected[request_id].keys()
