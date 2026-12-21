@@ -37,6 +37,7 @@ from .rework_overlay_packet import (
     REWORK_CONFLICT_NOTICE_NAME,
     REWORK_CONFLICT_STORE_BYTES,
     bound_rework_conflict_records,
+    materialize_rework_conflict_predecessors,
     rework_conflict_record,
 )
 from .worker_workspace import (
@@ -507,17 +508,23 @@ def rework_conflict_notice(
         "instruction": (
             "Canonical changed these paths after your predecessor launched, so its "
             "edits could not be merged. Each path now holds CURRENT canonical "
-            "bytes; re-apply the predecessor's change from predecessor_diff."
+            "bytes; re-apply the predecessor's change from predecessor_diff. A "
+            "record's full predecessor bytes are inline, or else in the readable "
+            "file at its predecessor_path (sha256 == predecessor_sha256)."
         ),
         "conflicts": entries,
     }
     if records is not None:
         # A record count over the cap never makes the rebase raise: the first
         # REWORK_CONFLICT_MAX_RECORDS paths are kept and the rest are counted
-        # (``paths``/``conflicts`` above stay complete).
+        # (``paths``/``conflicts`` above stay complete).  Inlined records keep
+        # ``predecessor_path`` too: the prompt re-bounds them with a smaller
+        # budget and must still name the readable copy (NF-2026-02913).
         ordered = sorted(records, key=lambda record: str(record.get("path") or ""))
         notice["records"] = bound_rework_conflict_records(
-            ordered[:REWORK_CONFLICT_MAX_RECORDS], REWORK_CONFLICT_STORE_BYTES
+            ordered[:REWORK_CONFLICT_MAX_RECORDS],
+            REWORK_CONFLICT_STORE_BYTES,
+            keep_inline_paths=True,
         )
         omitted = len(ordered) - REWORK_CONFLICT_MAX_RECORDS
         if omitted > 0:
@@ -528,9 +535,21 @@ def rework_conflict_notice(
 def write_rework_conflict_notice(
     home: Path, diffs: dict[str, str], records: list[dict[str, Any]] | None = None
 ) -> Path:
-    """Write the notice beside ``rework_overlay.json`` in the request HOME."""
+    """Write the notice beside ``rework_overlay.json`` in the request HOME.
+
+    NF-2026-02913: every record's raw predecessor bytes are first written,
+    digest-checked, under ``<HOME>/rework_conflict_predecessors`` (the HOME
+    root, which the worker sandbox can read, unlike ``task_mcp_worker_runtime``)
+    and the records name the copy as ``predecessor_path``, so a predecessor
+    too large to inline stays readable by the worker.
+    """
     target = home / "task_mcp_worker_runtime" / REWORK_CONFLICT_NOTICE_NAME
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if records is not None:
+        try:
+            records = materialize_rework_conflict_predecessors(home, records)
+        except (ValueError, OSError) as exc:
+            raise WorkspaceError(f"rework_conflict_predecessor_failed:{exc}") from exc
     target.write_text(
         json.dumps(rework_conflict_notice(diffs, records), indent=2, ensure_ascii=True),
         encoding="utf-8",

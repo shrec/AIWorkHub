@@ -2090,6 +2090,12 @@ def _materialize_rework_predecessor(
     # three-way merges and imports this module at its top (NF-2026-01431).
     from .promotion_merge import rework_base_drift_rebase
     notice = None if card.get("validation_only_replay_authorization") else notice_home
+    if notice is not None:
+        # NF-2026-02913: a content conflict writes worker-readable predecessor
+        # copies under this HOME (outside the worktree); copies a prior
+        # provisioning of this HOME left must never be named for this rebase.
+        from .rework_overlay_packet import clear_rework_conflict_predecessors
+        clear_rework_conflict_predecessors(notice)
     rebase = rework_base_drift_rebase(repo, worktree, source_workspace, notice)
     if rebase is not None and rebased_hashes is not None:
         rebase = _recording_rebase(rebase, rebased_hashes)

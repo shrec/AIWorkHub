@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import re
+import shutil
 from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -50,8 +51,93 @@ def _record_content(record: Mapping[str, Any]) -> bytes | None:
     return None
 
 
+# NF-2026-02913: the worker sandbox refuses the runtime ``rework_deltas`` blob
+# store, so every conflict record's RAW predecessor bytes are also written to
+# ``<request HOME>/<this dir>/<path>``.  The request HOME (not an in-worktree
+# path) is used: it lives outside the worktree, so these copies never enter
+# the changed-path, diff or scope checks, and the worker sandbox can read the
+# HOME root (the worker keeps its own tool state there).  The copies sit
+# directly under HOME, NOT beside the notice in ``task_mcp_worker_runtime``:
+# that directory holds MCP material and the worker sandbox refuses it (EPERM,
+# measured from a sandboxed worker), exactly like the blob store.
+REWORK_CONFLICT_PREDECESSOR_DIR = "rework_conflict_predecessors"
+_PREDECESSOR_PATH_MAX_CHARS = 4096
+
+
+def rework_conflict_predecessor_root(home: Path) -> Path:
+    """The request-HOME directory holding worker-readable predecessor copies."""
+    return home / REWORK_CONFLICT_PREDECESSOR_DIR
+
+
+def clear_rework_conflict_predecessors(home: Path) -> None:
+    """Drop copies an earlier provisioning of this HOME left behind."""
+    root = rework_conflict_predecessor_root(home)
+    if root.is_symlink() or root.is_file():
+        root.unlink()
+    elif root.is_dir():
+        shutil.rmtree(root)
+
+
+def materialize_rework_conflict_predecessors(
+    home: Path, records: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Write each record's raw predecessor bytes under the HOME, digest-checked.
+
+    Returns the records with an absolute ``predecessor_path`` added.  A path
+    that is not a plain repo-relative POSIX path (``:`` would name a Windows
+    drive or alternate data stream), bytes that do not hash to
+    ``predecessor_sha256`` or a copy resolving outside the root refuse by
+    name: a silently missing copy would reproduce the unreadable-input block.
+    """
+    root = rework_conflict_predecessor_root(home)
+    clear_rework_conflict_predecessors(home)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    resolved_root = root.resolve()
+    located: list[dict[str, Any]] = []
+    for record in records:
+        path = record.get("path")
+        relative = path if isinstance(path, str) else ""
+        parts = PurePosixPath(relative).parts
+        if (
+            not parts
+            or "\\" in relative
+            or ":" in relative
+            or PurePosixPath(relative).is_absolute()
+            or any(part in {"", ".", ".."} for part in parts)
+        ):
+            raise ValueError(f"rework_conflict_predecessor_path_invalid:{str(path)[:200]}")
+        content = _record_content(record)
+        digest = record.get("predecessor_sha256")
+        if content is None or hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError(f"rework_conflict_predecessor_digest_mismatch:{relative[:200]}")
+        target = root.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not target.parent.resolve().is_relative_to(resolved_root):
+            raise ValueError(f"rework_conflict_predecessor_path_escapes:{relative[:200]}")
+        target.write_bytes(content)
+        located.append({**record, "predecessor_path": str(target)})
+    return located
+
+
+def _verified_predecessor_path(readable: object, digest: object) -> str | None:
+    """``readable`` when it is a regular file hashing to ``digest``, else None."""
+    if not isinstance(readable, str):
+        return None
+    candidate = Path(readable)
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        # Only a copy materialized under the predecessor root is ever read or named.
+        if REWORK_CONFLICT_PREDECESSOR_DIR not in candidate.resolve().parts[:-1]:
+            return None
+        actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
+    except OSError:
+        return None
+    return readable if actual == digest else None
+
+
 def bound_rework_conflict_records(
-    records: object, budget_bytes: int
+    records: object, budget_bytes: int, *, keep_inline_paths: bool = False
 ) -> list[dict[str, Any]]:
     """Normalise conflict records and inline predecessor bytes within a bound.
 
@@ -61,6 +147,12 @@ def bound_rework_conflict_records(
     with ``truncated=true`` and its sealed rework delta digest instead, so the
     output is deterministic for one input and one budget.  A malformed record
     or more than ``REWORK_CONFLICT_MAX_RECORDS`` records refuse by name.
+
+    NF-2026-02913: a truncated entry also names ``predecessor_path``, the
+    worker-readable raw copy, when the record carries one that still hashes to
+    ``predecessor_sha256`` (an unreadable or stale copy is never named).  An
+    inlined entry keeps it only with ``keep_inline_paths`` -- the HOME notice
+    sets it so a later, smaller prompt budget can still name the copy.
     """
     if not isinstance(records, list):
         raise ValueError("rework_conflict_records_invalid:not_a_list")
@@ -69,7 +161,7 @@ def bound_rework_conflict_records(
             f"rework_conflict_records_too_many:{len(records)}>{REWORK_CONFLICT_MAX_RECORDS}"
         )
     seen: set[str] = set()
-    checked: list[tuple[dict[str, Any], bytes | None]] = []
+    checked: list[tuple[dict[str, Any], bytes | None, str | None]] = []
     for record in records:
         if not isinstance(record, Mapping):
             raise ValueError("rework_conflict_records_invalid:record")
@@ -77,8 +169,12 @@ def bound_rework_conflict_records(
         kind = record.get("kind")
         base_digest = record.get("base_sha256")
         digest = record.get("predecessor_sha256")
+        readable = record.get("predecessor_path")
         base_ok = base_digest is None or (
             isinstance(base_digest, str) and _SHA256_RE.fullmatch(base_digest) is not None
+        )
+        readable_ok = readable is None or (
+            isinstance(readable, str) and 0 < len(readable) <= _PREDECESSOR_PATH_MAX_CHARS
         )
         if (
             not isinstance(path, str)
@@ -86,6 +182,7 @@ def bound_rework_conflict_records(
             or path in seen
             or kind not in REWORK_CONFLICT_KINDS
             or not base_ok
+            or not readable_ok
             or not (isinstance(digest, str) and _SHA256_RE.fullmatch(digest))
         ):
             raise ValueError(f"rework_conflict_records_invalid:{str(path)[:200]}")
@@ -99,11 +196,12 @@ def bound_rework_conflict_records(
             "base_sha256": base_digest,
             "predecessor_sha256": digest,
         }
-        checked.append((entry, content))
+        checked.append((entry, content, _verified_predecessor_path(readable, digest)))
     checked.sort(key=lambda item: item[0]["path"])
     remaining = max(0, int(budget_bytes))
     bounded: list[dict[str, Any]] = []
-    for entry, content in checked:
+    for entry, content, readable_path in checked:
+        located = {} if readable_path is None else {"predecessor_path": readable_path}
         inline: dict[str, str] | None = None
         if content is not None:
             try:
@@ -120,11 +218,15 @@ def bound_rework_conflict_records(
         )
         if inline is not None and cost <= remaining:
             remaining -= cost
-            bounded.append({**entry, **inline, "truncated": False})
+            kept = located if keep_inline_paths else {}
+            bounded.append({**entry, **inline, **kept, "truncated": False})
         else:
-            bounded.append(
-                {**entry, "truncated": True, "rework_delta_sha256": entry["predecessor_sha256"]}
-            )
+            bounded.append({
+                **entry,
+                **located,
+                "truncated": True,
+                "rework_delta_sha256": entry["predecessor_sha256"],
+            })
     return bounded
 
 

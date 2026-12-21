@@ -330,8 +330,10 @@ def _rework_conflict_block_text(entries: list[dict[str, Any]], budget: int) -> s
             "edits could not be merged. Each path now holds CURRENT canonical bytes; "
             "re-apply the predecessor's change using its full file content below "
             "(content_text, or content_base64 for non-UTF-8 bytes). A truncated "
-            "entry exceeded the inline bound: its bytes are the sealed rework delta "
-            "blob rework_delta_sha256."
+            "entry exceeded the inline bound: read its full predecessor bytes from "
+            "the file at predecessor_path (sha256 == predecessor_sha256). A "
+            "truncated entry without predecessor_path has no readable copy; report "
+            "that path as missing input."
         ),
         "content_budget_bytes": budget,
         "conflicts": entries,
@@ -353,7 +355,9 @@ def _render_rework_conflict_block(
     prompt: the metadata-only rendering (every entry truncated, the widest
     budget value) is charged first and only the remainder is spent on inline
     content; a path beyond it is listed truncated with its sealed rework delta
-    digest.  The per-entry metadata is never dropped -- the worker needs every
+    digest and the worker-readable ``predecessor_path`` copy the rebase wrote
+    into the request HOME (NF-2026-02913), never the runtime blob store the
+    worker sandbox refuses.  The per-entry metadata is never dropped -- the worker needs every
     conflicting path -- so it is bounded by ``REWORK_CONFLICT_MAX_RECORDS``
     entries rather than by ``MAX_OWNER_PROMPT_BYTES``.  The JSON is
     ASCII-escaped, so no newline or Unicode line separator (U+2028, U+2029,
