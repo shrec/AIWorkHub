@@ -6781,6 +6781,11 @@ def resolve_worker_validation_argv(
     and which is the only acceptance evidence -- is untouched by this function.
     """
 
+    if command.startswith("recipe:"):  # NF-2026-02907: from the canonical store, one command
+        from . import recipe_runner
+        command = recipe_runner.resolve_validation_rows(
+            workspace.repo, [command], error=WorkspaceError, parse=validation_argv
+        )[0].command
     if command.startswith("lane:"):
         from .build_lane import resolve_lane_argv
         return resolve_lane_argv(command)
@@ -11823,6 +11828,11 @@ def run_validations(
     rows = list(commands)
     if len(rows) > MAX_VALIDATION_COMMANDS:
         raise WorkspaceError(f"validation_command_limit_exceeded:{len(rows)}")
+    from . import recipe_runner  # NF-2026-02907: every recipe: row resolves before any row runs
+
+    recipe_rows = recipe_runner.resolve_validation_rows(
+        workspace.repo, rows, error=WorkspaceError, parse=validation_argv
+    )
     # A task with no validation commands has nothing to execute. Resolve no
     # host sandbox in this case: on Windows, VS Code LM workers already ran in
     # the editor-host boundary, and selecting a native CLI/AppContainer
@@ -11943,8 +11953,9 @@ def run_validations(
                 results.append({**run_lane_validation(workspace, command), **receipt_refresh})
                 continue
             row_read_roots = validation_row_env.lane_read_roots(workspace, toolchain_authority_card)
+            row_command = recipe_rows[index].command if index in recipe_rows else command
             tokens, pythonpath_components, tmpdir_override, cd_relative, row_env = (
-                _parse_validation_command_with_env(command, read_roots=row_read_roots)
+                _parse_validation_command_with_env(row_command, read_roots=row_read_roots)
             )  # NF-2026-01108: argv[0] is the real command; row_env is this row's only
             declared_argv = list(tokens)
             if selected_backend == WINDOWS_APPCONTAINER_BACKEND:
@@ -12496,6 +12507,8 @@ def run_validations(
                 })
         from . import validation_runner
 
+        if recipe_rows:  # NF-2026-02907: one receipt per recipe row that ran, pass or fail
+            recipe_runner.record_validation_receipts(workspace.repo, recipe_rows, results)
         failed = [
             row
             for row in results

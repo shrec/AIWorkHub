@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-from . import hub_resource_queue, platform_io, recipe_runner
+from . import hub_resource_queue, platform_io, recipe_runner, tool_recipes
 from ._platform_process import _valid_pid
 
 SCHEMA_ID = "aiworkhub.host_job.v1"
@@ -252,8 +252,14 @@ def parse_spec(
     *,
     on_fail: object = None,
     promote_allowed: object = None,
+    repo_root: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Normalise and validate one job spec; every refusal names its cause."""
+    """Normalise and validate one job spec; every refusal names its cause.
+
+    ``repo_root`` is the canonical repository whose recipe store resolves a
+    ``run`` step's ``recipe`` reference (NF-2026-02907); without it such a step
+    is refused.
+    """
     if not isinstance(steps, (list, tuple)) or not steps:
         raise HostJobError("host_job_steps_missing")
     if len(steps) > MAX_STEPS:
@@ -276,7 +282,12 @@ def parse_spec(
         if raw.get("next") is not None:
             step["next"] = raw["next"]
         if kind == KIND_RUN:
-            step["argv"] = validate_argv(raw.get("argv"), step=name)
+            if raw.get("recipe") is not None:  # NF-2026-02907: a stored recipe, pinned here
+                if raw.get("argv") is not None:
+                    raise HostJobError(f"host_job_recipe_and_argv:{name}")
+                step["recipe"] = _recipe_step(raw, name, repo_root)
+            else:
+                step["argv"] = validate_argv(raw.get("argv"), step=name)
             if raw.get("cwd") not in (None, "", "."):
                 step["cwd"] = _relative(raw.get("cwd"), "cwd")
             if raw.get("resources") is not None:
@@ -1005,7 +1016,8 @@ def start(
             return _resume(
                 root, resume_job_id, resume_from, spawn=spawn, wait=wait, resources=declared
             )
-    spec = parse_spec(steps, on_fail=on_fail, promote_allowed=promote_allowed)
+    # NF-2026-02907: recipe steps resolve against the CANONICAL store, never a candidate.
+    spec = parse_spec(steps, on_fail=on_fail, promote_allowed=promote_allowed, repo_root=root)
     output_paths = _candidate_options(spec, candidate=candidate, gate=gate, outputs=outputs,
                                       commit=commit)
     if declared is None:
@@ -1194,14 +1206,18 @@ def _step_env(record: Mapping[str, Any]) -> dict[str, str]:
 
 def _run_step(
     step: Mapping[str, Any], tree: Path, log_path: Path, record: dict[str, Any], path: Path,
-    role: str = "step",
+    role: str = "step", *, argv: Sequence[str] | None = None, append: bool = False,
 ) -> dict[str, Any]:
+    """Spawn one validated argv (the step's own, or a pinned recipe's) in the tree.
+
+    ``append`` keeps one log per row when a recipe pipeline runs several argvs.
+    """
     cwd = _beneath(tree, str(step.get("cwd") or ".")) if step.get("cwd") else tree
-    argv = list(step["argv"])
+    argv = list(step["argv"] if argv is None else argv)
     argv[0] = _step_argv0(argv[0], cwd, tree)
     row: dict[str, Any] = {"argv": argv, "cwd": str(cwd), "log_path": str(log_path)}
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "wb") as log:
+    with open(log_path, "ab" if append else "wb") as log:
         try:
             proc = subprocess.Popen(  # noqa: S603 - validated argv list, shell=False
                 argv,
@@ -1229,6 +1245,124 @@ def _run_step(
             proc.wait()
             raise
     row["pid"] = proc.pid
+    return row
+
+
+# --- recipe steps (NF-2026-02907) ----------------------------------------------------
+#
+# A ``run`` step may name a stored recipe (``recipe:<id>[@v][#digest] [k=v ...]`` or
+# a bare id plus JSON ``params``) instead of argv. ``parse_spec`` resolves it from
+# the CANONICAL store with no granted capability and pins the resolved version,
+# digest and rendered argv(s) into the step; the step loop re-resolves the pin and
+# refuses any drift (``recipe_digest_changed``) before anything runs. Every argv
+# still passes ``validate_argv`` and runs through ``_run_step`` in the job tree, so
+# a reference never widens what a step may execute. Each run writes its recipe
+# receipt; a pipeline runs fail-fast and binds one combined receipt.
+
+MAX_RECIPE_STEP_PARAMS = recipe_runner.MAX_REF_PARAMS
+
+
+def _recipe_refused(name: str, exc: BaseException) -> HostJobError:
+    reason = getattr(exc, "reason", type(exc).__name__)
+    return HostJobError(f"host_job_recipe_refused:{name}:{reason}:{exc}"[:300])
+
+
+def _resolve_recipe(
+    root: Path, name: str, ref: str, params: Mapping[str, Any] | None
+) -> tuple[recipe_runner.ResolvedRecipeRef, list[list[str]]]:
+    try:
+        resolved = recipe_runner.resolve_recipe_ref(root, ref, params=params)
+    except (tool_recipes.RecipeErrorBase, OSError, ValueError) as exc:
+        raise _recipe_refused(name, exc) from exc
+    return resolved, [validate_argv(list(item.argv), step=name) for item in resolved.steps]
+
+
+def _recipe_step(raw: Mapping[str, Any], name: str, repo_root: object) -> dict[str, Any]:
+    """Resolve and pin one step's recipe reference (refused when it cannot resolve)."""
+    if repo_root is None:
+        raise HostJobError(f"host_job_recipe_refused:{name}:no_repository")
+    text = raw.get("recipe")
+    if not isinstance(text, str) or not text.strip():
+        raise HostJobError(f"host_job_recipe_refused:{name}:recipe_not_a_string")
+    ref = text if recipe_runner.is_recipe_ref(text) else recipe_runner.RECIPE_REF_PREFIX + text
+    params = raw.get("params")
+    if params is not None and (
+        not isinstance(params, Mapping) or len(params) > MAX_RECIPE_STEP_PARAMS
+    ):
+        raise HostJobError(f"host_job_recipe_refused:{name}:params_invalid")
+    typed = None if not params else {str(key): value for key, value in params.items()}
+    resolved, argvs = _resolve_recipe(Path(str(repo_root)), name, ref, typed)
+    pin: dict[str, Any] = {
+        "ref": resolved.pinned(),
+        "kind": resolved.kind,
+        "recipe_id": resolved.recipe_id,
+        "version": resolved.version,
+        "digest": resolved.resolved_digest,
+        "argvs": argvs,
+    }
+    if typed:
+        pin["params"] = typed
+    return pin
+
+
+def _run_recipe_step(
+    step: Mapping[str, Any], tree: Path, log_path: Path, record: dict[str, Any], path: Path,
+    role: str, root: Path,
+) -> dict[str, Any]:
+    """Re-resolve the pin, then run its argv(s) fail-fast, one receipt per run."""
+    pin = step["recipe"]
+    name = str(step["name"])
+    resolved, argvs = _resolve_recipe(root, name, str(pin["ref"]), pin.get("params") or None)
+    if resolved.resolved_digest != pin.get("digest") or argvs != pin.get("argvs"):
+        raise HostJobError(
+            f"host_job_recipe_refused:{name}:{recipe_runner.REASON_RECIPE_DIGEST_CHANGED}"
+        )
+    receipts: list[tool_recipes.InvocationReceipt | None] = []
+    sub_rows: list[dict[str, Any]] = []
+    row: dict[str, Any] = {"recipe": dict(pin)}
+    for index, (validated, argv) in enumerate(zip(resolved.steps, argvs)):
+        started_wall, started = _utcnow_iso(), time.monotonic()
+        sub = _run_step(step, tree, log_path, record, path, role, argv=argv, append=index > 0)
+        spawned = not sub.get("spawn_error")
+        receipt, persisted, error = recipe_runner.record_receipt(
+            root, validated,
+            exit_status=(tool_recipes.EXIT_STATUS_COMPLETED if spawned
+                         else tool_recipes.EXIT_STATUS_SPAWN_FAILED),
+            returncode=sub.get("rc") if spawned else None,
+            started_at=started_wall, finished_at=_utcnow_iso(),
+            duration_seconds=round(time.monotonic() - started, 3),
+        )
+        receipts.append(receipt)
+        entry: dict[str, Any] = {"index": index, "recipe_id": validated.recipe.id,
+                                 "argv": sub.get("argv"), "rc": sub.get("rc"),
+                                 "receipt_digest": receipt.digest, "receipt_persisted": persisted}
+        if sub.get("spawn_error"):
+            entry["spawn_error"] = sub["spawn_error"]
+        if error:
+            entry["receipt_error"] = error
+        sub_rows.append(entry)
+        row.update(sub)  # the row reports the last argv that ran, as a plain run step does
+        if sub.get("rc") != 0:
+            break
+    if resolved.kind == recipe_runner.REF_KIND_PIPELINE:
+        payload, persisted, error = recipe_runner.record_pipeline_receipt(root, resolved, receipts)
+        outcome: dict[str, Any] = {
+            "kind": resolved.kind, "status": payload["status"],
+            "failed_step": payload["failed_step"],
+            "skipped_steps": len(resolved.steps) - len(sub_rows),
+            "receipt_digest": payload["digest"], "receipt_persisted": persisted,
+        }
+        if error:
+            outcome["receipt_error"] = error
+        row["recipe_steps"] = sub_rows
+    else:
+        only = sub_rows[0]
+        outcome = {"kind": resolved.kind, "status": "completed" if only["rc"] == 0 else "failed",
+                   "receipt_digest": only["receipt_digest"],
+                   "receipt_persisted": only["receipt_persisted"]}
+        if only.get("receipt_error"):
+            outcome["receipt_error"] = only["receipt_error"]
+    row["recipe_receipt"] = outcome
     return row
 
 
@@ -1407,6 +1541,8 @@ def _receipt(record: Mapping[str, Any]) -> dict[str, Any]:
     keep = ("name", "kind", "attempt", "role", "rc", "started_at", "finished_at",
             "wall_seconds", "log_head", "log_tail", "log_truncated", "log_path",
             "value", "next", "promoted", "error", "spawn_error",
+            # NF-2026-02907: a recipe step's pin, its receipt(s) and per-step outcome.
+            "recipe", "recipe_receipt", "recipe_steps",
             *hub_resource_queue.CLASSIFICATION_KEYS)
     return {
         "schema_id": RECEIPT_SCHEMA_ID,
@@ -1449,7 +1585,10 @@ def _execute(
         if step["kind"] == KIND_RUN:
             runs = sum(1 for item in record.get("rows") or [] if item.get("name") == step["name"])
             log_path = path.parent / LOG_DIR / f"{step['name']}.{runs + 1}.log"
-            row.update(_run_step(step, tree, log_path, record, path, role))
+            if isinstance(step.get("recipe"), Mapping):  # NF-2026-02907: a pinned recipe step
+                row.update(_run_recipe_step(step, tree, log_path, record, path, role, root))
+            else:
+                row.update(_run_step(step, tree, log_path, record, path, role))
             row.update(hub_resource_queue.sigkill_classification(row.get("rc")))
             row.update(_excerpt(log_path))
         elif step["kind"] == KIND_DECIDE:

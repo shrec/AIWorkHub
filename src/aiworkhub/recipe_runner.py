@@ -47,13 +47,15 @@ import json
 import os
 import shutil
 import re
+import shlex
 import subprocess
 import sys
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from . import host_heavy_slots, platform_io, project_tools
 from . import tool_recipes as tr
@@ -326,6 +328,7 @@ def run_recipe(
     actor: tr.ActorIdentity | None = None,
     cwd: Path | None = None,
     memory_budget_bytes: int | None = None,
+    _receipt_sink: list[tr.InvocationReceipt] | None = None,
 ) -> dict[str, Any]:
     """Validate, execute and receipt one recipe invocation.
 
@@ -531,27 +534,21 @@ def run_recipe(
     # (g) The receipt tool_recipes already knows how to bind, now carrying what
     # was measured instead of the not-executed placeholders -- including WHO
     # ran it, which is the difference between "rows exist" and "this is used".
-    receipt = tr.build_receipt(
+    receipt, receipt_persisted, receipt_error = record_receipt(
+        root,
         validated,
-        repository=str(root),
         head=head,
-        timing=tr.TimingPlaceholder(
-            started_at=started_at,
-            finished_at=finished_at,
-            duration_seconds=duration,
-        ),
-        exit_state=tr.ExitPlaceholder(status=exit_status, exit_code=returncode),
+        started_at=started_at,
+        finished_at=finished_at,
+        duration_seconds=duration,
+        exit_status=exit_status,
+        returncode=returncode,
         actor=actor,
         returned_digest_bytes=returned_digest_bytes,
+        persist=persist_receipt,
     )
-    receipt_persisted = False
-    receipt_error = ""
-    if persist_receipt:
-        try:
-            store.put_receipt(root, receipt)
-            receipt_persisted = True
-        except Exception as exc:  # noqa: BLE001 - a store failure must not lose the run
-            receipt_error = f"{type(exc).__name__}: {exc}"[:240]
+    if _receipt_sink is not None:
+        _receipt_sink.append(receipt)
 
     digest["returned_digest_bytes"] = returned_digest_bytes
     digest["actor_kind"] = receipt.actor.kind
@@ -560,6 +557,50 @@ def run_recipe(
     if receipt_error:
         digest["receipt_error"] = receipt_error
     return digest
+
+
+def record_receipt(
+    repo_root: str | Path,
+    validated: tr.ValidatedInvocation,
+    *,
+    exit_status: str,
+    returncode: int | None,
+    head: str | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    duration_seconds: float | None = None,
+    actor: tr.ActorIdentity | None = None,
+    returned_digest_bytes: int | None = None,
+    persist: bool = True,
+) -> tuple[tr.InvocationReceipt, bool, str]:
+    """Bind one measured run's receipt and persist it: ``(receipt, persisted, error)``.
+
+    The ONE receipt writer for every surface that runs a recipe -- this
+    module's own runs, a ``recipe:`` validation row, a host-job recipe step and
+    each pipeline step -- so usage accrues identically wherever it ran. Only
+    what the caller measured is bound; an unmeasured timestamp stays ``None``.
+    A store failure never loses the run: it comes back as ``error``.
+    """
+    receipt = tr.build_receipt(
+        validated,
+        repository=str(repo_root),
+        head=head,
+        timing=tr.TimingPlaceholder(
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_seconds=duration_seconds,
+        ),
+        exit_state=tr.ExitPlaceholder(status=exit_status, exit_code=returncode),
+        actor=actor,
+        returned_digest_bytes=returned_digest_bytes,
+    )
+    if not persist:
+        return receipt, False, ""
+    try:
+        store.put_receipt(Path(repo_root), receipt)
+    except Exception as exc:  # noqa: BLE001 - a store failure must not lose the run
+        return receipt, False, f"{type(exc).__name__}: {exc}"[:240]
+    return receipt, True, ""
 
 
 def run_registered_recipe(
@@ -594,6 +635,538 @@ def run_registered_recipe(
         run_id=run_id,
         actor=actor,
     )
+
+
+# --- recipe references and pipelines (NF-2026-02907) ---------------------------
+#
+# A worker validation row and a host-job ``run`` step may name a stored recipe
+# as ``recipe:<id>[@<version>][#<digest>] [name=value ...]`` instead of typing
+# its argv again. The hub resolves it from the CANONICAL store at launch and
+# renders the argv through ``tool_recipes.validate_invocation`` -- the one gate
+# -- with NO granted capability unless the caller grants one, so a reference
+# never widens what a row may run: a write/network recipe is refused, and the
+# rendered argv still goes through the caller's own shell-free parser and
+# sandbox. :meth:`ResolvedRecipeRef.pinned` spells the reference with its
+# resolved version and digest; a pinned reference whose digest no longer
+# matches the store is refused (``recipe_digest_changed``), never re-resolved.
+# Every run writes its receipt through :func:`record_receipt`, so the recipe's
+# usage accrues wherever it ran.
+
+RECIPE_REF_PREFIX = "recipe:"
+MAX_REF_CHARS = 8192
+MAX_REF_PARAMS = 32
+MAX_REF_PARAM_CHARS = 1024
+REASON_REF_INVALID = "recipe_ref_invalid"
+REASON_REF_AMBIGUOUS = "recipe_ref_ambiguous"
+REASON_PIPELINE_NOT_SUPPORTED = "recipe_pipeline_not_supported_here"
+REF_KIND_RECIPE = "recipe"
+REF_KIND_PIPELINE = "pipeline"
+PIPELINE_RUN_SCHEMA_ID = "aiworkhub.recipe_runner.pipeline_run.v1"
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class RecipeRef:
+    """One parsed ``recipe:`` reference; ``params`` are the raw ``name=value`` strings."""
+
+    recipe_id: str
+    version: str | None = None
+    digest: str | None = None
+    params: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class ResolvedRecipeRef:
+    """A reference resolved against the store: its kind, pin and validated steps.
+
+    ``resolved_digest`` is the recipe's own manifest digest for a recipe; for a
+    pipeline it binds the pipeline digest AND every expanded step's recipe
+    digest and argv, so a nested pipeline or step recipe that changed is drift.
+    """
+
+    kind: str
+    recipe_id: str
+    version: str
+    entry_digest: str
+    resolved_digest: str
+    ref_params: tuple[tuple[str, str], ...]
+    steps: tuple[tr.ValidatedInvocation, ...]
+
+    def pinned(self) -> str:
+        head = f"{RECIPE_REF_PREFIX}{self.recipe_id}@{self.version}#{self.resolved_digest}"
+        # The head is built only from validated id/version/hex characters, so it
+        # stays unquoted and keeps the ``recipe:`` prefix at position 0.
+        params = (shlex.quote(f"{name}={value}") for name, value in self.ref_params)
+        return " ".join([head, *params])
+
+
+def is_recipe_ref(value: object) -> bool:
+    return isinstance(value, str) and value.startswith(RECIPE_REF_PREFIX)
+
+
+def _ref_error(message: str) -> tr.RecipeError:
+    return tr.RecipeError(REASON_REF_INVALID, message[:300])
+
+
+def parse_recipe_ref(text: object) -> RecipeRef:
+    """Parse ``recipe:<id>[@<version>][#<sha256>] [name=value ...]``; bounded, fail-closed."""
+    if (
+        not is_recipe_ref(text)
+        or len(str(text)) > MAX_REF_CHARS
+        or any(char in str(text) for char in "\x00\r\n")
+    ):
+        raise _ref_error(
+            "a recipe reference is 'recipe:<id>[@<version>][#<digest>] [name=value ...]' "
+            f"on one line of at most {MAX_REF_CHARS} characters"
+        )
+    try:
+        tokens = shlex.split(str(text))
+    except ValueError as exc:
+        raise _ref_error(f"recipe reference does not tokenize: {exc}") from exc
+    body = tokens[0][len(RECIPE_REF_PREFIX):]
+    body, has_digest, digest = body.partition("#")
+    recipe_id, has_version, version = body.partition("@")
+    if not tr._RECIPE_ID_RE.match(recipe_id):
+        raise _ref_error(f"invalid recipe id {recipe_id!r}")
+    if has_version and not tr._VERSION_RE.match(version):
+        raise _ref_error(f"invalid recipe version {version!r}")
+    if has_digest and not _DIGEST_RE.fullmatch(digest):
+        raise _ref_error("a pinned digest is 64 lowercase hexadecimal characters")
+    if len(tokens) - 1 > MAX_REF_PARAMS:
+        raise _ref_error(f"at most {MAX_REF_PARAMS} parameters, got {len(tokens) - 1}")
+    params: list[tuple[str, str]] = []
+    for token in tokens[1:]:
+        name, separator, value = token.partition("=")
+        if not separator or not tr._IDENTIFIER_RE.match(name):
+            raise _ref_error(f"parameter {token[:64]!r} is not name=value")
+        if any(name == seen for seen, _ in params):
+            raise _ref_error(f"parameter {name!r} given twice")
+        if len(value) > MAX_REF_PARAM_CHARS:
+            raise _ref_error(f"parameter {name!r} exceeds {MAX_REF_PARAM_CHARS} characters")
+        params.append((name, value))
+    return RecipeRef(recipe_id, version or None, digest or None, tuple(params))
+
+
+def _coerce_scalar(kind: tr.ParamType | None, raw: str, name: str) -> Any:
+    try:
+        if kind is tr.ParamType.INT:
+            return int(raw, 10)
+        if kind is tr.ParamType.FLOAT:
+            return float(raw)
+    except ValueError as exc:
+        raise tr.RecipeError(
+            tr.REASON_INVALID_TYPE, f"parameter {name!r} must be {kind.value}"
+        ) from exc
+    if kind is tr.ParamType.BOOL:
+        if raw not in ("true", "false"):
+            raise tr.RecipeError(tr.REASON_INVALID_TYPE, f"parameter {name!r} must be true or false")
+        return raw == "true"
+    return raw
+
+
+def coerce_ref_params(recipe: tr.Recipe, params: Iterable[tuple[str, str]]) -> dict[str, Any]:
+    """Typed values for a reference's raw ``name=value`` strings, per the manifest.
+
+    A LIST is comma-separated. An unknown name stays a string so
+    ``tool_recipes.validate_parameters`` refuses it with its own reason.
+    """
+    specs = {spec.name: spec for spec in recipe.parameters}
+    typed: dict[str, Any] = {}
+    for name, raw in params:
+        spec = specs.get(name)
+        if spec is None:
+            typed[name] = raw
+        elif spec.type is tr.ParamType.LIST:
+            items = [] if raw == "" else raw.split(",")
+            typed[name] = [_coerce_scalar(spec.item_type, item, name) for item in items]
+        else:
+            typed[name] = _coerce_scalar(spec.type, raw, name)
+    return typed
+
+
+def _catalogue(root: Path) -> tuple[tr.RecipeRegistry, dict[str, list[dict[str, Any]]]]:
+    pipelines: dict[str, list[dict[str, Any]]] = {}
+    for pipeline in store.list_pipelines(root):
+        pipelines.setdefault(str(pipeline["id"]), []).append(pipeline)
+    return store.load_registry(root), pipelines
+
+
+def _lookup(
+    registry: tr.RecipeRegistry,
+    pipelines: Mapping[str, list[dict[str, Any]]],
+    recipe_id: str,
+    version: str | None,
+) -> tuple[str, Any]:
+    if recipe_id in registry and recipe_id in pipelines:
+        raise tr.RecipeError(
+            REASON_REF_AMBIGUOUS, f"{recipe_id!r} names both a recipe and a pipeline"
+        )
+    if recipe_id in registry:
+        return REF_KIND_RECIPE, registry.get(recipe_id, version)
+    candidates = pipelines.get(recipe_id)
+    if not candidates:
+        raise tr.RecipeError(tr.REASON_UNKNOWN_RECIPE, f"unknown recipe {recipe_id!r}")
+    if version is None:
+        return REF_KIND_PIPELINE, max(candidates, key=lambda item: tr.version_key(item["version"]))
+    for candidate in candidates:
+        if candidate["version"] == version:
+            return REF_KIND_PIPELINE, candidate
+    raise tr.RecipeError(
+        tr.REASON_UNKNOWN_VERSION, f"unknown version {version!r} for pipeline {recipe_id!r}"
+    )
+
+
+def _expand_pipeline(
+    registry: tr.RecipeRegistry,
+    pipelines: Mapping[str, list[dict[str, Any]]],
+    pipeline: Mapping[str, Any],
+    stack: tuple[str, ...],
+    out: list[tr.ValidatedInvocation],
+    *,
+    capabilities: tuple[str, ...],
+    platform: str | None,
+) -> None:
+    """Depth-first expansion into validated steps; a cycle or a bound breach is refused."""
+    if len(stack) > store.MAX_PIPELINE_DEPTH:
+        raise tr.RecipeError(
+            store.REASON_PIPELINE_INVALID,
+            f"pipeline nesting exceeds {store.MAX_PIPELINE_DEPTH}: {' -> '.join(stack)}",
+        )
+    for step in pipeline["steps"]:
+        step_id = str(step["recipe_id"])
+        if step_id in stack:
+            raise tr.RecipeError(store.REASON_PIPELINE_CYCLE, " -> ".join([*stack, step_id]))
+        kind, entry = _lookup(registry, pipelines, step_id, step.get("version"))
+        if kind == REF_KIND_PIPELINE:
+            _expand_pipeline(
+                registry, pipelines, entry, (*stack, step_id), out,
+                capabilities=capabilities, platform=platform,
+            )
+        else:
+            out.append(
+                tr.validate_invocation(
+                    entry, step.get("params") or {}, platform=platform, capabilities=capabilities
+                )
+            )
+        if len(out) > store.MAX_PIPELINE_STEPS:
+            raise tr.RecipeError(
+                store.REASON_PIPELINE_INVALID,
+                f"pipeline expands to more than {store.MAX_PIPELINE_STEPS} steps",
+            )
+
+
+def resolve_recipe_ref(
+    repo_root: str | Path,
+    ref: str | RecipeRef,
+    *,
+    params: Mapping[str, Any] | None = None,
+    capabilities: Iterable[str] = (),
+    platform: str | None = None,
+    allow_pipeline: bool = True,
+) -> ResolvedRecipeRef:
+    """Resolve one reference from the store at ``repo_root``; every refusal is named.
+
+    ``params`` are already-typed values (a host-job step's JSON ``params``),
+    merged with the reference's own ``name=value`` strings; a name given both
+    ways is refused. Raises :class:`~aiworkhub.tool_recipes.RecipeError` with
+    ``unknown_recipe``/``unknown_version``, ``recipe_digest_changed`` for a
+    stale pin, ``recipe_pipeline_cycle`` for a cycle, or the manifest's own
+    parameter/capability reason.
+    """
+    root = Path(repo_root)
+    parsed = ref if isinstance(ref, RecipeRef) else parse_recipe_ref(ref)
+    granted = tuple(capabilities)
+    registry, pipelines = _catalogue(root)
+    kind, entry = _lookup(registry, pipelines, parsed.recipe_id, parsed.version)
+    if kind == REF_KIND_RECIPE:
+        supplied = coerce_ref_params(entry, parsed.params)
+        for name, value in dict(params or {}).items():
+            if name in supplied:
+                raise _ref_error(f"parameter {name!r} given twice")
+            supplied[name] = value
+        steps: tuple[tr.ValidatedInvocation, ...] = (
+            tr.validate_invocation(entry, supplied, platform=platform, capabilities=granted),
+        )
+        version, entry_digest = entry.version, entry.digest
+        resolved_digest = entry.digest
+    else:
+        if not allow_pipeline:
+            raise tr.RecipeError(
+                REASON_PIPELINE_NOT_SUPPORTED,
+                f"{parsed.recipe_id!r} is a pipeline; this surface runs exactly one command",
+            )
+        if parsed.params or params:
+            raise _ref_error("a pipeline reference takes no parameters; its steps declare theirs")
+        expanded: list[tr.ValidatedInvocation] = []
+        _expand_pipeline(
+            registry, pipelines, entry, (str(entry["id"]),), expanded,
+            capabilities=granted, platform=platform,
+        )
+        steps = tuple(expanded)
+        version, entry_digest = str(entry["version"]), str(entry["digest"])
+        resolved_digest = tr._sha256(tr.canonical_json({
+            "pipeline": entry_digest,
+            "steps": [[step.recipe.digest, list(step.argv)] for step in steps],
+        }))
+    if parsed.digest is not None and parsed.digest != resolved_digest:
+        raise tr.RecipeError(
+            REASON_RECIPE_DIGEST_CHANGED,
+            f"recipe reference {parsed.recipe_id!r} is pinned to {parsed.digest[:16]} but the "
+            f"store now resolves {resolved_digest[:16]}; re-pin it deliberately",
+        )
+    return ResolvedRecipeRef(
+        kind=kind,
+        recipe_id=parsed.recipe_id,
+        version=version,
+        entry_digest=entry_digest,
+        resolved_digest=resolved_digest,
+        ref_params=parsed.params,
+        steps=steps,
+    )
+
+
+def pin_recipe_ref(repo_root: str | Path, ref: str, **kwargs: Any) -> str:
+    """The reference spelled with its resolved version and digest (for a card at creation)."""
+    return resolve_recipe_ref(repo_root, ref, **kwargs).pinned()
+
+
+@dataclass(frozen=True)
+class ValidationRecipeRow:
+    """One ``recipe:`` validation row: the card's text and the command the lane runs."""
+
+    index: int
+    row: str
+    command: str
+    resolved: ResolvedRecipeRef
+
+
+def resolve_validation_rows(
+    repo_root: str | Path,
+    rows: Sequence[str],
+    *,
+    error: type[Exception],
+    parse: Callable[[str], list[str]],
+) -> dict[int, ValidationRecipeRow]:
+    """Resolve every ``recipe:`` row BEFORE any row runs; refuse the batch otherwise.
+
+    ``repo_root`` is the canonical repository (never a candidate worktree, so a
+    candidate cannot plant a store). Each row renders one argv with no granted
+    capability; the command string must read back through ``parse`` (the
+    lane's own shell-free validation parser) to exactly that argv, so a recipe
+    can never smuggle an env assignment or ``cd`` prefix into a row. A pipeline
+    is refused here: a validation row is one command and one result.
+    """
+    resolved_rows: dict[int, ValidationRecipeRow] = {}
+    for index, row in enumerate(rows):
+        if not is_recipe_ref(row):
+            continue
+        try:
+            resolved = resolve_recipe_ref(repo_root, row, allow_pipeline=False)
+        except Exception as exc:  # noqa: BLE001 - every refusal is named and fails the batch
+            reason = getattr(exc, "reason", type(exc).__name__)
+            raise error(f"validation_recipe_ref_refused:{index}:{reason}:{exc}"[:300]) from exc
+        argv = list(resolved.steps[0].argv)
+        command = shlex.join(argv)
+        try:
+            parsed = parse(command)
+        except error as exc:
+            raise error(f"validation_recipe_ref_refused:{index}:not_shell_free:{exc}"[:300]) from exc
+        if parsed != argv:
+            raise error(f"validation_recipe_ref_refused:{index}:not_shell_free")
+        resolved_rows[index] = ValidationRecipeRow(index, str(row), command, resolved)
+    return resolved_rows
+
+
+def _measured_exit(result: Mapping[str, Any]) -> tuple[str, int | None] | None:
+    """The receipt exit for one lane result row, or ``None`` when it never ran."""
+    if result.get("skipped_after_timeout") is True:  # validation_runner's never-launched row
+        return None
+    if result.get("timed_out") is True:
+        return tr.EXIT_STATUS_TIMEOUT, None
+    if result.get("launch_error"):
+        return tr.EXIT_STATUS_SPAWN_FAILED, None
+    code = result.get("returncode")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return tr.EXIT_STATUS_COMPLETED, code
+    return None
+
+
+def record_validation_receipts(
+    repo_root: str | Path,
+    recipe_rows: Mapping[int, ValidationRecipeRow],
+    results: list[dict[str, Any]],
+) -> None:
+    """One receipt per ``recipe:`` row that ran -- passing, failing or timed out.
+
+    Annotates the row's result in place with the pin and receipt identity; a
+    row that never ran (skipped after a timeout) records no receipt and says so.
+    """
+    for index, item in recipe_rows.items():
+        if index >= len(results) or results[index].get("command") != item.row:
+            continue
+        result = results[index]
+        result.update(
+            recipe_id=item.resolved.recipe_id,
+            recipe_version=item.resolved.version,
+            recipe_digest=item.resolved.resolved_digest,
+            recipe_ref=item.resolved.pinned(),
+        )
+        measured = _measured_exit(result)
+        if measured is None:
+            result["recipe_receipt_skipped"] = "not_run"
+            continue
+        duration = result.get("duration_seconds")
+        receipt, persisted, error = record_receipt(
+            repo_root,
+            item.resolved.steps[0],
+            exit_status=measured[0],
+            returncode=measured[1],
+            duration_seconds=(
+                float(duration)
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                else None
+            ),
+        )
+        result["recipe_receipt_digest"] = receipt.digest
+        result["recipe_receipt_persisted"] = persisted
+        if error:
+            result["recipe_receipt_error"] = error
+
+
+def _step_failed(receipt: tr.InvocationReceipt) -> bool:
+    return receipt.exit.status != tr.EXIT_STATUS_COMPLETED or receipt.exit.exit_code != 0
+
+
+def record_pipeline_receipt(
+    repo_root: str | Path,
+    resolved: ResolvedRecipeRef,
+    step_receipts: Sequence[tr.InvocationReceipt | None],
+    *,
+    step_errors: Mapping[int, str] | None = None,
+    persist: bool = True,
+) -> tuple[dict[str, Any], bool, str]:
+    """Bind one combined receipt that keeps every step's own receipt.
+
+    A step without a receipt either was refused (``step_errors``) or was
+    skipped because an earlier step failed (fail-fast). Returns
+    ``(payload, persisted, error)``; a store failure never loses the run.
+    """
+    errors = dict(step_errors or {})
+    steps: list[dict[str, Any]] = []
+    failed_step: int | None = None
+    for index, validated in enumerate(resolved.steps):
+        receipt = step_receipts[index] if index < len(step_receipts) else None
+        entry: dict[str, Any] = {
+            "index": index,
+            "recipe_id": validated.recipe.id,
+            "recipe_version": validated.recipe.version,
+            "recipe_digest": validated.recipe.digest,
+        }
+        if receipt is not None:
+            entry.update(
+                state="ran",
+                exit_status=receipt.exit.status,
+                exit_code=receipt.exit.exit_code,
+                receipt_digest=receipt.digest,
+                receipt=tr.receipt_payload(receipt),
+            )
+            if failed_step is None and _step_failed(receipt):
+                failed_step = index
+        elif index in errors:
+            entry.update(state="refused", error=str(errors[index])[:240])
+            if failed_step is None:
+                failed_step = index
+        else:
+            entry["state"] = "skipped"
+        steps.append(entry)
+    completed = failed_step is None and all(entry["state"] == "ran" for entry in steps)
+    payload: dict[str, Any] = {
+        "schema_id": store.PIPELINE_RECEIPT_SCHEMA_ID,
+        "pipeline_id": resolved.recipe_id,
+        "pipeline_version": resolved.version,
+        "pipeline_digest": resolved.entry_digest,
+        "resolved_digest": resolved.resolved_digest,
+        "repository": str(repo_root),
+        "status": "completed" if completed else "failed",
+        "failed_step": failed_step,
+        "steps": steps,
+    }
+    payload["digest"] = store.pipeline_receipt_digest(payload)
+    if not persist:
+        return payload, False, ""
+    try:
+        store.put_pipeline_receipt(Path(repo_root), payload)
+    except Exception as exc:  # noqa: BLE001 - a store failure must not lose the run
+        return payload, False, f"{type(exc).__name__}: {exc}"[:240]
+    return payload, True, ""
+
+
+def run_pipeline(
+    repo_root: str | Path,
+    ref: str | RecipeRef,
+    *,
+    grant_capabilities: Iterable[str] = (),
+    platform: str | None = None,
+    head: str | None = None,
+    actor: tr.ActorIdentity | None = None,
+    cwd: Path | None = None,
+) -> dict[str, Any]:
+    """Resolve a reference and run its steps in order, stopping at the first failure.
+
+    Each step runs through :func:`run_recipe` (so each persists its own
+    receipt); a pipeline then binds ONE combined receipt keeping every step's
+    receipt. A step refused at run time (an unavailable executable) fails the
+    pipeline there; the steps after the failure are skipped, never run.
+    """
+    root = Path(repo_root)
+    granted = tuple(grant_capabilities)
+    resolved = resolve_recipe_ref(root, ref, capabilities=granted, platform=platform)
+    receipts: list[tr.InvocationReceipt | None] = []
+    step_errors: dict[int, str] = {}
+    digests: list[dict[str, Any]] = []
+    for index, validated in enumerate(resolved.steps):
+        sink: list[tr.InvocationReceipt] = []
+        try:
+            digest = run_recipe(
+                root, validated.recipe, dict(validated.normalized_parameters),
+                grant_capabilities=granted, platform=platform, head=head, actor=actor,
+                cwd=cwd, _receipt_sink=sink,
+            )
+        except tr.RecipeErrorBase as exc:
+            step_errors[index] = f"{exc.reason}: {exc}"
+            receipts.append(None)
+            digests.append({"recipe_id": validated.recipe.id, "error": step_errors[index][:240]})
+            break
+        receipts.append(sink[0] if sink else None)
+        digests.append(digest)
+        if digest.get("exit_status") != tr.EXIT_STATUS_COMPLETED or digest.get("returncode") != 0:
+            break
+    reply: dict[str, Any] = {
+        "schema_id": PIPELINE_RUN_SCHEMA_ID,
+        "kind": resolved.kind,
+        "recipe_id": resolved.recipe_id,
+        "version": resolved.version,
+        "resolved_digest": resolved.resolved_digest,
+        "steps": digests,
+        "skipped_steps": len(resolved.steps) - len(digests),
+    }
+    if resolved.kind != REF_KIND_PIPELINE:
+        last = digests[-1]
+        ok = last.get("exit_status") == tr.EXIT_STATUS_COMPLETED and last.get("returncode") == 0
+        reply.update(status="completed" if ok else "failed", failed_step=None if ok else 0)
+        return reply
+    payload, persisted, error = record_pipeline_receipt(
+        root, resolved, receipts, step_errors=step_errors
+    )
+    reply.update(
+        status=payload["status"],
+        failed_step=payload["failed_step"],
+        receipt_digest=payload["digest"],
+        receipt_persisted=persisted,
+    )
+    if error:
+        reply["receipt_error"] = error
+    return reply
 
 
 DETACHED_SCHEMA_ID = "aiworkhub.recipe_runner.detached.v1"
@@ -1010,16 +1583,35 @@ __all__ = [
     "REASON_MEMORY_PROBE_UNAVAILABLE",
     "REASON_NONDETERMINISTIC_ARGV",
     "REASON_OUTPUT_UNWRITABLE",
+    "REASON_PIPELINE_NOT_SUPPORTED",
     "REASON_PROJECT_TOOL_CHANGED",
     "REASON_RECIPE_DIGEST_CHANGED",
+    "REASON_REF_AMBIGUOUS",
+    "REASON_REF_INVALID",
     "REASON_SPAWN_FAILED",
     "REASON_UNKNOWN_RUN",
+    "RECIPE_REF_PREFIX",
     "RECIPE_RUNS_REL",
+    "REF_KIND_PIPELINE",
+    "REF_KIND_RECIPE",
     "SCHEMA_ID",
+    "RecipeRef",
     "RecipeRunError",
+    "ResolvedRecipeRef",
+    "ValidationRecipeRow",
     "build_environment",
+    "coerce_ref_params",
+    "is_recipe_ref",
+    "parse_recipe_ref",
+    "pin_recipe_ref",
     "read_detached_status",
+    "record_pipeline_receipt",
+    "record_receipt",
+    "record_validation_receipts",
     "resolve_executable",
+    "resolve_recipe_ref",
+    "resolve_validation_rows",
+    "run_pipeline",
     "run_recipe",
     "run_registered_recipe",
     "start_detached_run",

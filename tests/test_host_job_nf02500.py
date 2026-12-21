@@ -699,3 +699,158 @@ def test_promote_refuses_a_symlinked_destination_parent(plain_repo: Path, db: Pa
             "host_job_promote_destination_symlink:out/result.txt"
         )
         assert list(target.iterdir()) == []
+
+
+# --- NF-2026-02907: a run step may name a stored recipe instead of argv ----------
+
+
+def _job_recipe(version: str = "1.0.0"):
+    from aiworkhub import tool_recipes as tr
+
+    return tr.Recipe(
+        id="job-step",
+        version=version,
+        task_kind=tr.TaskKind.TEST,
+        parameters=(tr.ParamSpec("name", tr.ParamType.STR, required=True),),
+        argv=(tr.lit("python"), tr.lit("job.py"), tr.slot("name")),
+    )
+
+
+def test_recipe_step_is_pinned_at_start_runs_and_writes_recipe_receipts(repo: Path, db: Path) -> None:
+    from aiworkhub import tool_recipes_store as store
+
+    recipe = _job_recipe()
+    store.put_recipe(repo, recipe)
+    steps = [
+        {"name": "build", "recipe": "recipe:job-step name=build"},
+        {"name": "measure", "recipe": "job-step", "params": {"name": "measure"}},
+    ]
+
+    reply = _start(repo, db, steps)
+    record = host_job.run_job(reply["record_path"])
+
+    assert record["state"] == host_job.STATE_COMPLETED, record.get("rows")
+    pinned = record["steps"][0]["recipe"]
+    assert pinned["digest"] == recipe.digest and pinned["version"] == "1.0.0"
+    assert pinned["ref"] == f"recipe:job-step@1.0.0#{recipe.digest} name=build"
+    assert pinned["argvs"] == [["python", "job.py", "build"]]
+    assert _counts(reply) == {"build": 1, "measure": 1}
+    stored = store.list_receipts(repo, recipe_id="job-step")
+    assert len(stored) == 2
+    assert all(item["exit"]["exit_code"] == 0 for item in stored)
+    receipt = json.loads(Path(record["receipt_path"]).read_text(encoding="utf-8"))
+    digests = {step["recipe_receipt"]["receipt_digest"] for step in receipt["steps"]}
+    assert digests == {item["digest"] for item in stored}
+    assert "ran build 1" in receipt["steps"][0]["log_tail"]
+
+
+def test_recipe_step_refuses_an_unknown_recipe_at_start(repo: Path, db: Path) -> None:
+    with pytest.raises(host_job.HostJobError) as refused:
+        host_job.start(repo, [{"name": "build", "recipe": "recipe:missing"}], db_path=db, spawn=False)
+    assert refused.value.reason == "host_job_recipe_refused"
+    with pytest.raises(host_job.HostJobError) as both:
+        host_job.parse_spec(
+            [{"name": "build", "recipe": "job-step", "argv": [PY, "job.py", "build"]}],
+            repo_root=repo,
+        )
+    assert both.value.reason == "host_job_recipe_and_argv"
+
+
+def test_recipe_pipeline_step_fails_fast_with_one_combined_receipt(repo: Path, db: Path) -> None:
+    from aiworkhub import tool_recipes_store as store
+
+    store.put_recipe(repo, _job_recipe())
+    store.put_pipeline(
+        repo, "job-chain", "1.0.0",
+        [
+            {"recipe_id": "job-step", "params": {"name": "build"}},
+            {"recipe_id": "job-step", "params": {"name": "fail"}},
+            {"recipe_id": "job-step", "params": {"name": "measure"}},
+        ],
+    )
+
+    reply = _start(repo, db, [{"name": "chain", "recipe": "recipe:job-chain"}])
+    record = host_job.run_job(reply["record_path"])
+
+    assert record["state"] == host_job.STATE_FAILED
+    row = record["rows"][-1]
+    assert row["rc"] == 3 and [step["rc"] for step in row["recipe_steps"]] == [0, 3]
+    assert _counts(reply) == {"build": 1, "fail": 1}
+    outcome = row["recipe_receipt"]
+    assert outcome["status"] == "failed" and outcome["failed_step"] == 1
+    assert outcome["skipped_steps"] == 1 and outcome["receipt_persisted"] is True
+    combined = store.list_pipeline_receipts(repo, pipeline_id="job-chain")
+    assert [item["digest"] for item in combined] == [outcome["receipt_digest"]]
+    assert [step["state"] for step in combined[0]["steps"]] == ["ran", "ran", "skipped"]
+
+
+def test_recipe_step_refuses_digest_drift_after_the_job_was_queued(repo: Path, db: Path) -> None:
+    from aiworkhub import tool_recipes_store as store
+
+    store.put_recipe(repo, _job_recipe())
+    store.put_pipeline(
+        repo, "job-chain", "1.0.0", [{"recipe_id": "job-step", "params": {"name": "build"}}]
+    )
+    reply = _start(repo, db, [{"name": "chain", "recipe": "recipe:job-chain"}])
+    # The unversioned step now resolves to a different manifest: the pin no longer holds.
+    store.put_recipe(repo, _job_recipe("2.0.0"))
+
+    record = host_job.run_job(reply["record_path"])
+
+    assert record["state"] == host_job.STATE_FAILED
+    assert "recipe_digest_changed" in record["rows"][-1]["error"]
+    assert not (Path(reply["tree"]) / "counts.json").exists()
+
+
+def test_recipe_pipeline_step_executes_fail_fast_without_git(tmp_path: Path) -> None:
+    """The step loop's recipe path on a plain directory tree (no git checkout needed)."""
+    from aiworkhub import tool_recipes_store as store
+
+    root, tree = tmp_path / "canonical", tmp_path / "tree"
+    root.mkdir()
+    tree.mkdir()
+    (tree / "job.py").write_text(JOB_SCRIPT, encoding="utf-8")
+    (tree / "version.txt").write_text("v1\n", encoding="utf-8")
+    store.put_recipe(root, _job_recipe())
+    store.put_pipeline(
+        root, "job-chain", "1.0.0",
+        [
+            {"recipe_id": "job-step", "params": {"name": "build"}},
+            {"recipe_id": "job-step", "params": {"name": "fail"}},
+            {"recipe_id": "job-step", "params": {"name": "measure"}},
+        ],
+    )
+    spec = host_job.parse_spec([{"name": "chain", "recipe": "recipe:job-chain"}], repo_root=root)
+    step = spec["steps"][0]
+    assert "argv" not in step and step["recipe"]["kind"] == "pipeline"
+    assert step["recipe"]["argvs"] == [
+        ["python", "job.py", "build"], ["python", "job.py", "fail"], ["python", "job.py", "measure"]
+    ]
+    path = tmp_path / "job" / host_job.RECORD_FILE
+    path.parent.mkdir()
+    record: dict = {"attempt": 1, "rows": []}
+
+    row = host_job._execute(step, record, path, root, tree, "step")
+
+    assert row["rc"] == 3, (row.get("error"), row.get("log_tail"))
+    assert [item["rc"] for item in row["recipe_steps"]] == [0, 3]
+    assert json.loads((tree / "counts.json").read_text()) == {"build": 1, "fail": 1}
+    assert "build broke" in row["log_tail"]
+    outcome = row["recipe_receipt"]
+    assert outcome["status"] == "failed" and outcome["failed_step"] == 1
+    assert outcome["skipped_steps"] == 1 and outcome["receipt_persisted"] is True
+    combined = store.list_pipeline_receipts(root, pipeline_id="job-chain")
+    assert [item["digest"] for item in combined] == [outcome["receipt_digest"]]
+    assert {item["digest"] for item in store.list_receipts(root, recipe_id="job-step")} == {
+        item["receipt_digest"] for item in row["recipe_steps"]
+    }
+
+    # Drift after the spec was pinned: the step is refused before anything runs.
+    store.put_recipe(root, _job_recipe("2.0.0"))
+    refused = host_job._execute(step, record, path, root, tree, "step")
+    assert refused["rc"] == 1 and "recipe_digest_changed" in refused["error"]
+    assert json.loads((tree / "counts.json").read_text()) == {"build": 1, "fail": 1}
+
+    with pytest.raises(host_job.HostJobError) as unknown:
+        host_job.parse_spec([{"name": "x", "recipe": "recipe:missing"}], repo_root=root)
+    assert unknown.value.reason == "host_job_recipe_refused"

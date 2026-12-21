@@ -60,7 +60,7 @@ import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from . import tool_recipes
 from .roadmap_store import connect_store_db, connect_store_readonly
@@ -155,6 +155,23 @@ CREATE TABLE IF NOT EXISTS tool_recipe_retirements (
     retired_at TEXT NOT NULL,
     actor TEXT NOT NULL,
     PRIMARY KEY (recipe_id, version)
+);
+CREATE TABLE IF NOT EXISTS tool_recipe_pipelines (
+    pipeline_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (pipeline_id, version)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tool_recipe_pipelines_digest
+    ON tool_recipe_pipelines(digest);
+CREATE TABLE IF NOT EXISTS tool_recipe_pipeline_receipts (
+    receipt_digest TEXT NOT NULL PRIMARY KEY,
+    pipeline_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
 );
 """
 
@@ -309,6 +326,16 @@ def put_recipe(
             conn.close()
 
 
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    """Whether this (possibly older, read-only) database has table ``name``."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
 def _has_retirements(conn: sqlite3.Connection) -> bool:
     """Whether this (possibly older, read-only) database has the retirements table.
 
@@ -318,13 +345,7 @@ def _has_retirements(conn: sqlite3.Connection) -> bool:
     report the whole registry as empty -- so the filter applies only when the
     table is really there.
     """
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
-            (_RETIREMENTS_TABLE,),
-        ).fetchone()
-        is not None
-    )
+    return _has_table(conn, _RETIREMENTS_TABLE)
 
 
 def retire_recipe(
@@ -1043,3 +1064,367 @@ def actor_totals(
         "attributed_runs": runs - unattributed,
         "unattributed_runs": unattributed,
     }
+
+
+# ---------------------------------------------------------------------------
+# Recipe pipelines (NF-2026-02907).
+#
+# A pipeline is an ordered list of steps, each naming another recipe -- or
+# another pipeline -- by id (optionally version) with that step's own params.
+# ``tool_recipes.Recipe`` has no step field and its digest spans every field,
+# so a pipeline is an ADDITIVE sibling table with the manifest table's posture:
+# exact-identity immutable rows, a UNIQUE digest, fail-closed reads. A step may
+# name an id that is not registered yet (``recipe_runner`` refuses it when the
+# pipeline resolves, never skips it); a step graph that closes a cycle is
+# refused here at write time and again by ``recipe_runner`` at resolution.
+#
+# The combined receipt of one pipeline run is content, keyed by its own digest,
+# and keeps every step's own receipt payload; each step's receipt is ALSO
+# persisted through :func:`put_receipt`, so recipe usage accrues per step.
+# ---------------------------------------------------------------------------
+
+PIPELINE_SCHEMA_ID = "aiworkhub.tool_recipe_pipelines.v1"
+PIPELINE_RECEIPT_SCHEMA_ID = "aiworkhub.tool_recipe_pipeline_receipts.v1"
+MAX_PIPELINE_STEPS = 32
+MAX_PIPELINE_DEPTH = 8
+MAX_PIPELINE_STEP_PARAMS = 32
+MAX_PIPELINE_PURPOSE_CHARS = 1000
+REASON_PIPELINE_CYCLE = "recipe_pipeline_cycle"
+REASON_PIPELINE_INVALID = "recipe_pipeline_invalid"
+_PIPELINES_TABLE = "tool_recipe_pipelines"
+_PIPELINE_RECEIPTS_TABLE = "tool_recipe_pipeline_receipts"
+
+
+class ToolRecipePipelineError(ToolRecipeStoreError):
+    """A refused pipeline write or payload; ``reason`` is a stable code."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(f"{reason}: {message}")
+        self.reason = reason
+
+
+def _identity(value: Any, label: str, *, version: bool = False) -> str:
+    pattern = tool_recipes._VERSION_RE if version else tool_recipes._RECIPE_ID_RE
+    if (
+        not isinstance(value, str)
+        or not pattern.match(value)
+        or (version and not any(char.isdigit() for char in value))
+    ):
+        raise ToolRecipePipelineError(REASON_PIPELINE_INVALID, f"invalid {label} {value!r}")
+    return value
+
+
+def _pipeline_step(raw: Any, index: int) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ToolRecipePipelineError(REASON_PIPELINE_INVALID, f"step {index} is not an object")
+    unknown = sorted(set(raw) - {"recipe_id", "version", "params"})
+    if unknown:
+        raise ToolRecipePipelineError(
+            REASON_PIPELINE_INVALID, f"step {index} has unknown keys {unknown}"
+        )
+    step: dict[str, Any] = {"recipe_id": _identity(raw.get("recipe_id"), f"step {index} recipe_id")}
+    if raw.get("version") is not None:
+        step["version"] = _identity(raw["version"], f"step {index} version", version=True)
+    params = raw.get("params") or {}
+    if not isinstance(params, dict) or len(params) > MAX_PIPELINE_STEP_PARAMS:
+        raise ToolRecipePipelineError(
+            REASON_PIPELINE_INVALID,
+            f"step {index} params must be an object of at most {MAX_PIPELINE_STEP_PARAMS} entries",
+        )
+    for name in params:
+        if not isinstance(name, str) or not tool_recipes._IDENTIFIER_RE.match(name):
+            raise ToolRecipePipelineError(
+                REASON_PIPELINE_INVALID, f"step {index} param name {name!r} is invalid"
+            )
+    try:
+        step["params"] = json.loads(tool_recipes.canonical_json(params))
+    except (TypeError, ValueError) as exc:
+        raise ToolRecipePipelineError(
+            REASON_PIPELINE_INVALID, f"step {index} params are not JSON values: {exc}"
+        ) from exc
+    return step
+
+
+def pipeline_payload(
+    pipeline_id: str, version: str, steps: Any, *, purpose: str = ""
+) -> dict[str, Any]:
+    """The canonical, validated payload of one pipeline; every refusal names its cause."""
+    _identity(pipeline_id, "pipeline id")
+    _identity(version, "pipeline version", version=True)
+    if not isinstance(purpose, str) or len(purpose) > MAX_PIPELINE_PURPOSE_CHARS:
+        raise ToolRecipePipelineError(REASON_PIPELINE_INVALID, "purpose must be a short str")
+    if not isinstance(steps, (list, tuple)) or not 1 <= len(steps) <= MAX_PIPELINE_STEPS:
+        raise ToolRecipePipelineError(
+            REASON_PIPELINE_INVALID, f"steps must be a list of 1..{MAX_PIPELINE_STEPS} entries"
+        )
+    normalized = [_pipeline_step(raw, index) for index, raw in enumerate(steps)]
+    for step in normalized:
+        if step["recipe_id"] == pipeline_id:
+            raise ToolRecipePipelineError(
+                REASON_PIPELINE_CYCLE, f"{pipeline_id} -> {pipeline_id}"
+            )
+    return {
+        "schema_id": PIPELINE_SCHEMA_ID,
+        "id": pipeline_id,
+        "version": version,
+        "purpose": purpose,
+        "steps": normalized,
+    }
+
+
+def pipeline_digest(payload: Mapping[str, Any]) -> str:
+    """SHA-256 over the canonical payload (any ``digest`` key excluded)."""
+    body = {key: value for key, value in payload.items() if key != "digest"}
+    return tool_recipes._sha256(tool_recipes.canonical_json(body))
+
+
+def find_pipeline_cycle(graph: Mapping[str, Iterable[str]], start: str) -> list[str] | None:
+    """The first id path that leads from ``start`` back to itself, or ``None``.
+
+    ``graph`` maps a pipeline id to the ids its steps name (all versions
+    folded: a cycle through any version is a cycle). Iterative and bounded by
+    the graph it is handed.
+    """
+    path = [start]
+    stack = [iter(sorted(graph.get(start, ())))]
+    seen = {start}
+    while stack:
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+            path.pop()
+            continue
+        if child == start:
+            return [*path, child]
+        if child in seen or child not in graph:
+            continue
+        seen.add(child)
+        path.append(child)
+        stack.append(iter(sorted(graph[child])))
+    return None
+
+
+def _row_to_pipeline(row: sqlite3.Row) -> dict[str, Any]:
+    """Reconstruct and verify one stored pipeline, failing closed on tampering."""
+    stored = json.loads(row["payload_json"])
+    if not isinstance(stored, dict):
+        raise ToolRecipeStoreIntegrityError("stored pipeline payload is not an object")
+    payload = pipeline_payload(
+        stored.get("id"), stored.get("version"), stored.get("steps"),
+        purpose=stored.get("purpose", ""),
+    )
+    digest = pipeline_digest(payload)
+    if digest != row["digest"] or payload["id"] != row["pipeline_id"]:
+        raise ToolRecipeStoreIntegrityError(
+            f"stored digest for pipeline {row['pipeline_id']!r}@{row['version']!r} does not "
+            "match its recomputed payload digest"
+        )
+    return {**payload, "digest": digest}
+
+
+def _step_graph(pipelines: Iterable[Mapping[str, Any]]) -> dict[str, set[str]]:
+    graph: dict[str, set[str]] = {}
+    for pipeline in pipelines:
+        graph.setdefault(str(pipeline["id"]), set()).update(
+            str(step["recipe_id"]) for step in pipeline["steps"]
+        )
+    return graph
+
+
+def put_pipeline(
+    repo_root: str | Path,
+    pipeline_id: str,
+    version: str,
+    steps: Any,
+    *,
+    purpose: str = "",
+) -> dict[str, Any]:
+    """Persist one pipeline with exact-identity immutability; a cycle is refused.
+
+    Refuses an id that is already a registered recipe id (a ``recipe:<id>``
+    reference must name exactly one thing), a second write to the same
+    ``(id, version)``, a digest already bound elsewhere, and any step graph
+    that, together with the stored pipelines, leads back to ``pipeline_id``.
+    """
+    payload = pipeline_payload(pipeline_id, version, steps, purpose=purpose)
+    digest = pipeline_digest(payload)
+    conn = _connect(repo_root)
+    try:
+        ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute(
+            "SELECT 1 FROM tool_recipes WHERE recipe_id=? LIMIT 1", (pipeline_id,)
+        ).fetchone():
+            raise ToolRecipeStoreConflictError(
+                f"{pipeline_id!r} is already a registered recipe id"
+            )
+        if conn.execute(
+            "SELECT 1 FROM tool_recipe_pipelines WHERE pipeline_id=? AND version=?",
+            (pipeline_id, version),
+        ).fetchone():
+            raise ToolRecipeStoreConflictError(
+                f"pipeline {pipeline_id!r}@{version!r} is already stored and immutable"
+            )
+        if conn.execute(
+            "SELECT 1 FROM tool_recipe_pipelines WHERE digest=?", (digest,)
+        ).fetchone():
+            raise ToolRecipeStoreConflictError(
+                f"pipeline digest {digest} is already bound and cannot be rebound"
+            )
+        rows = conn.execute(
+            "SELECT * FROM tool_recipe_pipelines ORDER BY pipeline_id, version LIMIT ?",
+            (MAX_LOAD_LIMIT + 1,),
+        ).fetchall()
+        if len(rows) > MAX_LOAD_LIMIT:
+            raise ToolRecipePipelineError(
+                REASON_PIPELINE_INVALID,
+                f"more than {MAX_LOAD_LIMIT} stored pipelines: the cycle check cannot be complete",
+            )
+        existing = [_row_to_pipeline(row) for row in rows]
+        cycle = find_pipeline_cycle(_step_graph([*existing, payload]), pipeline_id)
+        if cycle is not None:
+            raise ToolRecipePipelineError(REASON_PIPELINE_CYCLE, " -> ".join(cycle))
+        conn.execute(
+            "INSERT INTO tool_recipe_pipelines "
+            "(pipeline_id,version,digest,payload_json,created_at) VALUES (?,?,?,?,?)",
+            (pipeline_id, version, digest, tool_recipes.canonical_json(payload), _utcnow()),
+        )
+        conn.commit()
+        return {
+            "schema_id": PIPELINE_SCHEMA_ID,
+            "pipeline_id": pipeline_id,
+            "version": version,
+            "digest": digest,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def list_pipelines(
+    repo_root: str | Path, *, limit: int = DEFAULT_LOAD_LIMIT
+) -> list[dict[str, Any]]:
+    """Stored pipelines, bounded and fail-closed. Never creates the database.
+
+    An absent database or one that predates the pipelines table holds no
+    pipelines; a stored row whose digest does not cover its payload raises.
+    """
+    path = _db_path(repo_root)
+    if not path.exists():
+        return []
+    bounded = max(1, min(int(limit), MAX_LOAD_LIMIT))
+    try:
+        conn = connect_store_readonly(repo_root, path)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    conn.row_factory = sqlite3.Row
+    try:
+        if not _has_table(conn, _PIPELINES_TABLE):
+            return []
+        rows = conn.execute(
+            "SELECT * FROM tool_recipe_pipelines ORDER BY pipeline_id, version LIMIT ?",
+            (bounded,),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    return [_row_to_pipeline(row) for row in rows]
+
+
+def pipeline_receipt_digest(payload: Mapping[str, Any]) -> str:
+    """SHA-256 over a combined receipt (``digest``/``created_at`` excluded)."""
+    body = {k: v for k, v in payload.items() if k not in ("digest", "created_at")}
+    return tool_recipes._sha256(tool_recipes.canonical_json(body))
+
+
+def put_pipeline_receipt(repo_root: str | Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Persist one combined pipeline receipt, keyed by its own digest.
+
+    Every embedded step receipt must still match its own digest, so a combined
+    receipt can never carry a step receipt that was edited after it was bound.
+    """
+    if not isinstance(payload, Mapping) or payload.get("schema_id") != PIPELINE_RECEIPT_SCHEMA_ID:
+        raise ToolRecipeStoreError("put_pipeline_receipt requires a pipeline receipt payload")
+    for step in payload.get("steps") or ():
+        receipt = step.get("receipt") if isinstance(step, Mapping) else None
+        if receipt is not None and tool_recipes.receipt_digest(receipt) != step.get("receipt_digest"):
+            raise ToolRecipeStoreIntegrityError("a step receipt does not match its own digest")
+    digest = pipeline_receipt_digest(payload)
+    if payload.get("digest") not in (None, digest):
+        raise ToolRecipeStoreIntegrityError("pipeline receipt digest does not cover its payload")
+    body = {k: v for k, v in payload.items() if k not in ("digest", "created_at")}
+    conn = _connect(repo_root)
+    try:
+        ensure_schema(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            "SELECT 1 FROM tool_recipe_pipeline_receipts WHERE receipt_digest=?", (digest,)
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                "INSERT INTO tool_recipe_pipeline_receipts "
+                "(receipt_digest,pipeline_id,version,payload_json,created_at) VALUES (?,?,?,?,?)",
+                (
+                    digest, str(payload.get("pipeline_id")), str(payload.get("pipeline_version")),
+                    tool_recipes.canonical_json(body), _utcnow(),
+                ),
+            )
+        conn.commit()
+        return {
+            "schema_id": PIPELINE_RECEIPT_SCHEMA_ID,
+            "receipt_digest": digest,
+            "pipeline_id": str(payload.get("pipeline_id")),
+            "version": str(payload.get("pipeline_version")),
+            "stored": existing is None,
+        }
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def list_pipeline_receipts(
+    repo_root: str | Path,
+    *,
+    limit: int = DEFAULT_RECEIPT_LOAD_LIMIT,
+    pipeline_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Combined pipeline receipts newest-first, bounded and fail-closed."""
+    path = _db_path(repo_root)
+    if not path.exists():
+        return []
+    bounded = max(1, min(int(limit), MAX_RECEIPT_LOAD_LIMIT))
+    try:
+        conn = connect_readonly(path)
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    conn.row_factory = sqlite3.Row
+    try:
+        if not _has_table(conn, _PIPELINE_RECEIPTS_TABLE):
+            return []
+        where, params = ("", ()) if pipeline_id is None else ("WHERE pipeline_id=? ", (str(pipeline_id),))
+        rows = conn.execute(
+            f"SELECT * FROM tool_recipe_pipeline_receipts {where}"
+            "ORDER BY created_at DESC, receipt_digest ASC LIMIT ?",
+            (*params, bounded),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+    receipts: list[dict[str, Any]] = []
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        if not isinstance(payload, dict) or pipeline_receipt_digest(payload) != row["receipt_digest"]:
+            raise ToolRecipeStoreIntegrityError(
+                f"stored pipeline receipt {row['receipt_digest']!r} does not match its digest"
+            )
+        receipts.append({**payload, "digest": str(row["receipt_digest"]),
+                         "created_at": str(row["created_at"])})
+    return receipts
