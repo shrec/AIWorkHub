@@ -12271,9 +12271,20 @@ def recover_blocked_rework(
         )
         if infra_reject_preimage_out is not None:
             infra_reject_preimage_out["recovered_claim_epoch"] = claim_epoch
+            replay_grant = card.get("validation_only_replay_authorization")
+            if isinstance(replay_grant, dict):
+                # NF-2026-02870: the grant this recovery issued, kept beside
+                # the preimage so an undo can still prove the episode after a
+                # launch consumed the live grant.
+                infra_reject_preimage_out[INFRA_REPLAY_GRANT_PREIMAGE_KEY] = dict(
+                    replay_grant
+                )
         conn.commit()
         report_applied_amendment()
         return True, "recovered"
+
+
+INFRA_REPLAY_GRANT_PREIMAGE_KEY = "validation_only_replay_grant_issued"
 
 
 def undo_infra_reject_replay(
@@ -12315,9 +12326,23 @@ def undo_infra_reject_replay(
             card = json.loads(str(row["card_json"] or "{}"))
         except json.JSONDecodeError:
             return False, "card_json_invalid"
-        grant = card.get("validation_only_replay_authorization") if isinstance(card, dict) else None
-        if not isinstance(grant, dict) or grant.get("one_episode_binding") is not True:
+        live_grant = (
+            card.get("validation_only_replay_authorization") if isinstance(card, dict) else None
+        )
+        live_grant = live_grant if isinstance(live_grant, dict) else {}
+        # NF-2026-02870: a launch may legitimately consume the live grant (the
+        # NF-02623 base-conflict drop), so the episode is proven by the grant
+        # this recovery issued, kept in the preimage, as well as the live one.
+        issued_grant = preimage.get(INFRA_REPLAY_GRANT_PREIMAGE_KEY)
+        issued_grant = issued_grant if isinstance(issued_grant, dict) else {}
+        issued_ok = (
+            issued_grant.get("one_episode_binding") is True
+            and issued_grant.get("task_id") == task_id
+            and issued_grant.get("next_claim_epoch") == recovered_epoch
+        )
+        if live_grant.get("one_episode_binding") is not True and not issued_ok:
             return False, "infra_reject_undo_grant_missing"
+        grant = live_grant
         current_canonical = canonical_status(dict(row))
         worker_status = str(row["worker_status"] or "")
         still_unclaimed = (

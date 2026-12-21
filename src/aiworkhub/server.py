@@ -7511,6 +7511,102 @@ def _attach_reviewer_process_cancellation(
         receipt["cleanup_deferred"] = list(deferred)
 
 
+# NF-2026-02870: the automatic replay is provider-free or it is refused.
+# ``launch`` has two inline provider routes (no grant on the card; the
+# NF-02623 base-conflict fall-through that drops the grant and reruns the task
+# on a provider).  Either one ran a full provider worker inside a "replay",
+# then reported ``launch_refused:`` with no cause and could not undo.
+_PROVIDER_FREE_REPLAY_ONLY: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aiworkhub_provider_free_replay_only", default=False
+)
+_PROVIDER_FREE_GUARD_LOCK = threading.Lock()
+_BASE_CONFLICT_PROVIDER_FREE_REFUSAL = "replay_base_conflict_provider_free_only"
+_REPLAY_LAUNCH_NO_CAUSE = "launch_returned_no_cause"
+_REPLAY_LAUNCH_CAUSE_MAX_CHARS = 300
+
+
+def _install_provider_free_base_conflict_guard() -> None:
+    """Make the base-conflict grant drop refuse while a replay launch runs.
+
+    ``launch_isolated`` resolves ``drop_replay_grant_for_base_conflict`` when it
+    needs it; a refusal there is returned as a blocked launch with the grant
+    intact, so no provider starts and the reject can be undone.  Only a launch
+    made through ``_provider_free_replay_launch`` is affected; the wrapper is
+    installed once.
+    """
+    from . import promotion_merge
+
+    with _PROVIDER_FREE_GUARD_LOCK:
+        original = promotion_merge.drop_replay_grant_for_base_conflict
+        if getattr(original, "_provider_free_guard", False):
+            return
+
+        @wraps(original)
+        def guarded(
+            repo: Path, task_id: str, paths: Sequence[str], *, actor: str
+        ) -> tuple[bool, str]:
+            if _PROVIDER_FREE_REPLAY_ONLY.get():
+                shown = ",".join(sorted(str(path) for path in paths))
+                return False, f"{_BASE_CONFLICT_PROVIDER_FREE_REFUSAL}:{shown}"
+            return original(repo, task_id, paths, actor=actor)
+
+        guarded._provider_free_guard = True  # type: ignore[attr-defined]
+        promotion_merge.drop_replay_grant_for_base_conflict = guarded
+
+
+def _provider_free_replay_launch(task_id: str) -> dict[str, Any]:
+    """Launch the replay with the provider fall-through disabled."""
+    _install_provider_free_base_conflict_guard()
+    token = _PROVIDER_FREE_REPLAY_ONLY.set(True)
+    try:
+        return process_launcher.default_manager().launch(task_id=task_id)
+    finally:
+        _PROVIDER_FREE_REPLAY_ONLY.reset(token)
+
+
+def _replay_grant_refusal(task_id: str) -> str | None:
+    """Name why the live card does not hold a provider-free replay grant, or None.
+
+    Without the grant ``launch`` would run an ordinary provider worker.  The
+    predicate is the launcher's own, imported rather than restated.  A card
+    that cannot be read is not judged here: ``launch`` reads the same card in
+    its own preflight and refuses before claiming or starting anything.
+    """
+    card, error = core._live_card(task_id)
+    if error or card is None:
+        return None
+    try:
+        grant = process_launcher.validation_only_replay_authorization(card, task_id)
+    except ValueError as exc:
+        return f"replay_grant_invalid:{exc}"[:_REPLAY_LAUNCH_CAUSE_MAX_CHARS]
+    return None if grant is not None else "replay_grant_absent"
+
+
+def _replay_launch_refusal_cause(launched: Mapping[str, Any]) -> str:
+    """Name why a launch receipt is not a started provider-free replay.
+
+    Never empty: a successful provider receipt carries no ``blocked_reason`` or
+    ``stderr``, which used to render as ``launch_refused:`` with no cause.
+    """
+    request_id = str(launched.get("request_id") or "")
+    conflict = launched.get("replay_base_conflict_paths")
+    if conflict or launched.get("replay_fallback"):
+        shown = ",".join(str(path) for path in conflict) if isinstance(conflict, list) else ""
+        cause = f"provider_fallback_launched:{request_id or 'no_request_id'}:{shown}"
+    elif launched.get("ok") is True and launched.get("provider_launched") is not False:
+        cause = f"provider_launched:{request_id or 'no_request_id'}"
+    elif launched.get("ok") is True and not request_id:
+        cause = "request_id_missing"
+    else:
+        cause = str(
+            launched.get("blocked_reason")
+            or launched.get("stderr")
+            or (f"state:{launched['state']}" if launched.get("state") else "")
+            or f"{_REPLAY_LAUNCH_NO_CAUSE}:ok={launched.get('ok')}"
+        )
+    return cause[:_REPLAY_LAUNCH_CAUSE_MAX_CHARS]
+
+
 def _undo_infra_reject_replay(task_id: str, *, preimage: Mapping[str, Any]) -> dict[str, Any]:
     """Put a card back as its infrastructure reject left it (NF-2026-02189)."""
     card, error = core._live_card(task_id)
@@ -7789,23 +7885,30 @@ def _automatic_validation_replay(
         return refused_report
 
     launch_request_id: str | None = None
-    try:
-        core.scrub_coordinator_capability_from_environment()
-        launched = process_launcher.default_manager().launch(task_id=task_id)
-        launch_request_id = str(launched.get("request_id") or "") or None
-        if (
-            launched.get("ok") is True
-            and launched.get("provider_launched") is False
-            and launch_request_id
-        ):
-            return report(
-                f"validation_only_replay_started:{category}",
-                succeeded=True,
-                request_id=launch_request_id,
-            )
-        refusal = f"launch_refused:{launched.get('blocked_reason') or launched.get('stderr') or ''}"
-    except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
-        refusal = f"launch_raised:{type(exc).__name__}"
+    # NF-2026-02870: only the provider-free replay may start from here.  The
+    # grant is re-read before launch, and ``_provider_free_replay_launch`` keeps
+    # the launcher's provider fall-through from running inside this call.
+    grant_refusal = _replay_grant_refusal(task_id)
+    if grant_refusal is not None:
+        refusal = f"launch_refused:{grant_refusal}"
+    else:
+        try:
+            core.scrub_coordinator_capability_from_environment()
+            launched = _provider_free_replay_launch(task_id)
+            launch_request_id = str(launched.get("request_id") or "") or None
+            if (
+                launched.get("ok") is True
+                and launched.get("provider_launched") is False
+                and launch_request_id
+            ):
+                return report(
+                    f"validation_only_replay_started:{category}",
+                    succeeded=True,
+                    request_id=launch_request_id,
+                )
+            refusal = f"launch_refused:{_replay_launch_refusal_cause(launched)}"
+        except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
+            refusal = f"launch_raised:{type(exc).__name__}"
     try:
         undone = _undo_infra_reject_replay(task_id, preimage=preimage)
     except Exception as exc:  # noqa: BLE001 -- the committed reject must still reply
