@@ -1,6 +1,6 @@
 # AIWorkHub for VS Code — Changelog
 
-## 0.13.45 — 2026-12-21
+## 0.13.46 — 2026-12-22
 
 ### Fixed
 

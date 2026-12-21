@@ -6,7 +6,7 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
-## [0.13.45] - 2026-12-21
+## [0.13.46] - 2026-12-22
 
 ### Fixed
 
