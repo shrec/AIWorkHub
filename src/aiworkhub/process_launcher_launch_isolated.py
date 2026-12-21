@@ -886,6 +886,8 @@ def launch_isolated(
     worker_ai_tools_mcp = _pl.worker_ai_tools_mcp
     worker_launch_env = _pl.worker_launch_env
     write_json_0600 = _pl.write_json_0600
+    # NF-2026-02932: imported, not a ``_pl`` seam -- the gate lives in ext12.
+    from . import process_launcher_ext12 as _cancel_gate
 
     if not launch_gates_open():
         return self._blocked(
@@ -907,15 +909,17 @@ def launch_isolated(
     kilo_auth_evidence: dict[str, Any] | None = None
     launch_phase = "preflight"
 
-    def _abandon_terminalized_reviewer() -> dict[str, Any]:
-        # A stale pre-provider owner discovered its exact ``starting``
-        # reservation was already terminalized.  Clean up partial artifacts
-        # and return a bounded non-ok receipt WITHOUT appending any event for
-        # a reservation it does not own, so terminalization stays
-        # exactly-once and a live/terminalized reservation is never stolen;
-        # only its own provider-less commit row is settled (NF-2026-02640).
+    def _release_unspawned_artifacts() -> None:
+        # The partial artifacts of a launch that never spawned a provider.
         # NF-2026-02606: this runs from the launch-failure handler, so a
-        # cleanup or claim-cancel exception never raises out of it.
+        # cleanup or claim-cancel exception never raises out of it.  The VS
+        # Code LM claim is cancelled BEFORE the workspace it refers to is
+        # deleted, so a claim never outlives its workspace.
+        if bridge_request is not None:
+            try:
+                vscode_lm_bridge.cancel_request(bridge_request)
+            except Exception:  # noqa: BLE001 - failure handler never raises
+                pass
         if workspace is not None:
             try:
                 cleanup_workspace(workspace.repo, workspace.path, workspace.home)
@@ -933,11 +937,15 @@ def launch_isolated(
                 unlink_if_regular(launch_file)
         if authority_path is not None:
             unlink_if_regular(authority_path)
-        if bridge_request is not None:
-            try:
-                vscode_lm_bridge.cancel_request(bridge_request)
-            except Exception:  # noqa: BLE001 - failure handler never raises
-                pass
+
+    def _abandon_terminalized_reviewer() -> dict[str, Any]:
+        # A stale pre-provider owner discovered its exact ``starting``
+        # reservation was already terminalized.  Clean up partial artifacts
+        # and return a bounded non-ok receipt WITHOUT appending any event for
+        # a reservation it does not own, so terminalization stays
+        # exactly-once and a live/terminalized reservation is never stolen;
+        # only its own provider-less commit row is settled (NF-2026-02640).
+        _release_unspawned_artifacts()
         claimed_task_transition = "not_claimed"
         if claimed:
             # The reservation is somebody else's to terminalize, but the
@@ -1900,6 +1908,11 @@ def launch_isolated(
                 and not self._reviewer_reservation_still_held(reserved_request_id)
             ):
                 raise _ReviewerReservationTerminalized(reserved_request_id)
+            if reserved_request_id is None and not claimed:
+                # NF-2026-02932: a cancelled reservation is never claimed.
+                _cancel_gate.raise_if_cancelled(
+                    self, request_id, _cancel_gate.CANCELLED_BEFORE_CLAIM
+                )
             launch_phase = "canonical_claim"
             if claimed and reserved_request_id is not None:
                 if str(card.get("launch_request_id") or "") != str(request_id):
@@ -2308,6 +2321,12 @@ def launch_isolated(
                 )
             ):
                 raise _ReviewerReservationTerminalized(reserved_request_id)
+            if reserved_request_id is None:
+                # NF-2026-02932: a cancel that landed after the claim still
+                # stops the spawn; the handler releases the claimed card.
+                _cancel_gate.raise_if_cancelled(
+                    self, request_id, _cancel_gate.CANCELLED_BEFORE_SPAWN
+                )
             launch_phase = "supervisor_spawn"
             process = spawn_with_stdin_payload(
                 self._popen,
@@ -2437,6 +2456,16 @@ def launch_isolated(
         return probe_launch_early_exit(self, request_id, process, thread, reply)
     except _ReviewerReservationTerminalized:
         return _abandon_terminalized_reviewer()
+    except _cancel_gate.LaunchCancelledBeforeClaim as cancelled:
+        # NF-2026-02932: cancel already settled this reservation; no claim,
+        # no spawn, no second terminal row.
+        _release_unspawned_artifacts()
+        return _cancel_gate.abandon_cancelled_launch(
+            self, cancelled,
+            task_id=task_id, runner=runner, topic=topic,
+            adapter_id=adapter_id, claimed=claimed,
+            launch_implemented=LAUNCH_IMPLEMENTED,
+        )
     except Exception as exc:  # noqa: BLE001 - return durable launch diagnostics
         if (
             reserved_request_id is not None
@@ -2502,6 +2531,24 @@ def launch_isolated(
                 "idempotent": True,
                 "shell": False,
             }
+        # NF-2026-02932: a launch whose reservation was cancelled never claims
+        # the card here either, and records no blocker or admission deferral.
+        cancelled_cause = (
+            _cancel_gate.locked_cancel_cause(self, request_id)
+            if reserved_request_id is None and not claimed and request_id
+            else ""
+        )
+        if cancelled_cause:
+            _release_unspawned_artifacts()
+            return _cancel_gate.abandon_cancelled_launch(
+                self,
+                _cancel_gate.LaunchCancelledBeforeClaim(
+                    request_id, _cancel_gate.CANCELLED_BEFORE_CLAIM, cancelled_cause
+                ),
+                task_id=task_id, runner=runner, topic=topic,
+                adapter_id=adapter_id, claimed=False,
+                launch_implemented=LAUNCH_IMPLEMENTED,
+            )
         # Provisioned failures must become recoverable blocked claim episodes.
         claim_release_retained = False
         # Capacity refusals never claimed the card; queue it instead of failing it.

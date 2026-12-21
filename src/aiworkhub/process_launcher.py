@@ -51,6 +51,7 @@ from . import launch_phase_timing
 from . import launch_request_reservation
 from . import process_launcher_ext8
 from . import process_launcher_ext10
+from . import process_launcher_ext12
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -7618,6 +7619,7 @@ class ProcessManager:
                 and (_reservation_deadline_is_live(
                     event.get("reservation_expires_at_epoch")
                 ) or process_launcher_ext8.launch_in_flight(event))  # NF-2026-02861
+                and not process_launcher_ext12.reserved_launch_cancelled(self, str(event.get("request_id") or ""))  # NF-2026-02932
             ):
                 raise LaunchRejected(
                     f"duplicate_reserved_task:{event.get('request_id')}"
@@ -11990,6 +11992,10 @@ class ProcessManager:
                     "reconciliation_deferred": "pid_identity_unknown",
                 }
             if identity.verdict is PidIdentityVerdict.MISMATCH:
+                # NF-2026-02932: the in-flight launch of a cancelled reservation never claims or spawns.
+                marker_refusal = process_launcher_ext12.record_reserved_cancel(self, request_id, latest, pid, reason)
+                if marker_refusal is not None:
+                    return marker_refusal
                 should_finalize = True
             else:
                 metadata_path = self._metadata_from_events(events)

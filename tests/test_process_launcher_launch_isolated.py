@@ -133,6 +133,15 @@ class _StubManager:
     def __init__(self, repo: Path) -> None:
         self.repo = repo
         self.events: list[dict[str, object]] = []
+        # The reserved-launch cancel gate (NF-2026-02932) reads the cancel
+        # marker under ``process_dir``; no marker is ever written here.
+        self.process_dir = repo / "processes"
+
+    def _registry_lock(self) -> contextlib.AbstractContextManager[None]:
+        return contextlib.nullcontext()
+
+    def _request_events(self, request_id: str) -> list[dict[str, object]]:
+        return []
 
     def _append_event(self, event: dict[str, object]) -> dict[str, object]:
         self.events.append(event)
