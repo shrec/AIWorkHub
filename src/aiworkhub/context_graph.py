@@ -39,6 +39,8 @@ _WORD_RE = re.compile(r"[^\W_]+")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
 _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,191}$")
 ROLES = frozenset({"user", "assistant", "tool", "system", "manager", "worker"})
+# A provider's generated session-continuation summary; kept out of default search.
+COMPACTION_SUMMARY_EVENT_TYPE = "compaction_summary"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversation_events(
@@ -1117,6 +1119,11 @@ def search(
             con, roles=roles, event_types=event_types,
             exclude_event_types=exclude_event_types, since=since, thread_id=thread_id,
         )
+        if COMPACTION_SUMMARY_EVENT_TYPE not in _filter_values(event_types, "event_types"):
+            # Long, keyword-dense and not an owner message: ranked search leaves it out
+            # unless asked for by type; get_range still reaches it by id.
+            where += " AND e.event_type != ?"
+            params = [*params, COMPACTION_SUMMARY_EVENT_TYPE]
         binding = _cursor_binding("search", [query], where, params)
         offset = 0
         if cursor:

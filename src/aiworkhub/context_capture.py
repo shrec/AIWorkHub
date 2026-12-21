@@ -23,6 +23,8 @@ from . import capture_adapters, context_graph, feature_settings, vscode_lm_activ
 _PROVIDER = "claude"
 _EVENT_TYPE = "chat_message"
 MAX_CAPTURE_CONTENT_BYTES = context_graph.MAX_CONTENT_BYTES
+# Claude Code opens its session-continuation summary with this fixed sentence.
+_COMPACTION_SUMMARY_PREFIX = "This session is being continued from a previous conversation"
 
 
 @dataclass(frozen=True)
@@ -32,6 +34,26 @@ class ClaudeChatMessage:
     role: str
     content: str
     occurred_at: str
+    event_type: str = _EVENT_TYPE
+    truncated: bool = False
+    full_content_sha256: str = ""
+    full_content_bytes: int = 0
+
+
+def _clip(content: str) -> str:
+    """The longest UTF-8 prefix of ``content`` within the capture cap, cut on a character."""
+    raw = content.encode("utf-8")
+    if len(raw) <= MAX_CAPTURE_CONTENT_BYTES:
+        return content
+    return raw[:MAX_CAPTURE_CONTENT_BYTES].decode("utf-8", "ignore")
+
+
+def _is_compaction_summary(record: dict[str, Any], content: str) -> bool:
+    """The transcript's own summary flag when present, else the fixed opening sentence."""
+    flag = record.get("isCompactSummary")
+    if flag is not None:
+        return flag is True
+    return content.startswith(_COMPACTION_SUMMARY_PREFIX)
 
 
 def _token(value: Any, maximum: int = 256) -> str:
@@ -78,43 +100,66 @@ def extract_claude_completed_message(record: dict[str, Any]) -> ClaudeChatMessag
     item_id = _token(record.get("uuid"))
     if not session_id or not item_id or not content or "\x00" in content:
         return None
-    if len(content.encode("utf-8")) > MAX_CAPTURE_CONTENT_BYTES:
-        return None
+    event_type, event_role = _EVENT_TYPE, role
+    if _is_compaction_summary(record, content):
+        event_type, event_role = context_graph.COMPACTION_SUMMARY_EVENT_TYPE, "system"
+    full_bytes = len(content.encode("utf-8"))
+    full_sha256 = ""
+    truncated = full_bytes > MAX_CAPTURE_CONTENT_BYTES
+    if truncated:
+        full_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        content = _clip(content)
     occurred_at = _token(record.get("timestamp"), 80)
     return ClaudeChatMessage(
         session_id=session_id,
         item_id=item_id,
-        role=role,
+        role=event_role,
         content=content,
         occurred_at=occurred_at,
+        event_type=event_type,
+        truncated=truncated,
+        full_content_sha256=full_sha256,
+        full_content_bytes=full_bytes if truncated else 0,
     )
 
 
 def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict[str, Any]:
     """Append one completed Claude message, redacted, as a manager event."""
     content, redaction = vscode_lm_activity.redact_captured_message(message.content)
+    truncated = message.truncated
+    full_sha256 = message.full_content_sha256
+    full_bytes = message.full_content_bytes
     if len(content.encode("utf-8")) > MAX_CAPTURE_CONTENT_BYTES:
-        # append_event would raise and abort the caller's whole batch.
-        return {"ok": False, "error": "redacted_content_too_large"}
+        # Redaction can grow the text past the cap; clip it rather than abort the batch.
+        if not truncated:
+            full_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            full_bytes = len(content.encode("utf-8"))
+        content = _clip(content)
+        truncated = True
     digest = hashlib.sha256(
         f"{message.session_id}\0{message.item_id}".encode()
     ).hexdigest()
+    metadata: dict[str, Any] = {
+        "manager_only": True,
+        "session_id": message.session_id,
+        "item_id": message.item_id,
+        **redaction,
+    }
+    if truncated:
+        metadata["truncated"] = True
+        metadata["full_content_sha256"] = full_sha256
+        metadata["full_content_bytes"] = full_bytes
     return context_graph.append_event(
         repo,
         thread_id=message.session_id,
         session_id=message.session_id,
         provider=_PROVIDER,
         role=message.role,
-        event_type=_EVENT_TYPE,
+        event_type=message.event_type,
         content=content,
         source_ref=f"claude_transcript:{message.item_id}",
         idempotency_key=f"claude-item-{digest}",
-        metadata={
-            "manager_only": True,
-            "session_id": message.session_id,
-            "item_id": message.item_id,
-            **redaction,
-        },
+        metadata=metadata,
         occurred_at=message.occurred_at,
     )
 
