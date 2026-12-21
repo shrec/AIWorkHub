@@ -3565,9 +3565,8 @@ def create_workspace(
 
     try:
         phase_started = time.monotonic()
-        worktree_argv = ["git", "worktree", "add", "--detach"]
-        if pinned_base_oid is None:
-            worktree_argv.append("--no-checkout")
+        # NF-2026-02952: never a full checkout, pinned or not; the sparse set comes first.
+        worktree_argv = ["git", "worktree", "add", "--detach", "--no-checkout"]
         worktree_argv.extend((str(path), pinned_base_oid or "HEAD"))
         result = _run(
             worktree_argv,
@@ -3581,13 +3580,14 @@ def create_workspace(
         if result.returncode == 0:
             phase_started = time.monotonic()
             if pinned_base_oid is not None:
-                # The full pinned checkout exists only inside trusted manager
-                # provisioning. Resolve the exact historical import/JS/npm
-                # closure, then immediately prune to the same declared sparse
-                # authority used by candidate validation before any command
-                # executes.
-                live_seeded, support_seeded, seeded = _declared_workspace_seed_closure(
-                    path, card, allowed
+                # The exact historical import/JS/npm closure, resolved from pinned
+                # bytes on a bootstrap sparse set (never the full tree), then pruned
+                # to the same declared sparse authority below before any command runs.
+                live_seeded, support_seeded, seeded = worker_materialize.pinned_seed_closure(
+                    path, repo, card, allowed, resolve=_declared_workspace_seed_closure,
+                    pattern=_sparse_checkout_pattern, run=_run,
+                    timeout=WORKTREE_CREATE_TIMEOUT_SECONDS,
+                    failure=lambda d: WorkspaceError(f"workspace_sparse_checkout_failed:pinned:{d}"),
                 )
             _prepare_sparse_worktree(
                 path,
@@ -4434,7 +4434,7 @@ def create_combined_validation_workspace(
         # (``forbidden`` restricts writes only and never removes paths here,
         # NF-2026-01119) before the overlays below, which still take precedence.
         # Fail closed on error.
-        worker_materialize.expand_full_tree(
+        tree_record = worker_materialize.expand_full_tree(  # NF-2026-02952: full or sparse
             combined.path, union_card, repo, run=_run, timeout=WORKTREE_CREATE_TIMEOUT_SECONDS,
             failure=lambda d: WorkspaceError("combined_tree_full_union_failed:" + d),
         )
@@ -4499,6 +4499,7 @@ def create_combined_validation_workspace(
             "candidate_paths_already_in_canonical": already_in_canonical,
             "merged_paths": merged_path_hashes(merges),
             "workspace_prepare": prepared,
+            "validation_tree": tree_record,
         }
     except Exception:
         cleanup_workspace(repo, combined.path, combined.home)

@@ -1373,15 +1373,33 @@ def run_full_snapshot_validations(
         _finalize_dispatch.note_validating(len(commands))
         commands_started = time.monotonic()
 
+        # NF-2026-02952: a sparse combined tree whose run misses a tracked input is
+        # expanded to full once and the same run repeats; the note joins the record.
+        tree_notes: dict[str, Any] = {}
+
         def run_all() -> list[dict[str, Any]]:
-            return run_declared_validations(
-                snapshot,
-                authority,
-                route_metadata,
-                run_validations=run_validations,
-                route_resolver=route_resolver,
-                baseline_comparer=baseline_comparer,
+            from . import worker_materialize, worker_workspace as _ww
+
+            snapshot_path = getattr(snapshot, "path", None)
+            rows: list[dict[str, Any]] = worker_materialize.rerun_full_on_missing_input(
+                Path(snapshot_path) if snapshot_path is not None else None,
+                workspace.repo,
+                lambda: run_declared_validations(
+                    snapshot,
+                    authority,
+                    route_metadata,
+                    run_validations=run_validations,
+                    route_resolver=route_resolver,
+                    baseline_comparer=baseline_comparer,
+                ),
+                run=_ww._run,
+                timeout=_ww.WORKTREE_CREATE_TIMEOUT_SECONDS,
+                failure=lambda detail: WorkspaceError(
+                    "full_snapshot_tree_full_expansion_failed:" + detail[-300:]
+                ),
+                record=tree_notes,
             )
+            return rows
 
         # No store inputs here: only the proven rows narrow this run.
         validations = _run_declared_incrementally(
@@ -1403,6 +1421,7 @@ def run_full_snapshot_validations(
             "materialize_ms": materialize_ms,
             "commands_ms": commands_ms,
             **({SEMANTIC_EVIDENCE_KEY: semantic_evidence} if semantic_evidence else {}),
+            **tree_notes,  # NF-2026-02952: validation_tree_expanded_full, when it happened
         }
         if all_passed:  # NF-2026-02069: neighbours on this sealed tree
             from . import accept_neighbour_tests

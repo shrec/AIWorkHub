@@ -2331,6 +2331,75 @@ def xdist_collection_replay_signature(
     return None
 
 
+# NF-2026-02952: a sparse validation tree missing one of its inputs.
+MISSING_INPUT_PYTEST_FILE = "pytest_file_not_found"
+MISSING_INPUT_MODULE = "module_not_found"
+MISSING_INPUT_IMPORT = "import_error"
+MISSING_INPUT_ENOENT = "enoent"
+_PYTEST_NO_COLLECTION_EXIT = 4  # pytest's usage error: a missing file operand
+_MISSING_FILE_OPERAND_RE = re.compile(r"file or directory not found: (\S{1,512})")
+_NO_MODULE_NAMED_RE = re.compile(r"No module named ['\"]([A-Za-z_][\w.]{0,255})['\"]")
+_CANNOT_IMPORT_NAME_RE = re.compile(
+    r"cannot import name ['\"](\w{1,128})['\"] from ['\"]([A-Za-z_][\w.]{0,255})['\"]"
+)
+_ENOENT_PATH_RE = re.compile(
+    r"(?:ENOENT|No such file or directory)[^'\"\n]{0,120}['\"]([^'\"\n]{1,512})['\"]"
+)
+
+
+def missing_input_signature(
+    row: Mapping[str, Any], *, missing_tracked: Callable[[str], bool]
+) -> str | None:
+    """Name the missing-input signature a FAILED row carries, or ``None``.
+
+    Only a failed, started, not-timed-out row qualifies, and only a name
+    ``missing_tracked`` confirms (a tracked path absent from the tree; for a
+    module, ``a/b.py`` or ``a/b/__init__.py`` as a path suffix): pytest exit 4
+    ``file or directory not found``; ``ModuleNotFoundError``/``ImportError``
+    ``No module named``; ``cannot import name X from M`` where ``M.X`` or ``M``
+    is such a module; ``ENOENT``/``No such file or directory`` on a quoted
+    path.  An untracked name, or a ``missing_tracked`` fault, names nothing:
+    the failure is the candidate's, never retried.
+    """
+    returncode = row.get("returncode")
+    if (
+        isinstance(returncode, bool)
+        or not isinstance(returncode, int)
+        or returncode == 0
+        or row.get("timed_out")
+        or row.get("launch_error")
+    ):
+        return None
+
+    def missing(name: str) -> bool:
+        try:
+            return bool(missing_tracked(name))
+        except (OSError, ValueError):
+            return False
+
+    def module_missing(module: str) -> bool:
+        base = module.replace(".", "/")
+        return missing(f"{base}.py") or missing(f"{base}/__init__.py")
+
+    text, _lines = _signature_scan(row)
+    if returncode == _PYTEST_NO_COLLECTION_EXIT:
+        for match in _MISSING_FILE_OPERAND_RE.finditer(text):
+            target = match.group(1).split("::", 1)[0]
+            if missing(target):
+                return f"{MISSING_INPUT_PYTEST_FILE}:{target}"
+    for match in _NO_MODULE_NAMED_RE.finditer(text):
+        if module_missing(match.group(1)):
+            return f"{MISSING_INPUT_MODULE}:{match.group(1)}"
+    for match in _CANNOT_IMPORT_NAME_RE.finditer(text):
+        name, module = match.group(1), match.group(2)
+        if module_missing(f"{module}.{name}") or module_missing(module):
+            return f"{MISSING_INPUT_IMPORT}:{module}.{name}"
+    for match in _ENOENT_PATH_RE.finditer(text):
+        if missing(match.group(1)):
+            return f"{MISSING_INPUT_ENOENT}:{match.group(1)}"
+    return None
+
+
 def xdist_sequential_replay_command(command: str) -> str:
     """The declared command with xdist disabled for its one replay."""
     return " ".join((str(command).rstrip(), *XDIST_SEQUENTIAL_REPLAY_ARGS))

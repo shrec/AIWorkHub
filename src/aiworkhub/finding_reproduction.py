@@ -1182,12 +1182,36 @@ def manager_reproducer(
         materialized: dict[str, frozenset[str] | None] = {}
 
         def _run(workspace: Any, commands: list[str]) -> list[dict[str, Any]]:
-            return _pl._run_validations_with_toolchain_receipt(
-                workspace,
-                commands,
-                {},
-                **_pl._validation_route_kwargs({"adapter_id": adapter_id}),
+            from . import worker_materialize
+
+            ww = _pl._worker_workspace
+            tree = Path(workspace.path)
+            git: dict[str, Any] = {
+                "run": ww._run,
+                "timeout": ww.WORKTREE_CREATE_TIMEOUT_SECONDS,
+                "failure": lambda detail: RuntimeError(
+                    "finding_reproduction_tree_full_expansion_failed:" + detail[-300:]
+                ),
+            }
+            # NF-2026-02952: a sparse tree gets the spec's tests (file + import
+            # closure) before they run, and reruns once on full on a missing input.
+            if worker_materialize.sparse_validation_tree(tree, source.repo, **git):
+                specs = {
+                    *ww._extract_pytest_test_files(Path(source.repo), commands),
+                    *ww._extract_pytest_test_files(tree, commands),
+                }
+                worker_materialize.add_validation_closure(tree, source.repo, sorted(specs), **git)
+            rows: list[dict[str, Any]] = worker_materialize.rerun_full_on_missing_input(
+                tree, source.repo,
+                lambda: _pl._run_validations_with_toolchain_receipt(
+                    workspace,
+                    commands,
+                    {},
+                    **_pl._validation_route_kwargs({"adapter_id": adapter_id}),
+                ),
+                **git,
             )
+            return rows
 
         def _create_candidate() -> Any:
             # The complete tree accept-time validation runs on: HEAD with the
@@ -1222,9 +1246,11 @@ def manager_reproducer(
             )
             try:
                 # ``create_workspace`` is sparse; expand it to the full base_oid
-                # tree minus forbidden paths under the card's materialize/checkout
-                # rule (one shared helper). A failure raises, which ``_execute``
-                # records as an UNRUNNABLE base naming it.
+                # tree (or, under ``validation_checkout: "sparse"``, keep its
+                # validation closure plus materialize globs, NF-2026-02952) under
+                # the card's materialize/checkout rule (one shared helper); the
+                # spec's own tests join in ``_run``. A failure raises, which
+                # ``_execute`` records as an UNRUNNABLE base naming it.
                 from . import worker_materialize
 
                 worker_materialize.expand_full_tree(

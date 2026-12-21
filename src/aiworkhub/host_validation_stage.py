@@ -1342,8 +1342,49 @@ class HostRunner:
         self.read_roots: tuple[str, ...] = ()
         # NF-2026-01003: the stage's cap on ``-n auto``; ``None`` keeps the lane's own.
         self.xdist_workers: int | None = None
+        # NF-2026-02952: bound for a sparse validation tree; a row missing a tracked
+        # input expands the tree to full once, reruns, and is noted here.
+        self.sparse_record: dict[str, Any] | None = None
 
     def __call__(self, argv: Sequence[str], cwd: Path) -> Row:
+        if self.sparse_record is None:
+            return self._call_once(argv, cwd)
+        import shlex
+
+        from . import worker_materialize, worker_workspace as ww
+
+        tree = Path(self.workspace.path)
+        git: dict[str, Any] = {
+            "run": ww._run,
+            "timeout": ww.WORKTREE_CREATE_TIMEOUT_SECONDS,
+            "failure": lambda detail: HostStageError(
+                "host_stage_tree_full_expansion_failed:" + detail
+            ),
+        }
+        try:
+            # The row's own pytest files (and their import closure) join first.
+            command = [shlex.join([str(part) for part in argv])]
+            tests = {
+                *ww._extract_pytest_test_files(Path(self.workspace.repo), command),
+                *ww._extract_pytest_test_files(tree, command),
+            }
+            worker_materialize.add_validation_closure(
+                tree, self.workspace.repo, sorted(tests), record=self.sparse_record, **git
+            )
+            row: Row = worker_materialize.rerun_full_on_missing_input(
+                tree, self.workspace.repo, lambda: self._call_once(argv, cwd),
+                record=self.sparse_record, **git,
+            )
+        except Exception as exc:  # noqa: BLE001 -- a failed row naming the cause, never a pass
+            return {
+                "argv": list(argv),
+                "returncode": None,
+                "timed_out": False,
+                "argv_error": f"{type(exc).__name__}:{exc}"[:300],
+            }
+        return row
+
+    def _call_once(self, argv: Sequence[str], cwd: Path) -> Row:
         from .validation_runner import XDIST_AUTO_NUM_WORKERS_ENV
 
         try:
@@ -3129,6 +3170,18 @@ def workspace_tree_ops(
             runner=runner,
         )
 
+    def _bind_sparse(handle: TreeHandle) -> None:
+        # NF-2026-02952: a tree its own provisioning record calls sparse adds each
+        # row's tests, and reruns once on full after a missing-input row; both are
+        # noted in that record. Read from the record, never re-read from config.
+        tree_record = handle.record.get("validation_tree")
+        if (
+            isinstance(handle.runner, HostRunner)
+            and isinstance(tree_record, Mapping)
+            and tree_record.get("validation_checkout") == "sparse"
+        ):
+            handle.runner.sparse_record = handle.record
+
     def discard(state: Mapping[str, Any]) -> str | None:
         record = state.get("record")
         where = record.get("workspace") if isinstance(record, Mapping) else None
@@ -3161,6 +3214,7 @@ def workspace_tree_ops(
         if not isinstance(handle.record.get("workspace_prepare"), Mapping):
             handle.cleanup()
             raise HostStageError("host_stage_candidate_workspace_prepare_unrecorded")
+        _bind_sparse(handle)
         return handle
 
     def build_base() -> TreeHandle:
@@ -3175,7 +3229,8 @@ def workspace_tree_ops(
         )
         handle = _handle(base, {"base_oid": workspace.base_oid})
         try:
-            worker_materialize.expand_full_tree(
+            # NF-2026-02952: full, or the sparse validation closure; mode + files/bytes.
+            handle.record["validation_tree"] = worker_materialize.expand_full_tree(
                 base.path,
                 base_card,
                 workspace.repo,
@@ -3185,6 +3240,7 @@ def workspace_tree_ops(
                     "host_stage_base_full_tree_failed:" + detail
                 ),
             )
+            _bind_sparse(handle)
             handle.record["workspace_prepare"] = _prepare(handle.path)
         except BaseException:
             handle.cleanup()

@@ -1462,8 +1462,10 @@ def base_commit_workspace(workspace: Any, card: Mapping[str, Any]) -> Iterator[A
         allowed_writes=(),
     )
     try:
-        # create_workspace seeds a sparse closure; a neighbour test needs the full
-        # tree, minus forbidden paths under the card's materialize/checkout rule.
+        # create_workspace seeds a sparse closure (its validation rows' tests and
+        # their imports included); a neighbour test gets the full tree, or under
+        # ``validation_checkout: "sparse"`` that closure plus materialize globs and a
+        # full-tree rerun on a missing input (NF-2026-02952). forbidden never prunes.
         from . import worker_materialize
 
         worker_materialize.expand_full_tree(
@@ -1683,9 +1685,16 @@ def run_finalization_neighbours(
     # NF-2026-02637: the full selection's own command (NF-2026-02740: never recorded here).
     full_commands = {neighbour_command(selection.tests, tree=_tree_root(workspace))}
 
+    # NF-2026-02952: what a sparse validation tree did (closure added, expanded to full);
+    # the canonical-HEAD base tree's own notes sit under ``base_validation_tree``.
+    tree_notes: dict[str, Any] = {}
+    base_notes: dict[str, Any] = {}
+
     def candidate_attempt(authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
         try:
-            rows = run(workspace, authority, meta)
+            rows = _with_sparse_fallback(
+                workspace, repo_root, lambda: run(workspace, authority, meta), tree_notes
+            )
         except BaseException as exc:
             last.update(rows=[dict(row) for row in getattr(exc, "results", None) or []], exc=exc)
             attempts.append(list(last["rows"]))
@@ -1698,7 +1707,16 @@ def run_finalization_neighbours(
         # Only the candidate snapshot's attempts decide the failure kind; a
         # base_red run on canonical HEAD is judged inside run_neighbour_tests.
         if ws is not workspace:
-            return run(ws, authority, meta)
+            # A sparse base tree gets the selection first, and one missing an input
+            # reruns on full: a missing input must never excuse a red node.
+            try:
+                _add_selection_closure(ws, repo_root, selection.tests, base_notes)
+                return _with_sparse_fallback(
+                    ws, repo_root, lambda: run(ws, authority, meta), base_notes
+                )
+            finally:
+                if base_notes:
+                    tree_notes["base_validation_tree"] = base_notes
         last.clear()
         cause: BaseException | None = None
         try:
@@ -1739,6 +1757,8 @@ def run_finalization_neighbours(
     } if prior is not None else {}
     started = clock()
     try:
+        # NF-2026-02952: tests chosen after provisioning join a sparse tree first.
+        _add_selection_closure(workspace, repo_root, selection.tests, tree_notes)
         evidence = run_neighbour_tests(
             selection, card, run=candidate_run, workspace=workspace,
             route_metadata=route_metadata, clock=clock, **resume,
@@ -1801,6 +1821,7 @@ def run_finalization_neighbours(
         failed[RED_RESUME_BASIS_KEY] = _red_resume_basis(scope, attempts, _tree_root(workspace))
         if request_id is not None:  # a blocked candidate leaves no shard
             discard_impact_shard(repo_root, request_id)
+        failed.update(tree_notes)  # NF-2026-02952: empty unless a sparse tree acted
         return failed
     evidence["passed"] = True
     if retry_state["retried"]:
@@ -1812,7 +1833,45 @@ def run_finalization_neighbours(
         # NF-2026-02740: the post-accept sweep records the accepted selection instead.
         discard_impact_shard(repo_root, request_id)
         evidence[IMPACT_SHARD_KEY] = _impact_result(None, "not_recorded:post_accept_sweep")
+    evidence.update(tree_notes)  # NF-2026-02952: empty unless a sparse tree acted
     return evidence
+
+
+def _sparse_tree_git() -> dict[str, Any]:
+    """The Git runner, timeout and refusal of a neighbour tree's sparse steps."""
+    return {
+        "run": _workspace._run,
+        "timeout": _workspace.WORKTREE_CREATE_TIMEOUT_SECONDS,
+        "failure": lambda detail: WorkspaceError(
+            "neighbour_tree_full_expansion_failed:" + detail[-300:]
+        ),
+    }
+
+
+def _with_sparse_fallback(
+    ws: Any, repo_root: Path | str, attempt: Callable[[], Any], notes: dict[str, Any]
+) -> Any:
+    """``attempt`` on ``ws``; a sparse validation tree reruns once on full (NF-2026-02952)."""
+    from . import worker_materialize
+
+    tree = _tree_root(ws)
+    return worker_materialize.rerun_full_on_missing_input(
+        Path(tree) if tree else None, Path(repo_root), attempt, record=notes,
+        **_sparse_tree_git(),
+    )
+
+
+def _add_selection_closure(
+    ws: Any, repo_root: Path | str, tests: Sequence[str], notes: dict[str, Any]
+) -> None:
+    """Add the selected tests (file + import closure) to a sparse ``ws`` (NF-2026-02952)."""
+    from . import worker_materialize
+
+    tree = _tree_root(ws)
+    if tree:
+        worker_materialize.add_validation_closure(
+            Path(tree), Path(repo_root), tests, record=notes, **_sparse_tree_git()
+        )
 
 
 def _impact_result(path: Any, reason: str | None, tests: int = 0) -> dict[str, Any]:

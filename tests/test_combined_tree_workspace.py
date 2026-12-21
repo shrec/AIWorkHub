@@ -65,6 +65,10 @@ def test_combined_tree_contains_current_canonical_delta_and_candidate(
                 "candidate\n"
             )
             assert (combined.path / "feature.txt").read_text(encoding="utf-8") == "new\n"
+            # NF-2026-02952: the tree's provisioning record; absent config is full.
+            tree_record = evidence.pop("validation_tree")
+            assert tree_record["validation_checkout"] == "full"
+            assert tree_record["files"] >= 2 and tree_record["bytes"] > 0
             assert evidence == {
                 "schema_id": "aiworkhub.combined_tree.v1",
                 "candidate_paths": ["feature.txt", "shared.txt"],

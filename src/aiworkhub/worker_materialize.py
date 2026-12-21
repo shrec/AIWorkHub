@@ -30,6 +30,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -44,6 +45,18 @@ DEFAULT_CHECKOUT = "sparse"
 PROJECT_CONFIG_RELATIVE = (".aiworkhub", "config", "project.json")
 PROJECT_CONFIG_KEY = "worker_materialize"
 PROJECT_CHECKOUT_KEY = "worker_checkout"  # NF-2026-02553
+# NF-2026-02952: the validation-class trees' checkout; absent keeps the full tree.
+PROJECT_VALIDATION_CHECKOUT_KEY = "validation_checkout"
+DEFAULT_VALIDATION_CHECKOUT = "full"
+EXPANDED_FULL_KEY = "validation_tree_expanded_full"
+EXPANDED_FULL_PREFIX = EXPANDED_FULL_KEY + ":"
+MAX_ADDED_PATHS = 4096
+MAX_PINNED_BOOTSTRAP_ROUNDS = 16
+# Files any closure resolver may probe beside the import graph, at any depth.
+PINNED_BOOTSTRAP_NAMES = (
+    "__init__.py", "conftest.py", ".gitignore", "pyproject.toml", "setup.cfg", "setup.py",
+    "pytest.ini", "tox.ini", "package.json", "tsconfig.json", "CMakeLists.txt",
+)
 # Root manifests whose quality gate needs the whole tree (NF-2026-02553) ...
 NON_PYTHON_BUILD_MANIFESTS = (
     "CMakeLists.txt", "CMakePresets.json", "meson.build", "Cargo.toml", "go.mod",
@@ -55,6 +68,9 @@ MAX_PROJECT_CONFIG_BYTES = 1024 * 1024
 EMPTY_SPARSE_PATTERN = "/__AIWORKHUB_EMPTY_SPARSE_WORKTREE__"
 _DETAIL_CHARS = 240
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+# NF-2026-02952: serializes a validation tree's sparse add / full expansion, so two
+# rows of one tree never race on its index.lock or expand it twice.
+_TREE_STEP_LOCK = threading.Lock()
 
 RunGit = Callable[..., Any]
 Failure = Callable[[str], BaseException]
@@ -363,6 +379,84 @@ def assert_git_toplevel(
         raise error("repo_not_git_toplevel")
 
 
+def repo_validation_checkout(repo: str | os.PathLike[str]) -> str:
+    """``validation_checkout`` of the repo's validation-class trees (NF-2026-02952).
+
+    Absent is ``"full"``: every combined, neighbour-base, host-base and
+    reproduction tree is the whole ``HEAD`` tree, exactly as before.  Present,
+    it must be ``"sparse"`` or ``"full"``; anything else, ``""`` and ``null``
+    included, refuses with the ``worker_checkout`` error shape (fail closed).
+    """
+    field = PROJECT_VALIDATION_CHECKOUT_KEY
+    config = _project_config(repo, field)
+    if field not in config:
+        return DEFAULT_VALIDATION_CHECKOUT
+    configured = config[field]
+    if configured is None or configured == "":
+        raise CardCheckoutError(field, "unknown_value", configured)
+    return validate_checkout(configured, field=field)
+
+
+def _validation_mode(repo: str | os.PathLike[str], failure: Failure) -> str:
+    try:
+        return repo_validation_checkout(repo)
+    except CardCheckoutError as exc:
+        raise failure(str(exc)) from exc
+
+
+def tree_footprint(path: Path) -> dict[str, Any]:
+    """Files and bytes on disk under ``path``, its ``.git`` excluded.
+
+    A measurement for the provisioning record, never a gate: an unreadable
+    directory records ``None`` counts and names the cause rather than a number
+    that would understate the tree.
+    """
+    top = os.fspath(path)
+    files = size = 0
+    pending = [top]
+    try:
+        while pending:
+            current = pending.pop()
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if current == top and entry.name == ".git":
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                        continue
+                    files += 1
+                    size += entry.stat(follow_symlinks=False).st_size
+    except OSError as exc:
+        return {"files": None, "bytes": None, "footprint_error": type(exc).__name__}
+    return {"files": files, "bytes": size}
+
+
+def _git_step(
+    path: Path, argv: list[str], *, run: RunGit, timeout: float, failure: Failure,
+    input_text: str | None = None,
+) -> Any:
+    """One provisioning Git step; a non-zero exit refuses through ``failure``."""
+    kwargs: dict[str, Any] = {"cwd": path, "timeout": timeout, "phase": "workspace_provision"}
+    if input_text is not None:
+        kwargs["input_text"] = input_text
+    result = run(argv, **kwargs)
+    if result.returncode != 0:
+        step = ":".join(argv[1:3])
+        raise failure(f"{step}:rc={result.returncode}:{str(result.stderr or '')[-400:]}")
+    return result
+
+
+def _sparse_add(
+    path: Path, patterns: Sequence[str], *, run: RunGit, timeout: float, failure: Failure
+) -> None:
+    """``git sparse-checkout add`` of ``patterns`` (non-cone); none is no Git call."""
+    if patterns:
+        _git_step(
+            path, ["git", "sparse-checkout", "add", "--stdin"], run=run, timeout=timeout,
+            failure=failure, input_text="\n".join(patterns) + "\n",
+        )
+
+
 def expand_full_tree(
     path: Path,
     card: Mapping[str, Any],
@@ -371,11 +465,329 @@ def expand_full_tree(
     run: RunGit,
     timeout: float,
     failure: Failure,
-) -> None:
-    """Full-tree expansion for the validation and reproduction trees."""
+) -> dict[str, Any]:
+    """The checkout of the validation and reproduction trees (NF-2026-02952).
+
+    ``validation_checkout`` absent or ``"full"``, or a card/repo ``checkout``
+    of ``"full"``: ``git sparse-checkout disable``, exactly as before.
+    ``"sparse"``: the tree keeps the sparse definition ``create_workspace``
+    gave it -- the worker seed closure, which already holds the input closure
+    of the declared validations and the applicable quality-gate checks
+    (``_declared_workspace_seed_closure`` with its JS/npm/native resolvers) --
+    and ``git sparse-checkout add`` puts the materialize globs beside it.
+    ``forbidden`` shapes neither (NF-2026-01119).  Returns the tree's
+    provisioning record: the mode plus files/bytes on disk.
+    """
     policy = checkout_policy(card, repo, error=failure)
-    policy.expand_full_tree(path, run=run, timeout=timeout, failure=failure)
+    mode = _validation_mode(repo, failure)
+    record: dict[str, Any]
+    if mode == "full" or policy.checkout == "full":
+        policy.expand_full_tree(path, run=run, timeout=timeout, failure=failure)
+        record = {"validation_checkout": "full"}
+    else:
+        globs = list(policy.materialize)
+        _sparse_add(
+            path, [f"/{glob}" for glob in globs], run=run, timeout=timeout, failure=failure
+        )
+        record = {"validation_checkout": "sparse", "materialize": globs}
     mount_artifacts(path, repo, run=run, timeout=timeout, failure=failure)
+    record.update(tree_footprint(Path(path)))
+    return record
+
+
+def sparse_validation_tree(
+    path: Path | None, repo: str | os.PathLike[str], *, run: RunGit, timeout: float,
+    failure: Failure,
+) -> bool:
+    """Whether ``path`` is a validation tree still sparse under ``validation_checkout``.
+
+    ``"full"`` (or absent) answers ``False`` without any Git call.  A tree
+    once expanded to full has ``core.sparseCheckout`` off, so it is never
+    expanded twice.
+    """
+    if path is None or _validation_mode(repo, failure) != "sparse" or not Path(path).is_dir():
+        return False
+    result = run(
+        ["git", "config", "--bool", "core.sparseCheckout"],
+        cwd=path, timeout=timeout, phase="workspace_provision",
+    )
+    return result.returncode == 0 and str(result.stdout or "").strip() == "true"
+
+
+def expand_validation_tree_full(
+    path: Path, reason: str, *, run: RunGit, timeout: float, failure: Failure
+) -> str:
+    """Expand one sparse validation tree to full; the ``validation_tree_expanded_full`` note."""
+    _git_step(path, ["git", "sparse-checkout", "disable"], run=run, timeout=timeout, failure=failure)
+    return EXPANDED_FULL_PREFIX + str(reason)[:_DETAIL_CHARS]
+
+
+def add_validation_closure(
+    path: Path,
+    repo: str | os.PathLike[str],
+    test_files: Sequence[str],
+    *,
+    run: RunGit,
+    timeout: float,
+    failure: Failure,
+    record: dict[str, Any] | None = None,
+) -> list[str]:
+    """Add tests chosen after provisioning (file + import closure) to a sparse tree.
+
+    No-op unless :func:`sparse_validation_tree`.  The closure is the neighbour
+    stage's own (``_test_input_closure``), resolved in the tree and in the
+    canonical ``repo``; a test whose closure is unknown in both, or a set over
+    ``MAX_ADDED_PATHS``, expands the tree to full instead (never "nothing to
+    add").  Returns the paths added.
+    """
+    tree = Path(path)
+    files = sorted({
+        relative for name in test_files
+        if (relative := _tree_relative(tree, str(name).split("::", 1)[0])) is not None
+    })
+    if not files or not sparse_validation_tree(
+        path, repo, run=run, timeout=timeout, failure=failure
+    ):
+        return []
+    from .accept_neighbour_tests import _test_input_closure  # function-local: no cycle
+    from .worker_workspace import _sparse_checkout_pattern
+
+    reason = ""
+    wanted: set[str] = set(files)
+    for test_file in files:
+        resolved = False
+        for root in (tree, Path(repo)):
+            if not (root / test_file).is_file():
+                continue
+            try:
+                wanted |= _test_input_closure(root, test_file)
+            except Exception:  # noqa: BLE001 -- the other root, else the full tree
+                continue
+            resolved = True
+        if not resolved:
+            reason = f"closure_unavailable:{test_file}"
+            break
+    missing = sorted(
+        relative for relative in {_tree_relative(tree, entry) for entry in wanted}
+        if relative is not None and not (tree / relative).exists()
+    )
+    if not reason and len(missing) > MAX_ADDED_PATHS:
+        reason = f"added_paths_over_limit:{len(missing)}>{MAX_ADDED_PATHS}"
+    with _TREE_STEP_LOCK:  # one sparse step per tree at a time (index.lock)
+        # A sibling row may have expanded the tree to full meanwhile: no add then.
+        if not sparse_validation_tree(tree, repo, run=run, timeout=timeout, failure=failure):
+            return []
+        if reason:
+            note = expand_validation_tree_full(
+                tree, reason, run=run, timeout=timeout, failure=failure
+            )
+            if record is not None:
+                record[EXPANDED_FULL_KEY] = note
+            return []
+        _sparse_add(
+            tree, [_sparse_checkout_pattern(relative) for relative in missing],
+            run=run, timeout=timeout, failure=failure,
+        )
+    if record is not None:
+        record["validation_tree_added_paths"] = len(missing)
+    return missing
+
+
+def _tree_relative(root: Path, name: str) -> str | None:
+    """``name`` as a canonical path relative to ``root``; outside or unsafe is ``None``."""
+    text = str(name).strip().replace("\\", "/")
+    if not text or "\x00" in text:
+        return None
+    if text.startswith("/") or _DRIVE_RE.match(text):
+        try:
+            text = Path(os.path.abspath(text)).relative_to(os.path.abspath(root)).as_posix()
+        except ValueError:
+            return None
+    while text.startswith("./"):
+        text = text[2:]
+    if any(part in ("", ".", "..") for part in text.split("/")):
+        return None
+    return text
+
+
+def _tracked_paths(root: Path, *, run: RunGit, timeout: float) -> frozenset[str]:
+    """Every index entry of ``root`` (skip-worktree ones included); unknown is empty."""
+    result = run(
+        ["git", "ls-files", "-z"], cwd=root, timeout=timeout, phase="workspace_provision"
+    )
+    if result.returncode != 0:
+        return frozenset()
+    return frozenset(row for row in str(result.stdout or "").split("\0") if row)
+
+
+def missing_input_reason(
+    path: Path, rows: Sequence[Any], *, run: RunGit, timeout: float
+) -> str | None:
+    """The first row's missing-input signature naming a tracked path absent from ``path``.
+
+    The signatures are :func:`validation_runner.missing_input_signature`'s.  A
+    named path counts only when the index tracks it (exactly, or as a path
+    suffix for a module name) and it is not on disk; an unreadable index names
+    nothing, so the original verdict stands.
+    """
+    from .validation_runner import missing_input_signature
+
+    root = Path(path)
+    tracked: list[frozenset[str]] = []
+
+    def missing_tracked(name: str) -> bool:
+        relative = _tree_relative(root, name)
+        if relative is None:
+            return False
+        if not tracked:
+            tracked.append(_tracked_paths(root, run=run, timeout=timeout))
+        suffix = "/" + relative
+        return any(
+            (entry == relative or entry.endswith(suffix)) and not (root / entry).exists()
+            for entry in tracked[0]
+        )
+
+    for row in rows:
+        if isinstance(row, Mapping):
+            reason = missing_input_signature(row, missing_tracked=missing_tracked)
+            if reason is not None:
+                return reason[:_DETAIL_CHARS]
+    return None
+
+
+def _rows_of(value: Any) -> Sequence[Any]:
+    """Validation rows of an outcome: a row list, one row mapping, else none."""
+    if isinstance(value, Mapping):
+        return [value]
+    return value if isinstance(value, (list, tuple)) else ()
+
+
+def rerun_full_on_missing_input(
+    path: Path | None,
+    repo: str | os.PathLike[str],
+    attempt: Callable[[], Any],
+    *,
+    run: RunGit,
+    timeout: float,
+    failure: Failure,
+    record: dict[str, Any] | None = None,
+) -> Any:
+    """Run ``attempt``; on a sparse tree's missing-input failure expand once and rerun.
+
+    Only a :func:`sparse_validation_tree` qualifies.  The rows are the returned
+    list, or a raised error's ``results``.  A named missing tracked input
+    expands the tree to full, records ``validation_tree_expanded_full:<reason>``
+    under ``record`` and reruns the same ``attempt``: its outcome, pass or
+    fail, is the full-tree outcome.  Anything else returns or raises as is.
+    """
+    if path is None or not sparse_validation_tree(
+        path, repo, run=run, timeout=timeout, failure=failure
+    ):
+        return attempt()
+    tree = Path(path)
+    try:
+        result = attempt()
+    except Exception as exc:
+        reason = missing_input_reason(
+            tree, _rows_of(getattr(exc, "results", None)), run=run, timeout=timeout
+        )
+        if reason is None:
+            raise
+    else:
+        reason = missing_input_reason(tree, _rows_of(result), run=run, timeout=timeout)
+        if reason is None:
+            return result
+    with _TREE_STEP_LOCK:  # a sibling row of the same tree may have expanded it already
+        if sparse_validation_tree(tree, repo, run=run, timeout=timeout, failure=failure):
+            note = expand_validation_tree_full(
+                tree, reason, run=run, timeout=timeout, failure=failure
+            )
+        else:
+            note = EXPANDED_FULL_PREFIX + str(reason)[:_DETAIL_CHARS]
+    if record is not None:
+        record[EXPANDED_FULL_KEY] = note
+    return attempt()
+
+
+def _root_files(path: Path, *, run: RunGit, timeout: float, failure: Failure) -> list[str]:
+    """The blobs at the root of ``HEAD`` (never a directory: that would be its whole tree)."""
+    listed = _git_step(path, ["git", "ls-tree", "-z", "HEAD"], run=run, timeout=timeout,
+                       failure=failure)
+    names: list[str] = []
+    for row in str(listed.stdout or "").split("\0"):
+        meta, _tab, name = row.partition("\t")
+        if name and meta.split(" ")[1:2] == ["blob"]:
+            names.append(name)
+    return names
+
+
+def _set_sparse(
+    path: Path, patterns: Sequence[str], *, run: RunGit, timeout: float, failure: Failure
+) -> None:
+    """Make ``patterns`` the tree's non-cone sparse set and check it out of ``HEAD``."""
+    for argv, text in (
+        (["git", "sparse-checkout", "init", "--no-cone"], None),
+        (["git", "sparse-checkout", "set", "--no-cone", "--stdin"], "\n".join(patterns) + "\n"),
+        (["git", "read-tree", "-mu", "HEAD"], None),
+    ):
+        _git_step(path, argv, run=run, timeout=timeout, failure=failure, input_text=text)
+
+
+def pinned_seed_closure(
+    path: Path,
+    repo: Path,
+    card: Mapping[str, Any],
+    allowed: tuple[str, ...],
+    *,
+    resolve: Callable[[Path, Mapping[str, Any], tuple[str, ...]], Any],
+    pattern: Callable[[str], str],
+    run: RunGit,
+    timeout: float,
+    failure: Failure,
+) -> Any:
+    """A pinned commit's declared closure without its full checkout (NF-2026-02952).
+
+    ``path`` is a ``--no-checkout`` worktree at the pinned commit.  The
+    resolvers read bytes, so a bootstrap sparse set is checked out first: the
+    root blobs, ``.aiworkhub/config/``, the allowed patterns, every
+    ``PINNED_BOOTSTRAP_NAMES`` file at any depth (package markers, conftest
+    chains, manifests, ignore files) and the live closure as a guess at which
+    pinned files the imports reach.  The closure is then resolved from the
+    pinned bytes on disk and added until it adds nothing; no fixed point
+    within ``MAX_PINNED_BOOTSTRAP_ROUNDS`` refuses.  The guess only decides
+    what is visible: the returned ``resolve`` result comes from pinned bytes
+    alone, and the caller's final sparse set prunes everything else.
+    """
+    try:
+        guess = list(resolve(repo, card, allowed)[2])
+    except Exception:  # noqa: BLE001 -- a visibility guess only; the pinned bytes decide
+        guess = []
+    current = {pattern(relative) for relative in (*guess, *_root_files(
+        path, run=run, timeout=timeout, failure=failure))}
+    current |= set(PINNED_BOOTSTRAP_NAMES) | {"/.aiworkhub/config/"}
+    current |= {f"/{relative}" for relative in allowed}
+    # Card-named inputs as raw non-cone patterns, so a glob or directory one sees
+    # every pinned file a full checkout would have shown it.
+    from .worker_workspace import _READ_FIRST_RANGE  # function-local: no import cycle
+
+    named = [
+        *(_READ_FIRST_RANGE.sub("", str(entry)) for entry in card.get("read_first") or []),
+        *(card.get("immutable_inputs") or []),
+        *(card.get("materialize") or []),
+    ]
+    for entry in named:
+        try:
+            current.add("/" + _check_glob("bootstrap", entry))
+        except CardCheckoutError:
+            continue  # unsafe as a pattern: the pinned resolution still judges it
+    for _round in range(MAX_PINNED_BOOTSTRAP_ROUNDS):
+        _set_sparse(path, sorted(current), run=run, timeout=timeout, failure=failure)
+        resolved = resolve(path, card, allowed)
+        wanted = {pattern(relative) for relative in resolved[2]} - current
+        if not wanted:
+            return resolved
+        current |= wanted
+    raise failure(f"pinned_closure_not_converged:{MAX_PINNED_BOOTSTRAP_ROUNDS}")
 
 
 def mount_artifacts(
