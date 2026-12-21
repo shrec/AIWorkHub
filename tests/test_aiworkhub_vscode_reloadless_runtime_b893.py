@@ -32,7 +32,7 @@ def _read_extension_js() -> str:
 
 def _run_node(script: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["node", str(script)],
+        ["node", "--preserve-symlinks", "--preserve-symlinks-main", str(script)],
         cwd=str(VSCODE_EXT_DIR),
         capture_output=True,
         text=True,
@@ -43,7 +43,7 @@ def _run_node(script: Path) -> subprocess.CompletedProcess:
 
 def test_extension_js_syntax_is_valid() -> None:
     result = subprocess.run(
-        ["node", "--check", str(EXTENSION_JS)],
+        ["node", "--preserve-symlinks", "--preserve-symlinks-main", "--check", str(EXTENSION_JS)],
         capture_output=True,
         text=True,
         timeout=30,

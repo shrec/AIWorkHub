@@ -1348,6 +1348,20 @@ main > .workspace {
   align-items: center;
 }
 
+/* NF-2026-02910: cards waiting without a manager decision. */
+.source-alert.owner-escalation-alert {
+  color: var(--blocked-ink);
+  background: var(--blocked-soft);
+  border-bottom-color: var(--blocked);
+  flex-wrap: wrap;
+}
+
+.owner-escalation-list {
+  flex-basis: 100%;
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
 .identity-status-list {
   display: flex;
   flex: 1 1 auto;

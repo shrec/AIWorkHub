@@ -94,7 +94,10 @@ def run_migration(tmp_path: Path, original_text: str, new_runtime_dir: str) -> d
     driver = tmp_path / "driver.js"
     driver.write_text(NODE_DRIVER, encoding="utf8")
     proc = subprocess.run(
-        [node, str(driver), str(EXTENSION_JS), original_text, new_runtime_dir, "migrate"],
+        [
+            node, "--preserve-symlinks", "--preserve-symlinks-main",
+            str(driver), str(EXTENSION_JS), original_text, new_runtime_dir, "migrate",
+        ],
         capture_output=True,
         text=True,
         timeout=60,
@@ -108,7 +111,10 @@ def run_split(tmp_path: Path, value: str) -> list:
     driver = tmp_path / "driver_split.js"
     driver.write_text(NODE_DRIVER, encoding="utf8")
     proc = subprocess.run(
-        [node, str(driver), str(EXTENSION_JS), value, "", "split"],
+        [
+            node, "--preserve-symlinks", "--preserve-symlinks-main",
+            str(driver), str(EXTENSION_JS), value, "", "split",
+        ],
         capture_output=True,
         text=True,
         timeout=60,
@@ -122,7 +128,10 @@ def run_resolve_path(tmp_path: Path, env: dict) -> str:
     driver = tmp_path / "driver_resolve.js"
     driver.write_text(NODE_DRIVER, encoding="utf8")
     proc = subprocess.run(
-        [node, str(driver), str(EXTENSION_JS), "", "", "resolve_path", json.dumps(env)],
+        [
+            node, "--preserve-symlinks", "--preserve-symlinks-main",
+            str(driver), str(EXTENSION_JS), "", "", "resolve_path", json.dumps(env),
+        ],
         capture_output=True,
         text=True,
         timeout=60,

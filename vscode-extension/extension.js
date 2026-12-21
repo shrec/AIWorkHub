@@ -12461,6 +12461,83 @@ async function callFullSnapshot(view, client, timeoutMs) {
   return entry.request;
 }
 
+// Owner escalation notice (host).
+// NF-2026-02910: owner_escalations and wake_path ride on
+// snapshot.callback_delivery -- the dispatcher_health payload every full
+// snapshot already carries -- so no poll, timer or extra call reads them. A
+// new record raises one warning; several new records in one refresh fold
+// into one. Notified identities persist in workspaceState, so a window reload
+// never repeats a notice. The set only grows (bounded): a missing field or a
+// failed check never makes an old record new again.
+const OWNER_ESCALATION_STATE_KEY = "aiworkhub.ownerEscalationsNotified";
+const OWNER_ESCALATION_NOTIFIED_MAX = 256;
+const OWNER_ESCALATION_NAMED_MAX = 3;
+const OWNER_ESCALATION_ACTION = "Open Dashboard";
+const ownerEscalationsNotified = new Set();
+
+function ownerEscalationId(record) {
+  const id = String((record && record.escalation_id) || "");
+  if (id) return id.slice(0, 128);
+  const taskId = String((record && record.task_id) || "");
+  if (!taskId) return "";
+  return [taskId, record.state, record.request_id].map((part) => String(part || "")).join("|").slice(0, 512);
+}
+
+function ownerEscalationRecords(payload) {
+  const delivery = payload && payload.callback_delivery;
+  const records = delivery && typeof delivery === "object" ? delivery.owner_escalations : null;
+  if (!Array.isArray(records)) return [];
+  return records.filter((record) => record && typeof record === "object" && ownerEscalationId(record));
+}
+
+function ownerEscalationTitles(payload) {
+  const titles = new Map();
+  const groups = payload && payload.tasks && typeof payload.tasks === "object" ? payload.tasks : {};
+  for (const rows of Object.values(groups)) {
+    if (!Array.isArray(rows)) continue;
+    for (const row of rows) {
+      const taskId = String((row && row.task_id) || "");
+      const title = String((row && row.title) || "").trim();
+      if (taskId && title && !titles.has(taskId)) titles.set(taskId, title);
+    }
+  }
+  return titles;
+}
+
+function notifyOwnerEscalations(payload, memento = extensionContext && extensionContext.workspaceState) {
+  const records = ownerEscalationRecords(payload);
+  if (!records.length) return "";
+  const stored = memento && typeof memento.get === "function" ? memento.get(OWNER_ESCALATION_STATE_KEY) : null;
+  for (const id of Array.isArray(stored) ? stored : []) ownerEscalationsNotified.add(String(id));
+  const fresh = records.filter((record) => !ownerEscalationsNotified.has(ownerEscalationId(record)));
+  if (!fresh.length) return "";
+  // Remember before the notice is awaited: the panel and the sidebar paint
+  // the same refresh, and the second paint must find these ids already seen.
+  for (const record of fresh) ownerEscalationsNotified.add(ownerEscalationId(record));
+  while (ownerEscalationsNotified.size > OWNER_ESCALATION_NOTIFIED_MAX) {
+    ownerEscalationsNotified.delete(ownerEscalationsNotified.values().next().value);
+  }
+  if (memento && typeof memento.update === "function") {
+    Promise.resolve(memento.update(OWNER_ESCALATION_STATE_KEY, [...ownerEscalationsNotified])).catch((err) => {
+      debugTrace("owner_escalation.persist.error", debugErrorFields(err));
+    });
+  }
+  const titles = ownerEscalationTitles(payload);
+  const named = fresh.slice(0, OWNER_ESCALATION_NAMED_MAX).map((record) => {
+    const taskId = String(record.task_id || "");
+    return `"${hubMailDisplayText(titles.get(taskId) || taskId, 80)}" (${hubMailDisplayText(record.state, 40)})`;
+  });
+  const more = fresh.length > named.length ? ` and ${fresh.length - named.length} more` : "";
+  const lead = fresh.length === 1 ? "1 card waits" : `${fresh.length} cards wait`;
+  const message = `AIWorkHub: ${lead} without a manager decision: ${named.join(", ")}${more}.`;
+  Promise.resolve(vscode.window.showWarningMessage(message, OWNER_ESCALATION_ACTION)).then((choice) => {
+    if (choice === OWNER_ESCALATION_ACTION) return vscode.commands.executeCommand(`${EXT_ID}.openDashboard`);
+    return undefined;
+  }).catch((err) => debugTrace("owner_escalation.notice.error", debugErrorFields(err)));
+  return message;
+}
+// End owner escalation notice.
+
 // One full-snapshot paint shared by pushSnapshotOnce, pushSnapshotNoRetry and
 // the late reply of either, on time or late. It posts only while the view is
 // still bound to `client` and the request is the latest one. `authoritative`
@@ -12471,6 +12548,8 @@ function paintFullSnapshot(view, client, payload, options) {
   const { requestSeq, authoritative = false } = options;
   if (!payload || !view.stillBoundTo(client)) return false;
   if (!authoritative && requestSeq !== view.snapshotRequestSeq) return false;
+  // callback_delivery (wake_path, owner_escalations) reaches the Webview as
+  // data only; media/app.js renders the banner from it with textContent.
   view.postMessage({
     type: OUTBOUND_TYPES.snapshot,
     payload: sanitizeWebviewPayload({
@@ -12481,6 +12560,11 @@ function paintFullSnapshot(view, client, payload, options) {
   });
   view.fullSnapshotPainted = true;
   markDashboardFirstConnect(client, "snapshot_posted");
+  try {
+    notifyOwnerEscalations(payload);
+  } catch (err) {
+    debugTrace("owner_escalation.notice.error", debugErrorFields(err));
+  }
   return true;
 }
 
@@ -16450,6 +16534,8 @@ function getHtmlForWebview(webview, extensionUri) {
       <span id="uninitialized-alert-message"></span>
       <button class="primary-button" id="initialize-button" type="button">Initialize AIWorkHub</button>
     </section>
+
+    <section class="source-alert owner-escalation-alert" id="owner-escalation-alert" aria-live="polite" hidden></section>
 
     <section class="source-alert identity-alert" id="identity-alert" aria-live="polite" hidden>
       <strong id="identity-alert-title">Manager coordination</strong>

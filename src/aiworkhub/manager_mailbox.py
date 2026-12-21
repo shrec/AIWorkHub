@@ -478,6 +478,19 @@ def _wake_path(root: str | Path, route: MailboxRoute | None, state: Mapping[str,
     return missing
 
 
+def _owner_escalations(root: str | Path) -> dict[str, Any]:
+    """``owner_escalations`` (NF-2026-02905) for health and the mailbox block.
+
+    Never raises: an unreadable store is an empty list plus a named
+    ``owner_escalations_error``, never a silent all-clear.
+    """
+
+    try:
+        return review_wait_escalation.check_escalations(root)
+    except Exception as exc:  # noqa: BLE001 -- health and the block must stay available
+        return {"owner_escalations": [], "owner_escalations_error": f"unavailable:{type(exc).__name__}"}
+
+
 def subscription_health(root: str | Path, identity: Mapping[str, Any] | None) -> dict[str, Any]:
     """Health keys for the live wake subscription (NF-2026-00805).
 
@@ -485,6 +498,8 @@ def subscription_health(root: str | Path, identity: Mapping[str, Any] | None) ->
     the OpenCode route is resolved.  Never raises; never green by default.
     ``dispatcher_health`` merges these keys over its own, so this never returns
     ``ok`` or ``problems``: a missing wake path is named in ``blockers``.
+    The owner escalations ride along (NF-2026-02910), so the dashboard reads
+    them from the health it already fetches.
     """
 
     try:
@@ -499,6 +514,7 @@ def subscription_health(root: str | Path, identity: Mapping[str, Any] | None) ->
         "mailbox_subscription_reason": state["reason"],
         "mailbox_route": {"provider": route.provider, "origin_thread_id": route.origin} if route else {},
         **_wake_path(root, route, state),
+        **_owner_escalations(root),
     }
 
 
@@ -556,8 +572,5 @@ def mailbox_block(manager_route: Mapping[str, Any] | None, root: str | Path) -> 
     if route.provider == CLAUDE_PROVIDER:
         block["alias_tools"] = list(waiting.CLAUDE_CALLBACK_TOOLS)
     block.update(_wake_path(root, route, state))
-    try:
-        block.update(review_wait_escalation.check_escalations(root))
-    except Exception as exc:  # noqa: BLE001 -- the block must stay available
-        block.update(owner_escalations=[], owner_escalations_error=f"unavailable:{type(exc).__name__}")
+    block.update(_owner_escalations(root))
     return block

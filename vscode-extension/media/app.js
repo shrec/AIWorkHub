@@ -229,6 +229,7 @@ const elements = {
   uninitializedAlertHeading: document.querySelector("#uninitialized-alert strong"),
   uninitializedAlertMessage: document.querySelector("#uninitialized-alert-message"),
   initializeButton: document.querySelector("#initialize-button"),
+  ownerEscalationAlert: document.querySelector("#owner-escalation-alert"),
   identityAlert: document.querySelector("#identity-alert"),
   identityAlertTitle: document.querySelector("#identity-alert-title"),
   identityManagerCheck: document.querySelector("#identity-manager-check"),
@@ -973,6 +974,73 @@ function setIdentityCheck(element, ready, label) {
   element.textContent = `${ready ? "✓" : "!"} ${label}`;
   element.setAttribute("aria-label", `${label}: ${ready ? "verified" : "attention required"}`);
 }
+
+// Owner escalation banner (read-only).
+// NF-2026-02910: shown while the wake path is missing or a card has waited
+// past the escalation threshold. Built from snapshot.callback_delivery (the
+// dispatcher_health payload) with createElement/textContent only; an older
+// server without the two fields shows nothing.
+const OWNER_ESCALATION_LISTED_MAX = 5;
+
+function ownerEscalationOldest(values) {
+  let oldest = "";
+  let oldestMs = Infinity;
+  for (const value of values) {
+    const text = String(value || "");
+    const ms = text ? Date.parse(text) : NaN;
+    if (Number.isFinite(ms) && ms < oldestMs) {
+      oldest = text;
+      oldestMs = ms;
+    }
+  }
+  return oldest;
+}
+
+function renderOwnerEscalationBanner(snapshot) {
+  const banner = elements.ownerEscalationAlert;
+  if (!banner) return;
+  const delivery = snapshot && snapshot.callback_delivery && typeof snapshot.callback_delivery === "object"
+    ? snapshot.callback_delivery
+    : {};
+  const wake = delivery.wake_path && typeof delivery.wake_path === "object" ? delivery.wake_path : {};
+  const escalations = asArray(delivery.owner_escalations)
+    .filter((record) => record && typeof record === "object" && record.task_id);
+  const wakeMissing = wake.state === "missing";
+  if (!wakeMissing && !escalations.length) {
+    banner.hidden = true;
+    banner.replaceChildren();
+    return;
+  }
+  const escalated = escalations.length + numberValue(delivery.owner_escalations_hidden);
+  const parts = [];
+  if (wakeMissing) {
+    parts.push(`No live wake path: ${numberValue(wake.waiting_cards)} card(s) and ${numberValue(wake.waiting_callbacks)} callback(s) waiting`);
+  }
+  if (escalated) parts.push(`${escalated} card(s) waiting past the escalation threshold`);
+  const oldest = ownerEscalationOldest([wake.oldest_waiting_at, ...escalations.map((record) => record.waiting_since)]);
+  if (oldest) parts.push(`oldest waiting since ${oldest}`);
+  const titles = new Map(asArray(state.tasks).map((task) => [String((task && task.task_id) || ""), String((task && task.title) || "").trim()]));
+  const children = [
+    createElement("strong", "", "Cards are waiting without a manager decision"),
+    createElement("span", "owner-escalation-summary", parts.join(" · ")),
+  ];
+  if (escalations.length) {
+    const list = createElement("ul", "owner-escalation-list");
+    const listed = escalations.slice(0, OWNER_ESCALATION_LISTED_MAX);
+    for (const record of listed) {
+      const taskId = String(record.task_id);
+      const since = record.waiting_since ? ` · waiting since ${String(record.waiting_since)}` : "";
+      list.append(createElement("li", "owner-escalation-item", `${titles.get(taskId) || taskId} · ${String(record.state || "unknown")}${since}`));
+    }
+    if (escalated > listed.length) {
+      list.append(createElement("li", "owner-escalation-item", `and ${escalated - listed.length} more`));
+    }
+    children.push(list);
+  }
+  banner.replaceChildren(...children);
+  banner.hidden = false;
+}
+// End owner escalation banner.
 
 function renderManagerIdentity(snapshot) {
   if (!elements.identityAlert) {
@@ -4423,6 +4491,7 @@ function renderSnapshot(snapshot) {
   const storageReady = renderStorageState(snapshot);
   renderSummary(snapshot);
   renderManagerIdentity(snapshot);
+  renderOwnerEscalationBanner(snapshot);
   renderWaveMiniRoadmap(snapshot);
   renderCallbackObservability(snapshot);
   if (storageReady) {

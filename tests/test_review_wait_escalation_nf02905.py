@@ -327,3 +327,41 @@ def test_every_undecided_card_is_counted_and_only_the_listing_is_bounded(repo):
     assert len(_escalated(repo)) == review_wait_escalation.LISTED_LIMIT
     assert len(_stored(repo)) == total - 1
     assert "T-OLDEST" not in {r["task_id"] for r in _stored(repo)}
+
+
+# --- owner escalations in health (NF-2026-02910) -------------------------------
+
+
+def test_health_carries_the_same_owner_escalations_as_the_mailbox_block(repo, monkeypatch):
+    _card("T-OLD", minutes=31)
+    _card("T-YOUNG", minutes=5)
+
+    health = _health(monkeypatch)
+
+    assert [r["task_id"] for r in health["owner_escalations"]] == ["T-OLD"]
+    assert health["owner_escalations"] == manager_mailbox.mailbox_block(_ROUTE, repo)["owner_escalations"]
+    assert health["owner_escalation_threshold"] == {"minutes": 30, "source": "default"}
+    assert "owner_escalations_error" not in health
+
+    _decide("T-OLD")
+    assert _health(monkeypatch)["owner_escalations"] == []
+
+
+def test_health_never_raises_when_the_escalation_check_fails(repo, monkeypatch):
+    def _broken(_root):
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(review_wait_escalation, "check_escalations", _broken)
+    health = _health(monkeypatch)
+    assert health["owner_escalations"] == []
+    assert health["owner_escalations_error"] == "unavailable:RuntimeError"
+    assert "wake_path" in health
+
+
+def test_subscription_health_on_an_unreadable_store_names_the_cause(tmp_path):
+    absent = tmp_path / "not_initialized"
+    health = manager_mailbox.subscription_health(absent, _ROUTE)
+    assert health["owner_escalations"] == []
+    assert health["owner_escalations_error"] == "unavailable:StorageNotReadyError"
+    assert health["wake_path"] == {"state": "unknown", "reason": "StorageNotReadyError"}
+    assert not absent.exists()  # a read never creates a store

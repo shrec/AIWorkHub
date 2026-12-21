@@ -461,6 +461,7 @@ const SNAPSHOT_SIBLING_RENDERERS = [
   "renderUsage", "renderPlanDag", "renderWorkforce", "renderToolUse",
   "renderStorage", "renderSystemLogs", "renderReturns", "renderRuns",
   "renderWarnings", "applyHistorySnapshot", "renderHeaderSignals", "clearTaskDetail",
+  "renderOwnerEscalationBanner",
 ];
 
 function stubSnapshotSiblings(target) {
