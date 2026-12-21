@@ -265,8 +265,8 @@ def test_the_toolchain_is_derived_once_per_process(tmp_path, monkeypatch):
 def test_no_visual_studio_yields_no_overlay_at_all(tmp_path, monkeypatch, kwargs):
     """Absent is absent: no INCLUDE, no LIB, no partial answer.
 
-    Off the container that leaves the overlay empty.  Inside one the two
-    container defaults stand on their own, because neither of them describes
+    Off the container that leaves the overlay empty.  Inside one the three
+    container defaults stand on their own, because none of them describes
     the installation -- they describe what the container cannot do.
     """
     _install(tmp_path, monkeypatch, registry={}, **kwargs)
@@ -277,6 +277,8 @@ def test_no_visual_studio_yields_no_overlay_at_all(tmp_path, monkeypatch, kwargs
     assert wbe.build_tool_env({}, appcontainer=True) == {
         "CMAKE_GENERATOR": "NMake Makefiles",
         "_CL_": "/Z7",
+        # NF-2026-02918: node grandchildren skip the drive-root lstat.
+        "NODE_OPTIONS": "--preserve-symlinks --preserve-symlinks-main",
     }
 
 

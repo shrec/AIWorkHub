@@ -56,9 +56,15 @@ from pathlib import Path, PureWindowsPath
 try:
     from .platform_io import is_windows
     from .validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES
+    from .worker_workspace_appcontainer_node import (
+        _APPCONTAINER_NODE_PRESERVE_SYMLINK_FLAGS,
+    )
 except ImportError:  # direct-script entrypoint
     from platform_io import is_windows  # type: ignore[no-redef]
     from validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES  # type: ignore[no-redef]
+    from worker_workspace_appcontainer_node import (  # type: ignore[no-redef]
+        _APPCONTAINER_NODE_PRESERVE_SYMLINK_FLAGS,
+    )
 
 # vswhere.exe ships at this fixed location with every Visual Studio installer
 # and is the documented way to locate an installation; the registry view of it
@@ -97,6 +103,25 @@ _MINGW_MAKE = "mingw32-make"
 # error C1902: Program database manager mismatch`` on the first compiler probe);
 # /Z7 writes the same information into the object file and needs no server.
 _APPCONTAINER_CL_APPENDED_OPTIONS = "/Z7"
+# NF-2026-02918: node resolves its entry script's realpath by lstat-ing every
+# ancestor, and an AppContainer is denied the drive root (``EPERM lstat 'D:\'``).
+# NF-2026-01009 puts the preserve-symlinks flags on a node argv0, but a node a
+# python test spawns inherits only the environment, so NODE_OPTIONS carries them.
+_NODE_OPTIONS = "NODE_OPTIONS"
+
+
+def _appcontainer_node_options(existing: str) -> str | None:
+    """``existing`` with each preserve-symlinks flag appended once, else ``None``.
+
+    The caller's value is kept verbatim (quoted ``--require`` paths included)
+    and the missing flags follow it in their declared order; ``None`` means
+    both were already present, so there is nothing to change.
+    """
+    tokens = set(existing.split())
+    missing = [flag for flag in _APPCONTAINER_NODE_PRESERVE_SYMLINK_FLAGS if flag not in tokens]
+    if not missing:
+        return None
+    return " ".join(part for part in (existing.strip(), *missing) if part)
 
 # The denial is ninja's own fatal line, so it must START a line (after strip),
 # not merely appear somewhere in the text.  A test or pytest run that prints
@@ -450,7 +475,11 @@ def build_tool_env(env: Mapping[str, str], *, appcontainer: bool) -> dict[str, s
     alone, and both yield to a caller that declared one: ``CMAKE_GENERATOR`` is
     NMake because ninja cannot run there at all (see :func:`ninja_pipe_denied`),
     and ``_CL_`` carries ``/Z7`` because the PDB server ``/Zi`` needs cannot be
-    reached there (see :data:`_APPCONTAINER_CL_APPENDED_OPTIONS`).
+    reached there (see :data:`_APPCONTAINER_CL_APPENDED_OPTIONS`).  The
+    AppContainer also gets ``NODE_OPTIONS`` with the preserve-symlinks flags
+    merged into the caller's value, each once (see
+    :func:`_appcontainer_node_options`); outside it ``NODE_OPTIONS`` is never
+    touched.
     """
     if not is_windows():
         return {}
@@ -472,6 +501,10 @@ def build_tool_env(env: Mapping[str, str], *, appcontainer: bool) -> dict[str, s
         )
     if appcontainer and not (env.get("_CL_") or "").strip():
         overlay["_CL_"] = _APPCONTAINER_CL_APPENDED_OPTIONS
+    if appcontainer:
+        node_options = _appcontainer_node_options(env.get(_NODE_OPTIONS) or "")
+        if node_options is not None:
+            overlay[_NODE_OPTIONS] = node_options
     return overlay
 
 
