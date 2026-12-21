@@ -871,21 +871,55 @@ CONTEXT_GRAPH_HEALTH_SESSIONS = 50
 NON_TURN_EVENT_TYPES = frozenset({"handoff_request", "turn_consumed"})
 
 
-def _transcript_turns(store: Any, item: Any, indexed: int) -> int:
+# NF-2026-02937: the events-derived turn count of a lagging-candidate session, keyed by
+# everything that can change it -- repository, session, turn counter and the event log's
+# (first, last) seq -- so a repeat status() with no session change reads no event log.
+# Only that count is memoized; the indexed-row GROUP BY and the lagging verdict run every call.
+TRANSCRIPT_TURNS_MEMO_MAX_ENTRIES = 256
+_TRANSCRIPT_TURNS_MEMO: "collections.OrderedDict[tuple[str, str, int, int, int], int]" = (
+    collections.OrderedDict()
+)
+_TRANSCRIPT_TURNS_MEMO_LOCK = threading.Lock()
+_TRANSCRIPT_TURNS_MEMO_STATS = {"hits": 0, "misses": 0}
+
+
+def transcript_turns_memo_stats() -> dict[str, int]:
+    """Hit/miss counters and current size of the transcript-turn memo."""
+    with _TRANSCRIPT_TURNS_MEMO_LOCK:
+        return {**_TRANSCRIPT_TURNS_MEMO_STATS, "entries": len(_TRANSCRIPT_TURNS_MEMO)}
+
+
+def _transcript_turns(repo: str | Path, store: Any, item: Any, indexed: int) -> int:
     """Turns of ``item`` that should carry a manager_loop_turn row.
 
     A rotation's handoff request, or a turn that raised or was refused, takes a turn number but
     leaves no row; each such turn number is subtracted once, whatever events it left. Events are
-    read only when the indexed rows do not already cover the counter.
+    read only when the indexed rows do not already cover the counter, and then only when the
+    session's turn counter or event log changed since the last read (bounded LRU memo).
     """
     if indexed >= item.turn_count:
         return item.turn_count
+    first_seq, last_seq = store.seq_range(item.session_id)
+    key = (str(repo), str(item.session_id), int(item.turn_count), int(first_seq), int(last_seq))
+    with _TRANSCRIPT_TURNS_MEMO_LOCK:
+        cached = _TRANSCRIPT_TURNS_MEMO.get(key)
+        if cached is not None:
+            _TRANSCRIPT_TURNS_MEMO.move_to_end(key)
+            _TRANSCRIPT_TURNS_MEMO_STATS["hits"] += 1
+            return cached
+        _TRANSCRIPT_TURNS_MEMO_STATS["misses"] += 1
     unrowed = {
         event.get("turn")
         for event in store.events(item.session_id)
         if event.get("type") in NON_TURN_EVENT_TYPES
     }
-    return max(0, item.turn_count - len(unrowed))
+    turns = max(0, item.turn_count - len(unrowed))
+    with _TRANSCRIPT_TURNS_MEMO_LOCK:
+        _TRANSCRIPT_TURNS_MEMO[key] = turns
+        _TRANSCRIPT_TURNS_MEMO.move_to_end(key)
+        while len(_TRANSCRIPT_TURNS_MEMO) > TRANSCRIPT_TURNS_MEMO_MAX_ENTRIES:
+            _TRANSCRIPT_TURNS_MEMO.popitem(last=False)
+    return turns
 
 
 def _context_graph_health(repo: str | Path, store: Any) -> dict[str, Any]:
@@ -904,7 +938,7 @@ def _context_graph_health(repo: str | Path, store: Any) -> dict[str, Any]:
         )
         # A session whose indexed rows already cover its counter cannot be lagging: it reads no events.
         transcript = {
-            item.session_id: _transcript_turns(store, item, counts.get(item.session_id, 0))
+            item.session_id: _transcript_turns(repo, store, item, counts.get(item.session_id, 0))
             for item in sessions
         }
         lagging = [

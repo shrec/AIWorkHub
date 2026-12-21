@@ -418,6 +418,10 @@ class _CountingStore:
         self.event_reads += 1
         return self._store.events(session_id)
 
+    def seq_range(self, session_id: str) -> Any:
+        # NF-2026-02937: the health memo keys on the log's seq range.
+        return self._store.seq_range(session_id)
+
 
 def _one_failed_turn_then_a_good_one(harness: RealWriterHarness) -> str:
     """Turn 1 raises inside ``_exchange`` (it still uses its number); turn 2 completes."""

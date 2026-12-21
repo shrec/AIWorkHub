@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import importlib
 import json
 import os
@@ -290,7 +291,30 @@ def stop_polled_work() -> int:
     return stopped
 
 
-def dashboard_tools() -> dict[str, Callable[..., Any]]:
+def is_read_only_map(map_name: str) -> bool:
+    """Whether a served dashboard map is read-only (NF-2026-02937).
+
+    ``READONLY_TOOLS`` and every ``*_READ_TOOLS`` map; every other served map
+    (initialize, settings, the write maps) may write and stays outside the
+    read-only readiness scope.
+    """
+    return map_name == "READONLY_TOOLS" or map_name.endswith("_READ_TOOLS")
+
+
+class DashboardTools(dict):  # type: ignore[type-arg]
+    """Tool name -> view callable, plus the read-only names derived once.
+
+    ``read_only`` is fixed when :func:`dashboard_tools` builds the table, so a
+    request never re-derives it; a tool assigned later is not read-only unless
+    its name was already in a read-only map.
+    """
+
+    def __init__(self, read_only: frozenset[str]) -> None:
+        super().__init__()
+        self.read_only = read_only
+
+
+def dashboard_tools() -> DashboardTools:
     """Return tool name -> existing view callable for every served map.
 
     Imported lazily so ``main`` binds the repository environment first. A
@@ -299,7 +323,13 @@ def dashboard_tools() -> dict[str, Callable[..., Any]]:
     """
     from aiworkhub import dashboard_mcp_app
 
-    tools: dict[str, Callable[..., Any]] = {}
+    read_only = frozenset(
+        name
+        for map_name in DASHBOARD_TOOL_MAP_NAMES
+        if is_read_only_map(map_name)
+        for name in getattr(dashboard_mcp_app, map_name)
+    )
+    tools = DashboardTools(read_only)
     for map_name in DASHBOARD_TOOL_MAP_NAMES:
         mapping = getattr(dashboard_mcp_app, map_name)
         for name, fn in mapping.items():
@@ -307,6 +337,19 @@ def dashboard_tools() -> dict[str, Callable[..., Any]]:
                 raise RuntimeError(f"dashboard_reader_duplicate_tool:{name}")
             tools[name] = fn
     return tools
+
+
+def _readiness_scope(tools: Mapping[str, Callable[..., Any]], tool: str) -> Any:
+    """``task_store.read_only_readiness()`` for a read-map tool, else a no-op scope.
+
+    A plain mapping carries no read-only names, so every tool it serves runs
+    outside the scope (the writer default).
+    """
+    if isinstance(tools, DashboardTools) and tool in tools.read_only:
+        from aiworkhub import task_store
+
+        return task_store.read_only_readiness()
+    return contextlib.nullcontext()
 
 
 def _request_id(raw: Any) -> int | str:
@@ -336,7 +379,10 @@ def handle_request(tools: Mapping[str, Callable[..., Any]], request: Any) -> dic
         if not isinstance(arguments, dict) or not all(isinstance(key, str) for key in arguments):
             raise DashboardReaderError("arguments_invalid", tool=tool)
         try:
-            result = fn(**arguments)
+            # NF-2026-02937: a read-map tool runs inside read_only_readiness, so a
+            # cold quick_check is queued (drained after the reply), never awaited.
+            with _readiness_scope(tools, tool):
+                result = fn(**arguments)
         except TypeError as exc:
             # A view signature mismatch (unknown/missing keyword) is a caller
             # error; the view itself already fails closed on bad values.

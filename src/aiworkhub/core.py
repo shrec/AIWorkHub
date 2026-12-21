@@ -444,7 +444,8 @@ def _codex_vscode_env_manager_identity() -> dict[str, str] | None:
         return None
     try:
         root = repo_root()
-        readiness = task_store.storage_readiness(root)
+        with task_store.read_only_readiness():  # NF-2026-02937: identity probe is read-only
+            readiness = task_store.storage_readiness(root)
         if not readiness.ready:
             return None
         target = read_selected_coordinator_target(root)
@@ -486,7 +487,8 @@ def _codex_route_manager_identity_from_parent_chain() -> dict[str, str] | None:
     saw_codex = False
     try:
         root = repo_root()
-        readiness = task_store.storage_readiness(root)
+        with task_store.read_only_readiness():  # NF-2026-02937: identity probe is read-only
+            readiness = task_store.storage_readiness(root)
         if not readiness.ready:
             return None
         target = read_selected_coordinator_target(root)
