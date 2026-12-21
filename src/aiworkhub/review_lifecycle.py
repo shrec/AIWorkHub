@@ -148,7 +148,11 @@ WHEN OLD.state = 'completed'
 BEGIN
   SELECT RAISE(ABORT, 'completed_action_immutable');
 END;
-
+"""
+# Named apart from SCHEMA so the one transaction that may delete an effect-free
+# completed row of a superseded chain (``_supersede_chain``) restores exactly
+# the trigger SCHEMA creates, before it commits.
+COMPLETED_NO_DELETE_TRIGGER = """
 CREATE TRIGGER IF NOT EXISTS trg_review_action_completed_no_delete
 BEFORE DELETE ON review_action_outbox
 WHEN OLD.state = 'completed'
@@ -156,6 +160,7 @@ BEGIN
   SELECT RAISE(ABORT, 'completed_action_immutable');
 END;
 """
+SCHEMA += COMPLETED_NO_DELETE_TRIGGER
 
 
 class ReviewLifecycleError(RuntimeError):
@@ -291,10 +296,16 @@ def create_or_replay_chain(
             "AND target_request_id=? AND claim_epoch=?",
             (identity["target_task_id"], identity["target_request_id"], identity["claim_epoch"]),
         ).fetchone()
-        if row is not None:
-            chain = _hydrate_chain(conn, row)
-            if chain.chain_identity != identity:
-                raise ReviewLifecycleError("chain_identity_conflict")
+        chain = _hydrate_chain(conn, row) if row is not None else None
+        if chain is not None and chain.chain_identity != identity:
+            # NF-2026-02925: the same (task, request, claim epoch) re-seeded with
+            # other packet bytes -- retry_finalization rewrites the attempt
+            # artifacts in place, so the manifest digest always changes. Raising
+            # here left the review unseeded and the old chain failing its launch
+            # check on the stale packet, so no required reviewer ever started.
+            _supersede_chain(conn, chain)
+            chain = None
+        if chain is not None:
             _verify_chain_actions(conn, chain.chain_id, identity, chain.chain_identity_sha256)
             if contract_identity and not str(row["contract_identity_sha256"] or ""):
                 # Bind a contract identity only into an empty column, and never
@@ -376,6 +387,84 @@ def create_or_replay_chain(
         raise
     finally:
         conn.close()
+
+
+# Receipt fields that name an external effect. A completed row carrying any of
+# them is evidence of a reviewer or a manager wake, which nothing erases.
+_EFFECT_RECEIPT_FIELDS: tuple[str, ...] = (
+    "reviewer_request_id",
+    "reviewer_task_id",
+    "replay",
+    "replayed_from_chain",
+    "manager_ready",
+    "reviewer_request_ids",
+)
+
+
+def _completed_row_is_effect_free(row: sqlite3.Row) -> bool:
+    """A completed row that only recorded an obsolete decision and named no effect.
+
+    Unreadable, non-obsolete or effect-naming receipts are not effect-free.
+    """
+    try:
+        receipt = json.loads(str(row["receipt_json"] or ""))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(receipt, dict) or not str(receipt.get("obsolete_reason") or ""):
+        return False
+    return not any(receipt.get(field) for field in _EFFECT_RECEIPT_FIELDS)
+
+
+def _supersede_chain(conn: sqlite3.Connection, chain: ReviewChain) -> None:
+    """Remove one verified, unfinished chain so its key can be seeded again.
+
+    NF-2026-02925. Runs inside the caller's ``BEGIN IMMEDIATE``, after
+    ``_hydrate_chain`` authenticated the chain row and every action row. A
+    chain is keyed by ``(target_task_id, target_request_id, claim_epoch)``, so
+    the chain for the new packet can exist only once this one is gone.
+
+    Refused with ``chain_identity_conflict`` -- the old outcome -- when a row is
+    ``reserved`` (an effect may be in flight under a live lease) or a completed
+    row is not effect-free (a reviewer was launched or replayed, or a manager
+    wake recorded): that evidence is never erased. What is removed is pending,
+    failed, retired and obsolete bookkeeping that names no reviewer, and the
+    new chain decides all of it again for the new bytes. A reviewer that an
+    attempt of this chain started stays bound to the request, so the new
+    chain's launch gate still finds it and never starts a second one.
+
+    Deleting an effect-free completed row lifts the completed-row delete
+    trigger for this transaction only; it is recreated before the caller
+    commits, and any failure rolls both back together.
+    """
+    rows = conn.execute(
+        "SELECT action_id, state, receipt_json FROM review_action_outbox WHERE chain_id=?",
+        (chain.chain_id,),
+    ).fetchall()
+    completed = 0
+    for row in rows:
+        state = str(row["state"])
+        if state == "reserved":
+            raise ReviewLifecycleError("chain_identity_conflict")
+        if state == "completed":
+            if not _completed_row_is_effect_free(row):
+                raise ReviewLifecycleError("chain_identity_conflict")
+            completed += 1
+    if completed:
+        conn.execute("DROP TRIGGER IF EXISTS trg_review_action_completed_no_delete")
+    deleted = conn.execute(
+        "DELETE FROM review_action_outbox WHERE chain_id=?", (chain.chain_id,)
+    ).rowcount
+    if completed:
+        conn.execute(COMPLETED_NO_DELETE_TRIGGER)
+    if deleted != len(rows):
+        raise ReviewLifecycleError("cas_lost")
+    removed = conn.execute(
+        "DELETE FROM review_chains WHERE chain_id=? AND chain_identity_sha256=?",
+        (chain.chain_id, chain.chain_identity_sha256),
+    ).rowcount
+    if removed != 1:
+        raise ReviewLifecycleError("cas_lost")
+    _CHAIN_VERIFY_MEMO.drop(chain.chain_identity_sha256, chain.chain_id)
 
 
 RESERVE_SCAN_LIMIT = 256

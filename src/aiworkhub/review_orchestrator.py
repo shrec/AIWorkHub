@@ -7167,6 +7167,13 @@ class ReviewOrchestrator:
                     target_readiness_receipt=readiness,
                     result={"ok": True, "state": "replayed", "task_id": target_task},
                 )
+            if self._lens_reviewer_is_bound(action):
+                # NF-2026-02925: one reviewer per (request, lens). A reviewer
+                # already live or sealed for this request -- launched by hand,
+                # or by a chain this one superseded -- answers for the lens;
+                # launching here would be its second. Deferred, not completed:
+                # should that reviewer fail, the next pass launches this one.
+                raise _DeferredLaunch("lens_reviewer_already_bound", readiness)
             attempt = self._plan_deferrable_route_attempt(action)
             launched = self._launch_with_successor(action, attempt)
             if launched is None:
@@ -8167,16 +8174,33 @@ class ReviewOrchestrator:
 
         The launcher's own binding read, so a reviewer started by hand counts,
         unless its terminal substatus shows it failed. It scans every reviewer
-        card, so it is asked only when a relaunch is about to happen.
+        card, so it is asked only when a launch is about to happen.
+
+        NF-2026-02925: the binding is keyed on (target task, target request)
+        and the lens, so a reviewer launched by hand, or by an earlier chain of
+        the same request (any claim epoch, any packet), counts. Reviewers this
+        chain's own route attempts started are excluded: they are this launch
+        resuming, not a second reviewer.
         """
         from . import process_launcher_accept_review
 
+        repo = getattr(self.manager, "repo", None)
+        if repo is None:
+            # Fail closed: a binding that cannot be read never licenses a
+            # launch, so a missing repo counts as bound and the launch defers.
+            return True
         identity = action.descriptor["chain_identity"]
         standing = {"", *_REVIEWER_SEALED_EVENT_STATES}
+        own = {
+            str(attempt["reviewer_task_id"] or "")
+            for attempt in self._route_attempts(action.chain_id, action.lens)
+        }
         return any(
-            row["lens"] == action.lens and row["terminal_substatus"] in standing
+            row["lens"] == action.lens
+            and row["terminal_substatus"] in standing
+            and row["task_id"] not in own
             for row in process_launcher_accept_review.bound_reviewer_rows(
-                self.manager.repo,
+                repo,
                 str(identity["target_task_id"]),
                 str(identity["target_request_id"]),
             )

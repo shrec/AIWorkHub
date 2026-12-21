@@ -140,6 +140,12 @@ def test_unique_episode_replay_returns_same_chain_and_drift_conflicts(tmp_path: 
 
     assert replay.chain_id == first.chain_id
     assert replay.chain_identity_sha256 == first.chain_identity_sha256
+    # NF-2026-02925: drift supersedes only an effect-free chain; one whose
+    # action is in flight (reserved under a lease) still conflicts.
+    reserved = review_lifecycle.reserve_next_action(
+        db, owner="drift", lease_token="lease", now=NOW,
+    )
+    assert reserved is not None and reserved.chain_id == first.chain_id
     with pytest.raises(review_lifecycle.ReviewLifecycleError, match="chain_identity_conflict"):
         review_lifecycle.create_or_replay_chain(
             db,
