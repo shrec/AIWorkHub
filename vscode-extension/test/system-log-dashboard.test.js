@@ -34,6 +34,28 @@ assert.equal(entries[0].level, "info");
 assert.equal(entries[1].level, "warning");
 assert.ok(entries[1].message.includes("[REDACTED]"));
 assert.equal(entries[2].component, "runtime");
+assert.ok(!entries[1].message.includes("opaque_abcdefghijklmnopqrstuvwxyz123456"));
+
+__testInternals.clearSystemLogs();
+__testInternals.recordSystemLog(
+  "ERROR mcp tool=aiworkhub_agent_launch_task failed error=launch_dispatch_timeout_exceeded duration_ms=22",
+);
+entries = __testInternals.systemLogSnapshot();
+assert.equal(entries.length, 1);
+assert.ok(entries[0].message.includes("tool=aiworkhub_agent_launch_task"));
+assert.ok(entries[0].message.includes("error=launch_dispatch_timeout_exceeded"));
+assert.ok(!entries[0].message.includes("[REDACTED]"));
+
+__testInternals.clearSystemLogs();
+__testInternals.recordSystemLog("ERROR mcp tool=Abcdefghij0123456789ABCDEFGHIJ failed token=sk_live_abcdefghijklmnopqrstuvwxyz0123");
+entries = __testInternals.systemLogSnapshot();
+assert.ok(entries[0].message.includes("tool=[REDACTED]"));
+assert.ok(entries[0].message.includes("token=[REDACTED]"));
+assert.ok(!entries[0].message.includes("sk_live_abcdefghijklmnopqrstuvwxyz0123"));
+__testInternals.clearSystemLogs();
+__testInternals.recordSystemLog("[runtime] ready");
+__testInternals.recordSystemLog("[mcp stderr] warning: opaque_abcdefghijklmnopqrstuvwxyz123456");
+__testInternals.recordSystemLog("[mcp stderr] Processing request of type CallToolRequest");
 
 for (let index = 0; index < 240; index += 1) {
   __testInternals.recordSystemLog(`[mcp] event ${index}`);

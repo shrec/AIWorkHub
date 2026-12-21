@@ -9815,8 +9815,22 @@ function systemLogLevel(message) {
   return "info";
 }
 
+// Structured `key=value` fields whose lowercase snake_case values (tool names,
+// error codes) are identifiers rather than secrets and stay visible in the log.
+const SYSTEM_LOG_IDENTIFIER_FIELD_PATTERN =
+  /(\b(?:tool|error|error_code|code|reason|status|failure_class)=)?([A-Za-z0-9_-]{24,})/g;
+const SYSTEM_LOG_IDENTIFIER_VALUE_PATTERN = /^[a-z]+(?:_[a-z]+)+$/;
+
+function sanitizeSystemLogText(value) {
+  const text = String(value || "").slice(0, MCP_MAX_STDERR_LOG_BYTES);
+  return text.replace(SYSTEM_LOG_IDENTIFIER_FIELD_PATTERN, (match, field, token) => {
+    if (field && SYSTEM_LOG_IDENTIFIER_VALUE_PATTERN.test(token)) return match;
+    return `${field || ""}[REDACTED]`;
+  });
+}
+
 function recordSystemLog(value) {
-  const raw = sanitizeStderrChunk(String(value || ""));
+  const raw = sanitizeSystemLogText(value);
   for (const candidate of raw.split(/\r?\n/)) {
     const message = candidate.trim().slice(0, SYSTEM_LOG_MAX_LINE_CHARS);
     if (!message) continue;
