@@ -471,7 +471,8 @@ test("the token command writes the masked entry into the bound repository's clie
 // ── media/app.js: the Exchange block of renderSettings and the settings click
 //    handler, run against a minimal fake DOM. ──
 const EXCHANGE_BLOCK_START = app.indexOf("  const exchange = payload.exchange");
-const EXCHANGE_BLOCK_END = app.indexOf("  const modelPolicy = payload.model_policy", EXCHANGE_BLOCK_START);
+// The Exchange block ends where NF-2026-02953's Workspace checkout block begins.
+const EXCHANGE_BLOCK_END = app.indexOf("  // NF-2026-02953: the workspace checkout is a per-repository setting too.", EXCHANGE_BLOCK_START);
 const CLICK_START = app.indexOf('elements.settingsList.addEventListener("click", (event) => {');
 const CLICK_END = app.indexOf("\n});\n", CLICK_START);
 

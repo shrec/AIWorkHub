@@ -6579,6 +6579,63 @@ function renderSettings(payload, options = {}) {
     row.append(copy, controls);
     sections.features.append(row);
   }
+  // NF-2026-02953: the workspace checkout is a per-repository setting too.
+  // extension.js attaches the bound repository's own .aiworkhub/config/project.json
+  // worker_checkout and validation_checkout values and writes only those two keys.
+  // The selects hold fixed enum values, set through .value or textContent.
+  const checkout = payload.workspace_checkout && typeof payload.workspace_checkout === "object"
+    ? payload.workspace_checkout
+    : null;
+  if (checkout) {
+    const bound = checkout.repository_bound === true;
+    const fileError = typeof checkout.file_error === "string" ? checkout.file_error : "";
+    const invalidKeys = Array.isArray(checkout.invalid_keys) ? checkout.invalid_keys.map(String) : [];
+    const row = createElement("div", "settings-row");
+    row.dataset.checkoutSettings = "true";
+    const copy = createElement("span", "settings-copy");
+    copy.append(
+      createElement("strong", "", "Workspace checkout"),
+      createElement("small", "", bound
+        ? "How this repository's task trees are checked out, kept in its .aiworkhub/config/project.json. A sparse worker tree holds only the task's files; a full tree holds the whole repository."
+        : "Initialize AIWorkHub in this repository to set its workspace checkout: the values live in the repository's own .aiworkhub/config/project.json."),
+    );
+    if (fileError) {
+      copy.append(createElement("small", "", `project.json could not be read (${fileError}); nothing is saved until it is repaired.`));
+    }
+    if (invalidKeys.length) {
+      copy.append(createElement("small", "", `project.json holds an unsupported value for ${invalidKeys.join(", ")}; Save replaces it.`));
+    }
+    const controls = createElement("span", "settings-copy");
+    const selectOf = (dataKey, label, options, current) => {
+      const select = document.createElement("select");
+      select.dataset[dataKey] = "true";
+      select.setAttribute("aria-label", label);
+      for (const [value, text] of options) {
+        const item = document.createElement("option");
+        item.value = value;
+        item.textContent = text;
+        select.appendChild(item);
+      }
+      select.value = String(current);
+      return select;
+    };
+    const workerSelect = selectOf("checkoutWorker", "Worker tree checkout", [
+      ["", "Worker tree: repository default"],
+      ["sparse", "Worker tree: sparse"],
+      ["full", "Worker tree: full"],
+    ], checkout.worker_checkout || "");
+    const validationSelect = selectOf("checkoutValidation", "Validation and review trees checkout", [
+      ["full", "Validation and review trees: full"],
+      ["sparse", "Validation and review trees: sparse"],
+    ], checkout.validation_checkout || "full");
+    const save = createElement("button", "secondary-button", "Save");
+    save.type = "button";
+    save.dataset.checkoutSave = "true";
+    for (const control of [workerSelect, validationSelect, save]) control.disabled = !bound || Boolean(fileError);
+    controls.append(workerSelect, validationSelect, save);
+    row.append(copy, controls);
+    sections.features.append(row);
+  }
   const modelPolicy = payload.model_policy && payload.model_policy.ok === true
     ? payload.model_policy
     : null;
@@ -10354,6 +10411,23 @@ elements.settingsList.addEventListener("click", (event) => {
   }
   if (event.target.closest("[data-exchange-set-token]")) {
     vscode.postMessage({ type: "exchangeSetToken" });
+    return;
+  }
+  // NF-2026-02953: the Workspace checkout row posts one fixed message with its two
+  // selects' values; extension.js validates them and writes the bound
+  // repository's .aiworkhub/config/project.json.
+  const checkoutSave = event.target.closest("[data-checkout-save]");
+  if (checkoutSave) {
+    const row = checkoutSave.closest("[data-checkout-settings]");
+    const workerSelect = row ? row.querySelector("[data-checkout-worker]") : null;
+    const validationSelect = row ? row.querySelector("[data-checkout-validation]") : null;
+    if (workerSelect && validationSelect && !checkoutSave.disabled) {
+      vscode.postMessage({
+        type: "updateCheckoutSettings",
+        worker_checkout: String(workerSelect.value || ""),
+        validation_checkout: String(validationSelect.value || ""),
+      });
+    }
     return;
   }
   const familyToggle = event.target.closest("[data-model-family-toggle]");

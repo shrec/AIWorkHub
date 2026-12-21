@@ -386,6 +386,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "updateFeatureSetting",
   "updateClaudeAdvisorModel",
   "updateExchangeSettings",
+  "updateCheckoutSettings",
   "exchangeSetToken",
   "updateModelSetting",
   "updateSourceGraphLanguage",
@@ -11758,6 +11759,112 @@ function exchangeDashboardSettings(repoIdentity) {
   };
 }
 
+// NF-2026-02953: the workspace checkout row. worker_checkout and validation_checkout
+// are two keys of the bound repository's own <repo>/.aiworkhub/config/project.json,
+// the file src/aiworkhub/worker_materialize.py reads for its worker tree default;
+// the validation and review trees read validation_checkout. The dashboard edits only
+// those two keys, keeps every other key the file holds, and writes atomically
+// (atomicWriteJson: temp file + rename). Nothing lives in VS Code settings.json or a
+// system folder. worker_checkout "" is the repository default: the key is removed.
+const CHECKOUT_CONFIG_PARTS = Object.freeze([".aiworkhub", "config", "project.json"]);
+const WORKER_CHECKOUT_KEY = "worker_checkout";
+const VALIDATION_CHECKOUT_KEY = "validation_checkout";
+const WORKER_CHECKOUT_VALUES = Object.freeze(["", "sparse", "full"]);
+const VALIDATION_CHECKOUT_VALUES = Object.freeze(["full", "sparse"]);
+// The writer's answers that leave project.json as the caller asked.
+const CHECKOUT_WRITE_OK = Object.freeze(["written", "unchanged"]);
+
+/** The current project.json as {exists, value} or {exists, error}, read through
+ * the bounded, lstat-checked exchange reader (one definition of "a regular,
+ * bounded JSON object"; a file past its limit is reported, never replaced). A
+ * .aiworkhub/config that is a link or cannot be examined is "unsafe_path"; one
+ * that is not a directory makes the read fail (ENOTDIR) and is reported too. */
+function readCheckoutConfig(root) {
+  const dir = exchangeLstat(path.join(root, CHECKOUT_CONFIG_PARTS[0], CHECKOUT_CONFIG_PARTS[1]));
+  if (dir.unreadable || (dir.info && dir.info.isSymbolicLink())) {
+    return { exists: true, error: "unsafe_path" };
+  }
+  return readExchangeClientFile(path.join(root, ...CHECKOUT_CONFIG_PARTS));
+}
+
+/** The reader's refusal as the dashboard and the writer name it: unsafe_path or
+ * existing_<cause>. */
+function checkoutConfigFileError(existing) {
+  return existing.error === "unsafe_path" ? "unsafe_path" : `existing_${existing.error}`;
+}
+
+/** Merge `updates` -- either of worker_checkout ("", "sparse", "full"; "" removes
+ * the key) and validation_checkout ("full", "sparse") -- into one repository's
+ * project.json. Every other key is kept in its place. A refused value writes
+ * nothing ("invalid_worker_checkout", "invalid_validation_checkout"), and a
+ * project.json that is not a readable JSON object is never overwritten
+ * ("unsafe_path" or "existing_<cause>"). Content already equal is not rewritten
+ * ("unchanged"). Returns "written", "unchanged", "not_initialized" or an fs error
+ * code -- never a path. */
+function writeCheckoutConfig(root, updates) {
+  if (!root || !fs.existsSync(path.join(root, CHECKOUT_CONFIG_PARTS[0]))) return "not_initialized";
+  const named = (key) => Boolean(updates) && Object.prototype.hasOwnProperty.call(updates, key) && updates[key] !== undefined;
+  if (named(WORKER_CHECKOUT_KEY) && !WORKER_CHECKOUT_VALUES.includes(updates[WORKER_CHECKOUT_KEY])) {
+    return "invalid_worker_checkout";
+  }
+  if (named(VALIDATION_CHECKOUT_KEY) && !VALIDATION_CHECKOUT_VALUES.includes(updates[VALIDATION_CHECKOUT_KEY])) {
+    return "invalid_validation_checkout";
+  }
+  try {
+    const existing = readCheckoutConfig(root);
+    if (existing.error) return checkoutConfigFileError(existing);
+    const payload = { ...existing.value };
+    if (named(WORKER_CHECKOUT_KEY)) {
+      if (updates[WORKER_CHECKOUT_KEY] === "") delete payload[WORKER_CHECKOUT_KEY];
+      else payload[WORKER_CHECKOUT_KEY] = updates[WORKER_CHECKOUT_KEY];
+    }
+    if (named(VALIDATION_CHECKOUT_KEY)) payload[VALIDATION_CHECKOUT_KEY] = updates[VALIDATION_CHECKOUT_KEY];
+    // The spread keeps the file's key order, so equal content serializes equal.
+    const unchanged = JSON.stringify(payload) === JSON.stringify(existing.value);
+    if (unchanged && (existing.exists || Object.keys(payload).length === 0)) return "unchanged";
+    atomicWriteJson(path.join(root, ...CHECKOUT_CONFIG_PARTS), payload);
+    return "written";
+  } catch (err) {
+    return exchangeErrorCode(err);
+  }
+}
+
+/** The bound repository's workspace checkout as the dashboard may see it:
+ * {worker_checkout, validation_checkout, repository_bound, invalid_keys}, read
+ * from its own project.json. A key that is absent shows its default ("" the
+ * repository default, "full"); a key holding a value the Python reader would
+ * refuse shows the default and is named in invalid_keys, and the next Save
+ * replaces it. Nothing bound, or an uninitialized repository, is
+ * repository_bound false (B850). A project.json that cannot be read adds
+ * file_error (unsafe_path or existing_<cause>, the writer's own refusal). */
+function checkoutDashboardSettings(repoIdentity) {
+  const settings = {
+    worker_checkout: "",
+    validation_checkout: "full",
+    repository_bound: false,
+    invalid_keys: [],
+  };
+  const root = initializedRepositoryRoot(repoIdentity);
+  if (!root) return settings;
+  settings.repository_bound = true;
+  const existing = readCheckoutConfig(root);
+  if (existing.error) return { ...settings, file_error: checkoutConfigFileError(existing) };
+  const invalidKeys = [];
+  const pick = (key, allowed, fallback) => {
+    if (!Object.prototype.hasOwnProperty.call(existing.value, key)) return fallback;
+    const stored = existing.value[key];
+    if (typeof stored === "string" && stored !== "" && allowed.includes(stored)) return stored;
+    invalidKeys.push(key);
+    return fallback;
+  };
+  return {
+    ...settings,
+    worker_checkout: pick(WORKER_CHECKOUT_KEY, WORKER_CHECKOUT_VALUES, ""),
+    validation_checkout: pick(VALIDATION_CHECKOUT_KEY, VALIDATION_CHECKOUT_VALUES, "full"),
+    invalid_keys: invalidKeys,
+  };
+}
+
 /** aiworkhub.exchangeSetToken, also the dashboard's "Set API key": ask for the
  * token (masked) and write it into the BOUND repository's client.json, its only
  * home -- never VS Code SecretStorage; an empty entry removes it. url, label,
@@ -13646,8 +13753,14 @@ async function pushSettings(view) {
       // skip the host-path redaction: a path-like label would otherwise come back
       // from the next Save as "<redacted-host-path>". The block holds no token.
       const sanitized = sanitizeWebviewPayload(withAdvisor);
+      // NF-2026-02953: the workspace checkout row reads the same bound repository's
+      // project.json after the client bound, and holds only fixed enum values.
       const outbound = sanitized && typeof sanitized === "object" && !Array.isArray(sanitized)
-        ? { ...sanitized, exchange: exchangeDashboardSettings(activeRepoIdentity) }
+        ? {
+          ...sanitized,
+          exchange: exchangeDashboardSettings(activeRepoIdentity),
+          workspace_checkout: checkoutDashboardSettings(activeRepoIdentity),
+        }
         : sanitized;
       view.postMessage({ type: OUTBOUND_TYPES.settings, payload: outbound });
     }
@@ -13709,6 +13822,35 @@ async function updateExchangeSettings(view, serverUrl, label, options = {}) {
     type: OUTBOUND_TYPES.notification,
     message: url ? "Exchange server saved for this repository" : "Exchange turned off for this repository",
   });
+}
+
+/** Dashboard Settings → the bound repository's workspace checkout
+ * (NF-2026-02953): worker_checkout and validation_checkout in its own
+ * .aiworkhub/config/project.json, never configuration.update and never a system
+ * folder. worker_checkout must be "" (the repository default: the key is
+ * removed), "sparse" or "full"; validation_checkout "full" or "sparse"; anything
+ * else, a non-string included, is refused as invalid_checkout_settings_update
+ * before any file is touched. Nothing bound, or an uninitialized repository, is
+ * refused as repository_uninitialized (B850), never bootstrapped; a project.json
+ * that cannot be read is reported and left as it is. Every other key is kept.
+ * `options` is forwarded to pushSettings (options.client binds a test client). */
+async function updateCheckoutSettings(view, workerCheckout, validationCheckout, options = {}) {
+  if (!WORKER_CHECKOUT_VALUES.includes(workerCheckout) || !VALIDATION_CHECKOUT_VALUES.includes(validationCheckout)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: "invalid_checkout_settings_update" });
+    return;
+  }
+  const root = initializedRepositoryRoot(activeRepoIdentity);
+  const result = root
+    ? writeCheckoutConfig(root, { worker_checkout: workerCheckout, validation_checkout: validationCheckout })
+    : "repository_uninitialized";
+  debugTrace("checkout_settings.update", { result });
+  if (!CHECKOUT_WRITE_OK.includes(result)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `checkout_settings_update_failed: ${result}` });
+    await pushSettings(view, options);
+    return;
+  }
+  await pushSettings(view, options);
+  view.postMessage({ type: OUTBOUND_TYPES.notification, message: "Workspace checkout saved for this repository" });
 }
 
 /** Dashboard "Set API key" (inbound exchangeSetToken): the masked
@@ -14691,6 +14833,9 @@ function handleInboundMessage(view, message) {
       break;
     case "updateExchangeSettings":
       updateExchangeSettings(view, message.server_url, message.label);
+      break;
+    case "updateCheckoutSettings":
+      updateCheckoutSettings(view, message.worker_checkout, message.validation_checkout);
       break;
     case "exchangeSetToken":
       exchangeSetTokenFromDashboard(view);
@@ -18237,6 +18382,10 @@ module.exports = {
       exchangeAclStep = step;
       return previous;
     },
+    // NF-2026-02953: the per-repository workspace checkout row -- the project.json
+    // reader, its one writer, the dashboard payload and the update path.
+    checkoutDashboardSettings, writeCheckoutConfig, updateCheckoutSettings,
+    CHECKOUT_CONFIG_PARTS, WORKER_CHECKOUT_VALUES, VALIDATION_CHECKOUT_VALUES,
     // NF-2026-01075: each simulated window binds its own repository.
     bindActiveRepoIdentityForTest: (identity) => {
       activeRepoIdentity = identity || null;

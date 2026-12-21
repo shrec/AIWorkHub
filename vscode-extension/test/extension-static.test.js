@@ -59,6 +59,15 @@ absent(ext, [
   "syncExchangeClientConfigs",
   "EXCHANGE_TOKEN_SECRET_KEY",
 ], "exchange settings kept outside the repository's client.json");
+// NF-2026-02953: the workspace checkout lives only in the bound repository's own
+// .aiworkhub/config/project.json -- no contributed configuration key, no VS Code
+// settings write -- and its one inbound message is registered and routed.
+for (const key of Object.keys(pkg.contributes.configuration.properties)) {
+  assert.ok(!/worker_?checkout|validation_?checkout/i.test(key), `${key} must not be contributed`);
+}
+assert.ok(ext.includes('  "updateCheckoutSettings",\n'));
+assert.ok(ext.includes('case "updateCheckoutSettings":\n      updateCheckoutSettings(view, message.worker_checkout, message.validation_checkout);'));
+assert.strictEqual((app.match(/type: "updateCheckoutSettings"/g) || []).length, 1);
 assert.ok(ext.includes('onDidChangeConfiguration(async (event) =>'));
 assert.ok(ext.includes('event.affectsConfiguration(`${EXT_ID}.enableVscodeLmBridge`)'));
 assert.ok(app.includes("editor models"));
