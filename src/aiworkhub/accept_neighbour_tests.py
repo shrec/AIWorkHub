@@ -1648,6 +1648,9 @@ def run_finalization_neighbours(
     candidate digests, which a later resume requires.
     """
     candidate = list(candidate_changed_paths)  # read twice: selection and digests
+    # NF-2026-02951: with ``candidate_root`` the selector's last step drops every test
+    # whose file is missing from the snapshot tree this run executes in (canonical can
+    # move after the snapshot is sealed); they are named under ``absent_in_tree``.
     selection = select_neighbour_tests(
         repo_root, candidate, declared_commands, candidate_root=candidate_root
     )

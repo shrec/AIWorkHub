@@ -286,10 +286,15 @@ class NeighbourSelection:
     structural_reference_reasons: tuple[Mapping[str, str], ...] = field(
         default=(), compare=False
     )
+    # NF-2026-02951: the entries of ``tests`` dropped because their file is missing under
+    # ``candidate_root`` (the run tree), exact ids; or why that filter failed.
+    absent_in_tree: tuple[str, ...] = ()
+    absent_in_tree_reason: str = ""
 
     def evidence(self) -> dict[str, Any]:
         ranked = (
             len(self.tests)
+            + len(self.absent_in_tree)  # NF-2026-02951: dropped late, still ranked
             + len(self.deferred_tests)
             - self.direct_added
             - len(self.invariant)
@@ -363,6 +368,10 @@ class NeighbourSelection:
         if self.lane:
             record["lane"] = self.lane
             record["lane_reason"] = self.lane_reason
+        if self.absent_in_tree:
+            record["absent_in_tree"] = list(self.absent_in_tree)
+        if self.absent_in_tree_reason:
+            record["absent_in_tree_reason"] = self.absent_in_tree_reason
         return record
 
 
@@ -532,7 +541,26 @@ def select_neighbour_tests(
         failed = f"{PRIMARY_TEST_PREFIX}_failed:{type(exc).__name__}"
         selection = replace(selection, primary_test_reason=failed)
     # NF-2026-02734: the development budget orders and cuts the composed selection.
-    return _with_dev_budget(selection, changed_paths, declared_commands)
+    selection = _with_dev_budget(selection, changed_paths, declared_commands)
+    if candidate_root is None:
+        return selection
+    # NF-2026-02951: LAST, after every tier and the budget. The run executes inside
+    # ``candidate_root``; a test file canonical gained after the snapshot was sealed is
+    # absent there and pytest would exit 4 on it, so it is dropped and named.
+    try:
+        root = Path(candidate_root)
+        kept: list[str] = []
+        absent: list[str] = []
+        for entry in selection.tests:
+            file_part = str(entry).split("::", 1)[0]
+            (kept if (root / file_part).exists() else absent).append(entry)
+        if absent:
+            selection = replace(selection, tests=tuple(kept), absent_in_tree=tuple(absent))
+    except Exception as exc:  # the filter names its failure and keeps the selection, never raises
+        selection = replace(
+            selection, absent_in_tree_reason=f"absent_in_tree_failed:{type(exc).__name__}"
+        )
+    return selection
 
 
 # NF-2026-02734: the budget's fill order; a file takes the first tier any of its
