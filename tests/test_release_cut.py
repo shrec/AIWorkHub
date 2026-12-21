@@ -1634,6 +1634,51 @@ def test_release_documents_and_allow_dirty_paths_may_be_dirty_but_only_the_forme
     assert release_cut.RELEASE_LEDGER not in commit  # host-local, never committed
 
 
+def test_a_committed_local_build_with_clean_release_files_stops_in_the_version_step(
+    tmp_path: Path,
+) -> None:
+    # NF-2026-02888: the projections already carry VERSION at HEAD and nothing is dirty, so
+    # the release commit would be empty; the cut used to learn that only after host_tests.
+    root = _repo(tmp_path, current=VERSION)
+    runner = FakeRunner(root, {"git log": Completed(0, "abc1234\n")})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "version"
+    assert "abc1234" in summary["reason"] and "revert" in summary["reason"]
+    assert runner.labels == ["git rev-parse", "git status", "git log"]
+    assert not {"pytest", "npm package", "git commit"} & set(runner.labels)
+    assert _statuses(summary)["host_tests"] == "not_run"
+
+
+def test_a_committed_local_build_with_a_dirty_release_document_still_commits_it(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path, current=VERSION)
+    runner = FakeRunner(root, {"git status": _status(" M CHANGELOG.md")})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 0, summary["reason"]
+    assert "local build" in summary["steps"][0]["detail"]
+    (commit,) = runner.argv_of("git commit")
+    assert commit[:5] == ("git", "commit", "-m", f"release: {VERSION}", "--")
+    assert "git log" not in runner.labels
+
+
+def test_a_local_build_with_uncommitted_projections_is_still_refused_by_the_worktree_step(
+    tmp_path: Path,
+) -> None:
+    root = _repo(tmp_path, current=VERSION)
+    runner = FakeRunner(root, {"git status": _status(" M src/aiworkhub/_version.py")})
+
+    code, summary, _, _ = _cut(root, runner=runner)
+
+    assert code == 1 and summary["failed_step"] == "worktree"
+    assert "src/aiworkhub/_version.py" in summary["reason"]
+    assert not {"pytest", "git commit", "git log"} & set(runner.labels)
+
+
 def test_a_generated_file_must_be_clean_even_under_allow_dirty(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     runner = FakeRunner(root, {"git status": _status(" M server.json")})

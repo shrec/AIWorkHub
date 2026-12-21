@@ -2229,8 +2229,44 @@ class ReleaseCut:
         except ValueError as refusal:
             raise StepFailed(str(refusal)) from refusal
         if working:
+            self._refuse_committed_local_build()
             return f"working version already at {self.version} (local build), no tag"
         return f"{current} -> {self.version}"
+
+    def _refuse_committed_local_build(self) -> None:
+        """NF-2026-02888: a local build commit that already holds VERSION leaves no release commit.
+
+        With the canonical version and projections at VERSION, the bump is a no-op; when every
+        release file (projections and documents) is also clean against HEAD, ``git commit --
+        <release files>`` has nothing to add and fails with 'nothing added to commit', which
+        the cut used to find only after host_tests and package. Refused here, naming the commit
+        to revert. Dirty projections are the worktree step's to refuse, as before, and a dirty
+        release document still gives the release commit its content.
+        """
+
+        status = self._require(
+            self._git(
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=no",
+                "--",
+                *self._release_files(),
+            ),
+            "git status",
+        )
+        if dirty_paths(status.stdout):
+            return
+        logged = self._git(
+            "log", "-1", "--format=%h", "--", release_metadata.CANONICAL_VERSION_FILE
+        )
+        writer = logged.stdout.strip() if logged.returncode == 0 else ""
+        which = f"commit {writer}" if writer else "the commit that wrote it"
+        raise StepFailed(
+            f"{self.version} is already committed at HEAD and every release file is clean, so "
+            f"the release commit would be empty; revert {which} (the local build commit), "
+            "then rerun the cut"
+        )
 
     def _narrative_gaps(self, *, readmes: bool) -> str:
         gaps = release_metadata.narrative_mismatches(self.root, self.version)
