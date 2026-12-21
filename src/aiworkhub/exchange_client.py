@@ -106,8 +106,10 @@ READ_CHUNK_BYTES = 64 * 1024
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_DETAIL_CHARS = 200
 HELLO_CACHE_LIMIT = 16
-# icacls gets this long to make client.json's temp file owner-only on Windows.
-ACL_TIMEOUT_SECONDS = 5
+# icacls gets this long to make client.json's temp file owner-only on Windows. Process
+# start alone can exceed a few seconds on a saturated host (NF-2026-02947); a timeout
+# still refuses (fail-closed), so the bound only has to tolerate load.
+ACL_TIMEOUT_SECONDS = 30
 # Every file this module writes is created with this mode; client.json, which holds the
 # token, is made owner-only on Windows too (_write_atomic).
 FILE_MODE = 0o600
