@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -2037,6 +2038,183 @@ def _delete_candidates(
     }
 
 
+# NF-2026-02927: MSYS2 Git Bash writes a ~1.2 KB ``bash.exe.stackdump`` into the
+# current directory of every shell that crashes, and nothing ever removed them
+# (thousands accumulated under ``.aiworkhub/runtime`` and test temp dirs).  The
+# janitor deletes them once older than ``logs_days``.  Only an untracked,
+# regular, non-symlink file qualifies; a request worktree is entered only when
+# its run is provably settled (terminal ledger state and a decided task), so a
+# processing or review_ready worktree is never touched.  Anything unprovable --
+# git unavailable, no repository, unreadable ledger -- keeps the file.
+STACKDUMP_SUFFIX = ".stackdump"
+MAX_STACKDUMP_DELETIONS_PER_PASS = 10000
+MAX_STACKDUMP_ERRORS = 100
+_GIT_LS_FILES_TIMEOUT_SECONDS = 60
+
+
+def _settled_request_ids(root: Path) -> set[str]:
+    """Request ids whose worktree no live run owns; empty when unprovable."""
+    try:
+        rows = _latest_rows(root)
+    except (OSError, TerminalLogRetentionError):
+        return set()
+    statuses = _task_status_map(root)
+    return {
+        request_id
+        for request_id, row in rows.items()
+        if str(row.get("state") or "") in _TERMINAL_STATES
+        and statuses.get(str(row.get("task_id") or ""), "unknown") in _DECIDED_TASK_STATUSES
+    }
+
+
+def _enclosing_repo_dir(
+    root: Path, directory: Path, cache: dict[Path, Path | None]
+) -> Path | None:
+    """Nearest directory at or above ``directory`` (within ``root``) holding ``.git``."""
+    chain: list[Path] = []
+    current = directory
+    found: Path | None = None
+    while True:
+        if current in cache:
+            found = cache[current]
+            break
+        chain.append(current)
+        try:
+            (current / ".git").lstat()
+        except FileNotFoundError:
+            if current == root or current.parent == current:
+                break
+            current = current.parent
+            continue
+        except OSError:
+            break  # unreadable is not absent: unprovable
+        found = current
+        break
+    for item in chain:
+        cache[item] = found
+    return found
+
+
+def _tracked_stackdump_paths(repo_dir: Path) -> set[str] | None:
+    """Case-folded repo-relative POSIX paths git tracks, or ``None`` when unprovable."""
+    try:
+        completed = subprocess.run(
+            ["git", "ls-files", "-z", "--", ":(glob)**/*" + STACKDUMP_SUFFIX],
+            cwd=repo_dir,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=_GIT_LS_FILES_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return {
+        os.fsdecode(item).replace("\\", "/").casefold()
+        for item in completed.stdout.split(b"\0")
+        if item
+    }
+
+
+def _plan_stackdump_candidates(
+    root: Path, worktree_root: Path, cutoff_ns: int
+) -> tuple[list[tuple[Path, int]], bool]:
+    """Aged regular ``*.stackdump`` files outside live worktrees, plus a ``capped`` flag."""
+    candidates: list[tuple[Path, int]] = []
+    settled: set[str] | None = None
+    for directory, dirnames, filenames in os.walk(root, followlinks=False):
+        parent = Path(directory)
+        keep: list[str] = []
+        for name in dirnames:
+            if name == ".git":
+                continue
+            if parent == worktree_root:
+                if settled is None:
+                    settled = _settled_request_ids(root)
+                if name not in settled:
+                    continue  # live, unknown or unprovable request worktree
+            keep.append(name)
+        dirnames[:] = keep
+        for name in filenames:
+            if not name.lower().endswith(STACKDUMP_SUFFIX):
+                continue
+            path = parent / name
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                continue
+            if info.st_mtime_ns >= cutoff_ns:
+                continue
+            if len(candidates) >= MAX_STACKDUMP_DELETIONS_PER_PASS:
+                return candidates, True
+            candidates.append((path, int(info.st_mtime_ns)))
+    return candidates, False
+
+
+def _enforce_stackdump_retention(root: Path) -> dict[str, Any]:
+    """Delete untracked ``*.stackdump`` files older than ``logs_days`` under ``root``.
+
+    Returns ``{"deleted", "bytes_freed", "kept_tracked", "capped", "errors"}``.
+    Symlinks are never followed or deleted, tracked files and files in a live
+    request worktree are kept, and each file is re-proved (regular, same
+    mtime) immediately before removal.
+    """
+    result: dict[str, Any] = {
+        "deleted": 0, "bytes_freed": 0, "kept_tracked": 0, "capped": False, "errors": [],
+    }
+    errors: list[str] = result["errors"]
+
+    def note(reason: str) -> None:
+        if len(errors) < MAX_STACKDUMP_ERRORS:
+            errors.append(reason)
+
+    worktree_root = _request_worktree_root(root)
+    if worktree_root is None:
+        note(WORKSPACE_ROOT_UNRESOLVED_REASON)
+        return result
+    cutoff = now_utc() - timedelta(days=_logs_days(root))
+    cutoff_ns = int(cutoff.timestamp() * 1_000_000_000)
+    candidates, result["capped"] = _plan_stackdump_candidates(
+        root, worktree_root.resolve(strict=False), cutoff_ns
+    )
+    repo_cache: dict[Path, Path | None] = {}
+    tracked_cache: dict[Path, set[str] | None] = {}
+    for path, mtime_ns in candidates:
+        repo_dir = _enclosing_repo_dir(root, path.parent, repo_cache)
+        if repo_dir is None:
+            note(f"git_repository_unresolved:{path.parent}")
+            continue
+        if repo_dir not in tracked_cache:
+            tracked_cache[repo_dir] = _tracked_stackdump_paths(repo_dir)
+        tracked = tracked_cache[repo_dir]
+        if tracked is None:
+            note(f"git_tracked_set_unprovable:{repo_dir}")
+            continue
+        if path.relative_to(repo_dir).as_posix().casefold() in tracked:
+            result["kept_tracked"] += 1
+            continue
+        try:
+            info = path.lstat()
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or not stat.S_ISREG(info.st_mode)
+                or int(info.st_mtime_ns) != mtime_ns
+            ):
+                continue  # changed since the plan
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            note(f"{path.name}: {type(exc).__name__}")
+            continue
+        result["deleted"] += 1
+        result["bytes_freed"] += int(info.st_size)
+    return result
+
+
 def enforce(repo_root: Path | str) -> dict[str, Any]:
     """Apply the configured log, batch, bundle and spill lifetimes once.
 
@@ -2082,6 +2260,7 @@ def enforce(repo_root: Path | str) -> dict[str, Any]:
         # non-terminal run is never touched.
         process_bounds = enforce_process_log_bounds(root, confirm=True)
         spill = output_spill_store.prune_expired(root, max_age_days=_logs_days(root))
+        stackdumps = _enforce_stackdump_retention(root)
         _append_audit(root, {
             "schema_id": AUDIT_SCHEMA_ID,
             "timestamp": now_utc().isoformat(),
@@ -2098,6 +2277,8 @@ def enforce(repo_root: Path | str) -> dict[str, Any]:
             "temp_gc_errors": len(temp_gc_errors),
             "logs_capped": int(process_bounds.get("logs_capped") or 0),
             "bundles_deleted": int(process_bounds.get("bundles_deleted") or 0),
+            "stackdumps_deleted": int(stackdumps.get("deleted") or 0),
+            "stackdump_errors": len(stackdumps.get("errors") or []),
             "spill_removed": int(spill.get("removed") or 0),
             "spill_bytes_freed": int(spill.get("bytes_freed") or 0),
         })
@@ -2120,6 +2301,8 @@ def enforce(repo_root: Path | str) -> dict[str, Any]:
             "bundles_deleted": int(process_bounds.get("bundles_deleted") or 0),
             "bundle_bytes": int(process_bounds.get("bundle_bytes") or 0),
             "bundle_errors": list(process_bounds.get("errors") or []),
+            "stackdumps_deleted": int(stackdumps.get("deleted") or 0),
+            "stackdump_errors": list(stackdumps.get("errors") or []),
             "spill": spill,
             "next_deadline": next_deadline[1] if next_deadline else None,
         }
