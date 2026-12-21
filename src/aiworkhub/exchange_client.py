@@ -983,6 +983,10 @@ def _send(
                 with exc:
                     return _http_refusal(exc, token, deadline.at)
     except urllib.error.URLError as exc:
+        # urllib wraps a socket timeout raised during connect or the status-line read as
+        # URLError(TimeoutError): when it beats the watchdog it is still a timeout.
+        if isinstance(exc.reason, TimeoutError):
+            return _timed_out()
         return _refusal("exchange_unreachable", _cause(exc.reason))
     except TimeoutError:
         return _timed_out()
