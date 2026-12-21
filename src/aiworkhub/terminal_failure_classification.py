@@ -370,6 +370,9 @@ _SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     # they must outrank the ``auth_forbidden`` substring match below.
     (_whole_token_pattern("symlink_seed_forbidden"), _WORKSPACE_SEED_FORBIDDEN),
     (_whole_token_pattern("non_regular_seed_forbidden"), _WORKSPACE_SEED_FORBIDDEN),
+    # NF-2026-02924: ``worker_workspace`` / ``python_import_closure`` refusals.
+    (_whole_token_pattern("symlink_path_component_forbidden"), _WORKSPACE_SEED_FORBIDDEN),
+    (_whole_token_pattern("path_escapes_workspace"), _WORKSPACE_SEED_FORBIDDEN),
     (re.compile(r"invalid credential|re-?authenticat", re.I), "auth_invalid_credential"),
     (re.compile(r"cause_not_distinguished", re.I), "auth_cause_not_distinguished"),
     (re.compile(r"unauthoriz", re.I), "auth_unauthorized"),
