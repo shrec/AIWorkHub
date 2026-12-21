@@ -161,7 +161,10 @@ def _drift(base_oid: Any, head_oid: Any) -> dict[str, Any]:
         (_drift(_PROVEN_BASE, None), _ONE_SHOT),
         (_drift({"oid": _PROVEN_BASE}, _PROVEN_HEAD), _ONE_SHOT),
         ({"failure_category": "base_drift"}, _ONE_SHOT),
+        # NF-2026-02929: validation_environment replays again (the recovery caps it).
         ({**_drift(_PROVEN_BASE, _PROVEN_HEAD), "failure_category": "validation_environment"},
+         None),
+        ({**_drift(_PROVEN_BASE, _PROVEN_HEAD), "failure_category": "provider_runtime"},
          _ONE_SHOT),
         (None, _ONE_SHOT),
     ],

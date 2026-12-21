@@ -32,16 +32,24 @@ KEY_SCHEMA_ID = "aiworkhub.automatic_validation_replay_key.v1"
 CAPPED_CATEGORIES: frozenset[str] = frozenset({"validation_environment"})
 REPEATED_REFUSAL = "infra_reject_replay_environment_failure_repeated"
 SKIP_REASON = "environment_failure_repeated"
-# NF-2026-01139: the reject of a validation-only replay replays again only for
-# this category, and never onto the HEAD the rejected replay already ran on.
+# NF-2026-01139: the reject of a validation-only replay replays again for
+# base_drift, never onto the HEAD the rejected replay already ran on.
+# NF-2026-02929: and for a ``CAPPED_CATEGORIES`` category, bounded by the
+# once-per-(candidate, failure signature) cap the recovery enforces.
 DRIFT_CATEGORY = "base_drift"
 ONE_SHOT_REFUSAL = "rejected_request_was_validation_only_replay"
 # NF-2026-02491: a ``validation_only`` reject of a request that was itself a
 # validation-only replay (and that no base_drift/validation_environment cause
-# lets replay again) is refused before the reject lands; the manager's next
-# step is the finalization retry, not another replay.
+# lets replay again) is refused before the reject lands.  NF-2026-02929: the
+# next step names a call that accepts a validation_failed request -- a reject
+# with ``failure_category=validation_environment`` (one capped replay) -- since
+# ``aiworkhub_agent_retry_finalization`` refuses validation_failed.
 REPLAY_REPEATED_ERROR = "validation_only_replay_repeated"
-REPLAY_REPEATED_NEXT_ACTION = "aiworkhub_agent_retry_finalization"
+REPLAY_REPEATED_NEXT_ACTION = "aiworkhub_task_reject_review"
+REPLAY_REPEATED_NEXT_ARGUMENTS: Mapping[str, Any] = {
+    "failure_category": "validation_environment",
+    "validation_only": False,
+}
 SAME_BASE_REFUSAL = "base_drift_replay_same_base"
 # Bounds: the history scan, the failing rows read, and each folded text.
 MAX_HISTORY_EVENTS = 256
@@ -165,16 +173,28 @@ def same_failure(prior: Any, key: Mapping[str, Any]) -> bool:
 def base_drift_replay_refusal(rejection: Mapping[str, Any] | None) -> str | None:
     """Why the reject of a validation-only replay may not replay again, or None.
 
-    NF-2026-01139: a replay is replayed again only for base_drift, and only
-    onto a new canonical HEAD.  The reject's git proof pins both sides:
+    The one owner of the replay-of-replay decision: the reject handler and the
+    recovery transaction both ask it.
+
+    NF-2026-02929: a ``CAPPED_CATEGORIES`` reject (validation_environment)
+    answers None, so the replay starts; the recovery's once-per-(candidate,
+    failure signature) cap then refuses the same failure measured again
+    (``REPEATED_REFUSAL``, reported as ``SKIP_REASON:<category>``).
+
+    NF-2026-01139: base_drift replays again only onto a new canonical HEAD.
+    The reject's git proof pins both sides:
     ``base_drift_proof['base_oid']`` is the base the rejected replay's own
     terminal recorded (the same workspace field ``base_oid`` reads) and
     ``head_oid`` is the canonical HEAD it was proven against.  Equal means this
     candidate already ran on this HEAD (``SAME_BASE_REFUSAL``); either side
-    unknown, or any other category, keeps the one-shot refusal.
+    unknown, or any other category (absent or unknown included), keeps the
+    one-shot refusal.
     """
     rejection = rejection if isinstance(rejection, Mapping) else {}
-    if rejection.get("failure_category") != DRIFT_CATEGORY:
+    category = rejection.get("failure_category")
+    if isinstance(category, str) and category in CAPPED_CATEGORIES:
+        return None
+    if category != DRIFT_CATEGORY:
         return ONE_SHOT_REFUSAL
     proof = rejection.get("base_drift_proof")
     proof = proof if isinstance(proof, Mapping) else {}
@@ -200,9 +220,15 @@ def repeated_replay_refusal(
 
     NF-2026-02491: decided before the reject's first write, so the card stays in
     review.  A cause that may replay on its own terms (base_drift /
-    validation_environment) keeps its own decision.  The owner of "this reject
-    judged a replay" (``mark_rejected_replay``) answers on a throwaway card, so
-    the predicate is never restated here.
+    validation_environment) gets None here and is decided after the reject by
+    ``base_drift_replay_refusal`` and the recovery's per-signature cap.  The
+    owner of "this reject judged a replay" (``mark_rejected_replay``) answers
+    on a throwaway card, so the predicate is never restated here.
+
+    NF-2026-02929: the refusal's ``next_action`` is a reject with
+    ``failure_category=validation_environment`` (``next_action_arguments``),
+    a call that accepts a validation_failed request and earns one capped
+    replay; a failure that is not environmental needs a relaunch instead.
     """
     from . import accept_failure_cause  # local: keeps this policy import-light
 
@@ -223,6 +249,7 @@ def repeated_replay_refusal(
         **refusal_reply(REPLAY_REPEATED_ERROR),
         "error": REPLAY_REPEATED_ERROR,
         "next_action": REPLAY_REPEATED_NEXT_ACTION,
+        "next_action_arguments": dict(REPLAY_REPEATED_NEXT_ARGUMENTS),
     }
 
 

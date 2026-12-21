@@ -286,9 +286,11 @@ def test_every_other_reject_has_no_key_and_starts_nothing(
 
 @_BOTH_DISPOSITIONS
 # NF-2026-01139: the base_drift route of a replay's reject is covered by
-# tests/test_base_drift_replay_of_replay_nf01139.py.
+# tests/test_base_drift_replay_of_replay_nf01139.py.  NF-2026-02929: a
+# validation_environment reject of a replay replays once more (capped per
+# failure signature, tests/test_validation_env_replay_of_replay_nf02929.py).
 @pytest.mark.parametrize("route", ["validation_environment", "classify"])
-def test_rejecting_a_replay_does_not_replay_again(
+def test_rejecting_a_replay_for_validation_environment_replays_once_more(
     nf1112_coord: Path, manager: _Manager, proven_drift: None, to: str, route: str
 ) -> None:
     task_id = f"NF02189_ONE_SHOT_{to}_{route}".upper()
@@ -306,17 +308,18 @@ def test_rejecting_a_replay_does_not_replay_again(
 
     reply = _reject(task_id, to=to, **kwargs)
 
-    assert reply["failure_category"] == category
+    assert reply["failure_category"] == category == "validation_environment"
 
     assert reply["automatic_validation_replay"] == {
-        "attempted": False,
-        "succeeded": False,
-        "reason": "rejected_request_was_validation_only_replay",
-        "request_id": None,
+        "attempted": True,
+        "succeeded": True,
+        "reason": f"validation_only_replay_started:{category}",
+        "request_id": _REPLAY_REQUEST,
     }
-    assert manager.launch_calls == []
-    assert _row(nf1112_coord, task_id)["status"] == to
-    assert _events(nf1112_coord, task_id, "blocked_rework_recovery") == []
+    assert manager.launch_calls == [{"task_id": task_id}]
+    assert _row(nf1112_coord, task_id)["status"] == "pending"
+    (recovery,) = _events(nf1112_coord, task_id, "blocked_rework_recovery")
+    assert recovery["infra_reject_replay"] is True
     assert _card(nf1112_coord, task_id)["rejection_disposition"][
         "rejected_validation_only_replay"
     ] is True

@@ -4,9 +4,10 @@ Measured: ``aiworkhub_task_reject_review(to=pending, validation_only=true)`` on 
 request that was a validation-only replay landed the reject (card -> pending,
 unclaimed) and only afterwards reported ``rejected_request_was_validation_only_replay``.
 The other ``validation_only`` refusals are checked before anything changes; this
-one is now too: a named error, the card left in review, and the finalization
-retry named as the next action.  Fixtures and helpers are those of the
-NF-2026-02189 suite.
+one is now too: a named error and the card left in review.  NF-2026-02929: the
+next action is a ``validation_environment`` reject (one capped replay), since
+the finalization retry refuses validation_failed.  Fixtures and helpers are
+those of the NF-2026-02189 suite.
 """
 from __future__ import annotations
 
@@ -52,9 +53,13 @@ def _reject_validation_only(task_id: str, **kwargs: Any) -> dict[str, Any]:
 
 def test_the_refusal_names_are_the_policy_constants() -> None:
     assert validation_replay_policy.REPLAY_REPEATED_ERROR == "validation_only_replay_repeated"
-    assert validation_replay_policy.REPLAY_REPEATED_NEXT_ACTION == (
-        "aiworkhub_agent_retry_finalization"
-    )
+    # NF-2026-02929: retry_finalization refuses validation_failed; a
+    # validation_environment reject accepts it and earns one capped replay.
+    assert validation_replay_policy.REPLAY_REPEATED_NEXT_ACTION == "aiworkhub_task_reject_review"
+    assert dict(validation_replay_policy.REPLAY_REPEATED_NEXT_ARGUMENTS) == {
+        "failure_category": "validation_environment",
+        "validation_only": False,
+    }
 
 
 def test_validation_only_reject_of_a_replay_is_refused_and_changes_nothing(
@@ -73,7 +78,11 @@ def test_validation_only_reject_of_a_replay_is_refused_and_changes_nothing(
 
     assert reply["ok"] is False, reply
     assert reply["error"] == "validation_only_replay_repeated"
-    assert reply["next_action"] == "aiworkhub_agent_retry_finalization"
+    assert reply["next_action"] == "aiworkhub_task_reject_review"
+    assert reply["next_action_arguments"] == {
+        "failure_category": "validation_environment",
+        "validation_only": False,
+    }
     assert "automatic_validation_replay" not in reply
     # The card, its claim and its review request are byte-identical to before.
     assert _row(nf1112_coord, task_id) == row_before

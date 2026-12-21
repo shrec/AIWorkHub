@@ -7773,15 +7773,12 @@ def _automatic_validation_replay(
 
     rejection = card.get("rejection_disposition")
     if isinstance(rejection, dict) and rejection.get("rejected_validation_only_replay") is True:
-        # NF-2026-01139: a base_drift reject of a replay replays again onto the
-        # new canonical HEAD its git proof names; every other category, an
-        # unknown base, or a replay that already ran on that HEAD keeps the
-        # one-shot refusal.
-        refusal = (
-            validation_replay_policy.base_drift_replay_refusal(rejection)
-            if category == validation_replay_policy.DRIFT_CATEGORY
-            else validation_replay_policy.ONE_SHOT_REFUSAL
-        )
+        # NF-2026-01139 / NF-2026-02929: the policy owns this decision, shared
+        # with the recovery transaction.  base_drift replays again onto a new
+        # proven HEAD; validation_environment replays again under the
+        # recovery's per-(candidate, failure signature) cap; every other
+        # category keeps the one-shot refusal.
+        refusal = validation_replay_policy.base_drift_replay_refusal(rejection)
         if refusal is not None:
             return report(refusal, attempted=False)
     replay_feedback = (
