@@ -31,8 +31,10 @@ inline ``reviewer_reports`` are answered synchronously by the unchanged accept,
 even with ``detach=true``.
 
 A stored successful receipt answers every later call. A stored refusal is
-handed back once and then set aside, so the next call is a fresh attempt; a
-call with other parameters while a job validates is refused by name.
+handed back once -- also to a call of other parameters, then with
+``parameters_match: false`` (NF-2026-02941) -- and then set aside, so the next
+call is a fresh attempt; a call with other parameters while a job validates is
+refused by name.
 
 The call itself is stored beside ``job.json`` as ``params.json``, the canonical
 JSON its digest names, so ``restart_accept`` (NF-2026-02827) starts a refused
@@ -114,6 +116,12 @@ CALLBACK_TRANSITION = "review_ready"
 VALIDATING_HINT = (
     "the accept validates in the background; its outcome arrives as a callback"
     " wake -- call again with the same parameters to read it"
+)
+# NF-2026-02941: a stored refusal answers a call of other parameters once.
+STORED_PARAMETERS_DIFFER_HINT = (
+    "this stored refusal answered a job started with other parameters"
+    " (stored_parameters_digest); it is now set aside -- call again to start a"
+    " fresh accept with this call's parameters"
 )
 
 Runner = Callable[[], Any]
@@ -334,10 +342,13 @@ def _stored_answer(
 ) -> dict[str, Any] | None:
     """The answer a stored result gives this call, or None to go on.
 
-    A successful receipt answers every call. A refusal of the same parameters
-    is handed back once and set aside; one of other parameters is set aside
-    unanswered. An unreadable result is never a pass: it is set aside and
-    named, and the next call starts afresh.
+    A successful receipt answers every call. A stored refusal is handed back
+    once and set aside, whatever the parameters: under other parameters
+    (NF-2026-02941) it carries ``parameters_match: false`` and the stored
+    ``stored_parameters_digest``, so a poll without a correction never loses
+    the correction run's answer, and the following call starts afresh. An
+    unreadable result is never a pass: it is set aside and named, and the next
+    call starts afresh.
     """
     record = hvs._read_json(directory / hvs.RESULT_FILE)
     if record is None:
@@ -354,11 +365,16 @@ def _stored_answer(
             parameters_match=same, finished_at=record.get("finished_at"), callback=callback,
         )
     hvs._archive_superseded_result(directory)
+    differ: dict[str, Any] = {}
     if not same:
-        return None
+        differ = {
+            "parameters_match": False,
+            "stored_parameters_digest": record.get("parameters_digest"),
+            "hint": STORED_PARAMETERS_DIFFER_HINT,
+        }
     return _reply(
         job, STATE_DONE, request_id, task_id, outcome,
-        consumed=True, finished_at=record.get("finished_at"), callback=callback,
+        consumed=True, finished_at=record.get("finished_at"), callback=callback, **differ,
     )
 
 
