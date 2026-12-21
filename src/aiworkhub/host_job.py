@@ -49,7 +49,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-from . import hub_resource_queue, platform_io, recipe_runner, tool_recipes
+from . import hub_resource_queue, platform_io, recipe_runner, tool_recipes, validation_stall
 from ._platform_process import _valid_pid
 
 SCHEMA_ID = "aiworkhub.host_job.v1"
@@ -925,10 +925,22 @@ def _callback_binding(callback: object) -> dict[str, str] | None:
 
 
 def _spawn(root: Path, path: Path) -> int:
-    """Launch the detached child exactly the way recipe_runner launches its own."""
+    """Launch the detached child exactly the way recipe_runner launches its own.
+
+    NF-2026-02928: the runner starts below normal priority, like every validation, so a
+    CPU-heavy host job (whose steps inherit the class) cannot starve concurrent
+    validations. Priority changes scheduling only, never results or exit codes.
+    """
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
     argv = [sys.executable, "-P", "-m", "aiworkhub.host_job", "--detached-job", str(path)]
+    launch_kwargs: dict[str, Any] = dict(platform_io.background_process_launch_kwargs())
+    # Windows: the class bit joins the headless/detach flags; POSIX: background_creationflags() is 0.
+    launch_kwargs["creationflags"] = (
+        int(launch_kwargs.get("creationflags") or 0) | validation_stall.background_creationflags()
+    )
+    if not launch_kwargs["creationflags"]:
+        del launch_kwargs["creationflags"]
     with open(path.with_name(CHILD_LOG_FILE), "ab") as log_handle:
         process = subprocess.Popen(  # noqa: S603 - fixed argv, shell=False
             argv,
@@ -939,8 +951,13 @@ def _spawn(root: Path, path: Path) -> int:
             stdout=subprocess.DEVNULL,
             stderr=log_handle,
             close_fds=True,
-            **platform_io.background_process_launch_kwargs(),
+            **launch_kwargs,
         )
+    # POSIX: best effort niceness after spawn (a no-op on Windows); never fails the start.
+    try:
+        validation_stall.lower_background_priority(process.pid)
+    except Exception:  # noqa: BLE001 - priority is scheduling only, never a start failure
+        pass
     _write(path.with_name(LAUNCHER_FILE), {"pid": process.pid,
                                            "start_ticks": _start_ticks(process.pid),
                                            "spawned_at": _utcnow_iso()})
