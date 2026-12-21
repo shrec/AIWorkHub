@@ -12,7 +12,8 @@ Measured: sweep ``001797254414416-a88bb2b8`` was red / ``failures_unparsed`` wit
 * every red attempt carries a bounded, ANSI-stripped output tail;
 * the hold, its blocker reason, the NeedFix and the callback result name the cause,
   the first nodes (the unaccounted swept nodes when none was named) and the evidence;
-* a red that reproduces on the rerun still holds.
+* NF-2026-02914: a red unnamed after its rerun is narrowed per file and holds only what
+  that names; one that cannot be named is an environment outcome that never holds.
 """
 
 from __future__ import annotations
@@ -150,30 +151,34 @@ def test_a88bb2b8_shape_reruns_in_isolation_and_records_attempts(
     monkeypatch.setattr(neighbours, "base_commit_workspace", owner.base)
     monkeypatch.setattr(neighbours, "run_neighbour_tests", owner.run_neighbour_tests)
     monkeypatch.setattr(neighbours, "_tree_root", lambda workspace: str(workspace.path))
+    monkeypatch.setattr(sweep, "_argfile_unsupported", lambda: "")
     execute = sweep.neighbour_executor(tree, {"validation": []}, _rows, {})
     _enqueue(hub, "r1", [_FILE])
 
     result = sweep.run_sweep(hub, execute=execute)
 
-    # The rerun ran: the swept file once more, with the owner's serial command.
-    assert owner.commands == [
-        neighbours.neighbour_command([_FILE], tree=str(tree)),
-        neighbours.neighbour_command([_FILE], serial=True, tree=str(tree)),
-    ]
-    assert result["status"] == sweep.STATUS_RED and result["attempt_count"] == 2
+    # The rerun ran: the swept file once more, with the owner's serial command, each run
+    # passing its node list through the owner's argfile form (NF-2026-02914).
+    assert len(owner.commands) == 2
+    for ran, serial in zip(owner.commands, (False, True), strict=True):
+        owned = neighbours.neighbour_command([_FILE], serial=serial, tree=str(tree))
+        assert ran == neighbours.argfile_command(owned, [_FILE], ran.rsplit(" ", 2)[-2][1:])
+    assert result["attempt_count"] == 2
     record = _record(hub, result)
     one, two = record["attempts"]
     assert (one["attempt"], one["cause"], one["tests"]) == (1, "failures_unparsed", [_FILE])
     assert (two["attempt"], two["cause"], two["tests"]) == (2, "failures_unparsed", [_FILE])
     assert _CRASH in one["output_tail"] and _CRASH in two["output_tail"]
-    # Still red after the rerun: it holds, naming cause, unaccounted nodes and evidence.
-    hold = sweep.hold_state(hub)
-    assert hold is not None and hold["held"] is True
-    assert hold["cause"] == "failures_unparsed"
-    assert hold["failing_tests"] == [] and hold["unaccounted_tests"] == [_FILE]
-    assert hold["evidence_path"] == result["evidence_path"]
-    for reason in (hold["reason"], result["hold_reason"]):
-        assert "failures_unparsed" in reason and _FILE in reason
+    # NF-2026-02914: one entry cannot be narrowed and nothing was named, so it no longer
+    # holds the lane: an environment outcome naming cause, unaccounted nodes and evidence.
+    assert result["status"] == sweep.STATUS_ENVIRONMENT and result["hold"] is False
+    assert sweep.hold_state(hub) is None
+    cause = f"{sweep.CAUSE_UNNAMED_AFTER_NARROWING}:not_narrowable:failures_unparsed"
+    assert result["cause"] == cause and record["needfix"]["cause"] == cause
+    assert record["needfix"]["failing_tests"] == []
+    assert record["needfix"]["unaccounted_tests"] == [_FILE]
+    for reason in (record["needfix"]["hold_reason"], result["hold_reason"]):
+        assert cause in reason and _FILE in reason
         assert result["evidence_path"] in reason
 
 
@@ -194,29 +199,35 @@ def test_a_timed_out_row_is_red_and_rerun_not_an_unrunnable_skip(hub: Path) -> N
     assert two["status"] == sweep.STATUS_GREEN and "output_tail" not in two
 
 
-def test_a_red_that_reproduces_on_the_rerun_still_holds(hub: Path) -> None:
+def test_a_red_that_reproduces_on_the_rerun_is_narrowed_and_holds_what_it_names(
+    hub: Path,
+) -> None:
     _enqueue(hub, "r1", [_OTHER, _FILE])
-    execute = _Scripted(_row_error("first " + _CRASH), _row_error("again " + _CRASH))
+    node = f"{_FILE}::test_crash"
+    # NF-2026-02914: unnamed twice, so each file runs alone: one names a node, one not.
+    execute = _Scripted(
+        _row_error("first " + _CRASH), _row_error("again " + _CRASH),
+        _row_error(f"FAILED {node} - boom", timed_out=False), _row_error("third " + _CRASH),
+    )
     result = sweep.run_sweep(hub, execute=execute)
-    # Nothing named: the rerun covers the whole sorted union.
-    assert execute.serial_calls == [(_FILE, _OTHER)]
+    # Nothing named: the rerun covers the whole sorted union, then one run per file.
+    assert execute.serial_calls == [(_FILE, _OTHER), (_FILE,), (_OTHER,)]
     assert result["status"] == sweep.STATUS_RED and result["hold"] is True
-    assert result["cause"] == "failures_unparsed" and result["failed_count"] == 0
-    assert result["unaccounted_tests"] == [_FILE, _OTHER]
+    assert result["cause"] == "neighbour_tests_failed" and result["failed_count"] == 1
     record = _record(hub, result)
-    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 2
+    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 4
     assert "first " + _CRASH in record["attempts"][0]["output_tail"]
     assert "again " + _CRASH in record["attempts"][1]["output_tail"]
+    assert record["attempts"][2]["failed"] == [node]
+    assert [run["status"] for run in record[sweep.NARROWED_KEY]] == [sweep.STATUS_RED] * 2
     needfix = record["needfix"]
-    assert needfix["cause"] == "failures_unparsed" and needfix["failing_tests"] == []
-    assert needfix["unaccounted_tests"] == [_FILE, _OTHER]
+    assert needfix["cause"] == "neighbour_tests_failed" and needfix["failing_tests"] == [node]
     assert needfix["evidence_path"] == result["evidence_path"]
-    assert "failures_unparsed" in needfix["title"]
     hold = sweep.hold_state(hub)
-    assert hold is not None and hold["unaccounted_count"] == 2
-    # Nothing named: the whole union is re-queued for the next sweep.
+    assert hold is not None and hold["failing_tests"] == [node]
+    # The named node and the file that still named nothing are both re-queued.
     [recheck] = sweep.queued_entries(hub)
-    assert recheck["tests"] == [_FILE, _OTHER]
+    assert recheck["tests"] == [node, _OTHER]
 
 
 def test_named_red_reason_lists_the_first_nodes_and_counts_the_rest(hub: Path) -> None:

@@ -1182,6 +1182,32 @@ def neighbour_authority(card: Mapping[str, Any], command: str) -> dict[str, Any]
     return authority
 
 
+# NF-2026-02914: a post-accept sweep of thousands of node ids built a pytest argv the
+# runner echoed whole into its refusal reason. The argfile form passes the same tests as
+# ``@<path>`` (pytest reads one argument per line); the path is one argv-safe token,
+# relative to the run's cwd (the tree), like the config pin.
+_ARGFILE_PATH = re.compile(r"[A-Za-z0-9_.][A-Za-z0-9_./-]*")
+
+
+def argfile_command(command: str, tests: Sequence[str], argfile: str) -> str | None:
+    """``command`` with its test list passed through ``@argfile``; ``None`` when it cannot be.
+
+    ``command`` must be :func:`neighbour_command`'s own output for ``tests`` (any width,
+    recorder or not): it ends with the space-joined ``tests`` and `` -q``, and exactly that
+    tail becomes ``@<argfile> -q`` -- every option before it is kept byte for byte. A
+    command of any other shape, an empty selection or an ``argfile`` that is not one
+    relative argv-safe token yields ``None`` (the caller runs the command unchanged).
+    """
+    if not tests or not isinstance(command, str) or not _ARGFILE_PATH.fullmatch(argfile):
+        return None
+    if ".." in argfile.split("/"):
+        return None
+    suffix = " " + " ".join(tests) + " -q"
+    if not command.endswith(suffix):
+        return None
+    return f"{command[: -len(suffix)]} @{argfile} -q"
+
+
 def _strip_ansi(text: str) -> str:
     return _ANSI_ESCAPE.sub("", text)
 

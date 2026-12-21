@@ -157,6 +157,39 @@ _TRACEBACK_HEADER = re.compile(r"^_{2,} .+ _{2,}$")
 HOLD_REASON_NODES = 5
 MAX_HOLD_REASON_CHARS = 1024
 
+# NF-2026-02914: every sweep since at least 8 runs recorded red / failures_unparsed with
+# failed=[]: the attempt's tail was the runner's reason (``validation_failed:<argv>:...``),
+# which starts with thousands of node ids and is cut before any pytest output. The
+# executor now keeps the runner rows (the owner's refusal carries none) on the exception
+# under this attribute, at most this many rows, and names failures from their output.
+ROWS_ATTR = "post_accept_sweep_rows"
+MAX_CAPTURED_ROWS = 16
+# A ``first_failure`` echoing a runner reason (or a captured command) is never recorded.
+_REASON_ECHO_PREFIXES = ("validation_failed:",)
+_ECHO_MIN_CHARS = 16
+_ECHO_PROBE_CHARS = 120
+# pytest's failure-block headers: a collection error names its file; a setup/teardown
+# error names its test; a traceback location is ``<file>:<line>:``.
+_COLLECTION_HEADER = re.compile(r"^_{2,} ERROR collecting (\S+\.py) _{2,}$")
+_PHASE_PREFIX = re.compile(r"^ERROR at (?:setup|teardown) of ")
+_TRACEBACK_LOCATION = re.compile(r"^(\S+\.py):\d+:")
+# The sweep's node list reaches pytest through ``@<argfile>`` (pytest >= 8.2), one test
+# per line, under the checkout's ignored pytest cache; green evidence names the outcome.
+ARGFILE_DIRECTORY = Path(".pytest_cache") / "aiworkhub-sweep-args"
+ARGFILE_MIN_PYTEST = (8, 2)
+ARGFILE_STATE_KEY = "argfile"
+# A red that named no node after its rerun is narrowed: at most this many more runs,
+# one per test file (merged in order beyond it). Named nodes are the red; when every
+# narrowed run is green the sweep is green under CAUSE_NARROWED_GREEN; when nothing can be
+# named it is an environment outcome under CAUSE_UNNAMED_AFTER_NARROWING with the measured
+# cause, recorded but never holding the lane. The runs stay under NARROWED_KEY; the tests
+# of red runs that still named nothing beside named ones under NARROW_UNNAMED_KEY.
+MAX_NARROW_RUNS = 16
+CAUSE_NARROWED_GREEN = "narrowed_per_file_green"
+CAUSE_UNNAMED_AFTER_NARROWING = "failures_unnamed_after_narrowing"
+NARROWED_KEY = "narrowed_runs"
+NARROW_UNNAMED_KEY = "narrowed_unnamed_tests"
+
 # Bounded work: an entry over this many tests is not deferred (inline run); one sweep
 # drains at most this many entries (the rest stay queued for the next pass); reports
 # and retained evidence files are capped.
@@ -857,13 +890,23 @@ def _neighbour_execute(
             selection = owner.NeighbourSelection(
                 tests=tuple(tests), reason=SWEEP_REASON, limit=len(tests)
             )
-            runner = _serial_run(run, tuple(tests), base, state) if serial else run
+            # NF-2026-02914: capture the runner's own rows (the refusal carries none) and
+            # pass the node list through an argfile so the argv and its echo stay short.
+            captured: list[dict[str, Any]] = []
+            argfile_state: dict[str, Any] = {}
+            runner = _argfile_run(_capturing_run(run, captured), tuple(tests), base, argfile_state)
+            if serial:
+                runner = _serial_run(runner, tuple(tests), base, state)
             try:
                 evidence = dict(owner.run_neighbour_tests(
                     selection, card, run=runner, workspace=base, route_metadata=route_metadata,
                     base_workspace=lambda _ws, _card: contextlib.nullcontext(base),
                 ))
             except Exception as exc:
+                _attach_rows(exc, captured)
+                # The argfile outcome of a red run too, so a broken ``@file`` is measured.
+                with contextlib.suppress(AttributeError):
+                    setattr(exc, ARGFILE_STATE_KEY, dict(argfile_state))
                 # Read while the checkout exists: pytest's own record of the red nodes.
                 _attach_lastfailed(exc, base, tests)
                 raise
@@ -871,6 +914,7 @@ def _neighbour_execute(
             # green. Unstamped, every green sweep read as an unparsed red.
             evidence.setdefault("passed", True)
             evidence.setdefault("sweep_head", getattr(base, "base_oid", None))
+            evidence.setdefault(ARGFILE_STATE_KEY, dict(argfile_state))
             # NF-2026-02708: a base_red canonical's untracked paths may explain is measured
             # here, while the base checkout still exists: the pre-filter only names
             # candidate paths, so seed canonical's bytes for them (on disk, never
@@ -941,6 +985,129 @@ def _attach_lastfailed(exc: BaseException, base: Any, tests: Sequence[str]) -> N
     if names:
         with contextlib.suppress(AttributeError):
             setattr(exc, LASTFAILED_ATTR, names)
+
+
+def _attach_rows(exc: BaseException, captured: Sequence[Mapping[str, Any]]) -> None:
+    """NF-2026-02914: give a red run's exception the runner rows the sweep captured.
+
+    The owner's refusal carries none, so without them a sweep attempt could only read the
+    refusal's ``first_failure`` -- the runner reason, which starts with the whole argv. An
+    exception that refuses attributes keeps its own text; the rows are only added.
+    """
+    if captured:
+        with contextlib.suppress(AttributeError):
+            setattr(exc, ROWS_ATTR, [dict(row) for row in captured])
+
+
+def _capturing_run(
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    captured: list[dict[str, Any]],
+) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]]:
+    """``run`` keeping the last :data:`MAX_CAPTURED_ROWS` rows it returned or raised with."""
+
+    def keep(rows: Any) -> None:
+        if isinstance(rows, (list, tuple)):
+            captured.extend(dict(row) for row in rows if isinstance(row, Mapping))
+            del captured[:-MAX_CAPTURED_ROWS]
+
+    def capture(workspace: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
+        try:
+            rows = run(workspace, authority, meta)
+        except BaseException as exc:
+            keep(getattr(exc, "results", None))
+            raise
+        keep(rows)
+        return rows
+
+    return capture
+
+
+def _argfile_unsupported() -> str:
+    """``""`` when the installed pytest reads ``@file`` arguments, else the measured reason.
+
+    pytest reads one argument per line from ``@<path>`` since 8.2; an older one would take
+    the token for a test path. Probed, never assumed.
+    """
+    try:
+        from importlib import metadata
+
+        version = metadata.version("pytest")
+    except Exception as exc:  # noqa: BLE001 -- unknown capability: the argv stays inline
+        return f"argfile_unsupported:pytest_version_unknown:{type(exc).__name__}"
+    parsed = re.match(r"(\d+)\.(\d+)", version)
+    if parsed is None or (int(parsed.group(1)), int(parsed.group(2))) < ARGFILE_MIN_PYTEST:
+        return f"argfile_unsupported:pytest_{version}"[:MAX_REPORTED]
+    return ""
+
+
+def _argfile_run(
+    run: Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]],
+    tests: tuple[str, ...],
+    base: Any,
+    state: MutableMapping[str, Any],
+) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], list[dict[str, Any]]]:
+    """NF-2026-02914: ``run`` with the selection's node list passed through ``@<argfile>``.
+
+    The owner's command for ``tests`` (:func:`accept_neighbour_tests.neighbour_command`,
+    parallel or serial, with or without the recorder) ends with the space-joined tests and
+    `` -q``; exactly that tail becomes ``@<argfile> -q``, the file holding one test per
+    line. The argfile lives under :data:`ARGFILE_DIRECTORY` of ``base``'s tree (ignored
+    pytest cache, removed with the checkout), written just before the run and removed
+    after it. Any other command -- a node rerun, a base-red run, a foreign command -- runs
+    unchanged. ``state`` says ``used`` only for a run that really passed an argfile, else
+    keeps the ``reason`` the argv stayed inline.
+    """
+    owner = accept_neighbour_tests
+    state.update(used=False, reason="no_owner_built_command")
+    unsupported = _argfile_unsupported()
+    if unsupported:
+        state.update(reason=unsupported)
+        return run
+    replacements: dict[str, str] = {}
+    try:
+        tree = owner._tree_root(base)
+        if tree is None or not tests:
+            raise ValueError("tree_or_tests_unknown")
+        relative = (ARGFILE_DIRECTORY / f"{uuid.uuid4().hex}.args").as_posix()
+        for serial in (False, True):
+            for record_impact in (False, True):
+                command = owner.neighbour_command(
+                    tests, serial=serial, tree=tree, record_impact=record_impact
+                )
+                replaced = owner.argfile_command(command, tests, relative)
+                if replaced is not None:
+                    replacements[command] = replaced
+        if not replacements:
+            raise ValueError("no_argfile_form")
+    except Exception as exc:  # noqa: BLE001 -- unbuildable: run unchanged, never claim used
+        state.update(reason=f"argfile_unbuildable:{type(exc).__name__}")
+        return run
+    path = Path(tree) / relative
+
+    def argfile_run(workspace: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
+        commands = authority.get("validation")
+        if not isinstance(commands, (list, tuple)) or not any(
+            isinstance(command, str) and command in replacements for command in commands
+        ):
+            return run(workspace, authority, meta)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(tests) + "\n", encoding="utf-8")
+        except OSError as exc:
+            state.update(used=False, reason=f"argfile_write_failed:{type(exc).__name__}")
+            return run(workspace, authority, meta)
+        built = [
+            replacements.get(command, command) if isinstance(command, str) else command
+            for command in commands
+        ]
+        state.update(used=True, reason="")
+        try:
+            return run(workspace, {**authority, "validation": built}, meta)
+        finally:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+    return argfile_run
 
 
 def _serial_run(
@@ -1277,13 +1444,19 @@ def _sweep_queue(
             status, failed, cause, evidence, attempts = _execute_with_rerun(
                 execute, tuple(tests), clock
             )
-        # After the rerun: a green rerun never excuses an entry the sweep could not read.
-        if unreadable and status == STATUS_GREEN:
+        # After the rerun: a green rerun never excuses an entry the sweep could not read,
+        # nor does an environment outcome (NF-2026-02914: it would drain and never hold).
+        if unreadable and status in (STATUS_GREEN, STATUS_ENVIRONMENT):
             status, cause = STATUS_RED, "unreadable_queue_entry"
         duration = round(max(0.0, clock() - started), 3)
         sweep_head = _oid((evidence or {}).get("sweep_head")) or head_before
         check = contains or commit_contains
         covered = [row for row in eligible if _covered(repo, row[2], sweep_head, now, check)]
+        # NF-2026-02914: an unnamed environment outcome proves nothing about nodes an
+        # earlier red named: such a hold stays, and so do the entries it requires.
+        named_hold_kept = False
+        if status == STATUS_ENVIRONMENT and cause.startswith(CAUSE_UNNAMED_AFTER_NARROWING):
+            covered, named_hold_kept = _without_named_hold_entries(repo, covered)
         # NF-2026-02854: only a non-green sweep blames, so only it looks up accept commits.
         caused_by = _caused_by(
             (entry for _path, _raw, entry in eligible),
@@ -1315,10 +1488,12 @@ def _sweep_queue(
             if hold_error:
                 status, cause = STATUS_UNRUNNABLE, f"hold_write_failed:{hold_error}"
             else:
+                # NF-2026-02914: a narrowed red keeps its still-unnamed groups queued too.
+                recheck = list(dict.fromkeys([*failed, *_narrow_unnamed(evidence)])) or tests
                 try:
                     enqueue(
                         repo, request_id=recheck_id, task_id="", canonical_head=sweep_head,
-                        promoted_commit=sweep_head, changed_paths=(), tests=failed or tests,
+                        promoted_commit=sweep_head, changed_paths=(), tests=recheck,
                         caused_by=caused_by,
                     )
                     drain = True
@@ -1355,6 +1530,10 @@ def _sweep_queue(
             record[ORDER_DEPENDENT_NODES_KEY] = (
                 list(polluted[:MAX_REPORTED]) if isinstance(polluted, list) else []
             )
+        narrowed = evidence.get(NARROWED_KEY) if isinstance(evidence, Mapping) else None
+        if isinstance(narrowed, list):
+            # NF-2026-02914: every narrowed run, its status, cause and measured last line.
+            record[NARROWED_KEY] = narrowed[:MAX_NARROW_RUNS]
         result.update({
             "ran": True, "status": status, "cause": cause, "sweep_id": sweep_id,
             "test_count": len(tests), "entry_count": len(eligible),
@@ -1400,6 +1579,10 @@ def _sweep_queue(
             # NF-2026-02708: an explained environment writes no hold; like a green it
             # releases one whose required entries it drained, or that hold would wait
             # forever on a re-check entry no later sweep can drain again.
+            if named_hold_kept:
+                result["hold"] = True
+                result["named_hold_kept"] = True
+                return result
             result["hold"] = _release_hold(repo, drained)
             return result
         result["hold"] = not hold_error
@@ -1556,6 +1739,25 @@ def _write_hold(
     return ""
 
 
+def _without_named_hold_entries(
+    repo: Any, covered: list[tuple[Path, bytes, dict[str, Any]]]
+) -> tuple[list[tuple[Path, bytes, dict[str, Any]]], bool]:
+    """NF-2026-02914: ``covered`` minus the entries a hold naming failing tests requires.
+
+    ``(covered, False)`` when no hold names a failing test (an unnamed hold may still
+    release). Otherwise the hold is kept: its ``clear_requires`` entries stay queued, and
+    every entry stays when that list cannot be read (fail closed).
+    """
+    hold = hold_state(repo)
+    if hold is None or not hold.get("failing_tests"):
+        return covered, False
+    required = hold.get("clear_requires")
+    if not isinstance(required, list):
+        return [], True
+    blocked = {request_id for request_id in required if isinstance(request_id, str)}
+    return [row for row in covered if str(row[2].get("request_id") or "") not in blocked], True
+
+
 def _release_hold(repo: Any, drained: set[str]) -> bool:
     """Clear the hold when this green sweep drained what it requires; ``True`` if still held."""
     hold = hold_state(repo)
@@ -1601,8 +1803,12 @@ def _execute_with_rerun(
     An explicit green there means the union polluted them: green under
     :data:`CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN`, the nodes kept under
     :data:`ORDER_DEPENDENT_NODES_KEY` of the evidence. Anything else on that third run
-    (red, unnamed, unrunnable, unparsed) keeps the rerun's red. There is never a
+    (red, unnamed, unrunnable, unparsed) keeps the rerun's red. A named red never gets a
     fourth run and an unknown result never becomes green.
+
+    NF-2026-02914: a red whose first run and rerun both named no node is narrowed
+    (:func:`_narrowed`): one more bounded run per test file, until a node is named, else an
+    environment outcome with the measured cause that does not hold the lane.
     """
     started = clock()
     status, failed, cause, evidence, complete, tail, text = _execute_detailed(execute, tests)
@@ -1645,7 +1851,123 @@ def _execute_with_rerun(
                 isolated[ORDER_DEPENDENT_NODES_KEY] = list(polluted)
                 return STATUS_GREEN, [], CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN, isolated, attempts
         return STATUS_RED, again_failed, again_cause, red_evidence, attempts
+    if not failed and again == STATUS_RED:
+        # NF-2026-02914: both runs ran and named no node -- narrow instead of holding
+        # forever. A rerun that did not run (unrunnable, unparsed) keeps the first red.
+        return _narrowed(runner, variant, tests, evidence, attempts, clock)
     return status, failed, cause, evidence, attempts
+
+
+def _narrow_groups(tests: Sequence[str]) -> list[tuple[str, ...]]:
+    """The union split for narrowing: one group per test file, at most :data:`MAX_NARROW_RUNS`.
+
+    A union of one file splits into its own entries (node ids) instead; more groups than
+    the cap are merged in order into that many groups (bounded work, deterministic).
+    """
+    files: dict[str, list[str]] = {}
+    for test in tests:
+        files.setdefault(accept_neighbour_tests._entry_file(test), []).append(test)
+    groups = list(files.values())
+    if len(groups) == 1:
+        groups = [[test] for test in groups[0]]
+    if len(groups) > MAX_NARROW_RUNS:
+        size = -(-len(groups) // MAX_NARROW_RUNS)
+        groups = [
+            [test for group in groups[start:start + size] for test in group]
+            for start in range(0, len(groups), size)
+        ]
+    return [tuple(group) for group in groups]
+
+
+def _last_line(text: str) -> str:
+    """The last non-blank line of ``text``, capped: a narrowed run's measured symptom."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[-1][:MAX_REPORTED] if lines else ""
+
+
+def _narrow_unnamed(evidence: Mapping[str, Any] | None) -> list[str]:
+    """The tests of narrowed red runs that named nothing (:data:`NARROW_UNNAMED_KEY`)."""
+    listed = evidence.get(NARROW_UNNAMED_KEY) if isinstance(evidence, Mapping) else None
+    if not isinstance(listed, list):
+        return []
+    return [test for test in listed if isinstance(test, str) and test]
+
+
+def _narrowed(
+    runner: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    variant: Any,
+    tests: tuple[str, ...],
+    evidence: Mapping[str, Any] | None,
+    attempts: list[dict[str, Any]],
+    clock: Callable[[], float],
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, list[dict[str, Any]]]:
+    """NF-2026-02914: a red that named no node after its rerun, rerun per file until named.
+
+    Each group of :func:`_narrow_groups` runs once through ``runner`` (the rerun's serial
+    variant) and is recorded as one more attempt. Nodes named by any group are the red
+    (``neighbour_tests_failed``); the tests of red groups that still named nothing stay
+    under :data:`NARROW_UNNAMED_KEY` so the re-check keeps them. Every group explicitly
+    green is green under :data:`CAUSE_NARROWED_GREEN`. When nothing can be named -- one
+    entry that cannot be split, or groups that ran red and named nothing -- the outcome is
+    :data:`STATUS_ENVIRONMENT` under :data:`CAUSE_UNNAMED_AFTER_NARROWING` with the
+    measured cause: it records the evidence and no longer holds the auto-accept lane
+    (``_sweep_queue`` still keeps a hold that names failing tests). Groups that never ran
+    (unrunnable, unparsed) prove nothing: :data:`STATUS_UNRUNNABLE`, which holds.
+    Every narrowed run is kept under :data:`NARROWED_KEY` (status, cause, last line).
+    """
+    groups = _narrow_groups(tests)
+    runs: list[dict[str, Any]] = []
+    names: list[str] = []
+    unnamed: list[str] = []
+    measured = ""
+    unrunnable = ""
+    if len(groups) > 1:
+        for group in groups:
+            started = clock()
+            status, failed, cause, _evidence, _complete, tail, text = _execute_detailed(
+                runner, group
+            )
+            serial, serial_reason = _serial_outcome(variant)
+            attempts.append(_attempt_record(
+                len(attempts) + 1, status, cause, failed, group, serial, clock() - started,
+                serial_reason=serial_reason, output_tail=tail, failure_text=text,
+            ))
+            runs.append({
+                "test_count": len(group), "tests": list(group[:HOLD_REASON_NODES]),
+                "status": status, "cause": cause, "failed_count": len(failed),
+                "last_output_line": _last_line(tail),
+            })
+            if status == STATUS_GREEN:
+                continue
+            if status == STATUS_RED and failed:
+                names.extend(failed)
+                continue
+            unnamed.extend(group)
+            if status == STATUS_RED:
+                # A run that executed and still named nothing: the measured cause.
+                measured = measured or cause
+            else:
+                unrunnable = unrunnable or cause or status
+    else:
+        # The caller narrows only after a red rerun that named nothing: it ran.
+        latest = attempts[-1].get("cause") if attempts else ""
+        measured = f"not_narrowable:{latest or 'unknown'}"
+    narrowed: dict[str, Any] = {
+        **(dict(evidence) if isinstance(evidence, Mapping) else {}), NARROWED_KEY: runs,
+    }
+    if names:
+        narrowed[NARROW_UNNAMED_KEY] = unnamed[:MAX_ENTRY_TESTS]
+        return STATUS_RED, _merged(names), "neighbour_tests_failed", narrowed, attempts
+    if runs and not unnamed:
+        return STATUS_GREEN, [], CAUSE_NARROWED_GREEN, narrowed, attempts
+    if not measured:
+        # No narrowed run executed and judged anything: unknown is never environment.
+        return (
+            STATUS_UNRUNNABLE, [], f"narrowing_unrunnable:{unrunnable or 'unknown'}",
+            narrowed, attempts,
+        )
+    cause = f"{CAUSE_UNNAMED_AFTER_NARROWING}:{measured}"
+    return STATUS_ENVIRONMENT, [], cause, narrowed, attempts
 
 
 def _serial_outcome(variant: Any) -> tuple[bool, str]:
@@ -1731,6 +2053,9 @@ def _execute_detailed(
     without red rows stays unrunnable. The tail comes only from the refusal's own
     ``output_tail`` or the runner rows, never from exception text. NF-2026-02805: the
     failure text is taken from the same full output, not from the trimmed tail.
+    NF-2026-02914: a refusal's rows are the ones :func:`_neighbour_execute` captured
+    (:func:`_rows_of`); failing nodes are also read from the run's own output
+    (:func:`_output_failures`), never from a reason string echoing the argv.
     """
     if not tests:
         return STATUS_GREEN, [], "", None, True, "", ""
@@ -1739,23 +2064,24 @@ def _execute_detailed(
         evidence = execute(tests)
     except Exception as exc:  # noqa: BLE001 -- every failure is named, none is a pass
         text = str(exc)
-        rows = getattr(exc, "results", None)
+        rows = _rows_of(exc)
         lastfailed = getattr(exc, LASTFAILED_ATTR, None)
         if text.startswith(prefix):
             payload = _payload(text[len(prefix):])
             named = _test_ids(payload.get("failed"))
+            tail, failure, from_output = _attempt_output_named(payload, rows, tests)
             failed = _merged(
                 named, payload.get("environment_suspect_nodes"), _row_failures(rows), lastfailed,
+                from_output,
             )
             complete = bool(named) and _count(payload.get("failed_omitted")) == 0
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return (
-                STATUS_RED, failed, cause, None, complete, *_attempt_output(payload, rows)
-            )
+            return STATUS_RED, failed, cause, None, complete, tail, failure
         if _red_rows(rows):
-            failed = _merged(_row_failures(rows), lastfailed)
+            tail, failure, from_output = _attempt_output_named({}, rows, tests)
+            failed = _merged(_row_failures(rows), lastfailed, from_output)
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return STATUS_RED, failed, cause, None, False, *_attempt_output({}, rows)
+            return STATUS_RED, failed, cause, None, False, tail, failure
         # Only the type: the text can carry host paths or user names, and this cause
         # lands in evidence that can become a NeedFix in a public repository.
         return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False, "", ""
@@ -1778,11 +2104,10 @@ def _execute_detailed(
         cause = "red_on_canonical_head" if failed else "failures_unparsed"
         return STATUS_RED, failed, cause, evidence, bool(nodes), *output
     if evidence.get("passed") is not True:
-        failed = _evidence_failures(evidence)
+        tail, failure, from_output = _attempt_output_named({}, evidence.get("validation"), tests)
+        failed = _merged(_evidence_failures(evidence), from_output)
         cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-        return STATUS_RED, failed, cause, evidence, False, *_attempt_output(
-            {}, evidence.get("validation")
-        )
+        return STATUS_RED, failed, cause, evidence, False, tail, failure
     return STATUS_GREEN, [], "", evidence, True, "", ""
 
 
@@ -1864,26 +2189,24 @@ def _red_rows(rows: Any) -> list[Mapping[str, Any]]:
 def _attempt_output_full(payload: Mapping[str, Any], rows: Any, limit: int) -> str:
     """What a red run printed, ANSI stripped, each source text cut to its last ``limit`` chars.
 
-    The refusal's own ``output_tail`` when it has one, else the red rows' stdout and
-    stderr tails, else the refusal's structured ``first_failure`` / ``failure_reasons``.
-    Not the owner's ``accept_neighbour_tests._output_tail``: that one drops the tail of
-    any row naming a node (NF-2026-02408), while a sweep attempt records every red's
-    output. Bounded work: each text is cut to ``limit`` before it is joined.
+    NF-2026-02914: the red rows' own output first (stdout and stderr tails, else the
+    receipt's tail, :func:`_row_texts`), else the refusal's own ``output_tail``, else its
+    structured ``first_failure`` / ``failure_reasons`` -- never a ``first_failure`` that is
+    a runner reason echoing the argv (:func:`_echoes_reason`): the measured tails were
+    thousands of node ids cut before any pytest output. Not the owner's
+    ``accept_neighbour_tests._output_tail``: that one drops the tail of any row naming a
+    node (NF-2026-02408), while a sweep attempt records every red's output. Bounded work:
+    each text is cut to ``limit`` before it is joined.
     """
     texts: list[str] = []
+    for row in _red_rows(rows):
+        texts.extend(text[-limit:] for text in _row_texts(row))
     own = payload.get("output_tail")
-    if isinstance(own, str) and own:
+    if not texts and isinstance(own, str) and own:
         texts.append(own[-limit:])
-    else:
-        for row in _red_rows(rows):
-            texts.extend(
-                text[-limit:]
-                for text in (row.get("stdout_tail"), row.get("stderr_tail"))
-                if isinstance(text, str) and text
-            )
     if not texts:
         first = payload.get("first_failure")
-        if isinstance(first, str) and first:
+        if isinstance(first, str) and first and not _echoes_reason(first, rows):
             texts.append(first[-limit:])
         reasons = payload.get("failure_reasons")
         if isinstance(reasons, Mapping):
@@ -1928,8 +2251,130 @@ def _failure_text(output: str) -> str:
 
 def _attempt_output(payload: Mapping[str, Any], rows: Any) -> tuple[str, str]:
     """``(output tail, failure text)`` of one red run, the text taken from the untrimmed output."""
+    tail, text, _names = _attempt_output_named(payload, rows, ())
+    return tail, text
+
+
+def _attempt_output_named(
+    payload: Mapping[str, Any], rows: Any, tests: Sequence[str]
+) -> tuple[str, str, list[str]]:
+    """``(output tail, failure text, named nodes)`` of one red run, from its untrimmed output.
+
+    NF-2026-02914: the nodes are read from that same output (:func:`_output_failures`),
+    which never holds a runner reason that echoes the argv (:func:`_echoes_reason`).
+    """
     full = _attempt_output_full(payload, rows, MAX_FAILURE_SCAN_CHARS)
-    return full[-MAX_OUTPUT_TAIL_CHARS:], _failure_text(full)
+    return full[-MAX_OUTPUT_TAIL_CHARS:], _failure_text(full), _output_failures(full, tests)
+
+
+def _within_selection(names: Iterable[str], tests: Sequence[str]) -> list[str]:
+    """``names`` that are a selected entry or lie in a selected entry's file, sorted, capped."""
+    owner = accept_neighbour_tests
+    selected = set(tests)
+    files = {owner._entry_file(test) for test in tests}
+    kept = [
+        name for name in names
+        if isinstance(name, str) and name
+        and (name in selected or owner._entry_file(name) in files)
+    ]
+    return sorted(dict.fromkeys(kept))[:MAX_REPORTED]
+
+
+def _output_failures(output: str, tests: Sequence[str]) -> list[str]:
+    """NF-2026-02914: the selected nodes a run's own output names as red; ``[]`` if none.
+
+    pytest's ``-rfEs`` short summary (``FAILED <node>`` / ``ERROR <node>``, the owner's
+    pattern) and each failure block's ``____ <test> ____`` header joined to the first
+    traceback location in a selected file (:func:`_traceback_failures`). Only names inside
+    the selection count: a stray path in the output never becomes a failing node.
+    """
+    if not output or not tests:
+        return []
+    names = [
+        match.group(1) for match in accept_neighbour_tests._PYTEST_FAILURE.finditer(output)
+    ]
+    files = {accept_neighbour_tests._entry_file(test) for test in tests}
+    if not names:
+        # Only without a short summary: a header-derived id is the weaker source.
+        names = _traceback_failures(output, files)
+    return _within_selection(names, tests)
+
+
+def _traceback_failures(output: str, files: set[str]) -> list[str]:
+    """Node ids from pytest failure blocks: header title plus its first selected-file location.
+
+    ``____ ERROR collecting <file> ____`` names that file; ``____ TestX.test_y[p] ____``
+    followed (before the next header) by ``<file>:<line>:`` with ``<file>`` selected names
+    ``<file>::TestX::test_y[p]``. A header without such a location names nothing.
+    """
+    lines = output.splitlines()
+    names: list[str] = []
+    for index, line in enumerate(lines):
+        if not _TRACEBACK_HEADER.match(line):
+            continue
+        collecting = _COLLECTION_HEADER.match(line)
+        if collecting:
+            names.append(collecting.group(1).replace("\\", "/"))
+            continue
+        title = _PHASE_PREFIX.sub("", line.strip("_").strip())
+        base, bracket, param = title.partition("[")
+        if not base or " " in base:
+            continue
+        for follow in lines[index + 1:]:
+            if _TRACEBACK_HEADER.match(follow):
+                break
+            located = _TRACEBACK_LOCATION.match(follow.strip())
+            path = located.group(1).replace("\\", "/") if located else ""
+            if path in files:
+                names.append(f"{path}::{base.replace('.', '::')}{bracket}{param}")
+                break
+    return names
+
+
+def _row_texts(row: Mapping[str, Any]) -> list[str]:
+    """A runner row's own output: its stdout and stderr tails, else its receipt's tail.
+
+    NF-2026-02692: the AppContainer lane reports a red row's text under
+    ``failure_receipt.diagnostic_tail`` while its raw tails may be empty.
+    """
+    texts = [
+        text for text in (row.get("stdout_tail"), row.get("stderr_tail"))
+        if isinstance(text, str) and text
+    ]
+    if not texts:
+        receipt = row.get("failure_receipt")
+        tail = receipt.get("diagnostic_tail") if isinstance(receipt, Mapping) else None
+        if isinstance(tail, str) and tail:
+            texts.append(tail)
+    return texts
+
+
+def _echoes_reason(text: str, rows: Any) -> bool:
+    """Whether ``text`` is a runner reason echoing its command (``validation_failed:<argv>``).
+
+    NF-2026-02914: such a reason starts with the whole pytest argv, so a tail taken from it
+    shows thousands of node ids and none of pytest's output; it is never recorded.
+    """
+    if text.startswith(_REASON_ECHO_PREFIXES):
+        return True
+    for row in rows if isinstance(rows, list) else ():
+        command = row.get("command") if isinstance(row, Mapping) else None
+        if isinstance(command, str) and len(command) >= _ECHO_MIN_CHARS:
+            if command[:_ECHO_PROBE_CHARS] in text:
+                return True
+    return False
+
+
+def _rows_of(exc: BaseException) -> list[dict[str, Any]] | None:
+    """The runner rows of a red run: the exception's ``results``, else the sweep's capture.
+
+    NF-2026-02914: the owner's ``neighbour_tests_failed:`` refusal carries no rows, so
+    :func:`_neighbour_execute` attaches what its runner returned under :data:`ROWS_ATTR`.
+    """
+    for source in (getattr(exc, "results", None), getattr(exc, ROWS_ATTR, None)):
+        if isinstance(source, list) and source:
+            return [dict(row) for row in source if isinstance(row, Mapping)]
+    return None
 
 
 def _payload(text: str) -> Mapping[str, Any]:

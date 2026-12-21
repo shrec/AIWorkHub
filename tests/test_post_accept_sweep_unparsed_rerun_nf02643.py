@@ -5,9 +5,9 @@ test recorded ``red`` / ``failures_unparsed`` / ``failed_count 0`` and re-queued
 These tests drive :func:`sweep.run_sweep` with an injected, scripted executor (no
 pytest subprocess): a red is rerun exactly once through the executor's serial
 variant; an explicit green rerun clears the hold under ``load_flake_rerun_green``;
-a named red rerun holds with those names; an unnamed red twice still holds (fail
-closed). The production executor stamps the green the runner returns and pins its
-serial variant to ``-n 0``.
+a named red rerun holds with those names; an unnamed red twice of one entry is an
+environment outcome that never holds (NF-2026-02914). The production executor stamps
+the green the runner returns and pins its serial variant to ``-n 0``.
 """
 
 from __future__ import annotations
@@ -161,18 +161,23 @@ def test_red_then_named_red_keeps_the_hold_with_those_names(hub: Path) -> None:
     assert recheck["tests"] == [_OTHER]
 
 
-def test_unnamed_red_twice_keeps_the_hold(hub: Path) -> None:
+def test_unnamed_red_twice_of_one_entry_is_environment_and_never_holds(hub: Path) -> None:
+    # NF-2026-02914: an unnamed red twice used to hold the lane forever. One entry cannot
+    # be narrowed further, so it is recorded as an environment outcome with its cause.
     _enqueue(hub, "r1", ["tests/test_b953.py"])
     execute = _Scripted(_unnamed(), {"passed": False, "sweep_head": _HEAD})
     result = sweep.run_sweep(hub, execute=execute)
     assert len(execute.calls) == 1 and len(execute.serial_calls) == 1
-    assert result["status"] == sweep.STATUS_RED and result["hold"] is True
-    assert result["cause"] == "failures_unparsed" and result["failed_count"] == 0
-    hold = sweep.hold_state(hub)
-    assert hold is not None and hold["held"] is True and hold["failing_tests"] == []
-    # Nothing named: the whole union stays queued for the next sweep.
-    [recheck] = sweep.queued_entries(hub)
-    assert recheck["tests"] == ["tests/test_b953.py"]
+    assert result["status"] == sweep.STATUS_ENVIRONMENT and result["hold"] is False
+    assert result["cause"] == (
+        f"{sweep.CAUSE_UNNAMED_AFTER_NARROWING}:not_narrowable:failures_unparsed"
+    )
+    assert result["failed_count"] == 0 and sweep.hold_state(hub) is None
+    record = _record(hub, result)
+    assert record["needfix"]["category"] == "environment"
+    assert record["needfix"]["unaccounted_tests"] == ["tests/test_b953.py"]
+    assert record[sweep.NARROWED_KEY] == []
+    assert _queue_ids(hub) == []
 
 
 def test_the_rerun_happens_exactly_once_and_names_only_a_complete_list(hub: Path) -> None:
@@ -374,6 +379,8 @@ def _executor(
     monkeypatch.setattr(neighbours, "base_commit_workspace", fake.base)
     monkeypatch.setattr(neighbours, "run_neighbour_tests", fake.run_neighbour_tests)
     monkeypatch.setattr(neighbours, "_tree_root", lambda workspace: str(workspace.path))
+    # NF-2026-02914: the argfile capability is probed from the installed pytest; pinned here.
+    monkeypatch.setattr(sweep, "_argfile_unsupported", lambda: "")
     return sweep.neighbour_executor(tree, {"validation": []}, _rows, {}), fake
 
 
@@ -389,9 +396,17 @@ def test_production_executor_stamps_the_returned_green(
     first, rerun = fake.commands
     # The first run keeps the owner's width; only the serial variant runs the owner's
     # serial command, and it reports serial only when that command really differs.
-    assert first == neighbours.neighbour_command(selected, tree=str(tmp_path))
-    assert rerun == neighbours.neighbour_command(selected, serial=True, tree=str(tmp_path))
+    # NF-2026-02914: both pass their node list through the owner's argfile form.
+    parallel = neighbours.neighbour_command(selected, tree=str(tmp_path))
+    serial_command = neighbours.neighbour_command(selected, serial=True, tree=str(tmp_path))
+    for ran, owned in ((first, parallel), (rerun, serial_command)):
+        argfile = ran.rsplit(" ", 2)[-2]
+        assert argfile.startswith("@" + sweep.ARGFILE_DIRECTORY.as_posix() + "/")
+        assert ran == neighbours.argfile_command(owned, selected, argfile[1:])
     assert getattr(serial, sweep.SERIAL_STATE_ATTR)["serial"] is (rerun != first)
+    assert evidence[sweep.ARGFILE_STATE_KEY] == {"used": True, "reason": ""}
+    # The argfile lived only for its run.
+    assert not list((tmp_path / sweep.ARGFILE_DIRECTORY).glob("*"))
 
 
 def test_a_rerun_of_a_command_without_width_is_not_recorded_serial(
@@ -403,7 +418,8 @@ def test_a_rerun_of_a_command_without_width_is_not_recorded_serial(
     result = sweep.run_sweep(hub, execute=execute)
     # Both attempts ran the same, unchanged command: the ledger never claims serial.
     assert fake.commands == [foreign, foreign]
-    assert result["status"] == sweep.STATUS_RED and result["attempt_count"] == 2
+    # NF-2026-02914: one entry cannot be narrowed, so nothing named is environment.
+    assert result["status"] == sweep.STATUS_ENVIRONMENT and result["attempt_count"] == 2
     rerun = _record(hub, result)["attempts"][1]
     assert rerun["serial"] is False and rerun["serial_reason"] == "no_owner_built_command"
 
