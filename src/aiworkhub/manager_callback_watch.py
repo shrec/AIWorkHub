@@ -35,7 +35,12 @@ sleeps with exponential backoff (``poll_interval`` doubling, capped at
 ``NOT_READY_BACKOFF_CAP_SECONDS``), keeps the heartbeat alive and retries.  It
 exits 2 only once not-ready has lasted longer than
 ``NOT_READY_WALL_CLOCK_SECONDS``; any other store error exits 2 at once, and
-without ``--follow`` a not-ready store exits 2 immediately.
+without ``--follow`` a not-ready store exits 2 immediately.  A busy/locked peek
+(``sqlite3.OperationalError`` "database is locked"/"database is busy"/"database
+table is locked", NF-2026-02934) is retried the same way in both modes, emitting
+``{"status":"store_busy","reason":...,"attempt":n}``; it exits 2 only once busy
+has lasted longer than ``NOT_READY_WALL_CLOCK_SECONDS``, and a successful poll
+resets it.  Every other sqlite3 error still exits 2 at once.
 """
 
 from __future__ import annotations
@@ -79,6 +84,14 @@ FOLLOW_SEEN_LIMIT = 1024
 # (poll_interval doubling, capped) and gives up once it has lasted this long.
 NOT_READY_WALL_CLOCK_SECONDS = 300.0
 NOT_READY_BACKOFF_CAP_SECONDS = 30.0
+# NF-2026-02934: sqlite3.OperationalError messages that mean a transient busy/locked store.
+_BUSY_MESSAGES = ("database is locked", "database is busy", "database table is locked")
+
+
+def _is_busy_error(exc: BaseException) -> bool:
+    """True only for an OperationalError that reports a busy/locked database."""
+
+    return isinstance(exc, sqlite3.OperationalError) and any(m in str(exc).lower() for m in _BUSY_MESSAGES)
 
 
 def _batch_identity(batch: dict) -> str:
@@ -164,11 +177,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if db_path is None:
                     db_path = callback_store.resolve_db_path(args.repo)
                 batch = _peek_once(db_path, args, include_seed)
-            except callback_store.CallbackStoreError as exc:
+            except (callback_store.CallbackStoreError, sqlite3.OperationalError) as exc:
                 # NF-2026-02483: a transient not-ready store must not end a
                 # --follow watch; any other store error, or a not-ready that
                 # outlasts NOT_READY_WALL_CLOCK_SECONDS, still exits.
-                if not args.follow or exc.category != callback_store._NOT_READY_CATEGORY:
+                # NF-2026-02934: a busy/locked peek is retried the same way in
+                # both modes; every other sqlite3 error still exits at once.
+                if _is_busy_error(exc):
+                    status, reason = "store_busy", f"{type(exc).__name__}: {exc}"
+                elif args.follow and isinstance(exc, callback_store.CallbackStoreError) and (
+                    exc.category == callback_store._NOT_READY_CATEGORY
+                ):
+                    status, reason = "store_not_ready", exc.reason
+                else:
                     raise
                 now = time.monotonic()
                 if not_ready_since is None:
@@ -176,7 +197,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if now - not_ready_since > NOT_READY_WALL_CLOCK_SECONDS:
                     raise
                 not_ready_attempt += 1
-                _emit({"status": "store_not_ready", "reason": exc.reason, "attempt": not_ready_attempt})
+                _emit({"status": status, "reason": reason, "attempt": not_ready_attempt})
                 backoff = min(NOT_READY_BACKOFF_CAP_SECONDS, poll_interval * 2 ** min(not_ready_attempt - 1, 16))
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
