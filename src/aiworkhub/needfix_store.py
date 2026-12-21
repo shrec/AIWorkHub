@@ -4282,8 +4282,15 @@ _TASK_PLAN_STR_FIELDS: tuple[str, ...] = (
 )
 _TASK_PLAN_BOOL_FIELDS: tuple[str, ...] = ("callback_required", "read_only")
 _TASK_PLAN_INT_FIELDS: tuple[str, ...] = ("max_live_tokens",)
+# NF-2026-02677: parsed by host_validation_stage.card_host_fields, not by the
+# generic list/str checks, so they are the only non-generic allowed fields.
+_TASK_PLAN_HOST_FIELDS: tuple[str, ...] = ("host_commands", "host_sweep")
 _TASK_PLAN_ALLOWED_FIELDS: frozenset[str] = frozenset(
-    _TASK_PLAN_LIST_FIELDS + _TASK_PLAN_STR_FIELDS + _TASK_PLAN_BOOL_FIELDS + _TASK_PLAN_INT_FIELDS
+    _TASK_PLAN_LIST_FIELDS
+    + _TASK_PLAN_STR_FIELDS
+    + _TASK_PLAN_BOOL_FIELDS
+    + _TASK_PLAN_INT_FIELDS
+    + _TASK_PLAN_HOST_FIELDS
 )
 
 
@@ -4353,6 +4360,19 @@ def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
                 f"task_plan.{field} must be an int between 1 and 100000000"
             )
         validated[field] = value
+    if any(field in task_plan for field in _TASK_PLAN_HOST_FIELDS):
+        # NF-2026-02677: the SAME parser task_create uses, so a converted card
+        # carries exactly the host_commands/host_sweep task_create would store.
+        from .host_validation_stage import card_host_fields
+
+        try:
+            validated.update(
+                card_host_fields(task_plan.get("host_commands"), task_plan.get("host_sweep"))
+            )
+        except ValueError as exc:
+            raise NeedFixValidationError(
+                f"task_plan host_commands/host_sweep invalid: {str(exc)[:240]}"
+            ) from exc
     return validated
 
 
