@@ -23,7 +23,7 @@ from __future__ import annotations
 import posixpath
 import re
 from collections.abc import Callable, Collection, Iterable, Mapping
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
 
 # The one marker vocabulary (case-insensitive substrings of the skip reason).
@@ -61,6 +61,11 @@ ENV_SKIP_ROUTE_WITHHELD_REASON = "env_skip_route_withheld_reason"
 MAX_REPORTED_SKIPS = 64
 MAX_REASON_CHARS = 300
 MAX_LINE_CHARS = 4096
+# NF-2026-02933: a pre-existing marker-less sandbox-hint skip the host reproduced
+# (``known_unknown`` kind) and the host row key listing those skips.
+HOST_PLATFORM_SKIP = "host_platform_skip"
+HOST_PLATFORM_SKIPS = "host_platform_skips"
+MAX_SKIP_SOURCE_BYTES = 4_000_000
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 _SKIP_PREFIX = "SKIPPED ["
@@ -224,6 +229,15 @@ def env_skip_row_fields(skips: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _split_skip_location(location: str) -> tuple[str, int | None]:
+    """``(path text, line)`` of one ``-rs`` skip location; ``line`` is ``None`` when absent."""
+    text = str(location or "").strip().replace("\\", "/")
+    head, separator, tail = text.rpartition(":")
+    if separator and tail.isascii() and tail.isdigit():
+        return head, int(tail)
+    return text, None
+
+
 def skip_location_path(location: str) -> str | None:
     """Repo-relative POSIX path of one ``-rs`` skip location; ``None`` if unparseable.
 
@@ -231,10 +245,7 @@ def skip_location_path(location: str) -> str | None:
     drive-qualified or ``..`` location, or a non-``.py`` file, cannot be compared
     to the candidate's repo-relative changed paths, so it is refused.
     """
-    text = str(location or "").strip().replace("\\", "/")
-    head, separator, tail = text.rpartition(":")
-    if separator and tail.isascii() and tail.isdigit():
-        text = head
+    text, _line = _split_skip_location(location)
     pure = PurePosixPath(text)
     if (
         not text
@@ -246,6 +257,75 @@ def skip_location_path(location: str) -> str | None:
     ):
         return None
     return posixpath.normpath(text)
+
+
+def _skip_line_number(location: str) -> int | None:
+    """The 1-based line of a ``path:line`` skip location; ``None`` for a module-level one."""
+    _text, number = _split_skip_location(location)
+    return number if number is not None and number >= 1 else None
+
+
+def _source_lines(root: Path, path: str) -> list[bytes] | None:
+    """The byte lines of ``root/path``; ``None`` when absent, not a file, unreadable or too large."""
+    file = Path(root) / path
+    try:
+        if not file.is_file():
+            return None
+        with file.open("rb") as handle:
+            data = handle.read(MAX_SKIP_SOURCE_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > MAX_SKIP_SOURCE_BYTES:
+        return None
+    return data.splitlines()
+
+
+def is_preexisting_platform_skip(
+    location: str,
+    reason: str,
+    scope: Collection[str],
+    candidate_root: Path | None,
+    base_root: Path | None,
+) -> bool:
+    """True when a host-reported skip is a PRE-EXISTING host-platform skip (NF-2026-02933).
+
+    The one narrow, deterministic rule: the skip is a marker-less sandbox-hint
+    skip (a marker reason is a real environment skip and keeps failing, as
+    NF-2026-02371/02374 require); its location is ``path:line`` with ``path``
+    in *scope* (the files the command was routed for); and the byte line
+    ``line`` of ``candidate_root/path`` (the sealed candidate, not the host
+    tree its tests may rewrite) both contains the reason text literally and is
+    byte-identical to some line of ``base_root/path`` (the canonical base),
+    and the candidate file holds no more copies of that line than the base, so
+    a skip decorator the candidate copied onto a new test is never exempt.
+    ``pytest -rs`` reports a ``pytest.skip(...)`` call at its own line and a
+    ``skipif`` mark at the first decorator line, so that line names the reason.
+    An unknown base or candidate, an absent, unreadable or oversized file, a
+    module-level location, a line out of range or a line the candidate added,
+    copied or changed is never pre-existing (fail closed: the host stage fails it).
+    """
+    if candidate_root is None or base_root is None:
+        return False
+    if (
+        not reason
+        or reason == SKIP_REASONS_UNREADABLE
+        or is_environment_reason(reason)
+        or not has_sandbox_hint(reason)
+    ):
+        return False
+    path = skip_location_path(location)
+    number = _skip_line_number(location)
+    if path is None or number is None or path not in scope:
+        return False
+    candidate = _source_lines(candidate_root, path)
+    base = _source_lines(base_root, path)
+    if candidate is None or base is None or number > len(candidate):
+        return False
+    line = candidate[number - 1]
+    if reason.encode("utf-8") not in line:
+        return False
+    copies = base.count(line)
+    return copies >= 1 and candidate.count(line) <= copies
 
 
 def environment_skip_paths(skips: list[dict[str, Any]]) -> list[str] | None:

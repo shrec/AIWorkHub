@@ -1434,20 +1434,13 @@ def host_command_argv(spec: HostStageSpec, argv: Sequence[str]) -> list[str]:
     return list(argv)
 
 
-def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]) -> bool:
-    """A host command row's verdict.
-
-    NF-2026-02371: a command routed from a canonical env-skip also fails when
-    the host still env-skipped a test in one of the files it was routed to run,
-    or reported a skip whose reason or location it cannot read (fail closed).
-    NF-2026-02630: a marker-less sandbox-hint skip in a routed file counts too.
-    Every other command keeps the plain returncode judgment.
-    """
-    if _row_failed(row):
-        return True
+def _routed_skip_scan(
+    spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]
+) -> tuple[set[str], Any]:
+    """``(routed files, env-skip scan of the host row)``; the scan is ``None`` when unrouted."""
     routed = _routed_paths(spec, argv)
     if not routed:
-        return False
+        return routed, None
     from . import validation_runner, validation_skip_audit
 
     output = f"{row.get('stdout_tail') or ''}\n{row.get('stderr_tail') or ''}"
@@ -1456,8 +1449,107 @@ def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[s
     scan = validation_skip_audit.scan_environment_skips(
         output, expected if isinstance(expected, int) else None, hint_scope=routed
     )
+    return routed, scan
+
+
+def _platform_skip_entries(row: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The well-formed ``host_platform_skips`` entries the stage recorded on *row*, in order."""
+    from . import validation_skip_audit
+
+    raw = row.get(validation_skip_audit.HOST_PLATFORM_SKIPS)
+    entries: list[dict[str, str]] = []
+    for item in raw if isinstance(raw, list) else ():
+        if not isinstance(item, Mapping):
+            continue
+        location, reason = item.get("location"), item.get("reason")
+        if isinstance(location, str) and location and isinstance(reason, str) and reason:
+            entry = {"location": location, "reason": reason}
+            if entry not in entries:
+                entries.append(entry)
+    return entries
+
+
+def _platform_skip_extra(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The ``host_platform_skips`` field a stored row summary keeps; empty when there is none."""
+    from . import validation_skip_audit
+
+    entries = _platform_skip_entries(row)
+    return {validation_skip_audit.HOST_PLATFORM_SKIPS: entries} if entries else {}
+
+
+def host_platform_skips(
+    spec: HostStageSpec,
+    argv: Sequence[str],
+    row: Mapping[str, Any],
+    candidate_root: Path | None,
+    base_root: Path | None,
+) -> list[dict[str, str]]:
+    """NF-2026-02933: the host row's pre-existing host-platform skips, ``[]`` for none.
+
+    A routed skip the host reproduced whose source line is pre-existing per
+    :func:`validation_skip_audit.is_preexisting_platform_skip` (sealed
+    *candidate_root* line byte-identical in the canonical *base_root*). An
+    unknown base, a row that already failed or an unrouted command yields none.
+    """
+    if base_root is None or candidate_root is None or _row_failed(row):
+        return []
+    routed, scan = _routed_skip_scan(spec, argv, row)
+    if scan is None:
+        return []
+    from . import validation_skip_audit
+
+    found: list[dict[str, str]] = []
     for item in scan.skips:
-        path = validation_skip_audit.skip_location_path(str(item.get("location") or ""))
+        location, reason = str(item.get("location") or ""), str(item.get("reason") or "")
+        entry = {"location": location, "reason": reason}
+        if entry not in found and validation_skip_audit.is_preexisting_platform_skip(
+            location, reason, routed, candidate_root, base_root
+        ):
+            found.append(entry)
+    return found
+
+
+def _record_platform_skips(
+    spec: HostStageSpec,
+    argv: Sequence[str],
+    row: Row,
+    candidate_root: Path | None,
+    base_root: Path | None,
+) -> None:
+    """Set *row*'s ``host_platform_skips`` from the stage's own classification (never the runner's)."""
+    from . import validation_skip_audit
+
+    row.pop(validation_skip_audit.HOST_PLATFORM_SKIPS, None)
+    found = host_platform_skips(spec, argv, row, candidate_root, base_root)
+    if found:
+        row[validation_skip_audit.HOST_PLATFORM_SKIPS] = found
+
+
+def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]) -> bool:
+    """A host command row's verdict.
+
+    NF-2026-02371: a command routed from a canonical env-skip also fails when
+    the host still env-skipped a test in one of the files it was routed to run,
+    or reported a skip whose reason or location it cannot read (fail closed).
+    NF-2026-02630: a marker-less sandbox-hint skip in a routed file counts too.
+    NF-2026-02933: except a pre-existing host-platform skip the stage recorded
+    under ``host_platform_skips`` (same location and reason); that row is
+    judged by its returncode. Every other command keeps the plain returncode
+    judgment.
+    """
+    if _row_failed(row):
+        return True
+    routed, scan = _routed_skip_scan(spec, argv, row)
+    if scan is None:
+        return False
+    from . import validation_skip_audit
+
+    exempt = {(entry["location"], entry["reason"]) for entry in _platform_skip_entries(row)}
+    for item in scan.skips:
+        location = str(item.get("location") or "")
+        if (location, str(item.get("reason") or "")) in exempt:
+            continue
+        path = validation_skip_audit.skip_location_path(location)
         if path is None or path in routed:
             return True
     return False
@@ -2881,16 +2973,20 @@ def _run_host_stage_claimed(
                 command_rows: list[Row] = []
                 command_runner = _xdist_capped(tree_runner, workers)
                 for argv in spec.commands:
-                    command_rows.append(
-                        _classified(command_runner(host_command_argv(spec, argv), tree.path))
+                    command_row = _classified(
+                        command_runner(host_command_argv(spec, argv), tree.path)
                     )
+                    _record_platform_skips(spec, argv, command_row, candidate_root, base_root)
+                    command_rows.append(command_row)
                     if host_command_failed(spec, argv, command_rows[-1]):
                         break
                 commands_ok = len(command_rows) == len(spec.commands) and not any(
                     host_command_failed(spec, argv, row)
                     for argv, row in zip(spec.commands, command_rows)
                 )
-                result["host_commands"] = [_row_summary(row) for row in command_rows]
+                result["host_commands"] = [
+                    _row_summary(row, **_platform_skip_extra(row)) for row in command_rows
+                ]
                 generated = detect_generated(before, tree.path, tree.changed()) if spec.commands else {}
                 joinable, outside, refused = partition_generated(
                     generated, allowed_writes, sealed=sealed
@@ -3709,15 +3805,22 @@ def env_skip_run_record(
 
     ``passed`` lists the routed files whose host command ran them without an
     env skip (pytest ``-q -rs`` prints no passing node ids, and
-    :func:`host_command_failed` already proved no routed file still skipped);
-    ``failed`` lists the failing node ids the host output names, else the
-    routed files (or the argv) of the command that failed.
+    :func:`host_command_failed` already proved no routed file still skipped,
+    apart from a pre-existing host-platform skip); ``failed`` lists the failing
+    node ids the host output names, else the routed files (or the argv) of the
+    command that failed. NF-2026-02933: the pre-existing host-platform skips the
+    stage recorded on its rows are listed under one ``known_unknown`` entry of
+    kind ``host_platform_skip``; their rows were judged by the returncode.
     """
+    from . import validation_skip_audit
+
     spec, judged = _judged_rows(card, evidence, result)
     routes = list(spec.env_skip_paths) if spec is not None else []
     passed: list[str] = []
     failed: list[str] = []
+    platform: list[dict[str, str]] = []
     for argv, row, row_failed in judged:
+        platform.extend(entry for entry in _platform_skip_entries(row) if entry not in platform)
         routed_paths = sorted(_routed_paths(spec, argv)) if spec is not None else []
         if not row_failed:
             passed.extend(path for path in routed_paths if path not in passed)
@@ -3734,6 +3837,17 @@ def env_skip_run_record(
         "failed": failed[:MAX_REPORTED_PATHS],
         "finished_at": result.get("finished_at"),
     }
+    if platform:
+        record["known_unknown"] = [
+            {
+                "kind": validation_skip_audit.HOST_PLATFORM_SKIP,
+                "skips": platform[:MAX_REPORTED_PATHS],
+                "reason": (
+                    "pre-existing platform skip (source line byte-identical in the canonical"
+                    " base) reproduced by the host; row judged by its returncode"
+                ),
+            }
+        ]
     detail = result.get("detail") or result.get("error")
     if state != "passed" and detail:
         record["detail"] = str(detail)[:500]
