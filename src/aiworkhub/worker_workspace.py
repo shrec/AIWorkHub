@@ -12482,6 +12482,18 @@ def run_validations(
                         "environment": _validation_environment_provenance(env),
                     }
             results.append(record)
+        # NF-2026-02903: one hub:validation recipe receipt per pytest / ruff /
+        # node --test row, before any verdict is raised; a receipt failure is
+        # recorded on its row as ``recipe_receipt`` and never decides the verdict.
+        try:
+            from .manager_recipe_tools import annotate_hub_validation_receipts
+
+            annotate_hub_validation_receipts(workspace.repo, results)
+        except Exception as exc:  # noqa: BLE001 - evidence only, never the verdict
+            for row in results:
+                row.setdefault("recipe_receipt", {
+                    "status": "error", "error": f"{type(exc).__name__}: {exc}"[:240],
+                })
         from . import validation_runner
 
         failed = [

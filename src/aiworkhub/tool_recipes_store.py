@@ -844,6 +844,20 @@ _ACTOR_KEY_SQL = "NULLIF(json_extract(payload_json,'$.actor.key'),'')"
 # one used recipe twice. That is not hypothetical here: the operator recipes
 # exist at 1.0.0 and 2.0.0 precisely because their argv changed, and the point
 # of the split is to see that the old version stopped being used.
+# NF-2026-02903: WHO ran a recipe, split by audience. The hub's own validation
+# runs (``worker_workspace.run_validations``) bind this actor; ``ACTOR_KINDS`` has
+# no hub kind, so it is the worker shape with runner ``hub`` and task
+# ``validation``, whose derived key ``worker:hub:validation`` is exactly what
+# ``internal_runs`` counts. ``manager_runs`` counts verified manager routes. An
+# unattributed run is neither, never folded into either number.
+HUB_VALIDATION_ACTOR = tool_recipes.ActorIdentity(
+    kind=tool_recipes.ACTOR_KIND_WORKER, runner="hub", task_id="validation"
+)
+_MANAGER_RUN_SQL = (
+    f"json_extract(payload_json,'$.actor.kind') = '{tool_recipes.ACTOR_KIND_MANAGER}'"
+)
+_INTERNAL_RUN_SQL = f"json_extract(payload_json,'$.actor.key') = '{HUB_VALIDATION_ACTOR.key}'"
+
 _USAGE_SQL = f"""
 SELECT recipe_id,
        version,
@@ -851,6 +865,8 @@ SELECT recipe_id,
        COUNT(DISTINCT {_ACTOR_KEY_SQL}) AS distinct_actors,
        SUM(CASE WHEN {_ACTOR_KEY_SQL} IS NULL THEN 1 ELSE 0 END)
            AS unattributed_runs,
+       SUM(CASE WHEN {_MANAGER_RUN_SQL} THEN 1 ELSE 0 END) AS manager_runs,
+       SUM(CASE WHEN {_INTERNAL_RUN_SQL} THEN 1 ELSE 0 END) AS internal_runs,
        MIN(created_at) AS first_run,
        MAX(created_at) AS last_run,
        SUM(COALESCE(json_extract(payload_json,'$.returned_digest_bytes'),0))
@@ -966,6 +982,8 @@ def usage_by_recipe(
                 "distinct_actors": int(row["distinct_actors"] or 0),
                 "attributed_runs": runs - unattributed,
                 "unattributed_runs": unattributed,
+                "manager_runs": int(row["manager_runs"] or 0),
+                "internal_runs": int(row["internal_runs"] or 0),
                 "first_run": str(row["first_run"] or ""),
                 "last_run": str(row["last_run"] or ""),
                 "returned_digest_bytes": int(row["returned_digest_bytes"] or 0),

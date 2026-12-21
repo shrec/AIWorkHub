@@ -107,6 +107,10 @@ MANAGER_TOOLSEARCH_SELECT_NAMES: tuple[str, ...] = (
     "aiworkhub_claude_callback_ack",
     "aiworkhub_manager_source_graph_query",
     "aiworkhub_manager_workforce_rank",
+    # NF-2026-02458 / NF-2026-02903: the recipe surface the operator contract and
+    # the recipe gate hint name, so it is loaded before the first hand command.
+    "aiworkhub_manager_recipe_run",
+    "aiworkhub_manager_recipe_list",
 )
 # Source Graph's non-bypassable directory excludes; ``source_graph`` imports
 # them as ``DEFAULT_EXCLUDE_DIR_NAMES``. This module owns them because it can
@@ -220,6 +224,81 @@ _SOURCE_GRAPH_BUSY_SECONDS = 0.25
 
 _DENIALS_PARTS = (".aiworkhub", "runtime", "tool_guard", "denials.jsonl")
 _DENIALS_ROTATE_BYTES = 4 * 1024 * 1024
+# NF-2026-02903 recipe gate: an allowed Bash/PowerShell command that does a job a
+# registered operator recipe covers gets an advisory hint naming the recipe and
+# appends one count-only row ``{ts, class, recipe_id}`` here -- never the command.
+# ``manager_recipe_tools.usage`` reads it back as ``hand_command_matches``.
+RECIPE_GATE_HAND_COMMANDS_PARTS = (".aiworkhub", "runtime", "recipe_gate", "hand_commands.jsonl")
+# (class, recipe_id, regex) -- first match wins, so the specific test-impact map
+# rebuild precedes ad-hoc pytest. The recipe ids are
+# ``manager_operator_recipes.HAND_COMMAND_RECIPES``'s; this module can import
+# nothing from ``aiworkhub``, so tests/test_recipe_gate.py asserts the two agree.
+# Where a shell command word starts: a line start or after ``; & | ( {`` (which
+# includes PowerShell's ``&`` call operator), then NAME=value assignments,
+# ``uv run`` / ``poetry run``, and an opening quote and/or a path prefix. Every
+# repeat stops at a separator, quote or newline, so a scan stays linear.
+_COMMAND_POSITION = (
+    r"(?:^|[;&|({])[ \t]*"
+    r"(?:[A-Za-z_]\w*=(?:\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|\"'])*[ \t]+)*"
+    r"(?:(?:uv|poetry)[ \t]+run[ \t]+)?"
+    r"(?:\"[^\"\n]*[\\/]|'[^'\n]*[\\/]|[^\s;&|(){}=\"']*[\\/]|[\"'])?"
+)
+_COMMAND_WORD_END = r"(?=$|[\s;&|<>)}\"'])"
+HAND_COMMAND_CLASSES: tuple[tuple[str, str, str], ...] = (
+    (
+        "test_impact_refresh",
+        "aiworkhub.operator.test_impact_refresh",
+        r"-p\s*aiworkhub\.test_impact_recorder\b",
+    ),
+    (
+        "adhoc_pytest",
+        "aiworkhub.operator.repo_test_subset",
+        # Bare, or as ``<python> [-flags] -m pytest`` (-W/-X take a value).
+        _COMMAND_POSITION
+        + r"(?:(?:python[\d.]*w?|pypy[\d.]*|py)(?:\.exe)?[\"']?"
+        r"(?:[ \t]+-(?:[WX][ \t]+[^\s;&|-][^\s;&|]*|(?!m[ \t])[^\s;&|]+))*[ \t]+-m[ \t]+)?"
+        r"(?:py\.test|pytest)(?:\.exe)?" + _COMMAND_WORD_END,
+    ),
+    (
+        "attempt_validation_read",
+        "aiworkhub.operator.attempt_validation",
+        r"\bvalidation\.json\b",
+    ),
+    (
+        "task_queue_read",
+        "aiworkhub.operator.task_events",
+        r"\btask_queue\.sqlite\b|\btask_events\b",
+    ),
+    (
+        "process_log_tail",
+        "aiworkhub.operator.request_log_tail",
+        r"\.aiworkhub[\\/]+runtime[\\/]+\S*\.log\b",
+    ),
+    (
+        "worktree_file_read",
+        "aiworkhub.operator.worktree_diff",
+        r"\.aiworkhub[\\/]+runtime[\\/]+worktrees[\\/]",
+    ),
+    (
+        "process_liveness",
+        "aiworkhub.operator.process_liveness",
+        _COMMAND_POSITION
+        + r"(?:ps|pgrep|pidof|tasklist|Get-Process|gps)(?:\.exe)?" + _COMMAND_WORD_END
+        + r"|\bkill\s+-0\b|\bWin32_Process\b",
+    ),
+    (
+        "cost_rollup",
+        "aiworkhub.operator.usage_rollup",
+        r"\b(?:cost_usd|total_cost(?:_usd)?|usage_rollup)\b",
+    ),
+)
+_HAND_COMMAND_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = tuple(
+    # IGNORECASE: PowerShell names are case-insensitive. MULTILINE: ``^`` is any line.
+    (class_id, recipe_id, re.compile(pattern, re.IGNORECASE | re.MULTILINE))
+    for class_id, recipe_id, pattern in HAND_COMMAND_CLASSES
+)
+# Only this prefix of a command is matched, so the gate costs O(1) per call.
+_RECIPE_GATE_SCAN_CHARS = 64 * 1024
 _STDIN_MAX_BYTES = 32 * 1024 * 1024
 _COMMAND_MAX_CHARS = 1024 * 1024
 _LITERALS_MAX = 256
@@ -278,11 +357,12 @@ REMINDER = (
     ' mode="bodygrep", not grep/rg/findstr/Select-String/git grep.\n'
     '- Listing: mode="slice", not find/fd/tree/ls -R/Get-ChildItem -Recurse/dir /s.\n'
     '- Reading: mode="body" for a symbol or mode="file" query="START-END" for a line'
-    " window; Read is denied on indexed files; not cat/head/sed/Get-Content or"
+    " window; Read is denied; not cat/head/sed/Get-Content or"
     " python/node file reads.\n"
-    "- Editing an existing file: aiworkhub_worker_semantic_edit_prepare then"
+    # NF-2026-02903: trimmed so the select line's two recipe tools fit the budget.
+    "- Editing: aiworkhub_worker_semantic_edit_prepare then"
     " aiworkhub_worker_semantic_edit_apply (worker) or scripts/manager_semantic_edit.py"
-    " --path --start --end (manager); Write only creates new files.\n"
+    " (manager); Write only creates new files.\n"
     "- A bounded Read is allowed when Source Graph reports the target unindexed."
 )
 
@@ -2109,28 +2189,82 @@ def _read_payload() -> object:
     return json.loads(raw.decode("utf-8-sig"))
 
 
-def _record_denial(root: str, rule: str, tool: object, target: str, session_id: object) -> None:
-    """Best-effort append of one denial row; the command text is never recorded."""
+def _append_runtime_row(root: str, parts: tuple[str, ...], row: dict[str, object]) -> None:
+    """Best-effort append of one JSON row under ``root``, rotated past the size cap."""
 
     try:
-        path = Path(root).joinpath(*_DENIALS_PARTS)
+        path = Path(root).joinpath(*parts)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             if path.stat().st_size > _DENIALS_ROTATE_BYTES:
                 os.replace(path, path.with_name(path.name + ".1"))
         except OSError:
             pass
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception:
+        pass
+
+
+def _utc_stamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _record_denial(root: str, rule: str, tool: object, target: str, session_id: object) -> None:
+    """Best-effort append of one denial row; the command text is never recorded."""
+
+    try:
         row = {
-            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ts": _utc_stamp(),
             "rule": rule,
             "tool": str(tool)[:64],
             "target": target[:512],
             "session_id": None if session_id is None else str(session_id)[:128],
         }
-        with open(path, "a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(row, sort_keys=True) + "\n")
     except Exception:
-        pass
+        return
+    _append_runtime_row(root, _DENIALS_PARTS, row)
+
+
+def hand_command_match(tool_name: object, tool_input: object) -> tuple[str, str] | None:
+    """``(class, recipe_id)`` of the first ``HAND_COMMAND_CLASSES`` row a shell call matches.
+
+    Pure and bounded: only a Bash/PowerShell ``command`` string is read, and only
+    its first ``_RECIPE_GATE_SCAN_CHARS`` characters. Anything else is no match.
+    """
+
+    if tool_name not in ("Bash", "PowerShell") or not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    text = command[:_RECIPE_GATE_SCAN_CHARS]
+    for class_id, recipe_id, pattern in _HAND_COMMAND_PATTERNS:
+        if pattern.search(text):
+            return class_id, recipe_id
+    return None
+
+
+def recipe_gate_hint(match: tuple[str, str]) -> str:
+    """The advisory ``additionalContext`` for one matched hand command; never a deny."""
+
+    class_id, recipe_id = match
+    return (
+        f"AIWorkHub recipe gate: this is a '{class_id}' hand command. The registered "
+        f"recipe {recipe_id} does this job bounded and receipted; run it with "
+        f'aiworkhub_manager_recipe_run(recipe_id="{recipe_id}"). Advisory only: this '
+        "call is allowed."
+    )
+
+
+def _record_hand_command(root: str, match: tuple[str, str]) -> None:
+    """Best-effort count-only row ``{ts, class, recipe_id}``; the command text is never recorded."""
+
+    _append_runtime_row(
+        root,
+        RECIPE_GATE_HAND_COMMANDS_PARTS,
+        {"ts": _utc_stamp(), "class": match[0], "recipe_id": match[1]},
+    )
 
 
 # --- Stop guard: the direct-chat manager's mechanical wake (NF-2026-02110) ---
@@ -3047,15 +3181,21 @@ _DISCOVERY_TOOLS = frozenset({"Grep", "Glob"})
 # redirect and denies regardless.
 _MCP_REDIRECT_RULES = frozenset({"R1", "R2", "R3", "R4", "R5", "R6", "R7"})
 # Any MCP tool name of an AIWorkHub server: ``mcp__AIWorkHub__aiworkhub_*`` for
-# the manager, ``mcp__aiworkhub_worker_ai_tools__*`` for a worker.
-_AIWORKHUB_MCP_NAME = re.compile(rb"mcp__[A-Za-z0-9_-]{0,64}?aiworkhub", re.IGNORECASE)
+# the manager, ``mcp__aiworkhub_worker_ai_tools__*`` for a worker (the group).
+_AIWORKHUB_MCP_NAME = re.compile(
+    rb"mcp__[A-Za-z0-9_-]{0,64}?aiworkhub(_worker_)?", re.IGNORECASE
+)
+# A worker MCP tool name only: with ``worker_wins`` it overrides a manager hit.
+_AIWORKHUB_WORKER_MCP_NAME = re.compile(
+    rb"mcp__[A-Za-z0-9_-]{0,64}?aiworkhub_worker_", re.IGNORECASE
+)
 _TRANSCRIPT_CHUNK_BYTES = 1 << 20
 _TRANSCRIPT_SCAN_MAX_BYTES = 64 << 20
 _TRANSCRIPT_OVERLAP_BYTES = 128
 
 
-def aiworkhub_mcp_loaded(transcript_path: object) -> bool:
-    """False only when this session's readable transcript names no AIWorkHub MCP tool.
+def _session_mcp_seat(transcript_path: object, *, worker_wins: bool = False) -> str:
+    """Which AIWorkHub MCP this session has: ``manager``, ``worker``, ``absent`` or ``unknown``.
 
     The signal is the session's own Claude Code transcript (``transcript_path``
     from the hook input): once the host has offered the session an AIWorkHub
@@ -3063,18 +3203,23 @@ def aiworkhub_mcp_loaded(transcript_path: object) -> bool:
     called one, its ``mcp__<server>__`` name is in that file. It is bound to the
     session by construction, needs no marker anyone must remember to write, and
     a guard installed mid-session (NF-2026-01014) sees exactly what the session
-    can use. The scan stops at the first hit and reads at most
-    ``_TRANSCRIPT_SCAN_MAX_BYTES``.
+    can use. The scan stops at the first hit, whose server names the seat, and
+    reads at most ``_TRANSCRIPT_SCAN_MAX_BYTES``.
 
-    Unknown is never "absent": a missing, empty or non-string
-    ``transcript_path``, a path that does not exist, any ``OSError`` while
-    reading, and a scan that hits its byte cap without an answer all count as
-    loaded, so the guard keeps its old deny behaviour. Only a transcript read
-    to its end without an AIWorkHub MCP reference relaxes the redirect rules.
+    ``worker_wins``: a manager hit no longer ends the scan, because a worker
+    prompt may quote a manager tool name. Reading continues and any worker MCP
+    name answers ``worker``; at end of file or the byte cap a seen manager hit
+    answers ``manager``. Without it the first hit decides, so the redirect
+    check never reads a whole manager transcript.
+
+    ``unknown``: a missing, empty or non-string ``transcript_path``, a path that
+    does not exist, any ``OSError`` while reading, and a scan that hits its byte
+    cap without an answer. ``absent`` needs a transcript read to its end.
     """
 
     if not isinstance(transcript_path, str) or not transcript_path.strip():
-        return True
+        return "unknown"
+    manager_seen = False
     try:
         with open(os.path.expanduser(transcript_path), "rb") as handle:
             tail = b""
@@ -3082,14 +3227,38 @@ def aiworkhub_mcp_loaded(transcript_path: object) -> bool:
             while scanned < _TRANSCRIPT_SCAN_MAX_BYTES:
                 chunk = handle.read(_TRANSCRIPT_CHUNK_BYTES)
                 if not chunk:
-                    return False
+                    return "manager" if manager_seen else "absent"
                 scanned += len(chunk)
-                if _AIWORKHUB_MCP_NAME.search(tail + chunk):
-                    return True
-                tail = chunk[-_TRANSCRIPT_OVERLAP_BYTES:]
+                window = tail + chunk
+                if not manager_seen:
+                    hit = _AIWORKHUB_MCP_NAME.search(window)
+                    if hit is not None:
+                        if len(window) - hit.end() < len(b"_worker_"):
+                            # The chunk may end inside the server name: finish it.
+                            window += handle.read(len(b"_worker_"))
+                            hit = _AIWORKHUB_MCP_NAME.search(window) or hit
+                        if hit.group(1):
+                            return "worker"
+                        if not worker_wins:
+                            return "manager"
+                        manager_seen = True
+                if manager_seen and _AIWORKHUB_WORKER_MCP_NAME.search(window) is not None:
+                    return "worker"
+                tail = window[-_TRANSCRIPT_OVERLAP_BYTES:]
     except OSError:
-        return True
-    return True
+        return "unknown"
+    return "manager" if manager_seen else "unknown"
+
+
+def aiworkhub_mcp_loaded(transcript_path: object) -> bool:
+    """False only when this session's readable transcript names no AIWorkHub MCP tool.
+
+    Unknown is never "absent" (``_session_mcp_seat``): it counts as loaded, so
+    the guard keeps its old deny behaviour. Only a transcript read to its end
+    without an AIWorkHub MCP reference relaxes the redirect rules.
+    """
+
+    return _session_mcp_seat(transcript_path) != "absent"
 
 
 def _emit(output: dict[str, object]) -> None:
@@ -3137,6 +3306,20 @@ def main(argv: list[str] | None = None) -> int:
             _emit({"hookEventName": "PreToolUse", "additionalContext": MCP_ABSENT_HINT})
             return 0
         if verdict is None:
+            # NF-2026-02903: an allowed shell command a recipe covers stays
+            # allowed; it only gains an advisory hint and one count-only row.
+            # The hint names a manager-only tool and the log counts manager hand
+            # commands, so a worker or MCP-less session gets neither.
+            match = hand_command_match(tool_name, payload.get("tool_input"))
+            if (
+                match is not None
+                and Path(root, ".aiworkhub").is_dir()
+                and _session_mcp_seat(
+                    payload.get("transcript_path"), worker_wins=True
+                ) not in ("worker", "absent")
+            ):
+                _record_hand_command(root, match)
+                _emit({"hookEventName": "PreToolUse", "additionalContext": recipe_gate_hint(match)})
             return 0
         rule, reason, target = verdict
         _record_denial(root, rule, tool_name, target, payload.get("session_id"))
@@ -3153,7 +3336,11 @@ def main(argv: list[str] | None = None) -> int:
 __all__ = [
     "DEFAULT_EXCLUDE_GLOBS",
     "EXCLUDED_DIRS",
+    "HAND_COMMAND_CLASSES",
     "HEARTBEAT_STALE_FACTOR",
+    "RECIPE_GATE_HAND_COMMANDS_PARTS",
+    "hand_command_match",
+    "recipe_gate_hint",
     "INDEXED_FILENAMES",
     "INDEXED_SUFFIXES",
     "IndexPolicy",

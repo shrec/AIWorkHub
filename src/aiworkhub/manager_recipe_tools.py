@@ -50,6 +50,7 @@ import subprocess
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +67,7 @@ from .manager_operator_recipes import (
     OPERATOR_RECIPE_IDS,
     TEST_IMPACT_REFRESH_RECIPE_ID,
 )
+from .tool_guard_hook import RECIPE_GATE_HAND_COMMANDS_PARTS
 
 # Bound every read surface so a caller can never receive an unbounded result.
 DEFAULT_LIST_LIMIT = 100
@@ -874,6 +876,8 @@ def usage(
             root, limit=store.MAX_USAGE_LIMIT, since=window
         )
         totals = store.actor_totals(root, since=window)
+        hand_matches = hand_command_matches(root, since=window)
+        hand_counts = hand_matches["by_recipe"]
     except (store.ToolRecipeStoreError, tr.RecipeError, OSError, sqlite3.Error) as exc:
         return _store_failure(exc, manager)
 
@@ -902,6 +906,14 @@ def usage(
                 "distinct_actors": int(row["distinct_actors"]) if row else 0,
                 "attributed_runs": int(row["attributed_runs"]) if row else 0,
                 "unattributed_runs": int(row["unattributed_runs"]) if row else 0,
+                # NF-2026-02458: manager routes vs the hub's own validation.
+                "manager_runs": int(row.get("manager_runs") or 0) if row else 0,
+                "internal_runs": int(row.get("internal_runs") or 0) if row else 0,
+                # NF-2026-02903: allowed hand commands this recipe covers, per id
+                # (None when the gate log is unreadable -- never a silent 0).
+                "hand_command_matches": (
+                    None if hand_counts is None else int(hand_counts.get(recipe.id, 0))
+                ),
                 "first_run": row["first_run"] if row else "",
                 "last_run": row["last_run"] if row else "",
                 "returned_digest_bytes": (
@@ -943,6 +955,10 @@ def usage(
         "distinct_actor_count": int(totals["distinct_actors"]),
         "attributed_run_count": int(totals["attributed_runs"]),
         "unattributed_run_count": int(totals["unattributed_runs"]),
+        # NF-2026-02458: who ran recipes, by audience, over every measured row.
+        "manager_run_count": sum(int(row.get("manager_runs") or 0) for row in measured),
+        "internal_run_count": sum(int(row.get("internal_runs") or 0) for row in measured),
+        "hand_command_matches": hand_matches,
         "since": window or "",
         "window_only": window is not None,
         "limit": bounded,
@@ -2149,6 +2165,248 @@ def recipe_consumer(recipe_id: str) -> str:
     return RECIPE_CONSUMER_PROJECT
 
 
+# ---------------------------------------------------------------------------
+# Recipe gate (NF-2026-02903).
+#
+# The hub's own validation ran every pytest / ruff / node --test row directly,
+# so the hub-internal recipes describing those invocations read as never run.
+# ``record_hub_validation_receipt`` binds one ``HUB_VALIDATION_ACTOR`` receipt
+# per such row; ``hand_command_matches`` reads back the count-only rows the
+# tool guard hook appends when a manager types a job a recipe covers.
+# ---------------------------------------------------------------------------
+# Options whose next token is a value, not a path operand.
+_VALIDATION_VALUE_OPTIONS = frozenset({
+    "-k", "-m", "-p", "-o", "-c", "-W", "-n", "--deselect", "--ignore",
+    "--ignore-glob", "--rootdir", "--basetemp", "--maxfail", "--select",
+    "--config", "--test-name-pattern", "--test-reporter",
+    # pytest and its xdist / timeout / cov plugins
+    "--tb", "--durations", "--durations-min", "--junitxml", "--junit-xml",
+    "--timeout", "--confcutdir", "--import-mode", "--log-level",
+    "--log-cli-level", "-r", "--dist", "--numprocesses", "--cov",
+    "--cov-report", "--cov-config",
+    # ruff
+    "--output-format", "--exclude", "--extend-exclude", "--extend-select",
+    "--target-version", "--line-length",
+    # node
+    "--test-concurrency", "--test-timeout", "--import", "--require",
+})
+# Interpreter flags whose value may be the next token.
+_INTERPRETER_VALUE_FLAGS = frozenset({"-W", "-X"})
+# Largest prefix of each hand-command log file one usage read decodes; the hook
+# rotates at 4 MiB, so this only bounds a file something else grew.
+HAND_COMMAND_MATCHES_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _path_operands(
+    tokens: Sequence[str], value_options: frozenset[str] = _VALIDATION_VALUE_OPTIONS
+) -> tuple[str, ...]:
+    """The distinct path operands; a node id ``path::test`` counts as its path.
+
+    ``value_options`` names the options whose next token is a value for this
+    tool; ruff and node drop the short flags that are valueless for them.
+    """
+    operands: list[str] = []
+    takes_value = False
+    for token in tokens:
+        if takes_value:
+            takes_value = False
+            continue
+        if token in value_options:
+            takes_value = True
+            continue
+        if not token.startswith("-"):
+            operands.append(token.split("::", 1)[0])
+    return tuple(dict.fromkeys(operands))
+
+
+def hub_validation_recipe(argv: Sequence[object]) -> tuple[str, str, tuple[str, ...]] | None:
+    """``(recipe_id, parameter, path operands)`` of the hub-internal recipe an argv runs.
+
+    Recognises pytest, ``ruff check`` and ``node --test``, directly or as
+    ``<python> [-flags] -m <module>``. Anything else runs no hub-internal recipe.
+    """
+    tokens = [str(token) for token in argv]
+    if not tokens:
+        return None
+    head = Path(tokens[0].replace("\\", "/")).name.lower().removesuffix(".exe")
+    if head.startswith("python") or head == "py":
+        index = 1
+        while index < len(tokens) and tokens[index].startswith("-") and tokens[index] != "-m":
+            index += 2 if tokens[index] in _INTERPRETER_VALUE_FLAGS else 1
+        if index + 1 >= len(tokens) or tokens[index] != "-m":
+            return None
+        tokens = tokens[index + 1:]
+        head = tokens[0]
+    if head in ("pytest", "py.test"):
+        return "aiworkhub.validation.pytest", "test_paths", _path_operands(tokens[1:])
+    if head == "ruff" and tokens[1:2] == ["check"]:
+        # ruff's -n is the valueless --no-cache.
+        return (
+            "aiworkhub.validation.ruff_check",
+            "check_paths",
+            _path_operands(tokens[2:], _VALIDATION_VALUE_OPTIONS - {"-n"}),
+        )
+    if head == "node" and "--test" in tokens[1:]:
+        # node's -c is the valueless --check.
+        return (
+            "aiworkhub.validation.node_test",
+            "test_paths",
+            _path_operands(tokens[1:], _VALIDATION_VALUE_OPTIONS - {"-c"}),
+        )
+    return None
+
+
+def _validation_row_exit(row: Mapping[str, Any]) -> tr.ExitPlaceholder | None:
+    if row.get("timed_out") is True:
+        return tr.ExitPlaceholder(status=tr.EXIT_STATUS_TIMEOUT)
+    if row.get("launch_error"):
+        return tr.ExitPlaceholder(status=tr.EXIT_STATUS_SPAWN_FAILED)
+    code = row.get("returncode")
+    if isinstance(code, int) and not isinstance(code, bool):
+        return tr.ExitPlaceholder(status=tr.EXIT_STATUS_COMPLETED, exit_code=code)
+    return None
+
+
+def record_hub_validation_receipt(
+    repo_root: str | Path, row: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    """Persist one ``HUB_VALIDATION_ACTOR`` receipt for one validation row; never raises.
+
+    ``None`` when the row's declared argv runs no hub-internal recipe (lane rows,
+    rows skipped after a timeout, any other validator). Otherwise the returned
+    mapping is the row's ``recipe_receipt``: ``stored``, ``skipped`` with a named
+    reason (no recipe store in this repository, no exit evidence), or ``error``.
+    It is evidence only and never decides the row's verdict.
+    """
+    argv = row.get("declared_argv")
+    if not isinstance(argv, (list, tuple)) or row.get("skipped_after_timeout"):
+        return None
+    matched = hub_validation_recipe(argv)
+    if matched is None:
+        return None
+    recipe_id, parameter, operands = matched
+    result: dict[str, Any] = {"recipe_id": recipe_id, "actor": store.HUB_VALIDATION_ACTOR.key}
+    try:
+        root = Path(repo_root)
+        if not root.joinpath(*store.TOOL_RECIPES_DB_REL).is_file():
+            return {**result, "status": "skipped", "reason": "recipe_store_absent"}
+        exit_state = _validation_row_exit(row)
+        if exit_state is None:
+            return {**result, "status": "skipped", "reason": "no_exit_evidence"}
+        recipe = next(entry for entry in reversed(CANONICAL_RECIPES) if entry.id == recipe_id)
+        try:
+            validated = tr.validate_invocation(
+                recipe, {parameter: list(operands)}, capabilities=recipe.capabilities
+            )
+        except tr.RecipeError:
+            # The row is fine; the recipe just cannot describe its operands.
+            reason = "operand_not_a_path" if operands else "no_path_operand"
+            return {**result, "status": "skipped", "reason": reason}
+        duration = row.get("duration_seconds")
+        timing = tr.TimingPlaceholder(
+            finished_at=datetime.now(timezone.utc).isoformat(),
+            duration_seconds=(
+                float(duration)
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                else None
+            ),
+        )
+        receipt = tr.build_receipt(
+            validated,
+            repository=str(root),
+            timing=timing,
+            exit_state=exit_state,
+            actor=store.HUB_VALIDATION_ACTOR,
+        )
+        persisted = store.put_receipt(root, receipt)
+    except Exception as exc:  # noqa: BLE001 - a receipt failure never changes a verdict
+        return {**result, "status": "error", "error": f"{type(exc).__name__}: {exc}"[:240]}
+    return {
+        **result,
+        "status": "stored",
+        "version": persisted["version"],
+        "receipt_digest": persisted["receipt_digest"],
+        "stored": bool(persisted["stored"]),
+    }
+
+
+def annotate_hub_validation_receipts(
+    repo_root: str | Path, rows: Sequence[dict[str, Any]]
+) -> None:
+    """Set ``recipe_receipt`` on every validation row that runs a hub-internal recipe."""
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        receipt = record_hub_validation_receipt(repo_root, row)
+        if receipt is not None:
+            row["recipe_receipt"] = receipt
+
+
+def hand_command_matches(root: str | Path, *, since: str | None = None) -> dict[str, Any]:
+    """Count the recipe gate's ``{ts, class, recipe_id}`` rows per recipe id.
+
+    The hook rotates the log to ``.1``, so that file is read first and then the
+    live one; ``rotated`` says a ``.1`` exists (older rotations are gone).
+    Absent log: ``absent`` with zero counts (no hand command matched yet).
+    Either file unreadable: ``unreadable`` with ``None`` counts and the error --
+    never 0. At most ``HAND_COMMAND_MATCHES_MAX_BYTES`` of each file is read;
+    ``truncated`` says when that cut either one.
+    """
+    live = Path(root).joinpath(*RECIPE_GATE_HAND_COMMANDS_PARTS)
+    older = live.with_name(live.name + ".1")
+    report: dict[str, Any] = {
+        "source": "/".join(RECIPE_GATE_HAND_COMMANDS_PARTS),
+        "status": "absent",
+        "total": 0,
+        "by_recipe": {},
+        "malformed_lines": 0,
+        "truncated": False,
+        "rotated": older.is_file(),
+    }
+    paths = [path for path in (older, live) if path.is_file()]
+    if not paths:
+        return report
+    counts: dict[str, int] = {}
+    malformed = 0
+    truncated = False
+    for path in paths:
+        try:
+            with path.open("rb") as handle:
+                data = handle.read(HAND_COMMAND_MATCHES_MAX_BYTES + 1)
+        except OSError as exc:
+            return {
+                **report,
+                "status": "unreadable",
+                "total": None,
+                "by_recipe": None,
+                "error": f"{type(exc).__name__}: {exc}"[:240],
+            }
+        if len(data) > HAND_COMMAND_MATCHES_MAX_BYTES:
+            truncated = True
+            data = data[: data.rfind(b"\n", 0, HAND_COMMAND_MATCHES_MAX_BYTES) + 1]
+        for raw in data.splitlines():
+            try:
+                item = json.loads(raw)
+            except ValueError:
+                malformed += 1
+                continue
+            recipe_id = item.get("recipe_id") if isinstance(item, dict) else None
+            if not isinstance(recipe_id, str) or not recipe_id:
+                malformed += 1
+                continue
+            if since and str(item.get("ts") or "") < since:
+                continue
+            counts[recipe_id] = counts.get(recipe_id, 0) + 1
+    return {
+        **report,
+        "status": "measured",
+        "total": sum(counts.values()),
+        "by_recipe": dict(sorted(counts.items())),
+        "malformed_lines": malformed,
+        "truncated": truncated,
+    }
+
+
 # ``OPERATOR_RECIPE_IDS`` / ``HAND_COMMAND_RECIPES`` are re-exported from the
 # leaf module ``manager_operator_recipes`` (imported above): ``core`` reads them
 # at import time and this module imports ``core``. Drift against the catalogue
@@ -2623,7 +2881,12 @@ __all__ = [
     "CONDITIONAL_REQUIREMENTS",
     "DEFAULT_LIST_LIMIT",
     "MAX_LIST_LIMIT",
+    "HAND_COMMAND_MATCHES_MAX_BYTES",
     "HAND_COMMAND_RECIPES",
+    "annotate_hub_validation_receipts",
+    "hand_command_matches",
+    "hub_validation_recipe",
+    "record_hub_validation_receipt",
     "OPERATOR_MODULE_PREFIX",
     "OPERATOR_PACKAGE_MODULES",
     "OPERATOR_RECIPE_IDS",
