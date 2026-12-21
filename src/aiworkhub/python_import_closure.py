@@ -508,8 +508,11 @@ def resolve_local_python_imports(
                 pending.append(relative)
                 # Read at call time: callers and tests patch worker_workspace.MAX_SEED_FILES.
                 if len(rows) > _worker_workspace.MAX_SEED_FILES:
-                    raise WorkspaceError(
-                        f"seed_file_limit_exceeded:{len(rows)}"
+                    raise _worker_workspace.seed_file_limit_error(
+                        len(rows),
+                        source="import closure",
+                        entry=relative,
+                        files=rows,
                     )
         return True
 

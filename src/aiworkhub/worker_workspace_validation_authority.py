@@ -253,7 +253,12 @@ def _validation_quality_support(
                         )
                     seeded.add(relative)
                     if len(seeded) > MAX_SEED_FILES:
-                        raise WorkspaceError(f"seed_file_limit_exceeded:{len(seeded)}")
+                        raise _ww.seed_file_limit_error(
+                            len(seeded),
+                            source="validation authority",
+                            entry=manifest_relative,
+                            files=seeded,
+                        )
     return tuple(sorted(seeded))
 
 

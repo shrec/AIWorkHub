@@ -335,7 +335,9 @@ def _resolve_literal_repository_assets(
                 continue
             rows.add(asset)
             if len(rows) > MAX_SEED_FILES:
-                raise WorkspaceError(f"seed_file_limit_exceeded:{len(rows)}")
+                raise _ww.seed_file_limit_error(
+                    len(rows), source="literal assets", entry=relative, files=rows
+                )
         for node in ast.walk(tree):
             base: ast.expr | None = None
             literal: str | None = None
@@ -395,7 +397,9 @@ def _resolve_literal_repository_assets(
                 continue
             rows.add(sibling_asset)
             if len(rows) > MAX_SEED_FILES:
-                raise WorkspaceError(f"seed_file_limit_exceeded:{len(rows)}")
+                raise _ww.seed_file_limit_error(
+                    len(rows), source="literal assets", entry=relative, files=rows
+                )
     # Bound the scan first (above), then authenticate what survived: the limit
     # constrains how much a module may make this walk resolve, not just how much
     # of it turns out to be tracked.
@@ -439,7 +443,12 @@ def _resolve_literal_asset_requires(
     while frontier:
         rows |= frontier
         if len(rows) > MAX_SEED_FILES:
-            raise WorkspaceError(f"seed_file_limit_exceeded:{len(rows)}")
+            raise _ww.seed_file_limit_error(
+                len(rows),
+                source="literal assets",
+                entry=min(frontier),
+                files=rows,
+            )
         discovered: set[str] = set()
         for relative in sorted(frontier):
             source_path = repo / relative
@@ -477,8 +486,11 @@ def _resolve_literal_asset_requires(
                     continue
                 discovered.add(candidate_relative)
                 if len(rows) + len(discovered) > MAX_SEED_FILES:
-                    raise WorkspaceError(
-                        f"seed_file_limit_exceeded:{len(rows) + len(discovered)}"
+                    raise _ww.seed_file_limit_error(
+                        len(rows) + len(discovered),
+                        source="literal assets",
+                        entry=relative,
+                        files=rows | discovered,
                     )
         frontier = discovered & _tracked_repository_paths(repo, sorted(discovered))
     return tuple(sorted(rows))

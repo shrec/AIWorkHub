@@ -92,13 +92,16 @@ def native_build_support(source_root: Path, rows: Iterable[str]) -> tuple[str, .
         WorkspaceError,
         _relative_repo_path,
         _tracked_repository_paths,
+        seed_file_limit_error,
     )
 
     tracked = _tracked_repository_paths(source_root, (".",))
     if not tracked:
         raise WorkspaceError("validation_native_build_tree_unlisted")
     if len(tracked) > MAX_SEED_FILES:
-        raise WorkspaceError(f"seed_file_limit_exceeded:{len(tracked)}")
+        raise seed_file_limit_error(
+            len(tracked), source="native seed", entry=".", files=tracked
+        )
     seeded: set[str] = set()
     # NF-2026-02079: a tracked path under a symlinked parent directory
     # resolves outside the repository, so only files inside source_root count.

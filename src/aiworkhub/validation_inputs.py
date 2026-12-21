@@ -55,7 +55,12 @@ def _declared_input_paths(source_root: Path) -> list[str]:
     if not isinstance(include, list):
         raise _ww.WorkspaceError("validation_inputs_include_not_list")
     if len(include) > _ww.MAX_SEED_FILES:
-        raise _ww.WorkspaceError(f"seed_file_limit_exceeded:{len(include)}")
+        raise _ww.seed_file_limit_error(
+            len(include),
+            source="validation inputs",
+            entry=CONFIG_RELATIVE_PATH,
+            files=(item for item in include if isinstance(item, str)),
+        )
     patterns: list[str] = []
     for entry in include:
         if not isinstance(entry, str):

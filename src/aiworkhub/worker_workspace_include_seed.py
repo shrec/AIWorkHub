@@ -122,7 +122,14 @@ def _resolve_local_quoted_includes(
 
     augmented = sorted(set(seeded) | set(resolved.keys()))
     if len(augmented) > _ww.MAX_SEED_FILES:
-        raise _ww.WorkspaceError(f"seed_file_limit_exceeded:{len(augmented)}")
+        # The including file that pulled in the most headers is the entry to fix.
+        pulled: dict[str, int] = {}
+        for including in resolved.values():
+            pulled[including] = pulled.get(including, 0) + 1
+        heaviest = max(pulled, key=lambda key: (pulled[key], key), default=".")
+        raise _ww.seed_file_limit_error(
+            len(augmented), source="include seed", entry=heaviest, files=augmented
+        )
     return augmented
 
 

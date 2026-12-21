@@ -1379,6 +1379,39 @@ def python_candidate_authority_ref(authority: Mapping[str, Any]) -> dict[str, An
     }
 
 
+def seed_file_limit_error(
+    count: int,
+    *,
+    source: str,
+    entry: object,
+    files: Iterable[object] = (),
+    limit: int | None = None,
+) -> WorkspaceError:
+    """Build the ``seed_file_limit_exceeded`` refusal every seeding path raises.
+
+    The message keeps the ``seed_file_limit_exceeded:<count>`` prefix that
+    classifiers match, then names the limit, the seeding *source*, the *entry*
+    (repo-relative path or pattern) that pulled the files in and at most three
+    example repo-relative paths.  An absolute host path is reduced to its final
+    component so the message never leaks one.  ``MAX_SEED_FILES`` is read at
+    call time because callers and tests patch it.
+    """
+    import heapq
+
+    def label(value: object) -> str:
+        text = str(value).replace("\\", "/")
+        if text.startswith("/") or (len(text) > 1 and text[1] == ":"):
+            text = "<absolute>/" + text.rstrip("/").rsplit("/", 1)[-1]
+        return "_".join(text.split()) or "."
+
+    examples = heapq.nsmallest(3, (label(item) for item in files))
+    return WorkspaceError(
+        f"seed_file_limit_exceeded:{count} "
+        f"limit={MAX_SEED_FILES if limit is None else limit} "
+        f"source={label(source)} entry={label(entry)} files={','.join(examples)}"
+    )
+
+
 def _expand_declared(repo: Path, declared: Iterable[str]) -> list[str]:
     """Expand declared paths from the live parent filesystem.
 
@@ -1388,8 +1421,13 @@ def _expand_declared(repo: Path, declared: Iterable[str]) -> list[str]:
     input artifacts are hydrated into the isolated worktree as well.
     """
     rows: set[str] = set()
+    added: dict[str, int] = {}
+    mark = 0
+    previous = "."
     for raw in declared:
         pattern = _relative_repo_path(raw)
+        added[previous] = max(added.get(previous, 0), len(rows) - mark)
+        mark, previous = len(rows), pattern
         if any(ch in pattern for ch in "*?["):
             if pattern.endswith("/**"):
                 root = repo / pattern[:-3]
@@ -1414,7 +1452,11 @@ def _expand_declared(repo: Path, declared: Iterable[str]) -> list[str]:
         else:
             rows.add(pattern)
     if len(rows) > MAX_SEED_FILES:
-        raise WorkspaceError(f"seed_file_limit_exceeded:{len(rows)}")
+        added[previous] = max(added.get(previous, 0), len(rows) - mark)
+        heaviest = max(added, key=lambda key: (added[key], key))
+        raise seed_file_limit_error(
+            len(rows), source="workspace", entry=heaviest, files=rows
+        )
     return sorted(rows)
 
 def _extract_pytest_test_files(repo: Path, validation_rows: Iterable[str]) -> tuple[str, ...]:
@@ -1694,7 +1736,9 @@ def _resolve_local_js_requires(repo: Path, seeded: Iterable[str]) -> tuple[str, 
                 rows.add(candidate_relative)
                 pending.append(candidate_relative)
                 if len(rows) > MAX_SEED_FILES:
-                    raise WorkspaceError(f"seed_file_limit_exceeded:{len(rows)}")
+                    raise seed_file_limit_error(
+                        len(rows), source="workspace", entry=relative, files=rows
+                    )
     return tuple(sorted(rows))
 
 

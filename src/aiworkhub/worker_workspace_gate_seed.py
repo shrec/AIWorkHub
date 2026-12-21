@@ -49,6 +49,7 @@ def quality_gate_input_support(
     # the worktree must hold its inputs whenever the paths could select it.
     top_tier = max(qe._RISK_RANK, key=qe._RISK_RANK.__getitem__)
     rows: set[str] = set()
+    added: dict[str, int] = {}
     for entry in config.get("checks") or ():
         declared = entry.get(INPUTS_FIELD)
         if declared is None:
@@ -61,10 +62,18 @@ def quality_gate_input_support(
         )
         if not applicable:
             continue
+        before = len(rows)
         for raw in declared:
             rows.add(_validated_input(source_root, raw))
+        added[check_id] = max(added.get(check_id, 0), len(rows) - before)
     if len(rows) > _ww.MAX_SEED_FILES:
-        raise _ww.WorkspaceError(f"seed_file_limit_exceeded:{len(rows)}")
+        heaviest = max(added, key=lambda key: (added[key], key), default=".")
+        raise _ww.seed_file_limit_error(
+            len(rows),
+            source="gate seed",
+            entry=f"quality_gate_check:{heaviest}",
+            files=rows,
+        )
     return rows
 
 
