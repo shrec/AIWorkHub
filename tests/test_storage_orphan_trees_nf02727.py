@@ -269,7 +269,7 @@ def test_janitor_sweep_runs_the_orphan_step_on_its_own_root(
     request_dir = _seed_tree(repo, rid)
     _wire(monkeypatch, tmp_path, {rid: _gone(tmp_path, rid)})
     for name in ("_janitor_worktrees", "_janitor_logs", "_janitor_records",
-                 "_janitor_task_store", "_janitor_base_pins"):
+                 "_janitor_task_store", "_janitor_base_pins", "_janitor_validation_trees"):
         monkeypatch.setattr(storage_retention, name, lambda root: {"ok": True})
     for name in ("_prune_decided_rework_deltas", "_janitor_unattributed",
                  "_janitor_registrations", "_janitor_scratch"):

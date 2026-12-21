@@ -380,44 +380,69 @@ def _protected_attempt_ids(
     return protected, True, pinned_by, terminal_tasks, unfinished_cards
 
 
+_COMBINED_VALIDATION_PREFIXES = ("union2_", "union_")
+# NF-2026-02954: the base trees a stage builds beside a union. Neither name
+# carries its source attempt: ``nbase_`` + 16 hex
+# (``accept_neighbour_tests.base_commit_workspace``), ``hostbase_`` + 32 hex
+# (``host_validation_stage`` ``build_base``).
+_BASE_VALIDATION_ID_RE = re.compile(r"^(?:nbase_[0-9a-f]{16}|hostbase_[0-9a-f]{32})$")
+
+
 def _is_combined_validation_id(worktree_id: str) -> bool:
     """True for any combined-validation union name, live or not (by prefix)."""
-    return worktree_id.startswith(("union2_", "union_"))
+    return worktree_id.startswith(_COMBINED_VALIDATION_PREFIXES)
+
+
+def _is_validation_tree_id(worktree_id: str) -> bool:
+    """True for every tree the validation_trees janitor step owns (NF-2026-02954)."""
+    return _is_combined_validation_id(worktree_id) or bool(
+        _BASE_VALIDATION_ID_RE.fullmatch(worktree_id)
+    )
+
+
+def _is_lower_hex(text: str) -> bool:
+    return all(char in "0123456789abcdef" for char in text)
+
+
+def _combined_validation_key(worktree_id: str) -> tuple[str, str] | None:
+    """How a union name binds its source: ``("digest", d)``/``("prefix", p)``; None if malformed.
+
+    The current union name binds a digest of the FULL source ID. The legacy
+    name carried only its first 70 characters; that conservative fallback is
+    kept while old MCP processes may still create in-flight unions.
+    """
+    if worktree_id.startswith("union2_"):
+        source_digest, separator, nonce = worktree_id[7:].rpartition("_")
+        if (
+            separator
+            and len(source_digest) == 32
+            and _is_lower_hex(source_digest)
+            and len(nonce) == 16
+            and _is_lower_hex(nonce)
+        ):
+            return ("digest", source_digest)
+        return None
+    if worktree_id.startswith("union_"):
+        source_prefix, separator, nonce = worktree_id[6:].rpartition("_")
+        if separator and len(nonce) == 16 and _is_lower_hex(nonce):
+            return ("prefix", source_prefix)
+    return None
+
+
+def _combined_source_keys(source_id: str) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Every :func:`_combined_validation_key` a union built for ``source_id`` can carry."""
+    return (
+        ("digest", hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:32]),
+        ("prefix", source_id[:70]),
+    )
 
 
 def _is_live_combined_validation(
     worktree_id: str, protected_ids: Mapping[str, str]
 ) -> bool:
-    # The current union name binds a digest of the FULL source ID. The legacy
-    # name carried only its first 70 characters; retain that conservative
-    # fallback while old MCP processes may still create in-flight unions.
-    if worktree_id.startswith("union2_"):
-        source_digest, separator, nonce = worktree_id[7:].rpartition("_")
-        if not (
-            separator
-            and len(source_digest) == 32
-            and all(char in "0123456789abcdef" for char in source_digest)
-            and len(nonce) == 16
-            and all(char in "0123456789abcdef" for char in nonce)
-        ):
-            return False
-        return any(
-            reason == "live_worker"
-            and hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:32]
-            == source_digest
-            for source_id, reason in protected_ids.items()
-        )
-    if not worktree_id.startswith("union_"):
-        return False
-    source_prefix, separator, nonce = worktree_id[6:].rpartition("_")
-    if not (
-        separator
-        and len(nonce) == 16
-        and all(char in "0123456789abcdef" for char in nonce)
-    ):
-        return False
-    return any(
-        reason == "live_worker" and source_id[:70] == source_prefix
+    key = _combined_validation_key(worktree_id)
+    return key is not None and any(
+        reason == "live_worker" and key in _combined_source_keys(source_id)
         for source_id, reason in protected_ids.items()
     )
 
@@ -2782,6 +2807,8 @@ def _remove_unattributed_worktrees(
     for entry in sorted(worktree_base.iterdir()):
         if entry.name.startswith(".") or not _ID_RE.fullmatch(entry.name):
             continue
+        if _is_validation_tree_id(entry.name):
+            continue  # owned by the validation_trees step (NF-2026-02954)
         try:
             info = entry.lstat()
         except OSError:
@@ -4687,15 +4714,22 @@ def _orphan_tree_rows(
     return trees, truncated
 
 
-def _orphan_tree_plan(root: Path, base: Path, now: float) -> dict[str, Any]:
-    """:func:`_orphan_tree_rows` with its context, or the named reason it has none."""
+def _orphan_tree_plan(
+    root: Path,
+    base: Path,
+    now: float,
+    *,
+    classify: Callable[..., tuple[list[dict[str, Any]], bool]] | None = None,
+) -> dict[str, Any]:
+    """``classify`` (default :func:`_orphan_tree_rows`) with its context, or why it has none."""
     from . import process_launcher  # local import: cycle-safe
 
     manager = process_launcher.ProcessManager(repo=root)
     if not manager.process_log_path.exists():
         # Without a ledger nothing proves a tree dead; nothing is in scope.
         return {"trees": [], "scan_truncated": False, "refused": "process_log_absent"}
-    trees, truncated = _orphan_tree_rows(root, base, _janitor_liveness(root, manager), now)
+    rows = classify or _orphan_tree_rows
+    trees, truncated = rows(root, base, _janitor_liveness(root, manager), now)
     if truncated:
         # A partial scan never deletes: every reclaimable row is kept, named.
         for row in trees:
@@ -4714,25 +4748,22 @@ def _record_kept_tree(result: dict[str, Any], row: Mapping[str, Any]) -> None:
     )
 
 
-def _janitor_orphan_trees(
-    root: Path, worktree_base: Path | None = None, now: float | None = None
-) -> dict[str, Any]:
-    """Janitor step: reclaim orphan and delta-carried blocked trees whole.
-
-    Classified by :func:`_orphan_tree_plan`; each reclaimable tree is removed
-    by ``cleanup_workspace`` (the request's worktree, its exact git
-    registration and its home) on the janitor pool, after its shape and idle
-    age are re-proved. Every kept tree is listed with its named reason. Given
-    no managed root (``worktree_base``, else the running sweep's,
-    :func:`_janitor_sweep_scope`) it walks nothing.
-    """
+def _janitor_tree_scope(
+    worktree_base: Path | None, now: float | None
+) -> tuple[Path | None, float]:
+    """The managed root and clock a whole-tree step uses: given, else the sweep's."""
     scope_base, scope_now = _janitor_sweep_scope()
     base = worktree_base if worktree_base is not None else scope_base
     clock = float(now if now is not None else (scope_now if scope_now is not None else time.time()))
-    result: dict[str, Any] = {
+    return (Path(base) if base is not None else None), clock
+
+
+def _tree_step_result() -> dict[str, Any]:
+    return {
         "ok": True,
         "scanned": 0,
         "removed": [],
+        "removed_count": 0,
         "bytes": 0,
         "kept": [],
         "kept_by_reason": {},
@@ -4740,11 +4771,25 @@ def _janitor_orphan_trees(
         "scan_truncated": False,
         "errors": [],
     }
-    if base is None:
-        result["refused"] = "managed_root_unscoped"
-        return result
-    base = Path(base)
-    plan = _orphan_tree_plan(root, base, clock)
+
+
+def _reclaim_planned_trees(
+    root: Path,
+    base: Path,
+    plan: Mapping[str, Any],
+    result: dict[str, Any],
+    *,
+    still_idle: Callable[[Path, Mapping[str, Any]], bool],
+    label: str,
+) -> dict[str, Any]:
+    """Remove every reclaimable planned tree whole; record each kept one by reason.
+
+    Each tree is removed by ``cleanup_workspace`` (its worktree, exact git
+    registration and home) on the janitor pool, after its shape and
+    ``still_idle`` are re-proved; a tree no longer idle is the named keep
+    ``touched_since_scan``, not a step failure. ``result`` is the receipt:
+    removed ids with their bytes, ``removed_count`` and ``bytes``.
+    """
     if plan.get("refused"):
         result["refused"] = plan["refused"]
     result["scan_truncated"] = plan["scan_truncated"]
@@ -4757,23 +4802,23 @@ def _janitor_orphan_trees(
             _record_kept_tree(result, row)
     sizes: dict[Path, int] = {}
     touched: set[Path] = set()
-    reasons = {base / row["id"]: row["reason"] for row in plan["trees"]}
+    rows = {base / row["id"]: row for row in plan["trees"]}
 
     def reclaim(request_dir: Path) -> None:
         from . import process_launcher  # local import: cycle-safe
 
         worktree, home = request_dir / "worktree", request_dir / "home"
-        # Re-proved immediately before the delete: shape, then idle age.
+        # Re-proved immediately before the delete: shape, then idleness.
         process_launcher.assert_gc_safe_workspace_shape(
             request_dir.name, worktree, home, repo=root
         )
-        if clock - _stranded_home_mtime(request_dir, home) < JANITOR_MIN_AGE_SECONDS:
+        if not still_idle(request_dir, rows[request_dir]):
             touched.add(request_dir)  # a benign race: a named keep, not a step failure
             return
         size = worktree_storage.directory_size_bytes(request_dir)
         residue = cleanup_workspace(root, worktree, home)
         if residue:
-            raise StorageRetentionError(f"orphan_tree_cleanup_residue:{residue}"[:200])
+            raise StorageRetentionError(f"{label}_cleanup_residue:{residue}"[:200])
         with contextlib.suppress(OSError):
             request_dir.rmdir()
         sizes[request_dir] = size
@@ -4781,15 +4826,15 @@ def _janitor_orphan_trees(
     # No reclaimable tree: nothing to dispatch, so the pool is never entered.
     failures = _janitor_parallel(targets, reclaim) if targets else []
     failed = {path for path, _error in failures} | touched
-    rows = {base / row["id"]: row for row in plan["trees"]}
     for path in targets:
         if path in touched:
             _record_kept_tree(result, {**rows[path], "reason": "touched_since_scan"})
     removed = [path for path in targets if path not in failed]
     result["removed"] = [
-        {"id": path.name, "reason": reasons[path], "bytes": sizes.get(path, 0)}
+        {"id": path.name, "reason": rows[path]["reason"], "bytes": sizes.get(path, 0)}
         for path in removed
     ][:_BASE_PIN_SKIP_REPORT_LIMIT]
+    result["removed_count"] = len(removed)
     result["bytes"] = sum(sizes.get(path, 0) for path in removed)
     result["errors"] = [error for _path, error in failures][:_BASE_PIN_SKIP_REPORT_LIMIT]
     result["ok"] = not failures
@@ -4797,10 +4842,298 @@ def _janitor_orphan_trees(
         _append_audit(root, {
             "schema_id": "aiworkhub.storage_retention_audit.v1",
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "action": "orphan_trees_reclaimed",
+            "action": f"{label}s_reclaimed",
             "removed": [path.name for path in removed][:_BASE_PIN_SKIP_REPORT_LIMIT],
             "bytes": result["bytes"],
         })
+    return result
+
+
+def _janitor_orphan_trees(
+    root: Path, worktree_base: Path | None = None, now: float | None = None
+) -> dict[str, Any]:
+    """Janitor step: reclaim orphan and delta-carried blocked trees whole.
+
+    Classified by :func:`_orphan_tree_plan`, removed by
+    :func:`_reclaim_planned_trees` once its idle age is re-proved. Every kept
+    tree is listed with its named reason. Given no managed root
+    (``worktree_base``, else the running sweep's, :func:`_janitor_sweep_scope`)
+    it walks nothing.
+    """
+    base, clock = _janitor_tree_scope(worktree_base, now)
+    result = _tree_step_result()
+    if base is None:
+        result["refused"] = "managed_root_unscoped"
+        return result
+    plan = _orphan_tree_plan(root, base, clock)
+    return _reclaim_planned_trees(
+        root, base, plan, result,
+        still_idle=lambda request_dir, _row: (
+            clock - _stranded_home_mtime(request_dir, request_dir / "home")
+            >= JANITOR_MIN_AGE_SECONDS
+        ),
+        label="orphan_tree",
+    )
+
+
+# -- NF-2026-02954: ephemeral validation trees --------------------------------
+
+
+def _validation_tree_grace_seconds() -> float:
+    """Idle age before an ownerless ``nbase_``/``hostbase_`` tree is reclaimed.
+
+    Neither name carries its source attempt and a killed process skips the
+    ``finally`` that removes it, so idleness is the only proof left. The grace
+    is never shorter than the longest bounded stage that can hold such a tree:
+    the host stage's resource wait plus every host command at its timeout, the
+    full-tree checkout, and the janitor's own ownerless-artifact floor.
+    """
+    from . import host_validation_stage as host_stage  # local import: cycle-safe
+    from . import worker_workspace  # local import: cycle-safe
+
+    host_stage_bound = (
+        host_stage.DEFAULT_RESOURCE_WAIT_SECONDS
+        + host_stage.MAX_HOST_COMMANDS * host_stage.DEFAULT_COMMAND_TIMEOUT_SECONDS
+        + host_stage.MARKER_WRITE_GRACE_SECONDS
+    )
+    checkout_bound = float(worker_workspace.WORKTREE_CREATE_TIMEOUT_SECONDS)
+    return float(max(JANITOR_MIN_AGE_SECONDS, host_stage_bound, checkout_bound))
+
+
+def _review_candidate_tree_ids(
+    root: Path, latest: Mapping[str, Any]
+) -> tuple[set[str], bool]:
+    """Tree ids each review_ready request's host-stage ``tree.json`` records.
+
+    The second value is False when any such record is unreadable: that
+    candidate tree may be any validation tree, so the caller keeps them all.
+    """
+    from . import host_validation_stage as host_stage  # local import: cycle-safe
+
+    ids: set[str] = set()
+    for request_id, event in latest.items():
+        if not isinstance(event, Mapping) or event.get("state") != "review_ready":
+            continue
+        try:
+            state = host_stage._read_json(
+                host_stage.stage_dir(root, str(request_id)) / host_stage.TREE_FILE
+            )
+        except host_stage.HostStageError as exc:
+            if str(exc) == "host_stage_request_id_invalid":
+                continue  # the stage refuses this id: it can have recorded no tree
+            return ids, False
+        except OSError:
+            return ids, False
+        if state is None:
+            continue
+        if not isinstance(state, Mapping) or state.get("state") == "unreadable":
+            return ids, False
+        record = state.get("record")
+        where = record.get("workspace") if isinstance(record, Mapping) else None
+        for path in (state.get("path"), where.get("path") if isinstance(where, Mapping) else None):
+            if isinstance(path, str) and path:
+                ids.add(Path(path).parent.name)
+    return ids, True
+
+
+def _host_stage_marker_reason(root: Path, request_id: str) -> str:
+    """``""`` when no host stage runs for ``request_id``, else why the tree is kept."""
+    from . import host_validation_stage as host_stage  # local import: cycle-safe
+
+    try:
+        marker = host_stage.stage_dir(root, request_id) / host_stage.RUNNING_FILE
+    except host_stage.HostStageError:
+        return ""  # the stage refuses this id, so no stage can run for it
+    try:
+        os.lstat(marker)
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return "host_stage_state_unknown"
+    return "host_stage_running"
+
+
+def _combined_tree_keep_reason(
+    root: Path,
+    owners: list[str],
+    ctx: Mapping[str, Any],
+    terminal_states: frozenset[str] | set[str],
+) -> str:
+    """Why a union tree whose name binds ``owners`` is kept, or ``""``.
+
+    Released only when every matching source attempt is terminal, not
+    review_ready, not live, and no host stage or reviewer still runs for it;
+    a source the ledger does not know keeps the tree (unknown ownership).
+    """
+    if not owners:
+        return "source_unknown"
+    for source in owners:
+        if source in ctx["active"]:
+            return "source_process_alive"
+        if ctx["protected"].get(source) == "live_worker":
+            return "live_combined_validation"
+        event = ctx["latest"].get(source)
+        if not isinstance(event, Mapping):
+            return "source_unknown"
+        state = str(event.get("state") or "")
+        if state == "review_ready":
+            return "source_review_ready"
+        if state not in terminal_states:
+            return f"source_not_terminal:{state or 'unknown'}"[:80]
+        marker = _host_stage_marker_reason(root, source)
+        if marker:
+            return marker
+        try:
+            running = ctx["reviewers_running"](str(event.get("task_id") or ""), source)
+        except Exception:  # noqa: BLE001 -- unknown liveness is never "not running"
+            return "reviewer_state_unknown"
+        if running:
+            return "reviewer_running"
+    return ""
+
+
+def _base_tree_keep_reason(
+    root: Path,
+    request_dir: Path,
+    now: float,
+    grace: float,
+    *,
+    shared_root: bool,
+    common_dir: list[str],
+) -> str:
+    """Why an ownerless ``nbase_``/``hostbase_`` tree is kept, or ``""``."""
+    if shared_root:
+        # A root shared with other repositories: only this repository's trees.
+        if not common_dir:
+            common_dir.append(worktree_storage._git_common_dir(root))
+        if not _owned_by_repo(request_dir / "worktree" / ".git", common_dir[0]):
+            return "owner_unverified"
+    try:
+        idle = now - _stranded_home_mtime(request_dir, request_dir / "home")
+    except OSError:
+        return "home_unreadable"
+    return "under_grace" if idle < grace else ""
+
+
+def _validation_tree_rows(
+    root: Path, base: Path, ctx: Mapping[str, Any], now: float
+) -> tuple[list[dict[str, Any]], bool]:
+    """Classify the validation trees under ``base`` (NF-2026-02954).
+
+    ``union2_``/``union_`` trees are released as soon as their source attempt
+    is not live (:func:`_combined_tree_keep_reason`), whatever their age;
+    ``nbase_``/``hostbase_`` trees carry no source, so they wait
+    :func:`_validation_tree_grace_seconds` of idleness. Either is kept while it
+    is the recorded host candidate tree of a review_ready request, and every
+    tree is kept when card lineage or such a record is unreadable.
+    """
+    from . import process_launcher  # local import: cycle-safe
+
+    rows, truncated = _managed_request_dirs(base)
+    terminal_states = process_launcher.TERMINAL_PROCESS_STATES
+    grace = _validation_tree_grace_seconds()
+    shared_root = base == root or root not in base.parents
+    review_trees, review_readable = _review_candidate_tree_ids(root, ctx["latest"])
+    sources: dict[tuple[str, str], list[str]] = {}
+    for source_id in sorted({str(key) for key in (*ctx["latest"], *ctx["protected"])}):
+        for key in _combined_source_keys(source_id):
+            sources.setdefault(key, []).append(source_id)
+    common_dir: list[str] = []
+    trees: list[dict[str, Any]] = []
+    for tree_id, request_dir, unsafe in rows:
+        combined = _is_combined_validation_id(tree_id)
+        if not combined and not _BASE_VALIDATION_ID_RE.fullmatch(tree_id):
+            continue
+        key = _combined_validation_key(tree_id) if combined else None
+        owners = list(sources.get(key, [])) if key is not None else []
+        if not ctx["verified"]:
+            reason = "protection_unverified"
+        elif unsafe:
+            reason = "unsafe_workspace_shape"
+        elif not review_readable:
+            reason = "review_candidate_unreadable"
+        elif tree_id in review_trees:
+            reason = "review_candidate_tree"
+        elif combined:
+            reason = (
+                "source_unparseable" if key is None
+                else _combined_tree_keep_reason(root, owners, ctx, terminal_states)
+            )
+        else:
+            reason = _base_tree_keep_reason(
+                root, request_dir, now, grace, shared_root=shared_root, common_dir=common_dir
+            )
+        if not reason:
+            try:
+                process_launcher.assert_gc_safe_workspace_shape(
+                    tree_id, request_dir / "worktree", request_dir / "home", repo=root
+                )
+            except (KeyError, TypeError, ValueError, WorkspaceError):
+                reason = "unsafe_workspace_shape"
+        trees.append({
+            "id": tree_id,
+            "kind": "combined_validation" if combined else "base_validation",
+            "reason": reason or "validation_tree_reclaimable",
+            "reclaimable": not reason,
+            "sources": owners,
+        })
+    return trees, truncated
+
+
+def _janitor_validation_trees(
+    root: Path, worktree_base: Path | None = None, now: float | None = None
+) -> dict[str, Any]:
+    """Janitor step: reclaim validation trees no live owner holds (NF-2026-02954).
+
+    Classified by :func:`_validation_tree_rows` and removed by
+    :func:`_reclaim_planned_trees`; immediately before each delete a union
+    tree re-proves no host stage runs for its source and a base tree re-proves
+    its idle grace. The receipt reports ``removed_count`` and ``bytes``. Given
+    no managed root it walks nothing.
+    """
+    base, clock = _janitor_tree_scope(worktree_base, now)
+    result = _tree_step_result()
+    if base is None:
+        result["refused"] = "managed_root_unscoped"
+        return result
+    plan = _orphan_tree_plan(root, base, clock, classify=_validation_tree_rows)
+    grace = _validation_tree_grace_seconds()
+
+    def still_idle(request_dir: Path, row: Mapping[str, Any]) -> bool:
+        if row["kind"] == "base_validation":
+            idle = clock - _stranded_home_mtime(request_dir, request_dir / "home")
+            return idle >= grace
+        return not any(_host_stage_marker_reason(root, source) for source in row["sources"])
+
+    return _reclaim_planned_trees(
+        root, base, plan, result, still_idle=still_idle, label="validation_tree"
+    )
+
+
+def _janitor_orphan_and_validation_trees(root: Path) -> dict[str, Any]:
+    """The sweep's ``orphan_trees`` step: orphan trees, then validation trees.
+
+    The sweep receipt's step list is a pinned contract, so the NF-2026-02954
+    validation-tree receipt (``removed_count``, ``bytes``, kept reasons) is
+    nested as ``validation_trees`` inside this step's receipt instead of adding
+    a step. Both reclaims always run; a validation-tree failure, including a
+    raised one (named ``validation_trees_failed:<ExcClass>``), marks the step
+    partial with its errors prefixed ``validation_trees:`` and never discards
+    the orphan receipt.
+    """
+    result = dict(_janitor_orphan_trees(root))
+    try:
+        trees = _janitor_validation_trees(root)
+    except Exception as exc:  # noqa: BLE001 -- keep the orphan receipt, name the cause
+        error = f"validation_trees_failed:{type(exc).__name__}"
+        trees = {**_tree_step_result(), "ok": False, "error": error, "errors": [error]}
+    result["validation_trees"] = trees
+    if trees.get("ok") is False:
+        result["ok"] = False
+        result["errors"] = [
+            *list(result.get("errors") or []),
+            *(f"validation_trees:{message}" for message in trees.get("errors") or []),
+        ][:_BASE_PIN_SKIP_REPORT_LIMIT]
     return result
 
 
@@ -4910,8 +5243,11 @@ def _run_repository_cleanup(
         ("worktrees", lambda: _janitor_worktrees(root)),
         ("base_pins", lambda: _janitor_base_pins(root)),
         # NF-2026-02727: whole trees whose request record is gone, and blocked
-        # candidates whose rework is carried by a sealed delta.
-        ("orphan_trees", lambda: _janitor_orphan_trees(root)),
+        # candidates whose rework is carried by a sealed delta; then (NF-2026-02954)
+        # union2_/union_/nbase_/hostbase_ validation trees no live owner holds,
+        # reported as ``orphan_trees["validation_trees"]``. Before
+        # ``unattributed``, which leaves validation trees to this step.
+        ("orphan_trees", lambda: _janitor_orphan_and_validation_trees(root)),
         ("rework_deltas", lambda: _prune_decided_rework_deltas(root, now)),
         ("logs", lambda: _janitor_logs(root)),
         ("unattributed", lambda: _janitor_unattributed(root, worktree_base, now)),
