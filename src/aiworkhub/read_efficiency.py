@@ -398,3 +398,24 @@ def analyze_read_efficiency(
         recommendations=_build_recommendations(counts),
         events=report_events,
     )
+
+
+# Public alias so sibling analysis modules share one numeric-validity predicate.
+is_number = _is_number
+
+
+def friction_signals(report: ReadEfficiencyReport) -> Dict[str, Dict[str, Any]]:
+    '''Return reread friction as structured per-signal counts and bytes.
+
+    Only observed byte totals are reported; no token cost is inferred here.
+    '''
+    return {
+        'exact_reread': {
+            'count': report.exact_rereads,
+            'bytes': report.exact_reread_bytes,
+        },
+        'overlap_reread': {
+            'count': report.overlap_rereads,
+            'bytes': report.overlap_reread_bytes,
+        },
+    }

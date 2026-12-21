@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any, Mapping
 
-from . import context_economics
+from . import context_economics, friction_rollup
 
 
 # Single source of truth for terminal states: this deterministic per-day
@@ -301,6 +301,33 @@ def _semantic_edit_coverage_kpi(runs: list[Mapping[str, Any]]) -> dict[str, Any]
     adapter_rows.sort(key=lambda item: (-item["attempts"], item["name"].lower()))
     totals["adapters"] = adapter_rows
     return totals
+
+
+def _friction_rollup_kpi(runs: list[Mapping[str, Any]]) -> dict[str, Any]:
+    """Expose the pure friction rollup over terminal/decided runs as one block.
+
+    Runs without verified ``ai_infra_context.friction`` telemetry are passed
+    through as unmeasured; the rollup excludes and counts them.
+    """
+    decided_states = TERMINAL_STATES | {"accepted", "rejected"}
+    attempts = []
+    for row in runs:
+        state = str(row.get("state") or "")
+        if state not in decided_states:
+            continue
+        infra = row.get("ai_infra_context")
+        attempts.append(
+            {
+                "task_id": row.get("task_id"),
+                "adapter_id": row.get("adapter_id"),
+                "state": state,
+                "allowed_writes": row.get("allowed_writes"),
+                "friction": (
+                    infra.get("friction") if isinstance(infra, Mapping) else None
+                ),
+            }
+        )
+    return friction_rollup.rollup(attempts)
 
 
 def build_kpi_snapshot(
@@ -795,6 +822,7 @@ def build_kpi_snapshot(
     economics["provider_measurement"] = provider_economics
     semantic_edit = _semantic_edit_telemetry(runs)
     semantic_edit_coverage = _semantic_edit_coverage_kpi(runs)
+    friction_kpi = _friction_rollup_kpi(runs)
 
     return {
         "schema_id": "aiworkhub.kpi.dashboard.v4",
@@ -909,6 +937,7 @@ def build_kpi_snapshot(
         "economics": economics,
         "semantic_edit": semantic_edit,
         "semantic_edit_coverage": semantic_edit_coverage,
+        "friction_rollup": friction_kpi,
         "context": context_rows,
         "data_quality": {
             "acceptance_rate_available": manager_decisions > 0,
