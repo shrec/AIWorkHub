@@ -418,19 +418,67 @@ def failing_tests_outside_allowed_writes(
 
     An absent or empty scope is unknown, not "nothing allowed": it never refuses.
     """
-    if not isinstance(allowed_writes, list):
-        return []
-    scope = {_scope_path(entry).rstrip("/") for entry in allowed_writes if _scope_path(entry)}
+    scope = _scope_entries(allowed_writes)
     if not scope:
         return []
-    return sorted(
-        path
-        for path in _failing_test_files(packet, evidence, error)
-        if not any(
-            path == entry or path.startswith(entry + "/") or fnmatch.fnmatchcase(path, entry)
-            for entry in scope
-        )
-    )
+    return sorted(path for path in _failing_test_files(packet, evidence, error) if not _in_scope(path, scope))
+
+
+def _scope_entries(allowed_writes: Any) -> set[str]:
+    """Normalised ``allowed_writes`` entries; empty when absent or not a list."""
+    if not isinstance(allowed_writes, list):
+        return set()
+    return {_scope_path(entry).rstrip("/") for entry in allowed_writes if _scope_path(entry)}
+
+
+def _in_scope(path: str, scope: set[str]) -> bool:
+    return any(path == entry or path.startswith(entry + "/") or fnmatch.fnmatchcase(path, entry) for entry in scope)
+
+
+_LINE_SUFFIX = re.compile(r":\d+(?::\d+)?:?$|:$")
+_FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9]+$")
+
+
+def _tail_named_paths(tail: str) -> set[str]:
+    """Path-like tokens (``path``, ``path::node``, ``path:line``) a failure tail names."""
+    named: set[str] = set()
+    for token in re.split(r"""[\s'"()<>,\[\]]+""", tail):
+        text = _LINE_SUFFIX.sub("", token.split("::", 1)[0]).rstrip(".,;")
+        path = _scope_path(text)
+        if "/" in path and _FILE_EXTENSION.search(path):
+            named.add(path)
+    return named
+
+
+def inventory_offender_files(
+    packet: Mapping[str, Any], evidence: Mapping[str, Any], out_of_scope: list[str], allowed_writes: Any
+) -> set[str]:
+    """Out-of-scope failing test files whose failure names only the candidate's own changed files.
+
+    An inventory/ratchet test fails on offenders inside the candidate's new or
+    changed files, so the candidate can repair it. A file qualifies only when
+    the tails of its failing rows name at least one repo path and every named
+    path (the test file itself excluded) is a key of ``changed_path_hashes``
+    inside ``allowed_writes``. No row, no named path, or any other named path
+    keeps the refusal.
+    """
+    changed = evidence.get("changed_path_hashes")
+    scope = _scope_entries(allowed_writes)
+    if not out_of_scope or not scope or not isinstance(changed, Mapping):
+        return set()
+    own = {_scope_path(path) for path in changed}
+    qualified: set[str] = set()
+    for path in out_of_scope:
+        tails = [
+            str(entry.get("tail") or "")
+            for entry in packet.get("failing") or []
+            if isinstance(entry, Mapping)
+            and any(_scope_path(str(nodeid).split("::", 1)[0]) == path for nodeid in entry.get("failing_nodeids") or [])
+        ]
+        named = set().union(*(_tail_named_paths(tail) for tail in tails)) - {path}
+        if named and all(item in own and _in_scope(item, scope) for item in named):
+            qualified.add(path)
+    return qualified
 
 
 BASE_COMPARISON_VERDICTS = (
@@ -713,6 +761,9 @@ def _decide(
     if any(marker.search(text) for text in scanned for marker in _SCOPE_CHANGE_MARKERS):
         return _held(SCOPE_CHANGE_HOLD, prior, signature)
     out_of_scope = failing_tests_outside_allowed_writes(packet, evidence, error, card.get("allowed_writes"))
+    # NF-2026-02948: an inventory test whose failure names only the candidate's own files is in scope.
+    own_offenders = inventory_offender_files(packet, evidence, out_of_scope, card.get("allowed_writes"))
+    out_of_scope = [path for path in out_of_scope if path not in own_offenders]
     auto_scope: dict[str, Any] = {}
     if out_of_scope:
         comparison = _base_comparison(evidence, error, out_of_scope)
