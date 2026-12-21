@@ -7262,6 +7262,18 @@ def _relaunch_after_reject(
 
     adapter = str(adapter_id or "").strip() or None
     launched = _relaunch_launch_reply(task_id, adapter, request_id=request_id)
+    return _relaunch_continue(task_id, adapter, request_id, launched)
+
+
+def _relaunch_continue(
+    task_id: str, adapter: str | None, request_id: str | None, launched: dict[str, Any]
+) -> dict[str, Any]:
+    """The rest of ``_relaunch_after_reject`` once its retry replied.
+
+    NF-2026-02916: a detached retry launch hands its reply back here, because
+    the capped continuation is written on this server's verified manager route.
+    """
+
     if not _reject_depth_cap_refusal(launched):
         return launched
     reply = _continue_capped_after_reject(task_id, adapter_id=adapter)
@@ -7302,6 +7314,8 @@ def _bounded_launch(
     runner: str | None = None,
     topic: str | None = None,
     adapter_id: str | None = None,
+    spec: dict[str, Any] | None = None,
+    finish: Any = None,
 ) -> Any:
     """NF-2026-02711: reserve a launch's request id, then reply within a bound.
 
@@ -7314,9 +7328,15 @@ def _bounded_launch(
     reservation that cannot be written refuses the launch (never launched
     without an id the caller can poll).  Whatever the launch did, the reserved
     id never stays ``dispatching`` once it returned or raised.
+
+    NF-2026-02916: ``spec`` names the same launch serializably (``launch_job``
+    kinds).  With the detached owner registered (``main``), the launch runs in a
+    detached process that adopts the reservation and outlives this server, so a
+    client killing the server mid-launch no longer kills its provisioning; the
+    reply is its result within the bound, or ``dispatching`` past it.
     """
 
-    from . import launch_request_reservation
+    from . import launch_job, launch_request_reservation
 
     try:
         manager = process_launcher.default_manager()
@@ -7341,6 +7361,16 @@ def _bounded_launch(
         # launch, so it runs synchronously with the unchanged reply shape and
         # no reservation exists that could be stranded in ``dispatching``.
         return launch(None)
+    # ``finish(request_id, reply)``: what the detached launch's reply still needs
+    # on this server (the relaunch's capped continuation).
+    mode, detail = launch_job.run_detached(
+        manager, request_id, task_id, spec, bound_seconds=_RELAUNCH_REPLY_BOUND_SECONDS,
+        finish=finish,
+    )
+    if mode == launch_job.MODE_REPLY:
+        return detail
+    if mode == launch_job.MODE_DISPATCHING:
+        return {**_launch_dispatching_reply(task_id, request_id), **detail}
     outcome: dict[str, Any] = {}
     context = contextvars.copy_context()
 
@@ -7365,7 +7395,7 @@ def _bounded_launch(
     worker.start()
     worker.join(_RELAUNCH_REPLY_BOUND_SECONDS)
     if worker.is_alive():
-        return _launch_dispatching_reply(task_id, request_id)
+        return {**_launch_dispatching_reply(task_id, request_id), **detail}
     if "raised" in outcome:
         raise outcome["raised"]
     return outcome.get("reply")
@@ -7390,8 +7420,19 @@ def _bounded_relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str
         except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
             return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
 
+    adapter = str(adapter_id or "").strip() or None
+
+    def continue_relaunch(request_id: str, launched: dict[str, Any]) -> dict[str, Any]:
+        # NF-2026-02916: a detached retry's reply, continued on this server.
+        try:
+            return _relaunch_continue(task_id, adapter, request_id, launched)
+        except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
+            return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
+
     reply = _bounded_launch(
-        task_id, relaunch, adapter_id=str(adapter_id or "").strip() or None
+        task_id, relaunch, adapter_id=adapter,
+        spec={"kind": "relaunch_after_reject", "kwargs": {"adapter_id": adapter}},
+        finish=continue_relaunch,
     )
     if not isinstance(reply, dict):
         # The thread ended without a reply: unknown is never reported as launched.
@@ -9823,7 +9864,12 @@ def aiworkhub_agent_launch_task(
         )
 
     return _bounded_launch(
-        task_id, launch, runner=runner, topic=topic, adapter_id=adapter_id
+        task_id, launch, runner=runner, topic=topic, adapter_id=adapter_id,
+        # NF-2026-02916: the same launch, resumable by the detached owner.
+        spec={"kind": "launch_task", "kwargs": {
+            "runner": runner, "topic": topic, "adapter_id": adapter_id, "model": model,
+            "owner_prompt": owner_prompt, "timeout_seconds": timeout_seconds,
+        }},
     )
 
 
@@ -12027,6 +12073,11 @@ def main() -> None:
     # NF-2026-01780: the one registration point -- mark_done's accept hook
     # launches dependency-ready children through this server's real launcher.
     dependency_autolaunch.register_launcher(_dependency_autolaunch_launch)
+    # NF-2026-02916: a served process can be killed by its client mid-launch, so
+    # its reservations get the detached owner (in-process tool calls never do).
+    from . import launch_job as _launch_job
+
+    _launch_job.enable()
     # NF-2026-01783: start the WorkHub Mail listener the owner enabled (a manual
     # start persists the opt-in, stop clears it) off the stdio thread, once.
     threading.Thread(
