@@ -11650,6 +11650,10 @@ def _run_appcontainer_validation(
         python_read_grants,
         request_scoped_grants,
     )
+    from .windows_restricted_token import (  # NF-2026-02930: native-build fallback rung
+        restricted_token_validation_launch,
+        sandbox_rung_fields,
+    )
 
     repo_id = inspect_repository(workspace.repo).manifest.repo_id
     executable = str(argv[0]) if argv else ""
@@ -11784,9 +11788,15 @@ def _run_appcontainer_validation(
                 )
             )
         except AppContainerError as exc:
-            raise OSError(
-                f"windows_appcontainer_validation_launch_failed:{exc}"
-            ) from exc
+            # NF-2026-02930: a NINJA_NAMED_PIPE / LLVM_LONG_PATH refusal reruns
+            # the declared argv (no TEMP trampoline: this rung keeps the env)
+            # on the restricted-token rung, writable only in the worktree and
+            # its own slot; any other refusal raises the same OSError as before.
+            launch = restricted_token_validation_launch(
+                exc, effective_argv, workspace=workspace, repo_id=repo_id, cwd=cwd,
+                env=env, stdout_handle=native_handle(stdout_write),
+                stderr_handle=native_handle(stderr_write),
+            )
         # The child holds its own duplicates of both write ends now.  Releasing
         # ours is what lets each drain thread observe EOF when the child exits.
         os.close(stdout_write)
@@ -11832,12 +11842,16 @@ def _run_appcontainer_validation(
 
         for thread in drains:
             thread.join(_APPCONTAINER_DRAIN_JOIN_SECONDS)
-        return output_dir.attach(subprocess.CompletedProcess(
+        completed = output_dir.attach(subprocess.CompletedProcess(
             list(effective_argv),
             outcome.exit_code if outcome.exit_code is not None else 1,
             captured["stdout"].decode("utf-8", errors="replace"),
             captured["stderr"].decode("utf-8", errors="replace"),
         ))
+        completed.appcontainer_record_fields = {  # NF-2026-02930: the rung that ran
+            **getattr(completed, "appcontainer_record_fields", {}), **sandbox_rung_fields(launch),
+        }
+        return completed
     finally:
         if write_ends_open:
             for fd in (stdout_write, stderr_write):

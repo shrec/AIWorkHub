@@ -13,20 +13,24 @@ The fixtures are written by the test itself, inside a sandbox-shaped tree
 request-scoped grant plan runs unmodified:
 
 (a) C and C++ through CMake's ``MinGW Makefiles`` generator, a serial
-    ``mingw32-make`` build and ``ctest``.  Ninja is never run in the container:
+    ``mingw32-make`` build and ``ctest``.  Ninja never runs in the container:
     it creates the global ``\\\\.\\pipe\\ninja_pid<pid>`` and an AppContainer may
-    only create ``\\\\.\\pipe\\LOCAL\\*`` (measured).  A row that selects Ninja is
-    refused before spawn as ``ninja_named_pipe_appcontainer``.  Before cmake,
+    only create ``\\\\.\\pipe\\LOCAL\\*`` (measured).  The container refuses a
+    row that selects Ninja as ``ninja_named_pipe_appcontainer`` before spawn,
+    and since NF-2026-02930 the lane reruns it on the restricted-token rung
+    (writable only in the worktree and its own slot).  Before cmake,
     probes (a)-(e) run each compiler through the same lane and, as a baseline,
     on the host.  Measured on this host: an LLVM driver (llvm-mingw's
     ``clang-22.exe``, and the ``gcc.exe`` wrapper that runs it) is created in
     the container but exits 1 with ``<path>: Permission denied`` --
     InitLLVM's ``GetLongPathNameW`` of its own path must list ``C:\\`` to
     expand ``Users``, and the container is denied that (Win32 error 5).  No
-    grant short of a volume root's DACL fixes it, so such a row is refused
-    before spawn as ``llvm_long_path_appcontainer`` with a host_commands hint,
-    and the canary then asserts that refusal against this run's own probe (d)
-    evidence; with a compiler the container can start, the build must pass.
+    grant short of a volume root's DACL fixes it, so the container refuses
+    such a row as ``llvm_long_path_appcontainer`` and the lane reruns it on the
+    restricted-token rung; the canary asserts that denial against this run's
+    own probe (d) evidence and the fallback build must pass (it skips by name
+    when the toolchain under the profile is not operator-registered).  With a
+    compiler the container can start, the AppContainer build must pass.
 (b) C#: ``dotnet build`` and ``dotnet run`` of a self-checking console project,
     offline, through the lane's prerestore and request-scoped NuGet/CLI home.
 (c) A declared build output dir OUTSIDE the worktree -- under the request home
@@ -583,6 +587,10 @@ def _step(request: SimpleNamespace, label: str, argv: list[str], cwd: Path) -> d
             stderr_tail=_tail(completed.stderr),
             output_dir=fields.get("validation_output_dir"),
             missing_grant=_denial(f"{completed.stdout}\n{completed.stderr}"),
+            # NF-2026-02930: the rung that ran the row and what triggered it.
+            sandbox_rung=fields.get("sandbox_rung"),
+            sandbox_rung_trigger=fields.get("sandbox_rung_trigger"),
+            restricted_token=fields.get("restricted_token"),
         )
         payload = _probe_payload(completed.stdout)
         if payload is not None:
@@ -732,22 +740,16 @@ def _record_probe(request: SimpleNamespace, step: str) -> dict[str, Any]:
     return found
 
 
-def _assert_llvm_refusal_is_measured(
-    request: SimpleNamespace, record: dict[str, Any], build: Path
-) -> None:
-    """The LLVM refusal stands only on this run's own evidence.
+def _assert_llvm_container_denial_is_measured(request: SimpleNamespace) -> None:
+    """Why an LLVM row leaves the container stands on this run's own evidence.
 
-    Probe (d) created the real compiler INSIDE the container, which exited 1,
-    and ``GetLongPathNameW`` of its path failed there with ERROR_ACCESS_DENIED
-    (5) -- what InitLLVM calls first -- while on the host the same expansion
-    succeeds.  So the driver is creatable and the denial is the ancestor
-    listing, which the refusal names; nothing was configured.
+    Probe (d) (a python head, so it still runs IN the container) created the
+    real compiler there, which exited 1, and ``GetLongPathNameW`` of its path
+    failed with ERROR_ACCESS_DENIED (5) -- what InitLLVM calls first -- while
+    on the host the same expansion succeeds.  That is the denial the
+    ``llvm_long_path_appcontainer`` refusal names and the reason the row runs
+    on the restricted-token rung instead (NF-2026-02930).
     """
-    refusal = str(record.get("refusal") or "")
-    assert record.get("returncode") is None, _evidence(request)
-    assert "host_commands" in refusal and "GetLongPathNameW" in refusal, _evidence(request)
-    assert "cannot list" in refusal, _evidence(request)
-    assert not (build / "CMakeCache.txt").exists(), _evidence(request)
     inside = _record_probe(request, "probe_d_createprocess")
     assert inside.get("long_path") == {"error": 5}, _evidence(request)
     spawned = (inside.get("spawn") or {}).get("compiler") or {}
@@ -763,6 +765,75 @@ def _assert_llvm_refusal_is_measured(
         assert control.get("exit") == "0x00000000", _evidence(request)
     outside = _record_probe(request, "host_baseline:probe_d_createprocess")
     assert outside.get("long_path") == {"ok": True}, _evidence(request)
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02930: rows the AppContainer refuses run on the restricted-token rung
+# ---------------------------------------------------------------------------
+
+_RUNG_RESTRICTED_TOKEN = "restricted_token"
+
+
+def _within(path: str | Path, root: str | Path) -> bool:
+    key = os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+    base = os.path.normcase(os.path.normpath(os.path.abspath(str(root))))
+    return key == base or key.startswith(base.rstrip("\\/") + os.sep)
+
+
+def _restricted_token_unreadable(tool: str) -> str | None:
+    """The named skip when the restricted-token rung cannot read ``tool``.
+
+    The rung reads only where the world groups can read, plus the
+    operator-registered toolchain roots (``.aiworkhub/config/toolchains.json``):
+    a tool under the user profile and outside every registered root is
+    unreadable there, so the row would fail for want of registration, not
+    because the rung is wrong.  A registry that cannot be read raises.
+    """
+    from aiworkhub import windows_restricted_token as wrt
+
+    real = os.path.realpath(tool)
+    profile = wrt._native_build_profile()
+    if not profile or not _within(real, profile):
+        return None
+    if any(_within(real, root) for root in wrt._registered_toolchain_directories()):
+        return None
+    return f"nf02930_live_canary_skipped:unregistered_profile_toolchain:{Path(real).name}"
+
+
+def _files_outside_worktree(request: SimpleNamespace) -> set[str]:
+    """Every file under the fixture repo outside the worktree and the lane's TEMP.
+
+    The restricted-token rung may write only the worktree and its own slot
+    (removed when the row ends); the request TEMP is the AppContainer lane's
+    host-side scratch, never granted to the rung (its TEMP is the slot's).
+    """
+    return {
+        str(path)
+        for path in request.repo.rglob("*")
+        if path.is_file()
+        and not _within(path, request.worktree)
+        and not _within(path, request.temp)
+    }
+
+
+def _assert_restricted_token_row(
+    request: SimpleNamespace, record: dict[str, Any], trigger: str
+) -> None:
+    """The row ran on the restricted-token rung for ``trigger``, cleanly and confined."""
+    assert record.get("sandbox_rung") == _RUNG_RESTRICTED_TOKEN, _evidence(request)
+    assert record.get("sandbox_rung_trigger") == trigger, _evidence(request)
+    assert "access is denied" not in (
+        f"{record.get('stdout_tail')}\n{record.get('stderr_tail')}".casefold()
+    ), _evidence(request)
+    assert record.get("missing_grant") is None, _evidence(request)
+    _assert_ok(request, record)
+    rung = record.get("restricted_token") or {}
+    assert rung.get("network_capability_sids") == [], _evidence(request)
+    writes = [g.get("path") for g in rung.get("grants") or [] if g.get("access") == "modify"]
+    assert writes and all(_within(str(p), request.worktree) for p in writes), _evidence(request)
+    slot_root = str(rung.get("slot_root") or "")
+    assert slot_root and _within(slot_root, request.repo), _evidence(request)
+    assert not Path(slot_root).exists(), _evidence(request)
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +862,17 @@ def _build_c_and_cxx(request: SimpleNamespace, tools: dict[str, str]) -> None:
     # The compiler probes run first, through the same request, env and lane,
     # and never assert: the build's own assertions below carry their record.
     _native_probes(request, tools, source / "main.c")
+    # The measured rung, never a guess: probe (a) ran the real LLVM driver
+    # beside this gcc through the same lane (an LLVM-named head always meets
+    # the container's long-path check; the wrapper shares its bin dir and so
+    # its unlistable ancestor), else probe (b) ran gcc itself.
+    steps = {r.get("step"): r for r in request.records}
+    probe = steps.get("probe_a_real_compiler_version") or steps["probe_b_gcc_version"]
+    if probe.get("sandbox_rung") == _RUNG_RESTRICTED_TOKEN or (
+        "windows_restricted_token_validation_launch_failed" in str(probe.get("refusal") or "")
+    ):
+        _build_c_and_cxx_on_restricted_token_rung(request, tools, source, probe)
+        return
     # (c) the declared output dir lies OUTSIDE the worktree, under the request home.
     build = request.home / "o" / "n"
 
@@ -806,11 +888,9 @@ def _build_c_and_cxx(request: SimpleNamespace, tools: dict[str, str]) -> None:
         ],
         request.worktree,
     )
-    if _LLVM_REASON in str(configured.get("refusal") or ""):
-        # The host's compiler is an LLVM driver installed where the container
-        # cannot expand its path: a named refusal, never a bare failure.
-        _assert_llvm_refusal_is_measured(request, configured, build)
-        return
+    # A configure that fell back while its probe ran in the container is a
+    # mis-keyed branch, named as such rather than as a bare exit code.
+    assert configured.get("sandbox_rung") != _RUNG_RESTRICTED_TOKEN, _evidence(request)
     _assert_ok(request, configured)
     receipt = configured.get("output_dir") or {}
     assert receipt.get("granted") is True, _evidence(request)
@@ -833,27 +913,106 @@ def _build_c_and_cxx(request: SimpleNamespace, tools: dict[str, str]) -> None:
     )
 
 
-def test_a_ninja_row_is_refused_by_name_before_anything_spawns(short_root: Path) -> None:
-    tools = _require_live("cmake")
+def _build_c_and_cxx_on_restricted_token_rung(
+    request: SimpleNamespace, tools: dict[str, str], source: Path, probe: dict[str, Any]
+) -> None:
+    """NF-2026-02930: an LLVM driver the container cannot start builds on the fallback.
+
+    The AppContainer refuses the row as ``llvm_long_path_appcontainer`` (the
+    denial probe (d) measured in the container), and the lane reruns it on
+    the restricted-token rung, which writes only the worktree and its own
+    slot -- so the build dir is inside the worktree, not the request home, and
+    the AppContainer-only output-dir receipt does not apply.  ctest is not a
+    refused row (it runs in the container) and a fallback-built binary's run
+    is the nf02930 live canary's; here the configure and build must pass.
+    An unregistered toolchain under the profile is skipped by name first: the
+    rung cannot read it, so its launch failure would name registration, not
+    the rung.
+    """
+    for tool in ("gcc", "g++", "mingw32-make"):
+        unreadable = _restricted_token_unreadable(tools[tool])
+        if unreadable is not None:
+            pytest.skip(unreadable)
+    assert "windows_restricted_token_validation_launch_failed" not in str(
+        probe.get("refusal") or ""
+    ), _evidence(request)
+    if any(r.get("step") == "probe_d_createprocess" for r in request.records):
+        _assert_llvm_container_denial_is_measured(request)
+    build = request.worktree / "b"
+    before = _files_outside_worktree(request)
+
+    configured = _step(
+        request,
+        "cmake_configure_restricted_token",
+        [
+            tools["cmake"], "-S", str(source), "-B", str(build), "-G", "MinGW Makefiles",
+            f"-DCMAKE_MAKE_PROGRAM={tools['mingw32-make']}",
+            f"-DCMAKE_C_COMPILER={tools['gcc']}",
+            f"-DCMAKE_CXX_COMPILER={tools['g++']}",
+            "-DCMAKE_BUILD_TYPE=Release",
+        ],
+        request.worktree,
+    )
+    _assert_restricted_token_row(request, configured, _LLVM_REASON)
+    built = _step(
+        request,
+        "cmake_build_restricted_token",
+        [tools["cmake"], "--build", str(build)],
+        request.worktree,
+    )
+    _assert_restricted_token_row(request, built, _LLVM_REASON)
+    for name in ("c_probe.exe", "cxx_probe.exe"):
+        assert (build / name).is_file(), _evidence(request)
+    assert _files_outside_worktree(request) == before, _evidence(request)
+
+
+_NINJA_LISTS = (
+    "cmake_minimum_required(VERSION 3.20)\n"
+    "project(nf02930 NONE)\n"
+    "add_custom_target(nf02930_touch ALL COMMAND ${CMAKE_COMMAND} -E touch nf02930_ninja_ok.txt)\n"
+)
+
+
+def test_a_ninja_row_the_appcontainer_refuses_runs_on_the_restricted_token_rung(
+    short_root: Path,
+) -> None:
+    """NF-2026-02930: a Ninja row is refused by the container and run on the fallback.
+
+    No compiler is involved (``project(... NONE)``), so only cmake and ninja
+    must be readable by the rung; the build runs ninja itself, which is what
+    dies on ``CreateNamedPipe`` in the container.  The build dir is inside the
+    worktree, the rung's one writable tree, and nothing else is written.
+    """
+    tools = _require_live("cmake", "ninja")
+    for tool in ("cmake", "ninja"):
+        unreadable = _restricted_token_unreadable(tools[tool])
+        if unreadable is not None:
+            pytest.skip(unreadable)
     request = _request(short_root)
     source = request.worktree / "n"
     source.mkdir()
-    (source / "CMakeLists.txt").write_text(_CMAKE_LISTS, encoding="utf-8")
-    build = request.home / "o" / "k"
+    (source / "CMakeLists.txt").write_text(_NINJA_LISTS, encoding="utf-8")
+    build = request.worktree / "k"
+    before = _files_outside_worktree(request)
 
-    refused = _step(
+    configured = _step(
         request,
         "cmake_configure_ninja",
-        [tools["cmake"], "-S", str(source), "-B", str(build), "-G", "Ninja"],
+        [
+            tools["cmake"], "-S", str(source), "-B", str(build), "-G", "Ninja",
+            f"-DCMAKE_MAKE_PROGRAM={tools['ninja']}",
+        ],
         request.worktree,
     )
+    _assert_restricted_token_row(request, configured, _NINJA_REASON)
+    assert (build / "CMakeCache.txt").is_file(), _evidence(request)
 
-    assert refused.get("returncode") is None, _evidence(request)
-    refusal = str(refused.get("refusal") or "")
-    assert _NINJA_REASON in refusal, _evidence(request)
-    assert "host_commands" in refusal and "Makefiles" in refusal, _evidence(request)
-    assert "access is denied" not in refusal.casefold(), _evidence(request)
-    assert not (build / "CMakeCache.txt").exists(), _evidence(request)
+    built = _step(
+        request, "cmake_build_ninja", [tools["cmake"], "--build", str(build)], request.worktree
+    )
+    _assert_restricted_token_row(request, built, _NINJA_REASON)
+    assert (build / "nf02930_ninja_ok.txt").is_file(), _evidence(request)
+    assert _files_outside_worktree(request) == before, _evidence(request)
 
 
 # ---------------------------------------------------------------------------

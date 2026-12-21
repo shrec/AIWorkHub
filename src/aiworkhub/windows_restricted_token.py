@@ -7,8 +7,11 @@ one rung, AppContainer, and that rung needs ACL grants outside the repository,
 which this repository's owner rejects: no admin/UAC, no drive letters, no ACL
 write above ``<repo>/.aiworkhub/runtime/sandboxes``.
 
-This module is the missing middle rung, built as a self-contained primitive and
-deliberately wired into nothing.  It implements exactly three things:
+This module is the missing middle rung, built as a self-contained primitive.
+NF-2026-02930 wires it into exactly one place: the validation lane's
+native-build fallback (see the section of that name below), taken only after
+the AppContainer rung refused a row as NINJA_NAMED_PIPE_APPCONTAINER or
+LLVM_LONG_PATH_APPCONTAINER.  The primitive implements exactly three things:
 
 1. TOKEN -- ``CreateRestrictedToken`` over this process's own primary token with
    ``DISABLE_MAX_PRIVILEGE``, ``BUILTIN\\Administrators`` deny-only, and a
@@ -37,8 +40,8 @@ Import-safe on Linux: every ``ctypes.WinDLL`` binding lives inside
 :class:`_CtypesWin32Api`, constructed only by :func:`_load_win32`, so no Windows
 symbol is resolved at import time and the unit tests drive the whole primitive
 through a fake seam injected via ``api=`` on any OS.  There is no backend
-registry, config knob, cache or fallback here: a sandbox that silently degrades
-is not one.
+registry, config knob, cache or fallback to a weaker launch here: a sandbox that
+silently degrades is not one.
 """
 
 from __future__ import annotations
@@ -46,9 +49,11 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import os
+import shutil
 import struct
 import subprocess
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Mapping, NamedTuple, Protocol, Sequence
 
 try:
@@ -1076,6 +1081,508 @@ def probe(*, api: _Win32Api | None = None) -> RestrictedTokenProbe:
         for handle in reversed(opened):
             _quiet(api.close_handle, handle)
     return RestrictedTokenProbe(True, "available")
+
+
+# --------------------------------------------------------------------------- #
+# NF-2026-02930: the validation lane's native-build fallback rung
+# --------------------------------------------------------------------------- #
+#
+# The AppContainer rung refuses two native-build rows by name before spawning
+# (``windows_appcontainer.launch_appcontainer``): a Ninja build, whose global
+# named pipe no AppContainer may create, and an LLVM driver whose own path
+# expansion (InitLLVM -> GetLongPathNameW) needs a listing of a volume root or
+# profile ancestor the container is never granted.  Exactly those two refusals
+# rerun the same argv here; every other AppContainer refusal still fails closed
+# in the caller, unchanged.  Writes reach only the candidate worktree and this
+# row's own slot root; reads beyond what the world groups already read are one
+# slot-SID ACE per operator-registered toolchain root inside the user profile
+# (read/execute) plus a list-only, non-inheritable ACE on each of its profile
+# ancestors.  No ACE is ever written on a volume root, on a protected ancestor
+# (``windows_appcontainer._boundary_omits_dacl_write``), or outside the profile
+# and repository -- the plan below refuses such a path before anything is
+# written.  No capability SID exists on this rung at all; a restricted token
+# does not, however, firewall sockets, which the row evidence states.
+
+RUNG_APPCONTAINER = "appcontainer"
+RUNG_RESTRICTED_TOKEN = "restricted_token"
+NATIVE_BUILD_FALLBACK_REASONS = frozenset(
+    {
+        _appcontainer.AppContainerReason.NINJA_NAMED_PIPE_APPCONTAINER,
+        _appcontainer.AppContainerReason.LLVM_LONG_PATH_APPCONTAINER,
+    }
+)
+# A str-valued Enum hashes by member NAME, so membership is decided on values.
+_NATIVE_BUILD_FALLBACK_VALUES = frozenset(
+    reason.value for reason in NATIVE_BUILD_FALLBACK_REASONS
+)
+NATIVE_BUILD_NETWORK_ISOLATION = "not_enforced_by_restricted_token"
+_NATIVE_BUILD_SLOT_PREFIX = "native-build-"
+_NATIVE_BUILD_TEMP = "temp"
+_MAX_NATIVE_BUILD_GRANTS = 256
+_TEMP_ENV_NAMES = frozenset({"TEMP", "TMP", "TMPDIR"})
+
+_FILE_LIST_DIRECTORY = 0x00000001
+_FILE_TRAVERSE = 0x00000020
+_FILE_READ_ATTRIBUTES = 0x00000080
+_READ_CONTROL = 0x00020000
+_SYNCHRONIZE = 0x00100000
+_MEDIUM_INTEGRITY_SID = "S-1-16-8192"
+NATIVE_BUILD_GRANT_MASKS: Mapping[str, int] = {
+    "modify": _FILE_MODIFY,
+    "read_execute": _FILE_GENERIC_READ | _FILE_GENERIC_EXECUTE,
+    # What FindFirstFileW in a parent needs (GetLongPathNameW) and no more:
+    # no file data, no extended attributes, no write of any kind.
+    "list": (
+        _SYNCHRONIZE
+        | _READ_CONTROL
+        | _FILE_LIST_DIRECTORY
+        | _FILE_READ_ATTRIBUTES
+        | _FILE_TRAVERSE
+    ),
+}
+
+
+def native_build_fallback_reason(exc: BaseException) -> str | None:
+    """The refusal value that sends a validation row to this rung, else ``None``.
+
+    Only an :class:`windows_appcontainer.AppContainerError` whose reason is
+    one of :data:`NATIVE_BUILD_FALLBACK_REASONS` qualifies.
+    """
+
+    if not isinstance(exc, _appcontainer.AppContainerError):
+        return None
+    reason = getattr(exc.reason, "value", exc.reason)
+    return reason if reason in _NATIVE_BUILD_FALLBACK_VALUES else None
+
+
+@dataclass(frozen=True)
+class NativeBuildGrant:
+    """One slot-SID ACE the fallback rung merges: path, access name, inheritance."""
+
+    path: str
+    access: str
+    inheritable: bool
+
+
+def _grant_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _strictly_within(key: str, root_key: str) -> bool:
+    return bool(root_key) and key != root_key and key.startswith(
+        root_key.rstrip("\\/") + os.sep
+    )
+
+
+def _is_volume_root(path: str) -> bool:
+    normalized = os.path.normpath(os.path.abspath(path))
+    return os.path.dirname(normalized) == normalized
+
+
+def native_build_grant_plan(
+    *,
+    writable: Sequence[str],
+    toolchain_roots: Sequence[str],
+    repo_root: str,
+    profile: str,
+    omits: Callable[[str], bool] | None = None,
+) -> tuple[NativeBuildGrant, ...]:
+    """Every ACE the fallback rung writes, decided before any is written.
+
+    ``writable`` (the candidate worktree) gets inheritable ``modify`` and must
+    sit strictly inside ``repo_root``.  Each existing ``toolchain_roots`` entry
+    strictly inside ``profile`` gets inheritable ``read_execute`` and each of
+    its ancestors up to and including ``profile`` gets non-inheritable
+    ``list``; a root outside the profile gets nothing (the world groups read
+    an install root such as Program Files already).  A path no root names gets
+    nothing.  A toolchain root that holds, or is held by, a writable path is
+    refused, as is any planned path that is a volume root, one ``omits``
+    (default :func:`windows_appcontainer._boundary_omits_dacl_write`) names,
+    or one outside both the profile and the repository.
+    """
+
+    omit = _appcontainer._boundary_omits_dacl_write if omits is None else omits
+    repo_key = _grant_key(os.path.realpath(repo_root))
+    profile_key = _grant_key(profile) if profile else ""
+    grants: list[NativeBuildGrant] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(path: str, access: str, inheritable: bool) -> None:
+        key = _grant_key(path)
+        if (key, access) in seen:
+            return
+        if _is_volume_root(path) or omit(path):
+            raise RestrictedTokenUnsupported("native_build_grant_protected_path", path)
+        inside_profile = key == profile_key or _strictly_within(key, profile_key)
+        if not (inside_profile or _strictly_within(key, repo_key)):
+            raise RestrictedTokenUnsupported(
+                "native_build_grant_outside_profile_and_repo", path
+            )
+        seen.add((key, access))
+        grants.append(
+            NativeBuildGrant(os.path.normpath(os.path.abspath(path)), access, inheritable)
+        )
+
+    writable_keys: list[str] = []
+    for path in writable:
+        real = os.path.realpath(path)
+        key = _grant_key(real)
+        if not _strictly_within(key, repo_key):
+            raise RestrictedTokenUnsupported("native_build_writable_outside_repo", path)
+        writable_keys.append(key)
+        add(real, "modify", True)
+
+    granted_roots: list[str] = []
+    resolved = sorted(
+        {_grant_key(os.path.realpath(root)): os.path.realpath(root) for root in toolchain_roots
+         if root and os.path.isdir(root)}.items()
+    )
+    for key, real in resolved:
+        if any(
+            key == other or _strictly_within(key, other) or _strictly_within(other, key)
+            for other in writable_keys
+        ):
+            raise RestrictedTokenUnsupported(
+                "native_build_toolchain_root_overlaps_writable", real
+            )
+        if not _strictly_within(key, profile_key):
+            continue
+        if any(_strictly_within(key, other) for other in granted_roots):
+            continue
+        granted_roots.append(key)
+        add(real, "read_execute", True)
+        parent = os.path.dirname(real)
+        while True:
+            parent_key = _grant_key(parent)
+            if parent_key != profile_key and not _strictly_within(parent_key, profile_key):
+                break
+            add(parent, "list", False)
+            if parent_key == profile_key:
+                break
+            parent = os.path.dirname(parent)
+    if len(grants) > _MAX_NATIVE_BUILD_GRANTS:
+        raise RestrictedTokenUnsupported(
+            "native_build_grant_limit_exceeded", f"{len(grants)}>{_MAX_NATIVE_BUILD_GRANTS}"
+        )
+    return tuple(grants)
+
+
+class _NativeBuildAcl(Protocol):
+    """The DACL/label surface the fallback rung uses (faked in unit tests)."""
+
+    def grant(self, sid: str, grant: NativeBuildGrant) -> None: ...
+
+    def revoke(self, sid: str, grant: NativeBuildGrant) -> None: ...
+
+    def read_label(self, path: str) -> _Label | None: ...
+
+    def write_label(self, path: str, label: _Label) -> None: ...
+
+
+class _CtypesNativeBuildAcl:
+    """Merge and remove one slot-SID ACE through the AppContainer rung's owner.
+
+    ``windows_appcontainer._CtypesWin32Api._set_sid_entry`` is the one place
+    that merges a single ACE into an existing DACL (``SetEntriesInAclW``) while
+    preserving protection, deny ACEs and every other trustee, and that refuses
+    by itself to write a volume root or protected ancestor.  This module's own
+    ``write_dacl`` REPLACES a DACL and is therefore never used here.
+    """
+
+    def __init__(self) -> None:
+        self._container: Any = _appcontainer._load_win32()
+        self._restricted: Any = _load_win32()
+
+    def _sid_bytes(self, sid: str) -> bytes:
+        return bytes(self._restricted._sid_buffer(sid))
+
+    def _entry(self, sid: str, grant: NativeBuildGrant, *, revoke: bool) -> None:
+        inherit = (
+            _appcontainer._SUB_CONTAINERS_AND_OBJECTS_INHERIT if grant.inheritable else 0
+        )
+        try:
+            self._container._set_sid_entry(
+                grant.path,
+                self._sid_bytes(sid),
+                _appcontainer._REVOKE_ACCESS if revoke else _appcontainer._GRANT_ACCESS,
+                0 if revoke else NATIVE_BUILD_GRANT_MASKS[grant.access],
+                0 if revoke else inherit,
+                "revoke_path_access" if revoke else "grant_path_access",
+                propagates=grant.inheritable,
+            )
+        except (_appcontainer._Win32Failure, _Win32CallFailed) as failure:
+            reason = "native_build_revoke_failed" if revoke else "native_build_grant_failed"
+            raise RestrictedTokenUnsupported(reason, f"{grant.path}:{failure}") from failure
+
+    def grant(self, sid: str, grant: NativeBuildGrant) -> None:
+        self._entry(sid, grant, revoke=False)
+
+    def revoke(self, sid: str, grant: NativeBuildGrant) -> None:
+        self._entry(sid, grant, revoke=True)
+
+    def read_label(self, path: str) -> _Label | None:
+        security = _boundary(
+            "native_build_label_unreadable", lambda: self._restricted.read_security(path)
+        )
+        return security.label
+
+    def write_label(self, path: str, label: _Label) -> None:
+        _boundary(
+            "native_build_label_write_failed",
+            lambda: self._restricted.write_label(path, label),
+        )
+
+
+class NativeBuildFallbackLaunch:
+    """An ``AppContainerLaunch``-shaped owner of one restricted-token row.
+
+    ``wait(timeout_ms)`` answers an ``AppContainerLifecycleResult`` and every
+    failure surfaces as an ``AppContainerError`` naming this rung, so the
+    validation lane's drain/watchdog/timeout path runs unchanged.  ``close``
+    releases the child (the kill-on-close Job ends any survivor) and then
+    revokes every ACE, restores every label and removes the slot root, in
+    reverse order of application; it is idempotent.
+    """
+
+    def __init__(
+        self,
+        process: Any,
+        cleanup: Callable[[], list[str]],
+        evidence: Mapping[str, Any],
+    ) -> None:
+        self._process = process
+        self._cleanup = cleanup
+        self._closed = False
+        self.rung_evidence: dict[str, Any] = dict(evidence)
+        self.cleanup_failures: list[str] = []
+        self.pid = getattr(process, "pid", None)
+
+    def _error(self, exc: BaseException) -> Exception:
+        return _appcontainer.AppContainerError(
+            _appcontainer.AppContainerReason.LAUNCH_FAILED,
+            detail=f"{RUNG_RESTRICTED_TOKEN}:{exc}",
+        )
+
+    def wait(self, timeout_ms: int) -> Any:
+        state = _appcontainer.AppContainerLifecycleState
+        try:
+            code = self._process.wait(max(0, int(timeout_ms)) / 1000.0)
+        except subprocess.TimeoutExpired:
+            return _appcontainer.AppContainerLifecycleResult(state.TIMEOUT)
+        except RestrictedTokenUnsupported as exc:
+            raise self._error(exc) from exc
+        return _appcontainer.AppContainerLifecycleResult(state.EXITED, exit_code=code)
+
+    def terminate(self) -> None:
+        try:
+            self._process.terminate()
+        except RestrictedTokenUnsupported as exc:
+            raise self._error(exc) from exc
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._process.close()
+        finally:
+            self.cleanup_failures = self._cleanup()
+
+
+def sandbox_rung_fields(launch: Any) -> dict[str, Any]:
+    """The row evidence naming the rung that ran (and what triggered a fallback)."""
+
+    evidence = getattr(launch, "rung_evidence", None)
+    if isinstance(evidence, Mapping) and evidence:
+        return dict(evidence)
+    return {"sandbox_rung": RUNG_APPCONTAINER}
+
+
+def _native_build_profile() -> str:
+    try:
+        return _appcontainer._token_profile_directory() or ""
+    except (OSError, AttributeError, ValueError):
+        return ""
+
+
+def _native_build_executable(head: str, environment: Mapping[str, str]) -> str:
+    if os.path.isabs(head):
+        return head
+    path = next(
+        (value for key, value in environment.items() if key.upper() == "PATH"), ""
+    )
+    found = shutil.which(head, path=path) if path else None
+    if not found:
+        raise RestrictedTokenUnsupported("native_build_executable_not_found", head)
+    return os.path.abspath(found)
+
+
+def launch_native_build_fallback(
+    *,
+    trigger: str,
+    argv: Sequence[str],
+    repo_root: str,
+    repo_id: str,
+    slot_id: str,
+    writable: Sequence[str],
+    toolchain_roots: Sequence[str],
+    working_directory: str | None,
+    environment: Mapping[str, str],
+    stdout_handle: int | None,
+    stderr_handle: int | None,
+    profile: str | None = None,
+    api: _Win32Api | None = None,
+    acl: _NativeBuildAcl | None = None,
+    launcher: Callable[..., Any] | None = None,
+) -> NativeBuildFallbackLaunch:
+    """Run ``argv`` on the restricted-token rung after a native-build refusal.
+
+    Order: refuse (trigger, slot id, grant plan, executable) before anything
+    is written; create and :func:`prepare_slot_root` the row's own slot under
+    ``<repo>/.aiworkhub/runtime/sandboxes/slots``; Low-label each writable
+    path and merge every planned slot-SID ACE; point TEMP/TMP/TMPDIR into the
+    slot; :func:`launch_restricted`.  Any failure undoes every step already
+    taken, in reverse, and re-raises -- nothing is ever launched with less.
+    """
+
+    if trigger not in _NATIVE_BUILD_FALLBACK_VALUES:
+        raise RestrictedTokenUnsupported("native_build_fallback_reason_not_allowed", str(trigger))
+    if not slot_id or not repo_id or not argv:
+        raise RestrictedTokenUnsupported("native_build_fallback_request_incomplete")
+    if profile is None:
+        profile = _native_build_profile()
+    leaf = _NATIVE_BUILD_SLOT_PREFIX + hashlib.sha256(slot_id.encode("utf-8")).hexdigest()[:16]
+    sid = slot_sid(repo_id, leaf)
+    repo = os.path.realpath(repo_root)
+    plan = native_build_grant_plan(
+        writable=writable, toolchain_roots=toolchain_roots, repo_root=repo, profile=profile
+    )
+    executable = _native_build_executable(str(argv[0]), environment)
+    slot_root = os.path.join(repo, *_SLOT_ROOT_RELATIVE, leaf)
+    temp = os.path.join(slot_root, _NATIVE_BUILD_TEMP)
+    undo: list[Callable[[], Any]] = []
+
+    def cleanup() -> list[str]:
+        failures: list[str] = []
+        while undo:
+            action = undo.pop()
+            try:
+                action()
+            except Exception as exc:  # every undo runs; each failure is named
+                failures.append(f"{type(exc).__name__}:{exc}")
+        return failures
+
+    try:
+        os.makedirs(slot_root, exist_ok=True)
+        undo.append(partial(shutil.rmtree, slot_root, ignore_errors=True))
+        prepare_slot_root(slot_root, sid, repo_root=repo, api=api)
+        os.makedirs(temp, exist_ok=True)
+        boundary: _NativeBuildAcl = _CtypesNativeBuildAcl() if acl is None else acl
+        for grant in plan:
+            if grant.access == "modify":
+                prior = boundary.read_label(grant.path)
+                restore = prior or _Label(
+                    _MEDIUM_INTEGRITY_SID, _SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, _INHERIT_OI_CI
+                )
+                boundary.write_label(grant.path, _low_label(_INHERIT_OI_CI))
+                undo.append(partial(boundary.write_label, grant.path, restore))
+            boundary.grant(sid, grant)
+            undo.append(partial(boundary.revoke, sid, grant))
+        env = {
+            key: value
+            for key, value in environment.items()
+            if key.upper() not in _TEMP_ENV_NAMES
+        }
+        env.update({"TEMP": temp, "TMP": temp, "TMPDIR": temp})
+        request = RestrictedTokenRequest(
+            argv=[str(arg) for arg in argv],
+            slot_sid=sid,
+            executable=executable,
+            working_directory=working_directory,
+            environment=env,
+            stdout_handle=stdout_handle,
+            stderr_handle=stderr_handle,
+        )
+        process = (launch_restricted if launcher is None else launcher)(request, api=api)
+    except BaseException:
+        cleanup()
+        raise
+    evidence = {
+        "sandbox_rung": RUNG_RESTRICTED_TOKEN,
+        "sandbox_rung_trigger": trigger,
+        "restricted_token": {
+            "slot_sid": sid,
+            "slot_root": slot_root,
+            "grants": [{"path": grant.path, "access": grant.access} for grant in plan],
+            "network_capability_sids": [],
+            "network_isolation": NATIVE_BUILD_NETWORK_ISOLATION,
+        },
+    }
+    return NativeBuildFallbackLaunch(process, cleanup, evidence)
+
+
+def _registered_toolchain_directories() -> list[str]:
+    """Every root and PATH-prepend directory in the CANONICAL toolchain registry."""
+
+    try:
+        from .toolchain_registry import load_registry
+    except ImportError:  # direct-script entrypoint
+        from toolchain_registry import load_registry  # type: ignore[no-redef]
+
+    return [
+        directory
+        for toolchain in load_registry().toolchains
+        for directory in toolchain.directories()
+    ]
+
+
+def restricted_token_validation_launch(
+    exc: BaseException,
+    argv: Sequence[str],
+    *,
+    workspace: Any,
+    repo_id: str,
+    cwd: str | os.PathLike[str],
+    env: Mapping[str, str],
+    stdout_handle: int | None,
+    stderr_handle: int | None,
+    toolchain_directories: Callable[[], Sequence[str]] | None = None,
+) -> NativeBuildFallbackLaunch:
+    """The validation lane's answer to an ``AppContainerError`` at launch.
+
+    Not a native-build refusal: ``OSError("windows_appcontainer_validation_
+    launch_failed:<exc>")`` exactly as before this rung existed.  A native-build
+    refusal: the same row on this rung with the candidate worktree writable,
+    or ``OSError("windows_restricted_token_validation_launch_failed:<trigger>:
+    <cause>")`` -- never an unsandboxed run.
+    """
+
+    trigger = native_build_fallback_reason(exc)
+    if trigger is None:
+        raise OSError(f"windows_appcontainer_validation_launch_failed:{exc}") from exc
+    try:
+        roots = (
+            _registered_toolchain_directories
+            if toolchain_directories is None
+            else toolchain_directories
+        )()
+        return launch_native_build_fallback(
+            trigger=trigger,
+            argv=argv,
+            repo_root=str(workspace.repo),
+            repo_id=repo_id,
+            slot_id=str(getattr(workspace, "request_id", "") or workspace.path),
+            writable=[str(workspace.path)],
+            toolchain_roots=list(roots),
+            working_directory=str(cwd),
+            environment=dict(env),
+            stdout_handle=stdout_handle,
+            stderr_handle=stderr_handle,
+        )
+    except Exception as failure:
+        raise OSError(
+            f"windows_restricted_token_validation_launch_failed:{trigger}:{failure}"
+        ) from failure
 
 
 # --------------------------------------------------------------------------- #
