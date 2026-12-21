@@ -14,8 +14,11 @@ Contract:
 
 * Repository isolation fails closed: a malformed session id or transcript
   path, a record whose ``cwd`` lies outside the repository root, or a message
-  record with no ``cwd`` refuses the run and writes nothing (no event, no
-  cursor, no log).  Messages of another session id are never captured here.
+  record with no ``cwd`` refuses the run and writes no event and no cursor.
+  A refusal of a well-formed session (foreign_repository, missing_cwd,
+  malformed_record) leaves one refusal log line per session naming the reason
+  and the refusing record's byte offset (NF-2026-02898).  Messages of another
+  session id are never captured here.
 * Context Graph disabled writes nothing.
 * The cursor ``.aiworkhub/runtime/context_capture/claude/<session_id>.json``
   holds the last captured uuid (after a full scan window without a message,
@@ -47,8 +50,10 @@ from .tool_guard_hook import (
     _TRANSCRIPT_SCAN_MAX_BYTES,
     CLAUDE_CAPTURE_RUN_SECONDS,
     claude_capture_dir,
+    claude_capture_refusal_path,
     claude_capture_session_name,
     record_claude_capture_failure,
+    record_claude_capture_refusal,
 )
 
 CURSOR_SCHEMA_ID = "aiworkhub.claude_stop_capture.cursor.v1"
@@ -170,11 +175,26 @@ def _inside(root: Path, cwd: object) -> bool:
     return resolved == base or base in resolved.parents
 
 
+# A cwd refusal refuses the whole run; a malformed record only stops it there.
+CWD_REFUSAL_CAUSES = ("foreign_repository", "missing_cwd")
+REFUSAL_CAUSES = (*CWD_REFUSAL_CAUSES, "malformed_record")
+
+
+def _cwd_refusal(record: dict[str, Any], root: Path) -> str:
+    """Why ``record`` breaks repository isolation (a CWD_REFUSAL_CAUSES name), or ""."""
+
+    cwd = record.get("cwd")
+    if cwd is not None:
+        return "" if _inside(root, cwd) else "foreign_repository"
+    return "missing_cwd" if context_capture.extract_claude_completed_message(record) else ""
+
+
 def _collect(
     handle: BinaryIO, start: int, root: Path, session: str, max_messages: int
-) -> tuple[list[_Pending], str, dict[str, int], tuple[str, int] | None]:
+) -> tuple[list[_Pending], str, dict[str, int], tuple[str, int] | None, int]:
     """This run's in-repository messages after ``start``, why collection stopped,
-    and the uuid and offset of the last record it scanned past."""
+    the uuid and offset of the last record it scanned past, and the byte offset
+    of the record that refused the run (-1 when no record refused it)."""
 
     pending: list[_Pending] = []
     passed: tuple[str, int] | None = None
@@ -188,25 +208,72 @@ def _collect(
             continue
         record = _record(line.data)
         if record is None:
-            return pending, "malformed_record", counts, passed
-        cwd = record.get("cwd")
-        if cwd is not None and not _inside(root, cwd):
-            return [], "foreign_repository", counts, passed
+            return pending, "malformed_record", counts, passed, line.start
+        refusal = _cwd_refusal(record, root)
+        if refusal:
+            return [], refusal, counts, passed, line.start
         uuid = record.get("uuid")
         if isinstance(uuid, str) and 0 < len(uuid) <= 256:
             passed = uuid, line.start
         message = context_capture.extract_claude_completed_message(record)
         if message is None:
             continue
-        if cwd is None:
-            return [], "missing_cwd", counts, passed
         if message.session_id != session:
             counts["other_session"] += 1
             continue
         pending.append(_Pending(record=record, uuid=message.item_id, start=line.start))
         if len(pending) >= max_messages:
-            return pending, "message_bound", counts, passed
-    return pending, "scan_bound" if status["exhausted"] else "end_of_transcript", counts, passed
+            return pending, "message_bound", counts, passed, -1
+    cause = "scan_bound" if status["exhausted"] else "end_of_transcript"
+    return pending, cause, counts, passed, -1
+
+
+def standing_refusal(root: Path, transcript: Path, session: str) -> tuple[str, int] | None:
+    """The logged refusal of ``session`` as ``(reason, offset)`` while it still holds.
+
+    Re-judges the one record the refusal log names instead of trusting the log,
+    so a refused session costs one record per reconciler run, and one whose
+    record is accepted now is captured again. None: no log, or it no longer holds.
+    """
+
+    path = claude_capture_refusal_path(root, session)
+    if path is None:
+        return None
+    try:
+        with path.open("rb") as handle:
+            row = _record(handle.read(MAX_CURSOR_BYTES))
+        offset = (row or {}).get("offset")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return None
+        with transcript.open("rb") as handle:
+            limit = MAX_RECORD_BYTES + _TRANSCRIPT_CHUNK_BYTES
+            line = next(_lines(handle, offset, limit), None)
+    except OSError:
+        return None
+    if line is None or line.data is None or not line.data.strip():
+        return None
+    record = _record(line.data)
+    reason = "malformed_record" if record is None else _cwd_refusal(record, root)
+    return (reason, offset) if reason else None
+
+
+def count_session_messages(transcript: Path, session: str) -> tuple[int, bool]:
+    """Read-only: distinct capturable messages of ``session``, and whether all were read.
+
+    False means the scan cap stopped the read, so the count is a lower bound.
+    Records the capture refuses are counted too: a refused session must show as
+    a gap. Raises ``OSError`` when the transcript cannot be read.
+    """
+
+    uuids: set[str] = set()
+    status = {"exhausted": False}
+    with transcript.open("rb") as handle:
+        for line in _lines(handle, 0, MAX_SCAN_BYTES, status):
+            record = _record(line.data) if line.data else None
+            message = context_capture.extract_claude_completed_message(record) if record else None
+            if message is not None and message.session_id == session:
+                uuids.add(message.item_id)
+    return len(uuids), not status["exhausted"]
 
 
 # --- cursor ------------------------------------------------------------------
@@ -238,12 +305,11 @@ def _load_cursor(path: Path, session: str) -> tuple[str, int] | None:
     return uuid, offset
 
 
-def _write_cursor(path: Path, session: str, uuid: str, offset: int) -> None:
+def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
+    """Publish ``value`` at ``path`` by a same-directory temp file and atomic replace."""
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(
-        {"schema_id": CURSOR_SCHEMA_ID, "session_id": session, "uuid": uuid, "offset": offset},
-        sort_keys=True,
-    ).encode("utf-8")
+    payload = json.dumps(value, sort_keys=True).encode("utf-8")
     descriptor, temp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
         with os.fdopen(descriptor, "wb") as handle:
@@ -255,6 +321,13 @@ def _write_cursor(path: Path, session: str, uuid: str, offset: int) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_cursor(path: Path, session: str, uuid: str, offset: int) -> None:
+    write_json_atomic(
+        path,
+        {"schema_id": CURSOR_SCHEMA_ID, "session_id": session, "uuid": uuid, "offset": offset},
+    )
 
 
 # --- entry -------------------------------------------------------------------
@@ -311,8 +384,15 @@ def capture_transcript(
     max_messages: int = MAX_MESSAGES_PER_RUN,
     max_seconds: float = MAX_RUN_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    advance_past_tail: bool = False,
 ) -> dict[str, Any]:
-    """Capture this run's bounded slice of a Claude transcript; return named counts."""
+    """Capture this run's bounded slice of a Claude transcript; return named counts.
+
+    ``advance_past_tail`` (the reconciler's mode, NF-2026-02898): when the run
+    reached the end of the transcript with every collected message stored, the
+    cursor moves to the last record scanned past, so a later run reads only
+    bytes appended after it instead of rescanning a message-free tail.
+    """
 
     started = clock()
     session = claude_capture_session_name(session_id)
@@ -331,13 +411,18 @@ def capture_transcript(
     cursor = _load_cursor(cursor_file, session)
     try:
         with transcript.open("rb") as handle:
+            size = os.fstat(handle.fileno()).st_size
             start = _resume_offset(handle, cursor)
-            pending, stop_cause, counts, passed = _collect(handle, start, root, session, max_messages)
+            pending, stop_cause, counts, passed, refused_at = _collect(
+                handle, start, root, session, max_messages
+            )
     except OSError as exc:
         record_claude_capture_failure(root, session, f"transcript_unreadable:{type(exc).__name__}")
         return _result("failed", "transcript_unreadable")
-    if stop_cause in ("foreign_repository", "missing_cwd"):
-        return _result("refused", stop_cause)
+    if stop_cause in REFUSAL_CAUSES:
+        record_claude_capture_refusal(root, session, stop_cause, refused_at, size)
+    if stop_cause in CWD_REFUSAL_CAUSES:
+        return _result("refused", stop_cause, offset=refused_at, transcript_bytes=size)
     if stop_cause == "malformed_record":
         record_claude_capture_failure(root, session, "malformed_transcript_record")
 
@@ -366,14 +451,22 @@ def capture_transcript(
         processed += 1
         _write_cursor(cursor_file, session, item.uuid, item.start)
         cursor_uuid = item.uuid
+    complete = stop_cause == "end_of_transcript" and processed == len(pending)
+    if advance_past_tail and complete and passed and passed[0] != cursor_uuid:
+        # ``passed`` is at or after every collected message: _collect updates it
+        # before it appends a message, so nothing uncaptured lies before it.
+        cursor_uuid = passed[0]
+        _write_cursor(cursor_file, session, *passed)
     return _result(
         "captured",
         stop_cause,
         **totals,
         messages=processed,
         remaining_in_window=len(pending) - processed,
-        complete=stop_cause == "end_of_transcript" and processed == len(pending),
+        complete=complete,
         cursor=cursor_uuid,
+        transcript_bytes=size,
+        **({"offset": refused_at} if refused_at >= 0 else {}),
         **counts,
     )
 
@@ -393,11 +486,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "CWD_REFUSAL_CAUSES",
     "MAX_MESSAGES_PER_RUN",
     "MAX_RUN_SECONDS",
+    "REFUSAL_CAUSES",
     "capture_transcript",
+    "count_session_messages",
     "cursor_path",
     "main",
+    "standing_refusal",
+    "write_json_atomic",
 ]
 
 

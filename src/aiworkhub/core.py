@@ -2985,9 +2985,21 @@ def _prune_stale_callbacks(canonical_root: Path) -> dict[str, Any]:
         conn.close()
 
 
+def _schedule_claude_capture(canonical_root: Path) -> dict[str, Any]:
+    """NF-2026-02898: offer one background transcript reconcile; never blocks."""
+    if os.environ.get("AIWORKHUB_ALLOW_WRITES") != "1":
+        return {"state": "skipped", "reason": "writes_disabled"}
+    try:
+        from . import claude_capture_reconciler  # local import: it imports tool_guard_hook
+        return claude_capture_reconciler.schedule(canonical_root)
+    except Exception as exc:  # noqa: BLE001 -- the reconcile offer is never a gate
+        return {"state": "skipped", "reason": f"schedule_failed:{type(exc).__name__}"[:80]}
+
+
 def _task_hygiene_pass(canonical_root: Path) -> dict[str, Any]:
     """One hygiene pass for one repository: stale-callback prune, then the
-    bounded archive sweep.  Runs off the request path; its result is kept for
+    bounded archive sweep, then the Claude transcript reconcile offer
+    (NF-2026-02898).  Runs off the request path; its result is kept for
     the next bootstrap to report."""
     key = str(canonical_root)
     result: dict[str, Any]
@@ -3005,6 +3017,8 @@ def _task_hygiene_pass(canonical_root: Path) -> dict[str, Any]:
         result.update(review_orchestrator.orphan_reviewer_hygiene_fields(canonical_root))
     except Exception as exc:  # noqa: BLE001 -- a hygiene fault is reported, never raised
         result = {"state": "skipped", "reasons": {type(exc).__name__: 1}}
+    # The periodic tick of the transcript reconciler; a hygiene fault never skips it.
+    result["claude_capture"] = _schedule_claude_capture(canonical_root)
     result["completed_at"] = datetime.now(timezone.utc).isoformat()
     with _TASK_HYGIENE_LOCK:
         if (
@@ -3652,6 +3666,8 @@ def manager_bootstrap(
             )
         except Exception as exc:  # noqa: BLE001 -- bootstrap must remain available
             reply["truth_gate"] = {"state": "skipped", "reason": f"schedule_failed:{type(exc).__name__}"}
+        # NF-2026-02898: reconcile Claude transcripts the Stop hook missed, off-thread.
+        reply["claude_capture"] = _schedule_claude_capture(root)
     return reply
 
 

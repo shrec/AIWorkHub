@@ -14,6 +14,7 @@ meta bookkeeping records, and it fails closed on any malformed record.
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -123,6 +124,12 @@ def extract_claude_completed_message(record: dict[str, Any]) -> ClaudeChatMessag
     )
 
 
+def claude_idempotency_key(session_id: str, item_id: str) -> str:
+    """The one Context Graph idempotency key of a Claude message: replay-safe by uuid."""
+    digest = hashlib.sha256(f"{session_id}\0{item_id}".encode()).hexdigest()
+    return f"claude-item-{digest}"
+
+
 def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict[str, Any]:
     """Append one completed Claude message, redacted, as a manager event."""
     content, redaction = vscode_lm_activity.redact_captured_message(message.content)
@@ -136,9 +143,6 @@ def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict
             full_bytes = len(content.encode("utf-8"))
         content = _clip(content)
         truncated = True
-    digest = hashlib.sha256(
-        f"{message.session_id}\0{message.item_id}".encode()
-    ).hexdigest()
     metadata: dict[str, Any] = {
         "manager_only": True,
         "session_id": message.session_id,
@@ -158,7 +162,7 @@ def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict
         event_type=message.event_type,
         content=content,
         source_ref=f"claude_transcript:{message.item_id}",
-        idempotency_key=f"claude-item-{digest}",
+        idempotency_key=claude_idempotency_key(message.session_id, message.item_id),
         metadata=metadata,
         occurred_at=message.occurred_at,
     )
@@ -240,9 +244,59 @@ def capture_claude_records(
     }
 
 
+MAX_COVERAGE_SESSIONS = context_graph.MAX_COUNT_THREADS
+
+
+def captured_claude_sessions(
+    repo: Path | str, session_ids: list[str]
+) -> dict[str, dict[str, Any]]:
+    """Read-only: stored Claude chat messages per session (NF-2026-02898 coverage).
+
+    One ``GROUP BY`` over at most ``MAX_COVERAGE_SESSIONS`` sessions returns
+    ``{"captured": rows, "last_captured_at": max occurred_at}`` per session that
+    has a row; a session with none is absent, a missing ledger table is an
+    empty one. Every other storage failure raises ``ContextGraphError``.
+    """
+    if len(session_ids) > MAX_COVERAGE_SESSIONS:
+        raise context_graph.ContextGraphError("too_many_threads")
+    sessions = [session for session in session_ids if context_graph.is_valid_token(session)]
+    if not sessions:
+        return {}
+    con, _repo_id = context_graph._connect(repo, read_only=True)
+    try:
+        table = con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_events'"
+        ).fetchone()
+        if table is None:
+            return {}
+        marks = ",".join("?" for _ in sessions)
+        rows = con.execute(
+            "SELECT thread_id, COUNT(*) AS rows_found, MAX(occurred_at) AS last_at "
+            "FROM conversation_events WHERE provider=? AND event_type IN (?, ?) "
+            f"AND thread_id IN ({marks}) GROUP BY thread_id",
+            (_PROVIDER, _EVENT_TYPE, context_graph.COMPACTION_SUMMARY_EVENT_TYPE, *sessions),
+        ).fetchall()
+        return {
+            str(row["thread_id"]): {
+                "captured": int(row["rows_found"]),
+                "last_captured_at": str(row["last_at"] or ""),
+            }
+            for row in rows
+        }
+    except sqlite3.Error as exc:
+        raise context_graph.ContextGraphError(
+            f"claude_coverage_failed:{type(exc).__name__}"
+        ) from exc
+    finally:
+        con.close()
+
+
 __all__ = [
     "ClaudeChatMessage",
+    "MAX_COVERAGE_SESSIONS",
     "capture_claude_message",
     "capture_claude_records",
+    "captured_claude_sessions",
+    "claude_idempotency_key",
     "extract_claude_completed_message",
 ]

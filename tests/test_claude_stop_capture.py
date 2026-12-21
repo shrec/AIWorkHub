@@ -255,7 +255,16 @@ def test_partial_last_line_is_not_captured_until_complete(tmp_path: Path) -> Non
     assert _cursor(repo)["uuid"] == "p2"
 
 
-def test_foreign_repository_transcript_is_refused_and_writes_nothing(tmp_path: Path) -> None:
+def _only_refusal(repo: Path) -> dict:
+    """The session's refusal row, asserting it is one line and the only capture file."""
+
+    files = [path for path in _capture_dir(repo).rglob("*") if path.is_file()]
+    assert files == [_capture_dir(repo) / "refusals" / f"{SESSION}.log"]
+    (line,) = files[0].read_text(encoding="utf-8").splitlines()
+    return json.loads(line)
+
+
+def test_foreign_repository_transcript_is_refused_and_logged_once(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _set_context_graph(repo, True)
     other = tmp_path / "other-repo"
@@ -263,10 +272,14 @@ def test_foreign_repository_transcript_is_refused_and_writes_nothing(tmp_path: P
     records = [_message("f1", "user", "ours", repo), _message("f2", "assistant", "theirs", other)]
     transcript = _write(tmp_path / "session.jsonl", records)
 
-    result = capture.capture_transcript(repo, str(transcript), SESSION)
-    assert result["state"] == "refused" and result["reason"] == "foreign_repository"
+    for _ in range(2):
+        result = capture.capture_transcript(repo, str(transcript), SESSION)
+        assert result["state"] == "refused" and result["reason"] == "foreign_repository"
     assert _events(repo) == 0
-    assert not _capture_dir(repo).exists()
+    # No event and no cursor: the one refusal line names the reason and the record.
+    refusal = _only_refusal(repo)
+    assert refusal["reason"] == "foreign_repository" and refusal["session_id"] == SESSION
+    assert refusal["offset"] == transcript.read_bytes().index(b"\n") + 1
 
 
 def test_message_without_cwd_and_malformed_inputs_are_refused(tmp_path: Path) -> None:
@@ -286,7 +299,8 @@ def test_message_without_cwd_and_malformed_inputs_are_refused(tmp_path: Path) ->
     not_jsonl.write_text("{}\n", encoding="utf-8")
     assert capture.capture_transcript(repo, str(not_jsonl), SESSION)["state"] == "refused"
     assert _events(repo) == 0
-    assert not _capture_dir(repo).exists()
+    refusal = _only_refusal(repo)
+    assert refusal["reason"] == "missing_cwd" and refusal["offset"] == 0
 
 
 def test_exclusions_and_secret_redaction(tmp_path: Path) -> None:

@@ -2280,6 +2280,16 @@ CLAUDE_CAPTURE_PARTS = (".aiworkhub", "runtime", "context_capture", "claude")
 CLAUDE_CAPTURE_MODULE = "aiworkhub.claude_stop_capture"
 CLAUDE_CAPTURE_RUN_SECONDS = 3.0
 CLAUDE_CAPTURE_TIMEOUT_SECONDS = 6.0
+# Once-per-session refusal logs (reason + record offset) live in this subdirectory.
+CLAUDE_CAPTURE_REFUSAL_DIR = "refusals"
+# NF-2026-02898: SessionStart (sources in CLAUDE_RECONCILE_SOURCES) runs the
+# transcript-directory reconciler so the previous session's uncaptured tail is
+# stored. Its run bound plus kill backstop, added to REHYDRATE_TIMEOUT_SECONDS,
+# stays under the 10 s hook budget.
+CLAUDE_RECONCILE_MODULE = "aiworkhub.claude_capture_reconciler"
+CLAUDE_RECONCILE_SOURCES = frozenset({"compact", "clear", "resume"})
+CLAUDE_RECONCILE_RUN_SECONDS = 2.0
+CLAUDE_RECONCILE_TIMEOUT_SECONDS = 4.0
 STOP_REVIEW_STATUSES = ("review", "review_ready")
 STOP_PROCESSING_STATUSES = ("processing",)
 STOP_REASON_MAX_CHARS = 1200
@@ -2741,6 +2751,18 @@ def claude_capture_session_name(session_id: object) -> str:
     return session_id
 
 
+def _create_capture_log(path: Path, row: dict[str, object]) -> bool:
+    """Write ``row`` as the one line of ``path``; exclusive create makes a rerun a no-op."""
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "x", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    except OSError:
+        return False
+    return True
+
+
 def record_claude_capture_failure(root: str | Path, session_id: object, cause: str) -> bool:
     """Log one fail-open capture failure, at most once per session.
 
@@ -2752,17 +2774,70 @@ def record_claude_capture_failure(root: str | Path, session_id: object, cause: s
     name = claude_capture_session_name(session_id)
     if not name or not Path(root, ".aiworkhub").is_dir():
         return False
-    directory = claude_capture_dir(root)
-    row = {
+    row: dict[str, object] = {
         "cause": str(cause)[:200],
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "session_id": name,
     }
+    return _create_capture_log(claude_capture_dir(root) / f"{name}.log", row)
+
+
+def claude_capture_refusal_path(root: str | Path, session_id: object) -> Path | None:
+    """The once-per-session refusal log of ``session_id``; None for a malformed id."""
+
+    name = claude_capture_session_name(session_id)
+    return claude_capture_dir(root) / CLAUDE_CAPTURE_REFUSAL_DIR / f"{name}.log" if name else None
+
+
+def _logged_refusal_offset(path: Path) -> int | None:
+    """The ``offset`` of the refusal row at ``path``; None when absent or unreadable."""
+
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-        with open(directory / f"{name}.log", "x", encoding="utf-8") as handle:
+        with open(path, "rb") as handle:
+            row = json.loads(handle.read(4096))
+    except (OSError, ValueError, RecursionError):
+        return None
+    offset = row.get("offset") if isinstance(row, dict) else None
+    return offset if isinstance(offset, int) and not isinstance(offset, bool) else None
+
+
+def record_claude_capture_refusal(
+    root: str | Path, session_id: object, reason: str, offset: int, transcript_bytes: int
+) -> bool:
+    """Log one capture refusal (NF-2026-02898): one line per session, latest offset.
+
+    The line names the ``reason`` (foreign_repository / missing_cwd /
+    malformed_record), the byte ``offset`` of the refusing record and the
+    transcript size at refusal, so a refused session is never indistinguishable
+    from a captured one. A refusal at the logged offset is a no-op; one at a new
+    offset replaces the line atomically (temp file and ``os.replace``), so the
+    log never names a stale record. Same placement rule as
+    ``record_claude_capture_failure``. Returns whether a line was written.
+    """
+
+    path = claude_capture_refusal_path(root, session_id)
+    if path is None or not Path(root, ".aiworkhub").is_dir():
+        return False
+    if _logged_refusal_offset(path) == int(offset):
+        return False
+    row: dict[str, object] = {
+        "offset": int(offset),
+        "reason": str(reason)[:200],
+        "recorded_at": datetime.now(timezone.utc).isoformat(),
+        "session_id": path.stem,
+        "transcript_bytes": int(transcript_bytes),
+    }
+    temp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(temp, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(row, sort_keys=True) + "\n")
+        os.replace(temp, path)
     except OSError:
+        try:
+            os.unlink(temp)
+        except OSError:
+            pass
         return False
     return True
 
@@ -3133,27 +3208,92 @@ def rehydrate_brief(root: str | Path, session_id: str = "") -> str | None:
     return brief
 
 
-def _payload_session_id() -> str:
-    """The SessionStart payload's ``session_id``, or "" when the input names none."""
+def _session_start_payload() -> dict[str, Any]:
+    """The SessionStart payload, or {} when the input carries none."""
 
     try:
         # A hand-run ``--reminder`` on a terminal has no payload to wait for.
         if sys.stdin.isatty():
-            return ""
+            return {}
         payload = _read_payload()
     except Exception:
-        return ""
-    session_id = payload.get("session_id") if isinstance(payload, dict) else None
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _payload_session_id(payload: dict[str, Any] | None = None) -> str:
+    """The SessionStart payload's ``session_id``, or "" when the input names none."""
+
+    if payload is None:
+        payload = _session_start_payload()
+    session_id = payload.get("session_id")
     return session_id if isinstance(session_id, str) else ""
 
 
+def run_claude_capture_reconcile(payload: object, root: str | Path) -> str:
+    """Run the bounded transcript-directory reconciler child; return its outcome name.
+
+    NF-2026-02898: a session that ended by /clear, compaction, resume or a
+    timed-out last Stop never had its tail captured by the Stop hook. On a
+    SessionStart whose ``source`` is in ``CLAUDE_RECONCILE_SOURCES`` this runs
+    ``python -m aiworkhub.claude_capture_reconciler`` over the directory that
+    holds the payload's ``transcript_path``, newest transcript first, so the
+    previous session's tail is stored. Never raises or writes to stdout; the
+    child bounds itself at ``CLAUDE_RECONCILE_RUN_SECONDS`` and the timeout is
+    the backstop that kills and reaps it.
+    """
+
+    try:
+        if not isinstance(payload, dict) or payload.get("source") not in CLAUDE_RECONCILE_SOURCES:
+            return "skipped"
+        transcript = payload.get("transcript_path")
+        if not isinstance(transcript, str) or not transcript.strip() or "\x00" in transcript:
+            return "skipped"
+        if not Path(root, ".aiworkhub").is_dir():
+            return "skipped"
+        argv, env = module_launcher(CLAUDE_RECONCILE_MODULE, root)
+        if "PYTHONPATH" not in env:
+            return "package_not_importable"
+        directory = Path(os.path.expanduser(transcript)).parent
+        # ``--x=value``: a value that starts with a dash stays a value.
+        argv = [
+            *argv,
+            f"--repo={Path(root).as_posix()}",
+            f"--transcript-dir={directory}",
+            "--order=newest",
+            f"--max-seconds={CLAUDE_RECONCILE_RUN_SECONDS:g}",
+        ]
+        try:
+            completed = _run_hook_child(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=_module_child_env(env["PYTHONPATH"]),
+                timeout=CLAUDE_RECONCILE_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            return "timeout"
+        except OSError:
+            return "spawn_failed"
+        return "ran" if completed.returncode == 0 else "failed"
+    except Exception:
+        return "error"
+
+
 def _reminder_main() -> int:
-    """``--reminder``: one SessionStart object carrying reminder + brief, else the plain text."""
+    """``--reminder``: one SessionStart object carrying reminder + brief, else the plain text.
+
+    Before the brief, a compact/clear/resume SessionStart reconciles the
+    transcript directory (``run_claude_capture_reconcile``).
+    """
 
     plain = reminder_text()
-    session_id = _payload_session_id()
+    payload = _session_start_payload()
+    session_id = _payload_session_id(payload)
+    root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    run_claude_capture_reconcile(payload, root)
     try:
-        brief = rehydrate_brief(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd(), session_id)
+        brief = rehydrate_brief(root, session_id)
     except Exception:
         brief = None
     if brief is None:
