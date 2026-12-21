@@ -240,6 +240,32 @@ def resolve_local_python_imports(
     repo = repo.resolve()
     store = _ImportRecordStore(repo, enabled=use_cache)
     initial = sorted({_relative_repo_path(value) for value in seeded})
+    # NF-2026-00711: a seed Source Graph excludes by policy (archive/ trees,
+    # .aiworkhub/handoffs, ...) is an inert reference input: it stays in the
+    # returned rows, so it is still copied, but it is neither parsed nor allowed
+    # to add a package root.  It becomes live code only when a parsed live file
+    # imports it, and then fails closed like any other dependency.  The
+    # predicate is the one owner of that policy (single definition).
+    from .source_graph_lsp import path_excluded_from_workspace
+
+    inert_seeds = frozenset(
+        relative for relative in initial if path_excluded_from_workspace(relative)
+    )
+    # Closure edges: row -> (root seed, direct importer); a live seed is its own
+    # root and importer.  ``importing[0]`` is the file being parsed.
+    pulled_by: dict[str, tuple[str, str]] = {
+        relative: (relative, relative)
+        for relative in initial
+        if relative not in inert_seeds
+    }
+    importing = [""]
+
+    def unresolved(relative: str, detail: str) -> WorkspaceError:
+        root, importer = pulled_by.get(relative, (relative, relative))
+        return WorkspaceError(
+            f"validation_python_relative_import_unresolved:{relative}:{detail}"
+            f":root={root}:via={importer}"
+        )
     roots: set[Path] = {repo}
     src_root = repo / "src"
     if src_root.is_dir() and not src_root.is_symlink():
@@ -306,7 +332,13 @@ def resolve_local_python_imports(
         return current, tuple(parts)
 
     for relative in initial:
-        if relative.endswith(".py") and (repo / relative).is_file():
+        # An inert seed never contributes a package root: an archived copy of
+        # ``src/aiworkhub`` must not shadow the live package for absolute imports.
+        if (
+            relative.endswith(".py")
+            and relative not in inert_seeds
+            and (repo / relative).is_file()
+        ):
             package_context(relative)
 
     # (``candidate_verdicts`` is created with the other memos above.)
@@ -503,9 +535,13 @@ def resolve_local_python_imports(
             parent = parent.parent
         for path in additions:
             relative = _relative_repo_path(path.relative_to(repo).as_posix())
-            if relative not in rows:
+            # A live import of an inert seed promotes it to real, parsed code.
+            promoted = relative in inert_seeds and relative not in pulled_by
+            if relative not in rows or promoted:
                 rows.add(relative)
                 pending.append(relative)
+                importer = importing[0]
+                pulled_by[relative] = (pulled_by[importer][0], importer)
                 # Read at call time: callers and tests patch worker_workspace.MAX_SEED_FILES.
                 if len(rows) > _worker_workspace.MAX_SEED_FILES:
                     raise _worker_workspace.seed_file_limit_error(
@@ -517,10 +553,13 @@ def resolve_local_python_imports(
         return True
 
     rows = set(initial)
+    # NF-2026-00711: an inert seed is never parsed unless a live file imports it.
     pending = [
         relative
         for relative in initial
-        if relative.endswith(".py") and (repo / relative).is_file()
+        if relative.endswith(".py")
+        and relative not in inert_seeds
+        and (repo / relative).is_file()
     ]
     parsed: set[str] = set()
     while pending:
@@ -528,6 +567,7 @@ def resolve_local_python_imports(
         if relative in parsed:
             continue
         parsed.add(relative)
+        importing[0] = relative
         source_path = repo / relative
         if source_path.is_symlink() or not source_path.is_file():
             continue
@@ -695,10 +735,10 @@ def resolve_local_python_imports(
                 if relative_package_parts is None:
                     continue
                 if not relative_package_parts or level > len(relative_package_parts):
-                    raise WorkspaceError(f"validation_python_relative_import_unresolved:{relative}:level={level}")
+                    raise unresolved(relative, f"level={level}")
                 parts = relative_package_parts[: len(relative_package_parts) - level + 1] + suffix_parts
                 if not add_module(parts, pending, rows, source_root):
-                    raise WorkspaceError(f"validation_python_relative_import_unresolved:{relative}:" + ".".join(parts))
+                    raise unresolved(relative, ".".join(parts))
             return True
 
         # NF-2026-00993: walk the parsed tree at most once.  The queue mirrors
@@ -765,10 +805,10 @@ def resolve_local_python_imports(
                 module_parts = tuple(module_name.split(".")) if module_name else ()
                 if level:
                     if not package_parts or level > len(package_parts):
-                        raise WorkspaceError(f"validation_python_relative_import_unresolved:{relative}:level={level}")
+                        raise unresolved(relative, f"level={level}")
                     base = package_parts[: len(package_parts) - level + 1] + module_parts
                     if module_parts and not add_module(base, pending, rows, source_root):
-                        raise WorkspaceError(f"validation_python_relative_import_unresolved:{relative}:" + ".".join(base))
+                        raise unresolved(relative, ".".join(base))
                 else:
                     base = module_parts
                     add_module(base, pending, rows, source_root, allow_fallback=True)
