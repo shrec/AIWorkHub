@@ -465,6 +465,8 @@ def test_tool_profile_keeps_the_compact_bootstrap_inside_the_nf01447_bound(monke
     import test_manager_context_compact_nf01447 as nf01447
 
     monkeypatch.setattr(server.hub_resource_queue, "bootstrap_quota_summary", lambda _root: None)
+    # NF-2026-02939: never read the host repository's real Exchange inbox.
+    monkeypatch.setattr(server, "_bootstrap_exchange_inbox", lambda: None)
     for surface in (_MANAGER, _LEAN):
         monkeypatch.setenv(server.MCP_SURFACE_ENV, surface)
         reply = nf01447._bootstrap_reply(contract_delivered=False)
@@ -490,6 +492,8 @@ def _bootstrap_reply(*, contract_delivered: bool) -> dict:
 def test_bootstrap_carries_the_tool_profile_on_both_reply_shapes(monkeypatch, surface) -> None:
     monkeypatch.setenv(server.MCP_SURFACE_ENV, surface)
     monkeypatch.setattr(server.hub_resource_queue, "bootstrap_quota_summary", lambda _root: None)
+    # NF-2026-02939: never read the host repository's real Exchange inbox.
+    monkeypatch.setattr(server, "_bootstrap_exchange_inbox", lambda: None)
     expected = {
         "active": surface,
         "listed_count": sum(1 for name in server._MCP_TOOL_FUNCTIONS if server.mcp_tool_listed(name, surface)),

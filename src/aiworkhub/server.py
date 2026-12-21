@@ -2875,10 +2875,13 @@ def aiworkhub_manager_bootstrap(
     # gate behind most manager tools and must stay free of extra file reads.
     repository_rules = _bootstrap_repository_rules()
     tool_profile = _bootstrap_tool_profile()
+    exchange_inbox = _bootstrap_exchange_inbox()
     if bool(include_diagnostics) or reply.get("contract_delivered"):
         full_reply = dict(reply)
         full_reply["repository_rules"] = repository_rules
         full_reply["tool_profile"] = tool_profile
+        if exchange_inbox is not None:
+            full_reply["exchange_inbox"] = exchange_inbox
         return _with_bootstrap_provider_quota(full_reply)
     compact = dict(reply)
     if "task_hygiene" in compact:
@@ -2892,6 +2895,8 @@ def aiworkhub_manager_bootstrap(
     }
     compact["repository_rules"] = repository_rules
     compact["tool_profile"] = tool_profile
+    if exchange_inbox is not None:
+        compact["exchange_inbox"] = exchange_inbox
     return _with_bootstrap_provider_quota(compact)
 
 
@@ -2903,6 +2908,21 @@ def _bootstrap_tool_profile() -> dict[str, Any]:
         "listed_count": sum(1 for name in tuple(_MCP_TOOL_FUNCTIONS) if mcp_tool_listed(name, surface)),
         "router": _tool_metadata.MANAGER_ROUTER_TOOL,
     }
+
+
+def _bootstrap_exchange_inbox() -> dict[str, Any] | None:
+    """NF-2026-02939: the unhandled Exchange problems for the first-contact reply, else None.
+
+    None means Exchange is off or nothing is waiting, and then the reply carries no
+    ``exchange_inbox`` key at all. Never raises: any failure reads as nothing waiting.
+    """
+
+    try:
+        from . import exchange_client
+
+        return exchange_client.inbox_summary(core.repo_root())
+    except Exception:
+        return None
 
 
 # NF-2026-02521: stable refusal reasons of aiworkhub_manager_call; every one is

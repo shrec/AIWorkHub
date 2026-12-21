@@ -86,6 +86,7 @@ __all__ = [
     "pull_problems",
     "sync",
     "confirm_fix",
+    "inbox_summary",
     "hello_cache_info",
 ]
 
@@ -93,6 +94,15 @@ EXCHANGE_PARTS: tuple[str, ...] = (".aiworkhub", "runtime", "exchange")
 CONFIG_NAME = "client.json"
 # sync() records its last outcome here, beside client.json; it never holds the token.
 SYNC_STATUS_NAME = "sync_status.json"
+# confirm_fix records each confirmed problem here (casefolded id -> {verdict, version, at}),
+# so the manager's inbox summary stops listing it. It never holds the token.
+HANDLED_NAME = "handled.json"
+MAX_HANDLED_BYTES = 1024 * 1024
+MAX_HANDLED_ENTRIES = 4096
+# A pull's reply is capped at 1 MiB (MAX_RESPONSE_BYTES); one indented inbox row may exceed it.
+MAX_INBOX_FILE_BYTES = 2 * 1024 * 1024
+# The manager tool that posts a verdict; tests assert the server registers it.
+CONFIRM_TOOL = "aiworkhub_manager_exchange_confirm"
 INBOX_NAME = "inbox"
 INBOX_RELATIVE = "/".join((*EXCHANGE_PARTS, INBOX_NAME))
 INBOX_SCHEMA_ID = "aiworkhub.exchange_inbox_problem.v1"
@@ -397,6 +407,8 @@ def _write_atomic(path: Path, data: bytes, *, owner_only: bool = False) -> None:
 
 # Serializes the read, hub_id generation and write-back of client.json in this process.
 _CONFIG_LOCK = threading.Lock()
+# Serializes the read-modify-write of handled.json in this process.
+_HANDLED_LOCK = threading.Lock()
 
 
 def _text_field(data: Mapping[str, Any], name: str) -> str | None:
@@ -1308,14 +1320,82 @@ def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
     return reply
 
 
+def _read_handled(directory: Path) -> dict[str, Any] | None:
+    """The handled ledger, ``{}`` when absent or unusable content; None when it cannot be read.
+
+    None (a link, a directory, an I/O error) tells the writer to leave the file alone; a
+    file that is oversized, not UTF-8 JSON or not an object holds nothing recoverable and
+    reads as empty, so the next confirm replaces it.
+    """
+
+    try:
+        raw = _read_capped(directory / HANDLED_NAME, MAX_HANDLED_BYTES)
+    except FileNotFoundError:
+        return {}
+    except (_NotAFile, OSError):
+        return None
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, RecursionError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _handled_ids(root: Path) -> set[str]:
+    """The casefolded problem ids already confirmed here; empty when the ledger is unusable."""
+
+    try:
+        directory = _contained_dir(root, EXCHANGE_PARTS, create=False)
+    except OSError:
+        return set()
+    if directory is None:
+        return set()
+    ledger = _read_handled(directory)
+    return {key.casefold() for key in ledger} if ledger else set()
+
+
+def _record_handled(root: Path, problem_id: str, verdict: str) -> None:
+    """Record one confirmed problem in handled.json. Best effort by design: the server has
+    already taken the verdict, so a ledger that cannot be written (an unsafe directory, an
+    I/O error, an unencodable value) is dropped and the confirm's own reply stands."""
+
+    try:
+        with _HANDLED_LOCK:
+            directory = _contained_dir(root, EXCHANGE_PARTS)
+            if directory is None:
+                return
+            ledger = _read_handled(directory)
+            if ledger is None:
+                return
+            ledger[problem_id.casefold()] = {
+                "verdict": verdict,
+                "version": __version__,
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            while len(ledger) > MAX_HANDLED_ENTRIES:
+                oldest = min(
+                    ledger,
+                    key=lambda key: str(ledger[key].get("at", "")) if isinstance(ledger[key], dict) else "",
+                )
+                del ledger[oldest]
+            _write_atomic(directory / HANDLED_NAME, _json_bytes(ledger))
+    except (OSError, _AclRefused, UnicodeEncodeError, RecursionError, ValueError, TypeError):
+        return
+
+
 def confirm_fix(repo: str | os.PathLike[str], problem_id: Any, verdict: str) -> dict[str, Any]:
     """Post one fix verdict for this hub and package version.
 
     ``verdict`` is confirmed_fixed, still_present or not_observed; the reply is
-    ``{ok, problem_id, verdict, version}`` or a named refusal.
+    ``{ok, problem_id, verdict, version}`` or a named refusal. Only after the server took
+    the verdict is the casefolded id recorded in ``handled.json`` (``inbox_summary`` stops
+    listing it); a refusal records nothing and a ledger write failure never fails the reply.
     """
 
-    config = load_config(Path(repo))
+    root = Path(repo)
+    config = load_config(root)
     if not isinstance(config, ExchangeConfig):
         return config
     if verdict not in VERDICTS:
@@ -1327,4 +1407,107 @@ def confirm_fix(repo: str | os.PathLike[str], problem_id: Any, verdict: str) -> 
     reply = _request(config, "POST", f"/problems/{target}/confirmations", payload)
     if not reply["ok"]:
         return reply
+    _record_handled(root, target, verdict)
     return {"ok": True, "problem_id": target, "verdict": verdict, "version": __version__}
+
+
+def _inbox_entry(path: Path, stem: str) -> dict[str, Any] | None:
+    """One inbox file as a summary item, or None when it is unreadable, oversized or corrupt."""
+
+    try:
+        raw = _read_capped(path, MAX_INBOX_FILE_BYTES)
+    except (_NotAFile, OSError):
+        return None
+    if raw is None:
+        return None
+    try:
+        row = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, RecursionError, ValueError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    problem_id = _problem_id(row.get("problem_id"))
+    if problem_id is None or problem_id.casefold() != stem:
+        return None
+    problem = row.get("problem")
+    title = problem.get("title") if isinstance(problem, dict) else None
+    return {
+        "problem_id": problem_id,
+        "title": title if isinstance(title, str) else None,
+        "private_name_hit": row.get("private_name_hit") is True,
+    }
+
+
+def _sync_summary(root: Path) -> dict[str, Any] | None:
+    """The last sync's ``{ok, at, error, pulled, new}`` from sync_status.json, else None."""
+
+    try:
+        directory = _contained_dir(root, EXCHANGE_PARTS, create=False)
+        if directory is None:
+            return None
+        raw = _read_capped(directory / SYNC_STATUS_NAME, MAX_CONFIG_BYTES)
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (_NotAFile, OSError, UnicodeDecodeError, RecursionError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {name: data.get(name) for name in ("ok", "at", "error", "pulled", "new")}
+
+
+def inbox_summary(repo: str | os.PathLike[str], limit: int = 5) -> dict[str, Any] | None:
+    """What the manager should see of the exchange inbox, or None when there is nothing.
+
+    None: Exchange is off (no client.json, an empty url, or any config refusal), the inbox
+    is absent or unsafe, or every inbox id is in ``handled.json``. Otherwise ``{count,
+    skipped, items, sync, confirm_call}``: ``count`` is the inbox files whose casefolded
+    stem is not handled, taken from the directory listing without reading a body;
+    ``items`` reads only the newest ``limit`` of them through the capped reader, each
+    ``{problem_id, title, private_name_hit}``; a file that is unreadable, oversized or
+    corrupt is left out and counted in ``skipped``. Never raises.
+    """
+
+    root = Path(repo)
+    if not isinstance(load_config(root), ExchangeConfig):
+        return None
+    handled = _handled_ids(root)
+    try:
+        directory = _contained_dir(root, (*EXCHANGE_PARTS, INBOX_NAME), create=False)
+        if directory is None:
+            return None
+        found: list[tuple[int, str, Path]] = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                stem, extension = os.path.splitext(entry.name)
+                if extension != ".json" or PROBLEM_ID_RE.fullmatch(stem) is None:
+                    continue
+                if stem.casefold() in handled:
+                    continue
+                try:
+                    stamp = entry.stat(follow_symlinks=False).st_mtime_ns
+                except OSError:
+                    stamp = 0
+                found.append((stamp, stem.casefold(), Path(entry.path)))
+    except OSError:
+        return None
+    if not found:
+        return None
+    found.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    wanted = limit if isinstance(limit, int) and not isinstance(limit, bool) else 5
+    items: list[dict[str, Any]] = []
+    skipped = 0
+    for _, stem, path in found[: max(0, wanted)]:
+        entry_summary = _inbox_entry(path, stem)
+        if entry_summary is None:
+            skipped += 1
+        else:
+            items.append(entry_summary)
+    return {
+        "count": len(found),
+        "skipped": skipped,
+        "items": items,
+        "sync": _sync_summary(root),
+        "confirm_call": {
+            "tool": CONFIRM_TOOL,
+            "arguments": {"problem_id": "<problem_id>", "verdict": "|".join(VERDICTS)},
+        },
+    }
