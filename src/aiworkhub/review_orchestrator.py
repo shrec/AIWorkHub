@@ -3166,7 +3166,7 @@ def _declared_required_output_paths(card: Mapping[str, Any]) -> frozenset[str] |
     return frozenset(paths)
 
 
-def validation_failed_review_refusal(card: Any) -> str:
+def validation_failed_review_refusal(card: Any, *, repo: str | Path | None = None) -> str:
     """Why ``card`` is NOT a reviewable validation_failed candidate, or ``""``.
 
     NF-2026-02539: the ONE definition every automatic-review gate reads --
@@ -3178,7 +3178,9 @@ def validation_failed_review_refusal(card: Any) -> str:
     failing; every declared required output has a validated record; it carries
     sealed ``changed_path_hashes`` AND a sealed ``rework_delta``;
     ``validation_auto_rework`` recorded a decision and it is not an automatic
-    return; and it is not a blind / annotation card. Fail closed: every
+    return (NF-2026-02869: or the automatic return already recorded a receipt
+    that did not relaunch, read from ``repo``'s store -- ``core.repo_root()``
+    when None); and it is not a blind / annotation card. Fail closed: every
     unreadable or absent value names a refusal. Qualifying never accepts
     anything -- the accept bar (required lenses + manager_correction) is
     unchanged.
@@ -3239,7 +3241,18 @@ def validation_failed_review_refusal(card: Any) -> str:
     if not decision:
         return "validation_auto_rework_unreadable"
     if decision == validation_auto_rework.DECISION_AUTO_RETURN:
-        return "validation_auto_rework_scheduled"
+        # NF-2026-02869: the plan alone is not the outcome. Once this
+        # request's auto-return recorded a receipt that did not relaunch
+        # (reject_failed, environment_blocked, failed, ...), the card is the
+        # manager's like any manager hold; with no receipt yet, or an
+        # unreadable store, it stays scheduled.
+        request_id = str(evidence.get("request_id") or terminal.get("request_id") or "")
+        executed = validation_auto_rework.executed_auto_return_state(
+            repo, str(card.get("task_id") or ""), request_id
+        )
+        if not validation_auto_rework.auto_return_handed_to_manager(executed):
+            return "validation_auto_rework_scheduled"
+        return ""
     # Allowlist, never a denylist: only a decision that leaves the call to the
     # manager qualifies, or (NF-2026-02718) a proven load flake, whose sealed
     # candidate is sound; any other (future or forged) decision is refused.
@@ -3263,12 +3276,19 @@ def _required_output_record_present(record: Any) -> bool:
     )
 
 
-def reviewable_validation_failed(card: Any) -> bool:
+def reviewable_validation_failed(card: Any, *, repo: str | Path | None = None) -> bool:
     """Whether ``card`` is a reviewable validation_failed candidate (NF-2026-02539)."""
-    return validation_failed_review_refusal(card) == ""
+    return _refusal_for(card, repo) == ""
 
 
-def validation_failed_review_fields(card: Any) -> dict[str, Any]:
+def _refusal_for(card: Any, repo: str | Path | None) -> str:
+    """``validation_failed_review_refusal``, forwarding ``repo`` only when bound."""
+    if repo is None:
+        return validation_failed_review_refusal(card)
+    return validation_failed_review_refusal(card, repo=repo)
+
+
+def validation_failed_review_fields(card: Any, *, repo: str | Path | None = None) -> dict[str, Any]:
     """NF-2026-02802: the manager-visible verdict of the ONE predicate above.
 
     ``{}`` unless ``card`` sits at ``terminal_substatus`` ``validation_failed``
@@ -3276,17 +3296,33 @@ def validation_failed_review_fields(card: Any) -> dict[str, Any]:
     (bool) and ``validation_failed_review_refusal`` (the named reason, ``""``
     when reviewable) -- both read from :func:`validation_failed_review_refusal`,
     never recomputed, so the status/packet reply cannot disagree with the
-    gates that launch the required lenses.
+    gates that launch the required lenses. NF-2026-02869: a planned
+    auto-return that already recorded a receipt adds
+    ``validation_auto_rework_state`` (e.g. ``reject_failed``), the executed
+    outcome the refusal read.
     """
     if not isinstance(card, Mapping):
         return {}
     if str(card.get("terminal_substatus") or "") != "validation_failed":
         return {}
-    refusal = validation_failed_review_refusal(card)
-    return {
+    refusal = _refusal_for(card, repo)
+    fields: dict[str, Any] = {
         "reviewable_validation_failed": refusal == "",
         "validation_failed_review_refusal": refusal,
     }
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    plan = evidence.get("validation_auto_rework") if isinstance(evidence, Mapping) else None
+    from . import validation_auto_rework  # local: keeps the import graph acyclic
+
+    if isinstance(plan, Mapping) and plan.get("decision") == validation_auto_rework.DECISION_AUTO_RETURN:
+        request_id = str(evidence.get("request_id") or terminal.get("request_id") or "")
+        executed = validation_auto_rework.executed_auto_return_state(
+            repo, str(card.get("task_id") or ""), request_id
+        )
+        if executed:
+            fields["validation_auto_rework_state"] = executed
+    return fields
 
 
 def _status_review_ready(status: Any) -> bool:

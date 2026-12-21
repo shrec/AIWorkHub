@@ -586,7 +586,10 @@ def _core_reject_double(monkeypatch: pytest.MonkeyPatch, card: dict, *, move_to:
     monkeypatch.setattr(auto, "_reject_pinned", _REAL_REJECT_PINNED)
     monkeypatch.setattr(core, "repo_root", lambda: Path("."))
 
-    def fake_reject(task_id: str, reason: str, *, to: str, predecessor_request_id: str | None = None) -> dict:
+    def fake_reject(task_id: str, reason: str, *, to: str, predecessor_request_id: str | None = None,
+                    hub_authority: Any = None) -> dict:
+        # NF-2026-02869: the hub passes its own write authority, never the env.
+        assert isinstance(hub_authority, core.HubWriteAuthority) and hub_authority.holder == auto.ACTOR
         calls.append({"task_id": task_id, "to": to, "predecessor_request_id": predecessor_request_id})
         if move_to is not None:
             card["terminal_review"] = {"request_id": move_to, "evidence": {"request_id": move_to}}

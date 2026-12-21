@@ -874,8 +874,21 @@ def record_decline(repo: Path | None, task_id: str, request_id: str, reason: str
 
 
 def _enqueue_wake(repo: Path, task_id: str, card: Mapping[str, Any], substatus: str, request_id: str) -> bool:
+    """Enqueue one manager wake for ``request_id``'s auto-return outcome.
+
+    NF-2026-02869: a ``validation_failed`` wake from here announces what the
+    auto-return did (reject_failed, environment_blocked, failed), not the
+    review itself, so it is filed in its own decision-outcome episode -- one
+    per request -- and is never deduplicated or superseded as a twin of the
+    card's deferred ``validation_failed`` review wake on the same route.
+    """
     from . import callback_store
 
+    episode = (
+        callback_store.decision_outcome_episode(EVENT, request_id)
+        if substatus == "validation_failed" and request_id
+        else None
+    )
     conn = _write_connection(repo)
     try:
         callback_store.init_db(conn)
@@ -888,6 +901,7 @@ def _enqueue_wake(repo: Path, task_id: str, card: Mapping[str, Any], substatus: 
             thread,
             callback_store.resolve_callback_transition(substatus),
             provider=str(card.get("coordinator_provider") or "").strip().lower(),
+            episode_id=episode,
             request_id=request_id,
         )
     finally:
@@ -964,6 +978,34 @@ def _current_plan(card: Mapping[str, Any] | None, request_id: str) -> dict[str, 
     return record if record.get("decision") in _EXECUTED_DECISIONS else None
 
 
+# NF-2026-02869: the only executed receipt state after which the auto-return
+# still owns its request (the relaunched attempt). Every other recorded state
+# (reject_failed, environment_blocked, failed, ...) hands the card to the manager.
+AUTO_RETURN_OWNING_STATES = frozenset({"relaunched"})
+
+
+def executed_auto_return_state(repo: Path | str | None, task_id: str, request_id: str) -> str:
+    """The recorded receipt state of ``request_id``'s auto-return, or ``""``.
+
+    ``repo`` None means ``core.repo_root()``. ``""`` when no receipt for this
+    request was recorded yet (the auto-return is still scheduled) or the store
+    cannot be read: an unknown outcome never releases the card.
+    """
+    if not task_id or not request_id:
+        return ""
+    try:
+        root = core.repo_root() if repo is None else repo
+        receipt = validation_failed_packet.auto_rework_receipt(root, task_id, request_id)
+    except Exception:  # noqa: BLE001 -- unreadable is "not executed", never a state
+        return ""
+    return str((receipt or {}).get("state") or "")[:80]
+
+
+def auto_return_handed_to_manager(state: str) -> bool:
+    """True when an executed auto-return receipt leaves the card to the manager."""
+    return bool(state) and state not in AUTO_RETURN_OWNING_STATES
+
+
 def _reject_pinned(
     manager: Manager, task_id: str, reason: str, request_id: str, *, failure_category: str = "",
 ) -> dict[str, Any]:
@@ -975,6 +1017,12 @@ def _reject_pinned(
     moved to another request. The manager's repository-binding check and its
     post-commit reviewer cleanup are kept around the call. ``failure_category``
     is forwarded only when set.
+
+    NF-2026-02869: this runs in the finalizer, which has no
+    ``AIWORKHUB_ALLOW_WRITES`` and no manager route; the reject is the hub's
+    own planned transition, so the hub write authority is passed explicitly
+    (never through ``os.environ``) -- the same standing the finalizer has when
+    it writes the terminal review this reject answers.
     """
     refusal: dict[str, Any] = {"ok": False, "task_id": task_id, "to": "pending"}
     try:
@@ -985,7 +1033,8 @@ def _reject_pinned(
         return {**refusal, "error": "repo_authority_mismatch"}
     category = {"failure_category": failure_category} if failure_category else {}
     result = core.reject_review(
-        task_id, reason, to="pending", predecessor_request_id=request_id, **category
+        task_id, reason, to="pending", predecessor_request_id=request_id,
+        hub_authority=core.hub_write_authority(ACTOR), **category
     )
     if not isinstance(result, dict):
         return {**refusal, "error": "reject_review_result_invalid"}
@@ -1356,6 +1405,8 @@ def after_finalize(manager: Manager, event: Mapping[str, Any] | None) -> dict[st
         receipt = {
             "schema_id": SCHEMA_ID,
             "reason_code": REASON_CODE,
+            "actor": ACTOR,
+            "request_id": request_id,
             "state": "failed",
             "error": f"{type(exc).__name__}:{exc}"[:300],
         }
@@ -1363,4 +1414,11 @@ def after_finalize(manager: Manager, event: Mapping[str, Any] | None) -> dict[st
             receipt["manager_woken"] = _wake_manager(Path(manager.repo), task_id, request_id)
         except Exception:  # noqa: BLE001 -- the deferred-review grace wake remains
             receipt["manager_woken"] = False
+        # NF-2026-02869: the durable receipt is what the review packet reads, so
+        # a crashed auto-return is no longer reported as still scheduled. Only
+        # the exception class is stored: a message may carry provider text.
+        try:
+            _record_event(Path(manager.repo), task_id, {**receipt, "error": type(exc).__name__})
+        except Exception:  # noqa: BLE001 -- never raises into the monitor thread
+            pass
         return receipt

@@ -483,6 +483,9 @@ def test_the_pinned_reject_forwards_the_category_only_when_set(
     monkeypatch.setattr(core, "reject_review", lambda task_id, reason, **kw: seen.append(kw) or {"ok": True})
     auto._reject_pinned(_Manager(tmp_path), _TASK, "r", _REQ)
     auto._reject_pinned(_Manager(tmp_path), _TASK, "r", _REQ, failure_category="validation_environment")
+    # NF-2026-02869: every pinned reject carries the hub's own write authority.
+    authorities = [kw.pop("hub_authority", None) for kw in seen]
+    assert all(isinstance(a, core.HubWriteAuthority) and a.holder == auto.ACTOR for a in authorities)
     pinned = {"to": "pending", "predecessor_request_id": _REQ}
     assert seen == [pinned, {**pinned, "failure_category": "validation_environment"}]
 

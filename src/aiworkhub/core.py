@@ -1102,6 +1102,35 @@ def _verify_coordinator_capability(runner: str | None) -> tuple[bool, str]:
     return True, "ok"
 
 
+_HUB_WRITE_AUTHORITY_MINT = object()
+
+
+class HubWriteAuthority:
+    """NF-2026-02869: the hub's own authority for a transition the hub decided.
+
+    The finalizer writes the terminal review without ``AIWORKHUB_ALLOW_WRITES``
+    or a manager route; a mechanical follow-up it planned (the validation
+    auto-return) is passed this object explicitly instead of reading the env.
+    Only :func:`hub_write_authority` mints one, and a JSON/MCP argument can
+    never be an instance, so no manager or worker surface can present it.
+    """
+
+    __slots__ = ("holder",)
+
+    def __init__(self, holder: str, mint: object) -> None:
+        if mint is not _HUB_WRITE_AUTHORITY_MINT:
+            raise TypeError("hub_write_authority_not_minted")
+        self.holder = holder
+
+
+def hub_write_authority(holder: str) -> HubWriteAuthority:
+    """Mint the hub write authority for ``holder`` (named in the audit log)."""
+    name = str(holder or "").strip()
+    if not name or len(name) > 120:
+        raise ValueError("hub_write_authority_holder_invalid")
+    return HubWriteAuthority(name, _HUB_WRITE_AUTHORITY_MINT)
+
+
 def _canonical_write_gate(
     action: str,
     *,
@@ -1109,12 +1138,23 @@ def _canonical_write_gate(
     topic: str | None = None,
     coordinator_capability: bool = False,
     task_id: str | None = None,
+    hub_authority: HubWriteAuthority | None = None,
 ) -> dict[str, Any] | None:
     """Faithful in-process replica of ``run_taskctl``'s write-protection
     sequence (write gate -> runner/topic allowlist -> coordinator token),
     minus the subprocess launch. Returns a blocked ``TaskCtlResult``-shaped
-    dict if the write is refused, else ``None``."""
+    dict if the write is refused, else ``None``. A minted ``hub_authority``
+    (NF-2026-02869) replaces the whole sequence with an audited hub-owned
+    write; any other non-None value is refused."""
     scrub_coordinator_capability_from_environment()
+
+    if hub_authority is not None:
+        if not isinstance(hub_authority, HubWriteAuthority):
+            blocked_reason = "hub_write_authority_invalid"
+            write_audit_entry(tool_name=action, action="blocked_hub_write_authority", blocked_reason=blocked_reason)
+            return _canonical_result(ok=False, returncode=126, stderr=blocked_reason, command=[action])
+        write_audit_entry(tool_name=action, action="hub_owned_write", blocked_reason=f"holder={hub_authority.holder}")
+        return None
 
     if not writes_allowed():
         blocked_reason = (
@@ -5540,6 +5580,7 @@ def reject_review(
     validation_only: bool = False,
     immutable_inputs_amendment: list[str] | None = None,
     host_commands_amendment: list[list[str]] | None = None,
+    hub_authority: HubWriteAuthority | None = None,
 ) -> dict[str, Any]:
     card, error = _live_card(task_id)
     if error:
@@ -5614,7 +5655,8 @@ def reject_review(
         return input_host_error
     actor = _verified_manager_actor()
     blocked = _canonical_write_gate(
-        "reject-review", runner=CODEX_RUNNER, topic=str(live_topic), coordinator_capability=True
+        "reject-review", runner=CODEX_RUNNER, topic=str(live_topic), coordinator_capability=True,
+        hub_authority=hub_authority,
     )
     if blocked is not None:
         return blocked
