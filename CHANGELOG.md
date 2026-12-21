@@ -6,6 +6,35 @@ noted by package/extension version and release tag.
 
 ## [Unreleased]
 
+## [0.13.43] - 2026-12-21
+
+### Fixed
+
+- Validation can exhaust host memory; a worker died with exit -9 (OOM kill) (NF-2026-01003)
+- Context Graph redaction rewrites ordinary prose: "Basic auth" becomes "Bearer [redacted]", and token:/prompt: assignments are redacted across newlines (NF-2026-02889)
+- Compaction brief never finds the Claude CLI manager's handoff; WorkHub should build the session ledger mechanically (NF-2026-02893)
+- session_current_state reports stale state as "current": global last_write_at and topic-only match (NF-2026-02894)
+- Stale accept jobs are never reaped; brief and accept_job disagree on what is in flight (NF-2026-02895)
+- Terminal orphan QUALITY_REVIEW cards are never archived and fill the compaction brief (NF-2026-02896)
+- WSL release suite starts a real Claude Code session through WSL interop ("models") on every release cut (NF-2026-02900)
+- Workforce catalog shows zero outcome history for every worker, so routing ranks on the prior and falls to the lexical tie-break (NF-2026-02901)
+- MCP server deadlocks at startup: the shared deferred-module lock inverts against Python's import locks, and every later tool call hangs (NF-2026-02909)
+
+### Changed
+
+- No manager-approved host-side validation for hardware/Docker projects; host_commands do not count in the validation gate (NF-2026-01018)
+- Auto-launched quality reviewer sometimes runs on haiku (NF-2026-01202)
+- Neighbour test selection is Python-only: hosted non-Python projects get no test-impact map and no digest-keyed reuse (NF-2026-02584)
+- Reviewer quality eval with seeded-defect fixtures (NF-2026-02759)
+- Context Graph search, range and related return unbounded full event content: no excerpt, no byte cap, no role/type/time filters (NF-2026-02890)
+- Context Graph never links ids mentioned in content (NF/RM/task/commit) and chat events never get a task_id, so a card's discussion is unreachable by relation (NF-2026-02892)
+- Truth gate: the hub never checks its own reported state against the canonical store, so drift stays silent for days (NF-2026-02902)
+- Linux-only test failures surface only at the release cut: accepted cards are never replayed on POSIX (NF-2026-02904)
+- Claude manager route has no guaranteed event wake: review_ready cards waited ~3 h on a passive mailbox (delivery_mode poll, watcher_lease_absent) with no owner escalation (NF-2026-02905)
+- No content-addressed store for large untracked artifacts (models, caches, datasets): workers, scratch trees and host jobs cannot mount them read-only by digest (NF-2026-02906)
+- No manager tool enables a provider/model in the repository model policy: workforce_upsert(enabled) succeeds but the worker is not launchable and reroute answers workforce_route_unavailable (NF-2026-02908)
+- core.py has 18 lines of ratchet headroom: move the NeedFix block into core_needfix (NF-2026-02911)
+
 ## [0.13.42] - 2026-12-20
 
 Versions 0.13.39, 0.13.40 and 0.13.41 were local builds only; their changes are released here.
