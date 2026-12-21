@@ -31,7 +31,9 @@ SERVER_PATH = SRC_ROOT / "aiworkhub" / "server.py"
 # Measured 2026-12-14: 52. The 52nd is core_task_create, create_task moved out of
 # core.py verbatim for the line ratchet (NF-2026-02650) and re-exported by core:
 # the same code runs at import, only the module count grew.
-EAGER_AIWORKHUB_MODULE_CEILING = 52
+# Measured 2026-12-21: 53. The 53rd is core_needfix, the NeedFix block moved out of
+# core.py the same way (NF-2026-02911): same import-time code, one more module.
+EAGER_AIWORKHUB_MODULE_CEILING = 53
 SURFACES = ("manager", "worker", "dashboard", "all")
 CHILD_TIMEOUT_SECONDS = 600
 
