@@ -6507,7 +6507,9 @@ def run_review_ready_quality_gate(
     keeps the reviewer/approval/combined-tree requirements with
     ``accept_review``, where the evidence for them exists, so this call refuses
     exactly the candidates the low-tier call refused and no others. What grows
-    is the record, not the bar.
+    is the record, not the bar. One addition (NF-2026-02922): a failing
+    hidden-Unicode check, which accept refuses unconditionally, is refused here
+    first so the worker learns why before the card reaches accept.
     """
 
     affected = [str(value) for value in (changed_paths or ())]
@@ -6517,6 +6519,7 @@ def run_review_ready_quality_gate(
     citation_frozen_docs: list[dict[str, Any]] = []
     hidden_unicode_checks: list[EvidenceCheck] = []
     hidden_unicode_error = ""
+    hidden_unicode_refusal = ""
     if canonical_repo is not None and affected:
         try:
             destructive_checks = list(
@@ -6538,14 +6541,16 @@ def run_review_ready_quality_gate(
             citation_drift_rows = []
             citation_frozen_docs = []
         # NF-2026-02473: hidden Unicode on added lines, recorded beside the
-        # destructive rows so the finding is visible before accept refuses it.
+        # destructive rows. NF-2026-02922: and blocking (see below), with the
+        # same refusal text accept_review raises.
         try:
-            from .hidden_unicode_gate import run_hidden_unicode_checks
+            from .hidden_unicode_gate import refusal_message, run_hidden_unicode_checks
 
             hidden_unicode_checks = run_hidden_unicode_checks(
                 Path(canonical_repo), Path(candidate_root), changed_paths=affected
             )
-        except Exception as exc:  # noqa: BLE001 -- a signal here; accept is the gate
+            hidden_unicode_refusal = refusal_message(hidden_unicode_checks)
+        except Exception as exc:  # noqa: BLE001 -- recorded, then blocks (fail closed)
             hidden_unicode_error = f"{type(exc).__name__}:{exc}"[:300]
     observation = review_ready_risk_observation(
         card,
@@ -6592,6 +6597,19 @@ def run_review_ready_quality_gate(
         if check.status == STATUS_FAILED
     ]
     gate["review_ready_hidden_unicode_error"] = hidden_unicode_error
+    # NF-2026-02922: a failing hidden-Unicode check (or a scan that could not
+    # run: fail closed) blocks here, so the card returns to the worker with the
+    # same per-path explanation accept would give. It leads blocking_checks so
+    # the finalizer's bounded quality_gate_failed reason keeps it.
+    if hidden_unicode_error and not hidden_unicode_refusal:
+        hidden_unicode_refusal = "hidden_unicode_scan_error:" + hidden_unicode_error
+    gate["review_ready_hidden_unicode_refusal"] = hidden_unicode_refusal
+    if hidden_unicode_refusal:
+        gate["passed"] = False
+        gate["blocking_checks"] = [
+            hidden_unicode_refusal,
+            *list(gate.get("blocking_checks") or []),
+        ]
     # NF-2026-02370: a citing doc outside the card's allowed_writes is drift the
     # worker cannot fix; it is recorded apart and never counted as actionable.
     in_scope_rows, outside_scope_rows = partition_citation_drift_by_scope(

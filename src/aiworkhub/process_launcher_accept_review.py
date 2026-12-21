@@ -6509,18 +6509,15 @@ def accept_review(
             # characters, variation-selector runs) on an ADDED candidate line is
             # refused outright. No manager flag clears it: a legitimate need is a
             # literal escape sequence in source, never the raw character.
-            hidden_unicode_blockers = [
-                check.check_id
-                for check in hidden_unicode_gate.run_hidden_unicode_checks(
+            # NF-2026-02922: the refusal names each failing path with its error
+            # code and summary (line, code point, character), not only its id.
+            hidden_unicode_refusal = hidden_unicode_gate.refusal_message(
+                hidden_unicode_gate.run_hidden_unicode_checks(
                     self.repo, workspace.path, changed_paths=changed
                 )
-                if check.status == quality_evidence.STATUS_FAILED
-            ]
-            if hidden_unicode_blockers:
-                raise WorkspaceError(
-                    hidden_unicode_gate.REFUSAL_PREFIX
-                    + ",".join(hidden_unicode_blockers)[:300]
-                )
+            )
+            if hidden_unicode_refusal:
+                raise WorkspaceError(hidden_unicode_refusal)
             destructive_rows = [check.to_dict() for check in destructive_checks]
             destructive_blockers = [
                 check.check_id

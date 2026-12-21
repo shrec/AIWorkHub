@@ -15,7 +15,8 @@ carried (line-multiset diff) is never flagged, so pre-existing content does not
 block an unrelated change. Tag-character runs are decoded into their ASCII
 payload in the summary so the hidden text becomes visible; no summary ever
 echoes a raw hidden character, and a non-ASCII path is shown backslash-escaped.
-Fail closed: an unreadable candidate path, a file beyond the byte cap, a path
+Fail closed: an unreadable candidate path, a file beyond the scan safety bound
+(any smaller file is streamed in chunks, NF-2026-02922), a path
 escaping the candidate root (lexically or through a symlinked parent), a path
 name that itself hides Unicode, and any path beyond the path cap are FAILED,
 never silently passed. A deletion adds no line and passes. Undecodable bytes
@@ -34,12 +35,15 @@ a literal escape sequence in source, never the raw character.
 
 from __future__ import annotations
 
+import codecs
+import contextlib
 import json
 import os
 import posixpath
+import stat
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable, Iterator
 from pathlib import Path
 
 from .quality_evidence import (
@@ -51,10 +55,13 @@ from .quality_evidence import (
 
 __all__ = [
     "CHECK_ID_PREFIX",
+    "FINDING_ERROR",
     "MAX_SCAN_BYTES_PER_FILE",
     "REFUSAL_PREFIX",
+    "SCAN_BOUND_ERROR",
     "UNSCANNED_CHECK_ID",
     "hidden_unicode_findings",
+    "refusal_message",
     "run_hidden_unicode_checks",
 ]
 
@@ -64,17 +71,36 @@ PROVENANCE = "builtin:manager_accept_hidden_unicode"
 # The accept refusal's error prefix: accept_review raises it and its
 # WorkspaceError handler returns it first, never under revalidation_failed.
 REFUSAL_PREFIX = "hidden_unicode_in_candidate:"
-# Bounds: bytes read per file (a larger candidate file is refused, not
-# skipped), findings named per path, and decoded tag text kept per run.
-MAX_SCAN_BYTES_PER_FILE = 2 * 1024 * 1024
+REFUSAL_REMEDY = (
+    "fix: write a literal escape sequence instead of the raw character; "
+    "a file over the scan safety bound must be split or shrunk"
+)
+# Error codes: a finding on an added line, and the scan safety bound -- a
+# refusal to scan, never reported as a finding.
+FINDING_ERROR = "hidden_unicode_on_added_line"
+SCAN_BOUND_ERROR = "hidden_unicode_scan_byte_cap_exceeded"
+# NF-2026-02922: files are streamed in READ_CHUNK_BYTES chunks (constant
+# memory), so size alone no longer refuses a file. MAX_SCAN_BYTES_PER_FILE is
+# the safety bound on total work per file: a larger file fails closed with
+# SCAN_BOUND_ERROR. A line longer than MAX_LINE_SEGMENT_CHARS is scanned in
+# segments; _CUT_SEARCH_CHARS bounds the search for a safe cut point.
+MAX_SCAN_BYTES_PER_FILE = 256 * 1024 * 1024
+READ_CHUNK_BYTES = 1024 * 1024
+MAX_LINE_SEGMENT_CHARS = 1024 * 1024
+_CUT_SEARCH_CHARS = 4096
+# Bounds: findings named per path, decoded tag text kept per run, unscanned
+# paths listed, and refusal entries (and their length) per message.
 MAX_FINDINGS_LISTED = 12
 MAX_TAG_PAYLOAD_CHARS = 160
 MAX_UNSCANNED_LISTED = 20
-# Data is binary only when it carries a NUL byte AND at least this share of its
-# decoded characters are U+FFFD replacements; binary data is still scanned for
-# tag runs.
+MAX_REFUSAL_ENTRIES = 8
+MAX_REFUSAL_ENTRY_CHARS = 240
+# Data is binary only when it carries a NUL byte AND undecodable bytes AND at
+# least this share of its decoded characters are U+FFFD replacements; binary
+# data is still scanned for tag runs.
 BINARY_REPLACEMENT_RATIO = 0.10
 _REPLACEMENT = chr(0xFFFD)
+_REPLACEMENT_UTF8 = _REPLACEMENT.encode("utf-8")
 
 KIND_BIDI = "bidi"
 KIND_ZERO_WIDTH = "zero_width"
@@ -227,35 +253,134 @@ def hidden_unicode_findings(line: str, *, file_start: bool = False) -> list[dict
     return findings
 
 
-def _lines(text: str) -> list[str]:
-    # Split on LF only: str.splitlines() also breaks on U+2028/U+2029 and C0/C1
-    # separators, which would shift line numbers off what a reviewer sees.
-    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+def _read_capped(path: Path) -> Generator[bytes, None, None]:
+    """Byte chunks of ``path``, at most ``MAX_SCAN_BYTES_PER_FILE + 1`` bytes in all.
 
-
-def _read_capped(path: Path) -> bytes:
-    """At most ``MAX_SCAN_BYTES_PER_FILE + 1`` bytes; a symlink is its link text."""
-    if path.is_symlink():
-        return os.fsencode(os.readlink(path))
-    with path.open("rb") as handle:
-        return handle.read(MAX_SCAN_BYTES_PER_FILE + 1)
-
-
-def _decode(data: bytes) -> tuple[str, bool]:
-    """``(text, is_binary)``; an undecodable byte becomes U+FFFD, never a skip.
-
-    Data is binary only when it carries a NUL byte AND at least
-    ``BINARY_REPLACEMENT_RATIO`` of its decoded characters are U+FFFD. NUL is
-    not counted, so UTF-16 ASCII text stays text, and one stray NUL plus one
-    invalid byte cannot switch the text scan off for the rest of the file.
+    A symlink is its link text, never followed. Chunks are
+    ``READ_CHUNK_BYTES`` long, so memory stays constant whatever the file size.
     """
-    try:
-        return data.decode("utf-8"), False
-    except UnicodeDecodeError:
-        text = data.decode("utf-8", errors="replace")
-    if b"\x00" not in data or not text:
-        return text, False
-    return text, text.count(_REPLACEMENT) / len(text) >= BINARY_REPLACEMENT_RATIO
+    if path.is_symlink():
+        return (chunk for chunk in (os.fsencode(os.readlink(path)),))
+    return _file_chunks(path, MAX_SCAN_BYTES_PER_FILE + 1)
+
+
+def _file_chunks(path: Path, limit: int) -> Generator[bytes, None, None]:
+    with path.open("rb") as handle:
+        remaining = limit
+        while remaining > 0:
+            data = handle.read(min(max(READ_CHUNK_BYTES, 1), remaining))
+            if not data:
+                return
+            remaining -= len(data)
+            yield data
+
+
+def _neutral(char: str) -> bool:
+    """A character no finding involves, nor any exemption looks through."""
+    cp = ord(char)
+    return not _is_hidden(cp) and cp not in _SKIN_TONES
+
+
+def _segment_cut(text: str, limit: int) -> tuple[int, int]:
+    """``(cut, keep)``: scan ``text[:cut]`` now and carry ``text[keep:]`` on.
+
+    Preferred: cut right after a neutral character and repeat it as the next
+    segment's first character (``keep = cut - 1``), so both neighbours of every
+    hidden character stay in view and no run spans the cut. Without one in the
+    search window the cut is hard (``keep = cut``): a hidden character at either
+    edge can then lose only an exemption, never its finding (fail closed).
+    """
+    floor = max(2, limit - _CUT_SEARCH_CHARS)
+    for cut in range(limit, floor - 1, -1):
+        if _neutral(text[cut - 1]):
+            return cut, cut - 1
+    return limit, limit
+
+
+class _TextStream:
+    """Decode byte chunks as UTF-8 incrementally and yield LF-delimited line pieces.
+
+    A multi-byte sequence split across chunks is joined by the incremental
+    decoder, so a boundary never invents or hides a character; an invalid byte
+    becomes U+FFFD, never a skip. Lines split on LF only (``str.splitlines``
+    would also break on U+2028/U+2029 and shift line numbers) and lose one
+    trailing CR. A line longer than ``MAX_LINE_SEGMENT_CHARS`` is yielded in
+    segments (see :func:`_segment_cut`), so memory is bounded by the chunk and
+    segment sizes. Reading stops, with ``over_bound`` set, once more than
+    ``MAX_SCAN_BYTES_PER_FILE`` bytes arrived.
+    """
+
+    def __init__(self) -> None:
+        self.bytes_read = 0
+        self.over_bound = False
+        self.lines = 0
+        self._chars = 0
+        self._replacements = 0
+        self._literal_replacements = 0
+        self._saw_nul = False
+        self._tail = b""
+        self._pending = ""
+        self._offset = 0
+        self._segmented = False
+
+    @property
+    def binary(self) -> bool:
+        """NUL present AND undecodable bytes AND a high U+FFFD share.
+
+        NUL is not counted, so UTF-16 ASCII text stays text, and one stray NUL
+        plus one invalid byte cannot switch the text scan off.
+        """
+        if not self._saw_nul or not self._chars:
+            return False
+        if self._replacements <= self._literal_replacements:
+            return False  # every U+FFFD was literal: the bytes decoded cleanly
+        return self._replacements / self._chars >= BINARY_REPLACEMENT_RATIO
+
+    def pieces(self, chunks: Iterable[bytes]) -> Iterator[tuple[int, int, str, bool]]:
+        """``(line_no, col_offset, text, whole_line)`` for every line piece."""
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        for chunk in chunks:
+            self.bytes_read += len(chunk)
+            if self.bytes_read > MAX_SCAN_BYTES_PER_FILE:
+                self.over_bound = True
+                return
+            self._saw_nul = self._saw_nul or b"\x00" in chunk
+            # A literal U+FFFD may straddle chunks: count it in tail + chunk.
+            window = self._tail + chunk
+            self._literal_replacements += window.count(_REPLACEMENT_UTF8)
+            self._tail = window[-2:]
+            yield from self._feed(decoder.decode(chunk))
+        yield from self._feed(decoder.decode(b"", True), final=True)
+
+    def _feed(self, text: str, *, final: bool = False) -> Iterator[tuple[int, int, str, bool]]:
+        self._chars += len(text)
+        self._replacements += text.count(_REPLACEMENT)
+        parts = text.split("\n")
+        for part in parts[:-1]:
+            yield self._finish(self._pending + part)
+        self._pending += parts[-1]
+        limit = max(MAX_LINE_SEGMENT_CHARS, 2)
+        while len(self._pending) > limit:
+            cut, keep = _segment_cut(self._pending, limit)
+            yield (self.lines + 1, self._offset, self._pending[:cut], False)
+            self._offset += keep
+            self._pending = self._pending[keep:]
+            self._segmented = True
+        if final:
+            yield self._finish(self._pending)
+
+    def _finish(self, line: str) -> tuple[int, int, str, bool]:
+        self.lines += 1
+        piece = (
+            self.lines,
+            self._offset,
+            line[:-1] if line.endswith("\r") else line,
+            not self._segmented,
+        )
+        self._pending = ""
+        self._offset = 0
+        self._segmented = False
+        return piece
 
 
 def _binary_relevant(finding: dict[str, object]) -> bool:
@@ -300,6 +425,10 @@ def _describe(line_no: int, finding: dict[str, object]) -> str:
     count = int(finding["code_points"])  # type: ignore[call-overload]
     if count > 1:
         text += f" x{count}"
+    # The character's Unicode name is ASCII, so it is shown, never the character.
+    name = unicodedata.name(chr(first), "")
+    if name:
+        text += f" ({name})"
     if finding["kind"] == KIND_TAG:
         text += " tag_text=" + json.dumps(str(finding["payload"]))
     return text
@@ -324,8 +453,32 @@ def _outside_root(relative: str) -> EvidenceCheck:
     )
 
 
+def _bound_exceeded(relative: str, observed: str) -> EvidenceCheck:
+    return _check(
+        relative, STATUS_FAILED,
+        f"unscanned: candidate file is {observed} bytes, over the scan safety bound of "
+        f"{MAX_SCAN_BYTES_PER_FILE} bytes; refused fail-closed (a scan refusal, "
+        "not a hidden-Unicode finding)",
+        SCAN_BOUND_ERROR,
+    )
+
+
+def _unreadable(relative: str, exc: BaseException) -> EvidenceCheck:
+    return _check(
+        relative, STATUS_FAILED,
+        f"unscanned: candidate path unreadable ({type(exc).__name__})",
+        "hidden_unicode_candidate_unreadable",
+    )
+
+
 def _baseline_budget(baseline: Path, relative: str, notes: list[str]) -> Counter[str]:
-    """Line multiset of the baseline file; empty (all lines added) when unusable."""
+    """Multiset of the baseline's whole lines that carry a finding; empty when unusable.
+
+    Only such lines are kept: a line without a finding can never change the
+    verdict, so memory grows with the baseline's hidden lines, not its size. A line
+    the stream had to segment is never kept, so its candidate twin counts as
+    added (fail closed).
+    """
     before_path = baseline / relative
     if not _parent_inside(baseline, before_path):
         notes.append("baseline_unavailable=all_lines_added")
@@ -338,15 +491,53 @@ def _baseline_budget(baseline: Path, relative: str, notes: list[str]) -> Counter
     except (OSError, ValueError):
         notes.append("baseline_unavailable=all_lines_added")
         return Counter()
+    budget: Counter[str] = Counter()
+    stream = _TextStream()
     try:
-        before_bytes = _read_capped(before_path)
+        with contextlib.closing(_read_capped(before_path)) as chunks:
+            for _line_no, _offset, text, whole in stream.pieces(chunks):
+                if whole and not text.isascii() and hidden_unicode_findings(text):
+                    budget[text] += 1
     except (OSError, ValueError):
-        before_bytes = None
-    if before_bytes is None or len(before_bytes) > MAX_SCAN_BYTES_PER_FILE:
+        stream.over_bound = True
+    if stream.over_bound:
         # Fail closed: an unusable baseline makes every candidate line new.
         notes.append("baseline_unavailable=all_lines_added")
         return Counter()
-    return Counter(_lines(_decode(before_bytes)[0]))
+    return budget
+
+
+class _Findings:
+    """Bounded finding descriptions for one file, for both text and binary verdicts.
+
+    Whether the file is binary is known only at end of stream, so the tag runs
+    that count in binary data are kept apart from the full text-mode lists.
+    """
+
+    def __init__(self) -> None:
+        self.tags: list[str] = []
+        self.others: list[str] = []
+        self.binary_tags: list[str] = []
+        self.total = 0
+        self.binary_total = 0
+
+    def add(self, line_no: int, finding: dict[str, object]) -> None:
+        described = _describe(line_no, finding)
+        self.total += 1
+        # Tag payloads and other findings are bounded separately and tags lead,
+        # so the summary bound can never cut the decoded hidden text.
+        bucket = self.tags if finding["kind"] == KIND_TAG else self.others
+        if len(bucket) < MAX_FINDINGS_LISTED:
+            bucket.append(described)
+        if _binary_relevant(finding):
+            self.binary_total += 1
+            if len(self.binary_tags) < MAX_FINDINGS_LISTED:
+                self.binary_tags.append(described)
+
+    def listed(self, binary: bool) -> tuple[int, list[str]]:
+        if binary:
+            return self.binary_total, list(self.binary_tags)
+        return self.total, (self.tags + self.others)[:MAX_FINDINGS_LISTED]
 
 
 def _scan_path(baseline: Path, candidate: Path, relative: str) -> EvidenceCheck:
@@ -361,61 +552,50 @@ def _scan_path(baseline: Path, candidate: Path, relative: str) -> EvidenceCheck:
     if not _parent_inside(candidate, after_path):
         return _outside_root(relative)
     try:
-        os.lstat(after_path)
+        info = os.lstat(after_path)
     except (FileNotFoundError, NotADirectoryError):
         return _check(relative, STATUS_PASSED, "deleted on candidate; no added lines")
     except (OSError, ValueError) as exc:
-        return _check(
-            relative, STATUS_FAILED,
-            f"unscanned: candidate path unreadable ({type(exc).__name__})",
-            "hidden_unicode_candidate_unreadable",
-        )
-    try:
-        after_bytes = _read_capped(after_path)
-    except (OSError, ValueError) as exc:
-        return _check(
-            relative, STATUS_FAILED,
-            f"unscanned: candidate path unreadable ({type(exc).__name__})",
-            "hidden_unicode_candidate_unreadable",
-        )
-    if len(after_bytes) > MAX_SCAN_BYTES_PER_FILE:
-        return _check(
-            relative, STATUS_FAILED,
-            f"unscanned: candidate file exceeds scan cap of {MAX_SCAN_BYTES_PER_FILE} bytes",
-            "hidden_unicode_scan_byte_cap_exceeded",
-        )
-    after_text, binary = _decode(after_bytes)
-    notes: list[str] = ["binary"] if binary else []
+        return _unreadable(relative, exc)
+    if not stat.S_ISLNK(info.st_mode) and info.st_size > MAX_SCAN_BYTES_PER_FILE:
+        return _bound_exceeded(relative, str(info.st_size))
+    notes: list[str] = []
     budget = _baseline_budget(baseline, relative, notes)
-    # Tag payloads and other findings are bounded separately and tags lead, so
-    # the summary bound can never cut the decoded hidden text.
-    tags: list[str] = []
-    others: list[str] = []
-    total = 0
-    added = 0
-    for line_no, line in enumerate(_lines(after_text), start=1):
-        if budget[line] > 0:
-            budget[line] -= 1
-            continue
-        added += 1
-        for finding in hidden_unicode_findings(line, file_start=line_no == 1):
-            if binary and not _binary_relevant(finding):
-                continue
-            total += 1
-            bucket = tags if finding["kind"] == KIND_TAG else others
-            if len(bucket) < MAX_FINDINGS_LISTED:
-                bucket.append(_describe(line_no, finding))
-    notes.append(f"added_lines={added}")
+    stream = _TextStream()
+    findings = _Findings()
+    unchanged = 0
+    try:
+        with contextlib.closing(_read_capped(after_path)) as chunks:
+            for line_no, offset, text, whole in stream.pieces(chunks):
+                if text.isascii():
+                    continue
+                if whole and budget[text] > 0:
+                    budget[text] -= 1
+                    unchanged += 1
+                    continue
+                for finding in hidden_unicode_findings(
+                    text, file_start=line_no == 1 and offset == 0
+                ):
+                    finding["col"] = int(finding["col"]) + offset  # type: ignore[call-overload]
+                    findings.add(line_no, finding)
+    except (OSError, ValueError) as exc:
+        return _unreadable(relative, exc)
+    if stream.over_bound:
+        return _bound_exceeded(relative, f"at least {stream.bytes_read}")
+    binary = stream.binary
+    notes = (["binary"] if binary else []) + notes
+    notes.append(f"lines={stream.lines}")
+    notes.append(f"unchanged_hidden_lines={unchanged}")
+    total, described = findings.listed(binary)
     if not total:
         lead = "binary: tag-run scan clean; " if binary else "clean; "
         return _check(relative, STATUS_PASSED, lead + "; ".join(n for n in notes if n != "binary"))
-    described = (tags + others)[:MAX_FINDINGS_LISTED]
     if total > len(described):
         described.append(f"+{total - len(described)} more")
     return _check(
         relative, STATUS_FAILED,
         f"hidden_unicode findings={total}: " + "; ".join(described) + "; " + "; ".join(notes),
-        "hidden Unicode on an added candidate line; write a literal escape sequence instead",
+        FINDING_ERROR,
     )
 
 
@@ -447,3 +627,29 @@ def run_hidden_unicode_checks(
             error="hidden_unicode_scan_path_cap_exceeded",
         ))
     return checks
+
+
+def refusal_message(checks: Iterable[EvidenceCheck]) -> str:
+    """The refusal for FAILED hidden-Unicode checks, or ``""`` when none failed.
+
+    One bounded ASCII entry per failing path -- its check id, its error code in
+    brackets and its summary (line, column, code point, character name, or the
+    named scan limit) -- so accept and review_ready say WHY, not only which
+    check. Both callers use this one formatter. At most ``MAX_REFUSAL_ENTRIES``
+    entries are listed; the rest are counted.
+    """
+    failed = [check for check in checks if check.status == STATUS_FAILED]
+    if not failed:
+        return ""
+    entries: list[str] = []
+    for check in failed[:MAX_REFUSAL_ENTRIES]:
+        entry = _display(
+            f"{check.check_id} [{check.error or 'hidden_unicode_check_failed'}] {check.summary}"
+        )
+        if len(entry) > MAX_REFUSAL_ENTRY_CHARS:
+            entry = entry[: MAX_REFUSAL_ENTRY_CHARS - 3] + "..."
+        entries.append(entry)
+    if len(failed) > len(entries):
+        entries.append(f"+{len(failed) - len(entries)} more failing paths")
+    entries.append(REFUSAL_REMEDY)
+    return REFUSAL_PREFIX + " | ".join(entries)
