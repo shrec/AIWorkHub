@@ -120,6 +120,11 @@ def _row_nodeids(row: dict[str, Any], stdout_tail: str, stderr_tail: str) -> lis
     return nodeids
 
 
+def _stream_tail(stderr_tail: str, stdout_tail: str) -> str:
+    """The one failure-tail bound: stderr, then stdout, the last ``_TAIL_MAX_BYTES``."""
+    return _last_bytes("\n".join(part for part in (stderr_tail, stdout_tail) if part), _TAIL_MAX_BYTES)
+
+
 def _failing_row(row: dict[str, Any], index: int, roles: list[Any]) -> dict[str, Any]:
     stderr_tail = str(row.get("stderr_tail") or "")
     stdout_tail = str(row.get("stdout_tail") or "")
@@ -138,8 +143,97 @@ def _failing_row(row: dict[str, Any], index: int, roles: list[Any]) -> dict[str,
         "duration_s": duration,
         "timed_out": bool(row.get("timed_out")),
         "failing_nodeids": nodeids,
-        "tail": _last_bytes("\n".join(part for part in (stderr_tail, stdout_tail) if part), _TAIL_MAX_BYTES),
+        "tail": _stream_tail(stderr_tail, stdout_tail),
     }
+
+
+# NF-2026-02940: a host validation stage that failed a build step (a host
+# command, or a process a stage step ran, e.g. the tree's native build) is a
+# failing entry too, so the rework reason carries the compiler output. Read
+# from this evidence key when the finalizer copied the stage result there,
+# else from the request's own persisted stage result.
+HOST_STAGE_EVIDENCE_KEY = "host_validation_stage"
+HOST_STAGE_COMMAND_PREFIX = "host_stage:"
+HOST_STAGE_SOURCE = "host_stage"
+_HOST_STAGE_FAILED_STATES = ("failed", "error")
+
+
+def _host_stage_result(
+    evidence: dict[str, Any], request_id: str, repo_root: str | Path | None
+) -> dict[str, Any] | None:
+    """The stage result for ``request_id``; ``None`` when absent, unreadable or another request's."""
+    result = evidence.get(HOST_STAGE_EVIDENCE_KEY)
+    if not isinstance(result, dict) and repo_root is not None and request_id:
+        try:
+            from . import host_validation_stage
+
+            result = host_validation_stage.read_result(repo_root, request_id)
+        except Exception:  # noqa: BLE001 -- an unreadable stage result adds no entry, never a pass
+            return None
+    if not isinstance(result, dict):
+        return None
+    owner = result.get("request_id")
+    if owner and request_id and str(owner) != request_id:
+        return None
+    return result
+
+
+def _argv_text(row: dict[str, Any]) -> str:
+    argv = row.get("declared_argv") or row.get("argv")
+    if isinstance(argv, list) and argv:
+        return " ".join(str(part) for part in argv)
+    return str(row.get("argv0") or "")
+
+
+def _host_entry(row: dict[str, Any], command: str) -> dict[str, Any]:
+    stderr_tail = str(row.get("stderr_tail") or "")
+    stdout_tail = str(row.get("stdout_tail") or "")
+    tail = _stream_tail(stderr_tail, stdout_tail)
+    if not tail:
+        # A workspace_prepare receipt keeps only the combined ``output_tail``.
+        tail = _last_bytes(str(row.get("output_tail") or row.get("error") or ""), _TAIL_MAX_BYTES)
+    return {
+        "command": _first_bytes(command, _COMMAND_MAX_BYTES),
+        "role": None,
+        "exit_code": row.get("returncode"),
+        "duration_s": row.get("duration_seconds"),
+        "timed_out": bool(row.get("timed_out")),
+        "failing_nodeids": _row_nodeids(row, stdout_tail or tail, stderr_tail),
+        "tail": tail,
+        # Not a declared validation command: never rerun on the base commit.
+        "source": HOST_STAGE_SOURCE,
+    }
+
+
+def _row_red(row: dict[str, Any]) -> bool:
+    return bool(row.get("timed_out")) or row.get("returncode") not in (0, None)
+
+
+def host_stage_failing(result: dict[str, Any] | None, *, include_commands: bool = True) -> list[dict[str, Any]]:
+    """Failing entries for a failed host stage: each red host command, then a failed step's process.
+
+    A row the host itself killed for resources (``failure_class``
+    ``resource_exhausted``) never judged the candidate and adds nothing; a
+    failed step without a process receipt (no non-zero ``returncode``) is a
+    stage error, not a build failure, and adds nothing either.
+    ``include_commands=False`` lists the failed step only: the host command
+    rows were already judged into the validation rows (env-skip lane).
+    """
+    if not isinstance(result, dict) or str(result.get("state") or "") not in _HOST_STAGE_FAILED_STATES:
+        return []
+    from .hub_resource_queue import RESOURCE_EXHAUSTED
+
+    entries: list[dict[str, Any]] = []
+    rows = result.get("host_commands") if include_commands else None
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, dict) and row.get("failure_class") != RESOURCE_EXHAUSTED and _row_red(row):
+            entries.append(_host_entry(row, _argv_text(row) or HOST_STAGE_COMMAND_PREFIX + "host_commands"))
+    step = result.get("failed_step")
+    if isinstance(step, dict) and step.get("returncode") not in (0, None):
+        command = HOST_STAGE_COMMAND_PREFIX + str(step.get("step") or "unknown")
+        argv = _argv_text(step)
+        entries.append(_host_entry(step, f"{command} {argv}" if argv else command))
+    return entries
 
 
 def _log_ref(request_id: str, repo_root: str | Path | None) -> dict[str, Any]:
@@ -320,10 +414,25 @@ def packet_from_evidence(
     failing: list[dict[str, Any]] = []
     tails: list[str] = []
     for index, row in enumerate(rows):
-        if row.get("timed_out") or row.get("returncode") not in (0, None):
+        if _row_red(row):
             entry = _failing_row(row, index, roles)
             failing.append(entry)
             tails.append(entry["tail"])
+    red_rows = len(failing)
+    # NF-2026-02940: a failed host-stage build step; a host row already
+    # appended to the validation rows (env-skip lane) is not listed twice.
+    host_result = _host_stage_result(evidence, request_id, repo_root)
+    if host_result is not None:
+        from .host_validation_stage import ENV_SKIP_RUN_KEY
+
+        judged = any(row.get("lane") == ENV_SKIP_RUN_KEY for row in rows)
+        listed = {entry["command"] for entry in failing}
+        listed.update(_first_bytes(_argv_text(row), _COMMAND_MAX_BYTES) for row in rows if _row_red(row))
+        for entry in host_stage_failing(host_result, include_commands=not judged):
+            if entry["command"] not in listed:
+                listed.add(entry["command"])
+                failing.append(entry)
+                tails.append(entry["tail"])
     hashes = evidence.get("changed_path_hashes")
     packet: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
@@ -331,7 +440,7 @@ def packet_from_evidence(
         "request_id": request_id or None,
         "candidate_sha256": core._evidence_identity(hashes)[1] if hashes is not None else None,
         "failing": failing,
-        "passing_count": len(rows) - len(failing),
+        "passing_count": len(rows) - red_rows,
         "log_ref": _log_ref(request_id, repo_root),
     }
     # NF-2026-01922: a validation_failed that reaches the manager says how many

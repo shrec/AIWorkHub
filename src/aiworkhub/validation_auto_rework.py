@@ -22,7 +22,9 @@ Two halves, so the finalizer never acts while it still holds its request lock:
   immediately; a crash between the halves still surfaces through the callback
   store's deferred-review grace wake.
 
-Auto-return needs all of: a failing declared command, no environmental or
+Auto-return needs all of: a failing declared command (NF-2026-02940: or a
+failed host-stage build step, or quality-gate blockers with every declared row
+green), no environmental or
 operational classification (the terminal-evidence key
 ``validation_environment_disposition`` the launcher writes, or
 ``is_operational_validation_failure``), a failure signature never
@@ -201,7 +203,7 @@ _FEEDBACK_MIN_BYTES = 64
 
 def reason_with_feedback(
     packet: Mapping[str, Any], signature: str, auto_return: int, manager_feedback: str = "",
-    extra: str = "",
+    extra: str = "", gate_blockers: list[Mapping[str, Any]] | None = None,
 ) -> tuple[str, bool]:
     """The rework instruction and whether the manager feedback section made it in.
 
@@ -209,13 +211,21 @@ def reason_with_feedback(
     manager feedback (head kept: reasons lead with the instruction) only gets the
     bytes still free under REASON_MAX_BYTES, and is omitted below a useful size.
     ``extra`` (NF-2026-02682) is one paragraph placed right after the standard
-    instruction, so the head-kept cut never drops it.
+    instruction, so the head-kept cut never drops it. ``gate_blockers``
+    (NF-2026-02940, from :func:`quality_gate_blockers`) lists each blocking
+    quality-gate check id and message after the failing commands.
     """
     failing = [entry for entry in packet.get("failing") or [] if isinstance(entry, Mapping)]
+    blockers = [entry for entry in gate_blockers or [] if isinstance(entry, Mapping)]
+    instruction = (
+        "The card's declared validation failed on this candidate."
+        if failing or not blockers
+        else "The card's declared validation passed, but the quality gate blocked this candidate."
+    )
     intro = [
         _HEADER.format(signature=signature, count=auto_return),
         f"reason_code={REASON_CODE} actor={ACTOR}",
-        "The card's declared validation failed on this candidate. It was returned "
+        f"{instruction} It was returned "
         "automatically for rework on the same adapter and model; no manager decision "
         "was made. Fix the cause below; do not weaken or change the declared validation.",
     ]
@@ -240,6 +250,11 @@ def reason_with_feedback(
         if tail:
             lines.append("  failure tail:")
             lines.append(tail)
+    for entry in blockers:
+        lines.append(f"- quality gate blocker: {entry.get('check_id')}")
+        message = str(entry.get("message") or "")
+        if message:
+            lines.append(f"  message: {message}")
     log_ref = packet.get("log_ref")
     if isinstance(log_ref, Mapping) and log_ref.get("path"):
         lines.append(f"full log: {log_ref.get('path')}")
@@ -269,6 +284,64 @@ _SCOPE_CHANGE_MARKERS: tuple[re.Pattern[str], ...] = (
     re.compile(r"module_size_ratchet|size ratchet|ratchet_exceeded", re.IGNORECASE),
     re.compile(r"line[ _]cap(?=[\s\S]*exceed)|exceed(?=[\s\S]*line[ _]cap)", re.IGNORECASE),
 )
+
+
+# NF-2026-02940: a quality-gate-only failure (every declared row green, gate
+# blockers present) is auto-returnable with the blockers in the reason.
+GATE_BLOCKER_COMMAND_PREFIX = "quality_gate:"
+_GATE_BLOCKERS_MAX = 20
+_GATE_MESSAGE_MAX_BYTES = 400
+
+
+def _gate_check_message(row: Mapping[str, Any]) -> str:
+    text = str(row.get("summary") or row.get("error") or "").strip()
+    if not text:
+        lines = row.get("violation_lines")
+        text = "\n".join(str(line) for line in lines) if isinstance(lines, list) else ""
+    return validation_failed_packet._first_bytes(text, _GATE_MESSAGE_MAX_BYTES)
+
+
+def quality_gate_blockers(evidence: Mapping[str, Any]) -> list[dict[str, str]]:
+    """``[{check_id, message}]`` for each ``quality_gate.blocking_checks`` id, bounded.
+
+    ``[]`` -- never an auto-return -- when the gate is absent, says it passed, or
+    its ``blocking_checks`` is missing, malformed or empty. The message is the
+    matching ``checks`` row's summary (else error, else violation lines), or
+    empty when no row names the id.
+    """
+    gate = evidence.get("quality_gate")
+    if not isinstance(gate, Mapping) or gate.get("passed") is True:
+        return []
+    raw = gate.get("blocking_checks")
+    if not isinstance(raw, list):
+        return []
+    ids = list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and item.strip()))
+    rows = gate.get("checks")
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, Mapping) and str(row.get("check_id") or "") not in by_id:
+            by_id[str(row.get("check_id") or "")] = row
+    bound = validation_failed_packet._COMMAND_MAX_BYTES
+    return [
+        {
+            "check_id": validation_failed_packet._first_bytes(check_id, bound),
+            "message": _gate_check_message(by_id[check_id]) if check_id in by_id else "",
+        }
+        for check_id in ids[:_GATE_BLOCKERS_MAX]
+    ]
+
+
+def gate_signature(blockers: list[Mapping[str, Any]]) -> str:
+    """:func:`failure_signature` over the blockers, each as ``quality_gate:<id>`` with its message."""
+    return failure_signature({
+        "failing": [
+            {
+                "command": GATE_BLOCKER_COMMAND_PREFIX + str(entry.get("check_id") or ""),
+                "tail": entry.get("message"),
+            }
+            for entry in blockers
+        ]
+    })
 
 
 def _manager_record(cause: str, prior: int | None, signature: str = "") -> dict[str, Any]:
@@ -625,14 +698,16 @@ def _decide(
         repo_root=repo,
     )
     failing = [entry for entry in packet["failing"] if entry.get("command")]
-    if not failing:
+    # NF-2026-02940: no failing command (row or host step) but gate blockers:
+    # a quality-gate-only failure, returned with the blockers in the reason.
+    blockers = [] if failing else quality_gate_blockers(evidence)
+    if not failing and not blockers:
         return _held(NO_FAILING_COMMAND_HOLD, prior)
-    signature = failure_signature(packet)
-    if any(
-        marker.search(str(entry.get("tail") or ""))
-        for entry in failing
-        for marker in _SCOPE_CHANGE_MARKERS
-    ):
+    signature = failure_signature(packet) if failing else gate_signature(blockers)
+    scanned = [str(entry.get("tail") or "") for entry in failing] + [
+        f"{entry['check_id']}\n{entry['message']}" for entry in blockers
+    ]
+    if any(marker.search(text) for text in scanned for marker in _SCOPE_CHANGE_MARKERS):
         return _held(SCOPE_CHANGE_HOLD, prior, signature)
     out_of_scope = failing_tests_outside_allowed_writes(packet, evidence, error, card.get("allowed_writes"))
     auto_scope: dict[str, Any] = {}
@@ -674,7 +749,9 @@ def _decide(
     reason, carried = reason_with_feedback(
         packet, signature, prior + 1, manager_feedback=_manager_feedback(reject_events),
         extra=auto_scope_paragraph(out_of_scope) if auto_scope else "",
+        gate_blockers=blockers,
     )
+    gate = {"quality_gate_blockers": [entry["check_id"] for entry in blockers]} if blockers else {}
     return {
         "schema_id": SCHEMA_ID,
         "decision": DECISION_AUTO_RETURN,
@@ -686,6 +763,7 @@ def _decide(
         "manager_feedback_carried": carried,
         "reason": reason,
         **auto_scope,
+        **gate,
     }
 
 
@@ -745,6 +823,14 @@ def _with_isolated_rerun(
     """
     signature = str(record.get("signature") or "")
     if record.get("decision") != DECISION_MANAGER or not signature:
+        return record
+    # NF-2026-02940: a gate-only or host-stage-only hold has a signature but no
+    # red declared row to rerun alone; it is never judged a load flake.
+    rows = evidence.get("validation")
+    if not any(
+        isinstance(row, dict) and validation_failed_packet._row_red(row)
+        for row in (rows if isinstance(rows, list) else [])
+    ):
         return record
     candidate = load_flake_rerun.candidate_digest(evidence)
     if str(metadata.get("execution_mode") or "") == "validation_only_replay":
@@ -1091,10 +1177,12 @@ def _base_triage(
             evidence=evidence,
             roles=card.get("validation_roles"),
         )
+        # NF-2026-02940: a host-stage entry names no declared command; it is never base-run.
         commands = [
             str(entry.get("command"))
             for entry in packet.get("failing") or []
             if isinstance(entry, Mapping) and entry.get("command")
+            and entry.get("source") != validation_failed_packet.HOST_STAGE_SOURCE
         ]
         # The candidate's terminal row per declared command (the last row wins),
         # so the triage compares failure identities, not just return codes.
