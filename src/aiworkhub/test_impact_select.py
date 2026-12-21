@@ -70,7 +70,11 @@ whose *body* contains it, and the tests are selected by these rules:
   read of a changed module's source (``reads_source:<path>``), a mention of a changed path
   or file name, top-level name or string literal (``names_path:``/``names_symbol:``/
   ``names_literal:``), or a monkeypatch of a changed name (``monkeypatches:<path>::<name>``),
-  bounded by the ``CONTRACT_*`` thresholds; a ``tests/`` helper passes it to its importers;
+  bounded by the ``CONTRACT_*`` thresholds; a ``tests/`` helper passes it to its importers.
+  NF-2026-02881: also, uncapped, a read of a changed name as an attribute of the imported
+  module (``A.func()`` after ``import pkg.A as A``/``from pkg import A``) no complete row of
+  the file executed (``calls_attribute:<path>::<name>``), and a changed path -- a ``.py``
+  source included -- spelled as quoted segments (``SRC / 'pkg' / 'A.py'``, ``names_path:``);
 * a changed ``conftest.py``, ``pyproject.toml``, ``pytest.ini``, ``setup.cfg``,
   ``tox.ini``, ``test_impact_recorder.py`` or ``test_impact_select.py``, or a
   missing/unreadable/foreign map, sets ``full_suite_required`` with its reason instead
@@ -1646,7 +1650,9 @@ class ContractFacts:
     scan_round_cap: int = 0
 
 
-_contract_cache: OrderedDict[tuple[str, str], ContractFacts] = OrderedDict()
+# Keyed by (kind, path, content digest): ``facts`` for :func:`contract_facts`, ``attributes``
+# for :func:`attribute_references` (NF-2026-02881); one bound and one set of counters.
+_contract_cache: OrderedDict[tuple[str, str, str], Any] = OrderedDict()
 _contract_cache_lock = threading.Lock()
 _contract_cache_counts = {"hits": 0, "misses": 0, "evictions": 0}
 
@@ -1657,9 +1663,9 @@ def contract_cache_stats() -> dict[str, int]:
         return {**_contract_cache_counts, "size": len(_contract_cache), "limit": CONTRACT_CACHE_LIMIT}
 
 
-def contract_facts(path: str, data: bytes) -> tuple[ContractFacts, bool]:
-    """The facts of ``path`` holding ``data``, and whether the digest-keyed cache held them."""
-    key = (path, content_digest(data))
+def _digest_cached(kind: str, path: str, data: bytes, scan: Callable[[str, bytes], Any]) -> tuple[Any, bool]:
+    """``scan(path, data)`` through the digest-keyed LRU cache, and whether it held the result."""
+    key = (kind, path, content_digest(data))
     with _contract_cache_lock:
         found = _contract_cache.get(key)
         if found is not None:
@@ -1667,14 +1673,47 @@ def contract_facts(path: str, data: bytes) -> tuple[ContractFacts, bool]:
             _contract_cache_counts["hits"] += 1
             return found, True
         _contract_cache_counts["misses"] += 1
-    facts = _scan_contract_facts(path, data)
+    result = scan(path, data)
     with _contract_cache_lock:
-        _contract_cache[key] = facts
+        _contract_cache[key] = result
         _contract_cache.move_to_end(key)
         while len(_contract_cache) > CONTRACT_CACHE_LIMIT:
             _contract_cache.popitem(last=False)
             _contract_cache_counts["evictions"] += 1
-    return facts, False
+    return result, False
+
+
+def contract_facts(path: str, data: bytes) -> tuple[ContractFacts, bool]:
+    """The facts of ``path`` holding ``data``, and whether the digest-keyed cache held them."""
+    facts, hit = _digest_cached("facts", path, data, _scan_contract_facts)
+    return facts, hit
+
+
+def attribute_references(path: str, data: bytes) -> tuple[frozenset[tuple[str, str]], bool]:
+    """(dotted import target, attribute) for each attribute ``data`` reads off an absolutely
+    imported name (NF-2026-02881), and whether the digest-keyed cache held them.
+
+    ``A.func`` after ``import pkg.A as A`` or ``from pkg import A`` gives ``("pkg.A", "func")``;
+    ``pkg.A.func`` after ``import pkg.A`` gives that and ``("pkg", "A")``. Source that does not
+    parse gives none: the import graph marks it opaque, and it has no import edge to follow.
+    """
+    found, hit = _digest_cached("attributes", path, data, _scan_attribute_references)
+    return found, hit
+
+
+def _scan_attribute_references(_path: str, data: bytes) -> frozenset[tuple[str, str]]:
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError):
+        return frozenset()
+    aliases = _import_aliases(tree)
+    found: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            dotted = _dotted_alias(node.value, aliases)
+            if dotted:
+                found.add((dotted, node.attr))
+    return frozenset(found)
 
 
 def _scan_contract_facts(path: str, data: bytes) -> ContractFacts:
@@ -1873,9 +1912,8 @@ def _dotted_alias(node: ast.expr, aliases: Mapping[str, str]) -> str | None:
     return ".".join([aliases[node.id], *reversed(attributes)])
 
 
-def _source_modules(tree: ast.Module) -> frozenset[str]:
-    """Dotted modules whose source ``tree`` reads: ``<imported>.__file__`` or an ``inspect``
-    source call on an imported module or a name of it (NF-2026-02645)."""
+def _import_aliases(tree: ast.Module) -> dict[str, str]:
+    """Each name an absolute import in ``tree`` binds -> the dotted name it stands for."""
     aliases: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1886,6 +1924,13 @@ def _source_modules(tree: ast.Module) -> frozenset[str]:
             for alias in node.names:
                 if alias.name != "*":
                     aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def _source_modules(tree: ast.Module) -> frozenset[str]:
+    """Dotted modules whose source ``tree`` reads: ``<imported>.__file__`` or an ``inspect``
+    source call on an imported module or a name of it (NF-2026-02645)."""
+    aliases = _import_aliases(tree)
     found: set[str] = set()
     for node in ast.walk(tree):
         target: ast.expr | None = None
@@ -2906,6 +2951,7 @@ class _Selector:
         symbols: list[tuple[str, str]] = []
         segmented: list[tuple[str, str, re.Pattern[bytes]]] = []  # (path, basename, segment regex)
         patches: list[tuple[str, frozenset[str]]] = []
+        attributed: list[tuple[str, frozenset[str]]] = []  # (changed .py path, its changed names)
         covered: dict[str, frozenset[str]] = {}  # names_path reason -> test files a node-level read covers
         for change in changes:
             path = change.path
@@ -2920,18 +2966,18 @@ class _Selector:
                 return {}, stats, f"contract_base_unreadable:{path}"
             terms = change_terms(change, old, new)
             basename = path.rsplit("/", 1)[-1]
-            if not path.endswith(".py"):
-                # A complete recorded row that read this data file already attributes it at node
-                # level (``reads:``); its file is not widened to the whole file by the names rule.
-                covered[f"names_path:{path}"] = frozenset(
-                    row.file for row in self.tests.values() if path in row.reads and not row.incomplete
-                )
+            # A complete recorded row that read this file as text already attributes it at node
+            # level (``reads:``); its file is not widened to the whole file by the names rule.
+            covered[f"names_path:{path}"] = frozenset(
+                row.file for row in self.tests.values() if path in row.reads and not row.incomplete
+            )
             searched.append(("path", path, f"names_path:{path}", False))
             if basename != path and len(basename) >= CONTRACT_MIN_LITERAL_CHARS:
                 searched.append(("path", basename, f"names_path:{path}", True))
-            # NF-2026-02839: a non-Python file opened as ROOT / 'data' / 'x.json' names its
-            # path whatever the basename's length; the bare-basename rule keeps its minimum.
-            segments = None if path.endswith(".py") else path_segment_pattern(path)
+            # NF-2026-02839: a file opened as ROOT / 'data' / 'x.json' names its path whatever the
+            # basename's length; the bare-basename rule keeps its minimum. NF-2026-02881: a Python
+            # source read as SRC / 'aiworkhub' / 'x.py' (its text or AST) names it the same way.
+            segments = path_segment_pattern(path)
             if segments is not None:
                 segmented.append((path, basename, re.compile(segments.encode("utf-8", "surrogateescape"))))
             searched.extend(
@@ -2945,6 +2991,8 @@ class _Selector:
             patched = frozenset(name for name in names if len(name.lstrip("_")) >= CONTRACT_MIN_PATCHED_NAME_CHARS)
             if patched and path.endswith(".py"):
                 patches.append((path, patched))
+            if names and path.endswith(".py"):
+                attributed.append((path, frozenset(names)))
         stats["contract_terms"] = len(searched) + len(symbols) + len(segmented)
         if len(searched) > CONTRACT_MAX_TERMS:
             return {}, stats, f"contract_terms_over_limit:{len(searched)}:{CONTRACT_MAX_TERMS}"
@@ -2973,11 +3021,68 @@ class _Selector:
                     and (p in importers or stem in facts[p].identifiers or raw in sources[p])
                 )
                 stage("patch", name, hits, f"monkeypatches:{path}::{name}", True)
+        self._stage_attribute_calls(attributed, unchanged, facts, graph, stage, stats)
         whole = {test for test in self.picked if "::" not in test}
         added = {test: tuple(sorted(reasons)) for test, reasons in sorted(staged.items()) if test not in whole}
         for test, reasons in added.items():
             self.picked.setdefault(test, set()).update(reasons)
         return added, stats, None
+
+    def _stage_attribute_calls(
+        self,
+        attributed: Sequence[tuple[str, frozenset[str]]],
+        unchanged: Sequence[str],
+        facts: Mapping[str, ContractFacts],
+        graph: ImportGraph,
+        stage: Callable[..., None],
+        stats: dict[str, int],
+    ) -> None:
+        """Stage each ``tests/`` file reading a changed name off the imported module (NF-2026-02881).
+
+        A test calling ``context_graph.search(...)`` after ``search`` changed its returned keys
+        has no recorded row when its map row predates the call, and ``search`` names too many
+        files for ``names_symbol``. Only the direct importers of a changed module under
+        ``tests/`` are parsed (bounded by the import graph, cached by digest,
+        :func:`attribute_references`): a read of ``A.<name>`` whose ``A`` resolves to the changed
+        file ties that file, uncapped, since the qualified read names that one definition. Left
+        out: a name the file also monkeypatches (its reads see the fake; the monkeypatch rule
+        judges it) and a file a complete row of which executed the changed name (``executes:``
+        attributes it at node level, which this rule must not widen). ``stats`` counts the
+        importer files parsed (``contract_attribute_files``).
+        """
+        sources = self.new_sources
+        exists = sources.__contains__
+        # Only a test module itself: a conftest's fan-out is _pick_conftests' to judge, and a
+        # file an edge rule already picked (whole or by node) is never widened by this rule.
+        held = {test.split("::", 1)[0] for test in self.picked}
+        candidates = frozenset(path for path in unchanged if is_test_module(path) and path not in held)
+        changed_paths = {path for path, _names in attributed}
+        ran: dict[str, set[str]] = {}
+        for row in self.tests.values():
+            if not row.incomplete and not row.code_files.isdisjoint(changed_paths):
+                ran.setdefault(row.file, set()).update(
+                    item for item in row.code if item.split("::", 1)[0] in changed_paths
+                )
+        parsed: set[str] = set()
+        resolved: dict[tuple[str, str], tuple[str, ...]] = {}
+        for path, names in attributed:
+            for importer in sorted(graph.direct_importers(path) & candidates):
+                parsed.add(importer)
+                references, _hit = attribute_references(importer, sources[importer])
+                executed = ran.get(importer, set())
+                for dotted, name in sorted(references):
+                    if name not in names or name in facts[importer].patched:
+                        continue
+                    if (dotted, importer) not in resolved:
+                        resolved[(dotted, importer)] = resolve_module(dotted, exists, origin=importer)
+                    chain = resolved[(dotted, importer)]
+                    if not chain or chain[-1] != path:
+                        continue
+                    target = f"{path}::{name}"
+                    if target in executed or any(item.startswith(f"{target}.") for item in executed):
+                        continue
+                    stage("attribute", target, [importer], f"calls_attribute:{target}", False)
+        stats["contract_attribute_files"] = len(parsed)
 
     def _collapsed(self) -> dict[str, tuple[str, ...]]:
         """Drop picks under a deleted file; a selected test file absorbs its test ids."""

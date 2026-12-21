@@ -86,11 +86,19 @@ class ContractTierRule:
 
 
 CONTRACT_TIER_RULES: tuple[ContractTierRule, ...] = (
+    # NF-2026-02881: the import budget and the tool-description references depend on
+    # server.py as a whole (its eager imports, every registered description), never on one
+    # name an importer reads, so no edge links a server.py change to them: structural pins.
     ContractTierRule(
         "tool_surface",
         TIER_TRIGGER_CHANGED,
         CONTRACT_GATE_MODULES,
-        ("tests/test_mcp_tool_metadata_tdqs.py", "tests/test_stdio_tools_list_parity_nf01642.py"),
+        (
+            "tests/test_mcp_tool_metadata_tdqs.py",
+            "tests/test_stdio_tools_list_parity_nf01642.py",
+            "tests/test_server_import_budget_nf01988.py",
+            "tests/test_mcp_tool_description_refs_nf02138.py",
+        ),
     ),
     ContractTierRule(
         "readme",
@@ -156,6 +164,37 @@ CONTRACT_TIER_RULES: tuple[ContractTierRule, ...] = (
             "src/aiworkhub/process_launcher_launch_isolated.py",
         ),
         ("tests/test_process_launcher_launch_isolated.py",),
+    ),
+    # NF-2026-02881: the worker MCP's import budget and the per-profile tool-description
+    # references import the worker server whole in a child interpreter: no edge reaches them.
+    ContractTierRule(
+        "worker_mcp_structural",
+        TIER_TRIGGER_CHANGED,
+        ("src/aiworkhub/worker_ai_tools_mcp.py",),
+        (
+            "tests/test_worker_mcp_import_budget_nf02050.py",
+            "tests/test_mcp_tool_description_refs_nf02138.py",
+        ),
+    ),
+    # NF-2026-02881: the selector is a global invalidator the map never records, so a change
+    # to it always decides through the structural lane, whose direct tier drops an importer
+    # the testmap does not rank (0.13.42: the non-Python neighbour test, which drives the
+    # selector through the facade). Its own contract tests run whenever it changes.
+    ContractTierRule(
+        "selector_contract",
+        TIER_TRIGGER_CHANGED,
+        (
+            "src/aiworkhub/test_impact_select.py",
+            "src/aiworkhub/neighbour_select.py",
+            "src/aiworkhub/accept_neighbour_tests.py",
+        ),
+        (
+            "tests/test_impact_contract_neighbours_nf02645.py",
+            "tests/test_test_impact_recorded_head_nf02542.py",
+            "tests/test_neighbour_select_split_nf02787.py",
+            "tests/test_accept_neighbour_non_python_nf02298.py",
+            "tests/test_neighbour_selection_gap_nf02881.py",
+        ),
     ),
 )
 # NF-2026-01947: a test that loads a changed module by path ("<stem>.py") has no
@@ -1047,7 +1086,9 @@ def _with_referencing(
     changed ``src/`` module's ``<STEM>_MAX_LINES`` ratchet (:func:`_structural_pin`) is
     pinned: recorded in ``structural_reference`` with its reason even when another tier
     already holds it, kept past ``MAX_REFERENCING_TESTS``, and added here when no tier
-    holds it. A test that only names the module's path is ranked and capped as before.
+    holds it. NF-2026-02881: so is one reading the changed module's source through its
+    quoted path segments (``SRC / "aiworkhub" / "x.py"``, ``source_path_read``). A test
+    that only names the module's path or file name is ranked and capped as before.
     """
     from .accept_neighbour_tests import (
         INVARIANT_TESTS,

@@ -169,6 +169,14 @@ TIER_IMPORT_SCAN_MAX_BYTES = 4 * 1024 * 1024
 # pinned into the neighbour set with this reason (measured: the seam ratchet of
 # worker_workspace.py was deferred at accept). A bare path mention is only ranked.
 RATCHET_BINDING_REASON = "ratchet_binding"
+# NF-2026-02881: so is a test reading a changed src/ module through its quoted path
+# segments (SRC / "aiworkhub" / "dashboard_mcp_app.py"): it parses or greps that source.
+SOURCE_PATH_READ_REASON = "source_path_read"
+# The read the pin needs beside the quoted segments. A test that only loads the module by
+# path (``spec_from_file_location``) executes it: it is ranked and capped (NF-2026-01947).
+_SOURCE_READ = re.compile(
+    r"\.read_(?:text|bytes)\(|(?<![A-Za-z0-9_.])(?:open|ast\.parse|tokenize\.open)\("
+)
 _TESTS_DIR = "tests"
 # The tail of a module-level ``<STEM>_MAX_LINES = <int>`` binding (optionally
 # annotated); ``_stem_patterns`` puts the upper-cased changed stems in front of it.
@@ -859,29 +867,53 @@ def _referencing_rank(
 
 def _structural_pin_patterns(
     production: Sequence[str],
-) -> tuple[tuple[str, str, re.Pattern[str]], ...]:
+) -> tuple[tuple[str, str, re.Pattern[str], str, re.Pattern[str] | None], ...]:
     """NF-2026-02777: each changed ``src/`` module path, its ``<STEM>_MAX_LINES`` needle
     and the module-level ratchet binding pattern :func:`_stem_patterns` owns. The path is
-    only the pin's reported changed path; it is never matched literally."""
-    stems = ((path, path.rsplit("/", 1)[-1][: -len(".py")]) for path in production)
-    return tuple(
-        (path, f"{stem.upper()}_MAX_LINES", _stem_patterns([stem])[1]) for path, stem in stems
-    )
+    only the pin's reported changed path; it is never matched literally. NF-2026-02881:
+    then the module's basename and its quoted-segment read pattern
+    (:func:`aiworkhub.test_impact_select.path_segment_pattern`, ``None`` without a parent)."""
+    rows: list[tuple[str, str, re.Pattern[str], str, re.Pattern[str] | None]] = []
+    for path in production:
+        name = path.rsplit("/", 1)[-1]
+        segments = _path_segment_pattern(path)
+        rows.append((
+            path,
+            f"{name[: -len('.py')].upper()}_MAX_LINES",
+            _stem_patterns([name[: -len(".py")]])[1],
+            name,
+            re.compile(segments) if segments is not None else None,
+        ))
+    return tuple(rows)
 
 
 def _structural_pin(
-    text: str, patterns: Sequence[tuple[str, str, re.Pattern[str]]]
+    text: str, patterns: Sequence[tuple[str, str, re.Pattern[str], str, re.Pattern[str] | None]]
 ) -> tuple[str, str] | None:
     """NF-2026-02777: ``(reason, changed path)`` when ``text`` pins its test, else ``None``.
 
-    Only a test binding a changed module's ``<STEM>_MAX_LINES`` ratchet pins, as
+    A test binding a changed module's ``<STEM>_MAX_LINES`` ratchet pins, as
     ``ratchet_binding``: it checks the file itself (line count, seam names), so no rank
-    cap, budget or reuse may move it out of the accept run. A test that merely names the
-    module's repo path is ranked and capped by :func:`_referencing_rank`, never pinned.
+    cap, budget or reuse may move it out of the accept run. NF-2026-02881: so does a test
+    reading the changed module's source text or AST through its quoted path segments
+    (``SRC / "aiworkhub" / "dashboard_mcp_app.py"`` with a ``read_text``/``read_bytes``/
+    ``open``/``ast.parse`` call, :data:`_SOURCE_READ`), as ``source_path_read``: 0.13.42
+    accepted a change its sqlite-URI guard read that way, ranked past the referencing cap.
+    A test that merely names the module's repo path or file name, or loads it by path
+    without reading its text, is ranked and capped by :func:`_referencing_rank`, never
+    pinned. A ratchet binding is reported first.
     """
-    for path, needle, ratchet in patterns:
+    for path, needle, ratchet, _name, _segments in patterns:
         if needle in text and ratchet.search(text):
             return RATCHET_BINDING_REASON, path
+    for path, _needle, _ratchet, name, segments in patterns:
+        if (
+            segments is not None
+            and name in text
+            and segments.search(text)
+            and _SOURCE_READ.search(text)
+        ):
+            return SOURCE_PATH_READ_REASON, path
     return None
 
 
