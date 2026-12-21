@@ -21,7 +21,7 @@ from typing import Any, Iterable
 
 from . import capture_adapters, context_graph, feature_settings, vscode_lm_activity
 
-_PROVIDER = "claude"
+_PROVIDER = context_graph.CLAUDE_PROVIDER
 _EVENT_TYPE = "chat_message"
 MAX_CAPTURE_CONTENT_BYTES = context_graph.MAX_CONTENT_BYTES
 # Claude Code opens its session-continuation summary with this fixed sentence.

@@ -41,6 +41,19 @@ _IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,191}$")
 ROLES = frozenset({"user", "assistant", "tool", "system", "manager", "worker"})
 # A provider's generated session-continuation summary; kept out of default search.
 COMPACTION_SUMMARY_EVENT_TYPE = "compaction_summary"
+# NF-2026-02899: Claude Code opens its own summarization session (a ``claude -p``
+# child, not a conversation with the manager) with this fixed first user text.
+CLAUDE_SUMMARIZATION_PROMPT_PREFIX = (
+    "Below is a conversation log from a Claude Code coding session. Create"
+)
+
+
+def is_claude_summarization_prompt(text: Any) -> bool:
+    """True when ``text`` (stripped, as capture stores it) opens with the summarization prompt.
+
+    The one judgement for capture and for the stored-row removal; exact and case-sensitive.
+    """
+    return isinstance(text, str) and text.startswith(CLAUDE_SUMMARIZATION_PROMPT_PREFIX)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversation_events(
@@ -91,6 +104,8 @@ CREATE TABLE IF NOT EXISTS context_edges(
 );
 CREATE INDEX IF NOT EXISTS idx_context_edges_src ON context_edges(src_node_id,relation);
 CREATE INDEX IF NOT EXISTS idx_context_edges_dst ON context_edges(dst_node_id,relation);
+CREATE INDEX IF NOT EXISTS idx_context_edges_event ON context_edges(source_event_id);
+CREATE INDEX IF NOT EXISTS idx_context_nodes_event ON context_nodes(source_event_id);
 
 CREATE TABLE IF NOT EXISTS context_projection_meta(
     key TEXT PRIMARY KEY,
@@ -775,9 +790,21 @@ def remove_session_document_in_transaction(
     if row is None:
         return {"ok": False, "mirrored": False, "source_ref": source_ref}
     event_id = int(row["event_id"])
+    _remove_event_in_transaction(con, event_id)
+    return {"ok": True, "mirrored": True, "event_id": event_id}
+
+
+def _remove_event_in_transaction(con: sqlite3.Connection, event_id: int) -> bool:
+    """Delete one ledger event, its FTS row and every projection row derived from it.
+
+    Leaves the projection as :func:`rebuild_projection` would store it without that event,
+    inside the caller's transaction.  False when no event has ``event_id``.
+    """
     event = con.execute(
         "SELECT event_uid,thread_id FROM conversation_events WHERE event_id=?", (event_id,)
     ).fetchone()
+    if event is None:
+        return False
     event_node = f"event:{event['event_uid']}"
     thread_id = str(event["thread_id"])
     con.execute("DELETE FROM conversation_events_fts WHERE rowid=?", (event_id,))
@@ -804,7 +831,104 @@ def remove_session_document_in_transaction(
                   int(successor["event_id"]), str(successor["occurred_at"]))
     _reconcile_nodes_of_event(con, event_id, event_node)
     con.execute("DELETE FROM context_nodes WHERE node_id=?", (event_node,))
-    return {"ok": True, "mirrored": True, "event_id": event_id}
+    return True
+
+
+# NF-2026-02899: a one-time removal of stored rows that are no conversation with the
+# manager -- Claude Code's own summarization sessions and rows tests wrote with the
+# provider "fake".  The marker row records the counts; once it exists nothing is removed.
+PURGE_META_KEY = "non_conversation_purge_nf02899"
+PURGED_TEST_PROVIDER = "fake"
+CLAUDE_PROVIDER = "claude"
+# Events removed per short write transaction, so the one writer is never held long.
+PURGE_BATCH_EVENTS = 256
+
+
+def _summarization_threads(con: sqlite3.Connection) -> list[str]:
+    """Claude threads whose first stored user message is the summarization prompt.
+
+    SQL only fetches each thread's first user message head; the verdict is
+    :func:`is_claude_summarization_prompt`, the one capture applies.
+    """
+    rows = con.execute(
+        "SELECT e.thread_id, substr(e.content,1,?) AS head FROM conversation_events e "
+        "WHERE e.provider=? AND e.role='user' "
+        "AND e.event_id=(SELECT MIN(f.event_id) FROM conversation_events f "
+        "WHERE f.thread_id=e.thread_id AND f.provider=e.provider AND f.role='user') "
+        "ORDER BY e.thread_id",
+        (len(CLAUDE_SUMMARIZATION_PROMPT_PREFIX), CLAUDE_PROVIDER),
+    ).fetchall()
+    return [
+        str(row["thread_id"]) for row in rows if is_claude_summarization_prompt(str(row["head"]))
+    ]
+
+
+def _purge_events(con: sqlite3.Connection, where: str, params: tuple[Any, ...]) -> int:
+    """Remove every event matching ``where`` (a fixed internal clause), newest first.
+
+    Newest first keeps a summarization thread's first user message until its last
+    batch, so an interrupted run still finds the thread on the next one.
+    """
+    removed = 0
+    while True:
+        con.execute("BEGIN IMMEDIATE")
+        ids = [
+            int(row["event_id"])
+            for row in con.execute(
+                f"SELECT event_id FROM conversation_events WHERE {where} "
+                "ORDER BY event_id DESC LIMIT ?",
+                (*params, PURGE_BATCH_EVENTS),
+            ).fetchall()
+        ]
+        for event_id in ids:
+            _remove_event_in_transaction(con, event_id)
+        con.commit()
+        removed += len(ids)
+        if len(ids) < PURGE_BATCH_EVENTS:
+            return removed
+
+
+def purge_non_conversation_events(repo: Path | str) -> dict[str, Any]:
+    """Run the NF-2026-02899 removal once; return what this call removed and the record.
+
+    ``state`` is ``purged`` (this call ran it) or ``already_done`` (the marker exists,
+    nothing was read or removed).  A normal event is never matched: only Claude threads
+    whose first user message is the summarization prompt and provider ``fake`` rows.
+    """
+    if not feature_settings.enabled(repo, "context_graph"):
+        return feature_settings.disabled_result("context_graph")
+    con, _repo_id = _connect(repo)
+    try:
+        _prepare_schema(con)
+        done = con.execute(
+            "SELECT value FROM context_projection_meta WHERE key=?", (PURGE_META_KEY,)
+        ).fetchone()
+        if done is not None:
+            try:
+                recorded = json.loads(str(done["value"]))
+            except (TypeError, ValueError):
+                recorded = {}
+            return {"ok": True, "state": "already_done", "removed_events": 0, "recorded": recorded}
+        threads = _summarization_threads(con)
+        counts = {"summarization_sessions": len(threads), "summarization_events": 0, "fake_events": 0}
+        for thread in threads:
+            counts["summarization_events"] += _purge_events(
+                con, "provider=? AND thread_id=?", (CLAUDE_PROVIDER, thread)
+            )
+        counts["fake_events"] = _purge_events(con, "provider=?", (PURGED_TEST_PROVIDER,))
+        record = {**counts, "completed_at": datetime.now(timezone.utc).isoformat()}
+        con.execute(
+            "INSERT OR REPLACE INTO context_projection_meta(key,value) VALUES(?,?)",
+            (PURGE_META_KEY, json.dumps(record, sort_keys=True)),
+        )
+        con.commit()
+        removed = counts["summarization_events"] + counts["fake_events"]
+        return {"ok": True, "state": "purged", "removed_events": removed, "recorded": record}
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
 
 
 def rebuild_projection(repo: Path | str) -> dict[str, Any]:

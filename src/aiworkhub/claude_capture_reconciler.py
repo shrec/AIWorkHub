@@ -30,6 +30,7 @@ import argparse
 import json
 import math
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -39,8 +40,12 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import claude_stop_capture, context_capture, context_graph, feature_settings
-from .claude_code_usage import _config_dir, _matching_project_dirs, _slugify
-from .tool_guard_hook import claude_capture_session_name, record_claude_capture_failure
+from .claude_code_usage import _config_dir, _matching_project_dirs, _sibling_project_dirs, _slugify
+from .tool_guard_hook import (
+    claude_capture_dir,
+    claude_capture_session_name,
+    record_claude_capture_failure,
+)
 
 SCHEMA_ID = "aiworkhub.claude_capture_reconciler.v1"
 COVERAGE_SCHEMA_ID = "aiworkhub.claude_capture_coverage.v1"
@@ -70,30 +75,124 @@ class _Transcript:
     mtime_ns: int
 
 
-def transcript_directories(repo: Path | str) -> list[Path]:
-    """The Claude Code project directories of ``repo``; empty when there is none."""
+def _project_directories(repo: Path | str) -> tuple[list[Path], list[Path]]:
+    """``(exact, siblings)``: the repository's own project directories, and those whose
+    slug extends it (a launch directory beneath the repository, or a lookalike)."""
 
     given = Path(repo)
     projects = _config_dir() / "projects"
-    found: list[Path] = []
+    exact: list[Path] = []
+    siblings: list[Path] = []
     for root in dict.fromkeys((given, given.resolve())):
-        for directory in _matching_project_dirs(projects, _slugify(root)):
-            if directory not in found:
-                found.append(directory)
+        slug = _slugify(root)
+        for directory in _matching_project_dirs(projects, slug):
+            if directory not in exact:
+                exact.append(directory)
+        for directory in _sibling_project_dirs(projects, slug):
+            if directory not in siblings:
+                siblings.append(directory)
+    return exact, [directory for directory in siblings if directory not in exact]
+
+
+def transcript_directories(repo: Path | str) -> list[Path]:
+    """The Claude Code project directories of ``repo``; empty when there is none.
+
+    Sibling directories (NF-2026-02899) follow the exact ones; a transcript in
+    one is read only when its recorded cwd resolves inside the repository.
+    """
+
+    exact, siblings = _project_directories(repo)
+    return exact + siblings
+
+
+# NF-2026-02899: sibling-transcript cwd verdicts, persisted per repository so a
+# fresh process (the SessionStart hook's child) does not reread an unchanged
+# transcript either.  One entry per path, holding the (size, mtime_ns) it was
+# judged at: a changed transcript replaces its entry, a vanished one is dropped,
+# an unreadable one is never recorded, and at most MAX_TRANSCRIPTS are kept.
+# Only reconcile writes it; hits and misses are reported as ``cwd_checks``.
+VERDICTS_SCHEMA_ID = "aiworkhub.claude_capture_reconciler.cwd_verdicts.v1"
+MAX_VERDICT_FILE_BYTES = 8 << 20
+_Verdicts = dict[str, tuple[int, int, bool]]
+
+
+def _verdicts_path(root: Path) -> Path:
+    return claude_capture_dir(root).parent / "claude_sibling_cwd_verdicts.json"
+
+
+def _load_verdicts(root: Path) -> _Verdicts:
+    """The recorded verdicts; empty when absent, oversized or malformed (all rejudged)."""
+
+    try:
+        with _verdicts_path(root).open("rb") as handle:
+            raw = handle.read(MAX_VERDICT_FILE_BYTES + 1)
+        value = json.loads(raw) if len(raw) <= MAX_VERDICT_FILE_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if not isinstance(value, dict) or value.get("schema_id") != VERDICTS_SCHEMA_ID:
+        return {}
+    entries = value.get("entries")
+    found: _Verdicts = {}
+    for path, entry in (entries.items() if isinstance(entries, dict) else ()):
+        if (
+            isinstance(entry, list) and len(entry) == 3 and isinstance(entry[2], bool)
+            and all(isinstance(part, int) and not isinstance(part, bool) for part in entry[:2])
+        ):
+            found[str(path)] = (entry[0], entry[1], entry[2])
     return found
 
 
+def _save_verdicts(root: Path, verdicts: _Verdicts) -> None:
+    entries = {path: list(entry) for path, entry in list(verdicts.items())[:MAX_TRANSCRIPTS]}
+    claude_stop_capture.write_json_atomic(
+        _verdicts_path(root), {"schema_id": VERDICTS_SCHEMA_ID, "entries": entries}
+    )
+
+
+def _cwd_inside(
+    root: Path, path: Path, stamp: tuple[int, int], known: _Verdicts, judged: _Verdicts,
+    stats: dict[str, int],
+) -> bool:
+    """Whether ``path`` records a cwd inside ``root``; raises ``OSError`` when unreadable."""
+
+    entry = known.get(str(path))
+    if entry is not None and entry[:2] == stamp:
+        stats["hits"] += 1
+        verdict = entry[2]
+    else:
+        stats["misses"] += 1
+        verdict = claude_stop_capture.transcript_cwd_inside(root, path)
+    if len(judged) < MAX_TRANSCRIPTS:
+        judged[str(path)] = (*stamp, verdict)
+    return verdict
+
+
 def _list_transcripts(
-    directories: list[Path], order: str
+    directories: list[Path],
+    order: str,
+    root: Path | None = None,
+    checked: frozenset[Path] = frozenset(),
+    known: _Verdicts | None = None,
+    judged: _Verdicts | None = None,
 ) -> tuple[list[_Transcript], dict[str, Any]]:
     """Top-level session transcripts in ``order``, plus what the listing left out.
 
-    Subagent transcripts live in subdirectories and are never listed.
+    Subagent transcripts live in subdirectories and are never listed.  A
+    transcript in a ``checked`` (sibling) directory is listed only when its
+    recorded cwd resolves inside ``root``; a foreign or unreadable one is left
+    out by name and count, never captured.  ``known`` verdicts at an unchanged
+    size and mtime are reused; ``judged`` receives this listing's verdicts.
     """
 
+    known = {} if known is None else known
+    judged = {} if judged is None else judged
     found: list[_Transcript] = []
-    notes: dict[str, Any] = {"malformed_names": 0, "unreadable": [], "over_limit": 0}
+    notes: dict[str, Any] = {
+        "malformed_names": 0, "unreadable": [], "over_limit": 0, "foreign_cwd": 0,
+        "cwd_checks": {"hits": 0, "misses": 0},
+    }
     for directory in directories:
+        must_check = directory in checked
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
@@ -105,10 +204,26 @@ def _list_transcripts(
                         notes["malformed_names"] += 1
                         continue
                     try:
-                        mtime_ns = entry.stat().st_mtime_ns
+                        stat = entry.stat()
                     except FileNotFoundError:
                         continue  # deleted by Claude Code since it was listed
-                    found.append(_Transcript(Path(entry.path), session, mtime_ns))
+                    path = Path(entry.path)
+                    if must_check:
+                        try:
+                            stamp = (stat.st_size, stat.st_mtime_ns)
+                            inside = root is not None and _cwd_inside(
+                                root, path, stamp, known, judged, notes["cwd_checks"]
+                            )
+                        except OSError as exc:
+                            # The session file first: a directory slug can fill the bound.
+                            notes["unreadable"].append(
+                                f"{entry.name}:{type(exc).__name__}:{directory.name}"[:200]
+                            )
+                            continue
+                        if not inside:
+                            notes["foreign_cwd"] += 1
+                            continue
+                    found.append(_Transcript(path, session, stat.st_mtime_ns))
         except OSError as exc:
             notes["unreadable"].append(f"{directory.name}:{type(exc).__name__}"[:200])
     found.sort(key=lambda item: (item.mtime_ns, str(item.path)), reverse=order == "newest")
@@ -118,29 +233,34 @@ def _list_transcripts(
 
 def _scope(
     repo: Path | str, transcript_dir: Path | str | None
-) -> tuple[Path | None, list[Path], str, str]:
-    """``(root, directories, state, reason)``; ``state`` is "" when a run may proceed."""
+) -> tuple[Path | None, list[Path], frozenset[Path], str, str]:
+    """``(root, directories, checked, state, reason)``; ``state`` is "" when a run may
+    proceed.  ``checked`` names the directories whose transcripts need a cwd check."""
 
     root = claude_stop_capture._repo_root(repo)
     if root is None:
-        return None, [], "refused", "repository_unavailable"
+        return None, [], frozenset(), "refused", "repository_unavailable"
     if not feature_settings.enabled(root, "context_graph"):
-        return root, [], "disabled", "context_graph_disabled"
+        return root, [], frozenset(), "disabled", "context_graph_disabled"
+    exact, siblings = _project_directories(repo)
     if transcript_dir is None:
-        directories = transcript_directories(repo)
+        directories, checked = exact + siblings, frozenset(siblings)
     else:
         # An explicit directory must be (inside) one of the repository's own
         # Claude project directories; any other path is refused, never read.
         try:
             given = Path(transcript_dir).resolve()
-            allowed = [directory.resolve() for directory in transcript_directories(repo)]
-            inside = given.is_dir() and any(given.is_relative_to(base) for base in allowed)
+            own = [directory.resolve() for directory in exact]
+            near = [directory.resolve() for directory in siblings]
+            in_own = given.is_dir() and any(given.is_relative_to(base) for base in own)
+            in_near = given.is_dir() and any(given.is_relative_to(base) for base in near)
         except (OSError, ValueError, RuntimeError):
-            inside = False
-        directories = [given] if inside else []
+            in_own = in_near = False
+        directories = [given] if in_own or in_near else []
+        checked = frozenset(directories) if in_near and not in_own else frozenset()
     if not directories:
-        return root, [], "refused", "transcript_directory_not_found"
-    return root, directories, "", ""
+        return root, [], frozenset(), "refused", "transcript_directory_not_found"
+    return root, directories, checked, "", ""
 
 
 # --- reconcile ---------------------------------------------------------------
@@ -184,6 +304,19 @@ def _reconcile_session(
             return {**row, "state": "incomplete"}
 
 
+def _purge_once(root: Path) -> dict[str, Any]:
+    """Run the one-time NF-2026-02899 removal; a failure is named, capture still runs."""
+
+    try:
+        purge = context_graph.purge_non_conversation_events(root)
+    except (context_graph.ContextGraphError, sqlite3.Error, OSError) as exc:
+        return {"ok": False, "state": "failed", "reason": f"purge_failed:{type(exc).__name__}"}
+    return {
+        name: purge[name] for name in ("ok", "state", "removed_events", "recorded", "reason")
+        if name in purge
+    }
+
+
 def reconcile(
     repo: Path | str,
     *,
@@ -207,12 +340,24 @@ def reconcile(
     result: dict[str, Any] = {
         "schema_id": SCHEMA_ID, "ok": True, "state": "completed", "reason": "",
         "transcripts": 0, "visited": 0, "complete": 0, "refused": 0, "failed": 0,
-        "incomplete": 0, "captured": 0, "idempotent": 0, "sessions": [],
+        "incomplete": 0, "captured": 0, "idempotent": 0, "summarization": 0, "sessions": [],
     }
-    root, directories, state, reason = _scope(repo, transcript_dir)
+    root, directories, checked, state, reason = _scope(repo, transcript_dir)
+    if root is not None and state != "disabled":
+        result["purge"] = _purge_once(root)
     if state or root is None:
         return {**result, "ok": state == "disabled", "state": state, "reason": reason}
-    transcripts, notes = _list_transcripts(directories, order)
+    known = _load_verdicts(root) if checked else {}
+    judged: _Verdicts = {}
+    transcripts, notes = _list_transcripts(directories, order, root, checked, known, judged)
+    if checked:
+        # An explicit directory judged only part of the record; keep the rest.
+        recorded = judged if transcript_dir is None else {**known, **judged}
+        if recorded != known:
+            try:
+                _save_verdicts(root, recorded)
+            except OSError as exc:
+                result["cwd_verdicts_unsaved"] = type(exc).__name__
     result.update(notes, transcripts=len(transcripts))
     for item in transcripts:
         # The first session always runs, so every run makes progress.
@@ -230,6 +375,8 @@ def reconcile(
         result[bucket] += 1
         result["captured"] += row.get("captured", 0)
         result["idempotent"] += row.get("idempotent", 0)
+        if row.get("reason") == "summarization_session":
+            result["summarization"] += 1
         if bucket != "complete" and len(result["sessions"]) < MAX_SESSION_ROWS:
             result["sessions"].append(row)
     over_limit = notes["over_limit"]
@@ -256,12 +403,16 @@ def coverage_report(
 
     report: dict[str, Any] = {
         "schema_id": COVERAGE_SCHEMA_ID, "ok": True, "state": "completed", "reason": "",
-        "capturable": 0, "captured": 0, "missing": 0, "unmeasured": 0, "sessions": [],
+        "capturable": 0, "captured": 0, "missing": 0, "unmeasured": 0, "summarization": 0,
+        "sessions": [],
     }
-    root, directories, state, reason = _scope(repo, transcript_dir)
+    root, directories, checked, state, reason = _scope(repo, transcript_dir)
     if state or root is None:
         return {**report, "ok": False, "state": state, "reason": reason}
-    transcripts, notes = _list_transcripts(directories, "oldest")
+    # Read-only: recorded verdicts are reused, this report's are never written.
+    transcripts, notes = _list_transcripts(
+        directories, "oldest", root, checked, _load_verdicts(root) if checked else {}
+    )
     report.update(notes)
     stored: dict[str, dict[str, Any]] = {}
     step = context_capture.MAX_COVERAGE_SESSIONS
@@ -272,6 +423,13 @@ def coverage_report(
     except context_graph.ContextGraphError as exc:
         return {**report, "ok": False, "state": "failed", "reason": str(exc)[:200]}
     for item in transcripts:
+        try:
+            # Claude Code's own summarization session is no conversation: no gap.
+            if claude_stop_capture.is_summarization_transcript(item.path, item.session):
+                report["summarization"] += 1
+                continue
+        except OSError:
+            pass  # the count below reads it again and names it unmeasured
         found = stored.get(item.session, {})
         captured = int(found.get("captured", 0))
         row: dict[str, Any] = {
@@ -356,7 +514,7 @@ def schedule(repo: Path | str) -> dict[str, Any]:
     follows every stored message.
     """
 
-    root, _directories, state, reason = _scope(repo, None)
+    root, _directories, _checked, state, reason = _scope(repo, None)
     if state or root is None:
         return {"state": "disabled" if state == "disabled" else "skipped", "reason": reason}
     key = str(root)

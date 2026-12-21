@@ -30,6 +30,11 @@ Contract:
   transcript scan cap; the next Stop resumes from the cursor.
 * An unreadable transcript or a malformed (non-JSON) record is logged once per
   session and capture stops before it; it is never skipped past.
+* NF-2026-02899: a session whose first user message (judged from offset 0) is
+  Claude Code's own summarization prompt is no conversation with the manager
+  and is never captured; the verdict is kept in the cursor.  A run that
+  finished the transcript stamps the cursor with the transcript's size and
+  mtime, so a later run over an unchanged transcript reads no byte of it.
 """
 
 from __future__ import annotations
@@ -276,6 +281,69 @@ def count_session_messages(transcript: Path, session: str) -> tuple[int, bool]:
     return len(uuids), not status["exhausted"]
 
 
+# --- session kind and recorded cwd (NF-2026-02899) -----------------------------
+
+SESSION_CONVERSATION = "conversation"
+SESSION_SUMMARIZATION = "summarization"
+SESSION_KINDS = (SESSION_CONVERSATION, SESSION_SUMMARIZATION)
+# A head read for the recorded cwd stops here; a transcript that names no cwd
+# within it is judged foreign, never captured.
+HEAD_SCAN_BYTES = 2 * MAX_RECORD_BYTES
+
+
+def _session_kind(handle: BinaryIO, session: str) -> str:
+    """Judge ``session`` by its first user message, read from offset 0.
+
+    A SESSION_KINDS name, or "" while no user message of it is readable yet (not
+    written, behind a malformed record or past the scan cap).  A message that
+    quotes the summarization prompt later in a conversation changes nothing.
+    """
+
+    for line in _lines(handle, 0, MAX_SCAN_BYTES):
+        if line.data is None or not line.data.strip():
+            continue
+        record = _record(line.data)
+        if record is None:
+            return ""
+        message = context_capture.extract_claude_completed_message(record)
+        if message is None or message.session_id != session or message.role != "user":
+            continue
+        if context_graph.is_claude_summarization_prompt(message.content):
+            return SESSION_SUMMARIZATION
+        return SESSION_CONVERSATION
+    return ""
+
+
+def is_summarization_transcript(transcript: Path, session: str) -> bool:
+    """Read-only: whether ``session`` opens with Claude Code's summarization prompt.
+
+    Raises ``OSError`` when the transcript cannot be read.
+    """
+
+    with transcript.open("rb") as handle:
+        return _session_kind(handle, session) == SESSION_SUMMARIZATION
+
+
+def transcript_cwd_inside(root: Path, transcript: Path) -> bool:
+    """Read-only: whether the first record of ``transcript`` naming a cwd names one in ``root``.
+
+    False when that cwd lies outside, a record before it is malformed, or no
+    record within ``HEAD_SCAN_BYTES`` names one.  Raises ``OSError`` when the
+    transcript cannot be read.  Capture still judges every record's cwd itself.
+    """
+
+    with transcript.open("rb") as handle:
+        for line in _lines(handle, 0, HEAD_SCAN_BYTES):
+            if line.data is None or not line.data.strip():
+                continue
+            record = _record(line.data)
+            if record is None:
+                return False
+            if "cwd" in record:
+                return _inside(root, record.get("cwd"))
+    return False
+
+
 # --- cursor ------------------------------------------------------------------
 
 
@@ -286,7 +354,23 @@ def cursor_path(repo: Path | str, session_id: object) -> Path | None:
     return claude_capture_dir(repo) / f"{name}.json" if name else None
 
 
-def _load_cursor(path: Path, session: str) -> tuple[str, int] | None:
+@dataclass(frozen=True)
+class _Cursor:
+    uuid: str  # "" only in a summarization session's cursor
+    offset: int
+    kind: str = ""  # a SESSION_KINDS name once judged
+    stamp: tuple[int, int] | None = None  # (size, mtime_ns) when a run finished the transcript
+
+    @property
+    def position(self) -> tuple[str, int] | None:
+        return (self.uuid, self.offset) if self.uuid else None
+
+
+def _int_field(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else -1
+
+
+def _load_cursor(path: Path, session: str) -> _Cursor | None:
     try:
         with path.open("rb") as handle:
             raw = handle.read(MAX_CURSOR_BYTES + 1)
@@ -297,12 +381,15 @@ def _load_cursor(path: Path, session: str) -> tuple[str, int] | None:
     value = _record(raw)
     if value is None or value.get("schema_id") != CURSOR_SCHEMA_ID:
         return None
-    uuid, offset = value.get("uuid"), value.get("offset")
-    if value.get("session_id") != session or not isinstance(uuid, str) or not uuid:
+    uuid, offset, kind = value.get("uuid"), _int_field(value.get("offset")), value.get("kind", "")
+    if value.get("session_id") != session or not isinstance(uuid, str) or offset < 0:
         return None
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+    size, mtime_ns = _int_field(value.get("transcript_bytes")), _int_field(value.get("transcript_mtime_ns"))
+    stamp = (size, mtime_ns) if size >= 0 and mtime_ns >= 0 else None
+    # No uuid: a summarization verdict, or a finished transcript without one yet.
+    if kind not in ("", *SESSION_KINDS) or (not uuid and kind != SESSION_SUMMARIZATION and not stamp):
         return None
-    return uuid, offset
+    return _Cursor(uuid, offset, kind, stamp)
 
 
 def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
@@ -323,11 +410,24 @@ def write_json_atomic(path: Path, value: dict[str, Any]) -> None:
         raise
 
 
-def _write_cursor(path: Path, session: str, uuid: str, offset: int) -> None:
-    write_json_atomic(
-        path,
-        {"schema_id": CURSOR_SCHEMA_ID, "session_id": session, "uuid": uuid, "offset": offset},
-    )
+def _write_cursor(
+    path: Path,
+    session: str,
+    uuid: str,
+    offset: int,
+    kind: str = "",
+    stamp: tuple[int, int] | None = None,
+) -> None:
+    """Publish the cursor; ``stamp`` only when this run finished the transcript."""
+
+    value: dict[str, Any] = {
+        "schema_id": CURSOR_SCHEMA_ID, "session_id": session, "uuid": uuid, "offset": offset,
+    }
+    if kind:
+        value["kind"] = kind
+    if stamp is not None:
+        value["transcript_bytes"], value["transcript_mtime_ns"] = stamp
+    write_json_atomic(path, value)
 
 
 # --- entry -------------------------------------------------------------------
@@ -409,16 +509,44 @@ def capture_transcript(
 
     cursor_file = claude_capture_dir(root) / f"{session}.json"
     cursor = _load_cursor(cursor_file, session)
+    pending: list[_Pending] = []
+    passed: tuple[str, int] | None = None
+    counts: dict[str, int] = {}
+    stop_cause, refused_at = "", -1
     try:
         with transcript.open("rb") as handle:
-            size = os.fstat(handle.fileno()).st_size
-            start = _resume_offset(handle, cursor)
-            pending, stop_cause, counts, passed, refused_at = _collect(
-                handle, start, root, session, max_messages
-            )
+            # One stat before any read: bytes appended during this run change it.
+            stat = os.fstat(handle.fileno())
+            size, stamp = stat.st_size, (stat.st_size, stat.st_mtime_ns)
+            unchanged = cursor is not None and cursor.stamp == stamp
+            kind = cursor.kind if cursor is not None else ""
+            if not unchanged and kind != SESSION_CONVERSATION:
+                kind = _session_kind(handle, session)
+            if not unchanged and kind != SESSION_SUMMARIZATION:
+                start = _resume_offset(handle, cursor.position if cursor else None)
+                pending, stop_cause, counts, passed, refused_at = _collect(
+                    handle, start, root, session, max_messages
+                )
     except OSError as exc:
         record_claude_capture_failure(root, session, f"transcript_unreadable:{type(exc).__name__}")
         return _result("failed", "transcript_unreadable")
+    if unchanged or kind == SESSION_SUMMARIZATION:
+        # Nothing was written since a run finished this transcript, or the session
+        # is Claude Code's own summarization: no byte is read past the verdict.
+        if not unchanged:
+            _write_cursor(cursor_file, session, "", 0, kind, stamp)
+        summarization = kind == SESSION_SUMMARIZATION
+        return _result(
+            "captured",
+            "summarization_session" if summarization else "end_of_transcript",
+            messages=0,
+            remaining_in_window=0,
+            complete=True,
+            cursor="" if summarization or cursor is None else cursor.uuid,
+            transcript_bytes=size,
+            session_kind=kind,
+            unchanged=unchanged,
+        )
     if stop_cause in REFUSAL_CAUSES:
         record_claude_capture_refusal(root, session, stop_cause, refused_at, size)
     if stop_cause in CWD_REFUSAL_CAUSES:
@@ -427,12 +555,12 @@ def capture_transcript(
         record_claude_capture_failure(root, session, "malformed_transcript_record")
 
     totals = {"captured": 0, "idempotent": 0, "skipped": 0, "rejected": 0}
-    cursor_uuid = cursor[0] if cursor else ""
+    position = cursor.position if cursor is not None else None
     if stop_cause == "scan_bound" and not pending and passed:
         # Move past a full window without a message, or every later Stop would
         # rescan it and never reach the messages behind it.
-        cursor_uuid = passed[0]
-        _write_cursor(cursor_file, session, *passed)
+        position = passed
+        _write_cursor(cursor_file, session, *passed, kind)
     processed = 0
     deadline = started + max_seconds
     for index, item in enumerate(pending):
@@ -449,14 +577,18 @@ def capture_transcript(
         for key in totals:
             totals[key] += int(summary.get(key) or 0)
         processed += 1
-        _write_cursor(cursor_file, session, item.uuid, item.start)
-        cursor_uuid = item.uuid
+        position = item.uuid, item.start
+        _write_cursor(cursor_file, session, *position, kind)
     complete = stop_cause == "end_of_transcript" and processed == len(pending)
-    if advance_past_tail and complete and passed and passed[0] != cursor_uuid:
+    if advance_past_tail and complete and passed:
         # ``passed`` is at or after every collected message: _collect updates it
         # before it appends a message, so nothing uncaptured lies before it.
-        cursor_uuid = passed[0]
-        _write_cursor(cursor_file, session, *passed)
+        position = passed
+    if complete:
+        # Only a finished run stamps the cursor; every write above drops the stamp.
+        # A transcript with no uuid yet (summary lines only) is stamped too, with
+        # no position: once it changes, capture restarts from its first byte.
+        _write_cursor(cursor_file, session, *(position or ("", 0)), kind, stamp)
     return _result(
         "captured",
         stop_cause,
@@ -464,8 +596,9 @@ def capture_transcript(
         messages=processed,
         remaining_in_window=len(pending) - processed,
         complete=complete,
-        cursor=cursor_uuid,
+        cursor=position[0] if position is not None else "",
         transcript_bytes=size,
+        session_kind=kind,
         **({"offset": refused_at} if refused_at >= 0 else {}),
         **counts,
     )
@@ -490,11 +623,14 @@ __all__ = [
     "MAX_MESSAGES_PER_RUN",
     "MAX_RUN_SECONDS",
     "REFUSAL_CAUSES",
+    "SESSION_KINDS",
     "capture_transcript",
     "count_session_messages",
     "cursor_path",
+    "is_summarization_transcript",
     "main",
     "standing_refusal",
+    "transcript_cwd_inside",
     "write_json_atomic",
 ]
 

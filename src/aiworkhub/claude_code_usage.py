@@ -190,6 +190,28 @@ def _matching_project_dirs(projects_root: Path, slug: str) -> list[Path]:
         return []
 
 
+def _sibling_project_dirs(projects_root: Path, slug: str) -> list[Path]:
+    """Project directories whose slug extends ``slug`` by a separator (case-insensitive).
+
+    Claude Code names a project by its launch directory, so a session started in
+    a subdirectory or worktree of the repository lands here (NF-2026-02899).  A
+    slug is lossy -- ``repo-old`` and ``repo/old`` share one -- so these are only
+    candidates: a caller must judge each transcript's recorded cwd before use.
+    """
+
+    try:
+        if not projects_root.is_dir():
+            return []
+        prefix = slug.lower() + "-"
+        return sorted(
+            entry
+            for entry in projects_root.iterdir()
+            if entry.is_dir() and entry.name.lower().startswith(prefix)
+        )
+    except OSError:
+        return []
+
+
 _SYNTHETIC_MODEL = "<synthetic>"
 
 
