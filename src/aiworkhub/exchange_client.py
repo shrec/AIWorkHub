@@ -84,12 +84,15 @@ __all__ = [
     "signature",
     "push_report",
     "pull_problems",
+    "sync",
     "confirm_fix",
     "hello_cache_info",
 ]
 
 EXCHANGE_PARTS: tuple[str, ...] = (".aiworkhub", "runtime", "exchange")
 CONFIG_NAME = "client.json"
+# sync() records its last outcome here, beside client.json; it never holds the token.
+SYNC_STATUS_NAME = "sync_status.json"
 INBOX_NAME = "inbox"
 INBOX_RELATIVE = "/".join((*EXCHANGE_PARTS, INBOX_NAME))
 INBOX_SCHEMA_ID = "aiworkhub.exchange_inbox_problem.v1"
@@ -1010,12 +1013,23 @@ def hello_cache_info() -> dict[str, int]:
         return {**_HELLO_STATS, "entries": len(_HELLO_SENT), "limit": HELLO_CACHE_LIMIT}
 
 
-def _say_hello(config: ExchangeConfig, hello: dict[str, Any]) -> dict[str, Any] | None:
-    """POST /hello once per process for this server, hub and label; None once said."""
+def _hello_body(config: ExchangeConfig) -> dict[str, Any]:
+    return {"hub_id": config.hub_id, "label": config.label, "version": __version__}
+
+
+def _say_hello(
+    config: ExchangeConfig, hello: dict[str, Any], *, force: bool = False
+) -> dict[str, Any] | None:
+    """POST /hello once per process for this server, hub and label; None once said.
+
+    ``force`` sends it regardless of the memo -- the server's last_seen only moves, and a
+    restarted server only relearns the hub, when a hello arrives -- and records a
+    success in the memo as the first hello does.
+    """
 
     key = (config.url, config.hub_id, config.label)
     with _HELLO_LOCK:
-        if key in _HELLO_SENT:
+        if not force and key in _HELLO_SENT:
             _HELLO_SENT.move_to_end(key)
             _HELLO_STATS["hits"] += 1
             return None
@@ -1025,9 +1039,23 @@ def _say_hello(config: ExchangeConfig, hello: dict[str, Any]) -> dict[str, Any] 
         return reply
     with _HELLO_LOCK:
         _HELLO_SENT[key] = None
+        _HELLO_SENT.move_to_end(key)
         while len(_HELLO_SENT) > HELLO_CACHE_LIMIT:
             _HELLO_SENT.popitem(last=False)
     return None
+
+
+def _greet(root: Path, config: ExchangeConfig, *, force: bool = False) -> dict[str, Any] | None:
+    """The hello behind the ``private_names`` guard: None once said, else the refusal.
+
+    A private-name hit in the hello sends nothing (``private_name_refused``).
+    """
+
+    hello = _hello_body(config)
+    hit = private_names.refusal(root, "exchange_hello", hello)
+    if hit is not None:
+        return _refusal("private_name_refused", hit)
+    return _say_hello(config, hello, force=force)
 
 
 def _problem_id(raw: Any) -> str | None:
@@ -1059,7 +1087,7 @@ def push_report(repo: str | os.PathLike[str], report: Any) -> dict[str, Any]:
     body, cause = _report_body(config.hub_id, report)
     if body is None:
         return _refusal("exchange_report_invalid", cause)
-    hello = {"hub_id": config.hub_id, "label": config.label, "version": __version__}
+    hello = _hello_body(config)
     for table, values in (("exchange_report", body), ("exchange_hello", hello)):
         hit = private_names.refusal(root, table, values)
         if hit is not None:
@@ -1176,6 +1204,9 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
             "exchange_status_invalid",
             "status must be empty or one of: " + ", ".join(PROBLEM_STATUSES),
         )
+    unsaid = _greet(root, config)
+    if unsaid is not None:
+        return unsaid
     reply = _request(config, "GET", "/problems" + (f"?status={wanted}" if wanted else ""))
     if not reply["ok"]:
         return reply
@@ -1213,6 +1244,62 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
         "truncated": truncated,
         "inbox_dir": INBOX_RELATIVE,
     }
+
+
+def _sync_status(reply: Mapping[str, Any]) -> dict[str, Any]:
+    """The sync_status.json body for one attempt: its outcome and, when it pulled, counts.
+
+    ``error`` is the refusal's name alone, never its detail, and no field can hold the token.
+    """
+
+    ok = reply.get("ok") is True
+    error = None if ok else reply.get("error")
+    return {
+        "ok": ok,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "error": error if isinstance(error, str) else (None if ok else "exchange_sync_failed"),
+        "pulled": reply.get("pulled", 0) if ok else 0,
+        "new": reply.get("new", 0) if ok else 0,
+    }
+
+
+def _write_sync_status(root: Path, status: Mapping[str, Any]) -> None:
+    """Persist ``status`` to sync_status.json, owner-only, inside the checked exchange
+    directory. Best effort by design: a status that cannot be written (an unsafe
+    directory, a refused ACL, an I/O error) is dropped and the attempt's own reply still
+    reports the outcome."""
+
+    try:
+        directory = _contained_dir(root, EXCHANGE_PARTS)
+        if directory is None:
+            return
+        _write_atomic(directory / SYNC_STATUS_NAME, _json_bytes(status), owner_only=True)
+    except (OSError, _AclRefused, UnicodeEncodeError, RecursionError):
+        return
+
+
+def sync(repo: str | os.PathLike[str]) -> dict[str, Any]:
+    """Make this hub visible on the exchange server and pull its new problems.
+
+    Exchange off (no client.json, empty url): ``exchange_disabled``, no socket and no
+    status file. Otherwise the hello passes ``private_names.refusal`` as push_report's
+    does (a hit sends nothing: ``private_name_refused``), is sent even when this process
+    said one before -- it moves the server's last_seen, and a restarted server with an
+    empty database learns the hub again -- and is followed by ``pull_problems(repo,
+    "new")``. The outcome is written to ``sync_status.json`` = ``{ok, at, error, pulled,
+    new}``; the token never is. Returns the pull's reply or the refusal.
+    """
+
+    root = Path(repo)
+    config = load_config(root)
+    if not isinstance(config, ExchangeConfig):
+        if config.get("error") != "exchange_disabled":
+            _write_sync_status(root, _sync_status(config))
+        return config
+    refused = _greet(root, config, force=True)
+    reply = refused if refused is not None else pull_problems(root, "new")
+    _write_sync_status(root, _sync_status(reply))
+    return reply
 
 
 def confirm_fix(repo: str | os.PathLike[str], problem_id: Any, verdict: str) -> dict[str, Any]:

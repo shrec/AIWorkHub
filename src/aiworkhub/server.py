@@ -12124,6 +12124,26 @@ def _ensure_hub_mail_listener_safely() -> None:
         )
 
 
+def _start_exchange_sync_safely(root: Path, holder: list) -> None:
+    """Start the Exchange auto-sync thread (NF-2026-02938) off the stdio thread.
+
+    The import pulls in the whole Exchange client (ctypes, http.client,
+    urllib.request) and holds the GIL the stdio reader needs, so like the
+    retention sweep (NF-2026-02053) it waits for the first tools/list reply or
+    the bounded startup delay. Exchange is additive: a runner that cannot start
+    must not take MCP down.
+    """
+    _FIRST_TOOLS_LIST_SERVED.wait(timeout=_STARTUP_SWEEP_MAX_DELAY_SECONDS)
+    if _STARTUP_SWEEP_CANCELLED.is_set():
+        return
+    try:
+        from . import exchange_sync
+
+        holder.append(exchange_sync.start(root))
+    except Exception:
+        pass
+
+
 def _start_task_reconciler_safely(root: Path) -> None:
     """Start the task reconciler without ever making MCP unavailable.
 
@@ -12356,6 +12376,18 @@ def main() -> None:
         name=f"aiworkhub-host-job-reconcile-{abs(hash(str(root))) & 0xffff:x}",
         daemon=True,
     ).start()
+    # NF-2026-02938: a configured Exchange client says hello and pulls on its own --
+    # now, when client.json changes and every 10 minutes -- so the LAN server sees this
+    # hub without a manual tool call. The import and the start both run on a daemon
+    # thread, never the stdio thread, so `initialize` does not wait for them; off
+    # (no client.json, empty url) it opens no socket. Both backends enter here.
+    exchange_sync_runners: list = []
+    threading.Thread(
+        target=_start_exchange_sync_safely,
+        args=(root, exchange_sync_runners),
+        name=f"aiworkhub-exchange-sync-start-{abs(hash(str(root))) & 0xffff:x}",
+        daemon=True,
+    ).start()
     try:
         mcp.run()
     finally:
@@ -12365,6 +12397,8 @@ def main() -> None:
         _STARTUP_SWEEP_CANCELLED.set()
         _FIRST_TOOLS_LIST_SERVED.set()
         retention_thread.join(timeout=_STARTUP_SWEEP_JOIN_SECONDS)
+        for runner in exchange_sync_runners:
+            runner.stop()
         task_reconciler.stop_reconciler(root)
 
 

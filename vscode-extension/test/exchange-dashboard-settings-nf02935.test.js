@@ -86,7 +86,7 @@ const OTHER_TOKEN = `nf02935-${"c3".repeat(16)}`;
 const HUB_ID = "0123456789abcdef";
 const REPO_IDS = [`repo_${"0123456789abcdef".repeat(2)}`, `repo_${"fedcba9876543210".repeat(2)}`];
 const POSIX = process.platform !== "win32";
-const UNBOUND = Object.freeze({ server_url: "", label: "", token_stored: false, repository_bound: false });
+const UNBOUND = Object.freeze({ server_url: "", label: "", token_stored: false, repository_bound: false, sync: null });
 const client = { callTool: async () => ({ ok: true, revision: 7, features: { context_graph: true } }) };
 
 // The AppContainer validation lane resolves no real path (realpath fails EPERM), so
@@ -277,7 +277,7 @@ test("updateExchangeSettings writes the bound repository's url and label, keepin
     assert.deepStrictEqual(errorsOf(view), []);
     assert.deepStrictEqual(readClient(repo.root), { url: SERVER_URL, label: "lab hub" });
     if (POSIX) assert.strictEqual(fs.statSync(clientFileOf(repo.root)).mode & 0o777, 0o600);
-    assert.deepStrictEqual(exchangeOf(view), { server_url: SERVER_URL, label: "lab hub", token_stored: false, repository_bound: true });
+    assert.deepStrictEqual(exchangeOf(view), { server_url: SERVER_URL, label: "lab hub", token_stored: false, repository_bound: true, sync: null });
     assert.ok(view.posted.some((message) => (
       message.type === "notification" && message.message === "Exchange server saved for this repository"
     )));
@@ -287,7 +287,7 @@ test("updateExchangeSettings writes the bound repository's url and label, keepin
     view = makeView();
     await updateExchangeSettings(view, OTHER_URL, "", { client });
     assert.deepStrictEqual(readClient(repo.root), { url: OTHER_URL, label: "", token: TOKEN, hub_id: HUB_ID, note: 1 });
-    assert.deepStrictEqual(exchangeOf(view), { server_url: OTHER_URL, label: "", token_stored: true, repository_bound: true });
+    assert.deepStrictEqual(exchangeOf(view), { server_url: OTHER_URL, label: "", token_stored: true, repository_bound: true, sync: null });
     // An empty url turns the exchange off and leaves the stored token alone.
     view = makeView();
     await updateExchangeSettings(view, "", "lab", { client });
@@ -322,8 +322,8 @@ test("two repositories keep independent exchange settings", { skip: LANE_SKIP },
     assert.deepStrictEqual(readClient(second.root), { url: OTHER_URL, label: "second hub", token: TOKEN });
     // Each window's dashboard shows its own repository's file.
     for (const [repo, expected] of [
-      [first, { server_url: SERVER_URL, label: "first hub", token_stored: false, repository_bound: true }],
-      [second, { server_url: OTHER_URL, label: "second hub", token_stored: true, repository_bound: true }],
+      [first, { server_url: SERVER_URL, label: "first hub", token_stored: false, repository_bound: true, sync: null }],
+      [second, { server_url: OTHER_URL, label: "second hub", token_stored: true, repository_bound: true, sync: null }],
     ]) {
       bindActiveRepoIdentityForTest(repo);
       const view = makeView();
@@ -408,7 +408,7 @@ test("the token never appears in any webview payload or message", { skip: LANE_S
     const view = makeView();
     await pushSettings(view, { client });
     // Not vacuous: the payload does report the stored token -- as a boolean alone.
-    assert.deepStrictEqual(exchangeOf(view), { server_url: SERVER_URL, label: "lab", token_stored: true, repository_bound: true });
+    assert.deepStrictEqual(exchangeOf(view), { server_url: SERVER_URL, label: "lab", token_stored: true, repository_bound: true, sync: null });
     await updateExchangeSettings(view, SERVER_URL, "lab 2", { client });
     await updateExchangeSettings(view, "ftp://exchange-host", "", { client });
     inputAnswer = OTHER_TOKEN;
@@ -423,7 +423,7 @@ test("the token never appears in any webview payload or message", { skip: LANE_S
     writeClient(repo.root, `{"token": "${TOKEN}", `);
     await pushSettings(view, { client });
     assert.deepStrictEqual(exchangeOf(view), {
-      server_url: "", label: "", token_stored: false, repository_bound: true, file_error: "existing_invalid_json",
+      server_url: "", label: "", token_stored: false, repository_bound: true, sync: null, file_error: "existing_invalid_json",
     });
     const everything = JSON.stringify([view.posted, seen.errors, seen.statuses]);
     for (const token of [TOKEN, OTHER_TOKEN]) {
@@ -464,7 +464,7 @@ test("the token command writes the masked entry into the bound repository's clie
     inputAnswer = TOKEN;
     assert.strictEqual(await setExchangeTokenCommand(), "stored");
     assert.deepStrictEqual(readClient(fresh.root), { token: TOKEN });
-    assert.deepStrictEqual(exchangeDashboardSettings(fresh), { server_url: "", label: "", token_stored: true, repository_bound: true });
+    assert.deepStrictEqual(exchangeDashboardSettings(fresh), { server_url: "", label: "", token_stored: true, repository_bound: true, sync: null });
   });
 });
 
@@ -638,4 +638,63 @@ test("a path-like label round-trips unredacted and an over-long url is refused",
     assert.deepStrictEqual(errorsOf(view), ["invalid_exchange_settings_update"]);
     assert.strictEqual(fs.readFileSync(clientFileOf(repo.root), "utf8"), before);
   });
+});
+
+// NF-2026-02938: the client's own sync (exchange_client.sync) records its last outcome in
+// sync_status.json beside client.json; the dashboard shows {ok, at, error} from it and
+// never the token or a path.
+const syncStatusFileOf = (root) => path.join(path.dirname(clientFileOf(root)), "sync_status.json");
+
+test("the settings payload carries exchange.sync {ok, at, error} from sync_status.json, never the token", { skip: LANE_SKIP }, async () => {
+  await withSandbox(async (sandbox) => {
+    const repo = initializeRepo(path.join(sandbox, "repo"), REPO_IDS[0]);
+    writeClient(repo.root, { url: SERVER_URL, label: "lab", token: TOKEN, hub_id: HUB_ID });
+    bindActiveRepoIdentityForTest(repo);
+    // No status yet: nothing to show.
+    assert.strictEqual(exchangeDashboardSettings(repo).sync, null);
+
+    const at = "2026-12-21T10:00:00Z";
+    fs.writeFileSync(syncStatusFileOf(repo.root), JSON.stringify({
+      ok: true, at, error: null, pulled: 3, new: 1, token: TOKEN, path: "/home/user/repo",
+    }));
+    assert.deepStrictEqual(exchangeDashboardSettings(repo).sync, { ok: true, at, error: "" });
+    const view = makeView();
+    await pushSettings(view, { client });
+    assert.deepStrictEqual(exchangeOf(view), {
+      server_url: SERVER_URL, label: "lab", token_stored: true, repository_bound: true, sync: { ok: true, at, error: "" },
+    });
+    assert.ok(!JSON.stringify(view.posted).includes(TOKEN), "the token must never reach the webview");
+
+    fs.writeFileSync(syncStatusFileOf(repo.root), JSON.stringify({ ok: false, at, error: "exchange_unreachable", pulled: 0, new: 0 }));
+    assert.deepStrictEqual(exchangeDashboardSettings(repo).sync, { ok: false, at, error: "exchange_unreachable" });
+    // An error that is not a bare code (a path, a sentence) is never passed on.
+    fs.writeFileSync(syncStatusFileOf(repo.root), JSON.stringify({ ok: false, at, error: "failed at /home/user/repo" }));
+    assert.deepStrictEqual(exchangeDashboardSettings(repo).sync, { ok: false, at, error: "exchange_sync_failed" });
+    // Unusable status files read as no status.
+    for (const garbage of ["{not json", "[]", JSON.stringify({ at }), JSON.stringify({ ok: "yes" }), "x".repeat(70 * 1024)]) {
+      fs.writeFileSync(syncStatusFileOf(repo.root), garbage);
+      assert.strictEqual(exchangeDashboardSettings(repo).sync, null, garbage.slice(0, 20));
+    }
+    fs.rmSync(syncStatusFileOf(repo.root));
+    fs.mkdirSync(syncStatusFileOf(repo.root));
+    assert.strictEqual(exchangeDashboardSettings(repo).sync, null, "a directory is not a status file");
+  });
+});
+
+test("the Exchange block shows the last sync: Connected, Not connected: <code>, or nothing", () => {
+  const syncLines = (sync) => renderExchangeBlock({ ...UNBOUND, repository_bound: true, sync })
+    .filter((element) => element.dataset.exchangeSync !== undefined);
+  assert.deepStrictEqual(syncLines(null), []);
+  assert.deepStrictEqual(syncLines(undefined), []);
+  assert.deepStrictEqual(syncLines({ ok: "yes" }), []);
+  const at = "2026-12-21T10:00:00Z";
+  const [connected] = syncLines({ ok: true, at, error: "" });
+  assert.strictEqual(connected.textContent, `Connected \u00b7 last sync ${new Date(at).toLocaleString()}`);
+  const [undated] = syncLines({ ok: true, at: "", error: "" });
+  assert.strictEqual(undated.textContent, "Connected");
+  const [refused] = syncLines({ ok: false, at, error: "exchange_unreachable" });
+  assert.strictEqual(refused.textContent, "Not connected: exchange_unreachable");
+  // An unreadable client.json shows no sync line: its own error is what matters.
+  const unreadable = renderExchangeBlock({ ...UNBOUND, repository_bound: true, file_error: "existing_invalid_json", sync: { ok: true, at, error: "" } });
+  assert.ok(!unreadable.some((element) => element.dataset.exchangeSync !== undefined));
 });

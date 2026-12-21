@@ -6561,6 +6561,21 @@ function renderSettings(payload, options = {}) {
     setToken.dataset.exchangeSetToken = "true";
     for (const control of [urlInput, labelInput, save, setToken]) control.disabled = !bound;
     controls.append(urlInput, labelInput, save, tokenState, setToken);
+    // NF-2026-02938: the client's own last hello+pull outcome ({ok, at, error}); nothing
+    // is shown while no status exists.
+    const syncStatus = exchange.sync && typeof exchange.sync === "object" ? exchange.sync : null;
+    if (syncStatus && typeof syncStatus.ok === "boolean" && !fileError) {
+      let syncText = `Not connected: ${String(syncStatus.error || "exchange_sync_failed")}`;
+      if (syncStatus.ok) {
+        const syncedAt = new Date(String(syncStatus.at || ""));
+        syncText = Number.isNaN(syncedAt.getTime())
+          ? "Connected"
+          : `Connected \u00b7 last sync ${syncedAt.toLocaleString()}`;
+      }
+      const syncState = createElement("small", "", syncText);
+      syncState.dataset.exchangeSync = syncStatus.ok ? "connected" : "disconnected";
+      controls.append(syncState);
+    }
     row.append(copy, controls);
     sections.features.append(row);
   }

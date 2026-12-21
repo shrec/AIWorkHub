@@ -11721,8 +11721,25 @@ function writeExchangeClientConfig(root, updates) {
  * client.json that cannot be read adds file_error (unsafe_path or
  * existing_<cause>, the writer's own refusal) and shows empty values, which the
  * writer then refuses to overwrite. */
+// NF-2026-02938: src/aiworkhub/exchange_client.py's sync() writes its last outcome to
+// sync_status.json = {ok, at, error, pulled, new} beside client.json. The dashboard gets
+// {ok, at, error} only -- read bounded and lstat-checked exactly like client.json, with
+// `error` kept to a bare code -- and never the token or a path. null: no usable status.
+const EXCHANGE_SYNC_STATUS_FILE_NAME = "sync_status.json";
+const EXCHANGE_SYNC_ERROR_CODE = /^[A-Za-z0-9_.:-]{1,80}$/;
+
+function readExchangeSyncStatus(dir) {
+  const status = readExchangeClientFile(path.join(dir, EXCHANGE_SYNC_STATUS_FILE_NAME));
+  if (!status.exists || status.error || typeof status.value.ok !== "boolean") return null;
+  const at = typeof status.value.at === "string" && status.value.at.length <= 40 ? status.value.at : "";
+  const code = typeof status.value.error === "string" && EXCHANGE_SYNC_ERROR_CODE.test(status.value.error)
+    ? status.value.error
+    : "";
+  return { ok: status.value.ok, at, error: status.value.ok ? "" : code || "exchange_sync_failed" };
+}
+
 function exchangeDashboardSettings(repoIdentity) {
-  const settings = { server_url: "", label: "", token_stored: false, repository_bound: false };
+  const settings = { server_url: "", label: "", token_stored: false, repository_bound: false, sync: null };
   const root = initializedRepositoryRoot(repoIdentity);
   if (!root) return settings;
   settings.repository_bound = true;
@@ -11732,7 +11749,13 @@ function exchangeDashboardSettings(repoIdentity) {
   const existing = readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME));
   if (existing.error) return { ...settings, file_error: `existing_${existing.error}` };
   const text = (key) => (typeof existing.value[key] === "string" ? existing.value[key].trim() : "");
-  return { ...settings, server_url: text("url"), label: text("label"), token_stored: text("token") !== "" };
+  return {
+    ...settings,
+    server_url: text("url"),
+    label: text("label"),
+    token_stored: text("token") !== "",
+    sync: readExchangeSyncStatus(found.dir),
+  };
 }
 
 /** aiworkhub.exchangeSetToken, also the dashboard's "Set API key": ask for the

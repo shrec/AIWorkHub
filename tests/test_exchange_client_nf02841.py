@@ -887,7 +887,9 @@ def test_pull_rejects_hostile_problem_ids(
         "truncated": False,
         "inbox_dir": INBOX_RELATIVE,
     }
-    assert seen == [("GET", "/problems?status=new")]
+    # The pull says hello first, once per process (NF-2026-02938): the hub may already be known.
+    assert [call for call in seen if call[0] != "POST"] == [("GET", "/problems?status=new")]
+    assert seen[-1] == ("GET", "/problems?status=new")
     assert [path.name for path in exchange_client.inbox_dir(repo).iterdir()] == ["7.json"]
     written = {path.name for path in tmp_path.rglob("*") if path.is_file()}
     assert written == {"client.json", "7.json"}, "nothing lands outside the inbox"
@@ -1104,6 +1106,8 @@ def test_a_trickling_body_is_cut_off_at_the_one_request_deadline(
     # Every byte arrives well inside a per-read socket timeout, so only a deadline for the
     # whole request ends the read: the full body would take TRICKLE_BYTES intervals.
     _configure(repo, fake.url, "t" * 32, hub_id=HUB_ID)
+    # The hello is said once per process: say it now, so the trickled request is the GET.
+    exchange_client.pull_problems(repo)
     fake.trickle = True
     monkeypatch.setattr(exchange_client, "TIMEOUT_SECONDS", 0.5)
     reply = exchange_client.pull_problems(repo)

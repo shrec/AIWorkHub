@@ -380,6 +380,7 @@ assert.strictEqual(typeof pushSettings, "function");
       label: "",
       token_stored: false,
       repository_bound: true,
+      sync: null,
     });
     assert.ok(
       !fs.existsSync(path.join(repo, ".aiworkhub", "runtime", "exchange")),
