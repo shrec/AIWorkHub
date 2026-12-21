@@ -2503,6 +2503,40 @@ def identical_bytes_predecessor(
     }
 
 
+def replay_predates_recovery(
+    card: Any, replay: Any, *, carried_reviewer_request_id: str = "",
+) -> bool:
+    """Whether a hash-keyed replay names a report from before the card's recovery.
+
+    NF-2026-02945: ``recover_blocked_rework`` starts a new episode, and the
+    request launched after it is reviewed afresh. ``allowed_writes`` is not
+    part of the review contract (:data:`CONTRACT_IDENTITY_FIELDS`), so a
+    relaunch that re-presents the predecessor's bytes still matches the
+    pre-recovery chain's replay key -- and that replay names a reviewer bound
+    to the OLD request, which the accept fold never counts for the new one.
+    The lens was left ``required_reviewer_missing`` with no reviewer launched.
+
+    True when the card records a ``recovery_epoch`` and the replay's source
+    claim epoch is older than it (or unreadable: unknown never stands in for a
+    reviewer), unless the accept fold itself carries that same reviewer
+    (``carried_reviewer_request_id``, from :func:`identical_bytes_predecessor`
+    via ``carried_reviewer_evidence``). A never-recovered card is untouched.
+    """
+    if not isinstance(card, Mapping) or not isinstance(replay, Mapping):
+        return False
+    recovery_epoch = card.get("recovery_epoch")
+    if type(recovery_epoch) is not int or recovery_epoch < 1:
+        return False
+    try:
+        source_epoch = int(str(replay.get("source_claim_epoch") or ""))
+    except ValueError:
+        source_epoch = -1
+    if source_epoch >= recovery_epoch:
+        return False
+    reviewer = str(replay.get("reviewer_request_id") or "")
+    return not (reviewer and reviewer == str(carried_reviewer_request_id or ""))
+
+
 def target_identity_from_card(card: Any) -> dict[str, str]:
     """Read the candidate identity from where the finalizer actually writes it.
 
@@ -4492,6 +4526,33 @@ class ReviewOrchestrator:
         except (TypeError, ValueError):
             return {}
         return plan if isinstance(plan, dict) else {}
+
+    def _replay_voided_by_recovery(
+        self, identity: Mapping[str, Any], lens: str, replay: Mapping[str, Any],
+    ) -> bool:
+        """NF-2026-02945: a pre-recovery replay never stands in for this request.
+
+        :func:`replay_predates_recovery` decides it against the target's
+        canonical card, with the accept fold's own carried reviewer for the
+        lens. An unreadable target leaves the replay decision as it was: the
+        launch readiness gate reads the same status first and defers an
+        unreadable target, so no launch is bought on an unknown card.
+        """
+        target_task = str(identity["target_task_id"])
+        target_request = str(identity["target_request_id"])
+        try:
+            status = self.manager.status(target_request)
+        except Exception:  # noqa: BLE001 -- unreadable never voids, never launches
+            return False
+        card = status.get("task_card") if isinstance(status, Mapping) else None
+        if not replay_predates_recovery(card, replay):
+            return False
+        carried = _carried_lens_lookup(self.manager, card, target_task, target_request)
+        row = carried(lens) if carried is not None else None
+        carried_id = str(row.get("request_id") or "") if isinstance(row, Mapping) else ""
+        return replay_predates_recovery(
+            card, replay, carried_reviewer_request_id=carried_id,
+        )
 
     def _replay_source_receipt_missing(
         self,
@@ -7128,6 +7189,11 @@ class ReviewOrchestrator:
                 # reviewer_terminal_receipt_missing and leave the lens missing.
                 # Ignore the replay and launch a fresh reviewer below.
                 replay = {}
+            if replay and self._replay_voided_by_recovery(identity, action.lens, replay):
+                # NF-2026-02945: the report predates recover_blocked_rework and
+                # is bound to the old request, so the accept fold would leave
+                # this lens required_reviewer_missing. Launch a fresh reviewer.
+                replay = {}
             if replay:
                 # HASH-KEYED REPLAY. The bytes and the contract are identical to
                 # a candidate this lens already reported on, and that report was
@@ -8050,13 +8116,28 @@ class ReviewOrchestrator:
         receipts: Iterable[Mapping[str, Any]],
         attempts: list[dict[str, Any]],
         blocked_lens: str,
+        *,
+        replay_voided: str | None = None,
     ) -> tuple[str, str] | None:
-        """``(kind, reason)`` when this lens has no reviewer and nothing driving one."""
+        """``(kind, reason)`` when this lens has no reviewer and nothing driving one.
+
+        ``replay_voided`` (NF-2026-02945) names the reviewer request of a launch
+        that completed as a replay :func:`replay_predates_recovery` voids:
+        neither that receipt, the route attempt recording it, nor the accept it
+        fed is a reviewer for this request.
+        """
         launch_state, launch_failure = states.get(("launch", lens), ("", ""))
         accept_state, _accept_failure = states.get(("accept", lens), ("", ""))
-        if accept_state == "completed":
+        if accept_state == "completed" and replay_voided is None:
             return None
         driven = bool({launch_state, accept_state} & _LENS_DRIVING_ACTION_STATES)
+        if replay_voided is not None:
+            driven = launch_state in _LENS_DRIVING_ACTION_STATES
+            attempts = [
+                attempt for attempt in attempts
+                if not replay_voided
+                or str(attempt["reviewer_request_id"] or "") != replay_voided
+            ]
         if attempts:
             last = attempts[-1]
             reason = str(last["failure_reason"] or "")
@@ -8071,6 +8152,10 @@ class ReviewOrchestrator:
             if driven and not route_attempt_hold(reason) and len(attempts) < _MAX_ROUTE_ATTEMPTS:
                 return None  # The drain plans the successor this lens is still owed.
             return _LENS_BLOCKED, reason or "lens_route_attempts_retired"
+        if replay_voided is not None:
+            # NF-2026-02945: a launch completed as a pre-recovery replay bought
+            # no reviewer for this request; the lens is missing, not covered.
+            return _LENS_RELAUNCH, "replay_predates_recovery"
         launch_receipt = next(
             (
                 row for row in receipts
@@ -8087,6 +8172,36 @@ class ReviewOrchestrator:
         if launch_state == "failed":
             return _LENS_BLOCKED, launch_failure or "lens_launch_failed"
         return _LENS_RELAUNCH, launch_failure or "lens_never_launched"
+
+    def _recovery_voided_replays(
+        self,
+        launches: Mapping[str, review_lifecycle.ReviewAction],
+        receipts: Iterable[Mapping[str, Any]],
+    ) -> dict[str, str]:
+        """Per lens whose launch completed as a pre-recovery replay, its reviewer.
+
+        NF-2026-02945: such a chain settled with no reviewer for the current
+        request -- the target sat at ``required_reviewer_missing`` while lens
+        settlement read the replay receipt as coverage. One status read per
+        replayed lens, and only for chains that hold a replay at all.
+        """
+        voided: dict[str, str] = {}
+        for row in receipts:
+            lens = str(row.get("lens") or "")
+            replay = row.get("replay")
+            if (
+                row.get("action_type") != "launch"
+                or lens not in launches
+                or not isinstance(replay, Mapping)
+            ):
+                continue
+            reviewer = str(row.get("reviewer_request_id") or "")
+            if self._replay_voided_by_recovery(
+                launches[lens].descriptor["chain_identity"], lens,
+                {**replay, "reviewer_request_id": reviewer},
+            ):
+                voided[lens] = reviewer
+        return voided
 
     def _reconciled_lens_attempts(
         self,
@@ -8127,13 +8242,17 @@ class ReviewOrchestrator:
         }
         states = self._outbox_lens_states(chain_id)
         receipts = self._receipts(chain_id)
+        voided = self._recovery_voided_replays(launches, receipts)
         findings: list[tuple[str, str, str]] = []
         blocked_lens = ""
         for lens in required_lenses(self.db_path, chain_id):
             attempts, binding_fault = self._reconciled_lens_attempts(launches[lens], states)
             absence = (
                 (_LENS_BLOCKED, binding_fault) if binding_fault
-                else self._lens_absence(lens, states, receipts, attempts, blocked_lens)
+                else self._lens_absence(
+                    lens, states, receipts, attempts, blocked_lens,
+                    replay_voided=voided.get(lens),
+                )
             )
             if absence is not None:
                 findings.append((lens, *absence))
@@ -8162,6 +8281,14 @@ class ReviewOrchestrator:
                 # back, and spends nothing of the relaunch this lens is owed.
                 if lens in recorded and not recorded[lens].startswith(_LENS_WAITING_PREFIX):
                     continue  # Its one relaunch is spent and the reason is on record.
+                for attempt in self._route_attempts(chain_id, lens) if voided.get(lens) else ():
+                    # NF-2026-02945: the route attempt recording the voided
+                    # replay is not this lens's reviewer; retire it so the
+                    # relaunch plans a fresh one instead of resuming it.
+                    if str(attempt["reviewer_request_id"] or "") == voided[lens]:
+                        self._retire_route_attempt(
+                            launches[lens], attempt, "replay_predates_recovery",
+                        )
                 reason = self._relaunch_absent_lens(launches[lens], budget)
                 if not reason:
                     continue
