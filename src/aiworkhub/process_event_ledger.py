@@ -725,12 +725,67 @@ def _append_repeats_latest(
             _APPEND_DIGESTS[resolved] = index
             while len(_APPEND_DIGESTS) > _APPEND_DIGEST_MAX_LEDGERS:
                 _APPEND_DIGESTS.popitem(last=False)
-            return False
-        assert index is not None
-        latest = index.digests.get(request_key)
+            latest = None
+        else:
+            assert index is not None
+            latest = index.digests.get(request_key)
     # A spill is merged by timestamp and never seen by the index, so its row
     # may be the request's real latest one: never skip while one exists.
-    return latest == _snapshot_digest(row) and not _spill_present(path)
+    if _spill_present(path):
+        return False
+    digest = _snapshot_digest(row)
+    if latest is not None:
+        return latest == digest
+    return _replays_archived_latest(path, request_key, row, digest)
+
+
+# Bound on the active file's first line read to date it (NF-2026-02926); a
+# longer first row leaves the active file undated, so the guard appends.
+_ACTIVE_FIRST_ROW_MAX_BYTES = 1024 * 1024
+
+
+def _active_first_order_key(path: Path) -> str | None:
+    """The merge key (``timestamp``) of the active file's first complete row,
+    or ``None`` when it has none or cannot be read within the bound."""
+
+    try:
+        with path.open("rb") as handle:
+            line = handle.readline(_ACTIVE_FIRST_ROW_MAX_BYTES)
+    except OSError:
+        return None
+    row = _parse_ledger_line(line) if line.endswith(b"\n") else None
+    return (_merge_order_key(row) or None) if row is not None else None
+
+
+def _replays_archived_latest(
+    path: Path, request_key: str, row: Mapping[str, Any], digest: bytes
+) -> bool:
+    """True when ``row`` re-records the request's latest persisted row from
+    rotated history (NF-2026-02926).
+
+    The digest index only knows rows this process saw appended, so a fresh
+    process -- or one whose followed inode retention rewrote -- knew nothing
+    about a request whose rows were all rotated away, and a reconciler
+    re-recording that request's weeks-old terminal snapshot wrote it to the
+    live log again on every pass. Only a row dated before the active file's
+    first row can be such a replay, so only that row pays one exact
+    single-key lookup (``latest_event``, through the key indexes); every
+    ordinary append, dated now, never does. Anything unknown appends."""
+
+    stamp = row.get("timestamp")
+    if not isinstance(stamp, str) or not stamp:
+        return False
+    first = _active_first_order_key(path)
+    if first is None or not stamp < first:
+        return False
+    try:
+        persisted = latest_event(path, request_key, replace=True)
+    except (OSError, ValueError, RecursionError):
+        return False
+    if persisted is None or _snapshot_digest(persisted) != digest:
+        return False
+    _count_retention("replay_skipped")
+    return True
 
 
 def _record_append(
@@ -952,6 +1007,11 @@ _RETENTION_STATS: dict[str, int] = {
     "summary_held": 0,
     # Archives the forced fold rewrote (NF-2026-02791).
     "folded": 0,
+    # Whole rotated segments deleted past the history bound (NF-2026-02921).
+    "archives_deleted": 0,
+    # Unchanged snapshots of archived history the append guard did not
+    # re-append to the active file (NF-2026-02926).
+    "replay_skipped": 0,
 }
 
 
@@ -1487,19 +1547,39 @@ def enforce_archive_retention(
     *,
     max_archive_bytes: int = ARCHIVE_LEDGER_MAX_BYTES,
     merge_bytes: int = ACTIVE_LEDGER_MAX_BYTES,
+    max_history_bytes: int | None = None,
+    max_age_seconds: float | None = None,
 ) -> bool:
     """One bounded retention pass outside a rotation, under the single-writer
     append lock: a periodic janitor drains a backlog (and summarizes archives
     with the registered policy) even in a process that never rotates.
+    ``max_history_bytes`` / ``max_age_seconds`` additionally delete whole
+    rotated segments, oldest first, while the rotated history is over that
+    many bytes or a segment is older than that (NF-2026-02921); an invalid
+    bound raises ``ValueError`` naming it.
     ``False`` when there is no rotated history or no step was due; a failure
     is counted, never raised (a held append lock raises ``TimeoutError``)."""
 
+    if max_history_bytes is not None and (
+        type(max_history_bytes) is not int or max_history_bytes < 0
+    ):
+        raise ValueError("process_event_history_bytes_invalid")
+    if max_age_seconds is not None and not (
+        isinstance(max_age_seconds, (int, float))
+        and not isinstance(max_age_seconds, bool)
+        and max_age_seconds > 0
+    ):
+        raise ValueError("process_event_history_age_invalid")
     if not any(item != path for item in ledger_paths(path)):
         return False
     with _append_lock(path):
         try:
             return _apply_archive_retention(
-                path, max_archive_bytes=max_archive_bytes, merge_bytes=merge_bytes
+                path,
+                max_archive_bytes=max_archive_bytes,
+                merge_bytes=merge_bytes,
+                max_history_bytes=max_history_bytes,
+                max_age_seconds=max_age_seconds,
             )
         except (OSError, ValueError, RecursionError):
             _count_retention("failed")
@@ -2111,17 +2191,89 @@ def _fold_step(
     return False
 
 
+# --- Whole-segment deletion (NF-2026-02921) ----------------------------------
+#
+# Compaction, summaries and the forced fold only ever remove rows, so a
+# history of distinct rows stayed over budget for good (measured: 28 rotated
+# segments, 940 MB against a 384 MiB bound; on another install a 950 MB
+# history made launch and status block the MCP server for minutes). A janitor
+# pass (``enforce_archive_retention`` given ``max_history_bytes`` and/or
+# ``max_age_seconds``; task hygiene passes ``ARCHIVE_LEDGER_MAX_BYTES`` and
+# the repository's ``logs_days``) therefore deletes whole rotated segments,
+# oldest first, while the rotated history is over ``max_history_bytes`` or
+# the segment is older than ``max_age_seconds``. A segment's age is its
+# rotation stamp (``_archive_rotated_at``): it was rotated after its newest
+# row was appended and a merge keeps its newest member's name, so the stamp
+# bounds the newest row from above; an unparsable name is never old enough.
+#
+# Deletion only removes an oldest prefix (history stays one contiguous suffix
+# ending at the active file), never touches a spill or the active file, and
+# never runs while a merge is pending: the pending target holds its hidden
+# members' rows, and deleting it would make ``_finish_pending_merge`` read
+# the members as the only copy and show them again. Each segment is emptied,
+# then unlinked (``_retire_member``); a crash between two segments leaves a
+# shorter prefix the next pass continues, a segment whose retire fails stops
+# the pass, and an emptied segment whose unlink failed holds no rows and is
+# removed by a later pass. Nothing is ever written to the active file: a
+# deleted row is gone, never replayed. Rotations never delete, so their
+# status parity with the unbounded history (NF-2026-02443/02791) holds.
+
+
+def _delete_rotated_history(
+    path: Path,
+    manifest: dict[str, Any],
+    *,
+    max_history_bytes: int | None,
+    max_age_seconds: float | None,
+) -> list[str]:
+    """Delete the oldest whole rotated segments (see the section comment);
+    returns the deleted names, oldest first."""
+
+    if (max_history_bytes is None and max_age_seconds is None) or manifest[
+        "pending"
+    ] is not None:
+        return []
+    archives = [
+        item for item in ledger_paths(path) if item != path and not _is_spill(path, item)
+    ]
+    sizes = [_archive_mark(item)[0] for item in archives]
+    remaining = sum(sizes)
+    cutoff = None if max_age_seconds is None else time.time() - max_age_seconds
+    deleted: list[str] = []
+    for archive, size in zip(archives, sizes):
+        rotated = _archive_rotated_at(archive.name)
+        expired = cutoff is not None and rotated is not None and rotated < cutoff
+        over = max_history_bytes is not None and remaining > max_history_bytes
+        if not (expired or over or size == 0):
+            break
+        if not _retire_member(archive):
+            break
+        remaining -= size
+        deleted.append(archive.name)
+        for table in ("compacted", "order", "deferred", "summarized", "held"):
+            manifest.setdefault(table, {}).pop(archive.name, None)
+    if deleted:
+        _count_retention("archives_deleted", len(deleted))
+        _retire_archive_indexes(path, deleted)
+    return deleted
+
+
 def _apply_archive_retention(
     path: Path,
     *,
     max_archive_bytes: int,
     merge_bytes: int,
     policy: ArchiveSummaryPolicy | None = None,
+    max_history_bytes: int | None = None,
+    max_age_seconds: float | None = None,
 ) -> bool:
     """Run at most ``_RETENTION_STEPS_PER_CALL`` retention steps; ``True``
-    when one ran (more may be due: the next rotation continues). ``policy``
-    defaults to the one registered for ``path`` (``register_archive_summary``);
-    without one no archive is summarized (NF-2026-02749)."""
+    when one ran or a segment was deleted (more may be due: the next
+    rotation continues). ``policy`` defaults to the one registered for
+    ``path`` (``register_archive_summary``); without one no archive is
+    summarized (NF-2026-02749). ``max_history_bytes`` / ``max_age_seconds``
+    first delete whole rotated segments (``_delete_rotated_history``,
+    NF-2026-02921); both ``None`` (every rotation) deletes nothing."""
 
     if policy is None:
         policy = _summary_policy(path)
@@ -2138,6 +2290,12 @@ def _apply_archive_retention(
         # their indexes and checkpoints could only be rejected and rebuilt.
         _retire_archive_indexes(path, retiring)
     _remove_orphan_compactions(path)
+    deleted = _delete_rotated_history(
+        path,
+        manifest,
+        max_history_bytes=max_history_bytes,
+        max_age_seconds=max_age_seconds,
+    )
     steps = 0
     while steps < _RETENTION_STEPS_PER_CALL and _retention_step(
         path,
@@ -2168,7 +2326,7 @@ def _apply_archive_retention(
     )
     if remaining > max_archive_bytes:
         _count_retention("over_budget")
-    return bool(steps)
+    return bool(steps or deleted)
 
 
 def _iter_ledger_file(path: Path) -> Iterator[dict[str, Any]]:

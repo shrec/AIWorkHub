@@ -1279,14 +1279,18 @@ def run_automatic_hygiene(
         return summary
     # The process ledger's terminal-request archives are summarized by this
     # process's rotations and by one bounded retention pass per hygiene run
-    # (NF-2026-02749), so a backlog drains even where nothing rotates. A
-    # failure (e.g. a held append lock) only leaves archives as they are and
-    # is counted in ``ledger_retention_stats``; it never fails hygiene.
+    # (NF-2026-02749), so a backlog drains even where nothing rotates. The
+    # same pass deletes whole rotated segments, oldest first, past
+    # ``ARCHIVE_LEDGER_MAX_BYTES`` or older than the policy's ``logs_days``
+    # (NF-2026-02921). A failure (e.g. a held append lock) only leaves
+    # archives as they are and is counted in ``ledger_retention_stats``; it
+    # never fails hygiene.
     try:
         from . import process_event_ledger
 
         process_event_ledger.enforce_archive_retention(
-            register_process_ledger_summary(root)
+            register_process_ledger_summary(root),
+            **process_ledger_history_bounds(root),
         )
     except (OSError, ValueError):
         pass
@@ -1463,6 +1467,22 @@ def register_process_ledger_summary(root: Path | str) -> Path:
         path, lambda requests: terminal_ledger_requests(root, requests)
     )
     return path
+
+
+def process_ledger_history_bounds(root: Path | str) -> dict[str, Any]:
+    """The whole-segment deletion bounds hygiene applies to ``root``'s process
+    event ledger (NF-2026-02921): ``ARCHIVE_LEDGER_MAX_BYTES`` of rotated
+    history, and segments no older than the repository policy's
+    ``logs_days`` (owned by ``terminal_log_retention``). A non-positive
+    ``logs_days`` disables the age bound, never deletes everything."""
+
+    from . import process_event_ledger, terminal_log_retention
+
+    days = terminal_log_retention._logs_days(Path(root))
+    return {
+        "max_history_bytes": process_event_ledger.ARCHIVE_LEDGER_MAX_BYTES,
+        "max_age_seconds": float(days) * 86400.0 if days > 0 else None,
+    }
 
 
 def _task_has_local_history(root: Path | str, task_id: str, *, retained_fn: Any = None) -> bool:
