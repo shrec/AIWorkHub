@@ -91,6 +91,11 @@
         "command": "aiworkhub.selectRepository",
         "title": "AIWorkHub: Select Repository",
         "icon": "$(repo)"
+      },
+      {
+        "command": "aiworkhub.exchangeSetToken",
+        "title": "AIWorkHub: Set Exchange Server Token",
+        "icon": "$(key)"
       }
     ],
     "configuration": {
@@ -139,6 +144,18 @@
           "default": true,
           "scope": "window",
           "description": "Write extension-host and MCP lifecycle traces for diagnosing hangs and crashes. Buffered (no per-line fsync), rotated at 4 MiB, and pruned to at most 24 files / 64 MiB / 3 days in global storage."
+        },
+        "aiworkhub.exchange.serverUrl": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Address of an AIWorkHub Exchange server on your LAN, such as http://exchange-host:port. Empty turns the exchange off: nothing is sent and no connection is opened. Only http:// and https:// addresses are used. AIWorkHub keeps the git-ignored .aiworkhub/runtime/exchange/client.json of every initialized workspace folder in step with this address, the label below and the token stored by the command AIWorkHub: Set Exchange Server Token. Machine scope, so a repository's workspace settings cannot send the token elsewhere."
+        },
+        "aiworkhub.exchange.label": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Name this hub shows on the AIWorkHub Exchange server. Empty uses hub- plus the first 8 characters of the hub's random id. The label is sent to the server, so never put a hosted project's name here."
         }
       }
     }

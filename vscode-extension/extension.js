@@ -11428,6 +11428,406 @@ function claudeAdvisorConfigurationChanged(event) {
   return seedClaudeAdvisorSetting(activeRepoIdentity);
 }
 
+// NF-2026-02841: the LAN exchange client reads <folder>/.aiworkhub/runtime/
+// exchange/client.json = {url, label, token, hub_id}, git-ignored with the rest
+// of .aiworkhub/runtime. The extension keeps url and label in step with the
+// aiworkhub.exchange.serverUrl / aiworkhub.exchange.label settings and the token
+// with VS Code secret storage; hub_id belongs to the Python client and is kept.
+// An empty serverUrl turns the exchange off.
+const EXCHANGE_TOKEN_SECRET_KEY = "aiworkhub.exchange.token";
+// The Python client's file vocabulary (exchange_client.EXCHANGE_PARTS, CONFIG_NAME,
+// FILE_MODE, MAX_CONFIG_BYTES, ACL_TIMEOUT_SECONDS): tests/fixtures/
+// exchange_url_cases.json records it once and both test suites assert it.
+const EXCHANGE_DIR_PARTS = Object.freeze([".aiworkhub", "runtime", "exchange"]);
+const EXCHANGE_CLIENT_FILE_NAME = "client.json";
+const EXCHANGE_CLIENT_FILE_MODE = 0o600;
+const EXCHANGE_CLIENT_MAX_BYTES = 64 * 1024;
+const EXCHANGE_ACL_TIMEOUT_MS = 5000;
+// The Python client's own rules (exchange_client._base_url and its token check):
+// tests/fixtures/exchange_url_cases.json is the one table of cases both test
+// suites assert, so the two cannot drift apart.
+const EXCHANGE_TOKEN_RE = /^[\x21-\x7e]{16,4096}$/;
+const EXCHANGE_URL_TEXT_RE = /^[\x21-\x7e]+$/;
+const EXCHANGE_URL_SCHEME_RE = /^([A-Za-z][A-Za-z0-9+.-]*):(.*)$/;
+const EXCHANGE_QUIET_RESULTS = Object.freeze(["written", "unchanged", "skipped", "not_initialized", "superseded"]);
+const EXCHANGE_RESULT_LOG_LINES = Object.freeze({
+  reset_invalid_url: "[exchange] client.json reset to off: invalid server URL",
+  unsafe_path: "[exchange] client.json not written: unsafe path",
+});
+
+/** True when the Python client accepts `url` as its server base: printable
+ * ASCII with no "?" or "#" anywhere, an http or https scheme, a host, an
+ * optional numeric port up to 65535, an optional path and no userinfo -- read
+ * the way urllib.parse.urlsplit reads it, IPv6 brackets included. */
+function exchangeUrlUsable(url) {
+  if (typeof url !== "string" || !EXCHANGE_URL_TEXT_RE.test(url) || /[?#]/.test(url)) return false;
+  const scheme = EXCHANGE_URL_SCHEME_RE.exec(url);
+  if (!scheme || !["http", "https"].includes(scheme[1].toLowerCase())) return false;
+  if (!scheme[2].startsWith("//")) return false;
+  const netloc = scheme[2].slice(2).split("/", 1)[0];
+  if (netloc.includes("@") || netloc.includes("[") !== netloc.includes("]")) return false;
+  let host = netloc;
+  let port = "";
+  if (netloc.includes("[")) {
+    const bracketed = netloc.slice(netloc.indexOf("[") + 1);
+    const close = bracketed.indexOf("]");
+    host = close === -1 ? bracketed : bracketed.slice(0, close);
+    const tail = close === -1 ? "" : bracketed.slice(close + 1);
+    if (tail.includes(":")) port = tail.slice(tail.indexOf(":") + 1);
+    if (!(host.startsWith("v") ? /^v[0-9A-Fa-f]+\..+$/.test(host) : net.isIPv6(host))) return false;
+  } else if (netloc.includes(":")) {
+    host = netloc.slice(0, netloc.indexOf(":"));
+    port = netloc.slice(netloc.indexOf(":") + 1);
+  }
+  return Boolean(host) && (!port || (/^[0-9]+$/.test(port) && Number(port) <= 65535));
+}
+
+/** The exchange server's token rule: 16..4096 printable ASCII, no whitespace. */
+function exchangeTokenValid(token) {
+  return typeof token === "string" && EXCHANGE_TOKEN_RE.test(token);
+}
+
+/** A literal error code for `err` -- never its message, which names paths. */
+function exchangeErrorCode(err) {
+  return err && typeof err.code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(err.code)
+    ? err.code
+    : "io_failed";
+}
+
+/** One trimmed string setting; anything else reads as "". */
+function exchangeSettingText(config, key) {
+  if (!config || typeof config.get !== "function") return "";
+  const value = config.get(key, "");
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** The current client.json as {exists, value} or {exists, error}: a file that is
+ * not a regular, bounded JSON object -- a symlink included -- is reported, never
+ * silently replaced. */
+function readExchangeClientFile(file) {
+  let stat;
+  try {
+    stat = fs.lstatSync(file);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { exists: false, value: {} };
+    return { exists: true, error: exchangeErrorCode(err) };
+  }
+  if (!stat.isFile()) return { exists: true, error: "not_a_file" };
+  if (stat.size > EXCHANGE_CLIENT_MAX_BYTES) return { exists: true, error: "too_large" };
+  let value;
+  try {
+    value = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    return { exists: true, error: err instanceof SyntaxError ? "invalid_json" : exchangeErrorCode(err) };
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { exists: true, error: "not_an_object" };
+  }
+  return { exists: true, value };
+}
+
+/** lstat as {info}, {missing} when the path does not exist, or {unreadable}
+ * when it cannot be examined -- which the caller treats as unsafe. */
+function exchangeLstat(target) {
+  try {
+    return { info: fs.lstatSync(target) };
+  } catch (err) {
+    return err && err.code === "ENOENT" ? { missing: true } : { unreadable: true };
+  }
+}
+
+/** The exchange directory of `root`, each component checked before it is read,
+ * created or entered (mkdir would follow a planted link; libuv reports a Windows
+ * junction as a symbolic link, so lstat catches both), then required to resolve
+ * to realpath(root)/.aiworkhub/runtime/exchange. A component or real path that
+ * cannot be examined counts as unsafe: the check fails closed -- inside the
+ * AppContainer validation lane no real path resolves (EPERM), so every existing
+ * exchange directory is refused there. Returns {state: "ok", dir},
+ * {state: "missing"} when `create` is false and a component is absent, or
+ * {state: "unsafe"}. */
+function exchangeClientDir(root, create) {
+  let current = root;
+  for (const part of EXCHANGE_DIR_PARTS) {
+    current = path.join(current, part);
+    let found = exchangeLstat(current);
+    if (found.missing && create) {
+      try {
+        fs.mkdirSync(current);
+      } catch (err) {
+        if (!err || err.code !== "EEXIST") throw err;
+      }
+      found = exchangeLstat(current);
+    }
+    if (found.missing) return { state: "missing" };
+    if (found.unreadable || found.info.isSymbolicLink() || !found.info.isDirectory()) {
+      return { state: "unsafe" };
+    }
+  }
+  let expected;
+  let actual;
+  try {
+    expected = path.join(fs.realpathSync(root), ...EXCHANGE_DIR_PARTS);
+    actual = fs.realpathSync(current);
+  } catch (_err) {
+    return { state: "unsafe" };
+  }
+  const fold = (value) => (process.platform === "win32" ? value.toLowerCase() : value);
+  return fold(actual) === fold(expected) ? { state: "ok", dir: current } : { state: "unsafe" };
+}
+
+/** win32: icacls drops every inherited ACE of `file` and grants the current user
+ * alone (/inheritance:r /grant:r <user>:F), the Python client's own tightening.
+ * System32's icacls.exe is named by absolute path: a bare name is looked up in
+ * the current directory first. Returns null once applied, else the cause --
+ * "system_root_unset", "user_unknown", "icacls_exit_<status>", "icacls_timeout"
+ * or "icacls_unavailable:<code>" -- and then no token is written. Inside the
+ * AppContainer validation lane a new file cannot be opened for WRITE_DAC, so
+ * the cause there is exactly "icacls_exit_5". */
+function restrictExchangeFileAcl(file) {
+  const systemRoot = process.env.SystemRoot || "";
+  if (!systemRoot) return "system_root_unset";
+  let user = "";
+  try {
+    user = os.userInfo().username;
+  } catch (_err) {
+    return "user_unknown";
+  }
+  if (!user) return "user_unknown";
+  try {
+    childProcess.execFileSync(
+      path.join(systemRoot, "System32", "icacls.exe"),
+      [file, "/inheritance:r", "/grant:r", `${user}:F`],
+      { timeout: EXCHANGE_ACL_TIMEOUT_MS, stdio: "ignore", windowsHide: true },
+    );
+    return null;
+  } catch (err) {
+    if (err && Number.isInteger(err.status)) return `icacls_exit_${err.status}`;
+    if (err && err.code === "ETIMEDOUT") return "icacls_timeout";
+    return `icacls_unavailable:${exchangeErrorCode(err)}`;
+  }
+}
+
+// client.json's owner-only step, run on the still-empty temp file: icacls on
+// win32, where mode bits grant nothing; none elsewhere, where the 0o600 create
+// mode already is owner-only. It returns null once applied, else the cause. The
+// node test swaps it (setExchangeAclStepForTest) to fail on every platform.
+let exchangeAclStep = process.platform === "win32" ? restrictExchangeFileAcl : null;
+
+/** client.json written atomically and owner-only: the temp file is created
+ * empty with mode 0o600, and on win32, where mode bits grant nothing, icacls
+ * first replaces its inherited ACEs with one for the current user. Only then is
+ * the token written, through the descriptor still open, and the file renamed
+ * into place. Returns "written", or "acl_failed:<cause>" -- the owner-only
+ * step's cause, never a path or the token -- with the temp file deleted and
+ * nothing written. */
+function writeExchangeClientFile(file, payload) {
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${nonce}.tmp`);
+  const fd = fs.openSync(tmp, "wx", EXCHANGE_CLIENT_FILE_MODE);
+  let renamed = false;
+  try {
+    try {
+      const aclCause = exchangeAclStep ? exchangeAclStep(tmp) : null;
+      if (aclCause !== null) return `acl_failed:${aclCause}`;
+      fs.writeFileSync(fd, `${JSON.stringify(payload, null, 2)}\n`);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+    renamed = true;
+    return "written";
+  } finally {
+    if (!renamed) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch (_cleanupErr) {
+        // Best-effort cleanup; the outcome above stands.
+      }
+    }
+  }
+}
+
+/** Write one folder's client.json: {url, label, token} merged over what the file
+ * holds (hub_id and every other key kept), atomically, owner-only and only
+ * inside a real <folder>/.aiworkhub/runtime/exchange directory. A token of
+ * undefined (no secret storage) keeps the file's token. An empty url turns the
+ * exchange off and empties the token, so it leaves the disk; a url the Python
+ * client would refuse turns an existing file off the same way
+ * ("reset_invalid_url") and creates none ("invalid_url"). No file is created
+ * while off, and a file whose parsed content already equals the merged payload
+ * is not rewritten: no temp file, icacls spawn, fsync or rename ("unchanged",
+ * or "reset_invalid_url" while an unusable url keeps it off). Returns "written",
+ * "unchanged", "skipped", "not_initialized", "invalid_url", "reset_invalid_url",
+ * "unsafe_path", "acl_failed:<cause>", "existing_<cause>" or an fs error code --
+ * never a path or the token. */
+function writeExchangeClientConfig(root, { url, label, token }) {
+  if (!root || !fs.existsSync(path.join(root, ".aiworkhub"))) return "not_initialized";
+  const usable = !url || exchangeUrlUsable(url);
+  const effectiveUrl = usable ? url : "";
+  try {
+    const found = exchangeClientDir(root, false);
+    if (found.state === "unsafe") return "unsafe_path";
+    const existing = found.state === "ok"
+      ? readExchangeClientFile(path.join(found.dir, EXCHANGE_CLIENT_FILE_NAME))
+      : { exists: false, value: {} };
+    if (existing.error) return `existing_${existing.error}`;
+    if (!effectiveUrl && !existing.exists) return usable ? "skipped" : "invalid_url";
+    const payload = { ...existing.value, url: effectiveUrl, label };
+    if (!effectiveUrl) payload.token = "";
+    else if (token !== undefined) payload.token = token;
+    // The spread keeps the file's key order, so equal content serializes equal.
+    if (existing.exists && JSON.stringify(payload) === JSON.stringify(existing.value)) {
+      return usable ? "unchanged" : "reset_invalid_url";
+    }
+    const target = exchangeClientDir(root, true);
+    if (target.state !== "ok") return "unsafe_path";
+    const written = writeExchangeClientFile(path.join(target.dir, EXCHANGE_CLIENT_FILE_NAME), payload);
+    if (written !== "written") return written;
+    return usable ? "written" : "reset_invalid_url";
+  } catch (err) {
+    return exchangeErrorCode(err);
+  }
+}
+
+// root -> the generation of the newest sync that claimed it. A sync that awaited
+// the token writes only the roots no later sync has claimed meanwhile, so an older
+// ON sync can never write its url and token back over a newer OFF one; an entry
+// lives only while the sync that claimed it is in flight.
+const exchangeSyncClaims = new Map();
+let exchangeSyncGeneration = 0;
+
+/** The one entry point the node test drives: read the two settings from
+ * `config` and the token from `secrets` (only while a usable url is set), then
+ * write each root's client.json. Resolves to {root: result}; a root that a later
+ * sync claimed while this one awaited the token is left to that sync and answers
+ * "superseded", nothing written. */
+async function syncExchangeClientConfigs({ roots, config, secrets }) {
+  const generation = ++exchangeSyncGeneration;
+  const claimed = [...new Set(roots || [])];
+  for (const root of claimed) exchangeSyncClaims.set(root, generation);
+  try {
+    const url = exchangeSettingText(config, "exchange.serverUrl");
+    const label = exchangeSettingText(config, "exchange.label");
+    let token;
+    if (url && exchangeUrlUsable(url) && secrets && typeof secrets.get === "function") {
+      token = String((await secrets.get(EXCHANGE_TOKEN_SECRET_KEY)) || "").trim();
+    }
+    const results = {};
+    for (const root of claimed) {
+      results[root] = exchangeSyncClaims.get(root) === generation
+        ? writeExchangeClientConfig(root, { url, label, token })
+        : "superseded";
+    }
+    return results;
+  } finally {
+    for (const root of claimed) {
+      if (exchangeSyncClaims.get(root) === generation) exchangeSyncClaims.delete(root);
+    }
+  }
+}
+
+/** The filesystem roots of `folders` (workspace folders or an event's added ones). */
+function exchangeFolderRoots(folders) {
+  return (folders || [])
+    .map((folder) => (folder && folder.uri && typeof folder.uri.fsPath === "string" ? folder.uri.fsPath : ""))
+    .filter(Boolean);
+}
+
+function exchangeWorkspaceRoots() {
+  return exchangeFolderRoots(vscode.workspace && vscode.workspace.workspaceFolders);
+}
+
+/** The output-channel lines one sync's {root: result} map earns: none for the
+ * quiet results, a line of its own for a reset to off or an unsafe path, and one
+ * summary line naming every other result code. */
+function exchangeSyncLogLines(results) {
+  const named = new Set();
+  const failed = new Set();
+  for (const result of Object.values(results || {})) {
+    if (EXCHANGE_QUIET_RESULTS.includes(result)) continue;
+    if (Object.prototype.hasOwnProperty.call(EXCHANGE_RESULT_LOG_LINES, result)) {
+      named.add(EXCHANGE_RESULT_LOG_LINES[result]);
+    } else {
+      failed.add(result);
+    }
+  }
+  const lines = [...named].sort();
+  if (failed.size) lines.push(`[exchange] client.json not updated: ${[...failed].sort().join(", ")}`);
+  return lines;
+}
+
+/** Activation, a change of either exchange setting, the token command, a token
+ * change in another window, an added workspace folder and a folder initialized
+ * from the dashboard all land here; `roots` defaults to every workspace folder.
+ * Failures are logged as codes. */
+function runExchangeClientSync(context, reason, roots = exchangeWorkspaceRoots()) {
+  let pending;
+  try {
+    const config = vscode.workspace && typeof vscode.workspace.getConfiguration === "function"
+      ? vscode.workspace.getConfiguration(EXT_ID)
+      : null;
+    pending = syncExchangeClientConfigs({ roots, config, secrets: context && context.secrets });
+  } catch (err) {
+    pending = Promise.reject(err);
+  }
+  return pending.then((results) => {
+    const counts = {};
+    for (const result of Object.values(results)) counts[result] = (counts[result] || 0) + 1;
+    debugTrace("exchange_client.synced", { reason, counts });
+    if (outputChannel) {
+      for (const line of exchangeSyncLogLines(results)) outputChannel.appendLine(line);
+    }
+    return results;
+  }, (err) => {
+    const code = exchangeErrorCode(err);
+    debugTrace("exchange_client.sync_failed", { reason, code });
+    if (outputChannel) outputChannel.appendLine(`[exchange] could not update client.json (${code})`);
+    return null;
+  });
+}
+
+/** onDidChangeWorkspaceFolders: each added folder gets its client.json now, not
+ * at the next activation. Resolves to the sync's {root: result}, or null when
+ * the event added no folder. */
+function exchangeWorkspaceFoldersChanged(context, event) {
+  const added = exchangeFolderRoots(event && event.added);
+  if (!added.length) return Promise.resolve(null);
+  return runExchangeClientSync(context, "workspace_folders", added);
+}
+
+/** aiworkhub.exchangeSetToken: ask for the token (masked) and keep it in VS Code
+ * secret storage only; an empty entry removes it. client.json follows. */
+async function setExchangeTokenCommand(context) {
+  const secrets = context && context.secrets;
+  if (!secrets || typeof secrets.store !== "function" || typeof secrets.delete !== "function") {
+    vscode.window.showErrorMessage(
+      "AIWorkHub: VS Code secret storage is unavailable, so the exchange token cannot be stored.",
+    );
+    return "secrets_unavailable";
+  }
+  const entered = await vscode.window.showInputBox({
+    title: "AIWorkHub: Set Exchange Server Token",
+    prompt: "Paste the exchange server's token. Leave it empty to remove the stored token.",
+    password: true,
+    ignoreFocusOut: true,
+    validateInput: (value) => {
+      const text = String(value || "").trim();
+      return !text || exchangeTokenValid(text) ? null : "Use 16 to 4096 printable ASCII characters without spaces.";
+    },
+  });
+  if (entered === undefined) return "cancelled";
+  const token = String(entered).trim();
+  if (token) await secrets.store(EXCHANGE_TOKEN_SECRET_KEY, token);
+  else await secrets.delete(EXCHANGE_TOKEN_SECRET_KEY);
+  await runExchangeClientSync(context, "token_command");
+  vscode.window.setStatusBarMessage(
+    token ? "AIWorkHub: exchange token stored." : "AIWorkHub: exchange token removed.",
+    3000,
+  );
+  return token ? "stored" : "removed";
+}
+
 /** Reset a chatgpt.cliExecutable that still names an AIWorkHub App Server mux
  * launcher -- the bare command, its .cmd/.exe form, or another host's legacy
  * globalStorage path -- so Codex runs natively. The opt-in that wrote it is
@@ -13930,6 +14330,9 @@ async function pushInitializeStorage(view) {
     // the VS Code setting unless it already has its own, so a freshly
     // initialized repository's next claude_cli worker sees it, no reload.
     seedClaudeAdvisorSetting(activeRepoIdentity);
+    // NF-2026-02841: the folder has .aiworkhub now, so its exchange client.json
+    // follows the settings at once instead of at the next activation.
+    if (refreshedRepo.root) runExchangeClientSync(extensionContext, "initialize", [refreshedRepo.root]);
     refreshCoordinatorRouteOwnership(activeRepoIdentity);
     if (vscodeLmBridgeHost) {
       await vscodeLmBridgeHost.start(activeRepoIdentity);
@@ -17548,6 +17951,8 @@ async function activate(context) {
       // A user-global setting change reaches every window: it only seeds a
       // bound repository with no claude_advisor.json yet (NF-2026-01075).
       claudeAdvisorConfigurationChanged(event);
+      // NF-2026-02841: either exchange setting rewrites every folder's client.json.
+      if (event.affectsConfiguration(`${EXT_ID}.exchange`)) runExchangeClientSync(context, "configuration");
       if (!event.affectsConfiguration(`${EXT_ID}.enableVscodeLmBridge`)) return;
       const enabled = aiworkhubFeatureEnabled("enableVscodeLmBridge");
       debugTrace("vscode_lm_bridge.configuration", { enabled });
@@ -17655,6 +18060,24 @@ async function activate(context) {
     vscode.commands.registerCommand(`${EXT_ID}.selectRepository`, () => selectRepositoryCommand())
   );
   debugTrace("activation.providers_registered");
+  // NF-2026-02841: the exchange token command, and every workspace folder's
+  // exchange client.json kept in step with the two settings and the stored token --
+  // including a folder added after activation (and one initialized from the
+  // dashboard, see the initialize handler).
+  context.subscriptions.push(
+    vscode.commands.registerCommand(`${EXT_ID}.exchangeSetToken`, () => setExchangeTokenCommand(context)),
+  );
+  if (context.secrets && typeof context.secrets.onDidChange === "function") {
+    context.subscriptions.push(context.secrets.onDidChange((event) => {
+      if (event && event.key === EXCHANGE_TOKEN_SECRET_KEY) runExchangeClientSync(context, "secret_change");
+    }));
+  }
+  if (typeof vscode.workspace.onDidChangeWorkspaceFolders === "function") {
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(
+      (event) => exchangeWorkspaceFoldersChanged(context, event),
+    ));
+  }
+  runExchangeClientSync(context, "activation");
   // After the serializer: a dashboard tab this host never revived is orphaned.
   context.subscriptions.push(startOrphanedDashboardRecovery(context));
   context.subscriptions.push(startHubMailRequestWatcher());
@@ -17779,6 +18202,20 @@ module.exports = {
     claudeAdvisorModelSetting, claudeAdvisorSettingFile, readClaudeAdvisorSettingFile,
     claudeAdvisorRepositoryModel, seedClaudeAdvisorSetting, claudeAdvisorConfigurationChanged,
     updateClaudeAdvisorModel,
+    // NF-2026-02841: the exchange client.json writer, its URL and token rules, the
+    // folder-change handler, the sync's log lines, the token command, the win32 ACL
+    // step the node test probes once to recognize the validation lane, the hook that
+    // swaps the owner-only step, and the file vocabulary the shared fixture records.
+    syncExchangeClientConfigs, writeExchangeClientConfig, setExchangeTokenCommand,
+    exchangeUrlUsable, exchangeTokenValid, exchangeWorkspaceFoldersChanged, exchangeSyncLogLines,
+    restrictExchangeFileAcl, EXCHANGE_TOKEN_SECRET_KEY,
+    EXCHANGE_DIR_PARTS, EXCHANGE_CLIENT_FILE_NAME, EXCHANGE_CLIENT_FILE_MODE,
+    EXCHANGE_CLIENT_MAX_BYTES, EXCHANGE_ACL_TIMEOUT_MS,
+    setExchangeAclStepForTest: (step) => {
+      const previous = exchangeAclStep;
+      exchangeAclStep = step;
+      return previous;
+    },
     // NF-2026-01075: each simulated window binds its own repository.
     bindActiveRepoIdentityForTest: (identity) => {
       activeRepoIdentity = identity || null;

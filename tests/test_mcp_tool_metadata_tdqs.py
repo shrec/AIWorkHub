@@ -111,6 +111,16 @@ def test_derive_annotations_name_rules():
     }
     assert derive_annotations("aiworkhub_manager_hub_mail_peers", "MANAGER WRITE: pair.")["openWorldHint"] is True
     assert derive_annotations("aiworkhub_manager_hub_mail_inbox", "MANAGER WRITE: archive.")["openWorldHint"] is False
+    # NF-2026-02841: the exchange client tools reach the LAN exchange server.
+    for name in _EXCHANGE_TOOLS:
+        assert derive_annotations(name, "MANAGER WRITE: exchange.") == {**_WRITE, "openWorldHint": True}
+
+
+_EXCHANGE_TOOLS = (
+    "aiworkhub_manager_exchange_push",
+    "aiworkhub_manager_exchange_pull",
+    "aiworkhub_manager_exchange_confirm",
+)
 
 
 # --- (b) fresh FastMCP publishes descriptions and annotations ----------------
@@ -281,6 +291,10 @@ def test_every_server_tool_publishes_annotations_with_read_only_hint(all_surface
     assert hints("aiworkhub_claude_callback_ack")["readOnlyHint"] is False
     assert hints("aiworkhub_manager_hub_mail_send")["openWorldHint"] is True
     assert hints("aiworkhub_task_list")["openWorldHint"] is False
+    # NF-2026-02841: the exchange client tools write (pull fills the inbox) and reach another machine.
+    for name in _EXCHANGE_TOOLS:
+        assert hints(name) == {**_WRITE, "openWorldHint": True}, name
+        assert _USAGE_GUIDANCE.search(tools[name]["description"].replace(name, "")), name
 
 
 def test_tool_descriptions_give_usage_guidance(all_surface_tools):

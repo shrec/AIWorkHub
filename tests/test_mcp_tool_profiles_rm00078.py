@@ -64,8 +64,10 @@ _RENAME_PROBES = ("aiworkhub_needfix_show", "needfix_show")
 # manager-context-pruning-2: + aiworkhub_manager_topic_close, manager-callable (unlisted): 269 / 265.
 # NF-2026-02819: + aiworkhub_manager_correction_prepare, manager-callable (unlisted) and not
 # registration-gated (it writes only its own dry-run copy under runtime): 270 / 266.
-_PRE_TABLE_ALL_COUNT = 270
-_PRE_TABLE_ALL_READ_ONLY_COUNT = 266
+# NF-2026-02841: + aiworkhub_manager_exchange_push/_pull/_confirm, manager-callable (unlisted) and
+# not registration-gated (OFF until client.json names a server url): 273 / 269.
+_PRE_TABLE_ALL_COUNT = 273
+_PRE_TABLE_ALL_READ_ONLY_COUNT = 269
 # NF-2026-02139: manager 130 -> 115, the 15 rows below moved to manager-callable. Then 118 -> 117:
 # aiworkhub_dashboard_snapshot and aiworkhub_dashboard_needfix_transition left, needfix_transition joined.
 # NF-2026-01979: 117 -> 118, aiworkhub_manager_skill_propose is listed (skill_mine tells clients to call it).
@@ -85,6 +87,8 @@ _PRE_TABLE_ALL_READ_ONLY_COUNT = 266
 # bootstrap hint names it); it is no longer manager-callable (unlisted).
 # NF-2026-02655: the worker profile gains aiworkhub_worker_blocker_report, 20 -> 21.
 # NF-2026-02842: 121 -> 122, aiworkhub_manager_call (the router) is a listed _MANAGER row.
+# NF-2026-02841: aiworkhub_manager_exchange_push/_pull/_confirm are manager-callable (unlisted),
+# so 122 stays.
 _LISTED_COUNTS = {"manager": 122, "worker": 21, "dashboard": 67}
 # NF-2026-00977: folded read-only tools, callable by exact name on manager and absent from its tools/list.
 _NF00977_FOLDED = ("aiworkhub_task_review_summarize", "aiworkhub_task_review_queue")

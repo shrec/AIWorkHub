@@ -203,8 +203,9 @@ _IDEMPOTENT_SUFFIXES = (
     "archive", "link",
 )
 
-# Only WorkHub Mail reaches another machine (paired LAN peers).
-_OPEN_WORLD_TOKENS = ("hub_mail_send", "hub_mail_peers")
+# Only WorkHub Mail (paired LAN peers) and the exchange client (NF-2026-02841: the LAN
+# exchange server) reach another machine.
+_OPEN_WORLD_TOKENS = ("hub_mail_send", "hub_mail_peers", "manager_exchange_")
 
 
 def derive_annotations(tool_name: str, description: str) -> dict[str, Any]:
@@ -475,6 +476,12 @@ MCP_TOOL_PROFILES: dict[str, Mapping[str, str]] = {
     "aiworkhub_manager_recipe_run": _MANAGER,
     "aiworkhub_manager_recipe_run_status": _MANAGER,
     "aiworkhub_manager_resource_status": _MANAGER,
+    # NF-2026-02841: the LAN exchange client (push a report, pull problems, confirm a fix);
+    # callable by exact name and through aiworkhub_manager_call because MANAGER_LISTED_CEILING
+    # may only fall.
+    "aiworkhub_manager_exchange_push": _MANAGER_CALLABLE,
+    "aiworkhub_manager_exchange_pull": _MANAGER_CALLABLE,
+    "aiworkhub_manager_exchange_confirm": _MANAGER_CALLABLE,
     # NF-2026-02500: the host job primitive (resume is a start argument; NF-2026-02832:
     # status without a job_id lists the jobs, so the listing needs no row of its own).
     "aiworkhub_manager_host_job_start": _MANAGER,

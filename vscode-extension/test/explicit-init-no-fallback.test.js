@@ -68,10 +68,29 @@ function assertNoDirectoryOnlyStorageReady(source) {
     "journal exception permits exactly one private-home directory check");
   assertAbsent(journal, ["storage_ready", "bootstrapRepository", "initializeStorage"],
     "journal exception must not initialize or determine repository readiness");
+  // NF-2026-02841: the exchange client directory walk refuses any component that
+  // is a link/junction or not a directory. That refusal is link safety, not
+  // storage readiness, so this exact boundary may hold its one directory check.
+  const exchanges = [...source.matchAll(
+    /^function exchangeClientDir\(root, create\) \{[\s\S]*?\r?\n\}\r?\n/gm,
+  )];
+  assert.strictEqual(exchanges.length, 1, "exact exchange function boundary required");
+  const exchange = exchanges[0][0];
+  assert.strictEqual((exchange.match(/\.isDirectory\(\)/g) || []).length, 1,
+    "exchange exception permits exactly one link-safety directory check");
+  const exchangeDirectoryLine = exchange.match(/^.*\.isDirectory\(\).*$/m)[0];
+  assert.ok(exchangeDirectoryLine.includes("found.info.isSymbolicLink()"),
+    "exchange exception requires its directory check on the line rejecting a symbolic link");
+  const exchangeLinkGuard = 'if (found.unreadable || found.info.isSymbolicLink() || !found.info.isDirectory()) { ' +
+    'return { state: "unsafe" };';
+  assert.ok(exchange.replace(/\s+/g, " ").includes(exchangeLinkGuard),
+    "exchange exception requires the directory check to refuse the component as unsafe");
+  assertAbsent(exchange, ["storage_ready", "bootstrapRepository", "initializeStorage"],
+    "exchange exception must not initialize or determine repository readiness");
   assertAbsent(
-    source.replace(manifest[0], "").replace(journal, ""),
+    source.replace(manifest[0], "").replace(journal, "").replace(exchange, ""),
     [".isDirectory()"],
-    "directory_only_storage_ready forbidden pattern present outside validated manifest/journal",
+    "directory_only_storage_ready forbidden pattern present outside validated manifest/journal/exchange",
   );
 }
 assertNoDirectoryOnlyStorageReady(ext);
@@ -84,6 +103,12 @@ assert.throws(() => assertNoDirectoryOnlyStorageReady(ext.replace(
   "function getActiveRepositoryRoot(context) {",
   "function getActiveRepositoryRoot(context) { fs.statSync(context).isDirectory();",
 )), /directory_only_storage_ready/);
+assert.ok(ext.includes("function exchangeClientDir(root, create) {"),
+  "mutation must modify the verified exchange boundary");
+assert.throws(() => assertNoDirectoryOnlyStorageReady(ext.replace(
+  "function exchangeClientDir(root, create) {",
+  "function exchangeClientDir(root, create) { fs.statSync(root).isDirectory();",
+)), /exchange exception permits exactly one/);
 for (const [before, after] of [
   ["!parent.isDirectory() || ", ""],
   ["(parent.mode & 0o077)", "false"],

@@ -32,6 +32,7 @@ assert.ok(!pkg.activationEvents.includes("onStartupFinished"));
 
 const commands = new Map(pkg.contributes.commands.map((command) => [command.command, command.title]));
 assert.deepStrictEqual([...commands.keys()].sort(), [
+  "aiworkhub.exchangeSetToken",
   "aiworkhub.openDashboard",
   "aiworkhub.refreshDashboard",
   "aiworkhub.restartDashboard",

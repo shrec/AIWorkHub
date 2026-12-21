@@ -3176,6 +3176,106 @@ def aiworkhub_manager_resource_status(resource: str = "") -> dict[str, Any]:
     return reply
 
 
+def _manager_write_root(
+    off_seat_error: str, *, writing: bool = True
+) -> tuple[Path | None, dict[str, Any] | None]:
+    """The gate a manager write that reaches past this hub shares (hub mail, exchange).
+
+    A write is refused from a Manager Chat seat (``off_seat_error``), then while the
+    write gate is closed; every call then needs the verified manager route
+    (``_manager_loop_repo_root``), and the repository returned is that route's, never
+    the ambient ``core.repo_root()``.
+    """
+
+    if writing and core._manager_chat_seat_identity() is not None:
+        return None, {"ok": False, "error": off_seat_error}
+    if writing and not core.writes_allowed():
+        return None, {"ok": False, "error": "write_gate_closed", "surface": "manager_mcp"}
+    return _manager_loop_repo_root()
+
+
+@mcp.tool()
+def aiworkhub_manager_exchange_push(report: dict[str, Any]) -> dict[str, Any]:
+    """MANAGER WRITE: send one problem report to the LAN exchange server (NF-2026-02841).
+
+    Use it when a problem this hub hit should reach the other hubs: reports with the
+    same tool, kind and conditions merge into one ranked problem there. Sends the
+    report with this hub's random hub_id, its signature (sha256 of tool, kind and
+    conditions) and the package version, after one hello per process. The body and the
+    hello are scanned with the private-names deny list first: a hit sends nothing and
+    returns private_name_refused. The address and token come from the git-ignored
+    .aiworkhub/runtime/exchange/client.json the VS Code extension keeps in step; a
+    missing file or an empty url means the exchange is off: exchange_disabled, nothing
+    sent, no connection opened. Needs the open write gate and the verified manager
+    route, whose repository it uses; refused from a Manager Chat seat
+    (exchange_write_off_seat). Replies {ok, problem_id, merged}, never the token.
+
+    Args:
+        report: title, tool, kind and severity strings; conditions as an object of scalar values that are not paths; measured {occurrences, window_seconds, lost_seconds, lost_tokens} or unmeasured true (the default); optional opinion and related_signatures.
+    """
+
+    root, refusal = _manager_write_root("exchange_write_off_seat")
+    if refusal is not None:
+        return refusal
+    from . import exchange_client
+
+    return exchange_client.push_report(root, report)
+
+
+@mcp.tool()
+def aiworkhub_manager_exchange_pull(status: str = "new") -> dict[str, Any]:
+    """MANAGER WRITE: pull the LAN exchange server's problems into this hub's inbox.
+
+    Use it when you want the problems other hubs reported. Sends one GET
+    /api/v1/problems and writes each problem to the git-ignored
+    .aiworkhub/runtime/exchange/inbox/<casefolded problem_id>.json. Every row is
+    validated and encoded before any is written: a bad id, an unencodable row or ids
+    equal once casefolded are skipped and counted as rejected, per reason. An unchanged
+    row is not rewritten, and a problem naming a private-names entry is kept with
+    private_name_hit true instead of being dropped. A missing client.json or an empty url
+    means the exchange is off: exchange_disabled, no connection opened. Needs the open
+    write gate and the verified manager route, whose repository it uses; refused from a
+    Manager Chat seat (exchange_write_off_seat). Replies counts only: {ok, pulled, new,
+    flagged, rejected, rejected_reasons, truncated, inbox_dir}, truncated being the
+    server's flag that its list was cut.
+
+    Args:
+        status: Problem status to pull: new (default), pulled, converted, rejected or fixed; empty pulls every status.
+    """
+
+    root, refusal = _manager_write_root("exchange_write_off_seat")
+    if refusal is not None:
+        return refusal
+    from . import exchange_client
+
+    return exchange_client.pull_problems(root, status)
+
+
+@mcp.tool()
+def aiworkhub_manager_exchange_confirm(problem_id: str, verdict: str) -> dict[str, Any]:
+    """MANAGER WRITE: tell the LAN exchange server whether a fix worked on this hub.
+
+    Use it after checking an exchange problem on this hub's current version. Sends one
+    POST /api/v1/problems/<problem_id>/confirmations with this hub's hub_id, the package
+    version and the verdict; the server keeps one verdict per problem, hub and version,
+    and the latest wins. A missing client.json or an empty url means the exchange is
+    off: exchange_disabled, no connection opened. Needs the open write gate and the
+    verified manager route, whose repository it uses; refused from a Manager Chat seat
+    (exchange_write_off_seat).
+
+    Args:
+        problem_id: Exchange problem id as pulled into the inbox: letters, digits, _ or -, at most 64 characters.
+        verdict: confirmed_fixed, still_present or not_observed.
+    """
+
+    root, refusal = _manager_write_root("exchange_write_off_seat")
+    if refusal is not None:
+        return refusal
+    from . import exchange_client
+
+    return exchange_client.confirm_fix(root, problem_id, verdict)
+
+
 @mcp.tool()
 def aiworkhub_manager_candidate_tree(request_id: str) -> dict[str, Any]:
     """MANAGER READ: path and state of a request's full candidate tree.
@@ -5348,11 +5448,7 @@ def _hub_mail_local(
     A verified call also restarts a listener the owner enabled that stopped.
     """
 
-    if writing and core._manager_chat_seat_identity() is not None:
-        return None, {"ok": False, "error": "hub_mail_write_off_seat"}
-    if writing and not core.writes_allowed():
-        return None, {"ok": False, "error": "write_gate_closed", "surface": "manager_mcp"}
-    root, refusal = _manager_loop_repo_root()
+    root, refusal = _manager_write_root("hub_mail_write_off_seat", writing=writing)
     if refusal is not None:
         return None, refusal
     if ensure_listener:
