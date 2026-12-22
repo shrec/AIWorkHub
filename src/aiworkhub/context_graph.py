@@ -79,6 +79,8 @@ CREATE INDEX IF NOT EXISTS idx_conversation_events_task
 ON conversation_events(task_id,event_id);
 CREATE INDEX IF NOT EXISTS idx_conversation_events_time
 ON conversation_events(occurred_at,event_id);
+CREATE INDEX IF NOT EXISTS idx_conversation_events_source_ref
+ON conversation_events(source_ref,event_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS conversation_events_fts
 USING fts5(event_uid UNINDEXED,content,source_ref);
 
@@ -126,6 +128,12 @@ CREATE TABLE IF NOT EXISTS context_last_search_refs(
 );
 """
 _SCHEMA_SHA256 = hashlib.sha256(SCHEMA.encode("utf-8")).hexdigest()
+# NF-2026-03008: the first event of one provider's source_ref, an idx_conversation_events_source_ref
+# lookup (never a table scan), so a copied message is matched once per write.
+SOURCE_REF_FIRST_EVENT_SQL = (
+    "SELECT event_id,event_uid,occurred_at,content_sha256 FROM conversation_events "
+    "WHERE source_ref=? AND provider=? ORDER BY event_id LIMIT 1"
+)
 
 
 class ContextGraphError(RuntimeError):
@@ -649,7 +657,14 @@ def append_event(
     task_id: str = "",
     metadata: Mapping[str, Any] | None = None,
     occurred_at: str = "",
+    dedupe_by_source_ref: bool = False,
 ) -> dict[str, Any]:
+    """Append one ledger event once per ``idempotency_key``.
+
+    ``dedupe_by_source_ref`` (NF-2026-03008) also treats an existing event of the same
+    provider and ``source_ref`` as this write, checked in the same write transaction: a
+    message a provider copies into another session is stored once, under its first thread.
+    """
     if not feature_settings.enabled(repo, "context_graph"):
         return feature_settings.disabled_result("context_graph")
     thread_id = _token(thread_id, "thread_id")
@@ -679,6 +694,8 @@ def append_event(
             "SELECT event_id,event_uid,occurred_at,content_sha256 FROM conversation_events WHERE event_uid=?",
             (event_uid,),
         ).fetchone()
+        if existing is None and dedupe_by_source_ref:
+            existing = con.execute(SOURCE_REF_FIRST_EVENT_SQL, (source_ref, provider)).fetchone()
         if existing is not None:
             con.rollback()
             # NF-2026-02532: a known key never overwrites its row, but a retry carrying other
@@ -982,6 +999,72 @@ def purge_non_conversation_events(repo: Path | str) -> dict[str, Any]:
         con.commit()
         removed = counts["summarization_events"] + counts["fake_events"]
         return {"ok": True, "state": "purged", "removed_events": removed, "recorded": record}
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+# NF-2026-03008: Claude copies a resumed/forked session's history into the new session
+# file under the same message uuid, so captures before the fix stored one copy per session.
+# The repair keeps the lowest event_id of each ``claude_transcript:<uuid>`` and removes the
+# rest; a high-water mark makes each run examine only events stored since the last one.
+FORK_DUPLICATE_META_KEY = "claude_fork_duplicates_checked_nf03008"
+CLAUDE_TRANSCRIPT_REF_PREFIX = "claude_transcript:"
+_CLAUDE_TRANSCRIPT_REF_END = CLAUDE_TRANSCRIPT_REF_PREFIX[:-1] + chr(
+    ord(CLAUDE_TRANSCRIPT_REF_PREFIX[-1]) + 1
+)
+# Unary ``+`` keeps the outer scan on the rowid range past the mark; only the correlated
+# MIN uses idx_conversation_events_source_ref.
+_FORK_DUPLICATE_WHERE = (
+    "event_id>? AND provider=? AND +source_ref>=? AND +source_ref<? AND event_id>("
+    "SELECT MIN(f.event_id) FROM conversation_events f WHERE "
+    "f.source_ref=conversation_events.source_ref AND f.provider=conversation_events.provider)"
+)
+_STALE_SEARCH_REFS_SQL = (
+    "DELETE FROM context_last_search_refs WHERE (kind='event' AND NOT EXISTS("
+    "SELECT 1 FROM conversation_events e WHERE e.event_id=CAST(context_last_search_refs.ref AS INTEGER))) "
+    "OR (kind='node' AND NOT EXISTS("
+    "SELECT 1 FROM context_nodes n WHERE n.node_id=context_last_search_refs.ref))"
+)
+
+
+def remove_claude_fork_duplicates(repo: Path | str) -> dict[str, Any]:
+    """Remove every later copy of a stored Claude message; the lowest ``event_id`` stays.
+
+    Idempotent: a second run finds no copy, removes nothing and writes nothing.  Each copy
+    goes with its FTS row, edges and nodes (:func:`_remove_event_in_transaction`), in short
+    batches, and a last-search ref to a removed event goes too.  An unreadable mark counts
+    as none, so the whole ledger is examined rather than a copy missed.
+    """
+    if not feature_settings.enabled(repo, "context_graph"):
+        return feature_settings.disabled_result("context_graph")
+    con, _repo_id = _connect(repo)
+    try:
+        _prepare_schema(con)
+        mark = con.execute(
+            "SELECT value FROM context_projection_meta WHERE key=?", (FORK_DUPLICATE_META_KEY,)
+        ).fetchone()
+        mark_text = str(mark["value"]) if mark is not None else ""
+        checked = int(mark_text) if mark_text.isdigit() else 0
+        top = int(con.execute("SELECT COALESCE(MAX(event_id),0) FROM conversation_events").fetchone()[0])
+        if top <= checked:
+            return {"ok": True, "removed_events": 0, "checked_through_event_id": checked}
+        removed = _purge_events(
+            con,
+            _FORK_DUPLICATE_WHERE,
+            (checked, CLAUDE_PROVIDER, CLAUDE_TRANSCRIPT_REF_PREFIX, _CLAUDE_TRANSCRIPT_REF_END),
+        )
+        con.execute("BEGIN IMMEDIATE")
+        if removed:
+            con.execute(_STALE_SEARCH_REFS_SQL)
+        con.execute(
+            "INSERT OR REPLACE INTO context_projection_meta(key,value) VALUES(?,?)",
+            (FORK_DUPLICATE_META_KEY, str(top)),
+        )
+        con.commit()
+        return {"ok": True, "removed_events": removed, "checked_through_event_id": top}
     except Exception:
         con.rollback()
         raise
@@ -1530,5 +1613,5 @@ __all__ = [
     "ContextGraphError", "REPLY_MAX_BYTES", "ReplyBudget", "SCHEMA", "SCHEMA_ID", "append_event",
     "append_session_document_in_transaction", "ensure_schema", "get_range",
     "is_test_provider", "is_valid_token", "json_bytes", "rebuild_projection", "record_followup",
-    "related", "search", "status", "thread_event_counts",
+    "related", "remove_claude_fork_duplicates", "search", "status", "thread_event_counts",
 ]

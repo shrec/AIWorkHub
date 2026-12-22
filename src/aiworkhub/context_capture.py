@@ -161,10 +161,13 @@ def capture_claude_message(repo: Path | str, message: ClaudeChatMessage) -> dict
         role=message.role,
         event_type=message.event_type,
         content=content,
-        source_ref=f"claude_transcript:{message.item_id}",
+        source_ref=f"{context_graph.CLAUDE_TRANSCRIPT_REF_PREFIX}{message.item_id}",
         idempotency_key=claude_idempotency_key(message.session_id, message.item_id),
         metadata=metadata,
         occurred_at=message.occurred_at,
+        # NF-2026-03008: a resumed/forked session repeats the prior history under the same
+        # uuid and a new sessionId; the uuid's first stored event is that message.
+        dedupe_by_source_ref=True,
     )
 
 
@@ -208,6 +211,7 @@ def capture_claude_records(
             "rejected_records": rejected_records,
             **counts,
         }
+    repaired = False
     for record in records:
         counts["seen"] += 1
         message = extract_claude_completed_message(record)
@@ -228,6 +232,11 @@ def capture_claude_records(
                     }
                 )
             continue
+        if not repaired:
+            # NF-2026-03008: copies stored before the fix go once per batch that writes;
+            # incremental past the recorded mark, so a clean ledger is not rescanned.
+            context_graph.remove_claude_fork_duplicates(repo)
+            repaired = True
         result = capture_claude_message(repo, message)
         if result.get("idempotent"):
             counts["idempotent"] += 1
