@@ -372,6 +372,8 @@ assert.strictEqual(transition.elements.uninitializedAlertMessage.textContent, ""
 assert.strictEqual(transition.elements.initializeButton.hidden, true);
 assert.strictEqual(transition.elements.initializeButton.disabled, true);
 
+runIdentityCacheChecks();
+
 // ── 5. Python: dashboard.py's task list/detail/exact-counts/callback-health
 //      surface (DashboardProvider + exact_status_counts + build_snapshot/
 //      build_task_detail) must never import/execute AITools/taskdb.py or
@@ -434,6 +436,192 @@ assertPresent(
   ],
   "task_store.py canonical authority + fail-closed init",
 );
+
+// ── 8. NF-2026-02963: the 400 ms poll must not re-read the manifest or call
+//      realpath while the manifest and the workspace folders are unchanged.
+//      Declared here, invoked before section 5 so it also runs where the
+//      Python sources are not checked out. ───────────────────────────────────
+function runIdentityCacheChecks() {
+  const Module = require("module");
+  const os = require("os");
+  const extensionPath = path.join(extRoot, "extension.js");
+  const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aiwh-identity-cache-"));
+  const otherRoot = fs.mkdtempSync(path.join(os.tmpdir(), "aiwh-identity-other-"));
+  const manifestFile = path.join(repoRoot, ".aiworkhub", "project.json");
+  const folderFor = (root) => ({
+    name: path.basename(root),
+    uri: { fsPath: root, toString: () => `file://${root}` },
+  });
+  const fakeVscode = {
+    workspace: {
+      workspaceFolders: [folderFor(repoRoot)],
+      getConfiguration: () => ({ get: () => "", inspect: () => ({}), update: async () => {} }),
+    },
+    window: {
+      createOutputChannel: () => ({ appendLine: () => {}, dispose: () => {} }),
+      setStatusBarMessage: () => {},
+      showErrorMessage: () => {},
+      showInformationMessage: () => {},
+      registerWebviewPanelSerializer: () => ({ dispose: () => {} }),
+      registerWebviewViewProvider: () => ({ dispose: () => {} }),
+      createWebviewPanel: () => null,
+    },
+    commands: { registerCommand: () => ({ dispose: () => {} }) },
+    Uri: { joinPath: (...parts) => ({ fsPath: parts.map((p) => p.fsPath || p).join("/") }) },
+    ViewColumn: { Active: 1 },
+    ConfigurationTarget: { Global: 1 },
+  };
+  const writeManifest = (repoId, repoName) => {
+    fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
+    fs.writeFileSync(manifestFile, JSON.stringify({
+      schema_id: "aiworkhub.project_manifest.v1",
+      manifest_version: 1,
+      layout_version: 1,
+      repo_id: repoId,
+      repo_name: repoName,
+      layout: {
+        runtime: { path: "runtime", durable: false, ignored: true },
+        durable: {
+          tasking: "tasking", source_graph: "source_graph", sessions: "sessions",
+          memory: "memory", kb: "kb", config: "config",
+        },
+      },
+    }));
+  };
+  const originalLoad = Module._load;
+  delete require.cache[extensionPath];
+  Module._load = function patchedLoad(request, parent, isMain) {
+    if (request === "vscode") return fakeVscode;
+    return originalLoad.call(this, request, parent, isMain);
+  };
+  let internals;
+  try {
+    internals = require(extensionPath).__testInternals;
+  } finally {
+    Module._load = originalLoad;
+  }
+  const context = { workspaceState: { update: () => {}, get: () => undefined } };
+  const counts = { lstat: 0, read: 0, open: 0, realpath: 0 };
+  const reset = () => { for (const key of Object.keys(counts)) counts[key] = 0; };
+  const original = {
+    lstat: fs.lstatSync,
+    read: fs.readFileSync,
+    open: fs.openSync,
+    realpath: fs.realpathSync,
+  };
+  const nativeRealpath = original.realpath.native;
+  const countingRealpath = (target, options) => {
+    counts.realpath += 1;
+    return original.realpath(target, options);
+  };
+  // An AppContainer sandbox may deny realpath.native; a stand-in that falls
+  // back to the raw path keeps the call count meaningful there.
+  countingRealpath.native = (target, options) => {
+    counts.realpath += 1;
+    try {
+      return nativeRealpath(target, options);
+    } catch (_err) {
+      return target;
+    }
+  };
+  const install = () => {
+    fs.lstatSync = (...args) => { counts.lstat += 1; return original.lstat.apply(fs, args); };
+    fs.readFileSync = (...args) => { counts.read += 1; return original.read.apply(fs, args); };
+    fs.openSync = (...args) => { counts.open += 1; return original.open.apply(fs, args); };
+    fs.realpathSync = countingRealpath;
+  };
+  const uninstall = () => {
+    fs.lstatSync = original.lstat;
+    fs.readFileSync = original.read;
+    fs.openSync = original.open;
+    fs.realpathSync = original.realpath;
+  };
+  const poll = () => {
+    install();
+    try {
+      return internals.getActiveRepositoryRoot(context);
+    } finally {
+      uninstall();
+    }
+  };
+  const idA = "repo_" + "a".repeat(32);
+  const idB = "repo_" + "b".repeat(32);
+  try {
+    writeManifest(idA, "identity-a");
+    reset();
+    const first = poll();
+    assert.strictEqual(first.repoId, idA, "first poll must resolve the manifest identity");
+    assert.strictEqual(first.storageStatus, "pending_verification");
+    assert.ok(counts.read >= 1 && counts.realpath >= 1, "first poll must read the manifest and resolve realpath");
+
+    reset();
+    for (let index = 0; index < 5; index += 1) {
+      const again = poll();
+      assert.deepStrictEqual(
+        { repoId: again.repoId, repoName: again.repoName, root: again.root, storageReady: again.storageReady },
+        { repoId: idA, repoName: "identity-a", root: first.root, storageReady: false },
+      );
+    }
+    assert.strictEqual(counts.read, 0, "unchanged manifest: no manifest read after the first poll");
+    assert.strictEqual(counts.open, 0, "unchanged manifest: no manifest open after the first poll");
+    assert.strictEqual(counts.realpath, 0, "unchanged manifest: no realpath call after the first poll");
+    assert.ok(counts.lstat <= 5, `unchanged manifest: at most one stat per poll, saw ${counts.lstat}`);
+
+    // A caller mutating the returned identity must not poison the cache.
+    const mutated = poll();
+    mutated.repoId = "tampered";
+    assert.strictEqual(poll().repoId, idA);
+
+    // Manifest change (size differs) invalidates on the next poll.
+    writeManifest(idB, "identity-b-longer-name");
+    reset();
+    const changed = poll();
+    assert.strictEqual(changed.repoId, idB, "changed manifest must be re-read on the next poll");
+    assert.ok(counts.read >= 1, "changed manifest must be read again");
+
+    // Workspace folder change invalidates: an uninitialized folder yields the
+    // uninitialized identity, never a fallback to the previous repository.
+    fakeVscode.workspace.workspaceFolders = [folderFor(otherRoot)];
+    for (let index = 0; index < 2; index += 1) {
+      const uninitialized = poll();
+      assert.strictEqual(uninitialized.repoId, "manifest-missing");
+      assert.strictEqual(uninitialized.storageStatus, "uninitialized");
+      assert.strictEqual(uninitialized.storageReady, false);
+    }
+    fakeVscode.workspace.workspaceFolders = [folderFor(repoRoot)];
+    assert.strictEqual(poll().repoId, idB);
+
+    // An explicit invalidation (workspace-folder event) drops the realpath cache.
+    reset();
+    internals.invalidateRepositoryIdentityCaches();
+    assert.strictEqual(poll().repoId, idB);
+    assert.ok(counts.realpath >= 1 && counts.read >= 1, "invalidation must force a fresh resolution");
+
+    // A cached realpath expires after the TTL, so a retargeted link folder is
+    // resolved again without any workspace-folder event.
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 60000;
+      reset();
+      assert.strictEqual(poll().repoId, idB);
+      assert.ok(counts.realpath >= 1, "an expired realpath entry must be resolved again");
+    } finally {
+      Date.now = realNow;
+    }
+
+    // A removed manifest is an error state: reported at once and never cached.
+    fs.rmSync(manifestFile);
+    for (let index = 0; index < 2; index += 1) {
+      assert.strictEqual(poll().repoId, "manifest-missing");
+    }
+  } finally {
+    uninstall();
+    fs.rmSync(repoRoot, { recursive: true, force: true });
+    fs.rmSync(otherRoot, { recursive: true, force: true });
+  }
+  assertPresent(ext, ["manifestStatSignature", "activeRootRealpathCache", "manifestIdentityCache"],
+    "repository identity cache wiring");
+}
 
 console.log("AIWorkHub explicit-init / no-legacy-fallback contract checks passed");
 

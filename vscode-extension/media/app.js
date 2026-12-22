@@ -4,6 +4,8 @@
 // the Webview sandbox: it never fetches a URL, never opens an embedded frame, and
 // never receives a coordinator token, filesystem path, or MCP capability.
 // The extension host is the only thing that talks to the Task MCP server;
+// it also caches the resolved repository identity between polls (NF-2026-02963),
+// so nothing here consumes identity fields or changes behaviour;
 // this script only ever posts the fixed message enum (ready / refresh /
 // selectTask / setAutoRefresh / setRefreshInterval) and renders whatever the
 // host posts back (snapshot / taskDetail / offline / error).

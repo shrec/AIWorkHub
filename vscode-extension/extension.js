@@ -815,6 +815,28 @@ function isPoisonedInvalidParamsError(error) {
 function readRepositoryManifestInfo(root, label) {
   const hubPath = path.join(root, ".aiworkhub");
   const manifestPath = path.join(hubPath, "project.json");
+  // NF-2026-02963: a poll with an unchanged manifest costs this one lstat and
+  // nothing else -- no manifest read, no realpath. Any stat difference
+  // (mtime/ctime/size/inode/type), a failed stat or a different label falls
+  // through to the full validation below.
+  const manifestCacheKey = manifestPath;
+  const cachedIdentity = manifestIdentityCache.get(manifestCacheKey);
+  if (cachedIdentity) {
+    let currentStat = null;
+    try {
+      currentStat = fs.lstatSync(manifestPath);
+    } catch (_err) {
+      currentStat = null;
+    }
+    if (
+      currentStat
+      && cachedIdentity.label === label
+      && cachedIdentity.stat === manifestStatSignature(currentStat)
+    ) {
+      return { ...cachedIdentity.info };
+    }
+    manifestIdentityCache.delete(manifestCacheKey);
+  }
   const missing = { repoId: "manifest-missing", repoName: label, storageReady: false, storageStatus: "uninitialized" };
   const unreadable = { repoId: "manifest-unreadable", repoName: label, storageReady: false, storageStatus: "manifest_unreadable" };
   const invalid = { repoId: "manifest-invalid", repoName: label, storageReady: false, storageStatus: "manifest_invalid" };
@@ -929,20 +951,59 @@ function readRepositoryManifestInfo(root, label) {
     if (!REPO_ID_RE.test(repoId)) {
       return { repoId: "manifest-invalid", repoName: label, storageReady: false, storageStatus: "repo_id_invalid" };
     }
-    return {
+    const verified = {
       repoId,
       repoName: String(payload.repo_name || label),
       storageReady: false,
       storageStatus: "pending_verification",
     };
+    // Only this fully validated identity is cached; every error state above
+    // returns uncached so it is rechecked on the next poll.
+    rememberBounded(manifestIdentityCache, manifestCacheKey, {
+      stat: manifestStatSignature(manifestStat),
+      label,
+      info: verified,
+    });
+    return { ...verified };
   } catch (_err) {
     return { repoId: "manifest-invalid", repoName: label, storageReady: false, storageStatus: "manifest_invalid" };
   }
 }
 
-function canonicalRepositoryRoot(root) {
+// NF-2026-02963: the 400 ms poll re-resolved the same workspace folder through
+// realpath every tick. Both caches are bounded, keyed by path, hold only
+// SUCCESSFUL resolutions (a failed realpath or an unreadable/missing/invalid
+// manifest is rechecked on the next poll, never cached). A cached realpath is
+// re-resolved after REPOSITORY_REALPATH_TTL_MS, so a retargeted junction or
+// symlink folder is seen within that window without a folder listener.
+const REPOSITORY_IDENTITY_CACHE_MAX = 32;
+const REPOSITORY_REALPATH_TTL_MS = 5000;
+const activeRootRealpathCache = new Map();
+const manifestIdentityCache = new Map();
+
+// File type/mode, device, inode, size, mtime and ctime: a rewrite, a rename
+// over the manifest or a swap to a link changes at least one of them.
+function manifestStatSignature(stat) {
+  return [stat.mode, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+}
+
+function invalidateRepositoryIdentityCaches() {
+  activeRootRealpathCache.clear();
+  manifestIdentityCache.clear();
+}
+
+function rememberBounded(cache, key, value) {
+  if (!cache.has(key) && cache.size >= REPOSITORY_IDENTITY_CACHE_MAX) cache.clear();
+  cache.set(key, value);
+}
+
+function canonicalRepositoryRoot(root, resolvedCache) {
+  const cached = resolvedCache ? resolvedCache.get(root) : undefined;
+  if (cached && Date.now() - cached.at < REPOSITORY_REALPATH_TTL_MS) return cached.real;
   try {
-    return fs.realpathSync.native(root);
+    const real = fs.realpathSync.native(root);
+    if (resolvedCache) rememberBounded(resolvedCache, root, { real, at: Date.now() });
+    return real;
   } catch (_err) {
     return root;
   }
@@ -1139,7 +1200,7 @@ function getActiveRepositoryRoot(context) {
   // Single-folder: auto-bind, persist for consistency.
   if (folders.length === 1) {
     const folder = folders[0];
-    const root = canonicalRepositoryRoot(folder.uri.fsPath);
+    const root = canonicalRepositoryRoot(folder.uri.fsPath, activeRootRealpathCache);
     context.workspaceState.update(WSP_STATE_KEY_REPO_URI, folder.uri.toString());
     return {
       root,
@@ -1159,11 +1220,12 @@ function getActiveRepositoryRoot(context) {
     context.workspaceState.update(WSP_STATE_KEY_REPO_URI, undefined);
     throw new Error("invalid_repository_selection");
   }
+  const matchRoot = canonicalRepositoryRoot(match.uri.fsPath, activeRootRealpathCache);
   return {
-    root: canonicalRepositoryRoot(match.uri.fsPath),
+    root: matchRoot,
     label: match.name,
     uriStr: match.uri.toString(),
-    ...readRepositoryManifestInfo(canonicalRepositoryRoot(match.uri.fsPath), match.name),
+    ...readRepositoryManifestInfo(matchRoot, match.name),
   };
 }
 
@@ -18324,6 +18386,9 @@ async function activate(context) {
   debugTrace("activation.features", { vscodeLmBridgeEnabled });
   vscodeLmBridgeHost = vscodeLmBridgeEnabled ? new VscodeLmBridgeHost(context) : null;
   if (vscodeLmBridgeHost) context.subscriptions.push(vscodeLmBridgeHost);
+  // NF-2026-02963: no workspace-folder listener here. The identity caches are
+  // keyed by the workspace folder's path, so a changed folder is a cache miss
+  // on the next poll; invalidateRepositoryIdentityCaches() stays exported.
   if (typeof vscode.workspace.onDidChangeConfiguration === "function") {
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(async (event) => {
       // A user-global setting change reaches every window: it only seeds a
@@ -18563,6 +18628,8 @@ module.exports = {
   activate,
   deactivate,
   __testInternals: {
+    // NF-2026-02963: the cached repository identity resolution the 400 ms poll uses.
+    getActiveRepositoryRoot, readRepositoryManifestInfo, invalidateRepositoryIdentityCaches,
     claudeAdvisorModelSetting, claudeAdvisorSettingFile, readClaudeAdvisorSettingFile,
     claudeAdvisorRepositoryModel, seedClaudeAdvisorSetting, claudeAdvisorConfigurationChanged,
     updateClaudeAdvisorModel,
