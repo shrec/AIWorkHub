@@ -51,6 +51,7 @@ def test_worker_mcp_starts_without_optional_mcp_package(tmp_path: Path) -> None:
         "aiworkhub_worker_semantic_edit_prepare",
         "aiworkhub_worker_semantic_edit_apply",
         "aiworkhub_worker_semantic_edit_exception_declare",
+        "aiworkhub_worker_delete_file",
         "aiworkhub_worker_blocker_report",
             "aiworkhub_worker_session_current_state",
             "aiworkhub_worker_ai_memory_search",

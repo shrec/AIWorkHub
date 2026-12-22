@@ -5437,6 +5437,15 @@ def validate_required_outputs(
                 continue
             if not target.is_file():
                 if not target.exists():
+                    # NF-2026-02972: an exact required output the canonical
+                    # parent held and the worker deleted is a change, not a
+                    # missing artifact; promote unlinks it at accept.
+                    if not is_glob and workspace.parent_baseline.get(relative) is not None:
+                        records.append({
+                            "pattern": pattern, "path": relative, "bytes": 0,
+                            "sha256": None, "unchanged_allowed": False, "deleted": True,
+                        })
+                        continue
                     missing_required_artifacts.append(relative)
                     legacy_error_codes.append(f"required_output_missing:{relative}")
                 else:

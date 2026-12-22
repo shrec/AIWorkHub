@@ -23,6 +23,8 @@ _CODE_WORKER_REQUIRED = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
     "aiworkhub_worker_semantic_edit_exception_declare",
+    # NF-2026-02972: a deletion-only code card needs the contained delete.
+    "aiworkhub_worker_delete_file",
     "aiworkhub_worker_validation_run",
     "aiworkhub_worker_validation_output_page",
     "aiworkhub_worker_exit_preflight",

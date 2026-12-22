@@ -2673,6 +2673,11 @@ def verify_audit_ledger(
             tool == "blocker_report"
             and authority_source == "worker_workspace"
             and authority_state == "declared_blocker"
+        ) or (
+            # NF-2026-02972: a contained worker delete is a successful call.
+            tool == "delete_file"
+            and authority_source == "worker_workspace"
+            and authority_state == "deterministic_delete"
         )
         review_packet_authority = (
             tool == "quality_review_packet_read"
@@ -10575,6 +10580,63 @@ def semantic_edit_exception_declare(
     }
 
 
+def worker_delete_file(ctx: WorkerToolContext, *, path: str) -> dict[str, Any]:
+    """Delete one existing regular file inside ``allowed_writes`` (NF-2026-02972).
+
+    A deletion-only refactor had no contained channel and blocked with
+    ``worker_blocker_reported:environment``.  The checks are the semantic
+    editor's own, so a delete is contained exactly like an edit: a repo-relative
+    path with no ``..`` or drive (``normalize_relative_path``), no ``.git`` or
+    ``.aiworkhub`` component, covered by ``allowed_writes``, and an existing
+    regular file under no symlink or junction (``resolve_existing_file``, which
+    also refuses a directory or a missing path).  Every refusal is named and
+    deletes nothing.  The removal itself lands in the worktree, so the
+    candidate delta reports the path deleted and ``promote`` unlinks it in
+    canonical at accept; no second bookkeeping channel exists to drift.
+    """
+
+    tool = "delete_file"
+    from . import private_repository_paths
+
+    try:
+        relative = semantic_edit.normalize_relative_path(path)
+        # The one private-state predicate (casefolded, any depth, ADS and
+        # trailing-dot spellings): .git, .aiworkhub, .env, credential stores.
+        if private_repository_paths.is_private_read_path(relative):
+            raise semantic_edit.SemanticEditError(f"worker_delete_private_path:{relative}")
+        if not semantic_edit.path_is_allowed(relative, ctx.allowed_writes):
+            raise semantic_edit.SemanticEditError(f"semantic_edit_path_not_allowed:{relative}")
+        target = semantic_edit.resolve_existing_file(ctx.repo, relative)
+    except semantic_edit.SemanticEditError as exc:
+        return _violation(ctx, tool, str(exc))
+    try:
+        file_bytes = target.stat().st_size
+        target.unlink()
+    except OSError as exc:
+        return _violation(
+            ctx, tool, f"worker_delete_failed:{relative}:errno={exc.errno}"
+        )
+    recorded = _append_audit(
+        ctx,
+        tool=tool,
+        ok=True,
+        cache_hit=False,
+        hit_count=1,
+        bytes_returned=0,
+        authority_source="worker_workspace",
+        authority_state="deterministic_delete",
+        payload={"path": relative, "file_bytes": file_bytes},
+    )
+    return {
+        "ok": True,
+        "tool": tool,
+        "path": relative,
+        "deleted": True,
+        "file_bytes": file_bytes,
+        "recorded": bool(recorded),
+    }
+
+
 # NF-2026-02655: a worker that finds its card cannot be completed as written
 # says so in ONE structured call instead of leaving the manager to rebuild the
 # reason from logs. The kinds are a closed set; the finalizer reads the row
@@ -12152,6 +12214,8 @@ _CODEX_CODE_WORKER_REQUIRED_TOOLS: tuple[str, ...] = (
     "aiworkhub_worker_source_graph_query",
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
+    # NF-2026-02972: without it a deletion-only card blocks on environment.
+    "aiworkhub_worker_delete_file",
 )
 _CODEX_QUALITY_REVIEW_TOOLS: tuple[str, ...] = (
     "aiworkhub_worker_quality_review_packet_read",
@@ -12491,6 +12555,8 @@ MCP_TOOL_NAMES: tuple[str, ...] = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
     "aiworkhub_worker_semantic_edit_exception_declare",
+    # NF-2026-02972: a deletion-only change needs a contained delete.
+    "aiworkhub_worker_delete_file",
     "aiworkhub_worker_blocker_report",
     "aiworkhub_worker_session_current_state",
     "aiworkhub_worker_ai_memory_search",
@@ -12700,6 +12766,17 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         return semantic_edit_exception_declare(
             ctx, path=file_path, exception=exception, reason=reason
         )
+
+    @mcp.tool(name="aiworkhub_worker_delete_file")
+    def _delete_file(file_path: str) -> dict[str, Any]:
+        """Delete one existing file inside allowed_writes (repo-relative path).
+
+        Refused, deleting nothing, when the path is outside allowed_writes,
+        escapes the worktree (.., drive, symlink/junction), is a directory or
+        missing, or lies under .git/.aiworkhub. The deletion lands in the
+        candidate delta and is applied to canonical at accept.
+        """
+        return worker_delete_file(ctx, path=file_path)
 
     @mcp.tool(name="aiworkhub_worker_blocker_report")
     def _blocker_report(

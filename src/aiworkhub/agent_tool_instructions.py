@@ -475,6 +475,7 @@ WORKER_MCP_TOOL_NAMES: tuple[str, ...] = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
     "aiworkhub_worker_semantic_edit_exception_declare",
+    "aiworkhub_worker_delete_file",
     "aiworkhub_worker_blocker_report",
     "aiworkhub_worker_session_current_state",
     "aiworkhub_worker_ai_memory_search",
@@ -607,6 +608,13 @@ WORKER_SUBSTITUTIONS: tuple[tuple[str, str], ...] = (
         " genuinely spans most of a file, and an adapter that does not expose"
         " these two tools: then make the smallest possible bounded edit and say"
         " which exception applied in the final message.",
+    ),
+    (
+        "deleting a file (rm, del, Remove-Item, git rm)",
+        f"{_WORKER_TOOL['delete_file']}(file_path=<repo-relative path>) for a"
+        " file inside allowed_writes. Why: it refuses escapes, directories,"
+        " .git and .aiworkhub with a named reason, and the deletion is carried"
+        " to canonical at accept.",
     ),
     (
         "an unbounded file read, rereading an unchanged range, or a prepare"

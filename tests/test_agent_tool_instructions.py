@@ -707,6 +707,15 @@ def test_the_worker_table_is_seat_correct() -> None:
     assert "aiworkhub_manager_" not in instr.render_worker_runtime_policy()
 
 
+def test_the_worker_table_substitutes_the_contained_delete_for_rm() -> None:
+    """NF-2026-02972: a deletion-only card has a named tool, not a blocker."""
+    rows = dict(instr.WORKER_SUBSTITUTIONS)
+    tool = rows["deleting a file (rm, del, Remove-Item, git rm)"]
+    assert tool.startswith("aiworkhub_worker_delete_file(file_path=")
+    assert "aiworkhub_worker_delete_file" in instr.WORKER_MCP_TOOL_NAMES
+    assert "aiworkhub_worker_delete_file" in instr.WORKER_SUBSTITUTION_BLOCK
+
+
 def test_an_unenforcing_transport_is_told_the_text_is_the_only_control() -> None:
     """Only a transport that enforces NOTHING gets the notice.
 

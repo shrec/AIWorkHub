@@ -1636,6 +1636,8 @@ CLAUDE_WRITE_TOOLS: tuple[str, ...] = (
     f"{_WORKER}semantic_edit_prepare",
     f"{_WORKER}semantic_edit_apply",
     f"{_WORKER}semantic_edit_exception_declare",
+    # NF-2026-02972: contained delete inside allowed_writes; a writer-only tool.
+    f"{_WORKER}delete_file",
     # NF-2026-02655: a writer's "this card cannot be completed" report; ends the run blocked.
     f"{_WORKER}blocker_report",
     f"{_WORKER}session_write_intent",
@@ -1970,6 +1972,7 @@ OPENCODE_WORKER_MCP_TOOLS: tuple[str, ...] = (
     "aiworkhub_worker_semantic_edit_prepare",
     "aiworkhub_worker_semantic_edit_apply",
     "aiworkhub_worker_semantic_edit_exception_declare",
+    "aiworkhub_worker_delete_file",
     "aiworkhub_worker_blocker_report",
     "aiworkhub_worker_session_write_intent",
     "aiworkhub_worker_ai_memory_write_intent",
