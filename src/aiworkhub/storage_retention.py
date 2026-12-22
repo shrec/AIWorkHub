@@ -3726,6 +3726,45 @@ def _quarantine_card_statuses(repo_root: Path, task_ids: set[str]) -> dict[str, 
     return statuses
 
 
+# NF-2026-02979: lifecycles in which a task can never be recorded again, so the request
+# shard its neighbour run left is dead weight (a rejected task is decided too).
+_IMPACT_SHARD_DECIDED_STATUSES = _FINISHED_STATUSES | {"rejected"}
+
+
+def _prune_decided_impact_shards(root: Path) -> dict[str, Any]:
+    """Remove test-impact request shard directories of decided tasks; never raises.
+
+    ``is_decided`` reads each task's canonical lifecycle from the task store; an unknown
+    task or an unreadable store answers False, so the directory stays (fail closed).
+    """
+    result: dict[str, Any] = {"removed": 0, "errors": []}
+    try:
+        from . import test_impact_recorder
+
+        def is_decided(task_id: str) -> bool:
+            statuses = _quarantine_card_statuses(root, {task_id})
+            return bool(statuses) and statuses.get(task_id) in _IMPACT_SHARD_DECIDED_STATUSES
+
+        result["removed"] = test_impact_recorder.prune_decided_request_shards(root, is_decided)
+    except ImportError:
+        # The recorder needs pytest; a runtime without it holds no recorded shards.
+        result["skipped"] = "test_impact_recorder_unavailable"
+    except OSError as exc:
+        result["errors"].append(f"impact_shards:{type(exc).__name__}:{str(exc)[:200]}")
+    return result
+
+
+def _janitor_rework_deltas_and_impact_shards(root: Path, now: float) -> dict[str, Any]:
+    """The ``rework_deltas`` step: sealed deltas, then decided tasks' impact request shards."""
+    shards = _prune_decided_impact_shards(root)
+    result = _prune_decided_rework_deltas(root, now)
+    result["impact_shards"] = shards
+    if shards["errors"]:
+        result["errors"] = [*result.get("errors", []), *shards["errors"]]
+        result["ok"] = False
+    return result
+
+
 def _janitor_review_quarantine(root: Path, now: float) -> dict[str, Any]:
     """Expire aged review-workspace quarantine entries of closed cards.
 
@@ -5279,7 +5318,8 @@ def _run_repository_cleanup(
         # reported as ``orphan_trees["validation_trees"]``. Before
         # ``unattributed``, which leaves validation trees to this step.
         ("orphan_trees", lambda: _janitor_orphan_and_validation_trees(root)),
-        ("rework_deltas", lambda: _prune_decided_rework_deltas(root, now)),
+        # NF-2026-02979: the same step also prunes the request shards of decided tasks.
+        ("rework_deltas", lambda: _janitor_rework_deltas_and_impact_shards(root, now)),
         ("logs", lambda: _janitor_logs(root)),
         ("unattributed", lambda: _janitor_unattributed(root, worktree_base, now)),
         ("registrations", lambda: _janitor_registrations(root, worktree_base)),

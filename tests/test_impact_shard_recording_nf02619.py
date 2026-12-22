@@ -245,3 +245,154 @@ def test_a_complete_session_merge_rewrites_the_map_from_the_temp_shards(tmp_path
     rows = _decoded(payload)
     assert {ALPHA, BETA} <= set(rows)
     assert json.loads(payload)["digests"][CORE] == tis.content_digest((tree / CORE).read_bytes())
+
+
+# --- NF-2026-02979: session shards are consumed; decided requests are pruned ----------------
+#
+# Deletion ownership is split: a complete merge deletes the shards it merged; a partial
+# session (every neighbour run) leaves them for the harvest, which deletes exactly what it
+# read; the controller clears whatever is left once at the next session start.
+
+
+def _fake_read(seen: list[list[str]], gaps: frozenset[str] = frozenset()) -> Any:
+    def read(shards: list[Path]) -> SimpleNamespace:
+        seen.append([shard.name for shard in shards])
+        return SimpleNamespace(rows={}, files={}, gaps=set(gaps), import_time=set(), import_reads={})
+
+    return read
+
+
+def _session_shards(root: Path, *names: str) -> Path:
+    directory = recorder.shard_directory(root)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (directory / name).write_text("{}", encoding="utf-8")
+    return directory
+
+
+def _shard_names(directory: Path) -> list[str]:
+    return sorted(path.name for path in directory.glob("*.json"))
+
+
+def test_a_complete_merge_deletes_the_session_shards_it_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shards = _session_shards(tmp_path, "gw0.json", "gw1.json")
+    request = _request_with_task(tmp_path, "req-1", "T-1")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(recorder, "_read_shards", _fake_read(seen))
+
+    result = recorder.merge_shards(tmp_path)
+
+    assert result.reason is None and result.map_path is not None, result
+    assert result.map_path.is_file()
+    assert seen == [["gw0.json", "gw1.json"]]
+    assert _shard_names(shards) == []
+    assert (request / "tree.json").is_file()  # per-request subdirectories are untouched
+
+
+def test_a_partial_merge_leaves_the_shards_for_the_harvest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shards = _session_shards(tmp_path, "gw0.json", "gw1.json")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(recorder, "_read_shards", _fake_read(seen, frozenset({"stopped"})))
+
+    result = recorder.merge_shards(tmp_path)
+
+    assert result.map_path is None and result.reason is not None, result
+    assert _shard_names(shards) == ["gw0.json", "gw1.json"]
+    assert recorder.merge_shards(tmp_path / "empty").reason == "no_shards"
+
+
+def test_the_harvest_deletes_exactly_the_worker_shards_it_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree, canonical = tmp_path / "tree", tmp_path / "canonical"
+    canonical.mkdir()
+    source = _session_shards(tree, "gw0.json", "gw1.json")
+    (source / "notes.txt").write_text("keep", encoding="utf-8")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(recorder, "_read_shards", _fake_read(seen))  # no rows: nothing is written
+
+    result = recorder.write_request_shard(tree, canonical, request_id="req-1")
+
+    assert result.path is None and result.reason == "no_recorded_tests", result
+    assert seen == [["gw0.json", "gw1.json"]]
+    assert _shard_names(source) == []  # deleted although no request shard was written
+    assert (source / "notes.txt").is_file()
+    assert not recorder.request_shard_directory(canonical, "req-1").exists()
+
+
+def test_a_stale_shard_of_an_earlier_session_is_never_merged_into_a_later_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shards = _session_shards(tmp_path, "gw3.json")
+    seen: list[list[str]] = []
+    monkeypatch.setattr(recorder, "_read_shards", _fake_read(seen, frozenset({"stopped"})))
+    assert recorder.merge_shards(tmp_path).map_path is None  # the earlier session was partial
+    assert _shard_names(shards) == ["gw3.json"]  # ...and left its shard
+
+    def configure(worker_id: str | None) -> Any:
+        plugin = recorder.ImpactRecorder(tmp_path, None)
+        config = SimpleNamespace(
+            pluginmanager=SimpleNamespace(get_plugin=lambda _name: plugin),
+            option=SimpleNamespace(basetemp=None),
+        )
+        if worker_id is not None:
+            config.workerinput = {
+                "workerid": worker_id, recorder.SHARD_DIRECTORY_INPUT: str(shards),
+            }
+        recorder.pytest_configure(config)
+        return plugin
+
+    configure("gw0")  # an xdist worker joins the controller's session: nothing is cleared
+    assert _shard_names(shards) == ["gw3.json"]
+    configure(None)  # the controller starting a later session clears the leftover once
+    assert _shard_names(shards) == []
+
+    (shards / "gw0.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(recorder, "_read_shards", _fake_read(seen))
+    recorder.merge_shards(tmp_path)
+
+    assert seen == [["gw3.json"], ["gw0.json"]]
+
+
+def _request_with_task(root: Path, request_id: str, task_id: str | None) -> Path:
+    directory = recorder.request_shard_directory(root, request_id)
+    directory.mkdir(parents=True)
+    (directory / "tree.json").write_text("{}", encoding="utf-8")
+    if task_id is not None:
+        (directory / recorder.REQUEST_TASK_FILE).write_text(task_id + "\n", encoding="utf-8")
+    return directory
+
+
+def test_prune_decided_request_shards_removes_decided_and_keeps_the_rest(tmp_path: Path) -> None:
+    decided = _request_with_task(tmp_path, "r-done", "T-done")
+    undecided = _request_with_task(tmp_path, "r-live", "T-live")
+    unknown = _request_with_task(tmp_path, "r-unknown", "T-unknown")
+    untagged = _request_with_task(tmp_path, "r-untagged", None)
+    asked: list[str] = []
+
+    def is_decided(task_id: str) -> bool:
+        asked.append(task_id)
+        return task_id == "T-done"
+
+    assert recorder.prune_decided_request_shards(tmp_path, is_decided) == 1
+    assert not decided.exists()
+    assert undecided.is_dir() and unknown.is_dir() and untagged.is_dir()
+    assert "T-done" in asked and "" not in asked
+
+
+def test_prune_decided_request_shards_fails_closed_when_the_predicate_fails(tmp_path: Path) -> None:
+    kept = _request_with_task(tmp_path, "r-1", "T-1")
+    truthy = _request_with_task(tmp_path, "r-2", "T-2")
+
+    def is_decided(task_id: str) -> Any:
+        if task_id == "T-1":
+            raise RuntimeError("task store unreadable")
+        return "yes"  # not exactly True: not a decision
+
+    assert recorder.prune_decided_request_shards(tmp_path, is_decided) == 0
+    assert kept.is_dir() and truthy.is_dir()
+    assert recorder.prune_decided_request_shards(tmp_path / "absent", lambda task_id: True) == 0

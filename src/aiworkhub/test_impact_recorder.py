@@ -564,6 +564,19 @@ def map_lock(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _consume_shards(shards: Iterable[Path]) -> None:
+    """Delete exactly these session shard files (NF-2026-02979); one that will not go is skipped.
+
+    Callers pass the paths they globbed and read, so per-request subdirectories are never
+    touched. A leftover is bounded: the next controller session start clears it.
+    """
+    for shard in shards:
+        try:
+            shard.unlink()
+        except OSError:
+            pass
+
+
 def merge_shards(
     root: Path, gaps: Iterable[str] = (), reported: Iterable[str] | None = None,
     *, directory: Path | None = None,
@@ -621,6 +634,10 @@ def merge_shards(
         merged[_select.RECORDED_HEAD_KEY] = head
     with map_lock(root):
         _write_json(map_path, merged)
+    # NF-2026-02979: only a complete merge consumes the session's shards. A partial session
+    # (every neighbour run) leaves them for the harvest (:func:`write_request_shard`), and
+    # the controller clears leftovers once at the next session start.
+    _consume_shards(shards)
     return MergeResult(map_path, None)
 
 
@@ -766,6 +783,31 @@ def _evict_request_shards(root: Path, keep: str) -> None:
         shutil.rmtree(entry, ignore_errors=True)
 
 
+def prune_decided_request_shards(root: Path, is_decided: Callable[[str], bool]) -> int:
+    """Remove request shard directories whose task is decided; returns how many (NF-2026-02979).
+
+    A directory is removed only when its ``REQUEST_TASK_FILE`` names a task and
+    ``is_decided(task_id)`` is true. Fail closed: a missing, unreadable or empty task file,
+    or a predicate that raises or answers anything but true, keeps the directory.
+    """
+    removed = 0
+    for entry in _request_directories(root):
+        try:
+            owner = (entry / REQUEST_TASK_FILE).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not owner:
+            continue
+        try:
+            decided = is_decided(owner) is True
+        except Exception:  # noqa: BLE001 - an unanswerable lifecycle is never "decided"
+            continue
+        if decided:
+            shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+    return removed
+
+
 def _same_path(left: Path, right: Path) -> bool:
     return os.path.normcase(os.path.abspath(left)) == os.path.normcase(os.path.abspath(right))
 
@@ -848,6 +890,9 @@ def _write_request_shard(
             None, f"no_worker_shards:searched={source}:plugin={_report_summary(report)}"
         )
     read = _read_shards(shards)
+    # NF-2026-02979: the harvest owns the worker shards it read; they go whether or not a
+    # request shard is written below, so they never linger into a later run's harvest.
+    _consume_shards(shards)
     if not read.rows:
         return RefreshResult(None, "no_recorded_tests")
     tests = {nodeid: read.rows[nodeid].row(read.files[nodeid]) for nodeid in sorted(read.rows)}
