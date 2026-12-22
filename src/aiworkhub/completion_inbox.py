@@ -942,6 +942,10 @@ REVIEW_PACKET_MAX_BYTES = 90_000
 # field cannot consume the budget and force every other section out.
 _PACKET_TAIL_CHARS = 2_000
 _PACKET_TEXT_CHARS = 600
+# NF-2026-01115: reviewer finding summary/evidence is not held to the 600-char
+# field cap; only this safety cap (marked ``<key>_clipped``) and the whole-packet
+# drop order shrink it.
+_PACKET_FINDING_TEXT_CHARS = 4_000
 _PACKET_MAX_ROWS = 60
 # Text kept on a finding or observation once its prose must shrink; the id and
 # the dispose id are never touched.
@@ -986,6 +990,19 @@ _PACKET_IRREDUCIBLE_SECTIONS = (
 
 def _packet_text(value: Any, limit: int = _PACKET_TEXT_CHARS) -> str:
     return str(value or "")[:limit]
+
+
+def _packet_finding_clip_marks(finding: dict[str, Any]) -> dict[str, bool]:
+    """``summary_clipped`` / ``evidence_clipped`` for text cut at the safety cap.
+
+    NF-2026-01115: finding prose is carried whole up to ``_PACKET_FINDING_TEXT_CHARS``
+    and shrinks only through the declared drop order; a cut is always marked.
+    """
+    return {
+        f"{key}_clipped": True
+        for key in ("summary", "evidence")
+        if len(str(finding.get(key) or "")) > _PACKET_FINDING_TEXT_CHARS
+    }
 
 
 def _packet_rows(value: Any) -> list[dict[str, Any]]:
@@ -1184,8 +1201,9 @@ def _packet_reviewer_sections(
                 "category": _packet_text(finding.get("category"), 60),
                 "path": key[0],
                 "line": key[1],
-                "summary": _packet_text(finding.get("summary")),
-                "evidence": _packet_text(finding.get("evidence")),
+                "summary": _packet_text(finding.get("summary"), _PACKET_FINDING_TEXT_CHARS),
+                "evidence": _packet_text(finding.get("evidence"), _PACKET_FINDING_TEXT_CHARS),
+                **_packet_finding_clip_marks(finding),
                 **(
                     {
                         "reviewer_request_id": reviewer_request_id,
@@ -1252,6 +1270,8 @@ def _packet_shorten_prose(rows: Any) -> bool:
             shortened = text[:_PACKET_SHORT_TEXT_CHARS] + "…"
             if len(text) > _PACKET_SHORT_TEXT_CHARS and text != shortened:
                 row[key] = shortened
+                # NF-2026-01115: the cut is named on the row, never implied.
+                row[f"{key}_clipped"] = True
                 changed = True
     return changed
 
@@ -1523,6 +1543,14 @@ def _packet_decision(packet: dict[str, Any], preview: dict[str, Any]) -> dict[st
                     "severity": _packet_text(finding.get("severity"), 30),
                     "lens": _packet_text(target_lens, 40),
                     "summary": _packet_text(finding.get("summary"), 200),
+                    # NF-2026-01115: a cut is marked; the whole text stays on
+                    # review.findings under the same finding id.
+                    **(
+                        {"summary_clipped": True}
+                        if len(str(finding.get("summary") or "")) > 200
+                        or finding.get("summary_clipped")
+                        else {}
+                    ),
                     "reviewer_request_id_source": source,
                 }
             )
@@ -2261,6 +2289,56 @@ def _review_packet_sections(
     return packet, preview
 
 
+# NF-2026-01200: the worker's own final result, shown when the candidate changed
+# nothing. Read through the launcher's one result-line reader, never re-parsed here.
+_PACKET_WORKER_RESULT_CHARS = 2_000
+_PACKET_WORKER_RESULT_FIELDS = ("subtype", "is_error", "num_turns", "stop_reason")
+
+
+def _packet_worker_result(request_id: str, task_id: str) -> dict[str, Any]:
+    """Bounded ``worker_result`` section; a missing result is named, never empty.
+
+    ``state`` is ``present`` with the result text (``result_clipped`` and
+    ``result_chars`` mark any cut), ``absent`` with the reason no result line was
+    found, or ``unavailable`` when the process log could not be read.
+    """
+    from pathlib import Path
+
+    from aiworkhub import process_launcher
+
+    try:
+        row = process_launcher._latest_process_row_for_task(task_id, core.repo_root())
+    except Exception as exc:  # noqa: BLE001 -- advisory data must not break the packet
+        return {"state": "unavailable", "reason": type(exc).__name__}
+    if row is None:
+        return {"state": "absent", "reason": "no_process_row_for_task"}
+    if str(row.get("request_id") or "") != str(request_id):
+        return {"state": "absent", "reason": "latest_process_row_is_another_request"}
+    stdout_raw = row.get("stdout_path")
+    if not stdout_raw:
+        return {"state": "absent", "reason": "no_stdout_path_recorded"}
+    try:
+        event = process_launcher._worker_result_line(Path(str(stdout_raw)))
+    except Exception as exc:  # noqa: BLE001 -- advisory data must not break the packet
+        return {"state": "unavailable", "reason": type(exc).__name__}
+    if not event:
+        return {"state": "absent", "reason": "no_result_line_in_stdout"}
+    text = str(event.get("result") or "")
+    section: dict[str, Any] = {
+        "state": "present",
+        "result": text[:_PACKET_WORKER_RESULT_CHARS],
+        "result_chars": len(text),
+        "result_clipped": len(text) > _PACKET_WORKER_RESULT_CHARS,
+    }
+    for key in _PACKET_WORKER_RESULT_FIELDS:
+        value = event.get(key)
+        if isinstance(value, (bool, int)):
+            section[key] = value
+        elif isinstance(value, str):
+            section[key] = _packet_text(value, 80)
+    return section
+
+
 def review_packet(
     request_id: str,
     *,
@@ -2313,6 +2391,13 @@ def review_packet(
     steering = _packet_steering_section(request_id)
     if steering is not None:
         packet["steering"] = steering
+    # NF-2026-01200: a candidate that changed nothing (a read-only run) gives the
+    # manager no diff to judge, so the worker's own result is the reason. Only
+    # when changed_path_count is 0; a candidate with changes is byte-identical.
+    if packet["diff"]["changed_path_count"] == 0:
+        packet["worker_result"] = _packet_worker_result(
+            request_id, str(packet.get("task_id") or task_id)
+        )
     # NF-2026-02396: advisory per-finding diff context from this request's
     # retained worktree. Built before truncation and first in _PACKET_DROP_ORDER,
     # so the bound drops it before any evidence. It never raises into the packet.
