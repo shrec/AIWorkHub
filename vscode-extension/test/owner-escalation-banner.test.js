@@ -12,6 +12,7 @@
 // Run: node --test vscode-extension/test/owner-escalation-banner.test.js
 
 const assert = require("assert");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const test = require("node:test");
@@ -37,6 +38,9 @@ const hostBlock = between(extension, "// Owner escalation notice (host).", "// E
 const displayText = between(extension, "function hubMailDisplayText(", "async function notifyHubMailRequest(");
 const sanitize = sliceFunction(extension, "sanitizeWebviewPayload", "redactLiveOutputHostPaths");
 const paint = sliceFunction(extension, "paintFullSnapshot", "paintLateSnapshotReply");
+// The per-slice post planner and the digest helpers it calls (NF-2026-02966).
+const digestBlock = between(extension, "function isPlainSnapshotObject(", "function snapshotSectionDigests(");
+const planBlock = between(extension, "const SYSTEM_LOG_SLICE_KEYS = ", "function paintFullSnapshot(");
 const appBlock = between(app, "// Owner escalation banner (read-only).", "// End owner escalation banner.");
 
 const hostile = '<img src=x onerror="alert(1)">';
@@ -69,7 +73,9 @@ test("the facts come from the existing snapshot: no poll, timer or extra call", 
   assert.ok(/notifyOwnerEscalations\(payload\);/.test(paint), "the full-snapshot paint raises the notice");
   assert.ok(extension.includes('id="owner-escalation-alert"'), "the banner markup is missing");
   assert.ok(app.includes('ownerEscalationAlert: document.querySelector("#owner-escalation-alert")'));
-  assert.ok(between(app, "function renderSnapshot(", "renderWaveMiniRoadmap(snapshot);").includes("renderOwnerEscalationBanner(snapshot);"));
+  // NF-2026-02966: renderSnapshot renders each panel through runSnapshotPanel with
+  // the read-tracked view, so the banner call takes `view`, not `snapshot`.
+  assert.ok(between(app, "function renderSnapshot(", "applyHistorySnapshot(snapshot);").includes("renderOwnerEscalationBanner(view)"));
   assert.ok(css.includes(".source-alert.owner-escalation-alert"));
   for (const sink of ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "setAttribute("]) {
     assert.ok(!appBlock.includes(sink), `the banner must not use ${sink}`);
@@ -102,8 +108,10 @@ function host(memento) {
     debugTrace: () => {},
     debugErrorFields: () => ({}),
     OUTBOUND_TYPES: { snapshot: "snapshot" },
-    systemLogSnapshot: () => [],
+    crypto,
+    systemLogSnapshot: () => ({}),
     runtimeRetentionSnapshotFields: () => ({}),
+    noteDashboardSnapshotPainted: () => {},
     markDashboardFirstConnect: () => {},
   };
   sandbox.vscode = {
@@ -122,7 +130,7 @@ function host(memento) {
   };
   vm.createContext(sandbox);
   vm.runInContext(
-    [displayText, sanitize, hostBlock, paint, "this.paintFullSnapshot = paintFullSnapshot;"].join("\n"),
+    [displayText, sanitize, digestBlock, planBlock, hostBlock, paint, "this.paintFullSnapshot = paintFullSnapshot;"].join("\n"),
     sandbox,
   );
   return sandbox;

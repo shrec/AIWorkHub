@@ -305,7 +305,7 @@ const firstSnapshotEnd = ext.indexOf("async function pushSnapshotNoRetry(view)",
 const firstSnapshotBody = ext.slice(firstSnapshotStart, firstSnapshotEnd);
 assert.ok(firstSnapshotBody.indexOf("view.postMessage({") >= 0);
 assert.ok(
-  firstSnapshotBody.indexOf("view.postMessage({") < firstSnapshotBody.indexOf("client._convergeBackgroundServices()"),
+  firstSnapshotBody.indexOf("view.postMessage({") < firstSnapshotBody.indexOf("convergeBackgroundServicesOnce(client)"),
   "the first snapshot must be posted before background convergence starts",
 );
 

@@ -40,7 +40,7 @@ for (const token of [
   "function renderStorage(snapshot)",
   "snapshot.storage_usage",
   "Safe reclaimable",
-  "renderStorage(snapshot);",
+  'panel("storage", (view) => renderStorage(view));',
   "elements.headerStorageManaged.textContent",
   "snapshot.project_context_telemetry",
   "elements.headerSessionManagerValue",

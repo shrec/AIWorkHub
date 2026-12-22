@@ -71,7 +71,9 @@ try {
       .map((message) => [message.type, message.payload.snapshot_mode]),
     [["snapshotSummary", "summary"], ["snapshot", "full"]],
   );
-  assert.strictEqual(convergenceCalls, 1);
+  // NF-2026-02966: ensure_started moved off the snapshot push path onto its own timer.
+  assert.strictEqual(convergenceCalls, 0);
+  assert.strictEqual(messages.find((message) => message.type === "snapshot").slice_mode, "full");
   assert.deepStrictEqual(messages[0].payload.outcome_counts, { accepted: 3, rejected: 1 });
 
   // NF-2026-00633: once this view holds a full snapshot, a refresh issues
@@ -88,6 +90,13 @@ try {
       .map((message) => message.type),
     ["snapshot", "snapshot", "snapshot"],
   );
+  // NF-2026-02966: the payload never changed, so each refresh is a delta that
+  // carries no slice; the snapshot push path never starts background services.
+  assert.deepStrictEqual(
+    messages.filter((message) => message.type === "snapshot").map((message) => [message.slice_mode, Object.keys(message.payload)]),
+    [["delta", []], ["delta", []], ["delta", []]],
+  );
+  assert.strictEqual(convergenceCalls, 0);
 
   // A failed first full snapshot leaves the view summary-first on the retry.
   {
@@ -114,14 +123,33 @@ try {
     ]);
   }
 
-  // Rebinding the view to another repository paints summary-first again.
+  // Rebinding the view to another repository paints summary-first again, and
+  // its first snapshot is a full post: every panel renders after a reconnect.
   calls.length = 0;
+  messages.length = 0;
   const otherRepoClient = {
     ...client,
     repositoryIdentity: { uriStr: "file:///work/other", repoId: "repo_other" },
   };
   await extension.__testInternals.pushSnapshotOnce(view, { client: otherRepoClient });
   assert.deepStrictEqual(calls.map((call) => call.args), [{ full: false }, { full: true }]);
+  {
+    const rebound = messages.filter((message) => message.type === "snapshot");
+    assert.strictEqual(rebound.length, 1);
+    assert.strictEqual(rebound[0].slice_mode, "full");
+    assert.deepStrictEqual(
+      Object.keys(rebound[0].payload).sort(),
+      ["outcome_counts", "snapshot_mode", "status_counts", "system_log_cursor", "system_log_since", "system_logs", "tasks"]
+        .concat(Object.keys(rebound[0].payload).filter((key) => key === "extension_runtime_storage"))
+        .sort(),
+    );
+  }
+
+  // A reloaded Webview (inbound "ready") forgets its slices: the next post is full again.
+  messages.length = 0;
+  view.postedSliceDigests = null;
+  await extension.__testInternals.pushSnapshotOnce(view, { client: otherRepoClient });
+  assert.strictEqual(messages.find((message) => message.type === "snapshot").slice_mode, "full");
 
   console.log("dashboard progressive snapshot: ok");
 

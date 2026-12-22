@@ -4501,6 +4501,74 @@ function renderWarnings(snapshot) {
   elements.warningList.replaceChildren(fragment);
 }
 
+// NF-2026-02966: a snapshot post is either every slice ("full": first paint,
+// reload, rebind, refresh) or only the top-level slices that changed ("delta").
+// A delta is merged into the held snapshot and renderSnapshot re-renders only
+// the panels that read a changed slice; the result is the one a full re-render
+// of the merged snapshot would produce.
+//
+// Which slices a panel reads is recorded while it renders, through a Proxy over
+// the snapshot, so the dependency list can never drift from the renderer's body.
+// A panel with no record (never rendered, or its last render threw) always
+// renders, and so does every panel after a full snapshot or an offline notice.
+const snapshotPanelReads = new Map();
+let snapshotRenderDirty = false;
+const SNAPSHOT_ALL_SLICES = "*";
+
+function trackSnapshotReads(snapshot, reads) {
+  const note = (key) => {
+    if (typeof key === "string") reads.add(key);
+  };
+  return new Proxy(snapshot, {
+    get(target, key, receiver) {
+      note(key);
+      return Reflect.get(target, key, receiver);
+    },
+    has(target, key) {
+      note(key);
+      return Reflect.has(target, key);
+    },
+    getOwnPropertyDescriptor(target, key) {
+      note(key);
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    ownKeys(target) {
+      reads.add(SNAPSHOT_ALL_SLICES);
+      return Reflect.ownKeys(target);
+    },
+  });
+}
+
+function snapshotPanelStale(name, changed) {
+  if (!changed) return true;
+  const reads = snapshotPanelReads.get(name);
+  if (!reads) return true;
+  if (reads.has(SNAPSHOT_ALL_SLICES)) return changed.size > 0;
+  for (const key of changed) {
+    if (reads.has(key)) return true;
+  }
+  return false;
+}
+
+// Renders one panel when a slice it read changed (or `force`), recording what it
+// read this time. state.snapshot is the tracked view for the call, so a helper
+// that reads the held snapshot instead of its argument is recorded too.
+function runSnapshotPanel(name, snapshot, changed, render, force) {
+  if (!force && !snapshotPanelStale(name, changed)) return false;
+  snapshotPanelReads.delete(name);
+  const reads = new Set();
+  const held = state.snapshot;
+  const tracked = trackSnapshotReads(snapshot, reads);
+  state.snapshot = tracked;
+  try {
+    render(tracked);
+  } finally {
+    state.snapshot = held;
+  }
+  snapshotPanelReads.set(name, reads);
+  return true;
+}
+
 // The storage gate trusts the backend's explicit not_initialized flag.
 // Only the exact canonical schema-incomplete state also offers the existing
 // bounded initialization action as an explicit storage upgrade.
@@ -4539,33 +4607,48 @@ function renderStorageState(snapshot) {
   return ready;
 }
 
-function renderSnapshot(snapshot) {
+function renderSnapshot(snapshot, changedKeys) {
+  // `changedKeys` is the list of top-level slices that differ from the snapshot
+  // held before; null renders every panel.
+  const changed = changedKeys && !snapshotRenderDirty ? new Set(changedKeys) : null;
+  if (!changed) {
+    snapshotPanelReads.clear();
+    snapshotRenderDirty = false;
+  }
   elements.offlineAlert.hidden = true;
   state.snapshot = snapshot;
-  state.tasks = flattenTasks(snapshot);
+  const panel = (name, render, force) => runSnapshotPanel(name, snapshot, changed, render, force);
+  const tasksChanged = panel("tasks", (view) => {
+    state.tasks = flattenTasks(view);
+  });
+  // The storage verdict gates source health and repaints the connection label;
+  // the summary strip is the cheap always-visible header. Both always render.
   const storageReady = renderStorageState(snapshot);
   renderSummary(snapshot);
-  renderManagerIdentity(snapshot);
-  renderOwnerEscalationBanner(snapshot);
-  renderWaveMiniRoadmap(snapshot);
-  renderCallbackObservability(snapshot);
+  panel("managerIdentity", (view) => renderManagerIdentity(view));
+  panel("ownerEscalationBanner", (view) => renderOwnerEscalationBanner(view));
+  panel("waveMiniRoadmap", (view) => renderWaveMiniRoadmap(view));
+  panel("callbackObservability", (view) => renderCallbackObservability(view));
   if (storageReady) {
-    renderSourceHealth(snapshot);
+    panel("sourceHealth", (view) => renderSourceHealth(view));
+  } else {
+    // Not rendered now, so it must render the next time storage is ready.
+    snapshotPanelReads.delete("sourceHealth");
   }
-  renderFilterOptions();
-  renderTaskTable();
-  renderStats(elements.topicStats, snapshot.summaries && snapshot.summaries.topics);
-  renderStats(elements.runnerStats, snapshot.summaries && snapshot.summaries.runners);
-  renderKpis(snapshot);
-  renderUsage(snapshot);
-  renderPlanDag(snapshot);
-  renderWorkforce(snapshot);
-  renderToolUse(snapshot);
-  renderStorage(snapshot);
-  renderSystemLogs(snapshot);
-  renderReturns(snapshot);
-  renderRuns(snapshot);
-  renderWarnings(snapshot);
+  panel("filterOptions", () => renderFilterOptions(), tasksChanged);
+  panel("taskTable", () => renderTaskTable(), tasksChanged);
+  panel("topicStats", (view) => renderStats(elements.topicStats, view.summaries && view.summaries.topics));
+  panel("runnerStats", (view) => renderStats(elements.runnerStats, view.summaries && view.summaries.runners));
+  panel("kpis", (view) => renderKpis(view));
+  panel("usage", (view) => renderUsage(view));
+  panel("planDag", (view) => renderPlanDag(view));
+  panel("workforce", (view) => renderWorkforce(view));
+  panel("toolUse", (view) => renderToolUse(view));
+  panel("storage", (view) => renderStorage(view));
+  panel("systemLogs", (view) => renderSystemLogs(view));
+  panel("returns", (view) => renderReturns(view));
+  panel("runs", (view) => renderRuns(view));
+  panel("warnings", (view) => renderWarnings(view));
   // Cheap by construction: it stores a reference and writes two header
   // strings. The twelve panels are built only when the page is open, so the
   // snapshot render never waits on the charts page.
@@ -4575,6 +4658,26 @@ function renderSnapshot(snapshot) {
   if (state.selectedTaskId && !state.tasks.some((task) => String(task.task_id) === state.selectedTaskId)) {
     clearTaskDetail();
   }
+}
+
+// Applies one host "snapshot" message. Returns true when it rendered. A delta
+// with no held snapshot to merge into (a reloaded page the host still believes
+// is current) renders nothing and asks the host to re-post every slice.
+function applySnapshotMessage(message) {
+  const payload = message.payload;
+  if (message.slice_mode !== "delta") {
+    renderSnapshot(payload);
+    return true;
+  }
+  if (!state.snapshot || !payload || typeof payload !== "object") {
+    vscode.postMessage({ type: "refresh" });
+    return false;
+  }
+  const merged = { ...state.snapshot, ...payload };
+  const removed = Array.isArray(message.removed_slices) ? message.removed_slices.map(String) : [];
+  for (const key of removed) delete merged[key];
+  renderSnapshot(merged, [...Object.keys(payload), ...removed]);
+  return true;
 }
 
 let toastTimer = null;
@@ -9365,20 +9468,25 @@ window.addEventListener("message", (event) => {
       renderSummaryProjection(message.payload);
       break;
     case "snapshot":
-      renderSnapshot(message.payload);
-      refreshWaveMiniRoadmapOnTaskChange();
-      // A rebind can drop a pending settings reply with no error at all; the
-      // next live push proves the channel recovered, so a stuck request must
-      // not survive it either.
-      state.featureSettingsRequested = false;
+      if (applySnapshotMessage(message)) {
+        refreshWaveMiniRoadmapOnTaskChange();
+        // A rebind can drop a pending settings reply with no error at all; the
+        // next live push proves the channel recovered, so a stuck request must
+        // not survive it either.
+        state.featureSettingsRequested = false;
+      }
       break;
     case "taskDetail":
       applyTaskDetail(message.payload);
       break;
     case "offline":
+      // The connection label and alert are repainted by a snapshot render, so
+      // the next snapshot must render every panel, never a slice delta.
+      snapshotRenderDirty = true;
       showOffline(message.reason);
       break;
     case "snapshotDelayed":
+      snapshotRenderDirty = true;
       showSnapshotDelayed(message.reason);
       break;
     case "error":

@@ -36,7 +36,7 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub import __version__, callback_bridge, core, dashboard_mcp_app, task_store  # noqa: E402
+from aiworkhub import __version__, callback_bridge, core, dashboard_mcp_app, task_store
 
 _TOOL_ROOT = Path(__file__).resolve().parents[1]
 _SRC = _TOOL_ROOT / "src"
@@ -211,10 +211,7 @@ def test_extension_first_snapshot_precedes_background_convergence():
     # ... whose own convergence is the routing child's dispatcher/source-graph
     # start-up.
     routing_convergence = _slice(_EXTENSION_JS, "if (this.backgroundConvergencePromise) return", 600)
-    # The first snapshot posts a bounded summary before the full payload;
-    # retain enough of the function to reach the deliberately later
-    # convergence call (measured at ~5430 chars once the full post moved into
-    # paintFullSnapshot; NF-2026-02323's late-reply path grew it past 5200).
+    # The first snapshot posts a bounded summary before the full payload.
     snapshot = _slice(_EXTENSION_JS, "async function pushSnapshotOnce(view)", 8000)
     # The full-snapshot post itself lives in paintFullSnapshot.
     full_paint = _slice(
@@ -229,8 +226,19 @@ def test_extension_first_snapshot_precedes_background_convergence():
     assert "type: OUTBOUND_TYPES.snapshot," in full_paint
     summary_post = snapshot.index("type: OUTBOUND_TYPES.snapshotSummary")
     full_post = snapshot.index("paintFullSnapshot(view, client, payload, { requestSeq })")
-    convergence_call = snapshot.index("client._convergeBackgroundServices()")
-    assert summary_post < full_post < convergence_call
+    assert summary_post < full_post
+    # NF-2026-02966: ensure_started no longer runs from the snapshot push path
+    # (pushSnapshotOnce, pushSnapshotNoRetry or the paint); its own timer starts
+    # background convergence once a snapshot has painted.
+    push_paths = _slice(_EXTENSION_JS, "function paintFullSnapshot(", 900) + snapshot
+    assert "_convergeBackgroundServices()" not in push_paths
+    assert "_convergeBackgroundServices()" not in _slice(
+        _EXTENSION_JS, "async function pushSnapshotNoRetry(", 1500
+    )
+    tick = _slice(_EXTENSION_JS, "function runBackgroundConvergenceTick()", 400)
+    assert "convergeBackgroundServicesOnce(backgroundConvergenceClient)" in tick
+    timer = _slice(_EXTENSION_JS, "function startBackgroundConvergenceTimer()", 300)
+    assert "setInterval(runBackgroundConvergenceTick" in timer
 
 
 def test_extension_deactivate_stops_dispatcher_before_terminating_child():

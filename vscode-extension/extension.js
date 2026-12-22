@@ -13053,6 +13053,16 @@ class ViewState {
     // than this, never the whole list. Epoch -1 forces a full first send.
     this.systemLogCursor = 0;
     this.systemLogEpoch = -1;
+    // Per-slice digests of what this view's Webview holds (NF-2026-02966). Null
+    // means it holds nothing, so the next snapshot post carries every slice.
+    this.postedSliceDigests = null;
+  }
+
+  // The Webview reloaded, rebound or may have been discarded: forget its slices
+  // and let the next post replace everything, system log included.
+  resetPostedSlices() {
+    this.postedSliceDigests = null;
+    this.systemLogEpoch = -1;
   }
 
   bindClient(client) {
@@ -13062,6 +13072,7 @@ class ViewState {
     ) {
       this.fullSnapshotPainted = false;
       this.snapshotDeltaCache = null;
+      this.postedSliceDigests = null;
       this.systemLogCursor = 0;
       this.systemLogEpoch = -1;
     }
@@ -13101,6 +13112,8 @@ class ViewState {
 
   setVisible(visible) {
     this.visible = visible;
+    // A visibility change may follow a discarded Webview: re-post every slice.
+    this.resetPostedSlices();
     // Host-side visibility also owns the dashboard process lifetime.
     noteDashboardViewVisibility(this, Boolean(visible));
     this.reschedule();
@@ -13408,27 +13421,74 @@ function notifyOwnerEscalations(payload, memento = extensionContext && extension
 }
 // End owner escalation notice.
 
+// NF-2026-02966: per-slice posting. A snapshot is posted slice by slice: the
+// Webview holds the last posted slices, a push carries only the top-level
+// slices whose digest differs from what this view last posted (plus the names
+// of slices that disappeared), and the first post of a view -- after a
+// reload, a repository rebind or a visibility change -- carries every slice.
+// Unchanged slices are neither sanitized nor posted. The system-log fields are
+// a per-view cursor delta rather than server content: they are posted whenever
+// they carry news and omitted while the cursor is idle.
+const SYSTEM_LOG_SLICE_KEYS = new Set(["system_logs", "system_log_since", "system_log_cursor"]);
+let snapshotSliceSanitizeObserver = null;
+
+// Test seam: called once with the slice name for every slice sanitized.
+function setSnapshotSliceSanitizeObserver(observer) {
+  snapshotSliceSanitizeObserver = typeof observer === "function" ? observer : null;
+}
+
+function sanitizeSnapshotSlice(key, value) {
+  if (snapshotSliceSanitizeObserver) snapshotSliceSanitizeObserver(key);
+  return sanitizeWebviewPayload(value);
+}
+
+function planSnapshotPost(view, payload) {
+  const logFields = systemLogSnapshot(view);
+  const slices = { ...payload, ...logFields, ...runtimeRetentionSnapshotFields() };
+  const previous = view.postedSliceDigests;
+  // The delta channel already hashed this exact payload object; reuse it.
+  const cache = view.snapshotDeltaCache;
+  const known = cache && cache.payload === payload ? cache.digests : null;
+  const logsIdle = Boolean(previous)
+    && Array.isArray(logFields.system_logs) && logFields.system_logs.length === 0
+    && logFields.system_log_since === logFields.system_log_cursor;
+  const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+  const digests = {};
+  const changed = {};
+  for (const key of Object.keys(slices)) {
+    if (SYSTEM_LOG_SLICE_KEYS.has(key)) {
+      if (!logsIdle) changed[key] = sanitizeSnapshotSlice(key, slices[key]);
+      continue;
+    }
+    const digest = known && hasOwn(known, key) && slices[key] === payload[key]
+      ? known[key]
+      : snapshotSectionDigest(slices[key]);
+    digests[key] = digest;
+    if (!previous || previous[key] !== digest) changed[key] = sanitizeSnapshotSlice(key, slices[key]);
+  }
+  const removed = previous ? Object.keys(previous).filter((key) => !hasOwn(digests, key)) : [];
+  return { slice_mode: previous ? "delta" : "full", payload: changed, removed_slices: removed, digests };
+}
+
 // One full-snapshot paint shared by pushSnapshotOnce, pushSnapshotNoRetry and
 // the late reply of either, on time or late. It posts only while the view is
 // still bound to `client` and the request is the latest one. `authoritative`
 // applies to an on-time reply only; a late reply never forces it. Returns true
-// when posted; the caller converges background services after a true return,
-// never before.
+// when posted. Background services never start from here (NF-2026-02966).
 function paintFullSnapshot(view, client, payload, options) {
   const { requestSeq, authoritative = false } = options;
   if (!payload || !view.stillBoundTo(client)) return false;
   if (!authoritative && requestSeq !== view.snapshotRequestSeq) return false;
-  // callback_delivery (wake_path, owner_escalations) reaches the Webview as
-  // data only; media/app.js renders the banner from it with textContent.
+  const post = planSnapshotPost(view, payload);
   view.postMessage({
     type: OUTBOUND_TYPES.snapshot,
-    payload: sanitizeWebviewPayload({
-      ...payload,
-      ...systemLogSnapshot(view),
-      ...runtimeRetentionSnapshotFields(),
-    }),
+    slice_mode: post.slice_mode,
+    payload: post.payload,
+    removed_slices: post.removed_slices,
   });
+  view.postedSliceDigests = post.digests;
   view.fullSnapshotPainted = true;
+  noteDashboardSnapshotPainted(client);
   markDashboardFirstConnect(client, "snapshot_posted");
   try {
     notifyOwnerEscalations(payload);
@@ -13440,19 +13500,62 @@ function paintFullSnapshot(view, client, payload, options) {
 
 // NF-2026-02349: follow a timed-out request's late reply in the background, the
 // same way pushSnapshotOnce awaits it, without holding up the caller.
-function paintLateSnapshotReply(view, client, err, requestSeq, options) {
+// NF-2026-02966: the one paint that follows a late first reply converges the
+// routing services once; options.convergeBackgroundServices === false opts out.
+function paintLateSnapshotReply(view, client, err, requestSeq, options = {}) {
   const lateReply = lateSnapshotReply(err);
   if (!lateReply) return;
   lateReply.then(
     (payload) => {
       debugTrace("snapshot.late.received", { request_seq: requestSeq });
       // A late reply always obeys the latest-request rule: any newer request joined the same flight and paints it itself.
-      if (paintFullSnapshot(view, client, payload, { requestSeq })
-        && options.convergeBackgroundServices) {
-        client._convergeBackgroundServices();
+      if (paintFullSnapshot(view, client, payload, { requestSeq }) && options.convergeBackgroundServices !== false) {
+        convergeBackgroundServicesOnce(client);
       }
     },
   ).catch((lateErr) => debugTrace("snapshot.late.error", { request_seq: requestSeq, ...debugErrorFields(lateErr) }));
+}
+
+// NF-2026-02966: ensure_started for the routing services (dispatcher, source
+// graph) runs from this one timer, never from a snapshot push. A tick does
+// work only once a dashboard snapshot has painted, so the first snapshot still
+// owns the serialized transport; the converge call coalesces while one runs.
+const BACKGROUND_CONVERGENCE_INTERVAL_MS = 15000;
+let backgroundConvergenceTimer = null;
+let backgroundConvergenceClient = null;
+
+function noteDashboardSnapshotPainted(client) {
+  backgroundConvergenceClient = client;
+}
+
+// One converge call on `client`; a throw or rejection is traced, never raised.
+function convergeBackgroundServicesOnce(client) {
+  if (!client || typeof client._convergeBackgroundServices !== "function") return false;
+  try {
+    const pending = client._convergeBackgroundServices();
+    if (pending && typeof pending.catch === "function") {
+      pending.catch((err) => debugTrace("background.convergence.error", debugErrorFields(err)));
+    }
+  } catch (err) {
+    debugTrace("background.convergence.error", debugErrorFields(err));
+  }
+  return true;
+}
+
+function runBackgroundConvergenceTick() {
+  return convergeBackgroundServicesOnce(backgroundConvergenceClient);
+}
+
+function startBackgroundConvergenceTimer() {
+  if (backgroundConvergenceTimer) return;
+  backgroundConvergenceTimer = setInterval(runBackgroundConvergenceTick, BACKGROUND_CONVERGENCE_INTERVAL_MS);
+  if (typeof backgroundConvergenceTimer.unref === "function") backgroundConvergenceTimer.unref();
+}
+
+function stopBackgroundConvergenceTimer() {
+  if (backgroundConvergenceTimer) clearInterval(backgroundConvergenceTimer);
+  backgroundConvergenceTimer = null;
+  backgroundConvergenceClient = null;
 }
 
 async function pushSnapshotOnce(view) {
@@ -13510,6 +13613,7 @@ async function pushSnapshotOnce(view) {
   }
   let payload = null;
   let received = false;
+  let paintedFromLateReply = false;
   let attempt = 0;
   for (; attempt < MCP_SNAPSHOT_RECOVERY_ATTEMPTS; attempt += 1) {
     if (attempt > 0) {
@@ -13568,6 +13672,7 @@ async function pushSnapshotOnce(view) {
       return;
     }
     debugTrace("snapshot.late.received", { request_seq: requestSeq });
+    paintedFromLateReply = true;
   }
   debugTrace("snapshot.payload.received", {
     request_seq: requestSeq,
@@ -13575,9 +13680,9 @@ async function pushSnapshotOnce(view) {
     payload_present: Boolean(payload),
   });
   if (paintFullSnapshot(view, client, payload, { requestSeq })) {
-    // The storage state is now visible. Only now may slower background
-    // services use this serialized MCP transport.
-    client._convergeBackgroundServices();
+    // NF-2026-02966: an on-time paint never starts background services (their
+    // own timer does); only the late first paint converges them, once.
+    if (paintedFromLateReply) convergeBackgroundServicesOnce(client);
     debugTrace("snapshot.posted", { request_seq: requestSeq, attempt: attempt + 1 });
   } else if (!payload && requestSeq === view.snapshotRequestSeq) {
     view.postMessage({ type: OUTBOUND_TYPES.error, message: "snapshot_unavailable" });
@@ -13587,15 +13692,15 @@ async function pushSnapshotOnce(view) {
 async function pushSnapshotNoRetry(view, options = {}) {
   const requestSeq = ++view.snapshotRequestSeq;
   const authoritative = options.authoritative === true;
-  const convergeBackgroundServices = options.convergeBackgroundServices !== false;
   let client = null;
   try {
     client = options.client || getDashboardClient();
     view.bindClient(client);
     refreshCoordinatorRouteBeforeSnapshot();
     const payload = await callFullSnapshot(view, client, MCP_DASHBOARD_SNAPSHOT_TIMEOUT_MS);
+    // NF-2026-02966: painting never starts background services; they run from
+    // their own timer once a snapshot has painted.
     if (paintFullSnapshot(view, client, payload, { requestSeq, authoritative })) {
-      if (convergeBackgroundServices) client._convergeBackgroundServices();
       return { posted: true, payload };
     } else if (!payload && (authoritative || requestSeq === view.snapshotRequestSeq)) {
       view.postMessage({ type: OUTBOUND_TYPES.error, message: "snapshot_unavailable" });
@@ -13610,7 +13715,7 @@ async function pushSnapshotNoRetry(view, options = {}) {
     }
     // NF-2026-02349: the timed-out request is still pending in the reader. Its
     // late reply paints in the background; this call has already returned.
-    if (client) paintLateSnapshotReply(view, client, err, requestSeq, { convergeBackgroundServices });
+    if (client) paintLateSnapshotReply(view, client, err, requestSeq, options);
   }
   return { posted: false, payload: null };
 }
@@ -14925,15 +15030,20 @@ function handleInboundMessage(view, message) {
       // The first snapshot owns transport priority. Settings and background
       // services must never hold a Windows Webview at "Connecting".
       recordSystemLog("[webview] ready received");
+      view.resetPostedSlices();
       runBackgroundTask("dashboard ready", async () => {
         await pushSnapshot(view);
         await pushSettings(view);
       });
       break;
     case "refresh":
+      // The Webview may have lost its held snapshot (reload, a delta it could
+      // not merge): the next post carries every slice again.
+      view.resetPostedSlices();
       runBackgroundTask("dashboard refresh", () => pushSnapshot(view));
       break;
     case "retry": {
+      view.resetPostedSlices();
       const client = getDashboardClient();
       runBackgroundTask("dashboard retry", async () => {
         // Explicit Retry clears the respawn backoff. A live dashboard process
@@ -18679,6 +18789,7 @@ async function activate(context) {
   // ticking and never leaves the current window's lease to lapse silently.
   startWindowRouteRenewalTimer();
   startDispatcherWatchdog();
+  startBackgroundConvergenceTimer();
   debugTrace("activation.end");
 }
 
@@ -18714,6 +18825,7 @@ async function deactivate() {
   stopDispatcherWatchdog();
   stopWindowRouteRenewalTimer();
   stopStartupRouteConvergence();
+  stopBackgroundConvergenceTimer();
   await runDeactivateStep("dashboard view dispose", () => disposeDashboardViewStates());
   if (vscodeLmBridgeHost) {
     vscodeLmBridgeHost.dispose();
@@ -18856,6 +18968,12 @@ module.exports = {
     canonicalSnapshotJson,
     snapshotSectionDigest,
     mergeSnapshotDelta,
+    // NF-2026-02966: per-slice digests and the background convergence timer.
+    setSnapshotSliceSanitizeObserver,
+    runBackgroundConvergenceTick,
+    startBackgroundConvergenceTimer,
+    stopBackgroundConvergenceTimer,
+    isBackgroundConvergenceTimerActive: () => Boolean(backgroundConvergenceTimer),
     callFullSnapshot,
     pushSettings,
     pushRuntimeInfo,

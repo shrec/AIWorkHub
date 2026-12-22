@@ -302,7 +302,7 @@ assert.strictEqual(sandbox.waveWatchedTaskIds(unknownCurrent("no_active_wave"), 
 
 // ── 3. Refresh/reload reconciles canonical list/detail state; no shadow checklist ──
 assert.ok(app.includes("function renderWaveMiniRoadmap(snapshot)"), "Wave renderer must exist");
-assert.ok(app.includes("renderWaveMiniRoadmap(snapshot);"), "Wave renderer must run on every snapshot refresh");
+assert.ok(app.includes('panel("waveMiniRoadmap", (view) => renderWaveMiniRoadmap(view));'), "Wave renderer must run through the renderSnapshot panel gate");
 assert.ok(app.includes("waveCurrentEntries(current, state.waveMiniRoadmapEntries)"), "Wave rows must come from the popup's isolated list state, never snapshot.roadmap.items");
 assert.ok(!app.includes("waveCurrentEntries(current, state.roadmapEntries)"), "Popup must never select from the Roadmap dialog's shared list");
 assert.ok(app.includes("payload.current_wave"), "The popup must consume the server's current_wave projection");
@@ -444,6 +444,11 @@ function assertAccessibleRows(content, message) {
 
 const renderSource = [
   helperBlock,
+  // renderSnapshot gates every panel through these per-slice read records.
+  'const snapshotPanelReads = new Map(); let snapshotRenderDirty = false; const SNAPSHOT_ALL_SLICES = "*";',
+  extractFunction(app, "trackSnapshotReads"),
+  extractFunction(app, "snapshotPanelStale"),
+  extractFunction(app, "runSnapshotPanel"),
   extractFunction(app, "createElement"),
   extractFunction(app, "asArray"),
   extractFunction(app, "renderWaveMiniRoadmap"),
@@ -1014,7 +1019,12 @@ const refreshFlowSource = [
   extractFunction(app, "requestWaveMiniRoadmap"),
   extractFunction(app, "refreshWaveMiniRoadmapOnTaskChange"),
   extractFunction(app, "closeIdentityInfoPopover"),
+  'const snapshotPanelReads = new Map(); let snapshotRenderDirty = false; const SNAPSHOT_ALL_SLICES = "*";',
+  extractFunction(app, "trackSnapshotReads"),
+  extractFunction(app, "snapshotPanelStale"),
+  extractFunction(app, "runSnapshotPanel"),
   extractFunction(app, "renderSnapshot"),
+  extractFunction(app, "applySnapshotMessage"),
   extractFunction(app, "requestRefresh"),
 ].join("\n");
 

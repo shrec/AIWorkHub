@@ -664,7 +664,7 @@ test("the page renders on open, not on every snapshot", () => {
     "opening the dialog must be what builds the page");
   assert.match(appSource, /if \(elements\.historyDialog && elements\.historyDialog\.open\) renderHistoryPage\(\);/,
     "a snapshot may only re-render the page while it is already open");
-  const render = appSource.match(/function renderSnapshot\(snapshot\) \{([\s\S]*?)\n\}/);
+  const render = appSource.match(/function renderSnapshot\(snapshot(?:, changedKeys)?\) \{([\s\S]*?)\n\}/);
   assert.ok(render);
   assert.doesNotMatch(render[1], /renderHistoryPage\(/,
     "renderSnapshot must not build the charts page; the snapshot render cannot wait on it");
