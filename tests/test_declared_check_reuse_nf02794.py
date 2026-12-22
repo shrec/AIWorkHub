@@ -17,11 +17,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import pytest
 
-from aiworkhub import host_heavy_slots, quality_evidence
+from aiworkhub import host_heavy_slots, quality_evidence, worker_workspace
 
 CONFIG = ".aiworkhub/quality.json"
 MODULE_PATH = "src/pkg/mod.py"
@@ -52,6 +53,63 @@ def isolated_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv(host_heavy_slots.HELD_ENV, "1")
     monkeypatch.setattr(host_heavy_slots, "default_slots_dir", lambda: tmp_path / "slots")
     return home
+
+
+def _sandbox(tree: Path) -> SimpleNamespace:
+    """The workspace handle whose validation sandbox runs ``tree``'s checks."""
+
+    return SimpleNamespace(path=tree)
+
+
+def _stream_fields(name: str, text: str) -> dict[str, Any]:
+    return {
+        f"{name}_head": text[:4_096],
+        f"{name}_tail": text[-4_096:],
+        f"{name}_truncated": len(text) > 8_192,
+    }
+
+
+@pytest.fixture(autouse=True)
+def host_validation_sandbox(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """NF-2026-02804: a stand-in for ``worker_workspace.run_validations``.
+
+    It runs the one command on this host in the workspace path and answers in
+    the runner's own row shape (raising ``ValidationRunError`` on a non-zero
+    exit), so the declared-check path, its reuse write and its reuse read are
+    exercised exactly as a sandboxed run reaches them.
+    """
+
+    ran: list[str] = []
+
+    def fake_run_validations(
+        workspace: Any, commands: list[str], **_kwargs: Any
+    ) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for command in commands:
+            ran.append(command)
+            completed = subprocess.run(
+                worker_workspace.validation_argv(command),
+                cwd=str(workspace.path),
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=120,
+                check=False,
+            )
+            rows.append({
+                "command": command,
+                "returncode": completed.returncode,
+                "timed_out": False,
+                "duration_seconds": 0.01,
+                **_stream_fields("stdout", completed.stdout),
+                **_stream_fields("stderr", completed.stderr),
+            })
+        if any(row["returncode"] != 0 for row in rows):
+            raise worker_workspace.ValidationRunError("validation_failed", rows)
+        return rows
+
+    monkeypatch.setattr(worker_workspace, "run_validations", fake_run_validations)
+    return ran
 
 
 def _write(root: Path, relative: str, text: str) -> None:
@@ -109,6 +167,8 @@ def _runs(counter: Path) -> int:
 
 
 def _declared(tree: Path, **kwargs: Any) -> quality_evidence.EvidenceCheck:
+    # NF-2026-02804: only a sandboxed run is reused; the autouse fake sandbox runs it.
+    kwargs.setdefault("sandbox_workspace", _sandbox(tree))
     rows = quality_evidence.run_declared_checks(tree, changed_paths=[MODULE_PATH], **kwargs)
     return next(row for row in rows if row.check_id == CHECK_ID)
 
@@ -130,7 +190,8 @@ def test_identical_trees_run_the_declared_command_once(
 
     gates = [
         quality_evidence.run_completion_quality_gate(
-            tree, changed_paths=[MODULE_PATH], policy_root=None, baseline_root=canonical
+            tree, changed_paths=[MODULE_PATH], policy_root=None, baseline_root=canonical,
+            sandbox_workspace=_sandbox(tree),
         )
         for tree in (first_tree, second_tree)
     ]

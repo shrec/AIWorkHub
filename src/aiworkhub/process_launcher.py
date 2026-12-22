@@ -10672,13 +10672,7 @@ class ProcessManager:
                             # ``derive_risk_signals`` reads both. An unreadable
                             # card degrades to the launch metadata rather than
                             # failing a finalization over risk DESCRIPTION.
-                            try:
-                                risk_card: dict[str, Any] = _parse_card(
-                                    self._show_task(str(metadata["task_id"])),
-                                    str(metadata["task_id"]),
-                                )
-                            except Exception:  # noqa: BLE001 -- description never fails a candidate
-                                risk_card = dict(metadata)
+                            risk_card = process_launcher_ext13.card_or_metadata(self, metadata)
                             # NF-2026-02625: the gate's sparse fill writes into this
                             # candidate worktree; a fenced finalization must not start it.
                             _worker_workspace._raise_if_finalization_cancelled()
@@ -10690,6 +10684,7 @@ class ProcessManager:
                                 reachability_inputs=self._candidate_reachability_inputs(
                                     workspace, changed
                                 ),
+                                sandbox_workspace=workspace,  # NF-2026-02804
                             )
                             if full_validation_snapshot is not None:
                                 quality_gate["full_validation_snapshot"] = full_validation_snapshot
@@ -10895,13 +10890,7 @@ class ProcessManager:
                         and _retained_delta.get("sealed") is True
                         and retained_candidate.get("changed_path_hashes")
                     ):
-                        try:
-                            gate_card: dict[str, Any] = _parse_card(
-                                self._show_task(str(metadata["task_id"])),
-                                str(metadata["task_id"]),
-                            )
-                        except Exception:  # noqa: BLE001 -- description never fails a candidate
-                            gate_card = dict(metadata)
+                        gate_card = process_launcher_ext13.card_or_metadata(self, metadata)
                         # NF-2026-02625: outside the fail-closed try, so a fenced
                         # finalizer stops here instead of becoming a gate failure.
                         _worker_workspace._raise_if_finalization_cancelled()
@@ -10914,6 +10903,7 @@ class ProcessManager:
                                 reachability_inputs=self._candidate_reachability_inputs(
                                     workspace, changed
                                 ),
+                                sandbox_workspace=workspace,  # NF-2026-02804
                             )
                         except Exception as gate_exc:  # noqa: BLE001 -- fail closed
                             quality_gate = {

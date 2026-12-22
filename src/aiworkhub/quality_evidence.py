@@ -1629,6 +1629,9 @@ class EvidenceCheck:
     # empty / ``None`` for an immediate acquire, a light command or a reuse).
     host_slot_wait: tuple[tuple[str, Any], ...] = ()
     host_slot_wait_seconds: float | None = None
+    # NF-2026-02804: DECLARED_CHECK_SANDBOXED or HOST_UNSANDBOXED for a
+    # declared check; empty for every row that executes no candidate command.
+    execution_isolation: str = ""
 
     def __post_init__(self) -> None:
         if self.status not in VALID_STATUSES:
@@ -1660,6 +1663,9 @@ class EvidenceCheck:
             payload["host_slot_wait"] = dict(self.host_slot_wait)
         if self.host_slot_wait_seconds is not None:
             payload["host_slot_wait_seconds"] = self.host_slot_wait_seconds
+        # NF-2026-02804: only an executed (or reused) declared check carries it.
+        if self.execution_isolation:
+            payload["execution_isolation"] = self.execution_isolation
         return payload
 
 
@@ -4720,6 +4726,7 @@ def _run_command_array(
     timeout_seconds: int,
     execution_receipt: dict[str, Any] | None = None,
     toolchain_root: Path | None = None,
+    sandbox_workspace: Any = None,
 ) -> tuple[str, str, str, float]:
     """Run one exact argv array, shell=False. Returns (status, stdout, stderr, duration)."""
 
@@ -4764,6 +4771,34 @@ def _run_command_array(
         # not consistently install the POSIX ``python3`` launcher alias, so
         # bind that interpreter token to the already-running trusted runtime.
         argv[0] = sys.executable
+    # NF-2026-02804: a declared check executes candidate code, so it runs in
+    # the request's validation sandbox (worker_workspace.run_validations).
+    # Only when that sandbox cannot run it at all does it run on the host, and
+    # the receipt then says host_unsandboxed so no reuse record is written.
+    unsandboxed_reason = "no_sandbox_workspace"
+    if sandbox_workspace is not None:
+        sandboxed, sandbox_timeout_line, unsandboxed_reason = _run_in_validation_sandbox(
+            sandbox_workspace, argv, cwd=cwd, timeout_seconds=timeout_seconds
+        )
+        if not unsandboxed_reason:
+            if execution_receipt is not None:
+                execution_receipt.update(
+                    {
+                        "declared_command": declared_argv,
+                        "executed_command": list(argv),
+                        "command_resolution": resolution,
+                        "execution_isolation": DECLARED_CHECK_SANDBOXED,
+                    }
+                )
+                if sandbox_timeout_line:
+                    execution_receipt["timeout_line"] = sandbox_timeout_line
+            return sandboxed
+    if execution_receipt is not None and sandbox_workspace is not None:
+        # A direct caller that offered no workspace keeps its receipt contract
+        # unchanged; _declared_check_isolation still reads the missing mark as
+        # host_unsandboxed (fail closed), so such a row is never reused.
+        execution_receipt["execution_isolation"] = HOST_UNSANDBOXED
+        execution_receipt["sandbox_unavailable"] = unsandboxed_reason
     start = time.monotonic()
     if os.name == "nt" and argv:
         native_argv, resolution_error = _windows_native_command_argv(argv)
@@ -4855,6 +4890,113 @@ def _run_command_array(
     return status, completed.stdout, completed.stderr, duration
 
 
+def _declared_check_isolation(execution_receipt: Mapping[str, Any]) -> str:
+    """The receipt's isolation; anything but a sandboxed run is host_unsandboxed."""
+
+    if execution_receipt.get("execution_isolation") == DECLARED_CHECK_SANDBOXED:
+        return DECLARED_CHECK_SANDBOXED
+    return HOST_UNSANDBOXED
+
+
+def _sandbox_row_stream(row: Mapping[str, Any], name: str) -> str:
+    """One stream of a ``run_validations`` row from its bounded head and tail."""
+
+    head = str(row.get(f"{name}_head") or "")
+    tail = str(row.get(f"{name}_tail") or "")
+    if not tail or head == tail:
+        return head
+    if row.get(f"{name}_truncated"):
+        return f"{head}\n...[truncated]...\n{tail}"
+    # Untruncated: one stream of at most 8192 chars, so head and tail overlap.
+    for overlap in range(min(len(head), len(tail)), 0, -1):
+        if head.endswith(tail[:overlap]):
+            return head + tail[overlap:]
+    return head + tail
+
+
+def _run_in_validation_sandbox(
+    sandbox_workspace: Any,
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    timeout_seconds: int,
+) -> tuple[tuple[str, str, str, float], str, str]:
+    """Run one declared argv through ``worker_workspace.run_validations``.
+
+    NF-2026-02804: the same validation sandbox the declared validation uses.
+    Returns ``(result, timeout_line, unavailable)``. A non-empty
+    ``unavailable`` names why the sandbox could not run the command at all;
+    the caller then runs it on the host and marks the row host_unsandboxed. A
+    command the sandbox ran and that failed or timed out is FAILED, never
+    unavailable, so a broken candidate is never retried outside the sandbox.
+    """
+
+    # Lazy: worker_workspace is heavy, and importing this module stays inert.
+    from . import worker_workspace
+
+    start = time.monotonic()
+
+    def unavailable(reason: str) -> tuple[tuple[str, str, str, float], str, str]:
+        bounded = reason[:300]
+        return (STATUS_NOT_AVAILABLE, "", bounded, time.monotonic() - start), "", bounded
+
+    workspace_path = getattr(sandbox_workspace, "path", None)
+    try:
+        same_tree = workspace_path is not None and (
+            Path(workspace_path).resolve() == Path(cwd).resolve()
+        )
+    except OSError:
+        same_tree = False
+    if not same_tree:
+        return unavailable("sandbox_workspace_is_not_the_check_cwd")
+    command_text = shlex.join(list(argv))
+    try:
+        representable = worker_workspace.validation_argv(command_text) == list(argv)
+    except worker_workspace.WorkspaceError:
+        representable = False
+    if not representable:
+        return unavailable("sandbox_command_not_representable")
+    # The caller (_run_declared_command_slotted) already holds this command's
+    # host heavy slot; the undecorated runner keeps it from queuing for a second.
+    runner = worker_workspace.run_validations
+    runner = getattr(runner, "__wrapped__", runner)
+    try:
+        rows = runner(sandbox_workspace, [command_text], timeout_seconds=timeout_seconds)
+    except worker_workspace.ValidationEnvironmentBlocked as exc:
+        if not getattr(exc, "results", None):
+            # Nothing ran yet: the sandbox itself is unusable here.
+            return unavailable(f"sandbox_environment_blocked:{exc}")
+        # The candidate ran in the sandbox and hit a restriction. Fail closed:
+        # never a host rerun, so no candidate can opt out of the sandbox.
+        blocked = f"sandbox_environment_blocked:{exc}"[:300]
+        return (STATUS_NOT_AVAILABLE, "", blocked, time.monotonic() - start), "", ""
+    except worker_workspace.ValidationRunError as exc:
+        rows = exc.results
+    except worker_workspace.WorkspaceError as exc:
+        return unavailable(f"sandbox_unavailable:{exc}")
+    elapsed = time.monotonic() - start
+    if len(rows) != 1 or not isinstance(rows[0], Mapping):
+        # Fail closed: no single row is no evidence of a pass.
+        return (STATUS_FAILED, "", f"sandbox_row_count:{len(rows)}", elapsed), "", ""
+    row = rows[0]
+    duration = row.get("duration_seconds")
+    if isinstance(duration, bool) or not isinstance(duration, (int, float)):
+        duration = elapsed
+    stdout = _sandbox_row_stream(row, "stdout")
+    stderr = _sandbox_row_stream(row, "stderr")
+    if row.get("timed_out"):
+        marker = f"timeout after {float(duration):.1f}s (limit {timeout_seconds}s)"
+        stderr = f"{stderr}\n{marker}" if stderr else marker
+        return (STATUS_FAILED, stdout, stderr, float(duration)), marker, ""
+    returncode = row.get("returncode")
+    status = (
+        STATUS_PASSED
+        if returncode == 0 and not isinstance(returncode, bool)
+        else STATUS_FAILED
+    )
+    return (status, stdout, stderr, float(duration)), "", ""
+
+
 def declared_check_descriptors(
     repo_root: Path | str,
     *,
@@ -4906,6 +5048,10 @@ def declared_check_descriptors(
 # nothing is written.
 # ---------------------------------------------------------------------------
 DECLARED_CHECK_REUSE_SCHEMA_ID = "aiworkhub.declared_check_reuse.v1"
+# NF-2026-02804: where a declared check's candidate code executed. Only a
+# DECLARED_CHECK_SANDBOXED row is written to, or read back from, the reuse cache.
+DECLARED_CHECK_SANDBOXED = "validation_sandbox"
+HOST_UNSANDBOXED = "host_unsandboxed"
 DECLARED_CHECK_REUSE_DIR_PARTS = (".aiworkhub", "runtime", "declared-check-reuse")
 DECLARED_CHECK_REUSE_MAX_ENTRIES = 256
 DECLARED_CHECK_REUSE_TTL_SECONDS = 6 * 60 * 60
@@ -5119,6 +5265,11 @@ def _load_declared_check_reuse(
         return None
     if not isinstance(record, dict):
         return None
+    if record.get("execution_isolation") != DECLARED_CHECK_SANDBOXED:
+        # NF-2026-02804: a record written unsandboxed (or before the mark
+        # existed) never stands for a run; the check executes again.
+        _count_declared_check_reuse("refused_unsandboxed")
+        return None
     executed = record.get("executed_command")
     duration = record.get("duration_seconds")
     stored_at = record.get("stored_at")
@@ -5185,7 +5336,11 @@ def _store_declared_check_reuse(
 ) -> None:
     """Record one PASSED, not timed-out result; a failed write only loses reuse."""
 
-    if check.status != STATUS_PASSED or check.timed_out:
+    if (
+        check.status != STATUS_PASSED
+        or check.timed_out
+        or check.execution_isolation != DECLARED_CHECK_SANDBOXED
+    ):
         return
     record = {
         "schema_id": DECLARED_CHECK_REUSE_SCHEMA_ID,
@@ -5194,6 +5349,8 @@ def _store_declared_check_reuse(
         "check_id": check.check_id,
         "status": check.status,
         "timed_out": False,
+        # NF-2026-02804: the read side refuses any record without this mark.
+        "execution_isolation": DECLARED_CHECK_SANDBOXED,
         "summary": _bounded_summary(check.summary, status=check.status),
         "executed_command": list(check.executed_command),
         "command_resolution": check.command_resolution,
@@ -5248,6 +5405,7 @@ def _run_declared_command_in_slot(
     execution_receipt: dict[str, Any],
     toolchain_root: Path,
     outcome: list[tuple[str, str, str, float]],
+    sandbox_workspace: Any = None,
 ) -> list[dict[str, Any]]:
     """Run one declared command holding a host heavy slot (NF-2026-02794).
 
@@ -5265,6 +5423,7 @@ def _run_declared_command_in_slot(
         timeout_seconds=timeout_seconds,
         execution_receipt=execution_receipt,
         toolchain_root=toolchain_root,
+        sandbox_workspace=sandbox_workspace,
     ))
     return [execution_receipt]
 
@@ -5277,6 +5436,7 @@ def run_declared_checks(
     effective_risk_tier: str = RISK_LOW,
     policy_root: Path | str | None = None,
     toolchain_root: Path | str | None = None,
+    sandbox_workspace: Any = None,
 ) -> list[EvidenceCheck]:
     """Execute repo-local declared quality/security commands for one task delta.
 
@@ -5421,6 +5581,7 @@ def run_declared_checks(
                                 f":source_tree_identity={tree_identity}"
                                 f":source_duration_seconds={record['duration_seconds']:.3f}"
                             ),
+                            execution_isolation=DECLARED_CHECK_SANDBOXED,
                         ))
                         continue
                     _count_declared_check_reuse("miss")
@@ -5433,6 +5594,7 @@ def run_declared_checks(
                 execution_receipt=execution_receipt,
                 toolchain_root=command_toolchain_root,
                 outcome=outcome,
+                sandbox_workspace=sandbox_workspace,
             )
             status, stdout, stderr, duration = outcome[0]
             # The command may have written into the tree: the next check re-probes.
@@ -5485,9 +5647,16 @@ def run_declared_checks(
                     and not isinstance(slot_wait_seconds, bool)
                     else None
                 ),
+                execution_isolation=_declared_check_isolation(execution_receipt),
             )
             results.append(executed)
-            if reuse_dir is not None and reuse_key and status == STATUS_PASSED and not timed_out:
+            # NF-2026-02804: only a result measured inside the validation
+            # sandbox may stand for a later run; a host_unsandboxed row never.
+            if (
+                reuse_dir is not None and reuse_key and status == STATUS_PASSED
+                and not timed_out
+                and executed.execution_isolation == DECLARED_CHECK_SANDBOXED
+            ):
                 _store_declared_check_reuse(reuse_dir, reuse_key, key_tree_identity, executed)
             if isinstance(entry.get("report"), Mapping):
                 results.append(
@@ -6186,6 +6355,9 @@ def run_completion_quality_gate(
     # NF-2026-02834: the CANONICAL repository's policy, read by the caller.
     # ``repo_root`` here is usually the candidate tree, so it is never re-read.
     debt_lifts_low: bool = False,
+    # NF-2026-02804: the request's WorkerWorkspace whose validation sandbox
+    # runs every declared check; ``None`` marks each executed row host_unsandboxed.
+    sandbox_workspace: Any = None,
 ) -> dict[str, Any]:
     """Execute the mandatory review-quality floor for one task delta.
 
@@ -6272,6 +6444,7 @@ def run_completion_quality_gate(
             # config (policy_root=None) but never the toolchain: imports and
             # repo-wide inputs still resolve from the canonical baseline.
             toolchain_root=policy_root if policy_root is not None else baseline_root,
+            sandbox_workspace=sandbox_workspace,
         )
         config_error = ""
     except MalformedConfigError as exc:
@@ -6490,6 +6663,7 @@ def run_review_ready_quality_gate(
     canonical_repo: Path | str | None = None,
     reachability_inputs: Mapping[str, Any] | None = None,
     requested_risk_tier: str = RISK_LOW,
+    sandbox_workspace: Any = None,
 ) -> dict[str, Any]:
     """Run the ``review_ready`` completion gate with the candidate's real tier.
 
@@ -6577,6 +6751,7 @@ def run_review_ready_quality_gate(
         policy_root=canonical_repo if inherit_policy else None,
         # Only findings the candidate INTRODUCES over the canonical copy block.
         baseline_root=canonical_repo,
+        sandbox_workspace=sandbox_workspace,
     )
     gate["review_ready_policy_source"] = (
         "canonical_inherited" if inherit_policy else "candidate"
