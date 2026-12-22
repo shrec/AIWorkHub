@@ -993,7 +993,7 @@ def test_none_hash_over_dangling_symlink_still_blocks(tmp_path: Path) -> None:
     ]
 
 
-def test_deletion_never_satisfies_a_required_output(tmp_path: Path) -> None:
+def test_sealed_deletion_satisfies_a_required_output(tmp_path: Path) -> None:
     candidate = tmp_path / "candidate"
     candidate.mkdir()
     report = evidence.review_evidence_audit(
@@ -1003,10 +1003,41 @@ def test_deletion_never_satisfies_a_required_output(tmp_path: Path) -> None:
         stored_hashes={"gone.py": None},
         required_outputs=[{"path": "gone.py"}],
     )
+    assert report["blocking"] is False
+    assert report["blockers"] == []
+
+
+def test_required_output_absent_without_seal_still_blocks(tmp_path: Path) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    report = evidence.review_evidence_audit(
+        tmp_path,
+        candidate,
+        changed_paths=[],
+        stored_hashes={},
+        required_outputs=[{"path": "gone.py"}],
+    )
     assert report["blocking"] is True
     assert report["blockers"] == [
         "required_output_invalid:gone.py:artifact_missing:gone.py"
     ]
+
+
+def test_required_output_present_while_sealed_deleted_still_blocks(
+    tmp_path: Path,
+) -> None:
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    (candidate / "kept.py").write_bytes(b"x = 1\n")
+    report = evidence.review_evidence_audit(
+        tmp_path,
+        candidate,
+        changed_paths=[],
+        stored_hashes={"kept.py": None},
+        required_outputs=[{"path": "kept.py"}],
+    )
+    assert report["blocking"] is True
+    assert report["blockers"]
 
 
 def test_deleted_path_absent_from_stored_hashes_still_blocks(tmp_path: Path) -> None:

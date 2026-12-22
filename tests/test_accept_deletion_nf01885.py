@@ -118,3 +118,59 @@ def test_deletion_without_its_own_none_receipt_is_refused(
     audit = _audit(workspace, stored)
 
     assert audit["blocking"] is True
+
+
+def _audit_required(
+    workspace: ww.WorkerWorkspace,
+    hashes: dict,
+    changed: list[str],
+    required: list[str],
+) -> dict:
+    return evidence_instruments.review_evidence_audit(
+        workspace.repo,
+        workspace.path,
+        changed_paths=changed,
+        stored_hashes=hashes,
+        required_outputs=[{"path": path} for path in required],
+    )
+
+
+def test_sealed_deletion_listed_as_required_output_does_not_block(
+    tmp_path: Path,
+) -> None:
+    _repo, workspace = _env(tmp_path)
+    (workspace.path / DOOMED).unlink()
+    hashes = acceptance.changed_path_hashes(workspace, [DOOMED])
+
+    audit = _audit_required(workspace, hashes, [DOOMED], [DOOMED])
+
+    assert audit["blocking"] is False, audit["blockers"]
+    assert audit["required_outputs_verified"] == 1
+
+
+@pytest.mark.parametrize("stored", [{}, {KEPT: None}, {DOOMED: "b" * 64}])
+def test_absent_required_output_without_sealed_deletion_still_blocks(
+    tmp_path: Path, stored: dict
+) -> None:
+    _repo, workspace = _env(tmp_path)
+    (workspace.path / DOOMED).unlink()
+
+    audit = _audit_required(workspace, stored, [], [DOOMED])
+
+    assert audit["blocking"] is True
+    assert any(
+        blocker.startswith(f"required_output_invalid:{DOOMED}:")
+        for blocker in audit["blockers"]
+    ), audit["blockers"]
+    assert audit["required_outputs_verified"] == 0
+
+
+def test_required_output_sealed_deleted_but_present_still_blocks(
+    tmp_path: Path,
+) -> None:
+    _repo, workspace = _env(tmp_path)
+
+    audit = _audit_required(workspace, {DOOMED: None}, [DOOMED], [DOOMED])
+
+    assert audit["blocking"] is True
+    assert f"changed_path_hash_mismatch:{DOOMED}" in audit["blockers"]

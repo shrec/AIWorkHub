@@ -118,6 +118,24 @@ def _json_rows(root: Path, relative: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def _is_sealed_deletion(
+    candidate: Path, relative: str, stored_hashes: Mapping[str, Any]
+) -> bool:
+    """True when ``relative`` is sealed as deleted and is gone from candidate.
+
+    A sealed deletion stores ``None`` for the path (changed_path_hashes) and the
+    path is absent from the candidate. A present file, a real hash over an
+    absent file, and a dangling symlink (lexists) are not sealed deletions and
+    stay blockers in the callers.
+    """
+
+    return (
+        relative in stored_hashes
+        and stored_hashes[relative] is None
+        and not os.path.lexists(_regular(candidate, relative, must_exist=False))
+    )
+
+
 def review_evidence_audit(
     repo_root: Path | str,
     candidate_root: Path | str,
@@ -145,15 +163,7 @@ def review_evidence_audit(
         try:
             relative = _relative(raw)
             normalized.append(relative)
-            # A sealed deletion stores ``None`` for the path (changed_path_hashes)
-            # and the path is gone from the candidate. A present file, a real
-            # hash over an absent file, and a dangling symlink (lexists) all
-            # fall through to the existing checks and stay blockers.
-            if (
-                relative in stored_hashes
-                and stored_hashes[relative] is None
-                and not os.path.lexists(_regular(candidate, relative, must_exist=False))
-            ):
+            if _is_sealed_deletion(candidate, relative, stored_hashes):
                 verified.append({"path": relative, "deleted": True})
                 continue
             path = _regular(candidate, relative)
@@ -174,6 +184,9 @@ def review_evidence_audit(
             blockers.append("required_output_path_missing")
             continue
         try:
+            if _is_sealed_deletion(candidate, _relative(relative), stored_hashes):
+                required_verified += 1
+                continue
             path = _regular(candidate, relative)
             expected_value = record.get("sha256")
             if expected_value and not _required_output_hash_matches(
