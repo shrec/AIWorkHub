@@ -169,7 +169,8 @@ def test_unknown_or_unreadable_ownership_keeps_the_tree(
     now = _fresh(unknown, terminal)
 
     # The name binds no source the ledger or the card lineage knows.
-    assert _kept(_sweep(repo, now)) == {unknown.name: "source_unknown"}
+    # (NF-2026-02955: a fresh one waits the ownerless idle grace, then is reclaimed.)
+    assert _kept(_sweep(repo, now)) == {unknown.name: "under_grace"}
     assert unknown.is_dir() and not terminal.exists()
 
     # Unreadable card lineage keeps every tree.
@@ -283,3 +284,73 @@ def test_live_union_binds_the_full_source_id_or_the_legacy_prefix() -> None:
     # Malformed names bind nothing.
     assert not is_live(_union(live, "XYZ"), protected)
     assert not is_live("union2_" + "0" * 31 + "_1234567890abcdef", protected)
+
+
+def _age(monkeypatch: pytest.MonkeyPatch, idle_seconds: dict[Path, float], now: float) -> None:
+    """Drive tree idleness only through the injected ``now`` (no utime)."""
+    monkeypatch.setattr(
+        storage_retention, "_stranded_home_mtime",
+        lambda request_dir, _home: now - idle_seconds[request_dir],
+    )
+
+
+def test_union_without_a_ledger_source_waits_the_grace_then_is_reclaimed(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unknown = _seed_tree(repo, _union(_rid(51)), pin=False)
+    _wire(monkeypatch, tmp_path, {})
+    grace = storage_retention._validation_tree_grace_seconds()
+    now = 10.0**9
+
+    _age(monkeypatch, {unknown: grace - 1}, now)
+    assert _kept(_sweep(repo, now)) == {unknown.name: "under_grace"}
+    assert unknown.is_dir()
+
+    _age(monkeypatch, {unknown: grace + 1}, now)
+    result = _sweep(repo, now)
+    assert result["ok"] is True, result
+    assert [row["id"] for row in result["removed"]] == [unknown.name]
+    assert result["kept"] == []
+    assert not unknown.exists()
+
+
+def test_malformed_union_name_waits_the_grace_then_is_reclaimed(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    malformed = _seed_tree(repo, "union2_" + "0" * 31 + "_1234567890abcdef", pin=False)
+    assert storage_retention._combined_validation_key(malformed.name) is None
+    _wire(monkeypatch, tmp_path, {})
+    grace = storage_retention._validation_tree_grace_seconds()
+    now = 10.0**9
+
+    _age(monkeypatch, {malformed: grace - 1}, now)
+    assert _kept(_sweep(repo, now)) == {malformed.name: "under_grace"}
+    assert malformed.is_dir()
+
+    _age(monkeypatch, {malformed: grace + 1}, now)
+    result = _sweep(repo, now)
+    assert result["ok"] is True, result
+    assert [row["id"] for row in result["removed"]] == [malformed.name]
+    assert not malformed.exists()
+
+
+def test_union_with_a_known_live_source_is_kept_however_idle(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    running, ready = _rid(61), _rid(62)
+    running_union = _seed_tree(repo, _union(running), pin=False)
+    ready_union = _seed_tree(repo, _union(ready), pin=False)
+    _wire(monkeypatch, tmp_path, {running: _event("running"), ready: _event("review_ready")})
+    grace = storage_retention._validation_tree_grace_seconds()
+    now = 10.0**9
+    _age(monkeypatch, {running_union: grace * 1000, ready_union: grace * 1000}, now)
+
+    result = _sweep(repo, now)
+
+    assert result["ok"] is True, result
+    assert result["removed"] == []
+    assert _kept(result) == {
+        running_union.name: "source_not_terminal:running",
+        ready_union.name: "source_review_ready",
+    }
+    assert running_union.is_dir() and ready_union.is_dir()

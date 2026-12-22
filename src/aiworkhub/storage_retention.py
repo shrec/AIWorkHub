@@ -5015,6 +5015,10 @@ def _base_tree_keep_reason(
     return "under_grace" if idle < grace else ""
 
 
+# A union no ledger source vouches for is judged by the ownerless idle grace.
+_OWNERLESS_COMBINED_REASONS = frozenset({"source_unparseable", "source_unknown"})
+
+
 def _validation_tree_rows(
     root: Path, base: Path, ctx: Mapping[str, Any], now: float
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -5046,6 +5050,7 @@ def _validation_tree_rows(
             continue
         key = _combined_validation_key(tree_id) if combined else None
         owners = list(sources.get(key, [])) if key is not None else []
+        ownerless_grace = False
         if not ctx["verified"]:
             reason = "protection_unverified"
         elif unsafe:
@@ -5059,6 +5064,13 @@ def _validation_tree_rows(
                 "source_unparseable" if key is None
                 else _combined_tree_keep_reason(root, owners, ctx, terminal_states)
             )
+            if reason in _OWNERLESS_COMBINED_REASONS:
+                # No ledger source can vouch for this union (NF-2026-02955):
+                # judge it like an ownerless base tree, by owner and idle grace.
+                ownerless_grace = True
+                reason = _base_tree_keep_reason(
+                    root, request_dir, now, grace, shared_root=shared_root, common_dir=common_dir
+                )
         else:
             reason = _base_tree_keep_reason(
                 root, request_dir, now, grace, shared_root=shared_root, common_dir=common_dir
@@ -5076,6 +5088,7 @@ def _validation_tree_rows(
             "reason": reason or "validation_tree_reclaimable",
             "reclaimable": not reason,
             "sources": owners,
+            "ownerless_grace": ownerless_grace,
         })
     return trees, truncated
 
@@ -5100,9 +5113,15 @@ def _janitor_validation_trees(
     grace = _validation_tree_grace_seconds()
 
     def still_idle(request_dir: Path, row: Mapping[str, Any]) -> bool:
-        if row["kind"] == "base_validation":
-            idle = clock - _stranded_home_mtime(request_dir, request_dir / "home")
-            return idle >= grace
+        if row["kind"] == "base_validation" or row.get("ownerless_grace"):
+            try:
+                idle = clock - _stranded_home_mtime(request_dir, request_dir / "home")
+            except OSError:
+                return False  # unreadable idleness is never "idle"
+            if idle < grace:
+                return False
+            if row["kind"] == "base_validation":
+                return True
         return not any(_host_stage_marker_reason(root, source) for source in row["sources"])
 
     return _reclaim_planned_trees(
