@@ -145,18 +145,21 @@ def test_red_then_green_rerun_clears_the_existing_hold(hub: Path) -> None:
 
 def test_red_then_named_red_keeps_the_hold_with_those_names(hub: Path) -> None:
     _enqueue(hub, "r1", ["tests/test_b953.py", "tests/test_other.py"])
-    # NF-2026-02805: the named red rerun is isolated once more (attempt 3), red again here.
-    execute = _Scripted(_unnamed(), _named(_OTHER), _named(_OTHER))
+    # NF-2026-03013: an unnamed red is narrowed per file at once (no whole-union rerun):
+    # one file green alone, the other names its red node alone.
+    execute = _Scripted(_unnamed(), _GREEN, _named(_OTHER))
     result = sweep.run_sweep(hub, execute=execute)
-    # Unnamed: the rerun covers the whole union; the isolation covers only the names.
-    assert execute.serial_calls == [("tests/test_b953.py", "tests/test_other.py"), (_OTHER,)]
+    assert execute.serial_calls == [("tests/test_b953.py",), ("tests/test_other.py",)]
     assert result["status"] == sweep.STATUS_RED and result["hold"] is True
     assert result["cause"] == "neighbour_tests_failed" and result["failed_count"] == 1
     hold = sweep.hold_state(hub)
     assert hold is not None and hold["failing_tests"] == [_OTHER]
     record = _record(hub, result)
     assert record["needfix"]["failing_tests"] == [_OTHER]
-    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 3
+    assert [row["status"] for row in record["attempts"]] == [
+        sweep.STATUS_RED, sweep.STATUS_GREEN, sweep.STATUS_RED,
+    ]
+    assert record[sweep.ISOLATED_GREEN_FILES_KEY] == ["tests/test_b953.py"]
     [recheck] = sweep.queued_entries(hub)
     assert recheck["tests"] == [_OTHER]
 
@@ -193,14 +196,15 @@ def test_the_rerun_happens_exactly_once_and_names_only_a_complete_list(hub: Path
     assert sweep.hold_state(hub)["failing_tests"] == [_FLAKY]
 
 
-def test_a_capped_name_list_reruns_the_whole_union(hub: Path) -> None:
+def test_a_capped_name_list_is_narrowed_per_file(hub: Path) -> None:
     _enqueue(hub, "r1", ["tests/test_b953.py", "tests/test_other.py"])
-    execute = _Scripted(_named(_FLAKY, omitted=3), _GREEN)
+    execute = _Scripted(_named(_FLAKY, omitted=3), _GREEN, _GREEN)
     result = sweep.run_sweep(hub, execute=execute)
-    # A green rerun of only the listed node would prove nothing about the omitted ones.
-    assert execute.serial_calls == [("tests/test_b953.py", "tests/test_other.py")]
+    # A green rerun of only the listed node would prove nothing about the omitted ones;
+    # NF-2026-03013: every file runs alone instead of one serial run of the whole union.
+    assert execute.serial_calls == [("tests/test_b953.py",), ("tests/test_other.py",)]
     assert result["status"] == sweep.STATUS_GREEN
-    assert result["cause"] == sweep.CAUSE_LOAD_FLAKE_RERUN_GREEN
+    assert result["cause"] == sweep.CAUSE_NARROWED_GREEN
 
 
 def test_an_executor_without_a_serial_variant_reruns_itself_once(hub: Path) -> None:
@@ -262,12 +266,14 @@ def test_lastfailed_and_environment_suspects_name_an_otherwise_unnamed_red(hub: 
     suspect = WorkspaceError(neighbours.NEIGHBOUR_FAILURE_PREFIX + json.dumps({
         "failed": [], "failed_count": 1, "environment_suspect_nodes": [_OTHER],
     }))
-    result = sweep.run_sweep(hub, execute=_Scripted(lastfailed, suspect))
+    result = sweep.run_sweep(hub, execute=_Scripted(lastfailed, _GREEN, suspect))
     record = _record(hub, result)
     assert record["attempts"][0]["failed"] == [_FLAKY]
     assert record["attempts"][0]["cause"] == "neighbour_tests_failed"
-    # Names from a fallback source are not proven complete: the whole union reran.
-    assert record["attempts"][1]["tests"] == ["tests/test_b953.py", "tests/test_other.py"]
+    # Names from a fallback source are not proven complete: NF-2026-03013 runs every
+    # file alone (never the whole union serially); the suspect names its node there.
+    assert record["attempts"][1]["tests"] == ["tests/test_b953.py"]
+    assert record["attempts"][2]["tests"] == ["tests/test_other.py"]
     assert sweep.hold_state(hub)["failing_tests"] == [_OTHER]
 
 

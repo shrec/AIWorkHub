@@ -204,21 +204,21 @@ def test_a_red_that_reproduces_on_the_rerun_is_narrowed_and_holds_what_it_names(
 ) -> None:
     _enqueue(hub, "r1", [_OTHER, _FILE])
     node = f"{_FILE}::test_crash"
-    # NF-2026-02914: unnamed twice, so each file runs alone: one names a node, one not.
+    # NF-2026-02914: unnamed, so each file runs alone: one names a node, one not.
+    # NF-2026-03013: no serial rerun of the whole union first -- straight to per file.
     execute = _Scripted(
-        _row_error("first " + _CRASH), _row_error("again " + _CRASH),
+        _row_error("first " + _CRASH),
         _row_error(f"FAILED {node} - boom", timed_out=False), _row_error("third " + _CRASH),
     )
     result = sweep.run_sweep(hub, execute=execute)
-    # Nothing named: the rerun covers the whole sorted union, then one run per file.
-    assert execute.serial_calls == [(_FILE, _OTHER), (_FILE,), (_OTHER,)]
+    # Nothing named: one run per file of the sorted union.
+    assert execute.serial_calls == [(_FILE,), (_OTHER,)]
     assert result["status"] == sweep.STATUS_RED and result["hold"] is True
     assert result["cause"] == "neighbour_tests_failed" and result["failed_count"] == 1
     record = _record(hub, result)
-    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 4
+    assert [row["status"] for row in record["attempts"]] == [sweep.STATUS_RED] * 3
     assert "first " + _CRASH in record["attempts"][0]["output_tail"]
-    assert "again " + _CRASH in record["attempts"][1]["output_tail"]
-    assert record["attempts"][2]["failed"] == [node]
+    assert record["attempts"][1]["failed"] == [node]
     assert [run["status"] for run in record[sweep.NARROWED_KEY]] == [sweep.STATUS_RED] * 2
     needfix = record["needfix"]
     assert needfix["cause"] == "neighbour_tests_failed" and needfix["failing_tests"] == [node]

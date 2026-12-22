@@ -171,12 +171,14 @@ def test_an_unknown_attempt_three_never_becomes_green(hub: Path, third: Any) -> 
 
 def test_names_not_known_complete_are_never_isolated(hub: Path) -> None:
     _enqueue(hub)
-    # Attempt 1 is capped (reruns the union); attempt 2 is capped too: a green on the
-    # listed nodes would prove nothing about the omitted ones, so no attempt 3.
-    execute = _Scripted(_refusal(_A, omitted=2), _refusal(_A, omitted=2))
+    # Attempt 1 is capped: a green on the listed nodes would prove nothing about the
+    # omitted ones, so they never get the isolated third run of the named path.
+    # NF-2026-03013: every file runs alone instead (no serial rerun of the union).
+    execute = _Scripted(_refusal(_A, omitted=2), _refusal(_A), _GREEN)
     result = sweep.run_sweep(hub, execute=execute)
-    assert result["status"] == sweep.STATUS_RED and result["attempt_count"] == 2
-    assert execute.serial_calls == [tuple(_FILES)]
+    assert result["status"] == sweep.STATUS_RED and result["attempt_count"] == 3
+    assert execute.serial_calls == [(_FILES[0],), (_FILES[1],)]
+    assert sweep.hold_state(hub)["failing_tests"] == [_A]
 
 
 def test_there_is_never_a_fourth_run(hub: Path) -> None:
@@ -231,10 +233,11 @@ def test_every_non_green_attempt_carries_failure_text_from_the_full_output(hub: 
     noise = "\n".join(["ok line"] * (sweep.MAX_OUTPUT_TAIL_CHARS // 2))
     output = _PYTEST_OUTPUT + "\n" + noise
     _enqueue(hub)
-    execute = _Scripted(_refusal(output_tail=output), _refusal(output_tail=output))
+    # NF-2026-03013: an incompletely named red runs each of the two files alone.
+    execute = _Scripted(*[_refusal(output_tail=output) for _ in range(3)])
     result = sweep.run_sweep(hub, execute=execute)
     attempts = _record(hub, result)["attempts"]
-    assert len(attempts) == 2
+    assert len(attempts) == 3
     for attempt in attempts:
         assert attempt["output_tail"] == output[-sweep.MAX_OUTPUT_TAIL_CHARS:]
         assert "E   assert 1 == 2" not in attempt["output_tail"]

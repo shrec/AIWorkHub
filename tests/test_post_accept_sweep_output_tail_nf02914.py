@@ -305,11 +305,12 @@ def test_an_old_pytest_keeps_the_argv_inline_and_says_why(
 
 def test_an_unnamed_red_is_narrowed_per_file_and_holds_what_it_names(hub: Path) -> None:
     _enqueue(hub, "r1", [_A, _B])
-    execute = _Scripted(_unnamed(), _unnamed(), _GREEN, _named(_NODE))
+    # NF-2026-03013: narrowed at once, without a serial rerun of the whole union first.
+    execute = _Scripted(_unnamed(), _GREEN, _named(_NODE))
     result = sweep.run_sweep(hub, execute=execute)
-    assert execute.serial_calls == [(_A, _B), (_A,), (_B,)]
+    assert execute.serial_calls == [(_A,), (_B,)]
     assert result["status"] == sweep.STATUS_RED and result["hold"] is True
-    assert result["cause"] == "neighbour_tests_failed" and result["attempt_count"] == 4
+    assert result["cause"] == "neighbour_tests_failed" and result["attempt_count"] == 3
     assert sweep.hold_state(hub)["failing_tests"] == [_NODE]
     record = _record(hub, result)
     assert [run["status"] for run in record[sweep.NARROWED_KEY]] == [
@@ -334,9 +335,9 @@ def test_nothing_named_after_narrowing_is_environment_and_releases_an_unnamed_ho
         hub, sweep.STATUS_RED, "s0", "evidence/s0.json", [], [],
         clear_requires=["r1"], cause="failures_unparsed", unaccounted=[_A, _B],
     ) == ""
-    execute = _Scripted(_unnamed(), _unnamed(), _crashed(), RuntimeError("checkout vanished"))
+    execute = _Scripted(_unnamed(), _crashed(), RuntimeError("checkout vanished"))
     result = sweep.run_sweep(hub, execute=execute)
-    assert len(execute.serial_calls) == 3
+    assert len(execute.serial_calls) == 2  # NF-2026-03013: per file, no union rerun
     assert result["status"] == sweep.STATUS_ENVIRONMENT
     assert result["cause"] == f"{sweep.CAUSE_UNNAMED_AFTER_NARROWING}:failures_unparsed"
     assert result["hold"] is False and sweep.hold_state(hub) is None
@@ -377,7 +378,7 @@ def test_an_unrunnable_rerun_of_an_unnamed_red_keeps_the_first_red(hub: Path) ->
 
 def test_narrowing_whose_runs_never_ran_is_unrunnable_and_holds(hub: Path) -> None:
     _enqueue(hub, "r1", [_A, _B])
-    execute = _Scripted(_unnamed(), _unnamed(), RuntimeError("gone"), RuntimeError("gone"))
+    execute = _Scripted(_unnamed(), RuntimeError("gone"), RuntimeError("gone"))
     result = sweep.run_sweep(hub, execute=execute)
     assert result["status"] == sweep.STATUS_UNRUNNABLE and result["hold"] is True
     assert result["cause"] == "narrowing_unrunnable:sweep_unrunnable:RuntimeError"
@@ -386,7 +387,7 @@ def test_narrowing_whose_runs_never_ran_is_unrunnable_and_holds(hub: Path) -> No
 
 def test_every_narrowed_run_green_is_green(hub: Path) -> None:
     _enqueue(hub, "r1", [_A, _B])
-    result = sweep.run_sweep(hub, execute=_Scripted(_unnamed(), _unnamed(), _GREEN, _GREEN))
+    result = sweep.run_sweep(hub, execute=_Scripted(_unnamed(), _GREEN, _GREEN))
     assert result["status"] == sweep.STATUS_GREEN
     assert result["cause"] == sweep.CAUSE_NARROWED_GREEN and result["hold"] is False
 

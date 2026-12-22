@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -179,7 +180,8 @@ _TRACEBACK_LOCATION = re.compile(r"^(\S+\.py):\d+:")
 ARGFILE_DIRECTORY = Path(".pytest_cache") / "aiworkhub-sweep-args"
 ARGFILE_MIN_PYTEST = (8, 2)
 ARGFILE_STATE_KEY = "argfile"
-# A red that named no node after its rerun is narrowed: at most this many more runs,
+# A red without complete names is narrowed (NF-2026-03013: at once, no whole-union
+# rerun first, then a red multi-file group per file): at most this many first runs,
 # one per test file (merged in order beyond it). Named nodes are the red; when every
 # narrowed run is green the sweep is green under CAUSE_NARROWED_GREEN; when nothing can be
 # named it is an environment outcome under CAUSE_UNNAMED_AFTER_NARROWING with the measured
@@ -190,6 +192,26 @@ CAUSE_NARROWED_GREEN = "narrowed_per_file_green"
 CAUSE_UNNAMED_AFTER_NARROWING = "failures_unnamed_after_narrowing"
 NARROWED_KEY = "narrowed_runs"
 NARROW_UNNAMED_KEY = "narrowed_unnamed_tests"
+
+# NF-2026-03013: 56 of 64 sweeps were red, 37 failures_unparsed, and the re-checked
+# union grew 74 -> 7262 ids. The latest parallel run printed ``no tests ran`` on a
+# 1971-file union and was recorded red; its serial rerun took 6417 s. Now:
+# - a run that ran zero tests on a non-empty selection (the owner's NF-2026-02637
+#   predicate, ``accept_neighbour_tests._zero_collection_row``) is never red or green:
+#   STATUS_INCONCLUSIVE under ``sweep_infrastructure:no_tests_ran``;
+# - a red without complete names (and a zero-test first run) is resolved by bounded
+#   per-file runs on canonical HEAD (the serial ``-n 0`` variant, so no nested xdist),
+#   executed in parallel by a core-derived worker count with headroom (_narrow_workers),
+#   never by one serial rerun of the whole union; a red multi-file group is split
+#   into its files (at most MAX_ISOLATED_RUNS more runs) so every name is confirmed red
+#   in isolation and every isolated-green file is recorded under
+#   ISOLATED_GREEN_FILES_KEY and leaves the pending union.
+CAUSE_NO_TESTS_RAN = "no_tests_ran"
+ISOLATED_GREEN_FILES_KEY = "isolated_green_files"
+MAX_ISOLATED_RUNS = 256
+NARROW_HEADROOM_FRACTION = 0.25
+# An executor may carry an int here: the narrowed runs' worker count (tests, callers).
+NARROW_WORKERS_ATTR = "narrow_workers"
 
 # NF-2026-02995: the hold blocked every clean candidate on failures that were not real.
 # A sweep ending in a git subprocess timeout or error, or in runner rows that all timed
@@ -247,6 +269,9 @@ ACCEPT_COMMIT_LOOKUP_LIMIT = 20
 
 # Repositories with a sweep running in this process (bounded by concurrent sweeps).
 _ACTIVE_GUARD = threading.Lock()
+# NF-2026-03013: parallel narrowed runs create and remove canonical-HEAD checkouts of one
+# repository; those git worktree steps run one at a time (the runs themselves overlap).
+_CHECKOUT_LOCK = threading.Lock()
 _ACTIVE_REPOS: set[str] = set()
 
 
@@ -857,6 +882,9 @@ def neighbour_executor(
         execute, SERIAL_VARIANT_ATTR, _neighbour_execute(repo, card, run, route_metadata, serial=True)
     )
     setattr(execute, IMPACT_RECORDER_ATTR, _impact_recorder(repo, card, run, route_metadata))
+    # NF-2026-03013: each call opens its own canonical-HEAD checkout and its serial report
+    # is per thread, so narrowed runs may call it in parallel (core-derived width).
+    setattr(execute, NARROW_WORKERS_ATTR, core_narrow_workers)
     return execute
 
 
@@ -929,14 +957,16 @@ def _neighbour_execute(
     serial: bool = False,
 ) -> Callable[[tuple[str, ...]], Mapping[str, Any]]:
     owner = accept_neighbour_tests
-    state: dict[str, Any] = {"serial": False, "reason": "not_run"}
+    # NF-2026-03013: narrowed runs call this executor from several threads at once; each
+    # thread reads the serial report of its own last run.
+    state: MutableMapping[str, Any] = _ThreadState()
 
     def execute(tests: tuple[str, ...]) -> Mapping[str, Any]:
         # Every call starts unproven: a run that fails before its command is built
         # never inherits an earlier call's ``serial``.
         state.update(serial=False, reason="not_run")
         anchor = SimpleNamespace(repo=Path(repo), allowed_writes=())
-        with owner.base_commit_workspace(anchor, card) as base:
+        with _serialised_checkout(owner.base_commit_workspace(anchor, card)) as base:
             selection = owner.NeighbourSelection(
                 tests=tuple(tests), reason=SWEEP_REASON, limit=len(tests)
             )
@@ -1018,6 +1048,23 @@ def _neighbour_execute(
     if serial:
         setattr(execute, SERIAL_STATE_ATTR, state)
     return execute
+
+
+@contextlib.contextmanager
+def _serialised_checkout(manager: contextlib.AbstractContextManager[Any]) -> Iterator[Any]:
+    """NF-2026-03013: ``manager``'s checkout, created and removed under :data:`_CHECKOUT_LOCK`.
+
+    Only the git worktree steps (enter, exit) are serialised; the block in between -- the
+    neighbour run -- overlaps other threads' runs. The removal always runs (and an error
+    of the block still propagates after it).
+    """
+    with _CHECKOUT_LOCK:
+        base = manager.__enter__()
+    try:
+        yield base
+    finally:
+        with _CHECKOUT_LOCK:
+            manager.__exit__(None, None, None)
 
 
 def _attach_lastfailed(exc: BaseException, base: Any, tests: Sequence[str]) -> None:
@@ -1133,11 +1180,25 @@ def _argfile_run(
         state.update(reason=f"argfile_unbuildable:{type(exc).__name__}")
         return run
     path = Path(tree) / relative
+    # NF-2026-03013: the owner builds its command after waiting for a host slot, and
+    # neighbour_width samples idle cores then, so the ``-n`` it states may differ from
+    # the one precomputed here; a miss silently ran the inline argv. The owner's own
+    # command of another width is recognised by its width-free shape at call time.
+    shapes = {_width_free(command) for command in replacements}
+
+    def form(command: Any) -> str | None:
+        if not isinstance(command, str):
+            return None
+        if command in replacements:
+            return replacements[command]
+        if _width_free(command) in shapes:
+            return owner.argfile_command(command, tests, relative)
+        return None
 
     def argfile_run(workspace: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
         commands = authority.get("validation")
         if not isinstance(commands, (list, tuple)) or not any(
-            isinstance(command, str) and command in replacements for command in commands
+            form(command) is not None for command in commands
         ):
             return run(workspace, authority, meta)
         try:
@@ -1146,10 +1207,7 @@ def _argfile_run(
         except OSError as exc:
             state.update(used=False, reason=f"argfile_write_failed:{type(exc).__name__}")
             return run(workspace, authority, meta)
-        built = [
-            replacements.get(command, command) if isinstance(command, str) else command
-            for command in commands
-        ]
+        built = [form(command) or command for command in commands]
         state.update(used=True, reason="")
         try:
             return run(workspace, {**authority, "validation": built}, meta)
@@ -1189,23 +1247,70 @@ def _serial_run(
         replacements.clear()
         state.update(reason=f"serial_command_unbuildable:{type(exc).__name__}")
 
+    # NF-2026-03013: matched by width-free shape too (the owner's ``-n`` is sampled at
+    # its own call), else a width drift ran the "serial" rerun with xdist.
+    by_shape = {_width_free(parallel): replaced for parallel, replaced in replacements.items()}
+    serial_forms = set(replacements.values())
+
+    def replacement(command: Any) -> str | None:
+        if not isinstance(command, str) or command in serial_forms:
+            return None
+        return replacements.get(command) or by_shape.get(_width_free(command))
+
     def serial(workspace: Any, authority: Mapping[str, Any], meta: Mapping[str, Any]) -> list[dict[str, Any]]:
         commands = authority.get("validation")
         if isinstance(commands, (list, tuple)):
-            built = [
-                replacements.get(command, command) if isinstance(command, str) else command
-                for command in commands
-            ]
+            built = [replacement(command) or command for command in commands]
             if built != list(commands):
                 state.update(serial=True, reason="")
             elif state.get("serial") is not True and any(
-                isinstance(command, str) and command in replacements for command in commands
+                replacement(command) is not None for command in commands
             ):
                 state.update(reason="serial_command_identical")
             authority = {**authority, "validation": built}
         return run(workspace, authority, meta)
 
     return serial
+
+
+_PYTEST_WIDTH = re.compile(r"^(python -m pytest -n )\d+ ")
+
+
+def _width_free(command: str) -> str:
+    """``command`` with the owner's leading ``-n <width>`` blanked (its only sampled token)."""
+    return _PYTEST_WIDTH.sub(r"\g<1>* ", command, count=1)
+
+
+class _ThreadState(MutableMapping[str, Any]):
+    """NF-2026-03013: a ``{"serial", "reason"}`` report kept per thread.
+
+    The serial variant's report (:data:`SERIAL_STATE_ATTR`) is read right after the run
+    by the thread that ran it; parallel narrowed runs never read one another's report.
+    """
+
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def _state(self) -> dict[str, Any]:
+        state = getattr(self._local, "state", None)
+        if state is None:
+            state = self._local.state = {"serial": False, "reason": "not_run"}
+        return state
+
+    def __getitem__(self, key: str) -> Any:
+        return self._state()[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._state()[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        del self._state()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(dict(self._state()))
+
+    def __len__(self) -> int:
+        return len(self._state())
 
 
 def _lastfailed(tree: Any, tests: Sequence[str]) -> list[str]:
@@ -1493,7 +1598,8 @@ def _sweep_queue(
     NeedFix-shaped evidence, sets the hold, re-queues the failing tests and only
     then drains; when the hold or the re-queue cannot be written nothing is drained
     and the sweep reports unrunnable. An unrunnable sweep holds and keeps every entry.
-    NF-2026-02643: a red is first rerun once, alone and serially
+    NF-2026-02643: a red is first rerun once, alone and serially (NF-2026-03013: only a
+    completely named one; any other red is narrowed per file, in parallel)
     (:func:`_execute_with_rerun`); only a red that survives it holds.
 
     NF-2026-02995: a hold whose swept HEAD canonical has moved past is re-swept first
@@ -1627,6 +1733,13 @@ def _sweep_queue(
         if isinstance(narrowed, list):
             # NF-2026-02914: every narrowed run, its status, cause and measured last line.
             record[NARROWED_KEY] = narrowed[:MAX_NARROW_RUNS]
+        isolated_green = (
+            evidence.get(ISOLATED_GREEN_FILES_KEY) if isinstance(evidence, Mapping) else None
+        )
+        if isinstance(isolated_green, list):
+            # NF-2026-03013: files green in their own narrowed run: never re-queued.
+            record[ISOLATED_GREEN_FILES_KEY] = isolated_green[:MAX_REPORTED]
+            result["isolated_green_file_count"] = len(isolated_green)
         result.update({
             "ran": True, "status": status, "cause": cause, "sweep_id": sweep_id,
             "test_count": len(tests), "entry_count": len(eligible),
@@ -1911,16 +2024,21 @@ def _infrastructure_error(exc: BaseException) -> str:
     return ""
 
 
-def _infrastructure_rows(rows: Any) -> str:
+def _infrastructure_rows(rows: Any, tests: Sequence[str] = ()) -> str:
     """Why a red that named nothing never judged its tests, from its runner rows; else ``""``.
 
     ``runner_timed_out`` when every red row timed out; ``runner_crashed`` when every red
     row timed out or ended without an exit code (killed, crashed, no report) or by a signal
     (a negative code). A red row with an ordinary non-zero exit ran its tests: ``""``.
+    NF-2026-03013: :data:`CAUSE_NO_TESTS_RAN` when ``tests`` is non-empty and the owner's
+    zero-collection predicate (pytest exit 5, ``no tests ran`` / ``collected 0 items``,
+    no node named) holds for the rows: such a run judged nothing.
     """
     red = _red_rows(rows)
     if not red:
         return ""
+    if tests and _zero_collected(red, tests):
+        return CAUSE_NO_TESTS_RAN
     if all(row.get("timed_out") is True for row in red):
         return "runner_timed_out"
 
@@ -1931,6 +2049,22 @@ def _infrastructure_rows(rows: Any) -> str:
         return isinstance(code, int) and not isinstance(code, bool) and code < 0
 
     return "runner_crashed" if all(crashed(row) for row in red) else ""
+
+
+def _zero_collected(rows: Sequence[Mapping[str, Any]], tests: Sequence[str]) -> bool:
+    """NF-2026-03013: whether ``rows`` ran zero of the non-empty ``tests``.
+
+    The owner's own predicate (:func:`accept_neighbour_tests._zero_collection_row`,
+    NF-2026-02637) decides; an error inside it is not a zero run (the red stands).
+    """
+    owner = accept_neighbour_tests
+    try:
+        selection = owner.NeighbourSelection(
+            tests=tuple(tests), reason=SWEEP_REASON, limit=len(tests)
+        )
+        return owner._zero_collection_row(None, [dict(row) for row in rows], selection) is not None
+    except Exception:  # noqa: BLE001 -- unknown is never a zero run; the red stays red
+        return False
 
 
 def _is_infrastructure_hold(hold: Mapping[str, Any]) -> bool:
@@ -2156,8 +2290,9 @@ def _execute_with_rerun(
 ) -> tuple[str, list[str], str, Mapping[str, Any] | None, list[dict[str, Any]]]:
     """:func:`_execute`, then -- only when that is red -- once more, alone, serially.
 
-    The rerun covers the named failures when they are known to be every red node, else
-    the whole union (a green rerun of a capped list would prove nothing). It uses the
+    The rerun covers the named failures when they are known to be every red node (else,
+    for more than one test, NF-2026-03013 narrows per file instead; a lone entry is rerun
+    as it is -- a green rerun of a capped list would prove nothing). It uses the
     executor's :data:`SERIAL_VARIANT_ATTR` when it has one; the attempt is recorded as
     serial only when that variant reports (:data:`SERIAL_STATE_ATTR`) a really changed
     serial command, else ``serial`` is ``False`` with a ``serial_reason``. Explicit green
@@ -2183,6 +2318,12 @@ def _execute_with_rerun(
     reason -- a git timeout or error on any run, or a rerun / isolated run whose every red
     row timed out or crashed without naming a node -- makes the sweep
     :data:`STATUS_INCONCLUSIVE`: it never confirms or excuses a red, so it never holds.
+
+    NF-2026-03013: a red whose names are not complete (unnamed, unparsed, capped) and a
+    first run that ran zero tests (:data:`CAUSE_NO_TESTS_RAN`) are, for more than one
+    test, never rerun whole and serially: they go straight to :func:`_narrowed`, whose
+    per-file runs on canonical HEAD execute in parallel (:func:`_narrow_workers`). Only a
+    red whose names are complete keeps the serial rerun and the isolated third run.
     """
     started = clock()
     status, failed, cause, evidence, complete, tail, text, infra = _execute_outcome(
@@ -2192,11 +2333,15 @@ def _execute_with_rerun(
         1, status, cause, failed, tests, False, clock() - started,
         output_tail=tail, failure_text=text, infrastructure=infra,
     )]
+    variant = getattr(execute, SERIAL_VARIANT_ATTR, None)
+    runner = variant if callable(variant) else execute
+    workers = _narrow_workers(execute)
+    zero_ran = status == STATUS_INCONCLUSIVE and infra == CAUSE_NO_TESTS_RAN
+    if len(tests) > 1 and (zero_ran or (status == STATUS_RED and not (failed and complete))):
+        return _narrowed(runner, variant, tests, evidence, attempts, clock, workers=workers)
     if status != STATUS_RED:
         return status, failed, cause, evidence, attempts
     rerun_tests = tuple(failed) if failed and complete else tests
-    variant = getattr(execute, SERIAL_VARIANT_ATTR, None)
-    runner = variant if callable(variant) else execute
     started = clock()
     (again, again_failed, again_cause, again_evidence, again_complete, again_tail, again_text,
      again_infra) = _execute_outcome(runner, rerun_tests)
@@ -2277,10 +2422,7 @@ def _narrow_groups(tests: Sequence[str]) -> list[tuple[str, ...]]:
     A union of one file splits into its own entries (node ids) instead; more groups than
     the cap are merged in order into that many groups (bounded work, deterministic).
     """
-    files: dict[str, list[str]] = {}
-    for test in tests:
-        files.setdefault(accept_neighbour_tests._entry_file(test), []).append(test)
-    groups = list(files.values())
+    groups = [list(part) for part in _file_groups(tests)]
     if len(groups) == 1:
         groups = [[test] for test in groups[0]]
     if len(groups) > MAX_NARROW_RUNS:
@@ -2313,10 +2455,12 @@ def _narrowed(
     evidence: Mapping[str, Any] | None,
     attempts: list[dict[str, Any]],
     clock: Callable[[], float],
+    *,
+    workers: int = 1,
 ) -> tuple[str, list[str], str, Mapping[str, Any] | None, list[dict[str, Any]]]:
-    """NF-2026-02914: a red that named no node after its rerun, rerun per file until named.
+    """NF-2026-02914: a red that named no node, rerun per file until named.
 
-    Each group of :func:`_narrow_groups` runs once through ``runner`` (the rerun's serial
+    Each group of :func:`_narrow_groups` runs once through ``runner`` (the serial
     variant) and is recorded as one more attempt. Nodes named by any group are the red
     (``neighbour_tests_failed``); the tests of red groups that still named nothing stay
     under :data:`NARROW_UNNAMED_KEY` so the re-check keeps them. Every group explicitly
@@ -2330,33 +2474,56 @@ def _narrowed(
     NF-2026-02995: when nothing was named and a run (or, for one entry, the rerun) could
     not judge its tests for an infrastructure reason, the outcome is
     :data:`STATUS_INCONCLUSIVE` (retried, never held) instead of an environment outcome.
+
+    NF-2026-03013: the runs execute in parallel on ``workers`` threads
+    (:func:`_run_groups`; attempts are numbered in group order, so the outcome is
+    identical to a sequential pass). A non-green group spanning several files is split
+    into one run per file (only its named files when its names were complete; at most
+    :data:`MAX_ISOLATED_RUNS`): names are then confirmed red in isolation, and files green
+    in their own runs are kept under :data:`ISOLATED_GREEN_FILES_KEY` and leave the
+    pending union. Files past that cap were not judged: they stay pending as unnamed, and
+    alone they make the sweep inconclusive (``isolation_capped``), never green.
     """
+    owner = accept_neighbour_tests
     groups = _narrow_groups(tests)
     runs: list[dict[str, Any]] = []
     names: list[str] = []
     unnamed: list[str] = []
+    green: list[tuple[str, ...]] = []
+    judged_red: set[str] = set()
     measured = ""
     unrunnable = ""
     infrastructure = ""
     if len(groups) > 1:
-        for group in groups:
-            started = clock()
-            status, failed, cause, _evidence, _complete, tail, text, infra = _execute_outcome(
-                runner, group
-            )
-            serial, serial_reason = _serial_outcome(variant)
-            attempts.append(_attempt_record(
-                len(attempts) + 1, status, cause, failed, group, serial, clock() - started,
-                serial_reason=serial_reason, output_tail=tail, failure_text=text,
-                infrastructure=infra,
-            ))
-            runs.append({
-                "test_count": len(group), "tests": list(group[:HOLD_REASON_NODES]),
-                "status": status, "cause": cause, "failed_count": len(failed),
-                "last_output_line": _last_line(tail),
-            })
-            if status == STATUS_GREEN:
+        finals: list[tuple[tuple[str, ...], tuple[Any, ...]]] = []
+        split: list[tuple[str, ...]] = []
+        for group, outcome in zip(groups, _run_groups(runner, variant, groups, attempts, clock, workers)):
+            runs.append(_narrow_run(group, outcome))
+            files = _file_groups(group)
+            status, failed, complete = outcome[0], outcome[1], outcome[4]
+            if status == STATUS_GREEN or len(files) < 2:
+                finals.append((group, outcome))
                 continue
+            named = {owner._entry_file(name) for name in failed}
+            if status == STATUS_RED and failed and complete:
+                # Complete names: the other files ran and failed nothing.
+                green.extend(part for part in files if owner._entry_file(part[0]) not in named)
+                split.extend(part for part in files if owner._entry_file(part[0]) in named)
+            else:
+                split.extend(files)
+        isolated, capped = split[:MAX_ISOLATED_RUNS], split[MAX_ISOLATED_RUNS:]
+        for group, outcome in zip(isolated, _run_groups(runner, variant, isolated, attempts, clock, workers)):
+            runs.append(_narrow_run(group, outcome))
+            finals.append((group, outcome))
+        for group in capped:
+            unnamed.extend(group)
+            infrastructure = infrastructure or "isolation_capped"
+        for group, outcome in finals:
+            status, failed, cause, infra = outcome[0], outcome[1], outcome[2], outcome[7]
+            if status == STATUS_GREEN:
+                green.append(group)
+                continue
+            judged_red.update(owner._entry_file(test) for test in group)
             if status == STATUS_RED and failed:
                 names.extend(failed)
                 continue
@@ -2376,6 +2543,11 @@ def _narrowed(
     narrowed: dict[str, Any] = {
         **(dict(evidence) if isinstance(evidence, Mapping) else {}), NARROWED_KEY: runs,
     }
+    green_files = sorted({
+        owner._entry_file(test) for group in green for test in group
+    } - judged_red - {owner._entry_file(test) for test in unnamed})
+    if green_files:
+        narrowed[ISOLATED_GREEN_FILES_KEY] = green_files[:MAX_ENTRY_TESTS]
     if names:
         narrowed[NARROW_UNNAMED_KEY] = unnamed[:MAX_ENTRY_TESTS]
         return STATUS_RED, _merged(names), "neighbour_tests_failed", narrowed, attempts
@@ -2392,6 +2564,99 @@ def _narrowed(
         )
     cause = f"{CAUSE_UNNAMED_AFTER_NARROWING}:{measured}"
     return STATUS_ENVIRONMENT, [], cause, narrowed, attempts
+
+
+def _file_groups(group: Sequence[str]) -> list[tuple[str, ...]]:
+    """NF-2026-03013: ``group`` split into one tuple per test file, in first-seen order."""
+    files: dict[str, list[str]] = {}
+    for test in group:
+        files.setdefault(accept_neighbour_tests._entry_file(test), []).append(test)
+    return [tuple(part) for part in files.values()]
+
+
+def _narrow_run(group: Sequence[str], outcome: Sequence[Any]) -> dict[str, Any]:
+    """One :data:`NARROWED_KEY` row: the run's size, status, cause and last output line."""
+    status, failed, cause, tail = outcome[0], outcome[1], outcome[2], outcome[5]
+    return {
+        "test_count": len(group), "tests": list(group[:HOLD_REASON_NODES]),
+        "status": status, "cause": cause, "failed_count": len(failed),
+        "last_output_line": _last_line(tail),
+    }
+
+
+def _narrow_workers(execute: Any) -> int:
+    """NF-2026-03013: threads for the narrowed runs of ``execute``.
+
+    Only an executor that declares itself safe to call from several threads carries
+    :data:`NARROW_WORKERS_ATTR`: a positive int, or a callable returning one
+    (:func:`neighbour_executor` carries :func:`core_narrow_workers`). Any other
+    executor -- a scripted stand-in answering calls in order -- runs its groups one at
+    a time (``1``); an unusable declaration is ``1`` too.
+    """
+    declared = getattr(execute, NARROW_WORKERS_ATTR, None)
+    if callable(declared):
+        try:
+            declared = declared()
+        except Exception:  # noqa: BLE001 -- an unknown width runs sequentially
+            return 1
+    if isinstance(declared, int) and not isinstance(declared, bool) and declared >= 1:
+        return declared
+    return 1
+
+
+def core_narrow_workers(cores: int | None = None) -> int:
+    """NF-2026-03013: the observed cores less a headroom (AGENTS.md multicore rule).
+
+    ``cores`` (default ``os.cpu_count()``) less :data:`NARROW_HEADROOM_FRACTION` of it,
+    rounded up and at least one core, never below one worker. Each narrowed run is
+    serial (``-n 0``) and still waits for its own host heavy slot in the owner, so the
+    host bound applies on top of this thread count.
+    """
+    observed = cores if isinstance(cores, int) and cores > 0 else (os.cpu_count() or 1)
+    return max(1, observed - max(1, math.ceil(observed * NARROW_HEADROOM_FRACTION)))
+
+
+def _run_groups(
+    runner: Callable[[tuple[str, ...]], Mapping[str, Any]],
+    variant: Any,
+    groups: Sequence[tuple[str, ...]],
+    attempts: list[dict[str, Any]],
+    clock: Callable[[], float],
+    workers: int,
+) -> list[tuple[Any, ...]]:
+    """NF-2026-03013: :func:`_execute_outcome` of every group, in parallel, in group order.
+
+    Each run's serial report is read by the thread that ran it (:class:`_ThreadState`);
+    pool threads take the sweep's host-slot priority themselves. Attempts are appended
+    only after every run returned, numbered in group order: the records and the result
+    are identical to a sequential pass whatever order the runs finished in.
+    """
+    from . import host_heavy_slots
+
+    def one(group: tuple[str, ...], pooled: bool) -> tuple[tuple[Any, ...], float, tuple[bool, str]]:
+        started = clock()
+        with host_heavy_slots.sweep_priority() if pooled else contextlib.nullcontext():
+            outcome = _execute_outcome(runner, group)
+        return outcome, clock() - started, _serial_outcome(variant)
+
+    count = min(max(1, workers), len(groups))
+    if count <= 1:
+        results = [one(group, False) for group in groups]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=count, thread_name_prefix="sweep-narrow") as pool:
+            results = list(pool.map(lambda group: one(group, True), groups))
+    outcomes: list[tuple[Any, ...]] = []
+    for group, (outcome, seconds, (serial, serial_reason)) in zip(groups, results):
+        status, failed, cause, _evidence, _complete, tail, text, infra = outcome
+        attempts.append(_attempt_record(
+            len(attempts) + 1, status, cause, failed, group, serial, seconds,
+            serial_reason=serial_reason, output_tail=tail, failure_text=text,
+            infrastructure=infra,
+        ))
+        outcomes.append(outcome)
+    return outcomes
 
 
 def _serial_outcome(variant: Any) -> tuple[bool, str]:
@@ -2492,6 +2757,26 @@ def _execute_detailed(
 def _execute_outcome(
     execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
 ) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool, str, str, str]:
+    """:func:`_execute_classified`, with a run that ran zero tests made inconclusive.
+
+    NF-2026-03013: a red that named nothing whose rows ran zero of the non-empty
+    selection (:func:`_infrastructure_rows` -> :data:`CAUSE_NO_TESTS_RAN`) judged
+    nothing: never red (no hold, no blame) and never green (nothing drained) --
+    :data:`STATUS_INCONCLUSIVE` under ``sweep_infrastructure:no_tests_ran``.
+    """
+    outcome = _execute_classified(execute, tests)
+    status, failed, _cause, evidence, _complete, tail, text, infra = outcome
+    if status == STATUS_RED and not failed and infra == CAUSE_NO_TESTS_RAN:
+        return (
+            STATUS_INCONCLUSIVE, [], f"{CAUSE_INFRASTRUCTURE}:{CAUSE_NO_TESTS_RAN}", evidence,
+            False, tail, text, infra,
+        )
+    return outcome
+
+
+def _execute_classified(
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool, str, str, str]:
     """:func:`_execute_detailed` plus the run's infrastructure reason (``""`` when none).
 
     NF-2026-02995: a git subprocess timeout or error (:func:`_infrastructure_error`) is
@@ -2531,13 +2816,13 @@ def _execute_outcome(
             total = _count(payload.get("failed_count"))
             complete = complete or (bool(named) and total is not None and 0 < total <= len(failed))
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            infra = "" if failed else _infrastructure_rows(rows)
+            infra = "" if failed else _infrastructure_rows(rows, tests)
             return STATUS_RED, failed, cause, None, complete, tail, failure, infra
         if _red_rows(rows):
             tail, failure, from_output = _attempt_output_named({}, rows, tests)
             failed = _merged(_row_failures(rows), lastfailed, from_output)
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            infra = "" if failed else _infrastructure_rows(rows)
+            infra = "" if failed else _infrastructure_rows(rows, tests)
             return STATUS_RED, failed, cause, None, False, tail, failure, infra
         # Only the type: the text can carry host paths or user names, and this cause
         # lands in evidence that can become a NeedFix in a public repository.
@@ -2568,7 +2853,7 @@ def _execute_outcome(
         tail, failure, from_output = _attempt_output_named({}, rows, tests)
         failed = _merged(_evidence_failures(evidence), from_output)
         cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-        infra = "" if failed else _infrastructure_rows(rows)
+        infra = "" if failed else _infrastructure_rows(rows, tests)
         return STATUS_RED, failed, cause, evidence, False, tail, failure, infra
     return STATUS_GREEN, [], "", evidence, True, "", "", ""
 
