@@ -78,24 +78,67 @@ def _within(name: str, module: str) -> bool:
     return name == module or name.startswith(f"{module}.")
 
 
+def _bound_by(node: ast.AST, wanted: frozenset[str]) -> Iterator[str]:
+    """The modules of ``wanted`` one syntax node binds: the single binding predicate."""
+    if isinstance(node, ast.Import):
+        for module in wanted:
+            if any(_within(alias.name, module) for alias in node.names):
+                yield module
+    elif isinstance(node, ast.ImportFrom):
+        if node.level or not node.module:
+            return  # a relative import inside tests/ never reaches src/
+        for module in wanted:
+            if _within(node.module, module) or any(
+                f"{node.module}.{alias.name}" == module for alias in node.names
+            ):
+                yield module
+    elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+        for module in wanted:
+            if _within(node.value, module):
+                yield module
+
+
 def binds_module(tree: ast.AST, modules: Sequence[str]) -> bool:
     """True when ``tree`` imports one of ``modules`` or names it by dotted string."""
     wanted = frozenset(modules)
+    return any(next(_bound_by(node, wanted), None) is not None for node in ast.walk(tree))
+
+
+def bound_modules(tree: ast.AST, modules: Sequence[str]) -> frozenset[str]:
+    """Every one of ``modules`` that ``tree`` binds (:func:`binds_module`, per module)."""
+    wanted = frozenset(modules)
+    found: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            if any(_within(alias.name, module) for alias in node.names for module in wanted):
-                return True
-        elif isinstance(node, ast.ImportFrom):
-            if node.level or not node.module:
-                continue  # a relative import inside tests/ never reaches src/
-            if any(_within(node.module, module) for module in wanted):
-                return True
-            if any(f"{node.module}.{alias.name}" in wanted for alias in node.names):
-                return True
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if any(_within(node.value, module) for module in wanted):
-                return True
-    return False
+        found.update(_bound_by(node, wanted))
+        if len(found) == len(wanted):
+            break
+    return frozenset(found)
+
+
+def direct_bindings(path: Path, modules: Sequence[str]) -> frozenset[str]:
+    """NF-2026-02971: the ``modules`` the test file at ``path`` directly imports.
+
+    A file that mentions no module's last name is not parsed. Fail closed: an unreadable
+    file binds every module; an oversized or unparseable one binds each module whose
+    last name it mentions.
+    """
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(DIRECT_SCAN_MAX_BYTES + 1)
+    except OSError:
+        return frozenset(modules)  # unknown content: run it rather than drop a possible importer
+    mentioned = frozenset(
+        module for module in modules if module.rsplit(".", 1)[-1].encode("utf-8") in data
+    )
+    if not mentioned:
+        return frozenset()
+    if len(data) > DIRECT_SCAN_MAX_BYTES:
+        return mentioned
+    try:
+        tree = ast.parse(data)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return mentioned  # a pathological file fails closed: run it
+    return bound_modules(tree, modules)
 
 
 def is_direct_importer(path: Path, modules: Sequence[str]) -> bool:
@@ -104,51 +147,77 @@ def is_direct_importer(path: Path, modules: Sequence[str]) -> bool:
     A file that does not even mention a module's last name is not parsed. One
     that does but is unreadable, oversized or not valid Python counts (fail closed).
     """
-    leaves = {module.rsplit(".", 1)[-1].encode("utf-8") for module in modules}
-    try:
-        with open(path, "rb") as handle:
-            data = handle.read(DIRECT_SCAN_MAX_BYTES + 1)
-    except OSError:
-        return True  # unknown content: run it rather than drop a possible importer
-    if not any(leaf in data for leaf in leaves):
-        return False
-    if len(data) > DIRECT_SCAN_MAX_BYTES:
-        return True
-    try:
-        tree = ast.parse(data)
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return True  # a pathological file fails closed: run it
-    return binds_module(tree, modules)
+    return bool(direct_bindings(path, modules))
+
+
+def scan_direct_bindings(
+    candidates: Sequence[tuple[str, Path]], modules: Sequence[str], *, workers: int
+) -> tuple[tuple[str, frozenset[str]], ...]:
+    """``(test, bound modules)`` of each test of ``candidates`` that imports ``modules``.
+
+    The result keeps ``candidates`` order. ``workers`` comes from the selector's
+    core-count helper; ``pool.map`` preserves input order, so any worker count
+    returns exactly the sequential result (asserted by the NF-2026-02390 and
+    NF-2026-02971 tests). Reads are I/O-bound and the substring pre-filter keeps the
+    GIL-bound parse to the few files that mention a changed module.
+    """
+    if not modules or not candidates:
+        return ()
+    found = _map(lambda item: direct_bindings(item[1], modules), candidates, workers)
+    return tuple((test, bound) for (test, _path), bound in zip(candidates, found) if bound)
 
 
 def scan_direct_importers(
     candidates: Sequence[tuple[str, Path]], modules: Sequence[str], *, workers: int
 ) -> tuple[str, ...]:
-    """The repo-relative tests of ``candidates`` that directly import ``modules``.
+    """The repo-relative tests of ``candidates`` that directly import ``modules``, in
+    ``candidates`` order (:func:`scan_direct_bindings` without the modules)."""
+    found = scan_direct_bindings(candidates, modules, workers=workers)
+    return tuple(test for test, _bound in found)
 
-    The result keeps ``candidates`` order. ``workers`` comes from the selector's
-    core-count helper; ``pool.map`` preserves input order, so any worker count
-    returns exactly the sequential result (asserted by the NF-2026-02390 test).
-    Reads are I/O-bound and the substring pre-filter keeps the GIL-bound parse
-    to the few files that mention a changed module, as in the referencing scan.
+
+# NF-2026-02971: 57bc99c6 changed the hub process_launcher and two small modules. The hub
+# overflowed the cap, and one cap over the pooled importers dropped
+# tests/test_process_launcher_appcontainer_spec.py, a low-scoring direct importer of
+# process_launcher_launch_isolated (12 tests went red on canonical). A changed module with
+# more importers than the cap is a *hub*. Only files binding nothing but hubs are ranked
+# and cut. Every importer of a non-hub module stays, so the tier is bounded by
+# DIRECT_IMPORTER_CAP per changed module.
+NON_HUB_KEPT_LABEL = "non_hub_kept"
+
+
+def non_hub_importers(
+    bindings: Sequence[tuple[str, frozenset[str]]], *, cap: int | None = None
+) -> frozenset[str]:
+    """The tests of ``bindings`` that bind a changed module with at most ``cap`` importers.
+
+    ``cap`` defaults to :data:`DIRECT_IMPORTER_CAP`, read at call time. A test with no
+    known binding is kept too (fail closed): nothing proves it imports only a hub.
     """
-    if not modules or not candidates:
-        return ()
-
-    def check(item: tuple[str, Path]) -> bool:
-        return is_direct_importer(item[1], modules)
-
-    if workers <= 1:
-        hits = [check(item) for item in candidates]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            hits = list(pool.map(check, candidates))
-    return tuple(test for (test, _path), hit in zip(candidates, hits) if hit)
+    limit = DIRECT_IMPORTER_CAP if cap is None else cap
+    counts = Counter(module for _test, bound in bindings for module in bound)
+    hubs = frozenset(module for module, count in counts.items() if count > limit)
+    return frozenset(test for test, bound in bindings if not bound or bound - hubs)
 
 
-def cap_direct(found: Sequence[str]) -> tuple[tuple[str, ...], int, str]:
-    """``(kept, omitted, reason)``: at most ``DIRECT_IMPORTER_CAP`` tests, overflow named."""
-    return cap_tests(found, DIRECT_IMPORTER_CAP, DIRECT_CAP_REASON)
+def cap_direct(
+    found: Sequence[str], protected: frozenset[str] = frozenset()
+) -> tuple[tuple[str, ...], int, str]:
+    """``(kept, omitted, reason)``: at most ``DIRECT_IMPORTER_CAP`` tests, overflow named.
+
+    NF-2026-02971: the tests in ``protected`` (:func:`non_hub_importers`) are kept
+    outside the cap, in their ``found`` position; only the rest is cut. When the cut
+    omits anything, the reason ends with ``:non_hub_kept=N``.
+    """
+    if not protected:
+        return cap_tests(found, DIRECT_IMPORTER_CAP, DIRECT_CAP_REASON)
+    rest = [test for test in found if test not in protected]
+    capped, omitted, reason = cap_tests(rest, DIRECT_IMPORTER_CAP, DIRECT_CAP_REASON)
+    keep = protected.union(capped)
+    kept = tuple(test for test in found if test in keep)
+    if reason:
+        reason += f":{NON_HUB_KEPT_LABEL}={len(kept) - len(capped)}"
+    return kept, omitted, reason
 
 
 def cap_tests(found: Sequence[str], cap: int, label: str) -> tuple[tuple[str, ...], int, str]:

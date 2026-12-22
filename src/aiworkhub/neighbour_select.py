@@ -1394,6 +1394,11 @@ def _direct_importers(
     are first ordered by testmap score (:func:`_overflow_order`), so the cut drops
     the least-related importers. When the scores cannot be read, path order
     decides and the reason says ``unranked``.
+
+    NF-2026-02971: the cap is per changed module. On overflow, a module with more
+    importers than the cap is a hub, and only the files binding nothing but hubs are
+    cut. The importers of every other changed module are kept, so a hub in the same
+    change never pushes them out (``:non_hub_kept=N`` in the reason).
     """
     from .accept_neighbour_tests import (
         INVARIANT_TESTS,
@@ -1451,7 +1456,21 @@ def _direct_importers(
     if len(found) <= _direct.DIRECT_IMPORTER_CAP:
         return _direct.cap_direct(found)
     ranked, unranked = _overflow_order(found, scores, why)
-    kept, omitted, reason = _direct.cap_direct(ranked)
+    # NF-2026-02971: the overflow is a hub's; the importers of every other changed module
+    # stay outside the cap. Only the overflowing files are rescanned per module.
+    paths = dict(candidates)
+    bound = dict(
+        _direct.scan_direct_bindings(
+            [(test, paths.get(test, root / test)) for test in found],
+            modules,
+            workers=_scan_workers(len(found)),
+        )
+    )
+    # A found file the rescan no longer binds has no known binding: kept (fail closed).
+    protected = _direct.non_hub_importers(
+        [(test, bound.get(test, frozenset())) for test in found]
+    )
+    kept, omitted, reason = _direct.cap_direct(ranked, protected)
     return kept, omitted, reason + unranked
 
 

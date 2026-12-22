@@ -29,6 +29,11 @@ and a fake (``monkeypatch.setattr(server.core, ...)``, ``"_prepared_quality_revi
 runs whole in the reach tier, and node ids of such a file fold into it unless every
 site lies in a selected node. A candidate-added or -changed test file whose every
 selected node skipped in the run is recorded as ``unexecuted``, not as passed.
+
+NF-2026-02971: the direct tier's ``DIRECT_IMPORTER_CAP`` is per changed module. When a
+hub module (more importers than the cap) overflows it, only the files that bind nothing
+but hubs are cut, and the importers of every other changed module are kept
+(``neighbour_select._direct_importers``, ``accept_neighbour_direct.non_hub_importers``).
 """
 
 from __future__ import annotations
