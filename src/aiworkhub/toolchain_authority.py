@@ -1409,7 +1409,11 @@ def refresh_drifted_receipt(
 
 
 # NF-2026-02546: the one drift the FIRST finalization may re-mint itself.
+# NF-2026-02970: the validation-only replay launch re-mints it the same way.
 RECEIPT_CACHE_IDENTITY_DRIFT_CODE = "validation_toolchain_authority_receipt_cache_identity_mismatch"
+# The single key under which a ``reverify_cache_identity_drift`` re-mint fact
+# is recorded (finalization evidence and replay launch metadata alike).
+RECEIPT_REFRESH_FACT_KEY = "toolchain_authority_receipt_refresh"
 # Drift codes that still refuse at first finalization but are recoverable by
 # ``retry_finalization`` (``refresh_drifted_receipt``); raised with this prefix
 # so the terminal classification reads them as a receipt refresh, not as a

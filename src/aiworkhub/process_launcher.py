@@ -5575,10 +5575,16 @@ class ProcessManager:
                 if committed_authorization != expected_authorization:
                     raise LaunchRejected("validation_only_replay_committed_grant_mismatch")
                 authorization = committed_authorization
+                receipt_refresh: dict[str, str] = {}
                 if isinstance(receipt, Mapping):
+                    # NF-2026-02970: parallel accepts move .git/index (in cache_identity)
+                    # between reject and launch; re-mint a cache_identity-only drift as
+                    # the first finalization does (NF-2026-02546); tamper still refuses.
                     try:
-                        _toolchain_authority.verify_authority_receipt(
-                            receipt, self.repo, card
+                        receipt, receipt_refresh = (
+                            _toolchain_authority.reverify_cache_identity_drift(
+                                receipt, self.repo, card
+                            )
                         )
                     except ValueError as exc:
                         raise LaunchRejected(str(exc)) from None
@@ -5679,6 +5685,8 @@ class ProcessManager:
                             receipt, self.repo, card, metadata
                         )
                     )
+                if receipt_refresh:
+                    metadata[_toolchain_authority.RECEIPT_REFRESH_FACT_KEY] = receipt_refresh
                 write_json_0600(metadata_path, metadata)
                 _write_terminal_authority_grant(
                     self._terminal_authority_grant_path(request_id),

@@ -1243,7 +1243,7 @@ def _verify_authority_receipt(
         fresh, fact = toolchain_authority.reverify_cache_identity_drift(receipt, repo, card)
     except ValueError as exc:
         raise WorkspaceError(str(exc)) from exc
-    return fresh, ({"toolchain_authority_receipt_refresh": fact} if fact else {})
+    return fresh, ({toolchain_authority.RECEIPT_REFRESH_FACT_KEY: fact} if fact else {})
 
 
 def _authority_receipt_file_fingerprint(path: Path) -> str:
