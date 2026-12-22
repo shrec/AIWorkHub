@@ -3466,19 +3466,19 @@ def test_roadmap_views_project_the_current_wave_and_never_write(tmp_path, monkey
                 "id": "playbook",
                 "label": "Playbook stage gates",
                 "state": "open",
-                "tasks": [{"task_id": "TASK_PLAYBOOK_V1", "status": "processing"}],
+                "tasks": [{"task_id": "TASK_PLAYBOOK_V1", "status": "processing", "outcome": "processing"}],
             },
             {
                 "id": "lsp",
                 "label": "LSP index integration",
                 "state": "open",
-                "tasks": [{"task_id": "TASK_LSP_V3", "status": "pending"}],
+                "tasks": [{"task_id": "TASK_LSP_V3", "status": "pending", "outcome": "pending"}],
             },
             {
                 "id": "delta-review",
                 "label": "Delta review",
                 "state": "open",
-                "tasks": [{"task_id": "TASK_DELTA_V2", "status": "blocked"}],
+                "tasks": [{"task_id": "TASK_DELTA_V2", "status": "blocked", "outcome": "blocked"}],
             },
         ],
     }
@@ -3609,7 +3609,7 @@ def test_current_wave_goal_states_follow_canonical_task_status(tmp_path, monkeyp
 
     assert {goal["id"]: goal["state"] for goal in wave["goals"]} == {
         "playbook": "checked",
-        "lsp": "open",
+        "lsp": "checked",
         "delta-review": "open",
     }
     assert {
