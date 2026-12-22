@@ -101,6 +101,12 @@ class _FakeManager:
     def _launch_reservation(self, _payload):
         return contextlib.nullcontext()
 
+    def _registry_lock(self):
+        return contextlib.nullcontext()
+
+    def _request_events(self, _request_id):
+        return []
+
     def _build_adapter(self, **_kwargs):
         return SimpleNamespace(launchable=True, argv=["fake-worker"], reason="")
 
