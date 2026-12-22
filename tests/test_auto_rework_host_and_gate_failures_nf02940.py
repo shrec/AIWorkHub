@@ -214,9 +214,13 @@ def test_gate_only_failure_is_auto_returned_with_blocker_ids_and_messages(histor
     reason = record["reason"]
     assert reason.startswith(f"validation_auto_rework signature={record['signature']} auto_return=1")
     assert "quality gate blocked this candidate" in reason
-    assert "- quality gate blocker: lint:ruff" in reason
+    # NF-2026-02985: each blocker is a failing entry rendered as a gate check, listed once.
+    assert "- quality gate check lint:ruff failed" in reason
     assert "E501 line too long (121 > 110)" in reason
-    assert "- quality gate blocker: hidden_unicode" in reason
+    assert "- quality gate check hidden_unicode failed" in reason
+    assert "quality gate blocker:" not in reason
+    assert "failing command" not in reason
+    assert "declared validation failed" not in reason
     assert record["signature"] == auto.gate_signature(auto.quality_gate_blockers(evidence))
     assert len(reason.encode("utf-8")) <= auto.REASON_MAX_BYTES
 
@@ -352,3 +356,62 @@ def test_env_skip_judged_host_rows_are_not_listed_again_but_a_failed_step_is() -
     evidence = {"validation": [*_green_rows(), row], vfp.HOST_STAGE_EVIDENCE_KEY: result}
     packet = vfp.packet_from_evidence(task_id=_TASK, request_id=_REQ, evidence=evidence, roles=None)
     assert [entry["command"] for entry in packet["failing"]] == [_CMD, "host_stage:tree_build cmake"]
+
+
+# --- NF-2026-02985: a blocking failed gate check is a failing packet entry ---
+
+
+def _gate_packet(gate: Any) -> dict[str, Any]:
+    evidence = {"validation": _green_rows(), "quality_gate": gate}
+    return vfp.packet_from_evidence(task_id=_TASK, request_id=_REQ, evidence=evidence, roles=None)
+
+
+def test_blocking_failed_gate_check_is_one_failing_entry_with_its_summary() -> None:
+    packet = _gate_packet(_gate(("lint:ruff", "E501 line too long (121 > 110)")))
+    (entry,) = packet["failing"]
+    assert entry["check_id"] == "lint:ruff" and entry["kind"] == "quality_gate"
+    assert "E501 line too long" in entry["tail"]
+    assert len(entry["tail"].encode("utf-8")) <= vfp._TAIL_MAX_BYTES
+    assert packet["passing_count"] == 2
+
+
+def test_gate_summary_tail_is_bounded() -> None:
+    (entry,) = _gate_packet(_gate(("lint:ruff", "x" * 9000)))["failing"]
+    assert 0 < len(entry["tail"].encode("utf-8")) <= vfp._TAIL_MAX_BYTES
+
+
+def test_non_blocking_failed_and_passed_gate_checks_add_nothing() -> None:
+    non_blocking = {
+        "passed": False,
+        "blocking_checks": [],
+        "checks": [{"check_id": "style", "status": "failed", "summary": "meh"}],
+    }
+    passed = {"passed": True, "blocking_checks": [], "checks": [{"check_id": "ok", "status": "passed"}]}
+    passed_but_listed = {
+        "passed": False,
+        "blocking_checks": ["ok"],
+        "checks": [{"check_id": "ok", "status": "passed", "summary": "fine"}],
+    }
+    for gate in (non_blocking, passed, passed_but_listed, "unreadable"):
+        assert _gate_packet(gate)["failing"] == []
+
+
+def test_two_commandless_gate_blockers_are_both_listed() -> None:
+    packet = _gate_packet(_gate(("lint:ruff", "E501"), ("hidden_unicode", "bad char")))
+    assert [entry["check_id"] for entry in packet["failing"]] == ["lint:ruff", "hidden_unicode"]
+
+
+def test_gate_check_with_a_command_is_deduplicated_by_command() -> None:
+    gate = _gate(("a", "one"), ("b", "two"))
+    for row in gate["checks"]:
+        row["command"] = "ruff check"
+    (entry,) = _gate_packet(gate)["failing"]
+    assert entry["command"] == "ruff check" and entry["check_id"] == "a"
+
+
+def test_gate_check_adds_nothing_when_a_row_already_names_the_failure() -> None:
+    rows = _green_rows()
+    rows[0].update(returncode=1, stdout_tail="FAILED tests/test_x.py::test_a - assert 1 == 2\n")
+    evidence = {"validation": rows, "quality_gate": _gate(("lint:ruff", "E501"))}
+    packet = vfp.packet_from_evidence(task_id=_TASK, request_id=_REQ, evidence=evidence, roles=None)
+    assert [entry["command"] for entry in packet["failing"]] == [_CMD]

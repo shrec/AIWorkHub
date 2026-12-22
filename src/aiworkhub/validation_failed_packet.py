@@ -236,6 +236,49 @@ def host_stage_failing(result: dict[str, Any] | None, *, include_commands: bool 
     return entries
 
 
+QUALITY_GATE_KIND = "quality_gate"
+
+
+def quality_gate_failing(evidence: dict[str, Any]) -> list[dict[str, Any]]:
+    """One failing entry per blocking quality-gate check whose row says ``failed``.
+
+    Blocker ids and bounded messages come from
+    ``validation_auto_rework.quality_gate_blockers`` (the one gate reader); the
+    check's own row is looked up by id only for its status and command. The
+    command is the check's ``command`` when it has one, else empty.
+    """
+    from . import validation_auto_rework
+
+    gate = evidence.get("quality_gate")
+    checks = gate.get("checks") if isinstance(gate, dict) else None
+    rows: dict[str, dict[str, Any]] = {}
+    for row in checks if isinstance(checks, list) else []:
+        if isinstance(row, dict):
+            rows.setdefault(str(row.get("check_id") or ""), row)
+    entries: list[dict[str, Any]] = []
+    for blocker in validation_auto_rework.quality_gate_blockers(evidence):
+        row = rows.get(blocker["check_id"])
+        if row is None or str(row.get("status") or "") != "failed":
+            continue
+        command = row.get("command")
+        entries.append(
+            {
+                "command": _first_bytes(command, _COMMAND_MAX_BYTES) if isinstance(command, str) else "",
+                "role": None,
+                "exit_code": None,
+                "duration_s": None,
+                "timed_out": False,
+                "failing_nodeids": [],
+                "tail": _last_bytes(blocker["message"], _TAIL_MAX_BYTES),
+                "check_id": blocker["check_id"],
+                "kind": QUALITY_GATE_KIND,
+                # Not a declared validation command: never rerun on the base commit.
+                "source": QUALITY_GATE_KIND,
+            }
+        )
+    return entries
+
+
 def _log_ref(request_id: str, repo_root: str | Path | None) -> dict[str, Any]:
     relative = "/".join((*_LOG_MANIFEST_PARTS, request_id, "manifest.json"))
     digest = None
@@ -433,6 +476,16 @@ def packet_from_evidence(
                 listed.add(entry["command"])
                 failing.append(entry)
                 tails.append(entry["tail"])
+    # NF-2026-02985: a card red only because a blocking quality-gate check
+    # failed lists that check; a red row or host step already names the failure.
+    if not failing:
+        listed = set()
+        for entry in quality_gate_failing(evidence):
+            if entry["command"] and entry["command"] in listed:
+                continue
+            listed.add(entry["command"])
+            failing.append(entry)
+            tails.append(entry["tail"])
     hashes = evidence.get("changed_path_hashes")
     packet: dict[str, Any] = {
         "schema_id": SCHEMA_ID,

@@ -219,10 +219,19 @@ def reason_with_feedback(
     quality-gate check id and message after the failing commands.
     """
     failing = [entry for entry in packet.get("failing") or [] if isinstance(entry, Mapping)]
-    blockers = [entry for entry in gate_blockers or [] if isinstance(entry, Mapping)]
+    # NF-2026-02985: a packet entry of kind quality_gate is a failed gate check, not a command.
+    gate_kind = validation_failed_packet.QUALITY_GATE_KIND
+    gate_entries = [entry for entry in failing if entry.get("kind") == gate_kind]
+    listed_checks = {str(entry.get("check_id") or "") for entry in gate_entries}
+    blockers = [
+        entry
+        for entry in gate_blockers or []
+        if isinstance(entry, Mapping) and str(entry.get("check_id") or "") not in listed_checks
+    ]
+    only_gate = bool(failing) and len(gate_entries) == len(failing)
     instruction = (
         "The card's declared validation failed on this candidate."
-        if failing or not blockers
+        if (failing and not only_gate) or not (failing or blockers)
         else "The card's declared validation passed, but the quality gate blocked this candidate."
     )
     intro = [
@@ -237,18 +246,23 @@ def reason_with_feedback(
     lines: list[str] = []
     tail_budget = max(256, _TAIL_MAX_BYTES // max(1, len(failing)))
     for entry in failing:
-        nodeids = ", ".join(str(n) for n in entry.get("failing_nodeids") or [])
-        lines.append(f"- failing command: {entry.get('command')}")
-        lines.append(f"  exit_code: {entry.get('exit_code')} timed_out: {bool(entry.get('timed_out'))}")
-        if nodeids:
-            lines.append(f"  failing tests: {nodeids}")
-        # NF-2026-02084: every failing case header, not only those in the tail's last lines.
-        headers, omitted = validation_failure_markers.failing_case_headers(str(entry.get("tail") or ""))
-        if headers:
-            lines.append("  failing cases:")
-            lines.extend(f"    {header}" for header in headers)
-            if omitted:
-                lines.append(f"    ... {omitted} more failing case header(s) omitted")
+        if entry.get("kind") == gate_kind:
+            lines.append(f"- quality gate check {entry.get('check_id')} failed")
+            if entry.get("command"):
+                lines.append(f"  command: {entry.get('command')}")
+        else:
+            nodeids = ", ".join(str(n) for n in entry.get("failing_nodeids") or [])
+            lines.append(f"- failing command: {entry.get('command')}")
+            lines.append(f"  exit_code: {entry.get('exit_code')} timed_out: {bool(entry.get('timed_out'))}")
+            if nodeids:
+                lines.append(f"  failing tests: {nodeids}")
+            # NF-2026-02084: every failing case header, not only those in the tail's last lines.
+            headers, omitted = validation_failure_markers.failing_case_headers(str(entry.get("tail") or ""))
+            if headers:
+                lines.append("  failing cases:")
+                lines.extend(f"    {header}" for header in headers)
+                if omitted:
+                    lines.append(f"    ... {omitted} more failing case header(s) omitted")
         tail = validation_failed_packet._last_bytes(str(entry.get("tail") or ""), tail_budget)
         if tail:
             lines.append("  failure tail:")
@@ -1236,7 +1250,8 @@ def _base_triage(
             str(entry.get("command"))
             for entry in packet.get("failing") or []
             if isinstance(entry, Mapping) and entry.get("command")
-            and entry.get("source") != validation_failed_packet.HOST_STAGE_SOURCE
+            and entry.get("source")
+            not in {validation_failed_packet.HOST_STAGE_SOURCE, validation_failed_packet.QUALITY_GATE_KIND}
         ]
         # The candidate's terminal row per declared command (the last row wins),
         # so the triage compares failure identities, not just return codes.
