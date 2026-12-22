@@ -221,7 +221,8 @@ def _claim_start_exact_once(
                     or hashes != predecessor.get("changed_path_hashes")
                     or not all(
                         isinstance(path, str) and path.strip()
-                        and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                        # None seals a deleted path (changed_path_hashes).
+                        and (digest is None or isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest))
                         for path, digest in hashes.items()
                     )
                 ):

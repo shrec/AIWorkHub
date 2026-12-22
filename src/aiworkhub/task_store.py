@@ -10257,7 +10257,7 @@ def record_rework_base_drift_conflicts(
 
 def review_ready_changed_path_hashes(
     root: str | Path, task_id: str, request_id: str
-) -> dict[str, str] | None:
+) -> dict[str, str | None] | None:
     """The bytes ``task_id``'s ``review_ready`` ledger row recorded for ``request_id``.
 
     NF-2026-01952: a legacy ``rejection_disposition`` carries no
@@ -10288,7 +10288,8 @@ def review_ready_changed_path_hashes(
     evidence = payload.get("evidence") if isinstance(payload, dict) else None
     hashes = evidence.get("changed_path_hashes") if isinstance(evidence, dict) else None
     if not isinstance(hashes, dict) or not hashes or not all(
-        isinstance(path, str) and isinstance(digest, str) and digest
+        # None seals a deleted path; "" is unknown and never matches.
+        isinstance(path, str) and (digest is None or isinstance(digest, str) and digest)
         for path, digest in hashes.items()
     ):
         return None

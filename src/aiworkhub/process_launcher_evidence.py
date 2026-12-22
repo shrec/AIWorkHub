@@ -186,9 +186,7 @@ def _operational_disposition_exempts(
     # predecessor request keeps the disposition only for those exact bytes.
     hashes = disposition.get("changed_path_hashes")
     same_content = (
-        isinstance(hashes, dict)
-        and bool(hashes)
-        and all(isinstance(digest, str) and digest for digest in hashes.values())
+        _digest_map(hashes) is not None
         and hashes == predecessor.get("changed_path_hashes")
     )
     if not (same_request or same_content):
@@ -203,9 +201,10 @@ def _operational_disposition_exempts(
 TERMINAL_RETRY_SCHEMA_ID = "aiworkhub.terminal_retry.v1"
 
 
-def _digest_map(value: Any) -> dict[str, str] | None:
+def _digest_map(value: Any) -> dict[str, str | None] | None:
+    # A None digest is a sealed deletion, not an unknown.
     if not isinstance(value, dict) or not value or not all(
-        isinstance(path, str) and isinstance(digest, str) and digest
+        isinstance(path, str) and (digest is None or isinstance(digest, str) and digest)
         for path, digest in value.items()
     ):
         return None
@@ -216,7 +215,7 @@ def _rejected_bytes(
     workspace: WorkerWorkspace,
     metadata: Mapping[str, Any],
     disposition: Mapping[str, Any],
-) -> dict[str, str] | None:
+) -> dict[str, str | None] | None:
     """The bytes the card's last reject adjudicated, or ``None`` when unknown."""
     pinned = _digest_map(disposition.get("changed_path_hashes"))
     if pinned is not None:

@@ -309,6 +309,21 @@ def test_malformed_ledger_bytes_resolve_to_unknown(tmp_path, hashes):
     ) is None
 
 
+def test_a_sealed_deletion_is_known_ledger_bytes(tmp_path):
+    hashes = {"src/a.py": "a" * 64, "src/gone.py": None}
+    root = tmp_path / "repo"
+    root.mkdir()
+    assert task_store.initialize_repository(root)["ok"]
+    _record_review(
+        root, request_id=_REJECTED_REQUEST_ID, substatus="review_ready", hashes=hashes
+    )
+
+    assert task_store.review_ready_changed_path_hashes(
+        root, "AIWORKHUB_NF1370", _REJECTED_REQUEST_ID
+    ) == hashes
+    assert evidence._digest_map(hashes) == hashes
+
+
 # --- projection into the provider-launch packet
 
 

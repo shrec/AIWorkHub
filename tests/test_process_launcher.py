@@ -5263,6 +5263,40 @@ def test_validation_only_replay_real_claim_rejects_invalid_grant(
     assert retained["validation_only_replay_authorization"] == authorization
 
 
+def test_validation_only_replay_real_claim_accepts_a_deleted_path(
+    monkeypatch, tmp_path,
+):
+    _open_gates(monkeypatch)
+    monkeypatch.setattr(
+        process_launcher.core, "check_runner_topic_allowlist",
+        lambda *a, **k: {"allowed": True},
+    )
+    repo = _canonical_claimed_task_repo(tmp_path, task_id="TASK_REPLAY")
+    predecessor = {
+        "request_id": "predecessor-7",
+        "changed_path_hashes": {"out/result.py": "b" * 64, "out/gone.py": None},
+    }
+    card = {
+        "claim_epoch": 7, "rework_predecessor": predecessor,
+        "validation_only_replay_authorization": {
+            "task_id": "TASK_REPLAY", "actor": "codex",
+            "predecessor_request_id": predecessor["request_id"],
+            "changed_path_hashes": predecessor["changed_path_hashes"],
+            "next_claim_epoch": 7, "one_episode_binding": True,
+        },
+    }
+    with task_store._connect(task_store.canonical_db_path(repo)) as conn:
+        conn.execute(
+            "UPDATE tasks SET status='pending', worker_status='unclaimed', "
+            "claimed_by=NULL, card_json=? WHERE task_id='TASK_REPLAY'",
+            (json.dumps(card),),
+        )
+    result = process_launcher.task_engine.claim_start_exact(
+        repo, "TASK_REPLAY", "claude_worker_b1", "task_mcp", request_id="new-request",
+    )
+    assert result["ok"] is True, result["stderr"]
+
+
 def test_provider_free_replay_usage_is_labeled_without_fabricated_observation(
     monkeypatch, tmp_path
 ):
