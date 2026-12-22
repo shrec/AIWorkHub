@@ -48,11 +48,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import sqlite3
 import sys
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -61,21 +63,30 @@ from . import platform_io
 
 __all__ = [
     "DEFAULT_LEASE_TIMEOUT_S",
+    "WRITE_LEASE_HOLD_BUDGET_S",
     "WriteLeaseError",
     "WriteLeaseTimeout",
     "lock_path_for",
     "connection_db_path",
     "write_lease",
     "lease_for_connection",
+    "over_budget_write_lease_holder",
     "stats",
     "reset_stats",
     "backend",
 ]
 
+_LOG = logging.getLogger(__name__)
+
 # Bounded by default at the same order as the stores' own ``busy_timeout``
 # (5000 ms) so a wedged holder surfaces as a typed, named timeout instead of an
 # unbounded stall. Callers that legitimately need longer pass ``timeout_s``.
 DEFAULT_LEASE_TIMEOUT_S: float = 30.0
+
+# How long a non-reentrant holder may keep the lease before the hold watchdog
+# logs its stack (once per hold) and dispatcher health names it. Observation
+# only: exceeding it never releases or breaks the lease.
+WRITE_LEASE_HOLD_BUDGET_S: float = 30.0
 
 _LOCK_SUFFIX = ".writer.lock"
 _HOLDER_SUFFIX = ".writer.holder.json"
@@ -181,17 +192,22 @@ def _holder_callsite() -> str:
     return "unknown"
 
 
-def _record_holder(db_path: str | Path) -> None:
+def _record_holder(db_path: str | Path, operation: str | None = None) -> None:
     """Best-effort: name this process in the holder sidecar. Never fails a lease."""
     target = holder_path_for(db_path)
     tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
-        payload = {
+        now = time.time()
+        payload: dict[str, Any] = {
             "pid": os.getpid(),
             "thread": threading.current_thread().name,
-            "acquired_at_epoch": time.time(),
+            "thread_id": threading.get_ident(),
+            "acquired_at_epoch": now,
+            "held_since": now,
             "callsite": _holder_callsite(),
         }
+        if operation:
+            payload["operation"] = str(operation)
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         os.replace(tmp, target)
     except OSError:
@@ -277,6 +293,7 @@ def _discard_inherited_state_locked() -> None:
             pass
     _PATH_FDS.clear()
     _PATH_LOCKS.clear()
+    _reset_holds_after_fork()
     _PID = current
 
 
@@ -319,6 +336,154 @@ def reset_stats() -> None:
     with _STATS_GUARD:
         for key in _STATS:
             _STATS[key] = 0.0
+
+
+# --------------------------------------------------------------------------
+# Hold watchdog (observation only)
+# --------------------------------------------------------------------------
+# The acquire wait is bounded; how long a holder KEEPS the lease is not. One
+# lazily started daemon thread per process polls the in-process holds and logs
+# the holder thread's stack once per hold that outlives the budget. It never
+# releases, breaks, or waits on a lease: a watchdog that could steal a lease
+# would reintroduce the race the lease removes.
+_HOLDS_GUARD = threading.Lock()
+_HOLDS: dict[str, dict[str, Any]] = {}
+_WATCHDOG: threading.Thread | None = None
+_WATCHDOG_POLL_MAX_S = 1.0
+_WATCHDOG_POLL_MIN_S = 0.01
+
+
+def _reset_holds_after_fork() -> None:
+    """A forked child inherits neither the holds nor the watchdog thread."""
+    global _HOLDS_GUARD, _WATCHDOG
+    _HOLDS_GUARD = threading.Lock()
+    _HOLDS.clear()
+    _WATCHDOG = None
+
+
+def _hold_is_over_budget(hold: dict[str, Any], now_mono: float) -> bool:
+    """The one over-budget predicate shared by the watchdog and health."""
+    return now_mono - float(hold["held_since_mono"]) > float(WRITE_LEASE_HOLD_BUDGET_S)
+
+
+def _watchdog_interval_s() -> float:
+    budget = float(WRITE_LEASE_HOLD_BUDGET_S)
+    return max(_WATCHDOG_POLL_MIN_S, min(_WATCHDOG_POLL_MAX_S, budget / 4.0))
+
+
+def _ensure_watchdog() -> None:
+    global _WATCHDOG
+    with _HOLDS_GUARD:
+        if _WATCHDOG is not None and _WATCHDOG.is_alive():
+            return
+        thread = threading.Thread(
+            target=_watchdog_loop, name="aiworkhub-write-lease-watchdog", daemon=True
+        )
+        # Started under the guard so two first holders cannot both start one;
+        # the new thread sleeps before it ever takes the guard.
+        thread.start()
+        _WATCHDOG = thread
+
+
+def _register_hold(key: str, db_path: str | Path, operation: str | None) -> dict[str, Any] | None:
+    """Best-effort: record this thread's non-reentrant hold. Never fails a lease."""
+    try:
+        current = threading.current_thread()
+        hold: dict[str, Any] = {
+            "db_path": key,
+            "db_name": Path(db_path).name,
+            "pid": os.getpid(),
+            "thread": current.name,
+            "thread_id": threading.get_ident(),
+            "held_since": time.time(),
+            "held_since_mono": time.monotonic(),
+            "operation": operation,
+            "dumped": False,
+        }
+        with _HOLDS_GUARD:
+            _HOLDS[key] = hold
+    except Exception:  # noqa: BLE001 -- observation must never break a writer
+        _LOG.exception("write_lease_hold_register_failed:%s", Path(str(db_path)).name)
+        return None
+    try:
+        _ensure_watchdog()
+    except Exception:  # noqa: BLE001 -- a registered hold must still be unregistered
+        _LOG.exception("write_lease_watchdog_start_failed")
+    return hold
+
+
+def _unregister_hold(key: str, hold: dict[str, Any] | None) -> None:
+    if hold is None:
+        return
+    with _HOLDS_GUARD:
+        if _HOLDS.get(key) is hold:
+            del _HOLDS[key]
+
+
+def _watchdog_scan_once() -> None:
+    """Dump each over-budget hold's stack exactly once."""
+    now = time.monotonic()
+    due: list[tuple[dict[str, Any], Any]] = []
+    with _HOLDS_GUARD:
+        pending = [
+            h for h in _HOLDS.values() if not h["dumped"] and _hold_is_over_budget(h, now)
+        ]
+        if pending:
+            frames = sys._current_frames()
+            for hold in pending:
+                hold["dumped"] = True
+                due.append((hold, frames.get(hold["thread_id"])))
+    for hold, frame in due:
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else "<no frame>\n"
+        _LOG.warning(
+            "write_lease_hold_over_budget:%s:pid=%s:thread=%s:thread_id=%s"
+            ":held_ms=%d:budget_ms=%d:operation=%r\n%s",
+            hold["db_name"],
+            hold["pid"],
+            hold["thread"],
+            hold["thread_id"],
+            int((now - float(hold["held_since_mono"])) * 1000),
+            int(float(WRITE_LEASE_HOLD_BUDGET_S) * 1000),
+            hold["operation"] or "unknown",
+            stack,
+        )
+
+
+def _watchdog_loop() -> None:
+    while True:
+        time.sleep(_watchdog_interval_s())
+        try:
+            _watchdog_scan_once()
+        except Exception:  # noqa: BLE001 -- the watchdog must outlive one bad scan
+            _LOG.exception("write_lease_watchdog_scan_failed")
+
+
+def over_budget_write_lease_holder(scope: str | Path | None = None) -> dict[str, Any] | None:
+    """The longest in-process hold past the budget, or ``None``.
+
+    Computed live from the hold registry, so it does not depend on whether the
+    watchdog has already dumped the stack. ``scope`` (a repository root) keeps
+    only holds on databases under it, so one repo's health never names another
+    repo's holder in the same process.
+    """
+    now = time.monotonic()
+    root = None if scope is None else Path(_resolve_key(scope))
+    with _HOLDS_GUARD:
+        over = [
+            dict(h)
+            for h in _HOLDS.values()
+            if _hold_is_over_budget(h, now)
+            and (root is None or Path(h["db_path"]).is_relative_to(root))
+        ]
+    if not over:
+        return None
+    worst = min(over, key=lambda h: float(h["held_since_mono"]))
+    return {
+        "pid": worst["pid"],
+        "thread": worst["thread"],
+        "held_s": round(now - float(worst["held_since_mono"]), 3),
+        "over_budget": True,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -371,6 +536,7 @@ def write_lease(
     db_path: str | Path,
     *,
     timeout_s: float | None = None,
+    operation: str | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Hold the single-writer lease for ``db_path`` for the duration of the block.
 
@@ -382,6 +548,9 @@ def write_lease(
 
     Raises :class:`WriteLeaseTimeout` if the lease cannot be taken within
     ``timeout_s``.  Exceptions raised by the body propagate unchanged.
+    ``operation`` is an optional label recorded with the holder facts so a
+    hold that outlives :data:`WRITE_LEASE_HOLD_BUDGET_S` names what it was
+    doing; it never changes acquisition.
     """
     bounded_timeout = (
         DEFAULT_LEASE_TIMEOUT_S if timeout_s is None else max(0.0, float(timeout_s))
@@ -422,6 +591,7 @@ def write_lease(
 
     lock_file = lock_path_for(db_path)
     flocked = False
+    hold: dict[str, Any] | None = None
     try:
         try:
             fd = _path_fd(key, lock_file)
@@ -435,7 +605,7 @@ def write_lease(
         while True:
             if _try_lock(fd):
                 flocked = True
-                _record_holder(db_path)
+                _record_holder(db_path, operation=operation)
                 break
             if time.monotonic() >= deadline:
                 waited = time.monotonic() - started
@@ -446,6 +616,8 @@ def write_lease(
             time.sleep(min(backoff, max(0.0, deadline - time.monotonic())))
             backoff = min(backoff * 2.0, _POLL_MAX_SECONDS)
 
+        # Observation only: the watchdog never touches the lock itself.
+        hold = _register_hold(key, db_path, operation)
         waited = time.monotonic() - started
         _record("acquired", 1.0)
         _record("wait_total_s", waited)
@@ -468,6 +640,7 @@ def write_lease(
         # actually took. Releasing on a bare ``Lock.locked()`` check would drop
         # a lock a *different* thread had since acquired.
         if flocked:
+            _unregister_hold(key, hold)
             _clear_holder(db_path)
             _unlock(fd)
         in_process.release()

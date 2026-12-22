@@ -62,6 +62,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from . import callback_store
+from . import db_writer
 from . import repository_state
 from .fd_readiness import wait_readable
 from .app_server_mux import (
@@ -2621,7 +2622,7 @@ def dispatcher_health(repo_root: Path | str, provider: str = "") -> dict[str, An
             # dispatcher nothing pushes: the manager only learns of a
             # callback by polling, i.e. a passive mailbox.
             shape["delivery_mode"] = PASSIVE_MAILBOX_DELIVERY
-        return shape
+        return _with_write_lease_holder(shape, repo_root)
     out = dispatcher.health()
     out["registered"] = True
     if provider:
@@ -2647,7 +2648,19 @@ def dispatcher_health(repo_root: Path | str, provider: str = "") -> dict[str, An
             )
         out["delivery_mode"] = PUSH_DELIVERY if push else PASSIVE_MAILBOX_DELIVERY
         out["delivery_mode_reason"] = reason
-    return out
+    return _with_write_lease_holder(out, repo_root)
+
+
+def _with_write_lease_holder(shape: dict[str, Any], repo_root: Path | str) -> dict[str, Any]:
+    """NF-2026-02992: name an in-process write-lease holder past its budget.
+
+    Present only while such a hold lasts; omitted otherwise. Observation
+    only -- health never touches the lease itself.
+    """
+    holder = db_writer.over_budget_write_lease_holder(repo_root)
+    if holder is not None:
+        shape["write_lease_holder"] = holder
+    return shape
 
 
 def main(argv: list[str] | None = None) -> int:
