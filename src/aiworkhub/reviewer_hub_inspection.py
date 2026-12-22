@@ -310,6 +310,28 @@ def packet_changed_path_hashes(packet: Any) -> dict[str, str]:
     return hashes
 
 
+def packet_deleted_paths(packet: Any) -> frozenset[str]:
+    """Paths a review packet's ``candidate.changed_paths`` lists as deleted.
+
+    NF-2026-03001: a deleted path (the old side of a ``git mv``) is a row whose
+    ``sha256`` is null -- :func:`packet_changed_path_hashes` skips it because
+    there are no bytes to bind.  The submit-time check reads this set so a
+    reviewer may name such a path with ``sha256: null``, and only such a path.
+    A path that also carries a hash is not deleted.
+    """
+
+    candidate = packet.get("candidate") if isinstance(packet, Mapping) else None
+    rows = candidate.get("changed_paths") if isinstance(candidate, Mapping) else None
+    return frozenset(
+        row["path"]
+        for row in (rows if isinstance(rows, list) else ())
+        if isinstance(row, Mapping)
+        and isinstance(row.get("path"), str)
+        and row.get("sha256") is None
+        and "sha256" in row
+    ) - frozenset(packet_changed_path_hashes(packet))
+
+
 def request_changed_path_read_measured(
     *,
     audit_ledger_path: Path | None,

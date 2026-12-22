@@ -2096,9 +2096,16 @@ def inspected_hashes_match_candidate(
 ) -> bool:
     """True when the report's ``inspected_files`` are bound to the candidate.
 
-    Every row must name a sealed changed path with a content hash EQUAL to the
-    candidate's ``changed_path_hashes`` entry, and there must be at least one
-    row. A missing, malformed, oversized or mismatching list is no evidence.
+    Every hashed row must name a sealed changed path with a content hash EQUAL
+    to the candidate's ``changed_path_hashes`` entry, and there must be at
+    least one such row. A missing, malformed, oversized or mismatching list is
+    no evidence.
+
+    NF-2026-03001: a row ``{path, sha256: null}`` is the deletion marker for a
+    path the packet lists as deleted (no bytes to hash; the submit check
+    admitted it).  It binds nothing and counts for nothing, but it does not
+    spoil the list -- unless its path IS a hashed sealed path, where a null
+    hash is a missing hash and the list is unbound.
     """
 
     if not isinstance(changed_path_hashes, Mapping) or not changed_path_hashes:
@@ -2106,17 +2113,23 @@ def inspected_hashes_match_candidate(
     rows = report.get(REVIEWER_INSPECTED_FILES_KEY)
     if not isinstance(rows, list) or not rows or len(rows) > MAX_REVIEWER_INSPECTED_FILES:
         return False
+    bound = 0
     for row in rows:
         if not isinstance(row, Mapping):
             return False
         path = row.get("path")
         digest = row.get("sha256")
-        if not isinstance(path, str) or not isinstance(digest, str) or not digest:
+        if not isinstance(path, str):
             return False
         expected = changed_path_hashes.get(path)
+        if digest is None and "sha256" in row and expected is None:
+            continue
+        if not isinstance(digest, str) or not digest:
+            return False
         if not isinstance(expected, str) or expected != digest:
             return False
-    return True
+        bound += 1
+    return bound > 0
 
 
 def empty_findings_report_unbound(
@@ -2323,10 +2336,14 @@ def other_candidate_report_digests(
         # Same bytes only when the inspected rows ARE this candidate's
         # mapping: every hash equal (the predicate) and every path covered,
         # so a partial list over different bytes stays other.
+        # NF-2026-03001: a deletion marker (sha256 null) binds no bytes, so it
+        # is not part of the covered set.
         if inspected_hashes_match_candidate(
             report, candidate_changed_path_hashes
         ) and {
-            row.get("path") for row in report[REVIEWER_INSPECTED_FILES_KEY]
+            row.get("path")
+            for row in report[REVIEWER_INSPECTED_FILES_KEY]
+            if row.get("sha256") is not None
         } == set(candidate_changed_path_hashes or ()):
             continue
         provider = _report_provider(report)

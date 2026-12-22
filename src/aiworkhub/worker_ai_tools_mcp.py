@@ -9285,7 +9285,7 @@ QUALITY_REVIEW_INSPECTION_PATHS_SHOWN = 16
 
 def _inspected_file_rows(
     packet: Mapping[str, Any], inspected_files: Any
-) -> tuple[list[dict[str, str]], str]:
+) -> tuple[list[dict[str, str | None]], str]:
     """Canonical ``inspected_files`` rows for the receipt, or a refusal reason.
 
     ``None`` or ``[]`` is no rows (the report is then judged exactly as before).
@@ -9294,6 +9294,12 @@ def _inspected_file_rows(
     (:func:`reviewer_hub_inspection.packet_changed_path_hashes`) -- the rule
     :func:`quality_evidence.inspected_hashes_match_candidate` applies at the
     fold -- and the list is bounded by ``MAX_REVIEWER_INSPECTED_FILES``.
+
+    NF-2026-03001: a path the packet lists as DELETED (``sha256`` null, e.g.
+    the old side of a ``git mv``) has no bytes to hash.  It may be named with
+    ``sha256: null`` (the deletion marker) -- only for a path the packet lists
+    as deleted (:func:`reviewer_hub_inspection.packet_deleted_paths`) -- and
+    is never required: coverage is measured over the hashed paths alone.
     """
 
     from . import quality_evidence, reviewer_hub_inspection
@@ -9305,13 +9311,19 @@ def _inspected_file_rows(
     if len(inspected_files) > quality_evidence.MAX_REVIEWER_INSPECTED_FILES:
         return [], "quality_review_inspected_files_too_many"
     sealed = reviewer_hub_inspection.packet_changed_path_hashes(packet)
-    rows: dict[str, str] = {}
+    deleted = reviewer_hub_inspection.packet_deleted_paths(packet)
+    rows: dict[str, str | None] = {}
     for index, row in enumerate(inspected_files):
         if not isinstance(row, Mapping) or set(row) != {"path", "sha256"}:
             return [], f"quality_review_inspected_files_{index}_shape_invalid"
         path, digest = row.get("path"), row.get("sha256")
-        if not isinstance(path, str) or not isinstance(digest, str):
+        if not isinstance(path, str) or not (digest is None or isinstance(digest, str)):
             return [], f"quality_review_inspected_files_{index}_shape_invalid"
+        if digest is None:
+            if path not in deleted:
+                return [], f"quality_review_inspected_files_{index}_not_a_deleted_path"
+            rows[path] = None
+            continue
         if path not in sealed:
             return [], f"quality_review_inspected_files_{index}_not_a_changed_path"
         if sealed[path] != digest:
@@ -9320,7 +9332,8 @@ def _inspected_file_rows(
     # NF-2026-01078: a non-empty list is a claim to have inspected the
     # candidate; a subset of its changed paths is refused at submit, naming
     # what is missing, so the still-running reviewer can complete it instead
-    # of the fold later calling the whole lens blind.
+    # of the fold later calling the whole lens blind.  Deleted paths are not
+    # in ``sealed`` (no hash), so omitting them is never "missing".
     missing = sorted(set(sealed) - set(rows)) if rows else []
     if missing:
         return [], QUALITY_REVIEW_INSPECTED_FILES_MISSING_PREFIX + ",".join(missing)
@@ -12902,7 +12915,7 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
         packet_sha256: str,
         lens: str,
         findings: list[quality_reviewer.QualityReviewFinding],
-        inspected_files: list[dict[str, str]] | None = None,
+        inspected_files: list[dict[str, str | None]] | None = None,
     ) -> dict[str, Any]:
         """Submit findings for the exact bound anti-anchored packet."""
         return quality_review_submit(
