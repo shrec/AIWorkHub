@@ -107,11 +107,12 @@ class _Manager:
         return {"ok": True, "request_id": "req-nf02944-next"}
 
 
-def _start_accept_job(repo: Path, request_id: str = _REQ) -> Path:
+def _start_accept_job(repo: Path, request_id: str = _REQ, task_id: str = _TASK) -> Path:
     """An accept job directory with a job record and no result: in flight."""
-    directory = accept_job.job_dir(repo, request_id, _TASK)
+    directory = accept_job.job_dir(repo, request_id, task_id)
     directory.mkdir(parents=True)
-    (directory / accept_job.JOB_FILE).write_text("{}", encoding="utf-8")
+    record = {"task_id": task_id, "request_id": request_id}
+    (directory / accept_job.JOB_FILE).write_text(json.dumps(record), encoding="utf-8")
     assert accept_job.job_in_flight(directory) is True
     return directory
 
@@ -146,8 +147,11 @@ def test_a_finished_accept_job_does_not_defer(store: Path) -> None:
     assert len(manager.launches) == 1
 
 
-def test_an_accept_job_of_another_request_does_not_defer(store: Path) -> None:
-    _start_accept_job(store, "req-nf02944-other")
+def test_an_accept_job_of_another_card_does_not_defer(store: Path) -> None:
+    # NF-2026-02634: a live accept job of the same task under any request id
+    # refuses the reject (accept_in_progress), so "does not defer" is shown with
+    # a live job of another card whose record names its own task.
+    _start_accept_job(store, "req-nf02944-other", "TASK_NF02944_OTHER")
     manager = _Manager(store)
 
     receipt = auto.after_finalize(manager, _FINALIZED)
