@@ -65,7 +65,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import hub_resource_queue
+from . import hub_resource_queue, platform_io
 
 RESULT_SCHEMA_ID = "aiworkhub.host_validation_stage.v1"
 SECTION_SCHEMA_ID = "aiworkhub.host_validation_section.v1"
@@ -2187,9 +2187,9 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
         staging.write_text(
             json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str), encoding="utf-8"
         )
-        os.replace(staging, path)
+        platform_io.atomic_replace(staging, path)
     finally:
-        staging.unlink(missing_ok=True)
+        platform_io.retrying_unlink(staging, missing_ok=True)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
