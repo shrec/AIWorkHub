@@ -5323,6 +5323,15 @@ QUOTA_WAIT_JITTER_MAX_SECONDS = 120
 QUOTA_WAIT_BACKOFF_BASE_SECONDS = 60
 QUOTA_WAIT_BACKOFF_CAP_SECONDS = 3600
 QUOTA_WAIT_MAX_TOTAL_SECONDS = 8 * 24 * 3600
+# NF-2026-02996: a single 429 parked the claude_cli lane until a reset days
+# ahead although the CLI still worked.  A reported window is therefore never
+# trusted on the first refusal: the park is capped at QUOTA_FIRST_PARK_MAX_S and
+# the card's own relaunch is the probe.  Each further quota refusal while that
+# window is still ahead doubles the cap (``probe_level``) up to the reported
+# reset; a successful launch on the lane releases its parked cards at once
+# (``release_quota_lane``).  No-window backoff is unchanged.
+QUOTA_FIRST_PARK_MAX_S = 15 * 60
+QUOTA_PROBE_LEVEL_MAX = 16
 # A quota wait spends no count budget, so its predecessor carry is derived as
 # if inside any budget; the card's own ``transient_retry_attempts`` is untouched.
 QUOTA_WAIT_CARRY_BUDGET = 1 << 30
@@ -5471,10 +5480,26 @@ def _quota_wait_plan(
         window, window_source = now + timedelta(seconds=retry_after), "retry_after"
     else:
         window, window_source = None, "backoff"
+    probe_level = 0
+    park_capped = False
     if window is not None:
         window = window.replace(microsecond=0)
         jitter = _quota_wait_jitter_seconds(task_id, window)
-        resume = window + timedelta(seconds=jitter)
+        # NF-2026-02996: the first refusal parks at most QUOTA_FIRST_PARK_MAX_S;
+        # a further one while the prior reported window is still ahead doubles
+        # that, never past the reported window itself.
+        prior_window = _utc_instant(prior.get("reset_at"))
+        if prior.get("window_source") in {"reset_at", "retry_after"} and (
+            prior_window is not None and prior_window > now
+        ):
+            try:
+                probe_level = max(0, int(prior.get("probe_level") or 0)) + 1
+            except (TypeError, ValueError):
+                probe_level = 1
+            probe_level = min(probe_level, QUOTA_PROBE_LEVEL_MAX)
+        probe_until = now + timedelta(seconds=QUOTA_FIRST_PARK_MAX_S * (2 ** probe_level))
+        park_capped = probe_until < window
+        resume = min(window, probe_until.replace(microsecond=0)) + timedelta(seconds=jitter)
         if window_source == "reset_at":
             # Only a reported reset names one shared instant: key by its minute.
             window_key = "reset:" + window.replace(second=0).isoformat()
@@ -5497,9 +5522,7 @@ def _quota_wait_plan(
         next_no_window = no_window_waits + 1
     if (resume - started).total_seconds() > QUOTA_WAIT_MAX_TOTAL_SECONDS:
         return None
-    bounded_provider = (
-        str(provider or "").strip().lower()[:MAX_QUOTA_PROVIDER_CHARS] or "unknown"
-    )
+    bounded_provider = _quota_lane_key(provider) or "unknown"
     return {
         "resume_at": resume.isoformat(),
         "provider": bounded_provider,
@@ -5518,8 +5541,77 @@ def _quota_wait_plan(
             "quota_waits": quota_waits + 1,
             "quota_wait_started_at": started.isoformat(),
             "max_total_seconds": QUOTA_WAIT_MAX_TOTAL_SECONDS,
+            "probe_level": probe_level,
+            "park_capped": park_capped,
+            "first_park_max_seconds": QUOTA_FIRST_PARK_MAX_S,
         },
     }
+
+
+def _quota_lane_key(provider: object) -> str:
+    """The bounded, normalised provider lane a quota park is keyed on."""
+    return str(provider or "").strip().lower()[:MAX_QUOTA_PROVIDER_CHARS]
+
+
+def release_quota_lane(
+    root: str | Path, provider: object, *, now: object = None
+) -> list[str]:
+    """NF-2026-02996: a successful launch on ``provider`` ends that lane's park.
+
+    Every pending/unclaimed card still parked by a quota wait on the same lane
+    becomes due at ``now``: only ``retry_not_before`` (the one field the backoff
+    gate reads) moves, so the quota record, its ``probe_level`` and the reroute
+    receipt stay intact.  Compare-and-swap per card, bounded by
+    ``QUOTA_GAUGE_MAX_PARKED_ROWS``.  An empty or ``unknown`` lane names no
+    lane and releases nothing.  Returns the released task ids.
+    """
+    lane = _quota_lane_key(provider)
+    if not lane or lane == "unknown":
+        return []
+    now_dt = _utc_instant(now) or datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+    _readiness, db_path = _require_ready(root)
+    released: list[str] = []
+    with _write_connection(db_path) as conn:
+        _begin_immediate(conn)
+        rows = conn.execute(
+            "SELECT task_id, card_json FROM tasks "
+            "WHERE status='pending' AND worker_status='unclaimed' "
+            "AND instr(card_json, ?) > 0 ORDER BY task_id LIMIT ?",
+            (QUOTA_WAIT_KIND, QUOTA_GAUGE_MAX_PARKED_ROWS),
+        ).fetchall()
+        for row in rows:
+            raw = str(row["card_json"] or "{}")
+            try:
+                card = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            transient = card.get("transient_retry") if isinstance(card, dict) else None
+            if (
+                not isinstance(transient, Mapping)
+                or transient.get("kind") != QUOTA_WAIT_KIND
+                or _quota_lane_key(transient.get("provider")) != lane
+            ):
+                continue
+            deadline = _utc_instant(card.get("retry_not_before"))
+            if deadline is None or deadline <= now_dt:
+                continue
+            card["retry_not_before"] = now_iso
+            card["quota_lane_released_at"] = now_iso
+            cur = conn.execute(
+                "UPDATE tasks SET updated_at=?, card_json=? WHERE task_id=? "
+                "AND status='pending' AND worker_status='unclaimed' AND card_json=?",
+                (
+                    now_iso,
+                    json.dumps(card, ensure_ascii=False, sort_keys=True),
+                    str(row["task_id"]),
+                    raw,
+                ),
+            )
+            if cur.rowcount == 1:
+                released.append(str(row["task_id"]))
+        conn.commit()
+    return released
 
 
 QUOTA_WAIT_REROUTE_SCHEMA_ID = "aiworkhub.quota_wait_reroute.v1"

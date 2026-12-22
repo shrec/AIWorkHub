@@ -31,6 +31,8 @@ task_store = importlib.import_module("aiworkhub.task_store")
 RESET = datetime(2026, 12, 7, 16, 0, tzinfo=timezone.utc)
 REFUSED_AT = datetime(2026, 12, 7, 0, 30, tzinfo=timezone.utc)
 JITTER = timedelta(seconds=task_store.QUOTA_WAIT_JITTER_MAX_SECONDS)
+# NF-2026-02996: the first refusal's park is capped, whatever reset it reports.
+FIRST_PARK = REFUSED_AT + timedelta(seconds=task_store.QUOTA_FIRST_PARK_MAX_S)
 
 
 def _init_repo(tmp_path: Path) -> Path:
@@ -209,7 +211,9 @@ def test_reported_reset_parks_card_until_reset_plus_bounded_jitter(tmp_path):
     card = _card(root, "Q1")
     assert (card["_status"], card["_worker_status"]) == ("pending", "unclaimed")
     resume = _instant(card["retry_not_before"])
-    assert RESET <= resume <= RESET + JITTER
+    # NF-2026-02996: the first refusal parks at most QUOTA_FIRST_PARK_MAX_S,
+    # never straight to a reset hours ahead; the reported reset is still kept.
+    assert FIRST_PARK <= resume <= FIRST_PARK + JITTER < RESET
     transient = card["transient_retry"]
     assert transient["kind"] == task_store.QUOTA_WAIT_KIND == "quota_wait"
     assert transient["resume_at"] == card["retry_not_before"]
@@ -537,7 +541,7 @@ def test_resource_status_reports_the_provider_quota_gauge(tmp_path):
     assert claude["refusal_kind"] == "quota_exhausted"
     assert _instant(claude["reset_at"]) == RESET
     assert _instant(claude["last_refusal_at"]) == REFUSED_AT
-    assert RESET <= _instant(claude["next_resume_at"]) <= RESET + JITTER
+    assert FIRST_PARK <= _instant(claude["next_resume_at"]) <= FIRST_PARK + JITTER
     codex = by_provider["codex"]
     assert codex["parked_count"] == 1
     assert codex["refusal_kind"] == "rate_limited"

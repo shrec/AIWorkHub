@@ -1494,6 +1494,29 @@ def is_quota_wait_parked(card: Any) -> bool:
     return isinstance(transient, dict) and str(transient.get("kind") or "") == "quota_wait"
 
 
+def _release_quota_lane(root: Path, card: Any, now: str) -> tuple[list[str], str]:
+    """NF-2026-02996: release the lane a just-launched card runs on.
+
+    The lane is the parked card's own quota provider, else the adapter's route
+    family exactly as the launcher keys a quota refusal
+    (``process_launcher_provider_failures._quota_provider``).  Returns the
+    released task ids and a named error ("" when none); a failed release
+    leaves the other cards on their own resume instant.
+    """
+    from . import process_launcher_provider_failures, task_store
+
+    if not isinstance(card, dict):
+        return [], ""
+    if is_quota_wait_parked(card):
+        provider = str(card["transient_retry"].get("provider") or "")
+    else:
+        provider = process_launcher_provider_failures._quota_provider(card)
+    try:
+        return task_store.release_quota_lane(root, provider, now=now), ""
+    except (task_store.TaskStoreError, sqlite3.Error, OSError) as exc:
+        return [], "quota_lane_release_failed:" + type(exc).__name__[:80]
+
+
 def _reviewer_relaunch_refusal(
     db: Path, task_id: str, reviewer_launch: LaunchFn | None, *, quota_wait: bool = False,
 ) -> str:
@@ -1581,6 +1604,8 @@ def reconcile_transient_due(
         rows = _read_rows(conn)
 
     now = _now()
+    # NF-2026-02996: a lane release is only owed while some card is quota-parked.
+    quota_parked_present = any(is_quota_wait_parked(row.card) for row in rows.values())
     launched_count = 0
     reachable: bool | None = None
     for child in sorted(rows.values(), key=lambda r: r.task_id):
@@ -1688,6 +1713,21 @@ def reconcile_transient_due(
                 conn.execute("BEGIN IMMEDIATE")
                 _clear_hold(conn, child.task_id)
                 conn.commit()
+            # NF-2026-02996: the lane served a launch, so its other parked
+            # cards are due now, in this same pass.
+            released, release_error = (
+                _release_quota_lane(root, child.card, now) if quota_parked_present else ([], "")
+            )
+            for task_id in released:
+                row = rows.get(task_id)
+                if row is not None and isinstance(row.card, dict):
+                    row.card["retry_not_before"] = now
+            if released:
+                outcome.setdefault("quota_lane_released", []).extend(released)
+            if release_error:
+                outcome.setdefault("quota_lane_release_errors", []).append(
+                    {"task_id": child.task_id, "error": release_error}
+                )
             outcome["launched"].append(
                 {
                     "task_id": child.task_id,
