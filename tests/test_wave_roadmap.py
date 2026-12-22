@@ -839,3 +839,177 @@ def test_a_completed_wave_is_no_longer_selected_as_active() -> None:
 
     assert result["state"] == "UNKNOWN"
     assert result["selection_reason"] == wave_roadmap.REASON_NO_ACTIVE_WAVE
+
+
+# --- Accepted outcome behind archived / superseded display status (NF-2026-02957) ---
+
+
+def _outcome_task(task_id: str, status: str, outcome: Any) -> dict[str, Any]:
+    return {"task_id": task_id, "status": status, "outcome": outcome}
+
+
+def test_goal_is_checked_by_finished_outcome_while_display_status_is_unchanged() -> None:
+    wave = _single_goal_wave(
+        _goal("g", "ARCH", "SUP"),
+        [
+            _outcome_task("ARCH", "archived", "finished"),
+            _outcome_task("SUP", "superseded->R2:finished", "finished"),
+        ],
+    )
+
+    result = project([wave], "0.11.51")
+
+    assert _states(result) == {"g": "checked"}
+    assert result["goals"][0]["tasks"] == [
+        {"task_id": "ARCH", "status": "archived", "outcome": "finished"},
+        {"task_id": "SUP", "status": "superseded->R2:finished", "outcome": "finished"},
+    ]
+
+
+def test_unfinished_outcome_keeps_the_goal_open_and_unknown_stays_unknown() -> None:
+    chain_unfinished = _single_goal_wave(
+        _goal("g", "SUP"), [_outcome_task("SUP", "superseded superseded->R2:pending", None)]
+    )
+    pending_outcome = _single_goal_wave(
+        _goal("g", "SUP"), [_outcome_task("SUP", "finished", "pending")]
+    )
+    missing = _single_goal_wave(_goal("g", "GONE"), [_outcome_task("GONE", "missing", None)])
+    open_beside_missing = _single_goal_wave(
+        _goal("g", "GONE", "SUP"),
+        [_outcome_task("GONE", "missing", None), _outcome_task("SUP", "archived", None)],
+    )
+
+    assert _states(project([chain_unfinished], "0.11.51")) == {"g": "open"}
+    assert _states(project([pending_outcome], "0.11.51")) == {"g": "open"}
+    assert _states(project([missing], "0.11.51")) == {"g": "UNKNOWN"}
+    assert _states(project([open_beside_missing], "0.11.51")) == {"g": "open"}
+
+
+def test_ambiguous_status_is_unknown_even_with_a_finished_outcome() -> None:
+    wave = _single_goal_wave(
+        _goal("g", "T"),
+        [_outcome_task("T", "archived", "finished"), _outcome_task("T", "finished", "finished")],
+    )
+
+    assert _states(project([wave], "0.11.51")) == {"g": "UNKNOWN"}
+
+
+class _FakeTaskStore:
+    """Patches the task store the roadmap evidence reads, with a minimal status rule."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, cards: dict[str, Any], retired: dict[str, str]):
+        from aiworkhub import roadmap_store, task_store
+
+        def status(card: Any) -> str:
+            if card.get("archived_at"):
+                return "archived"
+            if card.get("superseded_by") and card["status"] != "finished":
+                return "superseded"
+            return str(card["status"])
+
+        monkeypatch.setattr(task_store, "get_task", lambda _root, tid: cards.get(tid))
+        monkeypatch.setattr(task_store, "canonical_status", status)
+        monkeypatch.setattr(
+            roadmap_store,
+            "retired_task_statuses",
+            lambda _root, ids: {tid: retired[tid] for tid in ids if tid in retired},
+        )
+        self.evidence = roadmap_store._task_evidence
+        self.verdict = roadmap_store._completion_verdict
+
+
+def _archived(card: dict[str, Any]) -> dict[str, Any]:
+    return {**card, "archived_at": "2026-09-22T00:00:00+00:00"}
+
+
+def _superseded(task_id: str, successor: str) -> dict[str, Any]:
+    return {"task_id": task_id, "status": "pending", "superseded_by": successor}
+
+
+def test_archived_accepted_and_superseded_by_accepted_successor_are_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cards = {
+        "ARCH": _archived(_accepted_card("ARCH")),
+        "SUP": _superseded("SUP", "R2"),
+        "R2": _accepted_card("R2"),
+    }
+    store = _FakeTaskStore(monkeypatch, cards, {})
+
+    evidence, receipts, failure = store.evidence(".", ["ARCH", "SUP"])
+
+    assert failure == ""
+    assert evidence == {"ARCH": "accepted", "SUP": "accepted"}
+    assert receipts["ARCH"]["request_id"] == "req-ARCH"
+    # The successor's own receipt is the one recorded for the goal task.
+    assert receipts["SUP"]["request_id"] == "req-R2"
+
+
+def test_accepted_archived_and_superseded_tasks_complete_the_wave(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cards = {
+        "ARCH": _archived(_accepted_card("ARCH")),
+        "SUP": _superseded("SUP", "R2"),
+        "R2": _accepted_card("R2"),
+    }
+    store = _FakeTaskStore(monkeypatch, cards, {})
+    wave = _mapped_wave([_mapped_goal("a", [1], "ARCH"), _mapped_goal("b", [2], "SUP")])
+
+    result, receipts = store.verdict(".", wave)
+
+    assert result["state"] == wave_roadmap.COMPLETION_COMPLETED
+    assert sorted(receipts) == ["ARCH", "SUP"]
+
+
+def test_archived_without_its_own_receipt_stays_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unverified = _archived({"task_id": "ARCH", "status": "finished"})
+    store = _FakeTaskStore(monkeypatch, {"ARCH": unverified}, {})
+
+    evidence, receipts, _failure = store.evidence(".", ["ARCH"])
+    result, _ = store.verdict(
+        ".", _mapped_wave([_mapped_goal("a", [1, 2], "ARCH")])
+    )
+
+    assert evidence == {"ARCH": "archived"}
+    assert receipts == {}
+    assert result["state"] == wave_roadmap.COMPLETION_UNKNOWN
+    assert result["reason"] == "task_evidence_unresolved"
+
+
+@pytest.mark.parametrize(
+    ("successor_cards", "retired"),
+    [
+        ({"R2": {"task_id": "R2", "status": "pending"}}, {}),
+        ({"R2": {"task_id": "R2", "status": "finished"}}, {}),
+        ({}, {"R2": "finished"}),
+        ({"R2": _superseded("R2", "SUP")}, {}),
+        ({}, {}),
+    ],
+    ids=["unfinished", "finished_without_receipt", "retired_finished", "cycle", "missing"],
+)
+def test_superseded_chain_without_an_accepted_successor_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch, successor_cards: dict[str, Any], retired: dict[str, str]
+) -> None:
+    store = _FakeTaskStore(monkeypatch, {"SUP": _superseded("SUP", "R2"), **successor_cards}, retired)
+
+    evidence, receipts, _failure = store.evidence(".", ["SUP"])
+    result, _ = store.verdict(".", _mapped_wave([_mapped_goal("a", [1, 2], "SUP")]))
+
+    assert evidence == {"SUP": "superseded"}
+    assert receipts == {}
+    assert result["state"] == wave_roadmap.COMPLETION_UNKNOWN
+
+
+def test_accepted_successor_of_another_task_receipt_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    foreign = {**_accepted_card("R2"), "task_id": "R2", **{"accepted_request_id": "req-other"}}
+    store = _FakeTaskStore(monkeypatch, {"SUP": _superseded("SUP", "R2"), "R2": foreign}, {})
+
+    evidence, receipts, _failure = store.evidence(".", ["SUP"])
+
+    assert evidence == {"SUP": "superseded"}
+    assert receipts == {}

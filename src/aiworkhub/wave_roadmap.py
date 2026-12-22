@@ -66,13 +66,30 @@ def _task_statuses(tasks: object) -> dict[str, list[object]]:
     return statuses
 
 
+def _task_outcomes(tasks: object) -> dict[str, list[object]]:
+    """Each task's reported accepted ``outcome``; only tasks carrying that key appear."""
+    outcomes: dict[str, list[object]] = {}
+    for task in tasks if isinstance(tasks, (list, tuple)) else ():
+        if (
+            isinstance(task, Mapping)
+            and isinstance(task.get("task_id"), str)
+            and "outcome" in task
+        ):
+            outcomes.setdefault(task["task_id"], []).append(task["outcome"])
+    return outcomes
+
+
 def _project_goal(
-    goal_id: str, label: str, task_ids: object, statuses: Mapping[str, list[object]]
+    goal_id: str,
+    label: str,
+    task_ids: object,
+    statuses: Mapping[str, list[object]],
+    outcomes: Mapping[str, list[object]] | None = None,
 ) -> dict[str, Any] | None:
     listed = list(task_ids) if isinstance(task_ids, (list, tuple)) else []
     if len(listed) > MAX_GOAL_TASKS:
         return None
-    tasks: list[dict[str, str]] = []
+    tasks: list[dict[str, str | None]] = []
     seen: set[str] = set()
     unresolved = not listed
     unfinished = False
@@ -93,10 +110,23 @@ def _project_goal(
             status = "ambiguous"
         else:
             status = observed[0][:_MAX_STATUS_CHARS]
-        tasks.append({"task_id": task_id, "status": status})
+        # The accepted outcome (archive overlay cleared, superseded chain followed)
+        # decides "done"; the display status is reported unchanged. Without a
+        # single usable outcome the display status alone decides, as before.
+        reported = (outcomes or {}).get(task_id, [])
+        outcome = (
+            reported[0][:_MAX_STATUS_CHARS]
+            if len(reported) == 1 and isinstance(reported[0], str) and reported[0].strip()
+            else None
+        )
+        entry: dict[str, str | None] = {"task_id": task_id, "status": status}
+        if reported:
+            entry["outcome"] = outcome
+        tasks.append(entry)
+        done = status == "finished" if outcome is None else outcome == "finished"
         if status in ("missing", "ambiguous"):
             unresolved = True
-        elif status != "finished":
+        elif not done:
             unfinished = True
     # A known unfinished task keeps the goal open even beside unresolved evidence.
     state = "open" if unfinished else "UNKNOWN" if unresolved else "checked"
@@ -113,6 +143,7 @@ def _project_goals(wave: Mapping[str, Any]) -> list[dict[str, Any]] | None:
     if not isinstance(declared, (list, tuple)) or not 0 < len(declared) <= MAX_GOALS:
         return None
     statuses = _task_statuses(wave.get("tasks"))
+    outcomes = _task_outcomes(wave.get("tasks"))
     goals: list[dict[str, Any]] = []
     seen: set[str] = set()
     for goal in declared:
@@ -129,7 +160,7 @@ def _project_goals(wave: Mapping[str, Any]) -> list[dict[str, Any]] | None:
         ):
             return None
         seen.add(goal_id.strip())
-        projected = _project_goal(goal_id, label, goal.get("task_ids"), statuses)
+        projected = _project_goal(goal_id, label, goal.get("task_ids"), statuses, outcomes)
         if projected is None:
             return None
         goals.append(projected)

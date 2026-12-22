@@ -235,8 +235,8 @@ def test_snapshot_measures_missing_linked_tasks(
     rows = {row["id"]: row for row in snapshot["items"]}
 
     assert rows[partial["id"]]["tasks"] == [
-        {"task_id": "task-done", "status": "finished"},
-        {"task_id": "task-lost", "status": "missing"},
+        {"task_id": "task-done", "status": "finished", "outcome": "finished"},
+        {"task_id": "task-lost", "status": "missing", "outcome": None},
     ]
     assert {
         key: rows[partial["id"]][key]
@@ -271,7 +271,9 @@ def test_snapshot_joins_tasks_and_dependency_blockers(
     child_row = next(row for row in snapshot["items"] if row["id"] == child["id"])
     assert snapshot["active"] == 2
     assert child_row["dependency_blockers"] == [parent["id"]]
-    assert child_row["tasks"] == [{"task_id": "task-child", "status": "pending"}]
+    assert child_row["tasks"] == [
+        {"task_id": "task-child", "status": "pending", "outcome": "pending"}
+    ]
 
 
 def test_snapshot_reuses_complete_caller_task_cards(
@@ -292,7 +294,7 @@ def test_snapshot_reuses_complete_caller_task_cards(
     )
 
     assert snapshot["items"][0]["tasks"] == [
-        {"task_id": "task-child", "status": "pending"}
+        {"task_id": "task-child", "status": "pending", "outcome": "pending"}
     ]
 
 
@@ -317,7 +319,7 @@ def test_snapshot_partial_caller_cards_keep_point_lookup(
     )
 
     assert snapshot["items"][0]["tasks"] == [
-        {"task_id": "task-child", "status": "finished"}
+        {"task_id": "task-child", "status": "finished", "outcome": "finished"}
     ]
     assert calls == {"get_tasks": 1, "ids": ["task-child"]}
 
@@ -730,7 +732,8 @@ def test_accepted_mapped_evidence_completes_the_wave_exactly_once(
     ("cards", "goals", "expected"),
     [
         (
-            {"LSP_V2": {**_accepted("LSP_V2"), "archived_at": "2026-09-21"}},
+            # Archived without its own accept receipt was never verified.
+            {"LSP_V2": {"task_id": "LSP_V2", "status": "finished", "archived_at": "2026-09-21"}},
             None,
             ("unknown", "task_evidence_unresolved"),
         ),

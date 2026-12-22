@@ -84,8 +84,8 @@ def test_quarantine_records_status_and_restore_lets_live_status_win(
 
     row = _row(item["id"])
     assert row["tasks"] == [
-        {"task_id": "TASK_ONE", "status": "purged:finished"},
-        {"task_id": "TASK_NEVER_EXISTED", "status": "missing"},
+        {"task_id": "TASK_ONE", "status": "purged:finished", "outcome": "finished"},
+        {"task_id": "TASK_NEVER_EXISTED", "status": "missing", "outcome": None},
     ]
     assert (row["linked_total"], row["accepted"], row["unresolved"]) == (2, 1, 0)
     events = roadmap_store.list_events(repo, item["id"])
@@ -97,8 +97,12 @@ def test_quarantine_records_status_and_restore_lets_live_status_win(
     task_retention.restore(repo, batch_id=batch["batch_id"], confirm=True)
 
     row = _row(item["id"])
-    assert row["tasks"][0] == {"task_id": "TASK_ONE", "status": "archived"}
-    assert row["tasks"][1] == {"task_id": "TASK_NEVER_EXISTED", "status": "missing"}
+    assert row["tasks"][0] == {
+        "task_id": "TASK_ONE", "status": "archived", "outcome": "finished"
+    }
+    assert row["tasks"][1] == {
+        "task_id": "TASK_NEVER_EXISTED", "status": "missing", "outcome": None
+    }
     assert (row["linked_total"], row["accepted"], row["unresolved"]) == (2, 1, 0)
 
 
@@ -165,10 +169,10 @@ def test_snapshot_counts_accepted_and_unresolved_across_live_and_retired(
     row = _row(item["id"])
 
     assert row["tasks"] == [
-        {"task_id": "TASK_LIVE_DONE", "status": "finished"},
-        {"task_id": "TASK_GONE_DONE", "status": "purged:finished"},
-        {"task_id": "TASK_GONE_BLOCKED", "status": "purged:blocked"},
-        {"task_id": "TASK_LOST", "status": "missing"},
+        {"task_id": "TASK_LIVE_DONE", "status": "finished", "outcome": "finished"},
+        {"task_id": "TASK_GONE_DONE", "status": "purged:finished", "outcome": "finished"},
+        {"task_id": "TASK_GONE_BLOCKED", "status": "purged:blocked", "outcome": "blocked"},
+        {"task_id": "TASK_LOST", "status": "missing", "outcome": None},
     ]
     assert (row["linked_total"], row["accepted"], row["unresolved"]) == (4, 2, 1)
     assert row["status"] == "proposed"
@@ -206,7 +210,7 @@ def test_snapshot_skips_retired_lookup_when_every_task_is_live(
 
     monkeypatch.setattr(roadmap_store, "retired_task_statuses", forbidden)
     assert core.roadmap_snapshot()["items"][0]["tasks"] == [
-        {"task_id": "TASK_LIVE", "status": "finished"}
+        {"task_id": "TASK_LIVE", "status": "finished", "outcome": "finished"}
     ]
 
 
@@ -228,7 +232,9 @@ def test_quarantine_aborts_and_keeps_tasks_when_roadmap_write_fails(
 
     assert _task_count(repo) == 1
     assert task_retention.list_batches(repo)["count"] == 0
-    assert _row(item["id"])["tasks"] == [{"task_id": "TASK_ONE", "status": "archived"}]
+    assert _row(item["id"])["tasks"] == [
+        {"task_id": "TASK_ONE", "status": "archived", "outcome": "finished"}
+    ]
 
 
 def test_live_archived_finished_task_still_counts_as_accepted(
@@ -240,7 +246,9 @@ def test_live_archived_finished_task_still_counts_as_accepted(
 
     row = _row(item["id"])
 
-    assert row["tasks"] == [{"task_id": "TASK_ARCHIVED_DONE", "status": "archived"}]
+    assert row["tasks"] == [
+        {"task_id": "TASK_ARCHIVED_DONE", "status": "archived", "outcome": "finished"}
+    ]
     assert (row["linked_total"], row["accepted"], row["unresolved"]) == (1, 1, 0)
 
 

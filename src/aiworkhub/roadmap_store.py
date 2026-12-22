@@ -856,18 +856,20 @@ def retired_task_statuses(
 _SUPERSEDE_MAX_HOPS = 16
 
 
-def _superseded_successor_outcome(
+def _superseded_chain(
     start: Mapping[str, Any],
     start_id: str,
     get_card: Callable[[str], Mapping[str, Any] | None],
     canonical_status: Callable[[Mapping[str, Any]], str],
     retired: Callable[[str], str | None],
-) -> tuple[str | None, str]:
-    """Follow ``superseded_by`` from ``start``; return ``(outcome, chain_text)``.
+) -> tuple[str | None, str, str | None, Mapping[str, Any] | None]:
+    """Follow ``superseded_by`` from ``start``; return ``(outcome, chain_text, end_id, end_card)``.
 
     ``outcome`` is ``"finished"`` only when the chain ends at a finished
     successor; any unfinished, missing, cyclic or over-long chain yields
     ``None``.  ``chain_text`` names every hop followed and why it stopped.
+    ``end_id``/``end_card`` name the finished live successor, else ``None``
+    (a retired successor has no card to carry a receipt).
     """
     seen = {start_id}
     hops: list[str] = []
@@ -878,9 +880,9 @@ def _superseded_successor_outcome(
             break
         hops.append(nxt)
         if nxt in seen:
-            return None, "->".join(["superseded", *hops]) + ":cycle"
+            return None, "->".join(["superseded", *hops]) + ":cycle", None, None
         if len(hops) > _SUPERSEDE_MAX_HOPS:
-            return None, "->".join(["superseded", *hops]) + ":too_long"
+            return None, "->".join(["superseded", *hops]) + ":too_long", None, None
         seen.add(nxt)
         current = get_card(nxt)
         if current is None:
@@ -888,12 +890,28 @@ def _superseded_successor_outcome(
             return (
                 "finished" if outcome == "finished" else None,
                 "->".join(["superseded", *hops]) + f":{outcome}",
+                None,
+                None,
             )
         outcome = canonical_status({**current, "archived_at": ""})
         if outcome == "finished":
-            return "finished", "->".join(["superseded", *hops]) + ":finished"
+            return "finished", "->".join(["superseded", *hops]) + ":finished", nxt, current
     last = canonical_status({**current, "archived_at": ""}) if current else "missing"
-    return None, "->".join(["superseded", *hops]) + f":{last}"
+    return None, "->".join(["superseded", *hops]) + f":{last}", None, None
+
+
+def _superseded_successor_outcome(
+    start: Mapping[str, Any],
+    start_id: str,
+    get_card: Callable[[str], Mapping[str, Any] | None],
+    canonical_status: Callable[[Mapping[str, Any]], str],
+    retired: Callable[[str], str | None],
+) -> tuple[str | None, str]:
+    """Follow ``superseded_by`` from ``start``; return ``(outcome, chain_text)``."""
+    outcome, chain, _end_id, _end_card = _superseded_chain(
+        start, start_id, get_card, canonical_status, retired
+    )
+    return outcome, chain
 
 
 def linked_task_outcomes(
@@ -1228,13 +1246,63 @@ def _unknown_completion(wave_id: object, reason: str) -> dict[str, Any]:
     }
 
 
+def _own_accepted_receipt(
+    task_id: str,
+    card: Mapping[str, Any],
+    canonical_status: Callable[[Mapping[str, Any]], str],
+) -> dict[str, str] | None:
+    """``card``'s own verifier receipt when it is finished with the archive overlay cleared."""
+    from . import wave_roadmap
+
+    if card.get("task_id", task_id) != task_id:
+        return None
+    cleared = {**card, "archived_at": ""}
+    if canonical_status(cleared) != "finished":
+        return None
+    return wave_roadmap.accepted_receipt(task_id, cleared)
+
+
+def _accepted_outcome_receipt(
+    repo_root: str | Path,
+    task_id: str,
+    card: object,
+    canonical_status: Callable[[Mapping[str, Any]], str],
+    get_card: Callable[[str], Mapping[str, Any] | None],
+) -> dict[str, str] | None:
+    """The receipt proving ``task_id`` accepted although its live status is not ``finished``.
+
+    An accepted-then-archived card proves itself through its own receipt; a
+    superseded card proves through the terminal successor of the same bounded,
+    cycle-safe chain ``linked_task_outcomes`` follows, and only when that
+    successor is finished with its own receipt. ``None`` is never acceptance.
+    """
+    if not isinstance(card, Mapping) or card.get("task_id", task_id) != task_id:
+        return None
+    if canonical_status({**card, "archived_at": ""}) == "finished":
+        return _own_accepted_receipt(task_id, card, canonical_status)
+    if not str(card.get("superseded_by") or "").strip():
+        return None
+    outcome, _chain, end_id, end_card = _superseded_chain(
+        card,
+        task_id,
+        get_card,
+        canonical_status,
+        lambda tid: retired_task_statuses(repo_root, [tid]).get(tid),
+    )
+    if outcome != "finished" or end_id is None or end_card is None:
+        return None
+    return _own_accepted_receipt(end_id, end_card, canonical_status)
+
+
 def _task_evidence(
     repo_root: str | Path, task_ids: Sequence[str]
 ) -> tuple[dict[str, str], dict[str, dict[str, str]], str]:
     """Each exact task's completion evidence and verifier receipt; never writes.
 
-    Returns ``(evidence, receipts, failure)``; a non-empty ``failure`` names
-    the unreadable task store, which is never evidence of acceptance.
+    A card accepted then archived, or superseded by a finished accepted
+    successor, is ``accepted`` with the accepting card's own receipt recorded
+    for the goal task. Returns ``(evidence, receipts, failure)``; a non-empty
+    ``failure`` names the unreadable task store, which is never acceptance.
     """
 
     from . import task_store, wave_roadmap
@@ -1244,12 +1312,23 @@ def _task_evidence(
     for task_id in dict.fromkeys(task_ids):
         try:
             card = task_store.get_task(repo_root, task_id)
+            status = task_store.canonical_status(card) if isinstance(card, Mapping) else None
+            evidence[task_id] = wave_roadmap.task_evidence(task_id, card, status)
+            if evidence[task_id] == wave_roadmap.TASK_ACCEPTED:
+                receipt = wave_roadmap.accepted_receipt(task_id, card)
+            else:
+                receipt = _accepted_outcome_receipt(
+                    repo_root,
+                    task_id,
+                    card,
+                    task_store.canonical_status,
+                    lambda tid: task_store.get_task(repo_root, tid),
+                )
+                if receipt is not None:
+                    evidence[task_id] = wave_roadmap.TASK_ACCEPTED
         except Exception as exc:  # noqa: BLE001 -- an unreadable store is never acceptance
             return {}, {}, f"task_store_unavailable:{type(exc).__name__}"[:80]
-        status = task_store.canonical_status(card) if isinstance(card, Mapping) else None
-        evidence[task_id] = wave_roadmap.task_evidence(task_id, card, status)
-        receipt = wave_roadmap.accepted_receipt(task_id, card)
-        if evidence[task_id] == wave_roadmap.TASK_ACCEPTED and receipt is not None:
+        if receipt is not None:
             receipts[task_id] = receipt
     return evidence, receipts, ""
 
@@ -1995,12 +2074,16 @@ def wave_status(
             "state": "refused",
             "reason": f"task_store_unavailable:{type(exc).__name__}"[:80],
         }
-    display = {task_id: status for task_id, status, _outcome in outcomes}
+    resolved = {task_id: (status, outcome) for task_id, status, outcome in outcomes}
     joined = [
         {
             **row,
             "tasks": [
-                {"task_id": t, "status": display.get(t, "missing")}
+                {
+                    "task_id": t,
+                    "status": resolved.get(t, ("missing", None))[0],
+                    "outcome": resolved.get(t, ("missing", None))[1],
+                }
                 for t in wave_roadmap.goal_task_ids(row)
             ],
         }

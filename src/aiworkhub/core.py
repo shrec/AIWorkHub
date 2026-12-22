@@ -12098,7 +12098,10 @@ def roadmap_snapshot(
     }
     rows: list[dict[str, Any]] = []
     for item in items:
-        tasks = [{"task_id": t, "status": resolved[t][0]} for t in item["task_ids"]]
+        tasks = [
+            {"task_id": t, "status": resolved[t][0], "outcome": resolved[t][1]}
+            for t in item["task_ids"]
+        ]
         accepted = sum(resolved[t][1] == "finished" for t in item["task_ids"])
         missing = sum(task["status"] == "missing" for task in tasks)
         dependency_blockers = [
