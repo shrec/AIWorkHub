@@ -5102,7 +5102,12 @@ def task_live_output_view(task_id: str, cursor: int = 0) -> dict[str, Any]:
         repo_root = dashboard._default_repo_root()
         # NF-2026-00734: bind Live Output to the card's CURRENT request so a
         # prior attempt's row can never be shown as live.
-        card = task_store.get_task(repo_root, candidate) or {}
+        # An unreadable card (e.g. StorageNotReadyError) must not fail the whole
+        # read: fall back to an empty card so the latest process row is used.
+        try:
+            card = task_store.get_task(repo_root, candidate) or {}
+        except Exception:  # noqa: BLE001 - lookup only; the log read stays authoritative
+            card = {}
         current_request_id = str(
             card.get("launch_request_id") or card.get("request_id") or ""
         ).strip()

@@ -239,6 +239,21 @@ def test_mcp_tool_uses_small_incremental_chunk(repo, monkeypatch) -> None:
     assert result["truncated"] is True
 
 
+def test_mcp_tool_survives_card_lookup_storage_not_ready(repo, monkeypatch) -> None:
+    _seed_task(repo, "TASK_B855_NOT_READY", stdout_text="seeded output\n")
+    monkeypatch.setattr(dashboard_mcp_app.dashboard, "_default_repo_root", lambda: repo)
+
+    def _raise(*_args, **_kwargs):
+        raise dashboard_mcp_app.task_store.StorageNotReadyError("storage not ready")
+
+    monkeypatch.setattr(dashboard_mcp_app.task_store, "get_task", _raise)
+
+    result = dashboard_mcp_app.task_live_output_view("TASK_B855_NOT_READY", cursor=0)
+
+    assert result["ok"] is True
+    assert "seeded output" in result["output"]
+
+
 def test_webview_normalizer_handles_nested_provider_json_without_visible_raw_dump() -> None:
     """Regression guard for Claude/Codex/DeepSeek/GLM stringified envelopes.
 
