@@ -5050,11 +5050,18 @@ def task_live_output_view(task_id: str, cursor: int = 0) -> dict[str, Any]:
 
     try:
         repo_root = dashboard._default_repo_root()
+        # NF-2026-00734: bind Live Output to the card's CURRENT request so a
+        # prior attempt's row can never be shown as live.
+        card = task_store.get_task(repo_root, candidate) or {}
+        current_request_id = str(
+            card.get("launch_request_id") or card.get("request_id") or ""
+        ).strip()
         result = process_launcher.read_live_output_for_task(
             candidate,
             repo=repo_root,
             cursor=safe_cursor,
             max_bytes=MAX_LIVE_OUTPUT_BYTES,
+            current_request_id=current_request_id,
         )
     except Exception as exc:  # noqa: BLE001 - fail closed, one task's read never crashes the tool call
         result = {
