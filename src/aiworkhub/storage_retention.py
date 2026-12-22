@@ -5070,6 +5070,15 @@ def _base_tree_keep_reason(
 _OWNERLESS_COMBINED_REASONS = frozenset({"source_unparseable", "source_unknown"})
 
 
+def _combined_sources_by_key(ctx: Mapping[str, Any]) -> dict[tuple[str, str], list[str]]:
+    """Every ledger or card-lineage source id under each union-name key it can bind."""
+    sources: dict[tuple[str, str], list[str]] = {}
+    for source_id in sorted({str(key) for key in (*ctx["latest"], *ctx["protected"])}):
+        for key in _combined_source_keys(source_id):
+            sources.setdefault(key, []).append(source_id)
+    return sources
+
+
 def _validation_tree_rows(
     root: Path, base: Path, ctx: Mapping[str, Any], now: float
 ) -> tuple[list[dict[str, Any]], bool]:
@@ -5089,10 +5098,7 @@ def _validation_tree_rows(
     grace = _validation_tree_grace_seconds()
     shared_root = base == root or root not in base.parents
     review_trees, review_readable = _review_candidate_tree_ids(root, ctx["latest"])
-    sources: dict[tuple[str, str], list[str]] = {}
-    for source_id in sorted({str(key) for key in (*ctx["latest"], *ctx["protected"])}):
-        for key in _combined_source_keys(source_id):
-            sources.setdefault(key, []).append(source_id)
+    sources = _combined_sources_by_key(ctx)
     common_dir: list[str] = []
     trees: list[dict[str, Any]] = []
     for tree_id, request_dir, unsafe in rows:
@@ -5144,6 +5150,33 @@ def _validation_tree_rows(
     return trees, truncated
 
 
+def _combined_tree_still_released(
+    root: Path, tree_id: str, ctx: Mapping[str, Any] | None, *, ownerless: bool
+) -> bool:
+    """Whether a planned union is still released on the fresh liveness ``ctx``.
+
+    NF-2026-03034: the plan's keep reasons come from the :func:`_janitor_liveness`
+    snapshot taken before the directories were listed, so a source that went
+    live since (``finalize_failed`` -> ``finalizing``) could lose the tree it
+    just built. Immediately before the delete :func:`_combined_tree_keep_reason`
+    is re-run against a fresh snapshot. A union no ledger source vouched for
+    (``ownerless``) stays released only while still none does. No snapshot
+    (absent ledger) or unverified card lineage keeps the tree.
+    """
+    from . import process_launcher  # local import: cycle-safe
+
+    if ctx is None or not ctx["verified"]:
+        return False
+    key = _combined_validation_key(tree_id)
+    if key is None:
+        return ownerless  # unparseable at plan time too: judged by idle grace alone
+    owners = list(_combined_sources_by_key(ctx).get(key, []))
+    reason = _combined_tree_keep_reason(
+        root, owners, ctx, process_launcher.TERMINAL_PROCESS_STATES
+    )
+    return not reason or (ownerless and reason in _OWNERLESS_COMBINED_REASONS)
+
+
 def _janitor_validation_trees(
     root: Path, worktree_base: Path | None = None, now: float | None = None
 ) -> dict[str, Any]:
@@ -5151,10 +5184,14 @@ def _janitor_validation_trees(
 
     Classified by :func:`_validation_tree_rows` and removed by
     :func:`_reclaim_planned_trees`; immediately before each delete a union
-    tree re-proves no host stage runs for its source and a base tree re-proves
-    its idle grace. The receipt reports ``removed_count`` and ``bytes``. Given
-    no managed root it walks nothing.
+    tree re-proves no host stage runs for its source and, on a fresh liveness
+    snapshot, that no source went live since the plan
+    (:func:`_combined_tree_still_released`, NF-2026-03034); a base tree
+    re-proves its idle grace. The receipt reports ``removed_count`` and
+    ``bytes``. Given no managed root it walks nothing.
     """
+    from . import process_launcher  # local import: cycle-safe
+
     base, clock = _janitor_tree_scope(worktree_base, now)
     result = _tree_step_result()
     if base is None:
@@ -5162,6 +5199,18 @@ def _janitor_validation_trees(
         return result
     plan = _orphan_tree_plan(root, base, clock, classify=_validation_tree_rows)
     grace = _validation_tree_grace_seconds()
+    # One manager per sweep (its construction reconciles the ledger); each
+    # delete takes its own fresh snapshot, serialized across the janitor pool.
+    managers: list[Any] = []
+    snapshot_lock = threading.Lock()
+
+    def fresh_liveness() -> dict[str, Any] | None:
+        with snapshot_lock:
+            if not managers:
+                managers.append(process_launcher.ProcessManager(repo=root))
+            if not managers[0].process_log_path.exists():
+                return None  # without a ledger nothing proves a source idle
+            return _janitor_liveness(root, managers[0])
 
     def still_idle(request_dir: Path, row: Mapping[str, Any]) -> bool:
         if row["kind"] == "base_validation" or row.get("ownerless_grace"):
@@ -5173,7 +5222,14 @@ def _janitor_validation_trees(
                 return False
             if row["kind"] == "base_validation":
                 return True
-        return not any(_host_stage_marker_reason(root, source) for source in row["sources"])
+        if any(_host_stage_marker_reason(root, source) for source in row["sources"]):
+            return False
+        # NF-2026-03034: every other keep reason came from the plan-time
+        # snapshot; a source may have gone live since, so re-prove it now.
+        return _combined_tree_still_released(
+            root, str(row["id"]), fresh_liveness(),
+            ownerless=bool(row.get("ownerless_grace")),
+        )
 
     return _reclaim_planned_trees(
         root, base, plan, result, still_idle=still_idle, label="validation_tree"
