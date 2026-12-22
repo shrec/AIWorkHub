@@ -1920,6 +1920,25 @@ def _same_route_successor(attempts: list[dict[str, Any]]) -> dict[str, Any] | No
     }
 
 
+# --- reviewer lost with its server (NF-2026-03003) ------------------------
+#
+# An MCP server restart kills a running required reviewer with it. Its route
+# attempt still reads ``launched`` and its status still reads running, so lens
+# settlement saw a reviewer and the target sat at ``required_reviewer_missing``
+# for ever. A reviewer whose death is PROVEN by process identity, with no sealed
+# report, is retired with this reason and gets the lens's one relaunch; the
+# same-route stamp is honest because a restart is not a route fault. A second
+# proven loss on the lens is its named blocker instead of another relaunch.
+_REVIEWER_PROCESS_LOST = "reviewer_process_lost"
+_REVIEWER_PROCESS_LOST_AGAIN = "reviewer_process_lost_after_relaunch"
+
+
+def _reviewer_process_lost(failure_reason: Any) -> bool:
+    """Whether a retired attempt was retired because its reviewer was lost."""
+    head = str(failure_reason or "").split(":", 1)[0].strip()
+    return head == _REVIEWER_PROCESS_LOST
+
+
 # --- provider-timeout fallback (NF-2026-01206) ---------------------------
 #
 # A required-lens reviewer that timed out (an Opus stall, measured on a hosted
@@ -8232,6 +8251,89 @@ class ReviewOrchestrator:
                 raise
             return attempts, _TERMINAL_ROUTE_BINDING_INVALID
 
+    def _launched_reviewer_proven_lost(self, attempt: Mapping[str, Any]) -> bool:
+        """Whether this ``launched`` attempt's reviewer is PROVEN gone, unreported.
+
+        NF-2026-03003. The proof is restart recovery's own (NF-2026-02859): the
+        merged ledger row of the attempt's request, judged by pid plus creation
+        time for a reviewer still reading running, or already settled by the
+        reconciler as a vanished process. A ledger row naming another request,
+        task or route, an unreadable status or ledger, and any identity that is
+        not a proven mismatch all answer ``False``: liveness is never guessed,
+        so an unknown reviewer is left exactly where it is.
+        """
+        from . import restart_recovery  # restart_recovery imports this module
+
+        request_id = str(attempt.get("reviewer_request_id") or "")
+        if str(attempt.get("state") or "") != "launched" or not request_id:
+            return False
+        # The ledger reader is the live ProcessManager's, not part of the
+        # ``Manager`` protocol: a manager without one can never prove a death.
+        observer: Any = self.manager
+        read_events = getattr(observer, "_request_events", None)
+        if not callable(read_events):
+            return False
+        try:
+            status = self.manager.status(request_id)
+            events = read_events(request_id)
+            if not isinstance(status, Mapping) or not events:
+                return False
+            row = restart_recovery._merged_row(observer, request_id, events[-1])
+            if not self._attempt_route_binding_matches(row, attempt):
+                return False
+            state = str(status.get("state") or "")
+            if state in _REVIEWER_RUNNING_STATES:
+                return restart_recovery._not_lost_reason(row) == ""
+            return (
+                state in _REVIEWER_MECHANICAL_TERMINAL_STATES
+                and restart_recovery._settled_as_lost(row)
+            )
+        except Exception:  # noqa: BLE001 -- unreadable is unknown, never dead
+            return False
+
+    def _lost_reviewer_absence(
+        self,
+        action: review_lifecycle.ReviewAction,
+        states: Mapping[tuple[str, str], tuple[str, str]],
+    ) -> tuple[tuple[str, str], dict[str, Any]] | None:
+        """``((kind, reason), attempt)`` when the lens's reviewer died unreported.
+
+        NF-2026-03003: the first proven loss on a lens is an absent lens, owed
+        its one relaunch; a loss after a lost-reviewer relaunch is the lens's
+        named blocker. The once-marker is the route-attempt history, because a
+        relaunch that held records nothing in the lens blocker table.
+        """
+        accept_state, _accept_failure = states.get(("accept", action.lens), ("", ""))
+        if accept_state == "completed":
+            return None
+        attempts = self._route_attempts(action.chain_id, action.lens)
+        if not attempts or not self._launched_reviewer_proven_lost(attempts[-1]):
+            return None
+        if any(
+            row["state"] == "retired" and _reviewer_process_lost(row["failure_reason"])
+            for row in attempts[:-1]
+        ):
+            return (_LENS_BLOCKED, _REVIEWER_PROCESS_LOST_AGAIN), attempts[-1]
+        return (_LENS_RELAUNCH, _REVIEWER_PROCESS_LOST), attempts[-1]
+
+    def _retire_lost_reviewer(
+        self,
+        action: review_lifecycle.ReviewAction,
+        attempt: Mapping[str, Any],
+        budget: _LensRelaunchBudget,
+    ) -> bool:
+        """Retire the dead reviewer's exact attempt, only when a relaunch can follow.
+
+        Left ``launched``, the planner would resume it and invoke the dead
+        reviewer task again. Out of budget, or with a reviewer already bound
+        for the lens elsewhere, it stays as it is for the next pass to probe.
+        """
+        if budget.remaining <= 0 or self._lens_reviewer_is_bound(action):
+            return False
+        return self._retire_route_attempt(
+            action, attempt, _REVIEWER_PROCESS_LOST + _SAME_ROUTE_RETRY_MARKER,
+        )
+
     def _settle_chain_lenses(
         self, chain_id: int, now: datetime, budget: _LensRelaunchBudget,
     ) -> None:
@@ -8244,16 +8346,25 @@ class ReviewOrchestrator:
         receipts = self._receipts(chain_id)
         voided = self._recovery_voided_replays(launches, receipts)
         findings: list[tuple[str, str, str]] = []
+        lost: dict[str, dict[str, Any]] = {}
         blocked_lens = ""
         for lens in required_lenses(self.db_path, chain_id):
-            attempts, binding_fault = self._reconciled_lens_attempts(launches[lens], states)
-            absence = (
-                (_LENS_BLOCKED, binding_fault) if binding_fault
-                else self._lens_absence(
-                    lens, states, receipts, attempts, blocked_lens,
-                    replay_voided=voided.get(lens),
+            dead = self._lost_reviewer_absence(launches[lens], states)
+            if dead is not None:
+                # NF-2026-03003: probed before reconciliation, which would
+                # retire a settled-as-lost reviewer to a generic blocker.
+                absence, lost[lens] = dead
+            else:
+                attempts, binding_fault = self._reconciled_lens_attempts(
+                    launches[lens], states,
                 )
-            )
+                absence = (
+                    (_LENS_BLOCKED, binding_fault) if binding_fault
+                    else self._lens_absence(
+                        lens, states, receipts, attempts, blocked_lens,
+                        replay_voided=voided.get(lens),
+                    )
+                )
             if absence is not None:
                 findings.append((lens, *absence))
                 blocked_lens = blocked_lens or lens
@@ -8289,6 +8400,12 @@ class ReviewOrchestrator:
                         self._retire_route_attempt(
                             launches[lens], attempt, "replay_predates_recovery",
                         )
+                if lens in lost and not self._retire_lost_reviewer(
+                    launches[lens], lost[lens], budget,
+                ):
+                    # NF-2026-03003: nothing can launch for it this pass; the
+                    # dead attempt stays as it is and the next pass probes it.
+                    continue
                 reason = self._relaunch_absent_lens(launches[lens], budget)
                 if not reason:
                     continue
