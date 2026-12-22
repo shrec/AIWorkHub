@@ -62,6 +62,8 @@ const state = {
   liveOutputOversizeChars: 0,
   liveOutputTimer: null,
   systemLogs: [],
+  // Host cursor of the newest system-log entry this view holds; -1 = none yet.
+  systemLogCursor: -1,
   memoryEntries: [],
   sessionEntries: [],
   kbEntries: [],
@@ -3230,34 +3232,85 @@ function renderStorage(snapshot) {
   elements.storageList.replaceChildren(fragment);
 }
 
-function renderSystemLogs(snapshotOrEntries) {
-  const entries = Array.isArray(snapshotOrEntries)
-    ? snapshotOrEntries
-    : asArray(snapshotOrEntries && snapshotOrEntries.system_logs);
-  state.systemLogs = entries.slice(0, 1200);
+const SYSTEM_LOG_VIEW_LIMIT = 1200;
+
+function createSystemLogRow(entry) {
+  const row = createElement("div", `system-log-row level-${String(entry.level || "info")}`);
+  const timestamp = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : "—";
+  row.append(
+    createElement("time", "system-log-time", timestamp),
+    createElement("span", "system-log-level", String(entry.level || "info").toUpperCase()),
+    createElement("span", "system-log-component", String(entry.component || "system")),
+    createElement("span", "system-log-message", String(entry.message || "")),
+  );
+  return row;
+}
+
+function renderSystemLogHeader() {
+  const entries = state.systemLogs;
   elements.systemLogCount.textContent = `${entries.length} event${entries.length === 1 ? "" : "s"}`;
   const latest = entries[0];
   elements.lastSystemLog.textContent = latest
     ? `${String(latest.level || "info").toUpperCase()} · ${String(latest.component || "system")} · ${String(latest.message || "")}`
     : "No system events yet";
   elements.lastSystemLog.title = elements.lastSystemLog.textContent;
-  if (!entries.length) {
+}
+
+// Full replacement of the list (first paint, clear, resync).
+function replaceSystemLogRows(entries) {
+  state.systemLogs = entries.slice(0, SYSTEM_LOG_VIEW_LIMIT);
+  renderSystemLogHeader();
+  if (!state.systemLogs.length) {
     elements.systemLogList.replaceChildren(createElement("div", "panel-list-empty compact", "No system events yet"));
     return;
   }
   const fragment = document.createDocumentFragment();
-  for (const entry of entries.slice(0, 1200)) {
-    const row = createElement("div", `system-log-row level-${String(entry.level || "info")}`);
-    const timestamp = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString() : "—";
-    row.append(
-      createElement("time", "system-log-time", timestamp),
-      createElement("span", "system-log-level", String(entry.level || "info").toUpperCase()),
-      createElement("span", "system-log-component", String(entry.component || "system")),
-      createElement("span", "system-log-message", String(entry.message || "")),
-    );
-    fragment.appendChild(row);
-  }
+  for (const entry of state.systemLogs) fragment.appendChild(createSystemLogRow(entry));
   elements.systemLogList.replaceChildren(fragment);
+}
+
+// Appends only the entries newer than the cursor (newest first) at the top of
+// the list; rows already in the DOM are never rebuilt.
+function prependSystemLogRows(entries) {
+  if (!entries.length) return;
+  const hadRows = state.systemLogs.length > 0;
+  state.systemLogs = entries.concat(state.systemLogs).slice(0, SYSTEM_LOG_VIEW_LIMIT);
+  renderSystemLogHeader();
+  const list = elements.systemLogList;
+  if (!hadRows) list.replaceChildren();
+  const fragment = document.createDocumentFragment();
+  for (const entry of entries.slice(0, SYSTEM_LOG_VIEW_LIMIT)) fragment.appendChild(createSystemLogRow(entry));
+  list.insertBefore(fragment, list.firstChild);
+  while (list.childElementCount > SYSTEM_LOG_VIEW_LIMIT) list.lastElementChild.remove();
+}
+
+// Payload: a bare entries array (legacy: full replacement), or an object with
+// `system_logs` plus the host's cursor fields. `system_log_since` 0 marks a full
+// list; any other value is the cursor the delta continues from, and must equal
+// the cursor this view already applied -- otherwise the delta cannot be merged
+// (reload, lost message) and the host is asked for the full list again.
+function renderSystemLogs(snapshotOrEntries) {
+  const payload = Array.isArray(snapshotOrEntries) ? null : snapshotOrEntries;
+  const entries = payload ? asArray(payload.system_logs) : snapshotOrEntries;
+  const cursor = payload && payload.system_log_cursor !== undefined ? Number(payload.system_log_cursor) : null;
+  if (cursor === null || !Number.isFinite(cursor)) {
+    replaceSystemLogRows(entries);
+    return;
+  }
+  const since = Number(payload.system_log_since) || 0;
+  // Already applied (a re-render of an older snapshot) -- nothing to do.
+  if (cursor <= state.systemLogCursor) return;
+  if (since === 0) {
+    replaceSystemLogRows(entries);
+    state.systemLogCursor = cursor;
+    return;
+  }
+  if (since !== state.systemLogCursor) {
+    vscode.postMessage({ type: "requestSystemLogs" });
+    return;
+  }
+  prependSystemLogRows(entries);
+  state.systemLogCursor = cursor;
 }
 
 function renderMemoryEntries() {

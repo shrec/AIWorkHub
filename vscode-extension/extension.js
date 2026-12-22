@@ -362,6 +362,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "initializeStorage",
   "requestLiveOutput",
   "clearSystemLogs",
+  "requestSystemLogs",
   "copySystemLogs",
   "copyText",
   "requestMemory",
@@ -959,6 +960,31 @@ function atomicWriteJson(file, payload) {
   } catch (err) {
     try {
       fs.unlinkSync(tmp);
+    } catch (_cleanupErr) {
+      // Best-effort cleanup; preserve the original filesystem failure.
+    }
+    throw err;
+  }
+}
+
+// Non-blocking twin of atomicWriteJson for debounced background writers. The
+// rename is committed only while `shouldCommit()` still holds, so a write that
+// was superseded while it was in flight leaves the newer file untouched.
+async function atomicWriteJsonAsync(file, payload, shouldCommit = () => true) {
+  await fs.promises.mkdir(path.dirname(file), { recursive: true });
+  const nonce = crypto.randomBytes(6).toString("hex");
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Date.now()}.${nonce}.tmp`);
+  try {
+    await fs.promises.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+    if (!shouldCommit()) {
+      await fs.promises.unlink(tmp);
+      return false;
+    }
+    await fs.promises.rename(tmp, file);
+    return true;
+  } catch (err) {
+    try {
+      await fs.promises.unlink(tmp);
     } catch (_cleanupErr) {
       // Best-effort cleanup; preserve the original filesystem failure.
     }
@@ -9734,67 +9760,161 @@ const SYSTEM_LOG_MAX_LINE_CHARS = 800;
 const SYSTEM_LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const SYSTEM_LOG_MAX_FILE_BYTES = 1024 * 1024;
 const SYSTEM_LOG_MAX_PERSISTED_ENTRIES = SYSTEM_LOG_MAX_ENTRIES;
+// The ring may overshoot its caps by this much before a recorded line triggers
+// a batch trim, so trimming is amortized over many lines instead of per line.
+const SYSTEM_LOG_TRIM_SLACK_ENTRIES = 256;
+const SYSTEM_LOG_TRIM_SLACK_BYTES = 256 * 1024;
+const SYSTEM_LOG_FLUSH_DEBOUNCE_MS = 500;
 let systemLogSequence = 0;
-let systemLogEntries = [];
+// Oldest-first ring of { entry, size, at, ordinal }. `size` is the entry's
+// serialized bytes + 1 (comma), measured once when it is recorded; `ordinal`
+// is a never-reused cursor value (distinct from the persisted `sequence`,
+// which restarts each session); `epoch` changes whenever the ring is cleared or
+// replaced so a stale cursor can never address a different list.
+let systemLogRing = [];
+let systemLogRingBytes = 0;
+let systemLogOrdinal = 0;
+let systemLogEpoch = 0;
 let systemLogRepoRoot = "";
 let systemLogFlushTimer = null;
+let systemLogWriteInFlight = null;
+let systemLogWriteQueued = false;
+// Bumped by every synchronous flush: an asynchronous write that started before
+// it must not rename its (older) snapshot over the newer file.
+let systemLogFlushEpoch = 0;
+const systemLogStats = { writes: 0, trims: 0 };
 
 function systemLogFile(root) {
   return path.join(root, ".aiworkhub", "runtime", "logs", "dashboard-system.json");
 }
 
-// Single pass, one measurement per entry. The previous shape re-serialized
-// the WHOLE retained array on every iteration of a pop loop, and this runs
-// once per log line -- every `[mcp stderr]` chunk and every tool call. At the
-// 1 MiB cap that is megabytes of JSON per logged line, on the extension-host
-// thread, which is exactly how a host stops answering VS Code's ping and gets
-// terminated -- taking every other extension in the window with it.
-// Entries arrive newest-first, so filling from the front and stopping at the
-// cap keeps the newest and drops the oldest, as before.
-function pruneSystemLogs(entries) {
-  const cutoff = Date.now() - SYSTEM_LOG_RETENTION_MS;
-  const retained = [];
-  let totalBytes = 2; // the enclosing "[]"
-  for (const entry of entries) {
-    if (retained.length >= SYSTEM_LOG_MAX_PERSISTED_ENTRIES) break;
-    const at = Date.parse(entry.timestamp);
-    if (!Number.isFinite(at) || at < cutoff) continue;
-    const size = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1; // + comma
-    if (retained.length > 0 && totalBytes + size > SYSTEM_LOG_MAX_FILE_BYTES) break;
-    retained.push(entry);
-    totalBytes += size;
-  }
-  return retained;
+function pushSystemLogRecord(entry, at) {
+  const size = Buffer.byteLength(JSON.stringify(entry), "utf8") + 1; // + comma
+  systemLogRing.push({ entry, size, at, ordinal: ++systemLogOrdinal });
+  systemLogRingBytes += size;
 }
 
+// Drops, from the oldest end, exactly what the previous per-line prune dropped:
+// entries past the retention window, past the entry cap, or past the byte cap
+// (the newest entry is always kept for the byte cap). It runs from running
+// totals -- no re-serialization -- so it costs O(entries dropped), and it is
+// invoked only when the ring has overshot its caps by the slack margin, or when
+// the ring is read or persisted. The previous shape re-serialized the whole
+// retained array on every recorded line, which at the 1 MiB cap stalled the
+// extension-host thread long enough to miss VS Code's ping.
+function pruneSystemLogs() {
+  const cutoff = Date.now() - SYSTEM_LOG_RETENTION_MS;
+  const ring = systemLogRing;
+  let bytes = systemLogRingBytes;
+  let drop = 0;
+  while (drop < ring.length) {
+    const remaining = ring.length - drop;
+    const withinBytes = remaining <= 1 || 2 + bytes <= SYSTEM_LOG_MAX_FILE_BYTES; // 2 = the enclosing "[]"
+    if (ring[drop].at >= cutoff && remaining <= SYSTEM_LOG_MAX_PERSISTED_ENTRIES && withinBytes) break;
+    bytes -= ring[drop].size;
+    drop += 1;
+  }
+  if (drop > 0) {
+    ring.splice(0, drop);
+    systemLogRingBytes = bytes;
+    systemLogStats.trims += 1;
+  }
+}
+
+// Replaces the ring with `newestFirst` entries (startup merge with the
+// persisted file), then applies the same retention and caps.
+function loadSystemLogRing(newestFirst) {
+  systemLogRing = [];
+  systemLogRingBytes = 0;
+  const cutoff = Date.now() - SYSTEM_LOG_RETENTION_MS;
+  for (let index = newestFirst.length - 1; index >= 0; index -= 1) {
+    const entry = newestFirst[index];
+    const at = Date.parse(entry && entry.timestamp);
+    // Unparseable or expired entries are skipped wherever they sit in the file.
+    if (Number.isFinite(at) && at >= cutoff) pushSystemLogRecord(entry, at);
+  }
+  systemLogEpoch += 1;
+  // A replaced list must advance the cursor even when it holds no entry, so a
+  // Webview already past the old cursor still accepts the replacement.
+  systemLogOrdinal += 1;
+  pruneSystemLogs();
+}
+
+function systemLogPersistPayload() {
+  return {
+    schema_id: "aiworkhub.dashboard_system_log.v1",
+    retention_days: 7,
+    max_bytes: SYSTEM_LOG_MAX_FILE_BYTES,
+    entries: systemLogEntriesNewestFirst(),
+  };
+}
+
+// Synchronous flush, for the moments that must be durable before returning:
+// deactivate, clear, repository rebind, initialize. Never on the per-line path.
 function flushSystemLogs() {
   if (systemLogFlushTimer) {
     clearTimeout(systemLogFlushTimer);
     systemLogFlushTimer = null;
   }
+  systemLogFlushEpoch += 1;
   if (!systemLogRepoRoot || !fs.existsSync(path.join(systemLogRepoRoot, ".aiworkhub", "project.json"))) return;
-  systemLogEntries = pruneSystemLogs(systemLogEntries);
   try {
-    atomicWriteJson(systemLogFile(systemLogRepoRoot), {
-      schema_id: "aiworkhub.dashboard_system_log.v1",
-      retention_days: 7,
-      max_bytes: SYSTEM_LOG_MAX_FILE_BYTES,
-      entries: systemLogEntries,
-    });
+    systemLogStats.writes += 1;
+    atomicWriteJson(systemLogFile(systemLogRepoRoot), systemLogPersistPayload());
   } catch (_err) {
     // Logging must never take the dashboard or MCP lifecycle down.
   }
 }
 
+// Debounced asynchronous flush: one write per burst. A request that arrives
+// while a write is in flight is coalesced into a single follow-up write.
+function flushSystemLogsAsync() {
+  if (systemLogFlushTimer) {
+    clearTimeout(systemLogFlushTimer);
+    systemLogFlushTimer = null;
+  }
+  if (systemLogWriteInFlight) {
+    systemLogWriteQueued = true;
+    return systemLogWriteInFlight;
+  }
+  systemLogWriteInFlight = (async () => {
+    try {
+      do {
+        systemLogWriteQueued = false;
+        const root = systemLogRepoRoot;
+        if (!root) return;
+        const epoch = systemLogFlushEpoch;
+        const payload = systemLogPersistPayload();
+        try {
+          await fs.promises.access(path.join(root, ".aiworkhub", "project.json"));
+        } catch (_err) {
+          return;
+        }
+        systemLogStats.writes += 1;
+        await atomicWriteJsonAsync(systemLogFile(root), payload, () => epoch === systemLogFlushEpoch);
+      } while (systemLogWriteQueued);
+    } catch (_err) {
+      // Logging must never take the dashboard or MCP lifecycle down.
+    } finally {
+      systemLogWriteInFlight = null;
+    }
+  })();
+  return systemLogWriteInFlight;
+}
+
 function scheduleSystemLogFlush() {
   if (!systemLogRepoRoot || systemLogFlushTimer) return;
-  systemLogFlushTimer = setTimeout(flushSystemLogs, 500);
+  systemLogFlushTimer = setTimeout(() => {
+    systemLogFlushTimer = null;
+    flushSystemLogsAsync();
+  }, SYSTEM_LOG_FLUSH_DEBOUNCE_MS);
+  if (typeof systemLogFlushTimer.unref === "function") systemLogFlushTimer.unref();
 }
 
 function bindSystemLogRepository(root) {
   if (!root || root === systemLogRepoRoot) return;
   flushSystemLogs();
-  const startupEntries = systemLogRepoRoot ? [] : systemLogEntries.slice();
+  const startupEntries = systemLogRepoRoot ? [] : systemLogEntriesNewestFirst();
   systemLogRepoRoot = root;
   let persisted = [];
   try {
@@ -9807,7 +9927,7 @@ function bindSystemLogRepository(root) {
   } catch (_err) {
     persisted = [];
   }
-  systemLogEntries = pruneSystemLogs([...startupEntries, ...persisted]);
+  loadSystemLogRing([...startupEntries, ...persisted]);
   scheduleSystemLogFlush();
 }
 
@@ -9832,30 +9952,90 @@ function sanitizeSystemLogText(value) {
   });
 }
 
+// O(1) per line: one serialization to learn the entry's size, one push onto the
+// ring, one timer check. No prune, no file write on this path. The ring is
+// trimmed in a batch once it passes its cap by the slack margin (and exactly,
+// by `pruneSystemLogs`, whenever it is read or persisted), and the file write
+// is the debounced asynchronous `flushSystemLogsAsync`.
 function recordSystemLog(value) {
   const raw = sanitizeSystemLogText(value);
   for (const candidate of raw.split(/\r?\n/)) {
     const message = candidate.trim().slice(0, SYSTEM_LOG_MAX_LINE_CHARS);
     if (!message) continue;
     const componentMatch = /^\[([^\]]{1,24})\]\s*/.exec(message);
-    systemLogEntries.unshift({
+    const now = new Date();
+    pushSystemLogRecord({
       sequence: ++systemLogSequence,
-      timestamp: new Date().toISOString(),
+      timestamp: now.toISOString(),
       level: systemLogLevel(message),
       component: componentMatch ? componentMatch[1] : "system",
       message: componentMatch ? message.slice(componentMatch[0].length) : message,
-    });
+    }, now.getTime());
   }
-  systemLogEntries = pruneSystemLogs(systemLogEntries);
+  if (
+    systemLogRing.length > SYSTEM_LOG_MAX_ENTRIES + SYSTEM_LOG_TRIM_SLACK_ENTRIES
+    || systemLogRingBytes > SYSTEM_LOG_MAX_FILE_BYTES + SYSTEM_LOG_TRIM_SLACK_BYTES
+  ) {
+    pruneSystemLogs();
+  }
   scheduleSystemLogFlush();
 }
 
-function systemLogSnapshot() {
-  return systemLogEntries.slice(0, SYSTEM_LOG_MAX_ENTRIES).map((entry) => ({ ...entry }));
+// Retained entries, newest first (the persisted and displayed order). Entry
+// objects are shared with the ring and never mutated after they are recorded.
+function systemLogEntriesNewestFirst() {
+  pruneSystemLogs();
+  const out = [];
+  for (let index = systemLogRing.length - 1; index >= 0; index -= 1) out.push(systemLogRing[index].entry);
+  return out;
+}
+
+// Without a view: the retained entries, newest first. With a view: that view's
+// payload fields (delta since its cursor); paintFullSnapshot reaches the log
+// only through this one name so its self-contained slice stays evaluable.
+function systemLogSnapshot(view) {
+  if (view) return systemLogViewFields(view);
+  return systemLogEntriesNewestFirst().slice(0, SYSTEM_LOG_MAX_ENTRIES).map((entry) => ({ ...entry }));
+}
+
+// Entries recorded after `cursor` (newest first). A cursor from another epoch
+// (list cleared or replaced) or a negative one yields the full retained list,
+// reported as since=0; the Webview applies since=0 as a replacement and any
+// other `since` as a prepend onto the list it holds at exactly that cursor.
+function systemLogDelta(cursor, epoch) {
+  pruneSystemLogs();
+  const since = epoch === systemLogEpoch && Number.isFinite(cursor) && cursor > 0 ? cursor : 0;
+  const entries = [];
+  for (let index = systemLogRing.length - 1; index >= 0 && entries.length < SYSTEM_LOG_MAX_ENTRIES; index -= 1) {
+    const record = systemLogRing[index];
+    if (record.ordinal <= since) break;
+    entries.push({ ...record.entry });
+  }
+  return { entries, since, cursor: systemLogOrdinal, epoch: systemLogEpoch };
+}
+
+function systemLogDeltaFields(delta) {
+  return {
+    system_logs: delta.entries,
+    system_log_since: delta.since,
+    system_log_cursor: delta.cursor,
+  };
+}
+
+// The per-view cursor advances only here, right before the payload is posted.
+function systemLogViewFields(view) {
+  const delta = systemLogDelta(view.systemLogCursor, view.systemLogEpoch);
+  view.systemLogCursor = delta.cursor;
+  view.systemLogEpoch = delta.epoch;
+  return systemLogDeltaFields(delta);
 }
 
 function clearSystemLogs() {
-  systemLogEntries = [];
+  systemLogRing = [];
+  systemLogRingBytes = 0;
+  systemLogEpoch += 1;
+  // Advance the cursor so a Webview already at the old one accepts the empty list.
+  systemLogOrdinal += 1;
   flushSystemLogs();
 }
 
@@ -12678,6 +12858,10 @@ class ViewState {
     // The one full snapshot request of this view still in the reader (on
     // time or awaiting its late reply); refreshes join it (NF-2026-02323).
     this.fullSnapshotFlight = null;
+    // Cursor into the system-log ring: the Webview is sent only entries newer
+    // than this, never the whole list. Epoch -1 forces a full first send.
+    this.systemLogCursor = 0;
+    this.systemLogEpoch = -1;
   }
 
   bindClient(client) {
@@ -12687,6 +12871,8 @@ class ViewState {
     ) {
       this.fullSnapshotPainted = false;
       this.snapshotDeltaCache = null;
+      this.systemLogCursor = 0;
+      this.systemLogEpoch = -1;
     }
     this.repoUriStr = client.repositoryIdentity.uriStr;
     this.repoId = client.repositoryIdentity.repoId;
@@ -13047,7 +13233,7 @@ function paintFullSnapshot(view, client, payload, options) {
     type: OUTBOUND_TYPES.snapshot,
     payload: sanitizeWebviewPayload({
       ...payload,
-      system_logs: systemLogSnapshot(),
+      ...systemLogSnapshot(view),
       ...runtimeRetentionSnapshotFields(),
     }),
   });
@@ -13116,7 +13302,7 @@ async function pushSnapshotOnce(view) {
           type: OUTBOUND_TYPES.snapshotSummary,
           payload: sanitizeWebviewPayload({
             ...summaryPayload,
-            system_logs: systemLogSnapshot(),
+            ...systemLogViewFields(view),
             ...runtimeRetentionSnapshotFields(),
           }),
         });
@@ -14615,12 +14801,27 @@ function handleInboundMessage(view, message) {
       pushLiveOutput(view, taskId, Number.isFinite(cursor) && cursor >= 0 ? cursor : 0);
       break;
     }
-    case "clearSystemLogs":
+    case "clearSystemLogs": {
       clearSystemLogs();
-      view.postMessage({ type: OUTBOUND_TYPES.systemLogs, payload: [] });
+      // Every view's cursor is invalidated by the epoch bump in clear; this
+      // view gets the emptied list as a full (since=0) replacement.
+      const cleared = systemLogDelta(0, -1);
+      view.systemLogEpoch = cleared.epoch;
+      view.systemLogCursor = cleared.cursor;
+      view.postMessage({ type: OUTBOUND_TYPES.systemLogs, payload: systemLogDeltaFields(cleared) });
       break;
+    }
+    case "requestSystemLogs": {
+      // The Webview could not apply a delta (reload, lost message): resend the
+      // full retained list and re-anchor this view's cursor.
+      const full = systemLogDelta(0, -1);
+      view.systemLogEpoch = full.epoch;
+      view.systemLogCursor = full.cursor;
+      view.postMessage({ type: OUTBOUND_TYPES.systemLogs, payload: systemLogDeltaFields(full) });
+      break;
+    }
     case "copySystemLogs": {
-      const text = systemLogEntries
+      const text = systemLogEntriesNewestFirst()
         .slice()
         .reverse()
         .map((entry) => `${entry.timestamp} ${entry.level.toUpperCase()} [${entry.component}] ${entry.message}`)
@@ -18519,7 +18720,12 @@ module.exports = {
     isLegacyAiWorkHubMuxPath,
     recordSystemLog,
     systemLogSnapshot,
+    systemLogDelta,
     clearSystemLogs,
+    bindSystemLogRepository,
+    flushSystemLogs,
+    flushSystemLogsAsync,
+    systemLogStats,
     migrateCodexConfigTomlText,
     migrateCodexConfigTomlRuntimePath,
     repairWorkspaceMcpConfigObject,
