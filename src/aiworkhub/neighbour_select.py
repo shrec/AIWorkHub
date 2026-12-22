@@ -50,6 +50,10 @@ DEV_BUDGET_PREFIX = "dev_budget"
 # Repository-wide invariants no testmap links to one module; they run whenever
 # a src/ module changed and do not count against the neighbour cap.
 INVARIANT_TESTS = ("tests/test_module_size_ratchet.py", "tests/test_os_dependency_boundary.py")
+# NF-2026-03016: owner's host switch. While this file exists no neighbour test is selected,
+# run or swept; delete it once the neighbour tests are refactored.
+NEIGHBOUR_TESTS_OFF = ".aiworkhub/config/neighbour_tests.off"
+NEIGHBOUR_TESTS_OFF_REASON = "neighbour_tests_disabled"
 # NF-2026-02162: the MCP schema-freeze gates (tests/mcp_*.py) run as subprocesses of
 # tests/test_mcp_contract_gates.py, so no call-graph lane links a tool-surface change to
 # them. Measured: dfa2ea6d changed two tool input schemas in server.py and was accepted
@@ -445,6 +449,8 @@ def select_neighbour_tests(
     )
 
     bounded = _bounded_limit(limit)
+    if (Path(repo_root) / NEIGHBOUR_TESTS_OFF).is_file():
+        return _empty(NEIGHBOUR_TESTS_OFF_REASON, bounded)
     try:
         changed_paths = tuple(changed_paths)
     except Exception:  # an unreadable path list selects through no lane, never raises

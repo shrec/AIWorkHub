@@ -665,6 +665,15 @@ def hermetic_manager_chat_seat(request: pytest.FixtureRequest, monkeypatch):
     monkeypatch.setattr(core, "_active_manager_chat_record", lambda: None)
 
 
+# NF-2026-03016: the owner's host switch (.aiworkhub/config/neighbour_tests.off) must not
+# reach tests that select against this checkout.
+@pytest.fixture(autouse=True)
+def hermetic_neighbour_tests_switch(monkeypatch):
+    from aiworkhub import neighbour_select
+
+    monkeypatch.setattr(neighbour_select, "NEIGHBOUR_TESTS_OFF", ".aiworkhub/config/neighbour_tests.off.hermetic")
+
+
 # NF-2026-01890: the first Hub Mail use in a fresh tmp home writes enabled=true and
 # ``hub_mail_net.ensure_listener`` then Popen-spawned a detached listener on
 # 0.0.0.0:47731 that nothing stopped, leaving orphans after the run. Stub

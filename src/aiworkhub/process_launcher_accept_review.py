@@ -7024,6 +7024,8 @@ def accept_review(
                     risk_profile.get("combined_tree_required")
                     or inherited_policy
                     or neighbour_selection.tests
+                    # NF-2026-03016: switching neighbour tests off keeps the merge gate.
+                    or neighbour_selection.reason == "neighbour_tests_disabled"
                 )
 
             # NF-2026-02541: the manager waits on this accept, so every host slot

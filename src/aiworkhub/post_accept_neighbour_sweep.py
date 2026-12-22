@@ -44,7 +44,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from . import accept_neighbour_tests, platform_io, quality_evidence
+from . import accept_neighbour_tests, neighbour_select, platform_io, quality_evidence
 from . import worker_workspace as _workspace
 
 # --- the accept-side contract ------------------------------------------------------
@@ -248,6 +248,11 @@ ACCEPT_COMMIT_LOOKUP_LIMIT = 20
 # Repositories with a sweep running in this process (bounded by concurrent sweeps).
 _ACTIVE_GUARD = threading.Lock()
 _ACTIVE_REPOS: set[str] = set()
+
+
+def _switched_off(repo: Any) -> bool:
+    """NF-2026-03016: the owner switched neighbour tests off; nothing is swept or held."""
+    return (Path(repo) / neighbour_select.NEIGHBOUR_TESTS_OFF).is_file()
 
 
 def runtime_dir(repo: Any) -> Path:
@@ -1363,6 +1368,9 @@ def run_sweep(
     :func:`start_retry_timer`); without one the plan stays recorded and ``reason`` says
     ``no_retry_scheduler`` -- the entries stay queued for the next sweep either way.
     """
+    if _switched_off(repo):
+        # Queued entries stay on disk; they are swept after the switch is removed.
+        return {"ran": False, "reason": neighbour_select.NEIGHBOUR_TESTS_OFF_REASON}
     result = _sweep_queue(repo, execute=execute, clock=clock, contains=contains)
     impact = record_queued_impact(repo, getattr(execute, IMPACT_RECORDER_ATTR, None))
     if impact is not None:
@@ -3025,6 +3033,8 @@ def _prune_evidence(repo: Any) -> None:
 
 def hold_state(repo: Any) -> dict[str, Any] | None:
     """The hold a red sweep set, else ``None``; an unreadable hold is held (fail closed)."""
+    if _switched_off(repo):
+        return None
     try:
         raw = hold_path(repo).read_bytes()
     except FileNotFoundError:
