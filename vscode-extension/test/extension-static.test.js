@@ -44,6 +44,10 @@ for (const title of commands.values()) {
 assert.strictEqual(pkg.contributes.viewsContainers.activitybar[0].id, "aiworkhub");
 assert.strictEqual(pkg.contributes.views.aiworkhub[0].id, "aiworkhub.view");
 assert.ok(pkg.contributes.configuration.properties["aiworkhub.refreshIntervalMs"]);
+// Dead dashboard code stays deleted: nothing instantiates DashboardViewProvider and
+// runtime-events.js (DashboardEventConsumer) has no consumer left.
+absent(ext, ["DashboardViewProvider", "DashboardEventConsumer", "runtime-events"], "deleted dashboard code");
+assert.ok(!fs.existsSync(path.join(root, "runtime-events.js")), "runtime-events.js must stay deleted");
 assert.strictEqual(pkg.contributes.configuration.properties["aiworkhub.enableCodexCallbackMux"], undefined);
 assert.strictEqual(pkg.contributes.configuration.properties["aiworkhub.enableVscodeLmBridge"].default, true);
 // NF-2026-02935: a repository's Exchange url, label and token live only in its own

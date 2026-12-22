@@ -18235,54 +18235,6 @@ class TaskOperationsViewProvider {
   }
 }
 
-class DashboardViewProvider {
-  constructor(extensionUri) {
-    this.extensionUri = extensionUri;
-  }
-
-  resolveWebviewView(webviewView) {
-    const view = new ViewState((msg) => {
-      if (sidebarView === webviewView) {
-        webviewView.webview.postMessage(msg);
-      }
-    });
-    webviewView.__aiworkhubViewState = view;
-
-    // VS Code does not guarantee an initial onDidChangeVisibility event when
-    // a view is first resolved. Seed the host-owned visibility state now so
-    // auto-refresh starts immediately instead of waiting for the user to hide
-    // the view, toggle Auto, or change the interval once.
-    view.setVisible(webviewView.visible);
-
-    webviewView.webview.onDidReceiveMessage((message) => handleInboundMessage(view, message));
-
-    // Push the active repository label once the Webview reports ready.
-    const pushRepoInfo = () => {
-      pushRepositoryInfo(view, activeRepoIdentity);
-    };
-    const repoMsgHandler = (message) => {
-      if (message && message.type === "ready") {
-        pushRepoInfo();
-      }
-    };
-    webviewView.webview.onDidReceiveMessage(repoMsgHandler);
-
-    if (typeof webviewView.onDidChangeVisibility === "function") {
-      webviewView.onDidChangeVisibility(() => {
-        view.setVisible(webviewView.visible);
-        if (webviewView.visible) {
-          runBackgroundTask("sidebar visibility refresh", () => pushSnapshot(view));
-        }
-      });
-    }
-    if (typeof webviewView.onDidDispose === "function") {
-      webviewView.onDidDispose(() => {
-        view.dispose();
-      });
-    }
-  }
-}
-
 function getHtmlForNavigatorWebview(webview, extensionUri) {
   const logoUri = webview.asWebviewUri(
     vscode.Uri.joinPath(extensionUri, "media", "aiworkhub-icon.png"),
