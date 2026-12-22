@@ -280,8 +280,9 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     worker MCP gate is satisfied, every required reviewer lens is selected and
     usable, no reviewer reported a defect (observations are allowed), nothing
     requires refinement, the accept preview was evaluated and is not blocked,
-    no destructive-diff check failed, and the effective risk tier is low or
-    medium. Each failing condition contributes one named reason.
+    no destructive-diff check failed, and the higher of the effective and the
+    card-declared risk tier is low or medium. Each failing condition
+    contributes one named reason.
     """
     from . import quality_evidence
 
@@ -361,7 +362,7 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
     if edited:
         reasons.append(f"{REASON_AUTO_SCOPE_TEST_EDITED}:{edited}")
 
-    tier = str(_mapping(packet.get("risk")).get("effective_tier") or "").strip().lower()
+    tier = _eligibility_tier(_mapping(packet.get("risk")), quality_evidence.RISK_TIERS)
     # NF-2026-02751: the class verdict narrows low/medium and (opt-in) widens high.
     earned = packet.get(PACKET_EARNED_AUTONOMY)
     if tier in ELIGIBLE_RISK_TIERS:
@@ -373,6 +374,25 @@ def eligibility(packet: Mapping[str, Any] | None) -> tuple[bool, list[str]]:
 
     unique = list(dict.fromkeys(reason[:300] for reason in reasons))[:MAX_REASONS]
     return not unique, unique
+
+
+def _eligibility_tier(risk: Mapping[str, Any], ranked_tiers: tuple[str, ...]) -> str:
+    """The tier eligibility and the earned-autonomy lookup are decided on.
+
+    NF-2026-03042: the higher, by ``ranked_tiers`` (``quality_evidence.RISK_TIERS``,
+    lowest first), of the measured ``effective_tier`` and the card's declared
+    ``card_declared_risk_tier``: a manager-declared high card is never
+    auto-accepted because its diff measured lower. Only a known declared tier
+    above a known effective tier raises it; a missing or unknown declared tier
+    keeps the effective tier, and an unknown effective tier stays unknown so
+    it is still refused (fail closed: a declared tier never makes it eligible).
+    """
+    effective = str(risk.get("effective_tier") or "").strip().lower()
+    declared = str(risk.get("card_declared_risk_tier") or "").strip().lower()
+    if effective in ranked_tiers and declared in ranked_tiers:
+        if ranked_tiers.index(declared) > ranked_tiers.index(effective):
+            return declared
+    return effective
 
 
 def eligibility_facts(packet: Mapping[str, Any] | None) -> dict[str, Any]:

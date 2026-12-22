@@ -200,6 +200,16 @@ def test_critical_is_never_eligible() -> None:
     assert LANE.eligibility(_packet("critical", widened))[0] is False
 
 
+def test_declared_high_card_uses_the_high_class_verdict_not_the_measured_one() -> None:
+    # NF-2026-03042: a medium-measured, high-declared card is looked up as high.
+    packet = _packet("medium", earned.decide(_cls("medium"), _history([]), widen_high=True))
+    packet["risk"]["card_declared_risk_tier"] = "high"
+    assert LANE.eligibility(packet) == (False, [f"{LANE.REASON_RISK_TIER}:high"])
+    widened = earned.decide(_cls("high"), _clean_high(), widen_high=True)
+    packet[LANE.PACKET_EARNED_AUTONOMY] = widened
+    assert LANE.eligibility(packet) == (True, [])
+
+
 def test_opt_in_switch_defaults_off() -> None:
     assert earned.widen_high_opt_in({}) is False
     assert earned.widen_high_opt_in({earned.ENV_WIDEN_HIGH: "0"}) is False

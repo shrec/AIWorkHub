@@ -202,6 +202,42 @@ def test_eligibility_is_pure() -> None:
     assert packet == before
 
 
+# NF-2026-03042: the card's declared tier is honoured, never only the measured one.
+
+
+@pytest.mark.parametrize("effective", ["low", "medium"])
+@pytest.mark.parametrize("declared", ["high", "Critical"])
+def test_declared_high_or_critical_card_is_refused_even_when_measured_lower(
+    effective: str, declared: str
+) -> None:
+    packet = _packet()
+    packet["risk"]["effective_tier"] = effective
+    packet["risk"]["card_declared_risk_tier"] = declared
+    assert auto_accept_lane.eligibility(packet) == (
+        False,
+        [f"{auto_accept_lane.REASON_RISK_TIER}:{declared.lower()}"],
+    )
+
+
+@pytest.mark.parametrize("declared", [None, "", "low", "medium", "bogus"])
+def test_lower_missing_or_unknown_declared_tier_keeps_todays_verdict(declared) -> None:
+    packet = _packet()
+    packet["risk"]["effective_tier"] = "medium"
+    if declared is not None:
+        packet["risk"]["card_declared_risk_tier"] = declared
+    assert auto_accept_lane.eligibility(packet) == (True, [])
+
+
+def test_declared_tier_never_makes_an_unknown_effective_tier_eligible() -> None:
+    packet = _packet()
+    packet["risk"]["effective_tier"] = ""
+    packet["risk"]["card_declared_risk_tier"] = "low"
+    assert auto_accept_lane.eligibility(packet) == (
+        False,
+        [f"{auto_accept_lane.REASON_RISK_TIER}:unknown"],
+    )
+
+
 # ---------------------------------------------------------------------------
 # load_config(): missing/unreadable is disabled; the repository ships enabled
 # ---------------------------------------------------------------------------
