@@ -57,13 +57,22 @@ MAX_ROUTE_ECHO_CHARS = 200
 SQLITE_BUSY_TIMEOUT_SECONDS = 5.0
 REQUEST_SOCKET_TIMEOUT_SECONDS = 30.0
 BODY_DRAIN_CHUNK_BYTES = 64 * 1024
-MAX_LISTED_PROBLEMS = 1000
+DEFAULT_PAGE_LIMIT = 100
+MAX_PAGE_LIMIT = 500
+MAX_PAGE_OFFSET = 1_000_000_000
+PAGE_NUMBER_RE = re.compile(r"[0-9]{1,10}")
 MAX_LISTED_HUBS = 1000
 MAX_CONFIRMATION_DETAILS = 50
 CONFIRMATION_QUERY_CHUNK = 500
 MAX_EVIDENCE_CASES = 200
 MAX_RELATED_PROBLEMS = 100
 MAX_VERSION_ROWS = 5000
+# Connection cap: request threads are IO-bound, so the default scales with the core count.
+CONNECTIONS_PER_CPU = 4
+MIN_MAX_CONNECTIONS = 8
+MAX_CONNECTIONS_LIMIT = 4096
+BUSY_REPLY_TIMEOUT_SECONDS = 1.0
+BUSY_DRAIN_TIMEOUT_SECONDS = 0.05
 
 MAX_LABEL_CHARS = 200
 MAX_TITLE_CHARS = 300
@@ -284,14 +293,22 @@ def _sql_in_list(values: Sequence[str]) -> str:
     return ", ".join(f"'{value}'" for value in values)
 
 
-SCHEMA = f"""
-CREATE TABLE IF NOT EXISTS hubs (
+# Schema history. Each step is (version, single SQL statements) and must be idempotent
+# (IF NOT EXISTS and the like); steps run in order inside the one BEGIN IMMEDIATE that
+# opens the store, which cannot hold executescript, so every statement stands alone.
+# Version 1 is the schema from before PRAGMA user_version was used. To change the
+# schema, append (2, (...)); never edit a released step.
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (
+        1,
+        (
+            """CREATE TABLE IF NOT EXISTS hubs (
     hub_id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
     version TEXT NOT NULL,
     last_seen TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS problems (
+)""",
+            f"""CREATE TABLE IF NOT EXISTS problems (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     signature TEXT NOT NULL UNIQUE,
     title TEXT NOT NULL,
@@ -302,9 +319,9 @@ CREATE TABLE IF NOT EXISTS problems (
     fixed_in_version TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS problems_status ON problems(status);
-CREATE TABLE IF NOT EXISTS reports (
+)""",
+            "CREATE INDEX IF NOT EXISTS problems_status ON problems(status)",
+            """CREATE TABLE IF NOT EXISTS reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     problem_id INTEGER NOT NULL REFERENCES problems(id),
     hub_id TEXT NOT NULL,
@@ -323,17 +340,20 @@ CREATE TABLE IF NOT EXISTS reports (
         OR (unmeasured = 0 AND measured_json IS NOT NULL
             AND lost_seconds IS NOT NULL AND lost_tokens IS NOT NULL)
     )
-);
-CREATE INDEX IF NOT EXISTS reports_problem ON reports(problem_id);
-CREATE TABLE IF NOT EXISTS confirmations (
+)""",
+            "CREATE INDEX IF NOT EXISTS reports_problem ON reports(problem_id)",
+            f"""CREATE TABLE IF NOT EXISTS confirmations (
     problem_id INTEGER NOT NULL REFERENCES problems(id),
     hub_id TEXT NOT NULL,
     version TEXT NOT NULL,
     verdict TEXT NOT NULL CHECK (verdict IN ({_sql_in_list(VERDICTS)})),
     created_at TEXT NOT NULL,
     UNIQUE (problem_id, hub_id, version)
-);
-"""
+)""",
+        ),
+    ),
+)
+LEGACY_SCHEMA_VERSION = 1
 
 
 class TokenError(ValueError):
@@ -591,7 +611,45 @@ class ExchangeStore:
             mode = str(conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
             if mode != "wal":
                 raise RuntimeError(f"sqlite refused WAL journal mode for {self.db_path}: {mode}")
-            conn.executescript(SCHEMA)
+            self.schema_version = self._migrate(conn, MIGRATIONS)
+
+    def _migrate(
+        self, conn: sqlite3.Connection, migrations: Sequence[tuple[int, Sequence[str]]]
+    ) -> int:
+        """Run every step newer than PRAGMA user_version in one BEGIN IMMEDIATE.
+
+        The version is read inside the transaction, so two processes opening the same
+        file take turns and the second one finds nothing left to do. A database that has
+        tables but user_version 0 predates versioning and counts as version 1. A database
+        newer than this code is refused. Returns the version the database is now at.
+        """
+        versions = [version for version, _statements in migrations]
+        if versions != list(range(1, len(versions) + 1)):
+            raise RuntimeError(f"migration versions must be 1..N in order; got {versions}")
+        latest = versions[-1]
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if current == 0 and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'problems'"
+            ).fetchone():
+                current = LEGACY_SCHEMA_VERSION
+            if current > latest:
+                raise RuntimeError(
+                    f"{self.db_path} has schema version {current}; this server only "
+                    f"understands up to {latest}; run a newer server"
+                )
+            for version, statements in migrations:
+                if version > current:
+                    for statement in statements:
+                        conn.execute(statement)
+            # PRAGMA takes no bound parameters; latest is an int from the list above.
+            conn.execute(f"PRAGMA user_version = {latest}")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+        return latest
 
     @contextlib.contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -851,7 +909,13 @@ class ExchangeStore:
             "truncated": len(rows) > MAX_LISTED_HUBS,
         }
 
-    def list_problems(self, status: str | None) -> dict[str, Any]:
+    def list_problems(
+        self, status: str | None, *, limit: int = DEFAULT_PAGE_LIMIT, offset: int = 0
+    ) -> dict[str, Any]:
+        if not 1 <= limit <= MAX_PAGE_LIMIT:
+            raise ValueError(f"limit must be 1..{MAX_PAGE_LIMIT}; got {limit}")
+        if not 0 <= offset <= MAX_PAGE_OFFSET:
+            raise ValueError(f"offset must be 0..{MAX_PAGE_OFFSET}; got {offset}")
         where = "WHERE p.status = ?" if status is not None else ""
         params: tuple[Any, ...] = (status,) if status is not None else ()
         # Ranking: problems with any measured report first, then summed measured
@@ -863,16 +927,21 @@ class ExchangeStore:
         with self._connect() as conn:
             rows = conn.execute(
                 f"{_PROBLEM_SELECT} {where} GROUP BY p.id ORDER BY n_measured = 0, "
-                "sum_lost_seconds DESC, sum_lost_tokens DESC, n_evidence DESC, p.id LIMIT ?",
-                (*params, MAX_LISTED_PROBLEMS + 1),
+                "sum_lost_seconds DESC, sum_lost_tokens DESC, n_evidence DESC, p.id "
+                "LIMIT ? OFFSET ?",
+                (*params, limit + 1, offset),
             ).fetchall()
-            problems = {
-                int(row["id"]): self._problem_dict(row) for row in rows[:MAX_LISTED_PROBLEMS]
-            }
+            # One extra row says whether another page follows. Confirmations are read
+            # only for the ids of the returned page.
+            problems = {int(row["id"]): self._problem_dict(row) for row in rows[:limit]}
             self._attach_confirmations(conn, problems)
+        has_more = len(rows) > limit
         return {
             "problems": list(problems.values()),
-            "truncated": len(rows) > MAX_LISTED_PROBLEMS,
+            "limit": limit,
+            "offset": offset,
+            "next_offset": offset + len(problems) if has_more else None,
+            "truncated": has_more,
         }
 
     def problem_detail(self, problem_id: int) -> dict[str, Any]:
@@ -1431,6 +1500,29 @@ def _html_document(title: str, body: str, *, body_class: str = "") -> str:
     )
 
 
+def _page_href(status_filter: str, limit: int, offset: int) -> str:
+    return (
+        f"/?status={_esc(status_filter)}&amp;limit={limit}"
+        f"&amp;offset={min(offset, MAX_PAGE_OFFSET)}"
+    )
+
+
+def _pager(problems: Mapping[str, Any], status_filter: str) -> str:
+    """Previous and next links; empty when everything fits on this one page."""
+    limit = int(problems.get("limit", DEFAULT_PAGE_LIMIT))
+    offset = int(problems.get("offset", 0))
+    links = []
+    if offset > 0:
+        href = _page_href(status_filter, limit, max(0, offset - limit))
+        links.append(f'<li><a class="pill" href="{href}" rel="prev">Previous page</a></li>')
+    if problems["truncated"]:
+        href = _page_href(status_filter, limit, offset + limit)
+        links.append(f'<li><a class="pill" href="{href}" rel="next">Next page</a></li>')
+    if not links:
+        return ""
+    return f'<nav aria-label="Problem pages"><ul class="pills">{"".join(links)}</ul></nav>'
+
+
 def render_page(
     hubs: Mapping[str, Any],
     problems: Mapping[str, Any],
@@ -1452,7 +1544,7 @@ def render_page(
         '<tr><td colspan="4" class="muted">No hubs yet.</td></tr>'
     )
     hubs_note = ", list truncated" if hubs["truncated"] else ""
-    problems_note = ", list truncated" if problems["truncated"] else ""
+    problems_note = ", more on the next page" if problems["truncated"] else ""
     shown = "all statuses" if status_filter == STATUS_FILTER_ALL else f"status {status_filter}"
     body = (
         _top_bar(user)
@@ -1466,7 +1558,8 @@ def render_page(
         "<th>Problem</th><th>Tool</th><th>Kind</th><th>Severity</th><th>Data</th>"
         "<th>Measured cost</th><th>Evidence</th><th>Status</th><th>Fixed in</th>"
         f"<th>Confirmations</th></tr></thead><tbody>{problem_rows}</tbody></table></div>"
-        '<p class="muted small">Ranked by summed measured lost seconds, then lost tokens, '
+        + _pager(problems, status_filter)
+        + '<p class="muted small">Ranked by summed measured lost seconds, then lost tokens, '
         "then evidence count. Unmeasured reports are counted, never summed.</p></section>"
         '<section class="panel" aria-labelledby="hubs-heading">'
         f'<h2 id="hubs-heading">Hubs <span class="muted">({len(hubs["hubs"])}{hubs_note})'
@@ -1731,9 +1824,12 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
         query = self._parse_query(raw_query)
         store = self.server.store
         if method == "GET" and route == "/api/v1/problems":
-            self._only_query(query, ("status",))
+            self._only_query(query, ("status", "limit", "offset"))
             status = self._single_choice(query, "status", PROBLEM_STATUSES)
-            self._send_json(HTTPStatus.OK, store.list_problems(status))
+            limit, offset = self._paging(query)
+            self._send_json(
+                HTTPStatus.OK, store.list_problems(status, limit=limit, offset=offset)
+            )
         elif method == "GET" and (match := PROBLEM_DETAIL_RE.fullmatch(route)):
             self._only_query(query, ())
             self._send_json(HTTPStatus.OK, store.problem_detail(_problem_id(match.group(1))))
@@ -1784,12 +1880,15 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
             return
         if method == "GET" and route == "/":
             query = self._parse_query(raw_query)
-            self._only_query(query, ("status",))
+            self._only_query(query, ("status", "limit", "offset"))
             status_filter = self._single_choice(query, "status", STATUS_FILTERS)
             status_filter = status_filter or STATUS_FILTER_ALL
+            limit, offset = self._paging(query)
             store = self.server.store
             problems = store.list_problems(
-                None if status_filter == STATUS_FILTER_ALL else status_filter
+                None if status_filter == STATUS_FILTER_ALL else status_filter,
+                limit=limit,
+                offset=offset,
             )
             page = render_page(
                 store.list_hubs(),
@@ -1907,6 +2006,30 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
         if len(values) != 1:
             raise _bad(f"{name} may be given once")
         return _choice(values[0], name, choices)
+
+    @staticmethod
+    def _single_int(
+        query: Mapping[str, list[str]], name: str, default: int, low: int, high: int
+    ) -> int:
+        """One decimal integer in low..high; absent means default, anything else is a 400."""
+        if name not in query:
+            return default
+        values = query[name]
+        if len(values) != 1:
+            raise _bad(f"{name} may be given once")
+        raw = values[0]
+        if PAGE_NUMBER_RE.fullmatch(raw) is None:
+            raise _bad(f"{name} must be a non-negative integer of at most 10 digits")
+        number = int(raw)
+        if not low <= number <= high:
+            raise _bad(f"{name} must be {low}..{high}; got {number}")
+        return number
+
+    @classmethod
+    def _paging(cls, query: Mapping[str, list[str]]) -> tuple[int, int]:
+        limit = cls._single_int(query, "limit", DEFAULT_PAGE_LIMIT, 1, MAX_PAGE_LIMIT)
+        offset = cls._single_int(query, "offset", 0, 0, MAX_PAGE_OFFSET)
+        return limit, offset
 
     @staticmethod
     def _only_query(query: Mapping[str, Any], allowed: Sequence[str]) -> None:
@@ -2080,6 +2203,32 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"{self.address_string()} [{_utc_now()}] http.server: {format}\n")
 
 
+def default_max_connections() -> int:
+    """Connection cap derived from the core count; request threads are IO-bound."""
+    return max(MIN_MAX_CONNECTIONS, (os.cpu_count() or 1) * CONNECTIONS_PER_CPU)
+
+
+def _busy_reply(limit: int) -> bytes:
+    body = json.dumps(
+        {
+            "error": "server_busy",
+            "reason": f"the server is at its limit of {limit} concurrent connections; retry shortly",
+            "status": int(HTTPStatus.SERVICE_UNAVAILABLE),
+        },
+        sort_keys=True,
+    ).encode("ascii")
+    head = (
+        "HTTP/1.1 503 Service Unavailable\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        "Retry-After: 1\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Content-Type-Options: nosniff\r\n"
+        "Connection: close\r\n\r\n"
+    )
+    return head.encode("ascii") + body
+
+
 class ExchangeServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -2090,10 +2239,21 @@ class ExchangeServer(ThreadingHTTPServer):
         token: str,
         *,
         access_log: bool,
+        max_connections: int | None = None,
     ) -> None:
         self.token = validate_token(token).encode("ascii")
         self.store = store
         self.access_log = access_log
+        limit = default_max_connections() if max_connections is None else max_connections
+        if isinstance(limit, bool) or not isinstance(limit, int) or not (
+            1 <= limit <= MAX_CONNECTIONS_LIMIT
+        ):
+            raise ValueError(f"max_connections must be 1..{MAX_CONNECTIONS_LIMIT}; got {limit!r}")
+        self.max_connections = limit
+        # One slot per connection thread: taken in process_request (the accept loop),
+        # given back when the connection thread ends. Never blocks the accept loop.
+        self._connection_slots = threading.BoundedSemaphore(limit)
+        self._busy_reply = _busy_reply(limit)
         # Browser login state lives in this process only: a restart logs everyone out.
         self.sessions = SessionStore()
         self.throttle = LoginThrottle()
@@ -2102,6 +2262,38 @@ class ExchangeServer(ThreadingHTTPServer):
         # login floods cost one CPU core at most.
         self.login_lock = threading.Lock()
         super().__init__(address, ExchangeRequestHandler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._connection_slots.acquire(blocking=False):
+            self._refuse_busy(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    def _refuse_busy(self, request: Any) -> None:
+        """Answer 503 and close within a short bound; the request itself is never parsed.
+
+        One bounded read swallows a request that is already in flight, so closing does
+        not reset the connection and discard the reply on the client side.
+        """
+        try:
+            request.settimeout(BUSY_REPLY_TIMEOUT_SECONDS)
+            request.sendall(self._busy_reply)
+            request.settimeout(BUSY_DRAIN_TIMEOUT_SECONDS)
+            request.recv(BODY_DRAIN_CHUNK_BYTES)
+        except OSError:
+            pass  # the peer is gone or too slow: closing is all that is left to do
+        finally:
+            self.shutdown_request(request)
 
 
 # --------------------------------------------------------------------------- startup
@@ -2136,12 +2328,23 @@ def load_token(path: Path | None) -> str:
 
 
 def build_server(
-    host: str, port: int, data_dir: Path, token: str, *, access_log: bool = False
+    host: str,
+    port: int,
+    data_dir: Path,
+    token: str,
+    *,
+    access_log: bool = False,
+    max_connections: int | None = None,
 ) -> ExchangeServer:
     """Validate the token, open the store and bind; serve with serve_forever()."""
     validate_token(token)
-    return ExchangeServer((host, port), ExchangeStore(Path(data_dir)), token,
-                          access_log=access_log)
+    return ExchangeServer(
+        (host, port),
+        ExchangeStore(Path(data_dir)),
+        token,
+        access_log=access_log,
+        max_connections=max_connections,
+    )
 
 
 def _port(value: str) -> int:
@@ -2152,6 +2355,20 @@ def _port(value: str) -> int:
     if not 0 <= port <= 65535:
         raise argparse.ArgumentTypeError(f"port must be 0..65535; got {port}")
     return port
+
+
+def _max_connections(value: str) -> int:
+    try:
+        count = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"max connections must be an integer; got {value!r}"
+        ) from None
+    if not 1 <= count <= MAX_CONNECTIONS_LIMIT:
+        raise argparse.ArgumentTypeError(
+            f"max connections must be 1..{MAX_CONNECTIONS_LIMIT}; got {count}"
+        )
+    return count
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -2179,6 +2396,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="file holding the shared access token; the server refuses to start without it",
     )
     parser.add_argument("--quiet", action="store_true", help="disable the access log")
+    parser.add_argument(
+        "--max-connections",
+        type=_max_connections,
+        default=None,
+        help="most connections served at once; over the cap the server answers 503 "
+        f"(default: {CONNECTIONS_PER_CPU} per CPU core, at least {MIN_MAX_CONNECTIONS}; "
+        f"1..{MAX_CONNECTIONS_LIMIT})",
+    )
     return parser.parse_args(argv)
 
 
@@ -2242,7 +2467,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"aiworkhub_exchange: refusing to start: {exc}", file=sys.stderr)
         return 2
     try:
-        server = build_server(args.host, args.port, args.data, token, access_log=not args.quiet)
+        server = build_server(
+            args.host,
+            args.port,
+            args.data,
+            token,
+            access_log=not args.quiet,
+            max_connections=args.max_connections,
+        )
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         print(f"aiworkhub_exchange: cannot start: {exc}", file=sys.stderr)
         return 1

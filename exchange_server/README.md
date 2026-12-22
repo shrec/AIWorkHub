@@ -40,9 +40,16 @@ the Python standard library (3.12+) and imports nothing from `aiworkhub`.
    | `--data` | `exchange_server/data/` | Directory for the sqlite store and `users.json`. |
    | `--token-file` | required | File with the shared token. |
    | `--quiet` | off | Turn off the access log. |
+   | `--max-connections` | 4 per CPU core, at least 8 | Most connections served at once, 1 to 4096. |
 
    The server refuses to start (exit code 2) when the token file is missing,
    unreadable, empty, or the token does not meet the rule above.
+
+   `--max-connections` caps the request threads. Beyond the cap the server does
+   not queue: it answers `503 Service Unavailable` with `Retry-After: 1` within a
+   moment and closes the connection. The default is derived from `os.cpu_count()`,
+   so a bigger machine takes more connections. Raise the flag only when requests
+   are slow because of I/O wait rather than CPU.
 
 3. Create your login account for the browser page:
 
@@ -139,7 +146,7 @@ missing type answers 415. Only `POST /login` takes a form
 | --- | --- | --- |
 | `POST /api/v1/hello` | `{hub_id, label, version}` | Upserts the hub and its `last_seen`. |
 | `POST /api/v1/reports` | see below | `{problem_id, merged}` |
-| `GET /api/v1/problems` | optional `?status=new\|pulled\|converted\|rejected\|fixed` | Ranked problems. |
+| `GET /api/v1/problems` | optional `?status=new\|pulled\|converted\|rejected\|fixed`, `limit`, `offset` | One page of ranked problems, see [Paging](#paging). |
 | `GET /api/v1/hubs` | none | Known hubs. |
 | `GET /api/v1/problems/<id>` | none | One problem with its evidence cases, opinions and related problems. `404` for an unknown id. |
 | `GET /api/v1/versions` | none | Per hub, the problems it reported that are fixed in a newer version. |
@@ -153,7 +160,7 @@ The browser pages use the login session instead of the token:
 | `GET /login` | none | The login form. |
 | `POST /login` | form `username`, `password` | `303` to `/` with the session cookie, `401` on a wrong login, `429` when throttled. |
 | `POST /logout` | none | Drops the session, `303` to `/login`. |
-| `GET /` | optional `?status=new\|pulled\|converted\|rejected\|fixed\|all` | The dashboard (HTML, no JavaScript). Without a session: `303` to `/login`. |
+| `GET /` | optional `?status=new\|pulled\|converted\|rejected\|fixed\|all`, `limit`, `offset` | The dashboard (HTML, no JavaScript): one page of problems with Previous and Next links. Without a session: `303` to `/login`. |
 | `GET /problems/<id>` | none | The problem detail page. Without a session: `303` to `/login`. |
 | `GET /versions` | none | Per hub, the problems fixed in a newer version. Without a session: `303` to `/login`. |
 
@@ -191,6 +198,23 @@ a reason.
   instead. When a problem has no measured report its sums are `null`, and the
   page shows `unmeasured` rather than `0`.
 - `opinion` is stored as an opinion only. Ranking never uses it.
+
+### Paging
+
+`GET /api/v1/problems` and the dashboard return one page of the ranked list.
+
+- `limit` is the page size: 1 to 500, default 100.
+- `offset` is how many ranked problems to skip: 0 to 1000000000, default 0.
+- Each value is a plain decimal integer and may be given once. Anything else
+  (`limit=0`, `limit=501`, `offset=-1`, `limit=abc`) answers `400` with a reason.
+- The API reply is `{problems, limit, offset, next_offset, truncated}`.
+  `truncated` is `true` when more problems follow, and then `next_offset` is the
+  `offset` of the next page; otherwise both say the list ends here.
+- Ties keep a stable order (oldest problem id first), so walking the pages with
+  `next_offset` visits each problem once while no report arrives in between.
+- Confirmations are read only for the problems on the returned page.
+- The dashboard takes the same `limit` and `offset` beside `status`, and shows
+  Previous page and Next page links.
 
 ### Problem detail
 
@@ -237,10 +261,12 @@ problems, so it is never reported as having none by mistake. The reply is capped
 `409` (`fix_not_evidenced`) means a `fixed` status was refused because the
 confirmations do not prove the fix; the `reason` names what is missing or which hub
 contradicts it.
-`400` means the JSON is malformed or a field is invalid. `404` means an unknown
+`400` means the JSON is malformed, a field is invalid, or `limit` or `offset` is
+out of range. `404` means an unknown
 route or problem. `411` means `Content-Length` is missing. `413` means the body is
-over 256 KiB. `415` means the wrong `Content-Type`. Every API error body is
-`{error, reason, status}`.
+over 256 KiB. `415` means the wrong `Content-Type`. `503` means the server is at its
+`--max-connections` limit; it carries `Retry-After: 1`, so retry shortly. Every API
+error body is `{error, reason, status}`.
 
 ## Storage
 
@@ -250,6 +276,20 @@ transaction. `exchange_server/data/` is gitignored.
 
 The tables are `hubs`, `problems`, `reports` and `confirmations`. Login accounts
 are in `users.json` beside the database; sessions are never written to disk.
+
+### Schema versions
+
+The schema version lives in `PRAGMA user_version`. At start-up the server runs
+every migration step newer than the stored version, in order, inside one
+`BEGIN IMMEDIATE`. A step that fails rolls the whole run back, and two servers
+opening the same file take turns. Each step is idempotent and holds single SQL
+statements. A new schema change is a new, higher step in `MIGRATIONS`; a released
+step is never edited.
+
+A database created before versioning (tables present, `user_version` 0) counts as
+version 1 and opens with all its data. A database whose version is newer than the
+server knows is refused at start-up (exit code 1) and left untouched; run a newer
+server on it.
 
 ## Tests
 

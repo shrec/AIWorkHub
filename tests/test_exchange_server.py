@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import functools
 import hashlib
 import http.client
@@ -18,9 +19,11 @@ import io
 import json
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -62,6 +65,9 @@ OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirec
 
 OWNER = "owner"
 OWNER_PASSWORD = "correct horse battery staple"
+# A login runs PBKDF2 with >= 600000 iterations on the server; on a loaded machine that can
+# outlast 5 s, so the client waits as long as the server's own socket timeout allows.
+CLIENT_TIMEOUT_SECONDS = 30
 CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'"
 
 
@@ -111,7 +117,7 @@ class Client:
         if cookie is not None:
             req.add_header("Cookie", cookie)
         try:
-            with OPENER.open(req, timeout=5) as resp:
+            with OPENER.open(req, timeout=CLIENT_TIMEOUT_SECONDS) as resp:
                 return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as err:
             with err:
@@ -153,7 +159,7 @@ class Client:
         return body.decode("utf-8")
 
     def raw_post(self, path: str, headers: list[tuple[str, str]]) -> tuple[int, bytes]:
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=5)
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=CLIENT_TIMEOUT_SECONDS)
         try:
             conn.putrequest("POST", path)
             for name, value in headers:
@@ -165,13 +171,14 @@ class Client:
             conn.close()
 
 
-@pytest.fixture
-def client(tmp_path: Path) -> Iterator[Client]:
+@contextlib.contextmanager
+def _serve(base: Path, **options: Any) -> Iterator[Client]:
+    """A server on 127.0.0.1 port 0 with one owner account, served from a thread."""
     token = "test-" + secrets.token_hex(16)
-    data = tmp_path / "data"
-    data.mkdir()
+    data = base / "data"
+    data.mkdir(parents=True, exist_ok=True)
     (data / "users.json").write_text(json.dumps({OWNER: _owner_record()}), encoding="utf-8")
-    server = exchange.build_server("127.0.0.1", 0, data, token)
+    server = exchange.build_server("127.0.0.1", 0, data, token, **options)
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
@@ -183,6 +190,12 @@ def client(tmp_path: Path) -> Iterator[Client]:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[Client]:
+    with _serve(tmp_path) as served:
+        yield served
 
 
 def sig(label: str) -> str:
@@ -1116,3 +1129,284 @@ def test_set_password_on_a_tty_asks_twice(
     assert not (data / "users.json").exists()
     assert exchange.main(["set-password", "alice", "--data", str(data)]) == 0
     assert "alice" in json.loads((data / "users.json").read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------- connection cap
+
+NOW = "2026-01-01T00:00:00Z"
+
+
+@pytest.mark.wall_clock_bound
+def test_connection_cap_answers_503_quickly_and_slots_come_back(tmp_path: Path) -> None:
+    from conftest import wall_clock_scale
+
+    scale = wall_clock_scale()
+    with _serve(tmp_path, max_connections=2) as client:
+        assert client.server.max_connections == 2
+        holders = [
+            socket.create_connection((client.host, client.port), timeout=5) for _ in range(2)
+        ]
+        try:
+            started = time.monotonic()
+            status, headers, body = client.request("GET", "/api/v1/hubs")
+            assert time.monotonic() - started < 3.0 * scale
+            assert status == 503
+            assert headers["Retry-After"] == "1" and headers["Connection"] == "close"
+            reply = json.loads(body)
+            assert reply["error"] == "server_busy" and reply["status"] == 503
+            assert "limit of 2" in reply["reason"]
+        finally:
+            for holder in holders:
+                holder.close()
+        deadline = time.monotonic() + 5.0 * scale
+        status = 0
+        while status != 200 and time.monotonic() < deadline:
+            status = client.request("GET", "/api/v1/hubs")[0]
+            time.sleep(0.02)
+        assert status == 200, "the slots of the closed connections were not given back"
+        # More sequential requests than slots: every finished request freed its slot.
+        assert [client.request("GET", "/api/v1/hubs")[0] for _ in range(6)] == [200] * 6
+
+
+def test_default_connection_cap_derives_from_cpu_count_and_flag_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(exchange.os, "cpu_count", lambda: 16)
+    assert exchange.default_max_connections() == 16 * exchange.CONNECTIONS_PER_CPU
+    monkeypatch.setattr(exchange.os, "cpu_count", lambda: None)
+    assert exchange.default_max_connections() == exchange.MIN_MAX_CONNECTIONS
+    assert exchange.parse_args(["--token-file", "t"]).max_connections is None
+    assert exchange.parse_args(["--token-file", "t", "--max-connections", "7"]).max_connections == 7
+    for bad in ("0", "-1", "many", str(exchange.MAX_CONNECTIONS_LIMIT + 1)):
+        with pytest.raises(SystemExit):
+            exchange.parse_args(["--token-file", "t", "--max-connections", bad])
+    token = "test-" + secrets.token_hex(16)
+    with pytest.raises(ValueError, match="max_connections"):
+        exchange.build_server("127.0.0.1", 0, tmp_path / "data", token, max_connections=0)
+    with _serve(tmp_path / "default") as client:
+        assert client.server.max_connections == exchange.default_max_connections()
+
+
+# --------------------------------------------------------------------------- migrations
+
+
+def _user_version(db_path: Path) -> int:
+    conn = sqlite3.connect(db_path)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _set_user_version(db_path: Path, version: int) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_fresh_database_is_stamped_with_the_latest_schema_version(tmp_path: Path) -> None:
+    versions = [version for version, _statements in exchange.MIGRATIONS]
+    assert versions == list(range(1, len(versions) + 1))
+    store = exchange.ExchangeStore(tmp_path / "data")
+    assert store.schema_version == versions[-1]
+    assert _user_version(store.db_path) == versions[-1]
+    again = exchange.ExchangeStore(tmp_path / "data")
+    assert again.schema_version == versions[-1] and _user_version(again.db_path) == versions[-1]
+
+
+def test_unversioned_database_opens_as_version_one_without_data_loss(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    store = exchange.ExchangeStore(data)
+    added = store.add_report(exchange.validate_report(report("hub-a", sig("old"))), NOW)
+    store.confirm(
+        added["problem_id"],
+        {"hub_id": "hub-b", "version": "1.0.0", "verdict": "confirmed_fixed"},
+        NOW,
+    )
+    # What a database from before versioning looks like: the same tables, user_version 0.
+    _set_user_version(store.db_path, 0)
+    assert _user_version(store.db_path) == 0
+
+    reopened = exchange.ExchangeStore(data)
+    assert reopened.schema_version == len(exchange.MIGRATIONS)
+    assert _user_version(reopened.db_path) == len(exchange.MIGRATIONS)
+    listing = reopened.list_problems(None)
+    assert [problem["id"] for problem in listing["problems"]] == [added["problem_id"]]
+    assert listing["problems"][0]["evidence_count"] == 1
+    assert listing["problems"][0]["confirmations"]["confirmed_fixed"] == 1
+    assert {hub["hub_id"] for hub in reopened.list_hubs()["hubs"]} == {"hub-a", "hub-b"}
+
+
+def test_migration_steps_run_in_order_once_and_roll_back_as_a_whole(tmp_path: Path) -> None:
+    store = exchange.ExchangeStore(tmp_path / "data")
+    step2 = (2, ("CREATE TABLE IF NOT EXISTS extra_two (x INTEGER)",))
+    step3 = (
+        3,
+        ("CREATE TABLE IF NOT EXISTS extra_three (x INTEGER)", "INSERT INTO extra_two VALUES (1)"),
+    )
+    steps = (*exchange.MIGRATIONS, step2, step3)
+
+    def tables(conn: sqlite3.Connection) -> set[str]:
+        return {
+            row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+
+    with store._connect() as conn:
+        assert store._migrate(conn, steps) == 3
+        assert store._migrate(conn, steps) == 3, "a second run finds nothing left to do"
+        assert conn.execute("SELECT COUNT(*) FROM extra_two").fetchone()[0] == 1
+        broken = (*steps, (4, ("CREATE TABLE extra_four (x INTEGER)", "THIS IS NOT SQL")))
+        with pytest.raises(sqlite3.Error):
+            store._migrate(conn, broken)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert "extra_four" not in tables(conn), "a failed step rolls the whole run back"
+        assert not conn.in_transaction
+        gap = (*exchange.MIGRATIONS, (3, ("SELECT 1",)))
+        with pytest.raises(RuntimeError, match="in order"):
+            store._migrate(conn, gap)
+        assert not conn.in_transaction
+
+
+def test_database_from_a_newer_server_is_refused_untouched(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    store = exchange.ExchangeStore(data)
+    store.hello({"hub_id": "hub-a", "label": "A", "version": "1.0.0"}, NOW)
+    _set_user_version(store.db_path, 99)
+    with pytest.raises(RuntimeError, match="schema version 99"):
+        exchange.ExchangeStore(data)
+    assert _user_version(store.db_path) == 99
+    assert [hub["hub_id"] for hub in store.list_hubs()["hubs"]] == ["hub-a"]
+
+
+# --------------------------------------------------------------------------- pagination
+
+
+def _seed_problems(client: Client, count: int) -> list[int]:
+    return [
+        client.call(
+            "POST", "/api/v1/reports", report("hub-a", sig(f"page-{i}"), title=f"paged {i}")
+        )["problem_id"]
+        for i in range(count)
+    ]
+
+
+def test_problem_list_pages_with_limit_and_offset(client: Client) -> None:
+    ids = _seed_problems(client, 5)
+    full = client.call("GET", "/api/v1/problems")
+    assert (full["limit"], full["offset"]) == (100, 0)
+    assert full["truncated"] is False and full["next_offset"] is None
+    assert [problem["id"] for problem in full["problems"]] == ids
+
+    first = client.call("GET", "/api/v1/problems?limit=2")
+    assert [problem["id"] for problem in first["problems"]] == ids[:2]
+    assert first["truncated"] is True and first["next_offset"] == 2 and first["limit"] == 2
+    last = client.call("GET", "/api/v1/problems?limit=2&offset=4")
+    assert [problem["id"] for problem in last["problems"]] == ids[4:]
+    assert last["truncated"] is False and last["next_offset"] is None and last["offset"] == 4
+    beyond = client.call("GET", "/api/v1/problems?limit=2&offset=5")
+    assert beyond["problems"] == [] and beyond["truncated"] is False
+    filtered = client.call("GET", "/api/v1/problems?status=new&limit=1&offset=1")
+    assert [problem["id"] for problem in filtered["problems"]] == ids[1:2]
+
+    walked: list[int] = []
+    offset: int | None = 0
+    while offset is not None:
+        page = client.call("GET", f"/api/v1/problems?limit=2&offset={offset}")
+        walked += [problem["id"] for problem in page["problems"]]
+        offset = page["next_offset"]
+    assert walked == ids
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "limit=0",
+        "limit=501",
+        "limit=-1",
+        "limit=abc",
+        "limit=",
+        "limit=1.5",
+        "limit=99999999999",
+        "offset=-1",
+        "offset=1000000001",
+        "offset=x",
+        "limit=2&limit=3",
+        "offset=1&offset=2",
+    ],
+)
+def test_problem_list_refuses_out_of_range_paging(client: Client, query: str) -> None:
+    status, _headers, body = client.request("GET", "/api/v1/problems?" + query)
+    assert status == 400, body
+    assert json.loads(body)["error"] == "invalid_request"
+
+
+def test_problem_list_accepts_the_paging_bounds(client: Client) -> None:
+    _seed_problems(client, 1)
+    top = client.call("GET", "/api/v1/problems?limit=500&offset=0")
+    assert top["limit"] == 500 and len(top["problems"]) == 1
+    assert client.call("GET", "/api/v1/problems?limit=1")["limit"] == 1
+    far = client.call("GET", f"/api/v1/problems?offset={exchange.MAX_PAGE_OFFSET}")
+    assert far["problems"] == [] and far["truncated"] is False
+    store = client.server.store
+    for kwargs in ({"limit": 0}, {"limit": 501}, {"offset": -1}):
+        with pytest.raises(ValueError):
+            store.list_problems(None, **kwargs)
+
+
+def test_confirmations_load_only_for_the_returned_page(
+    client: Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ids = _seed_problems(client, 5)
+    for problem_id in (ids[0], ids[4]):
+        client.call(
+            "POST",
+            f"/api/v1/problems/{problem_id}/confirmations",
+            {"hub_id": "hub-b", "version": "1.0.0", "verdict": "confirmed_fixed"},
+        )
+    statements: list[str] = []
+    original = exchange.ExchangeStore._connect
+
+    @contextlib.contextmanager
+    def traced(self: Any) -> Iterator[sqlite3.Connection]:
+        with original(self) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(exchange.ExchangeStore, "_connect", traced)
+
+    def confirmation_queries() -> list[str]:
+        return [text for text in statements if "FROM confirmations" in text]
+
+    page = client.call("GET", "/api/v1/problems?limit=2")
+    assert [problem["id"] for problem in page["problems"]] == ids[:2]
+    assert [problem["confirmations"]["confirmed_fixed"] for problem in page["problems"]] == [1, 0]
+    queries = confirmation_queries()
+    assert len(queries) == 1
+    marks = re.search(r"IN \(([0-9?, ]+)\)", queries[0])
+    assert marks is not None and len(marks.group(1).split(",")) == 2
+    statements.clear()
+    empty = client.call("GET", "/api/v1/problems?limit=2&offset=50")
+    assert empty["problems"] == [] and confirmation_queries() == []
+
+
+def test_dashboard_pages_with_limit_and_offset(client: Client) -> None:
+    _seed_problems(client, 3)
+    first = client.page("/?limit=1")
+    assert "paged 0" in first and "paged 1" not in first
+    assert 'rel="next"' in first and 'rel="prev"' not in first
+    assert 'href="/?status=all&amp;limit=1&amp;offset=1"' in first
+    middle = client.page("/?limit=1&offset=1")
+    assert "paged 1" in middle and "paged 0" not in middle and "paged 2" not in middle
+    assert 'href="/?status=all&amp;limit=1&amp;offset=0"' in middle
+    assert 'href="/?status=all&amp;limit=1&amp;offset=2"' in middle
+    last = client.page("/?status=new&limit=1&offset=2")
+    assert "paged 2" in last and 'rel="next"' not in last and 'rel="prev"' in last
+    whole = client.page("/")
+    assert all(f"paged {i}" in whole for i in range(3))
+    assert 'rel="next"' not in whole and 'rel="prev"' not in whole
+    cookie = client.session_cookie()
+    for path in ("/?limit=0", "/?limit=501", "/?offset=-1", "/?limit=1&limit=2"):
+        assert client.request("GET", path, auth=None, cookie=cookie)[0] == 400, path
