@@ -2344,7 +2344,9 @@ def other_candidate_report_digests(
             row.get("path")
             for row in report[REVIEWER_INSPECTED_FILES_KEY]
             if row.get("sha256") is not None
-        } == set(candidate_changed_path_hashes or ()):
+        } == {
+            path for path, sealed in candidate_changed_path_hashes.items() if sealed is not None
+        }:
             continue
         provider = _report_provider(report)
         digest = reviewer_report_body_digest(report)
@@ -2476,12 +2478,16 @@ def reviewer_report_unbound_to_candidate(
 def _inspected_candidate_paths(
     report: Any, changed_path_hashes: Mapping[str, Any]
 ) -> set[str]:
-    """The candidate paths ``report``'s ``inspected_files`` bind with an equal hash."""
+    """The candidate paths ``report``'s ``inspected_files`` bind with an equal hash.
+
+    NF-2026-03032: the card seals a deleted path as ``None``.  It has no bytes
+    to read, so no row can be missing for it.
+    """
 
     rows = report.get(REVIEWER_INSPECTED_FILES_KEY) if isinstance(report, Mapping) else None
     if not isinstance(rows, list) or len(rows) > MAX_REVIEWER_INSPECTED_FILES:
         return set()
-    covered: set[str] = set()
+    covered: set[str] = {path for path, sealed in changed_path_hashes.items() if sealed is None}
     for row in rows:
         if not isinstance(row, Mapping):
             continue

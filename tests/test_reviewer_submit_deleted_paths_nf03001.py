@@ -83,6 +83,19 @@ def test_null_hash_on_a_hashed_path_is_unbound_in_the_fold() -> None:
     assert not quality_evidence.inspected_report_hashes_bound(report, HASHES)
 
 
+def test_card_sealed_deletion_is_not_a_missing_path() -> None:
+    """NF-2026-03032: the card seals a deleted path as None, the packet omits it."""
+
+    sealed = {**HASHES, OLD: None}
+    for rows in ([NEW_ROW, OTHER_ROW], [OLD_ROW, NEW_ROW, OTHER_ROW]):
+        report = {"lens": "correctness", "findings": [], "inspected_files": rows}
+        assert quality_evidence.reviewer_report_missing_paths(report, sealed) == ()
+        assert quality_evidence.blind_lens_missing_paths([report], sealed) == {}
+        assert quality_evidence.inspected_report_hashes_bound(report, sealed)
+    partial = {"findings": [], "inspected_files": [OLD_ROW, NEW_ROW]}
+    assert quality_evidence.reviewer_report_missing_paths(partial, sealed) == (OTHER,)
+
+
 def test_deletion_claim_for_a_hashed_path_is_refused_naming_the_index() -> None:
     rows, reason = mcp._inspected_file_rows(
         PACKET, [OLD_ROW, {"path": NEW, "sha256": None}]
