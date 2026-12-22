@@ -4932,11 +4932,24 @@ function createVscodeLmActivityJournal(request) {
       (typeof process.getuid !== "function" || metadata.uid === process.getuid())));
   // Windows named and opened snapshots expose different dev values (NF1270); inode is stable.
   const key = metadata => (process.platform === "win32" ? "" : String(metadata.dev) + ":") + String(metadata.ino);
+  // The AppContainer lane denies realpath of some ancestors (EPERM/EACCES); fall back to the resolved path
+  // there, the same way vscode-extension/test/isolated-test-env.js does.
+  const realpathOrResolved = value => {
+    try { return fs.realpathSync.native(value); } catch (error) {
+      if (!error || (error.code !== "EPERM" && error.code !== "EACCES")) throw error;
+      return path.resolve(value);
+    }
+  };
   const append = fields => {
     // No mkdir/chmod of host directories; only this already-owned request home.
-    for (let ancestor = home;; ancestor = path.dirname(ancestor)) {
-      const meta = fs.lstatSync(ancestor);
-      if (meta.isSymbolicLink() || !samePath(fs.realpathSync(ancestor), ancestor)) throw new Error("vscode_lm_activity_path_escape");
+    for (let ancestor = home; ; ancestor = path.dirname(ancestor)) {
+      let meta;
+      try { meta = fs.lstatSync(ancestor); } catch (error) {
+        // ponytail: host runs inspect all ancestors; the sandbox lane denies lstat of the drive root, so stop there.
+        if (ancestor !== home && error && (error.code === "EPERM" || error.code === "EACCES")) break;
+        throw error;
+      }
+      if (meta.isSymbolicLink() || !samePath(realpathOrResolved(ancestor), ancestor)) throw new Error("vscode_lm_activity_path_escape");
       if (path.dirname(ancestor) === ancestor) break;
     }
     const parent = fs.lstatSync(home);
@@ -4959,7 +4972,7 @@ function createVscodeLmActivityJournal(request) {
       const opened = fs.fstatSync(fd), named = fs.lstatSync(file);
       const parentNow = fs.lstatSync(home);
       if (parentNow.isSymbolicLink() || key(parentNow) !== key(parent) ||
-          !samePath(fs.realpathSync(home), home) || !samePath(fs.realpathSync(file), file)) {
+          !samePath(realpathOrResolved(home), home) || !samePath(realpathOrResolved(file), file)) {
         throw new Error("vscode_lm_activity_path_escape");
       }
       if (!metadataSafe(opened) || !metadataSafe(named) || key(opened) !== key(named) ||

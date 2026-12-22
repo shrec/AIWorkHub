@@ -8624,6 +8624,37 @@ async function progressReceiptChecks() {
   const privateRow = privateRaw.trim().split("\n").map(JSON.parse)[1];
   assert.strictEqual(privateRow.tool_transport,"unknown");
   assert.strictEqual(privateRow.input_preview,"short\ufffd");
+  // A request home reached through a symlinked/junctioned ancestor must still fail closed.
+  {
+    const linkedId = "7".repeat(32), realParent = path.join(base, "linked-real");
+    const realLinkedHome = path.join(realParent, linkedId, "home");
+    fs.mkdirSync(realLinkedHome, {recursive:true, mode:0o700});
+    const linkParent = path.join(base, "linked-ancestor");
+    let linkCreated = true;
+    try {
+      fs.symlinkSync(realParent, linkParent, process.platform === "win32" ? "junction" : "dir");
+    } catch (_err) { linkCreated = false; } // skip only when the OS refuses to create the link
+    // The AppContainer lane neither reports the junction via lstat nor lets realpath follow it (EPERM),
+    // so the link is unobservable there; the canonical host lane asserts it.
+    if (linkCreated) {
+      let observable = fs.lstatSync(linkParent).isSymbolicLink();
+      if (!observable) {
+        try { observable = fs.realpathSync.native(linkParent).toLowerCase() !== path.resolve(linkParent).toLowerCase(); }
+        catch (_err) { observable = false; }
+      }
+      linkCreated = observable;
+    }
+    if (linkCreated) {
+      const linkedJournal = internals.createVscodeLmActivityJournal({...request, requestId:linkedId,
+        workspaceHome:path.join(linkParent, linkedId, "home")});
+      linkedJournal.record("read", {tool_state:"started", call_id:"call-linked", tool_input:"x"});
+      linkedJournal.finish();
+      assert.strictEqual(linkedJournal.status(), "unavailable",
+        "a home behind a symlinked ancestor must report journal failure");
+      assert.strictEqual(fs.existsSync(path.join(realLinkedHome, ".aiworkhub_vscode_lm_activity.jsonl")), false,
+        "a home behind a symlinked ancestor must not record anything");
+    }
+  }
   const journal = internals.createVscodeLmActivityJournal(request);
   for (let index=0; index<100; index++) {
     journal.record("read", {tool_state:"started", call_id:`call-${index}`, tool_input:{
