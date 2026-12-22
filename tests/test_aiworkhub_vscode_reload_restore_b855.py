@@ -22,9 +22,11 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from _vscode_source import extension_source
+
 _TOOL_ROOT = Path(__file__).resolve().parents[1]
 _EXT_PATH = _TOOL_ROOT / "vscode-extension" / "extension.js"
-_EXT_SOURCE = _EXT_PATH.read_text(encoding="utf-8")
+_EXT_SOURCE = extension_source()
 
 
 def _function_body(source: str, signature_pattern: str, *, max_len: int = 4000) -> str:

@@ -281,7 +281,7 @@ test("first connect logs one ordered six-mark receipt per client generation, nev
 
 // ── media/app.js: the shipped poll code under a fake document ───────────────
 
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
 
 function extractSlice(source, startMarker, endMarker, label) {
   const start = source.indexOf(startMarker);

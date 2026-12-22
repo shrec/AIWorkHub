@@ -35,6 +35,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _vscode_source import extension_source
 
 from aiworkhub import __version__, callback_bridge, core, dashboard_mcp_app, task_store
 
@@ -43,8 +44,7 @@ _SRC = _TOOL_ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-_EXTENSION_JS_PATH = _TOOL_ROOT / "vscode-extension" / "extension.js"
-_EXTENSION_JS = _EXTENSION_JS_PATH.read_text(encoding="utf-8")
+_EXTENSION_JS = extension_source()
 _DASHBOARD_MCP_APP_SRC = (_SRC / "aiworkhub" / "dashboard_mcp_app.py").read_text(encoding="utf-8")
 _CALLBACK_BRIDGE_SRC = (_SRC / "aiworkhub" / "callback_bridge.py").read_text(encoding="utf-8")
 

@@ -8,9 +8,9 @@ const { test } = require("node:test");
 
 const root = path.resolve(__dirname, "..");
 const extensionPath = path.join(root, "extension.js");
-const extension = fs.existsSync(extensionPath) ? fs.readFileSync(extensionPath, "utf8").replace(/\r\n/g, "\n") : null;
-const app = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
-const css = fs.readFileSync(path.join(root, "media", "app.css"), "utf8");
+const extension = fs.existsSync(extensionPath) ? require("./helpers/source-text").extensionSource().replace(/\r\n/g, "\n") : null;
+const app = require("./helpers/source-text").appSource();
+const css = require("./helpers/source-text").appCss();
 
 test("context viewer markers exist in extension.js and app.js", () => {
   if (extension !== null) {

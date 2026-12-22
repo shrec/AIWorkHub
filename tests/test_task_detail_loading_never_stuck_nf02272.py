@@ -211,10 +211,14 @@ def test_claim_marker_printed(harness: subprocess.CompletedProcess, marker: str)
 
 
 def test_global_request_timeout_unchanged() -> None:
-    source = (VSCODE_EXT_DIR / "extension.js").read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    source = extension_source()
     assert re.search(r"const MCP_REQUEST_TIMEOUT_MS = 20000;", source)
 
 
 def test_task_detail_timeout_is_dedicated_60s() -> None:
-    source = (VSCODE_EXT_DIR / "extension.js").read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    source = extension_source()
     assert re.search(r"const TASK_DETAIL_REQUEST_TIMEOUT_MS = 60000;", source)

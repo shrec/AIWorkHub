@@ -13,7 +13,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const cssPath = path.join(__dirname, "..", "media", "app.css");
-const cssSource = fs.readFileSync(cssPath, "utf8");
+const cssSource = require("./helpers/source-text").appCss();
 
 // The smallest permitted pixel literal. Anything below this in a font-size
 // value is the exact defect this card removed.

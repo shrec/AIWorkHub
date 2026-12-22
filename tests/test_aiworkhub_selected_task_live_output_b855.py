@@ -261,9 +261,9 @@ def test_webview_normalizer_handles_nested_provider_json_without_visible_raw_dum
     check; these source assertions ensure the formatter keeps the recursive
     JSON parser, readable unknown-event fallback, and oldest-first chat order.
     """
-    app_source = (
-        _TOOL_ROOT / "vscode-extension" / "media" / "app.js"
-    ).read_text(encoding="utf-8")
+    import _vscode_source
+
+    app_source = _vscode_source.app_source()
     assert "function parseNestedJson(" in app_source
     assert "const parsed = parseNestedJson(line);" in app_source
     # NF-2026-00183 inverted this assertion. The formatter used to label an

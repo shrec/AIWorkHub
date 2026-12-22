@@ -244,7 +244,7 @@ test("ensureStarted after a terminal stop of a pending start begins a fresh star
 });
 
 test("the globalStorage launcher starts the base interpreter, not the venv redirector", () => {
-  const source = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+  const source = require("./helpers/source-text").extensionSource();
   const start = source.indexOf("def serve_command(runtime_dir):");
   assert.ok(start > 0, "launcher defines serve_command");
   const body = source.slice(start, source.indexOf("class Child:", start));
@@ -255,7 +255,7 @@ test("the globalStorage launcher starts the base interpreter, not the venv redir
 });
 
 test("the served runtime drops the venv hand-off variable before the server runs", () => {
-  const source = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+  const source = require("./helpers/source-text").extensionSource();
   const start = source.indexOf("def serve_runtime(runtime_dir):");
   assert.ok(start > 0, "launcher defines serve_runtime");
   const body = source.slice(start, source.indexOf("def serve_command(runtime_dir):", start));

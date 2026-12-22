@@ -731,7 +731,9 @@ def test_sdk_backend_registers_the_same_manager_surface(all_run: dict, manager_r
 
 
 def _launcher_source() -> str:
-    text = _EXTENSION_JS.read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    text = extension_source()
     start_marker = "const script = String.raw`"
     start = text.index(start_marker) + len(start_marker)
     return text[start:text.index("`;\n  fs.mkdirSync(binDir", start)]

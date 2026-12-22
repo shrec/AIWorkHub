@@ -6,9 +6,9 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const extensionSource = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8");
-const cssSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.css"), "utf8");
+const extensionSource = require("./helpers/source-text").extensionSource();
+const appSource = require("./helpers/source-text").appSource();
+const cssSource = require("./helpers/source-text").appCss();
 
 const DAILY_TERMINAL_STATE_ORDER = [
   "review_ready",

@@ -13,7 +13,9 @@ class Element {
 }
 
 for (const relative of ['media/app.js', '../src/aiworkhub/dashboard_static/dashboard.js']) {
-  const source = fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
+  const source = relative === 'media/app.js'
+    ? require('./helpers/source-text').appSource()
+    : fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
   const start = source.indexOf('function renderUsage(snapshot)');
   const end = source.indexOf('\nfunction ', start + 1);
   const list = new Element('div');
@@ -81,7 +83,9 @@ for (const relative of ['media/app.js', '../src/aiworkhub/dashboard_static/dashb
 }
 
 for (const relative of ['media/app.js', '../src/aiworkhub/dashboard_static/dashboard.js']) {
-  const source = fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
+  const source = relative === 'media/app.js'
+    ? require('./helpers/source-text').appSource()
+    : fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
   const extract = name => {
     const start = source.indexOf('function ' + name + '(');
     assert.ok(start >= 0, name + ' production function missing');
@@ -148,6 +152,8 @@ for (const relative of ['media/app.js', '../src/aiworkhub/dashboard_static/dashb
   console.log(relative + ': header cost coverage DOM tests passed');
 }
 for (const relative of ['extension.js', '../src/aiworkhub/dashboard_static/index.html']) {
-  const source = fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
+  const source = relative === 'extension.js'
+    ? require('./helpers/source-text').extensionSource()
+    : fs.readFileSync(path.join(__dirname, '..', relative), 'utf8');
   assert.match(source, /id="metric-cost">Cost unavailable<\/span>/);
 }

@@ -213,7 +213,9 @@ def test_single_vocabulary_declaration_is_shared_across_consumers() -> None:
     )
     assert workforce_catalog.runtime_adapters is runtime_adapters
     # The VS Code extension mirror must not drift from the Python declaration.
-    js = _EXTENSION_JS.read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    js = extension_source()
     for vendor in runtime_adapters.EDITOR_NONCALLABLE_VENDORS:
         assert f'"{vendor}"' in js
     for prefix in runtime_adapters.EDITOR_NONCALLABLE_ID_PREFIXES:

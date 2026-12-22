@@ -19,8 +19,8 @@ const pySrcRoot = path.resolve(extRoot, "..", "src", "aiworkhub");
 const readExt = (rel) => fs.readFileSync(path.join(extRoot, rel), "utf8");
 const readPy = (rel) => fs.readFileSync(path.join(pySrcRoot, rel), "utf8");
 
-const ext = readExt("extension.js");
-const app = readExt("media/app.js");
+const ext = require("./helpers/source-text").extensionSource();
+const app = require("./helpers/source-text").appSource();
 
 function assertAbsent(haystack, values, label) {
   const hits = values.filter((value) => haystack.includes(value));

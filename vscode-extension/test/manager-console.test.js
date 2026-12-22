@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
 const consoleSource = fs.readFileSync(path.join(__dirname, "..", "media", "manager_console.js"), "utf8");
 
 function slice(source, start, end) {
@@ -590,7 +590,7 @@ test("a task node's copy button posts the id, title and status", () => {
 });
 
 test("extension.js allowlists copyText and its handler refuses a non-string", () => {
-  const extensionSource = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+  const extensionSource = require("./helpers/source-text").extensionSource();
   const allowlist = slice(extensionSource, "const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([", "\"requestStorageCleanup\",");
   assert.ok(allowlist.includes("\"copyText\","));
   const handler = slice(extensionSource, "case \"copyText\": {", "break;\n    }");

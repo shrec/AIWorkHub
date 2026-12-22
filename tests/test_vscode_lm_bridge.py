@@ -48,9 +48,9 @@ def test_atomic_json_skips_redundant_chmod_in_restricted_sandbox(
 
 
 def test_vscode_lm_tool_input_invalid_has_bounded_diagnostics(tmp_path: Path) -> None:
-    source = (
-        Path(__file__).resolve().parents[1] / "vscode-extension" / "extension.js"
-    ).read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    source = extension_source()
     invalid_branch_start = source.index(
         'if (!envelope.input || typeof envelope.input !== "object" || Array.isArray(envelope.input)) {'
     )

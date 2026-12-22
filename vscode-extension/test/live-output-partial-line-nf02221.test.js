@@ -170,7 +170,8 @@ function loadFormatter() {
   global.Intl = Intl;
   for (const name of ["manager_console.js", "app.js"]) {
     const file = path.join(__dirname, "../media", name);
-    vm.runInThisContext(fs.readFileSync(file, "utf8"), { filename: file });
+    const text = name === "app.js" ? require("./helpers/source-text").appSource() : fs.readFileSync(file, "utf8");
+    vm.runInThisContext(text, { filename: file });
   }
   return { api: global.__AIWORKHUB_LIVE_OUTPUT_FORMATTING__, document };
 }

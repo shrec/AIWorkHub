@@ -27,7 +27,9 @@ MULTIREPO_TEST_JS = VSCODE_EXT_DIR / "test" / "multirepo-connecting.test.js"
 
 
 def _read_extension_js() -> str:
-    return EXTENSION_JS.read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    return extension_source()
 
 
 def _run_node(script: Path) -> subprocess.CompletedProcess:

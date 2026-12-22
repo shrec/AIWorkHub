@@ -5,8 +5,8 @@ const fs = require("fs");
 const path = require("path");
 const { test } = require("node:test");
 
-const css = fs
-  .readFileSync(path.join(__dirname, "..", "media", "app.css"), "utf8")
+const css = require("./helpers/source-text")
+  .appCss()
   .replace(/\r\n/g, "\n");
 
 const FALLBACK_HEAD = "@media (max-height: 560px), (max-width: 900px) {";

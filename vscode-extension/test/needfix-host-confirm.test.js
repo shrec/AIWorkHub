@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const extensionSource = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8").replace(/\r\n/g, "\n");
+const extensionSource = require("./helpers/source-text").extensionSource().replace(/\r\n/g, "\n");
 const plain = (value) => JSON.parse(JSON.stringify(value));
 
 function extractSlice(source, startMarker, endMarker, label) {

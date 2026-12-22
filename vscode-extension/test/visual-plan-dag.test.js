@@ -5,9 +5,9 @@ const fs = require("fs");
 const path = require("path");
 
 const root = path.resolve(__dirname, "..");
-const extension = fs.readFileSync(path.join(root, "extension.js"), "utf8");
-const app = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
-const css = fs.readFileSync(path.join(root, "media", "app.css"), "utf8");
+const extension = require("./helpers/source-text").extensionSource();
+const app = require("./helpers/source-text").appSource();
+const css = require("./helpers/source-text").appCss();
 
 for (const marker of ['id="tab-plan"', 'id="panel-plan"', 'id="plan-dag"']) {
   assert.ok(extension.includes(marker), `missing Plan DAG marker: ${marker}`);

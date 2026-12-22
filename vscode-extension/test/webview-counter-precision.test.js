@@ -6,7 +6,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
 
 // Extracts a verbatim block of the shipped webview script so the assertions
 // below exercise the real production formatter rather than a parallel

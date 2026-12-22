@@ -7050,7 +7050,7 @@ async function nf1275VisibleActivityEndToEnd() {
           initial_source_graph_request:{mode:"focus",query:"seed"},initial_source_graph_result:{ok:true,content:"seed"}};
         const final=JSON.stringify({schema_id:internals.constants.VSCODE_LM_EDIT_RESPONSE_SCHEMA,
           summary:"fixture final",edits:[],creates:[]});
-        const source=fs.readFileSync(extensionPath,"utf8");
+        const source=require("./helpers/source-text").extensionSource();
         const begin=source.indexOf("const activityJournal = createVscodeLmActivityJournal(request);");
         const end=source.indexOf("const onProviderPart =",begin);
         const wired=require("vm").runInNewContext(source.slice(begin,end)+"\n({onToolTurn,activityJournal});",{

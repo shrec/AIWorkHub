@@ -64,9 +64,9 @@ entries = __testInternals.systemLogSnapshot();
 assert.equal(entries.length, 243);
 assert.equal(entries[0].message, "event 239");
 
-const app = fs.readFileSync(path.resolve(__dirname, "..", "media", "app.js"), "utf8");
-const css = fs.readFileSync(path.resolve(__dirname, "..", "media", "app.css"), "utf8");
-const extension = fs.readFileSync(extensionPath, "utf8");
+const app = require("./helpers/source-text").appSource();
+const css = require("./helpers/source-text").appCss();
+const extension = require("./helpers/source-text").extensionSource();
 assert.ok(app.includes("function renderSystemLogs"));
 assert.ok(app.includes('type: "copySystemLogs"'));
 assert.ok(app.includes('type: "clearSystemLogs"'));

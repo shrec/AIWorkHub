@@ -9,7 +9,7 @@ const fs = require("fs");
 const path = require("path");
 
 const extensionPath = path.resolve(__dirname, "..", "extension.js");
-const source = fs.readFileSync(extensionPath, "utf8");
+const source = require("./helpers/source-text").extensionSource();
 
 function classBody(name) {
   const start = source.indexOf(`class ${name} `);

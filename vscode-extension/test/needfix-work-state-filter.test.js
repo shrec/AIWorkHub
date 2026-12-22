@@ -6,8 +6,8 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.resolve(__dirname, "..");
-const app = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
-const css = fs.readFileSync(path.join(root, "media", "app.css"), "utf8");
+const app = require("./helpers/source-text").appSource();
+const css = require("./helpers/source-text").appCss();
 
 // Filter markup and logic exist in the popup.
 for (const marker of [

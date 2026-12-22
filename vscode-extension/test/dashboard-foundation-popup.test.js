@@ -51,8 +51,8 @@ try {
 }
 
 const internals = extension.__testInternals;
-const css = fs.readFileSync(path.join(extensionRoot, "media", "app.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
-const appSource = fs.readFileSync(path.join(extensionRoot, "media", "app.js"), "utf8");
+const css = require("./helpers/source-text").appCss().replace(/\/\*[\s\S]*?\*\//g, "");
+const appSource = require("./helpers/source-text").appSource();
 const html = internals.getHtmlForWebview(
   { cspSource: "https://example.vscode-cdn.net", asWebviewUri: (uri) => uri },
   { fsPath: extensionRoot },

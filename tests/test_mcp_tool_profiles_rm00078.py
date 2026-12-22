@@ -342,7 +342,9 @@ def _extension_dashboard_tool_names() -> set:
     bridge's own tools, not dashboard calls.
     """
     assert _EXTENSION_JS.is_file(), f"missing {_EXTENSION_JS}: the dashboard profile cannot be checked"
-    text = _EXTENSION_JS.read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    text = extension_source()
     names: set = set()
     for block in re.finditer(r"const [A-Z0-9_]+_TOOLS = Object\.freeze\(\{(.*?)\}\);", text, re.S):
         names |= set(re.findall(rf'"({_TOOL_NAME})"', block.group(1)))

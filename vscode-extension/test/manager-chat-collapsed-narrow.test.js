@@ -9,7 +9,7 @@ const assert = require("node:assert");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const CSS = fs.readFileSync(path.join(__dirname, "..", "media", "app.css"), "utf8");
+const CSS = require("./helpers/source-text").appCss();
 
 function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, "");

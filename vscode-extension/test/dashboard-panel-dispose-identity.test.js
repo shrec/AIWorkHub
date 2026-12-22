@@ -5,7 +5,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 function dashboardFunctions() {
-  const source = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+  const source = require("./helpers/source-text").extensionSource();
   const start = source.indexOf("async function openDashboardCommand(");
   const end = source.indexOf("\nasync function restartMcpConnectionCommand(", start);
   assert.notEqual(start, -1);

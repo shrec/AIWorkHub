@@ -18,7 +18,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
-const appSource = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
 const dashboardSource = fs.readFileSync(
   path.join(root, "..", "src", "aiworkhub", "dashboard_static", "dashboard.js"),
   "utf8",

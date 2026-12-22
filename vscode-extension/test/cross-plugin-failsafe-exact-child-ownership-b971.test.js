@@ -6,7 +6,7 @@ const childProcess = require("child_process");
 const { EventEmitter } = require("events");
 
 const extensionPath = path.resolve(__dirname, "..", "extension.js");
-const source = fs.readFileSync(extensionPath, "utf8");
+const source = require("./helpers/source-text").extensionSource();
 
 for (const forbidden of [
   "classifyImmediateCodexChildren",
@@ -132,7 +132,7 @@ assert.ok(
   internals.constants.VSCODE_LM_WORKER_TOOL_TIMEOUT_MS > internals.constants.MCP_REQUEST_TIMEOUT_MS,
   "editor-worker tools need a distinct bounded budget from dashboard reads",
 );
-const extensionSource = require("fs").readFileSync(extensionPath, "utf8");
+const extensionSource = require("./helpers/source-text").extensionSource();
 const snapshotStart = extensionSource.indexOf("async function pushSnapshotOnce");
 const snapshotEnd = extensionSource.indexOf("async function pushSnapshotNoRetry");
 assert.ok(snapshotStart >= 0, "pushSnapshotOnce marker is missing or renamed");

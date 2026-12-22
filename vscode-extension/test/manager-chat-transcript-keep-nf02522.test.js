@@ -14,7 +14,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const plain = (value) => JSON.parse(JSON.stringify(value));
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8").replace(/\r\n/g, "\n");
+const appSource = require("./helpers/source-text").appSource().replace(/\r\n/g, "\n");
 const consoleSource = fs.readFileSync(path.join(__dirname, "..", "media", "manager_console.js"), "utf8").replace(/\r\n/g, "\n");
 
 function extractSlice(source, startMarker, endMarker, label) {

@@ -30,9 +30,9 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const root = path.resolve(__dirname, "..");
-const appSource = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
-const cssSource = fs.readFileSync(path.join(root, "media", "app.css"), "utf8");
-const extensionSource = fs.readFileSync(path.join(root, "extension.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
+const cssSource = require("./helpers/source-text").appCss();
+const extensionSource = require("./helpers/source-text").extensionSource();
 
 const START = "// ═══ HISTORY_PAGE_BEGIN";
 const END = "// ═══ HISTORY_PAGE_END";

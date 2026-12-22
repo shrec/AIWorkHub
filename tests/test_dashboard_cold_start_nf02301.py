@@ -46,7 +46,9 @@ _PROBE_SCRIPT = (
 
 
 def _extension_source() -> str:
-    return EXTENSION_JS.read_text(encoding="utf-8")
+    from _vscode_source import extension_source
+
+    return extension_source()
 
 
 def _function_body(source: str, start_marker: str, end_marker: str) -> str:

@@ -5,7 +5,7 @@ const fs = require("fs");
 const Module = require("module");
 const path = require("path");
 
-const source = fs.readFileSync(path.resolve(__dirname, "..", "extension.js"), "utf8");
+const source = require("./helpers/source-text").extensionSource();
 
 assert.ok(source.includes("function materializeStableRuntimeGeneration(context)"));
 assert.ok(source.includes("STABLE_RUNTIME_SCHEMA"));

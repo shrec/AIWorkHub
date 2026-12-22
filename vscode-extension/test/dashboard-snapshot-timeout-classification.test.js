@@ -61,7 +61,7 @@ try {
   assert.deepStrictEqual(messages.map((message) => message.type), ["snapshotDelayed"]);
   assert.strictEqual(messages[0].reason, "mcp_request_timeout");
 
-  const source = fs.readFileSync(extensionPath, "utf8");
+  const source = require("./helpers/source-text").extensionSource();
   const snapshotStart = source.indexOf("async function pushSnapshotOnce(view)");
   const snapshotEnd = source.indexOf("async function pushSnapshotNoRetry", snapshotStart);
   const snapshotBody = source.slice(snapshotStart, snapshotEnd);
@@ -88,7 +88,7 @@ try {
   });
   assert.deepStrictEqual(offlineMessages.map((message) => message.type), ["offline"]);
 
-  const extensionHtmlSource = fs.readFileSync(extensionPath, "utf8");
+  const extensionHtmlSource = require("./helpers/source-text").extensionSource();
   assert.ok(
     extensionHtmlSource.includes('<strong id="offline-alert-title">MCP connection unavailable</strong>'),
     "the offline alert heading needs an id so the webview can retitle it",
@@ -96,7 +96,7 @@ try {
 
   // Drive the real webview alert functions against a stub DOM, so the heading
   // is asserted through the same code paths the dashboard uses.
-  const appSource = fs.readFileSync(path.resolve(__dirname, "..", "media", "app.js"), "utf8");
+  const appSource = require("./helpers/source-text").appSource();
   const extractFunction = (name) => {
     const start = appSource.indexOf(`function ${name}(`);
     assert.ok(start >= 0, `${name} must exist in media/app.js`);

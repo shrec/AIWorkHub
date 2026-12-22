@@ -242,7 +242,7 @@ assert.strictEqual(
 );
 
 // ── 5. activation ordering is a source-level contract ─────────────────────
-const source = fs.readFileSync(extensionPath, "utf8");
+const source = require("./helpers/source-text").extensionSource();
 const configRepairEnd = source.indexOf('debugTrace("activation.config_repair.end")');
 const providersRegistered = source.indexOf('debugTrace("activation.providers_registered")');
 const bridgeDeferred = source.indexOf('debugTrace("activation.vscode_lm_bridge.deferred")');

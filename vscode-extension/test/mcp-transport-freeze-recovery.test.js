@@ -449,7 +449,7 @@ test("the stall probe writes one line per stall and nothing on healthy ticks", a
     internals.stopHostStallProbe();
   }
   assert.equal(internals.isHostStallProbeActive(), false);
-  const source = fs.readFileSync(path.resolve(__dirname, "..", "extension.js"), "utf8");
+  const source = require("./helpers/source-text").extensionSource();
   const deactivateBody = source.slice(source.indexOf("async function deactivate()"));
   assert.ok(deactivateBody.slice(0, 600).includes("stopHostStallProbe()"), "deactivate clears the probe");
   const activateBody = source.slice(source.indexOf("async function activate(context)"), source.indexOf("async function deactivate()"));

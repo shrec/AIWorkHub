@@ -190,6 +190,8 @@ for (const code of ["ENOENT", "EEXIST", "EIO"]) {
   let baseUsable = true;
   try {
     fs.mkdirSync(isolation.scratchBase, { recursive: true });
+    // An existing base can still refuse new children in the sandbox: probe a real mkdtemp.
+    fs.rmdirSync(fs.mkdtempSync(path.join(isolation.scratchBase, "probe-")));
   } catch (error) {
     if (!["EPERM", "EACCES", "EROFS"].includes(error.code)) throw error;
     baseUsable = false;
@@ -237,7 +239,10 @@ for (const code of ["ENOENT", "EEXIST", "EIO"]) {
     } else {
       assert.ok(path.basename(path.dirname(normal)).startsWith(isolation.fallbackPrefix));
       let code = null;
-      try { fs.mkdirSync(isolation.scratchBase, { recursive: true }); } catch (error) { code = error.code; }
+      try {
+        fs.mkdirSync(isolation.scratchBase, { recursive: true });
+        fs.rmdirSync(fs.mkdtempSync(path.join(isolation.scratchBase, "probe-")));
+      } catch (error) { code = error.code; }
       assert.ok(["EPERM", "EACCES", "EROFS"].includes(code), `fell back although the repository base is creatable (${code})`);
     }
   } finally {

@@ -5,9 +5,9 @@ const path = require("path");
 const root = path.resolve(__dirname, "..");
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
 const pkg = JSON.parse(read("package.json"));
-const ext = read("extension.js");
-const app = read("media/app.js");
-const css = read("media/app.css");
+const ext = require("./helpers/source-text").extensionSource();
+const app = require("./helpers/source-text").appSource();
+const css = require("./helpers/source-text").appCss();
 
 function absent(haystack, values, label) {
   const hits = values.filter((value) => haystack.includes(value));

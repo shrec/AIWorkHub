@@ -29,8 +29,8 @@ const path = require("node:path");
 const test = require("node:test");
 
 const root = path.resolve(__dirname, "..");
-const appSource = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
-const cssSource = fs.readFileSync(path.join(root, "media", "app.css"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
+const cssSource = require("./helpers/source-text").appCss();
 
 // Slot ids in their fixed render order. The order is not cosmetic: it decides
 // which fills touch inside a stacked column, and only those touching pairs

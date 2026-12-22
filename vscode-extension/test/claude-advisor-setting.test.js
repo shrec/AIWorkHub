@@ -17,7 +17,7 @@ const Module = require("module");
 
 const root = path.resolve(__dirname, "..");
 const pkg = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-const ext = fs.readFileSync(path.join(root, "extension.js"), "utf8");
+const ext = require("./helpers/source-text").extensionSource();
 
 // ── 1. package.json contributes the setting beside enableVscodeLmBridge. ──
 const properties = pkg.contributes.configuration.properties;
@@ -285,7 +285,7 @@ try {
 // ── 4. Dashboard Settings: the Features tab select posts updateClaudeAdvisorModel;
 //      extension.js validates it and writes ONLY the bound repository's
 //      claude_advisor.json -- never configuration.update, never .vscode. ──
-const app = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
+const app = require("./helpers/source-text").appSource();
 assert.ok(app.includes('type: "updateClaudeAdvisorModel"'), "app.js must post updateClaudeAdvisorModel");
 assert.ok(app.includes("payload.claude_advisor"), "app.js must render from the payload's claude_advisor");
 assert.ok(app.includes('createElement("strong", "", "Claude advisor")'), "the select row must be labelled Claude advisor");

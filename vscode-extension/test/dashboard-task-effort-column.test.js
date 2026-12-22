@@ -13,9 +13,9 @@ const read = (...parts) => fs.readFileSync(path.join(...parts), "utf8");
 const SURFACES = [
   {
     name: "VS Code webview",
-    html: read(extensionRoot, "extension.js"),
-    script: read(extensionRoot, "media", "app.js"),
-    css: read(extensionRoot, "media", "app.css"),
+    html: require("./helpers/source-text").extensionSource(),
+    script: require("./helpers/source-text").appSource(),
+    css: require("./helpers/source-text").appCss(),
     activityWidth: "96px",
     signalWidth: "86px",
   },

@@ -431,7 +431,7 @@ function assertUnchangedOutsideTargetLine(original, migrated, changedLineSubstri
 // Cross-plugin failsafe: config migration remains a pure owned-table transform
 // and the separate callback mux integration preserves unrelated custom CLIs.
 {
-  const source = require("fs").readFileSync(extensionPath, "utf8");
+  const source = require("./helpers/source-text").extensionSource();
   assert.ok(!source.includes("bindCodexSidebandEnvironment"));
   assert.ok(source.includes('getConfiguration("chatgpt")'));
   assert.ok(source.includes("custom_cli_executable_preserved"));

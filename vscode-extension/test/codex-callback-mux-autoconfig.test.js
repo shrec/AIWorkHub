@@ -49,7 +49,7 @@ const extensionPath = path.resolve(__dirname, "..", "extension.js");
 delete require.cache[extensionPath];
 const { __testInternals } = require(extensionPath);
 Module._load = originalLoad;
-const source = fs.readFileSync(extensionPath, "utf8");
+const source = require("./helpers/source-text").extensionSource();
 
 const GLOBAL_RESET = [{ key: "cliExecutable", value: undefined, target: 1 }];
 const RESET = { ok: true, changed: true, reason: "aiworkhub_mux_executable_reset" };

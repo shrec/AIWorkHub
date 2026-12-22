@@ -33,8 +33,8 @@ const path = require("node:path");
 const test = require("node:test");
 
 const root = path.resolve(__dirname, "..");
-const cssSource = fs.readFileSync(path.join(root, "media", "app.css"), "utf8");
-const appSource = fs.readFileSync(path.join(root, "media", "app.js"), "utf8");
+const cssSource = require("./helpers/source-text").appCss();
+const appSource = require("./helpers/source-text").appSource();
 const css = cssSource.replace(/\/\*[\s\S]*?\*\//g, "");
 
 // Every rule block in the stylesheet, as { selector, body }.

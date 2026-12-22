@@ -159,7 +159,9 @@ console.log("live-output-poll-rearm.harness: ok");
 
 
 def _read_app() -> str:
-    return APP_JS.read_text(encoding="utf-8")
+    from _vscode_source import app_source
+
+    return app_source()
 
 
 def _run_harness() -> subprocess.CompletedProcess:

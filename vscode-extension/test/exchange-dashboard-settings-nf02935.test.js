@@ -21,8 +21,8 @@ const test = require("node:test");
 
 const extensionRoot = path.resolve(__dirname, "..");
 const extensionPath = path.join(extensionRoot, "extension.js");
-const ext = fs.readFileSync(extensionPath, "utf8");
-const app = fs.readFileSync(path.join(extensionRoot, "media", "app.js"), "utf8");
+const ext = require("./helpers/source-text").extensionSource();
+const app = require("./helpers/source-text").appSource();
 const pkg = JSON.parse(fs.readFileSync(path.join(extensionRoot, "package.json"), "utf8"));
 
 // What the stubbed VS Code window saw: error and status-bar messages, input

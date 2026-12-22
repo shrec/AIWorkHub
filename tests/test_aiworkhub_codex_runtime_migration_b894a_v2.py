@@ -152,7 +152,9 @@ OLD_RUNTIME_WINDOWS_ESCAPED = "C:\\\\Users\\\\dev\\\\.vscode\\\\extensions\\\\pu
 
 def test_extension_js_exists_and_defines_migration_internals():
     assert EXTENSION_JS.exists(), "vscode-extension/extension.js must exist"
-    text = EXTENSION_JS.read_text(encoding="utf8")
+    from _vscode_source import extension_source
+
+    text = extension_source()
     for symbol in [
         "migrateCodexConfigTomlText",
         "resolveCodexConfigTomlPath",
@@ -350,7 +352,9 @@ def test_resolve_codex_config_toml_path_uses_codex_home_and_never_a_global_fallb
 
 
 def test_no_process_kill_or_shell_true_in_migration_feature():
-    text = EXTENSION_JS.read_text(encoding="utf8")
+    from _vscode_source import extension_source
+
+    text = extension_source()
     feature_block_start = text.index("Codex config.toml PYTHONPATH runtime migration (B894a)")
     end = text.index("function installedExtensionVersion")
     # The stable-launcher hot-swap shares this section but is its own feature:

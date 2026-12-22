@@ -9,7 +9,7 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
 
 function identitySlice() {
   const start = appSource.indexOf("function setIdentityCheck(element, ready, label)");

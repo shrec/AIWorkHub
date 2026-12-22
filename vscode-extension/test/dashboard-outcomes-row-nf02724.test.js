@@ -6,8 +6,8 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const appSource = fs.readFileSync(path.join(__dirname, "..", "media", "app.js"), "utf8");
-const extensionSource = fs.readFileSync(path.join(__dirname, "..", "extension.js"), "utf8");
+const appSource = require("./helpers/source-text").appSource();
+const extensionSource = require("./helpers/source-text").extensionSource();
 
 // Slice the shipped formatter and the shipped renderSummary counter block out
 // of media/app.js so the assertions run the production code, not a copy.

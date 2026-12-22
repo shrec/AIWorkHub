@@ -331,5 +331,7 @@ def test_claim_marker_printed(harness: subprocess.CompletedProcess, marker: str)
 
 
 def test_app_js_no_longer_claims_restart_always_deserializes() -> None:
-    source = APP_JS.read_text(encoding="utf-8")
+    from _vscode_source import app_source
+
+    source = app_source()
     assert "does NOT\n// always deserialize after an extension-host restart" in source

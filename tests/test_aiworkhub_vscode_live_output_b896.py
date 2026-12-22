@@ -25,6 +25,12 @@ LIVE_OUTPUT_TEST_JS = VSCODE_EXT_DIR / "test" / "live-output-formatting.test.js"
 
 
 def _read(path: Path) -> str:
+    from _vscode_source import app_source, extension_source
+
+    if path == EXTENSION_JS:
+        return extension_source()
+    if path == APP_JS:
+        return app_source()
     return path.read_text(encoding="utf-8")
 
 
