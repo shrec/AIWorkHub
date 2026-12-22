@@ -1569,6 +1569,8 @@ def _record_platform_skips(
 # NF-2026-02989: failure-row key naming the routed skips no rule exempted.
 UNEXEMPT_HOST_SKIPS = "unexempt_host_skips"
 UNEXEMPT_SKIPS_TEXT_CHARS = 2_000
+# NF-2026-03030: stored-row key holding the unexempt verdict judged on the full output.
+PERSISTED_UNEXEMPT_SKIPS = "host_unexempt_skips"
 
 
 def _row_stops_stage(row: Mapping[str, Any]) -> bool:
@@ -1615,18 +1617,55 @@ def _unexempt_skips_text(skips: Sequence[Mapping[str, str]]) -> str:
     return f"{UNEXEMPT_HOST_SKIPS}: {listed}"[:UNEXEMPT_SKIPS_TEXT_CHARS]
 
 
+def _persisted_unexempt_skips(row: Mapping[str, Any]) -> list[dict[str, str]] | None:
+    """The unexempt verdict the stage persisted on *row*, ``None`` when absent or malformed.
+
+    NF-2026-03030: computed on the full host output; the stored
+    ``stdout_tail`` is truncated to :data:`SECTION_TAIL_CHARS`, so a stored row
+    must never be re-scanned. ``None`` (a row from before the field, or an
+    ill-formed value) makes the caller re-scan the row it has (fail closed).
+    """
+    raw = row.get(PERSISTED_UNEXEMPT_SKIPS)
+    if not isinstance(raw, list):
+        return None
+    entries: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            return None
+        location, reason = item.get("location"), item.get("reason")
+        if not isinstance(location, str) or not isinstance(reason, str):
+            return None
+        entries.append({"location": location, "reason": reason})
+    return entries
+
+
+def judged_unexempt_skips(
+    spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]
+) -> list[dict[str, str]]:
+    """The skips that fail *row*: its persisted verdict, else a re-scan of its own output."""
+    persisted = _persisted_unexempt_skips(row)
+    return persisted if persisted is not None else unexempt_host_skips(spec, argv, row)
+
+
+def _unexempt_skips_extra(
+    spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]
+) -> dict[str, Any]:
+    """The ``PERSISTED_UNEXEMPT_SKIPS`` field of a stored summary, judged on the FULL *row*."""
+    return {PERSISTED_UNEXEMPT_SKIPS: unexempt_host_skips(spec, argv, row)[:MAX_REPORTED_PATHS]}
+
+
 def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]) -> bool:
     """A host command row's verdict.
 
     Failed when the row itself failed (timeout, stall, non-zero returncode) or,
-    for a command routed from an env-skip, when :func:`unexempt_host_skips`
+    for a command routed from an env-skip, when :func:`judged_unexempt_skips`
     names any skip (NF-2026-02371/02630; a pre-existing host-platform skip,
     NF-2026-02933, is exempt and that row is judged by its returncode). Every
     other command keeps the plain returncode judgment.
     """
     if _row_failed(row):
         return True
-    return bool(unexempt_host_skips(spec, argv, row))
+    return bool(judged_unexempt_skips(spec, argv, row))
 
 
 def _classified(row: Row) -> Row:
@@ -3062,7 +3101,10 @@ def _run_host_stage_claimed(
                     for argv, row in zip(spec.commands, command_rows)
                 )
                 result["host_commands"] = [
-                    _row_summary(row, **_platform_skip_extra(row)) for row in command_rows
+                    _row_summary(
+                        row, **_platform_skip_extra(row), **_unexempt_skips_extra(spec, argv, row)
+                    )
+                    for argv, row in zip(spec.commands, command_rows)
                 ]
                 generated = detect_generated(before, tree.path, tree.changed()) if spec.commands else {}
                 joinable, outside, refused = partition_generated(
@@ -3979,7 +4021,7 @@ def env_skip_failure_rows(
         # the very end of its stdout tail: the packet keeps the LAST bytes of
         # stderr-then-stdout, so the line survives a long host output.
         unexempt = (
-            unexempt_host_skips(_spec, argv, row)
+            judged_unexempt_skips(_spec, argv, row)
             if _spec is not None and not _row_failed(row)
             else []
         )

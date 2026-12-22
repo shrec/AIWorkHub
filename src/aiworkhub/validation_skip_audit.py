@@ -20,6 +20,7 @@ and the row is withheld as environmental (``skip_reasons_unreadable``).
 
 from __future__ import annotations
 
+import ast
 import posixpath
 import re
 import tokenize
@@ -339,6 +340,52 @@ def _block_count(lines: list[bytes], block: list[bytes]) -> int:
     )
 
 
+def _literal_runs(block: list[bytes]) -> list[str]:
+    """The values of each run of adjacent string literals in *block* (implicit concatenation).
+
+    NF-2026-03030: ``reason="a " "b"`` is one value ``a b`` at runtime but never
+    a raw substring of its source. Runs are separated by any other token, so a
+    reason never matches across two different arguments. An undecodable block,
+    a tokenizer error or a literal Python cannot evaluate yields what was read
+    so far (fail closed: a shorter list can only exempt less).
+    """
+    try:
+        texts = [line.decode("utf-8") + "\n" for line in block]
+    except UnicodeDecodeError:
+        return []
+    feed = iter(texts)
+    runs: list[str] = []
+    current: list[str] | None = None
+    layout = (tokenize.NL, tokenize.COMMENT, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT)
+    try:
+        for token in tokenize.generate_tokens(lambda: next(feed, "")):
+            if token.type == tokenize.STRING:
+                try:
+                    value = ast.literal_eval(token.string)
+                except (ValueError, SyntaxError):
+                    value = None
+                if isinstance(value, str):
+                    current = [*(current or []), value]
+                    continue
+            elif token.type in layout:
+                continue
+            if current is not None:
+                runs.append("".join(current))
+            current = None
+    except (tokenize.TokenError, SyntaxError):
+        pass
+    if current is not None:
+        runs.append("".join(current))
+    return runs
+
+
+def _reason_in_statement(reason: str, block: list[bytes], *, literals: bool = True) -> bool:
+    """True when *reason* is literally in *block*'s bytes or in one joined literal run of it."""
+    if reason.encode("utf-8") in b"\n".join(block):
+        return True
+    return literals and any(reason in run for run in _literal_runs(block))
+
+
 def is_preexisting_platform_skip(
     location: str,
     reason: str,
@@ -388,12 +435,12 @@ def is_preexisting_platform_skip(
     span = skip_statement_span(candidate, number)
     if span is not None and span > 1:
         block = candidate[number - 1 : number - 1 + span]
-        if reason.encode("utf-8") not in b"\n".join(block):
+        if not _reason_in_statement(reason, block):
             return False
         block_copies = _block_count(base, block)
         return block_copies >= 1 and _block_count(candidate, block) <= block_copies
     line = candidate[number - 1]
-    if reason.encode("utf-8") not in line:
+    if not _reason_in_statement(reason, [line], literals=span is not None):
         return False
     copies = base.count(line)
     return copies >= 1 and candidate.count(line) <= copies
