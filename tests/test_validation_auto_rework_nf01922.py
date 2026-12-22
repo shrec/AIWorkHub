@@ -39,6 +39,9 @@ def pinned_reject(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda manager, task_id, reason, request_id: manager.reject_review(
             task_id, reason, to="pending", predecessor_request_id=request_id),
     )
+    # NF-2026-02990: these tests pin the direct relaunch of a gate-open process;
+    # the gate-closed owed path is covered by test_background_launch_gates_nf02990.
+    monkeypatch.setattr(process_launcher, "launch_gates_open", lambda: True)
 
 
 def _tail(tmp: str = "/tmp/pytest-of-u/pytest-7/t0", secs: str = "1.23", pid: str = "4242", msg: str = "assert 1 == 2") -> str:

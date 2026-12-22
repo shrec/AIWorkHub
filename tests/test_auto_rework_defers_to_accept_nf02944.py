@@ -23,6 +23,7 @@ if str(_SRC) not in sys.path:
 from aiworkhub import (  # noqa: E402
     accept_job,
     core,
+    process_launcher,
     task_engine,
     task_store,
     validation_auto_rework as auto,
@@ -67,6 +68,9 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(core, "repo_root", lambda: repo)
     monkeypatch.setenv("AIWORKHUB_AUDIT_LOG_PATH", str(tmp_path / "audit.jsonl"))
     monkeypatch.delenv("AIWORKHUB_ALLOW_WRITES", raising=False)
+    # NF-2026-02990: these relaunches run in a process with open launch gates;
+    # patched, never set in os.environ, so the reject still runs without ALLOW_WRITES.
+    monkeypatch.setattr(process_launcher, "launch_gates_open", lambda: True)
     # Base triage would run the command on a checkout; unrunnable keeps the
     # auto-return on its reject path.
     monkeypatch.setattr(

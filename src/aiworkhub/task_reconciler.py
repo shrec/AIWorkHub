@@ -593,6 +593,10 @@ def run_scan(
     # internally before spawning the worker.
     with _phase("transient_retry_relaunch"):
         transient_retry_relaunch = _scan_transient_retry_relaunch(mgr)
+    # NF-2026-02990: an auto-rework relaunch a gate-closed process owed; a
+    # no-op unless this reconciler's own launch gates are open.
+    with _phase("owed_relaunch_drain"):
+        owed_relaunch_drain = _scan_owed_relaunches(mgr)
     # NF-2026-01926, the second named exception: a blocked work card whose
     # failure is purely operational, inside its own finite durable budget.
     with _phase("operational_retry_relaunch"):
@@ -644,6 +648,7 @@ def run_scan(
         "wave_goal_bindings": wave_goal_bindings,
         "wave_completion": wave_completion,
         "transient_retry_relaunch": transient_retry_relaunch,
+        "owed_relaunch_drain": owed_relaunch_drain,
         "operational_retry_relaunch": operational_retry_relaunch,
         "orphan_claim_release": orphan_claim_release,
         "sdlc_sync": sdlc,
@@ -996,6 +1001,8 @@ def _write_gated_repair(
     id_key: str,
     count_key: str,
     failure_state: str,
+    gate: Callable[[], bool] | None = None,
+    gate_reason: str = "writes_disabled",
 ) -> dict[str, Any]:
     """One bounded, write-gated Roadmap repair pass; the single owner of its shape.
 
@@ -1004,7 +1011,9 @@ def _write_gated_repair(
     repaired unless ``AIWORKHUB_ALLOW_WRITES=1``: with writes disabled the
     candidates are reported and left untouched. A failure to list skips the
     pass and a failure on one candidate is recorded as ``failure_state``, so
-    neither ever blocks worker reconcile or the other candidates.
+    neither ever blocks worker reconcile or the other candidates. ``gate``
+    replaces the write gate for a pass that needs a stricter one (NF-2026-02990:
+    the owed-relaunch drain needs this process's own launch gates).
     """
 
     try:
@@ -1018,10 +1027,10 @@ def _write_gated_repair(
     }
     if not ids:
         return {"state": "skipped", "reason": "no_work", **receipt}
-    if not core.writes_allowed():
+    if not (gate or core.writes_allowed)():
         return {
             "state": "skipped",
-            "reason": "writes_disabled",
+            "reason": gate_reason,
             **receipt,
             f"{id_key}s": ids,
         }
@@ -1088,6 +1097,31 @@ def _scan_wave_completion(repo: Path) -> dict[str, Any]:
 # ACTIONS=6): this is the rare path -- a provider failed transiently inside
 # its own card's finite budget -- not the common one.
 TRANSIENT_RETRY_RELAUNCH_CAPACITY = 4
+# NF-2026-02990: owed auto-rework relaunches share that per-pass ceiling and rationale.
+OWED_RELAUNCH_DRAIN_CAPACITY = TRANSIENT_RETRY_RELAUNCH_CAPACITY
+
+
+def _scan_owed_relaunches(mgr: process_launcher.ProcessManager) -> dict[str, Any]:
+    """Drain auto-rework relaunches a gate-closed process recorded as owed.
+
+    Only a process whose own launch gates are open launches anything: with
+    them closed the markers are reported and left untouched, so this pass
+    never opens a gate and never forwards one. Each marker is settled by
+    ``validation_auto_rework.drain_owed_relaunch`` through ``mgr.launch``.
+    """
+    from . import validation_auto_rework
+
+    return _write_gated_repair(
+        lambda: validation_auto_rework.owed_relaunch_candidates(
+            Path(mgr.repo).resolve(), limit=OWED_RELAUNCH_DRAIN_CAPACITY
+        ),
+        lambda marker: validation_auto_rework.drain_owed_relaunch(mgr, marker),
+        id_key="marker",
+        count_key="owed",
+        failure_state="kept",
+        gate=process_launcher.launch_gates_open,
+        gate_reason="launch_gates_closed",
+    )
 
 
 def _positive_seconds(value: Any) -> int | None:

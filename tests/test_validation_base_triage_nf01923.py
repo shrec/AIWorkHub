@@ -18,6 +18,7 @@ from aiworkhub import (  # noqa: E402
     callback_store,
     core,
     launch_replay_guard,
+    process_launcher,
     task_store,
     validation_auto_rework as auto,
     validation_base_triage as vbt,
@@ -109,6 +110,12 @@ class _FakeLauncher:
 
     def cleanup_workspace(self, repo, path, home):
         self.cleanups.append((repo, path, home))
+
+
+@pytest.fixture(autouse=True)
+def launch_gates_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NF-2026-02990: the auto-return here pins the direct relaunch of a gate-open process."""
+    monkeypatch.setattr(process_launcher, "launch_gates_open", lambda: True)
 
 
 @pytest.fixture

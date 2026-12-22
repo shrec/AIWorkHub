@@ -17,6 +17,7 @@ from aiworkhub import (  # noqa: E402
     accept_neighbour_tests as neighbours,
     auto_accept_lane,
     launch_replay_guard,
+    process_launcher,
     task_store,
     validation_auto_rework as auto,
 )
@@ -258,6 +259,9 @@ def execution(card: dict, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(auto, "_record_event", lambda repo, task_id, payload: state["events"].append(dict(payload)))
     monkeypatch.setattr(auto, "_wake_manager", lambda *a: calls.append("wake_review") or False)
     monkeypatch.setattr(auto, "_wake_relaunch_failed", lambda *a: calls.append("wake_pending") or True)
+    # NF-2026-02990: a direct relaunch happens only in a gate-open process; a
+    # closed-gate process records an owed marker instead (covered there).
+    monkeypatch.setattr(process_launcher, "launch_gates_open", lambda: True)
     return state
 
 

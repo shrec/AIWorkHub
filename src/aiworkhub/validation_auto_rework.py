@@ -48,11 +48,14 @@ candidate's base or the file passes alone on the candidate tree, becomes a
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import hashlib
 import json
+import os
 import posixpath
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
@@ -1588,6 +1591,186 @@ def _manager_accept_in_flight(repo: Path, request_id: str, task_id: str) -> bool
     return accept_job.job_in_flight(accept_job.job_dir(repo, request_id, task_id))
 
 
+# NF-2026-02990: after_finalize runs inside whichever ProcessManager noticed the
+# worker exit; when that process has closed launch gates the relaunch is owed to
+# a gate-open reconciler, not failed. One marker per task under the runtime dir.
+OWED_RELAUNCH_ROOT = Path(".aiworkhub") / "runtime" / "owed_relaunches"
+OWED_RELAUNCH_SCHEMA_ID = "aiworkhub.validation_auto_rework.owed_relaunch.v1"
+STATE_RELAUNCH_OWED = "relaunch_owed"
+_OWED_FIELDS = ("task_id", "request_id", "runner", "topic", "adapter_id", "model", "owner_prompt")
+_LAUNCH_FIELDS = ("task_id", "runner", "topic", "adapter_id", "model")
+
+
+def _launch_gates_open() -> bool:
+    """This process's own launch gates; never defaulted open, never written."""
+    from . import process_launcher  # process_launcher imports this module
+
+    return process_launcher.launch_gates_open() is True
+
+
+def owed_relaunch_path(repo: Path | str, task_id: str) -> Path:
+    """The single owed-relaunch marker of ``task_id`` (a hashed, path-safe name)."""
+    digest = hashlib.sha256(task_id.encode("utf-8")).hexdigest()[:32]
+    return Path(repo) / OWED_RELAUNCH_ROOT / f"{digest}.json"
+
+
+def _relaunch_kwargs(
+    task_id: str, event: Mapping[str, Any], card: Mapping[str, Any], record: Mapping[str, Any]
+) -> dict[str, str]:
+    """The exact relaunch identity; the direct launch and an owed drain both use it."""
+    return {
+        "task_id": task_id,
+        "runner": str(event.get("runner") or card.get("runner") or ""),
+        "topic": str(event.get("topic") or card.get("topic") or ""),
+        "adapter_id": str(record.get("adapter_id") or ""),
+        "model": str(record.get("model") or ""),
+        "owner_prompt": str(record.get("owner_prompt") or ""),
+    }
+
+
+def _relaunch(manager: Manager, kwargs: Mapping[str, str]) -> Any:
+    """``manager.launch`` with ``kwargs``; an empty owner prompt keeps the launch default."""
+    call: dict[str, Any] = {name: kwargs[name] for name in _LAUNCH_FIELDS}
+    if kwargs.get("owner_prompt"):
+        call["owner_prompt"] = kwargs["owner_prompt"]
+    try:
+        return manager.launch(**call)
+    except Exception as exc:  # noqa: BLE001 -- the reject already committed
+        return {"ok": False, "error": f"launch_raised:{type(exc).__name__}"}
+
+
+def _relaunch_summary(launch: Any, kwargs: Mapping[str, str]) -> dict[str, Any]:
+    launched = isinstance(launch, Mapping)
+    error = (launch.get("error") or "") if launched else ""
+    return {
+        "ok": bool(launched and launch.get("ok")),
+        "request_id": launch.get("request_id") if launched else None,
+        "adapter_id": kwargs.get("adapter_id"),
+        "model": kwargs.get("model"),
+        # ``error`` only: provider/worker stderr never lands in a durable event.
+        "error": str(error)[:300] if launched else "launch_result_invalid",
+    }
+
+
+def _write_owed_marker(repo: Path, owed: Mapping[str, Any]) -> Path:
+    """Atomically (re)write the task's marker; identical content on a repeat."""
+    path = owed_relaunch_path(repo, str(owed["task_id"]))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(dict(owed), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".owed-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    return path
+
+
+def _owe_relaunch(
+    repo: Path, task_id: str, request_id: str, kwargs: Mapping[str, str], receipt: dict[str, Any]
+) -> dict[str, Any]:
+    """Record the relaunch as owed: no launch call and no ``launch_failed`` wake.
+
+    The receipt is recorded before the marker so a concurrent drain never sees
+    a marker whose rejection is not yet the latest receipt. A marker that
+    cannot be written leaves the card stranded, so that wakes the manager.
+    """
+    receipt["relaunch"] = {**_relaunch_summary({}, kwargs), "owed": True}
+    receipt["state"] = STATE_RELAUNCH_OWED
+    _record_event(repo, task_id, receipt)
+    try:
+        _write_owed_marker(repo, {"schema_id": OWED_RELAUNCH_SCHEMA_ID, "request_id": request_id, **kwargs})
+    except Exception as exc:  # noqa: BLE001 -- the reject already committed
+        receipt["relaunch"] = {**receipt["relaunch"], "owed": False,
+                               "error": f"owed_marker_unwritable:{type(exc).__name__}"}
+        receipt["state"] = "relaunch_failed"
+        try:
+            receipt["manager_woken"] = _wake_relaunch_failed(repo, task_id, request_id)
+        except Exception:  # noqa: BLE001 -- still record the receipt below
+            receipt["manager_woken"] = False
+        _record_event(repo, task_id, receipt)
+    return receipt
+
+
+def owed_relaunch_candidates(repo: Path | str, *, limit: int) -> dict[str, Any]:
+    """A bounded, sorted read of owed marker names; never creates the directory."""
+    root = Path(repo) / OWED_RELAUNCH_ROOT
+    if not root.is_dir():
+        return {"markers": [], "truncated": False}
+    with os.scandir(root) as entries:
+        names = sorted(
+            entry.name for entry in entries
+            if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)
+        )
+    return {"markers": names[:limit], "truncated": len(names) > limit}
+
+
+def _owed_card_moved(repo: Path, card: Any, task_id: str, request_id: str) -> str:
+    """Why the owed relaunch no longer belongs to the card, or ``""`` when it does."""
+    if not isinstance(card, Mapping):
+        return "card_absent"
+    # The store's own lifecycle projection: claimed, processing, review,
+    # blocked, finished and archived cards are all "moved on".
+    if task_store.canonical_status(card) != "pending":
+        return "card_not_pending"
+    if _claimed_by_newer_request(card, request_id):
+        return "claimed_by_newer_request"
+    if executed_auto_return_state(repo, task_id, request_id) != STATE_RELAUNCH_OWED:
+        return "rejection_not_latest"
+    return ""
+
+
+def drain_owed_relaunch(manager: Manager, marker: str) -> dict[str, str]:
+    """Settle one owed marker in a gate-open process (the caller checks the gates).
+
+    Launches the still-pending card once with the recorded identity and
+    deletes the marker; a card that moved on drops the marker without a
+    launch; a refused launch or an unreadable marker keeps it.
+    """
+    repo = Path(manager.repo)
+    path = repo / OWED_RELAUNCH_ROOT / marker
+    if Path(marker).name != marker or not marker.endswith(".json"):
+        return {"state": "kept", "reason": "marker_name_invalid"}
+    try:
+        owed = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"state": "gone", "reason": "marker_absent"}
+    except (OSError, ValueError) as exc:
+        return {"state": "kept", "reason": f"marker_unreadable:{type(exc).__name__}"}
+    if (
+        not isinstance(owed, Mapping)
+        or owed.get("schema_id") != OWED_RELAUNCH_SCHEMA_ID
+        or any(not isinstance(owed.get(name), str) for name in _OWED_FIELDS)
+        or not owed["task_id"] or not owed["request_id"]
+        or owed_relaunch_path(repo, owed["task_id"]).name != marker
+    ):
+        return {"state": "kept", "reason": "marker_invalid"}
+    task_id, request_id = str(owed["task_id"]), str(owed["request_id"])
+    moved = _owed_card_moved(repo, task_store.get_task(repo, task_id), task_id, request_id)
+    if moved:
+        path.unlink(missing_ok=True)
+        return {"state": "dropped", "reason": moved}
+    kwargs = {name: str(owed[name]) for name in _OWED_FIELDS if name != "request_id"}
+    launch = _relaunch(manager, kwargs)
+    summary = _relaunch_summary(launch, kwargs)
+    if not summary["ok"]:
+        refused = summary["error"] or (isinstance(launch, Mapping) and str(launch.get("blocked_reason") or ""))
+        return {"state": "kept", "reason": f"launch_refused:{refused or 'unnamed'}"[:300]}
+    path.unlink(missing_ok=True)
+    _record_event(repo, task_id, {
+        "schema_id": SCHEMA_ID, "reason_code": REASON_CODE, "actor": ACTOR,
+        "rework_kind": "mechanical", "request_id": request_id, "state": "relaunched",
+        "owed_relaunch_drained": True, "relaunch": summary,
+        "launch_gate": {"pid": os.getpid(), "launch_gates_open": True},
+    })
+    return {"state": "relaunched", "reason": ""}
+
+
 def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | None:
     repo = Path(manager.repo)
     task_id = str(event.get("task_id") or "")
@@ -1653,25 +1836,13 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
             _record_event(repo, task_id, receipt)
             return receipt
         receipt["allowed_writes_auto_amended"] = list(paths)
-    try:
-        launch = manager.launch(
-            task_id=task_id,
-            runner=str(event.get("runner") or card.get("runner") or ""),
-            topic=str(event.get("topic") or card.get("topic") or ""),
-            adapter_id=str(record.get("adapter_id") or ""),
-            model=str(record.get("model") or ""),
-        )
-    except Exception as exc:  # noqa: BLE001 -- the reject already committed
-        launch = {"ok": False, "error": f"launch_raised:{type(exc).__name__}"}
-    launched = isinstance(launch, Mapping)
-    receipt["relaunch"] = {
-        "ok": bool(launched and launch.get("ok")),
-        "request_id": launch.get("request_id") if launched else None,
-        "adapter_id": record.get("adapter_id"),
-        "model": record.get("model"),
-        # ``error`` only: provider/worker stderr never lands in a durable event.
-        "error": str(launch.get("error") or "")[:300] if launched else "launch_result_invalid",
-    }
+    gates_open = _launch_gates_open()
+    # NF-2026-02990: which process ran this step, and what its own gates allowed.
+    receipt["launch_gate"] = {"pid": os.getpid(), "launch_gates_open": gates_open}
+    launch_kwargs = _relaunch_kwargs(task_id, event, card, record)
+    if not gates_open:
+        return _owe_relaunch(repo, task_id, request_id, launch_kwargs, receipt)
+    receipt["relaunch"] = _relaunch_summary(_relaunch(manager, launch_kwargs), launch_kwargs)
     if receipt["relaunch"]["ok"]:
         receipt["state"] = "relaunched"
     else:

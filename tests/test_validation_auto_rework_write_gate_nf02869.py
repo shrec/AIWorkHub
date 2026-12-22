@@ -138,13 +138,19 @@ def test_finalize_without_the_env_still_returns_the_card_to_pending(
     _finalize_planned(store)
     assert task_store.get_task(store, _TASK)["worker_status"] == "review"
     manager = _Manager(store)
+    # NF-2026-02990: this finalizer process keeps its launch gates closed too.
+    monkeypatch.delenv("AIWORKHUB_ALLOW_LAUNCH", raising=False)
 
     receipt = auto.after_finalize(manager, _FINALIZED)
 
-    assert receipt is not None and receipt["state"] == "relaunched", receipt.get("error") if receipt else None
+    assert receipt is not None and receipt["state"] == auto.STATE_RELAUNCH_OWED, (
+        receipt.get("error") if receipt else None
+    )
     returned = task_store.get_task(store, _TASK)
     assert task_store.canonical_status(returned) == "pending", (returned.get("status"), returned.get("worker_status"))
-    assert len(manager.launches) == 1
+    # a gate-closed process never attempts the launch; it records it as owed
+    assert manager.launches == []
+    assert auto.owed_relaunch_path(store, _TASK).exists()
     # the authority was passed, the process environment never opened
     assert "AIWORKHUB_ALLOW_WRITES" not in os.environ
     audit = [json.loads(line) for line in (store.parent / "audit.jsonl").read_text("utf-8").splitlines()]
