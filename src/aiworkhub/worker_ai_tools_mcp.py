@@ -9259,6 +9259,16 @@ def _normalize_dropping_unbound_overbuild(
             match = _OVERBUILD_REASON_RE.match(reason)
             if not drop_overbuild or match is None or int(match.group(1)) >= len(remaining):
                 raise
+            if len(remaining) == 1:
+                # NF-2026-02920: dropping the last remaining row would seal an
+                # EMPTY report that the caller then charges as an attempt to
+                # drop the finding (quality_review_empty_after_rejected_intent),
+                # hiding which field still failed.  Refuse with the original
+                # overbuild reason instead (the first row's, as the caller
+                # indexed it), so the reviewer is told the field.
+                first_reason = record[0]["dropped"] if record else reason
+                record.clear()
+                raise quality_reviewer.ReviewerEvidenceError(first_reason) from exc
             position = int(match.group(1))
             record.append(
                 {

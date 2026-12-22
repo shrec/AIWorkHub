@@ -211,14 +211,20 @@ def test_final_attempt_drops_unbindable_overbuild_and_keeps_high(tmp_path):
     assert [row["id"] for row in payloads[0]["report"]["findings"]] == ["H1"]
 
 
-def test_final_attempt_with_only_unbindable_overbuild_is_refused_after_rejected_intent(tmp_path):
+def test_final_attempt_with_only_unbindable_overbuild_is_refused_naming_the_field(tmp_path):
+    # NF-2026-02920: the last remaining row is not dropped into an empty report;
+    # the refusal names the overbuild field instead of the generic empty refusal.
     packet = _packet()
     ctx = _ctx(tmp_path, packet)
     findings = [_overbuild("ConfigWrapper")]
-    assert _submit(ctx, packet, findings)["ok"] is False
+    first = _submit(ctx, packet, findings)
+    assert first["ok"] is False
     second = _submit(ctx, packet, findings)
     assert second["ok"] is False, second
-    assert second["reason"].startswith("quality_review_empty_after_rejected_intent")
+    assert second["reason"].startswith(
+        "review_finding_0_overbuild_removable_surface_unbound"
+    )
+    assert "dropped_unbound_overbuild" not in second
 
 
 def test_replacement_with_removable_surface_is_refused_naming_replacement():
