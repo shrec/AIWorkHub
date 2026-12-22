@@ -379,16 +379,24 @@ def run_neighbour_tests(
     on_wait = _finalizer.slot_wait_stage_callback()
     hold_kwargs: dict[str, Any] = {} if on_wait is None else {"on_wait": on_wait}
     _finalizer.note_stage(_finalizer.FINALIZER_STAGE_NEIGHBOURS_WAITING_SLOT)
+    # NF-2026-03014: an accept's phase map splits this stage's host-slot wait from
+    # its run, so neither hides inside the phase that wraps the stage; both are
+    # no-ops with no accept recorder bound.
+    from .process_launcher_accept_review import accept_phase, accept_phase_credit
+
+    queued_at = time.monotonic()
     try:
         with host_heavy_slots.slot_priority(stage_class), host_heavy_slots.hold(
             _workspace.MAX_VALIDATION_SECONDS, **hold_kwargs
         ) as slot_wait:
+            accept_phase_credit("neighbour_slot_wait", time.monotonic() - queued_at)
             _finalizer.note_stage(
                 _finalizer.FINALIZER_STAGE_NEIGHBOURS_RUNNING,
                 len(subset.tests),
                 slot_wait_seconds=0.0 if slot_wait is None else slot_wait["waited_seconds"],
             )
-            evidence = _run_selection(subset, card, **kwargs)
+            with accept_phase("neighbour_run"):
+                evidence = _run_selection(subset, card, **kwargs)
     except Exception as exc:
         note = (
             _plan_fields(plan) if plan is not None

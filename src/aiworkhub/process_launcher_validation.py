@@ -1216,32 +1216,55 @@ def combined_tree_identity(
         return None
 
 
+# NF-2026-03014: a declared run that did not reuse a finalizer receipt names why, on
+# the ``full_validation_snapshot`` record next to ``reused`` (True when it did).
+REUSE_REFUSAL_KEY = "reuse_refusal_reason"
+
+
+def _refused(refusal: list[str] | None, reason: str) -> None:
+    """Record why a finalizer receipt cannot stand in for the declared run; always ``None``.
+
+    NF-2026-03014: the one place a refusal is named, so a run that was not reused
+    always carries a reason (:data:`REUSE_REFUSAL_KEY`).
+    """
+
+    if refusal is not None:
+        refusal.append(reason)
+    return None
+
+
 def _passing_finalizer_rows(
-    reuse: Mapping[str, Any] | None, *, workspace: WorkerWorkspace, command_count: int
+    reuse: Mapping[str, Any] | None,
+    *,
+    workspace: WorkerWorkspace,
+    command_count: int,
+    refusal: list[str] | None = None,
 ) -> tuple[Mapping[str, Any], list[Mapping[str, Any]]] | None:
     """This request's recorded snapshot and its rows, when every row is there and passed."""
 
     if not isinstance(reuse, Mapping):
-        return None
+        return _refused(refusal, "no_reuse_candidate")
     recorded = reuse.get("full_validation_snapshot")
     rows = reuse.get("validations")
     if not isinstance(recorded, Mapping) or not isinstance(rows, (list, tuple)):
-        return None
-    if (
-        recorded.get("request_id") != workspace.request_id
-        or recorded.get("source_base_oid") != workspace.base_oid
-        or recorded.get("validations_all_passed") is not True
-    ):
-        return None
+        return _refused(refusal, "no_finalizer_receipt")
+    if recorded.get("request_id") != workspace.request_id:
+        return _refused(refusal, "finalizer_receipt_other_request")
+    if recorded.get("source_base_oid") != workspace.base_oid:
+        return _refused(refusal, "finalizer_receipt_other_base")
+    if recorded.get("validations_all_passed") is not True:
+        return _refused(refusal, "finalizer_validations_not_all_passed")
     if not rows or len(rows) != command_count:
-        return None
+        return _refused(
+            refusal, f"finalizer_row_count_mismatch:{len(rows)}!={command_count}"
+        )
     for row in rows:
         if (
             not isinstance(row, Mapping)
             or isinstance(row.get("returncode"), bool)
             or validation_runner._is_failing_row(row)
         ):
-            return None
+            return _refused(refusal, "finalizer_row_not_passing")
     return recorded, list(rows)
 
 
@@ -1251,18 +1274,22 @@ def _reusable_finalizer_rows(
     identity: str | None,
     workspace: WorkerWorkspace,
     command_count: int,
+    refusal: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]] | None:
-    if identity is None or not isinstance(reuse, Mapping):
-        return None
+    # NF-2026-03014: ``refusal`` receives the one named reason when this returns None.
+    if not isinstance(reuse, Mapping):
+        return _refused(refusal, "no_reuse_candidate")
+    if identity is None:
+        return _refused(refusal, "tree_identity_unavailable")
     passing = _passing_finalizer_rows(
-        reuse, workspace=workspace, command_count=command_count
+        reuse, workspace=workspace, command_count=command_count, refusal=refusal
     )
     if passing is None:
         return None
     recorded, rows = passing
     decided = recorded.get("tree_identity_sha256") != identity
     if decided and not _receipt_decision_covers(reuse, recorded, identity, workspace):
-        return None
+        return _refused(refusal, "tree_identity_differs_without_covering_decision")
     source = reuse.get("reused_from")
     named = source if source in _NAMED_REUSE_SOURCES else "finalization"
     # Rows the worker produced say so in terminal evidence and the review packet.
@@ -1357,8 +1384,13 @@ def run_full_snapshot_validations(
         candidate,
         route_resolver=route_resolver,
     )
+    refusal: list[str] = []
     reused = _reusable_finalizer_rows(
-        reuse, identity=identity, workspace=workspace, command_count=len(commands)
+        reuse,
+        identity=identity,
+        workspace=workspace,
+        command_count=len(commands),
+        refusal=refusal,
     )
     if reused is not None:
         # A reuse hit builds nothing: leave ``materializing`` exactly as a fresh
@@ -1420,6 +1452,8 @@ def run_full_snapshot_validations(
             # NF-2026-02479: where the finalization time went.
             "materialize_ms": materialize_ms,
             "commands_ms": commands_ms,
+            # NF-2026-03014: this run executed, so it says why no receipt stood in for it.
+            REUSE_REFUSAL_KEY: "; ".join(refusal) or "reuse_refused_without_reason",
             **({SEMANTIC_EVIDENCE_KEY: semantic_evidence} if semantic_evidence else {}),
             **tree_notes,  # NF-2026-02952: validation_tree_expanded_full, when it happened
         }

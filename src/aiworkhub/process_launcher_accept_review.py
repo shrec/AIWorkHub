@@ -4905,6 +4905,7 @@ def accept_phase(name: str) -> Iterator[None]:
     frame = [0.0]
     frame_token = _ACCEPT_PHASE_FRAME.set(frame)
     started = time.monotonic()
+    frame.append(started)  # frame = [seconds in nested phases, this phase's start]
     try:
         yield
     finally:
@@ -4916,6 +4917,48 @@ def accept_phase(name: str) -> Iterator[None]:
                 parent[0] += elapsed
             if named is not None and name != ACCEPT_CONTAINER_PHASE:
                 named[0] += max(0.0, elapsed - frame[0])
+
+
+def accept_phase_credit(name: str, seconds: float) -> float:
+    """Attribute ``seconds`` already spent inside the open phase to a nested phase ``name``.
+
+    NF-2026-03014: for time a caller measured itself (a host-slot wait read off
+    the rows) inside a phase that cannot be split by opening one. The credit is
+    clamped to what the open phase has not yet attributed, so named seconds never
+    exceed wall time, and each moment is still counted once. Returns what was
+    credited; with no recorder or no open phase, ``0.0``.
+    """
+    phases = _ACCEPT_PHASE_RECORDER.get()
+    frame = _ACCEPT_PHASE_FRAME.get()
+    named = _ACCEPT_NAMED_SECONDS.get()
+    if phases is None or frame is None or len(frame) < 2:
+        return 0.0
+    room = max(0.0, time.monotonic() - frame[1] - frame[0])
+    credited = min(max(0.0, float(seconds)), room)
+    if credited <= 0.0:
+        return 0.0
+    phases[name] = phases.get(name, 0.0) + credited
+    frame[0] += credited
+    if named is not None and name != ACCEPT_CONTAINER_PHASE:
+        named[0] += credited
+    return credited
+
+
+def declared_slot_wait_seconds(rows: Any) -> float:
+    """Host-slot seconds the declared batches in ``rows`` queued (the longest one, else 0.0).
+
+    ``host_heavy_slots.slotted`` stamps its batch's own wait on every row it
+    returns as ``host_slot_wait_seconds``; the batches of one run share that
+    wait, so the longest is a floor of the time queued, never more than elapsed.
+    """
+    waits = [
+        float(row["host_slot_wait_seconds"])
+        for row in (rows if isinstance(rows, (list, tuple)) else ())
+        if isinstance(row, Mapping)
+        and isinstance(row.get("host_slot_wait_seconds"), (int, float))
+        and not isinstance(row.get("host_slot_wait_seconds"), bool)
+    ]
+    return max(waits, default=0.0)
 
 
 def accept_total_started() -> float:
@@ -5214,6 +5257,9 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "retained_sealed_binding",
     "_stored_hash_mismatch_refusal",
     "accept_phase",
+    # NF-2026-03014: the slot-wait credit the declared-validation phase records.
+    "accept_phase_credit",
+    "declared_slot_wait_seconds",
     "sealed_reviewer_binding_hashes",
     "sealed_binding_blind_lenses",
     "accepted_reviewer_sealed_inputs",
@@ -7007,11 +7053,31 @@ def accept_review(
             from . import accept_neighbour_tests, host_heavy_slots
 
             def _select_neighbour_tests():
-                return accept_neighbour_tests.select_neighbour_tests(
-                    self.repo, changed, _declared_validation_commands(card),
-                    # NF-2026-02102: the candidate copy the finalization snapshot also holds.
-                    candidate_root=getattr(workspace, "path", None),
-                )
+                # NF-2026-03014: the selection ran untimed (both call sites).
+                with accept_phase("neighbour_selection"):
+                    return accept_neighbour_tests.select_neighbour_tests(
+                        self.repo, changed, _declared_validation_commands(card),
+                        # NF-2026-02102: the candidate copy the finalization snapshot also holds.
+                        candidate_root=getattr(workspace, "path", None),
+                    )
+
+            # NF-2026-03014: the manager waits on this accept, so both declared-validation
+            # call sites (the unlocked first run and the re-validation under the promotion
+            # lock) take their host slots in the accept class, as the combined tree does.
+            # The slot wait the batches measured is credited to its own phase.
+            @host_heavy_slots.slot_priority(host_heavy_slots.ACCEPT)
+            def _declared_validation_at_accept(validation_reuse):
+                # The parameter reuses the enclosing name on purpose: the seam test
+                # counts a nested parameter as a free name unless it is bound here.
+                with accept_phase("declared_validation"):
+                    validations, snapshot = _run_full_snapshot_validations(
+                        workspace, card, latest, changed,
+                        **({"reuse": validation_reuse} if validation_reuse else {}),
+                    )
+                    accept_phase_credit(
+                        "declared_slot_wait", declared_slot_wait_seconds(validations)
+                    )
+                return validations, snapshot
 
             neighbour_selection = _select_neighbour_tests()
             neighbour_tests = neighbour_selection.evidence()
@@ -7747,13 +7813,9 @@ def accept_review(
             # digest without any worker edit. Hashing the changed paths right
             # before it lets the refusal below name the drift validation caused.
             pre_validation_hashes = _changed_path_hashes(workspace, changed)
-            with accept_phase("declared_validation"):
-                validations, full_validation_snapshot = (
-                    _run_full_snapshot_validations(
-                        workspace, card, latest, changed,
-                        **({"reuse": validation_reuse} if validation_reuse else {}),
-                    )
-                )
+            validations, full_validation_snapshot = _declared_validation_at_accept(
+                validation_reuse
+            )
             quality_gate["full_validation_snapshot"] = full_validation_snapshot
             _enforce_behavioral_gate(card, validations, quality_gate)
             # ``accepted_path_hashes`` IS ``stored_hashes`` unless a manager
@@ -7868,13 +7930,9 @@ def accept_review(
                     _validate_combined_tree()
                 in_flight.advance("revalidating")
                 revalidation_reuse = union_validation_reuse or validation_reuse
-                with accept_phase("declared_validation"):
-                    validations, full_validation_snapshot = (
-                        _run_full_snapshot_validations(
-                            workspace, card, latest, changed,
-                            **({"reuse": revalidation_reuse} if revalidation_reuse else {}),
-                        )
-                    )
+                validations, full_validation_snapshot = _declared_validation_at_accept(
+                    revalidation_reuse
+                )
                 quality_gate["combined_tree"] = combined_tree
                 quality_gate["neighbour_tests"] = neighbour_tests
                 quality_gate["full_validation_snapshot"] = full_validation_snapshot
