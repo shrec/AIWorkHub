@@ -14,7 +14,7 @@ import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from . import context_graph, feature_settings, private_names, storage_registry, transcript_store
 from .repository_state import RepositoryStateError
@@ -23,6 +23,7 @@ from .repository_state import RepositoryStateError
 SessionAction = Literal[
     "start", "event", "checkpoint", "state", "handoff", "close", "amend", "redact"
 ]
+_SESSION_ACTIONS: frozenset[str] = frozenset(get_args(SessionAction))
 MemoryAction = Literal["remember", "update", "supersede", "archive"]
 KbAction = Literal["upsert", "ingest", "supersede", "archive"]
 
@@ -592,11 +593,11 @@ def session_write(
     document_id: int | None = None,
 ) -> dict[str, Any]:
     identity = _identity(actor)
-    if action not in {
-        "start", "event", "checkpoint", "state", "handoff", "close",
-        "amend", "redact",
-    }:
-        raise ContextWriteError("invalid_session_action")
+    if action not in _SESSION_ACTIONS:
+        raise ContextWriteError(
+            "invalid_session_action:expected one of "
+            + ",".join(sorted(_SESSION_ACTIONS))
+        )
     # ``amend`` and ``redact`` are the manager's edit surface over EXISTING
     # canonical transcript rows (see ``_lookup_session_document``): they name
     # one exact document, never append.  Every other action appends and must

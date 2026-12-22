@@ -2748,7 +2748,8 @@ def resolve_verified_needfix(
     note = str(resolution_note or "").strip()
     if not note:
         raise NeedFixValidationError(
-            "resolution_note is required for manager-verified resolution"
+            "resolution_note is required for manager-verified resolution: "
+            "pass it as the `reason` parameter of aiworkhub_needfix_transition"
         )
     if len(note.encode("utf-8")) > 4000:
         raise NeedFixValidationError("resolution_note exceeds bounded size")
