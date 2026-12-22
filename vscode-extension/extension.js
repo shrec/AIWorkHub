@@ -2774,6 +2774,52 @@ function registerOwnedDashboardChild(child) {
   }
 }
 
+// NF-2026-02965: at most one dashboard reader child serves a repository in
+// this extension host (three were measured alive at once). A spawn first
+// retires the reader holding the repository's slot: a superseded client's live
+// child is stopped through that client (failing its pending calls), any other
+// still-running holder is tree-killed unless its own stop() already did. The
+// retirement never waits on the old child's exit: a killed reader is no longer
+// this client's child, so its stdout and exit are ignored, and gating the
+// respawn on an exit event would stall a hidden->visible respawn behind a
+// slow-dying process. A reader that exits releases its own slot.
+const dashboardReaderSlots = new Map();
+
+function dashboardReaderSlotKey(root) {
+  const resolved = path.resolve(String(root || ""));
+  // Windows paths are case-insensitive: one repository, one key.
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+// Returns { retired }: true when a still-running reader held the slot and was
+// stopped or killed for this spawn. The slot is always free afterwards.
+function retireDashboardReaderFor(root, client) {
+  const key = dashboardReaderSlotKey(root);
+  const holder = dashboardReaderSlots.get(key);
+  if (!holder) return { retired: false };
+  dashboardReaderSlots.delete(key);
+  if (!mcpChildIsRunning(holder.child)) return { retired: false };
+  if (holder.client && holder.client !== client && holder.client.child === holder.child) {
+    holder.client.stop("dashboard_process_superseded");
+  } else if (!holder.child.killed) {
+    treeKillMcpChild(holder.child);
+  }
+  debugTrace("dashboard_process.retire_previous_reader", { same_client: holder.client === client });
+  return { retired: true };
+}
+
+function claimDashboardReaderSlot(root, client, child) {
+  const key = dashboardReaderSlotKey(root);
+  const holder = { client, child };
+  dashboardReaderSlots.set(key, holder);
+  if (child && typeof child.once === "function") {
+    child.once("exit", () => {
+      if (dashboardReaderSlots.get(key) === holder) dashboardReaderSlots.delete(key);
+    });
+  }
+  return holder;
+}
+
 // NF-2026-02345: the first reader of a fresh stable generation gets one
 // bytecode precompile beside it. Gated on a storageRoot (never the test host or
 // the bundled fallback), once per runtimeDir, and only when the job count is at
@@ -2998,6 +3044,9 @@ class DashboardProcessClient {
       throw new Error(reason);
     }
     if (this.disposed) throw new Error("dashboard_process_disposed");
+    // NF-2026-02965: at most one reader serves this repository. The reader
+    // holding its slot is stopped and tree-killed before this one spawns.
+    retireDashboardReaderFor(root, this);
     const runtimeDir = extensionRuntimeDir;
     precompileStableRuntimeGeneration(python, runtimeDir);
     const env = repoBoundPythonChildEnv(root, this.repositoryIdentity, this.claimEpisode, runtimeDir);
@@ -3014,6 +3063,7 @@ class DashboardProcessClient {
       throw new Error("dashboard_process_spawn_failed");
     }
     this.child = child;
+    claimDashboardReaderSlot(root, this, child);
     this.spawnCount += 1;
     this.buffer = "";
     // A fresh child gets the cold-start budget until it answers once.
@@ -18752,6 +18802,10 @@ module.exports = {
     DashboardProcessClient,
     DASHBOARD_PROCESS_TOOLS,
     dashboardProcessClientForTest: () => dashboardProcessClient,
+    dashboardReaderSlots,
+    dashboardReaderSlotKey,
+    claimDashboardReaderSlot,
+    retireDashboardReaderFor,
     pushTaskDetail,
     pushLiveOutput,
     pushMemory,

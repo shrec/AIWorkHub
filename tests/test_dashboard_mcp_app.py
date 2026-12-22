@@ -183,6 +183,207 @@ def test_snapshot_view_serializes_allocation_heavy_builds(monkeypatch):
     assert peak == 1
 
 
+# NF-2026-02965: small views never queue behind an in-flight snapshot build.
+_FRESH_CACHE_STATS = {"hit": 0, "miss": 0, "key_error": 0}
+
+
+class _ReadyStorage:
+    ready = True
+    reason = "ready"
+    repo_id = "repo_nf02965"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"ready": True, "reason": "ready", "repo_id": self.repo_id}
+
+
+def _fresh_snapshot_memo(monkeypatch, key) -> None:
+    monkeypatch.setattr(dashboard_mcp_app, "_SNAPSHOT_BUILD_CACHE", {})
+    monkeypatch.setattr(dashboard_mcp_app, "_SNAPSHOT_BUILD_CACHE_STATS", dict(_FRESH_CACHE_STATS))
+    monkeypatch.setattr(dashboard_mcp_app, "_SNAPSHOT_BUILD_FLIGHT_STATS", {"joined": 0})
+    monkeypatch.setattr(dashboard_mcp_app, "_snapshot_generation_key", key)
+
+
+def _call_within(call, seconds: float = 10.0) -> Any:
+    """Run ``call`` on its own thread; fail (never hang) if it does not return."""
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            box["value"] = call()
+        except BaseException as exc:  # noqa: BLE001 -- re-raised below
+            box["error"] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    assert done.wait(seconds), "the call waited behind the in-flight snapshot build"
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
+def test_small_views_return_while_a_snapshot_build_is_blocked(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked_build(**_kwargs):
+        entered.set()
+        release.wait(30)
+        return dict(FAKE_SNAPSHOT)
+
+    _stub_snapshot_sources(monkeypatch)
+    monkeypatch.setattr(dashboard, "build_snapshot", blocked_build)
+    monkeypatch.setattr(dashboard, "build_task_detail", lambda _task_id: copy.deepcopy(FAKE_TASK_CARD))
+    monkeypatch.setattr(task_store, "storage_readiness", lambda _root: _ReadyStorage())
+    _fresh_snapshot_memo(monkeypatch, lambda _root: None)
+
+    errors: list[BaseException] = []
+
+    def run_snapshot() -> None:
+        try:
+            dashboard_mcp_app.snapshot_view(full=True)
+        except BaseException as exc:  # noqa: BLE001 -- surfaced by the assertion below
+            errors.append(exc)
+
+    snapshot_thread = threading.Thread(target=run_snapshot, daemon=True)
+    snapshot_thread.start()
+    try:
+        assert entered.wait(10), "the snapshot build never started"
+        health = _call_within(dashboard_mcp_app.health_view)
+        detail = _call_within(lambda: dashboard_mcp_app.task_detail_view("TASK_B615_DETAIL_V1"))
+        stats = _call_within(dashboard_mcp_app._snapshot_build_cache_stats)  # noqa: SLF001
+        # Every small answer landed while the build was still blocked.
+        assert not release.is_set() and snapshot_thread.is_alive()
+    finally:
+        release.set()
+        snapshot_thread.join(30)
+    assert health["ok"] is True
+    assert health["server_tool"] == "aiworkhub_dashboard_health"
+    assert detail["ok"] is True
+    assert detail["task"]["task_id"] == "TASK_B615_DETAIL_V1"
+    assert stats == {"hit": 0, "miss": 1, "key_error": 0}
+    assert not snapshot_thread.is_alive()
+    assert errors == []
+
+
+def test_memo_hit_does_not_wait_behind_a_build_of_the_other_mode(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[bool] = []
+
+    def build(**kwargs):
+        calls.append(bool(kwargs["summary_only"]))
+        if not kwargs["summary_only"]:
+            entered.set()
+            release.wait(30)
+        return dict(FAKE_SNAPSHOT)
+
+    _stub_snapshot_sources(monkeypatch)
+    monkeypatch.setattr(dashboard, "build_snapshot", build)
+    _fresh_snapshot_memo(monkeypatch, lambda _root: ("generation", 1))
+    summary = dashboard_mcp_app.snapshot_view()  # memoizes the summary build
+
+    full_thread = threading.Thread(target=lambda: dashboard_mcp_app.snapshot_view(full=True), daemon=True)
+    full_thread.start()
+    try:
+        assert entered.wait(10)
+        again = _call_within(dashboard_mcp_app.snapshot_view)
+        assert not release.is_set()
+    finally:
+        release.set()
+        full_thread.join(30)
+    assert again == summary
+    assert calls == [True, False]
+    assert dashboard_mcp_app._snapshot_build_cache_stats() == {"hit": 1, "miss": 2, "key_error": 0}  # noqa: SLF001
+
+
+def test_a_caller_queued_behind_an_identical_build_reuses_it(monkeypatch):
+    entered = threading.Event()
+    release = threading.Event()
+    second_missed = threading.Event()
+    calls: list[dict[str, Any]] = []
+    real_lookup = dashboard_mcp_app._cached_snapshot_build  # noqa: SLF001
+
+    def lookup(*args):
+        found = real_lookup(*args)
+        # Once the first build is running, only the second caller looks up:
+        # its fast-path miss proves it will queue on the build slot.
+        if entered.is_set() and found is None:
+            second_missed.set()
+        return found
+
+    def build(**kwargs):
+        calls.append(kwargs)
+        entered.set()
+        release.wait(30)
+        return dict(FAKE_SNAPSHOT)
+
+    _stub_snapshot_sources(monkeypatch)
+    monkeypatch.setattr(dashboard, "build_snapshot", build)
+    _fresh_snapshot_memo(monkeypatch, lambda _root: ("generation", 1))
+    monkeypatch.setattr(dashboard_mcp_app, "_cached_snapshot_build", lookup)
+    results: list[dict[str, Any]] = []
+
+    def run() -> None:
+        results.append(dashboard_mcp_app.snapshot_view(full=True))
+
+    first = threading.Thread(target=run, daemon=True)
+    first.start()
+    try:
+        assert entered.wait(10)
+        second = threading.Thread(target=run, daemon=True)
+        second.start()
+        assert second_missed.wait(10), "the second caller never missed the fast path"
+    finally:
+        release.set()
+    first.join(30)
+    second.join(30)
+
+    assert len(calls) == 1, "the queued caller joined the build instead of rebuilding"
+    assert len(results) == 2 and results[0] == results[1]
+    assert dashboard_mcp_app._snapshot_build_cache_stats() == {"hit": 1, "miss": 1, "key_error": 0}  # noqa: SLF001
+    assert dashboard_mcp_app._snapshot_build_flight_stats() == {"joined": 1}  # noqa: SLF001
+
+
+def _canonical_bytes(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+
+
+def test_memoized_snapshot_is_byte_identical_to_a_fresh_build(monkeypatch):
+    built = {
+        **copy.deepcopy(FAKE_SNAPSHOT),
+        dashboard.SNAPSHOT_META_FIELD: {
+            "schema_id": dashboard.SNAPSHOT_META_SCHEMA,
+            "build_path": "full",
+            "total_ms": 12.5,
+            "phase_timings_ms": {"reads": 10.0, "assemble": 2.5},
+            "dominant_phase": "reads",
+        },
+    }
+    calls: list[dict[str, Any]] = []
+
+    def deterministic_build(**kwargs):
+        calls.append(kwargs)
+        return copy.deepcopy(built)
+
+    _stub_snapshot_sources(monkeypatch)
+    monkeypatch.setattr(dashboard, "build_snapshot", deterministic_build)
+    _fresh_snapshot_memo(monkeypatch, lambda _root: ("generation", 1))
+
+    for full in (True, False):
+        built_now = dashboard_mcp_app.snapshot_view(full=full)
+        memo_hit = dashboard_mcp_app.snapshot_view(full=full)
+        dashboard_mcp_app._SNAPSHOT_BUILD_CACHE.clear()  # noqa: SLF001
+        fresh = dashboard_mcp_app.snapshot_view(full=full)
+        assert _canonical_bytes(memo_hit) == _canonical_bytes(built_now) == _canonical_bytes(fresh)
+        if full:
+            # The full payload carries the build's own timings, reused verbatim.
+            assert memo_hit[dashboard.SNAPSHOT_META_FIELD] == built[dashboard.SNAPSHOT_META_FIELD]
+    assert len(calls) == 4
+    assert dashboard_mcp_app._snapshot_build_cache_stats() == {"hit": 2, "miss": 4, "key_error": 0}  # noqa: SLF001
+
+
 def test_snapshot_identity_does_not_hide_stopped_callback_dispatcher(monkeypatch):
     monkeypatch.setattr(
         dashboard, "build_snapshot", lambda **_kwargs: dict(FAKE_SNAPSHOT)

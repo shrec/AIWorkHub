@@ -134,3 +134,34 @@ def test_parallel_snapshot_read_errors_keep_declaration_order(monkeypatch):
 
     assert result == {"slow_name": "fallback-a", "fast_name": "fallback-b"}
     assert [error["source"] for error in errors] == ["source.a", "source.b"]
+
+
+def test_parallel_snapshot_read_timings_name_the_dominant_read(monkeypatch):
+    """NF-2026-02965: per-read timings, declaration-ordered, values unchanged."""
+
+    def operations():
+        def slow() -> str:
+            time.sleep(0.05)
+            return "slow"
+
+        return {
+            "fast": ("source.fast", lambda: "fast", None),
+            "slow": ("source.slow", slow, None),
+            "fails": ("source.fails", lambda: 1 / 0, "fallback"),
+        }
+
+    observed = {}
+    for cores in (1, 8):
+        monkeypatch.setattr(dashboard.os, "cpu_count", lambda cores=cores: cores)
+        errors: list[dict[str, str]] = []
+        timings: dict[str, float] = {}
+        result = dashboard._parallel_snapshot_reads(operations(), errors, timings)  # noqa: SLF001
+        untimed_errors: list[dict[str, str]] = []
+        untimed = dashboard._parallel_snapshot_reads(operations(), untimed_errors)  # noqa: SLF001
+        assert result == untimed == {"fast": "fast", "slow": "slow", "fails": "fallback"}
+        assert errors == untimed_errors
+        assert list(timings) == ["fast", "slow", "fails"]
+        assert max(timings, key=timings.__getitem__) == "slow"
+        assert timings["slow"] >= 40.0
+        observed[cores] = result
+    assert observed[1] == observed[8]

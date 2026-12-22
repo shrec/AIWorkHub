@@ -495,6 +495,68 @@ def test_full_snapshot_values_are_unchanged_against_the_legacy_readers(monkeypat
     assert sorted(stores["current"].row_scans) == sorted(dashboard.ACTIVE_STATUSES)
 
 
+_FULL_BUILD_PHASES = [
+    "storage_readiness",
+    "storage_usage",
+    "read_plan",
+    "reads",
+    "merge",
+    "exact_status_counts",
+    "projections",
+    "kpi_analytics",
+    "coding_foundation",
+    "assemble",
+]
+
+
+@pytest.mark.parametrize("cores", [1, 8])
+def test_full_snapshot_meta_times_every_phase_and_read(monkeypatch, tmp_path, fresh_read_pool, cores):
+    """NF-2026-02965: the built snapshot names its dominant phase and read."""
+    monkeypatch.setattr(dashboard.os, "cpu_count", lambda: cores)
+    history_inputs: dict[str, list[list[str]]] = defaultdict(list)
+    _hermetic_sources(monkeypatch, _FakeStore(), history_inputs)
+
+    snapshot = dashboard.build_snapshot(_HermeticProvider(tmp_path, history_inputs))
+
+    meta = snapshot[dashboard.SNAPSHOT_META_FIELD]
+    assert meta["schema_id"] == dashboard.SNAPSHOT_META_SCHEMA
+    assert meta["build_path"] == "full"
+    phases = meta["phase_timings_ms"]
+    assert list(phases) == _FULL_BUILD_PHASES
+    assert all(isinstance(value, float) and value >= 0.0 for value in phases.values())
+    assert phases[meta["dominant_phase"]] == max(phases.values())
+    # Laps tile the build: their sum never exceeds the measured total.
+    assert sum(phases.values()) <= meta["total_ms"] + 0.01
+    reads = meta["read_timings_ms"]
+    assert {"tasks.pending", "tasks.processing", "tasks.review", "cost_ledger", "needfix"} <= set(reads)
+    assert reads[meta["dominant_read"]] == max(reads.values())
+    # Timing is instrumentation only: the rendered values stay exact.
+    assert snapshot["status_counts"]["active"] == 4
+
+
+def test_summary_and_uninitialized_builds_carry_their_own_meta(monkeypatch, tmp_path):
+    history_inputs: dict[str, list[list[str]]] = defaultdict(list)
+    _hermetic_sources(monkeypatch, _FakeStore(), history_inputs)
+    monkeypatch.setattr(
+        dashboard, "_build_summary_snapshot", lambda _provider, **_kwargs: {"schema_version": 1}
+    )
+    summary = dashboard.build_snapshot(_HermeticProvider(tmp_path, history_inputs), summary_only=True)
+    meta = summary[dashboard.SNAPSHOT_META_FIELD]
+    assert meta["build_path"] == "summary"
+    assert list(meta["phase_timings_ms"]) == ["storage_readiness", "storage_usage", "summary_build"]
+    assert "read_timings_ms" not in meta
+
+    class _NotReady(_HermeticProvider):
+        def get_storage_readiness(self):
+            return SimpleNamespace(ready=False, reason="not_initialized", repo_id="")
+
+    empty = dashboard.build_snapshot(_NotReady(tmp_path, history_inputs))
+    meta = empty[dashboard.SNAPSHOT_META_FIELD]
+    assert meta["build_path"] == "storage_not_ready"
+    assert list(meta["phase_timings_ms"]) == ["storage_readiness", "storage_usage", "assemble"]
+    assert empty["status_counts"]["active"] == 0
+
+
 # ---------------------------------------------------- (f) no settle sleep
 
 

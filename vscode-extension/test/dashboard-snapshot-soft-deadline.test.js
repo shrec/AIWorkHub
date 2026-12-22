@@ -11,6 +11,7 @@ const test = require("node:test");
 const assert = require("node:assert");
 const Module = require("module");
 const path = require("path");
+const { EventEmitter } = require("events");
 
 const extensionPath = path.resolve(__dirname, "..", "extension.js");
 const originalLoad = Module._load;
@@ -303,4 +304,151 @@ test("(e) a refresh during an in-flight full snapshot writes no second frame", a
   assert.strictEqual(messages[messages.length - 1].type, "snapshot");
   assert.strictEqual(child.frames.length, 2);
   assert.strictEqual(view.fullSnapshotFlight, null);
+});
+
+// NF-2026-02965: at most one dashboard reader child serves a repository. A
+// fake child that exits (asynchronously) when killed, like a real process.
+function exitableChild({ exitsOnKill = true } = {}) {
+  const child = new EventEmitter();
+  child.pid = undefined;
+  child.exitCode = null;
+  child.signalCode = null;
+  child.killed = false;
+  child.kills = 0;
+  child.kill = () => {
+    child.kills += 1;
+    child.killed = true;
+    if (exitsOnKill) {
+      setImmediate(() => {
+        child.exitCode = 1;
+        child.emit("exit", 1, null);
+      });
+    }
+    return true;
+  };
+  return child;
+}
+
+test("(f) a second reader spawn for one repository retires the first and claims the slot", async () => {
+  internals.dashboardReaderSlots.clear();
+  const root = "/work/repo-single-reader";
+  const key = internals.dashboardReaderSlotKey(root);
+  assert.strictEqual(internals.dashboardReaderSlotKey(`${root}/`), key, "one repository, one slot");
+
+  const { client: first } = makeClient();
+  const firstChild = exitableChild();
+  first.child = firstChild;
+  internals.claimDashboardReaderSlot(root, first, firstChild);
+  const { client: second } = makeClient();
+
+  assert.deepStrictEqual(internals.retireDashboardReaderFor(root, second), { retired: true });
+  assert.deepStrictEqual(first.stops, ["dashboard_process_superseded"]);
+  assert.strictEqual(firstChild.kills, 1);
+  assert.strictEqual(first.child, null, "the superseded client holds no reader");
+  assert.strictEqual(internals.dashboardReaderSlots.has(key), false);
+
+  const secondChild = exitableChild();
+  internals.claimDashboardReaderSlot(root, second, secondChild);
+  assert.strictEqual(internals.dashboardReaderSlots.get(key).child, secondChild);
+  // The superseded reader's late exit never frees the new holder's slot.
+  await flush();
+  assert.strictEqual(firstChild.exitCode, 1);
+  assert.strictEqual(internals.dashboardReaderSlots.get(key).child, secondChild);
+  assert.deepStrictEqual(
+    internals.retireDashboardReaderFor("/work/another-repo", second),
+    { retired: false },
+    "another repository's spawn never touches this reader",
+  );
+  assert.strictEqual(secondChild.kills, 0);
+
+  secondChild.kill();
+  await flush();
+  assert.strictEqual(internals.dashboardReaderSlots.has(key), false, "an exited reader releases its slot");
+});
+
+test("(g) a reader this client already stopped is not killed again and never blocks its respawn", async () => {
+  internals.dashboardReaderSlots.clear();
+  const root = "/work/repo-stopped-reader";
+  const key = internals.dashboardReaderSlotKey(root);
+  const { client } = makeClient();
+  const lingering = exitableChild({ exitsOnKill: false });
+  internals.claimDashboardReaderSlot(root, client, lingering);
+  client.child = lingering;
+  // This client's own stop() tree-kills the child, which lingers unexited.
+  client.stop("dashboard_process_hidden");
+  assert.strictEqual(lingering.kills, 1);
+
+  assert.deepStrictEqual(internals.retireDashboardReaderFor(root, client), { retired: true });
+  assert.strictEqual(lingering.kills, 1, "an already-killed reader is not killed again");
+  assert.strictEqual(internals.dashboardReaderSlots.has(key), false, "the respawn may claim at once");
+
+  const next = exitableChild();
+  internals.claimDashboardReaderSlot(root, client, next);
+  lingering.exitCode = 0;
+  lingering.emit("exit", 0, null);
+  assert.strictEqual(internals.dashboardReaderSlots.get(key).child, next, "a late exit keeps the new claim");
+  assert.deepStrictEqual(internals.retireDashboardReaderFor("/work/repo-unclaimed", client), { retired: false });
+});
+
+test("(h) the real spawn path supersedes another client's reader and respawns its own at once", async () => {
+  const childProcess = require("child_process");
+  const fs = require("fs");
+  const os = require("os");
+  internals.dashboardReaderSlots.clear();
+  const spawned = [];
+  const realSpawn = childProcess.spawn;
+  let root = null;
+  const clients = [];
+  try {
+    childProcess.spawn = () => {
+      const child = exitableChild({ exitsOnKill: false });
+      child.stdin = { write: (_frame, callback) => { if (callback) callback(null); return true; } };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      spawned.push(child);
+      return child;
+    };
+    // A request-scoped repository root: the real spawn path provisions its
+    // repo-local coordinator capability under it.
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-nf02965-"));
+    const makeReal = (tag) => {
+      const client = new internals.DashboardProcessClient(
+        root,
+        null,
+        { uriStr: `file:///nf02965-${tag}`, repoId: "repo_nf02965" },
+        `episode_nf02965_${tag}`,
+      );
+      client._resolvePython = async () => ({ command: "python", argsPrefix: [] });
+      client._convergeBackgroundServices = () => {};
+      clients.push(client);
+      return client;
+    };
+    const first = makeReal("first");
+    const second = makeReal("second");
+    const key = internals.dashboardReaderSlotKey(root);
+
+    await first.ensureStarted();
+    assert.strictEqual(spawned.length, 1);
+    assert.strictEqual(internals.dashboardReaderSlots.get(key).child, spawned[0]);
+
+    await second.ensureStarted();
+    assert.strictEqual(spawned.length, 2, "the second client spawns its own reader");
+    assert.strictEqual(spawned[0].kills, 1, "the superseded reader is killed first");
+    assert.strictEqual(first.child, null, "the superseded client holds no reader");
+    assert.strictEqual(internals.dashboardReaderSlots.get(key).child, spawned[1]);
+
+    // A hidden stop kills the child, which lingers unexited; the next start
+    // respawns at once instead of waiting on that exit.
+    second.stop("dashboard_process_hidden");
+    await second.ensureStarted();
+    assert.strictEqual(spawned.length, 3, "a lingering stopped reader never blocks the respawn");
+    assert.strictEqual(spawned[1].kills, 1, "an already-killed reader is not killed again");
+    assert.strictEqual(second.child, spawned[2]);
+    assert.strictEqual(internals.dashboardReaderSlots.get(key).child, spawned[2]);
+  } finally {
+    childProcess.spawn = realSpawn;
+    for (const client of clients) client.dispose();
+    internals.dashboardReaderSlots.clear();
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  }
 });

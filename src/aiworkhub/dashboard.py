@@ -331,6 +331,7 @@ def _snapshot_read_pool() -> ThreadPoolExecutor:
 def _parallel_snapshot_reads(
     operations: Mapping[str, tuple[str, Callable[[], Any], Any]],
     errors: list[dict[str, str]],
+    timings: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Run independent dashboard reads concurrently with stable error order.
 
@@ -338,16 +339,24 @@ def _parallel_snapshot_reads(
     releases the GIL.  On the canonical repository the full read set measured
     6.06 s sequentially and 2.86 s concurrently.  Leave two observed cores for
     the interactive MCP/control plane; a one-core host stays sequential.
+
+    ``timings`` (NF-2026-02965), when given, receives each read's own wall
+    time in milliseconds, in declaration order, so the dominant read is
+    measurable; the returned values and error order are unchanged.
     """
     if not operations:
         return {}
 
     worker_count = min(len(operations), _snapshot_read_worker_limit())
 
-    def run_one(spec: tuple[str, Callable[[], Any], Any]) -> tuple[Any, list[dict[str, str]]]:
+    def run_one(
+        spec: tuple[str, Callable[[], Any], Any],
+    ) -> tuple[Any, list[dict[str, str]], float]:
         source, operation, default = spec
         local_errors: list[dict[str, str]] = []
-        return _safe_read(source, operation, local_errors, default), local_errors
+        started = time.perf_counter()
+        value = _safe_read(source, operation, local_errors, default)
+        return value, local_errors, (time.perf_counter() - started) * 1000.0
 
     # A read set started from inside a pool thread runs inline: waiting on the
     # bounded shared pool from one of its own workers could deadlock it.
@@ -368,10 +377,57 @@ def _parallel_snapshot_reads(
 
     results: dict[str, Any] = {}
     for key in operations:
-        value, local_errors = completed[key]
+        value, local_errors, elapsed_ms = completed[key]
         results[key] = value
         errors.extend(local_errors)
+        if timings is not None:
+            timings[key] = round(elapsed_ms, 3)
     return results
+
+
+SNAPSHOT_META_FIELD = "snapshot_meta"
+SNAPSHOT_META_SCHEMA = "aiworkhub.dashboard.snapshot_meta.v1"
+
+
+class _SnapshotPhaseClock:
+    """Per-phase wall time of one ``build_snapshot`` call (NF-2026-02965).
+
+    ``lap(name)`` records the time since the previous lap under ``name``;
+    ``meta()`` returns the bounded ``snapshot_meta`` section. The section is
+    part of the built snapshot, so a memoized reuse returns the exact timings
+    of the build it reuses and never re-measures.
+    """
+
+    __slots__ = ("_started", "_mark", "phases")
+
+    def __init__(self) -> None:
+        self._started = self._mark = time.perf_counter()
+        self.phases: dict[str, float] = {}
+
+    def lap(self, phase: str) -> None:
+        now = time.perf_counter()
+        self.phases[phase] = round((now - self._mark) * 1000.0, 3)
+        self._mark = now
+
+    def meta(self, build_path: str, reads: Mapping[str, float] | None = None) -> dict[str, Any]:
+        phases = dict(self.phases)
+        meta: dict[str, Any] = {
+            "schema_id": SNAPSHOT_META_SCHEMA,
+            "build_path": build_path,
+            "total_ms": round((time.perf_counter() - self._started) * 1000.0, 3),
+            "phase_timings_ms": phases,
+            # Ties resolve to the earliest phase: max() keeps the first maximum.
+            "dominant_phase": max(phases, key=phases.__getitem__) if phases else "",
+        }
+        if reads:
+            meta["read_timings_ms"] = dict(reads)
+            meta["dominant_read"] = max(reads, key=reads.__getitem__)
+        return meta
+
+
+def _with_snapshot_meta(snapshot: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any]:
+    snapshot[SNAPSHOT_META_FIELD] = meta
+    return snapshot
 
 
 def _redact_credentials(text: str) -> str:
@@ -5374,6 +5430,9 @@ def build_snapshot(
     directory existence alone (see ``task_store.storage_readiness``).
     """
     data_provider = provider or DashboardProvider()
+    # NF-2026-02965: per-phase build timings land in ``snapshot_meta`` so the
+    # dominant phase (and, on the full path, the dominant read) is measurable.
+    clock = _SnapshotPhaseClock()
 
     readiness_reader = getattr(data_provider, "get_storage_readiness", None)
     readiness = readiness_reader() if readiness_reader is not None else None
@@ -5382,8 +5441,10 @@ def build_snapshot(
         "reason": str(getattr(readiness, "reason", "unknown_provider")) if readiness is not None else "unknown_provider",
         "repo_id": str(getattr(readiness, "repo_id", "")) if readiness is not None else "",
     }
+    clock.lap("storage_readiness")
     provider_root = getattr(data_provider, "repo_root", None)
     storage_usage = storage_observability.snapshot(provider_root or _default_repo_root())
+    clock.lap("storage_usage")
     if readiness is not None and not storage_state["ready"]:
         zero_counts = {status: 0 for status in ALL_CANONICAL_STATUSES}
         zero_counts["stale"] = 0
@@ -5397,7 +5458,7 @@ def build_snapshot(
             key: _storage_not_ready_projection(key, "full")
             for key in _CODING_FOUNDATION_KEYS
         }
-        return _retain_coding_foundation_evidence(
+        snapshot = _retain_coding_foundation_evidence(
             {
             "schema_version": 1,
             "generated_at": _utc_now(),
@@ -5453,11 +5514,13 @@ def build_snapshot(
             },
             previous,
         )
+        clock.lap("assemble")
+        return _with_snapshot_meta(snapshot, clock.meta("storage_not_ready"))
 
     snapshot_scope = getattr(data_provider, "snapshot_read_scope", None)
     if summary_only:
         with snapshot_scope() if callable(snapshot_scope) else nullcontext():
-            return _retain_coding_foundation_evidence(
+            snapshot = _retain_coding_foundation_evidence(
                 _build_summary_snapshot(
                     data_provider,
                     storage_state=storage_state,
@@ -5465,6 +5528,8 @@ def build_snapshot(
                 ),
                 previous,
             )
+        clock.lap("summary_build")
+        return _with_snapshot_meta(snapshot, clock.meta("summary"))
 
     errors: list[dict[str, str]] = []
     task_groups: dict[str, list[dict[str, Any]]] = {}
@@ -5569,8 +5634,11 @@ def build_snapshot(
             {},
         )
 
+    clock.lap("read_plan")
+    read_timings: dict[str, float] = {}
     with snapshot_scope() if callable(snapshot_scope) else nullcontext():
-        reads = _parallel_snapshot_reads(read_operations, errors)
+        reads = _parallel_snapshot_reads(read_operations, errors, read_timings)
+    clock.lap("reads")
     for status in ACTIVE_STATUSES:
         value = reads[f"tasks.{status}"]
         task_groups[status] = _safe_read(
@@ -5717,6 +5785,7 @@ def build_snapshot(
         for item in inbox.get("runner_mismatch_warnings", []) or []
         if isinstance(item, Mapping)
     ]
+    clock.lap("merge")
 
     # Exact whole-queue totals (see exact_status_counts): a single narrow
     # SQLite aggregate over (archived_at, status, worker_status) only, never
@@ -5763,6 +5832,7 @@ def build_snapshot(
                 [],
             )
             status_counts[s] = len(value)
+    clock.lap("exact_status_counts")
 
     status_counts["stale"] = len(stale_tasks)
     # Active = only non-archived pending+processing+review, exact.
@@ -5867,6 +5937,7 @@ def build_snapshot(
         }
     protocol_alert_telemetry = reads["protocol_alert_telemetry"]
     cost_totals = _cost_totals(ledger)
+    clock.lap("projections")
     kpi_analytics = dashboard_kpis.build_kpi_snapshot(
         process_report=kpi_process_report,
         source_graph=_source_graph_telemetry(kpi_process_report),
@@ -5876,6 +5947,7 @@ def build_snapshot(
         process_limit=kpi_process_limit,
         manager_decision_totals=manager_decision_counts,
     )
+    clock.lap("kpi_analytics")
     needfix_snapshot = reads["needfix"]
     roadmap_snapshot = reads["roadmap"]
     foundation = _coding_foundation_projections(
@@ -5883,8 +5955,9 @@ def build_snapshot(
         ownership="full",
         semantic_edit_kpi=kpi_analytics.get("semantic_edit_coverage"),
     )
+    clock.lap("coding_foundation")
 
-    return _retain_coding_foundation_evidence(
+    snapshot = _retain_coding_foundation_evidence(
         {
         "schema_version": 1,
         "generated_at": _utc_now(),
@@ -5943,6 +6016,8 @@ def build_snapshot(
         },
         previous,
     )
+    clock.lap("assemble")
+    return _with_snapshot_meta(snapshot, clock.meta("full", read_timings))
 
 
 # Closed/resolved statuses: not counted as "open" intake NeedFix items.

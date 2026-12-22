@@ -147,9 +147,14 @@ MAX_CONTEXT_VALUE_CHARS = 4000
 # server concurrently, so serialize that allocation-heavy phase process-wide;
 # per-view polling already coalesces its own requests.
 _SNAPSHOT_BUILD_LOCK = Lock()
+# NF-2026-02965: the memo entry and its counters have their own short lock, so
+# a memo hit, a stats read or any small view never queues behind the build
+# slot above; the build lock is taken only by a cache miss. Order: build lock
+# first, cache lock second, never the reverse.
+_SNAPSHOT_CACHE_LOCK = Lock()
 
 # NF-2026-01731: an idle dashboard tick re-ran the ~2.8 s build even when no
-# input had changed. One build per mode is memoized under _SNAPSHOT_BUILD_LOCK
+# input had changed. One build per mode is memoized under _SNAPSHOT_CACHE_LOCK
 # and reused while the cheap generation key below is unchanged. A changed key,
 # an unreadable key, a degraded build, a caller-supplied ``previous`` or the
 # TTL backstop (state that moves without a file write: a process exit, a
@@ -157,6 +162,7 @@ _SNAPSHOT_BUILD_LOCK = Lock()
 SNAPSHOT_BUILD_CACHE_TTL_SECONDS = 60.0
 _SNAPSHOT_BUILD_CACHE: dict[bool, tuple[Any, tuple[Any, ...], float, dict[str, Any]]] = {}
 _SNAPSHOT_BUILD_CACHE_STATS: dict[str, int] = {"hit": 0, "miss": 0, "key_error": 0}
+_SNAPSHOT_BUILD_FLIGHT_STATS: dict[str, int] = {"joined": 0}
 _TASK_QUEUE_DB_REL: tuple[str, ...] = (".aiworkhub", "tasking", "task_queue.sqlite")
 # NF-2026-02886: the key is a CONTENT mark of the rows a snapshot renders, not
 # a file stamp of the stores. Bookkeeping-only writers (callback_route_seen,
@@ -2572,30 +2578,25 @@ def _cacheable_build(snapshot: Mapping[str, Any]) -> bool:
 
 
 def _snapshot_build_cache_stats() -> dict[str, int]:
-    """Measured hit/miss/key-error counts of the memoized snapshot build."""
-    with _SNAPSHOT_BUILD_LOCK:
+    """Measured hit/miss/key-error counts of the memoized snapshot build.
+
+    Read under the short cache lock, never the build slot, so a stats read
+    never waits behind an in-flight build (NF-2026-02965).
+    """
+    with _SNAPSHOT_CACHE_LOCK:
         return dict(_SNAPSHOT_BUILD_CACHE_STATS)
 
 
-def _memoized_build_snapshot(build_kwargs: Mapping[str, Any], *, cacheable: bool) -> dict[str, Any]:
-    """Return ``dashboard.build_snapshot(**build_kwargs)``, reusing an unchanged build.
+def _snapshot_build_flight_stats() -> dict[str, int]:
+    """Measured single-flight joins: misses served by a build they queued behind."""
+    with _SNAPSHOT_CACHE_LOCK:
+        return dict(_SNAPSHOT_BUILD_FLIGHT_STATS)
 
-    The caller holds ``_SNAPSHOT_BUILD_LOCK``. The key is read BEFORE the
-    build, so a write that lands during a build changes the next key. The
-    builder itself is part of the entry, so a replaced builder never serves
-    another builder's result. Callers get a shallow copy and must copy any
-    nested section before mutating it.
-    """
-    builder = dashboard.build_snapshot
-    summary_only = bool(build_kwargs.get("summary_only"))
-    key: tuple[Any, ...] | None = None
-    if cacheable:
-        try:
-            key = _snapshot_generation_key(Path(core.repo_root()).resolve())
-        except Exception as exc:  # noqa: BLE001 -- an unreadable key rebuilds, never serves the cache
-            _SNAPSHOT_BUILD_CACHE_STATS["key_error"] += 1
-            _debug_trace("snapshot.build_cache.key_error", error=type(exc).__name__)
-    now = time.monotonic()
+
+def _cached_snapshot_build(
+    summary_only: bool, builder: Any, key: tuple[Any, ...] | None, now: float
+) -> dict[str, Any] | None:
+    """The memoized build still valid for ``key``; the caller holds ``_SNAPSHOT_CACHE_LOCK``."""
     cached = _SNAPSHOT_BUILD_CACHE.get(summary_only)
     if (
         key is not None
@@ -2604,16 +2605,64 @@ def _memoized_build_snapshot(build_kwargs: Mapping[str, Any], *, cacheable: bool
         and cached[1] == key
         and now - cached[2] < SNAPSHOT_BUILD_CACHE_TTL_SECONDS
     ):
-        _SNAPSHOT_BUILD_CACHE_STATS["hit"] += 1
+        return cached[3]
+    return None
+
+
+def _memoized_build_snapshot(build_kwargs: Mapping[str, Any], *, cacheable: bool) -> dict[str, Any]:
+    """Return ``dashboard.build_snapshot(**build_kwargs)``, reusing an unchanged build.
+
+    The key is read BEFORE the build, so a write that lands during a build
+    changes the next key. The builder itself is part of the entry, so a
+    replaced builder never serves another builder's result. Callers get a
+    shallow copy and must copy any nested section before mutating it.
+
+    Locking (NF-2026-02965): the generation key is read with no lock held;
+    the cache entry and its counters sit behind the short
+    ``_SNAPSHOT_CACHE_LOCK``, so a memo hit never waits behind an in-flight
+    build; only a miss takes ``_SNAPSHOT_BUILD_LOCK`` (one allocation-heavy
+    build at a time) and re-checks the cache there, so a caller that queued
+    behind an identical build reuses it instead of building again.
+    """
+    builder = dashboard.build_snapshot
+    summary_only = bool(build_kwargs.get("summary_only"))
+    key: tuple[Any, ...] | None = None
+    key_failed = False
+    if cacheable:
+        try:
+            key = _snapshot_generation_key(Path(core.repo_root()).resolve())
+        except Exception as exc:  # noqa: BLE001 -- an unreadable key rebuilds, never serves the cache
+            key_failed = True
+            _debug_trace("snapshot.build_cache.key_error", error=type(exc).__name__)
+    now = time.monotonic()
+    with _SNAPSHOT_CACHE_LOCK:
+        if key_failed:
+            _SNAPSHOT_BUILD_CACHE_STATS["key_error"] += 1
+        hit = _cached_snapshot_build(summary_only, builder, key, now)
+        if hit is not None:
+            _SNAPSHOT_BUILD_CACHE_STATS["hit"] += 1
+    if hit is not None:
         _debug_trace("snapshot.build_cache.hit", summary_only=summary_only)
-        return dict(cached[3])
-    _SNAPSHOT_BUILD_CACHE.pop(summary_only, None)
-    _SNAPSHOT_BUILD_CACHE_STATS["miss"] += 1
-    snapshot = dict(
-        _debug_stage("dashboard.build_snapshot", lambda: builder(**build_kwargs))
-    )
-    if key is not None and _cacheable_build(snapshot):
-        _SNAPSHOT_BUILD_CACHE[summary_only] = (builder, key, now, snapshot)
+        return dict(hit)
+    with _SNAPSHOT_BUILD_LOCK:
+        with _SNAPSHOT_CACHE_LOCK:
+            hit = _cached_snapshot_build(summary_only, builder, key, now)
+            if hit is not None:
+                _SNAPSHOT_BUILD_CACHE_STATS["hit"] += 1
+                _SNAPSHOT_BUILD_FLIGHT_STATS["joined"] += 1
+            else:
+                # An unprovable or stale entry is dropped, never kept for a later match.
+                _SNAPSHOT_BUILD_CACHE.pop(summary_only, None)
+                _SNAPSHOT_BUILD_CACHE_STATS["miss"] += 1
+        if hit is not None:
+            _debug_trace("snapshot.build_cache.joined", summary_only=summary_only)
+            return dict(hit)
+        snapshot = dict(
+            _debug_stage("dashboard.build_snapshot", lambda: builder(**build_kwargs))
+        )
+        if key is not None and _cacheable_build(snapshot):
+            with _SNAPSHOT_CACHE_LOCK:
+                _SNAPSHOT_BUILD_CACHE[summary_only] = (builder, key, now, snapshot)
     return dict(snapshot)
 
 
@@ -2773,8 +2822,9 @@ def _snapshot_view_scoped(
     known_section_digests, prior_snapshot = _split_section_digests(prior_snapshot)
     if prior_snapshot is not None:
         build_kwargs["previous"] = prior_snapshot
-    with _SNAPSHOT_BUILD_LOCK:
-        snapshot = _memoized_build_snapshot(build_kwargs, cacheable=prior_snapshot is None)
+    # The memo owns its locking: a hit never waits behind an in-flight build,
+    # and only a miss takes the single build slot (NF-2026-02965).
+    snapshot = _memoized_build_snapshot(build_kwargs, cacheable=prior_snapshot is None)
     storage = snapshot.get("storage")
     if isinstance(storage, dict) and not storage.get("ready", True):
         storage = dict(storage)
