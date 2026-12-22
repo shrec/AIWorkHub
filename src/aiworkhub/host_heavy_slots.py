@@ -78,7 +78,13 @@ FINALIZATION = "finalization"
 SWEEP = "sweep"
 SWEEP_STARVATION_SECONDS = 1800.0
 PRIORITY_CLASSES = (ACCEPT, RERUN, FINALIZATION, SWEEP)  # service order
+# NF-2026-03022: ``benchmark`` is the exclusive resource class of a card measuring
+# performance, not a service class: ``wait_acquire`` at this class takes ALL slots,
+# and every other waiter takes none while a benchmark ticket is live. It ranks
+# before every service class and is not listed in PRIORITY_CLASSES.
+BENCHMARK = "benchmark"
 _RANK = {name: rank for rank, name in enumerate(PRIORITY_CLASSES)}
+_RANK[BENCHMARK] = -1
 TICKETS_DIRNAME = "tickets"
 TICKET_SUFFIX = ".ticket"
 # A ticket is created, then locked: an unlocked one this close to its stamp may be
@@ -745,6 +751,114 @@ def _take_in_turn(slots_dir: Path | None, count: int, ahead: Sequence[int]) -> H
             slot.release()
 
 
+_GATE_PREFIX = "benchmark-gate"  # one lock: benchmark waiters take the slots one at a time
+
+
+def _benchmark_active(directory: Path) -> bool:
+    """True while a live ``benchmark`` ticket (a waiter's or a holder's) exists (NF-2026-03022).
+
+    A ticket-dir error reads as no benchmark: the benchmark still takes every slot
+    lock, so exclusivity holds; only the early stop of new runs is lost.
+    """
+
+    try:
+        return any(info.priority == BENCHMARK for info in live_tickets(directory))
+    except OSError:
+        return False
+
+
+class _ExclusiveSlot(HostSlot):
+    """Every host slot held by one benchmark run; ``release`` frees them together.
+
+    The slot locks are OS locks, so a crashed holder frees them all with its process.
+    """
+
+    kind = "benchmark"
+
+    def __init__(self, slots: list[HostSlot], gate: HostSlot) -> None:
+        self.index = -1
+        self._fd = None
+        self._slots: list[HostSlot] = slots
+        self._gate: HostSlot | None = gate
+
+    def release(self) -> None:
+        slots, self._slots = self._slots, []
+        gate, self._gate = self._gate, None
+        for slot in reversed(slots):
+            slot.release()
+        if gate is not None:
+            gate.release()
+
+
+def _wait_exclusive(
+    max_wait_seconds: float,
+    *,
+    poll_seconds: float,
+    directory: Path,
+    total: int,
+    sleep: Callable[[float], object],
+    clock: Callable[[], float],
+    on_wait: Callable[[int], object] | None,
+) -> tuple[HostSlot | None, float, str]:
+    """Take ALL host slots, fixed, short-batch and elastic, for one benchmark (NF-2026-03022).
+
+    A ``benchmark`` wait ticket is made before the first lock try, so every other
+    waiter stops taking slots at once (see :func:`_benchmark_active`). One gate lock
+    serializes benchmark waiters; its holder keeps each slot it finds free and waits
+    for running holders to finish, so no new heavy run starts meanwhile. Timeout or
+    error releases everything it took. Same return shape as :func:`wait_acquire`.
+    """
+
+    started = clock()
+    started_ns = time.time_ns()
+    needed = [("slot", index) for index in range(max(total, slot_count() + SHORT_BATCH_EXTRA_SLOTS))]
+    needed += [("elastic", index) for index in range(elastic_slot_count())]
+    held: list[HostSlot] = []
+    gate: HostSlot | None = None
+    ticket: _Ticket | None = None
+    first_try = True
+    done = False
+    try:
+        try:
+            ticket = _open_ticket(directory, "wait", BENCHMARK, total, started_ns=started_ns)
+        except OSError:
+            ticket = None
+        while True:
+            try:
+                if gate is None:
+                    gate = try_acquire(directory, 1, prefix=_GATE_PREFIX)
+                while gate is not None and len(held) < len(needed):
+                    prefix, index = needed[len(held)]
+                    slot = try_acquire(directory, index + 1, prefix=prefix, start=index)
+                    if slot is None:
+                        break
+                    held.append(slot)
+            except OSError:
+                return None, max(0.0, clock() - started), "slots_dir_unusable"
+            waited = max(0.0, clock() - started)
+            if gate is not None and len(held) == len(needed):
+                done = True
+                return (
+                    _ExclusiveSlot(held, gate), waited,
+                    "acquired" if first_try else "acquired_after_wait",
+                )
+            remaining = max_wait_seconds - waited
+            if remaining <= 0:
+                return None, waited, "wait_timeout"
+            if first_try and on_wait is not None:
+                on_wait(total)
+            first_try = False
+            sleep(min(poll_seconds, remaining))
+    finally:
+        if not done:
+            for slot in reversed(held):
+                slot.release()
+            if gate is not None:
+                gate.release()
+        if ticket is not None:
+            ticket.close()
+
+
 _QUEUE = threading.local()  # the last wait's queue fields, read by hold/slotted
 
 
@@ -783,6 +897,11 @@ def wait_acquire(
     directory = default_slots_dir() if slots_dir is None else Path(slots_dir)
     total = slot_count() if count is None else count
     priority_class = current_priority()
+    if priority_class == BENCHMARK:
+        return _wait_exclusive(
+            max_wait_seconds, poll_seconds=poll_seconds, directory=directory, total=total,
+            sleep=sleep, clock=clock, on_wait=on_wait,
+        )
     started_ns, token = time.time_ns(), secrets.token_hex(4)
     epoch = current_epoch()
     epoch_ns = started_ns if epoch is None else int(epoch * 1_000_000_000)
@@ -802,17 +921,25 @@ def wait_acquire(
                     "queue_position_at_start": None if ahead is None else len(ahead),
                     "priority_epoch": round(epoch_ns / 1e9, 3),
                 }
-            try:
-                slot = _take_in_turn(slots_dir, total, ahead or ())
-            except OSError:
-                return None, max(0.0, clock() - started), "slots_dir_unusable"
+            # NF-2026-03022: while a benchmark waits or holds, no other run starts.
+            blocked = _benchmark_active(directory)
+            slot = None
+            if not blocked:
+                try:
+                    slot = _take_in_turn(slots_dir, total, ahead or ())
+                except OSError:
+                    return None, max(0.0, clock() - started), "slots_dir_unusable"
             if slot is None:
                 busy, window = _cpu_busy(window)
-                if not ahead:  # the queue head (or first-come on a ticket-dir error)
+                if not ahead and not blocked:  # the queue head (or first-come on a ticket-dir error)
                     try:
                         slot = _try_elastic(slots_dir, busy)
                     except OSError:
                         slot = None  # elastic only adds to the fixed floor; failing keeps it
+            if slot is not None and _benchmark_active(directory):
+                # A benchmark queued between the check and the lock: give the slot back.
+                slot.release()
+                slot = None
             waited = max(0.0, clock() - started)
             if slot is not None:
                 return slot, waited, "acquired" if first_try else "acquired_after_wait"
