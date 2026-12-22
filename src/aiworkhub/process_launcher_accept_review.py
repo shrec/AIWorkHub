@@ -5635,12 +5635,19 @@ def accept_review(
         # ``validation_failed_correction_admitted`` on the VALIDATED record,
         # inside the fold accept_preview returns too (``accept_fold`` below).
         if str(terminal_review.get("substatus") or "") != "review_ready" and not correction_offered:
+            # NF-2026-02634: the refusal names the card's status, substatus and
+            # claim_epoch (one definition, ``accept_job.card_state``).
+            from . import accept_job
+
             return {
                 "ok": False,
                 "error": (
                     "terminal_substatus_not_review_ready:"
                     + str(terminal_review.get("substatus") or "")
+                    + ":"
+                    + accept_job.card_state_text(card)
                 ),
+                "card_state": accept_job.card_state(card),
                 "request_id": request_id,
                 "task_id": task_id,
             }

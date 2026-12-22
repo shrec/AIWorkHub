@@ -462,6 +462,97 @@ def job_in_flight(directory: Path) -> bool:
     return not any(directory.glob(SUPERSEDED_RESULT_GLOB))
 
 
+# NF-2026-02634: the refusal a reject gets while a detached accept is in flight.
+ACCEPT_IN_PROGRESS_REFUSAL = "accept_in_progress"
+ACCEPT_IN_PROGRESS_HINT = (
+    "a detached accept job validates this card's review; reject after its outcome"
+    " arrives (read it with aiworkhub_agent_accept_review, same parameters)"
+)
+
+
+def card_state(card: Mapping[str, Any]) -> dict[str, Any]:
+    """The card's status, terminal substatus and claim_epoch, as refusals name them.
+
+    The one definition shared by the accept's not-review-ready refusal and the
+    reject's ``accept_in_progress`` refusal. A field that cannot be read is
+    ``""`` (``0`` for the epoch), never a guessed value.
+    """
+    from . import process_launcher as pl
+
+    try:
+        status = str(pl._canonical_task_status(dict(card)) or "")
+    except Exception:  # noqa: BLE001 -- an unreadable status is named empty
+        status = ""
+    terminal = card.get("terminal_review")
+    substatus = str(terminal.get("substatus") or "") if isinstance(terminal, Mapping) else ""
+    return {
+        "status": status,
+        "substatus": substatus,
+        "claim_epoch": str(card.get("claim_epoch") or 0),
+    }
+
+
+def card_state_text(card: Mapping[str, Any]) -> str:
+    """``status=<s>:substatus=<s>:claim_epoch=<n>`` for a refusal's text."""
+    state = card_state(card)
+    return f"status={state['status']}:substatus={state['substatus']}:claim_epoch={state['claim_epoch']}"
+
+
+UNKNOWN_REQUEST_ID = "unknown"
+
+
+def _in_flight_request_ids(repo_root: str | Path, task_id: str, request_id: str) -> list[str]:
+    """The request ids whose accept job of ``task_id`` is in flight (durable read).
+
+    A known ``request_id``'s job directory is always read, and the job records of
+    the repository are scanned for the task as well, so a live job of the task
+    under another request id is found. A job directory that is in flight but
+    whose record is unreadable, corrupt or without a ``task_id`` cannot be proven
+    to belong to another task: it counts as in flight under ``"unknown"`` (fails
+    closed). Only reads.
+    """
+    found: list[str] = []
+    if request_id and job_in_flight(job_dir(repo_root, request_id, task_id)):
+        found.append(request_id)
+    for job_file in sorted((Path(repo_root) / JOB_ROOT).glob(f"*/{JOB_FILE}")):
+        if not job_in_flight(job_file.parent):
+            continue
+        record = hvs._read_json(job_file)
+        owner = record.get("task_id") if isinstance(record, dict) else None
+        if isinstance(owner, str) and owner and owner != task_id:
+            continue
+        found_id = str(record.get("request_id") or "") if isinstance(record, dict) and owner else ""
+        found_id = found_id or UNKNOWN_REQUEST_ID
+        if found_id not in found:
+            found.append(found_id)
+    return found
+
+
+def reject_refusal(
+    repo_root: str | Path, card: Mapping[str, Any], task_id: str, request_id: str
+) -> dict[str, Any] | None:
+    """``accept_in_progress:<request_id>`` while a detached accept job of the card runs.
+
+    NF-2026-02634. Judged from the job directory (``job_in_flight``), so it holds
+    across server processes, unlike the in-process registry of the lifecycle
+    guard. The refusal names the card's status, substatus and claim_epoch.
+    """
+    in_flight = _in_flight_request_ids(repo_root, str(task_id), str(request_id or ""))
+    if not in_flight:
+        return None
+    running = in_flight[0]
+    state = card_state(card)
+    return {
+        "ok": False,
+        "error": f"{ACCEPT_IN_PROGRESS_REFUSAL}:{running}",
+        "request_id": running,
+        "task_id": task_id,
+        "accept_job_id": job_id(running, str(task_id)),
+        "card_state": state,
+        "hint": f"{ACCEPT_IN_PROGRESS_HINT} ({card_state_text(card)})",
+    }
+
+
 def _claim(directory: Path) -> str | None:
     """Claim the running marker, also from a dead owner whose pid was reused."""
     owner = _marker_owner(directory)

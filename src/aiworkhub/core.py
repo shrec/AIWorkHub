@@ -5609,6 +5609,16 @@ def reject_review(
         return _lifecycle_error("task has no exact topic identity")
     if topic is not None and topic != live_topic:
         return _lifecycle_error(f"topic mismatch expected={live_topic} got={topic}")
+    # NF-2026-02634: a detached accept job validating this card's review is read
+    # from its job directory, so a reject from another server process is refused
+    # too (the lifecycle guard in server.py only sees this process's accepts).
+    from . import accept_job
+
+    accepting = accept_job.reject_refusal(
+        repo_root(), card, task_id, _review_identity_request_id(card)
+    )
+    if accepting is not None:
+        return accepting
     # Issue 4: reject-review supports an explicit target disposition. Default
     # "pending" (rework, unchanged). "blocked" parks the task as a coordinator-
     # blocked outcome; "archived"/"superseded" retire it through the atomic

@@ -1250,7 +1250,13 @@ _CANONICAL_SECTION_SINCE: dict[str, float] = {}
 
 
 def _accepting_card_refusal(kwargs: dict[str, Any]) -> dict[str, Any] | None:
-    """The refusal for a lifecycle write that names a card this server is accepting."""
+    """The refusal for a lifecycle write that names a card this server is accepting.
+
+    In-process only: it cannot see a detached accept job of another server
+    process. ``core.reject_review`` therefore also reads the job directory
+    (``accept_job.reject_refusal``, NF-2026-02634) and refuses with
+    ``accept_in_progress:<request_id>`` across processes.
+    """
     for name in _ACCEPTING_TASK_ARGUMENTS:
         task_id = kwargs.get(name)
         if isinstance(task_id, str) and _ACCEPTING_TASK_IDS.get(task_id):
