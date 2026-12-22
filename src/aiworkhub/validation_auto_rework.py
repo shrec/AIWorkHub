@@ -44,6 +44,12 @@ NF-2026-02986: a gate-only auto-return whose blocking check failed in a test
 file the candidate did not change, when canonical changed that file since the
 candidate's base or the file passes alone on the candidate tree, becomes a
 ``base_red_or_flake`` replay on the same path instead (:func:`_with_gate_flake`).
+
+NF-2026-03025: the same path takes a gate-only auto-return whose every blocking
+check timed out (``validation_replay_policy.gate_timeout_verdict``): a check
+that only ran out of time is no verdict on the code, so no paid worker is
+relaunched. A second timeout of the same candidate and signature is held for
+the manager; one real red check, or an unreadable row, keeps the auto-return.
 """
 
 from __future__ import annotations
@@ -1009,18 +1015,25 @@ def _gate_flake_record(
 ) -> dict[str, Any]:
     policy = validation_replay_policy
     rows = _gate_check_rows(evidence)
-    files = [validation_base_triage.gate_failing_test_file(rows.get(str(check_id))) for check_id in blockers]
-    hashes = evidence.get("changed_path_hashes")
-    changed = sorted({_scope_path(path) for path in hashes}) if isinstance(hashes, Mapping) else []
-    for path in files:
-        # Fail closed before any git or subprocess: no file, unknown scope, or the candidate's own file.
-        if policy.gate_flake_verdict(path, changed, None, None)[1] != policy.GATE_FLAKE_UNPROVEN:
-            return record
+    # NF-2026-03025: every blocking check only ran out of time -> no file to judge, same replay.
+    timed_out = policy.gate_timeout_verdict(blockers, rows)
+    files: list[str] = []
+    changed: list[str] = []
+    if not timed_out:
+        files = [validation_base_triage.gate_failing_test_file(rows.get(str(check_id))) for check_id in blockers]
+        hashes = evidence.get("changed_path_hashes")
+        changed = sorted({_scope_path(path) for path in hashes}) if isinstance(hashes, Mapping) else []
+        for path in files:
+            # Fail closed before any git or subprocess: no file, unknown scope, or the candidate's own file.
+            if policy.gate_flake_verdict(path, changed, None, None)[1] != policy.GATE_FLAKE_UNPROVEN:
+                return record
     signature = str(record.get("signature") or "")
     candidate = load_flake_rerun.candidate_digest(evidence)
     if not signature or not candidate:
         return record
     gate_flake: dict[str, Any] = {"files": list(dict.fromkeys(files))}
+    if timed_out:
+        gate_flake["timed_out_checks"] = [str(check_id) for check_id in blockers]
     if str(metadata.get("execution_mode") or "") == "validation_only_replay" or (
         (signature, candidate) in load_flake_replays(reject_events)
     ):
@@ -1028,26 +1041,38 @@ def _gate_flake_record(
                 "gate_flake": gate_flake}
     if _load_flake_replay_refusal(evidence):
         return record
-    card = task_store.get_task(repo, str(metadata.get("task_id") or ""))
-    base_oid = _evidence_base_oid(evidence)
     verdicts: list[dict[str, Any]] = []
-    for path in gate_flake["files"]:
-        canonical = validation_base_triage.canonical_changed_since(repo, base_oid, path) if base_oid else None
-        isolated: bool | None = None
-        if canonical is not True and isinstance(card, Mapping):
-            isolated = validation_base_triage.isolated_file_rerun(card, metadata, evidence, path)
-        replay, reason = policy.gate_flake_verdict(path, changed, canonical, isolated)
-        if not replay:
-            return record
-        verdicts.append({"file": path, "reason": reason, "canonical_changed": canonical, "isolated_passed": isolated})
-    gate_flake["verdicts"] = verdicts
+    if not timed_out:
+        card = task_store.get_task(repo, str(metadata.get("task_id") or ""))
+        base_oid = _evidence_base_oid(evidence)
+        for path in gate_flake["files"]:
+            canonical = validation_base_triage.canonical_changed_since(repo, base_oid, path) if base_oid else None
+            isolated: bool | None = None
+            if canonical is not True and isinstance(card, Mapping):
+                isolated = validation_base_triage.isolated_file_rerun(card, metadata, evidence, path)
+            replay, reason = policy.gate_flake_verdict(path, changed, canonical, isolated)
+            if not replay:
+                return record
+            verdicts.append({"file": path, "reason": reason, "canonical_changed": canonical, "isolated_passed": isolated})
+        gate_flake["verdicts"] = verdicts
+    if timed_out:
+        detail = [
+            "Every blocking quality-gate check ran out of time (timed_out), which says nothing "
+            "about the candidate's code. No code change is asked for: the candidate is "
+            "re-validated once, unchanged, on current canonical.",
+            "timed out: " + ", ".join(gate_flake["timed_out_checks"]),
+        ]
+    else:
+        detail = [
+            "The quality gate failed only in test file(s) this candidate did not change, and each "
+            "was changed in canonical since the candidate's base or passed when rerun alone. No code "
+            "change is asked for: the candidate is re-validated once, unchanged, on current canonical.",
+            "files: " + ", ".join(f"{entry['file']} ({entry['reason']})" for entry in verdicts),
+        ]
     reason = "\n".join([
         _LOAD_FLAKE_HEADER.format(signature=signature, candidate=candidate),
         f"reason_code={REASON_CODE} actor={ACTOR} classification={DECISION_BASE_RED_OR_FLAKE}",
-        "The quality gate failed only in test file(s) this candidate did not change, and each "
-        "was changed in canonical since the candidate's base or passed when rerun alone. No code "
-        "change is asked for: the candidate is re-validated once, unchanged, on current canonical.",
-        "files: " + ", ".join(f"{entry['file']} ({entry['reason']})" for entry in verdicts),
+        *detail,
     ])
     return {
         "schema_id": SCHEMA_ID,

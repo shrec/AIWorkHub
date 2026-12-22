@@ -302,3 +302,22 @@ def gate_flake_verdict(
     if isolated_passed is True:
         return True, GATE_FLAKE_ISOLATED_PASSED
     return False, GATE_FLAKE_UNPROVEN
+
+
+def gate_timeout_verdict(blockers: Any, rows: Any) -> bool:
+    """NF-2026-03025: True only when every blocking gate check ran out of time.
+
+    A check that only timed out says nothing about the candidate's code, so a
+    gate-only failure made solely of such checks takes the validation-only
+    replay. ``rows`` maps check id to its ``quality_gate.checks`` row. Anything
+    unreadable is never a timeout: no blockers, a blocker without a mapping
+    row, or a ``timed_out`` that is not the boolean ``True`` keeps today's
+    behaviour, and so does one real red check among the timed-out ones.
+    """
+    if not isinstance(blockers, (list, tuple)) or not blockers or not isinstance(rows, Mapping):
+        return False
+    for check_id in blockers:
+        row = rows.get(str(check_id))
+        if not isinstance(row, Mapping) or row.get("timed_out") is not True:
+            return False
+    return True
