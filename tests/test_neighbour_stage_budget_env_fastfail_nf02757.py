@@ -80,7 +80,8 @@ def test_budget_spent_after_candidate_run_defers_the_failed_nodes() -> None:
     nodes = [_node(0), _node(1)]
     stage = _Stage([([_row([(node, "boom") for node in nodes])], _PAST)])
     detail = stage.refusal()
-    assert len(stage.commands) == 1  # no rerun
+    # NF-2026-02868: one bounded serial rerun runs even with the budget spent.
+    assert len(stage.commands) == 2 and "-n 0" in stage.commands[1]
     # NF-2026-02946: base-red still runs once; the stub base fails only node 0.
     assert len(stage.base_runs) == 1
     assert detail["base_red_refused"] == f"neighbour_stage_budget_exhausted;base_green:{_node(1)}"

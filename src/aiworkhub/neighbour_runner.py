@@ -449,10 +449,12 @@ def _run_selection(
     :func:`base_commit_workspace`); when every one of them fails there too the
     failure is not the candidate's and is recorded as ``base_red`` instead of
     refusing. A base that cannot be built or judged refuses as before.
-    NF-2026-02946: a spent stage budget (NF-2026-02757) skips only the serial rerun,
-    and a red set the rerun planner declines as ``not_rerunnable`` but whose every red
-    node parses goes to the same base-red run; either refusal names its early exit,
-    then ``;`` and the base-red reason (``base_green:<nodes>`` and so on).
+    NF-2026-02946: a red set the rerun planner declines as ``not_rerunnable`` but whose
+    every red node parses goes straight to the same base-red run; the refusal names its
+    early exit, then ``;`` and the base-red reason (``base_green:<nodes>`` and so on).
+    NF-2026-02868: a spent stage budget (NF-2026-02757) no longer skips the serial rerun:
+    at most ``MAX_FLAKY_RERUN_NODES`` nodes rerun once with ``-n 0`` before base-red, and
+    a refusal after that still names the budget and defers the still-red nodes.
     NF-2026-02560: ``record_impact`` loads the test-impact recorder in the first
     candidate attempt only; a green one sets ``impact_recorded``. Any other result
     may be the recorder's doing: a red set the serial node rerun re-decides goes
@@ -550,9 +552,9 @@ def _run_selection(
                 tree=tree,
             )
         early_exit = RERUN_NOT_ATTEMPTED + no_rerun_reason
-    elif _stage_budget_spent(candidate_ended, stage_started):
-        # NF-2026-02757: the stage's wall-clock budget is spent; no serial rerun starts.
-        early_exit = NEIGHBOUR_STAGE_BUDGET_EXHAUSTED
+    # NF-2026-02868: a spent stage budget (NF-2026-02757) no longer skips the serial rerun:
+    # ``nodes`` is at most MAX_FLAKY_RERUN_NODES here (the planner refuses more), so the
+    # bounded ``-n 0`` rerun below runs first and only a still-red set reaches base-red.
     if early_exit:
         # NF-2026-02946: the base-red comparison still runs once for the failed nodes
         # (bounded by MAX_BASE_RED_NODES and the base run's own timeout): all red on

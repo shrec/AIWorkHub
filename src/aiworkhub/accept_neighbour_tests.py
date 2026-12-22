@@ -2308,10 +2308,17 @@ def _node_outside_selection(nodes: Iterable[str], tests: Iterable[str]) -> str:
     """
     selected = set(tests)
     mixed = any(_native.is_native_entry(test) for test in selected)
+    # NF-2026-02729: a bare file id (a collection error) is inside the selection when any
+    # selected entry is a node id of that file, not only when the file itself is listed.
+    selected_files = {test.split("::", 1)[0] for test in selected}
     for node in nodes:
         if mixed or not (
             _NODE_ID.fullmatch(node)
-            and (node in selected or node.split("::", 1)[0] in selected)
+            and (
+                node in selected
+                or node.split("::", 1)[0] in selected
+                or ("::" not in node and node in selected_files)
+            )
         ):
             return node
     return ""
