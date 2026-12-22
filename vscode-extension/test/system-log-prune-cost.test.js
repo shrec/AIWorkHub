@@ -37,7 +37,8 @@ require.cache["vscode-stub"] = {
 const MAX_ENTRIES = 1200;
 const MAX_BYTES = 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const DEBOUNCE_SETTLE_MS = 1000; // comfortably past the 500 ms debounce window
+const FLUSH_DEADLINE_MS = 15000; // generous upper bound; the wait is condition-based, not a fixed sleep
+const FLUSH_POLL_MS = 10;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // Avoids the 24+ character token redaction, so lines keep their full width.
 const wideText = (chars) => "ab ".repeat(Math.ceil(chars / 3)).slice(0, chars);
@@ -64,8 +65,22 @@ async function main() {
   const { __testInternals } = require("../extension.js");
   const {
     recordSystemLog, systemLogSnapshot, systemLogDelta, clearSystemLogs,
-    bindSystemLogRepository, systemLogStats,
+    bindSystemLogRepository, systemLogStats, systemLogWriteSettled,
   } = __testInternals;
+
+  // Deterministic wait for the debounced async flush: poll (bounded) until the
+  // write counter reaches `target`, then await the in-flight write itself --
+  // the counter is bumped before the atomic write lands on disk.
+  const awaitFlushed = async (target) => {
+    const deadline = Date.now() + FLUSH_DEADLINE_MS;
+    while (systemLogStats.writes < target) {
+      if (Date.now() > deadline) {
+        assert.fail(`system-log flush did not reach ${target} writes within ${FLUSH_DEADLINE_MS} ms (at ${systemLogStats.writes})`);
+      }
+      await sleep(FLUSH_POLL_MS);
+    }
+    await systemLogWriteSettled();
+  };
 
   clearSystemLogs();
 
@@ -145,11 +160,12 @@ async function main() {
     const startup = systemLogSnapshot();
     const expected = referencePrune([...startup, ...persisted]);
     assert.ok(expected.length < startup.length + persisted.length, "the merge must actually need pruning");
+    const writesAtBind = systemLogStats.writes;
     bindSystemLogRepository(root);
     assert.deepStrictEqual(systemLogSnapshot(), expected, "merged log differs from the previous behaviour");
 
     // 5. A burst writes the file once, asynchronously, after the debounce.
-    await sleep(DEBOUNCE_SETTLE_MS); // let the bind-scheduled flush land
+    await awaitFlushed(writesAtBind + 1); // let the bind-scheduled flush land
     const syncWrites = [];
     const originals = {};
     for (const name of ["writeFileSync", "renameSync", "appendFileSync"]) {
@@ -167,7 +183,7 @@ async function main() {
     }
     assert.deepStrictEqual(syncWrites, [], "no synchronous fs write on the per-line path");
     assert.strictEqual(systemLogStats.writes, writesBefore, "no file write inside the burst itself");
-    await sleep(DEBOUNCE_SETTLE_MS);
+    await awaitFlushed(writesBefore + 1);
     assert.strictEqual(systemLogStats.writes, writesBefore + 1, "one write per burst, not per line");
 
     // Content after the flush equals the previous behaviour's retained set.
@@ -178,7 +194,7 @@ async function main() {
 
     // A second burst is a second write.
     for (let i = 0; i < 50; i += 1) recordSystemLog(`[mcp] second burst ${i}`);
-    await sleep(DEBOUNCE_SETTLE_MS);
+    await awaitFlushed(writesBefore + 2);
     assert.strictEqual(systemLogStats.writes, writesBefore + 2);
     assert.strictEqual(JSON.parse(fs.readFileSync(logFile, "utf8")).entries[0].message, "second burst 49");
 

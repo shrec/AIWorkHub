@@ -10014,6 +10014,12 @@ function flushSystemLogsAsync() {
   return systemLogWriteInFlight;
 }
 
+// Read-only test hook: resolves once the in-flight async system-log write (if
+// any) has landed on disk. Never starts a write and never touches the debounce.
+function systemLogWriteSettled() {
+  return systemLogWriteInFlight || Promise.resolve();
+}
+
 function scheduleSystemLogFlush() {
   if (!systemLogRepoRoot || systemLogFlushTimer) return;
   systemLogFlushTimer = setTimeout(() => {
@@ -18846,6 +18852,7 @@ module.exports = {
     bindSystemLogRepository,
     flushSystemLogs,
     flushSystemLogsAsync,
+    systemLogWriteSettled,
     systemLogStats,
     migrateCodexConfigTomlText,
     migrateCodexConfigTomlRuntimePath,
