@@ -308,10 +308,45 @@ def run():
     assert swap_seconds < 7.0, f"new child served only after {swap_seconds:.1f}s: the swap waited on the retiring child"
     # The drain clock starts at retire (close_stdin); the child sees EOF later under load.
     eof = wait_for(lambda: read_json(linger_l), "retired gen_L saw stdin EOF")["eof"]
-    while time.time() < eof + 15.5:
-        time.sleep(0.1)
-    alive = read_json(linger_l)
-    assert alive and alive["t"] >= eof + 15.0, f"retired child was killed before 15 s past stdin close: {alive}"
+    def pid_alive(pid):
+        # os.kill(pid, 0) would terminate the process on Windows, so probe it there via the Win32 API.
+        if not isinstance(pid, int) or pid <= 0:
+            return None
+        if sys.platform == "win32":
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True
+        return True
+
+    last_sample = {"value": None}
+
+    def heartbeat_past_15s():
+        sample = read_json(linger_l)
+        last_sample["value"] = sample
+        return sample if sample and sample["t"] >= eof + 15.0 else None
+
+    # Bounded wait for a heartbeat 15 s past EOF; it must end before the drain deadline (about eof + DRAIN).
+    liveness_budget = eof + DRAIN - 5.0 - time.time()
+    assert liveness_budget > 0, f"no time left to observe the retired child before the drain deadline: budget {liveness_budget:.1f}s"
+    try:
+        alive = wait_for(heartbeat_past_15s, "heartbeat 15 s past stdin close", timeout=liveness_budget)
+    except AssertionError:
+        sample = last_sample["value"]
+        child_pid = sample.get("pid") if isinstance(sample, dict) else None
+        raise AssertionError(f"retired child was killed before 15 s past stdin close or its heartbeat stalled: last heartbeat {sample}, eof {eof}, child pid {child_pid} alive={pid_alive(child_pid)}") from None
     assert KILL_TOKEN not in stderr_text(), "no drain kill before the deadline"
     wait_for(lambda: KILL_TOKEN in stderr_text(), "drain deadline kill", timeout=DRAIN + 15)
     time.sleep(1.0)
