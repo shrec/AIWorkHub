@@ -188,6 +188,64 @@ def _metadata(value: Mapping[str, Any] | None) -> str:
     return encoded
 
 
+SQLITE_MESSAGE_MAX_CHARS = 200
+_READONLY_REFUSAL = "attempt to write a readonly database"
+_PROBE_SQL = "SELECT 1 FROM sqlite_master LIMIT 1"
+
+
+def storage_failure(prefix: str, exc: sqlite3.Error) -> ContextGraphError:
+    """``<prefix>:<Class>:<sqlite message>``, the message one line of at most 200 chars."""
+    message = " ".join(str(exc).split())[:SQLITE_MESSAGE_MAX_CHARS]
+    return ContextGraphError(f"{prefix}:{type(exc).__name__}:{message}")
+
+
+def _open_writable(path: Path, *, must_exist: bool = False) -> sqlite3.Connection:
+    """The module's one read-write open; ``must_exist`` uses ``mode=rw`` so nothing is created."""
+    target = f"{path.resolve().as_uri()}?mode=rw" if must_exist else str(path)
+    return sqlite3.connect(target, uri=must_exist, timeout=5)
+
+
+def _recover_hot_journal(path: Path) -> None:
+    """Let SQLite roll back a hot ``-journal`` left by a writer that died mid-transaction.
+
+    A ``mode=ro`` reader cannot do it and fails ``attempt to write a readonly database``.
+    One short ``mode=rw`` open (never create) whose first read rolls the journal back; a
+    journal a live writer still holds is not hot, so this read just reads.
+    """
+    con = _open_writable(path, must_exist=True)
+    try:
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute(_PROBE_SQL).fetchone()
+    finally:
+        con.close()
+
+
+def _open_reader(path: Path) -> sqlite3.Connection:
+    """A read-only connection; a hot rollback journal is recovered once, never in a loop.
+
+    Recovery runs when ``<db>-journal`` exists, or when the first read is refused as a
+    write to a read-only database. Any other probe failure is left on the connection, so
+    it surfaces from the caller's own first query inside the caller's error handling.
+    """
+    recovered = False
+    try:
+        if path.with_name(path.name + "-journal").exists():
+            _recover_hot_journal(path)
+            recovered = True
+        con = connect_readonly(path, timeout=5)
+        try:
+            con.execute(_PROBE_SQL).fetchone()
+        except sqlite3.Error as exc:
+            if recovered or _READONLY_REFUSAL not in str(exc).lower():
+                return con
+            con.close()
+            _recover_hot_journal(path)
+            con = connect_readonly(path, timeout=5)
+    except sqlite3.Error as exc:
+        raise storage_failure("context_graph_hot_journal_recovery_failed", exc) from exc
+    return con
+
+
 def _connect(repo: Path | str, *, read_only: bool = False) -> tuple[sqlite3.Connection, str]:
     root = Path(repo).resolve()
     registry = storage_registry.load_storage_registry(root)
@@ -195,9 +253,9 @@ def _connect(repo: Path | str, *, read_only: bool = False) -> tuple[sqlite3.Conn
     if not path.is_file() or path.is_symlink():
         raise ContextGraphError("canonical_transcript_unavailable")
     if read_only:
-        con = connect_readonly(path, timeout=5)
+        con = _open_reader(path)
     else:
-        con = sqlite3.connect(str(path), timeout=5)
+        con = _open_writable(path)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout=5000")
     return con, registry.repo.manifest.repo_id
@@ -308,7 +366,7 @@ def status(repo: Path | str) -> dict[str, Any]:
             },
         }
     except sqlite3.Error as exc:
-        raise ContextGraphError(f"context_graph_status_failed:{type(exc).__name__}") from exc
+        raise storage_failure("context_graph_status_failed", exc) from exc
     finally:
         con.close()
 
@@ -1264,7 +1322,7 @@ def search(
             full=full, offset=offset, max_bytes=max_bytes,
         )
     except sqlite3.Error as exc:
-        raise ContextGraphError(f"context_graph_search_failed:{type(exc).__name__}") from exc
+        raise storage_failure("context_graph_search_failed", exc) from exc
     finally:
         con.close()
 
@@ -1359,7 +1417,7 @@ def get_range(
             full=full, offset=offset, max_bytes=max_bytes,
         )
     except sqlite3.Error as exc:
-        raise ContextGraphError(f"context_graph_range_failed:{type(exc).__name__}") from exc
+        raise storage_failure("context_graph_range_failed", exc) from exc
     finally:
         con.close()
 
@@ -1396,7 +1454,7 @@ def thread_event_counts(
         ).fetchall()
         return {str(row["thread_id"]): int(row["rows_found"]) for row in rows}
     except sqlite3.Error as exc:
-        raise ContextGraphError(f"context_graph_counts_failed:{type(exc).__name__}") from exc
+        raise storage_failure("context_graph_counts_failed", exc) from exc
     finally:
         con.close()
 
@@ -1463,7 +1521,7 @@ def related(
             max_bytes=max_bytes,
         )
     except sqlite3.Error as exc:
-        raise ContextGraphError(f"context_graph_related_failed:{type(exc).__name__}") from exc
+        raise storage_failure("context_graph_related_failed", exc) from exc
     finally:
         con.close()
 

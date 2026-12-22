@@ -284,9 +284,7 @@ def captured_claude_sessions(
             for row in rows
         }
     except sqlite3.Error as exc:
-        raise context_graph.ContextGraphError(
-            f"claude_coverage_failed:{type(exc).__name__}"
-        ) from exc
+        raise context_graph.storage_failure("claude_coverage_failed", exc) from exc
     finally:
         con.close()
 
