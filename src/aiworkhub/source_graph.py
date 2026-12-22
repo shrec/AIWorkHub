@@ -5954,13 +5954,15 @@ def bodygrep_query(
     cursor: str | None = None,
     match_kind: str = "literal",
 ) -> dict[str, Any]:
-    """One bodygrep page, continued past empty truncated pages.
+    """One bodygrep reply, continued past truncated pages that hold too few matches.
 
-    A page that ends with zero matches, ``scan_truncated`` and a ``next_cursor``
-    is a cap artefact, not a confident zero: the scan resumes from that cursor
-    (same term, target, budget and cursor encoding, so the rows equal manual
-    paging) until a match appears, the scan completes, or a bound is reached --
-    ``BODYGREP_EXTRA_PAGES`` extra pages or ``BODYGREP_EXTRA_PAGES_SECONDS``.
+    A page that ends with fewer matches than the budget, ``scan_truncated`` and
+    a ``next_cursor`` is a cap artefact, not a confident answer (NF-2026-01851
+    for zero matches, NF-2026-03006 for 1..budget-1): the scan resumes from that
+    cursor (same term, target, budget and cursor encoding, so the rows equal
+    manual paging concatenated) until the budget is met, the scan completes, or a
+    bound is reached -- ``BODYGREP_EXTRA_PAGES`` extra pages or
+    ``BODYGREP_EXTRA_PAGES_SECONDS``. Matches of all pages are kept in page order.
     """
 
     started = time.monotonic()
@@ -5981,8 +5983,11 @@ def bodygrep_query(
     oversized_names = list(page.get("oversized_files") or [])
     index_pruned = int(page.get("literal_index_pruned") or 0)
     regex_skipped = list(page.get("regex_files_skipped") or [])
+    # NF-2026-03006: matches of every scanned page, in page order. The last page
+    # keeps all its rows (never trimmed: its cursor would skip them).
+    merged = list(page.get("matches") or [])
     while (
-        not page.get("matches")
+        len(merged) < int(page.get("budget") or budget)
         and page.get("scan_truncated")
         and page.get("next_cursor")
         and pages_scanned <= BODYGREP_EXTRA_PAGES
@@ -5993,6 +5998,7 @@ def bodygrep_query(
             cursor=page["next_cursor"], match_kind=match_kind,
         )
         pages_scanned += 1
+        merged.extend(page.get("matches") or [])
         files_scanned += int(page.get("files_scanned") or 0)
         bytes_scanned += int(page.get("bytes_scanned") or 0)
         cache_hits += int(page.get("cache_hits") or 0)
@@ -6000,6 +6006,11 @@ def bodygrep_query(
         oversized_names.extend(page.get("oversized_files") or [])
         index_pruned += int(page.get("literal_index_pruned") or 0)
         regex_skipped.extend(page.get("regex_files_skipped") or [])
+    if pages_scanned > 1:
+        page["matches"] = merged
+        page["candidate_files"] = _candidate_files(
+            merged, limit=min(16, int(page.get("budget") or budget)),
+        )
     page["cursor"] = cursor
     page["pages_scanned"] = pages_scanned
     page["files_scanned"] = files_scanned
@@ -6030,14 +6041,21 @@ def bodygrep_query(
             page["denied_paths_skipped"] = denied_count
             if denied_capped:
                 page["denied_paths_skipped_capped"] = True
-    if not page.get("matches") and incomplete:
+    # NF-2026-03006: a reply that stopped on a bound with fewer matches than the
+    # budget names how much of the scope it covered too, so result_state=incomplete
+    # is never read as done. A budget-full page is ordinary paging and stays silent.
+    reply_hits = len(page.get("matches") or [])
+    if incomplete and (
+        not reply_hits
+        or (page.get("next_cursor") and reply_hits < int(page.get("budget") or budget))
+    ):
         files_total = _bodygrep_indexed_file_count(repo_root)
         if not page.get("target"):
             # Only an unscoped walk is bounded by the indexed file count.
             page["files_total"] = files_total
         if page.get("next_cursor"):
             hint = (
-                f"0 hits in the first {files_scanned} of "
+                f"{len(page.get('matches') or [])} hits in the first {files_scanned} of "
                 f"{files_total} indexed files; "
                 "pass next_cursor or a target prefix"
             )

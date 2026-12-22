@@ -496,7 +496,9 @@ def test_truncated_unscoped_bodygrep_cursor_resumes_past_the_cap(tmp_path, monke
             mode="bodygrep", query=term, budget=8, **kwargs,
         )
 
-    first = ask()
+    with monkeypatch.context() as patched:
+        patched.setattr(sg, "BODYGREP_EXTRA_PAGES", 0)
+        first = ask()
     assert first["ok"] is True
     assert first["surface"] == "manager_mcp"
     assert first["truncated"] is True

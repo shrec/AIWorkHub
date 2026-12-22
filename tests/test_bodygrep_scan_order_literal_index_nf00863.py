@@ -209,6 +209,7 @@ def test_one_unscoped_call_on_a_large_artifact_heavy_tree_is_complete(
 
     # ...and the default budget without the index names its truncation honestly.
     sg._bodygrep_cache_clear()
+    monkeypatch.setattr(sg, "BODYGREP_EXTRA_PAGES", 0)
     capped = sg.bodygrep_query(repo, _TERM)
     assert [row["file_path"] for row in capped["matches"]] == [_HIT_FILE]
     assert capped["result_state"] == "incomplete"
