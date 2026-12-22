@@ -688,6 +688,14 @@ class _StubManager:
         event.setdefault("request_id", "R-stub")
         return event
 
+    # Cancel-gate seams (process_launcher_ext12.raise_if_cancelled): no
+    # reservation is ever cancelled here, so the launch always goes on.
+    def _registry_lock(self):
+        return contextlib.nullcontext()
+
+    def _request_events(self, _request_id: str) -> list[dict[str, object]]:
+        return []
+
     def _blocked(self, *args: object, **kwargs: object) -> dict[str, object]:
         return process_launcher.ProcessManager._blocked(self, *args, **kwargs)
 
