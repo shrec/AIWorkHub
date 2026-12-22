@@ -46,6 +46,13 @@ reused pid is never taken for a running job. ``recover_orphaned_jobs``
 is gone, after undoing the manager correction the kill interrupted. A dead job
 whose card left review is not restarted: it gets a terminal ``not_in_review``
 result (NF-2026-02895). ``job_in_flight`` says which jobs are still unfinished.
+
+While the accept runs, a daemon heartbeat rewrites ``job.json``'s ``updated_at``
+and ``progress`` (``stage``, ``stage_started_at``, ``elapsed_s``; the stage is the
+NF-2026-02795 phase) every ``ACCEPT_JOB_HEARTBEAT_S`` (NF-2026-02994), so a slow
+stage no longer looks dead; a running record whose heartbeat is older than
+``ACCEPT_JOB_STALL_S`` reads as ``stalled`` with its last stage. Reporting only:
+recovery and the lock reap still judge the owner process.
 """
 
 from __future__ import annotations
@@ -102,6 +109,12 @@ RECOVERY_RAISED = "accept_job_recovery_raised"
 OUTCOME_NOT_IN_REVIEW = "not_in_review"
 SUPERSEDED_RESULT_GLOB = "result.superseded.*.json"
 ACCEPT_LOCK_TTL_SECONDS = 15 * 60
+# NF-2026-02994: how often a running job rewrites its record's ``updated_at`` and
+# ``progress``, the heartbeat age past which a running record reads as stalled,
+# and the stage of a job whose accept has reported no phase yet.
+ACCEPT_JOB_HEARTBEAT_S = 30.0
+ACCEPT_JOB_STALL_S = 120.0
+STAGE_UNREPORTED = "unreported"
 MAX_ERROR_CHARS = 200
 MAX_TRACEBACK_TAIL_CHARS = 2048
 RETRY_HINT = (
@@ -290,11 +303,15 @@ def _validating(
     digest: str | None,
     in_flight: Callable[[], dict[str, Any] | None],
 ) -> dict[str, Any]:
-    """The running job's reply; ``digest=None`` (a read) compares no parameters."""
+    """The running job's reply; ``digest=None`` (a read) compares no parameters.
+
+    NF-2026-02994: it carries the record's heartbeat ``progress`` and names a
+    heartbeat older than ``ACCEPT_JOB_STALL_S`` as ``stalled`` (``heartbeat_view``).
+    """
     record = hvs._read_json(directory / JOB_FILE) or {}
     reply = _reply(
         job, STATE_VALIDATING, request_id, task_id,
-        started_at=record.get("started_at"), hint=VALIDATING_HINT,
+        started_at=record.get("started_at"), hint=VALIDATING_HINT, **heartbeat_view(record),
     )
     running = record.get("parameters_digest")
     if digest is not None and isinstance(running, str) and running != digest:
@@ -636,6 +653,7 @@ def detached_accept(
         # job.json, so a job without stored parameters is a legacy one.
         _atomic_write(directory / PARAMS_FILE, _canonical_call(call))
         pid = os.getpid()
+        started_at = hvs._now()
         hvs._write_json(
             directory / JOB_FILE,
             {
@@ -648,10 +666,12 @@ def detached_accept(
                 # NF-2026-02831: the start ticks tell this server process from a
                 # later one the OS gave the same pid.
                 "owner": {"pid": pid, "pid_start_ticks": process_identity._pid_start_ticks(pid)},
-                "started_at": hvs._now(),
+                "started_at": started_at,
+                # NF-2026-02994: the heartbeat the running job rewrites.
+                "updated_at": started_at,
             },
         )
-        _start_thread(directory, token, job, request_id, task_id, digest, run)
+        _start_thread(directory, token, job, request_id, task_id, digest, run, in_flight)
     except BaseException:
         hvs.release_running(directory, token)
         raise
@@ -929,18 +949,27 @@ def _release_dead_lock(directory: Path) -> None:
 
 
 def _start_thread(
-    directory: Path, token: str, job: str, request_id: str, task_id: str, digest: str, run: Runner
+    directory: Path,
+    token: str,
+    job: str,
+    request_id: str,
+    task_id: str,
+    digest: str,
+    run: Runner,
+    in_flight: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> threading.Thread:
     """One thread per claimed job; the exclusive marker bounds them.
 
     It runs in a copy of the caller's context, as the tool's own worker thread
     (``asyncio.to_thread``) does, and is not a daemon: a server shutting down
-    lets a running accept finish, exactly like a synchronous one.
+    lets a running accept finish, exactly like a synchronous one. ``in_flight``
+    is the phase probe the job's heartbeat reads its stage from (NF-2026-02994).
     """
     context = contextvars.copy_context()
     thread = threading.Thread(
         target=context.run,
         args=(run_job, directory, token, job, request_id, task_id, digest, run),
+        kwargs={"in_flight": in_flight},
         name=f"accept-job-{job}",
         daemon=False,
     )
@@ -986,6 +1015,124 @@ def _raised_outcome(exc: BaseException, directory: Path, token: str) -> dict[str
     }
 
 
+InFlightProbe = Callable[[], Mapping[str, Any] | None]
+
+
+def _probe_stage(in_flight: InFlightProbe | None) -> tuple[str, Any]:
+    """The accept's current phase and since when, from the NF-2026-02795 probe.
+
+    The same ``_accept_phase`` reading the validating reply folds in: no probe,
+    no marker, or a probe that raises reads as ``unreported`` -- never a guess.
+    """
+    if in_flight is None:
+        return STAGE_UNREPORTED, None
+    try:
+        phase = _accept_phase(in_flight())
+    except Exception:  # noqa: BLE001 -- an unreadable probe is named unreported
+        return STAGE_UNREPORTED, None
+    return str(phase["phase"]), phase.get("updated_at")
+
+
+class _Heartbeat:
+    """NF-2026-02994: rewrite ``job.json``'s ``updated_at`` and ``progress``.
+
+    Only the record of this run (same ``token``) is rewritten, never created:
+    a missing or foreign record is left alone. Every write is the job's own
+    atomic ``hvs._write_json``. A beat that cannot be written leaves the last
+    one, so the record ages toward ``stalled`` and the cause goes to the job log.
+    """
+
+    def __init__(self, directory: Path, token: str, in_flight: InFlightProbe | None) -> None:
+        self.directory = directory
+        self.token = token
+        self.in_flight = in_flight
+        self.stage = ""
+        self.stage_started_at: Any = None
+        self.stop = threading.Event()
+        self.thread = threading.Thread(
+            target=self._loop, name=f"accept-job-heartbeat-{directory.name[:12]}", daemon=True
+        )
+
+    def beat(self) -> bool:
+        """One beat; False once the record belongs to another run (stop beating)."""
+        from .process_launcher_accept_review import _seconds_since
+
+        path = self.directory / JOB_FILE
+        record = hvs._read_json(path)
+        if record is None:
+            return True
+        if record.get("token") != self.token:
+            return False
+        stage, since = _probe_stage(self.in_flight)
+        now = hvs._now()
+        if stage != self.stage or self.stage_started_at is None:
+            self.stage = stage
+            self.stage_started_at = since or now
+        record["updated_at"] = now
+        record["progress"] = {
+            "stage": self.stage,
+            "stage_started_at": self.stage_started_at,
+            "elapsed_s": _seconds_since(self.stage_started_at),
+        }
+        hvs._write_json(path, record)
+        return True
+
+    def _loop(self) -> None:
+        while True:
+            try:
+                if not self.beat():
+                    return
+            except Exception as exc:  # noqa: BLE001 -- named in the job log; the record ages
+                with contextlib.suppress(OSError):
+                    log = hvs.stage_child_log(self.directory, self.token)
+                    with log.open("a", encoding="utf-8") as handle:
+                        handle.write(f"accept_job_heartbeat_failed:{type(exc).__name__}:{exc}\n")
+            if self.stop.wait(ACCEPT_JOB_HEARTBEAT_S):
+                return
+
+    def __enter__(self) -> _Heartbeat:
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        # Stopped and joined before the result and the marker release, so no
+        # beat lands on the record of a restart that claims the marker next.
+        self.stop.set()
+        self.thread.join(ACCEPT_JOB_STALL_S)
+
+
+def heartbeat_view(record: Mapping[str, Any]) -> dict[str, Any]:
+    """The progress of a running job record and whether its heartbeat stalled.
+
+    NF-2026-02994. The heartbeat is ``updated_at`` (``started_at`` for a record
+    no beat has rewritten yet); an age that cannot be read, or one past
+    ``ACCEPT_JOB_STALL_S``, reads as ``stalled`` with the last stage. Reporting
+    only: liveness, recovery and the lock reap stay judged by the owner process
+    (NF-2026-02895), so a stalled live owner is never reaped and a dead owner
+    with a fresh heartbeat still is.
+    """
+    from .process_launcher_accept_review import _seconds_since
+
+    beat = record.get("updated_at") or record.get("started_at")
+    age = _seconds_since(beat)
+    raw = record.get("progress")
+    progress = (
+        dict(raw)
+        if isinstance(raw, Mapping)
+        else {"stage": STAGE_UNREPORTED, "stage_started_at": None, "elapsed_s": None}
+    )
+    view: dict[str, Any] = {
+        "progress": progress,
+        "heartbeat_at": beat,
+        "heartbeat_age_seconds": age,
+        "stalled": age is None or age > ACCEPT_JOB_STALL_S,
+    }
+    if view["stalled"]:
+        view["stalled_stage"] = progress.get("stage") or STAGE_UNREPORTED
+        view["stall_bound_seconds"] = ACCEPT_JOB_STALL_S
+    return view
+
+
 def run_job(
     directory: Path,
     token: str,
@@ -997,6 +1144,7 @@ def run_job(
     *,
     sleep_fn: Callable[[float], None] = time.sleep,
     clock_fn: Callable[[], float] = time.monotonic,
+    in_flight: InFlightProbe | None = None,
 ) -> None:
     """Run the accept, persist its reply as the one result, wake the manager.
 
@@ -1007,12 +1155,15 @@ def run_job(
     outcome is stored and announced once. The marker is released on every exit.
     A raising accept is recorded as a named refusal with its traceback in the
     job log, never as a pass; only the server process dying leaves the marker
-    for the attempt bound.
+    for the attempt bound. While the accept runs, a daemon heartbeat
+    (NF-2026-02994) rewrites the record's ``updated_at`` and ``progress`` every
+    ``ACCEPT_JOB_HEARTBEAT_S``, its stage read from ``in_flight``.
     """
     detached = _IN_DETACHED_JOB.set(True)
     try:
         try:
-            outcome = hvs.wait_out_host_pending(run, sleep_fn=sleep_fn, clock_fn=clock_fn)
+            with _Heartbeat(directory, token, in_flight):
+                outcome = hvs.wait_out_host_pending(run, sleep_fn=sleep_fn, clock_fn=clock_fn)
         except Exception as exc:  # noqa: BLE001 -- recorded by name below
             outcome = _raised_outcome(exc, directory, token)
         if not isinstance(outcome, dict):

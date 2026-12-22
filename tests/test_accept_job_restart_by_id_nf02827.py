@@ -8,6 +8,7 @@ consume the refusal, once to start over. The call is now stored beside
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import sys
@@ -168,15 +169,25 @@ def test_a_stored_success_is_returned_unchanged_and_never_re_run(
 
 
 def test_a_validating_job_is_reported_and_nothing_starts(
-    tmp_path, runs, threads, wakes  # noqa: F811
+    tmp_path, runs, threads, wakes, monkeypatch  # noqa: F811
 ):
+    # NF-2026-02994: the heartbeat rewrites job.json on its own clock (tested in
+    # its own file); this test proves a restart writes nothing, so it is off here.
+    monkeypatch.setattr(accept_job, "_Heartbeat", lambda *_args: contextlib.nullcontext())
     runs.accept = _Accept(hold=True)
     _start()
     try:
         before = _tree(tmp_path)
         reply = _restart()
         assert reply["ok"] is True and reply["state"] == "validating"
-        assert reply == _start()
+        again = _start()
+        # NF-2026-02994: the heartbeat age is live, so two replies milliseconds
+        # apart differ only there; the job state itself must be identical.
+        for live in ("heartbeat_age_seconds",):
+            age = reply.pop(live, None)
+            assert isinstance(age, (int, float)) and age >= 0
+            again.pop(live, None)
+        assert reply == again
         assert len(threads) == 1
         assert _tree(tmp_path) == before
     finally:

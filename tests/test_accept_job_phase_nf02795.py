@@ -145,8 +145,10 @@ def test_the_validating_reply_changes_only_by_the_phase_keys(tmp_path, threads):
         accept.release.set()
 
     assert set(folded) == set(plain)
-    assert {key: value for key, value in folded.items() if key not in PHASE_KEYS} == {
-        key: value for key, value in plain.items() if key not in PHASE_KEYS
+    # NF-2026-02994: the heartbeat keys move with time between the two reads.
+    moving = (*PHASE_KEYS, "progress", "heartbeat_at", "heartbeat_age_seconds")
+    assert {key: value for key, value in folded.items() if key not in moving} == {
+        key: value for key, value in plain.items() if key not in moving
     }
 
 
