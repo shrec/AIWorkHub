@@ -6086,6 +6086,24 @@ def _serve_continuation(
     return result
 
 
+def _source_graph_spill_repo(
+    binding: AuthorityBinding, canonical_repo: Path,
+) -> Path:
+    """The repository whose spill store a Source Graph reply may write to.
+
+    NF-2026-02997: a ``candidate_overlay`` binding's ``authority_repo`` is the
+    sealed candidate worktree -- the READ authority only.  Spilling there wrote
+    ``<candidate>/.aiworkhub/spill/...`` and the accept refused the candidate
+    with ``scope_violation``; such a spill goes to the canonical repository,
+    where ``retrieve_text(locator, repo=<canonical repo>)`` finds it.  Every
+    other binding spills exactly where it always did (its query repo).
+    """
+
+    if binding.authority_source == "candidate_overlay":
+        return canonical_repo
+    return binding.authority_repo or canonical_repo
+
+
 def _fit_response_payload(
     sg_module: Any,
     payload: dict[str, Any],
@@ -7726,7 +7744,8 @@ def source_graph_query(
     fit_dropped: list[str] = []
     if mode not in SOURCE_GRAPH_EXACT_CONTENT_MODES and isinstance(payload, dict):
         payload, fit_dropped = _fit_response_payload(
-            _source_graph_mod, payload, meta, output_cap_bytes, repo=query_repo,
+            _source_graph_mod, payload, meta, output_cap_bytes,
+            repo=_source_graph_spill_repo(binding, ctx.authority_repo),
         )
     raw_text = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     try:
