@@ -85,7 +85,11 @@ def _fchmod_permitted() -> bool:
 
 
 _FCHMOD_PERMITTED = _fchmod_permitted()
-_FCHMOD_DENIED_REASON = "fchmod is denied here (worker sandbox seccomp policy)"
+_FCHMOD_DENIED_REASON = (
+    "fchmod is denied here (worker sandbox seccomp policy)"
+    if hasattr(os, "fchmod")
+    else "os.fchmod is POSIX-only"  # no sandbox hint: a host platform skip (NF-2026-03040)
+)
 
 
 def _host_prefix_lstat_permitted() -> bool:
