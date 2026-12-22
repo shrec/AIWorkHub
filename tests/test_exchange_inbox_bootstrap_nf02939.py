@@ -231,8 +231,10 @@ def test_eviction_tolerates_non_object_ledger_values(tmp_path: Path, monkeypatch
 # -- bootstrap -----------------------------------------------------------------------------
 
 
-def _bootstrap_reply(delivered: bool) -> dict[str, Any]:
-    return {
+def _bootstrap_reply(
+    delivered: bool, route_repo: Path | None = None, verified: bool = True
+) -> dict[str, Any]:
+    reply: dict[str, Any] = {
         "ok": True,
         "schema_id": "aiworkhub.manager_bootstrap.v2",
         "role": "manager",
@@ -240,6 +242,11 @@ def _bootstrap_reply(delivered: bool) -> dict[str, Any]:
         "task_hygiene": {"ran": True, "last": {"tasks": []}},
         "task_health": {"pending": 0, "rows": []},
     }
+    if verified:
+        reply["manager_route"] = {"thread_id": "thread-nf02961"}
+    if route_repo is not None:
+        reply["repo"] = str(route_repo)
+    return reply
 
 
 @pytest.fixture
@@ -247,8 +254,10 @@ def _bootstrap(monkeypatch):
     monkeypatch.setattr(server.hub_resource_queue, "bootstrap_quota_summary", lambda _root: None)
     monkeypatch.setattr(server.core, "repo_root", lambda: Path("."))
 
-    def call(delivered: bool, **kwargs: Any) -> dict[str, Any]:
-        reply = _bootstrap_reply(delivered)
+    def call(
+        delivered: bool, route_repo: Path | None = None, verified: bool = True, **kwargs: Any
+    ) -> dict[str, Any]:
+        reply = _bootstrap_reply(delivered, route_repo, verified)
         monkeypatch.setattr(server.core, "manager_bootstrap", lambda **_kw: dict(reply))
         return server.aiworkhub_manager_bootstrap(**kwargs)
 
@@ -302,3 +311,39 @@ def test_bootstrap_reads_the_repository_inbox_end_to_end(
     reply = _bootstrap(True)
     assert reply["exchange_inbox"]["count"] == 1
     assert reply["exchange_inbox"]["items"][0]["title"] == "boom"
+
+
+def test_bootstrap_reads_the_verified_route_root_not_the_ambient_one(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    verified = tmp_path / "verified"
+    ambient = tmp_path / "ambient"
+    for root, title in ((verified, "from-verified"), (ambient, "from-ambient")):
+        _configure(root)
+        _inbox_file(root, "P1", title=title)
+    monkeypatch.setattr(server.core, "repo_root", lambda: ambient)
+    seen: list[Path] = []
+    real = exchange_client.inbox_summary
+
+    def spy(root: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append(Path(root))
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(exchange_client, "inbox_summary", spy)
+
+    reply = _bootstrap(True, route_repo=verified)
+
+    assert seen == [verified.resolve()]
+    assert reply["exchange_inbox"]["items"][0]["title"] == "from-verified"
+
+
+def test_bootstrap_without_a_verified_route_never_reads_the_ambient_inbox(
+    tmp_path: Path, monkeypatch, _bootstrap
+) -> None:
+    _configure(tmp_path)
+    _inbox_file(tmp_path, "P1", title="ambient")
+    monkeypatch.setattr(server.core, "repo_root", lambda: tmp_path)
+
+    reply = _bootstrap(True, verified=False)
+
+    assert reply["ok"] is True and "exchange_inbox" not in reply

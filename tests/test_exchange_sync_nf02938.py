@@ -361,3 +361,151 @@ def test_the_production_cadence_and_the_server_starts_the_thread() -> None:
     assert "exchange_sync" not in main.split("mcp.run()")[0].replace("_start_exchange_sync_safely", "").replace(
         "exchange_sync_runners", ""
     ).replace("aiworkhub-exchange-sync-start", ""), "nothing exchange-related runs inline before mcp.run()"
+
+
+# ------------------------------------------------------------------------------- lease (NF-2026-02961)
+
+
+@pytest.fixture
+def pulls(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """Count exchange_client.sync calls (the hello+pull) without any transport; every
+    cycle is due, so only the lease decides who syncs."""
+
+    calls: list[Path] = []
+
+    def fake(root: Any) -> dict[str, Any]:
+        calls.append(Path(root))
+        return {"ok": True}
+
+    monkeypatch.setattr(exchange_client, "sync", fake)
+    monkeypatch.setattr(exchange_sync, "EXCHANGE_SYNC_INTERVAL_SECONDS", 0.0)
+    return calls
+
+
+def _lease_path(root: Path) -> Path:
+    return exchange_client.config_path(root).with_name(exchange_sync.LEASE_NAME)
+
+
+def _write_lease(root: Path, pid: int, refreshed_at: float, token: str = "someone-else") -> None:
+    _lease_path(root).write_text(
+        json.dumps({"pid": pid, "token": token, "refreshed_at": refreshed_at}), encoding="utf-8"
+    )
+
+
+def _lease_token(root: Path) -> str:
+    return json.loads(_lease_path(root).read_text(encoding="utf-8"))["token"]
+
+
+def test_two_instances_on_one_repo_run_exactly_one_pull_per_cycle(
+    repo: Path, pulls: list[Path]
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    first, second = exchange_sync.ExchangeSync(repo), exchange_sync.ExchangeSync(repo)
+
+    first._cycle()
+    second._cycle()
+    assert pulls == [repo], "only the lease holder ran hello+pull"
+    first._cycle()
+    second._cycle()
+    assert pulls == [repo, repo], "one pull per cycle, still by the holder"
+    assert _lease_token(repo) == first._lease._token
+
+
+def test_a_skipped_instance_syncs_at_once_when_the_holder_releases(
+    repo: Path, pulls: list[Path]
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    first, second = exchange_sync.ExchangeSync(repo), exchange_sync.ExchangeSync(repo)
+    first._cycle()
+    second._cycle()
+    assert len(pulls) == 1
+
+    first._lease.release()
+    assert not _lease_path(repo).exists()
+    second._cycle()
+
+    assert len(pulls) == 2
+    assert _lease_token(repo) == second._lease._token
+
+
+def test_a_lease_of_a_dead_holder_is_taken_over(
+    repo: Path, pulls: list[Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dead_pid = 2_000_000_000
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    _write_lease(repo, dead_pid, time.time())  # fresh, but its holder is gone
+    monkeypatch.setattr(
+        exchange_sync.manager_route_probe, "pid_alive", lambda pid: pid != dead_pid
+    )
+    runner = exchange_sync.ExchangeSync(repo)
+
+    runner._cycle()
+
+    assert len(pulls) == 1
+    assert _lease_token(repo) == runner._lease._token
+
+
+def test_a_lease_not_refreshed_for_three_cycles_is_taken_over(
+    repo: Path, pulls: list[Path]
+) -> None:
+    import os
+
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    limit = exchange_sync.LEASE_STALE_CYCLES * exchange_sync.EXCHANGE_SYNC_POLL_SECONDS
+    assert exchange_sync.LEASE_STALE_CYCLES == 3
+    live_pid = os.getpid()
+
+    _write_lease(repo, live_pid, time.time() - limit / 2)  # a live, recent holder
+    waiting = exchange_sync.ExchangeSync(repo)
+    waiting._cycle()
+    assert pulls == [] and _lease_token(repo) == "someone-else"
+
+    _write_lease(repo, live_pid, time.time() - limit - 5)  # live pid, but not refreshed
+    waiting._cycle()
+    assert len(pulls) == 1
+    assert _lease_token(repo) == waiting._lease._token
+
+
+def test_an_unreadable_lease_is_judged_by_its_age_not_taken_at_once(
+    repo: Path, pulls: list[Path]
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    _lease_path(repo).write_text("{not json", encoding="utf-8")  # a fresh, half-written lease
+    runner = exchange_sync.ExchangeSync(repo)
+
+    runner._cycle()
+
+    assert pulls == [], "a fresh unreadable lease is somebody else's"
+
+
+def test_the_holder_renews_its_lease_every_cycle(repo: Path, pulls: list[Path]) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    runner = exchange_sync.ExchangeSync(repo)
+    runner._cycle()
+    first = json.loads(_lease_path(repo).read_text(encoding="utf-8"))["refreshed_at"]
+    time.sleep(0.02)
+
+    runner._cycle()
+
+    again = json.loads(_lease_path(repo).read_text(encoding="utf-8"))
+    assert again["refreshed_at"] > first and again["token"] == runner._lease._token
+    assert len(pulls) == 2
+
+
+def test_the_thread_releases_its_lease_when_it_stops(
+    repo: Path, pulls: list[Path], fast_loop: None
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32)
+    runner = exchange_sync.start(repo)
+    try:
+        _wait(lambda: _lease_path(repo).is_file(), "the lease to be taken")
+    finally:
+        assert runner.stop(timeout=WAIT_SECONDS) is True
+    assert not _lease_path(repo).exists()
+
+
+def test_exchange_off_takes_no_lease(repo: Path, pulls: list[Path]) -> None:
+    runner = exchange_sync.ExchangeSync(repo)
+    runner._cycle()
+    assert pulls == []
+    assert not (repo / ".aiworkhub").exists(), "no client.json: no lease file, nothing written"

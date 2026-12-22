@@ -2915,12 +2915,18 @@ def _bootstrap_exchange_inbox() -> dict[str, Any] | None:
 
     None means Exchange is off or nothing is waiting, and then the reply carries no
     ``exchange_inbox`` key at all. Never raises: any failure reads as nothing waiting.
+    NF-2026-02961: the repository is the verified manager route's, resolved by
+    ``_manager_write_root`` like the exchange tools (a read, so ``writing=False``), never
+    the ambient ``core.repo_root()``; an unverified route reads as nothing waiting.
     """
 
     try:
         from . import exchange_client
 
-        return exchange_client.inbox_summary(core.repo_root())
+        root, refusal = _manager_write_root("exchange_write_off_seat", writing=False)
+        if refusal is not None or root is None:
+            return None
+        return exchange_client.inbox_summary(root)
     except Exception:
         return None
 
