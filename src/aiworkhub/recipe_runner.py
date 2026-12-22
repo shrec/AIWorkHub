@@ -116,6 +116,12 @@ _WINDOWS_ENV_NAMES = (
     "HOMEDRIVE",
     "HOMEPATH",
     "USERNAME",
+    # Win32-OpenSSH exits 255 with empty stderr when PROGRAMDATA is absent;
+    # without TEMP/TMP, GetTempPath falls back to USERPROFILE.
+    "PROGRAMDATA",
+    "SYSTEMDRIVE",
+    "TEMP",
+    "TMP",
 )
 _POSIX_PATH = "/usr/local/bin:/usr/bin:/bin"
 
@@ -231,9 +237,11 @@ def build_environment(repo_root: Path) -> dict[str, str]:
         env.setdefault("PATH", str(Path(sys.executable).parent))
     else:
         env["PATH"] = _POSIX_PATH
+    # TMPDIR keeps precedence over the host's TEMP/TMP (Windows inherits those
+    # above); when it is unset the inherited host values stand.
     for name in ("TMP", "TEMP"):
         if "TMPDIR" in env:
-            env.setdefault(name, env["TMPDIR"])
+            env[name] = env["TMPDIR"]
     interpreter = _canonical_interpreter(repo_root)
     if interpreter is not None:
         env[CANONICAL_PYTHON_ENV] = str(interpreter)
