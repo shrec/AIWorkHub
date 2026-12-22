@@ -364,15 +364,19 @@ def test_hello_upserts_hub_and_page_lists_it(client: Client) -> None:
 def test_status_and_per_hub_confirmations_are_stored_and_shown(client: Client) -> None:
     problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("fix")))["problem_id"]
     base = f"/api/v1/problems/{problem_id}"
+    # 'fixed' needs a confirmed_fixed at or after the fix version, so confirm first.
+    client.call(
+        "POST",
+        f"{base}/confirmations",
+        {"hub_id": "hub-a", "version": "1.2.0", "verdict": "confirmed_fixed"},
+    )
     changed = client.call(
         "POST", f"{base}/status", {"status": "fixed", "fixed_in_version": "1.2.0"}
     )
     assert changed == {"problem_id": problem_id, "status": "fixed", "fixed_in_version": "1.2.0"}
 
     for hub, version, verdict in (
-        ("hub-a", "1.2.0", "confirmed_fixed"),
-        ("hub-b", "1.2.0", "still_present"),
-        ("hub-b", "1.2.0", "confirmed_fixed"),  # same problem, hub and version: replaces
+        ("hub-b", "1.2.0", "confirmed_fixed"),
         ("hub-a", "1.3.0", "not_observed"),
     ):
         client.call(
@@ -423,6 +427,196 @@ def test_status_and_confirmation_refusals(client: Client) -> None:
     confirm = {"hub_id": "hub-a", "version": "1.0.0", "verdict": "confirmed_fixed"}
     assert client.request("POST", "/api/v1/problems/999/confirmations", confirm)[0] == 404
     assert client.request("GET", "/api/v1/problems?status=bogus")[0] == 400
+
+
+# --------------------------------------------------------------------------- evidence based fix
+
+
+def _confirm(client: Client, problem_id: int, hub: str, version: str, verdict: str) -> None:
+    client.call(
+        "POST",
+        f"/api/v1/problems/{problem_id}/confirmations",
+        {"hub_id": hub, "version": version, "verdict": verdict},
+    )
+
+
+def _set_fixed(client: Client, problem_id: int, version: str | None) -> tuple[int, dict[str, Any]]:
+    payload: dict[str, Any] = {"status": "fixed"}
+    if version is not None:
+        payload["fixed_in_version"] = version
+    status, _headers, body = client.request(
+        "POST", f"/api/v1/problems/{problem_id}/status", payload
+    )
+    return status, json.loads(body)
+
+
+def _status_of(client: Client, problem_id: int) -> dict[str, Any]:
+    return client.call("GET", f"/api/v1/problems/{problem_id}")["problem"]
+
+
+def test_fixed_is_refused_without_evidence(client: Client) -> None:
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("ev")))["problem_id"]
+    status, body = _set_fixed(client, problem_id, "1.2.0")
+    assert status == 409 and body["error"] == "fix_not_evidenced"
+    assert "no confirmed_fixed" in body["reason"] and "1.2.0" in body["reason"]
+    status, body = _set_fixed(client, problem_id, None)
+    assert status == 409 and "fixed_in_version" in body["reason"]
+    status, body = _set_fixed(client, problem_id, "v1.2")
+    assert status == 409 and "X.Y.Z" in body["reason"]
+    # A confirmation older than the fix version is no evidence; 1.9.0 < 1.10.0 numerically.
+    _confirm(client, problem_id, "hub-a", "1.9.0", "confirmed_fixed")
+    assert _set_fixed(client, problem_id, "1.10.0")[0] == 409
+    # A not_observed or an unparseable confirmed_fixed never counts either.
+    _confirm(client, problem_id, "hub-b", "1.10.0", "not_observed")
+    _confirm(client, problem_id, "hub-c", "2.0.0-rc1", "confirmed_fixed")
+    assert _set_fixed(client, problem_id, "1.10.0")[0] == 409
+    assert _status_of(client, problem_id)["status"] == "new"
+    _confirm(client, problem_id, "hub-d", "1.10.0", "confirmed_fixed")
+    status, body = _set_fixed(client, problem_id, "1.10.0")
+    assert status == 200 and body["fixed_in_version"] == "1.10.0"
+    assert _status_of(client, problem_id)["status"] == "fixed"
+
+
+def test_fixed_is_refused_while_a_still_present_blocks_it(client: Client) -> None:
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("blk")))["problem_id"]
+    _confirm(client, problem_id, "hub-a", "1.2.0", "confirmed_fixed")
+    _confirm(client, problem_id, "hub-b", "1.3.0", "still_present")
+    status, body = _set_fixed(client, problem_id, "1.2.0")
+    assert status == 409 and "hub-b" in body["reason"] and "still_present" in body["reason"]
+    # The hub later sees it fixed: the same problem, hub and version replaces the verdict.
+    _confirm(client, problem_id, "hub-b", "1.3.0", "confirmed_fixed")
+    assert _set_fixed(client, problem_id, "1.2.0")[0] == 200
+
+
+def test_later_still_present_reopens_a_fixed_problem(client: Client) -> None:
+    problem_id = client.call("POST", "/api/v1/reports", report("hub-a", sig("reo")))["problem_id"]
+    _confirm(client, problem_id, "hub-a", "1.2.0", "confirmed_fixed")
+    assert _set_fixed(client, problem_id, "1.2.0")[0] == 200
+    # Before the fix version it proves nothing: the problem stays fixed.
+    _confirm(client, problem_id, "hub-b", "1.1.0", "still_present")
+    assert _status_of(client, problem_id)["status"] == "fixed"
+    _confirm(client, problem_id, "hub-b", "1.2.1", "still_present")
+    reopened = _status_of(client, problem_id)
+    assert reopened["status"] == "new" and reopened["fixed_in_version"] is None
+    # Fixing it again is refused until the contradicting verdict is gone.
+    assert _set_fixed(client, problem_id, "1.2.0")[0] == 409
+
+
+# --------------------------------------------------------------------------- detail and versions
+
+
+HOSTILE = "<script>alert(1)</script>"
+HOSTILE_ESCAPED = "&lt;script&gt;alert(1)&lt;/script&gt;"
+
+
+def test_problem_detail_api_shows_evidence_opinion_and_related(client: Client) -> None:
+    other = client.call("POST", "/api/v1/reports", report("hub-a", sig("rel")))["problem_id"]
+    first = report(
+        "hub-a",
+        sig("main"),
+        conditions={"os": "linux"},
+        opinion="try restarting",
+        related_signatures=[sig("rel"), sig("rel"), sig("unknown"), sig("main")],
+    )
+    problem_id = client.call("POST", "/api/v1/reports", first)["problem_id"]
+    client.call(
+        "POST",
+        "/api/v1/reports",
+        unmeasured("hub-b", sig("main"), aiworkhub_version="1.1.0", conditions={"os": "win"}),
+    )
+    detail = client.call("GET", f"/api/v1/problems/{problem_id}")
+    assert detail["problem"]["id"] == problem_id and detail["problem"]["evidence_count"] == 2
+    first_case, second_case = detail["evidence_cases"]
+    assert first_case["hub_id"] == "hub-a" and first_case["version"] == "1.0.0"
+    assert first_case["conditions"] == {"os": "linux"} and first_case["occurrences"] == 2
+    assert first_case["cost"] == {"lost_seconds": 10.0, "lost_tokens": 100}
+    assert first_case["opinion"] == "try restarting"
+    assert second_case["version"] == "1.1.0" and second_case["cost"] is None
+    assert second_case["occurrences"] is None
+    assert "not evidence" in detail["opinion_note"]
+    assert [item["id"] for item in detail["related_problems"]] == [other]
+    assert detail["evidence_truncated"] is False and detail["related_truncated"] is False
+
+    assert client.request("GET", "/api/v1/problems/999")[0] == 404
+    assert client.request("GET", "/api/v1/problems/abc")[0] == 404
+    assert client.request("GET", f"/api/v1/problems/{problem_id}?token=x")[0] == 400
+    assert client.request("GET", f"/api/v1/problems/{problem_id}", auth=None)[0] == 401
+
+
+def test_problem_detail_page_needs_a_session_and_escapes_values(client: Client) -> None:
+    other = client.call(
+        "POST", "/api/v1/reports", report("hub-a", sig("rel"), title=f"rel {HOSTILE}")
+    )["problem_id"]
+    payload = report(
+        "hub-a",
+        sig("main"),
+        title=f"title {HOSTILE}",
+        severity='"><img src=x onerror=1>',
+        conditions={f"key {HOSTILE}": f"value {HOSTILE}"},
+        opinion=f"opinion {HOSTILE}",
+        related_signatures=[sig("rel")],
+    )
+    problem_id = client.call("POST", "/api/v1/reports", payload)["problem_id"]
+    path = f"/problems/{problem_id}"
+    status, headers, _body = client.request("GET", path, auth=None)
+    assert status == 303 and headers["Location"] == "/login"
+    # The hub token never opens HTML.
+    assert client.request("GET", path)[0] == 303
+
+    cookie = client.session_cookie()
+    status, headers, body = client.request("GET", path, auth=None, cookie=cookie)
+    assert status == 200 and headers["Content-Security-Policy"] == CSP
+    page = body.decode("utf-8")
+    assert "<script" not in page and "<img" not in page
+    # Title, condition key and value, opinion and the related problem's title.
+    assert page.count(HOSTILE_ESCAPED) >= 5
+    assert "Opinion" in page and "not evidence" in page
+    assert f'<a href="/problems/{other}">' in page
+
+    for bad in ("/problems/999", "/problems/abc"):
+        assert client.request("GET", bad, auth=None, cookie=cookie)[0] == 404
+    assert client.request("GET", path + "?x=1", auth=None, cookie=cookie)[0] == 400
+
+
+def test_versions_view_lists_open_problems_fixed_in_a_newer_version(client: Client) -> None:
+    hello = "/api/v1/hello"
+    client.call("POST", hello, {"hub_id": "old", "label": f"Old {HOSTILE}", "version": "1.9.0"})
+    client.call("POST", hello, {"hub_id": "new", "label": "New hub", "version": "1.10.0"})
+    client.call("POST", hello, {"hub_id": "odd", "label": "Odd hub", "version": "dev-build"})
+    fixed = client.call(
+        "POST",
+        "/api/v1/reports",
+        report("old", sig("v1"), title=f"fixed {HOSTILE}", aiworkhub_version="1.9.0"),
+    )["problem_id"]
+    for hub, version in (("new", "1.10.0"), ("odd", "dev-build")):
+        client.call("POST", "/api/v1/reports", report(hub, sig("v1"), aiworkhub_version=version))
+    still_open = client.call(
+        "POST", "/api/v1/reports", report("old", sig("v2"), aiworkhub_version="1.9.0")
+    )["problem_id"]
+    _confirm(client, fixed, "new", "1.10.0", "confirmed_fixed")
+    assert _set_fixed(client, fixed, "1.10.0")[0] == 200
+
+    view = client.call("GET", "/api/v1/versions")
+    hubs = {hub["hub_id"]: hub for hub in view["hubs"]}
+    # 1.9.0 < 1.10.0 as a tuple, although "1.9.0" > "1.10.0" as a string.
+    assert [item["id"] for item in hubs["old"]["problems"]] == [fixed]
+    assert hubs["old"]["problems"][0]["fixed_in_version"] == "1.10.0"
+    assert hubs["new"]["problems"] == [] and hubs["new"]["comparable"] is True
+    assert hubs["odd"]["problems"] == [] and hubs["odd"]["comparable"] is False
+    assert still_open not in [item["id"] for hub in view["hubs"] for item in hub["problems"]]
+    assert view["truncated"] is False
+    assert client.request("GET", "/api/v1/versions", auth=None)[0] == 401
+    assert client.request("GET", "/api/v1/versions?x=1")[0] == 400
+
+    assert client.request("GET", "/versions", auth=None)[0] == 303
+    status, headers, body = client.request(
+        "GET", "/versions", auth=None, cookie=client.session_cookie()
+    )
+    assert status == 200 and headers["Content-Security-Policy"] == CSP
+    page = body.decode("utf-8")
+    assert "<script" not in page and page.count(HOSTILE_ESCAPED) >= 2
+    assert f'<a href="/problems/{fixed}">' in page and "fixed in 1.10.0" in page
+    assert "cannot compare" in page
 
 
 # --------------------------------------------------------------------------- security

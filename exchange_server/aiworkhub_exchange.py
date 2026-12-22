@@ -61,6 +61,9 @@ MAX_LISTED_PROBLEMS = 1000
 MAX_LISTED_HUBS = 1000
 MAX_CONFIRMATION_DETAILS = 50
 CONFIRMATION_QUERY_CHUNK = 500
+MAX_EVIDENCE_CASES = 200
+MAX_RELATED_PROBLEMS = 100
+MAX_VERSION_ROWS = 5000
 
 MAX_LABEL_CHARS = 200
 MAX_TITLE_CHARS = 300
@@ -78,6 +81,10 @@ PROBLEM_STATUSES = ("new", "pulled", "converted", "rejected", "fixed")
 INITIAL_STATUS = PROBLEM_STATUSES[0]
 FIXED_STATUS = "fixed"
 VERDICTS = ("confirmed_fixed", "still_present", "not_observed")
+VERDICT_CONFIRMED_FIXED = VERDICTS[0]
+VERDICT_STILL_PRESENT = VERDICTS[1]
+# A fixed problem that a hub still sees at or after its fix version goes back to this.
+REOPENED_STATUS = PROBLEM_STATUSES[0]
 MEASURED_FIELDS = ("occurrences", "window_seconds", "lost_seconds", "lost_tokens")
 MEASURED_INTEGER_FIELDS = frozenset({"occurrences", "lost_tokens"})
 
@@ -86,6 +93,10 @@ HUB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")
 PROBLEM_ID_RE = re.compile(r"[1-9][0-9]{0,17}")
 PROBLEM_ACTION_RE = re.compile(r"/api/v1/problems/([^/]+)/(status|confirmations)")
+PROBLEM_DETAIL_RE = re.compile(r"/api/v1/problems/([^/]+)")
+PROBLEM_PAGE_RE = re.compile(r"/problems/([^/]+)")
+# X.Y.Z only: the one version shape that can be compared as a tuple of integers.
+SEMVER_RE = re.compile(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}")
 CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,12}")
 # Printable ASCII without whitespace, so the token survives an Authorization header.
 TOKEN_RE = re.compile(r"[\x21-\x7e]{16,4096}")
@@ -238,6 +249,8 @@ PAGE_CSS = (
     ".notice{margin:1rem 0 0;padding:.75rem .9rem;border-radius:8px;background:var(--low-bg);"
     "color:var(--low)}"
     ".notice p{margin:0 0 .5rem}"
+    ".opinion{margin:.2rem 0 .75rem;white-space:pre-wrap;overflow-wrap:anywhere}"
+    ".who a{margin-right:.75rem}"
     ".notice pre{margin:0;padding:.5rem .6rem;border-radius:6px;background:var(--panel);"
     "color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere}"
     "@media (max-width:760px){main{padding:.85rem}.top{padding:.75rem .85rem}"
@@ -535,6 +548,27 @@ def _problem_id(raw: str) -> int:
     return int(raw)
 
 
+def _version_tuple(value: str) -> tuple[int, int, int] | None:
+    """(major, minor, patch) of an X.Y.Z version; None for anything else (never guessed)."""
+    if SEMVER_RE.fullmatch(value) is None:
+        return None
+    major, minor, patch = (int(part) for part in value.split("."))
+    return major, minor, patch
+
+
+# One problem with its summed measured cost; list_problems and problem_detail share it.
+_PROBLEM_SELECT = (
+    "SELECT p.id, p.signature, p.title, p.tool, p.kind, p.severity, p.status, "
+    "p.fixed_in_version, p.created_at, p.updated_at, "
+    "COUNT(r.id) AS n_evidence, COUNT(DISTINCT r.hub_id) AS n_hubs, "
+    "COALESCE(SUM(r.unmeasured = 0), 0) AS n_measured, "
+    "COALESCE(SUM(r.unmeasured = 1), 0) AS n_unmeasured, "
+    "TOTAL(r.lost_seconds) AS sum_lost_seconds, "
+    "TOTAL(r.lost_tokens) AS sum_lost_tokens "
+    "FROM problems p LEFT JOIN reports r ON r.problem_id = p.id"
+)
+
+
 # --------------------------------------------------------------------------- store
 
 
@@ -657,14 +691,77 @@ class ExchangeStore:
 
     def set_status(self, problem_id: int, change: Mapping[str, Any], now: str) -> dict[str, Any]:
         with self._write() as conn:
-            updated = conn.execute(
+            if conn.execute("SELECT 1 FROM problems WHERE id = ?", (problem_id,)).fetchone() is None:
+                raise _not_found(f"problem {problem_id} does not exist")
+            if change["status"] == FIXED_STATUS:
+                refusal = self._fix_refusal(conn, problem_id, change["fixed_in_version"])
+                if refusal is not None:
+                    raise RequestError(HTTPStatus.CONFLICT, "fix_not_evidenced", refusal)
+            conn.execute(
                 "UPDATE problems SET status = ?, fixed_in_version = ?, updated_at = ? "
                 "WHERE id = ?",
                 (change["status"], change["fixed_in_version"], now, problem_id),
             )
-            if updated.rowcount == 0:
-                raise _not_found(f"problem {problem_id} does not exist")
         return {"problem_id": problem_id, **change}
+
+    @staticmethod
+    def _fix_refusal(
+        conn: sqlite3.Connection, problem_id: int, fixed_in_version: str | None
+    ) -> str | None:
+        """Why 'fixed' is refused, or None when the confirmations prove the fix.
+
+        Proof is a confirmed_fixed at or after fixed_in_version and no still_present at
+        or after it. A version that is not X.Y.Z never counts as a confirmation and
+        always counts as a contradiction, because it cannot be shown to be older.
+        """
+        if fixed_in_version is None:
+            return (
+                "status fixed needs fixed_in_version (X.Y.Z) and a confirmed_fixed "
+                "confirmation at or after it"
+            )
+        needed = _version_tuple(fixed_in_version)
+        if needed is None:
+            return (
+                f"fixed_in_version {fixed_in_version!r} is not X.Y.Z, so confirmations "
+                "cannot be compared with it"
+            )
+        confirmed = False
+        for row in conn.execute(
+            "SELECT hub_id, version, verdict FROM confirmations "
+            "WHERE problem_id = ? AND verdict IN (?, ?) ORDER BY hub_id, version",
+            (problem_id, VERDICT_CONFIRMED_FIXED, VERDICT_STILL_PRESENT),
+        ):
+            seen = _version_tuple(row["version"])
+            if row["verdict"] == VERDICT_STILL_PRESENT:
+                if seen is None or seen >= needed:
+                    return (
+                        f"hub {row['hub_id']} reports still_present at {row['version']}, "
+                        f"at or after fixed_in_version {fixed_in_version}"
+                    )
+            elif seen is not None and seen >= needed:
+                confirmed = True
+        if not confirmed:
+            return f"no confirmed_fixed confirmation at or after fixed_in_version {fixed_in_version}"
+        return None
+
+    @staticmethod
+    def _reopen_if_contradicted(
+        conn: sqlite3.Connection, problem_id: int, version: str, now: str
+    ) -> None:
+        """A still_present at or after fixed_in_version reopens a fixed problem as new."""
+        row = conn.execute(
+            "SELECT status, fixed_in_version FROM problems WHERE id = ?", (problem_id,)
+        ).fetchone()
+        if row["status"] != FIXED_STATUS:
+            return
+        needed = None if row["fixed_in_version"] is None else _version_tuple(row["fixed_in_version"])
+        seen = _version_tuple(version)
+        if needed is None or seen is None or seen >= needed:
+            conn.execute(
+                "UPDATE problems SET status = ?, fixed_in_version = NULL, updated_at = ? "
+                "WHERE id = ?",
+                (REOPENED_STATUS, now, problem_id),
+            )
 
     def confirm(
         self, problem_id: int, confirmation: Mapping[str, str], now: str
@@ -687,8 +784,60 @@ class ExchangeStore:
                     now,
                 ),
             )
+            if confirmation["verdict"] == VERDICT_STILL_PRESENT:
+                self._reopen_if_contradicted(conn, problem_id, confirmation["version"], now)
             conn.execute("UPDATE problems SET updated_at = ? WHERE id = ?", (now, problem_id))
         return {"problem_id": problem_id, **confirmation}
+
+    @staticmethod
+    def _problem_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "signature": row["signature"],
+            "title": row["title"],
+            "tool": row["tool"],
+            "kind": row["kind"],
+            "severity": row["severity"],
+            "status": row["status"],
+            "fixed_in_version": row["fixed_in_version"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "evidence_count": int(row["n_evidence"]),
+            "hub_count": int(row["n_hubs"]),
+            "measured_count": int(row["n_measured"]),
+            "unmeasured_count": int(row["n_unmeasured"]),
+            # No measured report: None (shown as "unmeasured"), never TOTAL's 0.0.
+            # lost_seconds is stored as REAL and stays a float; lost_tokens is an
+            # integer count, so its float TOTAL is rendered back as an int.
+            "lost_seconds": None if not row["n_measured"] else float(row["sum_lost_seconds"]),
+            "lost_tokens": (
+                None if not row["n_measured"] else int(round(row["sum_lost_tokens"]))
+            ),
+            "confirmations": {verdict: 0 for verdict in VERDICTS},
+            "confirmation_details": [],
+            "confirmation_details_truncated": False,
+        }
+
+    @staticmethod
+    def _attach_confirmations(
+        conn: sqlite3.Connection, problems: Mapping[int, dict[str, Any]]
+    ) -> None:
+        ids = list(problems)
+        for start in range(0, len(ids), CONFIRMATION_QUERY_CHUNK):
+            chunk = ids[start : start + CONFIRMATION_QUERY_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            for row in conn.execute(
+                "SELECT problem_id, hub_id, version, verdict, created_at FROM confirmations "
+                f"WHERE problem_id IN ({marks}) ORDER BY problem_id, hub_id, version",
+                chunk,
+            ):
+                problem = problems[int(row["problem_id"])]
+                problem["confirmations"][row["verdict"]] += 1
+                details = problem["confirmation_details"]
+                if len(details) < MAX_CONFIRMATION_DETAILS:
+                    details.append({key: row[key] for key in row.keys() if key != "problem_id"})
+                else:
+                    problem["confirmation_details_truncated"] = True
 
     def list_hubs(self) -> dict[str, Any]:
         with self._connect() as conn:
@@ -713,68 +862,136 @@ class ExchangeStore:
         # keyed on n_measured == 0 below, never on a NULL sum.
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT p.id, p.signature, p.title, p.tool, p.kind, p.severity, p.status, "
-                "p.fixed_in_version, p.created_at, p.updated_at, "
-                "COUNT(r.id) AS n_evidence, COUNT(DISTINCT r.hub_id) AS n_hubs, "
-                "COALESCE(SUM(r.unmeasured = 0), 0) AS n_measured, "
-                "COALESCE(SUM(r.unmeasured = 1), 0) AS n_unmeasured, "
-                "TOTAL(r.lost_seconds) AS sum_lost_seconds, "
-                "TOTAL(r.lost_tokens) AS sum_lost_tokens "
-                f"FROM problems p LEFT JOIN reports r ON r.problem_id = p.id {where} "
-                "GROUP BY p.id ORDER BY n_measured = 0, sum_lost_seconds DESC, "
-                "sum_lost_tokens DESC, n_evidence DESC, p.id LIMIT ?",
+                f"{_PROBLEM_SELECT} {where} GROUP BY p.id ORDER BY n_measured = 0, "
+                "sum_lost_seconds DESC, sum_lost_tokens DESC, n_evidence DESC, p.id LIMIT ?",
                 (*params, MAX_LISTED_PROBLEMS + 1),
             ).fetchall()
-            listed = rows[:MAX_LISTED_PROBLEMS]
-            problems: dict[int, dict[str, Any]] = {}
-            for row in listed:
-                problems[int(row["id"])] = {
-                    "id": int(row["id"]),
-                    "signature": row["signature"],
-                    "title": row["title"],
-                    "tool": row["tool"],
-                    "kind": row["kind"],
-                    "severity": row["severity"],
-                    "status": row["status"],
-                    "fixed_in_version": row["fixed_in_version"],
-                    "created_at": row["created_at"],
-                    "updated_at": row["updated_at"],
-                    "evidence_count": int(row["n_evidence"]),
-                    "hub_count": int(row["n_hubs"]),
-                    "measured_count": int(row["n_measured"]),
-                    "unmeasured_count": int(row["n_unmeasured"]),
-                    # No measured report: None (shown as "unmeasured"), never TOTAL's 0.0.
-                    # lost_seconds is stored as REAL and stays a float; lost_tokens is an
-                    # integer count, so its float TOTAL is rendered back as an int.
-                    "lost_seconds": (
-                        None if not row["n_measured"] else float(row["sum_lost_seconds"])
-                    ),
-                    "lost_tokens": (
-                        None if not row["n_measured"] else int(round(row["sum_lost_tokens"]))
-                    ),
-                    "confirmations": {verdict: 0 for verdict in VERDICTS},
-                    "confirmation_details": [],
-                    "confirmation_details_truncated": False,
-                }
-            ids = list(problems)
-            for start in range(0, len(ids), CONFIRMATION_QUERY_CHUNK):
-                chunk = ids[start : start + CONFIRMATION_QUERY_CHUNK]
-                marks = ", ".join("?" for _ in chunk)
-                for row in conn.execute(
-                    "SELECT problem_id, hub_id, version, verdict, created_at FROM confirmations "
-                    f"WHERE problem_id IN ({marks}) ORDER BY problem_id, hub_id, version",
-                    chunk,
-                ):
-                    problem = problems[int(row["problem_id"])]
-                    problem["confirmations"][row["verdict"]] += 1
-                    details = problem["confirmation_details"]
-                    if len(details) < MAX_CONFIRMATION_DETAILS:
-                        details.append({key: row[key] for key in row.keys() if key != "problem_id"})
-                    else:
-                        problem["confirmation_details_truncated"] = True
+            problems = {
+                int(row["id"]): self._problem_dict(row) for row in rows[:MAX_LISTED_PROBLEMS]
+            }
+            self._attach_confirmations(conn, problems)
         return {
             "problems": list(problems.values()),
             "truncated": len(rows) > MAX_LISTED_PROBLEMS,
+        }
+
+    def problem_detail(self, problem_id: int) -> dict[str, Any]:
+        """One problem with its evidence cases, the opinions and the related problems."""
+        with self._connect() as conn:
+            row = conn.execute(
+                f"{_PROBLEM_SELECT} WHERE p.id = ? GROUP BY p.id", (problem_id,)
+            ).fetchone()
+            if row is None:
+                raise _not_found(f"problem {problem_id} does not exist")
+            problems = {problem_id: self._problem_dict(row)}
+            self._attach_confirmations(conn, problems)
+            case_rows = conn.execute(
+                "SELECT hub_id, version, conditions_json, measured_json, unmeasured, "
+                "lost_seconds, lost_tokens, related_signatures_json, opinion, created_at "
+                "FROM reports WHERE problem_id = ? ORDER BY id LIMIT ?",
+                (problem_id, MAX_EVIDENCE_CASES + 1),
+            ).fetchall()
+            cases: list[dict[str, Any]] = []
+            related_signatures: dict[str, None] = {}
+            for case in case_rows[:MAX_EVIDENCE_CASES]:
+                measured = None if case["measured_json"] is None else json.loads(case["measured_json"])
+                cases.append(
+                    {
+                        "hub_id": case["hub_id"],
+                        "version": case["version"],
+                        "conditions": json.loads(case["conditions_json"]),
+                        "occurrences": None if measured is None else measured["occurrences"],
+                        "cost": (
+                            None
+                            if measured is None
+                            else {
+                                "lost_seconds": float(case["lost_seconds"]),
+                                "lost_tokens": int(case["lost_tokens"]),
+                            }
+                        ),
+                        # The reporting model's suggestion: never evidence, never ranked.
+                        "opinion": case["opinion"],
+                        "created_at": case["created_at"],
+                    }
+                )
+                related_signatures.update(dict.fromkeys(json.loads(case["related_signatures_json"])))
+            related = self._related_problems(conn, problem_id, list(related_signatures))
+        return {
+            "problem": problems[problem_id],
+            "evidence_cases": cases,
+            "evidence_truncated": len(case_rows) > MAX_EVIDENCE_CASES,
+            "opinion_note": "opinion is the reporting model's suggestion, not evidence",
+            "related_problems": related[:MAX_RELATED_PROBLEMS],
+            "related_truncated": len(related) > MAX_RELATED_PROBLEMS,
+        }
+
+    @staticmethod
+    def _related_problems(
+        conn: sqlite3.Connection, problem_id: int, signatures: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Known problems behind the related signatures; an unknown signature is skipped."""
+        found: list[dict[str, Any]] = []
+        for start in range(0, len(signatures), CONFIRMATION_QUERY_CHUNK):
+            chunk = signatures[start : start + CONFIRMATION_QUERY_CHUNK]
+            marks = ", ".join("?" for _ in chunk)
+            for row in conn.execute(
+                "SELECT id, signature, title, status FROM problems "
+                f"WHERE signature IN ({marks}) AND id != ?",
+                (*chunk, problem_id),
+            ):
+                found.append(
+                    {
+                        "id": int(row["id"]),
+                        "signature": row["signature"],
+                        "title": row["title"],
+                        "status": row["status"],
+                    }
+                )
+        return sorted(found, key=lambda item: item["id"])
+
+    def versions_view(self) -> dict[str, Any]:
+        """Per hub, the problems it reported that are fixed in a newer X.Y.Z than it runs."""
+        with self._connect() as conn:
+            hubs = conn.execute(
+                "SELECT hub_id, label, version FROM hubs ORDER BY hub_id LIMIT ?",
+                (MAX_LISTED_HUBS + 1,),
+            ).fetchall()
+            fixed = conn.execute(
+                "SELECT DISTINCT r.hub_id, p.id, p.title, p.fixed_in_version FROM reports r "
+                "JOIN problems p ON p.id = r.problem_id "
+                "WHERE p.status = ? AND p.fixed_in_version IS NOT NULL ORDER BY p.id, r.hub_id "
+                "LIMIT ?",
+                (FIXED_STATUS, MAX_VERSION_ROWS + 1),
+            ).fetchall()
+        by_hub: dict[str, list[sqlite3.Row]] = {}
+        for row in fixed[:MAX_VERSION_ROWS]:
+            by_hub.setdefault(row["hub_id"], []).append(row)
+        entries = []
+        for hub in hubs[:MAX_LISTED_HUBS]:
+            running = _version_tuple(hub["version"])
+            problems = []
+            for row in by_hub.get(hub["hub_id"], ()) if running is not None else ():
+                fixed_in = _version_tuple(row["fixed_in_version"])
+                if fixed_in is not None and fixed_in > running:
+                    problems.append(
+                        {
+                            "id": int(row["id"]),
+                            "title": row["title"],
+                            "fixed_in_version": row["fixed_in_version"],
+                        }
+                    )
+            entries.append(
+                {
+                    "hub_id": hub["hub_id"],
+                    "label": hub["label"],
+                    "version": hub["version"],
+                    "comparable": running is not None,
+                    "problems": problems,
+                }
+            )
+        return {
+            "hubs": entries,
+            "truncated": len(hubs) > MAX_LISTED_HUBS or len(fixed) > MAX_VERSION_ROWS,
         }
 
     def summary(self) -> dict[str, Any]:
@@ -1122,7 +1339,7 @@ def _problem_row(problem: Mapping[str, Any]) -> str:
     hubs = _plural(problem["hub_count"], "hub")
     return (
         "<tr>"
-        f'<td><div class="title">{_esc(problem["title"])}</div>'
+        f'<td><div class="title">{_problem_link(problem["id"], problem["title"])}</div>'
         f'<code title="{_esc(signature)}">{_esc(signature[:12])}</code></td>'
         f"<td>{_esc(problem['tool'])}</td><td>{_esc(problem['kind'])}</td>"
         f"<td>{_severity_chip(problem['severity'])}</td><td>{_measured_badge(problem)}</td>"
@@ -1194,6 +1411,8 @@ def _status_pills(active: str, summary: Mapping[str, Any]) -> str:
 def _top_bar(user: str) -> str:
     return (
         '<header class="top"><h1 class="brand">AIWorkHub Exchange</h1>'
+        '<nav class="who" aria-label="Pages"><a href="/">Problems</a>'
+        '<a href="/versions">Versions</a></nav>'
         f'<div class="who"><span>Signed in as <strong>{_esc(user)}</strong></span>'
         '<form method="post" action="/logout">'
         '<button class="btn" type="submit">Log out</button></form></div></header>'
@@ -1258,6 +1477,119 @@ def render_page(
         f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
     )
     return _html_document("AIWorkHub Exchange", body)
+
+
+def _problem_link(problem_id: Any, title: Any) -> str:
+    return f'<a href="/problems/{_esc(problem_id)}">{_esc(title)}</a>'
+
+
+def _evidence_row(case: Mapping[str, Any]) -> str:
+    conditions = "<br>".join(
+        f"<code>{_esc(key)}</code>={_esc(value)}" for key, value in case["conditions"].items()
+    ) or '<span class="muted">none</span>'
+    cost = case["cost"]
+    cost_text = (
+        "unmeasured"
+        if cost is None
+        else f"{_format_number(cost['lost_seconds'])} s / {_format_number(cost['lost_tokens'])} tokens"
+    )
+    return (
+        "<tr>"
+        f"<td>{_esc(case['hub_id'])}</td><td>{_esc(case['version'])}</td>"
+        f"<td>{conditions}</td><td>{_esc(case['occurrences'])}</td>"
+        f"<td>{_esc(cost_text)}</td><td>{_esc(case['created_at'])}</td>"
+        "</tr>"
+    )
+
+
+def render_problem_page(detail: Mapping[str, Any], now: str, *, user: str) -> str:
+    problem = detail["problem"]
+    cases = detail["evidence_cases"]
+    case_rows = "".join(_evidence_row(case) for case in cases) or (
+        '<tr><td colspan="6" class="muted">No evidence cases.</td></tr>'
+    )
+    opinions = "".join(
+        f"<li><strong>{_esc(case['hub_id'])}@{_esc(case['version'])}</strong>"
+        f'<div class="opinion">{_esc(case["opinion"])}</div></li>'
+        for case in cases
+        if case["opinion"]
+    ) or '<li class="muted">No opinion was reported.</li>'
+    related = "".join(
+        f"<li>{_problem_link(item['id'], item['title'])} "
+        f'<span class="muted">({_esc(item["status"])})</span></li>'
+        for item in detail["related_problems"]
+    ) or '<li class="muted">No known related problems.</li>'
+    cases_note = ", list truncated" if detail["evidence_truncated"] else ""
+    body = (
+        _top_bar(user)
+        + "<main>"
+        + '<p><a href="/">&larr; All problems</a></p>'
+        + '<section class="panel" aria-labelledby="problem-heading">'
+        f'<h2 id="problem-heading">{_esc(problem["title"])}</h2>'
+        f'<p><code>{_esc(problem["signature"])}</code></p>'
+        f"<p>{_severity_chip(problem['severity'])} {_measured_badge(problem)} "
+        f"Tool {_esc(problem['tool'])}, kind {_esc(problem['kind'])}, "
+        f"status <strong>{_esc(problem['status'])}</strong>"
+        f"{' (fixed in ' + _esc(problem['fixed_in_version']) + ')' if problem['fixed_in_version'] else ''}"
+        f"</p><p>Measured cost: {_esc(_cost_text(problem))}</p>"
+        f"<div>{_confirmation_html(problem)}</div></section>"
+        '<section class="panel" aria-labelledby="evidence-heading">'
+        f'<h2 id="evidence-heading">Evidence cases <span class="muted">'
+        f"({len(cases)}{cases_note})</span></h2>"
+        '<div class="table-wrap"><table><thead><tr>'
+        "<th>Hub</th><th>Version</th><th>Conditions</th><th>Occurrences</th>"
+        "<th>Cost</th><th>Reported</th>"
+        f"</tr></thead><tbody>{case_rows}</tbody></table></div></section>"
+        '<section class="panel" aria-labelledby="opinion-heading">'
+        '<h2 id="opinion-heading">Opinion <span class="muted">'
+        "(the reporting model&rsquo;s suggestion, not evidence)</span></h2>"
+        f'<ul>{opinions}</ul></section>'
+        '<section class="panel" aria-labelledby="related-heading">'
+        '<h2 id="related-heading">Related problems</h2>'
+        f"<ul>{related}</ul></section>"
+        f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
+    )
+    return _html_document(f"Problem {problem['id']} - AIWorkHub Exchange", body)
+
+
+def _hub_versions_row(hub: Mapping[str, Any]) -> str:
+    if not hub["comparable"]:
+        cell = '<span class="muted">version is not X.Y.Z, cannot compare</span>'
+    elif not hub["problems"]:
+        cell = '<span class="muted">none</span>'
+    else:
+        cell = "<br>".join(
+            f"{_problem_link(item['id'], item['title'])} "
+            f'<span class="muted">fixed in {_esc(item["fixed_in_version"])}</span>'
+            for item in hub["problems"]
+        )
+    return (
+        "<tr>"
+        f"<td><strong>{_esc(hub['label'])}</strong> <code>{_esc(hub['hub_id'])}</code></td>"
+        f"<td>{_esc(hub['version'])}</td><td>{cell}</td>"
+        "</tr>"
+    )
+
+
+def render_versions_page(view: Mapping[str, Any], now: str, *, user: str) -> str:
+    rows = "".join(_hub_versions_row(hub) for hub in view["hubs"]) or (
+        '<tr><td colspan="3" class="muted">No hubs yet.</td></tr>'
+    )
+    note = ", list truncated" if view["truncated"] else ""
+    body = (
+        _top_bar(user)
+        + "<main>"
+        + '<section class="panel" aria-labelledby="versions-heading">'
+        f'<h2 id="versions-heading">Versions <span class="muted">({len(view["hubs"])} hubs{note})'
+        "</span></h2>"
+        '<p class="muted small">Per hub: problems it reported that are fixed in a newer '
+        "version than the one it runs.</p>"
+        '<div class="table-wrap"><table><thead><tr>'
+        "<th>Hub</th><th>Running</th><th>Fixed in a newer version</th>"
+        f"</tr></thead><tbody>{rows}</tbody></table></div></section>"
+        f'<footer class="muted small">Rendered {_esc(now)}.</footer></main>'
+    )
+    return _html_document("Versions - AIWorkHub Exchange", body)
 
 
 def render_login_page(*, accounts: str, error: str | None = None, username: str = "") -> str:
@@ -1402,6 +1734,12 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
             self._only_query(query, ("status",))
             status = self._single_choice(query, "status", PROBLEM_STATUSES)
             self._send_json(HTTPStatus.OK, store.list_problems(status))
+        elif method == "GET" and (match := PROBLEM_DETAIL_RE.fullmatch(route)):
+            self._only_query(query, ())
+            self._send_json(HTTPStatus.OK, store.problem_detail(_problem_id(match.group(1))))
+        elif method == "GET" and route == "/api/v1/versions":
+            self._only_query(query, ())
+            self._send_json(HTTPStatus.OK, store.versions_view())
         elif method == "GET" and route == "/api/v1/hubs":
             self._only_query(query, ())
             self._send_json(HTTPStatus.OK, store.list_hubs())
@@ -1462,6 +1800,14 @@ class ExchangeRequestHandler(BaseHTTPRequestHandler):
                 status_filter=status_filter,
             )
             self._send_html(HTTPStatus.OK, page)
+        elif method == "GET" and route == "/versions":
+            self._only_query(self._parse_query(raw_query), ())
+            view = self.server.store.versions_view()
+            self._send_html(HTTPStatus.OK, render_versions_page(view, _utc_now(), user=user))
+        elif method == "GET" and (match := PROBLEM_PAGE_RE.fullmatch(route)):
+            self._only_query(self._parse_query(raw_query), ())
+            detail = self.server.store.problem_detail(_problem_id(match.group(1)))
+            self._send_html(HTTPStatus.OK, render_problem_page(detail, _utc_now(), user=user))
         else:
             raise _not_found(f"no route for {method} {route[:MAX_ROUTE_ECHO_CHARS]}")
 

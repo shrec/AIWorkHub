@@ -141,8 +141,10 @@ missing type answers 415. Only `POST /login` takes a form
 | `POST /api/v1/reports` | see below | `{problem_id, merged}` |
 | `GET /api/v1/problems` | optional `?status=new\|pulled\|converted\|rejected\|fixed` | Ranked problems. |
 | `GET /api/v1/hubs` | none | Known hubs. |
-| `POST /api/v1/problems/<id>/status` | `{status, fixed_in_version?}` | The new status. `fixed_in_version` is accepted only with `fixed`. |
-| `POST /api/v1/problems/<id>/confirmations` | `{hub_id, version, verdict}` | `verdict` is `confirmed_fixed`, `still_present` or `not_observed`. Each problem, hub and version keeps one row, and the latest verdict wins. |
+| `GET /api/v1/problems/<id>` | none | One problem with its evidence cases, opinions and related problems. `404` for an unknown id. |
+| `GET /api/v1/versions` | none | Per hub, the problems it reported that are fixed in a newer version. |
+| `POST /api/v1/problems/<id>/status` | `{status, fixed_in_version?}` | The new status. `fixed_in_version` is accepted only with `fixed`, and `fixed` needs confirmation evidence (`409` otherwise, see below). |
+| `POST /api/v1/problems/<id>/confirmations` | `{hub_id, version, verdict}` | `verdict` is `confirmed_fixed`, `still_present` or `not_observed`. Each problem, hub and version keeps one row, and the latest verdict wins. A `still_present` at or after the fix version reopens a fixed problem. |
 
 The browser pages use the login session instead of the token:
 
@@ -152,6 +154,8 @@ The browser pages use the login session instead of the token:
 | `POST /login` | form `username`, `password` | `303` to `/` with the session cookie, `401` on a wrong login, `429` when throttled. |
 | `POST /logout` | none | Drops the session, `303` to `/login`. |
 | `GET /` | optional `?status=new\|pulled\|converted\|rejected\|fixed\|all` | The dashboard (HTML, no JavaScript). Without a session: `303` to `/login`. |
+| `GET /problems/<id>` | none | The problem detail page. Without a session: `303` to `/login`. |
+| `GET /versions` | none | Per hub, the problems fixed in a newer version. Without a session: `303` to `/login`. |
 
 Report body:
 
@@ -188,10 +192,51 @@ a reason.
   page shows `unmeasured` rather than `0`.
 - `opinion` is stored as an opinion only. Ranking never uses it.
 
+### Problem detail
+
+`GET /api/v1/problems/<id>` and the page `GET /problems/<id>` show one problem:
+the same fields as the list, then every evidence case (hub, version, conditions,
+`occurrences`, `cost` as `{lost_seconds, lost_tokens}` or `null` when unmeasured, and
+the `opinion`), then the related problems. The opinion is labelled as the reporting
+model's suggestion, not evidence. Related problems are the known problems behind the
+`related_signatures` of the shown cases, as links on the page; a signature the server
+has never seen is skipped. The reply is bounded: at most 200 evidence cases
+(`evidence_truncated`) and 100 related problems (`related_truncated`). Every value on
+the page is HTML-escaped and the CSP is the one above. A non-integer or unknown id
+answers `404`.
+
+### Fixed needs evidence
+
+`fixed` is set only with proof from the confirmations. Versions are compared as
+`X.Y.Z` tuples of integers, so `1.10.0` is newer than `1.9.0`.
+
+- `POST .../status` with `fixed` needs `fixed_in_version` as `X.Y.Z`, at least one
+  `confirmed_fixed` at or after it, and no `still_present` at or after it. Otherwise
+  it answers `409` and the `reason` says why. Nothing is stored.
+- A version that is not `X.Y.Z` never counts as a `confirmed_fixed`, and always counts
+  as a `still_present` (it cannot be shown to be older).
+- A `still_present` at or after `fixed_in_version` on a `fixed` problem reopens it:
+  the status becomes `new` and `fixed_in_version` is cleared. Fixing it again needs
+  new evidence. Hubs confirm once per problem, hub and version, and the latest verdict
+  wins, so a hub that later sees the fix work replaces its own `still_present`.
+- Other statuses (`pulled`, `converted`, `rejected`, `new`) need no evidence.
+
+### Versions view
+
+`GET /api/v1/versions` and the page `GET /versions` list every hub with the version
+it runs and the problems it reported that are `fixed` in a newer `X.Y.Z` version than
+that: for that hub the problem is still open. Each entry has `id`, `title` and
+`fixed_in_version`. A hub whose version is not `X.Y.Z` has `comparable: false` and no
+problems, so it is never reported as having none by mistake. The reply is capped
+(`truncated`).
+
 ### Errors
 
 `401` means the token is missing or wrong. The reply carries a
 `WWW-Authenticate: Bearer` challenge, which never opens a browser login popup.
+`409` (`fix_not_evidenced`) means a `fixed` status was refused because the
+confirmations do not prove the fix; the `reason` names what is missing or which hub
+contradicts it.
 `400` means the JSON is malformed or a field is invalid. `404` means an unknown
 route or problem. `411` means `Content-Length` is missing. `413` means the body is
 over 256 KiB. `415` means the wrong `Content-Type`. Every API error body is
