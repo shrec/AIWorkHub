@@ -10153,6 +10153,9 @@ def _launch_task_internal(
         if isinstance(result, dict)
         else ""
     )
+    # The launcher stores the claim refusal as ``claim_start_failed:<reason>``
+    # (process_launcher_launch_isolated); the recovery set holds bare reasons.
+    blocked_reason = blocked_reason.removeprefix("claim_start_failed:")
     if blocked_reason in _VALIDATION_REPLAY_AUTO_RECOVERY_REASONS:
         recovery = core.recover_blocked_rework(
             task_id,

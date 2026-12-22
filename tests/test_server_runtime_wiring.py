@@ -206,7 +206,10 @@ def test_launch_rebinds_stale_validation_replay_once(monkeypatch):
             {
                 "ok": False,
                 "state": "blocked",
-                "blocked_reason": "validation_only_replay_predecessor_mismatch",
+                # The exact string process_launcher_launch_isolated stores.
+                "blocked_reason": (
+                    "claim_start_failed:validation_only_replay_predecessor_mismatch"
+                ),
             },
             {"ok": True, "request_id": "r2", "state": "running"},
         ]
@@ -250,6 +253,35 @@ def test_launch_rebinds_stale_validation_replay_once(monkeypatch):
             },
         )
     ]
+
+
+def test_launch_does_not_recover_unrelated_claim_start_failure(monkeypatch):
+    fake = _FakeManager()
+    blocked = {
+        "ok": False,
+        "state": "blocked",
+        "blocked_reason": "claim_start_failed:card_scoped_claim_start_ineligible:processing",
+    }
+
+    def launch(**kwargs):
+        fake.calls.append(("launch", kwargs))
+        return dict(blocked)
+
+    recoveries = []
+    fake.launch = launch
+    monkeypatch.setattr(process_launcher, "default_manager", lambda: fake)
+    monkeypatch.setattr(
+        core, "recover_blocked_rework", lambda *a, **k: recoveries.append((a, k)) or {"ok": True}
+    )
+
+    result = server.aiworkhub_agent_launch_task(
+        "T1", "claude_t1", "task_mcp", "claude_cli", model="sonnet"
+    )
+
+    assert result["ok"] is False
+    assert "automatic_validation_replay_recovery" not in result
+    assert recoveries == []
+    assert len([call for call in fake.calls if call[0] == "launch"]) == 1
 
 
 def test_list_processes_summary_is_bounded_deterministic_and_truthful(monkeypatch):
