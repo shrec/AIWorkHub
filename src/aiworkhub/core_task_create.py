@@ -525,6 +525,23 @@ def create_task(
         host_fields = card_host_fields(host_commands, host_sweep)
     except ValueError as exc:
         return {**_lifecycle_error(str(exc), 2), **getattr(exc, "fields", {})}
+    # NF-2026-02999: a read_first path absent from the repository can never be
+    # read, and read_first was add-only, so it used to force a supersede. Refused
+    # here, in the one create path that template, direct and needfix_convert
+    # cards all share, naming the path and creating no card. Unlike the
+    # advisory ``contract_warnings`` below this is a refusal: nothing a sibling
+    # card produces later makes a path the manager listed as *existing* readable.
+    # A path this card's own allowed_writes covers is exempt: the card creates it.
+    from . import toolchain_authority as _read_first_authority
+
+    missing_read_first = _read_first_authority.read_first_missing_entries(
+        repo_root(), read_first2, writes2
+    )
+    if missing_read_first:
+        return {
+            **_lifecycle_error(f"read_first_path_missing:{missing_read_first[0][:240]}", 2),
+            "read_first_missing": [entry[:240] for entry in missing_read_first],
+        }
     if read_only:
         if writes2:
             return _lifecycle_error("read_only_allowed_writes_forbidden", 2)

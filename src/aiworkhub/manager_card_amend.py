@@ -485,6 +485,7 @@ def amend_pending(
     required_outputs: list[str] | None = None,
     checkout: str | None = None,
     materialize: list[str] | None = None,
+    read_first_remove: list[str] | None = None,
 ) -> dict[str, Any]:
     """Amend one pending card with no live launch: add-only paths, replacement validation.
 
@@ -562,6 +563,11 @@ def amend_pending(
         return _refusal(capability_reason, 126)
     writes = [str(value) for value in (allowed_writes or [])]
     reads = [str(value) for value in (read_first or [])]
+    removals = list(dict.fromkeys(
+        str(value).strip() for value in (read_first_remove or []) if str(value).strip()
+    ))
+    if len(removals) > task_templates.MAX_PATHS_PER_FIELD:
+        return _refusal("read_first_remove_exceeds_limit", task_id=task_id)
     commands = [str(value) for value in (validation or [])]
     requested_runner = str(runner or "").strip()
     new_objective: str | None = None
@@ -615,7 +621,7 @@ def amend_pending(
     if validation_roles is not None and not commands:
         return _refusal("validation_roles_require_validation")
     if not (
-        writes or reads or commands or requested_runner or contract_requested
+        writes or reads or removals or commands or requested_runner or contract_requested
         or checkout_requested
     ):
         return _refusal("task_amend_pending_empty")
@@ -658,6 +664,21 @@ def amend_pending(
         validated_reads, read_error = core._validate_read_first_amendment_paths(reads)
         if read_error is not None:
             return read_error
+    if removals:
+        # NF-2026-02999: refused by name before any cancel; the store re-decides
+        # inside its transaction against the card it reads there.
+        on_card = {str(entry) for entry in (card.get("read_first") or [])}
+        for entry in removals:
+            if entry not in on_card:
+                return _refusal(
+                    f"task_amend_pending_refused:read_first_remove_not_on_card:{entry[:240]}",
+                    task_id=task_id,
+                )
+            if entry in validated_reads:
+                return _refusal(
+                    f"task_amend_pending_refused:read_first_remove_conflicts_with_add:{entry[:240]}",
+                    task_id=task_id,
+                )
     roles: list[str] | None = None
     if commands:
         command_error = core._validate_validation_amendment_commands(commands)
@@ -697,13 +718,14 @@ def amend_pending(
             runner=runner,
             checkout=checkout,
             materialize=materialize,
+            read_first_remove=read_first_remove,
         )
         result["cancelled_request_id"] = cancelled_request_id
         return result
     actor = core._verified_manager_actor()
     detail: dict[str, Any] = {"fields": []}
     reason = "unchanged"
-    if writes or reads or commands or requested_runner or checkout_requested:
+    if writes or reads or removals or commands or requested_runner or checkout_requested:
         ok, reason, detail = task_store.amend_pending_card(
             root,
             task_id,
@@ -715,6 +737,7 @@ def amend_pending(
             runner=folded_runner or None,
             checkout=new_checkout,
             materialize=new_materialize,
+            read_first_remove=removals,
         )
         if not ok:
             return _refusal(f"task_amend_pending_refused:{reason}", task_id=task_id)

@@ -292,6 +292,59 @@ def card_contract_missing_inputs(
     return tuple(findings)
 
 
+def read_first_missing_entries(
+    repo: Path, entries: Iterable[Any], allowed_writes: Iterable[Any] = ()
+) -> tuple[str, ...]:
+    """The ``read_first`` entries whose path does not exist in ``repo`` (NF-2026-02999).
+
+    One owner for the existence rule creation refuses on, so task_create, the
+    template path and needfix conversion cannot diverge. An entry is a
+    repository-relative path with an optional ``:N`` / ``:N-M`` suffix (the
+    suffix grammar is ``reject_review_amendments.READ_FIRST_ENTRY``, imported
+    rather than restated). A path that is absolute, climbs out with ``..`` or
+    resolves outside ``repo`` is not in the repository and is reported missing.
+    An absent path the card's own ``allowed_writes`` covers is not missing: the
+    card creates it (templates derive read_first from the card's production and
+    test paths). Coverage is the worker scope gate's own matcher
+    (``worker_workspace._matches``: exact or segment-wise glob), imported rather
+    than restated.
+    Returns the offending entries as declared, in order, deduplicated.
+    """
+    from . import worker_workspace
+    from .reject_review_amendments import READ_FIRST_ENTRY
+
+    writes = [str(item) for item in allowed_writes if isinstance(item, str) and item.strip()]
+
+    def _written_by_card(rel: str) -> bool:
+        if not writes or not rel:
+            return False
+        try:
+            return worker_workspace._matches(rel, writes)
+        except (worker_workspace.WorkspaceError, ValueError):
+            return False
+
+    try:
+        base = repo.resolve()
+    except OSError:
+        return tuple(dict.fromkeys(str(entry) for entry in entries))
+    missing: list[str] = []
+    for entry in entries:
+        text = str(entry)
+        if text in missing:
+            continue
+        match = READ_FIRST_ENTRY.match(text.strip())
+        rel = match.group("path") if match else text.strip()
+        try:
+            target = (base / rel).resolve()
+            target.relative_to(base)
+            present = bool(rel) and "\x00" not in rel and target.exists()
+        except (OSError, ValueError):
+            present = False
+        if not present and not _written_by_card(rel):
+            missing.append(text)
+    return tuple(missing)
+
+
 def path_is_generated(posix: str, generated: Iterable[str]) -> bool:
     """True when ``posix`` is a generated output or lies under one."""
     return any(posix == output or posix.startswith(output + "/") for output in generated)

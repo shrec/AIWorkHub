@@ -118,6 +118,10 @@ def test_url_in_objective_is_not_warned_as_missing_path(coord):
 def test_read_only_evidence_path_is_not_warned(coord):
     """A path declared as read-only evidence is intentionally outside
     allowed_writes and must not raise a missing-scope warning."""
+    # NF-2026-02999: creation refuses a read_first path that does not exist.
+    context = coord / "src" / "aiworkhub" / "context.py"
+    context.parent.mkdir(parents=True, exist_ok=True)
+    context.write_text("x = 1\n", encoding="utf-8")
     res = _create(
         coord,
         objective="use src/aiworkhub/context.py as reference while editing foo",

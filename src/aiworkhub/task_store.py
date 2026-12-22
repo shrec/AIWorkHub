@@ -8332,6 +8332,27 @@ def apply_read_first_amendment(
     return applied
 
 
+def apply_read_first_removal(card: dict[str, Any], entries: list[str]) -> list[str]:
+    """Remove exactly ``entries`` (exact string) from read_first (NF-2026-02999).
+
+    Raises ``ValueError("read_first_remove_not_on_card:<entry>")`` for an entry
+    the card does not carry, before anything is changed, so a refused call
+    leaves the card untouched. Returns the removed entries, deduplicated, in
+    the order given.
+    """
+    if not entries:
+        return []
+    existing = card.get("read_first")
+    current = list(existing) if isinstance(existing, list) else []
+    targets = list(dict.fromkeys(str(raw or "").strip() for raw in entries))
+    for entry in targets:
+        if entry not in current:
+            raise ValueError(f"read_first_remove_not_on_card:{entry[:240]}")
+    drop = set(targets)
+    card["read_first"] = [entry for entry in current if entry not in drop]
+    return targets
+
+
 def _append_amendment_history(
     card: dict[str, Any],
     field: str,
@@ -8761,6 +8782,7 @@ def amend_pending_card(
     runner: str | None = None,
     checkout: str | None = None,
     materialize: list[str] | None = None,
+    read_first_remove: list[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Amend one pending card with no live launch in place (NF-2026-02241/02283).
 
@@ -8793,6 +8815,9 @@ def amend_pending_card(
             writes_applied = apply_allowed_writes_amendment(
                 card, list(allowed_writes or []), actor=actor, request_id=""
             )
+            # NF-2026-02999: exact-entry removal, decided on the card this
+            # transaction read, so an entry another amend already removed refuses.
+            read_first_removed = apply_read_first_removal(card, list(read_first_remove or []))
             read_first_applied = apply_read_first_amendment(
                 card, list(read_first or []), actor=actor, request_id=""
             )
@@ -8836,7 +8861,7 @@ def amend_pending_card(
             name
             for name, applied in (
                 ("allowed_writes", writes_applied),
-                ("read_first", read_first_applied),
+                ("read_first", read_first_applied or read_first_removed),
                 ("validation", validation_installed),
                 ("runner", runner_changed),
                 ("checkout", checkout_changed),
@@ -8848,6 +8873,7 @@ def amend_pending_card(
             "fields": fields,
             "allowed_writes_added": writes_applied,
             "read_first_added": read_first_applied,
+            "read_first_removed": read_first_removed,
             "validation": list(card.get("validation") or []),
         }
         runner_detail: dict[str, Any] = (
@@ -8875,6 +8901,7 @@ def amend_pending_card(
             conn, task_id, preimage=preimage, card=card, event=CARD_AMENDED_PENDING_EVENT,
             actor=actor, payload={"fields": fields, "allowed_writes_added": writes_applied,
                                   "read_first_added": read_first_applied,
+                                  "read_first_removed": read_first_removed,
                                   **(runner_detail if runner_changed else {}),
                                   **checkout_detail}, now=now,
         ):
