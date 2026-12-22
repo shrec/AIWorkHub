@@ -58,6 +58,25 @@ function clearDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
+// Every route-record write is atomicWriteJson's single rename onto its target;
+// returns the watched targets renamed while fn ran.
+function countRouteRecordWrites(files, fn) {
+  const watched = new Set(files.map((file) => path.resolve(file)));
+  const written = [];
+  const originalRename = fs.renameSync;
+  fs.renameSync = function countingRename(from, to) {
+    const target = path.resolve(String(to));
+    if (watched.has(target)) written.push(target);
+    return originalRename.apply(this, arguments);
+  };
+  try {
+    fn();
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  return written;
+}
+
 // Mirrors src/aiworkhub/app_server_mux.py's per-instance registry descriptor
 // shape (see _write_registry_descriptor / SidebandInstance).
 function writeInstance(instancesDir, name, overrides) {
@@ -232,13 +251,18 @@ function writeInstance(instancesDir, name, overrides) {
     liveForeignHost.kill("SIGTERM");
     await new Promise((resolve) => liveForeignHost.once("exit", resolve));
     fs.writeFileSync(sharedRecordPath, JSON.stringify(foreignRecord), "utf8");
-    route = internals.refreshCoordinatorRouteOwnership(repoInfo);
+    // NF-2026-02962: the route content is unchanged since this window's last
+    // pending write, yet the replaced file must still be rewritten.
+    const deadOwnerWrites = countRouteRecordWrites([sharedRecordPath], () => {
+      route = internals.refreshCoordinatorRouteOwnership(repoInfo);
+    });
     const sharedAfterDeadOwner = internals.readSharedRepoRouteRecord(REPO_A_ID);
     assert.notStrictEqual(
       sharedAfterDeadOwner.window_id,
       FOREIGN_WINDOW_ID,
       "a dead extension-host PID must not retain a fresh verified lease",
     );
+    assert.strictEqual(deadOwnerWrites.length, 1, "a replaced shared record is rewritten exactly once");
 
     // Once this window is itself verified, it may take over the shared manifest.
     writeInstance(instancesDir, "one", { active_thread_id: VALID_UUID_1, owned_thread_ids: [VALID_UUID_1] });
@@ -259,13 +283,28 @@ function writeInstance(instancesDir, name, overrides) {
       "utf8",
     );
     clearDir(instancesDir); // this window is pending again
-    route = internals.refreshCoordinatorRouteOwnership(repoInfo);
+    const expiryWrites = countRouteRecordWrites([sharedRecordPath], () => {
+      route = internals.refreshCoordinatorRouteOwnership(repoInfo);
+    });
     const sharedAfterExpiry = internals.readSharedRepoRouteRecord(REPO_A_ID);
     assert.notStrictEqual(
       sharedAfterExpiry.window_id,
       FOREIGN_WINDOW_ID,
       "an expired foreign lease must not block this window's own convergence write",
     );
+    assert.strictEqual(expiryWrites.length, 1, "a replaced shared record is rewritten exactly once");
+
+    // NF-2026-02962: an unchanged route is not rewritten again, while lease
+    // renewal (force) always rewrites every record to extend its lease.
+    const unchangedWrites = countRouteRecordWrites([sharedRecordPath, internals.routeStatePath(repoA)], () => {
+      internals.refreshCoordinatorRouteOwnership(repoInfo);
+      internals.refreshCoordinatorRouteOwnership(repoInfo);
+    });
+    assert.deepStrictEqual(unchangedWrites, [], "an unchanged route must not rewrite any route record");
+    const renewalWrites = countRouteRecordWrites([sharedRecordPath, internals.routeStatePath(repoA)], () => {
+      internals.refreshCoordinatorRouteOwnership(repoInfo, { force: true });
+    });
+    assert.strictEqual(renewalWrites.length, 2, "lease renewal must rewrite the repo-local and shared records");
   } finally {
     if (liveForeignHost.exitCode === null) liveForeignHost.kill("SIGTERM");
     if (originalMuxDirEnv === undefined) {

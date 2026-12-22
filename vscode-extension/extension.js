@@ -1053,6 +1053,72 @@ async function atomicWriteJsonAsync(file, payload, shouldCommit = () => true) {
   }
 }
 
+// NF-2026-02962: route records were rewritten on every dashboard snapshot push,
+// each one a synchronous mkdir + write + rename on the extension-host event
+// loop. Remember, per path, the stable-content digest (timestamps excluded) and
+// the file stat of the last successful write; an identical record is skipped
+// only while that exact file is still in place and its lease is far from due.
+// A missing/replaced file, a stat error, a failed write, or options.force all
+// write (fail closed). Bounded: at most ROUTE_RECORD_WRITE_CACHE_MAX paths,
+// oldest evicted first.
+const ROUTE_RECORD_WRITE_CACHE_MAX = 32;
+const ROUTE_RECORD_REWRITE_AFTER_MS = Math.min(WINDOW_ROUTE_LEASE_TTL_MS, SHARED_REPO_ROUTE_TTL_MS) / 2;
+const ROUTE_RECORD_VOLATILE_KEYS = new Set(["updated_at", "lease_expires_at"]);
+const routeRecordLastWrite = new Map();
+// Measured hit rate: skipped = writes the cache avoided, written = real writes.
+const routeRecordWriteStats = { skipped: 0, written: 0 };
+
+function routeRecordDigest(record) {
+  const stable = {};
+  for (const [key, value] of Object.entries(record || {})) {
+    if (!ROUTE_RECORD_VOLATILE_KEYS.has(key)) stable[key] = value;
+  }
+  return crypto.createHash("sha256").update(JSON.stringify(stable)).digest("hex");
+}
+
+function routeRecordFileStat(file) {
+  try {
+    const stat = fs.statSync(file);
+    return { mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch (_err) {
+    return null;
+  }
+}
+
+// Returns true when the record was written, false when the unchanged record
+// was left in place.
+function writeRouteRecordIfChanged(file, record, options) {
+  const force = Boolean(options && options.force);
+  const digest = routeRecordDigest(record);
+  const previous = routeRecordLastWrite.get(file);
+  if (
+    !force
+    && previous
+    && previous.digest === digest
+    && Date.now() - previous.writtenAt < ROUTE_RECORD_REWRITE_AFTER_MS
+  ) {
+    const current = routeRecordFileStat(file);
+    if (current && current.mtimeMs === previous.mtimeMs && current.size === previous.size) {
+      routeRecordWriteStats.skipped += 1;
+      return false;
+    }
+  }
+  routeRecordLastWrite.delete(file);
+  if (options && options.dirMode !== undefined) {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: options.dirMode });
+  }
+  atomicWriteJson(file, record);
+  routeRecordWriteStats.written += 1;
+  const written = routeRecordFileStat(file);
+  if (written) {
+    routeRecordLastWrite.set(file, { digest, ...written, writtenAt: Date.now() });
+    while (routeRecordLastWrite.size > ROUTE_RECORD_WRITE_CACHE_MAX) {
+      routeRecordLastWrite.delete(routeRecordLastWrite.keys().next().value);
+    }
+  }
+  return true;
+}
+
 function atomicWriteText(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const nonce = crypto.randomBytes(6).toString("hex");
@@ -1127,7 +1193,7 @@ function isLocalProcessAlive(pid) {
 // window's pending/ambiguous observation. A window overwriting its own prior
 // record, an expired lease, or this window's own fresh verification always
 // proceeds.
-function writeSharedRepoRouteRecord(repoInfo, targets) {
+function writeSharedRepoRouteRecord(repoInfo, targets, options) {
   if (!repoInfo || !REAL_REPO_ID_RE.test(String(repoInfo.repoId || ""))) {
     return null;
   }
@@ -1159,12 +1225,12 @@ function writeSharedRepoRouteRecord(repoInfo, targets) {
     lease_expires_at: new Date(now.getTime() + SHARED_REPO_ROUTE_TTL_MS).toISOString(),
   };
   const recordPath = path.join(sharedRepoRouteDir(), `${repoInfo.repoId}.json`);
-  fs.mkdirSync(path.dirname(recordPath), { recursive: true, mode: 0o700 });
-  atomicWriteJson(recordPath, record);
-  try {
-    fs.chmodSync(recordPath, 0o600);
-  } catch (_err) {
-    // Best-effort on platforms/filesystems that do not support POSIX chmod.
+  if (writeRouteRecordIfChanged(recordPath, record, { ...(options || {}), dirMode: 0o700 })) {
+    try {
+      fs.chmodSync(recordPath, 0o600);
+    } catch (_err) {
+      // Best-effort on platforms/filesystems that do not support POSIX chmod.
+    }
   }
   return record;
 }
@@ -2067,7 +2133,7 @@ function windowRouteStatePath(root, windowId) {
 // way -- each reads/refreshes only the file it created. The legacy shared
 // file is still written for backward-compatible UI/migration reads, but it
 // is never treated as routing authority by manager route discovery.
-function writeWindowRouteRecord(repoInfo, targets) {
+function writeWindowRouteRecord(repoInfo, targets, options) {
   const now = new Date();
   const record = {
     schema_id: "aiworkhub.window_route.v1",
@@ -2080,9 +2146,8 @@ function writeWindowRouteRecord(repoInfo, targets) {
     lease_expires_at: new Date(now.getTime() + WINDOW_ROUTE_LEASE_TTL_MS).toISOString(),
   };
   const recordPath = windowRouteStatePath(repoInfo.root, WINDOW_SCOPE_ID);
-  fs.mkdirSync(path.dirname(recordPath), { recursive: true, mode: 0o700 });
-  atomicWriteJson(recordPath, record);
-  writeSharedRepoRouteRecord(repoInfo, targets);
+  writeRouteRecordIfChanged(recordPath, record, { ...(options || {}), dirMode: 0o700 });
+  writeSharedRepoRouteRecord(repoInfo, targets, options);
   return record;
 }
 
@@ -2119,7 +2184,8 @@ function renewWindowRouteLease() {
     return;
   }
   try {
-    refreshCoordinatorRouteOwnership(activeRepoIdentity);
+    // Renewal exists to push lease_expires_at forward, so it always rewrites.
+    refreshCoordinatorRouteOwnership(activeRepoIdentity, { force: true });
   } catch (_err) {
     // Best-effort -- a failed renewal just lets this tick lapse; the next
     // scheduled tick tries again well before the 15-minute TTL expires.
@@ -2304,7 +2370,9 @@ function readCoordinatorTargets(repoInfo) {
     }
     return { ...fallback, ...parsed, targets: { ...fallback.targets, ...(parsed.targets || {}) } };
   } catch (_err) {
-    atomicWriteJson(routeStatePath(repoInfo.root), fallback);
+    // Same per-path gate as every route-record write: a missing or replaced
+    // file is always rewritten, an identical one we just wrote is not.
+    writeRouteRecordIfChanged(routeStatePath(repoInfo.root), fallback);
     return fallback;
   }
 }
@@ -2469,7 +2537,12 @@ function sanitizeCoordinatorTargetRoute(provider, target, repoInfo) {
 // is no longer observed (mux instance gone, PID mismatch, lease expired)
 // converges back to route_pending on the very next call -- no stale
 // "verified" state ever lingers past its own live evidence.
-function refreshCoordinatorRouteOwnership(repoInfo) {
+// NF-2026-02962: every caller (the snapshot hot path included) recomputes the
+// route but only rewrites a record whose stable content changed, whose file was
+// replaced or removed, or whose lease is due; options.force (lease renewal)
+// always rewrites so the 15-minute leases keep their renewal cadence.
+function refreshCoordinatorRouteOwnership(repoInfo, options) {
+  const writeOptions = { force: Boolean(options && options.force) };
   const next = readCoordinatorTargets(repoInfo);
   next.repo_id = repoInfo.repoId;
   next.window_id = WINDOW_SCOPE_ID;
@@ -2487,8 +2560,8 @@ function refreshCoordinatorRouteOwnership(repoInfo) {
     }
     next.targets = { ...(next.targets || {}), [provider]: sanitizeCoordinatorTargetRoute(provider, target, repoInfo) };
   }
-  atomicWriteJson(routeStatePath(repoInfo.root), next);
-  writeWindowRouteRecord(repoInfo, next);
+  writeRouteRecordIfChanged(routeStatePath(repoInfo.root), next, writeOptions);
+  writeWindowRouteRecord(repoInfo, next, writeOptions);
   return next;
 }
 
@@ -18711,6 +18784,7 @@ module.exports = {
     checkoutDashboardSettings, writeCheckoutConfig, updateCheckoutSettings,
     CHECKOUT_CONFIG_PARTS, WORKER_CHECKOUT_VALUES, VALIDATION_CHECKOUT_VALUES,
     // NF-2026-01075: each simulated window binds its own repository.
+    routeRecordWriteStats: () => ({ ...routeRecordWriteStats }),
     bindActiveRepoIdentityForTest: (identity) => {
       activeRepoIdentity = identity || null;
       return activeRepoIdentity;

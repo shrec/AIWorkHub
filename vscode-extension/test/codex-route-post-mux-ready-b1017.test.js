@@ -55,6 +55,25 @@ function clearDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
+// Every route-record write is atomicWriteJson's single rename onto its target;
+// returns the watched targets renamed while fn ran.
+function countRouteRecordWrites(files, fn) {
+  const watched = new Set(files.map((file) => path.resolve(file)));
+  const written = [];
+  const originalRename = fs.renameSync;
+  fs.renameSync = function countingRename(from, to) {
+    const target = path.resolve(String(to));
+    if (watched.has(target)) written.push(target);
+    return originalRename.apply(this, arguments);
+  };
+  try {
+    fn();
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  return written;
+}
+
 function writeInstance(instancesDir, name, overrides) {
   const now = Date.now() / 1000;
   const payload = {
@@ -147,6 +166,19 @@ function writeInstance(instancesDir, name, overrides) {
     const sharedVerified = internals.readSharedRepoRouteRecord(REPO_A_ID);
     assert.strictEqual(sharedVerified.targets.codex.route.thread_id, VALID_UUID_1,
       "immediate post-ready route publication must publish into the shared manifest");
+
+    // NF-2026-02962: once published, an unchanged ready route is never
+    // rewritten by later refreshes (the dashboard snapshot hot path).
+    const routeStateMtime = fs.statSync(internals.routeStatePath(repoA)).mtimeMs;
+    const repeatWrites = countRouteRecordWrites([internals.routeStatePath(repoA), sharedRecordPath], () => {
+      for (let refresh = 0; refresh < 3; refresh += 1) {
+        route = internals.refreshCoordinatorRouteOwnership(repoInfo);
+      }
+    });
+    assert.deepStrictEqual(repeatWrites, [], "an unchanged post-ready route must not rewrite any route record");
+    assert.strictEqual(route.targets.codex.route.thread_id, VALID_UUID_1);
+    assert.strictEqual(fs.statSync(internals.routeStatePath(repoA)).mtimeMs, routeStateMtime,
+      "an unchanged post-ready route must leave the repo-local record untouched");
 
     // ── B1017.3: Negative ownership cases remain route_pending ──
     const negativeCases = [

@@ -1,7 +1,11 @@
 "use strict";
 
+// Route-record publication on snapshot push writes under HOME; keep it scratch.
+require("./isolated-test-env").enterIsolatedTest();
 const assert = require("assert");
+const fs = require("fs");
 const Module = require("module");
+const os = require("os");
 const path = require("path");
 
 const extensionPath = path.resolve(__dirname, "..", "extension.js");
@@ -120,6 +124,112 @@ try {
   assert.deepStrictEqual(calls.map((call) => call.args), [{ full: false }, { full: true }]);
 
   console.log("dashboard progressive snapshot: ok");
+
+  // NF-2026-02962: every snapshot push refreshes coordinator route ownership,
+  // but a push whose ownership is unchanged performs zero route-record writes;
+  // a real ownership change (mux ready, repo switch) writes each record once.
+  {
+    const internals = extension.__testInternals;
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-route-push-"));
+    const instancesDir = path.join(scratch, "mux", "instances");
+    fs.mkdirSync(instancesDir, { recursive: true });
+    const muxEnvName = internals.constants.APP_SERVER_MUX_SIDEBAND_DIR_ENV;
+    const originalMuxDirEnv = process.env[muxEnvName];
+    process.env[muxEnvName] = path.join(scratch, "mux");
+    const repoFor = (name, seed) => {
+      const root = path.join(scratch, name);
+      fs.mkdirSync(root, { recursive: true });
+      return { root, repoId: `repo_${seed.repeat(8).slice(0, 32)}`, repoName: name, label: name };
+    };
+    const repoA = repoFor("alpha", "d2962");
+    const repoB = repoFor("beta", "e2962");
+    const sharedDir = path.resolve(internals.sharedRepoRouteDir());
+    const routingSegment = `${path.sep}routing${path.sep}`;
+    // Every route-record write is atomicWriteJson's single rename onto its target.
+    const writes = [];
+    const originalRename = fs.renameSync;
+    fs.renameSync = function countingRename(from, to) {
+      const target = path.resolve(String(to));
+      const routeRecord = path.dirname(target) === sharedDir
+        || ([repoA.root, repoB.root].some((root) => target.startsWith(path.resolve(root) + path.sep))
+          && target.includes(routingSegment));
+      if (routeRecord) writes.push(target);
+      return originalRename.apply(this, arguments);
+    };
+    const routeView = new internals.ViewState(() => {});
+    const push = () => internals.pushSnapshotOnce(routeView, { client });
+    const takeWrites = () => writes.splice(0, writes.length);
+    const VERIFIED_UUID = "44444444-4444-4444-8444-444444444444";
+    try {
+      internals.bindActiveRepoIdentityForTest(repoA);
+      await push();
+      const firstWrites = takeWrites();
+      assert.strictEqual(firstWrites.length, 3,
+        `the first push publishes the repo-local, window and shared records: ${JSON.stringify(firstWrites)}`);
+      assert.strictEqual(new Set(firstWrites).size, 3, "each route record is written exactly once");
+      assert.ok(firstWrites.includes(path.resolve(internals.routeStatePath(repoA.root))));
+      assert.ok(firstWrites.includes(path.join(sharedDir, `${repoA.repoId}.json`)));
+
+      const statsBefore = internals.routeRecordWriteStats();
+      for (let repeat = 0; repeat < 3; repeat += 1) await push();
+      assert.deepStrictEqual(takeWrites(), [], "unchanged route ownership must perform zero route-record writes");
+      const statsAfter = internals.routeRecordWriteStats();
+      assert.strictEqual(statsAfter.written, statsBefore.written, "the write counter must not move on unchanged pushes");
+      assert.ok(statsAfter.skipped >= statsBefore.skipped + 9,
+        `three unchanged pushes must record each of the 3 route records as a cache skip: ${JSON.stringify(statsAfter)}`);
+
+      // Mux ready: exactly one fresh, ready, extension-owned instance.
+      const now = Date.now() / 1000;
+      fs.writeFileSync(path.join(instancesDir, "one.json"), JSON.stringify({
+        instance_id: "one",
+        generation_id: "gen-one",
+        repo_id: repoA.repoId,
+        pid: 999999,
+        parent_pid: process.pid,
+        pid_start_time: 1,
+        socket_path: path.join(scratch, "one.sock"),
+        capability_path: path.join(scratch, "one.cap"),
+        owned_thread_ids: [VERIFIED_UUID],
+        active_thread_id: VERIFIED_UUID,
+        active_thread_observed_at: now,
+        heartbeat_at: now,
+        owner_lease_seconds: 90,
+        ready: true,
+      }), { encoding: "utf8", mode: 0o600 });
+      await push();
+      const readyWrites = takeWrites();
+      assert.strictEqual(readyWrites.length, 3, "a mux-ready ownership change rewrites every route record");
+      assert.strictEqual(new Set(readyWrites).size, 3, "each changed route record is written exactly once");
+      const onDisk = JSON.parse(fs.readFileSync(internals.routeStatePath(repoA.root), "utf8"));
+      assert.strictEqual(onDisk.targets.codex.route.thread_id, VERIFIED_UUID);
+      assert.strictEqual(internals.readSharedRepoRouteRecord(repoA.repoId).targets.codex.route.thread_id, VERIFIED_UUID);
+
+      for (let repeat = 0; repeat < 2; repeat += 1) await push();
+      assert.deepStrictEqual(takeWrites(), [], "an unchanged verified route must perform zero route-record writes");
+
+      // Repo switch: the newly bound repository publishes its own records once.
+      internals.bindActiveRepoIdentityForTest(repoB);
+      await push();
+      const switchWrites = takeWrites();
+      assert.strictEqual(switchWrites.length, 3, "a repo switch publishes the new repository's route records");
+      assert.strictEqual(new Set(switchWrites).size, 3);
+      assert.ok(switchWrites.every((file) => file.startsWith(path.resolve(repoB.root) + path.sep)
+        || file === path.join(sharedDir, `${repoB.repoId}.json`)));
+      await push();
+      assert.deepStrictEqual(takeWrites(), [], "an unchanged switched route must perform zero route-record writes");
+    } finally {
+      fs.renameSync = originalRename;
+      internals.bindActiveRepoIdentityForTest(null);
+      if (originalMuxDirEnv === undefined) {
+        delete process.env[muxEnvName];
+      } else {
+        process.env[muxEnvName] = originalMuxDirEnv;
+      }
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  console.log("dashboard snapshot route-record write suppression: ok");
 
   const OPENCODE_IDENTITIES = ["opencode/glm-4.5-free", "openai/gpt-4o"];
   const SETTINGS_TOOL = "aiworkhub_dashboard_settings";
