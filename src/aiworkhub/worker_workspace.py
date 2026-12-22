@@ -11871,7 +11871,9 @@ def _run_appcontainer_validation(
                 AppContainerRequest(
                     argv=list(launch_argv),
                     repo_id=repo_id,
-                    worker_kind=appcontainer_worker_kind(adapter_id),
+                    # NF-2026-03010: the quality gate has no adapter, and the
+                    # launcher refuses an empty identity; grants are per request.
+                    worker_kind=appcontainer_worker_kind(adapter_id or "validation"),
                     working_directory=str(cwd),
                     environment=dict(env),
                     stdout_handle=native_handle(stdout_write),

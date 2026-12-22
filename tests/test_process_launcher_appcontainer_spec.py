@@ -1566,8 +1566,13 @@ def _stub_repo_id(monkeypatch):
     )
 
 
+# NF-2026-03010: the quality gate passes no adapter; the launcher refuses an
+# empty worker_kind, so every declared check came back not_available.
+@pytest.mark.parametrize(
+    "adapter_id, identity", [("claude_cli", "claude_cli"), ("", "validation")]
+)
 def test_appcontainer_validation_returns_a_completed_process(
-    tmp_path: Path, monkeypatch, identity_osfhandle
+    tmp_path: Path, monkeypatch, identity_osfhandle, adapter_id, identity
 ) -> None:
     launches: list[_FakeValidationLaunch] = []
     _stub_repo_id(monkeypatch)
@@ -1584,7 +1589,7 @@ def test_appcontainer_validation_returns_a_completed_process(
     result = worker_workspace._run_appcontainer_validation(
         ["pytest", "-q"],
         workspace=SimpleNamespace(repo=tmp_path, path=tmp_path, home=tmp_path),
-        adapter_id="claude_cli",
+        adapter_id=adapter_id,
         cwd=tmp_path,
         env={"PATH": "x"},
         timeout_seconds=30,
@@ -1599,7 +1604,7 @@ def test_appcontainer_validation_returns_a_completed_process(
     assert list(request.argv) == ["pytest", "-q"]
     assert request.repo_id == CANONICAL_REPO_ID
     assert request.worker_kind == windows_appcontainer.appcontainer_worker_kind(
-        "claude_cli"
+        identity
     )
     assert launches[0].closed
 
