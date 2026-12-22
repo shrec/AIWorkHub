@@ -2615,14 +2615,20 @@ tbody tr.is-selected td:first-child {
   box-shadow: 0 18px 60px rgb(0 0 0 / 45%);
 }
 
+/* The one unconditioned settings-dialog rule set. Column flex bounded by the
+   viewport: the frame fills the dialog and .settings-list is the only scroll
+   region. The narrow-screen media query below only narrows width/height. */
 .diagnostic-dialog.settings-dialog {
+  display: flex;
+  flex-direction: column;
   min-width: min(520px, calc(100vw - 40px));
+  height: min(650px, calc(100vh - 60px));
   max-height: min(650px, calc(100vh - 60px));
 }
 
 .settings-frame {
   display: flex;
-  height: 100%;
+  flex: 1 1 auto;
   min-height: 0;
   flex-direction: column;
 }

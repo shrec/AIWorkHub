@@ -60,6 +60,9 @@ test("context viewer markers exist in extension.js and app.js", () => {
   assert.ok(css.includes(".settings-row"));
   assert.ok(css.includes(".settings-tabs"));
   assert.ok(css.includes(".diagnostic-dialog.settings-dialog"));
+  // NF-2026-00518: the frame fills the viewport-bounded dialog; layout detail
+  // is asserted in settings-dialog-layout-nf00518.test.js.
+  assert.ok(/\.settings-frame \{[^}]*flex: 1 1 auto;[^}]*min-height: 0;/.test(css));
   assert.ok(css.includes("scrollbar-gutter: stable"));
   assert.ok(css.includes(".settings-metric-grid"));
   assert.ok(css.includes(".settings-model-provider"));
@@ -169,15 +172,16 @@ test("dashboard assets use content identities and retained panels rebuild HTML b
   assert.ok(revealBranch.indexOf("panel.webview.html = getHtmlForWebview") < revealBranch.indexOf("panel.reveal"));
 });
 
-test("native settings dialog uses block geometry with list-only scrolling", () => {
+test("native settings dialog is a viewport-bounded flex column with list-only scrolling", () => {
   const dialogRule = css.match(/\.diagnostic-dialog\.settings-dialog \{([^}]*)\}/)[1];
   assert.doesNotMatch(dialogRule, /display:\s*grid/);
-  assert.doesNotMatch(dialogRule, /display:\s*flex/);
+  assert.match(dialogRule, /display:\s*flex/);
+  assert.match(dialogRule, /flex-direction:\s*column/);
   assert.doesNotMatch(dialogRule, /overflow:\s*hidden/);
   assert.match(dialogRule, /max-height:\s*min\(650px, calc\(100vh - 60px\)\)/);
   const frameRule = css.match(/(?:^|\n)\.settings-frame \{([^}]*)\}/)[1];
   assert.match(frameRule, /display:\s*flex/);
-  assert.match(frameRule, /height:\s*100%/);
+  assert.match(frameRule, /flex:\s*1 1 auto/);
   assert.match(frameRule, /min-height:\s*0/);
   assert.match(frameRule, /flex-direction:\s*column/);
   assert.match(css, /\.settings-frame > \.dialog-heading,\s*\.settings-frame > \.settings-footnote\s*\{[^}]*flex:\s*0 0 auto/s);
