@@ -177,6 +177,9 @@ RATCHET_BINDING_REASON = "ratchet_binding"
 # NF-2026-02881: so is a test reading a changed src/ module through its quoted path
 # segments (SRC / "aiworkhub" / "dashboard_mcp_app.py"): it parses or greps that source.
 SOURCE_PATH_READ_REASON = "source_path_read"
+# NF-2026-02976: so is a test reading a changed src/ module's ``<module>.__file__``
+# (:func:`aiworkhub.accept_neighbour_direct.module_file_reads`): a size or seam ratchet.
+MODULE_FILE_READ_REASON = "module_file_read"
 # The read the pin needs beside the quoted segments. A test that only loads the module by
 # path (``spec_from_file_location``) executes it: it is ranked and capped (NF-2026-01947).
 _SOURCE_READ = re.compile(
@@ -907,6 +910,10 @@ def _structural_pin(
     A test that merely names the module's repo path or file name, or loads it by path
     without reading its text, is ranked and capped by :func:`_referencing_rank`, never
     pinned. A ratchet binding is reported first.
+
+    NF-2026-02976: last, a test reading a changed module's ``<module>.__file__`` through a
+    name an import binds to it (:func:`aiworkhub.accept_neighbour_direct.module_file_reads`)
+    pins as ``module_file_read``; its own ``__file__`` never does.
     """
     for path, needle, ratchet, _name, _segments in patterns:
         if needle in text and ratchet.search(text):
@@ -919,6 +926,15 @@ def _structural_pin(
             and _SOURCE_READ.search(text)
         ):
             return SOURCE_PATH_READ_REASON, path
+    modules = {
+        found[0]: path
+        for path, *_rest in patterns
+        if (found := _direct.module_name(path)) is not None and not found[1]
+    }
+    read = _direct.module_file_reads(text, tuple(modules)) if modules else frozenset()
+    for module, path in modules.items():
+        if module in read:
+            return MODULE_FILE_READ_REASON, path
     return None
 
 

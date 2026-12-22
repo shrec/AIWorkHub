@@ -176,6 +176,67 @@ def scan_direct_importers(
     return tuple(test for test, _bound in found)
 
 
+# NF-2026-02976: a test reading a changed module's ``__file__`` checks the module's own
+# file -- tests/test_process_launcher_extraction_seams_nf01729.py counts process_launcher's
+# lines, tests/test_exit_preflight_module_limits_nf02648.py parses ``w.__file__`` of
+# worker_ai_tools_mcp. No testmap score relates it to a change, so a rank cap, the hub cap
+# or the development budget cuts it first; the selector pins it (``module_file_read``).
+_FILE_ATTRIBUTE = "__file__"
+
+
+def _dotted_name(node: ast.AST) -> str | None:
+    """``a.b.c`` for a pure ``Name``/``Attribute`` chain, else ``None``."""
+    parts: list[str] = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name):
+        return None
+    parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def module_file_reads(text: str, modules: Sequence[str]) -> frozenset[str]:
+    """The ``modules`` whose ``__file__`` the test source ``text`` reads.
+
+    A read is ``<name>.__file__`` where ``<name>`` an import binds to the module:
+    ``from pkg import mod [as name]``, ``import pkg.mod as name``, or the full chain
+    ``pkg.mod.__file__`` after ``import pkg.mod``. A bare ``__file__`` (the test's own
+    path) and an unbound name are no read. Text without ``.__file__`` or without a
+    module's last name is not parsed; text that is not valid Python reads every module
+    whose last name it mentions (fail closed: run it).
+    """
+    if f".{_FILE_ATTRIBUTE}" not in text:
+        return frozenset()
+    mentioned = tuple(module for module in modules if module.rsplit(".", 1)[-1] in text)
+    if not mentioned:
+        return frozenset()
+    try:
+        tree = ast.parse(text)
+    except _PARSE_ERRORS:
+        return frozenset(mentioned)
+    wanted = frozenset(mentioned)
+    bound: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name in wanted:
+                    bound[alias.asname or alias.name] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                if f"{node.module}.{alias.name}" in wanted:
+                    bound[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    if not bound:
+        return frozenset()
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == _FILE_ATTRIBUTE:
+            module = bound.get(_dotted_name(node.value) or "")
+            if module is not None:
+                found.add(module)
+    return frozenset(found)
+
+
 # NF-2026-02971: 57bc99c6 changed the hub process_launcher and two small modules. The hub
 # overflowed the cap, and one cap over the pooled importers dropped
 # tests/test_process_launcher_appcontainer_spec.py, a low-scoring direct importer of

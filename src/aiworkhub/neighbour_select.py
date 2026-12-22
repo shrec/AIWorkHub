@@ -522,12 +522,16 @@ def select_neighbour_tests(
     try:
         # NF-2026-02540: the direct tier trusts the reach tier for importers naming a
         # change; when that scan failed or its cap omitted files it gets no candidate
-        # tree and fails closed.
+        # tree and fails closed. NF-2026-02976: a pinned structural reference (a ratchet
+        # test of a changed module) is never cut by the hub cap.
         if not map_decides:
             direct, direct_omitted, direct_reason = _direct_importers(
                 Path(repo_root), changed_paths, declared_commands, bounded,
                 candidate_root if reach_ok and not selection.reach_omitted else None,
                 changed=changed,
+                pinned=frozenset(
+                    str(entry).split("::", 1)[0] for entry in selection.structural_reference
+                ),
             )
             selection = _with_direct(selection, direct, direct_omitted, direct_reason)
     except Exception as exc:  # a failed scan keeps the selection and is named, never silent
@@ -1372,6 +1376,7 @@ def _direct_importers(
     candidate_root: Path | str | None = None,
     *,
     changed: tuple[frozenset[str], tuple[str, ...]] | None = None,
+    pinned: frozenset[str] = frozenset(),
 ) -> tuple[tuple[str, ...], int, str]:
     """NF-2026-02390: ``(direct, omitted, reason)`` for the changed ``src/`` modules.
 
@@ -1399,6 +1404,9 @@ def _direct_importers(
     importers than the cap is a hub, and only the files binding nothing but hubs are
     cut. The importers of every other changed module are kept, so a hub in the same
     change never pushes them out (``:non_hub_kept=N`` in the reason).
+
+    NF-2026-02976: so is every importer in ``pinned`` -- the selection's pinned structural
+    references, a changed module's ratchet tests -- however low the testmap ranks it.
     """
     from .accept_neighbour_tests import (
         INVARIANT_TESTS,
@@ -1449,7 +1457,11 @@ def _direct_importers(
         offered = {test for test, _path in _collected_tests(root)}
         related = _by_score([test for test in found if scores.get(test, 0.0) > 0], scores)
         unseen = tuple(test for test in found if test not in offered and test not in related)
-        kept = related + unseen
+        # NF-2026-02976: a pinned ratchet importer is never "unrelated": it checks the file.
+        held = {*related, *unseen}
+        kept = related + unseen + tuple(
+            test for test in found if test in pinned and test not in held
+        )
         omitted = len(found) - len(kept)
         reason = f"{_direct.DIRECT_UNRELATED_REASON}:omitted={omitted}" if omitted else ""
         return kept, omitted, reason
@@ -1470,6 +1482,8 @@ def _direct_importers(
     protected = _direct.non_hub_importers(
         [(test, bound.get(test, frozenset())) for test in found]
     )
+    # NF-2026-02976: a pinned ratchet test of a changed module stays outside the cap too.
+    protected = protected.union(test for test in found if test in pinned)
     kept, omitted, reason = _direct.cap_direct(ranked, protected)
     return kept, omitted, reason + unranked
 
