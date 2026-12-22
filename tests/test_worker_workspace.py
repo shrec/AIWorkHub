@@ -11455,3 +11455,32 @@ def test_pytest_validation_seeds_literal_repository_asset_require_overlong_is_ty
             repo, ("vscode-extension/extension.js",), ()
         )
     assert "validation_js_require_unresolved" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("test ! -e scripts/x.py", "not Path('scripts/x.py').exists()"),
+        ("test -f scripts/x.py", "Path('scripts/x.py').is_file()"),
+        ("[ -d scripts ]", "Path('scripts').is_dir()"),
+        ("cd sub && test -e x.py", "Path('sub/x.py').exists()"),
+    ],
+)
+def test_validation_shell_builtin_head_refused_with_portable_replacement(
+    command: str, expected: str
+) -> None:
+    """NF-2026-00850: a builtin head is a named parse refusal, never ``executable:test``."""
+    with pytest.raises(worker_workspace.WorkspaceError) as excinfo:
+        worker_workspace.parse_validation_command(command)
+    message = str(excinfo.value)
+    assert message.startswith(f"{worker_workspace.VALIDATION_SHELL_BUILTIN_UNSUPPORTED}:")
+    assert "replace_with=python3 -m pytest -q" in message
+    assert message.endswith(expected)
+
+
+def test_validation_shell_builtin_refusal_leaves_real_validators_parsing() -> None:
+    assert worker_workspace.validation_argv("pytest -q tests/test_target.py") == [
+        "pytest", "-q", "tests/test_target.py"
+    ]
+    # ``test`` as an operand (not the head) is an ordinary argument.
+    assert worker_workspace.validation_argv("pytest -q -k test")[-1] == "test"

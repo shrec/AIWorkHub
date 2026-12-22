@@ -520,3 +520,89 @@ def test_authority_receipt_reports_secret_unavailable_reason(
         ),
     ):
         toolchain_authority.authority_receipt(snapshot, card)
+
+
+# NF-2026-00850: a card declaring ``test ! -e <path>`` as validation stopped at
+# launch with ``task_contract_unwinnable:["executable:test"]`` -- the shell
+# builtin was treated as a filesystem executable. These run the SAME
+# executability check the launcher runs (``preflight_validation_capabilities``,
+# not the stubbed ``_authority`` probe, which would hide the defect).
+_SHELL_BUILTIN_EXISTENCE_COMMANDS = (
+    "test -e scripts/x.py",
+    "test ! -e scripts/x.py",
+    "test -f scripts/x.py",
+    "test -d scripts",
+    "[ ! -e scripts/x.py ]",
+    "[ -f scripts/x.py ]",
+    "! test -e scripts/x.py",
+)
+
+
+@pytest.mark.parametrize("command", _SHELL_BUILTIN_EXISTENCE_COMMANDS)
+def test_shell_builtin_existence_check_is_not_an_executable_requirement(
+    tmp_path: Path, command: str
+) -> None:
+    from aiworkhub import worker_workspace
+
+    missing = worker_workspace.preflight_validation_capabilities(
+        tmp_path, {"validation": [command]}
+    )
+
+    assert not [entry for entry in missing if entry.startswith("executable:")], missing
+    assert any(
+        entry.startswith("command:validation_shell_builtin_unsupported:")
+        for entry in missing
+    ), missing
+
+
+@pytest.mark.parametrize("command", _SHELL_BUILTIN_EXISTENCE_COMMANDS)
+def test_shell_builtin_existence_check_is_refused_at_card_creation(
+    tmp_path: Path, command: str
+) -> None:
+    from aiworkhub import worker_workspace
+
+    # Creation (``core_task_create``) calls ``validation_argv``; the refusal must
+    # be named and carry the portable replacement, never a launch-time surprise.
+    with pytest.raises(worker_workspace.WorkspaceError) as caught:
+        worker_workspace.validation_argv(command)
+    message = str(caught.value)
+    assert message.startswith("validation_shell_builtin_unsupported:")
+    assert "python3 -m pytest" in message
+    assert "Path(" in message
+
+    findings = toolchain_authority.card_contract_missing_inputs(
+        tmp_path, {"validation": [command]}
+    )
+    assert [reason for _token, reason in findings] == [
+        worker_workspace.VALIDATION_SHELL_BUILTIN_UNSUPPORTED
+    ]
+
+
+def test_shell_builtin_portable_replacement_parses_as_validation() -> None:
+    from aiworkhub import worker_workspace
+
+    argv = worker_workspace.validation_argv(
+        "python3 -m pytest -q tests/test_target.py"
+    )
+    assert argv[1:] == ["-m", "pytest", "-q", "tests/test_target.py"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "test -e a && rm b",
+        "test -e $(x)",
+        "test -e a; rm b",
+        "test -e a | b",
+        "test -e a > b",
+        "[ -e a ] && rm b",
+    ],
+)
+def test_shell_builtin_never_grants_shell_grammar(command: str) -> None:
+    from aiworkhub import worker_workspace
+
+    with pytest.raises(
+        worker_workspace.WorkspaceError,
+        match="^validation_shell_(syntax_forbidden|builtin_unsupported):",
+    ):
+        worker_workspace.validation_argv(command)

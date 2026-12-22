@@ -232,7 +232,16 @@ def card_contract_missing_inputs(
             tokens, _components, _tmpdir, cd_relative = (
                 worker_workspace._parse_validation_command_detailed(command)
             )
-        except (ValueError, worker_workspace.WorkspaceError):
+        except worker_workspace.WorkspaceError as exc:
+            # NF-2026-00850: a shell-builtin head (``test ! -e <path>``) can never
+            # run -- validation spawns no shell -- so name it here rather than
+            # skipping it silently and leaving launch to refuse ``executable:test``.
+            if str(exc).startswith(worker_workspace.VALIDATION_SHELL_BUILTIN_UNSUPPORTED):
+                findings.append(
+                    (command[:240], worker_workspace.VALIDATION_SHELL_BUILTIN_UNSUPPORTED)
+                )
+            continue
+        except ValueError:
             continue
         skip_next = False
         for token_index, raw in enumerate(tokens):

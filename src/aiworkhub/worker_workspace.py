@@ -10613,6 +10613,39 @@ def _split_validation_cwd_prefix(argv: list[str]) -> tuple[str | None, list[str]
     return relative, rest
 
 
+VALIDATION_SHELL_BUILTIN_UNSUPPORTED = "validation_shell_builtin_unsupported"
+# NF-2026-00850: shell builtins/keywords a card may write as a validation head.
+# Validation never runs a shell, so ``test``/``[`` would be exec'd as a file
+# (absent on Windows) and the launcher refused it as ``executable:test``.
+_VALIDATION_SHELL_BUILTIN_HEADS = frozenset({"test", "[", "[[", "!"})
+_SHELL_TEST_PATH_PREDICATES = {"-e": "exists", "-f": "is_file", "-d": "is_dir"}
+
+
+def _refuse_validation_shell_builtin(argv: list[str], cd_relative: str | None = None) -> None:
+    """Refuse a shell-builtin head with a named error naming the portable form.
+
+    Pure string inspection, identical on every platform; nothing is evaluated
+    or spawned, and no shell grammar becomes acceptable through this path.
+    """
+    if not argv or argv[0] not in _VALIDATION_SHELL_BUILTIN_HEADS:
+        return
+    operands = [token for token in argv if token not in {"!", "test", "[", "]", "[[", "]]"}]
+    method = next(
+        (_SHELL_TEST_PATH_PREDICATES[t] for t in operands if t in _SHELL_TEST_PATH_PREDICATES),
+        "exists",
+    )
+    paths = [token for token in operands if not token.startswith("-")]
+    target = paths[-1] if paths else "<path>"
+    if paths and cd_relative:
+        target = f"{cd_relative.rstrip('/')}/{target}"  # the row checked it under its cd dir
+    target = target[:200]
+    negation = "not " if "!" in argv else ""
+    raise WorkspaceError(
+        f"{VALIDATION_SHELL_BUILTIN_UNSUPPORTED}:{argv[0]}:replace_with="
+        f"python3 -m pytest -q <test file> asserting {negation}Path({target!r}).{method}()"
+    )
+
+
 def _parse_validation_command_with_env(
     command: str,
     *,
@@ -10626,6 +10659,7 @@ def _parse_validation_command_with_env(
         _tokenize_validation_command(command), _split_validation_cwd_prefix, WorkspaceError,
         read_roots=read_roots, legacy_names=legacy_names,
     )
+    _refuse_validation_shell_builtin(rest, cd_relative)
     raw_pythonpath, tmpdir_override = env.legacy.get("PYTHONPATH"), env.legacy.get("TMPDIR")
     components = () if raw_pythonpath is None else _validate_pythonpath_value(raw_pythonpath)
     if tmpdir_override not in (None, _SUPPORTED_VALIDATION_TMPDIR_VALUE):
