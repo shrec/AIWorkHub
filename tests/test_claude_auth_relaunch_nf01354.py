@@ -17,6 +17,8 @@ spawn failure.  Nothing here is platform-gated.
 
 from __future__ import annotations
 
+# This file relies on the shared nf01159 _Manager seam (NF-2026-02975).
+
 import hashlib
 import json
 import os

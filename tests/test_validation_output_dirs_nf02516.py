@@ -694,7 +694,13 @@ def test_a_non_cmake_row_is_unchanged(tmp_path: Path, monkeypatch) -> None:
     assert [item for item in grants if item.access == "read_execute"][0] == (
         windows_appcontainer.ContainerGrant(str(worktree), "read_execute")
     )
-    assert not hasattr(result, "appcontainer_record_fields")
+    # NF-2026-02930: every AppContainer row now records the sandbox rung that ran, so the
+    # fields exist on a non-build row too -- exactly the rung, no validation_output_dir.
+    from aiworkhub import windows_restricted_token
+
+    assert result.appcontainer_record_fields == {
+        "sandbox_rung": windows_restricted_token.RUNG_APPCONTAINER
+    }
 
 
 def test_the_lane_receipt_merges_into_the_validation_record_shape() -> None:

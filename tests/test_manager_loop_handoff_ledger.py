@@ -9,9 +9,10 @@ from __future__ import annotations
 from aiworkhub import manager_loop as ml
 
 DASH = "—"
+# manager_loop._manager_rules now also names full=true for whole archived bodies.
 ARCHIVE_RULE = (
     "Anything listed under archive: is not in your context. Before acting on it, call "
-    "aiworkhub_manager_context_graph_range with its event ids."
+    "aiworkhub_manager_context_graph_range with its event ids (full=true for whole bodies)."
 )
 
 

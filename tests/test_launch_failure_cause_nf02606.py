@@ -117,6 +117,11 @@ def _failing_launch(
         return event
 
     manager._append_event = append_event
+    # Cancel-gate seams (NF-2026-02932: the launch-failure path now reads
+    # process_launcher_ext12.locked_cancel_cause under the registry lock); this
+    # bare manager has no registry log, and no reservation is cancelled here.
+    manager._registry_lock = nullcontext
+    manager._request_events = lambda _request_id: []
     manager._preflight_card = lambda *_a, **_k: {
         "request_id": REQUEST_ID,
         "status": "pending",

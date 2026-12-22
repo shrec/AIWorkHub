@@ -134,6 +134,9 @@ def test_new_test_file_absent_from_the_candidate_is_not_an_addition(tmp_path: Pa
 def test_new_relative_import_in_worker_workspace_selects_its_test(tmp_path: Path) -> None:
     root, candidate = tmp_path / "repo", tmp_path / "candidate"
     _all_rule_tests(root)
+    # NF-2026-02951: a selected test absent from the candidate tree is dropped, so the
+    # candidate snapshot carries the rule tests as a real sealed snapshot would.
+    _all_rule_tests(candidate)
     _on_disk(root, WORKSPACE, text="from . import alpha\n")
     _on_disk(candidate, WORKSPACE, text="from . import alpha\nfrom .beta import gamma\n")
     selection = neighbours.select_neighbour_tests(root, [WORKSPACE], [], candidate_root=candidate)
@@ -164,6 +167,8 @@ def test_unknown_import_set_selects_the_workspace_test_fail_closed(
     _all_rule_tests(root)
     _on_disk(root, WORKSPACE, text="from . import alpha\n")
     if candidate_text is not None:
+        # NF-2026-02951: tests absent from the candidate tree are dropped; carry them.
+        _all_rule_tests(candidate)
         _on_disk(candidate, WORKSPACE, text=candidate_text)
     selection = neighbours.select_neighbour_tests(
         root, [WORKSPACE], [], candidate_root=candidate if candidate_text is not None else None
@@ -220,7 +225,8 @@ def test_tier_dedupes_with_the_selection_and_the_declared_validation(
     assert first not in selection.tests  # the declared run already covers it
     assert selection.tests.count(second) == 1
     assert not any(test.startswith(f"{second}::") for test in selection.tests)
-    assert selection.contract_tier == (second,)
+    # NF-2026-02881: tool_surface gained two more pins, both added after ``second``.
+    assert selection.contract_tier == (second,) + TOOL_SURFACE[2:]
     assert selection.node_count == 1
     assert selection.evidence()["omitted"] == 0
 

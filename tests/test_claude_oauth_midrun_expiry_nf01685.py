@@ -8,6 +8,8 @@ classifier must accept the status-less shape, without ever trusting prose.
 
 from __future__ import annotations
 
+# This file relies on the shared nf01159 _Manager seam (NF-2026-02975).
+
 import json
 import sys
 from pathlib import Path

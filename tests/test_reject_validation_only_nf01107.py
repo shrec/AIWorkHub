@@ -127,6 +127,14 @@ def recovery(monkeypatch) -> _Recorder:
     recorder = _Recorder({"ok": True})
     monkeypatch.setattr(core, "recover_blocked_rework", recorder)
     monkeypatch.setattr(core, "scrub_coordinator_capability_from_environment", lambda: None)
+    # NF-2026-02870: the reject re-reads the provider-free replay grant before launch.
+    # The real recovery writes that grant on the card; this recorder does not, so the
+    # launcher's grant predicate answers as it would once a recovery call has landed.
+    monkeypatch.setattr(
+        process_launcher,
+        "validation_only_replay_authorization",
+        lambda _card, task_id: {"task_id": task_id} if recorder.calls else None,
+    )
     return recorder
 
 

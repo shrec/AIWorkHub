@@ -151,6 +151,14 @@ class _Manager:
     def _blocked(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         return process_launcher.ProcessManager._blocked(self, *args, **kwargs)
 
+    # Cancel-gate seams (NF-2026-02932, process_launcher_ext12.raise_if_cancelled
+    # now re-checks under the registry lock): no reservation is cancelled here.
+    def _registry_lock(self) -> Any:
+        return contextlib.nullcontext()
+
+    def _request_events(self, _request_id: str) -> list[dict[str, Any]]:
+        return []
+
     def _preflight_card(self, *_a: Any, **_k: Any) -> dict[str, Any]:
         return {
             "request_id": _REQUEST_ID,

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -115,13 +116,18 @@ def test_light_batch_inside_a_hold_gets_no_wait_note(spy: _WaitSpy) -> None:
     assert all(not key.startswith("host_slot_wait") for key in rows[0])
 
 
-def test_run_validations_skips_the_slot_for_a_light_batch(spy: _WaitSpy) -> None:
+def test_run_validations_skips_the_slot_for_a_light_batch(spy: _WaitSpy, tmp_path: Path) -> None:
+    # NF-2026-02907: run_validations resolves recipe: rows against workspace.repo before the
+    # backend check, so the workspace stand-in carries a repo instead of being None.
+    workspace = SimpleNamespace(repo=tmp_path)
     # An unknown backend refuses inside the batch, after the slot decision.
     with pytest.raises(Exception, match="unsupported_sandbox_backend"):
-        worker_workspace.run_validations(None, ["git diff --check"], backend="no-such-backend")
+        worker_workspace.run_validations(workspace, ["git diff --check"], backend="no-such-backend")
     assert spy.calls == []
     with pytest.raises(Exception, match="unsupported_sandbox_backend"):
-        worker_workspace.run_validations(None, ["pytest -q tests/x.py"], backend="no-such-backend")
+        worker_workspace.run_validations(
+            workspace, ["pytest -q tests/x.py"], backend="no-such-backend"
+        )
     assert len(spy.calls) == 1
 
 

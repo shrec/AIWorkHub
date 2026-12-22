@@ -314,7 +314,9 @@ def test_workforce_catalog_and_rank_are_identical_and_decode_no_card(repo, monke
     after = workforce_catalog.build_catalog(repo, **inputs)
     assert _canon(after) == _canon(before)
     glm = next(w for w in before["workers"] if w["model"] == "glm-5.2")
-    assert glm["outcomes"]["attempted_task_count"] >= 3
+    # _attribute_decided_cards now counts an undeclared route as an owner, so T-fail (also
+    # run on the r-orphan route) is credited to neither: T-review and T-null-evidence remain.
+    assert glm["outcomes"]["attempted_task_count"] == 2
 
     task = workforce_router.TaskRequirements.build(
         task_id="T-rank", repo_id="repo", kinds=["code"], risk="high",

@@ -25,17 +25,24 @@ CARDS = [
     {"task_id": "review-rejected", "status": "review", "terminal_substatus": "validation_failed"},
     {"task_id": "candidate-failed", "status": "blocked", "terminal_substatus": "validation_failed"},
     # Inconclusive cause, but deterministic verification attributes the failure.
+    # _attribute_decided_cards credits only decided cards; an empty terminal_failure
+    # makes this card decided without giving it a substatus (still inconclusive).
     {
         "task_id": "verification-failed",
         "status": "blocked",
+        "terminal_failure": {},
         "deterministic_verification": {"passed": False},
     },
     # Infrastructure: excluded as before.
     {"task_id": "infra", "status": "blocked", "terminal_substatus": "launch_failed"},
     # Inconclusive and unattributed: excluded and counted.
-    {"task_id": "inconclusive-empty", "status": "blocked"},
+    # Decided by an empty terminal_failure, as above, so the route is credited with it.
+    {"task_id": "inconclusive-empty", "status": "blocked", "terminal_failure": {}},
     {"task_id": "inconclusive-unknown", "status": "failed", "terminal_substatus": "unrecognised_terminal_state"},
 ]
+# rank_task compares a route only within one task family/risk class (by_class); every
+# fixture card sits in the code/high class the ranked test requests.
+CARDS = [{**card, "project_context": {"task_type": "code"}, "risk_tier": "high"} for card in CARDS]
 # Two attempts on the accepted card and on one inconclusive card.
 PROCESS_TASK_IDS = [
     "accepted", "accepted", "review-rejected", "candidate-failed",

@@ -214,6 +214,9 @@ class _LaunchManager:
 def _orchestrator(monkeypatch, manager):
     orchestrator = object.__new__(ro.ReviewOrchestrator)
     orchestrator.manager = manager
+    # NF-2026-01202: _launch_route_attempt reads a cheapest-tier route downgrade
+    # from the side table at db_path; an absent database records none.
+    orchestrator.db_path = manager.repo / "review_lifecycle.db"
     retired: list[str] = []
     monkeypatch.setattr(
         orchestrator, "_retire_route_attempt",

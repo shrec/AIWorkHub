@@ -163,6 +163,9 @@ def test_a_new_test_with_a_raw_wall_clock_bound_selects_the_guard_and_the_guard_
 ) -> None:
     root, candidate = tmp_path / "repo", tmp_path / "candidate"
     _on_disk(root, GUARD)
+    # NF-2026-02951: a selected test absent from the candidate tree is dropped, so the
+    # candidate snapshot carries the guard as a real sealed snapshot would.
+    _on_disk(candidate, GUARD)
     _on_disk(candidate, "tests/test_new_raw.py", text=RAW_BOUND)
     selection = neighbours.select_neighbour_tests(
         root, ["tests/test_new_raw.py"], [], candidate_root=candidate

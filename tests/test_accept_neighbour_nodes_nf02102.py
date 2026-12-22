@@ -322,7 +322,9 @@ def test_f3_node_whose_test_file_the_candidate_changed_falls_back_to_files(
     assert changed.evidence()["fallback_reasons"] == expected
     (candidate / TESTS).unlink()
     removed = neighbours.select_neighbour_tests(root, [MOD], [], candidate_root=candidate)
-    assert removed.tests == (BIG, TESTS)
+    # NF-2026-02951: a test file absent from the candidate tree is dropped and named.
+    assert removed.tests == (BIG,)
+    assert removed.absent_in_tree == (TESTS,)
     assert removed.evidence()["fallback_reasons"] == expected
 
 
