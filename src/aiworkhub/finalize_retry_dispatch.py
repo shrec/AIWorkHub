@@ -63,7 +63,7 @@ class _Retry:
 
     __slots__ = (
         "request_id", "task_id", "admitted", "settled", "done", "result",
-        "cancel", "fence_reason", "claim_epoch",
+        "cancel", "fence_reason", "claim_epoch", "after_release",
     )
 
     def __init__(self, request_id: str, task_id: str) -> None:
@@ -76,6 +76,8 @@ class _Retry:
         self.cancel = threading.Event()
         self.fence_reason = ""
         self.claim_epoch: int | None = None
+        # NF-2026-03023: work to run once this retry's in-flight slot is released.
+        self.after_release: Callable[[], Any] | None = None
 
 
 _GUARD = threading.Lock()
@@ -226,6 +228,14 @@ def _run_detached(retry: _Retry, run: Callable[[], dict[str, Any]]) -> None:
             "finalization retry ended request_id=%s admitted=%s state=%s error=%s",
             retry.request_id, retry.admitted, result.get("state"), str(result.get("error") or "")[:200],
         )
+    after_release, retry.after_release = retry.after_release, None
+    if after_release is not None:
+        # NF-2026-03023: the in-flight slot is free, so the automatic receipt
+        # refresh's own ``retry_finalization`` dispatches a fresh retry.
+        try:
+            after_release()
+        except Exception:  # noqa: BLE001 -- the owned thread must always end
+            _LOG.exception("receipt auto-refresh crashed request_id=%s", retry.request_id)
 
 
 def dispatch(request_id: str, task_id: str, run: Callable[[], dict[str, Any]]) -> dict[str, Any]:
@@ -1250,6 +1260,33 @@ def record_finalizer_failed(
 
 
 def settle_admitted(manager: Any, request_id: str, task_id: str) -> dict[str, Any]:
+    """Settle an admitted retry, then re-enter a drift-only failure once (NF-2026-03023).
+
+    ``_finalize_isolated_request`` is called here directly, so the one
+    automatic receipt refresh ``_finalize_after_process_exit`` and
+    ``finalize_validation_replay`` already apply never ran for a retried
+    finalization: a drift left ``finalize_failed`` until a manual retry. The
+    refresh is routed through ``toolchain_authority.auto_refresh_drifted_receipt``
+    (one definition: tamper codes and ``AUTO_REFRESH_LIMIT`` stay its own).
+    """
+    result = _settle_admitted_once(manager, request_id, task_id)
+    from . import toolchain_authority  # lazy: keep this module's import graph flat
+
+    if toolchain_authority.finalization_receipt_drift_code(result):
+        retry = getattr(_CURRENT, "retry", None)
+        if retry is not None and retry.request_id == request_id:
+            # This dispatch's in-flight slot is still held: re-entering
+            # ``retry_finalization`` now would only get an ``already_in_flight``
+            # receipt. ``_run_detached`` runs it once the slot is released.
+            retry.after_release = lambda: toolchain_authority.auto_refresh_drifted_receipt(
+                manager, result
+            )
+        else:
+            toolchain_authority.auto_refresh_drifted_receipt(manager, result)
+    return result
+
+
+def _settle_admitted_once(manager: Any, request_id: str, task_id: str) -> dict[str, Any]:
     """Run an admitted retry's finalize and end its ``finalizing`` row truthfully.
 
     Past admission the finalize is detached, so a raise or a run with no
