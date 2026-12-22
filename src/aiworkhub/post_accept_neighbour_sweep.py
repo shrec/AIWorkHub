@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import uuid
@@ -189,6 +190,35 @@ CAUSE_NARROWED_GREEN = "narrowed_per_file_green"
 CAUSE_UNNAMED_AFTER_NARROWING = "failures_unnamed_after_narrowing"
 NARROWED_KEY = "narrowed_runs"
 NARROW_UNNAMED_KEY = "narrowed_unnamed_tests"
+
+# NF-2026-02995: the hold blocked every clean candidate on failures that were not real.
+# A sweep ending in a git subprocess timeout or error, or in runner rows that all timed
+# out or crashed without naming a node, is INCONCLUSIVE: recorded, nothing drained, no
+# hold written or kept, and retried with bounded backoff (RETRY_BASE_SECONDS doubling up
+# to RETRY_MAX_SECONDS, at most MAX_INCONCLUSIVE_RETRIES times; the plan sits in
+# RETRY_STATE_FILE and under RETRY_RESULT_KEY). An attempt names its reason under
+# INFRASTRUCTURE_KEY. The NF-2026-02805 isolated run decides which nodes hold: those it
+# found green on current HEAD clear (CLEARED_ON_ISOLATED_RERUN_KEY). A hold measured on a
+# HEAD canonical has moved past is re-swept through one RESWEEP_REQUEST_ID entry.
+STATUS_INCONCLUSIVE = "inconclusive"
+CAUSE_INFRASTRUCTURE = "sweep_infrastructure"
+INFRASTRUCTURE_KEY = "infrastructure"
+CLEARED_ON_ISOLATED_RERUN_KEY = "cleared_on_isolated_rerun"
+RETRY_SCHEMA_ID = "aiworkhub.post_accept_neighbour_sweep.retry.v1"
+RETRY_STATE_FILE = "retry.json"
+RETRY_RESULT_KEY = "retry"
+RETRY_BASE_SECONDS = 60.0
+RETRY_MAX_SECONDS = 3600.0
+MAX_INCONCLUSIVE_RETRIES = 8
+RESWEEP_REQUEST_ID = f"{RECHECK_REQUEST_ID}:resweep"
+STALE_HOLD_KEY = "stale_hold_resweep"
+STALE_HOLD_SCHEDULED_KEY = "stale_hold_resweep_scheduled"
+# A hold's evidence record larger than this is not read (bounded work).
+MAX_HOLD_EVIDENCE_BYTES = 1 << 20
+_INFRASTRUCTURE_ERRORS: tuple[type[BaseException], ...] = (
+    _workspace.GitCommandTimeout, subprocess.TimeoutExpired, TimeoutError,
+)
+_GIT_EXECUTABLES = frozenset({"git", "git.exe"})
 
 # Bounded work: an entry over this many tests is not deferred (inline run); one sweep
 # drains at most this many entries (the rest stay queued for the next pass); reports
@@ -723,6 +753,9 @@ def after_promotion(
     ``None`` when nothing is queued, so an accept that deferred nothing replies as before.
     NF-2026-02740: this request's impact entry is stamped too (``impact_entry_promoted``),
     and it alone schedules the sweep that records it.
+    NF-2026-02995: with nothing queued, a hold measured on another HEAD
+    (:func:`hold_may_be_stale`) still schedules a sweep, which re-sweeps that hold: a held
+    lane promotes nothing on its own, so without this its hold would never be re-checked.
     """
     entries, unreadable = _snapshot(repo)
     impact_path = _impact_entry_path(repo, request_id) if request_id else None
@@ -733,7 +766,11 @@ def after_promotion(
     impact_reply = {} if impact is None else {"impact_entry_promoted": impact}
     if not entries and not unreadable:
         if impact is None:
-            return None
+            if not hold_may_be_stale(repo):
+                return None
+            return {
+                STALE_HOLD_SCHEDULED_KEY: True, **schedule_sweep(repo, execute, start=start),
+            }
         return {**impact_reply, **schedule_sweep(repo, execute, start=start)}
     path = _entry_path(repo, request_id) if request_id else None
     stamped = path is not None and path.is_file() and _stamp_promoted(repo, path)
@@ -769,9 +806,17 @@ def schedule_sweep(
     *,
     start: Callable[[Callable[[], Any]], Any] | None = None,
 ) -> dict[str, Any]:
-    """Start one background :func:`run_sweep`; ``start`` is injectable for tests."""
+    """Start one background :func:`run_sweep`; ``start`` is injectable for tests.
+
+    NF-2026-02995: that sweep retries itself after an inconclusive outcome
+    (:func:`start_retry_timer`, bounded backoff and count).
+    """
+
+    def job() -> dict[str, Any]:
+        return run_sweep(repo, execute=execute, schedule_retry=start_retry_timer)
+
     try:
-        (start or _start_thread)(lambda: run_sweep(repo, execute=execute))
+        (start or _start_thread)(job)
     except Exception as exc:  # noqa: BLE001 -- the entries stay queued for the next pass
         return {"sweep_scheduled": False, "reason": f"start_failed:{type(exc).__name__}"}
     return {"sweep_scheduled": True}
@@ -1307,16 +1352,37 @@ def run_sweep(
     execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
     clock: Callable[[], float] = time.monotonic,
     contains: Callable[[Any, str, str], bool] | None = None,
+    schedule_retry: Callable[[float, Callable[[], Any]], Any] | None = None,
 ) -> dict[str, Any]:
     """The drift sweep (:func:`_sweep_queue`), then the queued impact recording; never raises.
 
     NF-2026-02740: the recording's outcome is added under :data:`IMPACT_RESULT_KEY` only
     when impact entries were queued, and it never changes the drift sweep's status or hold.
+    NF-2026-02995: an inconclusive sweep's planned retry is started through
+    ``schedule_retry(delay_seconds, job)`` (:func:`schedule_sweep` passes
+    :func:`start_retry_timer`); without one the plan stays recorded and ``reason`` says
+    ``no_retry_scheduler`` -- the entries stay queued for the next sweep either way.
     """
     result = _sweep_queue(repo, execute=execute, clock=clock, contains=contains)
     impact = record_queued_impact(repo, getattr(execute, IMPACT_RECORDER_ATTR, None))
     if impact is not None:
         result[IMPACT_RESULT_KEY] = impact
+    retry = result.get(RETRY_RESULT_KEY)
+    if isinstance(retry, dict) and retry.get("reason") is None:
+        if schedule_retry is None:
+            retry["reason"] = "no_retry_scheduler"
+        else:
+            def again() -> dict[str, Any]:
+                return run_sweep(
+                    repo, execute=execute, clock=clock, contains=contains,
+                    schedule_retry=schedule_retry,
+                )
+
+            try:
+                schedule_retry(float(retry["delay_seconds"]), again)
+                retry["scheduled"] = True
+            except Exception as exc:  # noqa: BLE001 -- the plan stays; the entries stay queued
+                retry["reason"] = f"retry_start_failed:{type(exc).__name__}"
     return result
 
 
@@ -1421,19 +1487,30 @@ def _sweep_queue(
     and the sweep reports unrunnable. An unrunnable sweep holds and keeps every entry.
     NF-2026-02643: a red is first rerun once, alone and serially
     (:func:`_execute_with_rerun`); only a red that survives it holds.
+
+    NF-2026-02995: a hold whose swept HEAD canonical has moved past is re-swept first
+    (:func:`_resweep_stale_hold`). A sweep that ends for an infrastructure reason is
+    :data:`STATUS_INCONCLUSIVE`: it drains nothing, writes no hold, releases a hold an
+    infrastructure failure wrote, and plans a retry (:func:`_plan_retry`, under
+    :data:`RETRY_RESULT_KEY`); every conclusive sweep resets that retry budget.
     """
     with _single_flight(repo) as owned:
         if not owned:
             return {"ran": False, "reason": "already_running"}
+        check = contains or commit_contains
+        # Read before the run: the runner checks out this HEAD or a later one.
+        head_before = _head_oid(repo)
+        stale = _resweep_stale_hold(repo, head_before, check)
+        noted: dict[str, Any] = {} if stale is None else {STALE_HOLD_KEY: stale}
         entries, unreadable = _snapshot(repo)
         if not entries and not unreadable:
-            return {"ran": False, "reason": "queue_empty"}
+            return {"ran": False, "reason": "queue_empty", **noted}
         now = time.time()
         eligible = [row for row in entries if _eligible(row[2], now)]
         if not eligible and not unreadable:
-            return {"ran": False, "reason": "nothing_promoted", "kept_count": len(entries)}
-        # Read before the run: the runner checks out this HEAD or a later one.
-        head_before = _head_oid(repo)
+            return {
+                "ran": False, "reason": "nothing_promoted", "kept_count": len(entries), **noted,
+            }
         tests = sorted({test for _path, _raw, entry in eligible for test in entry["tests"]})
         started = clock()
         # NF-2026-02754: background work queues for host heavy slots behind every live
@@ -1450,24 +1527,23 @@ def _sweep_queue(
             status, cause = STATUS_RED, "unreadable_queue_entry"
         duration = round(max(0.0, clock() - started), 3)
         sweep_head = _oid((evidence or {}).get("sweep_head")) or head_before
-        check = contains or commit_contains
         covered = [row for row in eligible if _covered(repo, row[2], sweep_head, now, check)]
         # NF-2026-02914: an unnamed environment outcome proves nothing about nodes an
         # earlier red named: such a hold stays, and so do the entries it requires.
         named_hold_kept = False
         if status == STATUS_ENVIRONMENT and cause.startswith(CAUSE_UNNAMED_AFTER_NARROWING):
             covered, named_hold_kept = _without_named_hold_entries(repo, covered)
-        # NF-2026-02854: only a non-green sweep blames, so only it looks up accept commits.
+        # NF-2026-02854: only a sweep that may hold blames, so only it looks up accept commits.
         caused_by = _caused_by(
             (entry for _path, _raw, entry in eligible),
-            repo=None if status == STATUS_GREEN else repo,
+            repo=None if status in (STATUS_GREEN, STATUS_INCONCLUSIVE) else repo,
             sweep_head=sweep_head,
         )
         swept_ids = [str(entry.get("request_id") or "") for _path, _raw, entry in eligible]
         sweep_id = f"{int(now * 1000):015d}-{uuid.uuid4().hex[:8]}"
         evidence_file = _evidence_dir(repo) / f"{sweep_id}.json"
         evidence_path = evidence_file.relative_to(Path(repo)).as_posix()
-        result: dict[str, Any] = {}
+        result: dict[str, Any] = dict(noted)
         hold_error = ""
         # NF-2026-02708: an explained environment base_red drains too (never holds).
         drain = status in (STATUS_GREEN, STATUS_ENVIRONMENT)
@@ -1484,6 +1560,7 @@ def _sweep_queue(
             hold_error = _write_hold(
                 repo, status, sweep_id, evidence_path, failed, caused_by,
                 clear_requires=[recheck_id, *swept_ids], cause=cause, unaccounted=unaccounted,
+                sweep_head=sweep_head,
             )
             if hold_error:
                 status, cause = STATUS_UNRUNNABLE, f"hold_write_failed:{hold_error}"
@@ -1503,6 +1580,7 @@ def _sweep_queue(
             hold_error = _write_hold(
                 repo, status, sweep_id, evidence_path, failed, caused_by,
                 clear_requires=swept_ids, cause=cause, unaccounted=unaccounted,
+                sweep_head=sweep_head,
             )
         drained = _drain(covered) if drain else set()
         _record_accept_commits(eligible, caused_by)
@@ -1524,12 +1602,19 @@ def _sweep_queue(
             "attempts": attempts,
             "finished_at": time.time(),
         }
+        if stale is not None:
+            record[STALE_HOLD_KEY] = stale
         if cause == CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN and isinstance(evidence, Mapping):
             # NF-2026-02805: the nodes that failed in the union and passed alone.
             polluted = evidence.get(ORDER_DEPENDENT_NODES_KEY)
             record[ORDER_DEPENDENT_NODES_KEY] = (
                 list(polluted[:MAX_REPORTED]) if isinstance(polluted, list) else []
             )
+        cleared = evidence.get(CLEARED_ON_ISOLATED_RERUN_KEY) if isinstance(evidence, Mapping) else None
+        if status == STATUS_RED and isinstance(cleared, list):
+            # NF-2026-02995: the nodes the isolated run on current HEAD found green.
+            record[CLEARED_ON_ISOLATED_RERUN_KEY] = cleared[:MAX_REPORTED]
+            result["cleared_count"] = len(cleared)
         narrowed = evidence.get(NARROWED_KEY) if isinstance(evidence, Mapping) else None
         if isinstance(narrowed, list):
             # NF-2026-02914: every narrowed run, its status, cause and measured last line.
@@ -1541,7 +1626,13 @@ def _sweep_queue(
             "failed_count": len(failed), "attempt_count": len(attempts),
             "duration_seconds": duration,
         })
-        if status != STATUS_GREEN:
+        if status == STATUS_INCONCLUSIVE:
+            retry = _plan_retry(repo, cause, sweep_id)
+            record[RETRY_RESULT_KEY] = retry
+            result[RETRY_RESULT_KEY] = retry
+        else:
+            _clear_retry(repo)
+        if status not in (STATUS_GREEN, STATUS_INCONCLUSIVE):
             reason = hold_reason(status, cause, failed, unaccounted, evidence_path)
             if failed:
                 title = f"Post-accept neighbour sweep {status}: {len(failed)} failing test(s)"
@@ -1575,6 +1666,10 @@ def _sweep_queue(
             _prune_evidence(repo)
         except OSError as exc:
             result["evidence_write_failed"] = type(exc).__name__
+        if status == STATUS_INCONCLUSIVE:
+            # Never written, never kept: only a red hold of an earlier sweep survives it.
+            result["hold"] = _release_infrastructure_hold(repo)
+            return result
         if status in (STATUS_GREEN, STATUS_ENVIRONMENT):
             # NF-2026-02708: an explained environment writes no hold; like a green it
             # releases one whose required entries it drained, or that hold would wait
@@ -1697,6 +1792,7 @@ def _write_hold(
     clear_requires: Sequence[str],
     cause: str = "",
     unaccounted: Sequence[str] = (),
+    sweep_head: str | None = None,
 ) -> str:
     """Set (or extend) the auto-accept hold; ``""`` on success, else the error type.
 
@@ -1705,6 +1801,8 @@ def _write_hold(
     hold this module cannot parse is left in place (it stays held). The hold names
     its ``cause``, the failing nodes or -- when none was named -- the unaccounted
     swept nodes, and the evidence path, in its fields and in :func:`hold_reason`.
+    NF-2026-02995: it also names the ``sweep_head`` it was measured on, so a hold that
+    canonical's accepted commits moved past is re-swept (:func:`_resweep_stale_hold`).
     """
     required = [request_id for request_id in clear_requires if request_id]
     previous = hold_state(repo)
@@ -1725,6 +1823,7 @@ def _write_hold(
             "status": status,
             "cause": cause,
             "sweep_id": sweep_id,
+            "sweep_head": _oid(sweep_head),
             "evidence_path": evidence_path,
             "failing_tests": list(failed[:20]),
             "failed_count": len(failed),
@@ -1783,6 +1882,265 @@ def _release_hold(repo: Any, drained: set[str]) -> bool:
     return False
 
 
+# --- NF-2026-02995: infrastructure outcomes, the retry and the stale hold ------------
+
+
+def _infrastructure_error(exc: BaseException) -> str:
+    """The type name when ``exc`` is a git subprocess timeout or error, else ``""``.
+
+    A git child that timed out (:class:`worker_workspace.GitCommandTimeout`, a raw
+    :class:`subprocess.TimeoutExpired` or :class:`TimeoutError`) or a failed git process
+    (any exception whose ``argv`` / ``cmd`` runs ``git``) says nothing about the tests.
+    Every other exception keeps the NF-2026-02621 unrunnable outcome, which holds.
+    """
+    if isinstance(exc, _INFRASTRUCTURE_ERRORS):
+        return type(exc).__name__
+    for attribute in ("argv", "cmd"):
+        argv = getattr(exc, attribute, None)
+        if isinstance(argv, (list, tuple)) and argv and isinstance(argv[0], (str, os.PathLike)):
+            if Path(argv[0]).name.lower() in _GIT_EXECUTABLES:
+                return type(exc).__name__
+    return ""
+
+
+def _infrastructure_rows(rows: Any) -> str:
+    """Why a red that named nothing never judged its tests, from its runner rows; else ``""``.
+
+    ``runner_timed_out`` when every red row timed out; ``runner_crashed`` when every red
+    row timed out or ended without an exit code (killed, crashed, no report) or by a signal
+    (a negative code). A red row with an ordinary non-zero exit ran its tests: ``""``.
+    """
+    red = _red_rows(rows)
+    if not red:
+        return ""
+    if all(row.get("timed_out") is True for row in red):
+        return "runner_timed_out"
+
+    def crashed(row: Mapping[str, Any]) -> bool:
+        code = row.get("returncode")
+        if row.get("timed_out") is True or code is None:
+            return True
+        return isinstance(code, int) and not isinstance(code, bool) and code < 0
+
+    return "runner_crashed" if all(crashed(row) for row in red) else ""
+
+
+def _is_infrastructure_hold(hold: Mapping[str, Any]) -> bool:
+    """A hold an infrastructure failure wrote: no failing node, an infrastructure cause.
+
+    Before NF-2026-02995 a git timeout ended ``unrunnable`` under
+    ``sweep_unrunnable:<type>`` and held; such a hold is recognised by that type.
+    """
+    if hold.get("failing_tests"):
+        return False
+    cause = hold.get("cause")
+    if not isinstance(cause, str):
+        return False
+    if cause.startswith(f"{CAUSE_INFRASTRUCTURE}:"):
+        return True
+    legacy = {f"sweep_unrunnable:{error.__name__}" for error in _INFRASTRUCTURE_ERRORS}
+    return hold.get("status") == STATUS_UNRUNNABLE and cause in legacy
+
+
+def _release_infrastructure_hold(repo: Any) -> bool:
+    """An inconclusive sweep never keeps a hold an infrastructure failure wrote.
+
+    ``True`` while a hold remains: a hold naming failing tests (a real red, re-checked by
+    its own entries and :func:`_resweep_stale_hold`) or one this module cannot read stays.
+    """
+    hold = hold_state(repo)
+    if hold is None:
+        return False
+    if not _is_infrastructure_hold(hold):
+        return True
+    try:
+        hold_path(repo).unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _retry_path(repo: Any) -> Path:
+    return runtime_dir(repo) / RETRY_STATE_FILE
+
+
+def _clear_retry(repo: Any) -> None:
+    """A conclusive sweep resets the inconclusive retry budget."""
+    with contextlib.suppress(OSError):
+        _retry_path(repo).unlink()
+
+
+def _plan_retry(repo: Any, cause: str, sweep_id: str) -> dict[str, Any]:
+    """Persist the next inconclusive retry: bounded exponential backoff, bounded count.
+
+    Attempt ``n`` waits ``min(RETRY_BASE_SECONDS * 2 ** (n - 1), RETRY_MAX_SECONDS)``.
+    Past :data:`MAX_INCONCLUSIVE_RETRIES` nothing more is scheduled (``reason`` names it);
+    the entries stay queued for the next promotion's sweep. An unreadable state file
+    counts as attempt 0 (a retry is never lost to it).
+    """
+    previous = 0
+    try:
+        state = json.loads(_retry_path(repo).read_bytes())
+        count = state.get("attempt") if isinstance(state, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            previous = count
+    except (OSError, ValueError):
+        previous = 0
+    attempt = previous + 1
+    if attempt > MAX_INCONCLUSIVE_RETRIES:
+        return {
+            "scheduled": False, "reason": "retry_budget_exhausted",
+            "attempt": previous, "max_attempts": MAX_INCONCLUSIVE_RETRIES, "cause": cause,
+        }
+    delay = min(RETRY_BASE_SECONDS * 2 ** (attempt - 1), RETRY_MAX_SECONDS)
+    plan: dict[str, Any] = {
+        "schema_id": RETRY_SCHEMA_ID, "attempt": attempt,
+        "max_attempts": MAX_INCONCLUSIVE_RETRIES, "delay_seconds": delay,
+        "due_at": time.time() + delay, "cause": cause, "sweep_id": sweep_id,
+    }
+    try:
+        _write_json_replace(_retry_path(repo), plan)
+    except OSError as exc:
+        plan["state_write_failed"] = type(exc).__name__
+    return {**plan, "scheduled": False, "reason": None}
+
+
+def start_retry_timer(delay: float, target: Callable[[], Any]) -> None:
+    """The production retry: one daemon timer running ``target`` after ``delay`` seconds."""
+
+    def guarded() -> None:
+        with contextlib.suppress(Exception):
+            target()
+
+    timer = threading.Timer(max(0.0, float(delay)), guarded)
+    timer.daemon = True
+    timer.name = "aiworkhub-post-accept-neighbour-sweep-retry"
+    timer.start()
+
+
+def _hold_sweep_head(repo: Any, hold: Mapping[str, Any]) -> str | None:
+    """The HEAD the hold's sweep ran on: its own field, else its evidence record's."""
+    head = _oid(hold.get("sweep_head"))
+    if head is not None:
+        return head
+    record = _hold_evidence(repo, hold)
+    return _oid(record.get("sweep_head")) if record else None
+
+
+def _hold_evidence(repo: Any, hold: Mapping[str, Any]) -> dict[str, Any]:
+    """The hold's evidence record when it lies in this module's evidence folder, else ``{}``."""
+    relative = hold.get("evidence_path")
+    if not isinstance(relative, str) or not relative:
+        return {}
+    try:
+        folder = _evidence_dir(repo).resolve()
+        path = (Path(repo) / relative).resolve()
+        if path.parent != folder or path.stat().st_size > MAX_HOLD_EVIDENCE_BYTES:
+            return {}
+        record = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _hold_tests(repo: Any, hold: Mapping[str, Any], record: Mapping[str, Any]) -> list[str]:
+    """What a re-sweep of ``hold`` runs: its still-queued entries' tests plus its named nodes.
+
+    The hold lists at most 20 nodes; its evidence's NeedFix lists up to :data:`MAX_REPORTED`
+    and its re-check entry the whole list, so all three are joined (bounded).
+    """
+    tests: list[str] = []
+    required = hold.get("clear_requires")
+    for request_id in required if isinstance(required, list) else ():
+        if not isinstance(request_id, str) or not request_id:
+            continue
+        try:
+            entry = json.loads(_entry_path(repo, request_id).read_bytes())
+        except (OSError, ValueError):
+            continue
+        listed = entry.get("tests") if isinstance(entry, dict) else None
+        tests.extend(test for test in listed or () if isinstance(test, str) and test)
+    needfix = record.get("needfix")
+    for source in (needfix if isinstance(needfix, Mapping) else {}, hold):
+        for key in ("failing_tests", "unaccounted_tests"):
+            listed = source.get(key)
+            if isinstance(listed, list):
+                tests.extend(test for test in listed if isinstance(test, str) and test)
+    return list(dict.fromkeys(tests))[:MAX_ENTRY_TESTS]
+
+
+def hold_may_be_stale(repo: Any) -> bool:
+    """A held lane whose sweep ran on a HEAD other than canonical's: worth a re-sweep.
+
+    Cheap (no git): :func:`_resweep_stale_hold` proves the ancestry inside the sweep.
+    """
+    hold = hold_state(repo)
+    if hold is None:
+        return False
+    swept, head = _hold_sweep_head(repo, hold), _head_oid(repo)
+    return swept is not None and head is not None and swept != head
+
+
+def _resweep_stale_hold(
+    repo: Any, head: str | None, contains: Callable[[Any, str, str], bool]
+) -> dict[str, Any] | None:
+    """Queue a re-sweep of a hold whose swept HEAD is behind canonical; ``None`` if none is due.
+
+    The hold was measured on an older HEAD that canonical's accepted commits have since
+    moved past, so it is re-checked instead of kept: one promoted entry
+    (:data:`RESWEEP_REQUEST_ID`) on ``head`` carries the hold's tests, and the hold now
+    requires it, so the sweep that runs it either releases the hold (green) or replaces
+    it with one naming only the nodes still red on ``head``. An unknown swept HEAD, an
+    unprovable ancestry or an unreadable hold keeps the hold as it is (fail closed).
+    """
+    hold = hold_state(repo)
+    if hold is None or head is None:
+        return None
+    swept = _hold_sweep_head(repo, hold)
+    if swept is None or swept == head:
+        return None
+    try:
+        behind = contains(repo, swept, head) is True
+    except Exception:  # noqa: BLE001 -- unprovable ancestry keeps the hold
+        behind = False
+    outcome: dict[str, Any] = {"queued": False, "hold_sweep_head": swept, "sweep_head": head}
+    if not behind:
+        return {**outcome, "reason": "ancestry_unproven"}
+    if not isinstance(hold.get("clear_requires"), list):
+        return {**outcome, "reason": "hold_unparsed"}
+    request_id = f"{RESWEEP_REQUEST_ID}:{hold.get('sweep_id') or swept}:{head[:12]}"
+    if _entry_path(repo, request_id).exists():
+        return {**outcome, "reason": "already_queued", "request_id": request_id}
+    record = _hold_evidence(repo, hold)
+    tests = _hold_tests(repo, hold, record)
+    if not tests:
+        return {**outcome, "reason": "hold_tests_unknown"}
+    needfix = record.get("needfix")
+    caused = needfix.get("caused_by") if isinstance(needfix, Mapping) else None
+    caused_by = [dict(row) for row in caused or () if isinstance(row, Mapping)]
+    try:
+        # The hold requires the re-sweep first: a re-sweep entry the hold did not require
+        # could drain without ever releasing it.
+        data = json.loads(hold_path(repo).read_bytes())
+        if not isinstance(data, dict) or not isinstance(data.get("clear_requires"), list):
+            return {**outcome, "reason": "hold_unparsed"}
+        data["clear_requires"] = sorted(dict.fromkeys([
+            *(item for item in data["clear_requires"] if isinstance(item, str) and item),
+            request_id,
+        ]))
+        data["resweep"] = {"request_id": request_id, "sweep_head": head, "at": time.time()}
+        _write_json_replace(hold_path(repo), data)
+        enqueue(
+            repo, request_id=request_id, task_id="", canonical_head=head,
+            promoted_commit=head, changed_paths=(), tests=tests, caused_by=caused_by,
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        return {**outcome, "reason": f"resweep_enqueue_failed:{type(exc).__name__}"}
+    return {**outcome, "queued": True, "request_id": request_id, "test_count": len(tests)}
+
+
 def _execute_with_rerun(
     execute: Callable[[tuple[str, ...]], Mapping[str, Any]],
     tests: tuple[str, ...],
@@ -1809,12 +2167,22 @@ def _execute_with_rerun(
     NF-2026-02914: a red whose first run and rerun both named no node is narrowed
     (:func:`_narrowed`): one more bounded run per test file, until a node is named, else an
     environment outcome with the measured cause that does not hold the lane.
+
+    NF-2026-02995: the third run is the hold's truth check. It runs on the canonical HEAD
+    the executor checks out at that moment (the newest of the sweep), and when its names
+    are complete only the nodes still red there are the red; the rest clear and are kept
+    under :data:`CLEARED_ON_ISOLATED_RERUN_KEY`. A run that ends for an infrastructure
+    reason -- a git timeout or error on any run, or a rerun / isolated run whose every red
+    row timed out or crashed without naming a node -- makes the sweep
+    :data:`STATUS_INCONCLUSIVE`: it never confirms or excuses a red, so it never holds.
     """
     started = clock()
-    status, failed, cause, evidence, complete, tail, text = _execute_detailed(execute, tests)
+    status, failed, cause, evidence, complete, tail, text, infra = _execute_outcome(
+        execute, tests
+    )
     attempts = [_attempt_record(
         1, status, cause, failed, tests, False, clock() - started,
-        output_tail=tail, failure_text=text,
+        output_tail=tail, failure_text=text, infrastructure=infra,
     )]
     if status != STATUS_RED:
         return status, failed, cause, evidence, attempts
@@ -1822,40 +2190,77 @@ def _execute_with_rerun(
     variant = getattr(execute, SERIAL_VARIANT_ATTR, None)
     runner = variant if callable(variant) else execute
     started = clock()
-    again, again_failed, again_cause, again_evidence, again_complete, again_tail, again_text = (
-        _execute_detailed(runner, rerun_tests)
-    )
+    (again, again_failed, again_cause, again_evidence, again_complete, again_tail, again_text,
+     again_infra) = _execute_outcome(runner, rerun_tests)
     serial, serial_reason = _serial_outcome(variant)
     attempts.append(_attempt_record(
         2, again, again_cause, again_failed, rerun_tests, serial, clock() - started,
         serial_reason=serial_reason, output_tail=again_tail, failure_text=again_text,
+        infrastructure=again_infra,
     ))
     if again == STATUS_GREEN:
         green = _headed(again_evidence, evidence)
         return STATUS_GREEN, [], CAUSE_LOAD_FLAKE_RERUN_GREEN, green, attempts
+    if again == STATUS_INCONCLUSIVE or (failed and again == STATUS_RED and again_infra):
+        return STATUS_INCONCLUSIVE, [], _infrastructure_cause(again_cause, again_infra), (
+            evidence
+        ), attempts
     if again == STATUS_RED and again_failed:
         red_evidence = _headed(again_evidence, evidence)
         if again_complete:
             polluted = tuple(again_failed)
             started = clock()
-            third, third_failed, third_cause, third_evidence, _c, third_tail, third_text = (
-                _execute_detailed(runner, polluted)
-            )
+            (third, third_failed, third_cause, third_evidence, third_complete, third_tail,
+             third_text, third_infra) = _execute_outcome(runner, polluted)
             serial, serial_reason = _serial_outcome(variant)
             attempts.append(_attempt_record(
                 3, third, third_cause, third_failed, polluted, serial, clock() - started,
                 serial_reason=serial_reason, output_tail=third_tail, failure_text=third_text,
+                infrastructure=third_infra,
             ))
             if third == STATUS_GREEN:
                 isolated = {**(_headed(third_evidence, red_evidence) or {})}
                 isolated[ORDER_DEPENDENT_NODES_KEY] = list(polluted)
                 return STATUS_GREEN, [], CAUSE_ORDER_DEPENDENT_ISOLATED_GREEN, isolated, attempts
+            if third == STATUS_INCONCLUSIVE or (third == STATUS_RED and third_infra):
+                return STATUS_INCONCLUSIVE, [], _infrastructure_cause(third_cause, third_infra), (
+                    red_evidence
+                ), attempts
+            still = _still_red(polluted, third, third_failed, third_complete)
+            if still:
+                truth = {**(_headed(third_evidence, red_evidence) or {})}
+                truth[CLEARED_ON_ISOLATED_RERUN_KEY] = [
+                    node for node in polluted if node not in still
+                ]
+                return STATUS_RED, still, third_cause, truth, attempts
         return STATUS_RED, again_failed, again_cause, red_evidence, attempts
     if not failed and again == STATUS_RED:
         # NF-2026-02914: both runs ran and named no node -- narrow instead of holding
         # forever. A rerun that did not run (unrunnable, unparsed) keeps the first red.
         return _narrowed(runner, variant, tests, evidence, attempts, clock)
     return status, failed, cause, evidence, attempts
+
+
+def _still_red(
+    polluted: Sequence[str], status: str, failed: Sequence[str], complete: bool
+) -> list[str]:
+    """NF-2026-02995: the isolated run's red nodes, in ``polluted`` order; ``[]`` when unknown.
+
+    Only a red whose names are complete and all among the isolated nodes narrows the hold;
+    anything else (unnamed, capped, a name outside the isolated set) proves nothing and the
+    caller keeps the rerun's red (fail closed).
+    """
+    named = set(failed)
+    if status != STATUS_RED or not complete or not named or not named <= set(polluted):
+        return []
+    return [node for node in polluted if node in named]
+
+
+def _infrastructure_cause(cause: str, infra: str) -> str:
+    """The cause an inconclusive outcome records: the run's own when it already names it."""
+    if cause.startswith(f"{CAUSE_INFRASTRUCTURE}:"):
+        return cause
+    return f"{CAUSE_INFRASTRUCTURE}:{infra or 'unknown'}"
 
 
 def _narrow_groups(tests: Sequence[str]) -> list[tuple[str, ...]]:
@@ -1914,6 +2319,9 @@ def _narrowed(
     (``_sweep_queue`` still keeps a hold that names failing tests). Groups that never ran
     (unrunnable, unparsed) prove nothing: :data:`STATUS_UNRUNNABLE`, which holds.
     Every narrowed run is kept under :data:`NARROWED_KEY` (status, cause, last line).
+    NF-2026-02995: when nothing was named and a run (or, for one entry, the rerun) could
+    not judge its tests for an infrastructure reason, the outcome is
+    :data:`STATUS_INCONCLUSIVE` (retried, never held) instead of an environment outcome.
     """
     groups = _narrow_groups(tests)
     runs: list[dict[str, Any]] = []
@@ -1921,16 +2329,18 @@ def _narrowed(
     unnamed: list[str] = []
     measured = ""
     unrunnable = ""
+    infrastructure = ""
     if len(groups) > 1:
         for group in groups:
             started = clock()
-            status, failed, cause, _evidence, _complete, tail, text = _execute_detailed(
+            status, failed, cause, _evidence, _complete, tail, text, infra = _execute_outcome(
                 runner, group
             )
             serial, serial_reason = _serial_outcome(variant)
             attempts.append(_attempt_record(
                 len(attempts) + 1, status, cause, failed, group, serial, clock() - started,
                 serial_reason=serial_reason, output_tail=tail, failure_text=text,
+                infrastructure=infra,
             ))
             runs.append({
                 "test_count": len(group), "tests": list(group[:HOLD_REASON_NODES]),
@@ -1943,7 +2353,9 @@ def _narrowed(
                 names.extend(failed)
                 continue
             unnamed.extend(group)
-            if status == STATUS_RED:
+            if infra:
+                infrastructure = infrastructure or infra
+            elif status == STATUS_RED:
                 # A run that executed and still named nothing: the measured cause.
                 measured = measured or cause
             else:
@@ -1951,6 +2363,7 @@ def _narrowed(
     else:
         # The caller narrows only after a red rerun that named nothing: it ran.
         latest = attempts[-1].get("cause") if attempts else ""
+        infrastructure = str(attempts[-1].get(INFRASTRUCTURE_KEY) or "") if attempts else ""
         measured = f"not_narrowable:{latest or 'unknown'}"
     narrowed: dict[str, Any] = {
         **(dict(evidence) if isinstance(evidence, Mapping) else {}), NARROWED_KEY: runs,
@@ -1960,6 +2373,9 @@ def _narrowed(
         return STATUS_RED, _merged(names), "neighbour_tests_failed", narrowed, attempts
     if runs and not unnamed:
         return STATUS_GREEN, [], CAUSE_NARROWED_GREEN, narrowed, attempts
+    if infrastructure and not unrunnable:
+        cause = f"{CAUSE_INFRASTRUCTURE}:{infrastructure}"
+        return STATUS_INCONCLUSIVE, [], cause, narrowed, attempts
     if not measured:
         # No narrowed run executed and judged anything: unknown is never environment.
         return (
@@ -2004,6 +2420,7 @@ def _attempt_record(
     serial_reason: str = "",
     output_tail: str = "",
     failure_text: str = "",
+    infrastructure: str = "",
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "attempt": number,
@@ -2018,6 +2435,9 @@ def _attempt_record(
     }
     if serial_reason:
         record["serial_reason"] = serial_reason
+    if infrastructure:
+        # NF-2026-02995: why this run could not judge its tests (git timeout, crashed row).
+        record[INFRASTRUCTURE_KEY] = infrastructure
     if status != STATUS_GREEN:
         # NF-2026-02668: every red (or unrunnable) attempt carries what its run printed;
         # ``""`` when the run left no output this module may record.
@@ -2057,12 +2477,34 @@ def _execute_detailed(
     (:func:`_rows_of`); failing nodes are also read from the run's own output
     (:func:`_output_failures`), never from a reason string echoing the argv.
     """
+    status, failed, cause, evidence, complete, tail, text, _infra = _execute_outcome(execute, tests)
+    return status, failed, cause, evidence, complete, tail, text
+
+
+def _execute_outcome(
+    execute: Callable[[tuple[str, ...]], Mapping[str, Any]], tests: tuple[str, ...]
+) -> tuple[str, list[str], str, Mapping[str, Any] | None, bool, str, str, str]:
+    """:func:`_execute_detailed` plus the run's infrastructure reason (``""`` when none).
+
+    NF-2026-02995: a git subprocess timeout or error (:func:`_infrastructure_error`) is
+    :data:`STATUS_INCONCLUSIVE` under :data:`CAUSE_INFRASTRUCTURE` and the type name, never
+    a red or unrunnable outcome. A red that named no node and whose every red runner row
+    timed out or crashed (:func:`_infrastructure_rows`) stays red -- it is rerun -- but
+    carries that reason, which decides the sweep only when nothing is ever named.
+    """
     if not tests:
-        return STATUS_GREEN, [], "", None, True, "", ""
+        return STATUS_GREEN, [], "", None, True, "", "", ""
     prefix = accept_neighbour_tests.NEIGHBOUR_FAILURE_PREFIX
     try:
         evidence = execute(tests)
     except Exception as exc:  # noqa: BLE001 -- every failure is named, none is a pass
+        infra = _infrastructure_error(exc)
+        if infra:
+            # The type only: a GitCommandTimeout's text names the host's cwd.
+            return (
+                STATUS_INCONCLUSIVE, [], f"{CAUSE_INFRASTRUCTURE}:{infra}", None, False,
+                "", "", infra,
+            )
         text = str(exc)
         rows = _rows_of(exc)
         lastfailed = getattr(exc, LASTFAILED_ATTR, None)
@@ -2075,18 +2517,28 @@ def _execute_detailed(
                 from_output,
             )
             complete = bool(named) and _count(payload.get("failed_omitted")) == 0
+            # NF-2026-02995: a capped refusal is complete too when the names merged from
+            # its rows, lastfailed and output reach its own failed_count -- else a large
+            # red never reaches the isolated truth check and holds every capped name.
+            total = _count(payload.get("failed_count"))
+            complete = complete or (bool(named) and total is not None and 0 < total <= len(failed))
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return STATUS_RED, failed, cause, None, complete, tail, failure
+            infra = "" if failed else _infrastructure_rows(rows)
+            return STATUS_RED, failed, cause, None, complete, tail, failure, infra
         if _red_rows(rows):
             tail, failure, from_output = _attempt_output_named({}, rows, tests)
             failed = _merged(_row_failures(rows), lastfailed, from_output)
             cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-            return STATUS_RED, failed, cause, None, False, tail, failure
+            infra = "" if failed else _infrastructure_rows(rows)
+            return STATUS_RED, failed, cause, None, False, tail, failure, infra
         # Only the type: the text can carry host paths or user names, and this cause
         # lands in evidence that can become a NeedFix in a public repository.
-        return STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False, "", ""
+        return (
+            STATUS_UNRUNNABLE, [], f"sweep_unrunnable:{type(exc).__name__}", None, False,
+            "", "", "",
+        )
     if not isinstance(evidence, Mapping):
-        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False, "", ""
+        return STATUS_UNRUNNABLE, [], "sweep_evidence_unparsed", None, False, "", "", ""
     base_red = evidence.get("base_red")
     if base_red:
         nodes = _test_ids(base_red.get("nodes") if isinstance(base_red, Mapping) else None)
@@ -2099,16 +2551,18 @@ def _execute_detailed(
             # NF-2026-02708: canonical's untracked git state, not its HEAD, failed these.
             return (
                 STATUS_ENVIRONMENT, failed, CAUSE_BASE_RED_CANONICAL_UNTRACKED, evidence,
-                True, *output,
+                True, *output, "",
             )
         cause = "red_on_canonical_head" if failed else "failures_unparsed"
-        return STATUS_RED, failed, cause, evidence, bool(nodes), *output
+        return STATUS_RED, failed, cause, evidence, bool(nodes), *output, ""
     if evidence.get("passed") is not True:
-        tail, failure, from_output = _attempt_output_named({}, evidence.get("validation"), tests)
+        rows = evidence.get("validation")
+        tail, failure, from_output = _attempt_output_named({}, rows, tests)
         failed = _merged(_evidence_failures(evidence), from_output)
         cause = "neighbour_tests_failed" if failed else "failures_unparsed"
-        return STATUS_RED, failed, cause, evidence, False, tail, failure
-    return STATUS_GREEN, [], "", evidence, True, "", ""
+        infra = "" if failed else _infrastructure_rows(rows)
+        return STATUS_RED, failed, cause, evidence, False, tail, failure, infra
+    return STATUS_GREEN, [], "", evidence, True, "", "", ""
 
 
 def canonical_untracked_explanation(repo: Any, tree: Any, evidence: Any) -> list[str]:

@@ -131,17 +131,21 @@ def test_a_plain_load_flake_green_has_no_polluted_list(hub: Path) -> None:
 # --- fail closed ----------------------------------------------------------------------
 
 
-def test_a_red_attempt_three_keeps_attempt_twos_red_and_hold(hub: Path) -> None:
+def test_a_red_attempt_three_holds_only_the_nodes_still_red(hub: Path) -> None:
+    # NF-2026-02995: attempt 3 is the hold's truth check on current HEAD; a complete red
+    # there holds only what it names, and the node it found green clears.
     _enqueue(hub)
     execute = _Scripted(_refusal(_A, _B), _refusal(_A, _B), _refusal(_B))
     result = sweep.run_sweep(hub, execute=execute)
     assert result["status"] == sweep.STATUS_RED and result["hold"] is True
     assert result["cause"] == "neighbour_tests_failed" and result["attempt_count"] == 3
     hold = sweep.hold_state(hub)
-    assert hold is not None and hold["failing_tests"] == [_A, _B]
-    assert sweep.ORDER_DEPENDENT_NODES_KEY not in _record(hub, result)
+    assert hold is not None and hold["failing_tests"] == [_B]
+    record = _record(hub, result)
+    assert sweep.ORDER_DEPENDENT_NODES_KEY not in record
+    assert record[sweep.CLEARED_ON_ISOLATED_RERUN_KEY] == [_A]
     [recheck] = sweep.queued_entries(hub)
-    assert recheck["tests"] == [_A, _B]
+    assert recheck["tests"] == [_B]
 
 
 @pytest.mark.parametrize(
