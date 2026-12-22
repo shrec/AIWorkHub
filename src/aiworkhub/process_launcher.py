@@ -12494,7 +12494,7 @@ class ProcessManager:
         """
 
         projections = _promotion_version_projections(
-            self.repo, Path(workspace.path), changed
+            self.repo, Path(workspace.path), changed, workspace=workspace
         )
         return refuse_version_regression(projections)
 

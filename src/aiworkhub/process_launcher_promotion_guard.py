@@ -226,8 +226,35 @@ def _extract_projection_version(relative: str, text: str) -> str | None:
     return None
 
 
+_BASE_OID_RE = re.compile(r"[0-9a-fA-F]{7,64}")
+
+
+def _workspace_version_base_reader(
+    workspace: Any,
+) -> Callable[[str], str | None] | None:
+    """Reader of file text at the candidate's pinned base, or ``None`` without one.
+
+    NF-2026-02919: the base is the commit the candidate was seeded from; the
+    pin is read from the authority repo (``workspace.repo``), never from the
+    candidate's own ``.git``.
+    """
+
+    base_oid = getattr(workspace, "base_oid", None)
+    base_repo = getattr(workspace, "repo", None)
+    if not base_repo or not isinstance(base_oid, str) or not _BASE_OID_RE.fullmatch(base_oid):
+        return None
+    try:
+        return _git_base_reader(Path(base_repo), base_oid)
+    except (TypeError, ValueError):
+        return None
+
+
 def _promotion_version_projections(
-    repo_root: Path, workspace_root: Path, changed: Iterable[str]
+    repo_root: Path,
+    workspace_root: Path,
+    changed: Iterable[str],
+    workspace: Any = None,
+    base_reader: Callable[[str], str | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``{file, candidate_version, canonical_version}`` projections.
 
@@ -238,10 +265,18 @@ def _promotion_version_projections(
     worktree (the exact bytes ``promote`` would write); an unreadable or
     unparseable candidate value for such a file is left empty so the guard fails
     closed (``unverifiable``) rather than promoting a version it cannot verify.
+
+    NF-2026-02919: a candidate whose version equals its own BASE version never
+    changed that line (the accept-time three-way merge keeps canonical's), so
+    its stale value is not a regression and the file is skipped.  Only a
+    successfully parsed candidate AND base value that are equal skip; a missing,
+    unreadable or unparseable base keeps the file projected as before.
     """
 
     repo_root = Path(repo_root)
     workspace_root = Path(workspace_root)
+    if base_reader is None and workspace is not None:
+        base_reader = _workspace_version_base_reader(workspace)
     projections: list[dict[str, Any]] = []
     for raw in changed or ():
         relative = str(raw).replace("\\", "/")
@@ -261,6 +296,18 @@ def _promotion_version_projections(
             candidate_version = _extract_projection_version(relative, candidate_text)
         except (OSError, UnicodeError):
             candidate_version = None
+        if candidate_version is not None and base_reader is not None:
+            try:
+                base_text = base_reader(relative)
+                base_version = (
+                    None
+                    if base_text is None
+                    else _extract_projection_version(relative, base_text)
+                )
+            except (OSError, UnicodeError, ValueError):
+                base_version = None
+            if base_version is not None and base_version == candidate_version:
+                continue
         projections.append(
             {
                 "file": relative,
