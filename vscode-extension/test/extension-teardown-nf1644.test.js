@@ -243,6 +243,12 @@ function preflightCapturesStderrWithoutPipes() {
       assert.deepStrictEqual(stdio, ["ignore", "ignore", "ignore"], "stderr is dropped, never piped");
     }
     assert.ok(!fs.existsSync(path.join(root, "missing-tmp")), "no capture file or directory appears");
+
+    // NF-2026-03036: a missing path longer than the 200-char bound must still report the code.
+    const longMissing = internals._preflightPythonCandidate(
+      path.join(root, "d".repeat(120), "e".repeat(120), "missing-python"), [], root);
+    assert.ok(longMissing.error.length <= 200, "the error field stays bounded");
+    assert.match(longMissing.error, /ENOENT/, "the error code survives a long path");
   } finally {
     childProcess.spawnSync = originalSpawnSync;
     for (const [key, value] of savedTemp) {

@@ -1347,6 +1347,19 @@ function preflightTimeoutMs(raw = process.env[PYTHON_PREFLIGHT_TIMEOUT_ENV]) {
   return value;
 }
 
+// NF-2026-03036: Node words a spawn failure "spawnSync <full path> ENOENT", so a plain
+// 200-char head cut drops the code on a long path. When the message must be cut, the
+// head is shortened and the (bounded) err.code is kept as the tail. Result is <= 200 chars.
+const PREFLIGHT_ERROR_MAX_CHARS = 200;
+function _boundedPreflightError(err) {
+  const message = String((err && err.message) || "spawn_failed");
+  if (message.length <= PREFLIGHT_ERROR_MAX_CHARS) return message;
+  const code = err && typeof err.code === "string" ? err.code.slice(0, 40) : "";
+  if (!code) return message.slice(0, PREFLIGHT_ERROR_MAX_CHARS);
+  const tail = `... ${code}`;
+  return message.slice(0, PREFLIGHT_ERROR_MAX_CHARS - tail.length) + tail;
+}
+
 // Run a single candidate Python through the preflight gate: "import
 // aiworkhub.server". Returns {ok, candidate, ...diagnosticFields}. Never
 // leaks secrets or host-absolute paths into diagnostic strings.
@@ -1390,7 +1403,7 @@ function _preflightPythonCandidate(command, extraArgs, runtimeDir = extensionRun
       return {
         ok: false,
         candidate: command,
-        error: String((result.error && result.error.message) || "spawn_failed").slice(0, 200),
+        error: _boundedPreflightError(result.error),
       };
     }
     if (result.status === 0) {
@@ -1414,7 +1427,7 @@ function _preflightPythonCandidate(command, extraArgs, runtimeDir = extensionRun
     return {
       ok: false,
       candidate: command,
-      error: String((err && err.message) || "spawn_failed").slice(0, 200),
+      error: _boundedPreflightError(err),
     };
   } finally {
     if (typeof stderrFd === "number") {
@@ -1470,7 +1483,7 @@ function _preflightPythonCandidateAsync(command, extraArgs, runtimeDir = extensi
       resolve({
         ok: false,
         candidate: command,
-        error: String(err.message || "spawn_failed").slice(0, 200),
+        error: _boundedPreflightError(err),
       });
     });
   });
