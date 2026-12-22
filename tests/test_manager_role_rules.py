@@ -35,9 +35,9 @@ ROLE_STATEMENTS = (
     "nothing accumulates",
     "Acceptance is decided by measurement",
     "does not ask the owner to approve a production accept",
-    # NF-2026-01126: the worktree merge-risk rule replaced the sequential-work rule.
-    "Launch worktree cards in parallel even when allowed_writes overlap",
-    "overlap is an advisory merge_risk",
+    # NF-2026-03019: launch serializes a source overlap (replacing NF-2026-01126).
+    "Launch serializes source-overlapping worktree cards",
+    "overlap stays an advisory merge_risk",
     "A card's allowed_writes must include the tests that assert the contract it changes",
     "the production call sites it must wire",
     "it is never a requirement that one vendor review another",
@@ -57,12 +57,16 @@ SELF_HOSTING_ROLE_STATEMENTS = (
 )
 
 
-# NF-2026-01126: every fragment of the worktree merge-risk launch rule.
+# NF-2026-03019 (replacing NF-2026-01126): every fragment of the launch rule
+# that serializes a source overlap and keeps test/doc overlap advisory.
 PARALLEL_LAUNCH_STATEMENTS = (
-    "Launch worktree cards in parallel even when allowed_writes overlap",
-    "overlap is an advisory merge_risk",
-    "the accept-time three-way merge plus combined-tree revalidation is the gate",
-    "a real hunk conflict fails closed into rework of the later card",
+    "Launch serializes source-overlapping worktree cards",
+    "a card whose source allowed_writes overlap a processing or review card gets them added to depends_on",
+    "starts no worker and is refused as serialized_behind",
+    "dependency autolaunch starts it once they are accepted",
+    "parallel_overlap=true launches in parallel with merge_risks reported",
+    "test-only or doc-only overlap stays an advisory merge_risk",
+    "the accept-time three-way merge plus combined-tree revalidation stays the gate",
     "only in-place canonical writers (no worktree) own their scope exclusively",
     "unmet dependencies still serialize",
 )
@@ -267,17 +271,19 @@ def test_role_precedes_the_tool_protocol_in_the_canonical() -> None:
 
 
 def test_parallel_launch_rule_is_the_worktree_merge_risk_rule() -> None:
-    """NF-2026-01126: overlapping allowed_writes no longer serialize worktree
-    cards; overlap is an advisory merge_risk, the accept-time three-way merge
-    plus combined-tree revalidation is the gate, and only in-place canonical
-    writers keep exclusive scope. Unmet dependencies still serialize."""
+    """NF-2026-03019: a source overlap with a processing/review card serializes
+    the launch (depends_on, serialized_behind, dependency autolaunch) unless the
+    launch passes parallel_overlap=true; test/doc-only overlap stays an advisory
+    merge_risk and only in-place canonical writers keep exclusive scope. The
+    NF-2026-01126 launch-in-parallel-despite-overlap rule is retired."""
     canonical = instr.render_canonical()
     for statement in PARALLEL_LAUNCH_STATEMENTS:
         assert statement in canonical, statement
-    # The retired rule must be gone from the canonical and every projection.
+    # The retired rules must be gone from the canonical and every projection.
     for retired in (
         "Launch in parallel only cards whose allowed_writes do not overlap",
         "two cards that need the same file are sequential work",
+        "Launch worktree cards in parallel even when allowed_writes overlap",
     ):
         assert retired not in canonical, retired
         for provider, text in instr.render_all().items():

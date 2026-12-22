@@ -10062,6 +10062,7 @@ def aiworkhub_agent_launch_task(
     model: str | None = None,
     owner_prompt: str = "",
     timeout_seconds: int = 7200,
+    parallel_overlap: bool = False,
 ) -> dict[str, Any]:
     """DUAL-GATED: launch one exact local Claude/Codex worker process.
 
@@ -10089,6 +10090,7 @@ def aiworkhub_agent_launch_task(
         model: Optional model override for the worker; omit to use the adapter default.
         owner_prompt: Optional extra instructions from the launching owner for the worker; default empty.
         timeout_seconds: Compatibility metadata only, default 7200; no provider wall-clock deadline is enforced and the value is echoed in the reply.
+        parallel_overlap: Default false: a card whose source allowed_writes overlap a processing or review card gets them added to depends_on, starts no worker, is refused as serialized_behind and is autolaunched once they are accepted. True launches in parallel anyway with merge_risks reported. Test-only or doc-only overlap never serializes.
     """
 
     # NF-2026-02711: the request id is reserved and returned before provisioning;
@@ -10104,6 +10106,7 @@ def aiworkhub_agent_launch_task(
             owner_prompt=owner_prompt,
             timeout_seconds=timeout_seconds,
             request_id=request_id,
+            parallel_overlap=parallel_overlap,
         )
 
     return _bounded_launch(
@@ -10112,6 +10115,7 @@ def aiworkhub_agent_launch_task(
         spec={"kind": "launch_task", "kwargs": {
             "runner": runner, "topic": topic, "adapter_id": adapter_id, "model": model,
             "owner_prompt": owner_prompt, "timeout_seconds": timeout_seconds,
+            **({"parallel_overlap": True} if parallel_overlap else {}),  # NF-2026-03019
         }},
     )
 
@@ -10126,6 +10130,7 @@ def _launch_task_internal(
     owner_prompt: str = "",
     timeout_seconds: int = 7200,
     request_id: str | None = None,
+    parallel_overlap: bool = False,
 ) -> dict[str, Any]:
     """Launch body shared by aiworkhub_agent_launch_task and a relaunching reject.
 
@@ -10143,6 +10148,7 @@ def _launch_task_internal(
         "model": model,
         "owner_prompt": owner_prompt,
         "timeout_seconds": timeout_seconds,
+        **({"parallel_overlap": True} if parallel_overlap else {}),  # NF-2026-03019
         **({"request_id": request_id} if request_id is not None else {}),
     }
     result = manager.launch(

@@ -150,7 +150,16 @@ from . import runtime_adapters
 # only CLAUDE.md grows. Measured before -> after: CLAUDE.md 10313 -> 10513
 # (+200). The projection cap is raised by exactly that +200 (10332 -> 10532),
 # so its headroom stays the 19 bytes it was before this change.
-CANONICAL_MAX_BYTES = 8532
+#
+# NF-2026-03019 rewrites that same Manager-role line into the launch
+# serialization rule (source overlap serializes behind processing/review cards,
+# parallel_overlap=true overrides, test/doc overlap stays advisory). One line
+# rewritten, nothing absorbed. Measured before -> after on the self-hosting
+# render: canonical 8511 -> 8741, CLAUDE.md 5736 -> 5966, AGENTS.md 5980 ->
+# 6210, copilot 6002 -> 6232 (+230 each). The canonical cap is raised by
+# exactly that +230 (8532 -> 8762) so its headroom is unchanged; the projection
+# cap already bounds the larger render with room to spare.
+CANONICAL_MAX_BYTES = 8762
 PROJECTION_MAX_BYTES = 10532
 # NF-2026-02738: the managed blocks are per seat (render_seat_block) and the
 # full policy, render_canonical(), is written to this generated reference
@@ -339,10 +348,11 @@ POLICY = ToolPolicy(
         "Acceptance is decided by measurement; the manager does not ask the owner to approve a production accept.",
         # NF-2026-02103: the auto-accept lane (src/aiworkhub/auto_accept_lane.py).
         "Clean low/medium candidates (all gates green, zero reviewer defects) are accepted by the auto-accept lane; the manager reviews every candidate with findings or high risk and may revert an auto-accept.",
-        # NF-2026-01126: every launched card runs in its own worktree and accept
-        # three-way merges plus revalidates the combined tree (NF-2026-01381), so
-        # overlap is an advisory merge risk, not a reason to serialize.
-        "Launch worktree cards in parallel even when allowed_writes overlap: overlap is an advisory merge_risk, the accept-time three-way merge plus combined-tree revalidation is the gate, and a real hunk conflict fails closed into rework of the later card; only in-place canonical writers (no worktree) own their scope exclusively, and unmet dependencies still serialize.",
+        # NF-2026-03019 (replacing the NF-2026-01126 parallel-despite-overlap
+        # rule): overlapping source writes failed at accept (promotion_conflict
+        # three times, 1713 s / 747 s accept phases), so launch serializes a
+        # source overlap behind processing/review cards (launch_phase_timing).
+        "Launch serializes source-overlapping worktree cards: a card whose source allowed_writes overlap a processing or review card gets them added to depends_on, starts no worker and is refused as serialized_behind, and dependency autolaunch starts it once they are accepted; parallel_overlap=true launches in parallel with merge_risks reported, test-only or doc-only overlap stays an advisory merge_risk, the accept-time three-way merge plus combined-tree revalidation stays the gate, only in-place canonical writers (no worktree) own their scope exclusively, and unmet dependencies still serialize.",
         "A card's allowed_writes must include the tests that assert the contract it changes and the production call sites it must wire, or correct work is unwinnable.",
         "Multi-model routing allocates work by cost and difficulty; it is never a requirement that one vendor review another.",
         "Record obstacles as NeedFix with measured evidence; never work around them silently.",

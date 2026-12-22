@@ -28,6 +28,17 @@ Incremental collision guard
     change misses and runs the full check, an input whose shape the
     projection cannot describe is never cached (fail closed), and an error
     (unknown candidate) is never cached.  Hits and misses are counted.
+
+Launch serialization (NF-2026-03019)
+    The same verdict names, in ``serialize_behind``, every processing/review
+    worktree card whose overlap with the candidate covers a SOURCE region
+    (``advisory_overlap_path`` keeps test/doc-only overlap advisory).
+    ``serialize_behind_overlap`` -- called by preflight with the verdict it
+    already holds -- records them in the pending card's ``depends_on`` (never
+    closing a cycle) and refuses with ``serialized_behind:<ids>`` before claim;
+    dependency autolaunch starts the card once they are accepted.  An explicit
+    ``parallel_overlap=True`` launch (``request_parallel_overlap``) keeps the
+    parallel launch and its ``merge_risks``.
 """
 
 from __future__ import annotations
@@ -37,6 +48,7 @@ import copy
 import functools
 import hashlib
 import json
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -108,6 +120,8 @@ class LaunchPhaseRecorder:
         self._frozen: dict[str, Any] | None = None
         self._persisted: dict[str, Any] | None = None
         self.collision_guard_cache = {"hits": 0, "misses": 0, "uncacheable": 0}
+        # NF-2026-03019: the launch's explicit parallel_overlap override.
+        self.parallel_overlap = False
 
     def lap(self, phase: str) -> None:
         _check_phase(phase)
@@ -214,6 +228,18 @@ def mark_claim() -> None:
     recorder = _ACTIVE.get()
     if recorder is not None:
         recorder.mark_claim()
+
+
+def request_parallel_overlap(parallel_overlap: bool) -> None:
+    """Bind the launch's explicit ``parallel_overlap`` choice (NF-2026-03019).
+
+    ``ProcessManager.launch`` calls this with its own argument; preflight reads
+    it through ``serialize_behind_overlap`` on the same launch's recorder, so
+    the choice is scoped to exactly one launch and never leaks to another.
+    """
+    recorder = _ACTIVE.get()
+    if recorder is not None:
+        recorder.parallel_overlap = bool(parallel_overlap)
 
 
 def annotate_event(event: dict[str, Any]) -> dict[str, Any]:
@@ -366,6 +392,7 @@ def collision_inputs_digest(
             core.task_store.canonical_status,
             core.task_plan.writes_canonical_tree,
             _compute_launch_collision_report,
+            advisory_overlap_path,
         )
     ]
     payload = json.dumps(
@@ -391,6 +418,48 @@ def _normalized_scope(card: Mapping[str, Any]) -> list[str]:
     ]
 
 
+SERIALIZE_BEHIND_KEY = "serialize_behind"
+SERIALIZED_BEHIND_REASON = "serialized_behind"
+SERIALIZATION_CYCLE_REASON = "serialization_cycle"
+SERIALIZATION_SCHEMA_ID = "aiworkhub.launch_overlap_serialization.v1"
+PARALLEL_OVERLAP_PARAMETER = "parallel_overlap"
+_TEST_DIRECTORIES = frozenset({"test", "tests"})
+_DOC_DIRECTORIES = frozenset({"doc", "docs"})
+_DOC_SUFFIXES = (".md", ".rst", ".adoc")
+
+
+def advisory_overlap_path(path: str) -> bool:
+    """Whether an overlap on the normalized allowed-write ``path`` is advisory.
+
+    NF-2026-03019: test and documentation paths merge at accept and never
+    serialize a launch.  Advisory: a path under a ``test``/``tests`` directory,
+    a pytest module (``test_*.py``, ``*_test.py``, ``conftest.py``), a path
+    under a top-level ``doc``/``docs`` directory, or a Markdown/reST/AsciiDoc
+    document.  Everything else -- an empty or unrecognised path included -- is
+    source, so it serializes (fail closed).
+    """
+    parts = [part.lower() for part in str(path or "").replace("\\", "/").split("/") if part]
+    if not parts:
+        return False
+    name = parts[-1]
+    if _TEST_DIRECTORIES.intersection(parts):
+        return True
+    if name == "conftest.py" or (
+        name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+    ):
+        return True
+    return parts[0] in _DOC_DIRECTORIES or name.endswith(_DOC_SUFFIXES)
+
+
+def _source_overlap(left: str, right: str) -> bool:
+    """Whether two overlapping paths share a source region.
+
+    Without glob awareness two paths overlap only when one contains the other,
+    so the shared region is the longer path.
+    """
+    return not advisory_overlap_path(left if len(left) >= len(right) else right)
+
+
 def _compute_launch_collision_report(
     by_id: Mapping[str, dict[str, Any]],
     *,
@@ -404,20 +473,22 @@ def _compute_launch_collision_report(
     candidate_paths = _normalized_scope(candidate)
     blockers: list[dict[str, Any]] = []
     merge_risks: list[dict[str, Any]] = []
+    serialize_behind: list[str] = []
     for other_id, other in by_id.items():
         if other_id == task_id:
             continue
         other_paths = _normalized_scope(other)
-        overlaps = sorted(
-            {
-                left if left == right else f"{left} <-> {right}"
-                for left in candidate_paths
-                for right in other_paths
-                if core._paths_overlap(left, right, glob_aware=False)
-            }
-        )
-        if not overlaps:
+        pairs = [
+            (left, right)
+            for left in candidate_paths
+            for right in other_paths
+            if core._paths_overlap(left, right, glob_aware=False)
+        ]
+        if not pairs:
             continue
+        overlaps = sorted(
+            {left if left == right else f"{left} <-> {right}" for left, right in pairs}
+        )
         lifecycle = core.task_store.canonical_status(other)
         # A launched card runs in its own worktree and merges at promotion
         # (NF-2026-01381); only an in-place canonical writer owns its scope.
@@ -426,6 +497,9 @@ def _compute_launch_collision_report(
             blockers.append({"task_id": other_id, "lifecycle": lifecycle, "paths": overlaps})
         elif lifecycle in ("processing", "review"):
             merge_risks.append({"task_id": other_id, "lifecycle": lifecycle, "paths": overlaps})
+            # NF-2026-03019: a shared SOURCE region serializes the launch.
+            if any(_source_overlap(left, right) for left, right in pairs):
+                serialize_behind.append(other_id)
 
     merge_risks.sort(key=lambda risk: risk["task_id"])
     result = {
@@ -435,6 +509,7 @@ def _compute_launch_collision_report(
         "collision_free": not blockers,
         "blockers": blockers,
         "merge_risks": merge_risks,
+        SERIALIZE_BEHIND_KEY: sorted(serialize_behind),
     }
     stdout = json.dumps(result, ensure_ascii=False, sort_keys=True) if print_json else ""
     return core._canonical_result(
@@ -486,4 +561,113 @@ def launch_collision_report(
     else:
         _note_cache("misses")
         COLLISION_GUARD_CACHE.put(key, result)
+    return result
+
+
+def _serialization_blockers(collision: Mapping[str, Any]) -> list[str]:
+    """The ``serialize_behind`` ids of a collision verdict, in report order.
+
+    An empty stdout printed no report (nothing to serialize); a report that
+    does not parse, or whose ids are not non-empty strings, is refused rather
+    than read as "no overlap".
+    """
+    from .process_launcher import LaunchRejected
+
+    stdout = str(collision.get("stdout") or "")
+    if not stdout.strip():
+        return []
+    try:
+        report = json.loads(stdout)
+    except ValueError as exc:
+        raise LaunchRejected("serialization_verdict_unreadable:invalid_json") from exc
+    ids = report.get(SERIALIZE_BEHIND_KEY, []) if isinstance(report, dict) else None
+    if not isinstance(ids, list) or not all(isinstance(item, str) and item for item in ids):
+        raise LaunchRejected("serialization_verdict_unreadable:serialize_behind")
+    return list(dict.fromkeys(ids))
+
+
+def serialize_behind_overlap(
+    repo: Any,
+    task_id: str,
+    card: Mapping[str, Any],
+    collision: Mapping[str, Any],
+    *,
+    reserved: bool = False,
+) -> None:
+    """Refuse a pending launch behind its processing/review source writers.
+
+    NF-2026-03019.  Preflight calls this with the collision verdict it already
+    holds, so the guard still runs once per launch.  It returns -- the launch
+    goes on -- when the launch asked for ``parallel_overlap``, when it is a
+    reserved (quality-review) launch, when the card is not pending (an attach
+    to its own claim must not grow a dependency), or when no open processing or
+    review card overlaps its source paths.  Otherwise it records the blocking
+    ids in the card's ``depends_on`` and raises ``LaunchRejected`` before any
+    claim or provisioning: ``serialized_behind:<ids>`` when edges were added,
+    ``serialization_cycle:<ids>`` when every edge would have closed a cycle.
+    """
+    from . import dependency_autolaunch, finalize_retry_dispatch
+    from .process_launcher import LaunchRejected
+
+    recorder = _ACTIVE.get()
+    if reserved or (recorder is not None and recorder.parallel_overlap):
+        return
+    # A validation-only replay writes nothing new: deferring its sealed candidate
+    # behind running cards only lets canonical drift further under it.
+    if card.get("validation_only_replay_authorization") is not None:
+        return
+    if core._lifecycle_state(dict(card)) != "pending":
+        return
+    blockers = _serialization_blockers(collision)
+    if blockers:
+        # NF-2026-02276: a card closed by cancel or supersede writes nothing.
+        open_writers = finalize_retry_dispatch.drop_closed_writers(
+            repo, [{"task_id": blocker} for blocker in blockers]
+        )
+        blockers = [str(risk["task_id"]) for risk in open_writers]
+    if not blockers:
+        return
+    try:
+        outcome = dependency_autolaunch.add_launch_serialization(repo, task_id, blockers)
+    except sqlite3.Error as exc:
+        raise LaunchRejected(f"serialization_unrecorded:{type(exc).__name__}") from exc
+    if not outcome.get("ok"):
+        raise LaunchRejected(f"serialization_unrecorded:{outcome.get('reason')}")
+    if outcome.get("added"):
+        raise LaunchRejected(f"serialized_behind:{','.join(outcome['added'])}")
+    if not outcome.get("cyclic"):
+        # Every blocker was accepted between the verdict and the write.
+        return
+    raise LaunchRejected(f"serialization_cycle:{','.join(outcome['cyclic'])}")
+
+
+def annotate_serialized_reply(result: Any) -> Any:
+    """Name a serialization refusal's blockers and next step on the reply.
+
+    The ids are parsed back from ``blocked_reason`` (bounded at 500 chars by
+    the launcher); the card's ``depends_on`` stays the authority.
+    """
+    if not isinstance(result, dict):
+        return result
+    head, _, detail = str(result.get("blocked_reason") or "").partition(":")
+    if head not in (SERIALIZED_BEHIND_REASON, SERIALIZATION_CYCLE_REASON):
+        return result
+    ids = [item for item in detail.split(",") if item]
+    serialized = head == SERIALIZED_BEHIND_REASON
+    result["serialization"] = {
+        "schema_id": SERIALIZATION_SCHEMA_ID,
+        "outcome": head,
+        "blocking_task_ids": ids,
+        "worker_started": False,
+        "depends_on_added": ids if serialized else [],
+        "next": (
+            "dependency autolaunch starts this card once every blocking card is accepted"
+            if serialized
+            else "every blocking card already depends on this card; no edge was added"
+        ),
+        "override": f"relaunch with {PARALLEL_OVERLAP_PARAMETER}=true to run in parallel "
+        "(merge_risks stay reported and the accept-time merge stays the gate)",
+    }
+    if serialized:
+        result[SERIALIZED_BEHIND_REASON] = ids
     return result

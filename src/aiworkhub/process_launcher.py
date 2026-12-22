@@ -4980,6 +4980,10 @@ class ProcessManager:
         launch_phase_timing.lap("collision_guard")
         if collision.get("returncode") != 0:
             raise LaunchRejected("collision_guard_failed")
+        # NF-2026-03019: a source overlap with a processing/review card serializes.
+        launch_phase_timing.serialize_behind_overlap(
+            self.repo, task_id, card, collision, reserved=reserved_request_id is not None
+        )
         return card
 
     def _active_request_ids(
@@ -5303,6 +5307,7 @@ class ProcessManager:
         reserved_request_id: str | None = None,
         prewarm_progress: Callable[..., None] | None = None,
         request_id: str | None = None,
+        parallel_overlap: bool = False,
     ) -> dict[str, Any]:
         """Launch one worker; ``runner``/``topic``/``adapter_id`` are optional.
 
@@ -5314,7 +5319,10 @@ class ProcessManager:
         never overridden. Identity remains explicitly validated either way.
         ``request_id`` (NF-2026-02711): a reserved 32-hex id every outcome of
         this attempt is recorded under; anything else is refused before a write.
+        ``parallel_overlap`` (NF-2026-03019): launch despite a source overlap with
+        a processing/review card instead of serializing behind it.
         """
+        launch_phase_timing.request_parallel_overlap(parallel_overlap)
         if request_id is not None:
             return launch_request_reservation.launch_pinned(
                 self, request_id, ProcessManager.launch.__wrapped__, {
@@ -5324,6 +5332,7 @@ class ProcessManager:
                     "quality_review_binding": quality_review_binding,
                     "reserved_request_id": reserved_request_id,
                     "prewarm_progress": prewarm_progress,
+                    "parallel_overlap": parallel_overlap,
                 },
             )
         oversized = len(owner_prompt.strip().encode("utf-8")) > MAX_OWNER_PROMPT_BYTES
@@ -5410,7 +5419,7 @@ class ProcessManager:
         # conflict, so an overlap is advice to the manager, not a gate.
         if isinstance(result, dict) and (risks := self._launch_merge_risks(task_id)):
             result["merge_risks"] = risks
-        return result
+        return launch_phase_timing.annotate_serialized_reply(result)  # NF-2026-03019
 
     launch_task = launch
 

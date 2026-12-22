@@ -158,6 +158,14 @@ TRANSIENT_DENIAL_REASONS = frozenset(
         "supervisor_detach_failed",
         # NF-2026-02449 transient: the predecessor can be accepted without the card changing.
         "dependency_not_done",
+        # NF-2026-03019 transient: launch_phase_timing.serialize_behind_overlap.
+        # Each clears when OTHER cards move (a blocker is accepted, or the
+        # collision verdict / task DB becomes readable), and the depends_on
+        # write itself changes the card row, releasing any hold.
+        "serialized_behind",
+        "serialization_cycle",
+        "serialization_unrecorded",
+        "serialization_verdict_unreadable",
         # -- task-DB storage/IO failures (NF-2026-02131), not card-row facts.
         # core._check_card_scoped_write_authority raises
         # ``card_scoped_task_lookup_failed`` when show_task could not READ the
@@ -935,6 +943,99 @@ def _mark_dependency_blocked(
         episode_id=str(child.card.get("claim_epoch") or 0),
     )
     return True
+
+
+LAUNCH_SERIALIZED_EVENT = "launch_serialized"
+
+
+def _reaches(graph: Mapping[str, list[str]], start: str, target: str) -> bool:
+    """Whether ``target`` is reachable from ``start`` along ``depends_on`` edges.
+
+    Iterative and bounded by the live task table: every id is expanded once.
+    """
+    seen: set[str] = set()
+    stack = [start]
+    while stack:
+        node = stack.pop()
+        if node == target:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        stack.extend(graph.get(node, ()))
+    return False
+
+
+def add_launch_serialization(
+    repo_root: Path | str, task_id: str, blockers: Iterable[str]
+) -> dict[str, Any]:
+    """NF-2026-03019: durably serialize a pending card behind ``blockers``.
+
+    One ``BEGIN IMMEDIATE`` transaction re-reads the live rows, drops every
+    blocker that already reaches ``task_id`` through ``depends_on`` (the new
+    edge would close a cycle), merges the rest into the card's ``depends_on``
+    with a compare-and-set on ``pending``/unclaimed, and records one
+    ``launch_serialized`` event.  ``reconcile`` then starts the card once every
+    added dependency is accepted.  Returns ``{"ok", "added", "cyclic",
+    "depends_on"}``; ``ok`` is False with a named ``reason`` when the task DB is
+    missing or the card is no longer pending/unclaimed.
+    """
+    root = Path(repo_root)
+    db = _repo_db(root)
+    wanted = list(dict.fromkeys(str(item) for item in blockers if str(item or "").strip()))
+    if not db.exists():
+        return {"ok": False, "reason": "task_db_missing", "added": [], "cyclic": []}
+    with _write_connection(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = _read_rows(conn)
+        child = rows.get(task_id)
+        if (
+            child is None
+            or _state(child) != "pending"
+            or child.worker_status.strip().lower() not in ACTIVE_WORKER_STATUSES
+        ):
+            conn.rollback()
+            return {"ok": False, "reason": "card_not_pending", "added": [], "cyclic": []}
+        graph = {row_id: _depends_on(row.card) for row_id, row in rows.items()}
+        # A blocker accepted since the collision verdict no longer writes.
+        wanted = [b for b in wanted if not (b in rows and _state(rows[b]) == "success")]
+        cyclic = [blocker for blocker in wanted if _reaches(graph, blocker, task_id)]
+        added = [blocker for blocker in wanted if blocker not in cyclic]
+        depends_on = list(dict.fromkeys([*graph.get(task_id, []), *added]))
+        if not added:
+            conn.rollback()
+            return {"ok": True, "added": [], "cyclic": cyclic, "depends_on": depends_on}
+        now = _now()
+        card = dict(child.card)
+        card["depends_on"] = depends_on
+        cur = conn.execute(
+            "UPDATE tasks SET card_json=?, updated_at=? WHERE task_id=? "
+            "AND status='pending' AND COALESCE(worker_status, '') IN ('', 'unclaimed')",
+            (json.dumps(card, ensure_ascii=False), now, task_id),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return {"ok": False, "reason": "card_not_pending", "added": [], "cyclic": cyclic}
+        conn.execute(
+            "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) VALUES(?,?,?,?,?)",
+            (
+                task_id,
+                LAUNCH_SERIALIZED_EVENT,
+                "codex",
+                json.dumps(
+                    {
+                        "schema_id": SCHEMA_ID,
+                        "serialized_behind": added,
+                        "cyclic_skipped": cyclic,
+                        "depends_on": depends_on,
+                    },
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+        conn.commit()
+    return {"ok": True, "added": added, "cyclic": cyclic, "depends_on": depends_on}
 
 
 def _reread_row(db: Path, task_id: str) -> _TaskRow | None:

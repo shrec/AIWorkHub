@@ -3334,7 +3334,7 @@ def _manager_contract() -> dict[str, Any]:
             },
             "parallelism": [
                 "Parallel launch is encouraged for independent ready cards.",
-                "Never parallelize unmet dependencies; worktree allowed_writes overlap is an advisory merge_risk gated by the accept-time three-way merge plus combined-tree revalidation (a hunk conflict reworks the later card); only an in-place canonical writer (no worktree) owns its writes exclusively.",
+                "Never parallelize unmet dependencies; a worktree card whose source allowed_writes overlap a processing or review card is serialized at launch (blockers added to depends_on, serialized_behind refusal, dependency autolaunch once they are accepted) unless the launch passes parallel_overlap=true; test-only or doc-only overlap stays an advisory merge_risk gated by the accept-time three-way merge plus combined-tree revalidation; only an in-place canonical writer (no worktree) owns its writes exclusively.",
                 "Use preflight/workforce evidence and the plan/collision receipts; do not assume a model or route is available.",
             ],
             "callbacks_and_review": [

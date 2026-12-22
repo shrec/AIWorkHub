@@ -440,7 +440,9 @@ def test_the_semantic_edit_rule_is_stated_once() -> None:
     # NF-2026-01126 (worktree merge-risk launch rule) by its measured +228.
     # Manager context pruning 3/4 (Claude-only "Compact instructions:") raised
     # only the projection cap, by its measured CLAUDE.md +200.
-    assert instr.CANONICAL_MAX_BYTES == 8532
+    # NF-2026-03019 (launch serialization rule) raised the canonical cap by its
+    # measured +230.
+    assert instr.CANONICAL_MAX_BYTES == 8762
     assert instr.PROJECTION_MAX_BYTES == 10532
     assert len(canonical.encode("utf-8")) <= instr.CANONICAL_MAX_BYTES
 
