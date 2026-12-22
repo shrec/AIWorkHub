@@ -2,7 +2,9 @@ from __future__ import annotations
 
 """Pure, read-time Plan-DAG helpers for AIWorkHub task cards.
 
-Nothing here performs IO or claims/mutates a card. Callers (``core.py``)
+Nothing here claims/mutates a card, and the only IO is the single bounded
+``package.json`` read of the npm validation preflight
+(``check_npm_validation_scripts``). Callers (``core.py``)
 supply the exact card dicts already loaded from the canonical task store and
 this module only computes: dependency validation, a DAG snapshot
 (dependencies / dependents / blockers / write-scope overlaps), and the
@@ -17,7 +19,9 @@ import fnmatch
 import hashlib
 import json
 import re
+import shlex
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Callable
 
 _TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$")
@@ -328,7 +332,202 @@ def terminal_artifact_projection(
 
 
 class TaskPlanError(ValueError):
-    """Raised for an invalid depends_on list or an illegal dependency edge."""
+    """Raised for an invalid depends_on list, an illegal dependency edge, or a
+    validation row whose npm package script cannot run.
+
+    ``str(exc)`` is the stable reason token; ``fields`` carries any structured
+    detail (for example the scripts a manifest does declare).
+    """
+
+    def __init__(
+        self, message: str = "", *, fields: Mapping[str, Any] | None = None
+    ) -> None:
+        super().__init__(message)
+        self.fields: dict[str, Any] = dict(fields or {})
+
+
+# NF-2026-00735: a card declaring ``npm --prefix <dir> run <script>`` whose
+# <dir>/package.json has no such script is unwinnable -- npm fails with
+# ``Missing script`` whatever the worker changes. Task creation and template
+# expansion refuse it up front through ``check_npm_validation_scripts``.
+NPM_SCRIPT_MISSING = "validation_package_script_missing"
+NPM_MANIFEST_MISSING = "validation_package_manifest_missing"
+NPM_MANIFEST_INVALID = "validation_package_manifest_invalid"
+NPM_COMMAND_INVALID = "validation_npm_command_invalid"
+MAX_PACKAGE_MANIFEST_BYTES = 1 << 20
+_NPM_HEADS = frozenset({"npm", "npm.cmd", "npm.exe"})
+_NPM_RUN_SUBCOMMANDS = frozenset({"run", "run-script", "rum", "urn"})
+_NPM_TEST_SUBCOMMANDS = frozenset({"test", "tst", "t"})
+_NPM_PREFIX_FLAGS = frozenset({"--prefix", "-C"})
+_SHELL_OPERATORS = frozenset({"&&", "||", ";", "|", "&"})
+_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _npm_package_dir(prefix: str) -> str:
+    """Slash-normalised repo-relative ``--prefix`` (``"."`` for the root)."""
+    text = prefix.strip().replace("\\", "/")
+    if text.startswith("/") or _DRIVE_RE.match(text):
+        raise TaskPlanError(
+            f"{NPM_MANIFEST_INVALID}:{prefix}:path_escapes_repo",
+            fields={"package_dir": prefix},
+        )
+    parts = [part for part in text.split("/") if part and part != "."]
+    if any(part == ".." for part in parts):
+        raise TaskPlanError(
+            f"{NPM_MANIFEST_INVALID}:{prefix}:path_escapes_repo",
+            fields={"package_dir": prefix},
+        )
+    return "/".join(parts) or "."
+
+
+def npm_script_invocation(command: Any) -> tuple[str, str] | None:
+    """``(package_dir, script)`` one npm validation row runs, else ``None``.
+
+    Recognised: ``npm [--prefix <dir> | --prefix=<dir> | -C <dir>] run|run-script
+    <script>`` and ``npm [--prefix <dir>] test`` (script ``test``); npm options
+    are honoured anywhere before ``--`` or a shell operator. ``package_dir`` is
+    the slash-normalised prefix, ``"."`` for the repo root. Anything else -- a
+    non-npm command, another npm subcommand, a bare ``npm run`` listing, or a
+    row whose flags make npm tolerate a missing script or read another
+    manifest (``--if-present``, ``--workspace``/``-w``) -- returns ``None`` and
+    is untouched. An npm row that cannot be tokenised, a ``--prefix`` without
+    a value, or a prefix escaping the repo raises a named ``TaskPlanError``.
+    """
+    if not isinstance(command, str):
+        return None
+    text = command.strip().replace("\\", "/")
+    head = text.split(None, 1)[0] if text else ""
+    if head.strip("'\"").rsplit("/", 1)[-1].lower() not in _NPM_HEADS:
+        return None
+    try:
+        tokens = shlex.split(text)
+    except ValueError as exc:
+        raise TaskPlanError(
+            f"{NPM_COMMAND_INVALID}:untokenizable", fields={"command": command[:512]}
+        ) from exc
+    prefix = "."
+    subcommand = ""
+    script = ""
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
+        if token == "--" or token in _SHELL_OPERATORS:
+            break
+        if token in _NPM_PREFIX_FLAGS:
+            if index >= len(tokens):
+                raise TaskPlanError(
+                    f"{NPM_COMMAND_INVALID}:prefix_without_value",
+                    fields={"command": command[:512]},
+                )
+            prefix = tokens[index]
+            index += 1
+            continue
+        if token.startswith("--prefix="):
+            prefix = token[len("--prefix="):]
+            continue
+        if (
+            token == "--if-present"
+            or token.startswith("--workspace")
+            or token in {"-w", "-ws"}
+        ):
+            return None
+        if token.startswith("-"):
+            continue
+        if not subcommand:
+            subcommand = token
+            if subcommand in _NPM_TEST_SUBCOMMANDS:
+                script = "test"
+            elif subcommand not in _NPM_RUN_SUBCOMMANDS:
+                return None
+            continue
+        if not script:
+            script = token
+    if not subcommand or not script:
+        return None
+    return _npm_package_dir(prefix), script
+
+
+def package_manifest_scripts(root: Path | str, package_dir: str) -> list[str]:
+    """Sorted script names ``<root>/<package_dir>/package.json`` declares.
+
+    The one IO this module performs: a single bounded read
+    (``MAX_PACKAGE_MANIFEST_BYTES``). Fails closed with
+    ``validation_package_manifest_missing:<dir>`` when the file is absent and
+    ``validation_package_manifest_invalid:<dir>:<reason>`` when it escapes the
+    repo, is not a regular file, is unreadable, oversized, not UTF-8 JSON, not
+    an object, or carries a non-object ``scripts``. A manifest with no
+    ``scripts`` key declares none.
+    """
+    base = Path(root).resolve()
+    manifest = base / package_dir / "package.json"
+    rel = "package.json" if package_dir == "." else f"{package_dir}/package.json"
+    fields: dict[str, Any] = {"package_dir": package_dir, "package_manifest": rel}
+
+    def _invalid(reason: str) -> TaskPlanError:
+        return TaskPlanError(
+            f"{NPM_MANIFEST_INVALID}:{package_dir}:{reason}", fields=fields
+        )
+
+    try:
+        resolved = manifest.resolve()
+    except (OSError, RuntimeError):
+        raise _invalid("unreadable") from None
+    if resolved != base and base not in resolved.parents:
+        raise _invalid("path_escapes_repo")
+    if not resolved.exists():
+        raise TaskPlanError(f"{NPM_MANIFEST_MISSING}:{package_dir}", fields=fields)
+    if not resolved.is_file():
+        raise _invalid("not_a_file")
+    try:
+        with resolved.open("rb") as handle:
+            data = handle.read(MAX_PACKAGE_MANIFEST_BYTES + 1)
+    except OSError:
+        raise _invalid("unreadable") from None
+    if len(data) > MAX_PACKAGE_MANIFEST_BYTES:
+        raise _invalid("too_large")
+    try:
+        payload = json.loads(data.decode("utf-8-sig"))
+    except ValueError:
+        raise _invalid("not_json") from None
+    if not isinstance(payload, dict):
+        raise _invalid("not_an_object")
+    scripts = payload.get("scripts", {})
+    if not isinstance(scripts, dict):
+        raise _invalid("scripts_not_an_object")
+    return sorted(str(name) for name in scripts)
+
+
+def check_npm_validation_scripts(
+    commands: Sequence[Any], root: Path | str
+) -> None:
+    """Refuse an npm validation row whose package script does not exist.
+
+    Raises ``validation_package_script_missing:<dir>:<script>`` with
+    ``fields["declared_scripts"]`` listing what the manifest does declare;
+    manifest and tokenising failures keep their own named tokens. Rows that
+    are not npm script runs are never read. Each manifest is read at most once
+    per call (the memo is call-scoped and bounded by ``len(commands)``).
+    """
+    declared_by_dir: dict[str, list[str]] = {}
+    for command in commands:
+        invocation = npm_script_invocation(command)
+        if invocation is None:
+            continue
+        package_dir, script = invocation
+        if package_dir not in declared_by_dir:
+            declared_by_dir[package_dir] = package_manifest_scripts(root, package_dir)
+        declared = declared_by_dir[package_dir]
+        if script not in declared:
+            raise TaskPlanError(
+                f"{NPM_SCRIPT_MISSING}:{package_dir}:{script}",
+                fields={
+                    "package_dir": package_dir,
+                    "script": script,
+                    "declared_scripts": list(declared),
+                    "validation_command": str(command)[:512],
+                },
+            )
 
 
 def _superseded_replacement(card: dict[str, Any]) -> str:

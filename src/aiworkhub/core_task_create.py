@@ -610,6 +610,15 @@ def create_task(
         pin_scan_truncated = widening.truncation_causes
     if task_type == "code" and (writes2 or outputs2) and not validation2:
         return _lifecycle_error("code_task_validation_required", 2)
+    # NF-2026-00735: an ``npm [--prefix <dir>] run <script>`` row whose
+    # package.json declares no such script fails ``Missing script`` whatever
+    # the worker changes. Refused here, before any card is written, for
+    # template-created and direct cards alike; the check only reads the list,
+    # so a template receipt's hashed validation stays exactly as bound.
+    try:
+        task_templates.check_validation_package_scripts(validation2, repo_root())
+    except task_templates.TaskTemplateError as exc:
+        return {**_lifecycle_error(str(exc), 2), **getattr(exc, "fields", {})}
     # NF-2026-02780: a required tests/**/test_*.py no validation row runs gets its
     # own pytest row (roles stay aligned). A template receipt hashes its exact
     # list, and an empty validation is an explicit exemption: both stay as bound.

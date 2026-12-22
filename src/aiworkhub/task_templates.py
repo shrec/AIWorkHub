@@ -1387,6 +1387,26 @@ def _dart_flutter_validation(
     return list(FLUTTER_VALIDATION)
 
 
+def check_validation_package_scripts(
+    commands: Sequence[Any], package_root: Path | str
+) -> None:
+    """Refuse an npm validation row naming a script its package.json lacks.
+
+    NF-2026-00735: imports the owner, ``task_plan.check_npm_validation_scripts``,
+    and re-raises its refusal as ``TaskTemplateError`` with the identical
+    reason token (``validation_package_script_missing:<dir>:<script>`` or a
+    named manifest error) and the identical ``fields`` (``declared_scripts``).
+    """
+    from . import task_plan  # Lazy: NF-2026-01988 import budget.
+
+    try:
+        task_plan.check_npm_validation_scripts(commands, package_root)
+    except task_plan.TaskPlanError as exc:
+        error = TaskTemplateError(str(exc))
+        error.fields = dict(exc.fields)  # type: ignore[attr-defined]
+        raise error from exc
+
+
 def expand_template(
     template_id: Any,
     *,
@@ -1397,6 +1417,7 @@ def expand_template(
     mandatory_changed_outputs: Sequence[Any] | None = None,
     validation: Sequence[Any] | None = None,
     work_kind: Any = None,
+    package_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Expand one template plus explicit bounded paths into card fields.
 
@@ -1419,6 +1440,12 @@ def expand_template(
     definition; every built-in derives both itself and refuses them. That
     template also defaults its mandatory outputs to the whole write scope and
     refuses an empty result, so a writable card always has something to prove.
+
+    ``package_root`` (NF-2026-00735) runs ``check_validation_package_scripts``
+    on the expanded validation against that repository root, refusing an
+    ``npm [--prefix <dir>] run <script>`` row whose manifest lacks the script.
+    Omitted, expansion stays a pure function of its inputs (provenance
+    re-expansion depends on that); ``create_task`` always runs the same check.
     """
     spec = resolve_template(template_id)
     caller_validated = spec.name == CALLER_VALIDATION_TEMPLATE_NAME
@@ -1466,6 +1493,8 @@ def expand_template(
         validation = _dart_flutter_validation(write_set, required_outputs, work_kind)
     else:
         validation = _validation_commands_for(spec, production, tests)
+    if package_root is not None:
+        check_validation_package_scripts(validation, package_root)
     resolved_title = spec.title if title is None else title
     if isinstance(resolved_title, str):
         resolved_title = clip_title(resolved_title.strip())[0]

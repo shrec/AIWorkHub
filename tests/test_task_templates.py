@@ -2608,3 +2608,87 @@ def test_builtin_definition_digests_stay_pinned_to_main(name):
     assert template_full_id(name) == (
         f"{name}@v{REGISTRY_VERSION}:{_MAIN_DEFINITION_DIGESTS[name]}"
     )
+
+
+# NF-2026-00735: template expansion applies the npm package-script preflight.
+_NF00735_SCRIPTS = {
+    "test": "node test/run-all.js",
+    "test:multirepo-connecting": "node test/multirepo-connecting.test.js",
+    "test:reloadless-runtime-repair": "node test/reloadless-runtime-repair.test.js",
+    "package": "node test/package-vsix.js",
+}
+
+
+def _nf00735_repo(tmp_path: Path) -> Path:
+    (tmp_path / "vscode-extension").mkdir()
+    (tmp_path / "vscode-extension" / "package.json").write_text(
+        json.dumps({"scripts": _NF00735_SCRIPTS}), encoding="utf-8"
+    )
+    return tmp_path
+
+
+def _nf00735_expand(validation, **extra):
+    return expand_template(
+        "custom_validation",
+        production_paths=["vscode-extension/extension.js"],
+        validation=validation,
+        **extra,
+    )
+
+
+def test_template_expansion_refuses_a_missing_npm_script(tmp_path):
+    repo = _nf00735_repo(tmp_path)
+    with pytest.raises(TaskTemplateError) as excinfo:
+        _nf00735_expand(["npm --prefix vscode-extension run lint"], package_root=repo)
+    assert str(excinfo.value) == "validation_package_script_missing:vscode-extension:lint"
+    assert excinfo.value.fields["declared_scripts"] == sorted(_NF00735_SCRIPTS)
+
+
+def test_template_expansion_accepts_declared_npm_scripts(tmp_path):
+    repo = _nf00735_repo(tmp_path)
+    validation = [
+        "npm --prefix vscode-extension test",
+        "npm --prefix vscode-extension run package",
+    ]
+    card = _nf00735_expand(validation, package_root=repo)
+    assert card["validation"][:2] == validation
+    assert card == _nf00735_expand(validation)
+
+
+def test_template_expansion_missing_manifest_fails_closed(tmp_path):
+    with pytest.raises(TaskTemplateError) as excinfo:
+        _nf00735_expand(["npm --prefix vscode-extension test"], package_root=tmp_path)
+    assert str(excinfo.value) == "validation_package_manifest_missing:vscode-extension"
+
+
+def test_template_expansion_without_package_root_stays_pure(tmp_path):
+    # Provenance re-expansion never passes a root, so it never reads disk.
+    card = _nf00735_expand(["npm --prefix vscode-extension run lint"])
+    assert card["validation"][0] == "npm --prefix vscode-extension run lint"
+
+
+def test_template_expansion_leaves_non_npm_validation_untouched(tmp_path):
+    card = expand_template(
+        "bugfix_with_regression",
+        production_paths=["pkg/mod.py"],
+        test_paths=["tests/test_mod.py"],
+        package_root=tmp_path,
+    )
+    assert card == expand_template(
+        "bugfix_with_regression",
+        production_paths=["pkg/mod.py"],
+        test_paths=["tests/test_mod.py"],
+    )
+
+
+def test_check_validation_package_scripts_reraises_the_owner_token(tmp_path):
+    from aiworkhub import task_plan
+
+    repo = _nf00735_repo(tmp_path)
+    with pytest.raises(TaskTemplateError) as excinfo:
+        task_templates_module.check_validation_package_scripts(
+            ["npm --prefix vscode-extension run-script lint"], repo
+        )
+    assert isinstance(excinfo.value.__cause__, task_plan.TaskPlanError)
+    assert str(excinfo.value) == str(excinfo.value.__cause__)
+    assert excinfo.value.fields == excinfo.value.__cause__.fields

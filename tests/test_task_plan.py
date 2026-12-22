@@ -1199,3 +1199,152 @@ def test_snapshot_launched_owner_scope_is_shared_not_reserved():
     assert snap["ready"] == ["t3"]
     assert snap["write_scope_overlaps"] == {}
     assert snap["card_collision_free"]["t3"] is False
+
+
+# NF-2026-00735: npm validation preflight. The manifest mirrors the script set
+# of vscode-extension/package.json (the worktree may be a sparse checkout).
+_EXTENSION_SCRIPTS = {
+    "test": "node test/run-all.js",
+    "test:multirepo-connecting": "node test/multirepo-connecting.test.js",
+    "test:reloadless-runtime-repair": "node test/reloadless-runtime-repair.test.js",
+    "package": "node test/package-vsix.js",
+}
+
+
+def _npm_repo(tmp_path, *, extension=None, root=None):
+    import json as _json
+
+    if extension is not None:
+        (tmp_path / "vscode-extension").mkdir()
+        (tmp_path / "vscode-extension" / "package.json").write_text(
+            extension if isinstance(extension, str) else _json.dumps(extension),
+            encoding="utf-8",
+        )
+    if root is not None:
+        (tmp_path / "package.json").write_text(_json.dumps(root), encoding="utf-8")
+    return tmp_path
+
+
+def test_npm_preflight_refuses_missing_script_naming_declared_scripts(tmp_path):
+    repo = _npm_repo(tmp_path, extension={"scripts": _EXTENSION_SCRIPTS})
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(
+            ["npm --prefix vscode-extension run lint"], repo
+        )
+    assert str(excinfo.value) == "validation_package_script_missing:vscode-extension:lint"
+    assert excinfo.value.fields["declared_scripts"] == sorted(_EXTENSION_SCRIPTS)
+    assert excinfo.value.fields["package_dir"] == "vscode-extension"
+    assert excinfo.value.fields["script"] == "lint"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npm --prefix vscode-extension run-script lint",
+        "npm --prefix=vscode-extension run lint",
+        "npm run lint --prefix vscode-extension",
+        "npm.cmd --prefix vscode-extension/ run lint",
+        "npm --prefix .\\vscode-extension run lint",
+    ],
+)
+def test_npm_preflight_refuses_every_spelling_of_a_missing_script(tmp_path, command):
+    repo = _npm_repo(tmp_path, extension={"scripts": _EXTENSION_SCRIPTS})
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts([command], repo)
+    assert str(excinfo.value) == "validation_package_script_missing:vscode-extension:lint"
+
+
+def test_npm_preflight_accepts_declared_test_and_package_scripts(tmp_path):
+    repo = _npm_repo(tmp_path, extension={"scripts": _EXTENSION_SCRIPTS})
+    task_plan.check_npm_validation_scripts(
+        [
+            "npm --prefix vscode-extension test",
+            "npm --prefix vscode-extension run package",
+            "npm --prefix vscode-extension run test:multirepo-connecting",
+            "npm --prefix vscode-extension run package -- --out x.vsix",
+        ],
+        repo,
+    )
+
+
+def test_npm_test_requires_a_test_script(tmp_path):
+    repo = _npm_repo(tmp_path, extension={"scripts": {"package": "x"}})
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(
+            ["npm --prefix vscode-extension test"], repo
+        )
+    assert str(excinfo.value) == "validation_package_script_missing:vscode-extension:test"
+    assert excinfo.value.fields["declared_scripts"] == ["package"]
+
+
+def test_npm_without_prefix_reads_the_repo_root_manifest(tmp_path):
+    repo = _npm_repo(tmp_path, root={"scripts": {"test": "x"}})
+    task_plan.check_npm_validation_scripts(["npm test"], repo)
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(["npm run lint"], repo)
+    assert str(excinfo.value) == "validation_package_script_missing:.:lint"
+    assert excinfo.value.fields["declared_scripts"] == ["test"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ".venv/Scripts/python.exe -m pytest tests/test_task_plan.py -q",
+        "node --test vscode-extension/test/a.test.js",
+        "npm --prefix vscode-extension ci",
+        "npm --prefix vscode-extension install",
+        "npm --prefix vscode-extension run",
+        "npm --prefix vscode-extension run lint --if-present",
+        "npm --workspace vscode-extension run lint",
+        "npx eslint .",
+        "git diff --check",
+    ],
+)
+def test_npm_preflight_leaves_non_script_commands_untouched(tmp_path, command):
+    # No manifest anywhere: a command that is not an npm script run is never read.
+    assert task_plan.npm_script_invocation(command) is None
+    task_plan.check_npm_validation_scripts([command], tmp_path)
+
+
+def test_npm_preflight_missing_manifest_fails_closed(tmp_path):
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(
+            ["npm --prefix vscode-extension test"], tmp_path
+        )
+    assert str(excinfo.value) == "validation_package_manifest_missing:vscode-extension"
+    assert excinfo.value.fields["package_manifest"] == "vscode-extension/package.json"
+
+
+@pytest.mark.parametrize(
+    ("manifest", "reason"),
+    [
+        ("{not json", "not_json"),
+        ("[1, 2]", "not_an_object"),
+        ('{"scripts": ["test"]}', "scripts_not_an_object"),
+    ],
+)
+def test_npm_preflight_invalid_manifest_fails_closed(tmp_path, manifest, reason):
+    repo = _npm_repo(tmp_path, extension=manifest)
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(
+            ["npm --prefix vscode-extension test"], repo
+        )
+    assert str(excinfo.value) == (
+        f"validation_package_manifest_invalid:vscode-extension:{reason}"
+    )
+
+
+@pytest.mark.parametrize("prefix", ["../outside", "/abs/dir", "C:/abs"])
+def test_npm_preflight_refuses_a_prefix_escaping_the_repo(tmp_path, prefix):
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(
+            [f"npm --prefix {prefix} test"], tmp_path
+        )
+    assert str(excinfo.value).startswith("validation_package_manifest_invalid:")
+    assert str(excinfo.value).endswith(":path_escapes_repo")
+
+
+def test_npm_preflight_untokenizable_npm_row_fails_closed(tmp_path):
+    with pytest.raises(task_plan.TaskPlanError) as excinfo:
+        task_plan.check_npm_validation_scripts(['npm run "lint'], tmp_path)
+    assert str(excinfo.value) == "validation_npm_command_invalid:untokenizable"
