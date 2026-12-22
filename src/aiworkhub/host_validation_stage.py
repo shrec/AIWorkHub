@@ -1566,34 +1566,67 @@ def _record_platform_skips(
         row[validation_skip_audit.HOST_PLATFORM_SKIPS] = found
 
 
-def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]) -> bool:
-    """A host command row's verdict.
+# NF-2026-02989: failure-row key naming the routed skips no rule exempted.
+UNEXEMPT_HOST_SKIPS = "unexempt_host_skips"
+UNEXEMPT_SKIPS_TEXT_CHARS = 2_000
 
-    NF-2026-02371: a command routed from a canonical env-skip also fails when
-    the host still env-skipped a test in one of the files it was routed to run,
-    or reported a skip whose reason or location it cannot read (fail closed).
-    NF-2026-02630: a marker-less sandbox-hint skip in a routed file counts too.
-    NF-2026-02933: except a pre-existing host-platform skip the stage recorded
-    under ``host_platform_skips`` (same location and reason); that row is
-    judged by its returncode. Every other command keeps the plain returncode
-    judgment.
+
+def _row_stops_stage(row: Mapping[str, Any]) -> bool:
+    """A command row after which no further routed command runs: timed out, stalled or cancelled."""
+    return bool(row.get("timed_out")) or bool(row.get("stalled")) or bool(row.get("cancelled"))
+
+
+def unexempt_host_skips(
+    spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]
+) -> list[dict[str, str]]:
+    """The host-reported skips that fail a routed command row, in report order; ``[]`` for none.
+
+    NF-2026-02371: a skip in one of the files the command was routed to run,
+    or one whose location cannot be read (fail closed). NF-2026-02630: a
+    marker-less sandbox-hint skip in a routed file counts too. NF-2026-02933:
+    except a pre-existing host-platform skip the stage recorded under
+    ``host_platform_skips`` (same location and reason). An unrouted command
+    has none.
     """
-    if _row_failed(row):
-        return True
     routed, scan = _routed_skip_scan(spec, argv, row)
     if scan is None:
-        return False
+        return []
     from . import validation_skip_audit
 
     exempt = {(entry["location"], entry["reason"]) for entry in _platform_skip_entries(row)}
+    found: list[dict[str, str]] = []
     for item in scan.skips:
-        location = str(item.get("location") or "")
-        if (location, str(item.get("reason") or "")) in exempt:
+        location, reason = str(item.get("location") or ""), str(item.get("reason") or "")
+        if (location, reason) in exempt:
             continue
         path = validation_skip_audit.skip_location_path(location)
-        if path is None or path in routed:
-            return True
-    return False
+        entry = {"location": location, "reason": reason}
+        if (path is None or path in routed) and entry not in found:
+            found.append(entry)
+    return found
+
+
+def _unexempt_skips_text(skips: Sequence[Mapping[str, str]]) -> str:
+    """One bounded human line naming *skips* as ``path:line (reason)``."""
+    listed = "; ".join(
+        f"{item.get('location') or '<unknown location>'} ({item.get('reason') or ''})"
+        for item in skips
+    )
+    return f"{UNEXEMPT_HOST_SKIPS}: {listed}"[:UNEXEMPT_SKIPS_TEXT_CHARS]
+
+
+def host_command_failed(spec: HostStageSpec, argv: Sequence[str], row: Mapping[str, Any]) -> bool:
+    """A host command row's verdict.
+
+    Failed when the row itself failed (timeout, stall, non-zero returncode) or,
+    for a command routed from an env-skip, when :func:`unexempt_host_skips`
+    names any skip (NF-2026-02371/02630; a pre-existing host-platform skip,
+    NF-2026-02933, is exempt and that row is judged by its returncode). Every
+    other command keeps the plain returncode judgment.
+    """
+    if _row_failed(row):
+        return True
+    return bool(unexempt_host_skips(spec, argv, row))
 
 
 def _classified(row: Row) -> Row:
@@ -3019,7 +3052,10 @@ def _run_host_stage_claimed(
                     )
                     _record_platform_skips(spec, argv, command_row, candidate_root, base_root)
                     command_rows.append(command_row)
-                    if host_command_failed(spec, argv, command_rows[-1]):
+                    # NF-2026-02989: every routed command runs, so the verdict
+                    # covers every routed file; only a timeout, stall or cancel
+                    # stops the stage early (commands_ok then fails on length).
+                    if _row_stops_stage(command_row):
                         break
                 commands_ok = len(command_rows) == len(spec.commands) and not any(
                     host_command_failed(spec, argv, row)
@@ -3938,6 +3974,18 @@ def env_skip_failure_rows(
             continue
         code = row.get("returncode")
         command = texts.get(tuple(argv), " ".join(argv))
+        # NF-2026-02989: name the routed skips that failed an otherwise green
+        # row (a red row already names its FAILED node ids), in the row AND at
+        # the very end of its stdout tail: the packet keeps the LAST bytes of
+        # stderr-then-stdout, so the line survives a long host output.
+        unexempt = (
+            unexempt_host_skips(_spec, argv, row)
+            if _spec is not None and not _row_failed(row)
+            else []
+        )
+        stdout_tail = str(row.get("stdout_tail") or "")
+        if unexempt:
+            stdout_tail = f"{stdout_tail.rstrip(chr(10))}\n{_unexempt_skips_text(unexempt)}\n"
         out.append(
             {
                 "command": command,
@@ -3946,9 +3994,10 @@ def env_skip_failure_rows(
                 "returncode": code if type(code) is int and code != 0 else 1,
                 "host_returncode": code,
                 "timed_out": bool(row.get("timed_out")),
-                "stdout_tail": str(row.get("stdout_tail") or ""),
+                "stdout_tail": stdout_tail,
                 "stderr_tail": str(row.get("stderr_tail") or ""),
                 "lane": ENV_SKIP_RUN_KEY,
+                **({UNEXEMPT_HOST_SKIPS: unexempt} if unexempt else {}),
             }
         )
     return out

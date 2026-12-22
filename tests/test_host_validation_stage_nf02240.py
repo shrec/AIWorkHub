@@ -377,7 +377,7 @@ def test_an_unparseable_failing_shard_fails_closed(tmp_path):
     assert result["state"] == "failed"
 
 
-def test_a_failing_host_command_stops_and_joins_nothing(tmp_path):
+def test_a_failing_host_command_joins_nothing_but_every_command_runs(tmp_path):
     candidate_root, _tree, _bases, runner, ops, db = _setup(
         tmp_path, command_rc=3, writes={"src/generated.py": b"x\n"}
     )
@@ -390,7 +390,9 @@ def test_a_failing_host_command_stops_and_joins_nothing(tmp_path):
     result = _run(tmp_path, spec, ops, runner, candidate_root, db)
 
     assert result["state"] == "failed"
-    assert len(result["host_commands"]) == 1 and result["host_commands"][0]["returncode"] == 3
+    # NF-2026-02989: a failed command no longer stops the later ones (only a
+    # timeout, stall or cancel does), so the verdict covers every command.
+    assert [row["returncode"] for row in result["host_commands"]] == [3, 3]
     assert result["generated"]["joined"] == {}
     assert result["generated"]["not_joined"] == ["src/generated.py"]
     assert result["sweep"] is None

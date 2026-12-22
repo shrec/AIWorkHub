@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import tokenize
 from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -280,6 +281,64 @@ def _source_lines(root: Path, path: str) -> list[bytes] | None:
     return data.splitlines()
 
 
+# NF-2026-02989: ``pytest -rs`` reports a ``skipif`` mark at its FIRST decorator
+# line, but a multi-line ``@pytest.mark.skipif(`` keeps its reason on a later
+# line.  Such a skip is judged on its whole bracketed statement, bounded here.
+MAX_SKIP_STATEMENT_LINES = 30
+# A line that starts a skip / skipif decorator or call statement.
+_SKIP_STATEMENT_START = re.compile(
+    rb"^[ \t]*(?:@[ \t]*)?(?:[A-Za-z_]\w*[ \t]*\.[ \t]*)*(?:skip|skipif|skipIf|skipUnless)[ \t]*\("
+)
+_OPEN_BRACKETS = frozenset({"(", "[", "{"})
+_CLOSE_BRACKETS = frozenset({")", "]", "}"})
+
+
+def skip_statement_span(lines: list[bytes], number: int) -> int | None:
+    """Line count of the skip statement that starts at 1-based line *number*; ``None`` if none.
+
+    The line must start a skip/skipif decorator or call statement and its
+    brackets must close within :data:`MAX_SKIP_STATEMENT_LINES` lines (Python's
+    own tokenizer, so a bracket inside a string literal is never counted).  An
+    out-of-range line, undecodable bytes, a tokenizer error or a statement left
+    open past the bound yields ``None`` (fail closed: no statement, no exemption).
+    """
+    if number < 1 or number > len(lines) or _SKIP_STATEMENT_START.match(lines[number - 1]) is None:
+        return None
+    window = lines[number - 1 : number - 1 + MAX_SKIP_STATEMENT_LINES]
+    try:
+        texts = [line.decode("utf-8") + "\n" for line in window]
+    except UnicodeDecodeError:
+        return None
+    feed = iter(texts)
+    depth = 0
+    try:
+        for token in tokenize.generate_tokens(lambda: next(feed, "")):
+            if token.type != tokenize.OP:
+                continue
+            if token.string in _OPEN_BRACKETS:
+                depth += 1
+            elif token.string in _CLOSE_BRACKETS:
+                depth -= 1
+                if depth <= 0:
+                    return token.end[0] if depth == 0 else None
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    return None
+
+
+def _block_count(lines: list[bytes], block: list[bytes]) -> int:
+    """How often *block* occurs as a contiguous run of *lines* (bounded: files are size-capped)."""
+    size = len(block)
+    if not size:
+        return 0
+    head = block[0]
+    return sum(
+        1
+        for index, line in enumerate(lines)
+        if line == head and lines[index : index + size] == block
+    )
+
+
 def is_preexisting_platform_skip(
     location: str,
     reason: str,
@@ -300,6 +359,11 @@ def is_preexisting_platform_skip(
     a skip decorator the candidate copied onto a new test is never exempt.
     ``pytest -rs`` reports a ``pytest.skip(...)`` call at its own line and a
     ``skipif`` mark at the first decorator line, so that line names the reason.
+    NF-2026-02989: when that line starts a skip/skipif statement spanning more
+    lines (:func:`skip_statement_span`), the same rule applies to the WHOLE
+    bounded statement instead: the reason appears anywhere inside it, the
+    statement occurs byte-identically (as a contiguous run) in the base, and the
+    candidate holds no more copies of it than the base.
     An unknown base or candidate, an absent, unreadable or oversized file, a
     module-level location, a line out of range or a line the candidate added,
     copied or changed is never pre-existing (fail closed: the host stage fails it).
@@ -321,6 +385,13 @@ def is_preexisting_platform_skip(
     base = _source_lines(base_root, path)
     if candidate is None or base is None or number > len(candidate):
         return False
+    span = skip_statement_span(candidate, number)
+    if span is not None and span > 1:
+        block = candidate[number - 1 : number - 1 + span]
+        if reason.encode("utf-8") not in b"\n".join(block):
+            return False
+        block_copies = _block_count(base, block)
+        return block_copies >= 1 and _block_count(candidate, block) <= block_copies
     line = candidate[number - 1]
     if reason.encode("utf-8") not in line:
         return False
