@@ -269,6 +269,16 @@ def mcp_unknown_tool_message(name: Any, tools: Mapping[str, Any], surface: str) 
 _MCP_TOOL_FUNCTIONS: dict[str, Any] = {}
 
 
+# NF-2026-02993: both backends' tools/call attach a manager's missing wake path.
+# server_ext2 loads on the first manager reply, never on a bare import (NF-2026-01988).
+def _with_mailbox_notice(result: Any, *, manager_profile: bool) -> Any:
+    if not manager_profile:
+        return result
+    from .server_ext2 import with_mailbox_notice
+
+    return with_mailbox_notice(result, manager_profile=True)
+
+
 _MCP_SDK_AVAILABLE = True
 try:
     if os.environ.get("AIWORKHUB_MCP_STDIO_BACKEND", "").strip().lower() == "stdlib":
@@ -511,6 +521,7 @@ except ModuleNotFoundError:
             result = func(**arguments)
         except Exception as exc:  # tool-level failure -> MCP error content, not a crash
             return {"content": [{"type": "text", "text": str(exc)[:2000]}], "isError": True}
+        result = _with_mailbox_notice(result, manager_profile=surface == MCP_SURFACE_MANAGER)
         # NF-2026-00715: one copy per result on every surface. No outputSchema is
         # declared, so structuredContent is optional and would only repeat the text.
         text = json.dumps(result, ensure_ascii=False, default=str)
@@ -1053,9 +1064,10 @@ def _heap_managed_sdk_call(
     except Exception:  # noqa: BLE001 -- unreadable /proc only disables the peak line
         peak_before = None
     try:
-        return function(*args, **kwargs)
+        result = function(*args, **kwargs)
     finally:
         _after_sdk_tool_call(tool_name, peak_before)
+    return _with_mailbox_notice(result, manager_profile=mcp_surface() == MCP_SURFACE_MANAGER)
 
 
 if _MCP_SDK_AVAILABLE:

@@ -47,6 +47,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -574,3 +577,80 @@ def mailbox_block(manager_route: Mapping[str, Any] | None, root: str | Path) -> 
     block.update(_wake_path(root, route, state))
     block.update(_owner_escalations(root))
     return block
+
+
+# --- the manager-reply wake notice (NF-2026-02993) ------------------------------
+
+# A manager without a running watcher never reads dispatcher health, so its own
+# tool replies carry the missing wake path.  One store read per route per window.
+MAILBOX_NOTICE_TTL_S = 30.0
+# LRU bound on cached routes (``MAX_*_ENTRIES``: the declared-invariants bound name).
+MAX_MAILBOX_NOTICE_CACHE_ENTRIES = 32
+_notice_clock = time.monotonic
+_NOTICE_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any] | None]] = OrderedDict()
+_NOTICE_LOCK = threading.Lock()
+NOTICE_CACHE_STATS = {"hits": 0, "misses": 0}
+
+
+def clear_mailbox_notice_cache() -> None:
+    """Drop every cached notice and reset the hit/miss counters."""
+
+    with _NOTICE_LOCK:
+        _NOTICE_CACHE.clear()
+        NOTICE_CACHE_STATS.update(hits=0, misses=0)
+
+
+def _notice_from_store(root: str | Path, route: MailboxRoute, state: Mapping[str, str]) -> tuple[bool, dict[str, Any] | None]:
+    """``(cacheable, notice)`` from the one wake-path computation; ``unknown`` is never cached."""
+
+    wake = _wake_path(root, route, state)["wake_path"]
+    if wake.get("state") != "missing":
+        return wake.get("state") != "unknown", None
+    argv, _env = watch_argv(root, route.provider, route.origin)
+    return True, {
+        "waiting_callbacks": int(wake["waiting_callbacks"]),
+        "waiting_cards": int(wake["waiting_cards"]),
+        "oldest_waiting_at": str(wake["oldest_waiting_at"]),
+        "watch_argv": list(argv),
+    }
+
+
+def mailbox_notice(root: str | Path, route: MailboxRoute | Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """``{waiting_callbacks, waiting_cards, oldest_waiting_at, watch_argv}`` while the
+    route's wake path is ``missing``, else ``None``.
+
+    ``watch_argv`` is :func:`watch_argv`'s argv, the command bootstrap returns.
+    A live watcher lease, an idle backlog or an unverified route is ``None``.
+    The lease (a heartbeat file) is read on every call; the store-derived result
+    is cached per ``(root, provider, origin)`` for :data:`MAILBOX_NOTICE_TTL_S`
+    (bounded LRU, counted in :data:`NOTICE_CACHE_STATS`).  An unreadable store
+    is rechecked, never cached.  Never raises: any failure is ``None``.
+    """
+
+    try:
+        mailbox = route if isinstance(route, MailboxRoute) else mailbox_route_from(route)
+        if mailbox is None or not mailbox.origin:
+            return None
+        state = _subscription(root, mailbox)
+        if state["delivery_mode"] == SUBSCRIBED_DELIVERY:
+            return None
+        key = (Path(root).resolve().as_posix(), mailbox.provider, mailbox.origin)
+        now = _notice_clock()
+        with _NOTICE_LOCK:
+            cached = _NOTICE_CACHE.get(key)
+            if cached is not None and now - cached[0] < MAILBOX_NOTICE_TTL_S:
+                NOTICE_CACHE_STATS["hits"] += 1
+                _NOTICE_CACHE.move_to_end(key)
+                notice = cached[1]
+                return None if notice is None else {**notice, "watch_argv": list(notice["watch_argv"])}
+            NOTICE_CACHE_STATS["misses"] += 1
+        cacheable, notice = _notice_from_store(root, mailbox, state)
+        if cacheable:
+            with _NOTICE_LOCK:
+                _NOTICE_CACHE[key] = (now, notice)
+                _NOTICE_CACHE.move_to_end(key)
+                while len(_NOTICE_CACHE) > MAX_MAILBOX_NOTICE_CACHE_ENTRIES:
+                    _NOTICE_CACHE.popitem(last=False)
+        return None if notice is None else {**notice, "watch_argv": list(notice["watch_argv"])}
+    except Exception:  # noqa: BLE001 -- a notice never fails the reply it rides on
+        return None
