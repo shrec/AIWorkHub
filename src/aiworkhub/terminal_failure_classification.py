@@ -390,7 +390,16 @@ _SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(r"traceback|exception|error|fatal", re.I), "runtime_error"),
 )
 
-_PROVIDER_UNREACHABLE_RESULT_RE = re.compile(r"\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT)\b|Can't reach the API server|Unable to connect to API", re.I)
+# NF-2026-00427: the one list of network transport error codes, read both from
+# a result sentence (below) and from a structured error field (``_harvest_provider_event``).
+_NETWORK_TRANSPORT_CODES: tuple[str, ...] = (
+    "ENOTFOUND", "EAI_AGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENETUNREACH",
+)
+_PROVIDER_UNREACHABLE_RESULT_RE = re.compile(
+    r"\b(?:" + "|".join(_NETWORK_TRANSPORT_CODES) + r")\b"
+    r"|Can't reach the API server|Unable to connect to API",
+    re.I,
+)
 
 # The VS Code LM block is the leading run of ``_SIGNATURES``; see
 # ``_signature_code`` for why its length is the one number that block needs.
@@ -1920,6 +1929,15 @@ _EDIT_TOOL_SUFFIX = "semantic_edit_apply"
 PROVIDER_OWNED_MESSAGE_TYPES: frozenset[str] = frozenset({"error", "turn.failed"})
 _PROVIDER_OWNED_MESSAGE_TYPES = PROVIDER_OWNED_MESSAGE_TYPES
 
+# NF-2026-00427: envelopes that carry a structured transport error code, and
+# the events a CLI writes before any model or tool turn. Any other event kind
+# (an assistant message, a tool event, an opencode step) counts as a turn, so
+# an unrecognised shape fails closed to the existing classification.
+_TRANSPORT_ERROR_KINDS = frozenset({"error", "session.error", "session_error", "turn.failed"})
+_PRE_TURN_EVENT_KINDS = frozenset({
+    "system", "result", "thread.started", "turn.started",
+}) | _TRANSPORT_ERROR_KINDS
+
 _NO_PROVIDER_ENVELOPE = "no_provider_terminal_envelope"
 _ENVELOPE_NAMES_NO_CLASS = "envelope_names_no_class"
 
@@ -2561,6 +2579,15 @@ def _harvest_provider_event(event: object, found: dict[str, Any], depth: int = 0
             and _PROVIDER_UNREACHABLE_RESULT_RE.search(result_text)
         ):
             code = "provider_unreachable"
+    # A network transport code is read only from the structured error field of a
+    # provider-owned envelope, never from message text or an assistant event.
+    if (
+        code.upper() in _NETWORK_TRANSPORT_CODES
+        and (kind in _TRANSPORT_ERROR_KINDS or (kind == "result" and event.get("is_error") is True))
+    ):
+        found["_transport"] = True
+    if depth == 0 and kind not in _PRE_TURN_EVENT_KINDS:
+        found["_turn"] = True
     # NF-2026-02085: a balance refusal outranks an envelope label that places
     # nothing (``invalid_request_error`` is what DeepSeek's 402 body carries).
     if (
@@ -2634,6 +2661,8 @@ def provider_terminal_signal(
         "_oc_children": set(),
         "_oc_text_tool_call": False,
         "_oc_tool_part": False,
+        "_transport": False,
+        "_turn": False,
     }
     for index, raw_line in enumerate(str(text or "").splitlines()):
         if index >= _MAX_SIGNAL_LINES:
@@ -2671,6 +2700,21 @@ def provider_terminal_signal(
     ):
         found["code"] = WORKER_MCP_CONNECT_FAILED
         found["envelope"] = _PROVIDER_TERMINAL_ENVELOPES[6]
+    # A network transport code in a provider-owned error envelope, with no model
+    # or tool turn and no edit before it, means the provider was never reached.
+    # Any turn (model prose or tool call, opencode step or tool part) keeps the
+    # existing classification: the failure may then be the candidate's.
+    if (
+        found["_transport"]
+        and not found["_turn"]
+        and not found["_edited"]
+        and not found["_oc_steps"]
+        and not found["_oc_tool_part"]
+        and not structured_tool_seen
+        and not found["code"]
+    ):
+        found["code"] = "provider_unreachable"
+        found["envelope"] = found["envelope"] or _PROVIDER_TERMINAL_ENVELOPES[2]
     # A clean opencode turn end (idle/step-finish) names no cause; plain-text tool
     # calls with zero structured tool parts is the cause. Any real provider error,
     # status or code already decided stays decided.

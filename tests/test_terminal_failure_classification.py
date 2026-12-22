@@ -3258,3 +3258,93 @@ def test_result_api_error_content_error_stays_unknown(
     assert verdict["failure_class"] == FAILURE_CLASS_UNKNOWN
     assert verdict["provider_code"] == ""
     assert verdict["retry_scope"] == "none"
+
+
+# NF-2026-00427: a structured network transport code, with no model or tool turn
+# and no edit before it, is provider infrastructure, not candidate failure.
+_TRANSPORT_CODES = ("ETIMEDOUT", "ENETUNREACH", "ECONNRESET", "ECONNREFUSED", "EAI_AGAIN")
+_SYSTEM_INIT_LINE = '{"type":"system","subtype":"init","mcp_servers":[]}\n'
+
+
+def _transport_error_tail(shape: str, code: str) -> str:
+    if shape == "error_event":
+        event = {"type": "error", "error": {"code": code, "message": f"connect {code}"}}
+    elif shape == "error_string":
+        event = {"type": "error", "error": code}
+    elif shape == "turn_failed":
+        event = {"type": "turn.failed", "error": {"code": code}}
+    else:
+        event = {
+            "type": "result", "subtype": "error", "is_error": True,
+            "terminal_reason": "api_error", "error": {"code": code},
+        }
+    return _SYSTEM_INIT_LINE + json.dumps(event) + "\n"
+
+
+def _assistant_turn_line(tool_name: str | None) -> str:
+    block = (
+        {"type": "tool_use", "id": "t1", "name": tool_name, "input": {}}
+        if tool_name else {"type": "text", "text": "working"}
+    )
+    return json.dumps({"type": "assistant", "message": {"content": [block]}}) + "\n"
+
+
+def _worker_failed_disposition(tail: str) -> dict:
+    return failure_disposition(
+        reason="worker_failed", terminal_state="worker_failed", stdout_tail=tail,
+    )
+
+
+def test_transport_code_vocabulary_has_a_single_owner() -> None:
+    assert set(_TRANSPORT_CODES) <= set(tfc._NETWORK_TRANSPORT_CODES)
+    for code in tfc._NETWORK_TRANSPORT_CODES:
+        assert tfc._PROVIDER_UNREACHABLE_RESULT_RE.search(f"API Error: connect {code}")
+
+
+@pytest.mark.parametrize("shape", ["error_event", "error_string", "turn_failed", "result_error"])
+@pytest.mark.parametrize("code", _TRANSPORT_CODES)
+def test_structured_transport_code_without_turn_is_retryable_provider_unreachable(
+    code: str, shape: str,
+) -> None:
+    tail = _transport_error_tail(shape, code)
+    verdict = _worker_failed_disposition(tail)
+    assert verdict["failure_class"] == FAILURE_CLASS_TRANSIENT
+    assert verdict["provider_code"] == "provider_unreachable"
+    assert verdict["evidence"] == "provider_code=provider_unreachable"
+    assert verdict["cause"] == tfc.CAUSE_PROVIDER_TRANSIENT
+    assert verdict["action"] == tfc.ACTION_ROUTE_RETRY
+    assert verdict["retry_scope"] != "none"
+    classified = classify_terminal_failure(
+        state="worker_failed", exit_code=1, error=_WORKER_FAILED_WRAPPER, stdout_tail=tail,
+    )
+    assert classified["failure_kind"] == "worker_failed"
+
+
+@pytest.mark.parametrize("code", _TRANSPORT_CODES)
+def test_transport_code_only_in_assistant_prose_keeps_its_classification(code: str) -> None:
+    tails = (
+        # In a text block, and in the assistant event's own ``error`` field.
+        json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"connect {code}"}]}})
+        + "\n",
+        json.dumps({"type": "assistant", "error": {"code": code}, "message": f"connect {code}"}) + "\n",
+        # In the free-text message of a provider error: prose, not the structured field.
+        _SYSTEM_INIT_LINE + json.dumps({"type": "error", "message": f"connect {code}"}) + "\n",
+    )
+    for tail in tails:
+        verdict = _worker_failed_disposition(tail)
+        assert verdict["failure_class"] == FAILURE_CLASS_UNKNOWN
+        assert verdict["provider_code"] == ""
+
+
+@pytest.mark.parametrize("tool_name", [None, "Read", "Edit", "mcp__aiworkhub_worker_ai_tools__aiworkhub_worker_semantic_edit_apply"])
+@pytest.mark.parametrize("code", _TRANSPORT_CODES)
+def test_transport_code_after_a_provider_turn_or_edit_keeps_its_classification(
+    code: str, tool_name: str | None,
+) -> None:
+    tail = _SYSTEM_INIT_LINE + _assistant_turn_line(tool_name) + json.dumps(
+        {"type": "error", "error": {"code": code}},
+    ) + "\n"
+    verdict = _worker_failed_disposition(tail)
+    assert verdict["failure_class"] == FAILURE_CLASS_UNKNOWN
+    assert verdict["provider_code"] == ""
+    assert verdict["retry_scope"] == "none"
