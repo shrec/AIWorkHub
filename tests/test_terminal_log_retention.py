@@ -824,3 +824,123 @@ def test_enforce_lock_is_scoped_to_one_repository(tmp_path: Path) -> None:
     gc.collect()
     assert str(repo_a.resolve()) not in terminal_log_retention._enforcement_locks
     assert str(repo_b.resolve()) not in terminal_log_retention._enforcement_locks
+
+
+# --- NF-2026-02978: every per-request launcher file ages out with its run -----
+
+# The exact names the launcher writes beside a request's logs, each taken from
+# its writer: ``cancel_path``, ``spec_path`` and the bridge ``stderr_path`` /
+# read-layer ``plan_path`` in process_launcher_launch_isolated,
+# ``_terminal_authority_grant_path`` in process_launcher, plus the owned
+# ``MARKER_SUFFIX`` and ``PRE_PROVIDER_FAILURE_SUFFIX`` constants (asserted below).
+_LAUNCHER_FILE_SUFFIXES = (
+    ".worker-mcp.stderr.log",
+    ".cancel.json",
+    ".pre_provider_failure.json",
+    ".terminal-authority.json",
+    ".supervisor-spec.json",
+    ".read-layer.json",
+    ".reserved-cancel.json",
+)
+# ``<rid>.resume-miss<suffix>`` and ``<rid>.attempt1.cancel.json`` rotations.
+_ROTATED_FILE_SUFFIXES = (
+    ".resume-miss.supervisor.json",
+    ".resume-miss.stdout.log",
+    ".resume-miss.stderr.log",
+    ".resume-miss.cancel.json",
+    ".attempt1.cancel.json",
+)
+
+
+def _launcher_names(request_id: str) -> set[str]:
+    return {f"{request_id}{suffix}" for suffix in _LAUNCHER_FILE_SUFFIXES + _ROTATED_FILE_SUFFIXES}
+
+
+def test_owned_request_id_matches_every_launcher_written_suffix() -> None:
+    request_id = "a1" * 16
+    for suffix in _LAUNCHER_FILE_SUFFIXES + _ROTATED_FILE_SUFFIXES:
+        assert terminal_log_retention._owned_request_id(f"{request_id}{suffix}") == request_id
+    # The ``.stderr.log`` suffix must not swallow a name whose stem is not an id.
+    for lookalike in (
+        f"{request_id}.worker-mcp.stdout.log",
+        f"{request_id}.cancel.json.bak",
+        f"{request_id[:-1]}.cancel.json",
+        f"{request_id}.attempt2.cancel.json",
+        f"{request_id}.resume-miss.request.json",
+        "worker-mcp.stderr.log",
+    ):
+        assert terminal_log_retention._owned_request_id(lookalike) == ""
+
+
+def test_launcher_suffixes_equal_the_owning_writers() -> None:
+    from aiworkhub import process_launcher_ext12
+    from aiworkhub.recipes import request_log_tail
+
+    owned = set(terminal_log_retention._ALL_OWNED_SUFFIXES)
+    assert process_launcher_ext12.MARKER_SUFFIX in owned
+    assert request_log_tail.PRE_PROVIDER_FAILURE_SUFFIX in owned
+    assert set(_LAUNCHER_FILE_SUFFIXES + _ROTATED_FILE_SUFFIXES) <= owned
+    # Nothing is invented: the launcher-written set is exactly the declared one.
+    assert set(terminal_log_retention._LAUNCHER_SUFFIXES) == set(_LAUNCHER_FILE_SUFFIXES)
+
+
+def test_enforce_deletes_launcher_files_with_the_decided_run(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    done_id = "3" * 32
+    review_id = "4" * 32
+    _run(repo, done_id, "TASK_DONE")
+    _run(repo, review_id, "TASK_REVIEW")
+    process_root = repo / terminal_log_retention.PROCESS_FILES_RELATIVE_PATH
+    for name in _launcher_names(done_id) | _launcher_names(review_id):
+        (process_root / name).write_text("launcher\n", encoding="utf-8")
+    lookalikes = {
+        f"{done_id}.worker-mcp.stdout.log",
+        f"{done_id}.cancel.json.bak",
+        f"{done_id[:-1]}.cancel.json",
+    }
+    for name in lookalikes:
+        (process_root / name).write_text("other\n", encoding="utf-8")
+
+    result = terminal_log_retention.enforce(repo)
+
+    assert result["status"] == "completed"
+    assert result["deleted"] == 1
+    assert result["deleted_files"] == len(terminal_log_retention._OWNED_SUFFIXES) + len(
+        _launcher_names(done_id)
+    )
+    assert result["delete_errors"] == []
+    names = _process_names(repo)
+    assert not any(name.startswith(done_id) and name not in lookalikes for name in names)
+    # An undecided (review) run keeps every one of its files.
+    assert _launcher_names(review_id) <= names
+    assert lookalikes <= names
+
+
+def test_enforce_keeps_launcher_files_of_a_run_with_no_terminal_event(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    live_id = "5" * 32
+    process_root = repo / terminal_log_retention.PROCESS_FILES_RELATIVE_PATH
+    process_root.mkdir(parents=True, exist_ok=True)
+    ledger = repo / terminal_log_retention.PROCESS_LOG_RELATIVE_PATH
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(
+        json.dumps({
+            "request_id": live_id,
+            "task_id": "TASK_DONE",
+            "runner": "runner",
+            "topic": "topic",
+            "adapter_id": "codex_cli",
+            "state": "running",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    kept = _launcher_names(live_id) | {
+        f"{live_id}{suffix}" for suffix in terminal_log_retention._OWNED_SUFFIXES
+    }
+    for name in kept:
+        (process_root / name).write_text("live\n", encoding="utf-8")
+
+    result = terminal_log_retention.enforce(repo)
+
+    assert result["deleted"] == 0
+    assert kept <= _process_names(repo)

@@ -1,8 +1,8 @@
 """Repository-bound retention for terminal worker output files.
 
 The append-only process event ledger is canonical evidence; its bounded active
-file and immutable rotations are never cleanup candidates here. Only the four
-per-request files owned by a terminal run are deleted, and only after the task
+file and immutable rotations are never cleanup candidates here. Only the
+per-request files owned by a terminal run (``_owned_request_id``) are deleted, and only after the task
 store independently confirms the task is decided (finished, archived or
 superseded) and its usage capture is recorded; orphans are deleted once older
 than ``logs_days``.  Active, review, blocked, pending and unknown runs fail
@@ -105,8 +105,43 @@ _OWNED_SUFFIXES = (".request.json", ".stderr.log", ".stdout.log", ".supervisor.j
 # (``process_launcher._retry_claude_auth_refresh``). They belong to the same run
 # and age out with it.
 _RELAUNCH_SUFFIXES = (".prompt", ".relaunch-spec.json")
-_ATTEMPT1_SUFFIXES = tuple(f".attempt1{suffix}" for suffix in _OWNED_SUFFIXES)
-_ALL_OWNED_SUFFIXES = _OWNED_SUFFIXES + _RELAUNCH_SUFFIXES + _ATTEMPT1_SUFFIXES
+# NF-2026-02978: every other file the launcher writes beside a request's logs
+# belongs to the same run and ages out with it, under the same terminal-and-
+# decided gate.  Each name is the one its writer uses:
+#   .cancel.json              process_launcher / process_launcher_launch_isolated
+#                             (``cancel_path``)
+#   .supervisor-spec.json     process_launcher / process_launcher_launch_isolated
+#                             (``spec_path``)
+#   .read-layer.json          process_launcher_launch_isolated (``plan_path``)
+#   .worker-mcp.stderr.log    process_launcher_launch_isolated (bridge ``stderr_path``)
+#   .terminal-authority.json  process_launcher._terminal_authority_grant_path
+#   .reserved-cancel.json     process_launcher_ext12.MARKER_SUFFIX
+#   .pre_provider_failure.json  recipes.request_log_tail.PRE_PROVIDER_FAILURE_SUFFIX
+# The last two are owned elsewhere; a test asserts they equal these literals.
+_LAUNCHER_SUFFIXES = (
+    ".cancel.json",
+    ".supervisor-spec.json",
+    ".read-layer.json",
+    ".worker-mcp.stderr.log",
+    ".terminal-authority.json",
+    ".reserved-cancel.json",
+    ".pre_provider_failure.json",
+)
+# ``_retry_claude_auth_refresh`` rotates status/stdout/stderr/cancel to
+# ``<rid>.attempt1<suffix>`` and the resume-miss path rotates the same four to
+# ``<rid>.resume-miss<suffix>`` (``process_launcher_launch_isolated``).
+_ROTATED_BASE_SUFFIXES = (".supervisor.json", ".stdout.log", ".stderr.log", ".cancel.json")
+_ATTEMPT1_SUFFIXES = tuple(
+    f".attempt1{suffix}" for suffix in dict.fromkeys(_OWNED_SUFFIXES + _ROTATED_BASE_SUFFIXES)
+)
+_RESUME_MISS_SUFFIXES = tuple(f".resume-miss{suffix}" for suffix in _ROTATED_BASE_SUFFIXES)
+_ALL_OWNED_SUFFIXES = (
+    _OWNED_SUFFIXES
+    + _LAUNCHER_SUFFIXES
+    + _RELAUNCH_SUFFIXES
+    + _ATTEMPT1_SUFFIXES
+    + _RESUME_MISS_SUFFIXES
+)
 
 
 def _owned_request_id(name: str) -> str:
