@@ -2477,23 +2477,56 @@ def accept_needfix(
         conn.close()
 
 
+def _report_exchange_status(repo_root: str | Path, needfix_id: str, status: str) -> None:
+    """Tell the exchange hub ``status`` for the problem this NeedFix was made from.
+
+    A NeedFix names its exchange problem in ``provenance`` (``exchange_client.
+    EXCHANGE_PROBLEM_KEY``); one without it reports nothing. Best effort and never
+    raises: the transition already committed, and the failure is named in sync_status.json
+    by ``exchange_client.report_status``. Call it only with no connection open.
+    """
+    try:
+        from . import exchange_client
+
+        conn = _connect(repo_root)
+        try:
+            row = conn.execute(
+                "SELECT provenance_json FROM needfix WHERE id = ?", (needfix_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return
+        problem_id = exchange_client.exchange_problem_id_of(json.loads(row["provenance_json"]))
+        if problem_id is not None:
+            exchange_client.report_status(repo_root, problem_id, status)
+    except Exception:
+        return
+
+
 def reject_needfix(
     repo_root: str | Path,
     needfix_id: str,
     *,
     reason: str,
 ) -> dict[str, Any]:
-    """Manager action: reject a needfix with mandatory reason."""
+    """Manager action: reject a needfix with mandatory reason.
+
+    A NeedFix made from an exchange inbox row also reports ``rejected`` for that problem,
+    best effort, after the transition committed.
+    """
     if not reason.strip():
         raise NeedFixValidationError("reason is required for rejection")
     conn = _connect(repo_root)
     try:
-        return _apply_transition(
+        result = _apply_transition(
             conn, needfix_id, "rejected", "rejected",
             detail={"reason": reason},
         )
     finally:
         conn.close()
+    _report_exchange_status(repo_root, needfix_id, "rejected")
+    return result
 
 
 def mark_duplicate(
@@ -5169,7 +5202,13 @@ def convert_needfix(
         raise
 
     # -- Phase 4: commit the successful conversion ----------------------
-    return _commit_conversion(repo_root, needfix_id, task_id, claim_updated_at, conversion_claim_id)
+    committed = _commit_conversion(
+        repo_root, needfix_id, task_id, claim_updated_at, conversion_claim_id
+    )
+    # After the commit and with every connection closed: a network call never holds a
+    # write transaction open.
+    _report_exchange_status(repo_root, needfix_id, "converted")
+    return committed
 
 
 _FULL_COMMIT_OID_RE = re.compile(r"^[0-9a-f]{40}$")

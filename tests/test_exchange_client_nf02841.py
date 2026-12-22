@@ -843,13 +843,19 @@ def test_pull_writes_the_inbox_dedupes_and_flags_private_names(
     clean = json.loads((inbox / f"{clean_id}.json").read_text(encoding="utf-8"))
     assert clean["private_name_hit"] is False and clean["problem"]["kind"] == "crash"
 
+    # The first pull marked both problems 'pulled' on the server (RM-70): a "new" pull now
+    # finds none, and the row the next full pull sees is rewritten once with that status.
+    assert exchange_client.pull_problems(receiver)["pulled"] == 0
+    assert exchange_client.pull_problems(receiver, status="pulled")["pulled"] == 2
+    assert exchange_client.pull_problems(receiver, status="") == {**first, "new": 0}
+
     before = _inbox_state(inbox)
-    assert exchange_client.pull_problems(receiver) == {**first, "new": 0}
+    assert exchange_client.pull_problems(receiver, status="") == {**first, "new": 0}
     assert _inbox_state(inbox) == before, "an unchanged row is not rewritten"
 
     # A confirmation changes one problem on the server: only its row is rewritten.
     assert exchange_client.confirm_fix(sender, clean_id, "still_present")["ok"] is True
-    assert exchange_client.pull_problems(receiver) == {**first, "new": 0}
+    assert exchange_client.pull_problems(receiver, status="") == {**first, "new": 0}
     after = _inbox_state(inbox)
     assert after[f"{flagged_id}.json"] == before[f"{flagged_id}.json"]
     assert after[f"{clean_id}.json"][1] != before[f"{clean_id}.json"][1]
@@ -1292,3 +1298,258 @@ def test_each_manager_tool_needs_the_write_gate_and_the_verified_manager(
         assert reply == expected
     assert roots == [repo.resolve()], "no refused call reached exchange_client"
     assert no_socket == []
+
+
+# --------------------------------------------------------------------------- status (RM-70)
+
+
+def _status_fake(monkeypatch: pytest.MonkeyPatch, problems: list[Any], status_reply: dict[str, Any]) -> list:
+    """Replace the one transport: record every call, answer GET /problems with ``problems``,
+    every POST .../status with ``status_reply`` and everything else with an empty ok."""
+
+    calls: list[tuple[str, str, Any]] = []
+
+    def fake_request(config: Any, method: str, path: str, payload: Any = None) -> dict[str, Any]:
+        calls.append((method, path, payload))
+        if method == "GET":
+            return {"ok": True, "body": {"problems": problems, "truncated": False}}
+        if path.endswith("/status"):
+            return status_reply
+        return {"ok": True, "body": {}}
+
+    monkeypatch.setattr(exchange_client, "_request", fake_request)
+    return calls
+
+
+def _status_posts(calls: list) -> list[tuple[str, Any]]:
+    return [(path, payload) for method, path, payload in calls if path.endswith("/status")]
+
+
+def test_reportable_statuses_are_a_subset_of_the_servers_vocabulary() -> None:
+    assert set(exchange_client.REPORTABLE_STATUSES) <= set(exchange_client.PROBLEM_STATUSES)
+    assert exchange_client.REPORTABLE_STATUSES == ("pulled", "converted", "rejected")
+
+
+def test_exchange_problem_id_of_reads_only_a_valid_string_id() -> None:
+    key = exchange_client.EXCHANGE_PROBLEM_KEY
+    assert exchange_client.exchange_problem_id_of({"provenance": {key: "42"}}) == "42"
+    assert exchange_client.exchange_problem_id_of({key: "ab-1"}) == "ab-1"
+    for bad in ({}, {"provenance": {}}, {"provenance": {key: 42}}, {"provenance": {key: "../x"}},
+                {"provenance": {key: True}}, {"provenance": "x"}, None, "x"):
+        assert exchange_client.exchange_problem_id_of(bad) is None
+
+
+def test_report_status_is_stored_by_the_real_server(
+    live: Live, tmp_path: Path, owner_only_acl_blocked: bool
+) -> None:
+    hub = _new_repo(tmp_path, "hub")
+    _configure(hub, live.url, live.token, hub_id=_fresh_hub_id())
+    problem_id = exchange_client.push_report(hub, _report())["problem_id"]
+
+    assert exchange_client.report_status(hub, problem_id, "converted") == {
+        "ok": True,
+        "problem_id": problem_id,
+        "status": "converted",
+    }
+    assert exchange_client.pull_problems(hub, status="converted")["pulled"] == 1
+    assert exchange_client.report_status(hub, problem_id, "rejected")["ok"] is True
+    assert exchange_client.pull_problems(hub, status="converted")["pulled"] == 0
+    assert exchange_client.pull_problems(hub, status="rejected")["pulled"] == 1
+
+    for bad_status in ("fixed", "new", "done", "", None):
+        assert exchange_client.report_status(hub, problem_id, bad_status)["error"] == (
+            "exchange_status_invalid"
+        )
+    assert exchange_client.report_status(hub, "../x", "pulled")["error"] == (
+        "exchange_problem_id_invalid"
+    )
+    refused = exchange_client.report_status(hub, "9999", "pulled")  # the server's 404
+    assert refused["ok"] is False and isinstance(refused["error"], str)
+    if owner_only_acl_blocked:
+        pytest.skip(OWNER_ONLY_LANE_SKIP_REASON)
+    status_file = exchange_client.config_path(hub).parent / "sync_status.json"
+    assert json.loads(status_file.read_text(encoding="utf-8"))["status_error"] == refused["error"]
+
+
+def test_pull_marks_each_new_problem_pulled_and_only_those(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
+    problems: list[Any] = [
+        {"id": 1, "title": "a", "status": "new"},
+        {"id": 2, "title": "b", "status": "fixed"},
+        {"id": "x/y", "title": "hostile", "status": "new"},
+        {"id": 3, "title": "c", "status": "new"},
+    ]
+    calls = _status_fake(monkeypatch, problems, {"ok": True, "body": {}})
+    reply = exchange_client.pull_problems(repo)
+    assert reply["ok"] is True and reply["pulled"] == 3 and "status_error" not in reply
+    assert _status_posts(calls) == [
+        ("/problems/1/status", {"status": "pulled"}),
+        ("/problems/3/status", {"status": "pulled"}),
+    ]
+
+
+def test_unreachable_hub_never_fails_pull_and_is_named_in_sync_status(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, owner_only_acl_blocked: bool
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
+    problems: list[Any] = [{"id": n, "title": "t", "status": "new"} for n in (1, 2, 3)]
+    calls = _status_fake(
+        monkeypatch, problems, {"ok": False, "error": "exchange_unreachable", "detail": "secret"}
+    )
+    reply = exchange_client.pull_problems(repo)
+    assert reply["ok"] is True and reply["pulled"] == 3
+    assert reply["status_error"] == "exchange_unreachable"
+    assert len(_status_posts(calls)) == 1, "a dead hub ends the marking after one attempt"
+
+    synced = exchange_client.sync(repo)
+    assert synced["ok"] is True and synced["status_error"] == "exchange_unreachable"
+    if owner_only_acl_blocked:
+        pytest.skip(OWNER_ONLY_LANE_SKIP_REASON)
+    status_file = exchange_client.config_path(repo).parent / "sync_status.json"
+    text = status_file.read_text(encoding="utf-8")
+    recorded = json.loads(text)
+    assert recorded["ok"] is True and recorded["status_error"] == "exchange_unreachable"
+    assert "secret" not in text and "t" * 32 not in text
+
+
+def test_a_server_refusal_of_one_status_does_not_stop_the_others(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
+    problems: list[Any] = [{"id": n, "title": "t", "status": "new"} for n in (1, 2)]
+    calls = _status_fake(monkeypatch, problems, {"ok": False, "error": "exchange_http_404"})
+    reply = exchange_client.pull_problems(repo)
+    assert reply["ok"] is True and reply["status_error"] == "exchange_http_404"
+    assert len(_status_posts(calls)) == 2
+
+
+def test_report_status_never_raises_and_records_the_failure_by_name(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, owner_only_acl_blocked: bool
+) -> None:
+    _configure(repo, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
+    status_file = exchange_client.config_path(repo).parent / "sync_status.json"
+    status_file.write_text(json.dumps({"ok": True, "pulled": 4}), encoding="utf-8")
+    _status_fake(monkeypatch, [], {"ok": False, "error": "exchange_timeout"})
+    reply = exchange_client.report_status(repo, "7", "converted")
+    assert reply == {"ok": False, "error": "exchange_timeout"}
+
+    def exploding(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom with a token-looking " + "t" * 32)
+
+    monkeypatch.setattr(exchange_client, "_request", exploding)
+    reply = exchange_client.report_status(repo, "7", "rejected")
+    assert reply == {"ok": False, "error": "exchange_status_failed", "detail": "RuntimeError"}
+    assert "t" * 32 not in json.dumps(reply)
+
+    if owner_only_acl_blocked:
+        pytest.skip(OWNER_ONLY_LANE_SKIP_REASON)
+    recorded = json.loads(status_file.read_text(encoding="utf-8"))
+    assert recorded["pulled"] == 4, "the last sync outcome is kept"
+    assert recorded["status_error"] == "exchange_status_failed"
+
+
+def test_report_status_with_an_empty_url_sends_nothing_and_writes_nothing(
+    repo: Path, no_socket: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(repo, "", "t" * 32, hub_id=HUB_ID)
+    calls = _status_fake(monkeypatch, [], {"ok": True, "body": {}})
+    before = sorted(path.name for path in tmp_files(repo))
+    for status in exchange_client.REPORTABLE_STATUSES:
+        assert exchange_client.report_status(repo, "7", status) == OFF
+    assert calls == [] and no_socket == []
+    assert sorted(path.name for path in tmp_files(repo)) == before
+
+
+def tmp_files(root: Path) -> list[Path]:
+    return [path for path in root.rglob("*") if path.is_file()]
+
+
+@pytest.fixture
+def status_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, str, str]]:
+    calls: list[tuple[Path, str, str]] = []
+
+    def recorder(root: Any, problem_id: str, status: str) -> dict[str, Any]:
+        calls.append((Path(root), problem_id, status))
+        return {"ok": True}
+
+    monkeypatch.setattr(exchange_client, "report_status", recorder)
+    return calls
+
+
+def _add_needfix(root: Path, provenance: dict[str, Any] | None, **extra: Any) -> str:
+    from aiworkhub import needfix_store
+
+    row = needfix_store.add_needfix(
+        root,
+        title="from the exchange inbox",
+        description="a problem another hub reported",
+        provenance=provenance,
+        **extra,
+    )
+    return row["id"]
+
+
+def test_rejecting_a_needfix_from_an_inbox_row_reports_rejected(
+    tmp_path: Path, status_calls: list
+) -> None:
+    from aiworkhub import needfix_store
+
+    root = _new_repo(tmp_path, "store")
+    key = exchange_client.EXCHANGE_PROBLEM_KEY
+    needfix_id = _add_needfix(root, {key: "42"})
+    needfix_store.reject_needfix(root, needfix_id, reason="not ours")
+    assert status_calls == [(root, "42", "rejected")]
+
+    # A NeedFix without the exchange key in its provenance reports nothing.
+    other = needfix_store.add_needfix(root, title="plain", description="no origin")["id"]
+    needfix_store.reject_needfix(root, other, reason="no")
+    assert len(status_calls) == 1
+
+
+def test_reject_and_convert_survive_an_unreachable_hub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_only_acl_blocked: bool
+) -> None:
+    from aiworkhub import needfix_store
+
+    root = _new_repo(tmp_path, "store")
+    _configure(root, "http://exchange-host:9", "t" * 32, hub_id=HUB_ID)
+    calls = _status_fake(monkeypatch, [], {"ok": False, "error": "exchange_unreachable"})
+    key = exchange_client.EXCHANGE_PROBLEM_KEY
+    needfix_id = _add_needfix(root, {key: "42"})
+    result = needfix_store.reject_needfix(root, needfix_id, reason="not ours")
+    assert result["status"] == "rejected"
+    assert _status_posts(calls) == [("/problems/42/status", {"status": "rejected"})]
+    def exploding(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("hub library exploded")
+
+    monkeypatch.setattr(exchange_client, "report_status", exploding)
+    second = _add_needfix(root, {key: "43"}, severity="low", scope="second")
+    assert needfix_store.reject_needfix(root, second, reason="still fine")["status"] == "rejected"
+
+    if owner_only_acl_blocked:
+        pytest.skip(OWNER_ONLY_LANE_SKIP_REASON)
+    status_file = exchange_client.config_path(root).parent / "sync_status.json"
+    assert json.loads(status_file.read_text(encoding="utf-8"))["status_error"] == (
+        "exchange_unreachable"
+    )
+
+
+def test_converting_a_needfix_from_an_inbox_row_reports_converted(
+    tmp_path: Path, status_calls: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiworkhub import needfix_store
+
+    root = _new_repo(tmp_path, "store")
+    monkeypatch.setattr(needfix_store, "_card_input_refusal_reason", lambda repo, card: None)
+    key = exchange_client.EXCHANGE_PROBLEM_KEY
+    needfix_id = _add_needfix(root, {key: "42"}, status="accepted")
+    receipt = needfix_store.convert_needfix(
+        root,
+        needfix_id,
+        lambda card: {"ok": True, "task_id": "task-nf2958"},
+        task_card_builder=lambda snapshot: {"task_id": "task-nf2958"},
+    )
+    assert receipt["converted_task_id"] == "task-nf2958"
+    assert status_calls == [(root, "42", "converted")]

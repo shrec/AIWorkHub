@@ -28,6 +28,11 @@ each equals the server's own.
   only when it changed and flags a private-name hit in the row instead of dropping it.
   Its reply holds counts only, plus the server's ``truncated`` flag.
 * ``confirm_fix`` posts one verdict for this hub and package version.
+* ``report_status`` posts a problem's ``pulled``/``converted``/``rejected`` status (RM-70).
+  pull_problems marks each newly pulled problem ``pulled``; the NeedFix store reports
+  ``converted``/``rejected`` for a NeedFix whose provenance names the problem
+  (``EXCHANGE_PROBLEM_KEY``). Best effort: a failure is named in sync_status.json
+  (``status_error``) and never raised.
 
 ``_request`` is the one transport: one attempt under one 5 s deadline, no retry, no
 redirect, no proxy, http/https only, replies capped at 1 MiB. Each connect attempt gets
@@ -74,6 +79,10 @@ from ._version import __version__
 
 __all__ = [
     "PROBLEM_STATUSES",
+    "REPORTABLE_STATUSES",
+    "EXCHANGE_PROBLEM_KEY",
+    "exchange_problem_id_of",
+    "report_status",
     "VERDICTS",
     "REPORT_FIELDS",
     "ExchangeConfig",
@@ -129,6 +138,12 @@ _OWNER_ONLY_BY_ACL = platform_io.is_windows()
 # The server's API vocabulary, restated because the server is not importable from the
 # package; the test pins each one to the server's own definition.
 PROBLEM_STATUSES = ("new", "pulled", "converted", "rejected", "fixed")
+# The statuses this hub reports back (a named subset of PROBLEM_STATUSES; a test pins it).
+REPORTABLE_STATUSES = ("pulled", "converted", "rejected")
+# The provenance key a NeedFix made from an inbox row carries; exchange_problem_id_of reads it.
+EXCHANGE_PROBLEM_KEY = "exchange_problem_id"
+# _request refusals that mean the hub cannot be reached: further calls would only wait again.
+TRANSPORT_ERRORS = frozenset({"exchange_unreachable", "exchange_timeout"})
 VERDICTS = ("confirmed_fixed", "still_present", "not_observed")
 REPORT_FIELDS = (
     "hub_id",
@@ -1252,7 +1267,8 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
         if not written["ok"]:
             return written
         new = written["new"]
-    return {
+    status_error = _mark_pulled(config, problems, files)
+    result: dict[str, Any] = {
         "ok": True,
         "pulled": len(files),
         "new": new,
@@ -1262,23 +1278,32 @@ def pull_problems(repo: str | os.PathLike[str], status: str = "new") -> dict[str
         "truncated": truncated,
         "inbox_dir": INBOX_RELATIVE,
     }
+    if status_error is not None:
+        # Only on failure, and by name: the reply stays counts only, and sync() copies it
+        # into sync_status.json.
+        result["status_error"] = status_error
+    return result
 
 
 def _sync_status(reply: Mapping[str, Any]) -> dict[str, Any]:
     """The sync_status.json body for one attempt: its outcome and, when it pulled, counts.
 
     ``error`` is the refusal's name alone, never its detail, and no field can hold the token.
+    ``status_error`` appears only when marking pulled problems failed, again by name.
     """
 
     ok = reply.get("ok") is True
     error = None if ok else reply.get("error")
-    return {
+    body = {
         "ok": ok,
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "error": error if isinstance(error, str) else (None if ok else "exchange_sync_failed"),
         "pulled": reply.get("pulled", 0) if ok else 0,
         "new": reply.get("new", 0) if ok else 0,
     }
+    if ok and isinstance(reply.get("status_error"), str):
+        body["status_error"] = reply["status_error"]
+    return body
 
 
 def _write_sync_status(root: Path, status: Mapping[str, Any]) -> None:
@@ -1411,6 +1436,114 @@ def confirm_fix(repo: str | os.PathLike[str], problem_id: Any, verdict: str) -> 
     return {"ok": True, "problem_id": target, "verdict": verdict, "version": __version__}
 
 
+def exchange_problem_id_of(item: Any) -> str | None:
+    """The exchange problem id a NeedFix row records in its provenance, else None.
+
+    ``item`` is the row (a mapping with ``provenance``) or the provenance itself; the id
+    must be a string that passes ``_problem_id``. This is the one reader of
+    ``EXCHANGE_PROBLEM_KEY``.
+    """
+
+    if not isinstance(item, Mapping):
+        return None
+    provenance = item.get("provenance", item)
+    raw = provenance.get(EXCHANGE_PROBLEM_KEY) if isinstance(provenance, Mapping) else None
+    return _problem_id(raw) if isinstance(raw, str) else None
+
+
+def _post_status(config: ExchangeConfig, problem_id: str, status: str) -> dict[str, Any]:
+    """POST /problems/<id>/status with exactly ``{"status": status}`` (no hello)."""
+
+    return _request(config, "POST", f"/problems/{problem_id}/status", {"status": status})
+
+
+def _record_status_error(root: Path, error: Any) -> None:
+    """Put the name of a failed status report into sync_status.json, beside the last sync
+    outcome (which is kept). Best effort by design: an unsafe directory or an I/O error
+    drops it. Holds the refusal's name alone, never its detail, and never the token."""
+
+    name = error if isinstance(error, str) and error else "exchange_status_failed"
+    try:
+        directory = _contained_dir(root, EXCHANGE_PARTS)
+        if directory is None:
+            return
+        existing: dict[str, Any] = {}
+        try:
+            raw = _read_capped(directory / SYNC_STATUS_NAME, MAX_CONFIG_BYTES)
+            data = json.loads(raw.decode("utf-8")) if raw is not None else None
+            if isinstance(data, dict):
+                existing = data
+        except FileNotFoundError:
+            pass
+        except (_NotAFile, OSError):
+            return
+        except (RecursionError, ValueError):
+            pass
+        existing["status_error"] = name
+        existing["status_error_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _write_atomic(directory / SYNC_STATUS_NAME, _json_bytes(existing), owner_only=True)
+    except (OSError, _AclRefused, UnicodeEncodeError, RecursionError):
+        return
+
+
+def report_status(repo: str | os.PathLike[str], problem_id: Any, status: str) -> dict[str, Any]:
+    """Tell the server this problem is ``pulled``, ``converted`` or ``rejected`` here.
+
+    Best effort and never raises: the reply is ``{ok, problem_id, status}`` or a named
+    refusal. Exchange off (no client.json, an empty url) is ``exchange_disabled`` with no
+    socket and no file written. Any other failure -- an unreachable hub, a timeout, a
+    server refusal -- is also written, by name, to ``sync_status.json``.
+    """
+
+    root = Path(repo)
+    try:
+        config = load_config(root)
+        if not isinstance(config, ExchangeConfig):
+            return config
+        if status not in REPORTABLE_STATUSES:
+            return _refusal(
+                "exchange_status_invalid", "status must be one of: " + ", ".join(REPORTABLE_STATUSES)
+            )
+        target = _problem_id(problem_id.strip() if isinstance(problem_id, str) else problem_id)
+        if target is None:
+            return _refusal("exchange_problem_id_invalid", "problem_id must match [A-Za-z0-9_-]{1,64}")
+        reply = _post_status(config, target, status)
+        if reply["ok"]:
+            return {"ok": True, "problem_id": target, "status": status}
+    except Exception as exc:  # best effort by design: the caller's own work already happened
+        reply = _refusal("exchange_status_failed", type(exc).__name__)
+    _record_status_error(root, reply.get("error"))
+    return reply
+
+
+def _mark_pulled(config: ExchangeConfig, problems: list[Any], files: Mapping[str, bytes]) -> str | None:
+    """Report ``pulled`` for each problem this pull saw as ``new`` and wrote to the inbox.
+
+    Never raises. Returns the name of the first failure, else None. A transport failure
+    (unreachable, timeout) ends the loop, so a dead hub costs one deadline, not one per row.
+    """
+
+    first_error: str | None = None
+    for problem in problems:
+        if not isinstance(problem, dict) or problem.get("status") != "new":
+            continue
+        problem_id = _problem_id(problem.get("id"))
+        if problem_id is None or problem_id.casefold() not in files:
+            continue
+        try:
+            reply = _post_status(config, problem_id, "pulled")
+        except Exception as exc:  # best effort by design
+            reply = _refusal("exchange_status_failed", type(exc).__name__)
+        if reply["ok"]:
+            continue
+        error = reply.get("error")
+        name = error if isinstance(error, str) and error else "exchange_status_failed"
+        first_error = first_error or name
+        if name in TRANSPORT_ERRORS:
+            break
+    return first_error
+
+
 def _inbox_entry(path: Path, stem: str) -> dict[str, Any] | None:
     """One inbox file as a summary item, or None when it is unreadable, oversized or corrupt."""
 
@@ -1451,7 +1584,10 @@ def _sync_summary(root: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict):
         return None
-    return {name: data.get(name) for name in ("ok", "at", "error", "pulled", "new")}
+    summary = {name: data.get(name) for name in ("ok", "at", "error", "pulled", "new")}
+    if isinstance(data.get("status_error"), str):
+        summary["status_error"] = data["status_error"]
+    return summary
 
 
 def inbox_summary(repo: str | os.PathLike[str], limit: int = 5) -> dict[str, Any] | None:

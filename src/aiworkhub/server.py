@@ -12653,7 +12653,7 @@ def needfix_add(
         title: Short title of the NeedFix; required, non-empty.
         description: Full description of the finding; required, non-empty, at most 200000 bytes.
         scope: Optional free-text scope label. With title and description it forms the dedupe key, so the same text under another scope is a separate row.
-        provenance: Optional object describing where the finding came from; the server sets origin to manager_add when it is absent and marks the row verified.
+        provenance: Optional object describing where the finding came from; the server sets origin to manager_add when it is absent and marks the row verified. For a NeedFix made from an Exchange inbox row set exchange_problem_id to that problem id: converting or rejecting the NeedFix then reports converted/rejected to the hub, best effort.
         evidence: Optional evidence object, at most 500000 bytes serialized; omit when there is none.
         tags: Optional list of free-text tags.
         scope_files: Optional list of repository file paths this NeedFix concerns.
