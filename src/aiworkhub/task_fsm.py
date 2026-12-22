@@ -320,6 +320,17 @@ def evidence_verdict(
         sha256 = r.get("sha256")
         path = r.get("path")
         size = r.get("bytes")
+        # NF-2026-03024: a required output the candidate deleted on purpose is
+        # a measured, present result. Only the exact host deletion shape
+        # (non-empty string path, ``deleted is True``, null sha256) counts; a
+        # truthy-but-not-True ``deleted`` or a missing path still fails closed.
+        if (
+            r.get("deleted") is True
+            and sha256 is None
+            and isinstance(path, str)
+            and path.strip()
+        ):
+            return False
         if not path or not isinstance(sha256, str) or not sha256:
             return True
         # ``validate_required_outputs`` already enforces allow-empty
