@@ -96,7 +96,7 @@ function registerScratch(scratch, root) {
   return scratch;
 }
 
-function createScratch({ mkdir = fs.mkdirSync, exists = fs.existsSync } = {}) {
+function createScratch({ mkdir = fs.mkdirSync, exists = fs.existsSync, mkdtemp = fs.mkdtempSync } = {}) {
   // Check each existing ancestor before creating the next: never follow a junction.
   let current = repoRoot;
   for (const part of path.relative(repoRoot, scratchBase).split(path.sep)) {
@@ -112,7 +112,16 @@ function createScratch({ mkdir = fs.mkdirSync, exists = fs.existsSync } = {}) {
     }
     verifyDirectoryChain(current, repoRoot);
   }
-  return registerScratch(fs.mkdtempSync(path.join(scratchBase, "case-")), repoRoot);
+  // The base can already exist (created by another lane) yet refuse new children in this sandbox.
+  let created;
+  try {
+    created = mkdtemp(path.join(scratchBase, "case-"));
+  } catch (error) {
+    if (!error || !fallbackErrorCodes.has(error.code)) throw error;
+    const root = ensureFallbackRoot();
+    return registerScratch(fs.mkdtempSync(path.join(root, "case-")), root);
+  }
+  return registerScratch(created, repoRoot);
 }
 
 function verifyScratch(scratch, declaredRoot = null) {

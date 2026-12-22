@@ -132,8 +132,17 @@ try {
 }
 
 const injected = (code) => Object.assign(new Error(`injected ${code}`), { code });
+// The AppContainer lane cannot lstat drive roots, so realpath fails EPERM/EACCES there; compare resolved paths instead.
+const resolveDirectory = (value) => {
+  try {
+    return fs.realpathSync.native(value);
+  } catch (error) {
+    if (!error || (error.code !== "EPERM" && error.code !== "EACCES")) throw error;
+    return path.resolve(value);
+  }
+};
 const sameDirectory = (left, right) => {
-  const a = fs.realpathSync(left), b = fs.realpathSync(right);
+  const a = resolveDirectory(left), b = resolveDirectory(right);
   return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 };
 
@@ -176,6 +185,48 @@ for (const code of ["ENOENT", "EEXIST", "EIO"]) {
   );
 }
 
+// (2b) The final case mkdtemp under an existing base falls back on sandbox-denied codes only.
+{
+  let baseUsable = true;
+  try {
+    fs.mkdirSync(isolation.scratchBase, { recursive: true });
+  } catch (error) {
+    if (!["EPERM", "EACCES", "EROFS"].includes(error.code)) throw error;
+    baseUsable = false;
+  }
+  if (baseUsable) {
+    for (const code of ["EPERM", "EACCES", "EROFS"]) {
+      const attempts = [];
+      const created = isolation.createScratch({ mkdtemp(prefix) { attempts.push(prefix); throw injected(code); } });
+      try {
+        assert.strictEqual(attempts.length, 1, `${code}: mkdtemp attempted once under the base`);
+        assert.ok(path.basename(attempts[0]).startsWith("case-"));
+        assert.ok(sameDirectory(path.dirname(attempts[0]), isolation.scratchBase), code);
+        const fallbackRoot = path.dirname(created);
+        assert.ok(path.basename(fallbackRoot).startsWith(isolation.fallbackPrefix), code);
+        assert.ok(fs.existsSync(path.join(fallbackRoot, isolation.fallbackRootSentinel)), "fallback sentinel present");
+        assert.ok(path.basename(created).startsWith("case-"));
+      } finally {
+        isolation.cleanupScratch(created);
+      }
+      assert.ok(!fs.existsSync(created), "mkdtemp fallback scratch cleaned");
+    }
+    assert.throws(
+      () => isolation.createScratch({ mkdtemp() { throw injected("ENOSPC"); } }),
+      (error) => error.code === "ENOSPC",
+      "other mkdtemp errors rethrow",
+    );
+    const defaultCase = isolation.createScratch();
+    try {
+      assert.ok(sameDirectory(path.dirname(defaultCase), isolation.scratchBase), "default mkdtemp stays under the base");
+    } finally {
+      isolation.cleanupScratch(defaultCase);
+    }
+  } else {
+    console.log("mkdtemp fallback probe skipped: repository base not creatable here");
+  }
+}
+
 // (3) The normal path still creates under the repository base unless that base is uncreatable here.
 {
   const normal = isolation.createScratch();
@@ -196,7 +247,7 @@ for (const code of ["ENOENT", "EEXIST", "EIO"]) {
 
 // (4) A declared fallback root that is a symlink/junction, unmarked, or foreign is refused.
 {
-  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-isolation-link-")));
+  const base = resolveDirectory(fs.mkdtempSync(path.join(os.tmpdir(), "aiworkhub-isolation-link-")));
   try {
     const forge = (root, caseName) => ({ [isolation.marker]: path.join(root, caseName), [isolation.fallbackRootMarker]: root });
     const realRoot = path.join(base, `${isolation.fallbackPrefix}real`);
@@ -210,7 +261,7 @@ for (const code of ["ENOENT", "EEXIST", "EIO"]) {
     fs.mkdirSync(path.join(foreignRoot, "case-x"), { recursive: true });
     fs.writeFileSync(path.join(foreignRoot, isolation.fallbackRootSentinel), "marked\n");
     assert.throws(() => isolation.verifyChildEnvironment(forge(foreignRoot, "case-x")), /test_scratch_root_not_owned/);
-    const repoRoot = fs.realpathSync(path.resolve(__dirname, "..", ".."));
+    const repoRoot = resolveDirectory(path.resolve(__dirname, "..", ".."));
     assert.throws(() => isolation.verifyChildEnvironment(forge(repoRoot, "case-x")), /test_scratch_root_not_owned/, "a declared root equal to the repository is refused");
     const link = path.join(base, `${isolation.fallbackPrefix}link`);
     let linked = true;
