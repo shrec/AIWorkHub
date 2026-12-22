@@ -310,6 +310,7 @@ from .worker_workspace import (
     ValidationRunError,
     WorkspaceError,
     cleanup_workspace,
+    scrub_worker_home_credentials,
     build_residual_contract_manifest,
     create_combined_validation_workspace,
     create_quality_review_workspace,
@@ -11253,6 +11254,8 @@ class ProcessManager:
                     cleanup_workspace(workspace.repo, workspace.path, workspace.home)
                 except WorkspaceError as exc:
                     cleanup_error = f"cleanup_failed:{exc}"[:500]
+            else:  # NF-2026-00576: a retained HOME keeps no copied credentials
+                cleanup_error = scrub_worker_home_credentials(workspace.home)
             # NF-2026-01354: no auth relaunch can follow a terminal event, so
             # the prompt bytes and spec kept for one go with the request.  Best
             # effort: a 0600 leftover must never cost the terminal event.

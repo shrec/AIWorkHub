@@ -2477,6 +2477,72 @@ def _resolve_source_home() -> Path:
     return Path(override) if override else Path.home()
 
 
+_CLAUDE_CREDENTIAL_RELATIVE = Path(".claude") / ".credentials.json"
+_CODEX_CREDENTIAL_RELATIVE = Path(".codex") / "auth.json"
+
+
+def _opencode_auth_module() -> Any:
+    """Load the opencode auth sibling that owns its credential path.
+
+    This module must also work as the direct Landlock wrapper, where
+    relative imports are unavailable.  The regular sibling check keeps
+    that lazy package import pinned to this verified support directory,
+    and the module/filename pair comes from the same
+    ``RUNTIME_LOADED_PACKAGE_SIBLINGS`` declaration that seeds the file
+    into a sparse validation worktree, so the runtime load can never
+    reference a sibling the seed closure omitted (NF-2026-00841).
+    """
+
+    sibling_root = _runtime_temp_support_root()
+    module_name, filename = _OPENCODE_AUTH_SIBLING
+    _require_regular_runtime_temp_support(sibling_root, module_name, filename)
+    qualified = f"{__package__}.{module_name}" if __package__ else f"aiworkhub.{module_name}"
+    return __import__(qualified, fromlist=["project_opencode_auth"])
+
+
+def projected_credential_relative_paths() -> tuple[Path, ...]:
+    """Every credential file launch may copy into a request HOME (NF-2026-00576).
+
+    The one list both the launch copy (``_credential_home`` and
+    ``refresh_claude_credential_projection``) and the post-review scrub use.
+    """
+
+    return (
+        _CLAUDE_CREDENTIAL_RELATIVE,
+        _CODEX_CREDENTIAL_RELATIVE,
+        _opencode_auth_module().OPENCODE_AUTH_RELATIVE_PATH,
+    )
+
+
+def scrub_worker_home_credentials(home: Path) -> str:
+    """Delete the credential files launch copied into ``home``; keep all else.
+
+    Called once a request is review_ready or terminal and its HOME is
+    retained: packets, logs and candidate artifacts are never touched, and a
+    rework or relaunch copies the credentials again at its own launch.
+    Returns ``""`` on success or a bounded failure cause (never raises), so a
+    credential that could not be removed is reported rather than silently kept.
+    """
+
+    try:
+        relatives = projected_credential_relative_paths()
+    except Exception as exc:  # unknown opencode path must not skip the rest
+        relatives = (_CLAUDE_CREDENTIAL_RELATIVE, _CODEX_CREDENTIAL_RELATIVE)
+        failures = [f"credential_path_list_unavailable:{type(exc).__name__}"]
+    else:
+        failures = []
+    for relative in relatives:
+        target = home / relative
+        try:
+            if any((home / parent).is_symlink() for parent in reversed(relative.parents)):
+                failures.append(f"parent_symlink:{relative.as_posix()}")
+                continue
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            failures.append(f"{relative.as_posix()}:{type(exc).__name__}")
+    return f"credential_scrub_failed:{','.join(failures)}"[:500] if failures else ""
+
+
 def _credential_home(home: Path, adapter_id: str, project_root: Path | None = None) -> None:
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     chmod_path(home, 0o700)
@@ -2511,28 +2577,15 @@ def _credential_home(home: Path, adapter_id: str, project_root: Path | None = No
             )
             chmod_path(trust_config, 0o600)
     elif adapter_id == "codex_cli":
-        source = source_home / ".codex" / "auth.json"
+        source = source_home / _CODEX_CREDENTIAL_RELATIVE
         if source.is_file():
-            destination = home / ".codex" / "auth.json"
+            destination = home / _CODEX_CREDENTIAL_RELATIVE
             destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             shutil.copyfile(source, destination)
             chmod_path(destination, 0o600)
     elif adapter_id == "opencode_cli":
-        # This module must also work as the direct Landlock wrapper, where
-        # relative imports are unavailable.  The regular sibling check keeps
-        # that lazy package import pinned to this verified support directory,
-        # and the module/filename pair comes from the same
-        # ``RUNTIME_LOADED_PACKAGE_SIBLINGS`` declaration that seeds the file
-        # into a sparse validation worktree, so the runtime load can never
-        # reference a sibling the seed closure omitted (NF-2026-00841).
-        sibling_root = _runtime_temp_support_root()
-        module_name, filename = _OPENCODE_AUTH_SIBLING
-        _require_regular_runtime_temp_support(sibling_root, module_name, filename)
-        qualified = (
-            f"{__package__}.{module_name}" if __package__ else f"aiworkhub.{module_name}"
-        )
-        opencode_auth = __import__(qualified, fromlist=["project_opencode_auth"])
-        source = source_home / ".local" / "share" / "opencode" / "auth.json"
+        opencode_auth = _opencode_auth_module()
+        source = source_home / opencode_auth.OPENCODE_AUTH_RELATIVE_PATH
         try:
             opencode_auth.project_opencode_auth(source, home)
         except opencode_auth.OpenCodeAuthError as exc:
@@ -2600,7 +2653,7 @@ def refresh_claude_credential_projection(home: Path) -> dict[str, Any]:
     else:
         source_root = source_root_path
     source = source_root / ".credentials.json"
-    destination = selected_home / ".claude" / ".credentials.json"
+    destination = selected_home / _CLAUDE_CREDENTIAL_RELATIVE
     if source.is_symlink():
         raise WorkspaceError("claude_credential_source_symlink_forbidden")
     if not source.is_file():
