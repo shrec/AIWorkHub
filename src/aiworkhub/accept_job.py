@@ -43,7 +43,9 @@ job again by its id, without the parameters being sent again.
 ``job.json`` also names the owning server process (pid plus start ticks), so a
 reused pid is never taken for a running job. ``recover_orphaned_jobs``
 (NF-2026-02831), called by the manager bootstrap, restarts every job whose owner
-is gone, after undoing the manager correction the kill interrupted. A dead job
+is gone, after undoing the manager correction the kill interrupted. The undo is
+part of the one start path (``restore_before_start``, NF-2026-03012), so a
+re-sent call and a restart by id run it too. A dead job
 whose card left review is not restarted: it gets a terminal ``not_in_review``
 result (NF-2026-02895). ``job_in_flight`` says which jobs are still unfinished.
 
@@ -726,6 +728,30 @@ def _set_aside_refusal(directory: Path, declined: str | None) -> dict[str, Any]:
     }
 
 
+def restore_before_start(
+    manager: Any, request_id: str, task_id: str, directory: Path
+) -> str:
+    """Undo a killed run's correction before a job starts; ``""`` when nothing is left.
+
+    NF-2026-03012: THE one call of ``restore_orphaned_correction``, made by
+    ``detached_accept`` for every start. It is asked only while a correction
+    journal of the request exists -- the job directory's copy or the one in the
+    manager's process dir (NF-2026-02831: either alone restores) -- since a
+    journal is written before the first corrected byte, so without one there is
+    nothing to undo. An id ``journal_path`` refuses can never have had a journal
+    written. A named reason means the restore refused: the caller starts nothing.
+    """
+    from .process_launcher_accept_review import (
+        correction_journal_dirs,
+        restore_orphaned_correction,
+    )
+
+    process_dir = getattr(manager, "process_dir", None)
+    if not correction_journal_dirs(directory, process_dir, request_id):
+        return ""
+    return restore_orphaned_correction(manager, task_id, request_id, directory)
+
+
 def detached_accept(
     repo_root: str | Path,
     manager: Any,
@@ -774,6 +800,17 @@ def detached_accept(
         )
         if replayed is not None:
             return replayed
+    # NF-2026-03012: every start -- a re-sent call, a restart by id, the
+    # bootstrap recovery's restart -- first undoes the correction a killed run
+    # of this job left behind. Before the claim, so a refused restore starts
+    # nothing and leaves the dead job's marker for the next recovery pass.
+    restore = restore_before_start(manager, request_id, task_id, directory)
+    if restore:
+        return {
+            **_reply(job, STATE_FAILED, request_id, task_id),
+            "ok": False,
+            "error": f"{RECOVERY_RESTORE_REFUSED}:{restore}"[:MAX_ERROR_CHARS],
+        }
     # NF-2026-02852: the tier and the flag are known now; a refusal that names
     # them starts no job, no marker and no callback.
     approval = high_risk_approval_refusal(repo_root, manager, request_id, task_id, call)
@@ -978,8 +1015,6 @@ def _recover_job(
     restart: Callable[[str, str, str], Any],
 ) -> str:
     """Restart one unfinished job; ``""`` when it started, else why it did not."""
-    from .process_launcher_accept_review import restore_orphaned_correction
-
     owner = _marker_owner(directory)
     if owner is not None and not _owner_gone(owner):
         return RECOVERY_OWNER_ALIVE
@@ -1005,9 +1040,9 @@ def _recover_job(
     if answers_without_validation(live, request_id, task_id, call):
         # Still in review, but the accept would answer without a validation.
         return RECOVERY_NOT_IN_REVIEW
-    refusal = restore_orphaned_correction(live, task_id, request_id, directory)
-    if refusal:
-        return f"{RECOVERY_RESTORE_REFUSED}:{refusal}"
+    # NF-2026-03012: the restart's own start path undoes the interrupted
+    # correction first (``restore_before_start``); a refused restore comes back
+    # as the reply's ``correction_restore_refused:<reason>`` and starts nothing.
     reply = restart(job, request_id, task_id)
     # The reply of a job somebody else runs looks the same: the record decides.
     started = hvs._read_json(directory / JOB_FILE) or {}

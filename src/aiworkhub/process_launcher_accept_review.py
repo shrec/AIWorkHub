@@ -2689,12 +2689,34 @@ class _CorrectionRestoreGuard:
             self._discard_journal()
 
 
+def correction_journal_dirs(
+    job_directory: Path, process_dir: Path | str | None, request_id: str
+) -> list[Path]:
+    """THE directories holding ``request_id``'s correction journal, job directory first.
+
+    NF-2026-03012: the one predicate of "a correction is left to undo", shared by
+    the start path's gate (``accept_job.restore_before_start``) and the restore
+    itself. ``process_dir`` None is skipped. An id ``journal_path`` refuses can
+    never have had a journal written, so it has none.
+    """
+    from . import process_launcher_ext4 as _journal
+
+    roots = [Path(job_directory)]
+    if process_dir is not None:
+        roots.append(Path(process_dir))
+    try:
+        return [root for root in roots if _journal.journal_path(root, request_id).is_file()]
+    except _journal.CorrectionJournalError:
+        return []
+
+
 def restore_orphaned_correction(
     self: Any, task_id: str, request_id: str, job_directory: Path
 ) -> str:
     """Undo a killed detached accept's correction; ``""`` when nothing is left to undo.
 
-    NF-2026-02831: the caller proved the job's process dead. The journal of its
+    NF-2026-02831, NF-2026-03012: called by every start of a detached job, once
+    no live runner holds it. The journal of its
     job directory is tried first, then the review-workspace verification's copy
     in the process dir. The sealed hashes must hold again before either is
     deleted; a named reason leaves both, and the caller then starts nothing.
@@ -2704,15 +2726,11 @@ def restore_orphaned_correction(
     from . import process_launcher as _pl
     from . import process_launcher_ext4 as _journal
 
-    directories = [
-        directory
-        for directory in (Path(job_directory), Path(self.process_dir))
-        if _journal.journal_path(directory, request_id).is_file()
-    ]
+    directories = correction_journal_dirs(job_directory, self.process_dir, request_id)
     if not directories:
         return ""
     # Asked before the lock too: a live accept holds it for its whole validation,
-    # and the bootstrap that called this must not wait that out.
+    # and the start that called this must not wait that out.
     if accept_in_flight(self, task_id, request_id) is not None:
         return "accept_in_flight"
     with self._request_lock(request_id):
