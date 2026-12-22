@@ -5,7 +5,17 @@ const os = require("os");
 const path = require("path");
 const { spawnSync } = require("child_process");
 
-const repoRoot = fs.realpathSync.native(path.resolve(__dirname, "..", ".."));
+// The AppContainer validation lane resolves no real path (realpath and realpath.native both
+// fail EPERM there); fall back to the resolved path, and the lstat checks still reject symlinks.
+function realpath(value) {
+  try {
+    return fs.realpathSync.native(value);
+  } catch (error) {
+    if (!error || (error.code !== "EPERM" && error.code !== "EACCES")) throw error;
+    return path.resolve(value);
+  }
+}
+const repoRoot = realpath(path.resolve(__dirname, "..", ".."));
 const scratchBase = path.join(repoRoot, ".aiworkhub", "runtime", "node-test-scratch");
 const marker = "AIWORKHUB_NODE_TEST_SCRATCH";
 const fallbackRootMarker = "AIWORKHUB_NODE_TEST_SCRATCH_ROOT";
@@ -36,7 +46,7 @@ function within(root, target) {
 function verifyFallbackRoot(root) {
   if (!path.isAbsolute(root) || !path.basename(root).startsWith(fallbackPrefix)) throw new Error("test_scratch_root_not_owned");
   const stat = fs.lstatSync(root);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || identity(fs.realpathSync.native(root)) !== identity(root)) {
+  if (!stat.isDirectory() || stat.isSymbolicLink() || identity(realpath(root)) !== identity(root)) {
     throw new Error("test_scratch_symlink_or_non_directory");
   }
   if (!fs.existsSync(path.join(root, fallbackRootSentinel))) throw new Error("test_scratch_root_not_owned");
@@ -51,7 +61,7 @@ function verifyDirectoryChain(target, root = null) {
   for (const part of relative.split(path.sep)) {
     current = path.join(current, part);
     const stat = fs.lstatSync(current);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || identity(fs.realpathSync.native(current)) !== identity(current)) {
+    if (!stat.isDirectory() || stat.isSymbolicLink() || identity(realpath(current)) !== identity(current)) {
       throw new Error("test_scratch_symlink_or_non_directory");
     }
   }
@@ -68,7 +78,7 @@ function ensureFallbackRoot() {
   if (fallbackRoot) return fallbackRoot;
   const created = fs.mkdtempSync(path.join(os.tmpdir(), fallbackPrefix));
   try {
-    const root = fs.realpathSync.native(created);
+    const root = realpath(created);
     fs.writeFileSync(path.join(root, fallbackRootSentinel), "owned by one test process\n");
     verifyFallbackRoot(root);
     fallbackRoot = root;
