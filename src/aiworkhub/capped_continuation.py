@@ -15,6 +15,7 @@ MAX_REASON_BYTES = 8000
 MAX_CHANGED_PATHS = 256
 NOT_CAPPED = "continuation_not_capped"
 PREDECESSOR_UNVERIFIED = "continuation_predecessor_unverified"
+ALREADY_CONTINUED = "continuation_already_continued"
 # Manager-only card key: written by ``task_store.inherit_capped_rework`` in the
 # same transaction as ``rework_predecessor``; ``create_task`` has no parameter
 # that could set it.
@@ -106,6 +107,40 @@ def launch_predecessor_task_id(
     return _superseded_into(task_id, predecessor, authority_repo) or task_id
 
 
+class AlreadyContinued(ValueError):
+    """``task_id`` was already continued: the refusal names its successor (NF-2026-02871)."""
+
+    def __init__(self, successor: str, delta_digest: str) -> None:
+        super().__init__(f"{ALREADY_CONTINUED}:{successor}")
+        self.successor = successor
+        self.delta_digest = delta_digest
+
+
+def continued_successor(
+    card: Mapping[str, Any], task_id: str, *, authority_repo: Path
+) -> tuple[str, str] | None:
+    """``(successor_task_id, delta_digest)`` iff ``card`` was continued as a capped successor.
+
+    Proven only by the card's own ``superseded_by`` naming an existing card
+    whose launch-time predecessor owner (:func:`launch_predecessor_task_id`,
+    the one binding every launch uses) is ``task_id``.  A card superseded by
+    an unrelated replacement, or an unreadable store, proves nothing.
+    """
+    successor = str(card.get("superseded_by") or "").strip()
+    if not successor or successor == task_id:
+        return None
+    try:
+        continued = task_store.get_task(authority_repo, successor)
+    except (task_store.TaskStoreError, OSError, sqlite3.Error):
+        return None
+    predecessor = continued.get("rework_predecessor") if isinstance(continued, Mapping) else None
+    if not isinstance(continued, Mapping) or not isinstance(predecessor, Mapping):
+        return None
+    if launch_predecessor_task_id(continued, successor, authority_repo=authority_repo) != task_id:
+        return None
+    return successor, continuation_marker(predecessor)["delta_digest"]
+
+
 def _task_exists(task_id: str) -> bool:
     return task_store.get_task(core.repo_root(), task_id) is not None
 
@@ -182,9 +217,14 @@ def continue_capped(task_id: str, *, reason: str = "", by: str = "") -> dict[str
         return error
     assert card is not None
     root = core.repo_root()
-    if card.get("status") != "pending" or not launch_replay_guard.reject_depth_refusal(
-        card, repo=root
-    ):
+    if card.get("status") != "pending":
+        # NF-2026-02871: a card already continued names its successor, never
+        # the misleading ``continuation_not_capped``.
+        continued = continued_successor(card, task_id, authority_repo=root)
+        if continued is not None:
+            raise AlreadyContinued(*continued)
+        raise ValueError(NOT_CAPPED)
+    if not launch_replay_guard.reject_depth_refusal(card, repo=root):
         raise ValueError(NOT_CAPPED)
     predecessor = card.get("rework_predecessor")
     if not isinstance(predecessor, dict) or not (

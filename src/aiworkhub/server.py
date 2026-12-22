@@ -7352,6 +7352,8 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
     the exact follow-up call; nothing here raises or undoes the reject.
     """
 
+    from . import capped_continuation, server_ext
+
     next_action = completion_inbox.continue_capped_next_action(task_id)
     try:
         # NF-2026-02573: the relaunch runs off the reject's lifecycle lock, so the
@@ -7359,14 +7361,19 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
         # the launch lock: the NF-2026-02570 order is lifecycle -> launch only).
         with _TASK_LIFECYCLE_WRITE_LOCK:
             outcome = core.continue_capped_task(task_id=task_id, reason="", by="")
+    except capped_continuation.AlreadyContinued as exc:
+        # NF-2026-02871: continued already (a retried or racing call): launch that successor.
+        return server_ext.relaunch_already_continued(
+            task_id, exc, adapter_id=adapter_id, launch_reply=_relaunch_launch_reply
+        )
     except ValueError as exc:
         return {"ok": False, "error": str(exc), "next_action": next_action}
     except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
-        return {
-            "ok": False,
-            "error": f"continuation_raised:{type(exc).__name__}",
-            "next_action": next_action,
-        }
+        error = f"continuation_raised:{type(exc).__name__}"
+        # NF-2026-02871: a step after the supersede committed raised; launch it anyway.
+        return server_ext.relaunch_if_continued(
+            task_id, error, adapter_id=adapter_id, launch_reply=_relaunch_launch_reply
+        ) or {"ok": False, "error": error, "next_action": next_action}
     continuation = outcome.get("continuation") if isinstance(outcome, dict) else None
     if (
         not isinstance(outcome, dict)
@@ -7378,7 +7385,10 @@ def _continue_capped_after_reject(task_id: str, *, adapter_id: str | None) -> di
 
         # NF-2026-02711: never ``stderr``; one bounded line of the reason only.
         error = refusal_reason(outcome, "") if isinstance(outcome, dict) else ""
-        return {
+        return server_ext.relaunch_if_continued(
+            task_id, error or "continuation_failed", adapter_id=adapter_id,
+            launch_reply=_relaunch_launch_reply,
+        ) or {
             "ok": False,
             "error": error or "continuation_failed",
             "next_action": next_action,
@@ -7572,10 +7582,13 @@ def _bounded_relaunch_after_reject(task_id: str, *, adapter_id: str) -> dict[str
         except Exception as exc:  # noqa: BLE001 - the committed reject must still be reported
             return {"ok": False, "error": f"relaunch_raised:{type(exc).__name__}"}
 
+    from . import server_ext
+
     reply = _bounded_launch(
         task_id, relaunch, adapter_id=adapter,
         spec={"kind": "relaunch_after_reject", "kwargs": {"adapter_id": adapter}},
-        finish=continue_relaunch,
+        # NF-2026-02871: a late finish launches the successor in this request's context.
+        finish=server_ext.in_request_context(continue_relaunch),
     )
     if not isinstance(reply, dict):
         # The thread ended without a reply: unknown is never reported as launched.
@@ -8462,11 +8475,15 @@ def aiworkhub_task_supersede(
     try:
         outcome = core.continue_capped_task(task_id=task_id, reason=reason, by=by)
     except ValueError as exc:
+        from . import server_ext
+
         return {
             "schema_id": "aiworkhub.task_supersede_receipt.v1",
             "ok": False,
             "task_id": task_id,
             "error": str(exc),
+            # NF-2026-02871: an already-continued card names its successor.
+            **server_ext.continuation_refusal_fields(exc),
         }
     return _lifecycle_receipt(
         outcome,
