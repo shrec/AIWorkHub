@@ -4453,14 +4453,23 @@ _DERIVED_TOPIC_MAX_CHARS = 48
 _DERIVED_TOPIC_FALLBACK = "needfix"
 
 
+def _topic_slug(text: Any) -> str:
+    """Lowercase ``text``, collapse non-``[a-z0-9]`` runs to ``_``, bound and trim."""
+    slug = re.sub(r"[^a-z0-9]+", "_", str(text or "").lower())
+    return slug[:_DERIVED_TOPIC_MAX_CHARS].strip("_")
+
+
 def _derived_topic(needfix_snapshot: Mapping[str, Any]) -> str:
-    """Default launch topic: the NeedFix scope, else a bounded title slug."""
-    scope = str(needfix_snapshot.get("scope") or "").strip()
-    if scope:
-        return scope
-    slug = re.sub(r"[^a-z0-9_]+", "_", str(needfix_snapshot.get("title") or "").lower())
-    slug = slug[:_DERIVED_TOPIC_MAX_CHARS].strip("_")
-    return slug or _DERIVED_TOPIC_FALLBACK
+    """Default launch topic: slug of the NeedFix scope, else of the title.
+
+    The scope is free text, so it is slugified to always satisfy the topic
+    grammar; an explicit ``task_plan.topic`` never reaches this function.
+    """
+    return (
+        _topic_slug(needfix_snapshot.get("scope"))
+        or _topic_slug(needfix_snapshot.get("title"))
+        or _DERIVED_TOPIC_FALLBACK
+    )
 
 
 def _derived_required_outputs(allowed_writes: Sequence[str]) -> list[str]:
