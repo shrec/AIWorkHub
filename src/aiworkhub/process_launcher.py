@@ -52,6 +52,7 @@ from . import launch_request_reservation
 from . import process_launcher_ext8
 from . import process_launcher_ext10
 from . import process_launcher_ext12
+from . import process_launcher_ext13
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -11969,6 +11970,7 @@ class ProcessManager:
             return finalize_retry_dispatch.cancel_pending_finalization(self, request_id, reason)
 
         should_finalize = False
+        teardown_note: str | None = ""
         with self._registry_lock():
             events = self._request_events(request_id)
             latest = split_lifecycle_tail(events)[0]
@@ -12044,7 +12046,10 @@ class ProcessManager:
                 })
                 try:
                     os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
+                except OSError as exc:
+                    teardown_note = process_launcher_ext13.vanished_pid_note(exc)  # NF-2026-02867
+                    if teardown_note is None:
+                        raise
                     should_finalize = True
 
         if should_finalize:
@@ -12055,6 +12060,7 @@ class ProcessManager:
                 "request_id": request_id,
                 "state": refreshed.get("state"),
                 "blocked_reason": "supervisor_not_alive",
+                **({"teardown_note": teardown_note} if teardown_note else {}),
             }
         return {"ok": True, "request_id": request_id, "state": event["state"]}
 
