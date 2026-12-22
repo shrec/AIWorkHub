@@ -354,3 +354,101 @@ def test_union_with_a_known_live_source_is_kept_however_idle(
         ready_union.name: "source_review_ready",
     }
     assert running_union.is_dir() and ready_union.is_dir()
+
+
+# NF-2026-02977: a source whose latest ledger row is the post-decision
+# ``accepted`` row (appended after the launcher's terminal row) is final.
+
+
+def _accepted_event(number: int = 1) -> dict[str, Any]:
+    """The row every accept path appends (``"state": "accepted", "accepted": True``)."""
+    return {**_event("accepted", number), "accepted": True}
+
+
+def test_post_decision_states_leave_the_launcher_vocabulary_untouched() -> None:
+    from aiworkhub import task_fsm
+
+    assert process_launcher.TERMINAL_PROCESS_STATES is task_fsm.LAUNCHER_TERMINAL_SUBSTATUSES
+    assert "accepted" not in process_launcher.TERMINAL_PROCESS_STATES
+    assert storage_retention._POST_DECISION_FINAL_STATES == frozenset({"accepted"})
+    assert not (
+        storage_retention._POST_DECISION_FINAL_STATES & process_launcher.TERMINAL_PROCESS_STATES
+    )
+
+
+def test_union_of_an_accepted_source_is_released(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _rid(71)
+    union = _seed_tree(repo, _union(source), pin=False)
+    _wire(monkeypatch, tmp_path, {source: _accepted_event()})
+
+    result = _sweep(repo, _fresh(union))
+
+    assert result["ok"] is True, result
+    assert [row["id"] for row in result["removed"]] == [union.name]
+    assert result["removed"][0]["reason"] == "validation_tree_reclaimable"
+    assert result["kept"] == []
+    assert not union.exists()
+
+
+def test_accepted_source_with_a_live_host_stage_still_keeps_its_union(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _rid(72)
+    union = _seed_tree(repo, _union(source), pin=False)
+    marker_dir = host_validation_stage.stage_dir(repo, source)
+    marker_dir.mkdir(parents=True)
+    (marker_dir / host_validation_stage.RUNNING_FILE).write_text("{}", encoding="utf-8")
+    _wire(monkeypatch, tmp_path, {source: _accepted_event()})
+
+    result = _sweep(repo, _fresh(union) + 10**9)
+
+    assert result["ok"] is True, result
+    assert result["removed"] == []
+    assert _kept(result) == {union.name: "host_stage_running"}
+    assert union.is_dir()
+
+
+def test_accepted_source_with_a_running_reviewer_still_keeps_its_union() -> None:
+    source = _rid(73)
+    ctx = {
+        "active": set(), "protected": {}, "latest": {source: _accepted_event()},
+        "reviewers_running": lambda _task, _request: True,
+    }
+
+    reason = storage_retention._combined_tree_keep_reason(
+        Path("unused-root"), [source], ctx, process_launcher.TERMINAL_PROCESS_STATES
+    )
+
+    assert reason == "reviewer_running"
+
+
+@pytest.mark.parametrize("state", ["processing", "claimed", "dispatching", "unexpected"])
+def test_union_of_a_processing_or_unknown_state_source_is_kept(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    source = _rid(74)
+    union = _seed_tree(repo, _union(source), pin=False)
+    _wire(monkeypatch, tmp_path, {source: _event(state)})
+
+    result = _sweep(repo, _fresh(union) + 10**9)
+
+    assert result["ok"] is True, result
+    assert result["removed"] == []
+    assert _kept(result) == {union.name: f"source_not_terminal:{state}"}
+    assert union.is_dir()
+
+
+def test_mixed_sources_keep_the_union_until_every_source_is_final() -> None:
+    accepted, processing = _rid(75), _rid(76)
+    ctx = {
+        "active": set(), "protected": {},
+        "latest": {accepted: _accepted_event(1), processing: _event("processing", 2)},
+        "reviewers_running": lambda _task, _request: False,
+    }
+    keep = storage_retention._combined_tree_keep_reason
+
+    assert keep(
+        Path("unused-root"), [accepted, processing], ctx, process_launcher.TERMINAL_PROCESS_STATES
+    ) == "source_not_terminal:processing"

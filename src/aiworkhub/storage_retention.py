@@ -4953,6 +4953,17 @@ def _host_stage_marker_reason(root: Path, request_id: str) -> str:
     return "host_stage_running"
 
 
+# Post-decision final process-ledger states (NF-2026-02977). A review decision
+# appends a row AFTER the launcher's terminal one, so such a source's latest
+# state is outside ``process_launcher.TERMINAL_PROCESS_STATES`` and used to keep
+# its union tree forever. Verified against the writers: every accept path of
+# ``process_launcher_accept_review`` appends ``"state": "accepted"`` through
+# ``ProcessManager._retention_event``; ``core.reject_review`` appends no
+# process-ledger row (the attempt keeps its launcher state). Any other state,
+# e.g. ``processing``/``claimed``/``dispatching``, still keeps the tree.
+_POST_DECISION_FINAL_STATES = frozenset({"accepted"})
+
+
 def _combined_tree_keep_reason(
     root: Path,
     owners: list[str],
@@ -4961,7 +4972,8 @@ def _combined_tree_keep_reason(
 ) -> str:
     """Why a union tree whose name binds ``owners`` is kept, or ``""``.
 
-    Released only when every matching source attempt is terminal, not
+    Released only when every matching source attempt is terminal or in a
+    post-decision final state (:data:`_POST_DECISION_FINAL_STATES`), not
     review_ready, not live, and no host stage or reviewer still runs for it;
     a source the ledger does not know keeps the tree (unknown ownership).
     """
@@ -4978,7 +4990,7 @@ def _combined_tree_keep_reason(
         state = str(event.get("state") or "")
         if state == "review_ready":
             return "source_review_ready"
-        if state not in terminal_states:
+        if state not in terminal_states and state not in _POST_DECISION_FINAL_STATES:
             return f"source_not_terminal:{state or 'unknown'}"[:80]
         marker = _host_stage_marker_reason(root, source)
         if marker:
