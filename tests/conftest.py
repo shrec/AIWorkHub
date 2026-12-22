@@ -164,6 +164,47 @@ def launch_early_exit_probe_disabled(monkeypatch):
     )
 
 
+# NF-2026-02991: ``launch_preflight.disk_space_refusal`` reads the real free space
+# of the host's worktree volume, so a launch-path test failed with
+# ``disk_space_low`` whenever the developer's disk happened to be nearly full.
+# Every test stubs it to "not refused" except the module that tests the real
+# refusal (NF-2026-02726), which is exempt by module name.
+REAL_DISK_REFUSAL_MODULES = frozenset({"test_quarantine_ttl_disk_guard_nf02726"})
+
+
+def install_disk_floor_stub(monkeypatch: pytest.MonkeyPatch, module_name: str) -> bool:
+    """Stub ``disk_space_refusal`` to ``None`` unless ``module_name`` is exempt.
+
+    Returns whether the stub was installed. The stub carries the real function
+    as ``__wrapped__`` so a test can prove the exemption still sees real code.
+    """
+
+    from aiworkhub import launch_preflight
+
+    if module_name.rsplit(".", 1)[-1] in REAL_DISK_REFUSAL_MODULES:
+        return False
+    real = launch_preflight.disk_space_refusal
+
+    def _disk_floor_not_refused(repo):
+        return None
+
+    _disk_floor_not_refused.__wrapped__ = real  # type: ignore[attr-defined]
+    monkeypatch.setattr(launch_preflight, "disk_space_refusal", _disk_floor_not_refused)
+    return True
+
+
+@pytest.fixture(autouse=True)
+def hermetic_launch_disk_floor(request: pytest.FixtureRequest, monkeypatch):
+    install_disk_floor_stub(monkeypatch, getattr(request.module, "__name__", ""))
+
+
+@pytest.fixture
+def disk_floor_stub_control():
+    """The stub installer and its exempt-module set, for the NF-2026-02991 proof."""
+
+    return install_disk_floor_stub, REAL_DISK_REFUSAL_MODULES
+
+
 @pytest.fixture(autouse=True)
 def pinned_toolchain_authority_secret(monkeypatch):
     """A contained validation lane cannot create the on-disk authority key, so pin it."""
