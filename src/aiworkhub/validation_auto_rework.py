@@ -50,6 +50,11 @@ check timed out (``validation_replay_policy.gate_timeout_verdict``): a check
 that only ran out of time is no verdict on the code, so no paid worker is
 relaunched. A second timeout of the same candidate and signature is held for
 the manager; one real red check, or an unreadable row, keeps the auto-return.
+
+NF-2026-03011: a blocking gate check whose row is ``not_available`` (the
+validation sandbox refused to launch it) is no blocker here: a gate blocked only
+by such checks is held for the manager as ``quality_gate_check_not_available``
+and never relaunches a worker. The gate itself still blocks accept.
 """
 
 from __future__ import annotations
@@ -348,22 +353,57 @@ def _gate_check_rows(evidence: Mapping[str, Any]) -> dict[str, Mapping[str, Any]
     return by_id
 
 
-def quality_gate_blockers(evidence: Mapping[str, Any]) -> list[dict[str, str]]:
-    """``[{check_id, message}]`` for each ``quality_gate.blocking_checks`` id, bounded.
-
-    ``[]`` -- never an auto-return -- when the gate is absent, says it passed, or
-    its ``blocking_checks`` is missing, malformed or empty. The message is the
-    matching ``checks`` row's summary (else error, else violation lines), or
-    empty when no row names the id.
-    """
+def _gate_blocking_ids(evidence: Mapping[str, Any]) -> list[str]:
+    """The distinct ``quality_gate.blocking_checks`` ids, or ``[]`` (absent, passed, malformed)."""
     gate = evidence.get("quality_gate")
     if not isinstance(gate, Mapping) or gate.get("passed") is True:
         return []
     raw = gate.get("blocking_checks")
     if not isinstance(raw, list):
         return []
-    ids = list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and item.strip()))
+    return list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and item.strip()))
+
+
+def _gate_row_not_available(row: Mapping[str, Any]) -> bool:
+    # Lazy: the owner of the gate status vocabulary; no import cycle at module load.
+    from .quality_evidence import STATUS_NOT_AVAILABLE
+
+    return str(row.get("status") or "").strip() == STATUS_NOT_AVAILABLE
+
+
+def quality_gate_not_available_checks(evidence: Mapping[str, Any]) -> list[str]:
+    """NF-2026-03011: blocking check ids whose own row says ``not_available``, bounded.
+
+    Such a check never ran (the validation sandbox could not launch it:
+    ``sandbox_environment_blocked:*`` / ``sandbox_unavailable:*``), so it is no
+    verdict on the candidate. The gate still blocks accept; this only keeps the
+    row out of :func:`quality_gate_blockers`, so it never auto-returns a card.
+    """
     by_id = _gate_check_rows(evidence)
+    bound = validation_failed_packet._COMMAND_MAX_BYTES
+    return [
+        validation_failed_packet._first_bytes(check_id, bound)
+        for check_id in _gate_blocking_ids(evidence)
+        if check_id in by_id and _gate_row_not_available(by_id[check_id])
+    ][:_GATE_BLOCKERS_MAX]
+
+
+def quality_gate_blockers(evidence: Mapping[str, Any]) -> list[dict[str, str]]:
+    """``[{check_id, message}]`` for each ``quality_gate.blocking_checks`` id, bounded.
+
+    ``[]`` -- never an auto-return -- when the gate is absent, says it passed, or
+    its ``blocking_checks`` is missing, malformed or empty. The message is the
+    matching ``checks`` row's summary (else error, else violation lines), or
+    empty when no row names the id. NF-2026-03011: an id whose row is
+    ``not_available`` is left out (see :func:`quality_gate_not_available_checks`);
+    an id with no row at all is still a blocker (unknown is never a pass).
+    """
+    by_id = _gate_check_rows(evidence)
+    ids = [
+        check_id
+        for check_id in _gate_blocking_ids(evidence)
+        if not (check_id in by_id and _gate_row_not_available(by_id[check_id]))
+    ]
     bound = validation_failed_packet._COMMAND_MAX_BYTES
     return [
         {
@@ -719,6 +759,9 @@ LAUNCH_IDENTITY_HOLD = "launch_identity_missing"
 # NF-2026-02986: the gate failed again in the same untouched test file after its
 # one validation-only replay: the manager decides, the worker is not relaunched.
 GATE_FLAKE_REPLAY_RED_HOLD = "base_red_or_flake_replay_red"
+# NF-2026-03011: the only blocking gate checks are not_available (the validation
+# sandbox could not launch them): nothing for a worker to fix, the manager decides.
+GATE_CHECK_NOT_AVAILABLE_HOLD = "quality_gate_check_not_available"
 # The causes a manager hold records.
 _PLAN_HOLDS = (
     ENVIRONMENTAL_HOLD,
@@ -732,6 +775,7 @@ _PLAN_HOLDS = (
     REWORK_DEPTH_CAP_HOLD,
     LAUNCH_IDENTITY_HOLD,
     GATE_FLAKE_REPLAY_RED_HOLD,
+    GATE_CHECK_NOT_AVAILABLE_HOLD,
 )
 RELAUNCH_REASONS = (RELAUNCH_REQUESTED, RELAUNCH_NOT_REQUESTED, NO_CURRENT_PLAN, *_PLAN_HOLDS)
 
@@ -797,6 +841,14 @@ def _decide(
     # a quality-gate-only failure, returned with the blockers in the reason.
     blockers = [] if failing else quality_gate_blockers(evidence)
     if not failing and not blockers:
+        # NF-2026-03011: a blocking gate check that never ran (sandbox launch
+        # refused) is no candidate defect: hold, never auto-return or relaunch.
+        not_available = quality_gate_not_available_checks(evidence)
+        if not_available:
+            return {
+                **_held(GATE_CHECK_NOT_AVAILABLE_HOLD, prior),
+                "quality_gate_not_available": not_available,
+            }
         return _held(NO_FAILING_COMMAND_HOLD, prior)
     signature = failure_signature(packet) if failing else gate_signature(blockers)
     scanned = [str(entry.get("tail") or "") for entry in failing] + [
