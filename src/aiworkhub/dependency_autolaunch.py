@@ -390,6 +390,55 @@ def _state(row: _TaskRow) -> str:
     return "pending"
 
 
+# NF-2026-03033: the lifecycle states in which a launch-serialization blocker
+# still writes its scope.  Anything else -- accepted, failed, blocked,
+# cancelled, back to pending, archived or missing -- releases the card.
+SERIALIZATION_WRITING_STATES = frozenset({"processing", "review"})
+LAUNCH_SERIALIZATION_RELEASED_EVENT = "launch_serialization_released"
+SERIALIZATION_RELEASE_RACE = "serialization_release_race"
+# Card key naming the serialization blockers a launch dropped once released,
+# so ``reconcile`` keeps owning the card's launch after ``depends_on`` empties.
+SERIALIZATION_RELEASED_KEY = "serialization_released"
+
+
+def _card_id_list(card: Mapping[str, Any], key: str) -> list[str]:
+    value = card.get(key)
+    if not isinstance(value, list):
+        return []
+    return list(dict.fromkeys(dep for dep in (str(item or "").strip() for item in value) if dep))
+
+
+def _serialization_released(card: Mapping[str, Any]) -> list[str]:
+    """The serialization blockers already released and dropped from the card."""
+    return _card_id_list(card, SERIALIZATION_RELEASED_KEY)
+
+
+def _serialized_behind(card: Mapping[str, Any]) -> list[str]:
+    """The ``depends_on`` ids launch serialization added, not the author."""
+    return _card_id_list(card, "serialized_behind")
+
+
+def _dependency_met(dep: str, row: _TaskRow | None, serialized: list[str]) -> bool:
+    """Whether one ``depends_on`` id lets its card start.
+
+    An authored dependency must be accepted.  A serialization blocker only has
+    to stop writing; a missing row has stopped.
+    """
+    if dep in serialized:
+        return row is None or _state(row) not in SERIALIZATION_WRITING_STATES
+    return row is not None and _state(row) == "success"
+
+
+def _unaccepted_serialization(
+    pairs: Iterable[tuple[str, _TaskRow | None]], serialized: list[str]
+) -> list[str]:
+    """Released serialization blockers never accepted: the launch drops them."""
+    return [
+        dep for dep, row in pairs
+        if dep in serialized and (row is None or _state(row) != "success")
+    ]
+
+
 def _repo_db(repo_root: Path) -> Path:
     return Path(repo_root) / ".aiworkhub" / "tasking" / "task_queue.sqlite"
 
@@ -1001,13 +1050,25 @@ def add_launch_serialization(
         wanted = [b for b in wanted if not (b in rows and _state(rows[b]) == "success")]
         cyclic = [blocker for blocker in wanted if _reaches(graph, blocker, task_id)]
         added = [blocker for blocker in wanted if blocker not in cyclic]
-        depends_on = list(dict.fromkeys([*graph.get(task_id, []), *added]))
+        existing = graph.get(task_id, [])
+        depends_on = list(dict.fromkeys([*existing, *added]))
         if not added:
             conn.rollback()
             return {"ok": True, "added": [], "cyclic": cyclic, "depends_on": depends_on}
         now = _now()
         card = dict(child.card)
         card["depends_on"] = depends_on
+        # NF-2026-03033: remember which ids serialization itself added, so
+        # reconcile releases them once the blocker stops writing.  An id the
+        # author already declared keeps the accepted-only semantics.
+        prior_serialized = _serialized_behind(child.card)
+        authored = [dep for dep in existing if dep not in prior_serialized]
+        card["serialized_behind"] = list(
+            dict.fromkeys(
+                [*(dep for dep in prior_serialized if dep in depends_on),
+                 *(dep for dep in added if dep not in authored)]
+            )
+        )
         cur = conn.execute(
             "UPDATE tasks SET card_json=?, updated_at=? WHERE task_id=? "
             "AND status='pending' AND COALESCE(worker_status, '') IN ('', 'unclaimed')",
@@ -1036,6 +1097,85 @@ def add_launch_serialization(
         )
         conn.commit()
     return {"ok": True, "added": added, "cyclic": cyclic, "depends_on": depends_on}
+
+
+def _release_serialization(
+    db: Path, child: _TaskRow, release: Iterable[str]
+) -> _TaskRow | None:
+    """NF-2026-03033: drop released, never-accepted serialization blockers.
+
+    The launch dependency gate judges every ``depends_on`` id by acceptance, so
+    a blocker that stopped writing without being accepted (blocked, cancelled,
+    archived, missing or back to pending) is removed from the card's
+    ``depends_on`` and ``serialized_behind`` right before the launch.  One
+    ``BEGIN IMMEDIATE`` transaction re-reads the row, drops only ids still
+    recorded as serialized (never an authored one), compares-and-sets on
+    pending/unclaimed and records one ``launch_serialization_released`` event.
+    Returns the updated row, or ``None`` when the card is no longer
+    pending/unclaimed.
+    """
+    with _write_connection(db) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        found = conn.execute(
+            "SELECT task_id, runner, topic, status, worker_status, card_json, updated_at "
+            "FROM tasks WHERE task_id=? AND COALESCE(archived_at, '') = ''",
+            (child.task_id,),
+        ).fetchone()
+        live = _task_row(found) if found is not None else None
+        if (
+            live is None
+            or _state(live) != "pending"
+            or live.worker_status.strip().lower() not in ACTIVE_WORKER_STATUSES
+        ):
+            conn.rollback()
+            return None
+        serialized = _serialized_behind(live.card)
+        drop = [dep for dep in dict.fromkeys(release) if dep in serialized]
+        if not drop:
+            conn.rollback()
+            return live
+        card = dict(live.card)
+        card["depends_on"] = [dep for dep in _depends_on(card) if dep not in drop]
+        card["serialized_behind"] = [dep for dep in serialized if dep not in drop]
+        card[SERIALIZATION_RELEASED_KEY] = list(
+            dict.fromkeys([*_serialization_released(live.card), *drop])
+        )
+        now = _now()
+        cur = conn.execute(
+            "UPDATE tasks SET card_json=?, updated_at=? WHERE task_id=? "
+            "AND status='pending' AND COALESCE(worker_status, '') IN ('', 'unclaimed')",
+            (json.dumps(card, ensure_ascii=False), now, child.task_id),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return None
+        conn.execute(
+            "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) VALUES(?,?,?,?,?)",
+            (
+                child.task_id,
+                LAUNCH_SERIALIZATION_RELEASED_EVENT,
+                "codex",
+                json.dumps(
+                    {
+                        "schema_id": SCHEMA_ID,
+                        "released": drop,
+                        "depends_on": card["depends_on"],
+                    },
+                    ensure_ascii=False,
+                ),
+                now,
+            ),
+        )
+        conn.commit()
+    return _TaskRow(
+        task_id=live.task_id,
+        runner=live.runner,
+        topic=live.topic,
+        status=live.status,
+        worker_status=live.worker_status,
+        card=card,
+        updated_at=now,
+    )
 
 
 def _reread_row(db: Path, task_id: str) -> _TaskRow | None:
@@ -1356,14 +1496,28 @@ def reconcile(
     launched_count = 0
     for child in sorted(rows.values(), key=lambda r: r.task_id):
         deps = _depends_on(child.card)
-        if not deps:
+        # NF-2026-03033: a card whose last serialization blocker was released
+        # has no deps left but is still this loop's to launch -- a denied
+        # launch must come back here under its hold, never strand.
+        if not deps and not (
+            _serialization_released(child.card)
+            and _state(child) == "pending"
+            and child.worker_status.strip().lower() in ACTIVE_WORKER_STATUSES
+        ):
             continue
         child_state = _state(child)
         if child_state != "pending" or child.worker_status.strip().lower() not in ACTIVE_WORKER_STATUSES:
             outcome["skipped"].append({"task_id": child.task_id, "reason": f"not_pending_unclaimed:{child_state}"})
             continue
+        # NF-2026-03033: ids launch serialization added (``serialized_behind``)
+        # only wait while their blocker still writes -- a blocked, cancelled,
+        # archived or missing blocker releases the card.  Authored
+        # dependencies keep the missing/failed/success rules below.
+        serialized = _serialized_behind(child.card)
+        authored = [dep for dep in deps if dep not in serialized]
+        serial_pairs = [(dep, rows.get(dep)) for dep in deps if dep in serialized]
         try:
-            dep_rows, resolved, missing = _dependency_rows(rows, deps, archived_card)
+            dep_rows, resolved, missing = _dependency_rows(rows, authored, archived_card)
         except sqlite3.Error as exc:
             outcome["delayed"].append(
                 {
@@ -1393,10 +1547,16 @@ def reconcile(
             else:
                 outcome["delayed"].append({"task_id": child.task_id, "reason": "dependency_block_race"})
             continue
-        waiting = list(dict.fromkeys(dep.task_id for dep in dep_rows if _state(dep) != "success"))
+        waiting = list(
+            dict.fromkeys(
+                [dep.task_id for dep in dep_rows if _state(dep) != "success"]
+                + [dep for dep, row in serial_pairs if not _dependency_met(dep, row, serialized)]
+            )
+        )
         if waiting:
             outcome["delayed"].append({"task_id": child.task_id, "reason": "waiting_dependencies", "dependencies": waiting})
             continue
+        release = _unaccepted_serialization(serial_pairs, serialized)
         # NF-2026-01674: a launchable card whose bound route tripped a
         # quota/auth circuit moves to the ranked alternative first, so the
         # launch below is the ordinary one, on the new runner.  The reroute
@@ -1453,6 +1613,14 @@ def reconcile(
                 }
             )
             continue
+        if release:
+            released_child = _release_serialization(db, child, release)
+            if released_child is None:
+                outcome["skipped"].append(
+                    {"task_id": child.task_id, "reason": SERIALIZATION_RELEASE_RACE}
+                )
+                continue
+            child = released_child
         request_id = _request_id(trigger_task_id, child.task_id)
         result = dict(launch(child.task_id, child.runner, child.topic, request_id))
         if result.get("ok") and _launch_spawned_no_worker(result):
@@ -1726,11 +1894,15 @@ def reconcile_transient_due(
             )
             continue
         deps = _depends_on(child.card)
+        release: list[str] = []
         if deps:
-            dep_rows = [rows.get(dep) for dep in deps]
+            # NF-2026-03033: a launch-serialization blocker only has to stop
+            # writing; an authored dependency still has to be accepted.
+            serialized = _serialized_behind(child.card)
+            dep_pairs = [(dep, rows.get(dep)) for dep in deps]
             unmet = [
-                dep for dep, dep_row in zip(deps, dep_rows)
-                if dep_row is None or _state(dep_row) != "success"
+                dep for dep, dep_row in dep_pairs
+                if not _dependency_met(dep, dep_row, serialized)
             ]
             if unmet:
                 outcome["skipped"].append(
@@ -1741,6 +1913,7 @@ def reconcile_transient_due(
                     }
                 )
                 continue
+            release = _unaccepted_serialization(dep_pairs, serialized)
         # NF-2026-01537: a reviewer card is never launched through ``launch``,
         # only through the bound reviewer path. NF-2026-02676: a reviewer
         # started by hand (aiworkhub_quality_reviewer_launch) has no other
@@ -1806,6 +1979,14 @@ def reconcile_transient_due(
         if capacity is not None and launched_count >= capacity:
             outcome["delayed"].append({"task_id": child.task_id, "reason": "capacity"})
             continue
+        if release:
+            released_child = _release_serialization(db, child, release)
+            if released_child is None:
+                outcome["skipped"].append(
+                    {"task_id": child.task_id, "reason": SERIALIZATION_RELEASE_RACE}
+                )
+                continue
+            child = released_child
         request_id = _transient_retry_request_id(child.task_id, attempts)
         result = dict(launch_fn(child.task_id, child.runner, child.topic, request_id))
         if result.get("ok"):
