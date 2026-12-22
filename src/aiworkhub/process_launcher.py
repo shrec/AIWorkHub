@@ -5563,9 +5563,7 @@ class ProcessManager:
                 card["request_id"] = request_id
                 claimed = True
 
-                committed_authorization = _validation_only_replay_authorization(
-                    card, task_id
-                )
+                committed_authorization = _validation_only_replay_authorization(card, task_id)
                 expected_authorization = {
                     **authorization,
                     "next_claim_epoch": card["claim_epoch"],
@@ -5576,16 +5574,10 @@ class ProcessManager:
                     raise LaunchRejected("validation_only_replay_committed_grant_mismatch")
                 authorization = committed_authorization
                 receipt_refresh: dict[str, str] = {}
-                if isinstance(receipt, Mapping):
-                    # NF-2026-02970: parallel accepts move .git/index (in cache_identity)
-                    # between reject and launch; re-mint a cache_identity-only drift as
-                    # the first finalization does (NF-2026-02546); tamper still refuses.
+                if isinstance(receipt, Mapping):  # NF-2026-02970 cache_identity re-mint
                     try:
-                        receipt, receipt_refresh = (
-                            _toolchain_authority.reverify_cache_identity_drift(
-                                receipt, self.repo, card
-                            )
-                        )
+                        remint = _toolchain_authority.reverify_cache_identity_drift
+                        receipt, receipt_refresh = remint(receipt, self.repo, card)
                     except ValueError as exc:
                         raise LaunchRejected(str(exc)) from None
                 predecessor_mcp_receipt = self._validation_replay_predecessor_mcp_receipt(
