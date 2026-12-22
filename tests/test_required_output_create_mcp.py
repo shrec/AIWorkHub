@@ -108,7 +108,8 @@ _TASK_CREATE_SKILL_VOCABULARY = [
 # ``read_roots`` is the reviewed opt-in read grant for the worker sandbox (release 0.12.78).
 _TASK_CREATE_TAIL = [
     "custom_template_escape", "apply_contract_patch", "echo_card", "wave_goal_binding", "read_roots",
-    "deny_read", "host_commands", "host_sweep", "materialize", "checkout", "evidence",
+    "deny_read", "host_commands", "host_sweep", "resource_class", "materialize", "checkout",
+    "evidence",
 ]
 
 
@@ -595,6 +596,24 @@ _ORIGIN_THREAD_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 
 def _enable_real_core_create(monkeypatch, tmp_path):
+    # NF-2026-02999 refuses a read_first path absent from the repository; the
+    # read_only template derives read_first from production_paths (src/a.py)
+    # and validation_replay reads its unwritten test path (tests/test_a.py),
+    # so the repository this fixture binds for that check must actually contain
+    # them. The real existence rule still runs, against the fixture repo.
+    from aiworkhub import toolchain_authority
+
+    for rel in ("src/a.py", "tests/test_a.py"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("", encoding="utf-8")
+    real_missing = toolchain_authority.read_first_missing_entries
+    monkeypatch.setattr(
+        toolchain_authority,
+        "read_first_missing_entries",
+        lambda _repo, entries, allowed_writes=(): real_missing(
+            tmp_path, entries, allowed_writes
+        ),
+    )
     db_path = tmp_path / "tasks.db"
     monkeypatch.setattr(server.core, "_canonical_db_path", lambda: db_path)
     monkeypatch.setattr(

@@ -51,6 +51,7 @@ from . import launch_phase_timing
 from . import launch_request_reservation
 from . import process_launcher_ext8
 from . import process_launcher_ext10
+from . import process_launcher_ext11
 from . import process_launcher_ext12
 from . import process_launcher_ext13
 from . import process_launcher_ext15
@@ -955,15 +956,17 @@ def _run_full_snapshot_validations(
     workspace: WorkerWorkspace, authority: Mapping[str, Any], route_metadata: Mapping[str, Any],
     candidate_changed_paths: Iterable[str], *, reuse: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    return _launcher_validation.run_full_snapshot_validations(
-        workspace, authority, route_metadata, candidate_changed_paths,
-        create_snapshot=create_combined_validation_workspace,
-        cleanup_workspace=cleanup_workspace,
-        run_validations=partial(
-            _run_validations_with_toolchain_receipt, authority=authority),
-        route_resolver=_validation_route_kwargs,
-        baseline_comparer=_compare_schema_mypy_baseline, reuse=reuse,
-    )
+    from . import host_heavy_slots  # NF-2026-03041: benchmark card -> every slot, both paths
+    with host_heavy_slots.card_slot_priority(authority):
+        return _launcher_validation.run_full_snapshot_validations(
+            workspace, authority, route_metadata, candidate_changed_paths,
+            create_snapshot=create_combined_validation_workspace,
+            cleanup_workspace=cleanup_workspace,
+            run_validations=partial(
+                _run_validations_with_toolchain_receipt, authority=authority),
+            route_resolver=_validation_route_kwargs,
+            baseline_comparer=_compare_schema_mypy_baseline, reuse=reuse,
+        )
 
 
 _enforce_behavioral_gate = _launcher_validation.enforce_behavioral_gate
@@ -5612,6 +5615,7 @@ class ProcessManager:
                     "allowed_writes": list(card.get("allowed_writes") or []),
                     "validation_roles": list(card.get("validation_roles") or []),
                     "work_kind": str(card.get("work_kind") or "generic"),
+                    **({"resource_class": card["resource_class"]} if card.get("resource_class") else {}),
                     "required_outputs": list(card.get("required_outputs") or []),
                     "read_only": card.get("read_only") is True,
                     "allow_empty_required_outputs": list(card.get("allow_empty_required_outputs") or []),
@@ -10246,8 +10250,9 @@ class ProcessManager:
                     if commands:
                         finalize_retry_dispatch.note_materializing(len(commands))
                     validations, full_validation_snapshot = (
-                        _run_full_snapshot_validations(
-                            workspace, metadata, metadata, candidate_changed_paths,
+                        _run_full_snapshot_validations(  # NF-2026-03041: + card resource_class
+                            workspace, process_launcher_ext11.with_card_resource_class(
+                                self, metadata), metadata, candidate_changed_paths,
                             reuse=_launcher_validation.worker_validation_run_reuse(metadata),
                         )
                     )

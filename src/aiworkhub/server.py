@@ -5948,6 +5948,12 @@ def aiworkhub_task_create(
         "base too is not a candidate failure. Refused with host_sweep_<field>_invalid. Omit for none.",
         [{"tests": ["tests/test_mod.py"], "processes": 4}],
     )] = None,
+    resource_class: typing.Annotated[str | None, _task_create_hint(
+        "'benchmark' runs this card's full-snapshot validations holding every host heavy "
+        "slot exclusively, so no other heavy run shares the host while it measures. Any "
+        "other value is refused with resource_class_invalid. Omit to share slots as usual.",
+        ["benchmark"],
+    )] = None,
     materialize: typing.Annotated[list[str] | None, _task_create_hint(
         "Up to 64 repo-relative globs materialized (present, read-only by scope) in the sparse "
         "worker, validation and reproduction trees in addition to the declared closure, e.g. "
@@ -6111,6 +6117,7 @@ def aiworkhub_task_create(
         **({"deny_read": deny_read} if deny_read is not None else {}),
         **({"host_commands": host_commands} if host_commands is not None else {}),
         **({"host_sweep": host_sweep} if host_sweep is not None else {}),
+        **({"resource_class": resource_class} if resource_class is not None else {}),
         **({"materialize": materialize} if materialize is not None else {}),
         **({"checkout": checkout} if checkout is not None else {}),
         **({"evidence": evidence} if evidence is not None else {}),

@@ -139,7 +139,8 @@ def _create_payload_from_card(existing_card: Mapping[str, Any]) -> dict[str, Any
             else None
         ),
         **{key: existing_card.get(key) for key in (
-            "template_provenance", "wave_goal_binding", *host_validation_stage.HOST_FIELDS)},
+            "template_provenance", "wave_goal_binding", "resource_class",
+            *host_validation_stage.HOST_FIELDS)},
     }
 
 
@@ -186,6 +187,7 @@ def create_task(
     materialize: list[str] | None = None,
     checkout: str | None = None,
     evidence: str | None = None,
+    resource_class: str | None = None,
 ) -> dict[str, Any]:
     """Create one new canonical task card for the verified manager chat.
 
@@ -523,6 +525,8 @@ def create_task(
         materialize2, checkout2 = validate_card_checkout(materialize, checkout)
         from .host_validation_stage import HOST_FIELDS, card_host_fields  # NF-2026-02240, opt-in
         host_fields = card_host_fields(host_commands, host_sweep)
+        from .host_heavy_slots import resource_class_fields  # NF-2026-03041, opt-in
+        resource_fields = resource_class_fields(resource_class)
     except ValueError as exc:
         return {**_lifecycle_error(str(exc), 2), **getattr(exc, "fields", {})}
     # NF-2026-02999: a read_first path absent from the repository can never be
@@ -1089,7 +1093,7 @@ def create_task(
         ),
         "read_first": read_first2,
         **read_surface_fields(read_roots2, deny_read2),
-        **card_checkout_fields(materialize2, checkout2), **host_fields,
+        **card_checkout_fields(materialize2, checkout2), **host_fields, **resource_fields,
         "immutable_inputs": immutable_inputs2,
         "validation": validation2,
         "validation_roles": validation_roles2,
@@ -1198,6 +1202,7 @@ def create_task(
         "read_first": read_first2,
         **{"read_roots": read_roots2, "deny_read": deny_read2},
         **dict.fromkeys(HOST_FIELDS), **host_fields,
+        "resource_class": resource_fields.get("resource_class"),  # NF-2026-03041
         "materialize": materialize2,
         "checkout": checkout2,
         "immutable_inputs": immutable_inputs2,

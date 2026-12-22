@@ -4319,12 +4319,16 @@ _TASK_PLAN_INT_FIELDS: tuple[str, ...] = ("max_live_tokens",)
 # NF-2026-02677: parsed by host_validation_stage.card_host_fields, not by the
 # generic list/str checks, so they are the only non-generic allowed fields.
 _TASK_PLAN_HOST_FIELDS: tuple[str, ...] = ("host_commands", "host_sweep")
+# NF-2026-03041: parsed by host_heavy_slots.resource_class_fields, never by the
+# generic str check, which would accept any string.
+_TASK_PLAN_RESOURCE_CLASS_FIELD = "resource_class"
 _TASK_PLAN_ALLOWED_FIELDS: frozenset[str] = frozenset(
     _TASK_PLAN_LIST_FIELDS
     + _TASK_PLAN_STR_FIELDS
     + _TASK_PLAN_BOOL_FIELDS
     + _TASK_PLAN_INT_FIELDS
     + _TASK_PLAN_HOST_FIELDS
+    + (_TASK_PLAN_RESOURCE_CLASS_FIELD,)
 )
 
 
@@ -4406,6 +4410,16 @@ def validate_task_plan(task_plan: Mapping[str, Any] | None) -> dict[str, Any]:
         except ValueError as exc:
             raise NeedFixValidationError(
                 f"task_plan host_commands/host_sweep invalid: {str(exc)[:240]}"
+            ) from exc
+    if _TASK_PLAN_RESOURCE_CLASS_FIELD in task_plan:
+        # NF-2026-03041: the SAME vocabulary task_create uses ('benchmark' only).
+        from .host_heavy_slots import resource_class_fields
+
+        try:
+            validated.update(resource_class_fields(task_plan[_TASK_PLAN_RESOURCE_CLASS_FIELD]))
+        except ValueError as exc:
+            raise NeedFixValidationError(
+                f"task_plan.resource_class invalid: {str(exc)[:240]}"
             ) from exc
     return validated
 

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextvars
+import json
 import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -163,3 +165,221 @@ def test_crashed_benchmark_holder_frees_the_slots(tmp_path: Path) -> None:
         if child.poll() is None:
             child.kill()
             child.wait(timeout=30)
+
+
+# --- NF-2026-03041: the class reachable from a card and held exclusively ---------
+
+
+def test_benchmark_holder_keeps_other_runs_out_until_release(tmp_path: Path) -> None:
+    """The benchmark ticket lives as long as the slots, not just the wait."""
+
+    slot, _waited, reason = _benchmark(tmp_path)
+    assert slot is not None and reason == "acquired"
+    try:
+        assert hs._benchmark_active(tmp_path)
+        # One more fixed slot than the benchmark took: only the live ticket stops it.
+        other, _waited, other_reason = hs.wait_acquire(
+            0.0, slots_dir=tmp_path, count=SLOTS + 1, poll_seconds=0.01
+        )
+        assert other is None and other_reason == "wait_timeout"
+    finally:
+        slot.release()
+    assert not hs._benchmark_active(tmp_path)
+    other, _waited, _reason = hs.wait_acquire(
+        0.0, slots_dir=tmp_path, count=SLOTS + 1, poll_seconds=0.01
+    )
+    assert other is not None
+    other.release()
+
+
+@pytest.mark.parametrize("value", ["Benchmark", "", "gpu", 1, ["benchmark"], True])
+def test_resource_class_vocabulary_refuses_any_other_value_by_name(value: object) -> None:
+    assert hs.RESOURCE_CLASSES == (hs.BENCHMARK,)
+    assert hs.resource_class_fields(None) == {}
+    assert hs.resource_class_fields("benchmark") == {"resource_class": "benchmark"}
+    with pytest.raises(ValueError, match="resource_class_invalid"):
+        hs.resource_class_fields(value)
+
+
+def _record_snapshot_priority(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from aiworkhub import process_launcher as pl
+
+    seen: list[str] = []
+
+    def fake_run(_workspace, _authority, _route, _candidate, **_kwargs):
+        seen.append(hs.current_priority())
+        return [], {}
+
+    monkeypatch.setattr(pl._launcher_validation, "run_full_snapshot_validations", fake_run)
+    return seen
+
+
+def _manager_with_card(card: dict[str, object] | None) -> SimpleNamespace:
+    def show_task(task_id: str) -> dict[str, object]:
+        if card is None:
+            return {"returncode": 1, "stderr": "unreadable"}
+        return {"returncode": 0, "stdout": json.dumps({"task_id": task_id, **card})}
+
+    return SimpleNamespace(_show_task=show_task)
+
+
+_METADATA = {"schema_id": "aiworkhub.task_mcp.isolated_request.v1", "task_id": "T-BENCH"}
+
+
+def test_finalization_snapshot_runs_as_benchmark_for_a_benchmark_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiworkhub import process_launcher as pl, process_launcher_ext11 as ext11
+
+    seen = _record_snapshot_priority(monkeypatch)
+    metadata = dict(_METADATA)
+    authority = ext11.with_card_resource_class(
+        _manager_with_card({"resource_class": "benchmark"}), metadata
+    )
+    assert authority["resource_class"] == "benchmark" and "resource_class" not in metadata
+    pl._run_full_snapshot_validations(SimpleNamespace(), authority, metadata, ["a.py"])
+    assert seen == [hs.BENCHMARK]
+    assert hs.current_priority() == hs.FINALIZATION  # restored after the run
+
+
+def test_accept_snapshot_benchmark_wins_over_the_accept_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiworkhub import process_launcher as pl
+
+    seen = _record_snapshot_priority(monkeypatch)
+    card = {"task_id": "T-BENCH", "resource_class": "benchmark"}
+    with hs.slot_priority(hs.ACCEPT):
+        pl._run_full_snapshot_validations(SimpleNamespace(), card, {}, ["a.py"])
+        assert hs.current_priority() == hs.ACCEPT
+    assert seen == [hs.BENCHMARK]
+
+
+def test_cards_without_resource_class_keep_their_snapshot_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiworkhub import process_launcher as pl, process_launcher_ext11 as ext11
+
+    seen = _record_snapshot_priority(monkeypatch)
+    metadata = dict(_METADATA)
+    for manager in (_manager_with_card({}), _manager_with_card(None)):
+        assert ext11.with_card_resource_class(manager, metadata) is metadata
+    pl._run_full_snapshot_validations(SimpleNamespace(), metadata, metadata, ["a.py"])
+    with hs.slot_priority(hs.ACCEPT):
+        pl._run_full_snapshot_validations(
+            SimpleNamespace(), {"task_id": "T-PLAIN"}, {}, ["a.py"]
+        )
+    assert seen == [hs.FINALIZATION, hs.ACCEPT]
+
+
+def test_a_stored_unknown_resource_class_is_refused_not_run_unclassed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aiworkhub import process_launcher as pl, process_launcher_ext11 as ext11
+
+    seen = _record_snapshot_priority(monkeypatch)
+    with pytest.raises(ValueError, match="resource_class_invalid"):
+        ext11.with_card_resource_class(_manager_with_card({"resource_class": "gpu"}), _METADATA)
+    with pytest.raises(ValueError, match="resource_class_invalid"):
+        pl._run_full_snapshot_validations(
+            SimpleNamespace(), {"resource_class": "gpu"}, {}, ["a.py"]
+        )
+    assert seen == []
+
+
+def test_needfix_task_plan_carries_resource_class_like_task_create(tmp_path: Path) -> None:
+    from aiworkhub import needfix_store
+
+    assert needfix_store.validate_task_plan({"resource_class": "benchmark"}) == {
+        "resource_class": "benchmark"
+    }
+    assert "resource_class" not in needfix_store.validate_task_plan({"runner": "codex"})
+    for bad in ("Benchmark", "", "gpu", 3):
+        with pytest.raises(needfix_store.NeedFixValidationError, match="resource_class"):
+            needfix_store.validate_task_plan({"resource_class": bad})
+    needfix_store.initialize_repository(tmp_path)
+    record = needfix_store.add_needfix(tmp_path, title="t", description="d", status="accepted")
+    plan = {
+        "runner": "codex",
+        "allowed_writes": ["src/a.py"],
+        "required_outputs": ["src/a.py"],
+        "resource_class": "benchmark",
+    }
+    card = needfix_store.normalize_task_plan(
+        needfix_store.get_needfix(tmp_path, record["id"]), plan
+    )
+    assert card["resource_class"] == "benchmark"
+
+
+def _ready_create_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from aiworkhub import core, task_store
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    task_store.initialize_repository(repo)
+    monkeypatch.setenv("AIWORKHUB_REPO_ROOT", str(repo.resolve()))
+    monkeypatch.setenv("AIWORKHUB_REPO", str(repo.resolve()))
+    monkeypatch.setattr(core, "_canonical_write_gate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        core, "_verify_coordinator_capability", lambda *args, **kwargs: (True, "")
+    )
+    monkeypatch.setattr(
+        core,
+        "_claude_manager_identity",
+        lambda: {
+            "provider": "claude",
+            "session_id": "01234567-89ab-4def-8123-456789abcdef",
+            "route_state": "verified",
+        },
+    )
+    monkeypatch.setattr(core, "_PROCESS_REPO_ROOT_OVERRIDE", repo.resolve())
+    return repo
+
+
+def _create(task_id: str, **extra: object) -> dict[str, object]:
+    from aiworkhub import server, task_templates
+
+    expanded = task_templates.expand_template(
+        "implementation_with_tests",
+        production_paths=["src/mod.py"],
+        test_paths=["tests/test_mod.py"],
+    )
+    return server.aiworkhub_task_create(
+        task_id=task_id,
+        title="Benchmark resource class",
+        runner="codex_worker_nf03041",
+        topic="task_mcp",
+        objective=expanded["objective"],
+        acceptance=["measure without sharing the host"],
+        allowed_writes=expanded["allowed_writes"],
+        required_outputs=expanded["required_outputs"],
+        validation=expanded["validation"],
+        validation_roles=expanded["validation_roles"],
+        read_first=expanded["read_first"],
+        work_kind="generic",
+        **extra,  # type: ignore[arg-type]
+    )
+
+
+def test_task_create_stores_benchmark_and_refuses_other_values_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from aiworkhub import task_store
+
+    repo = _ready_create_repo(tmp_path, monkeypatch)
+    created = _create("TASK_NF03041_BENCH", resource_class="benchmark")
+    assert created["ok"] is True, created.get("stderr")
+    stored = task_store.get_task(repo, "TASK_NF03041_BENCH")
+    assert stored is not None and stored["resource_class"] == "benchmark"
+    # A same-id retry with the same class is the same create, not a conflict.
+    assert _create("TASK_NF03041_BENCH", resource_class="benchmark")["ok"] is True
+
+    plain = _create("TASK_NF03041_PLAIN")
+    assert plain["ok"] is True, plain
+    plain_card = task_store.get_task(repo, "TASK_NF03041_PLAIN")
+    assert plain_card is not None and "resource_class" not in plain_card
+
+    refused = _create("TASK_NF03041_BAD", resource_class="gpu")
+    assert refused["ok"] is False
+    assert "resource_class_invalid" in json.dumps(refused)
+    assert task_store.get_task(repo, "TASK_NF03041_BAD") is None

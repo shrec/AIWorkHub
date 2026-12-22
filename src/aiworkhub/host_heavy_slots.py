@@ -18,8 +18,8 @@ import secrets
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -121,6 +121,40 @@ def slot_priority(priority_class: str) -> Iterator[str]:
         yield effective
     finally:
         _PRIORITY.reset(token)
+
+
+# NF-2026-03041: the card ``resource_class`` vocabulary, owned here beside the slot
+# class it selects. Only ``benchmark`` exists; a card without the field keeps the
+# slot class its caller set, exactly as before the field existed.
+RESOURCE_CLASSES: tuple[str, ...] = (BENCHMARK,)
+
+
+def resource_class_fields(value: object) -> dict[str, str]:
+    """``{}`` for an absent class, ``{"resource_class": value}`` for a known one.
+
+    Any other value (empty, other case, non-string) raises
+    ``ValueError("resource_class_invalid:...")`` naming it and the allowed set.
+    """
+
+    if value is None:
+        return {}
+    if isinstance(value, str) and value in RESOURCE_CLASSES:
+        return {"resource_class": value}
+    raise ValueError(
+        f"resource_class_invalid:{str(value)[:64]!r}; allowed: {list(RESOURCE_CLASSES)} or omit"
+    )
+
+
+def card_slot_priority(card: Mapping[str, Any]) -> AbstractContextManager[object]:
+    """``slot_priority(BENCHMARK)`` for a ``resource_class=benchmark`` card, else a no-op.
+
+    The class only rises, so inside an ``accept`` block a benchmark card still runs
+    as ``benchmark``. An unknown stored value raises like :func:`resource_class_fields`.
+    """
+
+    if resource_class_fields(card.get("resource_class")).get("resource_class") == BENCHMARK:
+        return slot_priority(BENCHMARK)
+    return nullcontext()
 
 
 @contextmanager
@@ -771,23 +805,31 @@ class _ExclusiveSlot(HostSlot):
     """Every host slot held by one benchmark run; ``release`` frees them together.
 
     The slot locks are OS locks, so a crashed holder frees them all with its process.
+    NF-2026-03041: it also owns the ``benchmark`` ticket, so :func:`_benchmark_active`
+    stays True while the benchmark holds; ``release`` closes it last.
     """
 
     kind = "benchmark"
 
-    def __init__(self, slots: list[HostSlot], gate: HostSlot) -> None:
+    def __init__(
+        self, slots: list[HostSlot], gate: HostSlot, ticket: _Ticket | None = None
+    ) -> None:
         self.index = -1
         self._fd = None
         self._slots: list[HostSlot] = slots
         self._gate: HostSlot | None = gate
+        self._ticket: _Ticket | None = ticket
 
     def release(self) -> None:
         slots, self._slots = self._slots, []
         gate, self._gate = self._gate, None
+        ticket, self._ticket = self._ticket, None
         for slot in reversed(slots):
             slot.release()
         if gate is not None:
             gate.release()
+        if ticket is not None:
+            ticket.close()
 
 
 def _wait_exclusive(
@@ -838,8 +880,10 @@ def _wait_exclusive(
             waited = max(0.0, clock() - started)
             if gate is not None and len(held) == len(needed):
                 done = True
+                # NF-2026-03041: the ticket goes with the slots; closing it here
+                # let every other waiter start while the benchmark still ran.
                 return (
-                    _ExclusiveSlot(held, gate), waited,
+                    _ExclusiveSlot(held, gate, ticket), waited,
                     "acquired" if first_try else "acquired_after_wait",
                 )
             remaining = max_wait_seconds - waited
@@ -855,8 +899,8 @@ def _wait_exclusive(
                 slot.release()
             if gate is not None:
                 gate.release()
-        if ticket is not None:
-            ticket.close()
+            if ticket is not None:
+                ticket.close()
 
 
 _QUEUE = threading.local()  # the last wait's queue fields, read by hold/slotted

@@ -2126,6 +2126,7 @@ def launch_isolated(
                 "validation": list(card.get("validation") or []),
                 "validation_roles": list(card.get("validation_roles") or []),
                 "work_kind": str(card.get("work_kind") or "generic"),
+                **({"resource_class": card["resource_class"]} if card.get("resource_class") else {}),
                 "required_outputs": list(card.get("required_outputs") or []),
                 "read_only": card.get("read_only") is True,
                 "allow_empty_required_outputs": list(
