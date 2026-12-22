@@ -39,6 +39,11 @@ alone (``load_flake_rerun``). When all of them pass, the hold becomes a
 ``load_flake_replay``: :func:`after_finalize` rejects the card as
 ``validation_environment`` and starts one validation-only replay of the same
 candidate, at most once per candidate and failure signature.
+
+NF-2026-02986: a gate-only auto-return whose blocking check failed in a test
+file the candidate did not change, when canonical changed that file since the
+candidate's base or the file passes alone on the candidate tree, becomes a
+``base_red_or_flake`` replay on the same path instead (:func:`_with_gate_flake`).
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ from . import (
     validation_base_triage,
     validation_failed_packet,
     validation_failure_markers,
+    validation_replay_policy,
 )
 from .process_launcher_validation import is_operational_validation_failure
 
@@ -74,9 +80,13 @@ DECISION_MANAGER = "manager"
 DECISION_STALE_PLAN = "stale_plan"
 # NF-2026-02718: every failing test passed alone; replay the validation once.
 DECISION_LOAD_FLAKE_REPLAY = "load_flake_replay"
+# NF-2026-02986: a blocking gate check failed in a test file the candidate did not
+# touch (changed in canonical since its base, or green alone): replay once.
+DECISION_BASE_RED_OR_FLAKE = validation_replay_policy.BASE_RED_OR_FLAKE
 # The decisions after_finalize carries out; both defer the manager callback.
-_EXECUTED_DECISIONS = (DECISION_AUTO_RETURN, DECISION_LOAD_FLAKE_REPLAY)
-LOAD_FLAKE_REJECT_CATEGORY = "validation_environment"
+_EXECUTED_DECISIONS = (DECISION_AUTO_RETURN, DECISION_LOAD_FLAKE_REPLAY, DECISION_BASE_RED_OR_FLAKE)
+_REPLAY_DECISIONS = (DECISION_LOAD_FLAKE_REPLAY, DECISION_BASE_RED_OR_FLAKE)
+LOAD_FLAKE_REJECT_CATEGORY = validation_replay_policy.GATE_FLAKE_CATEGORY
 # NF-2026-02944: a manager accept job of this request is in flight; the manager's
 # decision wins, so the auto-return neither rejects nor relaunches.
 DEFERRED_MANAGER_ACCEPT_IN_FLIGHT = "deferred_manager_accept_in_flight"
@@ -305,7 +315,7 @@ _SCOPE_CHANGE_MARKERS: tuple[re.Pattern[str], ...] = (
 
 # NF-2026-02940: a quality-gate-only failure (every declared row green, gate
 # blockers present) is auto-returnable with the blockers in the reason.
-GATE_BLOCKER_COMMAND_PREFIX = "quality_gate:"
+GATE_BLOCKER_COMMAND_PREFIX = validation_base_triage.GATE_COMMAND_PREFIX
 _GATE_BLOCKERS_MAX = 20
 _GATE_MESSAGE_MAX_BYTES = 400
 
@@ -316,6 +326,17 @@ def _gate_check_message(row: Mapping[str, Any]) -> str:
         lines = row.get("violation_lines")
         text = "\n".join(str(line) for line in lines) if isinstance(lines, list) else ""
     return validation_failed_packet._first_bytes(text, _GATE_MESSAGE_MAX_BYTES)
+
+
+def _gate_check_rows(evidence: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """``quality_gate.checks`` rows by check id, the first row per id."""
+    gate = evidence.get("quality_gate")
+    rows = gate.get("checks") if isinstance(gate, Mapping) else None
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if isinstance(row, Mapping) and str(row.get("check_id") or "") not in by_id:
+            by_id[str(row.get("check_id") or "")] = row
+    return by_id
 
 
 def quality_gate_blockers(evidence: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -333,11 +354,7 @@ def quality_gate_blockers(evidence: Mapping[str, Any]) -> list[dict[str, str]]:
     if not isinstance(raw, list):
         return []
     ids = list(dict.fromkeys(str(item).strip() for item in raw if isinstance(item, str) and item.strip()))
-    rows = gate.get("checks")
-    by_id: dict[str, Mapping[str, Any]] = {}
-    for row in rows if isinstance(rows, list) else []:
-        if isinstance(row, Mapping) and str(row.get("check_id") or "") not in by_id:
-            by_id[str(row.get("check_id") or "")] = row
+    by_id = _gate_check_rows(evidence)
     bound = validation_failed_packet._COMMAND_MAX_BYTES
     return [
         {
@@ -690,6 +707,9 @@ REPEAT_SIGNATURE_HOLD = "repeat_signature"
 AUTO_RETURN_CAP_HOLD = "auto_return_cap"
 REWORK_DEPTH_CAP_HOLD = "rework_depth_cap"
 LAUNCH_IDENTITY_HOLD = "launch_identity_missing"
+# NF-2026-02986: the gate failed again in the same untouched test file after its
+# one validation-only replay: the manager decides, the worker is not relaunched.
+GATE_FLAKE_REPLAY_RED_HOLD = "base_red_or_flake_replay_red"
 # The causes a manager hold records.
 _PLAN_HOLDS = (
     ENVIRONMENTAL_HOLD,
@@ -702,6 +722,7 @@ _PLAN_HOLDS = (
     AUTO_RETURN_CAP_HOLD,
     REWORK_DEPTH_CAP_HOLD,
     LAUNCH_IDENTITY_HOLD,
+    GATE_FLAKE_REPLAY_RED_HOLD,
 )
 RELAUNCH_REASONS = (RELAUNCH_REQUESTED, RELAUNCH_NOT_REQUESTED, NO_CURRENT_PLAN, *_PLAN_HOLDS)
 
@@ -819,7 +840,14 @@ def _decide(
         extra=auto_scope_paragraph(out_of_scope) if auto_scope else "",
         gate_blockers=blockers,
     )
-    gate = {"quality_gate_blockers": [entry["check_id"] for entry in blockers]} if blockers else {}
+    # NF-2026-02986: a gate-only failure whose packet lists the gate checks
+    # (NF-2026-02985) records them too, so _with_gate_flake can judge it.
+    gate_ids = [entry["check_id"] for entry in blockers] or (
+        [entry["check_id"] for entry in quality_gate_blockers(evidence)]
+        if all(entry.get("kind") == validation_failed_packet.QUALITY_GATE_KIND for entry in failing)
+        else []
+    )
+    gate = {"quality_gate_blockers": gate_ids} if gate_ids else {}
     return {
         "schema_id": SCHEMA_ID,
         "decision": DECISION_AUTO_RETURN,
@@ -943,6 +971,96 @@ def _with_isolated_rerun(
     }
 
 
+def _with_gate_flake(
+    repo: Path, metadata: Mapping[str, Any], evidence: Mapping[str, Any],
+    record: dict[str, Any], reject_events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """NF-2026-02986: a gate-only auto-return whose failing test file the candidate never touched.
+
+    Applies only to an auto-return carrying ``quality_gate_blockers``. Every
+    blocker must name exactly one failing test file outside the candidate's
+    changed paths (``validation_replay_policy.gate_flake_verdict``), else the
+    auto-return stands unchanged (fail closed). A replay request that is red
+    again, or a candidate+signature that already spent its replay, is held for
+    the manager. Otherwise each file must be changed in canonical since the
+    candidate's base or pass one isolated rerun alone; then the record becomes a
+    ``base_red_or_flake`` replay that :func:`after_finalize` executes like a
+    load-flake replay: reject as ``validation_environment``, no worker relaunch.
+    """
+    from .finalize_retry_dispatch import FinalizationCancelled
+
+    blockers = record.get("quality_gate_blockers")
+    if record.get("decision") != DECISION_AUTO_RETURN or not isinstance(blockers, list) or not blockers:
+        return record
+    try:
+        return _gate_flake_record(repo, metadata, evidence, record, reject_events, blockers)
+    except FinalizationCancelled:
+        raise
+    except Exception:  # noqa: BLE001 -- unknown is never a flake: today's auto-return
+        return record
+
+
+def _gate_flake_record(
+    repo: Path, metadata: Mapping[str, Any], evidence: Mapping[str, Any],
+    record: dict[str, Any], reject_events: list[dict[str, Any]], blockers: list[Any],
+) -> dict[str, Any]:
+    policy = validation_replay_policy
+    rows = _gate_check_rows(evidence)
+    files = [validation_base_triage.gate_failing_test_file(rows.get(str(check_id))) for check_id in blockers]
+    hashes = evidence.get("changed_path_hashes")
+    changed = sorted({_scope_path(path) for path in hashes}) if isinstance(hashes, Mapping) else []
+    for path in files:
+        # Fail closed before any git or subprocess: no file, unknown scope, or the candidate's own file.
+        if policy.gate_flake_verdict(path, changed, None, None)[1] != policy.GATE_FLAKE_UNPROVEN:
+            return record
+    signature = str(record.get("signature") or "")
+    candidate = load_flake_rerun.candidate_digest(evidence)
+    if not signature or not candidate:
+        return record
+    gate_flake: dict[str, Any] = {"files": list(dict.fromkeys(files))}
+    if str(metadata.get("execution_mode") or "") == "validation_only_replay" or (
+        (signature, candidate) in load_flake_replays(reject_events)
+    ):
+        return {**_held(GATE_FLAKE_REPLAY_RED_HOLD, int(record.get("prior_auto_returns") or 0), signature),
+                "gate_flake": gate_flake}
+    if _load_flake_replay_refusal(evidence):
+        return record
+    card = task_store.get_task(repo, str(metadata.get("task_id") or ""))
+    base_oid = _evidence_base_oid(evidence)
+    verdicts: list[dict[str, Any]] = []
+    for path in gate_flake["files"]:
+        canonical = validation_base_triage.canonical_changed_since(repo, base_oid, path) if base_oid else None
+        isolated: bool | None = None
+        if canonical is not True and isinstance(card, Mapping):
+            isolated = validation_base_triage.isolated_file_rerun(card, metadata, evidence, path)
+        replay, reason = policy.gate_flake_verdict(path, changed, canonical, isolated)
+        if not replay:
+            return record
+        verdicts.append({"file": path, "reason": reason, "canonical_changed": canonical, "isolated_passed": isolated})
+    gate_flake["verdicts"] = verdicts
+    reason = "\n".join([
+        _LOAD_FLAKE_HEADER.format(signature=signature, candidate=candidate),
+        f"reason_code={REASON_CODE} actor={ACTOR} classification={DECISION_BASE_RED_OR_FLAKE}",
+        "The quality gate failed only in test file(s) this candidate did not change, and each "
+        "was changed in canonical since the candidate's base or passed when rerun alone. No code "
+        "change is asked for: the candidate is re-validated once, unchanged, on current canonical.",
+        "files: " + ", ".join(f"{entry['file']} ({entry['reason']})" for entry in verdicts),
+    ])
+    return {
+        "schema_id": SCHEMA_ID,
+        "decision": DECISION_BASE_RED_OR_FLAKE,
+        "cause": DECISION_BASE_RED_OR_FLAKE,
+        "classification": DECISION_BASE_RED_OR_FLAKE,
+        "failure_category": policy.GATE_FLAKE_CATEGORY,
+        "held_cause": record.get("cause"),
+        "prior_auto_returns": record.get("prior_auto_returns"),
+        "signature": signature,
+        "quality_gate_blockers": list(blockers),
+        "gate_flake": gate_flake,
+        "reason": validation_failed_packet._first_bytes(reason, REASON_MAX_BYTES),
+    }
+
+
 def _reject_history(repo: Path, task_id: str) -> list[dict[str, Any]]:
     """The durable reject rows, decoded by the launch guard's own reader.
 
@@ -983,6 +1101,8 @@ def plan(
         except Exception as exc:  # noqa: BLE001 -- unknown is never an auto-return
             record = _manager_record(f"plan_failed:{type(exc).__name__}", prior)
         record = _with_isolated_rerun(repo, metadata, evidence, record, reject_events)
+        # NF-2026-02986: before a gate-only auto-return, judge its untouched failing test file.
+        record = _with_gate_flake(repo, metadata, evidence, record, reject_events)
     keys: dict[str, Any] = {"validation_auto_rework": record}
     if record["decision"] in _EXECUTED_DECISIONS:
         keys["manager_callback_deferred"] = {"reason": REASON_CODE}
@@ -1246,12 +1366,11 @@ def _base_triage(
             roles=card.get("validation_roles"),
         )
         # NF-2026-02940: a host-stage entry names no declared command; it is never base-run.
+        # NF-2026-02986: neither is a quality-gate entry (a whole gate command).
         commands = [
             str(entry.get("command"))
             for entry in packet.get("failing") or []
-            if isinstance(entry, Mapping) and entry.get("command")
-            and entry.get("source")
-            not in {validation_failed_packet.HOST_STAGE_SOURCE, validation_failed_packet.QUALITY_GATE_KIND}
+            if isinstance(entry, Mapping) and not validation_base_triage.never_base_run(entry)
         ]
         # The candidate's terminal row per declared command (the last row wins),
         # so the triage compares failure identities, not just return codes.
@@ -1500,7 +1619,8 @@ def _execute(manager: Manager, event: Mapping[str, Any]) -> dict[str, Any] | Non
     ):
         receipt["state"] = "skipped_card_moved"
         return receipt
-    if record.get("decision") == DECISION_LOAD_FLAKE_REPLAY:
+    # NF-2026-02986: a base_red_or_flake gate failure takes the same provider-free replay.
+    if record.get("decision") in _REPLAY_DECISIONS:
         return _replay_load_flake(manager, repo, task_id, request_id, record, receipt)
     # NF-2026-01923: a command that fails identically on the base commit is
     # environment, never the worker's to fix: no reject, no relaunch.

@@ -43,6 +43,8 @@ def test_the_reason_vocabulary_is_closed_and_every_reason_is_reachable() -> None
         "auto_return_cap": {"prior_auto_returns": auto.MAX_AUTO_RETURNS},
         "rework_depth_cap": {"counted_rejects": cap - 1},
         "launch_identity_missing": {"launch_identity": False},
+        # NF-2026-02986: a gate-flake replay that is red again is held for the manager.
+        auto.GATE_FLAKE_REPLAY_RED_HOLD: {"hold": auto.GATE_FLAKE_REPLAY_RED_HOLD},
     }
     assert sorted(auto.RELAUNCH_REASONS) == sorted(cases)
     for reason, facts in cases.items():

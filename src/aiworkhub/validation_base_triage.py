@@ -32,6 +32,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import posixpath
 import re
 import subprocess
 import time
@@ -480,3 +481,130 @@ def needfix_dedupe_identity(command: str, base_tree_hash: str) -> tuple[str, str
         "Fix the baseline or the validation environment; the card cannot pass until then."
     )
     return title, description
+
+
+# NF-2026-02986: a quality-gate check is never base-run as a whole command here;
+# its failing test file is judged on its own (gate_failing_test_file below).
+GATE_COMMAND_PREFIX = "quality_gate:"
+
+
+def never_base_run(entry: Mapping[str, Any]) -> bool:
+    """True for a packet entry that is no declared validation command.
+
+    Declared rows carry no ``source``; a host-stage step (NF-2026-02940) or a
+    quality-gate entry carries one, and a gate blocker command is
+    ``quality_gate:<id>``. Any sourced entry is skipped: unknown is never run.
+    """
+    command = str(entry.get("command") or "")
+    return bool(entry.get("source")) or not command or command.startswith(GATE_COMMAND_PREFIX)
+
+
+# vscode-extension/test/run-all.js stops at the first failing file and names it.
+_RUN_ALL_FILE = r"([A-Za-z0-9_][A-Za-z0-9_.-]*\.test\.js)"
+_RUN_ALL_FAIL_RE = re.compile(
+    rf"(?m)^\s*(?:Failed to start {_RUN_ALL_FILE}:"
+    rf"|{_RUN_ALL_FILE} (?:failed with exit code|timed out after|could not run in isolation))"
+)
+_GATE_TEXT_MAX_CHARS = 64 * 1024
+
+
+def _prefix_dir(command: Any) -> str:
+    """The ``npm --prefix <dir>`` directory of a gate command; ``""`` when absent or unsafe."""
+    tokens = [str(t) for t in command] if isinstance(command, (list, tuple)) else str(command or "").split()
+    found = ""
+    for index, token in enumerate(tokens):
+        if token == "--prefix" and index + 1 < len(tokens):
+            found = tokens[index + 1]
+        elif token.startswith("--prefix="):
+            found = token.split("=", 1)[1]
+    text = found.strip().strip("'\"").replace("\\", "/").rstrip("/")
+    while text.startswith("./"):
+        text = text[2:]
+    if not text or text.startswith("/") or ":" in text or text != posixpath.normpath(text):
+        return ""
+    # Plain path characters only and never a leading "-": the result is spliced into `node <path>`.
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]*", text):
+        return ""
+    return "" if any(part in ("", ".", "..") for part in text.split("/")) else text
+
+
+def gate_failing_test_file(row: Any) -> str:
+    """The one repository-relative test file a failed gate check row names, or ``""``.
+
+    Read from the row's ``summary`` and ``error`` (run-all's FAIL lines) and its
+    ``command`` (``npm --prefix <dir> test`` runs ``<dir>/test/*.test.js``).
+    No file, several distinct files, or an unresolvable directory is ``""``:
+    the caller keeps today's auto-return.
+    """
+    if not isinstance(row, Mapping):
+        return ""
+    text = "\n".join(str(row.get(key) or "") for key in ("summary", "error"))[-_GATE_TEXT_MAX_CHARS:]
+    names = {a or b for a, b in _RUN_ALL_FAIL_RE.findall(text)}
+    # EvidenceCheck.to_dict(): the declared ``command`` list, else the resolved ``executed_command``.
+    directory = _prefix_dir(row.get("command")) or _prefix_dir(row.get("executed_command"))
+    if len(names) != 1 or not directory:
+        return ""
+    return f"{directory}/test/{next(iter(names))}"
+
+
+def canonical_changed_since(repo: str | Path, base_oid: str, path: str) -> bool | None:
+    """Whether canonical HEAD's ``path`` differs from ``base_oid``'s; None when unknown."""
+    if not _OID_RE.match(str(base_oid or "")) or not str(path or "").strip():
+        return None
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--quiet", str(base_oid), "HEAD", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {0: False, 1: True}.get(completed.returncode)
+
+
+def isolated_file_rerun(
+    card: Mapping[str, Any], metadata: Mapping[str, Any], evidence: Mapping[str, Any], path: str
+) -> bool | None:
+    """One run of just ``path`` (``node <path>``) on a fresh combined candidate tree.
+
+    True passed, False failed, None no verdict (no candidate identity, the tree or
+    the run failed, a restricted or timed-out row). Never cached: it runs at most
+    once per gate failure. Raises only ``FinalizationCancelled``.
+    """
+    from .finalize_retry_dispatch import FinalizationCancelled
+
+    changed = evidence.get("changed_path_hashes")
+    workspace = evidence.get("workspace")
+    if not str(path).endswith(".test.js") or not isinstance(changed, Mapping) or not changed:
+        return None
+    if not isinstance(workspace, Mapping):
+        return None
+    try:
+        from . import host_heavy_slots, worker_workspace
+
+        _pl = _process_launcher()
+        source = worker_workspace.WorkerWorkspace.from_metadata(dict(workspace))
+        tree_card = {key: value for key, value in dict(card).items() if key != "rework_predecessor"}
+        route = _pl._validation_route_kwargs(metadata)
+        tree = _pl.create_combined_validation_workspace(source, tree_card, sorted(str(p) for p in changed))[0]
+        try:
+            try:
+                with host_heavy_slots.slot_priority(host_heavy_slots.RERUN):
+                    rows = _pl._run_validations_with_toolchain_receipt(tree, [f"node {path}"], metadata, **route)
+            except worker_workspace.ValidationEnvironmentBlocked:
+                return None
+            except ValidationRunError as exc:
+                rows = exc.results
+        finally:
+            _pl.cleanup_workspace(tree.repo, tree.path, tree.home)
+    except FinalizationCancelled:
+        raise
+    except Exception:  # noqa: BLE001 -- no verdict is never a pass
+        return None
+    rows = list(rows or [])
+    if len(rows) != 1:
+        return None
+    outcome, _reason = _row_outcome(rows[0])
+    return {BASE_PASSED: True, BASE_FAILED: False}.get(outcome)

@@ -260,3 +260,45 @@ def replay_feedback(predecessor_request_id: str) -> str:
         f"{str(predecessor_request_id).strip()}: rerun the card's declared "
         "validation on its unchanged candidate."
     )
+
+
+# NF-2026-02986: a blocking quality-gate check that fails in a test file the
+# candidate did not touch is a red base or a flake, never the worker's code:
+# the card earns one validation-only replay under this category (capped per
+# failure signature like any other ``CAPPED_CATEGORIES`` reject).
+BASE_RED_OR_FLAKE = "base_red_or_flake"
+GATE_FLAKE_CATEGORY = "validation_environment"
+GATE_FLAKE_CANONICAL_CHANGED = "canonical_changed_since_base"
+GATE_FLAKE_ISOLATED_PASSED = "isolated_rerun_passed"
+# Refusals: each keeps today's auto-return (fail closed).
+GATE_FLAKE_NO_FILE = "gate_failing_file_unnamed"
+GATE_FLAKE_CHANGED_PATHS_UNKNOWN = "candidate_changed_paths_unknown"
+GATE_FLAKE_FILE_CHANGED_BY_CANDIDATE = "gate_failing_file_changed_by_candidate"
+GATE_FLAKE_UNPROVEN = "neither_canonical_change_nor_isolated_pass"
+
+
+def gate_flake_verdict(
+    failing_file: str,
+    changed_paths: Any,
+    canonical_changed: bool | None,
+    isolated_passed: bool | None,
+) -> tuple[bool, str]:
+    """(replay, reason) for one gate failure in ``failing_file``.
+
+    Replay only when the file is named, the candidate's changed paths are
+    known and exclude it, and canonical HEAD changed it since the candidate's
+    base OR one isolated rerun of just that file passed on the candidate tree.
+    ``None`` (unknown) is never a yes: unknown keeps the auto-return.
+    """
+    path = str(failing_file or "").strip()
+    if not path:
+        return False, GATE_FLAKE_NO_FILE
+    if not isinstance(changed_paths, (set, frozenset, list, tuple)) or not changed_paths:
+        return False, GATE_FLAKE_CHANGED_PATHS_UNKNOWN
+    if path in {str(item).strip().replace("\\", "/") for item in changed_paths}:
+        return False, GATE_FLAKE_FILE_CHANGED_BY_CANDIDATE
+    if canonical_changed is True:
+        return True, GATE_FLAKE_CANONICAL_CHANGED
+    if isolated_passed is True:
+        return True, GATE_FLAKE_ISOLATED_PASSED
+    return False, GATE_FLAKE_UNPROVEN
