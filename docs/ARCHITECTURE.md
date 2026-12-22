@@ -274,9 +274,9 @@ since 0.12.85 activation no longer installs it.
 own code into `.aiworkhub/source_graph/` so worker
 context bundles and the `aiworkhub_cli_adapter_*` tools can answer
 structural queries without `grep`. `project_context.py` /
-`context_cache.py` / `context_economics.py` assemble and cache the bounded
-Source Graph + Session + AI Memory + KB bundle a code task receives, and
-report requested-vs-executed hit counts, bytes, and hashes rather than
+`context_economics.py` assemble the bounded Source Graph + Session + AI Memory
++ KB bundle a code task receives (no bundle cache is involved), and report
+requested-vs-executed hit counts, bytes, and hashes rather than
 claiming injected context was consumed.
 
 `process_launcher.build_worker_prompt` applies a second envelope around that

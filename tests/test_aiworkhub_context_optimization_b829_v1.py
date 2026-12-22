@@ -5,11 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from aiworkhub.context_cache import (
-    ContextQueryKey,
-    query_cache_key_sha256,
-    query_key_material,
-)
 from aiworkhub.context_economics import context_optimization_report
 from aiworkhub.project_context import (
     ProjectContextError,
@@ -104,33 +99,6 @@ def test_project_context_caps_zero_hit_suppression_and_fail_closed(monkeypatch, 
     )
     with pytest.raises(ProjectContextError, match="source_graph_required_empty_result"):
         collect_project_context(repo, _base_card())
-
-
-def test_query_cache_key_reuses_exact_generation_and_invalidates_structure():
-    key = ContextQueryKey(
-        repo_id="AIWorkHub",
-        query="context bundle relevance caching telemetry",
-        source="source_graph",
-        source_generation="main:abc123",
-        structural_sha256="0" * 64,
-    )
-    material = query_key_material(key)
-    same = ContextQueryKey(
-        repo_id=material["repo_id"],
-        query=material["query"],
-        source=material["source"],
-        source_generation=material["source_generation"],
-        structural_sha256=material["structural_sha256"],
-    )
-    changed = ContextQueryKey(
-        repo_id="AIWorkHub",
-        query=key.query,
-        source=key.source,
-        source_generation=key.source_generation,
-        structural_sha256="1" * 64,
-    )
-    assert query_cache_key_sha256(key) == query_cache_key_sha256(same)
-    assert query_cache_key_sha256(key) != query_cache_key_sha256(changed)
 
 
 def test_context_economics_reports_tokens_only_when_telemetry_exists():
