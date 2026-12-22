@@ -66,7 +66,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import host_validation_stage as hvs
@@ -129,6 +129,21 @@ CALLBACK_TRANSITION = "review_ready"
 VALIDATING_HINT = (
     "the accept validates in the background; its outcome arrives as a callback"
     " wake -- call again with the same parameters to read it"
+)
+# NF-2026-03021: a restart replays a stored refusal only while it depends on the
+# candidate and canonical bytes alone and those are unchanged. A named subset of
+# ``promotion_conflict_detail.PRE_WRITE_CONFLICT_PREFIXES``: every other refusal
+# re-runs the full accept.
+REPLAYABLE_REFUSAL_PREFIXES: tuple[str, ...] = ("parent_changed_since_launch:",)
+SUPERSEDED_KEY = "superseded_refusal"
+DECLINED_UNMAPPED = "unmapped_refusal"
+DECLINED_CANDIDATE_UNKNOWN = "candidate_unknown"
+DECLINED_PARAMETERS = "parameters_differ"
+DECLINED_PATH_UNSAFE = "path_unsafe"
+DECLINED_NOT_EVALUATED = "not_evaluated"
+REPLAY_HINT = (
+    "the stored refusal is replayed, no validation ran: the candidate and the canonical"
+    " bytes of the conflicting paths are unchanged; change one of them, then restart again"
 )
 # NF-2026-02941: a stored refusal answers a call of other parameters once.
 STORED_PARAMETERS_DIFFER_HINT = (
@@ -586,6 +601,131 @@ def _refusal_stored(directory: Path) -> bool:
     return outcome is not None and not outcome.get("ok")
 
 
+def _replay_workspace(manager: Any, request_id: str, task_id: str) -> Any | None:
+    """The candidate workspace the accept promotes from, or None when it is unknown.
+
+    Resolved as the accept resolves it: the card's ``terminal_review`` evidence.
+    Anything that cannot be read is None, which the caller re-runs.
+    """
+    from . import process_launcher as pl
+
+    try:
+        card = pl._parse_card(manager._show_task(task_id), task_id)
+        terminal = card.get("terminal_review")
+        evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+        meta = evidence.get("workspace") if isinstance(evidence, Mapping) else None
+        if not isinstance(meta, dict):
+            return None
+        workspace = pl.WorkerWorkspace.from_metadata(meta)
+        return workspace if workspace.request_id == request_id else None
+    except Exception:  # noqa: BLE001 -- an unreadable candidate is re-run, never replayed
+        return None
+
+
+def _stored_conflicts(outcome: Mapping[str, Any]) -> list[dict[str, str]] | None:
+    """The conflict entries of a stored refusal that depends on bytes alone, else None.
+
+    The stored error text is parsed again with the owner's parser; an error that
+    is not a full match, is truncated, or has another prefix is not mapped.
+    """
+    from .promotion_conflict_detail import conflict_entries
+
+    error = outcome.get("error")
+    if outcome.get("error_class") != "promotion_conflict" or not isinstance(error, str):
+        return None
+    if not error.startswith(REPLAYABLE_REFUSAL_PREFIXES):
+        return None
+    parsed = conflict_entries([error])
+    entries = parsed["promotion_conflicts"]
+    if not entries or parsed["promotion_conflicts_truncated"]:
+        return None
+    return list(entries)
+
+
+def _relative_path_unsafe(relative: str) -> bool:
+    """Whether a stored path could leave the root it is joined to."""
+    windows = PureWindowsPath(relative)
+    return (
+        not relative
+        or os.path.isabs(relative)
+        or bool(windows.drive or windows.root)
+        or ".." in windows.parts
+    )
+
+
+def _replay_decline(
+    manager: Any, request_id: str, task_id: str, outcome: Mapping[str, Any]
+) -> str | None:
+    """None when the stored refusal's inputs are unchanged; else why it is re-run.
+
+    The inputs are the candidate bytes and the canonical bytes of each
+    conflicting path, hashed as the promotion hashes them
+    (``_hash_path`` / ``hash_token``). Unknown or unreadable means re-run.
+    """
+    entries = _stored_conflicts(outcome)
+    if entries is None:
+        return DECLINED_UNMAPPED
+    workspace = _replay_workspace(manager, request_id, task_id)
+    if workspace is None:
+        return DECLINED_CANDIDATE_UNKNOWN
+    from .promotion_conflict_detail import hash_token
+    from .worker_workspace import _hash_path
+
+    for entry in entries:
+        relative = entry["path"]
+        if _relative_path_unsafe(relative):
+            return f"{DECLINED_PATH_UNSAFE}:{relative}"
+        for side, root, key in (
+            ("canonical", workspace.repo, "observed_sha256"),
+            ("candidate", workspace.path, "candidate_sha256"),
+        ):
+            try:
+                current = hash_token(_hash_path(Path(root) / relative))
+            except Exception:  # noqa: BLE001 -- an unreadable input is a changed input
+                return f"{side}_unreadable:{relative}"
+            if current != entry[key]:
+                return f"{side}_changed:{relative}"
+    return None
+
+
+def _replay_refusal(
+    directory: Path, manager: Any, job: str, request_id: str, task_id: str, digest: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """``(reply, None)`` to replay the stored refusal, else ``(None, why_not)``.
+
+    Reads only. ``why_not`` is None when no refusal is stored.
+    """
+    record = hvs._read_json(directory / hvs.RESULT_FILE)
+    outcome = None if record is None else _stored_outcome(record)
+    if record is None or outcome is None or outcome.get("ok"):
+        return None, None
+    if record.get("parameters_digest") != digest:
+        return None, DECLINED_PARAMETERS
+    declined = _replay_decline(manager, request_id, task_id, outcome)
+    if declined is not None:
+        return None, declined
+    reply = _reply(
+        job, STATE_DONE, request_id, task_id, outcome,
+        replayed=True, finished_at=record.get("finished_at"),
+        callback=hvs._read_json(directory / CALLBACK_FILE), hint=REPLAY_HINT,
+    )
+    return reply, None
+
+
+def _set_aside_refusal(directory: Path, declined: str | None) -> dict[str, Any]:
+    """Archive the stored refusal and describe it for the restart's reply."""
+    record = hvs._read_json(directory / hvs.RESULT_FILE) or {}
+    outcome = _stored_outcome(record) or {}
+    archived = hvs._archive_superseded_result(directory)
+    return {
+        "error": str(outcome.get("error") or "")[:MAX_ERROR_CHARS],
+        "error_class": outcome.get("error_class"),
+        "finished_at": record.get("finished_at"),
+        "archived_as": None if archived is None else archived.name,
+        "replay_declined": (declined or DECLINED_NOT_EVALUATED)[:MAX_ERROR_CHARS],
+    }
+
+
 def detached_accept(
     repo_root: str | Path,
     manager: Any,
@@ -623,6 +763,17 @@ def detached_accept(
         return {**busy, ACCEPT_PHASE_SECONDS_KEY: {}}
     if answers_without_validation(manager, request_id, task_id, call):
         return run()
+    # NF-2026-03021: a restart of a deterministic refusal whose inputs are
+    # unchanged is answered from the stored result: nothing is archived,
+    # claimed or written, so the next poll replays it again.
+    declined: str | None = None
+    superseded: dict[str, Any] | None = None
+    if restart:
+        replayed, declined = _replay_refusal(
+            directory, manager, job, request_id, task_id, digest
+        )
+        if replayed is not None:
+            return replayed
     # NF-2026-02852: the tier and the flag are known now; a refusal that names
     # them starts no job, no marker and no callback.
     approval = high_risk_approval_refusal(repo_root, manager, request_id, task_id, call)
@@ -643,7 +794,7 @@ def detached_accept(
             # Read again under the marker: a concurrent restart may have
             # finished in between, and its success is answered, not archived.
             if _refusal_stored(directory):
-                hvs._archive_superseded_result(directory)
+                superseded = _set_aside_refusal(directory, declined)
             else:
                 stored = _stored_answer(directory, job, request_id, task_id, digest)
                 if stored is not None:
@@ -675,7 +826,9 @@ def detached_accept(
     except BaseException:
         hvs.release_running(directory, token)
         raise
-    return _validating(directory, job, request_id, task_id, digest, in_flight)
+    started = _validating(directory, job, request_id, task_id, digest, in_flight)
+    # NF-2026-03021: a restart that ran names the refusal it set aside.
+    return started if superseded is None else {**started, SUPERSEDED_KEY: superseded}
 
 
 class StoredCallRefused(Exception):
