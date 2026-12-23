@@ -130,3 +130,125 @@ def test_an_unreadable_ledger_selects_as_before(
     orchestrator.manager._latest_by_request = _unreadable
 
     assert _first_route(orchestrator)["adapter_id"] == "glm_cli"
+
+
+# NF-2026-01171: a lane that has only ever failed on this host is skipped too.
+def _dead_rows(adapter: str, count: int, **extra: Any) -> list[dict[str, Any]]:
+    """``count`` distinct non-auth worker failures of one adapter (one request each)."""
+    return [
+        _failure_row(
+            adapter,
+            request_id=f"req-dead-{adapter}-{index}",
+            failure_class="unknown",
+            **extra,
+        )
+        for index in range(count)
+    ]
+
+
+def test_three_non_auth_failures_and_no_success_skip_the_lane_first(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES)
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    route = _first_route(orchestrator)
+
+    assert route["adapter_id"] == "kimi_cli"
+    assert "glm_cli" in seen[0]
+
+
+def test_two_non_auth_failures_keep_the_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES - 1)
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    assert _first_route(orchestrator)["adapter_id"] == "glm_cli"
+    assert "glm_cli" not in seen[0]
+
+
+def test_a_success_row_keeps_a_lane_with_many_failures(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES + 2)
+    rows.append(
+        _failure_row("glm_cli", request_id="req-ok", state="review_ready", failure_class="")
+    )
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    assert _first_route(orchestrator)["adapter_id"] == "glm_cli"
+    assert "glm_cli" not in seen[0]
+
+
+def test_failures_older_than_the_dead_window_keep_the_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows(
+        "glm_cli", _qr.LANE_DEAD_MIN_FAILURES,
+        age_seconds=_qr.LANE_DEAD_WINDOW_SECONDS + 600,
+    )
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    assert _first_route(orchestrator)["adapter_id"] == "glm_cli"
+    assert "glm_cli" not in seen[0]
+
+
+def test_one_recent_failure_among_old_ones_still_kills_the_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows(
+        "glm_cli", _qr.LANE_DEAD_MIN_FAILURES - 1,
+        age_seconds=_qr.LANE_DEAD_WINDOW_SECONDS + 600,
+    )
+    rows.append(_failure_row("glm_cli", request_id="req-new", failure_class="unknown"))
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    assert _first_route(orchestrator)["adapter_id"] == "kimi_cli"
+    assert "glm_cli" in seen[0]
+
+
+def test_rate_limited_rows_neither_fail_nor_kill_the_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES + 1, refusal_kind="rate_limited")
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    assert _first_route(orchestrator)["adapter_id"] == "glm_cli"
+    assert "glm_cli" not in seen[0]
+
+
+def test_cancelled_rows_neither_fail_nor_kill_the_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES + 1, state="cancelled")
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    assert _first_route(orchestrator)["adapter_id"] == "glm_cli"
+    assert "glm_cli" not in seen[0]
+
+
+def test_a_dead_lane_is_still_chosen_when_it_is_the_only_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES)
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X], rows)
+
+    route = _first_route(orchestrator)
+
+    assert route["adapter_id"] == "glm_cli"  # unrestricted second selection
+    assert "glm_cli" in seen[0] and "glm_cli" not in seen[-1]
+
+
+def test_the_fallback_hop_skips_a_dead_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    rows = _dead_rows("glm_cli", _qr.LANE_DEAD_MIN_FAILURES)
+    orchestrator, seen = _orchestrator(monkeypatch, tmp_path, [_LANE_X, _LANE_Y], rows)
+
+    lane = _qr._next_launchable_lane(
+        orchestrator.manager, {}, ("claude", "claude_cli", "x"), "reviewer-nf01171", _LENS
+    )
+
+    assert lane is not None and lane["adapter_id"] == "kimi_cli"
+    assert "glm_cli" in seen[0]

@@ -1791,12 +1791,16 @@ def _route_attempt_exclusions(
 
 
 def _recent_auth_failed_adapters(manager: Any) -> frozenset[str]:
-    """Adapters whose provider recently failed authentication (NF-2026-00974).
+    """Adapters the first reviewer selection skips (NF-2026-00974, NF-2026-01171).
 
-    Reuses the launcher's own ledger scan (``recent_provider_auth_failed_lanes``,
-    window ``LANE_AUTH_FAILURE_WINDOW_SECONDS``) so the first reviewer selection
-    and the fallback hop share ONE predicate. An unreadable ledger excludes
-    nothing: today's selection then runs unchanged.
+    Reuses the launcher's own ledger scan (``recent_provider_auth_failed_lanes``):
+    an adapter whose provider recently failed authentication
+    (``LANE_AUTH_FAILURE_WINDOW_SECONDS``), or one that has only ever failed on
+    this host (``LANE_DEAD_MIN_FAILURES`` failures, no success, newest failure
+    inside ``LANE_DEAD_WINDOW_SECONDS``). The first reviewer selection and the
+    fallback hop share ONE predicate. An unreadable ledger excludes nothing:
+    today's selection then runs unchanged. The excluded adapter surfaces as the
+    ranker's ``excluded_adapter`` skip.
     """
     from . import process_launcher_quality_reviewer as _qr
 

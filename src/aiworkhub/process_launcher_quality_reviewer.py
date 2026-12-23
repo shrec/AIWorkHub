@@ -1245,15 +1245,24 @@ def _record_lane_fallback(
     return True
 
 
-# --- provider_auth lane veto and one bounded auth relaunch (NF-2026-02855) ---
+# --- provider_auth / dead lane veto and one bounded auth relaunch (NF-2026-02855) ---
 #
 # A fallback must not land on a lane whose provider just failed authentication,
-# and a fallback that itself dies of provider_auth gets ONE relaunch on the
-# target card's own adapter.  Both read the process ledger the launcher already
-# holds (``manager._latest_by_request``); no new store.  A ledger that cannot be
-# read raises to the fail-closed wrapper, and a row whose time cannot be read
-# counts as recent.
+# nor on a lane that has never worked on this host (NF-2026-01171), and a
+# fallback that itself dies of provider_auth gets ONE relaunch on the target
+# card's own adapter.  All read the process ledger the launcher already holds
+# (``manager._latest_by_request``); no new store.  A ledger that cannot be read
+# raises to the fail-closed wrapper, and a row whose time cannot be read counts
+# as recent.
 LANE_AUTH_FAILURE_WINDOW_SECONDS = 3600
+# A lane is dead when it has this many failed rows, none showing it ever produced
+# a result, and its newest failure is inside the window; after the window one
+# attempt is allowed again, so a repaired lane heals by itself.
+LANE_DEAD_MIN_FAILURES = 3
+LANE_DEAD_WINDOW_SECONDS = 86400
+_LANE_FAILURE_STATES = frozenset({"worker_failed", "launch_failed"})
+# States beyond the launcher's ``review_ready`` callback class that show a result.
+_LANE_SUCCESS_EXTRA_STATES = frozenset({"accepted", "completed", "done"})
 # The auth relaunch's task id: the fallback's own id plus "2".  Derived, so it is
 # the durable once-guard, and an id carrying it is never relaunched again.
 LANE_FALLBACK_AUTH_RETRY_TASK_SUFFIX = LANE_FALLBACK_TASK_SUFFIX + "2"
@@ -1277,7 +1286,10 @@ def lane_provider_auth_failure(row: Any) -> bool:
     )
 
 
-def _auth_failure_is_recent(row: Mapping[str, Any], now: Any) -> bool:
+def _auth_failure_is_recent(
+    row: Mapping[str, Any], now: Any, window: float = LANE_AUTH_FAILURE_WINDOW_SECONDS
+) -> bool:
+    """Whether a row's own time is inside ``window`` seconds of ``now``."""
     from datetime import timezone
     from datetime import datetime as _datetime
 
@@ -1287,25 +1299,99 @@ def _auth_failure_is_recent(row: Mapping[str, Any], now: Any) -> bool:
         return True  # an unreadable time is never read as old
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=timezone.utc)
-    return (now - stamp).total_seconds() <= LANE_AUTH_FAILURE_WINDOW_SECONDS
+    return (now - stamp).total_seconds() <= window
+
+
+def _lane_row_verdict(row: Mapping[str, Any]) -> str:
+    """``success``, ``failure`` or ``neutral`` for one ledger row of a lane.
+
+    A row that shows the lane produced a result (the launcher's ``review_ready``
+    callback class, or an accepted/completed/done state) is a success. A
+    ``worker_failed`` / ``launch_failed`` row is a failure, and a ``blocked`` row
+    only when its typed reason names a lane, infrastructure or credential cause.
+    The cause comes from ``terminal_failure_classification``; a rate limit,
+    capacity, cancelled or policy row is neutral, as is every other state.
+    """
+    from . import task_fsm
+    from . import terminal_failure_classification as tfc
+
+    state = str(row.get("state") or "").strip().lower()
+    if (
+        task_fsm.TERMINAL_SUBSTATUS_TO_CALLBACK_CLASS.get(state) == "review_ready"
+        or state in _LANE_SUCCESS_EXTRA_STATES
+    ):
+        return "success"
+    if state not in _LANE_FAILURE_STATES and state != "blocked":
+        return "neutral"
+    provider_error = row.get("provider_error")
+    sources = [row, provider_error] if hasattr(provider_error, "get") else [row]
+
+    def _field(*keys: str) -> str:
+        for source in sources:
+            for key in keys:
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        return ""
+
+    cause = tfc.failure_disposition_from_substatus(
+        terminal_substatus=state,
+        refusal_kind=_field("refusal_kind", "error_code"),
+        reason=_field("blocked_reason", "error", "reason"),
+    ).get("cause")
+    if cause in {tfc.CAUSE_PROVIDER_CAPACITY, tfc.CAUSE_CANCELLED, tfc.CAUSE_POLICY_BUDGET}:
+        return "neutral"
+    if state == "blocked":
+        lane_cause = cause in {
+            tfc.CAUSE_PROVIDER_TRANSIENT, tfc.CAUSE_PROVIDER_CREDENTIAL,
+            tfc.CAUSE_SANDBOX_UNSUPPORTED, tfc.CAUSE_TOOLCHAIN_UNAVAILABLE,
+            tfc.CAUSE_DEPENDENCY_UNAVAILABLE,
+        }
+        credential = _field("failure_class").lower() == tfc.FAILURE_CLASS_CREDENTIAL
+        return "failure" if lane_cause or credential else "neutral"
+    return "failure"
 
 
 def recent_provider_auth_failed_lanes(manager: Any) -> tuple[frozenset[str], frozenset[str]]:
-    """Adapter ids (and runners of rows naming no adapter) with a recent auth failure."""
+    """Adapter ids (and runners of rows naming no adapter) the reviewer routing must skip.
+
+    One pass over ``manager._latest_by_request()``. An adapter is returned when
+    its provider recently failed authentication (``LANE_AUTH_FAILURE_WINDOW_SECONDS``),
+    or when it is dead on this host: at least ``LANE_DEAD_MIN_FAILURES`` failed
+    rows, no row showing it ever produced a result, and the newest failure
+    inside ``LANE_DEAD_WINDOW_SECONDS`` (after which one attempt is allowed
+    again). Runners are only ever returned for the authentication rule.
+    """
     from datetime import datetime as _datetime
     from datetime import timezone
 
     now = _datetime.now(timezone.utc)
     adapters: set[str] = set()
     runners: set[str] = set()
+    # adapter -> [failed rows, newest failure inside the window, ever succeeded]
+    tally: dict[str, list[Any]] = {}
     for row in manager._latest_by_request().values():
-        if not lane_provider_auth_failure(row) or not _auth_failure_is_recent(row, now):
+        if not hasattr(row, "get"):
             continue
         adapter = str(row.get("adapter_id") or "")
-        if adapter:
-            adapters.add(adapter)
-        elif row.get("runner"):
-            runners.add(str(row.get("runner")))
+        if lane_provider_auth_failure(row) and _auth_failure_is_recent(row, now):
+            if adapter:
+                adapters.add(adapter)
+            elif row.get("runner"):
+                runners.add(str(row.get("runner")))
+        verdict = _lane_row_verdict(row) if adapter else "neutral"
+        if verdict == "neutral":
+            continue
+        entry = tally.setdefault(adapter, [0, False, False])
+        if verdict == "success":
+            entry[2] = True
+        else:
+            entry[0] += 1
+            entry[1] = entry[1] or _auth_failure_is_recent(row, now, LANE_DEAD_WINDOW_SECONDS)
+    adapters.update(
+        name for name, (failed, recent, worked) in tally.items()
+        if failed >= LANE_DEAD_MIN_FAILURES and recent and not worked
+    )
     return frozenset(adapters), frozenset(runners)
 
 
