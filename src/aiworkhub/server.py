@@ -155,6 +155,7 @@ from . import (
     tool_recipes_store,
     validation_auto_rework,
 )
+from . import mcp_call_meter as _call_meter
 from . import mcp_tool_metadata as _tool_metadata
 from .tool_recovery import (
     missing_required_refusal,
@@ -511,16 +512,20 @@ except ModuleNotFoundError:
             raise _StdioProtocolError(-32602, "arguments_must_be_object")
         func = tools[name]
         original = arguments
+        started = time.monotonic()
         arguments, problem = resolve_tool_arguments(func, arguments)
         if problem:
             raise _StdioProtocolError(-32602, problem)
         missing = missing_required_refusal(func, arguments, original)
         if missing:
+            _call_meter.record_call(name, surface, False, started)
             return {"content": [{"type": "text", "text": missing}], "isError": True}
         try:
             result = func(**arguments)
         except Exception as exc:  # tool-level failure -> MCP error content, not a crash
+            _call_meter.record_call(name, surface, False, started)
             return {"content": [{"type": "text", "text": str(exc)[:2000]}], "isError": True}
+        _call_meter.record_call(name, surface, _call_meter.result_ok(result), started)
         result = _with_mailbox_notice(result, manager_profile=surface == MCP_SURFACE_MANAGER)
         # NF-2026-00715: one copy per result on every surface. No outputSchema is
         # declared, so structuredContent is optional and would only repeat the text.
@@ -1063,10 +1068,13 @@ def _heap_managed_sdk_call(
         peak_before = platform_io.linux_peak_rss_bytes()
     except Exception:  # noqa: BLE001 -- unreadable /proc only disables the peak line
         peak_before = None
+    started, ok = time.monotonic(), False
     try:
         result = function(*args, **kwargs)
+        ok = _call_meter.result_ok(result)
     finally:
         _after_sdk_tool_call(tool_name, peak_before)
+        _call_meter.record_call(tool_name, mcp_surface(), ok, started)
     return _with_mailbox_notice(result, manager_profile=mcp_surface() == MCP_SURFACE_MANAGER)
 
 
@@ -1159,10 +1167,14 @@ if _MCP_SDK_AVAILABLE:
                 @wraps(function)
                 async def async_adapter(*args: Any, **kwargs: Any) -> Any:
                     peak_before = platform_io.linux_peak_rss_bytes()
+                    started, ok = time.monotonic(), False
                     try:
-                        return await function(*args, **kwargs)
+                        result = await function(*args, **kwargs)
+                        ok = _call_meter.result_ok(result)
+                        return result
                     finally:
                         _after_sdk_tool_call(heap_tool_name, peak_before)
+                        _call_meter.record_call(heap_tool_name, mcp_surface(), ok, started)
 
                 if signature is not None:
                     async_adapter.__signature__ = signature

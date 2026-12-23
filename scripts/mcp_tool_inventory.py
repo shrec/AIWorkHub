@@ -174,8 +174,30 @@ def ledger_call_counts(
     return counts, status
 
 
+def meter_call_counts(
+    meter_file: Path | None, names: list[str], *, now: datetime
+) -> tuple[dict[str, int | None], dict[str, Any]]:
+    """Per-tool ``calls_30d`` from the MCP call meter (``aiworkhub.mcp_call_meter``).
+
+    ``None`` only before the meter's first day; a started meter reports ``0``
+    for an unused tool, with ``coverage_days`` saying how much of the window
+    the meter has existed for. No meter file (``meter_file`` None: metering
+    off) leaves every count ``None``.
+    """
+    if meter_file is None:
+        counts: dict[str, int | None] = {name: None for name in names}
+        return counts, {"state": "off", "coverage_days": 0, "rows_in_window": 0}
+    meter = importlib.import_module("aiworkhub.mcp_call_meter")
+    return meter.read_call_counts(meter_file, names, now=now)
+
+
 def build_inventory(
-    server: Any, metadata: Any, ledger: Path, *, now: datetime | None = None
+    server: Any,
+    metadata: Any,
+    ledger: Path,
+    *,
+    now: datetime | None = None,
+    meter_file: Path | None = None,
 ) -> dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     names = _registered_names(server)
@@ -183,6 +205,7 @@ def build_inventory(
     listings = {surface: _listing(server, surface) for surface in surfaces}
     all_bytes = {entry["name"]: entry_bytes(entry) for entry in listings[metadata.MCP_PROFILE_ALL]}
     counts, ledger_status = ledger_call_counts(ledger, names, now=now)
+    meter_counts, meter_status = meter_call_counts(meter_file, names, now=now)
     facet_aliases = metadata.MCP_DEPRECATED_FACET_ALIASES
     tools = []
     for name in names:
@@ -198,6 +221,7 @@ def build_inventory(
             "subsystem": subsystem_prefix(name),
             "schema_bytes": all_bytes.get(name),
             "call_count_30d": counts.get(name),
+            "calls_30d": meter_counts.get(name),
         }
         if name in facet_aliases:
             row["deprecated_alias_of"] = facet_aliases[name]["surviving_tool"]
@@ -226,6 +250,7 @@ def build_inventory(
         "registered_tool_count": len(names),
         "totals": totals,
         "ledger": ledger_status,
+        "call_meter": meter_status,
         "deprecated_facet_aliases": {
             alias: {"surviving_tool": spec["surviving_tool"], "facet": dict(spec["facet"])}
             for alias, spec in facet_aliases.items()
@@ -261,6 +286,8 @@ def _print_table(report: Mapping[str, Any]) -> None:
     for surface, total in report["totals"].items():
         print(f"surface={surface} tools_listed={total['tool_count']} tools_list_bytes={total['schema_bytes']}")
     print(f"ledger_state={report['ledger']['state']} entries_in_window={report['ledger']['entries_in_window']}")
+    meter = report["call_meter"]
+    print(f"call_meter_state={meter['state']} coverage_days={meter['coverage_days']} rows_in_window={meter['rows_in_window']}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -274,7 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     target = _scratch_target(repo, args.out)
     os.environ["AIWORKHUB_REPO_ROOT"] = str(repo)
     server, metadata, core = _import_server(args.src.resolve(), args.writes)
-    report = build_inventory(server, metadata, core._audit_log_path(repo))
+    meter = importlib.import_module("aiworkhub.mcp_call_meter")
+    report = build_inventory(server, metadata, core._audit_log_path(repo), meter_file=meter.meter_path(repo))
     write_report(report, target)
     _print_table(report)
     print(f"report={target}")
