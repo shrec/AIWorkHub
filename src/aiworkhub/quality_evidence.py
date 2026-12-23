@@ -6761,6 +6761,7 @@ def review_ready_risk_observation(
     *,
     destructive_checks: Iterable[EvidenceCheck | Mapping[str, Any]] = (),
     requested_risk_tier: str = RISK_LOW,
+    canonical_repo: Path | str | None = None,
 ) -> dict[str, Any]:
     """Name the risk tier and reviewer lenses this candidate will be held to.
 
@@ -6800,6 +6801,24 @@ def review_ready_risk_observation(
             paths,
             destructive_checks=destructive_checks,
         )
+        if canonical_repo is not None and PROTECTED_PATH_SIGNAL not in signals:
+            # NF-2026-03057: fold in the canonical repository's OWN list, as
+            # accept's derive_effective_risk_profile does, so the tier and the
+            # lenses named here are the ones accept will demand. An unreadable
+            # list can only ADD the signal (fail closed), never drop it.
+            from . import protected_paths_gate
+
+            try:
+                repo_hit = bool(
+                    protected_paths_gate.protected_changed_paths(
+                        paths, protected_paths_gate.load_protected_patterns(canonical_repo)
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 -- unreadable list is treated as protected
+                observation["protected_paths_error"] = f"{type(exc).__name__}:{exc}"[:300]
+                repo_hit = True
+            if repo_hit:
+                signals = sorted({*signals, PROTECTED_PATH_SIGNAL})
         requested = str(requested_risk_tier)
         floor = declared_risk_tier_floor(card)
         if floor and _RISK_RANK[floor] > _RISK_RANK.get(requested, len(_RISK_RANK)):
@@ -6898,6 +6917,7 @@ def run_review_ready_quality_gate(
         affected,
         destructive_checks=destructive_checks,
         requested_risk_tier=requested_risk_tier,
+        canonical_repo=canonical_repo,
     )
     # NF-2026-02344: a sparse worker tree omits the policy file on disk, so
     # unless the candidate changes it, read the canonical policy -- exactly as
