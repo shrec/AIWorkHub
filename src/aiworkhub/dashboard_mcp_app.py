@@ -223,8 +223,17 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _NOT_INITIALIZED_REASON_PREFIXES: tuple[str, ...] = ("manifest_invalid:manifest_missing",)
 
 
+def _debug_trace_file() -> str:
+    """The trace file path, or ``""`` when tracing is off (the one predicate)."""
+    return os.environ.get("AIWORKHUB_DEBUG_TRACE_FILE", "").strip()
+
+
+def _debug_trace_enabled() -> bool:
+    return bool(_debug_trace_file())
+
+
 def _debug_trace(event: str, **fields: Any) -> None:
-    trace_file = os.environ.get("AIWORKHUB_DEBUG_TRACE_FILE", "").strip()
+    trace_file = _debug_trace_file()
     if not trace_file:
         return
     payload = {
@@ -2320,20 +2329,52 @@ def _byte_len(payload: Mapping[str, Any]) -> int:
     )
 
 
+_TRUNCATION_MARKER_BYTES = len(
+    json.dumps({"transport_truncated": True}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+)
+
+
+def _snapshot_key_bytes(key: Any) -> int:
+    """UTF-8 length of one top-level key exactly as ``json.dumps`` writes it."""
+    if isinstance(key, str):
+        return len(json.encoder.encode_basestring(key).encode("utf-8"))
+    # bool/None/int/float keys are stringified by the encoder; an unsupported
+    # key raises the same TypeError the whole-dict dump raised.
+    return len(_dumps_compact({key: 0}).encode("utf-8")) - len("{:0}")
+
+
+def _dumps_compact(payload: Any) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
 def _bound_snapshot(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     """Trim the largest secondary sections until the snapshot fits the bound.
 
     Never mutates the input; returns a shallow copy with 0+ fields replaced
     by ``{"transport_truncated": true}`` and every trimmed field name
     reported in ``transport_truncated_fields``.
+
+    Each top-level section is serialized once; the running total equals
+    ``_byte_len`` of the current dict (2 braces + per entry key, colon and
+    value + one comma between entries), so the same fields are trimmed as
+    when the whole snapshot was re-serialized at every step.
     """
     result = dict(snapshot)
+    key_bytes = {key: _snapshot_key_bytes(key) for key in result}
+    entry_bytes = {
+        key: key_bytes[key] + 1 + len(_dumps_compact(value).encode("utf-8"))
+        for key, value in result.items()
+    }
+    total = 2 + sum(entry_bytes.values()) + max(len(result) - 1, 0)
     truncated: list[str] = []
     for field in _SNAPSHOT_TRIM_ORDER:
-        if _byte_len(result) <= MAX_SNAPSHOT_RESPONSE_BYTES:
+        if total <= MAX_SNAPSHOT_RESPONSE_BYTES:
             break
         if result.get(field):
             result[field] = {"transport_truncated": True}
+            new_entry = key_bytes[field] + 1 + _TRUNCATION_MARKER_BYTES
+            total += new_entry - entry_bytes[field]
+            entry_bytes[field] = new_entry
             truncated.append(field)
     if truncated:
         result["transport_truncated_fields"] = truncated
@@ -2941,11 +2982,13 @@ def _snapshot_view_scoped(
             "compact_snapshot",
             lambda: _bound_snapshot(_compact_snapshot(snapshot, known_contract_sha256)),
         )
-    _debug_trace(
-        "snapshot.end",
-        duration_ms=round((time.perf_counter() - started) * 1000, 3),
-        response_bytes=_byte_len(result),
-    )
+    if _debug_trace_enabled():
+        # The finished reply is serialized for the trace line only when tracing is on.
+        _debug_trace(
+            "snapshot.end",
+            duration_ms=round((time.perf_counter() - started) * 1000, 3),
+            response_bytes=_byte_len(result),
+        )
     return result
 
 
