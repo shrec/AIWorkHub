@@ -109,7 +109,7 @@ _TASK_CREATE_SKILL_VOCABULARY = [
 _TASK_CREATE_TAIL = [
     "custom_template_escape", "apply_contract_patch", "echo_card", "wave_goal_binding", "read_roots",
     "deny_read", "host_commands", "host_sweep", "resource_class", "materialize", "checkout",
-    "evidence",
+    "evidence", "blind",
 ]
 
 
