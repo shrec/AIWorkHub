@@ -118,6 +118,14 @@ markers = [
 #   pytest tests/ --deselect tests/test_app_server_mux.py
 #   pytest tests/test_app_server_mux.py -n 0
 addopts = "-n auto --dist loadfile"
+# NF-2026-03043: dump every thread's stack -- dump only, the run goes on -- when
+# one test runs past 300 s, counting setup, call and teardown (which on a
+# worker's last test includes the session-fixture finalizers).  That is below
+# the 600 s default stall window and the 900 s row backstop, so a hung test or
+# session teardown names itself in the row's stderr before the row is killed.
+# It does not cover pytest_sessionfinish or worker exit; there the kill-time
+# process-tree block from src/aiworkhub/validation_stall.py names what is alive.
+faulthandler_timeout = 300
 
 [tool.ruff]
 target-version = "py310"

@@ -36,7 +36,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import IO, Any
 
@@ -144,6 +144,24 @@ CANCEL_POLL_SECONDS = 0.25
 _MAX_TREE_PIDS = 4_096
 _MAX_SNAPSHOT_ENTRIES = 65_536
 _READ_CHUNK = 65_536
+# NF-2026-03043: a killed or timed-out row names its blocker.  Before a stall or
+# backstop kill the live process tree (pid + command line) is appended to the
+# row's stderr as one bounded block.  A row keeps only the last 4 096 stderr
+# characters and the batch reason only the last 1 000, so the block stays small.
+PROCESS_TREE_MARKER = "aiworkhub_live_process_tree"
+PROCESS_TREE_UNAVAILABLE = "unavailable"
+PROCESS_TREE_CAPTURE_SECONDS = 5.0
+_PROCESS_TREE_MAX_PROCESSES = 32
+_PROCESS_TREE_MAX_GROUP_PIDS = 8
+_PROCESS_TREE_MAX_LINE_CHARS = 200
+_PROCESS_TREE_MAX_CHARS = 2_048
+_PROCESS_TREE_OMITTED_RESERVE = 64
+# NtQueryInformationProcess(ProcessCommandLineInformation): one buffer holds the
+# UNICODE_STRING header plus the longest (32 767-character) command line.
+_PROCESS_COMMAND_LINE_INFORMATION = 60
+_COMMAND_LINE_BUFFER_BYTES = 65_600
+_IMAGE_PATH_CHARS = 32_768
+_LINUX_CMDLINE_READ_BYTES = 4_096
 _SUPPORTED_RUN_KWARGS = frozenset(
     {
         "cwd", "env", "stdin", "stdout", "stderr", "capture_output", "text",
@@ -434,28 +452,62 @@ def _kernel32() -> Any:
     k32.Process32FirstW.restype = wintypes.BOOL
     k32.Process32NextW.argtypes = [wintypes.HANDLE, entry_p]
     k32.Process32NextW.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
     k32.aiworkhub_entry_type = PROCESSENTRY32W
     return k32
 
 
-def _windows_times(pid: int) -> tuple[int, int] | None:
-    """``(creation, kernel+user)`` in 100 ns units, or ``None`` when unreadable."""
+@functools.lru_cache(maxsize=1)
+def _ntdll() -> Any:
+    """``ntdll`` bound for ``NtQueryInformationProcess`` (NF-2026-03043 command lines)."""
 
     import ctypes
     from ctypes import wintypes
+
+    class UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    ntdll = ctypes.WinDLL("ntdll")  # type: ignore[attr-defined]
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.ULONG,
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    ntdll.aiworkhub_unicode_string = UNICODE_STRING
+    return ntdll
+
+
+def _handle_times(handle: Any) -> tuple[int, int] | None:
+    """``(creation, kernel+user)`` in 100 ns units of an open process ``handle``."""
+
+    import ctypes
+    from ctypes import wintypes
+
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not _kernel32().GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
+        return None
+    creation, _exit, kernel, user = (
+        (item.dwHighDateTime << 32) | item.dwLowDateTime for item in times
+    )
+    return creation, kernel + user
+
+
+def _windows_times(pid: int) -> tuple[int, int] | None:
+    """``(creation, kernel+user)`` in 100 ns units, or ``None`` when unreadable."""
 
     k32 = _kernel32()
     handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if not handle:
         return None
     try:
-        times = [wintypes.FILETIME() for _ in range(4)]
-        if not k32.GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
-            return None
-        creation, _exit, kernel, user = (
-            (item.dwHighDateTime << 32) | item.dwLowDateTime for item in times
-        )
-        return creation, kernel + user
+        return _handle_times(handle)
     finally:
         k32.CloseHandle(handle)
 
@@ -755,8 +807,6 @@ def _terminate_pid(pid: int, stamp: int) -> None:
                 return
         os.kill(pid, signal.SIGKILL)
         return
-    import ctypes
-    from ctypes import wintypes
 
     k32 = _kernel32()
     handle = k32.OpenProcess(
@@ -766,13 +816,21 @@ def _terminate_pid(pid: int, stamp: int) -> None:
         return
     try:
         # Re-verify on the very handle that terminates: no reuse window remains.
-        times = [wintypes.FILETIME() for _ in range(4)]
-        if not k32.GetProcessTimes(handle, *(ctypes.byref(item) for item in times)):
-            return
-        if ((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime) == stamp:
+        times = _handle_times(handle)
+        if times is not None and times[0] == stamp:
             k32.TerminateProcess(handle, 1)
     finally:
         k32.CloseHandle(handle)
+
+
+def _root_listable(proc: Any) -> bool:
+    """Whether ``proc``'s tree may be listed by its pid.
+
+    A reaped POSIX root's pid may be reused, so its tree is listed only while
+    unreaped; on Windows the owned Popen handle pins the pid.
+    """
+
+    return platform_io.is_windows() or proc.returncode is None
 
 
 def kill_process_tree(proc: subprocess.Popen[bytes], *, wait_seconds: float = 0.0) -> None:
@@ -793,9 +851,7 @@ def kill_process_tree(proc: subprocess.Popen[bytes], *, wait_seconds: float = 0.
     descendants: list[tuple[int, int]] = []
     with contextlib.suppress(Exception):
         windows = platform_io.is_windows()
-        # A reaped POSIX root's pid may be reused, so its tree is listed only
-        # while unreaped; on Windows the owned Popen handle pins the pid.
-        listable = windows or proc.returncode is None
+        listable = _root_listable(proc)
         descendants = [
             (pid, stamp) for pid, stamp in _tree_identities(proc.pid) if pid != proc.pid
         ] if listable else []
@@ -847,6 +903,193 @@ def _await_gone(
             if not pending or time.monotonic() >= deadline:
                 return
             time.sleep(_MIN_POLL_SECONDS)
+
+
+def _one_line(text: str, limit: int) -> str:
+    """``text`` as one printable line of at most ``limit`` characters (a cut ends ``...``)."""
+
+    flat = text.replace("\r", "\\r").replace("\n", "\\n")
+    flat = flat.encode("utf-8", errors="replace").decode("utf-8")  # no lone surrogates
+    return flat if len(flat) <= limit else flat[: max(0, limit - 3)] + "..."
+
+
+def _windows_process_label(pid: int, stamp: int) -> str | None:
+    """``cmd=<command line>``, else ``exe=<image path>``, of ``pid`` while it is
+    still the process created at ``stamp``; ``None`` when neither is readable."""
+
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = _kernel32()
+    handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return None
+    try:
+        # Read through the very handle whose identity is verified: no reuse window.
+        times = _handle_times(handle)
+        if times is None or times[0] != stamp:
+            return None
+        ntdll = _ntdll()
+        buffer = ctypes.create_string_buffer(_COMMAND_LINE_BUFFER_BYTES)
+        status = ntdll.NtQueryInformationProcess(
+            handle, _PROCESS_COMMAND_LINE_INFORMATION, buffer, ctypes.sizeof(buffer), None
+        )
+        if status >= 0:  # NT_SUCCESS
+            text = ntdll.aiworkhub_unicode_string.from_buffer(buffer)
+            start, size = int(text.Buffer or 0), int(text.Length)
+            base = ctypes.addressof(buffer)
+            # The string is read only where it lies inside this buffer.
+            if size and base <= start and start + size <= base + ctypes.sizeof(buffer):
+                return "cmd=" + ctypes.wstring_at(start, size // 2)
+        image = ctypes.create_unicode_buffer(_IMAGE_PATH_CHARS)
+        length = wintypes.DWORD(len(image))
+        if k32.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(length)):
+            return "exe=" + image.value
+        return None
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _linux_process_label(pid: int, stamp: int) -> str | None:
+    """``cmd=<argv>``, else ``comm=<name>``, of ``pid`` while it is still the
+    process started at ``stamp``; ``None`` when neither is readable."""
+
+    proc = Path("/proc") / str(pid)
+    try:
+        with open(proc / "cmdline", "rb") as handle:
+            raw = handle.read(_LINUX_CMDLINE_READ_BYTES)
+        argv = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+        if argv:
+            label = "cmd=" + " ".join(argv)
+        else:  # a zombie or a kernel thread has no argv
+            comm = (proc / "comm").read_text(encoding="utf-8", errors="replace")
+            label = "comm=" + comm.strip()
+    except OSError:
+        return None
+    # Judged after the read: a pid reused meanwhile names another process.
+    return label if _creation_stamp(pid) == stamp else None
+
+
+def _process_label(pid: int, stamp: int) -> str:
+    """The tree block's label for one process; never raises."""
+
+    try:
+        if platform_io.is_windows():
+            label = _windows_process_label(pid, stamp)
+        elif platform_io.is_linux():
+            label = _linux_process_label(pid, stamp)
+        else:
+            label = None
+    except Exception as exc:  # noqa: BLE001 - one unreadable process must not hide the rest
+        return f"cmd={PROCESS_TREE_UNAVAILABLE}:{type(exc).__name__}"
+    return label or f"cmd={PROCESS_TREE_UNAVAILABLE}"
+
+
+def _redacted(label: str) -> str:
+    """``label`` with credentials masked. The block lands in persisted row
+    stderr, so a label that cannot be masked is withheld, never written raw."""
+
+    try:
+        # Lazy and package-only, for the reason _PlatformIO is lazy.
+        redaction = importlib.import_module(".vscode_lm_activity", __package__ or None)
+        return str(redaction.redact_text(label, parse_json=False))
+    except Exception:  # noqa: BLE001 - a diagnostic never fails the row
+        return f"cmd={PROCESS_TREE_UNAVAILABLE}:unredactable"
+
+
+def _process_tree_head(pid: int | None, before: str) -> str:
+    root = pid if isinstance(pid, int) and pid > 0 else "none"
+    return f"{PROCESS_TREE_MARKER}:before={before}:root={root}"
+
+
+def _process_tree_unavailable(head: str, reason: str) -> str:
+    return _one_line(f"{head}:{PROCESS_TREE_UNAVAILABLE}:{reason}", _PROCESS_TREE_MAX_LINE_CHARS)
+
+
+def _render_process_tree(pid: int | None, before: str, listable: bool) -> str:
+    """The block :func:`capture_process_tree` returns; may raise."""
+
+    head = _process_tree_head(pid, before)
+    if not isinstance(pid, int) or pid <= 0:
+        return _process_tree_unavailable(head, "no_pid")
+    if not (platform_io.is_windows() or platform_io.is_linux()):
+        platform = "macos" if platform_io.is_macos() else "unknown"
+        return _process_tree_unavailable(head, f"platform_unsupported:{platform}")
+    if not listable:
+        return _process_tree_unavailable(head, "root_exited")
+    tree = _tree_identities(pid)
+    if not tree:
+        return _process_tree_unavailable(head, "root_gone")
+    # Identical command lines (the xdist workers) share one line, in tree order.
+    groups: dict[str, list[int]] = {}
+    for child, stamp in tree[:_PROCESS_TREE_MAX_PROCESSES]:
+        groups.setdefault(_process_label(child, stamp), []).append(child)
+    lines = [f"{head}:processes={len(tree)}"]
+    room = _PROCESS_TREE_MAX_CHARS - _PROCESS_TREE_OMITTED_RESERVE - len(lines[0])
+    shown = 0
+    for label, pids in groups.items():
+        listed = ",".join(str(item) for item in pids[:_PROCESS_TREE_MAX_GROUP_PIDS])
+        if len(pids) > _PROCESS_TREE_MAX_GROUP_PIDS:
+            listed += f",+{len(pids) - _PROCESS_TREE_MAX_GROUP_PIDS}"
+        line = "  " + _one_line(f"pid={listed} {_redacted(label)}", _PROCESS_TREE_MAX_LINE_CHARS)
+        if len(line) + 1 > room:
+            break
+        lines.append(line)
+        room -= len(line) + 1
+        shown += len(pids)
+    if shown < len(tree):
+        lines.append(f"{PROCESS_TREE_MARKER}:omitted={len(tree) - shown}")
+    return "\n".join(lines)
+
+
+def capture_process_tree(pid: int | None, before: str, *, listable: bool = True) -> str:
+    """The live process tree of ``pid`` as one bounded block, captured before a kill.
+
+    NF-2026-03043: ``before`` names the verdict about to kill the tree
+    (``validation_hung`` or ``validation_backstop``).  The block opens with
+    ``aiworkhub_live_process_tree:before=<verdict>:root=<pid>:processes=<n>``,
+    then one ``pid=<pids> cmd=<command line>`` line per distinct command
+    (``exe=``/``comm=`` where the command line is unreadable), at most
+    ``_PROCESS_TREE_MAX_CHARS`` characters with an ``omitted=<n>`` tail.
+    ``listable=False`` (a reaped POSIX root, whose pid may be reused) lists
+    nothing.  The capture runs on its own daemon thread for at most
+    :data:`PROCESS_TREE_CAPTURE_SECONDS`; a probe that fails or blocks is
+    named in an ``...:unavailable:<reason>`` line and never delays the kill
+    or changes the verdict.  Never raises.
+    """
+
+    head = _process_tree_head(pid, before)
+    result: list[str] = []
+
+    def _capture() -> None:
+        try:
+            result.append(_render_process_tree(pid, before, listable))
+        except Exception as exc:  # noqa: BLE001 - diagnostics only, named in the block
+            result.append(
+                _process_tree_unavailable(head, f"capture_failed:{type(exc).__name__}:{exc}")
+            )
+
+    try:
+        thread = threading.Thread(
+            target=_capture, name="validation-process-tree-capture", daemon=True
+        )
+        thread.start()
+        thread.join(PROCESS_TREE_CAPTURE_SECONDS)
+    except Exception as exc:  # noqa: BLE001 - e.g. no thread could be started
+        return _process_tree_unavailable(head, f"capture_failed:{type(exc).__name__}:{exc}")
+    if result:
+        return result[0]
+    seconds = format_stall_seconds(PROCESS_TREE_CAPTURE_SECONDS)
+    return _process_tree_unavailable(head, f"capture_timed_out:{seconds}s")
+
+
+def _with_process_trees(stderr: str, trees: Sequence[str]) -> str:
+    """``stderr`` followed by each captured process-tree block on lines of its own."""
+
+    text = stderr
+    for tree in list(trees):
+        text += ("" if not text or text.endswith("\n") else "\n") + tree + "\n"
+    return text
 
 
 def _drain(stream: IO[bytes], sink: list[bytes], watchdog: StallWatchdog) -> None:
@@ -983,9 +1226,22 @@ def _run_popen(
         raise ValidationCancelled(argv)  # NF-2026-02478: nothing is spawned once cancelled
     out: list[bytes] = []
     err: list[bytes] = []
+    # NF-2026-03043: the live process tree, captured before a stall or backstop kill.
+    trees: list[str] = []
     deadline = time.monotonic() + timeout
     with subprocess.Popen(argv, **popen_kwargs) as proc:
         drains: list[threading.Thread] = []
+
+        def _kill_stalled() -> None:
+            try:
+                trees.append(
+                    capture_process_tree(
+                        proc.pid, HUNG_REASON_PREFIX, listable=_root_listable(proc)
+                    )
+                )
+            finally:
+                kill_process_tree(proc)
+
         try:
             lower_background_priority(proc.pid)
             assert proc.stdout is not None and proc.stderr is not None
@@ -997,7 +1253,7 @@ def _run_popen(
             for thread in drains:
                 thread.start()
             timed_out = False
-            with watchdog.monitor(lambda: kill_process_tree(proc)):
+            with watchdog.monitor(_kill_stalled):
                 if cancel is None:
                     try:
                         proc.wait(max(0.0, deadline - time.monotonic()))
@@ -1015,6 +1271,12 @@ def _run_popen(
                 if any(thread.is_alive() for thread in drains):
                     timed_out = True
             cancelled = timed_out and cancel is not None and cancel.is_set()
+            if timed_out and not cancelled and not watchdog.fired:
+                trees.append(
+                    capture_process_tree(
+                        proc.pid, BACKSTOP_REASON_PREFIX, listable=_root_listable(proc)
+                    )
+                )
             if timed_out or watchdog.fired:
                 _kill_and_drain(proc, drains)
         except BaseException:
@@ -1033,20 +1295,35 @@ def _run_popen(
                 argv,
                 watchdog.fired_seconds,
                 output=stdout,
-                stderr=stderr,
+                stderr=_with_process_trees(stderr, trees),
                 reason=watchdog.stall_reason,
             )
         if timed_out:
-            raise ValidationBackstop(argv, timeout, output=stdout, stderr=stderr)
+            raise ValidationBackstop(
+                argv, timeout, output=stdout, stderr=_with_process_trees(stderr, trees)
+            )
         returncode = proc.wait()
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+def _is_timeout_outcome(outcome: Any) -> bool:
+    """Whether ``outcome`` is a launch's TIMEOUT lifecycle result (NF-2026-03043).
+
+    Judged by the outcome state's own enum member (``type(state).TIMEOUT``):
+    the launcher's vocabulary decides without this module importing it, also
+    where script mode loaded that enum under another module name.
+    """
+
+    state = getattr(outcome, "state", None)
+    timeout = getattr(type(state), "TIMEOUT", None) if state is not None else None
+    return timeout is not None and state is timeout
 
 
 def wait_appcontainer_watched(
     launch: Any,
     timeout_ms: int,
     drains: Sequence[threading.Thread],
-    captured: Mapping[str, bytes],
+    captured: MutableMapping[str, bytes],
     argv: Sequence[str],
     *,
     watchdog: StallWatchdog,
@@ -1060,15 +1337,30 @@ def wait_appcontainer_watched(
     the drains get ``join_seconds`` to deliver the tail, and
     :class:`ValidationStalled` is raised.  Any other ``error_type`` from the
     wait is re-raised as ``OSError("windows_appcontainer_validation_wait_failed:...")``.
+
+    NF-2026-03043: the live process tree is captured before each kill and
+    appended to the row's stderr.  A stall carries it on the raised
+    :class:`ValidationStalled`.  A TIMEOUT outcome is terminated by the caller
+    only after this returns, and each drain stores its bytes in ``captured``
+    when it ends (overwriting any earlier append), so here the tree is
+    captured, the job terminated (``error_type`` suppressed, as the caller
+    does) and the drains joined before the block is appended to
+    ``captured["stderr"]``; the caller's own terminate then finds the launch
+    already terminated.
     """
 
-    watchdog.track_pid(getattr(launch, "pid", None))
+    pid = getattr(launch, "pid", None)
+    watchdog.track_pid(pid)
     # The caller built the watchdog before setup/launch; the window starts now.
     watchdog.restart()
+    trees: list[str] = []
 
     def _terminate() -> None:
-        with contextlib.suppress(error_type):
-            launch.terminate()
+        try:
+            trees.append(capture_process_tree(pid, HUNG_REASON_PREFIX))
+        finally:
+            with contextlib.suppress(error_type):
+                launch.terminate()
 
     outcome = None
     with watchdog.monitor(_terminate):
@@ -1084,8 +1376,20 @@ def wait_appcontainer_watched(
             list(argv),
             watchdog.fired_seconds,
             output=captured["stdout"].decode("utf-8", errors="replace"),
-            stderr=captured["stderr"].decode("utf-8", errors="replace"),
+            stderr=_with_process_trees(
+                captured["stderr"].decode("utf-8", errors="replace"), trees
+            ),
             reason=watchdog.stall_reason,
+        )
+    if _is_timeout_outcome(outcome):
+        tree = capture_process_tree(pid, BACKSTOP_REASON_PREFIX)
+        with contextlib.suppress(error_type):
+            launch.terminate()
+        for thread in drains:
+            thread.join(join_seconds)
+        stderr = bytes(captured.get("stderr") or b"").decode("utf-8", errors="replace")
+        captured["stderr"] = _with_process_trees(stderr, [tree]).encode(
+            "utf-8", errors="replace"
         )
     return outcome
 

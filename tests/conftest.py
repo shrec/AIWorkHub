@@ -21,9 +21,11 @@ import math
 import multiprocessing.connection
 import os
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -693,17 +695,72 @@ def hermetic_hub_mail_listener(request: pytest.FixtureRequest, monkeypatch):
     monkeypatch.setattr(hub_mail_net, "ensure_listener", lambda home=None: None)
 
 
-def stop_leftover_hub_mail_listeners(basetemp: Path) -> None:
-    """Stop listeners whose pidfile lies under ``basetemp`` and reap spawned children.
+def _is_link_or_junction(entry: os.DirEntry[str]) -> bool:
+    """Whether ``entry`` is a symlink, a Windows junction or another reparse point.
 
-    Only homes beneath ``basetemp`` are touched; a pidfile elsewhere is never read.
+    NF-2026-03043: ``DirEntry.is_symlink`` is ``False`` for a junction, which
+    ``Path.rglob`` and ``os.walk`` therefore follow; the reparse-point
+    attribute names both.  An entry whose own attributes are unreadable counts
+    as a link, so it is never followed.
+    """
+
+    try:
+        if entry.is_symlink():
+            return True
+        attributes = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+    except OSError:
+        return True
+    return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _hub_mail_listener_homes(basetemp: Path) -> Iterator[tuple[Path, Path]]:
+    """``(home, pidfile)`` for each listener pidfile reached through real directories.
+
+    NF-2026-03043: ``basetemp.rglob`` followed Windows junctions, so a junction
+    loop left under basetemp walked without end in session teardown, and a
+    junction elsewhere led the walk outside basetemp.  This walk lists each
+    real directory once and never descends into a symlink or junction; a
+    pidfile counts only as a regular file whose every part below the walk's
+    root is real.  Where the pidfile sits in a home is hub_mail_net's own rule.
     """
 
     from aiworkhub import hub_mail_net
 
-    for pidfile in basetemp.rglob(".aiworkhub/mail/.listener.json"):
-        home = pidfile.parent.parent.parent
-        if not is_beneath(home, basetemp):
+    anchor = Path("home")
+    *folders, name = hub_mail_net.pidfile_path(anchor).relative_to(anchor).parts
+    stack = [basetemp]
+    while stack:
+        directory = stack.pop()
+        try:
+            with os.scandir(directory) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        in_mail_root = directory.parts[len(directory.parts) - len(folders):] == tuple(folders)
+        for entry in entries:
+            if _is_link_or_junction(entry):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(Path(entry.path))
+                elif in_mail_root and entry.name == name and entry.is_file(follow_symlinks=False):
+                    pidfile = Path(entry.path)
+                    yield pidfile.parents[len(folders)], pidfile
+            except OSError:
+                continue
+
+
+def stop_leftover_hub_mail_listeners(basetemp: Path) -> None:
+    """Stop listeners whose pidfile lies under ``basetemp`` and reap spawned children.
+
+    Only homes beneath ``basetemp`` are touched; a pidfile elsewhere is never read,
+    and the walk never follows a directory symlink or junction (NF-2026-03043).
+    """
+
+    from aiworkhub import hub_mail_net
+
+    for home, pidfile in _hub_mail_listener_homes(basetemp):
+        if not (is_beneath(home, basetemp) and is_beneath(pidfile, basetemp)):
             continue
         try:
             hub_mail_net.stop_listener(home, wait_seconds=3.0)
