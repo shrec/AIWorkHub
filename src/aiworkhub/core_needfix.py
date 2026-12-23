@@ -680,7 +680,14 @@ def _validation_roles_requirement(task_plan: Any) -> dict[str, Any] | None:
     try:
         _kind, roles = quality_evidence.normalize_behavioral_contract(
             work_kind,
-            list(task_plan.get("validation") or []),
+            # NF-2026-03072: a host-commands-only plan's roles align with host_commands.
+            quality_evidence.behavioral_contract_rows(
+                {
+                    "validation": task_plan.get("validation"),
+                    "host_commands": task_plan.get("host_commands"),
+                    "work_kind": work_kind,
+                }
+            ),
             task_plan.get("validation_roles"),
         )
     except ValueError as exc:

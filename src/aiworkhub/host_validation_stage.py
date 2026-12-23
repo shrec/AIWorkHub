@@ -4705,15 +4705,27 @@ def behavioral_host_refusal(card: object, evidence: object, result: object) -> s
     declared = card.get("validation") if isinstance(card, Mapping) else None
     allowed = {item for item in declared if isinstance(item, str)} if isinstance(declared, list) else set()
     rows: dict[int, Mapping[str, Any]] = {}
+    # NF-2026-03072: the joined host argv, spelled by the one owner of that text.
+    host_rows = quality_evidence.behavioral_contract_rows(
+        {"host_commands": [list(argv) for argv in commands]}
+    )
     for check in gate.get("checks") or []:
         if not isinstance(check, Mapping) or not isinstance(check.get("index"), int):
             continue
         if quality_evidence.BEHAVIORAL_PENDING_HOST_MEASUREMENT not in check:
             continue
-        argv = tuple(_routed_argv(check.get("command"), allowed))
-        if argv not in commands:
-            continue
-        position = commands.index(argv)
+        pending = check.get(quality_evidence.BEHAVIORAL_PENDING_HOST_MEASUREMENT)
+        if isinstance(pending, Mapping) and pending.get("host_only") is True:
+            # NF-2026-03072: a host-commands-only role row IS host_commands[index];
+            # the joined argv must still match, else the role stays unmeasured.
+            position = check["index"]
+            if not (0 <= position < len(host_rows) and host_rows[position] == check.get("command")):
+                continue
+        else:
+            argv = tuple(_routed_argv(check.get("command"), allowed))
+            if argv not in commands:
+                continue
+            position = commands.index(argv)
         if position < len(stage_rows) and isinstance(stage_rows[position], Mapping):
             rows[check["index"]] = stage_rows[position]
     folded = quality_evidence.fold_host_behavioral_measurement(gate, rows)

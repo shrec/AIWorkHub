@@ -267,7 +267,9 @@ def test_template_on_windows_host_moves_its_rows_to_host_commands():
     assert sandbox["validation"] == list(dart_project.FLUTTER_VALIDATION)
     assert "host_commands" not in sandbox
     assert windows["validation"] == []
-    assert windows["validation_roles"] == []
+    # NF-2026-03072: the roles stay those the sandbox layout gives the same two rows.
+    assert windows["validation_roles"] == sandbox["validation_roles"]
+    assert len(windows["validation_roles"]) == len(windows["host_commands"]) == 2
     assert windows["host_commands"] == FLUTTER_ARGV
     assert windows["host_commands"] == [command.split(" ") for command in dart_project.FLUTTER_VALIDATION]
     # Everything else is the same expansion.
@@ -391,24 +393,37 @@ def test_server_template_tool_forwards_the_windows_host_commands(monkeypatch):
     assert captured["host_commands"] == FLUTTER_ARGV
 
 
-def test_windows_bugfix_template_card_is_refused_by_the_role_rule(repo):
-    # No sandbox row can carry the reproduction/regression roles, so a bugfix
-    # card in the Windows layout is refused by name, never silently downgraded.
+def test_windows_bugfix_template_card_carries_roles_aligned_with_host_commands(repo):
+    # NF-2026-03072: on a host-commands-only card validation_roles align with
+    # host_commands, so the bugfix card is created with reproduction and
+    # regression covered (its measurement waits for the host stage).
     card = expand_template(
         DART_FLUTTER_TEMPLATE_NAME, production_paths=DART_WRITES, work_kind="bugfix", windows_host=True
     )
-    result = _create(
-        "TASK_DART_BUGFIX_WIN",
-        allowed_writes=card["allowed_writes"],
-        required_outputs=card["required_outputs"],
-        read_first=card["read_first"],
-        validation=[],
-        work_kind="bugfix",
-        host_commands=card["host_commands"],
-        windows_host=True,
+    assert len(card["validation_roles"]) == len(card["host_commands"])
+    provenance = template_provenance_payload(card, classification_reason="explicit_template")
+    created = _card(
+        _create(
+            "TASK_DART_BUGFIX_WIN",
+            allowed_writes=card["allowed_writes"],
+            required_outputs=card["required_outputs"],
+            read_first=card["read_first"],
+            validation=[],
+            validation_roles=card["validation_roles"],
+            work_kind="bugfix",
+            task_type=card["task_type"],
+            host_commands=card["host_commands"],
+            template_provenance=provenance,
+            custom_template_escape=None,
+            windows_host=True,
+        )
     )
-    assert result["ok"] is False
-    assert result["stderr"].startswith("behavioral_validation_roles_missing:reproduction,regression")
+    assert created["validation"] == []
+    assert created["host_commands"] == FLUTTER_ARGV
+    assert created["validation_roles"] == card["validation_roles"]
+    assert created["validation_exemption"] == VALIDATION_EXEMPTION_HOST_COMMANDS_ONLY
+    covered = {part for role in created["validation_roles"] for part in role.split("+")}
+    assert {"reproduction", "regression"} <= covered
 
 
 # --- 4. review/accept consumers -----------------------------------------------

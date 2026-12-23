@@ -466,6 +466,40 @@ def normalize_behavioral_contract(
     return kind, roles
 
 
+BEHAVIORAL_HOST_ONLY_PERFORMANCE_REFUSAL = "behavioral_host_only_performance_unsupported"
+
+
+def behavioral_contract_rows(card: Mapping[str, Any]) -> list[Any]:
+    """The rows *card*'s ``validation_roles`` describe (NF-2026-03072).
+
+    The card's ``validation`` commands; or, on a host-commands-only card (no
+    validation row, a non-empty ``host_commands`` list), each host argv joined
+    with :func:`shlex.join`, so roles align one-to-one with ``host_commands``.
+    A malformed host argv list yields no rows, so declared roles fail closed
+    on length. ``work_kind=performance`` on a host-only card raises
+    ``ValueError(BEHAVIORAL_HOST_ONLY_PERFORMANCE_REFUSAL)``: a host row
+    carries no metric receipt. Every caller of
+    :func:`normalize_behavioral_contract` that reads a card or a create/convert
+    request passes its commands through this.
+    """
+    validation = list(card.get("validation") or [])
+    if validation:
+        return validation
+    host = card.get("host_commands")
+    if not isinstance(host, (list, tuple)) or not host:
+        return []
+    if not all(
+        isinstance(argv, (list, tuple))
+        and bool(argv)
+        and all(isinstance(token, str) for token in argv)
+        for argv in host
+    ):
+        return []
+    if _work_kind_token(card.get("work_kind")) == WORK_KIND_PERFORMANCE:
+        raise ValueError(BEHAVIORAL_HOST_ONLY_PERFORMANCE_REFUSAL)
+    return [shlex.join(list(argv)) for argv in host]
+
+
 def _validation_receipt_passed(receipt: Mapping[str, Any]) -> bool:
     return (
         receipt.get("timed_out") is not True
@@ -562,6 +596,15 @@ _PYTEST_SUMMARY_RE = re.compile(
 )
 
 
+def _is_pytest_command(command: str) -> bool:
+    """True when *command* runs pytest (a ``pytest`` token or a pytest executable)."""
+    return any(
+        token == "pytest"
+        or posixpath.basename(token.replace("\\", "/")) in _PYTEST_EXECUTABLE_NAMES
+        for token in (raw.strip("\"'") for raw in command.split())
+    )
+
+
 def _pytest_tally(receipt: Mapping[str, Any]) -> dict[str, int] | None:
     """Parse the final pytest summary line of a pytest validation receipt.
 
@@ -573,11 +616,7 @@ def _pytest_tally(receipt: Mapping[str, Any]) -> dict[str, int] | None:
     """
 
     command = str(receipt.get("declared_command") or receipt.get("command") or "")
-    if not any(
-        token == "pytest"
-        or posixpath.basename(token.replace("\\", "/")) in _PYTEST_EXECUTABLE_NAMES
-        for token in (raw.strip("\"'") for raw in command.split())
-    ):
+    if not _is_pytest_command(command):
         return None
     head = str(receipt.get("stdout_head") or "")
     tail = str(receipt.get("stdout_tail") or "")
@@ -611,13 +650,31 @@ def evaluate_behavioral_gate(
     """
 
     commands = list(authority.get("validation") or [])
+    sandbox_rows = bool(commands)
     try:
+        # NF-2026-03072: on a host-commands-only card the roles describe the
+        # joined host argv (behavioral_contract_rows); a host-only performance
+        # card is refused there by name.
+        commands = behavioral_contract_rows(authority)
+        declared = authority.get("validation_roles")
+        if (
+            not sandbox_rows
+            and _work_kind_token(authority.get("work_kind")) == WORK_KIND_GENERIC
+            and all(
+                str(role or "").strip().lower() == VALIDATION_ROLE_GENERIC
+                for role in (declared or [])
+            )
+        ):
+            # Generic work without sandbox rows keeps today's empty gate whether
+            # or not this authority carries host_commands (a Windows Dart card
+            # stores one generic role per host row).
+            commands, declared = [], None
         # Finalize keeps its own performance_metric_role_duplicate check below,
         # so the create-time performance role rule is not applied here.
         kind, declared_roles = normalize_behavioral_contract(
             authority.get("work_kind"),
             commands,
-            authority.get("validation_roles"),
+            declared,
             enforce_performance_roles=False,
         )
     except ValueError as exc:
@@ -632,7 +689,14 @@ def evaluate_behavioral_gate(
             "checks": [],
         }
     receipts = [dict(row) for row in validation_receipts]
-    if len(receipts) != len(commands):
+    # NF-2026-03072: a host-commands-only card has zero sandbox receipts; each
+    # role row waits for the host stage's row of the same position
+    # (pending_host_measurement, never passed by the deferral). Generic work
+    # keeps today's empty, not-applicable gate.
+    host_only = not sandbox_rows and bool(commands) and not receipts
+    if host_only and kind == WORK_KIND_GENERIC:
+        commands, declared_roles, host_only = [], [], False
+    if not host_only and len(receipts) != len(commands):
         applicable = kind != WORK_KIND_GENERIC
         return {
             "schema_id": BEHAVIORAL_GATE_SCHEMA_ID,
@@ -648,9 +712,32 @@ def evaluate_behavioral_gate(
     checks: list[dict[str, Any]] = []
     by_role: dict[str, list[dict[str, Any]]] = {}
     for index, (command, role, receipt) in enumerate(
-        zip(commands, declared_roles, receipts, strict=True)
+        zip(
+            commands,
+            declared_roles,
+            [{} for _ in commands] if host_only else receipts,
+            strict=True,
+        )
     ):
         role_parts = validation_role_parts(role)
+        if host_only:
+            checks.append(
+                {
+                    "index": index,
+                    "role": role,
+                    "command": str(command),
+                    "passed": False,
+                    "returncode": None,
+                    "timed_out": False,
+                    BEHAVIORAL_PENDING_HOST_MEASUREMENT: {
+                        "host_stage_command": str(command),
+                        "host_only": True,
+                    },
+                }
+            )
+            for part in role_parts:
+                by_role.setdefault(part, []).append(receipt)
+            continue
         try:
             observed_parts: tuple[str, ...] | None = validation_role_parts(
                 receipt.get("behavioral_role") or role
@@ -878,16 +965,26 @@ def behavioral_gate_awaits_host(gate: object) -> bool:
 
 
 def _host_measurement(check: Mapping[str, Any], row: object) -> dict[str, Any]:
-    """The host stage's verdict on one pending role check; a missing/unread row fails."""
+    """The host stage's verdict on one pending role check; a missing/unread row fails.
+
+    NF-2026-03072: a host-commands-only check (``host_only``) whose command is
+    not pytest (flutter/dart/cmake/ctest/npm) keeps returncode semantics, the
+    rule the sandbox gate applies when :func:`_pytest_tally` is None; a pytest
+    command still needs a summary with a passed test. Env-skip routed checks
+    always need the summary.
+    """
     if not isinstance(row, Mapping):
         return {"satisfied": False, "reason": "host_row_missing"}
     returncode = row.get("returncode")
     if row.get("timed_out") or row.get("stalled") or returncode != 0:
         return {"satisfied": False, "reason": "host_red", "returncode": returncode}
-    tally = _pytest_tally(
-        {"command": str(check.get("command") or ""), "stdout_tail": row.get("stdout_tail")}
-    )
+    command = str(check.get("command") or "")
+    tally = _pytest_tally({"command": command, "stdout_tail": row.get("stdout_tail")})
     if tally is None:
+        pending = check.get(BEHAVIORAL_PENDING_HOST_MEASUREMENT)
+        host_only = isinstance(pending, Mapping) and pending.get("host_only") is True
+        if host_only and not _is_pytest_command(command):
+            return {"satisfied": True, "reason": "", "returncode": returncode}
         return {"satisfied": False, "reason": "host_no_summary", "returncode": returncode}
     measured = {"returncode": returncode, "pytest_tally": tally}
     if tally["passed"] + tally.get("xpassed", 0) == 0:

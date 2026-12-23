@@ -1674,7 +1674,11 @@ def expand_template(
     work_kind = _canonical_work_kind(
         spec.work_kind if work_kind is None else str(work_kind)
     )
-    validation_roles = _validation_roles_for(work_kind, validation)
+    # NF-2026-03072: the Windows Dart layout keeps the roles the sandbox layout
+    # gives the same rows, aligned one-to-one with host_commands.
+    validation_roles = _validation_roles_for(
+        work_kind, validation or [" ".join(argv) for argv in host_commands]
+    )
     return {
         "schema_id": SCHEMA_ID,
         "template_id": spec.name,
@@ -1810,6 +1814,30 @@ def _read_first_matches(declared: Any, expected: Any) -> bool:
     return len(declared) == len(expected) and all(
         left == right or _read_first_entry_path(left) == right
         for left, right in zip(declared, expected)
+    )
+
+
+def _template_roles_match(declared: Any, expanded: Mapping[str, Any]) -> bool:
+    """Whether a stored card's ``validation_roles`` match a fresh expansion.
+
+    Exact, as always, with one named exception (NF-2026-03072): a
+    ``dart_flutter_with_tests`` card in the Windows host layout (empty
+    ``validation``, rows in ``host_commands``) stored before its roles aligned
+    with ``host_commands`` carries ``[]``. That layout could only be created
+    as generic work, and ``[]`` normalizes to exactly the all-``generic`` list
+    a fresh expansion yields, so it still authenticates; any other role list
+    must match exactly.
+    """
+    expected = list(expanded.get("validation_roles") or [])
+    if declared == expected:
+        return True
+    return (
+        expanded.get("template_id") == DART_FLUTTER_TEMPLATE_NAME
+        and not expanded.get("validation")
+        and isinstance(declared, (list, tuple))
+        and not declared
+        and bool(expected)
+        and all(role == "generic" for role in expected)
     )
 
 
@@ -1975,6 +2003,8 @@ def _authenticated_current_provenance(
         "minimality_contract",
     )
     for field in fields:
+        if field == "validation_roles" and _template_roles_match(card.get(field), expected):
+            continue
         if not _expansion_field_matches(field, card.get(field), expected.get(field)):
             return None
     if validated["expanded_contract_digest"] != expanded_contract_digest(card):
@@ -2734,7 +2764,7 @@ def _classify_task_card_unbound(
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "read_first", rank
             continue
-        if roles != list(expanded["validation_roles"]):
+        if not _template_roles_match(roles, expanded):
             rank = field_rank["validation_roles"]
             if rank > closest_rank:
                 closest_template, closest_field, closest_rank = name, "validation_roles", rank

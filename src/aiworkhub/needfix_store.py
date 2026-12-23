@@ -4412,7 +4412,8 @@ def _card_input_refusal_reason(
     try:
         quality_evidence.normalize_behavioral_contract(
             card.get("work_kind"),
-            list(card.get("validation") or []),
+            # NF-2026-03072: a host-commands-only card's roles align with host_commands.
+            quality_evidence.behavioral_contract_rows(card),
             card.get("validation_roles"),
         )
     except ValueError as exc:

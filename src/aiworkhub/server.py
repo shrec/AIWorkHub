@@ -6315,7 +6315,7 @@ def aiworkhub_task_create_from_template(
         else:
             quality_evidence.normalize_behavioral_contract(
                 card["work_kind"],
-                card["validation"],
+                quality_evidence.behavioral_contract_rows(card),  # NF-2026-03072
                 card["validation_roles"],
             )
         provenance = task_templates.template_provenance_payload(

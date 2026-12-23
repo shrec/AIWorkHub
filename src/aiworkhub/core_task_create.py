@@ -768,11 +768,22 @@ def create_task(
     from . import quality_evidence
 
     try:
+        # NF-2026-03072: on a host-commands-only card the roles align with
+        # host_commands; a card that declares none keeps storing [].
+        host_roles_omitted = not validation2 and not validation_roles2
         work_kind, validation_roles2 = quality_evidence.normalize_behavioral_contract(
             work_kind,
-            validation2,
+            quality_evidence.behavioral_contract_rows(
+                {
+                    "validation": validation2,
+                    "host_commands": host_fields.get("host_commands"),
+                    "work_kind": work_kind,
+                }
+            ),
             validation_roles2,
         )
+        if host_roles_omitted:
+            validation_roles2 = []
     except ValueError as exc:
         result = _lifecycle_error(str(exc), 2)
         result["allowed_work_kinds"] = list(quality_evidence.WORK_KINDS)
