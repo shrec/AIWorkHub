@@ -899,9 +899,17 @@ def test_the_real_head_commit_asks_the_host_runner_for_head(
     root = _repo(tmp_path)
     if repository:
         (root / ".git").mkdir()
+    # NF-2026-03054: the host suite reads HEAD first, for the commit it is about to test.
+    tested = [Completed(0, f"{HEAD_SHA}\n")]
+
+    def head(call: tuple[str, ...]) -> Any:
+        if tested:
+            return tested.pop()
+        return answer(call) if callable(answer) else answer
+
     responses = {
         "pytest": _full_then_alone(HOST_FAILURE, FAILS_ALONE_TOO),
-        "git rev-parse HEAD": answer,
+        "git rev-parse HEAD": head,
     }
     selector = Selector({IMPACT_BASE: _selection(full=FULL_REASON)})
     runner = FakeRunner(root, responses)
@@ -909,7 +917,7 @@ def test_the_real_head_commit_asks_the_host_runner_for_head(
     code, summary = _cut(root, runner=runner, selector=selector)
 
     assert code == 1 and summary["failed_step"] == "host_tests", summary["reason"]
-    # The commit step's own argv, asked only of a root that is a repository of its own.
-    asked = [("git", *release_cut.HEAD_COMMIT_ARGS)] if repository else []
+    # The commit step's own argv; the entry's read is asked only of a repository of its own.
+    asked = [("git", *release_cut.HEAD_COMMIT_ARGS)] * (2 if repository else 1)
     assert runner.argv_of("git rev-parse HEAD") == asked
     assert _entries(root)["host_tests"]["inputs"]["since"] == since
