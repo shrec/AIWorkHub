@@ -1223,7 +1223,9 @@ def _lane_attempt(event: Mapping[str, Any], owner_kwargs: Mapping[str, Any]) -> 
         "runner": str(owner_kwargs.get("runner") or event.get("runner") or ""),
         "adapter_id": str(owner_kwargs.get("adapter_id") or event.get("adapter_id") or ""),
         "model": str(owner_kwargs.get("model") or event.get("model") or ""),
-        "blocked_reason": str(event.get("blocked_reason") or "")[:_LANE_REASON_LIMIT],
+        "blocked_reason": str(
+            event.get("blocked_reason") or event.get("error") or ""
+        )[:_LANE_REASON_LIMIT],
     }
 
 
@@ -1307,6 +1309,48 @@ def recent_provider_auth_failed_lanes(manager: Any) -> tuple[frozenset[str], fro
     return frozenset(adapters), frozenset(runners)
 
 
+def lane_provider_stalled(row: Any) -> bool:
+    """Whether a ledger row is a reviewer the supervisor ended as ``provider_stalled``.
+
+    NF-2026-02866. The supervisor ends an editor-bridge request that never left
+    ``request_accepted`` as ``timed_out`` carrying ``provider_stalled``; the
+    marker is one whole ``:``-separated token of the row's own typed fields.
+    """
+    from .worker_supervisor import PROVIDER_STALLED_REASON
+
+    if not hasattr(row, "get") or row.get("state") not in {"timed_out", "worker_failed"}:
+        return False
+    for key in ("stall_reason", "error", "blocked_reason", "failure_class"):
+        tokens = {token.strip().lower() for token in str(row.get(key) or "").split(":")}
+        if PROVIDER_STALLED_REASON in tokens:
+            return True
+    return False
+
+
+def stalled_lanes_for_target(
+    manager: Any, target_request_id: str, target_task_id: str
+) -> frozenset[tuple[str, str, str]]:
+    """``(runner, adapter, model)`` of each reviewer of this target that ended provider_stalled."""
+    if not target_request_id or not target_task_id:
+        return frozenset()
+    routes: set[tuple[str, str, str]] = set()
+    for row in manager._latest_by_request().values():
+        if not lane_provider_stalled(row):
+            continue
+        sealed = row.get("quality_review_attempt")
+        if not hasattr(sealed, "get") or (
+            str(sealed.get("target_request_id") or ""),
+            str(sealed.get("target_task_id") or ""),
+        ) != (str(target_request_id), str(target_task_id)):
+            continue
+        routes.add((
+            str(row.get("runner") or ""),
+            str(row.get("adapter_id") or ""),
+            str(row.get("model") or ""),
+        ))
+    return frozenset(routes)
+
+
 def _next_launchable_lane(
     manager: Any,
     target_card: Any,
@@ -1314,6 +1358,8 @@ def _next_launchable_lane(
     task_id: str,
     lens: str,
     ranker_errors: list[str] | None = None,
+    target_request_id: str = "",
+    target_task_id: str = "",
 ) -> dict[str, str] | None:
     """The next lane to launch the lens on, or ``None`` when none is left.
 
@@ -1321,15 +1367,21 @@ def _next_launchable_lane(
     are excluded, so the ranker cannot hand the same lane back); the target
     card's own adapter (``claude_cli`` for a claude runner) is the last resort.
     Both go through the orchestrator's own launchability rules, and neither may
-    be a lane with a recent provider authentication failure in the ledger.
+    be a lane with a recent provider authentication failure in the ledger, nor
+    a lane whose reviewer for this same target ended ``provider_stalled``.
     """
     from . import review_orchestrator as ro
 
     adapter_id = failed[1]
     auth_adapters, auth_runners = recent_provider_auth_failed_lanes(manager)
+    stalled_routes = stalled_lanes_for_target(manager, target_request_id, target_task_id)
+    stalled_adapters = frozenset(route[1] for route in stalled_routes if route[1])
 
     def _auth_failed(runner: str, adapter: str) -> bool:
         return adapter in auth_adapters or runner in auth_runners
+
+    def _stalled(route: tuple[str, str, str]) -> bool:
+        return route in stalled_routes or route[1] in stalled_adapters
 
     ranker_error = ""
     try:
@@ -1337,9 +1389,11 @@ def _next_launchable_lane(
             manager.repo,
             task_id,
             lens,
-            excluded_routes=frozenset({failed}),
+            excluded_routes=frozenset({failed}) | stalled_routes,
             excluded_adapters=(
-                frozenset({adapter_id} if adapter_id else ()) | auth_adapters
+                frozenset({adapter_id} if adapter_id else ())
+                | auth_adapters
+                | stalled_adapters
             ),
         )
     except Exception as exc:  # noqa: BLE001 -- no ranked lane: try the card's own adapter
@@ -1357,6 +1411,7 @@ def _next_launchable_lane(
         if (
             picked[0] and picked[1] and picked != failed and picked[1] != adapter_id
             and not _auth_failed(picked[0], picked[1])
+            and not _stalled(picked)
         ):
             return {
                 "runner": picked[0], "adapter_id": picked[1], "model": picked[2],
@@ -1372,6 +1427,7 @@ def _next_launchable_lane(
         if (
             not absent
             and not _auth_failed(folded, own_adapter)
+            and not _stalled((folded, own_adapter, own_model))
             and not ro.reviewer_route_adapter_refusal(candidate)
         ):
             lane = {**candidate, "source": "target_card_adapter"}
@@ -1560,6 +1616,71 @@ def relaunch_auth_failed_fallback_for_lens(
         )
         if hasattr(record, "get") and record.get("outcome") == "auth_retry_launched":
             return dict(record)
+    # NF-2026-02866: the same periodic pass also replaces a reviewer the
+    # supervisor ended as provider_stalled, through the one lane fallback.
+    return relaunch_stalled_reviewer_for_lens(
+        manager,
+        target_card=target_card,
+        target_task_id=target_task_id,
+        target_request_id=target_request_id,
+        target_claim_epoch=target_claim_epoch,
+        lens=lens,
+    )
+
+
+def relaunch_stalled_reviewer_for_lens(
+    manager: Any,
+    *,
+    target_card: Any,
+    target_task_id: str,
+    target_request_id: str,
+    target_claim_epoch: str,
+    lens: str,
+) -> dict[str, Any] | None:
+    """Give a lens whose first reviewer ended ``provider_stalled`` its one fallback lane.
+
+    Reads the ledger only: a first-attempt row (never a ``-lanefb`` id) bound by
+    its sealed ``quality_review_attempt`` to exactly this target request, task,
+    lens and claim.  The launch is ``relaunch_blocked_reviewer_on_next_lane``'s
+    own, so its once-per-lens guard and the stalled-lane veto both apply.
+    Returns the lane record it wrote, or ``None`` when nothing was launched.
+    """
+    latest = manager._latest_by_request()
+    for row in list(latest.values()):
+        if not lane_provider_stalled(row):
+            continue
+        task_id = str(row.get("task_id") or "")
+        if not task_id or task_id.endswith(LANE_FALLBACK_TASK_SUFFIX):
+            continue
+        sealed = row.get("quality_review_attempt")
+        if not hasattr(sealed, "get") or (
+            str(sealed.get("target_request_id") or ""),
+            str(sealed.get("target_task_id") or ""),
+            str(sealed.get("lens") or ""),
+        ) != (str(target_request_id), str(target_task_id), str(lens)):
+            continue
+        sealed_epoch = str(sealed.get("target_claim_epoch") or "")
+        if sealed_epoch and str(target_claim_epoch or "") and sealed_epoch != str(target_claim_epoch):
+            continue  # another claim's reviewer
+        record = relaunch_blocked_reviewer_on_next_lane(
+            manager,
+            target_card=target_card,
+            target_claim_epoch=str(target_claim_epoch or sealed_epoch),
+            automatic=True,
+            owner_kwargs={
+                "request_id": str(row.get("request_id") or ""),
+                "target_request_id": str(target_request_id),
+                "target_task_id": str(target_task_id),
+                "reviewer_task_id": task_id,
+                "runner": str(row.get("runner") or ""),
+                "adapter_id": str(row.get("adapter_id") or ""),
+                "model": str(row.get("model") or ""),
+                "lens": str(lens),
+                "timeout_seconds": row.get("timeout_seconds") or 1800,
+            },
+        )
+        if hasattr(record, "get") and record.get("outcome") == "fallback_launched":
+            return dict(record)
     return None
 
 
@@ -1598,7 +1719,8 @@ def relaunch_blocked_reviewer_on_next_lane(
             automatic=automatic,
             owner_kwargs=owner_kwargs,
         )
-    if event.get("state") != "blocked":
+    stalled = lane_provider_stalled(event)  # NF-2026-02866: a stalled lane is a lane fault
+    if event.get("state") != "blocked" and not stalled:
         return None
     attempt = _lane_attempt(event, owner_kwargs)
     if task_id.endswith(LANE_FALLBACK_TASK_SUFFIX):
@@ -1618,7 +1740,9 @@ def relaunch_blocked_reviewer_on_next_lane(
         }
         _record_lane_fallback(manager, event, record)
         return record
-    if not automatic or not lane_fallback_infrastructure_reason(attempt["blocked_reason"]):
+    if not automatic or not (
+        stalled or lane_fallback_infrastructure_reason(attempt["blocked_reason"])
+    ):
         return None
     fallback_task_id = task_id + LANE_FALLBACK_TASK_SUFFIX
     if any(
@@ -1634,6 +1758,8 @@ def relaunch_blocked_reviewer_on_next_lane(
         fallback_task_id,
         lens,
         ranker_errors=ranker_errors,
+        target_request_id=str(owner_kwargs.get("target_request_id") or ""),
+        target_task_id=str(owner_kwargs.get("target_task_id") or ""),
     )
     base = {
         "schema_id": LANE_FALLBACK_SCHEMA_ID,

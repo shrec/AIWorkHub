@@ -83,6 +83,12 @@ DEFAULT_HEARTBEAT_INTERVAL_SECONDS = 15.0
 DEFAULT_STALL_WINDOW_SECONDS = 1800
 MIN_STALL_WINDOW_SECONDS = 60
 MAX_STALL_WINDOW_SECONDS = 86_400
+# NF-2026-02866: an editor-bridge request that never leaves its first phase is
+# ended after this many idle seconds, independent of the deadline and of
+# stall_window; it applies to no other phase.
+FIRST_RESPONSE_STALL_SECONDS = 300
+FIRST_RESPONSE_PHASE = "request_accepted"
+PROVIDER_STALLED_REASON = "provider_stalled"
 # Keep each live provider stream within a small, predictable disk envelope.
 # The writer retains the newest bytes and marks every compaction explicitly, so
 # lowering this ceiling does not hide the terminal diagnostic tail.
@@ -1118,6 +1124,29 @@ def _latest_progress_events(
     return latest, meaningful
 
 
+def _first_response_stall_idle(
+    last_meaningful_phase: str,
+    last_progress_event: dict[str, Any],
+    observed_tokens: int | None,
+    idle_seconds: float,
+) -> float | None:
+    """Idle seconds when the child never got past ``request_accepted``, else ``None``.
+
+    NF-2026-02866: only a child whose newest meaningful phase is still
+    ``request_accepted``, whose newest reported phase of any kind is that same
+    one, and that never reported usage can be ended here; any later phase,
+    usage or output change moves one of these inputs and ends the claim.
+    """
+    if last_meaningful_phase != FIRST_RESPONSE_PHASE or observed_tokens is not None:
+        return None
+    newest_phase = last_progress_event.get("phase") if last_progress_event else None
+    if newest_phase != FIRST_RESPONSE_PHASE:
+        return None
+    if idle_seconds >= FIRST_RESPONSE_STALL_SECONDS:
+        return idle_seconds
+    return None
+
+
 def _latest_progress_event(path: Path) -> dict[str, Any]:
     """Backward-compatible newest-event view used by focused callers/tests."""
 
@@ -1498,12 +1527,44 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                 # legacy cap never signals, terminates, or reaps the child.
 
         final_state = "exited"
+        provider_stalled = False
+        provider_stalled_error = ""
         while True:
             returncode = child.poll()
             if returncode is not None:
                 break
             if cancel_requested or cancel_path.exists():
                 final_state = "cancelled"
+                returncode = _terminate_child(child)
+                break
+            # NF-2026-02866: an editor-bridge request that stays at its first
+            # phase (no later phase, usage or output) is ended at the
+            # first-response window, never at deadline + stall_window. Output
+            # is re-observed first so a slow heartbeat cadence cannot end a
+            # child that already answered.
+            first_idle = _first_response_stall_idle(
+                last_meaningful_phase,
+                last_progress_event,
+                last_observed_tokens,
+                time.time() - max(last_output_change_epoch, last_meaningful_progress_epoch),
+            )
+            if first_idle is not None:
+                _observe_output(TelemetryAuthority.ENFORCED_LIVE, "live")
+                first_idle = _first_response_stall_idle(
+                    last_meaningful_phase,
+                    last_progress_event,
+                    last_observed_tokens,
+                    time.time()
+                    - max(last_output_change_epoch, last_meaningful_progress_epoch),
+                )
+            if first_idle is not None:
+                final_state = "timed_out"
+                provider_stalled = True
+                stall_idle_seconds = max(0, int(first_idle))
+                provider_stalled_error = (
+                    f"worker_timed_out:{PROVIDER_STALLED_REASON}"
+                    f":stall_idle_seconds={stall_idle_seconds}"
+                )
                 returncode = _terminate_child(child)
                 break
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
@@ -1614,6 +1675,7 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                 if final_state == "timed_out"
                 else {}
             ),
+            **({"stall_reason": PROVIDER_STALLED_REASON} if provider_stalled else {}),
             "prompt_bytes_delivered": prompt_bytes_delivered,
             "heartbeat_seq": heartbeat_seq,
             "heartbeat_at_epoch": time.time(),
@@ -1643,7 +1705,7 @@ def supervise(spec: dict[str, Any], *, stdin_text: str | None = None) -> int:
                 "byte_labels_are_token_truth": False,
             },
             **bridge_diagnostics,
-            "error": "",
+            "error": provider_stalled_error,
         })
     except Exception as exc:
         cleanup_error = ""
