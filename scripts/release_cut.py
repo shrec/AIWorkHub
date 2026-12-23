@@ -475,6 +475,9 @@ STALE_NODE_EXITS: tuple[int, ...] = (PYTEST_USAGE_ERROR, PYTEST_NO_TESTS_COLLECT
 # How the cut reads HEAD's commit id: the release commit's (the commit step) and, for the
 # resume record entry of a cut that made none, HEAD's (ReleaseCut._head_commit).
 HEAD_COMMIT_ARGS: tuple[str, ...] = ("rev-parse", "--verify", "HEAD")
+# NF-2026-02865: the named reason of the tag step's refusal when HEAD is not the release
+# commit any more (ReleaseCut._refuse_moved_head): an accept landed during the cut.
+RELEASE_CUT_HEAD_MOVED = "release_cut_in_progress"
 # NF-2026-01131: a resume record entry is written only once a suite run ends with a verdict,
 # so the 0.13.25 cut, whose host suite an editor reload killed, restarted the ~29.6k-node
 # suite from zero (35-57 min on the host, ~26 min in WSL). Every suite run, on the host and
@@ -3406,8 +3409,34 @@ class ReleaseCut:
         return f"built receipt for {self.version} appended to {RELEASE_LEDGER}"
 
     def _step_tag(self) -> str:
+        self._refuse_moved_head()
         self._require(self._git("tag", self.tag), f"git tag {self.tag}")
         return f"tagged {self.tag}"
+
+    def _refuse_moved_head(self) -> None:
+        """NF-2026-02865: refuse to tag when HEAD is no longer the release commit.
+
+        An accept (manual or auto) that lands between the release commit and ``git tag``
+        would ship under the tag untested by the cut and absent from its notes. The commit
+        step recorded the release commit's id; HEAD must still be it, else the step fails
+        naming ``release_cut_in_progress`` and both ids. An unknown answer, an unreadable
+        HEAD or no recorded id, never tags.
+        """
+
+        recorded = self.release_commit
+        if not _is_commit_id(recorded):
+            raise StepFailed(
+                f"{RELEASE_CUT_HEAD_MOVED}: no release commit id was recorded, so HEAD "
+                f"cannot be checked; {self.tag} not created"
+            )
+        head = self._require(self._git(*HEAD_COMMIT_ARGS), "git rev-parse HEAD").stdout.strip()
+        if head != recorded:
+            raise StepFailed(
+                f"{RELEASE_CUT_HEAD_MOVED}: HEAD moved from the release commit {recorded} to "
+                f"{head or 'an unreadable id'} before the tag, so a commit the cut never tested "
+                f"or noted would ship under {self.tag}; {self.tag} not created, "
+                "wait for the accept to finish and rerun the cut"
+            )
 
     # -- the shared-store guard (aiworkhub.shared_store_guard) ---------------
 
