@@ -1,0 +1,425 @@
+{
+  "aiworkhub_revision": "e722d3b88f0d4513b0e48d23aa9bce827872745e",
+  "corpus_id": "sub-grpc",
+  "exit_code": 0,
+  "network_used": true,
+  "os": {
+    "machine": "AMD64",
+    "release": "11",
+    "system": "Windows"
+  },
+  "outcome": {
+    "accepted_commit": "70852c91716c5114903e2a2ae4e73b9b0d380053",
+    "adapter_id": "claude_cli",
+    "attempts": [
+      {
+        "cause": null,
+        "failure_class": null,
+        "failure_kind": null,
+        "reason": "",
+        "request_id": "e6e4604a14644b5c86833ae282d55657",
+        "state": "review_ready"
+      }
+    ],
+    "cancelled": [],
+    "card": {
+      "acceptance": [
+        "The file compiles with warnings turned into errors.",
+        "The module imports without the six package installed.",
+        "A new test file tools/run_tests/python_utils/filter_pull_request_tests_test.py checks the two points above, and that _can_skip_tests and _ALL_TRIGGERS still match include/grpc++/, src/objective-c/ and composer.json and still do not match an unlisted path."
+      ],
+      "allowed_writes": [
+        "tools/run_tests/python_utils/filter_pull_request_tests.py",
+        "tools/run_tests/python_utils/filter_pull_request_tests_test.py"
+      ],
+      "objective": "tools/run_tests/python_utils/filter_pull_request_tests.py writes its regular expressions as ordinary strings, so '\\.', '\\+' and '\\-' are invalid escape sequences: Python 3.12 reports a SyntaxWarning for them and a later release will refuse the file. It also depends on the third-party package six only to iterate over a dictionary. Write the affected keys of _ALLOWLIST_DICT as raw strings with the same characters, iterate with the dictionary's own items(), and drop the six and print_function imports. The set of patterns, their order, the test suites they map to and every function's behaviour stay the same.",
+      "read_first": [
+        "tools/run_tests/python_utils/filter_pull_request_tests.py",
+        "tools/run_tests/python_utils/filter_pull_request_tests_test.py"
+      ],
+      "required_outputs": [
+        "tools/run_tests/python_utils/filter_pull_request_tests.py",
+        "tools/run_tests/python_utils/filter_pull_request_tests_test.py"
+      ],
+      "title": "Pull request test filter compiles without invalid escape warnings and without six",
+      "validation": [
+        "python -m pytest -q tools/run_tests/python_utils/filter_pull_request_tests_test.py"
+      ]
+    },
+    "changed_paths": [
+      "tools/run_tests/python_utils/filter_pull_request_tests.py",
+      "tools/run_tests/python_utils/filter_pull_request_tests_test.py"
+    ],
+    "cost_reason": "",
+    "cost_usd": 0.3049693,
+    "deadline_seconds": 5400,
+    "decision": "accepted",
+    "decline_reasons": [],
+    "elapsed_seconds": {
+      "accept": 15.125,
+      "create_launch": 41.609,
+      "review": 276.609,
+      "worker": 181.016
+    },
+    "events_reason": "",
+    "model": null,
+    "request_ids": [
+      "e6e4604a14644b5c86833ae282d55657"
+    ],
+    "reviewers": 1,
+    "reviewers_reason": "",
+    "runner": "claude_sonnet-5",
+    "server": {
+      "calls": [
+        "aiworkhub_task_create",
+        "aiworkhub_agent_launch_task",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_task_cost_ledger"
+      ],
+      "close_error": "",
+      "exit_code": 0,
+      "server_exited": true,
+      "tree_gone": null,
+      "tree_reason": "tree_unprobed_on_windows"
+    },
+    "task_id": "first_contact_20261223T192509Z-c426ca30",
+    "tokens": 439833,
+    "tokens_reason": ""
+  },
+  "provider_tokens": 439833,
+  "python_version": "3.12.4",
+  "repository_revision": "13cecab1c4f45902197a9f8fe4e787eb9c4d4db1",
+  "repository_url": "https://github.com/grpc/grpc",
+  "room": {
+    "cleanup_error": "",
+    "kept": false,
+    "path": ".aiworkhub/runtime/first_contact/20261223T192509Z-c426ca30/repo",
+    "removed": true
+  },
+  "run_id": "20261223T192509Z-c426ca30",
+  "schema_id": "aiworkhub.first_contact.v1",
+  "steps": [
+    {
+      "elapsed_seconds": 20.8674,
+      "facts": {
+        "revision": "13cecab1c4f45902197a9f8fe4e787eb9c4d4db1",
+        "room": "repo",
+        "submodules": "declared_absent_not_fetched"
+      },
+      "name": "clean_room",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.2264,
+      "facts": {
+        "durable_dirs": [
+          ".aiworkhub/config",
+          ".aiworkhub/kb",
+          ".aiworkhub/memory",
+          ".aiworkhub/sessions",
+          ".aiworkhub/source_graph",
+          ".aiworkhub/tasking"
+        ],
+        "manifest": ".aiworkhub/project.json",
+        "runtime_dir": ".aiworkhub/runtime"
+      },
+      "name": "bootstrap",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 373.1192,
+      "facts": {
+        "edges_written": 545530,
+        "entities_written": 164498,
+        "error_count": 5,
+        "errors": [
+          {
+            "error": "'utf-8' codec can't decode byte 0xe6 in position 429: invalid continuation byte",
+            "file": "examples/php/GPBMetadata/Helloworld.php",
+            "status": "decode_error_fail_closed"
+          },
+          {
+            "error": "'utf-8' codec can't decode byte 0xc5 in position 430: invalid continuation byte",
+            "file": "examples/php/route_guide/GPBMetadata/RouteGuide.php",
+            "status": "decode_error_fail_closed"
+          },
+          {
+            "error": "'utf-8' codec can't decode byte 0xe9 in position 417: invalid continuation byte",
+            "file": "src/php/tests/generated_code/GPBMetadata/Math.php",
+            "status": "decode_error_fail_closed"
+          },
+          {
+            "error": "'utf-8' codec can't decode byte 0x80 in position 471: invalid start byte",
+            "file": "src/php/tests/interop/GPBMetadata/Src/Proto/Grpc/Testing/Messages.php",
+            "status": "decode_error_fail_closed"
+          },
+          {
+            "error": "'utf-8' codec can't decode byte 0xd4 in position 594: invalid continuation byte",
+            "file": "src/php/tests/interop/GPBMetadata/Src/Proto/Grpc/Testing/Test.php",
+            "status": "decode_error_fail_closed"
+          }
+        ],
+        "extraction_seconds": 255.953,
+        "files_changed": 8039,
+        "files_removed": 0,
+        "files_seen": 8039,
+        "files_skipped": 0,
+        "files_unchanged": 0,
+        "incremental": true,
+        "index_db": ".aiworkhub/source_graph/source_graph.sqlite",
+        "index_db_bytes": 558809088,
+        "lsp_configured_languages": [],
+        "phase_seconds": {
+          "extraction": 255.953,
+          "git_metrics": 0.156,
+          "hash": 0.0,
+          "merge": 29.625,
+          "quality": 8.61,
+          "resolution": 61.687,
+          "total": 361.719
+        },
+        "source_bytes": null,
+        "source_bytes_reason": "BuildReport carries no source byte count"
+      },
+      "name": "index_cold",
+      "reason": "index_reported_errors:5",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 12.4239,
+      "facts": {
+        "edges_written": 0,
+        "entities_written": 0,
+        "error_count": 0,
+        "errors": [],
+        "extraction_seconds": 0.0,
+        "files_changed": 0,
+        "files_removed": 0,
+        "files_seen": 8039,
+        "files_skipped": 0,
+        "files_unchanged": 8039,
+        "incremental": true,
+        "index_db": ".aiworkhub/source_graph/source_graph.sqlite",
+        "index_db_bytes": 558813184,
+        "phase_seconds": {
+          "extraction": 0.0,
+          "git_metrics": 0.078,
+          "hash": 2.047,
+          "merge": 0.0,
+          "quality": 0.0,
+          "resolution": 0.0,
+          "total": 10.563
+        },
+        "source_bytes": null,
+        "source_bytes_reason": "BuildReport carries no source byte count"
+      },
+      "name": "index_warm",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.1341,
+      "facts": {
+        "checked_directory_names": 21,
+        "indexed_files": 8039,
+        "offender_count": 0,
+        "offenders": []
+      },
+      "name": "exclusions",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.0094,
+      "facts": {
+        "declared_not_installed": [],
+        "declared_tools": [
+          "mypy",
+          "pytest"
+        ],
+        "installed_tools": [
+          "mypy",
+          "pytest"
+        ],
+        "languages": [
+          "c_cpp",
+          "php",
+          "python",
+          "ruby"
+        ],
+        "toolchain_registry": {
+          "hint": "Register compilers in .aiworkhub/config/toolchains.json or ~/.config/aiworkhub/toolchains.json (schema aiworkhub.toolchains.v1); see docs/GETTING_STARTED.md.",
+          "path": ".aiworkhub/config/toolchains.json",
+          "schema": "aiworkhub.toolchains.v1",
+          "state": "absent"
+        }
+      },
+      "name": "toolchain",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.0057,
+      "facts": {
+        "commands": [],
+        "derivation": "quality_evidence.load_repo_config",
+        "status": {
+          "config_present": false,
+          "declared_check_count": 0,
+          "reason": "quality_config_missing",
+          "status": "unverified",
+          "suggested_checks": [
+            {
+              "command": [
+                "ctest",
+                "--test-dir",
+                "build",
+                "--output-on-failure"
+              ],
+              "language": "c_cpp"
+            },
+            {
+              "command": [
+                "python",
+                "-m",
+                "pytest"
+              ],
+              "language": "python"
+            },
+            {
+              "command": [
+                "bundle",
+                "exec",
+                "rake",
+                "test"
+              ],
+              "language": "ruby"
+            }
+          ]
+        }
+      },
+      "name": "validation",
+      "reason": "product_derived_no_validation:quality_config_missing",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 0.0343,
+      "facts": {
+        "classification_reason": "compatible_generic_python_production_plus_test",
+        "classified_as": "implementation_with_tests",
+        "inputs": {
+          "mandatory_changed_outputs": [
+            "_metadata.py",
+            "examples/python/auth/test/_auth_example_test.py"
+          ],
+          "production_paths": [
+            "_metadata.py"
+          ],
+          "test_paths": [
+            "examples/python/auth/test/_auth_example_test.py"
+          ]
+        },
+        "launched": false,
+        "stored": false,
+        "template": "implementation_with_tests",
+        "validation": [
+          "python3 -m pytest -q examples/python/auth/test/_auth_example_test.py",
+          "python3 -m ruff check _metadata.py examples/python/auth/test/_auth_example_test.py",
+          "git diff --check"
+        ]
+      },
+      "name": "card",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 30.3084,
+      "facts": {
+        "auto_accept_config": ".aiworkhub/config/auto_accept.json",
+        "card_keys": [
+          "acceptance",
+          "allowed_writes",
+          "objective",
+          "read_first",
+          "required_outputs",
+          "title",
+          "validation"
+        ],
+        "stored": true,
+        "task_id": "first_contact_20261223T192509Z-c426ca30"
+      },
+      "name": "outcome_card",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 192.3163,
+      "facts": {
+        "attempts": 1,
+        "request_ids": [
+          "e6e4604a14644b5c86833ae282d55657"
+        ],
+        "status": "review",
+        "substatus": "review_ready",
+        "task_id": "first_contact_20261223T192509Z-c426ca30"
+      },
+      "name": "outcome_worker",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 291.9087,
+      "facts": {
+        "accepted_commit": "70852c91716c5114903e2a2ae4e73b9b0d380053",
+        "attempts": 1,
+        "changed_paths": [
+          "tools/run_tests/python_utils/filter_pull_request_tests.py",
+          "tools/run_tests/python_utils/filter_pull_request_tests_test.py"
+        ],
+        "request_ids": [
+          "e6e4604a14644b5c86833ae282d55657"
+        ],
+        "task_id": "first_contact_20261223T192509Z-c426ca30"
+      },
+      "name": "outcome_decision",
+      "reason": "",
+      "state": "pass"
+    }
+  ],
+  "summary": {
+    "fail": 0,
+    "pass": 9,
+    "unknown": 2
+  }
+}
