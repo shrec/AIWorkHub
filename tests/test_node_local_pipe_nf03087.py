@@ -601,7 +601,8 @@ def test_the_preload_answers_path_resolve_for_a_denied_existing_path(
     results = json.loads(done.stdout)
     for name in _FUNCTIONS:
         assert results[f"existing:{name}"] == {"ok": os.path.normpath(node_preload["existing"])}, name
-        assert results[f"missing:{name}"] == {"code": code}, name  # a missing path stays an error
+        # NF-2026-03115: a refused path that is absent answers the ENOENT access reports.
+        assert results[f"missing:{name}"] == {"code": "ENOENT"}, name
 
 
 def test_the_preload_rethrows_enoent(node_preload: dict[str, Any]) -> None:

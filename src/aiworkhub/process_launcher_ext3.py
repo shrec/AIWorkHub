@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import runtime_adapters
+from . import runtime_adapters, windows_build_env
 from .worker_workspace import WorkspaceError
 
 OPENCODE_FAMILY_XDG_ADAPTERS = frozenset(
@@ -33,6 +33,8 @@ _XDG_HOME_LAYOUT: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 _ESCAPED = "appcontainer_xdg_state_escaped_isolated_home"
+_PRELOAD_UNPLACED = "appcontainer_bun_preload_not_placed_in_isolated_home"
+BUN_PRELOAD_ENV = "BUN_INSPECT_PRELOAD"
 
 
 def appcontainer_xdg_env(adapter_id: str, home: Path) -> dict[str, str]:
@@ -60,4 +62,14 @@ def appcontainer_xdg_env(adapter_id: str, home: Path) -> dict[str, str]:
         if resolved != xdg_home or home_root not in resolved.parents:
             raise WorkspaceError(_ESCAPED)
         env[key] = str(resolved)
+    # NF-2026-03115: Bun lstat-walks from the drive root, which the container
+    # refuses; the preload answers that walk.  The compiled binary ignores
+    # BUN_OPTIONS and honours BUN_INSPECT_PRELOAD.
+    preload = windows_build_env.opencode_appcontainer_preload(home_root)
+    if preload is None:
+        raise WorkspaceError(_PRELOAD_UNPLACED)
+    placed = preload.resolve(strict=True)
+    if placed != preload or home_root not in placed.parents:
+        raise WorkspaceError(_ESCAPED)
+    env[BUN_PRELOAD_ENV] = placed.as_posix()
     return env

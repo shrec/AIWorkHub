@@ -939,35 +939,37 @@ _NODE_COPY_CACHE_LOCK = threading.Lock()
 # jest resolves every path through realpath, which a container refuses
 # (GetFinalPathNameByHandle, the drive-root lstat).  ``--require``-d into every
 # node of the row; plain ASCII, no backslash, so it is written as is.
+_PRELOAD_TAIL = "require('module').syncBuiltinESMExports();\n"
 _NODE_REALPATH_PRELOAD = """'use strict';
 // NF-2026-03087, written by the AIWorkHub host: inside an AppContainer realpath
 // answers EPERM or EACCES for a path that exists.  Such a path resolves to
-// path.resolve(p); every other error passes through unchanged.
+// path.resolve(p).  A refused path that is absent reports that ENOENT; every
+// other error passes through unchanged.
 const fs = require('fs');
 const path = require('path');
 const { fileURLToPath } = require('url');
 const accessSync = fs.accessSync;
 const DENIED = new Set(['EPERM', 'EACCES']);
-function fallback(error, p, options) {
-  if (!error || !DENIED.has(error.code)) return undefined;
+function settle(error, p, options) {
+  if (!error || !DENIED.has(error.code)) return [error, undefined];
   let text;
   try {
     text = p instanceof URL ? fileURLToPath(p) : Buffer.isBuffer(p) ? p.toString() : String(p);
     accessSync(text);
-  } catch (_) {
-    return undefined;
+  } catch (failure) {
+    return [failure && failure.code === 'ENOENT' ? failure : error, undefined];
   }
   const resolved = path.resolve(text);
   const encoding = typeof options === 'string' ? options : options && options.encoding;
-  return encoding === 'buffer' ? Buffer.from(resolved) : resolved;
+  return [null, encoding === 'buffer' ? Buffer.from(resolved) : resolved];
 }
 function wrapSync(original) {
   return function realpathSync(p, options) {
     try {
       return original.call(this, p, options);
     } catch (error) {
-      const resolved = fallback(error, p, options);
-      if (resolved === undefined) throw error;
+      const [failure, resolved] = settle(error, p, options);
+      if (failure) throw failure;
       return resolved;
     }
   };
@@ -979,9 +981,10 @@ function wrapCallback(original) {
       options = undefined;
     }
     return original.call(this, p, options, (error, resolved) => {
-      const answer = error ? fallback(error, p, options) : undefined;
-      if (answer !== undefined) callback(null, answer);
-      else callback(error, resolved);
+      if (!error) return callback(error, resolved);
+      const [failure, answer] = settle(error, p, options);
+      if (failure) return callback(failure);
+      return callback(null, answer);
     });
   };
 }
@@ -996,13 +999,52 @@ fs.promises.realpath = async function realpath(p, options) {
   try {
     return await promiseRealpath.call(this, p, options);
   } catch (error) {
-    const resolved = fallback(error, p, options);
-    if (resolved === undefined) throw error;
+    const [failure, resolved] = settle(error, p, options);
+    if (failure) throw failure;
     return resolved;
   }
 };
-require('module').syncBuiltinESMExports();
+""" + _PRELOAD_TAIL
+# NF-2026-03115: Bun (opencode, kilo) lstat-walks every ancestor of the cwd
+# from the drive root, which a container refuses (EPERM lstat 'D:\\'); config
+# discovery stops only at ENOENT.  Outside the cwd and the home a refusal is
+# reported as the ENOENT the walk expects; inside either it stays EPERM or
+# EACCES.  Only the error the process itself sees changes; nothing is granted.
+_OPENCODE_ABSENT_BLOCK = """const os = require('os');
+const ROOTS = [process.cwd(), os.homedir()].map((root) => path.resolve(root).toLowerCase() + path.sep);
+function outside(p) {
+  const text = (path.resolve(p instanceof URL ? fileURLToPath(p) : String(p)) + path.sep).toLowerCase();
+  return !ROOTS.some((root) => text.startsWith(root));
+}
+function absent(error, name, p) {
+  if (!error || !DENIED.has(error.code) || typeof p === 'number' || !outside(p)) return error;
+  return Object.assign(new Error(`ENOENT: no such file or directory, ${name} '${p}'`), {
+    code: 'ENOENT', errno: -4058, syscall: name, path: String(p),
+  });
+}
+for (const name of ['access', 'lstat', 'stat', 'open', 'opendir', 'readdir', 'readFile', 'readlink']) {
+  const sync = fs[name + 'Sync'];
+  const callback = fs[name];
+  const promise = fs.promises[name];
+  if (sync) fs[name + 'Sync'] = function (p, ...rest) {
+    try { return sync.call(this, p, ...rest); } catch (error) { throw absent(error, name, p); }
+  };
+  if (callback) fs[name] = function (p, ...rest) {
+    const done = rest.pop();
+    if (typeof done !== 'function') return callback.call(this, p, ...rest, done);
+    return callback.call(this, p, ...rest, (error, ...value) => done(absent(error, name, p), ...value));
+  };
+  if (promise) fs.promises[name] = async function (p, ...rest) {
+    try { return await promise.call(this, p, ...rest); } catch (error) { throw absent(error, name, p); }
+  };
+}
 """
+assert _NODE_REALPATH_PRELOAD.endswith(_PRELOAD_TAIL)
+OPENCODE_APPCONTAINER_PRELOAD = (
+    _NODE_REALPATH_PRELOAD.removesuffix(_PRELOAD_TAIL) + _OPENCODE_ABSENT_BLOCK + _PRELOAD_TAIL
+)
+OPENCODE_APPCONTAINER_PRELOAD_NAME = "opencode-appcontainer-preload.cjs"
+_MAX_OPENCODE_PRELOAD_BYTES = 1 << 16
 
 
 def node_local_copy_root(repo: str | Path) -> Path:
@@ -1077,6 +1119,14 @@ def _node_realpath_preload(directory: Path) -> Path | None:
     """The realpath preload beside the copy, placed like the copy itself."""
     payload = _NODE_REALPATH_PRELOAD.encode("utf-8")
     return _place_host_file(directory, NODE_REALPATH_PRELOAD_NAME, payload, _MAX_NODE_BYTES)
+
+
+def opencode_appcontainer_preload(directory: Path) -> Path | None:
+    """The opencode-family Bun preload in ``directory``, placed like the node one, else ``None``."""
+    payload = OPENCODE_APPCONTAINER_PRELOAD.encode("utf-8")
+    return _place_host_file(
+        directory, OPENCODE_APPCONTAINER_PRELOAD_NAME, payload, _MAX_OPENCODE_PRELOAD_BYTES
+    )
 
 
 def _node_copy_answers(source: str | Path, copy: Path) -> bool:
