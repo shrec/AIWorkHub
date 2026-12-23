@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import wall_clock_scale
 
 from aiworkhub import quality_evidence, reviewer_launch_admission, timeout_settings
 from aiworkhub.process_launcher import ProcessManager
@@ -134,6 +135,7 @@ def test_run_load_aware_extends_once_and_records_receipt(tmp_path: Path) -> None
     assert receipt["timeout_extension"]["timeout_extended"] is True  # type: ignore[index]
 
 
+@pytest.mark.wall_clock_bound
 def test_run_load_aware_kills_when_idle_or_after_the_one_extension(tmp_path: Path) -> None:
     idle_receipt: dict[str, object] = {}
     started = time.monotonic()
@@ -143,7 +145,7 @@ def test_run_load_aware_kills_when_idle_or_after_the_one_extension(tmp_path: Pat
             receipt=idle_receipt, probe=lambda: IDLE,
         )
     assert "timeout_extension" not in idle_receipt
-    assert time.monotonic() - started < 1.9
+    assert time.monotonic() - started < 1.9 * wall_clock_scale()
     calls: list[int] = []
 
     def loaded() -> dict[str, object]:

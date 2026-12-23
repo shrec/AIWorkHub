@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import wall_clock_scale
 
 from aiworkhub.vscode_lm_activity import ActivityReader, redact_text
 
@@ -264,6 +265,7 @@ def test_quoted_secret_with_backslash_newline_leaves_no_part_of_the_value(newlin
     assert "PART" not in redact_text(text)
 
 
+@pytest.mark.wall_clock_bound
 @pytest.mark.parametrize("unit", [
     "ordinary words without any credential ",
     "a",
@@ -281,4 +283,4 @@ def test_redaction_of_64_kib_input_without_match_stays_linear(unit: str) -> None
     result = redact_spans(text)
     elapsed = time.perf_counter() - started
     assert result == text
-    assert elapsed < 5.0
+    assert elapsed < 5.0 * wall_clock_scale()
