@@ -10,6 +10,13 @@ or ``--timeout-seconds`` elapses, reads the failing jobs and steps of each run
 that did not succeed, and prints one JSON object (also written to ``--output``)
 with one NeedFix draft per failed run.
 
+A failed ``Run Python tests`` step names its failing pytest test ids in one check-run
+annotation titled ``pytest failed test ids`` (no API lists a step summary). Each failed
+job's ``failed_tests`` lists them (``failed_tests_omitted`` counts any past the step's
+cap) and the draft repeats them. When the annotation is missing, malformed or itself
+unreadable, ``failed_tests`` is null and ``failed_tests_unreadable`` names the reason:
+the draft then says the ids could not be read instead of naming only the step.
+
 Every ``gh``/``git`` call is an argv list run through one injectable runner;
 nothing here uses a shell.
 
@@ -43,13 +50,24 @@ DEFAULT_TIMEOUT_SECONDS = 3600.0
 DEFAULT_POLL_SECONDS = 30.0
 COMMAND_TIMEOUT_SECONDS = 120.0
 DETAIL_CHARS = 2000
+DRAFT_DETAIL_CHARS = 200
+# The ci.yml step that runs the suite. When it fails, its job's one check-run annotation
+# titled FAILED_TESTS_ANNOTATION_TITLE carries the failing pytest ids as JSON: annotations
+# are the one place a script can read them, because no API lists a step summary.
+# tests/test_ci_failed_test_ids_nf02657.py holds both names to ci.yml.
+TEST_STEP = "Run Python tests"
+FAILED_TESTS_ANNOTATION_TITLE = "pytest failed test ids"
+ANNOTATIONS_PER_PAGE = 100
 # A watched run is green only on success: a skipped or neutral run proves nothing.
 GREEN_CONCLUSION = "success"
 # Inside a failed run, skipped and neutral jobs or steps are collateral, not causes.
 _NOT_FAILING = frozenset({"success", "skipped", "neutral"})
 _FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/+-]*")
-_REPO = re.compile(r"(?:[A-Za-z0-9][A-Za-z0-9.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]+")
+# A "." or ".." name would re-root the gh api path out of repos/{owner}/{name}/.
+_REPO = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9.-]*/)?[A-Za-z0-9][A-Za-z0-9_.-]*/(?!\.\.?$)[A-Za-z0-9_.-]+"
+)
 
 Runner = Callable[[list[str]], subprocess.CompletedProcess[str]]
 
@@ -85,9 +103,7 @@ def _call(runner: Runner, argv: list[str]) -> subprocess.CompletedProcess[str]:
         raise WatchError(f"{argv[0]}_unavailable", f"{' '.join(argv)}: {exc}") from exc
 
 
-def gh_json(runner: Runner, repo: str | None, args: list[str]) -> Any:
-    """Run ``gh <args> [--repo <repo>]`` through ``runner`` and parse its JSON stdout."""
-    argv = ["gh", *args, *(["--repo", repo] if repo else [])]
+def _gh_json(runner: Runner, argv: list[str]) -> Any:
     done = _call(runner, argv)
     if done.returncode != 0:
         raise WatchError("gh_failed", f"{' '.join(argv)}: {done.stderr or done.stdout}")
@@ -95,6 +111,25 @@ def gh_json(runner: Runner, repo: str | None, args: list[str]) -> Any:
         return json.loads(done.stdout)
     except json.JSONDecodeError as exc:
         raise WatchError("gh_bad_output", f"{' '.join(argv)}: {exc}") from exc
+
+
+def gh_json(runner: Runner, repo: str | None, args: list[str]) -> Any:
+    """Run ``gh <args> [--repo <repo>]`` through ``runner`` and parse its JSON stdout."""
+    return _gh_json(runner, ["gh", *args, *(["--repo", repo] if repo else [])])
+
+
+def gh_api_json(runner: Runner, repo: str | None, path: str) -> Any:
+    """Run ``gh api repos/<repo>/<path>`` through ``runner`` and parse its JSON stdout.
+
+    ``gh api`` has no ``--repo``: the repository goes in the path, with ``--hostname``
+    for a ``HOST/OWNER/NAME`` repo. Without one, ``gh`` fills ``{owner}/{repo}`` from the
+    working directory, as it does for the other calls.
+    """
+    if repo is not None and not _REPO.fullmatch(repo):
+        raise WatchError("invalid_repo", f"not [HOST/]OWNER/NAME: {repo[:80]!r}")
+    *host, owner, name = repo.split("/") if repo else ["{owner}", "{repo}"]
+    hostname = ["--hostname", host[0]] if host else []
+    return _gh_json(runner, ["gh", "api", *hostname, f"repos/{owner}/{name}/{path}"])
 
 
 def resolve_sha(runner: Runner, tag: str, sha: str | None) -> str:
@@ -167,14 +202,72 @@ def _failing(item: dict[str, Any]) -> bool:
     return isinstance(conclusion, str) and bool(conclusion) and conclusion not in _NOT_FAILING
 
 
+def _reported_tests(annotations: Any) -> tuple[list[str], int]:
+    """The ``(ids, omitted)`` of the job's one failing-tests annotation, or a named refusal."""
+    if not isinstance(annotations, list) or not all(isinstance(a, dict) for a in annotations):
+        raise WatchError("gh_bad_output", f"not a list of annotations: {str(annotations)[:200]!r}")
+    marked = [a for a in annotations if a.get("title") == FAILED_TESTS_ANNOTATION_TITLE]
+    if len(marked) != 1:
+        raise WatchError(
+            "no_test_annotation" if not marked else "ambiguous_test_annotation",
+            f"{len(marked)} of {len(annotations)} annotations are titled "
+            f"{FAILED_TESTS_ANNOTATION_TITLE!r}",
+        )
+    message = marked[0].get("message")
+    try:
+        report = json.loads(message) if isinstance(message, str) else None
+    except json.JSONDecodeError:
+        report = None
+    if not isinstance(report, dict):
+        raise WatchError("bad_test_annotation", f"not a JSON object: {str(message)[:200]!r}")
+    ids, omitted = report.get("failed_tests"), report.get("omitted")  # the CI step always writes it
+    if ids is None and isinstance(report.get("unreadable"), str):
+        raise WatchError("ci_reported_unreadable", report["unreadable"])
+    if not (
+        isinstance(ids, list)
+        and ids
+        and all(isinstance(test_id, str) and test_id for test_id in ids)
+        and type(omitted) is int
+        and omitted >= 0
+    ):
+        raise WatchError("bad_test_annotation", f"unexpected report: {str(message)[:200]!r}")
+    return ids, omitted
+
+
+def failed_tests(runner: Runner, repo: str | None, job_id: object) -> dict[str, Any]:
+    """The job record's test fields: the ids its CI step annotated, or why they are unread."""
+    try:
+        if type(job_id) is not int:
+            raise WatchError("job_id_missing", f"no integer databaseId: {job_id!r}")
+        path = f"check-runs/{job_id}/annotations?per_page={ANNOTATIONS_PER_PAGE}"
+        ids, omitted = _reported_tests(gh_api_json(runner, repo, path))
+    except WatchError as exc:
+        return {
+            "failed_tests": None,
+            "failed_tests_omitted": 0,
+            "failed_tests_unreadable": {"reason": exc.reason, "detail": exc.detail},
+        }
+    return {
+        "failed_tests": ids,
+        "failed_tests_omitted": omitted,
+        "failed_tests_unreadable": None,
+    }
+
+
 def failed_jobs(runner: Runner, repo: str | None, run_id: int) -> list[dict[str, Any]]:
-    """Each failing job of ``run_id`` with the names of its failing steps."""
+    """Each failing job of ``run_id`` with the names of its failing steps.
+
+    A job whose test step failed also carries the fields ``failed_tests`` reads for it.
+    """
     payload = gh_json(runner, repo, ["run", "view", str(run_id), "--json", "jobs"])
     jobs = payload.get("jobs") if isinstance(payload, dict) else None
     if not isinstance(jobs, list) or not all(isinstance(job, dict) for job in jobs):
         raise WatchError("gh_bad_output", f"gh run view {run_id} did not return a list of jobs")
-    return [
-        {
+    failing: list[dict[str, Any]] = []
+    for job in jobs:
+        if not _failing(job):
+            continue
+        record: dict[str, Any] = {
             "name": str(job.get("name") or ""),
             "failed_steps": [
                 str(step.get("name") or "")
@@ -182,8 +275,28 @@ def failed_jobs(runner: Runner, repo: str | None, run_id: int) -> list[dict[str,
                 if isinstance(step, dict) and _failing(step)
             ],
         }
-        for job in jobs
-        if _failing(job)
+        if TEST_STEP in record["failed_steps"]:
+            record.update(failed_tests(runner, repo, job.get("databaseId")))
+        failing.append(record)
+    return failing
+
+
+def _job_lines(job: dict[str, Any]) -> list[str]:
+    """A failing job's lines: its steps, then its failing test ids or why they are unread."""
+    lines = [f"- {job['name']}: {', '.join(job['failed_steps']) or 'no failing step reported'}"]
+    if "failed_tests" not in job:
+        return lines
+    unreadable = job["failed_tests_unreadable"]
+    if unreadable is not None:
+        detail = " ".join(unreadable["detail"].split())[:DRAFT_DETAIL_CHARS]
+        cause = f"{unreadable['reason']} ({detail})" if detail else unreadable["reason"]
+        return [*lines, f"  failing test ids could not be read: {cause}"]
+    omitted = job["failed_tests_omitted"]
+    return [
+        *lines,
+        f"  failing tests ({len(job['failed_tests']) + omitted}):",
+        *(f"  - {test_id}" for test_id in job["failed_tests"]),
+        *([f"  - ... and {omitted} more (see the run's raw log)"] if omitted else []),
     ]
 
 
@@ -191,10 +304,7 @@ def needfix_draft(tag: str, sha: str, run: dict[str, Any]) -> dict[str, Any]:
     """One NeedFix draft for one watched run that did not succeed."""
     conclusion = run["conclusion"] or "unknown"
     jobs = run["failed_jobs"]
-    lines = [
-        f"- {job['name']}: {', '.join(job['failed_steps']) or 'no failing step reported'}"
-        for job in jobs
-    ]
+    lines = [line for job in jobs for line in _job_lines(job)]
     description = "\n".join(
         [
             f"The {run['workflow']} run {run['id']} for release tag {tag} "

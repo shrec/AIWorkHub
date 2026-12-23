@@ -31,11 +31,12 @@ def gh_run(workflow, run_id, *, status="completed", conclusion="success", event=
     }
 
 
-def job(name, conclusion, *steps):
+def job(name, conclusion, *steps, job_id=None):
     return {
         "name": name,
         "conclusion": conclusion,
         "steps": [{"name": step, "conclusion": outcome} for step, outcome in steps],
+        **({} if job_id is None else {"databaseId": job_id}),
     }
 
 
@@ -43,11 +44,13 @@ class FakeGh:
     """Scripted ``gh``/``git`` replies; records every argv list it is handed.
 
     Each ``gh run list`` takes the next reply in ``polls``; the last one repeats.
+    ``gh api`` annotation lookups are answered from ``annotations``, keyed by job id.
     """
 
-    def __init__(self, polls, jobs=None, *, tag_commit=SHA):
+    def __init__(self, polls, jobs=None, *, tag_commit=SHA, annotations=None):
         self.polls = list(polls)
         self.jobs = jobs or {}
+        self.annotations = annotations or {}
         self.tag_commit = tag_commit
         self.calls = []
 
@@ -62,10 +65,16 @@ class FakeGh:
         if argv[:3] == ["gh", "run", "view"]:
             reply = {"jobs": self.jobs[int(argv[3])]}
             return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
+        if argv[:2] == ["gh", "api"]:
+            reply = self.annotations[int(argv[-1].split("/")[-2])]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply), "")
         raise AssertionError(f"unexpected argv {argv}")
 
     def viewed(self):
         return [call[3] for call in self.calls if call[:3] == ["gh", "run", "view"]]
+
+    def annotated(self):
+        return [int(call[-1].split("/")[-2]) for call in self.calls if call[:2] == ["gh", "api"]]
 
 
 class Ticker:
@@ -390,3 +399,232 @@ def test_the_default_runner_runs_an_argv_list_without_a_shell(monkeypatch):
     assert "shell" not in seen
     assert seen["timeout"] == rcw.COMMAND_TIMEOUT_SECONDS
     assert "shell=True" not in SCRIPT.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-02657: a failed "Run Python tests" step names its failing tests
+# ---------------------------------------------------------------------------
+
+TESTS_TITLE = rcw.FAILED_TESTS_ANNOTATION_TITLE
+FAILING_IDS = ["tests/test_a.py::test_x", "tests/test_b.py::TestC::test_y[p q]"]
+ANNOTATIONS_501 = "check-runs/501/annotations?per_page=100"
+
+
+def note(title, message):
+    """One check-run annotation, shaped as ``gh api .../annotations`` returns it."""
+    return {
+        "path": ".github",
+        "start_line": 1,
+        "end_line": 1,
+        "annotation_level": "failure",
+        "title": title,
+        "message": message,
+    }
+
+
+def ids_note(*ids, omitted=0):
+    """The annotation the CI step raises for ``ids``: its message is the JSON the watch reads."""
+    report = {"failed_tests": list(ids), "omitted": omitted, "exit_code": 1}
+    return note(TESTS_TITLE, json.dumps(report))
+
+
+def python_tests_gh(annotations, *, job_id=501):
+    """A failed CI run whose Python job failed the test step, and a green Release run."""
+    return FakeGh(
+        [[gh_run("CI", 91, conclusion="failure"), gh_run("Release", 92)]],
+        {
+            91: [
+                job(
+                    "Python (3.14)",
+                    "failure",
+                    ("Set up job", "success"),
+                    (rcw.TEST_STEP, "failure"),
+                    job_id=job_id,
+                ),
+                job("Python (3.12)", "success", (rcw.TEST_STEP, "success"), job_id=502),
+            ]
+        },
+        annotations={501: annotations},
+    )
+
+
+def _api_replying(gh, reply):
+    """``gh`` for everything but the annotations call, which gets ``reply``."""
+    return lambda argv: reply(argv) if argv[:2] == ["gh", "api"] else gh(argv)
+
+
+def test_a_failed_python_tests_step_names_its_failing_tests_in_the_report_and_the_draft(capsys):
+    gh = python_tests_gh(
+        [note(None, "Process completed with exit code 1."), ids_note(*FAILING_IDS)]
+    )
+    code, result = run_watch(capsys, gh, "--sha", SHA)
+
+    assert (code, result["state"]) == (1, "failed")
+    failing = {
+        "name": "Python (3.14)",
+        "failed_steps": ["Run Python tests"],
+        "failed_tests": FAILING_IDS,
+        "failed_tests_omitted": 0,
+        "failed_tests_unreadable": None,
+    }
+    assert result["runs"][0]["failed_jobs"] == [failing]
+    [draft] = result["needfix_drafts"]
+    assert draft["evidence"]["failed_jobs"] == [failing]
+    assert draft["description"].endswith(
+        "\n".join(
+            [
+                "- Python (3.14): Run Python tests",
+                "  failing tests (2):",
+                "  - tests/test_a.py::test_x",
+                "  - tests/test_b.py::TestC::test_y[p q]",
+            ]
+        )
+    )
+    assert gh.annotated() == [501]
+    assert gh.calls[-1] == ["gh", "api", f"repos/{{owner}}/{{repo}}/{ANNOTATIONS_501}"]
+
+
+@pytest.mark.parametrize(
+    ("repo", "api"),
+    [
+        (None, ["gh", "api", "repos/{owner}/{repo}/" + ANNOTATIONS_501]),
+        ("owner/repo", ["gh", "api", "repos/owner/repo/" + ANNOTATIONS_501]),
+        (
+            "ghe.example.com/owner/repo",
+            ["gh", "api", "--hostname", "ghe.example.com", "repos/owner/repo/" + ANNOTATIONS_501],
+        ),
+    ],
+)
+def test_the_annotation_lookup_puts_the_repo_in_the_api_path_not_in_a_repo_flag(capsys, repo, api):
+    gh = python_tests_gh([ids_note(*FAILING_IDS)])
+    run_watch(capsys, gh, "--sha", SHA, *(["--repo", repo] if repo else []))
+
+    assert [call for call in gh.calls if call[:2] == ["gh", "api"]] == [api]
+
+
+@pytest.mark.parametrize(
+    ("reason", "annotations", "job_id"),
+    [
+        ("no_test_annotation", [note(None, "Process completed with exit code 1.")], 501),
+        ("no_test_annotation", [], 501),
+        ("ambiguous_test_annotation", [ids_note("a.py::t"), ids_note("b.py::t")], 501),
+        ("bad_test_annotation", [note(TESTS_TITLE, "not json")], 501),
+        ("bad_test_annotation", [note(TESTS_TITLE, None)], 501),
+        ("bad_test_annotation", [note(TESTS_TITLE, json.dumps(["a.py::t"]))], 501),
+        ("bad_test_annotation", [note(TESTS_TITLE, json.dumps({"failed_tests": []}))], 501),
+        ("bad_test_annotation", [note(TESTS_TITLE, json.dumps({"failed_tests": [""]}))], 501),
+        (
+            "bad_test_annotation",
+            [note(TESTS_TITLE, json.dumps({"failed_tests": ["a.py::t"], "omitted": -1}))],
+            501,
+        ),
+        (
+            "bad_test_annotation",
+            [note(TESTS_TITLE, json.dumps({"failed_tests": ["a.py::t"]}))],
+            501,
+        ),
+        ("job_id_missing", [ids_note("a.py::t")], None),
+    ],
+)
+def test_ids_that_cannot_be_read_are_reported_with_a_reason_not_dropped(
+    capsys, reason, annotations, job_id
+):
+    gh = python_tests_gh(annotations, job_id=job_id)
+    code, result = run_watch(capsys, gh, "--sha", SHA)
+
+    assert (code, result["state"]) == (1, "failed")
+    [failed] = result["runs"][0]["failed_jobs"]
+    assert failed["failed_steps"] == ["Run Python tests"]
+    assert failed["failed_tests"] is None and failed["failed_tests_omitted"] == 0
+    assert failed["failed_tests_unreadable"]["reason"] == reason
+    [draft] = result["needfix_drafts"]
+    lines = draft["description"].splitlines()
+    assert "- Python (3.14): Run Python tests" in lines
+    [unread] = [line for line in lines if "could not be read" in line]
+    assert f"failing test ids could not be read: {reason}" in unread
+    assert draft["evidence"]["failed_jobs"] == [failed]
+    assert gh.annotated() == ([] if job_id is None else [501])
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason", "shown"),
+    [
+        (_replying(1, stderr="HTTP 403: Resource not accessible"), "gh_failed", "HTTP 403"),
+        (_replying(0, stdout="not json"), "gh_bad_output", "check-runs/501/annotations"),
+        (_replying(0, stdout=json.dumps({"message": "Not Found"})), "gh_bad_output", "Not Found"),
+        (_missing, "gh_unavailable", "check-runs/501/annotations"),
+        (_hanging, "gh_timeout", "check-runs/501/annotations"),
+    ],
+)
+def test_a_failed_annotation_lookup_is_reported_for_its_job_and_is_not_fatal(
+    capsys, reply, reason, shown
+):
+    gh = python_tests_gh([])
+    code, result = run_watch(capsys, _api_replying(gh, reply), "--sha", SHA)
+
+    assert (code, result["state"]) == (1, "failed")
+    assert result["runs"][1]["failed_jobs"] == []
+    [failed] = result["runs"][0]["failed_jobs"]
+    assert failed["failed_tests"] is None
+    assert failed["failed_tests_unreadable"]["reason"] == reason
+    [draft] = result["needfix_drafts"]
+    assert f"failing test ids could not be read: {reason} (" in draft["description"]
+    assert shown in draft["description"]
+
+
+def test_the_reason_the_ci_step_itself_gave_reaches_the_draft(capsys):
+    cause = "cannot read python-tests.xml: gone"
+    report = {"failed_tests": None, "unreadable": cause, "exit_code": 2}
+    gh = python_tests_gh([note(TESTS_TITLE, json.dumps(report))])
+    _, result = run_watch(capsys, gh, "--sha", SHA)
+
+    [failed] = result["runs"][0]["failed_jobs"]
+    assert failed["failed_tests_unreadable"] == {"reason": "ci_reported_unreadable", "detail": cause}
+    [draft] = result["needfix_drafts"]
+    assert f"failing test ids could not be read: ci_reported_unreadable ({cause})" in (
+        draft["description"]
+    )
+
+
+def test_ids_past_the_ci_steps_cap_are_counted_in_the_draft(capsys):
+    gh = python_tests_gh([ids_note(*FAILING_IDS, omitted=7)])
+    _, result = run_watch(capsys, gh, "--sha", SHA)
+
+    [failed] = result["runs"][0]["failed_jobs"]
+    assert (failed["failed_tests"], failed["failed_tests_omitted"]) == (FAILING_IDS, 7)
+    [draft] = result["needfix_drafts"]
+    assert "  failing tests (9):" in draft["description"]
+    assert "  - ... and 7 more (see the run's raw log)" in draft["description"].splitlines()
+
+
+def test_a_job_that_failed_before_the_test_step_is_not_asked_for_test_ids(capsys):
+    gh = FakeGh(
+        [[gh_run("CI", 93, conclusion="failure"), gh_run("Release", 94)]],
+        {
+            93: [
+                job(
+                    "Python (3.14)",
+                    "failure",
+                    ("Install package", "failure"),
+                    (rcw.TEST_STEP, "skipped"),
+                    job_id=601,
+                )
+            ]
+        },
+    )
+    code, result = run_watch(capsys, gh, "--sha", SHA)
+
+    assert (code, result["state"]) == (1, "failed")
+    assert result["runs"][0]["failed_jobs"] == [
+        {"name": "Python (3.14)", "failed_steps": ["Install package"]}
+    ]
+    assert gh.annotated() == []
+
+
+def test_the_api_helper_refuses_a_malformed_repo_before_running_anything():
+    gh = FakeGh([[]])
+    for repo in ("not a repo", "owner/.", "owner/..", "host.test/owner/.."):
+        with pytest.raises(rcw.WatchError) as caught:
+            rcw.gh_api_json(gh, repo, "check-runs/1/annotations")
+        assert caught.value.reason == "invalid_repo"
+    assert gh.calls == []

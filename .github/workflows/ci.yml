@@ -287,7 +287,79 @@ jobs:
           # at -n auto, 0 of 10 serially). Eight whole-file runs at -n 8 were then
           # all green (2026-12-23), so it runs here like every other file. If a
           # file flakes distributed again, measure it before special-casing it.
-          python -m pytest tests/ -v --tb=short -x
+          # NF-2026-02657: a red job names its failing tests outside the raw log. When
+          # pytest fails, its JUnit report (not the console: a test that prints a FAILED
+          # line cannot fake an id) is read back and the failed ids go to the job step
+          # summary and to ONE annotation. scripts/release_ci_watch.py reads that
+          # annotation into its report and NeedFix draft (no API lists a step summary),
+          # and one annotation carries every id under GitHub's per-step annotation cap.
+          # When the ids cannot be read, the annotation and the summary say so. The step
+          # still fails with pytest's own exit status.
+          pytest_status=0
+          python -m pytest tests/ -v --tb=short -x --junitxml=python-tests.xml || pytest_status=$?
+          [ "$pytest_status" -eq 0 ] || python - python-tests.xml "$pytest_status" <<'PY'
+          import json
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          TITLE = "pytest failed test ids"
+          LIMIT = 100
+          report, status = sys.argv[1], int(sys.argv[2])
+
+
+          def node_id(classname, name):
+              # JUnit dots a node id's module path and class chain into classname and
+              # keeps the test name, parameters included, in name. A collection error
+              # has no classname: its name is the dotted module path.
+              dotted = (classname or name).split(".")
+              tail = [name] if classname else []
+              for cut in range(len(dotted), 0, -1):
+                  path = "/".join(dotted[:cut]) + ".py"
+                  if os.path.isfile(path):
+                      return "::".join([path, *dotted[cut:], *tail])
+              return "::".join([classname, name]) if classname else name
+
+
+          def failed_ids():
+              ids = {}
+              for case in ET.parse(report).getroot().iter("testcase"):
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      ids[node_id(case.get("classname", ""), case.get("name", ""))] = None
+              # Sorted: the report lists tests in xdist's completion order, which varies.
+              return sorted(ids)
+
+
+          problem = None
+          try:
+              ids = failed_ids()
+          except (OSError, ET.ParseError) as exc:
+              ids, problem = [], f"cannot read {report}: {exc}"
+          else:
+              if not ids:
+                  problem = f"{report} lists no failed or errored test"
+          shown = ids[:LIMIT]
+          omitted = len(ids) - len(shown)
+          if ids:
+              payload = {"failed_tests": shown, "omitted": omitted, "exit_code": status}
+              lines = [f"pytest exited with code {status}; {len(ids)} failed or errored:", ""]
+              lines += [f"- `{test_id}`" for test_id in shown]
+              if omitted:
+                  lines.append(f"- ... and {omitted} more (see the raw log)")
+          else:
+              payload = {"failed_tests": None, "unreadable": problem, "exit_code": status}
+              lines = [
+                  f"pytest exited with code {status}; its failed test ids cannot be read:",
+                  problem,
+              ]
+          message = json.dumps(payload).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::error title={TITLE}::{message}")
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as handle:
+                  handle.write("### Failed pytest tests\n\n" + "\n".join(lines) + "\n")
+          PY
+          exit "$pytest_status"
 
   # NF-2026-00952: the TS/JS LSP enrichment tests get a lane of their own, with
   # Node and the TypeScript language server provisioned and with a skipped test
