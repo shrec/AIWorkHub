@@ -35,6 +35,7 @@ import os
 import re
 import sqlite3
 import stat as stat_module
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -43,7 +44,7 @@ from pathlib import Path
 
 from .sqlite_readonly import connect_readonly
 
-SCHEMA_ID = "aiworkhub.source_graph.literal_index.v1"
+SCHEMA_ID = "aiworkhub.source_graph.literal_index.v2"
 INDEX_FILE_SUFFIX = ".literal_index.sqlite"
 # A larger file is never indexed: it stays unknown and the scan decides it.
 MAX_INDEXED_FILE_BYTES = 8 * 1024 * 1024
@@ -77,9 +78,26 @@ CREATE TABLE IF NOT EXISTS literal_files(
     mtime_ns INTEGER NOT NULL,
     size INTEGER NOT NULL,
     digest TEXT NOT NULL,
-    vocabulary BLOB NOT NULL
+    vocabulary BLOB NOT NULL,
+    recorded_ns INTEGER NOT NULL
 );
 """
+
+# NF-2026-02555: git's racy-stat rule. A stat key (mtime_ns, size) is trusted on
+# its own only once the file's mtime lies more than this window before the moment
+# the entry was recorded; a same-size rewrite inside the filesystem's mtime
+# granularity (FAT's 2 s is the coarsest) can otherwise reproduce the very stat.
+RACY_STAT_WINDOW_NS = 2_000_000_000
+
+
+def stat_is_racy(mtime_ns: int, recorded_ns: int) -> bool:
+    """True when an entry recorded at ``recorded_ns`` must not be trusted on stat alone.
+
+    The single definition shared by every stat-keyed reuse site (the bodygrep file
+    cache and this index). A future mtime (clock skew) is racy as well.
+    """
+
+    return recorded_ns - mtime_ns < RACY_STAT_WINDOW_NS
 
 
 def index_db_path(graph_db: Path) -> Path:
@@ -153,12 +171,16 @@ def probe(index_db: Path, needle: str) -> LiteralProbe:
         # instr() on two BLOBs is a byte search inside SQLite: no vocabulary
         # is ever copied into Python.
         missing_any = " OR ".join("instr(vocabulary, ?) = 0" for _ in runs)
+        # A row recorded racily is not trusted on its stat alone: it proves
+        # nothing, so the scan reads the file (NF-2026-02555).
         absent = {
             str(path): (int(mtime_ns), int(size))
-            for path, mtime_ns, size in conn.execute(
-                "SELECT file_path, mtime_ns, size FROM literal_files WHERE " + missing_any,
+            for path, mtime_ns, size, recorded_ns in conn.execute(
+                "SELECT file_path, mtime_ns, size, recorded_ns FROM literal_files WHERE "
+                + missing_any,
                 runs,
             )
+            if not stat_is_racy(int(mtime_ns), int(recorded_ns))
         }
     except sqlite3.Error as exc:
         return LiteralProbe(STATUS_CORRUPT if _is_corruption(exc) else STATUS_UNAVAILABLE)
@@ -245,8 +267,11 @@ def regex_match_file(job: tuple[str, int]) -> list[tuple[int, str]]:
     return found
 
 
-def _index_one(item: tuple[str, str]) -> tuple[int, int, str, bytes | None] | None:
-    """Index one file: ``(mtime_ns, size, digest, vocabulary or None)``.
+def _index_one(item: tuple[str, str]) -> tuple[int, int, str, bytes | None, int] | None:
+    """Index one file: ``(mtime_ns, size, digest, vocabulary or None, recorded_ns)``.
+
+    ``recorded_ns`` is taken before the first stat, so a stat that is racy against
+    it is racy against every later moment too (see :func:`stat_is_racy`).
 
     ``vocabulary`` is None when the digest equals ``old_digest`` (restamp only).
     None as a whole means the file could not be read consistently: it stays
@@ -255,6 +280,7 @@ def _index_one(item: tuple[str, str]) -> tuple[int, int, str, bytes | None] | No
 
     absolute, old_digest = item
     path = Path(absolute)
+    recorded_ns = time.time_ns()
     try:
         before = path.stat()
         raw = path.read_bytes()
@@ -268,13 +294,13 @@ def _index_one(item: tuple[str, str]) -> tuple[int, int, str, bytes | None] | No
         return None
     digest = hashlib.sha256(raw).hexdigest()
     if digest == old_digest:
-        return after.st_mtime_ns, after.st_size, digest, None
-    return after.st_mtime_ns, after.st_size, digest, vocabulary(raw)
+        return after.st_mtime_ns, after.st_size, digest, None, recorded_ns
+    return after.st_mtime_ns, after.st_size, digest, vocabulary(raw), recorded_ns
 
 
 def _iter_indexed(
     items: Sequence[tuple[str, str]], parallelism: list[str],
-) -> Iterator[tuple[int, int, str, bytes | None] | None]:
+) -> Iterator[tuple[int, int, str, bytes | None, int] | None]:
     """Yield ``_index_one`` results in input order, in parallel when it pays."""
 
     done = 0
@@ -348,8 +374,10 @@ def _open_writer(index_db: Path) -> sqlite3.Connection:
             "SELECT value FROM literal_meta WHERE key='schema_id'"
         ).fetchone()
         if schema is None or schema[0] != SCHEMA_ID:
+            # A prior schema's table may lack a column: drop it, never reuse rows.
+            conn.execute("DROP TABLE IF EXISTS literal_files")
+            conn.executescript(_SCHEMA)
             with conn:
-                conn.execute("DELETE FROM literal_files")
                 conn.execute(
                     "INSERT OR REPLACE INTO literal_meta(key, value) VALUES('schema_id', ?)",
                     (SCHEMA_ID,),
@@ -409,14 +437,16 @@ def refresh(index_db: Path, repo_root: Path, paths: Iterable[str]) -> RefreshRep
 def _refresh_rows(
     conn: sqlite3.Connection, root: Path, wanted: list[str], status: str,
 ) -> RefreshReport:
-    existing: dict[str, tuple[int, int, str]] = {
-        str(path): (int(mtime_ns), int(size), str(digest))
-        for path, mtime_ns, size, digest in conn.execute(
-            "SELECT file_path, mtime_ns, size, digest FROM literal_files"
+    existing: dict[str, tuple[int, int, str, int]] = {
+        str(path): (int(mtime_ns), int(size), str(digest), int(recorded_ns))
+        for path, mtime_ns, size, digest, recorded_ns in conn.execute(
+            "SELECT file_path, mtime_ns, size, digest, recorded_ns FROM literal_files"
         )
     }
     work_paths: list[str] = []
     work_items: list[tuple[str, str]] = []
+    # Rows whose stat still matches but was recorded racily: re-read, not trusted.
+    reverified: set[str] = set()
     unchanged = 0
     dropped: list[str] = []
     unindexed: list[str] = []
@@ -429,8 +459,10 @@ def _refresh_rows(
                 dropped.append(relative)
             continue
         if old is not None and (old[0], old[1]) == (file_stat.st_mtime_ns, file_stat.st_size):
-            unchanged += 1
-            continue
+            if not stat_is_racy(old[0], old[3]):
+                unchanged += 1
+                continue
+            reverified.add(relative)
         if (
             not stat_module.S_ISREG(file_stat.st_mode)
             or file_stat.st_size > MAX_INDEXED_FILE_BYTES
@@ -452,8 +484,8 @@ def _refresh_rows(
 
     reindexed: list[str] = []
     restamped: list[str] = []
-    upserts: list[tuple[str, int, int, str, bytes]] = []
-    stamps: list[tuple[int, int, str]] = []
+    upserts: list[tuple[str, int, int, str, bytes, int]] = []
+    stamps: list[tuple[int, int, int, str]] = []
     parallelism: list[str] = []
 
     def flush() -> None:
@@ -463,12 +495,14 @@ def _refresh_rows(
             if upserts:
                 conn.executemany(
                     "INSERT OR REPLACE INTO literal_files"
-                    "(file_path, mtime_ns, size, digest, vocabulary) VALUES(?,?,?,?,?)",
+                    "(file_path, mtime_ns, size, digest, vocabulary, recorded_ns)"
+                    " VALUES(?,?,?,?,?,?)",
                     upserts,
                 )
             if stamps:
                 conn.executemany(
-                    "UPDATE literal_files SET mtime_ns=?, size=? WHERE file_path=?",
+                    "UPDATE literal_files SET mtime_ns=?, size=?, recorded_ns=?"
+                    " WHERE file_path=?",
                     stamps,
                 )
         upserts.clear()
@@ -482,13 +516,17 @@ def _refresh_rows(
                 if relative in existing and relative not in removed:
                     removed.append(relative)
                 continue
-            mtime_ns, size, digest, words = result
+            mtime_ns, size, digest, words, recorded_ns = result
             if words is None:
-                restamped.append(relative)
-                stamps.append((mtime_ns, size, relative))
+                if relative in reverified:
+                    # A racy row proven by content: same file, now only settled.
+                    unchanged += 1
+                else:
+                    restamped.append(relative)
+                stamps.append((mtime_ns, size, recorded_ns, relative))
             else:
                 reindexed.append(relative)
-                upserts.append((relative, mtime_ns, size, digest, words))
+                upserts.append((relative, mtime_ns, size, digest, words, recorded_ns))
             if len(upserts) + len(stamps) >= WRITE_BATCH_ROWS:
                 flush()
     finally:

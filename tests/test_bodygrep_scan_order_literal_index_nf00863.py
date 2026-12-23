@@ -5,8 +5,10 @@ provably cannot hold the literal (fail closed: never a false zero).
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -33,6 +35,10 @@ def _fresh_cache():
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    # NF-2026-02555: a file whose mtime is inside the racy-stat window is never
+    # pruned or cached on its stat alone; these fixtures model settled files.
+    settled = time.time_ns() - 3600 * 1_000_000_000
+    os.utime(path, ns=(settled, settled))
 
 
 def _new_repo(tmp_path: Path, name: str) -> Path:

@@ -5739,7 +5739,12 @@ def _bodygrep_cache_store(key: tuple[str, int, int], raw: bytes) -> None:
 
 
 def _bodygrep_file_bytes(candidate: Path, file_stat: os.stat_result) -> tuple[bytes, bool]:
-    """Return ``(bytes, from_cache)``; a miss reads the disk and may cache it."""
+    """Return ``(bytes, from_cache)``; a miss reads the disk and may cache it.
+
+    NF-2026-02555: only a settled entry is ever cached (see
+    ``sgliteral.stat_is_racy``), so a cache hit never rests on a stat that a
+    same-size rewrite inside the mtime granularity could still reproduce.
+    """
 
     key = _bodygrep_cache_key(candidate, file_stat)
     with _BODYGREP_FILE_CACHE_LOCK:
@@ -5747,13 +5752,20 @@ def _bodygrep_file_bytes(candidate: Path, file_stat: os.stat_result) -> tuple[by
         if cached is not None:
             _BODYGREP_FILE_CACHE.move_to_end(key)
             return cached, True
+    # Taken before the read: the earlier the record time, the more is racy.
+    recorded_ns = time.time_ns()
     raw = candidate.read_bytes()
     try:
         after = candidate.stat()
     except OSError:
         return raw, False
-    # Cache only bytes proven to belong to the stat that keyed them.
-    if _bodygrep_cache_key(candidate, after) == key and len(raw) == file_stat.st_size:
+    # Cache only bytes proven to belong to the stat that keyed them, and only
+    # once that stat has settled: a racy file is re-read until it does.
+    if (
+        _bodygrep_cache_key(candidate, after) == key
+        and len(raw) == file_stat.st_size
+        and not sgliteral.stat_is_racy(after.st_mtime_ns, recorded_ns)
+    ):
         _bodygrep_cache_store(key, raw)
     return raw, False
 
