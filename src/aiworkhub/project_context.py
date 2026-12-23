@@ -708,6 +708,10 @@ def _validate_contract(
     required = raw.get("required", False)
     if not isinstance(required, bool):
         raise ProjectContextError("project_context.required_must_be_bool")
+    # NF-2026-01010: a blind card's worker sees only its own contract.
+    blind = raw.get("blind", False)
+    if not isinstance(blind, bool):
+        raise ProjectContextError("project_context.blind_must_be_bool")
     task_type = _task_context_kind(card, raw)
 
     source = raw.get("source_graph")
@@ -754,6 +758,9 @@ def _validate_contract(
     session_topic = _bounded_str(
         session.get("topic"), field="project_context.session.topic", max_bytes=MAX_TOPIC_BYTES
     )
+    if session_topic == _worker_tools.BLIND_CARD_SESSION_TOPIC:
+        # Reserved: it is the worker MCP's blind binding, never a card's topic.
+        raise ProjectContextError("project_context.session.topic_reserved")
     session_limit = _bounded_int(
         session.get("limit", 8),
         field="project_context.session.limit",
@@ -815,6 +822,8 @@ def _validate_contract(
         "kb": {"query": kb_query, "limit": kb_limit} if kb_query else None,
         "ai_memory": {"query": memory_query, "limit": memory_limit} if memory_query else None,
         "input_shard": input_shard,
+        # Present only when set, so an unflagged contract stays byte-identical.
+        **({"blind": True} if blind else {}),
     }
 
 
@@ -1906,6 +1915,40 @@ def _project_tools_section(repo: Path) -> dict[str, Any] | None:
     )
 
 
+def _blind_context_result(contract: dict[str, Any], repo_id: str) -> ProjectContextResult:
+    """The launch result of a ``project_context.blind`` card (NF-2026-01010).
+
+    No section is read or rendered -- no development rules, Source Graph
+    excerpt, session, AI Memory, KB, skills or tools text -- so the prompt
+    carries no project-context block and ``project_context_bytes`` is 0. The
+    metadata (the launch receipt's ``project_context``) records the
+    suppression; no bundle sha is claimed because none was delivered. The
+    worker MCP still gets the card's Source Graph targets, and its session
+    binding is the reserved blind topic, which makes the worker-side context
+    tools refuse with ``blind_card_context_refused``.
+    """
+
+    return ProjectContextResult(
+        prompt_bundle="",
+        metadata={
+            "schema_id": SCHEMA_ID,
+            "required": bool(contract["required"]),
+            "blind_context_suppressed": True,
+            "task_context_policy": {
+                "task_type": contract["task_type"],
+                "source_graph_required": contract["source_graph"]["required"],
+            },
+            "bundle_sha256": "",
+            "bundle_bytes": 0,
+            "repo_identity": {"repo_id": repo_id},
+            "section_count": 0,
+            "sections": [],
+        },
+        worker_source_graph_targets=tuple(contract["source_graph"]["targets"]),
+        worker_session_topic=_worker_tools.BLIND_CARD_SESSION_TOPIC,
+    )
+
+
 def collect_project_context(repo: Path, card: dict[str, Any]) -> ProjectContextResult | None:
     """Return a compact trusted bundle, or ``None`` when no contract exists."""
 
@@ -1924,6 +1967,9 @@ def collect_project_context(repo: Path, card: dict[str, Any]) -> ProjectContextR
     contract["source_graph"]["targets"] = _rebase_targets(
         repo, authority_repo, contract["source_graph"]["targets"]
     )
+    if contract.get("blind"):
+        # NF-2026-01010: gate the one pipeline before any evidence is read.
+        return _blind_context_result(contract, repo_id)
     required = bool(contract["required"])
     ctx = _worker_tool_context(authority_repo, card, contract)
 

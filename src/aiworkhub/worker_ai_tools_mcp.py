@@ -185,6 +185,12 @@ BOUND_ENV_VARS: tuple[str, ...] = (
     ENV_PROVIDER_CALL_ID, ENV_PROVENANCE,
 )
 
+# NF-2026-01010: the session binding project_context gives a blind card's
+# worker (``project_context.blind``).  A server bound to it serves no AI Memory,
+# KB or session text: each such tool refuses with BLIND_CARD_CONTEXT_REFUSED.
+BLIND_CARD_SESSION_TOPIC = "aiworkhub.blind_card_context"
+BLIND_CARD_CONTEXT_REFUSED = "blind_card_context_refused"
+
 # Bounded identity: a provider_call_id must be a short, printable, non-empty
 # string with no control/space characters. This mirrors route_identity.py's
 # ``_MAX_PROVIDER_LEN = 32`` so native and text paths share one bound.
@@ -444,6 +450,9 @@ class WorkerToolContext:
     # and the Source Graph self-check, never inferred from runner/task/topic.
     repository_read_authority: bool = False
     _supervisor_owned: bool = False
+    # NF-2026-01010: bound from the reserved blind session topic only; every
+    # AI Memory / KB / session tool then refuses (Source Graph stays live).
+    blind_context: bool = False
 
 
 def load_context_from_env(env: Any = None) -> WorkerToolContext:
@@ -533,6 +542,7 @@ def load_context_from_env(env: Any = None) -> WorkerToolContext:
         source_graph_targets=targets,
         allowed_writes=allowed_writes,
         session_topic=str(source.get(ENV_SESSION_TOPIC) or source[ENV_TOPIC]),
+        blind_context=source.get(ENV_SESSION_TOPIC) == BLIND_CARD_SESSION_TOPIC,
         audit_ledger_path=Path(str(ledger_raw)) if ledger_raw else None,
         audit_hmac_key_path=Path(str(key_raw)) if key_raw else None,
         quality_review_packet_path=(
@@ -3288,6 +3298,16 @@ def _violation(
     result: dict[str, Any] = {"ok": False, "tool": tool, "reason": reason}
     result.update(detail)
     return result
+
+
+def _blind_card_refusal(ctx: WorkerToolContext, tool: str) -> dict[str, Any] | None:
+    """The one refusal every AI Memory / KB / session tool gives a blind card.
+
+    ``None`` for any other card.  Source Graph never calls this (NF-2026-01010).
+    """
+    if not ctx.blind_context:
+        return None
+    return _violation(ctx, tool, BLIND_CARD_CONTEXT_REFUSED)
 
 
 _CONTINUATION_CURSOR_NEXT_CALL: dict[str, str] = {
@@ -8137,6 +8157,9 @@ def session_current_state(
     """
 
     tool = "session_current_state"
+    refused = _blind_card_refusal(ctx, tool)
+    if refused is not None:
+        return refused
     from . import feature_settings
 
     if not feature_settings.enabled(ctx.authority_repo, "session_manager"):
@@ -8532,6 +8555,9 @@ def ai_memory_search(
     """
 
     tool = "ai_memory"
+    refused = _blind_card_refusal(ctx, tool)
+    if refused is not None:
+        return refused
     from . import feature_settings
 
     if not feature_settings.enabled(ctx.authority_repo, "ai_memory"):
@@ -8630,6 +8656,9 @@ def ai_memory_search(
 
 
 def _ai_memory_exact(ctx: WorkerToolContext, *, key: str, related: bool) -> dict[str, Any]:
+    refused = _blind_card_refusal(ctx, "ai_memory")
+    if refused is not None:
+        return refused
     tool = "ai_memory_related" if related else "ai_memory_get"
     bounded = _bounded_query(key, max_bytes=MAX_KEY_BYTES)
     if bounded is None:
@@ -8717,6 +8746,9 @@ def _kb_invoke(ctx: WorkerToolContext, *, subcommand: str, argument: str, tool_l
     """Bounded, in-process KB lookup against the canonical ``entries``/
     ``links`` tables (B878: no more shelling out to ``AITools/kb.py``)."""
 
+    refused = _blind_card_refusal(ctx, tool_label)
+    if refused is not None:
+        return refused
     bounded = _bounded_query(argument, max_bytes=MAX_KEY_BYTES if subcommand != "search" else MAX_QUERY_BYTES)
     if bounded is None:
         return _violation(ctx, tool_label, f"invalid_{subcommand}_argument")
@@ -8869,6 +8901,9 @@ def _context_write_intent(
     verified manager owns disposition and canonical application.
     """
 
+    refused = _blind_card_refusal(ctx, f"{component}_write_intent")
+    if refused is not None:
+        return refused
     from . import feature_settings
 
     feature = {

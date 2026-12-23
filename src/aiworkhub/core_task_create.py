@@ -289,6 +289,19 @@ def create_task(
     manager identity, only a read-only, no-writes ``quality_review`` card
     whose target binding resolves runs under that route (NF-2026-02372);
     the write and capability gates still apply.
+
+    The card's ``project_context`` field (built below from ``task_type``,
+    ``topic`` and the objective) is validated at launch by
+    ``project_context._validate_contract``. Besides ``required``,
+    ``task_type``, ``source_graph``, ``session``, ``ai_memory`` and ``kb`` it
+    accepts ``blind`` (bool, default false; any other type is refused as
+    ``project_context.blind_must_be_bool``). A blind card's worker sees only
+    its own contract (NF-2026-01010): the prompt carries no project-context
+    section (no development rules, Source Graph excerpt, session, AI Memory
+    or KB text; ``project_context_bytes`` 0), the launch receipt's
+    ``project_context`` records ``blind_context_suppressed: true``, and the
+    worker's AI Memory, KB and session tools refuse with
+    ``blind_card_context_refused``; live Source Graph queries stay available.
     """
     from . import core as _core
     CODEX_RUNNER = _core.CODEX_RUNNER
@@ -1231,6 +1244,9 @@ def create_task(
             if max_live_tokens is not None
             else None
         ),
+        # ``project_context`` also accepts ``"blind": true`` (bool, default
+        # false; see create_task's docstring). Unset here, so a created card's
+        # contract is unchanged.
         "project_context": {
             "required": True,
             "task_type": task_type,
