@@ -237,3 +237,48 @@ def test_optional_metadata_defaults_and_string_metadata_redaction(tmp_path: Path
     event = reader._row(json.dumps(value).encode(), 1)  # noqa: SLF001
     assert "short-secret" not in json.dumps(event)
     assert event.get("tool_transport", "unknown") == "unknown"
+
+
+def test_pem_private_key_block_is_redacted_whole_and_unterminated_fails_closed() -> None:
+    from aiworkhub.vscode_lm_activity import redact_spans
+
+    body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj\n"
+    closed = f"before\n-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\nafter"
+    assert redact_spans(closed) == "before\n[redacted]\nafter"
+    assert "MIIEv" not in redact_text(closed) and "KcwggS" not in redact_text(closed)
+    two = f"-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----\nmid\n" * 2
+    assert redact_spans(two) == "[redacted]\nmid\n[redacted]\nmid\n"
+    unterminated = f"note\n-----BEGIN OPENSSH PRIVATE KEY-----\n{body}trailing text"
+    assert redact_spans(unterminated) == "note\n[redacted]"
+    assert "trailing" not in redact_text(unterminated)
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_quoted_secret_with_backslash_newline_leaves_no_part_of_the_value(newline: str) -> None:
+    from aiworkhub.vscode_lm_activity import redact_spans
+
+    text = f'password="firstPART9\\{newline}secondPART7" tail'
+    assert redact_spans(text) == "password=[redacted] tail"
+    single = f"api_key='firstPART9\\{newline}secondPART7'; tail"
+    assert redact_spans(single) == "api_key=[redacted]; tail"
+    assert "PART" not in redact_text(text)
+
+
+@pytest.mark.parametrize("unit", [
+    "ordinary words without any credential ",
+    "a",
+    "-----END RSA PRIVATE KEY-----\n",
+    'name="value\\\n',
+    "token\\\n",
+])
+def test_redaction_of_64_kib_input_without_match_stays_linear(unit: str) -> None:
+    import time
+
+    from aiworkhub.vscode_lm_activity import redact_spans
+
+    text = (unit * (65536 // len(unit) + 1))[:65536]
+    started = time.perf_counter()
+    result = redact_spans(text)
+    elapsed = time.perf_counter() - started
+    assert result == text
+    assert elapsed < 5.0

@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .platform_io import current_user_uid, is_windows
+from .skill_registry import _PRIVATE_KEY_RE
 
 ACTIVITY_SCHEMA = "aiworkhub.vscode_lm.activity.v1"
 ACTIVITY_FILENAME = ".aiworkhub_vscode_lm_activity.jsonl"
@@ -38,8 +39,13 @@ _ASSIGNMENT = re.compile(
     rf"(?<![\w-])(?=[\w-]*?(?:{_SECRET}))([\w-]+)([\"']?)[ \t]*(:=|=>|==?|:(?!:))[ \t]*", re.I
 )
 _ASSIGNING = frozenset({"=", ":=", "=>"})
-# A quoted value ends on its own line; an unbalanced quote starts an unquoted value.
-_VALUE = re.compile(r'''"(?:\\[^\n]|[^"\\\n])*"|'(?:\\[^\n]|[^'\\\n])*'|[^\s&,}]+''')
+# A quoted value ends on its own line unless the line ends in a backslash, which
+# continues it; an unbalanced quote starts an unquoted value.
+_VALUE = re.compile(
+    r'''"(?:\\(?:\r\n|[\s\S])|[^"\\\n])*"|'(?:\\(?:\r\n|[\s\S])|[^'\\\n])*'|[^\s&,}]+'''
+)
+# The END marker of a PEM block opened by ``_PRIVATE_KEY_RE`` (owned by skill_registry).
+_PRIVATE_KEY_END = re.compile(r"-----END[ A-Z]*PRIVATE KEY(?: BLOCK)?-----", re.I)
 _LITERAL_VALUE = re.compile(r"(?:none|null|nil|true|false|undefined|bearer|basic|\d{1,3})[;.)\]]*", re.I)
 _SCHEME = re.compile(r"\b(Bearer|Basic)[ \t]+(?!(?:Bearer|Basic)[ \t])[\"'\\]*([^\s\"']+)", re.I)
 _SCHEMED_VALUE = re.compile(r"[\"']?(?:Bearer|Basic)[ \t]+([^\s\"']+)", re.I)
@@ -124,6 +130,24 @@ def _secret_assignment(key: str, separator: str, value: str, *, json_pair: bool,
     return bool(_TOKEN_SHAPE.fullmatch(body.strip(_WORD_EDGE))) and not _is_prose(body)
 
 
+def _private_key_spans(text: str) -> list[tuple[int, int]]:
+    """Each PEM private-key block, BEGIN marker through END marker.
+
+    An unterminated block runs to the end of the input (fail closed), and then no
+    later marker needs a search, so the scan stays linear.
+    """
+    spans: list[tuple[int, int]] = []
+    position = 0
+    while begin := _PRIVATE_KEY_RE.search(text, position):
+        end = _PRIVATE_KEY_END.search(text, begin.end())
+        if end is None:
+            spans.append((begin.start(), len(text)))
+            break
+        spans.append((begin.start(), end.end()))
+        position = end.end()
+    return spans
+
+
 def _secret_spans(text: str, *, relay: bool) -> list[tuple[int, int]]:
     spans: list[tuple[int, int]] = []
     for match in _SCHEME.finditer(text):
@@ -149,6 +173,7 @@ def _secret_spans(text: str, *, relay: bool) -> list[tuple[int, int]]:
         if "-" not in match[1] or not _is_prose(match[1]):
             spans.append(match.span())
     spans.extend(match.span(1) for match in _URL_CREDENTIAL.finditer(text))
+    spans.extend(_private_key_spans(text))
     for match in _OPTION.finditer(text):
         if schemed := _SCHEMED_VALUE.match(text, match.end()):
             spans.append(schemed.span(1))
