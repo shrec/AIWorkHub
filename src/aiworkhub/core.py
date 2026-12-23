@@ -6079,7 +6079,9 @@ def reject_review(
         closable_terminal = not in_review and _reject_closable_terminal_card(card)
         if not in_review and not closable_terminal:
             return _reject_not_reviewable(task_id, command)
-        ok, state = task_store.archive_task(
+        # NF-2026-01005: archive_task takes its lease before its single atomic
+        # transition, so a WriteLeaseTimeout means nothing was written; retry it.
+        ok, state = retry_on_write_lease_timeout(lambda: task_store.archive_task(
             repo_root(), task_id,
             actor=actor, reason=f"reject_review:{reason}"[:200],
             # A blocked/failed closure never overrides the live-launch guard.
@@ -6095,7 +6097,7 @@ def reject_review(
                 reason_identity=reason_identity,
                 explicit_failure_category=explicit_failure_category,
             ),
-        )
+        ))
         if not ok:
             return _canonical_result(
                 ok=False, returncode=1, stderr=f"reject_{disposition}_failed:{state}", command=command
@@ -6435,7 +6437,10 @@ def reject_review(
         stderr = f"invalid_input_host_amendment:{exc}"
         return _canonical_result(ok=False, returncode=1, stderr=stderr, command=command)
     try:
-        conn = _canonical_connect()
+        # NF-2026-01005: only the lease acquisition is retried.  A timeout here
+        # precedes every durable write of this decision, so a retry cannot
+        # double-apply; the CAS UPDATE below still guards a changed row.
+        conn = retry_on_write_lease_timeout(_canonical_connect)
     except task_store.TaskStoreError as exc:
         return _canonical_result(ok=False, returncode=1, stderr=str(exc), command=command)
     try:
