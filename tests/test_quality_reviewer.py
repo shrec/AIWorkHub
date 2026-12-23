@@ -3104,7 +3104,8 @@ def test_overlay_instruction_verifies_path_and_digest_before_reading_and_stays_e
     prompt = quality_reviewer.build_review_prompt(packet, lens="correctness")
 
     start = prompt.index("OMITTED CHANGED HUNKS.")
-    block = prompt[start : prompt.index("The packet is deterministic evidence", start)]
+    # NF-2026-02816: the overlay block is lens-tail text, followed by the finish line.
+    block = prompt[start : prompt.index("Finish by calling", start)]
     assert block.index("1. Verify first:") < block.index("2. Then read only each omitted hunk")
     assert "authority_source candidate_overlay" in block
     assert f"packet_sha256 {packet['packet_sha256']}" in block
@@ -3132,7 +3133,7 @@ def test_overlay_step_reads_only_the_omitted_line_ranges_under_the_surface_rule(
     prompt = quality_reviewer.build_review_prompt(packet, lens="correctness")
 
     start = prompt.index("OMITTED CHANGED HUNKS.")
-    block = prompt[start : prompt.index("The packet is deterministic evidence", start)]
+    block = prompt[start : prompt.index("Finish by calling", start)]
     assert (
         "and only those line ranges; a caller or test of those hunks is in scope "
         "only under the review surface rule above"

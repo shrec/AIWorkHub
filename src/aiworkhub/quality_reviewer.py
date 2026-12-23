@@ -1232,6 +1232,11 @@ def build_lens_packet(packet: Mapping[str, Any], *, lens: str) -> dict[str, Any]
 
     A packet with nothing left to slice -- no scoped audits, no other-lens
     prior review and no delta to widen -- is returned as a copy and never re-sealed.
+
+    The sections this rewrites are named once, as ``LENS_VARIANT_PACKET_KEYS``
+    and ``LENS_VARIANT_CANDIDATE_KEYS`` (NF-2026-02816): every other section
+    is shared byte for byte by the candidate's lenses, and
+    ``cache_prefix_packet_text`` puts it first in every lens prompt.
     """
 
     if lens not in REVIEWER_LENSES:
@@ -1933,9 +1938,57 @@ def _rework_delta_instruction(packet: Mapping[str, Any], *, lens: str) -> str:
 
 
 def canonical_packet_text(packet: object) -> str:
-    """Serialise *packet* canonically: the text a prompt embeds and a file holds."""
+    """Serialise *packet* canonically: the file a packet is held in.
+
+    A prompt embeds the same packet as ``cache_prefix_packet_text``: the same
+    keys and values, the same byte length, ordered for the prompt cache.
+    """
 
     return json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+# NF-2026-02816: the packet sections ``build_lens_packet`` rewrites per lens.
+# Every other section of a lens packet is copied verbatim from the one shared
+# candidate packet, so it is byte-identical across that candidate's lenses.
+LENS_VARIANT_PACKET_KEYS: tuple[str, ...] = ("packet_sha256", "prior_review")
+LENS_VARIANT_CANDIDATE_KEYS: tuple[str, ...] = ("delta", "scoped_audits")
+
+
+def _variant_keys_last(
+    section: Mapping[str, Any], variant: tuple[str, ...], *, last_invariant: str = ""
+) -> dict[str, Any]:
+    keys = sorted(section)
+    head = [key for key in keys if key not in variant and key != last_invariant]
+    tail = [key for key in keys if key == last_invariant]
+    tail += [key for key in keys if key in variant]
+    return {key: section[key] for key in head + tail}
+
+
+def cache_prefix_packet_text(packet: Mapping[str, Any]) -> str:
+    """The inline packet text a reviewer prompt embeds, lens-invariant bytes first.
+
+    Measured (NF-2026-02816, 502 reviewer attempts): the lenses of one
+    candidate never reused each other's prompt-cache prefix, because the sorted
+    canonical text interleaves the lens-sliced sections (``candidate.delta``,
+    ``candidate.scoped_audits``, ``packet_sha256``, ``prior_review``) with the
+    shared contract and source evidence.  This is the canonical text with only
+    the key order changed -- every invariant section in canonical order, then
+    ``candidate`` with its own variant keys last, then the variant top-level
+    keys -- so it parses to the identical packet and has the identical byte
+    length (size caps keyed on the canonical text are unaffected), and every
+    byte before the first variant key is shared by every lens of the candidate.
+    """
+
+    ordered = json.loads(canonical_packet_text(packet))
+    if not isinstance(ordered, dict):
+        return canonical_packet_text(packet)
+    candidate = ordered.get("candidate")
+    if isinstance(candidate, dict):
+        ordered["candidate"] = _variant_keys_last(candidate, LENS_VARIANT_CANDIDATE_KEYS)
+    ordered = _variant_keys_last(
+        ordered, LENS_VARIANT_PACKET_KEYS, last_invariant="candidate"
+    )
+    return json.dumps(ordered, ensure_ascii=False, separators=(",", ":"), sort_keys=False)
 
 
 def uses_packet_file_transport(
@@ -2128,7 +2181,16 @@ def build_review_prompt(
         raise ReviewerEvidenceError(
             packet_too_large_refusal(len(encoded.encode("utf-8")), max_inline_bytes)
         )
-    packet_evidence = (
+    # NF-2026-02816: the prompt is ordered for the provider's prompt cache.
+    # Everything identical for every lens of one candidate comes first -- the
+    # lens-invariant instructions, then (inline transport) the packet text
+    # with its lens-invariant sections first (``cache_prefix_packet_text``) --
+    # and everything lens-, request- or attempt-specific after it: the lens
+    # name and checklist, the lens-sliced packet sections, the packet digest
+    # and the per-attempt packet path.  Every instruction is the same text as
+    # before; only its position moved.  The schema-repair block stays first:
+    # it exists only on a repair attempt, and the long packet must not bury it.
+    packet_file_evidence = (
         f"QUALITY_REVIEW_PACKET_FILE: {packet_file}\n"
         f"PACKET_SHA256: {packet_digest}\n"
         "The packet file has been written with the canonical serialized packet "
@@ -2139,9 +2201,17 @@ def build_review_prompt(
         "authoritative evidence for this review -- its sha256 is the "
         "packet_sha256 above. Do not supply a path or identity to that tool.\n"
         if use_file_transport
-        # NF-2026-01061: an inline packet reads as "already seen"; say plainly
-        # that it is not inspection, on its own line before the packet marker.
-        else f"{INLINE_PACKET_INSPECTION_INSTRUCTION}QUALITY_REVIEW_PACKET: {encoded}\n"
+        else ""
+    )
+    # NF-2026-01061: an inline packet reads as "already seen"; say plainly
+    # that it is not inspection, on its own line before the packet marker.
+    inline_packet_evidence = (
+        ""
+        if use_file_transport
+        else (
+            f"{INLINE_PACKET_INSPECTION_INSTRUCTION}"
+            f"QUALITY_REVIEW_PACKET: {cache_prefix_packet_text(packet)}\n"
+        )
     )
     # Imported here, not at module scope: ``quality_review_ingest`` reads this
     # module's own ingress allowlist, so the dependency is deliberately one
@@ -2170,8 +2240,6 @@ def build_review_prompt(
     return (
         f"{repair_block}"
         "You are an independent, strictly read-only quality reviewer.\n"
-        f"Review lens: {lens}.\n"
-        f"{default_lens_instruction(lens) if lens_instruction is None else lens_instruction}"
         "Judge the candidate from the deterministic packet below; the exact "
         "candidate workspace is there only for what the packet marks "
         "incomplete (plus the one changed-path read required before submit), "
@@ -2186,19 +2254,23 @@ def build_review_prompt(
         f"{READ_FIRST_PRECEDENCE_INSTRUCTION}"
         f"{host_run_instruction}"
         f"{_rework_rebase_instruction(packet)}"
-        f"{rework_instruction}"
-        f"{scope_instruction}"
-        f"{overlay_instruction}"
         f"{_ALREADY_ESTABLISHED_MECHANICALLY}"
         "Report only concrete items supported by file/line or check evidence. "
         f"{EXHAUSTIVE_SINGLE_PASS_INSTRUCTION}"
         f"{PARALLEL_TOOL_CALLS_INSTRUCTION} "
         f"{QUALITY_REVIEW_FINDING_SCHEMA_DOC}\n"
+        f"{inline_packet_evidence}"
+        # ---- lens-, request- and attempt-specific from here on ----
+        f"Review lens: {lens}.\n"
+        f"{default_lens_instruction(lens) if lens_instruction is None else lens_instruction}"
+        f"{rework_instruction}"
+        f"{scope_instruction}"
+        f"{overlay_instruction}"
         f"Finish by calling {submit_tool_name} exactly once with "
         f'{{"packet_sha256":"{packet_digest}","lens":"{lens}","findings":[...]}}. '
         "Do not print or simulate a receipt and do not invoke lifecycle tools. "
         "The request-bound tool derives task, request, claim, target and reviewer identity.\n"
-        f"{packet_evidence}"
+        f"{packet_file_evidence}"
     )
 
 
