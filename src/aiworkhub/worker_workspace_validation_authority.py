@@ -297,12 +297,19 @@ def _declared_workspace_seed_closure(
     allowed_globs = [
         str(entry) for entry in allowed if any(ch in str(entry) for ch in "*?[")
     ]
+    # NF-2026-03047: the launcher sets this key only on a Windows AppContainer
+    # launch whose card declares read_roots; the bounded, already-vetted
+    # repo-relative files are seeded like read_first, so they land in the tree
+    # baseline and never in the candidate delta.
+    from .card_read_roots import READ_ROOT_SEED_KEY
+
     declared = (
         [_READ_FIRST_RANGE.sub("", str(v)) for v in (card.get("read_first") or [])]
         + list(card.get("immutable_inputs") or [])
         + [entry for entry in allowed if str(entry) not in allowed_globs]
         + list(required_card_inputs)
         + list(validation_inputs)
+        + [str(v) for v in (card.get(READ_ROOT_SEED_KEY) or [])]
     )
     # NF-2026-02763: sparse checkout seeds only TRACKED files at HEAD, so the
     # card's OWN materialize globs (never the repo default) also overlay their

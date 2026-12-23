@@ -1202,8 +1202,34 @@ def launch_isolated(
             read_allowlist = linux_read_roots.check_read_allowlist(
                 sandbox_backend, read_roots=read_roots, deny_read=deny_read
             )
+            # NF-2026-03047: an AppContainer worker cannot open a read root
+            # through its host path, so its files are seeded into the worktree
+            # (bounded) and the prompt names them -- or the launch is refused
+            # here, before the reservation, claim or provider.  Other backends
+            # get ([], owner_prompt) back unchanged.
+            from . import card_read_roots as _card_read_roots
+            from .process_launcher_research_prompt import MAX_OWNER_PROMPT_BYTES
+
+            read_root_seed, worker_owner_prompt = _card_read_roots.plan_read_root_seed(
+                sandbox_backend,
+                read_roots,
+                repo_root=self.repo,
+                owner_prompt=owner_prompt,
+                owner_prompt_cap=MAX_OWNER_PROMPT_BYTES,
+            )
         except ValueError as exc:
             raise LaunchRejected(str(exc)) from exc
+        if quality_review_binding is not None and read_root_seed:
+            # The reviewer workspace and prompt are built elsewhere and would
+            # carry neither the seeded files nor the note: refuse, never launch
+            # a reviewer with unreadable input.
+            raise LaunchRejected(
+                f"{_card_read_roots.READ_ROOT_SEED_REFUSAL}:quality_review_unsupported:"
+                f"{len(read_root_seed)}_files"
+            )
+        # Always overwritten: the key is the launcher's own channel, so a value a
+        # card arrived with never reaches the seed closure unvetted.
+        workspace_card = {**card, _card_read_roots.READ_ROOT_SEED_KEY: read_root_seed}
         # NF-2026-02497: refuse a card the finalizer would refuse from its
         # launch-fixed inputs.  It runs after every existing identity,
         # admission, read-surface and backend refusal (so each keeps its own
@@ -1368,7 +1394,9 @@ def launch_isolated(
                 # prewarm contract/data failure.
                 launch_phase = "workspace_and_runtime_provision"
             else:
-                workspace = create_workspace(self.repo, request_id, card, adapter_id)
+                workspace = create_workspace(
+                    self.repo, request_id, workspace_card, adapter_id
+                )
                 try:
                     prepare_receipt = workspace_prepare.prepare_once(
                         self.repo, workspace.path, state_dir=self.process_dir
@@ -1602,7 +1630,7 @@ def launch_isolated(
                     "topic": topic,
                     "request_id": request_id,
                     "card": card,
-                    "owner_prompt": owner_prompt,
+                    "owner_prompt": worker_owner_prompt,
                     "project_context_bundle": (
                         context_result.prompt_bundle if context_result is not None else ""
                     ),

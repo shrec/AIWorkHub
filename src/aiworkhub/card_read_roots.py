@@ -161,3 +161,142 @@ def read_root_grants(
         windows_appcontainer.ContainerGrant(root, "read_execute", persistent=True)
         for root in roots
     ])
+
+
+# NF-2026-03047: a Windows AppContainer provider cannot open a read root through
+# its host path.  Its own path resolution stats every ancestor, and the
+# directories between the repository root and the read root (for example a
+# gitignored ``.scratch``) carry no ACE for the container SID; the canonical
+# repository is also a private path for the worker tools.  Widening the grant
+# to those ancestors is forbidden, so on that backend every in-repository root
+# is seeded into the worktree as bounded copies (the read_first seed path) and
+# the prompt names the worktree-relative directories; any root that cannot be
+# seeded refuses the launch before a provider starts.  Other backends are
+# untouched: :func:`plan_read_root_seed` returns ``([], owner_prompt)``.
+SEEDED_READ_ROOT_BACKEND = "windows_appcontainer"
+READ_ROOT_SEED_KEY = "_read_root_seed_inputs"
+MAX_SEEDED_READ_ROOT_FILES = 512
+MAX_SEEDED_READ_ROOT_BYTES = 32 * 1024 * 1024
+READ_ROOT_SEED_REFUSAL = "read_roots_windows_unreadable"
+_GLOB_CHARACTERS = frozenset("*?[")
+
+
+def _seed_refused(cause: str, detail: object) -> ValueError:
+    return ValueError(
+        f"{READ_ROOT_SEED_REFUSAL}:{cause}:{str(detail)[:_PATH_ECHO_CHARS]}"
+    )
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    # os.walk skips an unreadable directory by default; an unread input blocks.
+    raise exc
+
+
+def _repo_relative(path: str, repo_real: str) -> str:
+    return os.path.relpath(os.path.realpath(path), repo_real).replace(os.sep, "/")
+
+
+def read_root_seed_paths(
+    roots: Sequence[str],
+    *,
+    repo_root: str | os.PathLike[str],
+    max_files: int = MAX_SEEDED_READ_ROOT_FILES,
+    max_bytes: int = MAX_SEEDED_READ_ROOT_BYTES,
+) -> list[str]:
+    """Sorted repo-relative POSIX paths of every regular file beneath ``roots``.
+
+    ``roots`` are already validated (:func:`validate_read_roots`).  Raises
+    ``ValueError('read_roots_windows_unreadable:<cause>:<detail>')`` for a root
+    outside the repository, a link, special file or ``.git``/``.aiworkhub``
+    entry beneath a root, a path the seed would expand as a glob, an
+    unreadable entry, or past ``max_files`` / ``max_bytes`` (checked while
+    walking, so the work stops at the cap).
+    """
+    repo_key = _real_key(repo_root)
+    repo_real = os.path.realpath(repo_root)
+    seeded: set[str] = set()
+    total_bytes = 0
+    for root in roots:
+        key = _real_key(root)
+        if key == repo_key or not _contains(repo_key, key):
+            raise _seed_refused("outside_repository", root)
+        try:
+            for dirpath, dirnames, filenames in os.walk(
+                root, followlinks=False, onerror=_raise_walk_error
+            ):
+                dirnames.sort()
+                for name in (*dirnames, *filenames):
+                    path = os.path.join(dirpath, name)
+                    if name.casefold() in _FORBIDDEN_COMPONENTS:
+                        raise _seed_refused("forbidden_component", path)
+                    if os.path.islink(path) or _real_key(path) != _key(path):
+                        raise _seed_refused("link_beneath_root", path)
+                for name in sorted(filenames):
+                    path = os.path.join(dirpath, name)
+                    if not os.path.isfile(path):
+                        raise _seed_refused("not_a_regular_file", path)
+                    relative = _repo_relative(path, repo_real)
+                    if any(ch in _GLOB_CHARACTERS for ch in relative):
+                        raise _seed_refused("glob_character_in_path", relative)
+                    if relative in seeded:
+                        continue
+                    seeded.add(relative)
+                    if len(seeded) > max_files:
+                        raise _seed_refused("file_limit", f"{len(seeded)}>{max_files}")
+                    total_bytes += os.stat(path).st_size
+                    if total_bytes > max_bytes:
+                        raise _seed_refused("byte_limit", f"{total_bytes}>{max_bytes}")
+        except OSError as exc:
+            raise _seed_refused("unreadable", f"{root}:{type(exc).__name__}") from exc
+    return sorted(seeded)
+
+
+def read_root_seed_note(
+    roots: Sequence[str], seeded: Sequence[str], *, repo_root: str | os.PathLike[str]
+) -> str:
+    """Prompt lines mapping each host read root to its worktree-relative copy."""
+    repo_real = os.path.realpath(repo_root)
+    lines = [
+        "READ_ROOTS_ON_THIS_HOST (NF-2026-03047): this AppContainer worker cannot "
+        "open the card read_roots through their host paths. Each one was copied "
+        "into this worktree at launch; read these worktree-relative directories "
+        "instead and never edit them:",
+    ]
+    for root in roots:
+        relative = _repo_relative(root, repo_real)
+        count = sum(
+            1 for path in seeded if path == relative or path.startswith(relative + "/")
+        )
+        lines.append(
+            f"- {root[:_PATH_ECHO_CHARS]} -> {relative[:_PATH_ECHO_CHARS]}/ ({count} files)"
+        )
+    return "\n".join(lines)
+
+
+def plan_read_root_seed(
+    backend: str,
+    roots: Sequence[str],
+    *,
+    repo_root: str | os.PathLike[str],
+    owner_prompt: str,
+    owner_prompt_cap: int,
+    max_files: int = MAX_SEEDED_READ_ROOT_FILES,
+    max_bytes: int = MAX_SEEDED_READ_ROOT_BYTES,
+) -> tuple[list[str], str]:
+    """``(seed paths, owner prompt)`` for one launch; a no-op off AppContainer.
+
+    The owner prompt gains :func:`read_root_seed_note`; a note that would push
+    it past ``owner_prompt_cap`` bytes is refused as ``owner_prompt_limit``.
+    """
+    if backend != SEEDED_READ_ROOT_BACKEND or not roots:
+        return [], owner_prompt
+    seeded = read_root_seed_paths(
+        roots, repo_root=repo_root, max_files=max_files, max_bytes=max_bytes
+    )
+    note = read_root_seed_note(roots, seeded, repo_root=repo_root)
+    extra = owner_prompt.strip()
+    combined = f"{extra}\n\n{note}" if extra else note
+    size = len(combined.encode("utf-8"))
+    if size > owner_prompt_cap:
+        raise _seed_refused("owner_prompt_limit", f"{size}>{owner_prompt_cap}")
+    return seeded, combined
