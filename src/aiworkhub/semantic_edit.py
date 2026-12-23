@@ -118,6 +118,28 @@ class SemanticEditEscapeLevelChanged(SemanticEditError):
         }
 
 
+class SemanticEditLegacyLineChanged(SemanticEditError):
+    """A replacement changed a non-ASCII line of a file that is not UTF-8.
+
+    ``str()`` is ``semantic_edit_legacy_line_changed:<index>``; ``detail``
+    names the 1-based replacement line (in its display form) and the next call.
+    """
+
+    def __init__(self, index: int, replacement_line: int, shown: str) -> None:
+        super().__init__(f"semantic_edit_legacy_line_changed:{index}")
+        self.detail = {
+            "range_index": index,
+            "replacement_line": replacement_line,
+            "line": shown,
+            "next_call": (
+                "This file is not UTF-8 and its encoding is unknown, so a"
+                " changed non-ASCII line cannot be written. Leave such lines"
+                " outside the prepared range, or keep them unchanged exactly"
+                " as shown (U+FFFD included); ASCII lines may change freely."
+            ),
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedLineTarget:
     path: str
@@ -157,7 +179,8 @@ class PreparedLineTarget:
             "token_savings_claimed": False,
         }
         if include_fragment:
-            payload["fragment"] = self.fragment
+            # The display form: a legacy file's lone surrogates never reach JSON.
+            payload["fragment"] = _display_text(self.fragment)
         else:
             payload["fragment_omitted"] = True
         if self.anchor_relocated_from is not None:
@@ -261,13 +284,52 @@ def held_path(
 
 
 def read_utf8_file(target: Path, relative: str) -> tuple[bytes, str]:
+    """The file's bytes and text: strict UTF-8, else byte-lossless legacy text.
+
+    A file that is not UTF-8 (cp1251, latin-1, cp932 comments, ...) decodes
+    with ``surrogateescape``: each undecodable byte becomes one lone surrogate
+    that encodes back to exactly that byte, so every place that turns file
+    text back into bytes uses ``surrogateescape`` too.  The encoding is never
+    detected or guessed.  Content with a NUL byte that is not UTF-8 is not
+    text and keeps the ``semantic_edit_utf8_required`` refusal.
+    """
     data = target.read_bytes()
     if len(data) > MAX_FILE_BYTES:
         raise SemanticEditError(f"semantic_edit_file_too_large:{relative}")
     try:
         return data, data.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise SemanticEditError(f"semantic_edit_utf8_required:{relative}") from exc
+        if b"\x00" in data:
+            raise SemanticEditError(f"semantic_edit_utf8_required:{relative}") from exc
+    return data, data.decode("utf-8", "surrogateescape")
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+# Only U+DC80..U+DCFF stand for a file byte; any other lone surrogate (never
+# read from a file) has no byte to show and becomes U+FFFD directly.
+_UNESCAPABLE_SURROGATE_RE = re.compile("[\ud800-\udc7f\udd00-\udfff]")
+
+
+def _has_lone_surrogate(text: str) -> bool:
+    """Whether ``text`` holds a lone surrogate: strict UTF-8 never yields one,
+    so for file text this is exactly "the file is not UTF-8"."""
+    return _LONE_SURROGATE_RE.search(text) is not None
+
+
+def _display_text(text: str) -> str:
+    """``text`` as a caller sees it, the picture Source Graph gives.
+
+    Source Graph decodes a non-UTF-8 file with ``errors="replace"``
+    (``source_graph_ast.decode_source_text``), so the escaped bytes are
+    re-decoded the same way: one U+FFFD per invalid run.  A run never
+    crosses ``\\n``, so one line's display form is that line of the whole
+    text's.  Text without a lone surrogate is returned unchanged, and the
+    result never holds one, so it is safe in any JSON reply or log.
+    """
+    if not _has_lone_surrogate(text):
+        return text
+    text = _UNESCAPABLE_SURROGATE_RE.sub("\ufffd", text)
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
 def coerce_protocol_line(value: object) -> object:
@@ -363,13 +425,13 @@ _ANCHOR_SHOWN_CHARS = 240
 
 
 def _anchor_text(line: str) -> str:
-    """``line`` as anchors compare it: stripped, without a UTF-8 BOM on line 1."""
-    return line.lstrip("\ufeff").strip()
+    """``line`` as anchors compare it: display form, stripped, no UTF-8 BOM on line 1."""
+    return _display_text(line).lstrip("\ufeff").strip()
 
 
 def _anchor_shown(line: str) -> str:
-    """``line`` as a refusal displays it: no BOM, bounded length."""
-    text = _line_content(line).lstrip("\ufeff")
+    """``line`` as a refusal displays it: display form, no BOM, bounded length."""
+    text = _display_text(_line_content(line)).lstrip("\ufeff")
     if len(text) <= _ANCHOR_SHOWN_CHARS:
         return text
     return text[:_ANCHOR_SHOWN_CHARS] + f"...[truncated {len(text)} chars]"
@@ -509,7 +571,7 @@ def prepare_line_target(
             relocated_from = (start_line, end_line)
             start_line, end_line = located
             _lines, fragment = _line_slice(text, start_line, end_line)
-    fragment_data = fragment.encode("utf-8")
+    fragment_data = fragment.encode("utf-8", "surrogateescape")
     if len(fragment_data) > MAX_FRAGMENT_BYTES:
         raise SemanticEditError(f"semantic_edit_fragment_too_large:{relative}")
     return PreparedLineTarget(
@@ -527,7 +589,7 @@ def prepare_line_target(
 
 def fragment_sha256(fragment: str) -> str:
     """The fragment hash a prepared target binds and apply re-checks."""
-    return hashlib.sha256(fragment.encode("utf-8")).hexdigest()
+    return hashlib.sha256(fragment.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 def relocated_range(text: str, target: PreparedLineTarget) -> tuple[int, int]:
@@ -543,7 +605,7 @@ def relocated_range(text: str, target: PreparedLineTarget) -> tuple[int, int]:
     """
     span = target.end_line - target.start_line + 1
     lines = _split_lines(text)
-    offsets = [0, *accumulate(len(line.encode("utf-8")) for line in lines)]
+    offsets = [0, *accumulate(len(line.encode("utf-8", "surrogateescape")) for line in lines)]
     matches = islice((
         start
         for start in range(1, len(lines) - span + 2)
@@ -677,11 +739,48 @@ def _raise_if_edge_dropped(index: int, start: int, old: str, new: str) -> None:
                 index,
                 edge,
                 [
-                    f"{start + i}\t{old_raw[i][:_EDGE_DROP_LINE_CHARS]}"
+                    f"{start + i}\t{_display_text(old_raw[i])[:_EDGE_DROP_LINE_CHARS]}"
                     for i in dropped[:_EDGE_DROP_LISTED_MAX]
                 ],
                 len(dropped),
             )
+
+
+def _legacy_replacement(index: int, old: str, new: str) -> str:
+    """``new`` for a file that is not UTF-8, with its kept legacy lines restored.
+
+    ``new`` arrives in the display form (:func:`_display_text`).  Per line: an
+    ASCII line is written as is; a line equal to the display form of an old
+    line of the replaced range ``old`` gets that old line's original bytes
+    back (in order when several old lines share one display form); any other
+    line with a non-ASCII character raises
+    :class:`SemanticEditLegacyLineChanged`.
+
+    Ceiling: a changed non-ASCII line in a legacy file cannot be written,
+    because the encoding is unknown and never guessed; add an explicit
+    encoding argument only when a real task needs it.
+    """
+    originals: dict[str, list[str]] = {}
+    for line in _split_lines(old):
+        content = _line_content(line)
+        if not content.isascii():
+            originals.setdefault(_display_text(content), []).append(content)
+    used: dict[str, int] = {}
+    restored: list[str] = []
+    for number, line in enumerate(_split_lines(new), start=1):
+        content = _line_content(line)
+        if content.isascii():
+            restored.append(line)
+            continue
+        candidates = originals.get(content)
+        if not candidates:
+            raise SemanticEditLegacyLineChanged(index, number, _anchor_shown(line))
+        position = used.get(content, 0)
+        used[content] = position + 1
+        restored.append(
+            candidates[min(position, len(candidates) - 1)] + line[len(content):]
+        )
+    return "".join(restored)
 
 
 def apply_line_ranges(
@@ -691,6 +790,9 @@ def apply_line_ranges(
     if not ranges or len(ranges) > MAX_RANGES_PER_FILE:
         raise SemanticEditError("semantic_edit_ranges_invalid")
     lines = _split_lines(current_text)
+    # Only a legacy (non-UTF-8) file's text holds lone surrogates, and only
+    # its text may encode them back to their bytes: a UTF-8 file stays strict.
+    errors = "surrogateescape" if _has_lone_surrogate(current_text) else "strict"
     normalized: list[tuple[int, int, str, int, int, bool]] = []
     trailing_blank_lines_dropped: list[dict[str, Any]] = []
     escape_level_changed_lines: list[dict[str, Any]] = []
@@ -703,11 +805,18 @@ def apply_line_ranges(
         replacement = item.get("new")
         if not isinstance(replacement, str):
             raise SemanticEditError(f"semantic_edit_replacement_invalid:{index}")
-        replacement_bytes = len(replacement.encode("utf-8"))
+        if errors == "surrogateescape":
+            # Every char is at least one byte: refuse before any O(n) work.
+            if len(replacement) > MAX_REPLACEMENT_BYTES:
+                raise SemanticEditError(f"semantic_edit_replacement_too_large:{index}")
+            replacement = _legacy_replacement(
+                index, _line_slice(current_text, start, end)[1], replacement
+            )
+        replacement_bytes = len(replacement.encode("utf-8", errors))
         if replacement_bytes > MAX_REPLACEMENT_BYTES:
             raise SemanticEditError(f"semantic_edit_replacement_too_large:{index}")
         _unused, old = _line_slice(current_text, start, end)
-        old_bytes = old.encode("utf-8")
+        old_bytes = old.encode("utf-8", errors)
         # The range-fragment preimage is verified only when a hash is supplied,
         # and a mismatch always raises.  A missing hash (``None``, ``""`` or an
         # absent key) is NOT silently treated as verified: the range is applied
@@ -781,7 +890,7 @@ def apply_line_ranges(
                 end,
                 replacement,
                 len(old_bytes),
-                len(replacement.encode("utf-8")),
+                len(replacement.encode("utf-8", errors)),
                 preimage_verified,
             )
         )
@@ -796,7 +905,7 @@ def apply_line_ranges(
     for start, end, replacement, _old_bytes, _new_bytes, _verified in reversed(ordered):
         lines[start - 1 : end] = [replacement]
     next_text = "".join(lines)
-    next_bytes = len(next_text.encode("utf-8"))
+    next_bytes = len(next_text.encode("utf-8", errors))
     if next_bytes > MAX_FILE_BYTES:
         raise SemanticEditError("semantic_edit_result_too_large")
     old_region_bytes = sum(item[3] for item in normalized)
@@ -826,12 +935,20 @@ def syntax_regression(path: str, before: str, after: str) -> str:
     """
     suffix = Path(path).suffix.lower()
     if suffix == ".py":
+        # A legacy (non-UTF-8) text compiles as its bytes, so a PEP 263
+        # coding cookie decides how Python reads it; a str holding lone
+        # surrogates could not be compiled at all.
+        before_source: str | bytes = before
+        after_source: str | bytes = after
+        if _has_lone_surrogate(before) or _has_lone_surrogate(after):
+            before_source = before.encode("utf-8", "surrogateescape")
+            after_source = after.encode("utf-8", "surrogateescape")
         try:
-            compile(before, path, "exec", dont_inherit=True)
+            compile(before_source, path, "exec", dont_inherit=True)
         except (SyntaxError, ValueError):
             return ""
         try:
-            compile(after, path, "exec", dont_inherit=True)
+            compile(after_source, path, "exec", dont_inherit=True)
         except SyntaxError as exc:
             lineno = exc.lineno or 0
             msg = str(exc.msg or exc)[:200].replace("\n", " ").replace("\r", " ")

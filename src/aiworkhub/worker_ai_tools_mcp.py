@@ -10462,7 +10462,7 @@ class WorkerSemanticEditSession:
             return _violation(
                 self.ctx, tool, str(exc), **getattr(exc, "detail", {})
             )
-        next_bytes = next_text.encode("utf-8")
+        next_bytes = next_text.encode("utf-8", "surrogateescape")
         receipt = {
             "ok": True,
             "tool": tool,

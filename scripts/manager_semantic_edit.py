@@ -214,9 +214,9 @@ def main(argv: list[str] | None = None) -> int:
         # NF-2026-02092: the bytes the apply read and replaced, not the ones
         # prepare saw; the prepared hash is reported only when it differs.
         "before_sha256": preimage_sha256,
-        "old_region_bytes": len(target.fragment.encode("utf-8")),
-        "replacement_bytes": len(new.encode("utf-8")),
-        "file_bytes": len(next_text.encode("utf-8")),
+        "old_region_bytes": len(target.fragment.encode("utf-8", "surrogateescape")),
+        "replacement_bytes": len(new.encode("utf-8", "surrogateescape")),
+        "file_bytes": len(next_text.encode("utf-8", "surrogateescape")),
         **{k: v for k, v in metrics.items() if isinstance(v, (int, float, bool, str))},
     }
     if preimage_sha256 != target.current_sha256:

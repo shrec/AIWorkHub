@@ -106,7 +106,8 @@ def replace_prepared_range(
         regression = semantic_edit.syntax_regression(relative, current_text, next_text)
         if regression:
             raise semantic_edit.SemanticEditError(regression)
-        payload = next_text.encode("utf-8")
+        # A legacy (non-UTF-8) file's lone surrogates encode back to its bytes.
+        payload = next_text.encode("utf-8", "surrogateescape")
         # NF-2026-02365: the temp is created with the original mode, so no
         # chmod syscall is needed on the normal path; a chmod a sandbox denies
         # can no longer leave a 0600 file behind under a successful apply.
