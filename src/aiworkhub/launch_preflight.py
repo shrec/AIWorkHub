@@ -120,12 +120,19 @@ def launch_refusal(repo: Path, card: Mapping[str, Any]) -> str | None:
     """Return the launch refusal for ``card``, else ``None``.
 
     The finalizer's own launch-fixed checks run first (their refusal is the
-    more specific one); the free-disk floor follows, for every card.
+    more specific one); the free-disk floor follows, for every card; the
+    bounded all-skipped probe of role-bearing pytest rows runs last because it
+    is the only check that starts a subprocess (NF-2026-02798).
     """
     reason = _finalizer_refusal(repo, card)
     if reason is not None:
         return reason
-    return disk_space_refusal(repo)
+    reason = disk_space_refusal(repo)
+    if reason is not None:
+        return reason
+    from . import validation_skip_probe
+
+    return validation_skip_probe.role_row_all_skipped_refusal(repo, card)
 
 
 def _finalizer_refusal(repo: Path, card: Mapping[str, Any]) -> str | None:
