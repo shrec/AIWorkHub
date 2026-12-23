@@ -945,7 +945,12 @@ def rework_pinned_parent_baseline(
 
 
 def drop_replay_grant_for_base_conflict(
-    repo: Path, task_id: str, paths: "list[str] | tuple[str, ...]", *, actor: str
+    repo: Path,
+    task_id: str,
+    paths: "list[str] | tuple[str, ...]",
+    *,
+    actor: str,
+    cause: str = "",
 ) -> tuple[bool, str]:
     """Drop a pending card's validation-only replay grant, audited (NF-2026-02623).
 
@@ -954,29 +959,38 @@ def drop_replay_grant_for_base_conflict(
     so the same launch can fall through to a provider rework.  Same card-CAS and
     ``task_events`` row shape as the stale-grant consumption in ``task_store``;
     any store trouble or a card that is no longer the pending one fails closed.
+
+    ``cause`` (NF-2026-03078) is a launch-side predecessor-gate refusal instead
+    of a conflict: the same drop is then audited as event and reason prefix
+    ``replay_predecessor_gate_unusable`` and ``paths`` is ignored.
     """
     import sqlite3
     from datetime import datetime, timezone
 
     from . import task_store
 
-    reason = "replay_base_conflict:" + ",".join(sorted(str(path) for path in paths))
+    event = "replay_predecessor_gate_unusable" if cause else "replay_base_conflict"
+    reason = (
+        f"{event}:{cause}"
+        if cause
+        else f"{event}:" + ",".join(sorted(str(path) for path in paths))
+    )
     try:
         _readiness, db_path = task_store._require_ready(repo)
         conn = task_store._connect(db_path)
     except (task_store.TaskStoreError, task_store.StorageNotReadyError, sqlite3.Error, OSError) as exc:
-        return False, f"replay_base_conflict_store_unavailable:{exc}"[:300]
+        return False, f"{event}_store_unavailable:{exc}"[:300]
     try:
         row = conn.execute(
             "SELECT card_json FROM tasks WHERE task_id=? AND status='pending'", (task_id,)
         ).fetchone()
         if row is None:
-            return False, "replay_base_conflict_card_not_pending"
+            return False, f"{event}_card_not_pending"
         preimage = row["card_json"]
         card = json.loads(preimage)
         grant = card.get("validation_only_replay_authorization") if isinstance(card, dict) else None
         if not isinstance(grant, dict):
-            return False, "replay_base_conflict_grant_absent"
+            return False, f"{event}_grant_absent"
         card.pop("validation_only_replay_authorization", None)
         now = datetime.now(timezone.utc).isoformat()
         cur = conn.execute(
@@ -986,13 +1000,13 @@ def drop_replay_grant_for_base_conflict(
         )
         if cur.rowcount != 1:
             conn.rollback()
-            return False, "replay_base_conflict_card_changed"
+            return False, f"{event}_card_changed"
         conn.execute(
             "INSERT INTO task_events (task_id, event, runner, payload_json, created_at) "
             "VALUES (?,?,?,?,?)",
             (
                 task_id,
-                "replay_base_conflict",
+                event,
                 actor[:120],
                 json.dumps(
                     {
@@ -1011,6 +1025,6 @@ def drop_replay_grant_for_base_conflict(
         return True, reason
     except (sqlite3.Error, ValueError) as exc:
         conn.rollback()
-        return False, f"replay_base_conflict_store_failed:{exc}"[:300]
+        return False, f"{event}_store_failed:{exc}"[:300]
     finally:
         conn.close()

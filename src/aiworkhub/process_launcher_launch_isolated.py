@@ -1034,31 +1034,50 @@ def launch_isolated(
             card, task_id
         )
         if replay_authorization is not None:
-            replay_receipt = self._launch_validation_only_replay(
-                task_id=task_id,
-                runner=runner,
-                topic=topic,
-                adapter_id=adapter_id,
-                model=model,
-                timeout_seconds=timeout_seconds,
-                card=card,
-                authorization=replay_authorization,
-                request_id=request_id,
-                preflight_card=preflight_card,  # NF-2026-01047: the receipt's minting card
-            )
-            conflict_paths = replay_receipt.get("replay_base_conflict_paths")
-            if replay_receipt.get("state") != "replay_base_conflict" or not conflict_paths:
-                return replay_receipt
+            from . import process_launcher_ext20
+
+            gate_refusal = ""
+            try:
+                replay_receipt = self._launch_validation_only_replay(
+                    task_id=task_id,
+                    runner=runner,
+                    topic=topic,
+                    adapter_id=adapter_id,
+                    model=model,
+                    timeout_seconds=timeout_seconds,
+                    card=card,
+                    authorization=replay_authorization,
+                    request_id=request_id,
+                    preflight_card=preflight_card,  # NF-2026-01047: the receipt's minting card
+                )
+            except LaunchRejected as exc:
+                # NF-2026-03078: the predecessor can never pass the worker MCP
+                # gate (e.g. it ended worker_failed), so the grant can never
+                # run; refusing it on every launch stranded the pending card.
+                if not process_launcher_ext20.is_predecessor_gate_refusal(exc):
+                    raise
+                gate_refusal, conflict_paths = str(exc), []
+            else:
+                conflict_paths = replay_receipt.get("replay_base_conflict_paths")
+                if replay_receipt.get("state") != "replay_base_conflict" or not conflict_paths:
+                    return replay_receipt
             # NF-2026-02623: the replay rebase hit a regular-file content conflict
             # with canonical, so it can never validate.  Drop the grant (audited as
             # replay_base_conflict:<paths>) and run the ordinary provider rework on
             # the same card in this call; its launch carries the NF-02165 notice.
             # With the grant gone from the persisted card this cannot re-enter here.
-            from .promotion_merge import drop_replay_grant_for_base_conflict
+            # A gate refusal takes the same audited drop and the same fallthrough;
+            # the retained rework_predecessor delta stays on the card.
+            if gate_refusal:
+                dropped, drop_reason = process_launcher_ext20.drop_grant_for_predecessor_gate(
+                    self.repo, task_id, gate_refusal, actor=runner
+                )
+            else:
+                from .promotion_merge import drop_replay_grant_for_base_conflict
 
-            dropped, drop_reason = drop_replay_grant_for_base_conflict(
-                self.repo, task_id, list(conflict_paths), actor=runner
-            )
+                dropped, drop_reason = drop_replay_grant_for_base_conflict(
+                    self.repo, task_id, list(conflict_paths), actor=runner
+                )
             if not dropped:
                 return self._blocked(
                     task_id, runner, topic, adapter_id, drop_reason,
@@ -1080,10 +1099,15 @@ def launch_isolated(
                 reserved_request_id=reserved_request_id,
                 prewarm_progress=prewarm_progress,
             )
+            fallback_cause = (
+                {"replay_predecessor_gate_refusal": gate_refusal}
+                if gate_refusal
+                else {"replay_base_conflict_paths": list(conflict_paths)}
+            )
             return {
                 **provider_receipt,
                 "replay_fallback": "provider_rework",
-                "replay_base_conflict_paths": list(conflict_paths),
+                **fallback_cause,
                 "replay_grant_dropped": drop_reason,
             }
         model = validate_workforce_identity(
