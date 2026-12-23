@@ -292,6 +292,9 @@ class Runner:
             output = next(token for token in call if token.startswith("--output="))
             Path(output.split("=", 1)[1]).write_bytes(b"tar")
             return completed(0)
+        if call == ["git", *self.cut.HEAD_COMMIT_ARGS]:
+            # NF-2026-03054: the host suite reads the commit it is about to test first.
+            return completed(0, f"{'a' * 40}\n")
         command = shlex.split(call[-1]) if call[0] == "wsl" else call
         if "pytest" not in command:
             return completed(0)

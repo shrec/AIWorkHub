@@ -209,7 +209,10 @@ def _cut(tmp_path: Path, mode: str, **env: str) -> tuple[Any, Path]:
         out=lambda _line: None,
     )
     options = release_cut.Options(version=VERSION, full_suite=True)
-    return release_cut.ReleaseCut(options, host), work
+    cut = release_cut.ReleaseCut(options, host)
+    # NF-2026-03054: the host suite reads the commit it is about to test; this root has none.
+    cut._read_head = lambda: "a" * 40
+    return cut, work
 
 
 def _budget(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
