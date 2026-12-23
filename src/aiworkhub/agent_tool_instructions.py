@@ -854,7 +854,13 @@ def render_worker_runtime_policy(
     policy = WORKER_RUNTIME_POLICY
     if adapter_id == "claude_cli":
         policy = f"{policy}\n\n{_CLAUDE_TOOL_SCHEMA_BLOCK}"
-    if read_only or (card is not None and card.get("read_only")):
+    if (read_only or (card is not None and card.get("read_only"))) and not (
+        # NF-2026-01203: a read-only CARD that declares validation holds
+        # validation_run (runtime_adapters owns the one predicate), so it keeps
+        # the normal rule, the exit-preflight exception and the schema preload.
+        # The bare ``read_only`` flag (a reviewer seat) never earns the grant.
+        runtime_adapters.read_only_card_declares_validation(card)
+    ):
         policy = policy.replace(_WORKER_VALIDATION_RULE, _READ_ONLY_VALIDATION_RULE)
         policy = policy.replace(_EXIT_PREFLIGHT_AUTO_ATTACH, "")
         policy = policy.replace(_VALIDATION_TOOL_SCHEMA_SELECT, "")

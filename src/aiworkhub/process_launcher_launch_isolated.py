@@ -1749,6 +1749,12 @@ def launch_isolated(
                     include_partial_messages=include_partial_messages,
                     # A read-only card gets a read-only toolset.
                     read_only=bool(card.get("read_only")),
+                    # NF-2026-01203: its one extra tool, only with validation declared.
+                    **(
+                        {"read_only_validation": True}
+                        if runtime_adapters.read_only_card_declares_validation(card)
+                        else {}
+                    ),
                     reasoning_decision=reasoning_decision,
                     context_capacity=context_capacity,
                     **(

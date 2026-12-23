@@ -1614,6 +1614,32 @@ CLAUDE_READ_TOOLS: tuple[str, ...] = (
     f"{_WORKER}steering_ack",
 )
 
+# NF-2026-01203: the card's OWN declared validation, run through the bounded
+# ``validation_run`` lane (it executes only the card's declared command, with
+# pytest cache/bytecode/basetemp in the private runtime temp).  A build worker
+# holds it through CLAUDE_WRITE_TOOLS; a read-only card that declares
+# validation is the one read-only seat that may hold it too.  It is not a write.
+CLAUDE_VALIDATION_TOOLS: tuple[str, ...] = (f"{_WORKER}validation_run",)
+
+
+def read_only_card_declares_validation(card: Mapping[str, Any] | None) -> bool:
+    """True only for a ``read_only`` card whose declared validation is non-empty.
+
+    The one predicate for the read-only validation grant: both the Claude tool
+    list and the rendered worker policy ask it, so the prompt and the tool
+    list can never disagree.  A missing, malformed or blank-only validation is
+    False (fail closed: no grant, the unchanged read-only seat).
+    """
+
+    if not isinstance(card, Mapping) or card.get("read_only") is not True:
+        return False
+    validation = card.get("validation")
+    if isinstance(validation, str):
+        validation = [validation]
+    if not isinstance(validation, (list, tuple)):
+        return False
+    return any(isinstance(item, str) and item.strip() for item in validation)
+
 # Tools that change something. A read-only reviewer must not be handed one:
 # its card says read_only with an empty allowed_writes and repository_write
 # forbidden, and the sandbox enforces that -- so offering Write, Edit and
@@ -1632,7 +1658,7 @@ CLAUDE_READ_TOOLS: tuple[str, ...] = (
 # the exception rather than the shortcut.
 CLAUDE_WRITE_TOOLS: tuple[str, ...] = (
     "Write",
-    f"{_WORKER}validation_run",
+    *CLAUDE_VALIDATION_TOOLS,
     f"{_WORKER}semantic_edit_prepare",
     f"{_WORKER}semantic_edit_apply",
     f"{_WORKER}semantic_edit_exception_declare",
@@ -1813,7 +1839,10 @@ def _check_claude_shell(shell: str) -> None:
 
 
 def claude_allowed_tools(
-    *, read_only: bool, shell: str = CLAUDE_SHELL_BASH
+    *,
+    read_only: bool,
+    shell: str = CLAUDE_SHELL_BASH,
+    read_only_validation: bool = False,
 ) -> tuple[str, ...]:
     """Tools this role can actually use -- never the union of every role.
 
@@ -1825,6 +1854,11 @@ def claude_allowed_tools(
 
     ``shell=CLAUDE_SHELL_POWERSHELL`` holds ``PowerShell`` in place of
     ``Bash``; the rest of the role's list is unchanged.
+
+    ``read_only_validation`` (NF-2026-01203) is the one grant a read-only seat
+    can receive: the card's OWN declared validation through ``validation_run``
+    (``CLAUDE_VALIDATION_TOOLS``).  It adds no write, edit, delete or shell
+    tool, and a reviewer plan never sets it.
     """
 
     _check_claude_shell(shell)
@@ -1834,6 +1868,7 @@ def claude_allowed_tools(
             *CLAUDE_REVIEWER_SEARCH_TOOLS,
             *CLAUDE_REVIEW_TOOLS,
             *CLAUDE_BLOCKER_TOOLS,
+            *(CLAUDE_VALIDATION_TOOLS if read_only_validation else ()),
         )
     else:
         tools = (*CLAUDE_READ_TOOLS, *CLAUDE_WRITE_TOOLS, *CLAUDE_BLOCKER_TOOLS)
@@ -1842,7 +1877,12 @@ def claude_allowed_tools(
     return tuple(shell if tool == CLAUDE_SHELL_BASH else tool for tool in tools)
 
 
-def claude_builtin_tools(*, read_only: bool, shell: str = CLAUDE_SHELL_BASH) -> tuple[str, ...]:
+def claude_builtin_tools(
+    *,
+    read_only: bool,
+    shell: str = CLAUDE_SHELL_BASH,
+    read_only_validation: bool = False,
+) -> tuple[str, ...]:
     """Built-in tool names for ``claude --tools``: the role's list, MCP names removed.
 
     ``--allowedTools`` is a permission allowlist only; every built-in tool stays
@@ -1852,7 +1892,9 @@ def claude_builtin_tools(*, read_only: bool, shell: str = CLAUDE_SHELL_BASH) -> 
     """
     names = [
         tool
-        for tool in claude_allowed_tools(read_only=read_only, shell=shell)
+        for tool in claude_allowed_tools(
+            read_only=read_only, shell=shell, read_only_validation=read_only_validation
+        )
         if not tool.startswith("mcp__")
     ]
     names.append("ToolSearch")
@@ -1860,7 +1902,10 @@ def claude_builtin_tools(*, read_only: bool, shell: str = CLAUDE_SHELL_BASH) -> 
 
 
 def claude_disallowed_tools(
-    *, read_only: bool, shell: str = CLAUDE_SHELL_BASH
+    *,
+    read_only: bool,
+    shell: str = CLAUDE_SHELL_BASH,
+    read_only_validation: bool = False,
 ) -> tuple[str, ...]:
     """The ``--disallowedTools`` list for this role.
 
@@ -1884,6 +1929,10 @@ def claude_disallowed_tools(
     _check_claude_shell(shell)
     if read_only:
         denies = (*CLAUDE_RAW_DISCOVERY_SHELL_DENIES, *CLAUDE_REVIEWER_HOST_TOOL_DENIES)
+        if read_only_validation:
+            # NF-2026-01203: it holds the card's own validation_run, so the raw
+            # spellings are denied exactly as for a build worker.
+            denies = (*denies, *CLAUDE_WORKER_VALIDATION_SHELL_DENIES)
     else:
         denies = (
             *CLAUDE_RAW_DISCOVERY_DENIES,
@@ -2757,6 +2806,7 @@ def build_runtime_command(
     canonical_repo: PathValue | None = None,
     resume_session_id: str | None = None,
     _manager_host: bool = False,
+    read_only_validation: bool = False,
 ) -> RuntimeAdapterPlan:
     """Build a validated argv/cwd plan for one supported adapter.
 
@@ -2891,13 +2941,25 @@ def build_runtime_command(
             CLAUDE_SHELL_POWERSHELL if _is_windows_host() else CLAUDE_SHELL_BASH
         )
         worker_builtin_tools = list(
-            claude_builtin_tools(read_only=read_only, shell=worker_shell)
+            claude_builtin_tools(
+                read_only=read_only,
+                shell=worker_shell,
+                read_only_validation=read_only_validation,
+            )
         )
         worker_allowed_tools = list(
-            claude_allowed_tools(read_only=read_only, shell=worker_shell)
+            claude_allowed_tools(
+                read_only=read_only,
+                shell=worker_shell,
+                read_only_validation=read_only_validation,
+            )
         )
         worker_disallowed_tools = list(
-            claude_disallowed_tools(read_only=read_only, shell=worker_shell)
+            claude_disallowed_tools(
+                read_only=read_only,
+                shell=worker_shell,
+                read_only_validation=read_only_validation,
+            )
         )
         if (
             not read_only
@@ -3245,6 +3307,7 @@ def build_adapter_command(
     context_capacity: int | None = None,
     canonical_repo: PathValue | None = None,
     resume_session_id: str | None = None,
+    read_only_validation: bool = False,
 ) -> RuntimeAdapterPlan:
     """Compatibility name for callers that describe commands by adapter."""
 
@@ -3262,6 +3325,7 @@ def build_adapter_command(
         context_capacity=context_capacity,
         canonical_repo=canonical_repo,
         resume_session_id=resume_session_id,
+        read_only_validation=read_only_validation,
     )
 
 
