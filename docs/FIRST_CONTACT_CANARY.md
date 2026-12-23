@@ -1,8 +1,9 @@
 # First-contact canary
 
 `scripts/first_contact_canary.py` measures how AIWorkHub enters a repository
-it has never seen. It uses no tokens and no network, and writes one JSON
-artifact.
+it has never seen. By default it uses no tokens and no network, and writes one
+JSON artifact. The opt-in `--launch-card` stage (see below) runs one real card
+and spends provider tokens.
 
 ```
 python scripts/first_contact_canary.py --source <local clone> [--corpus-id <id>] [--revision <commit>] [--out <artifact.json>] [--keep]
@@ -74,3 +75,125 @@ The room is deleted at the end of every run unless you pass `--keep`. On
 Windows, read-only git objects are made writable and the delete is retried.
 While the script runs, temporary files go under the run directory. Nothing is
 written outside `.aiworkhub/runtime/first_contact/` and the `--out` path.
+
+## Opt-in: one real card to the product's decision (`--launch-card`)
+
+Without `--launch-card` nothing above changes: same steps, `provider_tokens: 0`,
+`network_used: false`, and no `outcome` key.
+
+```
+python scripts/first_contact_canary.py --source <local clone> --launch-card CARD.json --runner <runner> --adapter-id <adapter> [--model <model>] [--deadline-seconds 5400]
+```
+
+**This spends provider tokens.** A real worker runs one card in the clean room,
+and the product's own auto-accept lane decides it. The canary only observes. It
+never calls `aiworkhub_agent_accept_review`, never disposes a finding and never
+relaxes a gate. The only tools it calls are listed in `OUTCOME_TOOLS`:
+`aiworkhub_task_create`, `aiworkhub_agent_launch_task`,
+`aiworkhub_agent_task_status`, `aiworkhub_agent_cancel_task` and
+`aiworkhub_task_cost_ledger`. Anything else is refused before it is sent.
+
+`--runner` and `--adapter-id` are required with `--launch-card`. Any of the
+launch options without `--launch-card` is refused (exit 2) as
+`launch_options_without_launch_card`. A missing runner or adapter is refused as
+`launch_card_requires_runner` or `launch_card_requires_adapter_id`, and a
+`--deadline-seconds` of 0 or less as `deadline_seconds_invalid`.
+
+### The card file
+
+`CARD.json` is one JSON object of `aiworkhub_task_create` fields, at most 64 KiB.
+
+- **Required:** `title`, `objective`, `acceptance`, `allowed_writes`, `required_outputs`, `validation`.
+- **Optional:** `validation_roles`, `work_kind`, `read_first`.
+- **Set by the canary:** `task_id` (`first_contact_<run id>`), `runner` (from `--runner`) and `topic` (`first_contact_outcome`). The card must not contain them.
+
+The canary refuses any other card by name:
+
+- `card_key_set_by_canary:<keys>`
+- `card_unknown_keys:<keys>`
+- `card_missing_keys:<keys>`
+- `card_field_invalid:<key>`
+- `card_not_object`
+- `card_not_json`
+- `card_too_large`
+- `card_unreadable`
+
+Example:
+
+```json
+{
+  "title": "Add a subtract helper",
+  "objective": "Add sub(a, b) to pkg/mod.py and a test for it.",
+  "acceptance": ["sub(3, 1) == 2"],
+  "allowed_writes": ["pkg/mod.py", "tests/test_mod.py"],
+  "required_outputs": ["pkg/mod.py", "tests/test_mod.py"],
+  "validation": ["python -m pytest -q tests/test_mod.py"]
+}
+```
+
+### The extra steps
+
+These steps run after `card`. Each one is recorded like the steps above.
+
+| step | what happens | pass means |
+|---|---|---|
+| `outcome_card` | Validates the card. Writes `.aiworkhub/config/auto_accept.json` `{"enabled": true}` inside the room only. Starts this checkout's stdio MCP server (`python -m aiworkhub.server`) and calls `aiworkhub_task_create`. | the card is stored |
+| `outcome_worker` | Calls `aiworkhub_agent_launch_task`, then reads `aiworkhub_agent_task_status` by task id until the card leaves `pending`/`processing`. If the product relaunches the card by itself (validation auto-rework, provider retry), the canary follows the newest request and records each attempt with its terminal state. | a candidate reached `review_ready`, or the card is finished; a failed attempt is `unknown` (`worker_terminal:<substatus>`), because the product may still rework it |
+| `outcome_decision` | Waits for the auto-accept lane's `auto_accepted` / `auto_accept_declined` task event in the room's task database, read-only. | the card is accepted and the promoted commit exists in the room |
+
+How `outcome_decision` is recorded:
+
+- **Accepted:** the card is accepted and the commit exists in the room. The step is `pass`. A card that is accepted but whose commit is missing from the room is `fail` (`accepted_commit_absent_in_room`).
+- **Declined:** the step is `unknown` with `auto_accept_declined:<reasons>`. A manager decision is still owed.
+- **Failed:** a card that is `blocked` or `archived` is `fail`. So is a card that stays in review with a failure substatus for `FAILED_SETTLE_SECONDS` (120 s) without being relaunched (`card_failed:<substatus>`).
+
+The server runs with `AIWORKHUB_MCP_STDIO_BACKEND=stdlib`. `AIWORKHUB_REPO` and
+`AIWORKHUB_REPO_ROOT` point at the room, and `AIWORKHUB_ALLOW_WRITES` and
+`AIWORKHUB_ALLOW_LAUNCH` are set to 1. Every other inherited `AIWORKHUB_*`
+variable is dropped, along with the manager and session route variables in
+`MANAGER_ROUTE_ENV_VARS`. This way the room can never bind to the calling
+manager's session or repository, and the calling checkout's own config is never
+written.
+
+### Deadline, Ctrl-C and shutdown
+
+`--deadline-seconds` (default 5400) is a wall-clock stop for the measurement.
+It is not a verdict on the model. When the deadline is reached, the running
+worker is cancelled through `aiworkhub_agent_cancel_task`, with the reason
+`owner_cancelled:first_contact_measurement_deadline`. The step is then
+`unknown` with the reason `measurement_deadline_reached`, never `fail`.
+
+Ctrl-C during the stage is recorded as `fail` (`interrupted`) and goes through
+the same shutdown, in this order:
+
+1. Cancel the live worker.
+2. Close the server through its stdin.
+3. Confirm the server process has exited (its process tree is killed if it does not exit after the grace period).
+4. Remove the room.
+
+A room that cannot be removed is reported as above.
+
+### Outcome fields
+
+When the stage ran, the artifact also carries:
+
+- `network_used: true`
+- `provider_tokens`, taken from the ledger (`null` when the ledger has none)
+- an `outcome` object with these fields:
+
+| field | meaning |
+|---|---|
+| `runner`, `adapter_id`, `model`, `deadline_seconds`, `task_id` | the route that was measured |
+| `request_ids` | every request of the card, oldest first |
+| `attempts` | `[{request_id, state, failure_kind, failure_class, cause, reason}]`; `failure_class`/`cause` come from `terminal_failure_classification.failure_disposition_from_substatus`, so mechanical delays and retries stay separate from model-quality failures without a second taxonomy |
+| `reviewers` | the number of required reviewer lenses the status reply named (`null` plus `reviewers_reason` otherwise) |
+| `decision` | `accepted`, `declined`, `failed`, `blocked`, `archived`, `deadline` or `null` |
+| `decline_reasons` | the lane's own named reasons |
+| `accepted_commit`, `changed_paths` | the promoted commit in the room and the paths it changed |
+| `elapsed_seconds` | `create_launch`, `worker`, `review` (until the lane's decision is observed) and `accept` (verifying the commit) |
+| `cost_usd`, `tokens` | from `aiworkhub_task_cost_ledger`; `null` plus `cost_reason`/`tokens_reason` when the ledger has no value, never a guessed 0 |
+| `events_reason` | why the lane's task events could not be read, if they could not |
+| `cancelled` | each cancel the canary issued, and whether the product accepted it |
+| `server` | the tools called, the server's `exit_code`, `server_exited`, and `tree_gone` with its `tree_reason`: probed through the server's process group on POSIX, `null` with `tree_unprobed_on_windows` on Windows (the tree is still killed there if the server does not exit by itself), plus any `close_error` |
+
+Every recorded string goes through the same scrubber as the rest of the artifact.

@@ -6,6 +6,10 @@ Token-free and network-free. Clones a local source into a clean room under
 existing product functions step by step and writes one JSON artifact
 (schema ``aiworkhub.first_contact.v1``). See docs/FIRST_CONTACT_CANARY.md.
 
+``--launch-card CARD.json`` opts in to one real card (spends provider tokens):
+the room's own stdio MCP server creates and launches it, and the product's
+auto-accept lane decides it; the canary only observes and never accepts.
+
 Exit codes: 0 no step failed (unknown allowed), 1 a step failed or the room
 could not be removed, 2 bad arguments or a refused source.
 """
@@ -21,10 +25,12 @@ import platform
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -38,7 +44,12 @@ AIWORKHUB_ROOT = Path(__file__).resolve().parents[1]
 _SRC = AIWORKHUB_ROOT / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
+# The stdlib stdio client (mcp_stdio_smoke) sits beside this script.
+_SCRIPTS = Path(__file__).resolve().parent
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
 
+import mcp_stdio_smoke  # noqa: E402
 from aiworkhub import quality_evidence, repository_state, source_graph  # noqa: E402
 from aiworkhub import task_templates, toolchain_registry  # noqa: E402
 
@@ -142,7 +153,35 @@ def _plan(args: argparse.Namespace) -> dict[str, Any]:
         revision, url = entry["repository_revision"], entry["repository_url"]
     else:
         url = _public_remote_url(source)
-    return {"source": source, "revision": revision, "corpus_id": corpus_id, "repository_url": url}
+    plan: dict[str, Any] = {"source": source, "revision": revision, "corpus_id": corpus_id, "repository_url": url}
+    launch = _launch_plan(args)
+    if launch is not None:
+        plan["launch"] = launch
+    return plan
+
+
+def _launch_plan(args: argparse.Namespace) -> dict[str, Any] | None:
+    """The opt-in --launch-card options; a half-given set is refused by name."""
+    card = getattr(args, "launch_card", None)
+    options = {
+        "runner": getattr(args, "runner", None),
+        "adapter_id": getattr(args, "adapter_id", None),
+        "model": getattr(args, "model", None),
+        "deadline_seconds": getattr(args, "deadline_seconds", None),
+    }
+    if card is None:
+        given = sorted(name for name, value in options.items() if value is not None)
+        if given:
+            raise Refused("launch_options_without_launch_card", ",".join(given))
+        return None
+    for name in ("runner", "adapter_id"):
+        if not options[name]:
+            raise Refused(f"launch_card_requires_{name}")
+    deadline = options["deadline_seconds"]
+    deadline = DEFAULT_DEADLINE_SECONDS if deadline is None else deadline
+    if deadline <= 0:
+        raise Refused("deadline_seconds_invalid", str(deadline))
+    return {**options, "card": Path(card).expanduser(), "deadline_seconds": deadline}
 
 
 # --------------------------------------------------------------------------
@@ -329,6 +368,666 @@ def _card(ctx: dict[str, Any]) -> StepResult:
     return "pass", "", facts
 
 
+# --------------------------------------------------------------------------
+# Opt-in outcome stage (--launch-card): one real card to the product's own
+# decision. Spends provider tokens; never runs without the flag.
+# --------------------------------------------------------------------------
+
+OUTCOME_TOPIC = "first_contact_outcome"
+DEFAULT_DEADLINE_SECONDS = 5400
+POLL_SECONDS = 15.0
+# A card left in review with a failure substatus this long, with no relaunch, is failed.
+FAILED_SETTLE_SECONDS = 120.0
+# The server's own response deadline: the measurement deadline plus room to cancel.
+CANCEL_MARGIN_SECONDS = 300.0
+CARD_MAX_BYTES = 64 * 1024
+CARD_REQUIRED_KEYS = ("title", "objective", "acceptance", "allowed_writes", "required_outputs", "validation")
+CARD_OPTIONAL_KEYS = ("validation_roles", "work_kind", "read_first")
+CARD_CANARY_KEYS = ("task_id", "runner", "topic")
+_CARD_LIST_KEYS = ("acceptance", "allowed_writes", "required_outputs", "validation", "read_first")
+# Every MCP tool the stage may call. accept_review, finding dispositions and gate
+# changes are absent on purpose: the measurement is what the product decides alone.
+OUTCOME_TOOLS = (
+    "aiworkhub_task_create",
+    "aiworkhub_agent_launch_task",
+    "aiworkhub_agent_task_status",
+    "aiworkhub_agent_cancel_task",
+    "aiworkhub_task_cost_ledger",
+)
+# Inherited variables that could bind the room's server to the calling manager's
+# session or repository; dropped from the server environment.
+DROPPED_ENV_PREFIXES = ("AIWORKHUB_",)
+MANAGER_ROUTE_ENV_VARS = (
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "MCP_SESSION_ID",
+    "VSCODE_PID",
+    "VSCODE_IPC_HOOK_CLI",
+    "VSCODE_GIT_IPC_HANDLE",
+)
+IN_FLIGHT_STATUSES = ("pending", "processing")
+CLOSED_FAILED_STATUSES = ("blocked", "archived")
+CANDIDATE_SUBSTATUS = "review_ready"
+CANCEL_REASON = "owner_cancelled:first_contact_measurement_deadline"
+DEADLINE_REASON = "measurement_deadline_reached"
+_SHA = re.compile(r"[0-9a-f]{7,64}")
+
+
+class _CardRefused(Exception):
+    """CARD.json refused by name; the outcome_card step fails with it."""
+
+    def __init__(self, name: str, detail: str = "") -> None:
+        super().__init__(f"{name}:{detail}" if detail else name)
+
+
+def _load_card(path: Path) -> dict[str, Any]:
+    """CARD.json -> aiworkhub_task_create fields; any other shape is refused by name."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise _CardRefused("card_unreadable", type(exc).__name__) from None
+    if size > CARD_MAX_BYTES:
+        raise _CardRefused("card_too_large", f"{size}>{CARD_MAX_BYTES}")
+    try:
+        card = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise _CardRefused("card_not_json", type(exc).__name__) from None
+    if not isinstance(card, dict):
+        raise _CardRefused("card_not_object")
+    reserved = sorted(set(card) & set(CARD_CANARY_KEYS))
+    if reserved:
+        raise _CardRefused("card_key_set_by_canary", ",".join(reserved))
+    unknown = sorted(set(card) - set(CARD_REQUIRED_KEYS) - set(CARD_OPTIONAL_KEYS))
+    if unknown:
+        raise _CardRefused("card_unknown_keys", ",".join(unknown))
+    missing = [key for key in CARD_REQUIRED_KEYS if key not in card]
+    if missing:
+        raise _CardRefused("card_missing_keys", ",".join(missing))
+    for key in ("title", "objective"):
+        if not isinstance(card[key], str) or not card[key].strip():
+            raise _CardRefused("card_field_invalid", key)
+    for key in _CARD_LIST_KEYS:
+        if key in card and not (isinstance(card[key], list) and all(isinstance(v, str) for v in card[key])):
+            raise _CardRefused("card_field_invalid", key)
+    if "work_kind" in card and not isinstance(card["work_kind"], str):
+        raise _CardRefused("card_field_invalid", "work_kind")
+    if "validation_roles" in card and not isinstance(card["validation_roles"], (dict, list)):
+        raise _CardRefused("card_field_invalid", "validation_roles")
+    return dict(card)
+
+
+def server_command() -> list[str]:
+    """This checkout's stdio MCP server; the environment carries the room binding."""
+    return [sys.executable, "-m", "aiworkhub.server"]
+
+
+def server_env(room: Path) -> dict[str, str]:
+    """Inherited environment minus every AIWorkHub and manager-route variable, bound to ``room``."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(DROPPED_ENV_PREFIXES) and key.upper() not in MANAGER_ROUTE_ENV_VARS
+    }
+    env.update(
+        {
+            "AIWORKHUB_MCP_STDIO_BACKEND": "stdlib",
+            "AIWORKHUB_REPO": str(room),
+            "AIWORKHUB_REPO_ROOT": str(room),
+            "AIWORKHUB_ALLOW_WRITES": "1",
+            "AIWORKHUB_ALLOW_LAUNCH": "1",
+            "PYTHONPATH": str(_SRC),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+    )
+    return env
+
+
+class _McpServer(mcp_stdio_smoke.ServerProcess):
+    """The room's stdio server: newline JSON-RPC with any integer id; reaping is inherited."""
+
+    def __init__(self, command: list[str], env: dict[str, str], cwd: Path, timeout: float) -> None:
+        super().__init__(command, timeout)
+        self._env, self._cwd = env, cwd
+        self._next_id = 0
+        self._awaited: set[int] = set()
+        self.calls: list[str] = []
+
+    def __enter__(self) -> _McpServer:
+        self._deadline = time.monotonic() + self.timeout
+        extra: dict[str, Any] = {} if os.name == "nt" else {"start_new_session": True}
+        try:
+            self.proc = subprocess.Popen(
+                self.command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._env,
+                cwd=str(self._cwd),
+                **extra,
+            )
+        except (OSError, ValueError) as error:
+            raise mcp_stdio_smoke.SmokeFailure("spawn_failed", type(error).__name__) from None
+        try:
+            for target, stream in ((self._pump_stdout, self.proc.stdout), (self._pump_stderr, self.proc.stderr)):
+                thread = threading.Thread(target=target, args=(stream,), daemon=True)
+                thread.start()
+                self._pumps.append((thread, stream))
+        except BaseException:
+            self._reap()
+            raise
+        return self
+
+    def _pump_stdout(self, stream: Any) -> None:
+        try:
+            while True:
+                line = stream.readline(mcp_stdio_smoke.MAX_LINE_BYTES + 1)
+                if not line:
+                    return
+                if len(line) > mcp_stdio_smoke.MAX_LINE_BYTES and not line.endswith(b"\n"):
+                    self._oversize = True
+                    return
+                message = mcp_stdio_smoke._decode_message(line)
+                request_id = None if message is None or "method" in message else message.get("id")
+                with self._cond:
+                    if type(request_id) is int and request_id in self._awaited:
+                        self._responses[request_id] = message
+                        self._cond.notify_all()
+        except (OSError, ValueError):
+            pass
+        finally:
+            with self._cond:
+                self._stdout_closed = True
+                self._cond.notify_all()
+
+    def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self._next_id += 1
+        request_id = self._next_id
+        with self._cond:
+            self._awaited.add(request_id)
+        try:
+            self.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}, method)
+            message = self.await_response(request_id, method)
+        finally:
+            with self._cond:
+                self._awaited.discard(request_id)
+                self._responses.pop(request_id, None)
+        return mcp_stdio_smoke._result_of(message, method)
+
+    def initialize(self) -> None:
+        self.request("initialize", dict(mcp_stdio_smoke.INITIALIZE["params"]))
+        self.send(mcp_stdio_smoke.INITIALIZED, "notifications/initialized")
+
+    def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name not in OUTCOME_TOOLS:
+            raise ValueError(f"tool_not_allowed:{name}")
+        self.calls.append(name)
+        return _tool_payload(self.request("tools/call", {"name": name, "arguments": arguments}))
+
+
+def _tool_payload(result: dict[str, Any]) -> dict[str, Any]:
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return structured
+    for block in result.get("content") or []:
+        text = block.get("text") if isinstance(block, dict) else None
+        with contextlib.suppress(ValueError, RecursionError):
+            value = json.loads(text) if isinstance(text, str) else None
+            if isinstance(value, dict):
+                return value
+    return {"ok": False, "error": "tool_returned_no_json_object"}
+
+
+def _reply_reason(reply: dict[str, Any]) -> str:
+    return str(reply.get("reason") or reply.get("error") or reply.get("code") or "no_reason_named")[:200]
+
+
+def _new_outcome(launch: dict[str, Any], run_id: str) -> dict[str, Any]:
+    return {
+        "launch": launch,
+        "task_id": f"first_contact_{run_id}",
+        "request_ids": [],
+        "attempts": {},
+        "live_request": None,
+        "reviewers": None,
+        "decision": None,
+        "decline_reasons": [],
+        "accepted_commit": None,
+        "changed_paths": [],
+        "elapsed": {"create_launch": 0.0, "worker": None, "review": None, "accept": None},
+        "cost_usd": None,
+        "cost_reason": "ledger_not_read",
+        "tokens": None,
+        "tokens_reason": "ledger_not_read",
+        "cancelled": [],
+        "server": None,
+    }
+
+
+def _status_view(reply: dict[str, Any]) -> dict[str, Any]:
+    """The lifecycle facts of one aiworkhub_agent_task_status brief reply."""
+    card = reply.get("task_card") if isinstance(reply.get("task_card"), dict) else {}
+    latest = reply.get("latest_event") if isinstance(reply.get("latest_event"), dict) else {}
+    first = reply.get("first_failure") if isinstance(reply.get("first_failure"), dict) else {}
+    request_id = (
+        reply.get("successor_request_id")
+        or reply.get("request_id")
+        or card.get("current_request_id")
+        or card.get("last_request_id")
+        or ""
+    )
+    lenses = reply.get("required_reviewer_lenses")
+    return {
+        "ok": reply.get("ok") is True,
+        "request_id": str(request_id),
+        "status": str(card.get("status") or reply.get("status") or ""),
+        "substatus": str(card.get("substatus") or reply.get("substatus") or latest.get("substatus") or ""),
+        "state": str(reply.get("state") or latest.get("state") or ""),
+        "error": str(first.get("error") or reply.get("error") or ""),
+        "failure_kind": first.get("failure_kind"),
+        "reviewers": len(lenses) if isinstance(lenses, (list, dict)) else None,
+    }
+
+
+def _settle_attempt(record: dict[str, Any], view: dict[str, Any]) -> None:
+    """One terminal attempt, classified by the product's own taxonomy (no second one)."""
+    from aiworkhub import terminal_failure_classification
+
+    state = view["substatus"] or view["status"] or record.get("last") or "superseded"
+    record["state"] = state
+    record["reason"] = view["error"]
+    record["failure_kind"] = view["failure_kind"]
+    if state == CANDIDATE_SUBSTATUS or view["status"] == "finished":
+        record["failure_class"], record["cause"] = None, None
+        return
+    disposition = terminal_failure_classification.failure_disposition_from_substatus(
+        terminal_substatus=state, reason=view["error"] or None
+    )
+    record["failure_class"] = disposition.get("failure_class")
+    record["cause"] = disposition.get("cause")
+
+
+def _prior_view(ctx: dict[str, Any], prior: dict[str, Any]) -> dict[str, Any]:
+    """An older attempt's own terminal state, read from its request; ``superseded`` when unusable.
+
+    A poll can miss a short terminal state when the product relaunches the card
+    between two polls, so the older request is asked directly once.
+    """
+    view = {"status": "", "substatus": "superseded", "error": "", "failure_kind": None}
+    last = str(prior.get("last") or "")
+    if last and last != "running":
+        view["substatus"] = last
+    with contextlib.suppress(mcp_stdio_smoke.SmokeFailure):
+        reply = ctx["outcome_server"].call_tool(
+            "aiworkhub_agent_task_status", {"request_id": prior["request_id"], "detail": "brief"}
+        )
+        latest = reply.get("latest_event") if isinstance(reply.get("latest_event"), dict) else {}
+        first = reply.get("first_failure") if isinstance(reply.get("first_failure"), dict) else {}
+        # The card fields describe the newer request now; the request's own event does not.
+        state = str(latest.get("substatus") or latest.get("state") or "")
+        if reply.get("ok") is True and state and state != "running":
+            view.update(substatus=state, error=str(first.get("error") or ""), failure_kind=first.get("failure_kind"))
+    return view
+
+
+def _observe(ctx: dict[str, Any], view: dict[str, Any]) -> None:
+    """Follow the latest request of the card; a newer one ends every older attempt."""
+    out = ctx["outcome"]
+    if view["reviewers"] is not None:
+        out["reviewers"] = view["reviewers"]
+    request_id = view["request_id"]
+    if not view["ok"] or not request_id:
+        return
+    attempts: dict[str, dict[str, Any]] = out["attempts"]
+    if request_id not in attempts:
+        for prior in attempts.values():
+            if prior["state"] == "running":
+                _settle_attempt(prior, _prior_view(ctx, prior))
+        attempts[request_id] = {"request_id": request_id, "state": "running", "last": ""}
+        out["request_ids"].append(request_id)
+    record = attempts[request_id]
+    record["last"] = view["substatus"] or view["state"]
+    if view["status"] in IN_FLIGHT_STATUSES:
+        out["live_request"] = request_id
+    elif view["status"]:
+        out["live_request"] = None
+        if record["state"] == "running" or record["state"] != (view["substatus"] or view["status"]):
+            _settle_attempt(record, view)
+
+
+def _poll(ctx: dict[str, Any]) -> dict[str, Any]:
+    reply = ctx["outcome_server"].call_tool(
+        "aiworkhub_agent_task_status", {"task_id": ctx["outcome"]["task_id"], "detail": "brief"}
+    )
+    view = _status_view(reply)
+    _observe(ctx, view)
+    return view
+
+
+def _cancel_live(ctx: dict[str, Any]) -> None:
+    """Cancel the running worker through the product before the server closes."""
+    out, server = ctx.get("outcome"), ctx.get("outcome_server")
+    request_id = out.get("live_request") if out else None
+    if not request_id or server is None:
+        return
+    out["live_request"] = None
+    entry: dict[str, Any] = {"request_id": request_id}
+    try:
+        reply = server.call_tool("aiworkhub_agent_cancel_task", {"request_id": request_id, "reason": CANCEL_REASON})
+        entry["ok"] = reply.get("ok") is True
+        if not entry["ok"]:
+            entry["reason"] = _reply_reason(reply)
+    except mcp_stdio_smoke.SmokeFailure as exc:
+        entry.update(ok=False, reason=f"mcp_server:{exc.reason}")
+    out["cancelled"].append(entry)
+
+
+def _close_outcome(ctx: dict[str, Any]) -> None:
+    """Cancel (if live), then close the server and confirm it exited; a no-op without the stage."""
+    stack: contextlib.ExitStack | None = ctx.pop("outcome_stack", None)
+    if stack is None:
+        return
+    server: _McpServer | None = ctx.get("outcome_server")
+    error = ""
+    try:
+        stack.close()
+    except Exception as exc:  # recorded, never swallowed
+        error = f"{type(exc).__name__}: {exc}"
+    proc = server.proc if server is not None else None
+    exited = proc is None or proc.poll() is not None
+    tree_gone, tree_reason = _probe_tree_gone(proc, exited)
+    ctx["outcome"]["server"] = {
+        "calls": list(server.calls) if server is not None else [],
+        "exit_code": None if proc is None else proc.returncode,
+        "server_exited": exited,
+        "tree_gone": tree_gone,
+        "tree_reason": tree_reason,
+        "close_error": error,
+    }
+
+
+def _probe_tree_gone(proc: subprocess.Popen[bytes] | None, exited: bool) -> tuple[bool | None, str]:
+    """Whether the server's whole process tree is gone, only where it can be probed.
+
+    On POSIX the server leads its own session, so its process group answers. A
+    Windows tree is not probed here: ``null`` with a reason, never a guessed true
+    (its tree was still killed by the inherited reap if the server did not exit).
+    """
+    if proc is None:
+        return True, "server_never_started"
+    if not exited:
+        return False, "server_still_running"
+    if os.name == "nt":
+        return None, "tree_unprobed_on_windows"
+    try:
+        os.killpg(proc.pid, 0)
+    except ProcessLookupError:
+        return True, ""
+    except OSError as exc:
+        return None, f"tree_probe_failed:{type(exc).__name__}"
+    return False, "process_group_still_alive"
+
+
+def _remaining(ctx: dict[str, Any]) -> float:
+    return ctx["outcome_deadline"] - time.monotonic()
+
+
+def _outcome_facts(ctx: dict[str, Any]) -> dict[str, Any]:
+    out = ctx["outcome"]
+    return {"task_id": out["task_id"], "request_ids": list(out["request_ids"]), "attempts": len(out["attempts"])}
+
+
+def _outcome_card(ctx: dict[str, Any]) -> StepResult:
+    out = ctx["outcome"]
+    launch = out["launch"]
+    started = time.monotonic()
+    ctx["outcome_deadline"] = started + launch["deadline_seconds"]
+    try:
+        card = _load_card(launch["card"])
+    except _CardRefused as exc:
+        return "fail", str(exc), {"stored": False}
+    from aiworkhub import auto_accept_lane
+
+    room: Path = ctx["room"]
+    config = room.joinpath(*auto_accept_lane.CONFIG_REL)
+    if room.resolve() not in config.resolve().parents:
+        return "fail", "auto_accept_config_outside_room", {}
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({"enabled": True}) + "\n", encoding="utf-8")
+    facts: dict[str, Any] = {
+        "task_id": out["task_id"],
+        "card_keys": sorted(card),
+        "auto_accept_config": _rel(config, room),
+        "stored": False,
+    }
+    server = _McpServer(
+        server_command(), server_env(room), room, launch["deadline_seconds"] + CANCEL_MARGIN_SECONDS
+    )
+    stack = contextlib.ExitStack()
+    ctx["outcome_stack"] = stack
+    try:
+        stack.enter_context(server)
+        ctx["outcome_server"] = server
+        stack.callback(_cancel_live, ctx)  # LIFO: runs before the server closes
+        server.initialize()
+        reply = server.call_tool(
+            "aiworkhub_task_create",
+            {**card, "task_id": out["task_id"], "runner": launch["runner"], "topic": OUTCOME_TOPIC},
+        )
+    except mcp_stdio_smoke.SmokeFailure as exc:
+        return "fail", f"mcp_server:{exc.reason}", facts
+    out["elapsed"]["create_launch"] += time.monotonic() - started
+    if reply.get("ok") is not True:
+        return "fail", f"task_create_refused:{_reply_reason(reply)}", facts
+    facts["stored"] = True
+    return "pass", "", facts
+
+
+def _outcome_worker(ctx: dict[str, Any]) -> StepResult:
+    out = ctx["outcome"]
+    launch = out["launch"]
+    server: _McpServer = ctx["outcome_server"]
+    arguments = {
+        "task_id": out["task_id"],
+        "runner": launch["runner"],
+        "topic": OUTCOME_TOPIC,
+        "adapter_id": launch["adapter_id"],
+    }
+    if launch["model"]:
+        arguments["model"] = launch["model"]
+    started = time.monotonic()
+    try:
+        reply = server.call_tool("aiworkhub_agent_launch_task", arguments)
+        out["elapsed"]["create_launch"] += time.monotonic() - started
+        if reply.get("ok") is not True:
+            return "fail", f"launch_refused:{_reply_reason(reply)}", _outcome_facts(ctx)
+        out["live_request"] = str(reply.get("request_id") or "") or None
+        worker_started = time.monotonic()
+        while True:
+            view = _poll(ctx)
+            if view["ok"] and view["status"] and view["status"] not in IN_FLIGHT_STATUSES:
+                break
+            if _remaining(ctx) <= 0:
+                out["elapsed"]["worker"] = time.monotonic() - worker_started
+                _cancel_live(ctx)
+                out["decision"] = "deadline"
+                return "unknown", DEADLINE_REASON, _outcome_facts(ctx)
+            time.sleep(max(0.0, min(POLL_SECONDS, _remaining(ctx))))
+    except mcp_stdio_smoke.SmokeFailure as exc:
+        return "fail", f"mcp_server:{exc.reason}", _outcome_facts(ctx)
+    out["elapsed"]["worker"] = time.monotonic() - worker_started
+    facts = {**_outcome_facts(ctx), "status": view["status"], "substatus": view["substatus"]}
+    if view["status"] == "finished" or view["substatus"] == CANDIDATE_SUBSTATUS:
+        return "pass", "", facts
+    # Not yet a decision: the product may still rework the card by itself.
+    return "unknown", f"worker_terminal:{view['substatus'] or view['status']}", facts
+
+
+def events_db(room: Path) -> Path | None:
+    """The room's canonical task database, or None when the product reports it not ready."""
+    from aiworkhub import task_store
+
+    readiness = task_store.storage_readiness(room, integrity_check=False)
+    return Path(readiness.canonical_db) if readiness.ready and readiness.canonical_db else None
+
+
+def _lane_events(ctx: dict[str, Any], request_id: str) -> dict[str, dict[str, Any]]:
+    """The auto-accept lane's own task events for ``request_id``, read-only."""
+    from aiworkhub import auto_accept_lane
+
+    names = (auto_accept_lane.EVENT_AUTO_ACCEPTED, auto_accept_lane.EVENT_DECLINED)
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        db = events_db(ctx["room"])
+        if db is None or not db.is_file():
+            ctx["outcome"]["events_reason"] = "task_database_not_ready"
+            return found
+        uri = f"{db.resolve().as_uri()}?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            rows = conn.execute(
+                "SELECT event, payload_json FROM task_events WHERE task_id=? AND event IN (?, ?) ORDER BY rowid",
+                (ctx["outcome"]["task_id"], *names),
+            ).fetchall()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        # Unreadable is not "no decision": keep waiting, and name why nothing was read.
+        ctx["outcome"]["events_reason"] = f"task_events_unreadable:{type(exc).__name__}"
+        return found
+    for event, payload_json in rows:
+        with contextlib.suppress(ValueError, TypeError):
+            payload = json.loads(payload_json or "{}")
+            if isinstance(payload, dict) and str(payload.get("request_id") or "") in ("", request_id):
+                found["accepted" if event == names[0] else "declined"] = payload
+    ctx["outcome"].pop("events_reason", None)
+    return found
+
+
+def _accepted(ctx: dict[str, Any], event: dict[str, Any] | None) -> StepResult:
+    out = ctx["outcome"]
+    room: Path = ctx["room"]
+    started = time.monotonic()
+    sha = str((event or {}).get("commit_sha") or "")
+    if not sha:
+        proc = _git(["log", "-n", "1", "--format=%H", "-F", f"--grep={out['task_id']}"], cwd=room, check=False)
+        sha = proc.stdout.strip()
+    exists = bool(_SHA.fullmatch(sha))
+    exists = exists and _git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=room, check=False).returncode == 0
+    out["decision"] = "accepted"
+    out["accepted_commit"] = sha or None
+    if exists:
+        names = _git(["diff-tree", "--no-commit-id", "--name-only", "-r", sha], cwd=room, check=False).stdout
+        out["changed_paths"] = sorted(line for line in names.splitlines() if line)[:MAX_LISTED]
+    out["elapsed"]["accept"] = time.monotonic() - started
+    facts = {**_outcome_facts(ctx), "accepted_commit": out["accepted_commit"], "changed_paths": out["changed_paths"]}
+    if not exists:
+        return "fail", "accepted_commit_absent_in_room", facts
+    return "pass", "", facts
+
+
+def _decide(ctx: dict[str, Any]) -> StepResult:
+    out = ctx["outcome"]
+    started = time.monotonic()
+    failed_since: float | None = None
+    while True:
+        view = _poll(ctx)
+        events = _lane_events(ctx, view["request_id"])
+        if view["ok"] and (view["status"] == "finished" or "accepted" in events):
+            out["elapsed"]["review"] = time.monotonic() - started
+            return _accepted(ctx, events.get("accepted"))
+        if "declined" in events:
+            out["elapsed"]["review"] = time.monotonic() - started
+            reasons = [str(r) for r in events["declined"].get("reasons") or []][:MAX_LISTED]
+            out["decision"], out["decline_reasons"] = "declined", reasons
+            reason = ",".join(reasons) or "no_reason_recorded"
+            return "unknown", f"auto_accept_declined:{reason}", {**_outcome_facts(ctx), "decline_reasons": reasons}
+        if view["status"] in CLOSED_FAILED_STATUSES:
+            out["decision"] = view["status"]
+            return "fail", f"card_{view['status']}:{view['substatus']}", _outcome_facts(ctx)
+        if view["status"] == "review" and view["substatus"] != CANDIDATE_SUBSTATUS:
+            failed_since = time.monotonic() if failed_since is None else failed_since
+            if time.monotonic() - failed_since >= FAILED_SETTLE_SECONDS:
+                out["decision"] = "failed"
+                return "fail", f"card_failed:{view['substatus']}", _outcome_facts(ctx)
+        else:
+            failed_since = None
+        if _remaining(ctx) <= 0:
+            out["elapsed"]["review"] = time.monotonic() - started
+            _cancel_live(ctx)
+            out["decision"] = "deadline"
+            return "unknown", DEADLINE_REASON, _outcome_facts(ctx)
+        time.sleep(max(0.0, min(POLL_SECONDS, _remaining(ctx))))
+
+
+def _read_ledger(ctx: dict[str, Any]) -> None:
+    """Cost and tokens from the product's own ledger; null plus a reason, never a guessed 0."""
+    out = ctx["outcome"]
+    try:
+        reply = ctx["outcome_server"].call_tool("aiworkhub_task_cost_ledger", {"include_tasks": True})
+    except mcp_stdio_smoke.SmokeFailure as exc:
+        out["cost_reason"] = out["tokens_reason"] = f"mcp_server:{exc.reason}"
+        return
+    rows = reply.get("tasks") if isinstance(reply.get("tasks"), list) else []
+    row = next((r for r in rows if isinstance(r, dict) and r.get("task_id") == out["task_id"]), None)
+    if row is None:
+        reason = "ledger_has_no_row_for_task" if reply.get("ok") is not False else f"ledger_refused:{_reply_reason(reply)}"
+        out["cost_reason"] = out["tokens_reason"] = reason
+        return
+    for key, field, kinds in (("cost_usd", "cost_usd", (int, float)), ("tokens", "total_tokens", (int,))):
+        value = row.get(field)
+        if isinstance(value, kinds) and not isinstance(value, bool):
+            out[key], out[f"{key.split('_')[0]}_reason"] = value, ""
+        else:
+            out[f"{key.split('_')[0]}_reason"] = f"ledger_row_{field}:{str(value)[:40]}"
+
+
+def _outcome_decision(ctx: dict[str, Any]) -> StepResult:
+    if ctx["outcome"]["decision"] == "deadline":
+        # The worker phase already reached the deadline and cancelled; nothing is owed here.
+        result: StepResult = ("unknown", DEADLINE_REASON, _outcome_facts(ctx))
+    else:
+        try:
+            result = _decide(ctx)
+        except mcp_stdio_smoke.SmokeFailure as exc:
+            return "fail", f"mcp_server:{exc.reason}", _outcome_facts(ctx)
+    _read_ledger(ctx)
+    return result
+
+
+def _outcome_artifact(out: dict[str, Any]) -> dict[str, Any]:
+    launch = out["launch"]
+    attempts = [
+        {key: record.get(key) for key in ("request_id", "state", "failure_kind", "failure_class", "cause", "reason")}
+        for record in out["attempts"].values()
+    ]
+    return {
+        "runner": launch["runner"],
+        "adapter_id": launch["adapter_id"],
+        "model": launch["model"],
+        "deadline_seconds": launch["deadline_seconds"],
+        "task_id": out["task_id"],
+        "request_ids": list(out["request_ids"]),
+        "attempts": attempts,
+        "reviewers": out["reviewers"],
+        "reviewers_reason": "" if out["reviewers"] is not None else "status_reply_named_no_reviewer_lenses",
+        "decision": out["decision"],
+        "decline_reasons": list(out["decline_reasons"]),
+        "accepted_commit": out["accepted_commit"],
+        "changed_paths": list(out["changed_paths"]),
+        "elapsed_seconds": {
+            name: None if value is None else round(value, 4) for name, value in out["elapsed"].items()
+        },
+        "cost_usd": out["cost_usd"],
+        "cost_reason": out["cost_reason"],
+        "tokens": out["tokens"],
+        "tokens_reason": out["tokens_reason"],
+        "events_reason": out.get("events_reason", ""),
+        "cancelled": list(out["cancelled"]),
+        "server": out["server"],
+    }
+
+
 # (name, function name resolved at run time, prerequisite steps)
 STEPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("clean_room", "_clean_room", ()),
@@ -340,17 +1039,25 @@ STEPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("validation", "_validation", ("clean_room",)),
     ("card", "_card", ("index_cold",)),
 )
+# Only with --launch-card, after ``card``.
+OUTCOME_STEPS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("outcome_card", "_outcome_card", ("bootstrap",)),
+    ("outcome_worker", "_outcome_worker", ("outcome_card",)),
+    ("outcome_decision", "_outcome_decision", ("outcome_worker",)),
+)
 
 
 def _row(name: str, state: str, reason: str, elapsed: float, facts: dict[str, Any]) -> dict[str, Any]:
     return {"name": name, "state": state, "reason": reason, "elapsed_seconds": round(elapsed, 4), "facts": facts}
 
 
-def run_steps(ctx: dict[str, Any]) -> list[dict[str, Any]]:
+def run_steps(
+    ctx: dict[str, Any], table: tuple[tuple[str, str, tuple[str, ...]], ...] = STEPS
+) -> list[dict[str, Any]]:
     """Run every step; a failed or skipped prerequisite skips its dependents as unknown."""
     rows: list[dict[str, Any]] = []
     blocked: dict[str, str] = {}
-    for name, function_name, prerequisites in STEPS:
+    for name, function_name, prerequisites in table:
         dependency = next((dep for dep in prerequisites if dep in blocked), None)
         if dependency is not None:
             rows.append(_row(name, "unknown", f"skipped:{dependency}_{blocked[dependency]}", 0.0, {}))
@@ -361,6 +1068,12 @@ def run_steps(ctx: dict[str, Any]) -> list[dict[str, Any]]:
             state, reason, facts = globals()[function_name](ctx)
         except Refused:
             raise
+        except KeyboardInterrupt:
+            if "outcome" not in ctx:
+                raise
+            # Ctrl-C during the outcome stage: recorded; main cancels, closes and removes the room.
+            rows.append(_row(name, "fail", "interrupted", time.perf_counter() - started, {}))
+            break
         except Exception as exc:  # recorded, never swallowed: the step is fail
             state, reason, facts = "fail", f"{type(exc).__name__}: {exc}", {}
         if state not in STATES:
@@ -469,6 +1182,18 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--revision", help="commit to check out (default: the source HEAD)")
     parser.add_argument("--out", help="artifact path (default: .aiworkhub/runtime/first_contact/<run id>.json)")
     parser.add_argument("--keep", action="store_true", help="keep the clean room after the run")
+    parser.add_argument(
+        "--launch-card",
+        help="opt in: create and launch this aiworkhub_task_create card in the room (spends provider tokens)",
+    )
+    parser.add_argument("--runner", help="worker runner for --launch-card")
+    parser.add_argument("--adapter-id", help="worker adapter for --launch-card")
+    parser.add_argument("--model", help="optional model override for --launch-card")
+    parser.add_argument(
+        "--deadline-seconds",
+        type=int,
+        help=f"wall-clock stop of the measurement for --launch-card (default {DEFAULT_DEADLINE_SECONDS})",
+    )
     return parser.parse_args(argv)
 
 
@@ -508,14 +1233,21 @@ def main(argv: list[str] | None = None) -> int:
         user,
     )
     ctx: dict[str, Any] = {**plan, "room": room}
+    table = STEPS
+    if plan.get("launch"):
+        table = STEPS + OUTCOME_STEPS
+        ctx["outcome"] = _new_outcome(plan["launch"], run_id)
     steps: list[dict[str, Any]] = []
     refused: Refused | None = None
     try:
         with _scoped_temp(run_dir / "tmp"):
             try:
-                steps = run_steps(ctx)
+                steps = run_steps(ctx, table)
             except Refused as exc:
                 refused = exc
+            finally:
+                # Cancel a live worker, then close the server, before the room goes.
+                _close_outcome(ctx)
     finally:
         cleanup_error = "" if args.keep else remove_tree(run_dir)
     if refused is not None:
@@ -545,6 +1277,11 @@ def main(argv: list[str] | None = None) -> int:
         "summary": {state: sum(1 for row in steps if row["state"] == state) for state in STATES},
         "exit_code": exit_code,
     }
+    if "outcome" in ctx:
+        outcome = _outcome_artifact(ctx["outcome"])
+        artifact["outcome"] = outcome
+        artifact["provider_tokens"] = outcome["tokens"]
+        artifact["network_used"] = True
     text = json.dumps(_scrub_tree(artifact, scrub), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(text, encoding="utf-8")
