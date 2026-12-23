@@ -122,3 +122,57 @@ def test_tag_step_never_tags_on_an_unreadable_head() -> None:
 
 def test_reason_name_is_the_named_constant() -> None:
     assert release_cut.RELEASE_CUT_HEAD_MOVED == "release_cut_in_progress"
+
+
+# NF-2026-03054: the same refusal between the start of host_tests and the release commit.
+
+
+def _tested(runner: _Git, tested_head: str | None) -> Any:
+    cut = _cut(runner, None)
+    cut.tested_head = tested_head
+    return cut
+
+
+def _only_head_reads(runner: _Git) -> bool:
+    return all(call[1:] == list(release_cut.HEAD_COMMIT_ARGS) for call in runner.calls)
+
+
+@pytest.mark.parametrize("step", ["_step_package", "_step_commit"])
+def test_step_refuses_when_an_accept_moved_head_since_host_tests(step: str) -> None:
+    runner = _Git(MOVED)
+    with pytest.raises(release_cut.StepFailed) as refusal:
+        getattr(_tested(runner, RELEASE), step)()
+    text = str(refusal.value)
+    assert "release_cut_in_progress" in text
+    assert RELEASE in text and MOVED in text
+    # Only the HEAD read ran: no npm package, no git commit.
+    assert len(runner.calls) == 1 and _only_head_reads(runner)
+
+
+def test_steps_pass_the_check_when_head_is_the_commit_host_tests_started_on() -> None:
+    runner = _Git(RELEASE)
+    cut = _tested(runner, RELEASE)
+    cut._refuse_untested_head("the package")
+    cut._refuse_untested_head("the release commit")
+    assert len(runner.calls) == 2 and _only_head_reads(runner)
+
+
+@pytest.mark.parametrize("step", ["_step_package", "_step_commit"])
+def test_step_refuses_without_a_recorded_host_tests_head(step: str) -> None:
+    # A fresh run holds no value of an earlier one, so a rerun starts from host_tests again.
+    runner = _Git(RELEASE)
+    with pytest.raises(release_cut.StepFailed, match="release_cut_in_progress"):
+        getattr(_tested(runner, None), step)()
+    assert not runner.calls
+
+
+def test_host_tests_records_the_head_per_run() -> None:
+    runner = _Git(MOVED)
+    cut = _tested(runner, RELEASE)
+    # The step stops at the lane decision; the scratch directory is never made for real.
+    with mock.patch.object(Path, "mkdir"), mock.patch.object(
+        release_cut.ReleaseCut, "_decide_test_lane", side_effect=RuntimeError
+    ):
+        with pytest.raises(RuntimeError):
+            cut._step_host_tests()
+    assert cut.tested_head == MOVED

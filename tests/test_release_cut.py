@@ -125,9 +125,12 @@ FULL_CUT = [
     "git rev-parse",
     "wsl python3",
     "wsl wslpath",  # the preflight's own translation of the scratch directory
+    "git rev-parse HEAD",  # the commit host_tests starts on (NF-2026-03054)
     "git describe",  # the last release tag the test-impact selection starts from
     "pytest",
+    "git rev-parse HEAD",  # the package step's check that HEAD is still that commit
     "npm package",
+    "git rev-parse HEAD",  # the commit step's check, before the release commit
     "git commit",
     "git rev-parse HEAD",
     "wsl wslpath",
@@ -141,6 +144,7 @@ FULL_CUT = [
     "wsl pytest",
     "wsl rm",
     "receipt record",
+    "git rev-parse HEAD",  # the tag step's check (NF-2026-02865)
     "git tag",
     "git push",
 ]
@@ -438,7 +442,19 @@ def test_the_first_failing_step_stops_the_cut_and_the_summary_names_it(
     tmp_path: Path, failing: str, response: Any, step: str
 ) -> None:
     root = _repo(tmp_path)
-    runner = FakeRunner(root, {failing: response})
+    runner = FakeRunner(root)
+    anchor = 0
+    if failing == "git rev-parse HEAD":
+        # Every HEAD read of the cut answers (NF-2026-03054 added the reads before
+        # host_tests, the package and the commit); only the one after the commit fails.
+        anchor = FULL_CUT.index("git commit")
+
+        def after_commit(_call: Call) -> Any:
+            return response if "git commit" in runner.labels else None
+
+        runner.responses[failing] = after_commit
+    else:
+        runner.responses[failing] = response
     code, summary, lines, _ = _cut(root, "--push", runner=runner)
 
     assert code == 1
@@ -450,7 +466,7 @@ def test_the_first_failing_step_stops_the_cut_and_the_summary_names_it(
     assert {statuses[name] for name in STEP_ORDER[index + 1 :]} <= {"not_run"}
     # Nothing ran after the failing command but the WSL tree's own cleanup and the one
     # serial rerun of a failed node.
-    expected = FULL_CUT[: FULL_CUT.index(failing) + 1]
+    expected = FULL_CUT[: FULL_CUT.index(failing, anchor) + 1]
     if failing == "git archive":
         expected.append("wsl rm")
     if failing == "pytest":

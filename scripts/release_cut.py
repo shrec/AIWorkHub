@@ -1726,6 +1726,9 @@ class ReleaseCut:
         self.workers = host_test_workers(host.cpu_count)
         self.current: str | None = None
         self.baseline: frozenset[str] = frozenset()
+        # The HEAD the host_tests step started on (NF-2026-03054); None until it starts. One
+        # run's value: the instance holds it, no resume record or ledger does.
+        self.tested_head: str | None = None
         # How the recovery line names the release commit once the commit step made it.
         self.release_commit: str | None = None
         # The ledger's size just before the receipt step appended its built line, which the
@@ -3186,6 +3189,16 @@ class ReleaseCut:
         }
 
     def _step_host_tests(self) -> str:
+        # NF-2026-03054: the commit this run's suite is about to vouch for; the package and
+        # commit steps refuse once HEAD is anything else. Set here, per run, never resumed.
+        self.tested_head = None
+        head = self._read_head()
+        if not _is_commit_id(head):
+            raise StepFailed(
+                f"{RELEASE_CUT_HEAD_MOVED}: git rev-parse HEAD answered "
+                f"{head or 'nothing'}, not a commit id, so the tested commit is unknown"
+            )
+        self.tested_head = head
         self.scratch.mkdir(parents=True, exist_ok=True)
         self._decide_test_lane()
         done = self._host_suite()
@@ -3227,7 +3240,22 @@ class ReleaseCut:
             )
         return f"{detail}; {len(nodes)} failed node(s) passed alone: {', '.join(nodes)}"
 
+    def _refuse_untested_head(self, before: str) -> None:
+        """NF-2026-03054: refuse when HEAD is not the commit host_tests started on.
+
+        The suite vouches for the bytes of that commit only; a commit that landed since
+        would ride into the VSIX or the release commit untested.
+        """
+
+        self._refuse_moved_head(
+            self.tested_head,
+            since="the commit host_tests started on",
+            before=before,
+            outcome="nothing packaged or committed",
+        )
+
     def _step_package(self) -> str:
+        self._refuse_untested_head("the package")
         done = self._run(self._package_argv())
         log = self._write_log("package", done)
         if done.returncode != 0:
@@ -3240,11 +3268,11 @@ class ReleaseCut:
         return f"{self.vsix}, {vsix.stat().st_size} bytes"
 
     def _step_commit(self) -> str:
+        self._refuse_untested_head("the release commit")
         self._require(self._git(*self._commit_args()), "git commit")
         # Named before its sha is read, so a failure from here on still reports it.
         self.release_commit = f"'release: {self.version}'"
-        head = self._require(self._git(*HEAD_COMMIT_ARGS), "git rev-parse HEAD")
-        self.release_commit = head.stdout.strip()
+        self.release_commit = self._read_head()
         # NF-2026-02742: the map this cut's whole-suite run recorded describes the release
         # commit, which exists only now; re-verified against it, it gets recorded_head.
         stamped, why = stamp_impact_head(self.root, self.release_commit)
@@ -3409,32 +3437,42 @@ class ReleaseCut:
         return f"built receipt for {self.version} appended to {RELEASE_LEDGER}"
 
     def _step_tag(self) -> str:
-        self._refuse_moved_head()
+        self._refuse_moved_head(
+            self.release_commit,
+            since="the release commit",
+            before="the tag",
+            outcome=f"{self.tag} not created",
+        )
         self._require(self._git("tag", self.tag), f"git tag {self.tag}")
         return f"tagged {self.tag}"
 
-    def _refuse_moved_head(self) -> None:
-        """NF-2026-02865: refuse to tag when HEAD is no longer the release commit.
+    def _read_head(self) -> str:
+        """The id HEAD names now; a failed read raises, never answers."""
 
-        An accept (manual or auto) that lands between the release commit and ``git tag``
-        would ship under the tag untested by the cut and absent from its notes. The commit
-        step recorded the release commit's id; HEAD must still be it, else the step fails
+        return self._require(self._git(*HEAD_COMMIT_ARGS), "git rev-parse HEAD").stdout.strip()
+
+    def _refuse_moved_head(
+        self, recorded: str | None, *, since: str, before: str, outcome: str
+    ) -> None:
+        """NF-2026-02865, NF-2026-03054: refuse to go on when HEAD is not ``recorded``.
+
+        An accept (manual or auto) that lands between the commit the cut tested (``since``)
+        and ``before`` would ship untested and absent from the notes. The step fails
         naming ``release_cut_in_progress`` and both ids. An unknown answer, an unreadable
-        HEAD or no recorded id, never tags.
+        HEAD or no recorded id never goes on.
         """
 
-        recorded = self.release_commit
         if not _is_commit_id(recorded):
             raise StepFailed(
-                f"{RELEASE_CUT_HEAD_MOVED}: no release commit id was recorded, so HEAD "
-                f"cannot be checked; {self.tag} not created"
+                f"{RELEASE_CUT_HEAD_MOVED}: no id of {since} was recorded, so HEAD "
+                f"cannot be checked; {outcome}"
             )
-        head = self._require(self._git(*HEAD_COMMIT_ARGS), "git rev-parse HEAD").stdout.strip()
+        head = self._read_head()
         if head != recorded:
             raise StepFailed(
-                f"{RELEASE_CUT_HEAD_MOVED}: HEAD moved from the release commit {recorded} to "
-                f"{head or 'an unreadable id'} before the tag, so a commit the cut never tested "
-                f"or noted would ship under {self.tag}; {self.tag} not created, "
+                f"{RELEASE_CUT_HEAD_MOVED}: HEAD moved from {since} {recorded} to "
+                f"{head or 'an unreadable id'} before {before}, so a commit the cut never "
+                f"tested or noted would ship in {self.tag}; {outcome}, "
                 "wait for the accept to finish and rerun the cut"
             )
 
