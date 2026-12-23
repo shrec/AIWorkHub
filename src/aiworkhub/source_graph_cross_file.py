@@ -12,8 +12,8 @@ this module (a top-level import back would be a cycle), and the test suite
 monkeypatches ``source_graph`` names, so a name captured at import time would
 leave those patches pointing at code the moved bodies no longer call --
 silently, with the tests still green.  Sibling moved helpers are re-bound the
-same way, so a patch of ``source_graph._python_dotted_calls`` still reaches the
-moved callers.
+same way, so a patch of ``source_graph._indexed_python_source`` still reaches
+the moved callers.
 
 The two wall-clock constants below are default arguments, which Python
 evaluates at import time, before any seam could run; they live here and
@@ -101,12 +101,13 @@ RESOLVE_PYTHON_IMPORTED_REFERENCES_SEAM_NAMES: tuple[str, ...] = (
     "sgast",
 )
 RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES: tuple[str, ...] = (
-    "_import_target_matches_file",
     "_indexed_python_source",
-    "_python_dotted_calls",
+    "_normalized_candidate_file",
+    "_normalized_import_target",
     "_python_imported_member_accesses",
     "json",
     "sgast",
+    "sgsi",
 )
 SELF_CALL_RE_SEAM_NAMES: tuple[str, ...] = ("re",)
 RESOLVE_PYTHON_SELF_METHOD_CALLS_SEAM_NAMES: tuple[str, ...] = (
@@ -862,12 +863,13 @@ def _resolve_python_imported_calls(
     # Seam preamble: ``RESOLVE_PYTHON_IMPORTED_CALLS_SEAM_NAMES``.
     from . import source_graph as _sg
 
-    _import_target_matches_file = _sg._import_target_matches_file
     _indexed_python_source = _sg._indexed_python_source
-    _python_dotted_calls = _sg._python_dotted_calls
+    _normalized_candidate_file = _sg._normalized_candidate_file
+    _normalized_import_target = _sg._normalized_import_target
     _python_imported_member_accesses = _sg._python_imported_member_accesses
     json = _sg.json
     sgast = _sg.sgast
+    sgsi = _sg.sgsi
 
     incremental_scope = changed_files is not None and affected_names is not None
     changed_files_json = json.dumps(sorted(changed_files or ()))
@@ -933,7 +935,8 @@ def _resolve_python_imported_calls(
     accesses_by_file: dict[
         str, dict[tuple[object, ...], frozenset[str]]
     ] = {}
-    candidates_by_name: dict[str, list[sqlite3.Row]] = {}
+    # Per target name: its candidate rows and one suffix index over their files.
+    candidates_by_name: dict[str, tuple[list[sqlite3.Row], sgsi.ImportFileIndex]] = {}
     resolved = 0
 
     for edge in unresolved:
@@ -963,15 +966,6 @@ def _resolve_python_imported_calls(
             if accesses is None:
                 source = _indexed_python_source(conn, repo_root, file_path)
                 accesses = _python_imported_member_accesses(source)
-                source_lines = source.splitlines()
-                for access_line in {
-                    key[1] for key in accesses if key[0] == "calls"
-                }:
-                    if 0 < access_line <= len(source_lines):
-                        # Preserve the established once-per-source-line
-                        # tokenization contract for callers that instrument
-                        # this bounded parsing pass.
-                        _python_dotted_calls(source_lines[access_line - 1])
                 accesses_by_file[file_path] = accesses
             line_number = int(edge["line"] or 0)
             matching_imports.extend(
@@ -1002,7 +996,7 @@ def _resolve_python_imported_calls(
         target_name = next(iter(target_names))
         candidates = candidates_by_name.get(target_name)
         if candidates is None:
-            candidates = conn.execute(
+            candidate_rows = conn.execute(
                 "SELECT e.file_path, e.qualname FROM entities e "
                 "JOIN files f ON f.file_path=e.file_path "
                 "WHERE e.name=? AND e.kind IN ('function','class') "
@@ -1010,18 +1004,19 @@ def _resolve_python_imported_calls(
                 "ORDER BY e.file_path, e.qualname",
                 (target_name,),
             ).fetchall()
+            candidates = candidate_rows, sgsi.ImportFileIndex(
+                _normalized_candidate_file(str(row["file_path"])) for row in candidate_rows
+            )
             candidates_by_name[target_name] = candidates
 
-        matched_candidates = []
-        for candidate in candidates:
-            candidate_file = str(candidate["file_path"])
-            for target in matching_imports:
-                module_target = target
-                if not str(edge["receiver_name"]):
-                    module_target = target.rsplit(".", 1)[0]
-                if _import_target_matches_file(module_target, candidate_file):
-                    matched_candidates.append(candidate)
-                    break
+        candidate_rows, candidate_index = candidates
+        positions: set[int] = set()
+        for target in matching_imports:
+            module_target = target
+            if not str(edge["receiver_name"]):
+                module_target = target.rsplit(".", 1)[0]
+            positions.update(candidate_index.matching(_normalized_import_target(module_target)))
+        matched_candidates = [candidate_rows[position] for position in sorted(positions)]
         if len(matched_candidates) != 1:
             continue
         if str(edge["evidence_label"]) == sgast.AMBIGUOUS:

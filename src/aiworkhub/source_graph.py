@@ -75,6 +75,7 @@ from . import source_graph_analytics as sganalytics
 from . import source_graph_insights as sginsights
 from . import source_graph_languages as sglanguages
 from . import source_graph_literal_index as sgliteral
+from . import source_graph_suffix_index as sgsi
 from . import source_graph_lsp as sglsp
 from . import source_graph_xlang as sgxlang
 # NF-2026-02651: cross-file edge resolution lives in source_graph_cross_file; each
@@ -2992,32 +2993,6 @@ def _import_target_matches_file(target: str, file_path: str) -> bool:
     return _normalized_import_matches_file(target_form, file_form)
 
 
-def _python_import_suffix_files(modules: list[str], suffix: str) -> list[str]:
-    """Files whose path ends at ``suffix``, never a bare stem.
-
-    ``import ast`` must not match ``source_graph_ast.py``. A suffix without a
-    directory component is not evidence.
-    """
-
-    if not suffix or "/" not in suffix:
-        return []
-    folded = suffix.casefold()
-    needle = "/" + folded
-    hits: list[str] = []
-    for path in modules:
-        stem = path.replace("\\", "/").casefold()
-        if stem.endswith(".py"):
-            stem = stem[:-3]
-        if (
-            stem == folded
-            or stem.endswith(needle)
-            or stem == folded + "/__init__"
-            or stem.endswith(needle + "/__init__")
-        ):
-            hits.append(path)
-    return hits
-
-
 def _python_import_dotted(importer: str, target: str) -> str | None:
     """The absolute dotted name a Python import names, or None when it has none.
 
@@ -3063,7 +3038,7 @@ def _python_import_scope_hit(importer: str, target: str, module_names: set[str])
 def _python_module_dotted_names(paths: set[str]) -> set[str]:
     """Every casefolded dotted suffix by which an import may name one of ``paths``.
 
-    Mirrors ``_python_import_suffix_files``: a suffix matches at a ``/``
+    Mirrors ``sgsi.PythonModuleIndex.files_at``: a suffix matches at a ``/``
     boundary of the stem, with or without a trailing ``/__init__``.
     """
 
@@ -3120,10 +3095,35 @@ def _resolver_scope(
     )
 
 
+def _python_import_context(conn: sqlite3.Connection) -> tuple[
+    sgsi.PythonModuleIndex, dict[str, str], dict[tuple[str, str], list[str]],
+]:
+    """One resolver pass's ``_python_import_destination`` inputs, read once."""
+
+    modules = sgsi.PythonModuleIndex([
+        str(row["file_path"]) for row in conn.execute(
+            "SELECT file_path FROM entities WHERE kind='module' ORDER BY file_path"
+        )
+    ])
+    module_qualnames = {
+        str(row["file_path"]): str(row["qualname"])
+        for row in conn.execute("SELECT file_path, qualname FROM entities WHERE kind='module'")
+    }
+    symbols: dict[tuple[str, str], list[str]] = {}
+    for row in conn.execute(
+        "SELECT file_path, name, qualname FROM entities "
+        "WHERE kind IN ('function', 'class', 'method')"
+    ):
+        symbols.setdefault((str(row["file_path"]), str(row["name"])), []).append(
+            str(row["qualname"])
+        )
+    return modules, module_qualnames, symbols
+
+
 def _python_import_destination(
     importer: str,
     target: str,
-    modules: list[str],
+    modules: sgsi.PythonModuleIndex,
     module_qualnames: dict[str, str],
     symbols: dict[tuple[str, str], list[str]],
 ) -> str | None:
@@ -3132,13 +3132,13 @@ def _python_import_destination(
     dotted = _python_import_dotted(importer, target)
     if not dotted:
         return None
-    hits = _python_import_suffix_files(modules, dotted.replace(".", "/"))
+    hits = modules.files_at(dotted.replace(".", "/"))
     if len(hits) == 1:
         return module_qualnames.get(hits[0])
     if "." not in dotted:
         return None
     module_name, symbol = dotted.rsplit(".", 1)
-    hits = _python_import_suffix_files(modules, module_name.replace(".", "/"))
+    hits = modules.files_at(module_name.replace(".", "/"))
     if len(hits) != 1:
         return None
     qualnames = symbols.get((hits[0], symbol), [])
@@ -3228,34 +3228,11 @@ def _resolve_python_import_edges(
         ).fetchall()
     if not rows:
         return 0
-    modules = [
-        str(row["file_path"])
-        for row in conn.execute(
-            "SELECT file_path FROM entities WHERE kind='module' ORDER BY file_path"
-        )
-    ]
-    module_qualnames = {
-        str(row["file_path"]): str(row["qualname"])
-        for row in conn.execute(
-            "SELECT file_path, qualname FROM entities WHERE kind='module'"
-        )
-    }
-    symbols: dict[tuple[str, str], list[str]] = {}
-    for row in conn.execute(
-        "SELECT file_path, name, qualname FROM entities "
-        "WHERE kind IN ('function', 'class', 'method')"
-    ):
-        symbols.setdefault((str(row["file_path"]), str(row["name"])), []).append(
-            str(row["qualname"])
-        )
+    context = _python_import_context(conn)
     resolved = 0
     for edge in rows:
         qualname = _python_import_destination(
-            str(edge["file_path"]),
-            str(edge["dst_name"] or ""),
-            modules,
-            module_qualnames,
-            symbols,
+            str(edge["file_path"]), str(edge["dst_name"] or ""), *context,
         )
         if not qualname:
             continue
@@ -3343,26 +3320,7 @@ def _resolve_python_annotation_edges(
         imported.setdefault((str(row["file_path"]), str(row["name"])), []).append(
             str(row["signature"])
         )
-    modules = [
-        str(row["file_path"])
-        for row in conn.execute(
-            "SELECT file_path FROM entities WHERE kind='module' ORDER BY file_path"
-        )
-    ]
-    module_qualnames = {
-        str(row["file_path"]): str(row["qualname"])
-        for row in conn.execute(
-            "SELECT file_path, qualname FROM entities WHERE kind='module'"
-        )
-    }
-    symbols: dict[tuple[str, str], list[str]] = {}
-    for row in conn.execute(
-        "SELECT file_path, name, qualname FROM entities "
-        "WHERE kind IN ('function', 'class', 'method')"
-    ):
-        symbols.setdefault((str(row["file_path"]), str(row["name"])), []).append(
-            str(row["qualname"])
-        )
+    context = _python_import_context(conn)
     resolved = 0
     for edge in rows:
         file_path = str(edge["file_path"])
@@ -3374,9 +3332,7 @@ def _resolve_python_annotation_edges(
             continue
         import_hits: list[str] = []
         for destination in imported.get((file_path, name), []):
-            qualname = _python_import_destination(
-                file_path, destination, modules, module_qualnames, symbols,
-            )
+            qualname = _python_import_destination(file_path, destination, *context)
             if qualname and qualname not in import_hits:
                 import_hits.append(qualname)
         chosen = None
@@ -3426,7 +3382,7 @@ def _resolve_javascript_import_bindings(
         if not changed_files and not affected_names:
             return 0
         names = set(affected_names or ())
-        changed = sorted(changed_files)
+        changed = sgsi.ImportFileIndex(map(_normalized_candidate_file, changed_files))
         matches: dict[str, bool] = {}
         unresolved = []
         for row in conn.execute(
@@ -3438,8 +3394,8 @@ def _resolve_javascript_import_bindings(
         ):
             target = str(row["dst_name"])
             if target not in matches:
-                matches[target] = target in names or any(
-                    _import_target_matches_file(target, path) for path in changed
+                matches[target] = target in names or bool(
+                    changed.matching(_normalized_import_target(target))
                 )
             if matches[target] or str(row["file_path"]) in changed_files:
                 unresolved.append(row)
@@ -3470,16 +3426,14 @@ def _resolve_javascript_import_bindings(
             "WHERE en.kind='module' AND f.language IN ('javascript', 'typescript')"
         )
     ]
+    index = sgsi.ImportFileIndex(_normalized_candidate_file(path) for path, _ in modules)
     candidates_by_target: dict[str, list[tuple[str, str]]] = {}
     resolved = 0
     for edge in unresolved:
         target = str(edge["dst_name"])
         candidates = candidates_by_target.get(target)
         if candidates is None:
-            candidates = [
-                (file_path, qualname) for file_path, qualname in modules
-                if _import_target_matches_file(target, file_path)
-            ]
+            candidates = [modules[i] for i in index.matching(_normalized_import_target(target))]
             candidates_by_target[target] = candidates
         if len(candidates) == 1:
             cur = conn.execute(

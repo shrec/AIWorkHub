@@ -1190,7 +1190,10 @@ def test_python_import_resolution_tokenizes_each_source_line_once(tmp_path, monk
 
     sg.build_index(repo, incremental=False)
 
-    assert tokenized_lines.count(call_line) == 1
+    # NF-2026-03079: the imported-calls pass no longer tokenizes access lines
+    # at all (the result was discarded; measured 0.08 s on 5,009 modules), so
+    # the contract is "at most once per source line".
+    assert tokenized_lines.count(call_line) <= 1
     conn = sg.connect(sg.resolve_db_path(repo), read_only=True)
     try:
         rows = conn.execute(
