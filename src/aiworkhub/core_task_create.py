@@ -144,6 +144,61 @@ def _create_payload_from_card(existing_card: Mapping[str, Any]) -> dict[str, Any
     }
 
 
+def immutable_input_violations(
+    repo: Any, entries: Any, declared_outputs: Any = (), has_depends_on: bool = False
+) -> list[tuple[str, str]]:
+    """``(entry, reason)`` for each immutable_inputs entry that can never be a workspace input.
+
+    NF-2026-00529: an entry is a repository-relative path. A provenance marker
+    such as ``canonical_head=<sha>``, an absolute path or one that climbs out
+    with ``..`` is not a path at all; a file that is neither in the canonical
+    repo nor covered by the card's own allowed_writes/required_outputs is only
+    acceptable when the card declares ``depends_on`` (a sibling may produce it).
+    Coverage is the worker scope gate's own matcher, imported not restated.
+    """
+    from pathlib import Path, PurePosixPath, PureWindowsPath
+
+    from . import worker_workspace
+
+    declared = [str(item) for item in declared_outputs if isinstance(item, str) and item.strip()]
+    try:
+        base: Path | None = Path(repo).resolve()
+    except OSError:
+        base = None
+    found: list[tuple[str, str]] = []
+    for raw in entries:
+        entry = str(raw)
+        rel = entry.strip().replace("\\", "/")
+        if "=" in rel:
+            reason = "not_a_repository_path:contains_equals"
+        elif (
+            not rel
+            or "\x00" in rel
+            or PurePosixPath(rel).is_absolute()
+            or PureWindowsPath(rel).is_absolute()
+            or PureWindowsPath(rel).drive
+        ):
+            reason = "not_repository_relative:absolute_or_empty"
+        elif ".." in rel.split("/"):
+            reason = "escapes_repository:parent_segment"
+        elif has_depends_on or any(ch in rel for ch in "*?["):
+            continue
+        else:
+            try:
+                present = base is not None and (base / rel).exists()
+            except OSError:
+                present = False
+            try:
+                written = bool(declared) and worker_workspace._matches(rel, declared)
+            except (worker_workspace.WorkspaceError, ValueError):
+                written = False
+            if present or written:
+                continue
+            reason = "missing_in_repo_and_not_produced_by_card"
+        found.append((entry, reason))
+    return found
+
+
 def create_task(
     task_id: str,
     title: str,
@@ -1025,6 +1080,21 @@ def create_task(
         depends_on2 = task_plan.normalize_depends_on(depends_on)
     except task_plan.TaskPlanError as exc:
         return _lifecycle_error(str(exc), 2)
+    # NF-2026-00529: an immutable_inputs entry that can never be a workspace
+    # input (a provenance marker, an absolute or escaping path, or a file nothing
+    # produces) blocks the worker at launch, so it is refused here instead.
+    invalid_inputs = immutable_input_violations(
+        repo_root(), immutable_inputs2, [*writes2, *outputs2], bool(depends_on2)
+    )
+    if invalid_inputs:
+        return {
+            **_lifecycle_error(
+                f"immutable_inputs_invalid:{invalid_inputs[0][0][:240]}:{invalid_inputs[0][1]}", 2
+            ),
+            "immutable_inputs_invalid": [
+                {"entry": entry[:240], "reason": reason} for entry, reason in invalid_inputs
+            ],
+        }
 
     # Codex routes expose ``thread_id`` while Claude's verified VS Code
     # manager descriptor exposes ``session_id``.  Both are exact originating
