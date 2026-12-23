@@ -11609,7 +11609,12 @@ def _run_host_readonly_git(
         raise OSError(f"windows_host_git_worktree_unverified:{exc}") from exc
     # The first half of the race argument above, checked rather than assumed:
     # the worker's modify grant goes only after its job is closed.
-    writers = appcontainer_writers(str(workspace.path))
+    # NF-2026-00041: over the worktree and every protected directory in it,
+    # which each got their own grant; a gate that cannot answer refuses.
+    try:
+        writers = appcontainer_writers(str(workspace.path))
+    except Exception as exc:
+        raise OSError(f"host_git_worktree_writers_unreadable:{type(exc).__name__}:{exc}") from exc
     if writers:
         raise OSError(f"host_git_worktree_still_container_writable:{','.join(writers)}")
     env = _git_environment()

@@ -23,6 +23,7 @@ gate; it will be wired in only after independent acceptance.
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import enum
 import hashlib
@@ -67,7 +68,9 @@ __all__ = [
     "build_command_line",
     "current_process_is_appcontainer",
     "derive_container_identity",
+    "discard_launch_profile",
     "launch_appcontainer",
+    "new_launch_scope",
     "platform_supported",
     "probe",
     "sandbox_unavailable_shell_head",
@@ -427,6 +430,32 @@ def _shared_sandbox_directory(path: str) -> bool:
     )
 
 
+@contextlib.contextmanager
+def _shared_dacl_lock(path: str):
+    """Serialize one DACL read-modify-write of a shared sandbox directory.
+
+    NF-2026-00041: every launch holds its own SID, so two launches rewriting
+    the same directory's DACL would drop each other's traverse ACE.  The lock
+    file sits beside the sandbox root, which no container SID can open.  Any
+    other path belongs to one launch and takes no lock.
+    """
+    root = _sandbox_root_of(path)
+    if not (_shared_sandbox_directory(path) and os.path.isdir(root)):
+        yield
+        return
+    from . import platform_io  # local import: cycle-safe
+
+    fd = platform_io.open_lock_file(Path(root).parent / "appcontainer_dacl.lock")
+    try:
+        platform_io.lock_fd(fd, blocking=True)
+        try:
+            yield
+        finally:
+            platform_io.unlock_fd(fd)
+    finally:
+        os.close(fd)
+
+
 def _request_traversal_anchor(value: str) -> str:
     """The sandbox root ``value`` resolves strictly inside, else "".
 
@@ -653,6 +682,11 @@ class AppContainerRequest:
     # refused before spawn (require_launcher_paths_reachable). Empty -- the
     # validation lane -- checks nothing.
     launcher_path_keys: Sequence[str] = ()
+    # NF-2026-00041: names this launch's own AppContainer SID.  Empty: the
+    # launcher draws a fresh one (new_launch_scope).  A caller that binds a
+    # pipe or deny ACE to the SID before launching (container_sid) passes the
+    # same scope here.  Never shared between two launches.
+    launch_scope: str = ""
 
 
 @dataclass(frozen=True)
@@ -719,6 +753,14 @@ class AppContainerLaunch:
     # Short private temp created so a nested LSP helper cwd fits CreateProcess.
     # Removed after grants are revoked. Not a grant on any other path.
     disposable_temp: str | None = field(default=None, repr=False)
+    # NF-2026-00041: the per-(repo, kind) capability persistent install-root
+    # grants named ("" when none did), and the release of this launch's own
+    # profile with the shared paths its SID traversed (``_Identity.release``).
+    shared_capability: str = field(default="", repr=False)
+    release_identity: Callable[[Sequence[str]], list[tuple[str, int]]] | None = field(
+        default=None, repr=False
+    )
+    identity_paths: list[str] = field(default_factory=list, repr=False)
     closed: bool = field(default=False, repr=False)
     _process_handle_owned: bool = field(default=True, init=False, repr=False)
     _job_handle_owned: bool = field(default=True, init=False, repr=False)
@@ -848,6 +890,18 @@ class AppContainerLaunch:
                 if grant.revoke_error is not None:
                     self.grant_revoke_failures.append((grant.path, grant.revoke_error))
             self.closed = not self._process_handle_owned and not self._job_handle_owned
+            # NF-2026-00041: this launch's own profile -- and its SID's ACEs on
+            # the shared paths it traversed -- go only once the job is closed,
+            # so no process of this SID outlives what it ran under.  Once.
+            release, self.release_identity = self.release_identity, None
+            if release is not None:
+                if self._job_handle_owned:
+                    self.release_identity = release
+                else:
+                    try:
+                        self.grant_revoke_failures.extend(release(self.identity_paths))
+                    except Exception:
+                        self.grant_revoke_failures.append((self.container_name, -1))
             if first_error is not None:
                 raise first_error
         finally:
@@ -865,6 +919,7 @@ class AppContainerLaunch:
             "creation_identity": self.creation_identity,
             "container_name": self.container_name,
             "container_sid": self.container_sid,
+            "shared_capability": self.shared_capability,
             "closed": self.closed,
             "outstanding_grants": [grant.path for grant in self.grants],
             "grant_revoke_failures": [
@@ -889,6 +944,16 @@ class _Identity:
     sid_string: str
     sid_token: Any
     created_profile: bool
+    # The boundary's own undo for the profile behind this SID (NF-2026-00041):
+    # ``release(paths)`` drops the SID's explicit ACEs on ``paths`` and deletes
+    # the profile, returning ``(path, win_error)`` failures.  ``None`` when the
+    # boundary created nothing to delete.  Only the launch that owns the SID
+    # calls it, after its job is closed.
+    release: Callable[[Sequence[str]], list[tuple[str, int]]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    # The SID is LocalAlloc'd (a derived capability), not a FreeSid one.
+    local_alloc: bool = False
 
 
 @dataclass
@@ -962,6 +1027,10 @@ class Win32Api(Protocol):
     def derive_identity(
         self, name: str, display_name: str, description: str
     ) -> _Identity: ...
+
+    # NF-2026-00041: the per-(repo, kind) capability SID persistent install-
+    # root grants name; released through free_identity like any identity.
+    def derive_capability_identity(self, name: str) -> _Identity: ...
 
     def free_identity(self, identity: _Identity) -> None: ...
 
@@ -1395,29 +1464,50 @@ _ALL_APPLICATION_PACKAGES_SID = b"\x01\x02\x00\x00\x00\x00\x00\x0f\x02\x00\x00\x
 # WRITE_OWNER, GENERIC_ALL and GENERIC_WRITE.
 _ANY_WRITE_RIGHTS = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x10000 | 0x40000 | 0x80000 | 0x50000000
 _PACKAGE_SID_PREFIX = b"\x00\x00\x00\x00\x00\x0f\x02\x00\x00\x00"  # S-1-15-2-*
+# S-1-15-3-*: a capability SID.  NF-2026-00041: the per-(repo, kind) shared
+# capability is only ever granted read/execute, so one that can write is
+# reported like a package SID: fail closed.
+_CAPABILITY_SID_PREFIX = b"\x00\x00\x00\x00\x00\x0f\x03\x00\x00\x00"
 
 
-def appcontainer_writers(path: str) -> list[str]:
-    """The package SIDs -- an AppContainer, or ALL APPLICATION PACKAGES
-    (S-1-15-2-*) -- that an allow ACE on ``path``, explicit or inherited,
-    inherit-only or not, gives any right to change it or what it holds.
-    ``[]`` off Windows.  A launch's revocable modify grant is exactly such an
-    ACE until :meth:`AppContainerLaunch.close` -- which first closes the
-    kill-on-close job -- revokes it."""
+def appcontainer_writers(
+    path: str, *, is_protected: Callable[[str], bool] | None = None
+) -> list[str]:
+    """The package or capability SIDs -- an AppContainer, ALL APPLICATION
+    PACKAGES (S-1-15-2-*) or a capability (S-1-15-3-*) -- that an allow ACE,
+    explicit or inherited, inherit-only or not, gives any right to change
+    ``path`` or what it holds; ``[]`` off Windows.  A launch's revocable
+    modify grant is exactly such an ACE until :meth:`AppContainerLaunch.close`
+    -- which first closes the kill-on-close job -- revokes it.
+
+    NF-2026-00041: a directory ``path`` is read with every protected directory
+    beneath it, since :func:`_with_protected_descendants` grants each of those
+    its own ACE that the ACE on ``path`` never reaches.  Same walk and bound
+    (``_DESCENDANT_WALK_LIMIT``) as the grant; past it, or on an unreadable
+    DACL, this raises instead of answering ``[]``.
+    """
     if os.name != "nt":
         return []
-    writers = []
-    for ace in snapshot_filesystem_acl(path).aces:
-        sid = ace.sid
-        if (
-            ace.ace_type == _ACCESS_ALLOWED_ACE_TYPE
-            and ace.mask & _ANY_WRITE_RIGHTS
-            and sid[2:12] == _PACKAGE_SID_PREFIX
-        ):
-            subauthorities = (
-                int.from_bytes(sid[8 + 4 * i: 12 + 4 * i], "little") for i in range(sid[1])
-            )
-            writers.append("S-1-15-" + "-".join(map(str, subauthorities)))
+    paths = [path]
+    if os.path.isdir(path):
+        if is_protected is None:
+            is_protected = _load_win32().dacl_protected
+        paths += _protected_descendants(path, is_protected)
+    writers: list[str] = []
+    for each in paths:
+        for ace in snapshot_filesystem_acl(each).aces:
+            sid = ace.sid
+            if (
+                ace.ace_type == _ACCESS_ALLOWED_ACE_TYPE
+                and ace.mask & _ANY_WRITE_RIGHTS
+                and sid[2:12] in (_PACKAGE_SID_PREFIX, _CAPABILITY_SID_PREFIX)
+            ):
+                subauthorities = (
+                    int.from_bytes(sid[8 + 4 * i: 12 + 4 * i], "little") for i in range(sid[1])
+                )
+                writer = "S-1-15-" + "-".join(map(str, subauthorities))
+                if writer not in writers:
+                    writers.append(writer)
     return writers
 
 
@@ -2002,35 +2092,71 @@ def sandbox_unavailable_shell_head(argv: Sequence[str]) -> str | None:
 
 
 def derive_container_identity(
-    repo_id: str, worker_kind: str
+    repo_id: str, worker_kind: str, launch_scope: str = ""
 ) -> tuple[str, str, str]:
     """Derive a deterministic ``(name, display_name, description)`` triple.
 
-    The AppContainer moniker is a repo-scoped, stable identifier derived from
-    ``repo_id`` and ``worker_kind`` so re-launches reuse the same profile.  The
-    result honours the AppContainer moniker constraints (<= 64 chars, RFC1035
-    label characters) for an arbitrarily long ``worker_kind``: the digest binds
-    the full identity, so truncating the label never collides distinct kinds.
+    The AppContainer moniker is derived from ``repo_id``, ``worker_kind`` and
+    -- NF-2026-00041 -- ``launch_scope``: :func:`launch_appcontainer` always
+    passes one (:func:`new_launch_scope` unless the caller bound a pipe to it
+    first), so two concurrent launches of one repo and kind never share a SID.
+    The result honours the AppContainer moniker constraints (<= 64 chars,
+    RFC1035 label characters) for an arbitrarily long ``worker_kind``: the
+    digest binds the full identity, so truncating the label never collides
+    distinct kinds or launches.
     """
     if not repo_id:
         raise ValueError("repo_id must be a non-empty string")
     if not worker_kind:
         raise ValueError("worker_kind must be a non-empty string")
     kind = _normalize_kind(worker_kind)
-    # Digest binds the full repo_id and raw worker_kind so two long kinds that
-    # share a truncated label still resolve to distinct, stable monikers.
-    digest = hashlib.sha256(
-        f"{repo_id}\x00{worker_kind}".encode()
-    ).hexdigest()[:_MONIKER_DIGEST_LENGTH]
+    # Digest binds the full repo_id, raw worker_kind and launch scope so two
+    # long kinds that share a truncated label still resolve to distinct,
+    # stable monikers.
+    identity = f"{repo_id}\x00{worker_kind}"
+    if launch_scope:
+        identity += f"\x00{launch_scope}"
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:_MONIKER_DIGEST_LENGTH]
     label_budget = _MONIKER_MAX_LENGTH - len(_MONIKER_PREFIX) - 1 - len(digest)
     label = _bound_label(kind, label_budget)
     name = f"{_MONIKER_PREFIX}{label}.{digest}"
     display_name = f"AIWorkHub {kind} worker"
     description = (
-        f"Repo-scoped AppContainer for the AIWorkHub {kind} native worker "
+        f"Launch-scoped AppContainer for the AIWorkHub {kind} native worker "
+        f"(repo {repo_id})."
+        if launch_scope
+        else f"Repo-scoped AppContainer for the AIWorkHub {kind} native worker "
         f"(repo {repo_id})."
     )
     return name, display_name, description
+
+
+# NF-2026-00041: a launch scope is opaque lowercase hex, bounded so the
+# moniker digest -- not the scope -- carries the length.
+_LAUNCH_SCOPE = re.compile(r"[0-9a-f]{16,64}")
+
+
+def new_launch_scope() -> str:
+    """A fresh, unguessable launch scope (128 bits) for one launch."""
+    return secrets.token_hex(16)
+
+
+def _require_launch_scope(launch_scope: str) -> None:
+    if not _LAUNCH_SCOPE.fullmatch(launch_scope or ""):
+        raise ValueError(
+            "launch_scope must be 16-64 lowercase hex characters (new_launch_scope)"
+        )
+
+
+def shared_capability_name(repo_id: str, worker_kind: str) -> str:
+    """NF-2026-00041: the capability every launch of ``(repo_id,
+    worker_kind)`` carries and persistent install-root read grants name.
+    Read-only by construction: :func:`_validate_grants` refuses a persistent
+    grant wider than read/execute or traverse."""
+    if not repo_id or not worker_kind:
+        raise ValueError("repo_id and worker_kind must be non-empty strings")
+    digest = hashlib.sha256(f"{repo_id}\x00{worker_kind}".encode()).hexdigest()
+    return f"{_MONIKER_PREFIX}shared.{digest[:_MONIKER_DIGEST_LENGTH]}"
 
 
 def _normalize_kind(worker_kind: str) -> str:
@@ -2540,8 +2666,11 @@ def _launch_prepared_appcontainer(
     cleanup = _CleanupStack()
     creation: _ProcessCreation | None = None
     try:
+        # NF-2026-00041: one AppContainer SID per launch.  A caller that bound
+        # a pipe or a deny ACE to the SID first passes that launch_scope; any
+        # other launch gets a fresh one, never the old (repo, kind) SID.
         name, display_name, description = derive_container_identity(
-            request.repo_id, request.worker_kind
+            request.repo_id, request.worker_kind, request.launch_scope or new_launch_scope()
         )
         command_line = build_command_line(request.argv)
         executable = request.executable or str(request.argv[0])
@@ -2561,38 +2690,43 @@ def _launch_prepared_appcontainer(
             lambda: api.derive_identity(name, display_name, description),
         )
         cleanup.push_always(lambda: api.free_identity(identity))
+        # NF-2026-00041: this SID is this launch's alone (``launch_scope``), so
+        # its profile and every ACE it holds go with the launch.  LIFO: on a
+        # failure the release runs after every revoke and handle close below.
+        identity_paths: list[str] = []
+        if identity.release is not None:
+            cleanup.push_on_failure(lambda: identity.release(identity_paths))
 
-        # Grants go to exactly this launch's container SID -- never to ALL
-        # APPLICATION PACKAGES -- and are in force before the child exists.
-        # A revocable grant is undone on any failure below (LIFO, so nested
-        # paths restore correctly) and otherwise by AppContainerLaunch.close.
+        # Request-scoped grants go to exactly this launch's container SID --
+        # never to ALL APPLICATION PACKAGES -- and are in force before the
+        # child exists.  A revocable grant is undone on any failure below
+        # (LIFO, so nested paths restore correctly) and otherwise by
+        # AppContainerLaunch.close.
         #
         # A revoke removes this SID's explicit ACEs from the path's CURRENT
         # DACL, so a concurrent edit by anyone else survives it and an ACE a
-        # crashed launch left behind is cleaned up; the price is that a
-        # revocable grant owns every explicit ACE of its SID on that path, so
-        # revocable (per-request) and persistent (install root) paths must
-        # stay disjoint, as the supervisor's wiring keeps them.
+        # crashed launch left behind is cleaned up.
         #
-        # Persistent vs revoked, measured on Windows 11 26200 (inheritable
-        # grant, then revoke, DACL byte-exact afterwards, 3 runs each):
-        #   whole npm global dir, 210 entries ...... grant ~20 ms, revoke ~20 ms
-        #   one npm package (opencode-ai), 14 ...... grant ~2 ms,  revoke ~2 ms
-        #   a .cmd shim (file) ..................... grant <1 ms,  revoke <1 ms
-        #   worktree-sized tree, 1364 entries ...... grant ~130 ms, revoke ~120 ms
-        # Cost alone never justifies persistence.  Sharing does: every worker
-        # of one repo+kind uses the same SID and the same install root, so a
-        # revocable grant there would let the first launch to close remove the
-        # ACE from under a still-running sibling.  Provider
-        # install roots (read-only, public code) are therefore granted
-        # persistent + idempotent, and so is the traverse ACE on the shared
-        # sandbox root (:func:`_shared_sandbox_directory`); the per-request
-        # worktree, HOME and temp -- used by exactly one launch at a time --
-        # are always revoked.
-        # ponytail: two *different* SIDs persistently granting the same root
-        # within the same few ms can lose one ACE (read-modify-write DACL); that
-        # launch fails closed with access denied and the next one re-grants.
-        # Serialize grants behind a machine-wide mutex if that is ever seen.
+        # NF-2026-00041: the container SID used to be per (repo, kind), so two
+        # concurrent workers of one repo and adapter shared it and each could
+        # open the other's worktree, HOME and temp while both grants were
+        # live.  Each launch now has its own SID (derive_container_identity's
+        # ``launch_scope``), so a sibling's modify ACE names a SID that is not
+        # in this token.  Persistent grants split by shape:
+        #   * an install-root read grant (inheritable) goes to ONE capability
+        #     SID per (repo, kind) (:func:`shared_capability_name`) that every
+        #     launch of that pair carries: granted once, then found satisfied
+        #     and never rewritten, so no per-launch propagation over the tree
+        #     and no ACE per launch.  Measured on Windows 11 26200
+        #     (inheritable grant, then revoke): whole npm global dir, 210
+        #     entries ~20 ms each way; worktree-sized tree, 1364 entries
+        #     ~130 ms / ~120 ms -- the per-launch cost re-granting per SID
+        #     would add to every launch, and a site-packages tree is larger.
+        #   * a non-inheritable traverse of the shared sandbox root
+        #     (:func:`_shared_sandbox_directory`, one object, <1 ms) goes to
+        #     this launch's SID and leaves with its profile on close
+        #     (``identity.release``), so ACEs never accumulate there.
+        # Launches rewrite that one DACL concurrently: _shared_dacl_lock.
         #
         # ``grant_plan`` is the request's grants plus, after each revocable
         # directory, the protected directories beneath it
@@ -2601,13 +2735,31 @@ def _launch_prepared_appcontainer(
         # them exactly like the directory they came from.
         grants: list[_PathGrant] = []
         persistent_grants: list[tuple[str, str]] = []
+        capability = shared_capability_name(request.repo_id, request.worker_kind)
+        shared: _Identity | None = None
         for grant in grant_plan:
+            holder = identity
+            if grant.persistent and grant.access != "traverse":
+                if grant.access != "read_execute":
+                    # Every launch of this repo and kind holds the shared
+                    # capability: it is never given a right to change a path.
+                    raise AppContainerError(
+                        AppContainerReason.INVALID_REQUEST,
+                        detail=f"a persistent grant is read/execute only: {grant.path!r}.",
+                    )
+                if shared is None:
+                    shared = _step(
+                        "derive_capability_sids",
+                        partial(api.derive_capability_identity, capability),
+                    )
+                    cleanup.push_always(partial(api.free_identity, shared))
+                holder = shared
             try:
                 applied: _PathGrant = _step(
                     "grant_path_access",
                     partial(
                         api.grant_path_access,
-                        identity,
+                        holder,
                         grant.path,
                         grant.access,
                         persistent=grant.persistent,
@@ -2618,15 +2770,22 @@ def _launch_prepared_appcontainer(
                 raise
             if grant.persistent:
                 persistent_grants.append((grant.path, applied.satisfied_by or "granted"))
+                if holder is identity and not applied.satisfied_by:
+                    identity_paths.append(grant.path)
             else:
                 grants.append(applied)
                 cleanup.push_on_failure(partial(api.revoke_path_access, applied))
 
+        # NF-2026-00041: the shared capability goes into the token exactly when
+        # a persistent install-root grant named it; it confers nothing else.
+        token_capabilities = (
+            (*request.capability_sids, capability)
+            if shared is not None
+            else request.capability_sids
+        )
         sec_caps = _step(
             "build_security_capabilities",
-            lambda: api.build_security_capabilities(
-                identity, request.capability_sids
-            ),
+            lambda: api.build_security_capabilities(identity, token_capabilities),
         )
         # The capability SIDs derived above are OS-allocated and owned by us;
         # free them on both success and failure.  As an ``always`` action this
@@ -2727,6 +2886,9 @@ def _launch_prepared_appcontainer(
         grants=grants,
         persistent_grants=persistent_grants,
         disposable_temp=helper_temp,
+        shared_capability=capability if shared is not None else "",
+        release_identity=identity.release,
+        identity_paths=identity_paths,
     )
 
 
@@ -2787,6 +2949,11 @@ def _validate_request(request: AppContainerRequest) -> None:
         raise AppContainerError(
             AppContainerReason.INVALID_REQUEST,
             detail="repo_id and worker_kind are required.",
+        )
+    if request.launch_scope and not _LAUNCH_SCOPE.fullmatch(request.launch_scope):
+        raise AppContainerError(
+            AppContainerReason.INVALID_REQUEST,
+            detail="launch_scope must be 16-64 lowercase hex characters (new_launch_scope).",
         )
     if request.environment is not None:
         _validate_environment(request.environment)
@@ -3674,6 +3841,9 @@ class _CtypesWin32Api:
     ) -> _Identity:
         max_attempts = 3
         create_failure: _Win32Failure | None = None
+        # NF-2026-00041: every identity carries the release of its own
+        # profile; the launch that owns it calls it on close, never earlier.
+        release = partial(self._release_launch_profile, name)
         for attempt in range(max_attempts):
             sid = wintypes.LPVOID()
             hr = self._userenv.CreateAppContainerProfile(
@@ -3681,7 +3851,7 @@ class _CtypesWin32Api:
             )
             if hr == 0:
                 sid_string = self._sid_to_string(sid)
-                return _Identity(name, display_name, sid_string, sid, True)
+                return _Identity(name, display_name, sid_string, sid, True, release=release)
             if hr == _HRESULT_ALREADY_EXISTS:
                 derive_hr = self._userenv.DeriveAppContainerSidFromAppContainerName(
                     name, ctypes.byref(sid)
@@ -3693,7 +3863,7 @@ class _CtypesWin32Api:
                         f"hr=0x{derive_hr & 0xFFFFFFFF:08x}",
                     )
                 sid_string = self._sid_to_string(sid)
-                return _Identity(name, display_name, sid_string, sid, False)
+                return _Identity(name, display_name, sid_string, sid, False, release=release)
             if create_failure is None:
                 create_failure = _Win32Failure(
                     hr & 0xFFFF,
@@ -3705,14 +3875,60 @@ class _CtypesWin32Api:
             )
             if derive_hr == 0:
                 sid_string = self._sid_to_string(sid)
-                return _Identity(name, display_name, sid_string, sid, False)
+                return _Identity(name, display_name, sid_string, sid, False, release=release)
             if attempt < max_attempts - 1:
                 time.sleep(random.uniform(0.05, 0.2))
         raise create_failure
 
+    def derive_capability_identity(self, name: str) -> _Identity:
+        """NF-2026-00041: the capability SID ``name`` derives, as an identity a
+        persistent grant can name.  Every launch of one repo and kind carries
+        this capability, so one ACE per install root serves all of them while
+        each launch keeps its own AppContainer SID."""
+        sid = self._derive_capability_sid(name)
+        return _Identity(name, name, self._sid_to_string(sid), sid, False, local_alloc=True)
+
+    def _release_launch_profile(
+        self, name: str, paths: Sequence[str]
+    ) -> list[tuple[str, int]]:
+        """Remove this profile SID's explicit ACEs from ``paths`` (its
+        non-inheritable persistent traverse grants), then delete the profile.
+        One revoke per path plus one delete; never raises; returns failures."""
+        failures: list[tuple[str, int]] = []
+        try:
+            if paths:
+                sid = wintypes.LPVOID()
+                hr = self._userenv.DeriveAppContainerSidFromAppContainerName(
+                    name, ctypes.byref(sid)
+                )
+                if hr != 0:
+                    failures.extend((path, (hr & 0xFFFF) or -1) for path in paths)
+                else:
+                    try:
+                        sid_bytes = ctypes.string_at(sid, self._advapi32.GetLengthSid(sid))
+                    finally:
+                        self._advapi32.FreeSid(sid)
+                    for path in paths:
+                        grant = _PathGrant(path, "traverse", sid_bytes, inheritable=False)
+                        self.revoke_path_access(grant)
+                        if grant.revoke_error is not None:
+                            failures.append((path, grant.revoke_error))
+            delete = self._userenv.DeleteAppContainerProfile
+            delete.restype = ctypes.c_long
+            delete.argtypes = [wintypes.LPCWSTR]
+            hr = delete(name)
+            if hr != 0:
+                failures.append((f"appcontainer_profile:{name}", (hr & 0xFFFF) or -1))
+        except Exception:
+            failures.append((f"appcontainer_profile:{name}", -1))
+        return failures
+
     def free_identity(self, identity: _Identity) -> None:
         if identity.sid_token:
-            self._advapi32.FreeSid(identity.sid_token)
+            if identity.local_alloc:
+                self._kernel32.LocalFree(identity.sid_token)
+            else:
+                self._advapi32.FreeSid(identity.sid_token)
             identity.sid_token = None
 
     def _sid_to_string(self, sid: Any) -> str:
@@ -3772,17 +3988,18 @@ class _CtypesWin32Api:
             satisfied_by = self._grant_already_satisfied(sid, path, mask, inherit)
             if satisfied_by:
                 return _PathGrant(path, access, satisfied_by=satisfied_by)
-        changed = self._set_sid_entry(
-            path, sid, _GRANT_ACCESS, mask, inherit, "grant_path_access",
-            # Only an inheritable ACE needs the propagating write; the ancestor
-            # traverse chain reaches no descendant (NF-2026-01020).
-            propagates=bool(inherit),
-            denied_detail=(
-                _all_packages_grant_hint(path)
-                if persistent and access == "read_execute"
-                else ""
-            ),
-        )
+        with _shared_dacl_lock(path):
+            changed = self._set_sid_entry(
+                path, sid, _GRANT_ACCESS, mask, inherit, "grant_path_access",
+                # Only an inheritable ACE needs the propagating write; the
+                # ancestor traverse chain reaches no descendant (NF-2026-01020).
+                propagates=bool(inherit),
+                denied_detail=(
+                    _all_packages_grant_hint(path)
+                    if persistent and access == "read_execute"
+                    else ""
+                ),
+            )
         return _PathGrant(
             path,
             access,
@@ -3801,13 +4018,15 @@ class _CtypesWin32Api:
             return
         sid, grant.restore = grant.restore, None
         try:
-            self._set_sid_entry(
-                grant.path, sid, _REVOKE_ACCESS, 0, 0, "revoke_path_access",
-                # What was granted decides how it is withdrawn: an inheritable
-                # ACE has to be taken back off the descendants that inherited
-                # it, a traverse ACE never reached one (NF-2026-01020).
-                propagates=grant.inheritable,
-            )
+            with _shared_dacl_lock(grant.path):
+                self._set_sid_entry(
+                    grant.path, sid, _REVOKE_ACCESS, 0, 0, "revoke_path_access",
+                    # What was granted decides how it is withdrawn: an
+                    # inheritable ACE has to be taken back off the descendants
+                    # that inherited it, a traverse ACE never reached one
+                    # (NF-2026-01020).
+                    propagates=grant.inheritable,
+                )
         except _Win32Failure as exc:
             grant.revoke_error = exc.win_error or -1
         except Exception:
@@ -4820,16 +5039,53 @@ def worker_pipe_sddl(owner_sid: str, container_sid: str, container_access: str =
     return f"D:P(A;;GA;;;{owner_sid})(A;;{container_access};;;{container_sid})"
 
 
-def container_sid(repo_id: str, worker_kind: str, *, api: Win32Api | None = None) -> str:
-    """The SID :func:`launch_appcontainer` confines ``(repo_id, worker_kind)``
-    to -- the same derivation, creating the profile if it is missing."""
+def container_sid(
+    repo_id: str,
+    worker_kind: str,
+    *,
+    launch_scope: str = "",
+    api: Win32Api | None = None,
+) -> str:
+    """The SID :func:`launch_appcontainer` confines the launch ``(repo_id,
+    worker_kind, launch_scope)`` to -- the same derivation, creating the
+    profile if it is missing.  NF-2026-00041: a caller that binds a pipe or a
+    deny ACE to the SID before the launch passes the same ``launch_scope`` it
+    puts on the request; an empty one is refused, since no later launch could
+    ever run under it."""
+    _require_launch_scope(launch_scope)
     boundary = api if api is not None else _load_win32()
     identity: _Identity = _step(
         "derive_appcontainer_sid",
-        lambda: boundary.derive_identity(*derive_container_identity(repo_id, worker_kind)),
+        lambda: boundary.derive_identity(
+            *derive_container_identity(repo_id, worker_kind, launch_scope)
+        ),
     )
     try:
         return identity.sid_string
+    finally:
+        boundary.free_identity(identity)
+
+
+def discard_launch_profile(
+    repo_id: str, worker_kind: str, launch_scope: str, *, api: Win32Api | None = None
+) -> None:
+    """Delete the per-launch profile :func:`container_sid` created for a
+    launch that never started (its caller failed before
+    :func:`launch_appcontainer`).  Best effort, bounded to one profile; never
+    raises: a launch that did start owns its profile and deletes it on close."""
+    try:
+        _require_launch_scope(launch_scope)
+        boundary = api if api is not None else _load_win32()
+        identity = boundary.derive_identity(
+            *derive_container_identity(repo_id, worker_kind, launch_scope)
+        )
+    except Exception:
+        return
+    try:
+        if identity.release is not None:
+            identity.release(())
+    except Exception:
+        pass
     finally:
         boundary.free_identity(identity)
 

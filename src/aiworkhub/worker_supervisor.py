@@ -687,6 +687,18 @@ def _launch_appcontainer_process(
     if bridge_spec is not None and not isinstance(bridge_spec, dict):
         raise ValueError("invalid_worker_mcp_bridge")
     launch: windows_appcontainer.AppContainerLaunch | None = None
+    # NF-2026-00041: this launch's own AppContainer SID -- never the SID of
+    # a concurrent worker of the same repo and adapter.  The pipe, relay and
+    # deny ACEs are bound to it before the launch; if the launch never starts,
+    # the profile container_sid created is discarded below.
+    launch_scope = windows_appcontainer.new_launch_scope()
+    scope_bound: list[bool] = []
+
+    def _bound_sid() -> str:
+        scope_bound.append(True)
+        return windows_appcontainer.container_sid(
+            repo_id, worker_kind, launch_scope=launch_scope
+        )
     pipe: Any = None
     bridge: _WorkerMcpBridge | None = None
     stdin_write_fd: int | None = None
@@ -726,13 +738,13 @@ def _launch_appcontainer_process(
                 from linux_read_roots import apply_appcontainer_deny  # type: ignore[no-redef]
             deny_refused = apply_appcontainer_deny(
                 list(spec["deny_read_paths"]),
-                windows_appcontainer.container_sid(repo_id, worker_kind),
+                _bound_sid(),
                 roots=list(spec.get("deny_read_roots") or ()),
             )
             if deny_refused:
                 raise ValueError(f"deny_read_ace_refused:{deny_refused[0]}"[:240])
         if bridge_spec is not None:
-            sid = windows_appcontainer.container_sid(repo_id, worker_kind)
+            sid = _bound_sid()
             # The pipe exists before the worker does, so its MCP shim finds it.
             pipe = windows_appcontainer.WorkerPipe(str(bridge_spec["pipe"]), sid)
             # Checked before the worker exists: every input the host server
@@ -761,6 +773,8 @@ def _launch_appcontainer_process(
             # home/temp key in it must be granted modify or the launch is
             # refused before spawn (appcontainer_path_unreachable:<KEY>).
             launcher_path_keys=windows_appcontainer.launcher_set_path_keys(environment),
+            # NF-2026-00041: the SID the pipe, relay and deny ACEs above name.
+            launch_scope=launch_scope,
         )
         launch = windows_appcontainer.launch_appcontainer(request)
         if bridge is not None:
@@ -800,6 +814,10 @@ def _launch_appcontainer_process(
                 launch.close()
             except Exception:
                 pass
+        elif scope_bound:
+            # NF-2026-00041: container_sid created this launch's profile; a
+            # launch that never started cannot delete it on close.
+            windows_appcontainer.discard_launch_profile(repo_id, worker_kind, launch_scope)
         for fd in fds:
             try:
                 os.close(fd)

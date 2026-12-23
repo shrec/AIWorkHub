@@ -128,6 +128,11 @@ class FakeWin32Api:
         self.exit_code = 0
         self.lifecycle_creations: list[_ProcessCreation] = []
         self.dacl_queries: list[str] = []
+        self.capability_identity: _Identity | None = None
+        self.capability_freed = False
+        self.capability_names: list[str] = []
+        # (sid_string, path, access, persistent) per grant, in order.
+        self.grant_holders: list[tuple[str, str, str, bool]] = []
 
     def _token(self) -> int:
         self._counter += 1
@@ -147,7 +152,19 @@ class FakeWin32Api:
         )
         return self.identity
 
+    def derive_capability_identity(self, name):
+        # NF-2026-00041: the per-(repo, kind) capability persistent install-
+        # root grants name.  Recorded off ``events`` so unwind sequences stay.
+        self.capability_names.append(name)
+        self.capability_identity = _Identity(
+            name, name, f"S-1-15-3-1024-{self._token()}", self._token(), False
+        )
+        return self.capability_identity
+
     def free_identity(self, identity):
+        if identity is not None and identity is self.capability_identity:
+            self.capability_freed = True
+            return
         self.events.append("free_identity")
         self.identity_freed = True
 
@@ -160,7 +177,10 @@ class FakeWin32Api:
         self.grant_attempts += 1
         if self.grant_attempts == self.fail_grant_attempt:
             raise _Win32Failure(5, "grant_path_access", f"forced-grant {path}")
-        assert identity is self.identity, "grant must target this launch's SID"
+        assert identity is self.identity or (
+            persistent and identity is self.capability_identity
+        ), "grant must target this launch's SID (or, persistent, the shared capability)"
+        self.grant_holders.append((identity.sid_string, path, access, persistent))
         self.events.append(f"grant:{access}:{path}")
         return _PathGrant(path, access, None if persistent else ("dacl", path))
 
@@ -283,6 +303,8 @@ def assert_no_leak(fake: FakeWin32Api) -> None:
     """Assert every allocated resource was released and no child escaped."""
     if fake.identity is not None:
         assert fake.identity_freed, "SID/profile memory not freed"
+    if fake.capability_identity is not None:
+        assert fake.capability_freed, "shared capability SID not freed"
     if fake.security is not None:
         assert fake.security_freed, "capability SIDs not freed"
     if fake.job is not None:
@@ -330,16 +352,22 @@ def test_launch_success_owns_child_before_return():
     assert not fake.process_handle_closed
 
 
-def test_creation_identity_is_deterministic_per_repo_and_kind():
-    a = launch_appcontainer(make_request(), api=FakeWin32Api())
-    b = launch_appcontainer(make_request(), api=FakeWin32Api())
+def test_creation_identity_is_deterministic_per_launch_scope():
+    # NF-2026-00041: deterministic per (repo, kind, launch_scope) -- one
+    # scope is one launch -- and never shared by two unscoped launches.
+    scope = wac.new_launch_scope()
+    a = launch_appcontainer(make_request(launch_scope=scope), api=FakeWin32Api())
+    b = launch_appcontainer(make_request(launch_scope=scope), api=FakeWin32Api())
     assert a.container_name == b.container_name
     assert a.creation_identity == b.creation_identity
 
     other = launch_appcontainer(
-        make_request(worker_kind="grok_kilo_cli"), api=FakeWin32Api()
+        make_request(worker_kind="grok_kilo_cli", launch_scope=scope), api=FakeWin32Api()
     )
     assert other.container_name != a.container_name
+    first = launch_appcontainer(make_request(), api=FakeWin32Api())
+    second = launch_appcontainer(make_request(), api=FakeWin32Api())
+    assert first.container_name != second.container_name
 
 
 def test_handle_inheritance_and_creation_flags():
@@ -3843,7 +3871,9 @@ def test_a_contained_process_cannot_add_an_instance_to_a_relay_pipe(tmp_path):
     if not probe.available:
         pytest.skip(f"AppContainer unavailable: {probe.detail}")
     repo_id, worker_kind = "aiworkhub-probe", "probe"
-    sid = wac.container_sid(repo_id, worker_kind)
+    # NF-2026-00041: the pipe is bound to this launch's own SID.
+    launch_scope = wac.new_launch_scope()
+    sid = wac.container_sid(repo_id, worker_kind, launch_scope=launch_scope)
     name = wac.new_worker_pipe_name("pytest")
     system32 = os.path.join(os.environ["SystemRoot"], "System32")
     script = _PIPE_INSTANCE_PROBE.replace("{name}", name[9:]).replace("{instances}", "3")
@@ -3866,6 +3896,7 @@ def test_a_contained_process_cannot_add_an_instance_to_a_relay_pipe(tmp_path):
                 ],
                 repo_id=repo_id,
                 worker_kind=worker_kind,
+                launch_scope=launch_scope,
                 working_directory=system32,
                 environment=env,
                 stdin_handle=msvcrt.get_osfhandle(fds[0]),

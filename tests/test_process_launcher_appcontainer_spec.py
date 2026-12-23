@@ -1083,7 +1083,10 @@ def _patch_bridge_seams(monkeypatch):
     monkeypatch.setattr(
         worker_supervisor.windows_appcontainer,
         "container_sid",
-        lambda repo_id, worker_kind: f"S-1-15-2-{len(repo_id)}-{len(worker_kind)}",
+        # NF-2026-00041: the supervisor binds the pipe to its launch's SID.
+        lambda repo_id, worker_kind, *, launch_scope: (
+            f"S-1-15-2-{len(repo_id)}-{len(worker_kind)}"
+        ),
     )
     monkeypatch.setattr(worker_supervisor, "_WorkerMcpBridge", _RecordingBridge)
     return bridges
