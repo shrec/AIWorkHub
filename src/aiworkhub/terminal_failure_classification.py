@@ -1121,6 +1121,110 @@ def safe_error_text(*, state: str | None, exit_code: int | None, error: str | No
 
 
 # --------------------------------------------------------------------------- #
+# CANCELLATION CAUSE (NF-2026-00744).
+#
+# A cancel carried its reason only on the ``cancel_requested`` row; the terminal
+# projection dropped it, so a manager cancel such as
+# ``token_economy_nonprogress:...`` ended as ``cancelled:unclassified`` and
+# retry/routing/cost accounting had to infer why. The initiator is a closed
+# vocabulary the CALLER asserts; anything else is ``unknown``, never guessed
+# from the reason text. The exact reason (the caller's own in-process argument,
+# already persisted bounded on the cancel row) travels bounded in its own
+# ``cancel_reason`` field. The cause is CLOSED like every other code here: the
+# reason's leading token is RECOGNISED against ``CANCEL_CAUSE_CODES`` and the
+# tuple's own element is returned, so ``error`` never carries a caller byte; an
+# unregistered head is ``unclassified``.
+CANCEL_INITIATORS: tuple[str, ...] = ("manager", "system", "user", "provider")
+CANCEL_INITIATOR_UNKNOWN = "unknown"
+MAX_CANCEL_REASON_CHARS = 300
+CANCEL_CAUSE_FIELDS: tuple[str, ...] = ("cancel_initiator", "cancel_reason", "cancel_cause")
+# The editor host's own request-cancelled refusal(s), a named subset of its transport codes.
+_EDITOR_HOST_CANCEL_CODES: tuple[str, ...] = tuple(
+    code for code in _VSCODE_LM_TRANSPORT_CODES if code.endswith("_request_cancelled")
+)
+# Mechanical cancel causes a caller states as the reason's leading token:
+# the manager's token-economy non-progress cancel, ``ProcessManager.cancel``'s
+# default, the launcher's own cancel verdict, and the zero-delta tripwire's
+# ``launch_zero_delta.ZERO_DELTA_ENFORCE_REASON`` (identity asserted by test).
+CANCEL_CAUSE_CODES: tuple[str, ...] = (
+    "token_economy_nonprogress",
+    "owner_cancelled",
+    "worker_cancelled",
+    "stalled_no_edit",
+) + _EDITOR_HOST_CANCEL_CODES
+_CANCEL_TOKEN_SPLIT = re.compile(r"[^a-z0-9_]+")
+_MAX_CANCEL_SCAN_CHARS = 4096
+
+
+def cancel_initiator(value: object) -> str:
+    """This module's own initiator constant equal to ``value``, else ``unknown``."""
+    text = str(value or "").strip().lower()
+    for known in CANCEL_INITIATORS:
+        if known == text:
+            return known
+    return CANCEL_INITIATOR_UNKNOWN
+
+
+def bounded_cancel_reason(value: object) -> str:
+    """The exact cancel reason, bounded to the cancel row's 300 chars, printable only."""
+    text = "" if value is None else str(value)
+    return "".join(ch for ch in text[:MAX_CANCEL_REASON_CHARS] if ch.isprintable())
+
+
+def _editor_host_cancel_code(*texts: object) -> str | None:
+    """The editor host's own request-cancelled constant, matched as a whole token."""
+    for text in texts:
+        for token in _CANCEL_TOKEN_SPLIT.split(str(text or "")[:_MAX_CANCEL_SCAN_CHARS].lower()):
+            for code in _EDITOR_HOST_CANCEL_CODES:
+                if code == token:
+                    return code
+    return None
+
+
+def _registered_cancel_cause(head: str) -> str:
+    for code in CANCEL_CAUSE_CODES:
+        if code == head:
+            return code
+    return _UNCLASSIFIED
+
+
+def cancel_cause_applies(state: object, error: object = None) -> bool:
+    """A cancelled terminal state, or an editor-host request-cancelled refusal."""
+    state_norm = str(state or "").strip().lower()
+    return state_norm in _CANCELLED_STATES or _editor_host_cancel_code(error) is not None
+
+
+def cancel_cause(*, initiator: object = None, reason: object = None, error: object = None) -> dict[str, str]:
+    """``cancel_initiator``/``cancel_reason``/``cancel_cause`` for one cancellation.
+
+    ``cancel_cause`` is the editor host's request-cancelled constant when the
+    reason or the terminal error carries it, else the registered constant equal
+    to the reason's leading ``:`` token (e.g. ``token_economy_nonprogress``),
+    else ``unclassified``: no reason, or an unregistered one, is never promoted
+    to a cause.
+    """
+    reason_text = bounded_cancel_reason(reason)
+    code = _editor_host_cancel_code(reason_text, error)
+    if code is None:
+        code = _registered_cancel_cause(reason_text.split(":", 1)[0].strip())
+    return {
+        "cancel_initiator": cancel_initiator(initiator),
+        "cancel_reason": reason_text,
+        "cancel_cause": code,
+    }
+
+
+def cancelled_terminal_error(cause: Mapping[str, Any], *, exit_code: int | None) -> str | None:
+    """``cancelled:<cause>[:exit_code=<n>]`` for a registered cause, else ``None``."""
+    code = _registered_cancel_cause(str(cause.get("cancel_cause") or ""))
+    if code == _UNCLASSIFIED:
+        return None
+    return _assemble_diagnostic(
+        "cancelled", code=code, exit_code=normalize_exit_code(exit_code), http_status=None,
+    )
+
+
+# --------------------------------------------------------------------------- #
 # FINALIZER RETRY CLASSIFICATION.
 #
 # Moved here from process_launcher (whose descending size ratchet forced the

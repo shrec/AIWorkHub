@@ -59,7 +59,7 @@ from . import process_launcher_ext15
 from . import process_launcher_ext16
 from . import process_launcher_ext17
 from . import process_launcher_ext18
-from . import process_launcher_ext19
+from . import process_launcher_ext19, process_launcher_ext21
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -10443,9 +10443,9 @@ class ProcessManager:
                             "stall_last_meaningful_progress_epoch": supervisor_status.get(
                                 "last_meaningful_progress_epoch"
                             ),
-                            "stall_last_progress_sequence": (
-                                _meaningful_progress_sequence(supervisor_status)
-                            ),
+                            "stall_last_progress_sequence": _meaningful_progress_sequence(supervisor_status),
+                            **process_launcher_ext21.terminal_cancel_cause(  # NF-2026-00744
+                                self, request_id, terminal_state, error),
                             "stall_heartbeat_seq": supervisor_status.get("heartbeat_seq"),
                             "stall_stdout_bytes": supervisor_status.get("stdout_bytes"),
                             "stall_stderr_bytes": supervisor_status.get("stderr_bytes"),
@@ -11259,9 +11259,9 @@ class ProcessManager:
                     unlink_if_regular(relaunch_input)
                 except OSError:
                     pass
-            # Derive fresh, live authority immediately before construction --
-            # after every branch above has had its say -- never a cached value.
+            # Fresh, live authority (never cached) plus the cancel cause (NF-2026-00744).
             final_terminal_failure_authority = _settle_terminal_failure_authority()
+            cancel_fields = process_launcher_ext21.cancel_event_fields(self, request_id, terminal_state, error, exit_code)
             # NF-2026-01136: spawn_failed means the worker never ran, so the
             # supervisor's own bounded error is control-plane evidence, not
             # untrusted work output -- see supervisor_spawn_failure_cause.
@@ -11328,7 +11328,7 @@ class ProcessManager:
                 "stall_stderr_bytes": supervisor_status.get("stderr_bytes"),
                 "stall_supervisor_pid": supervisor_pid,
                 "stall_supervisor_pid_start_ticks": supervisor_ticks,
-                **final_terminal_failure_authority,
+                **final_terminal_failure_authority, **cancel_fields,
                 **(provider_error_fields if terminal_state in {"launch_failed", "worker_failed"} else {}),
                 **(
                     {
@@ -11871,7 +11871,7 @@ class ProcessManager:
             },
         }
 
-    def cancel(self, request_id: str, reason: str = "owner_cancelled") -> dict[str, Any]:
+    def cancel(self, request_id: str, reason: str = "owner_cancelled", initiator: str = "unknown") -> dict[str, Any]:
         with self._lock:
             live = self._live.get(request_id)
         # Cancellation must inspect the durable lineage without invoking
@@ -11948,7 +11948,7 @@ class ProcessManager:
                 "adapter_id": live.adapter_id,
                 "state": "cancelled",
                 "pid": live.process.pid,
-                "reason": reason[:300],
+                **process_launcher_ext21.cancel_request_fields(reason, initiator),
                 "finished_at": _utcnow(),
                 "stdout_path": str(live.stdout_path),
                 "stderr_path": str(live.stderr_path),
@@ -12027,7 +12027,7 @@ class ProcessManager:
                     "state": "cancel_requested",
                     "pid": pid,
                     "pid_start_ticks": ticks,
-                    "reason": reason[:300],
+                    **process_launcher_ext21.cancel_request_fields(reason, initiator),
                     "requested_at": _utcnow(),
                     "stdout_path": latest.get("stdout_path"),
                     "stderr_path": latest.get("stderr_path"),
