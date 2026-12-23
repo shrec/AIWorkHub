@@ -9881,29 +9881,32 @@ def retained_terminal_rework_predecessor(
             ) or os.path.lexists(deleted_candidate):
                 return None, "retained_terminal_candidate_bytes_invalid"
         elif sealed_delta is None:
+            # NF-2026-00943: the retained worktree is worker-writable and this
+            # runs under the writer lease, so the candidate is never reopened
+            # by path: ONE no-follow open, checked on the descriptor (regular,
+            # one link, same inode as the lstat) and streamed under a cap.
+            # A link, FIFO, hard link or oversized file is refused unread.
             candidate = resolved_workspace.joinpath(*path.split("/"))
             expected_hash = changed_hashes.get(path)
             try:
-                candidate_stat = candidate.lstat()
-                resolved_candidate = candidate.resolve(strict=True)
-            except OSError:
+                resolved_parent = candidate.parent.resolve(strict=True)
+            except (OSError, RuntimeError):
                 return None, "retained_terminal_candidate_bytes_invalid"
             if (
-                candidate.is_symlink()
-                or expected_hash is None
-                or not candidate.is_file()
-                or candidate_stat.st_nlink != 1
-                or not resolved_candidate.is_relative_to(resolved_workspace)
-                or any(
-                    resolved_workspace.joinpath(*path.split("/")[:index]).is_symlink()
-                    for index in range(1, len(path.split("/")))
-                )
+                expected_hash is None
+                or not resolved_parent.is_relative_to(resolved_workspace)
+                or _workspace_has_link_component(resolved_workspace, candidate.parent)
             ):
+                return None, "retained_terminal_candidate_bytes_invalid"
+            candidate_hash, _refusal = _replay_candidate_sha256(
+                candidate, max_bytes=REPLAY_CANDIDATE_MAX_BYTES
+            )
+            if candidate_hash is None:
                 return None, "retained_terminal_candidate_bytes_invalid"
             if (
                 not isinstance(expected_hash, str)
                 or len(expected_hash) != 64
-                or hashlib.sha256(candidate.read_bytes()).hexdigest() != expected_hash
+                or candidate_hash != expected_hash
             ):
                 return None, "retained_terminal_candidate_hash_mismatch"
         try:
