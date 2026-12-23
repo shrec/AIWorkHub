@@ -775,6 +775,15 @@ def run_declared_validations(
     # recorded result is not reusable.  Roles are resolved on the full contract
     # first, so each executed row keeps exactly the role a full run gives it.
     commands, roles = _apply_declared_command_subset(commands, list(roles))
+    # NF-2026-02797: a narrowed native row runs its plan's commands in its place;
+    # folded back before roles are stamped, so it keeps its declared name and role.
+    native_rows = _NATIVE_ROW_SELECTIONS.get()
+    if native_rows is not None:
+        _NATIVE_ROW_SELECTIONS.set(None)
+        if any(command in native_rows for command in commands):
+            run_validations = _native_selection_runner(
+                run_validations, list(commands), native_rows
+            )
 
     # NF-2026-01030: the lane that produced a row travels ON the row, so the
     # manager reads a measurement rather than inferring one.  Empty outside
@@ -1435,7 +1444,8 @@ def run_full_snapshot_validations(
 
         # No store inputs here: only the proven rows narrow this run.
         validations = _run_declared_incrementally(
-            workspace, authority, route_metadata, commands, None, run_all, proven
+            workspace, authority, route_metadata, commands, None, run_all, proven,
+            _native_row_selections(semantic_evidence),
         )
         commands_ms = int((time.monotonic() - commands_started) * 1000)
         all_passed = not any(validation_runner._is_failing_row(row) for row in validations)
@@ -1529,6 +1539,86 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _DECLARED_COMMAND_SUBSET: ContextVar[tuple[tuple[int, str], ...] | None] = ContextVar(
     "aiworkhub_declared_command_subset", default=None
 )
+# NF-2026-02797: set beside the subset and consumed at the same point; declared
+# command -> the native plan's commands that run in its place, with their evidence.
+_NATIVE_ROW_SELECTIONS: ContextVar[Mapping[str, Mapping[str, Any]] | None] = ContextVar(
+    "aiworkhub_native_row_selections", default=None
+)
+
+
+def _native_selection_runner(
+    inner: ValidationRunner, commands: list[str], selections: Mapping[str, Mapping[str, Any]]
+) -> ValidationRunner:
+    """``inner`` running each selected row's plan commands in its place, folded back.
+
+    Only a call for exactly ``commands`` is expanded; any other call (a replay of a
+    rewritten command) passes through unchanged.
+    """
+    groups = [
+        tuple(selections[command][NATIVE_EXECUTED_COMMANDS_KEY])
+        if command in selections
+        else (command,)
+        for command in commands
+    ]
+    expanded = [command for group in groups for command in group]
+
+    def run(workspace: Any, run_commands: Iterable[str], **route: Any) -> list[dict[str, Any]]:
+        requested = list(run_commands)
+        if requested != commands:
+            return inner(workspace, requested, **route)
+        try:
+            rows = [dict(row) for row in inner(workspace, expanded, **route)]
+        except ValidationRunError as exc:
+            exc.results = _fold_native_rows(commands, groups, selections, exc.results or [])
+            raise
+        if len(rows) != len(expanded):
+            raise WorkspaceError("validation_receipt_count_mismatch")
+        return _fold_native_rows(commands, groups, selections, rows)
+
+    return run
+
+
+def _fold_native_rows(
+    commands: list[str],
+    groups: list[tuple[str, ...]],
+    selections: Mapping[str, Mapping[str, Any]],
+    rows: Iterable[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """One row per declared command; a run cut short yields only the rows it reached."""
+    executed = [dict(row) for row in rows]
+    folded: list[dict[str, Any]] = []
+    cursor = 0
+    for command, group in zip(commands, groups, strict=True):
+        chunk = executed[cursor : cursor + len(group)]
+        cursor += len(group)
+        if not chunk:
+            break
+        if command not in selections:
+            folded.append(chunk[0])
+            continue
+        failing = next(
+            (row for row in chunk if validation_runner._is_failing_row(row)), None
+        )
+        row = dict(failing if failing is not None else chunk[-1])
+        complete = len(chunk) == len(group)
+        if failing is None and not complete:
+            row["returncode"] = 1  # a selection cut short never passes
+        row["command"] = command
+        row["timed_out"] = any(bool(item.get("timed_out")) for item in chunk)
+        row[NATIVE_ROW_SELECTION_KEY] = {
+            **dict(selections[command]),
+            "complete": complete,
+            "executed": [
+                {
+                    "command": item.get("command"),
+                    "returncode": item.get("returncode"),
+                    "timed_out": bool(item.get("timed_out")),
+                }
+                for item in chunk
+            ],
+        }
+        folded.append(row)
+    return folded
 
 
 def _apply_declared_command_subset(
@@ -1857,16 +1947,19 @@ def _run_declared_incrementally(
     inputs: Mapping[str, Any] | None,
     run_declared: Callable[[], list[dict[str, Any]]],
     proven: Mapping[int, dict[str, Any]] | None = None,
+    native: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Run only the declared commands without a reusable passing row (NF-2026-01043).
 
     ``proven`` (NF-2026-02586) adds the rows a selector proof carried over, through
     the same narrowing; a row whose exact digest is recorded passing keeps that
-    record first.  Without ``inputs`` nothing is read from or written to the store.
+    record first.  ``native`` (NF-2026-02797) runs a pending row's plan commands in
+    its place, under its declared name.  Without ``inputs`` nothing is read from or
+    written to the store.
     """
 
     del authority  # every authority input is already folded into ``inputs``
-    if inputs is None and not proven:
+    if inputs is None and not proven and not native:
         return run_declared()
     digests = [_accept_row_digest(command, inputs or {}) for command in commands]
     location = (
@@ -1880,14 +1973,22 @@ def _run_declared_incrementally(
             reused[index] = {**row, "reused": True, "reused_from_digest": digest}
     for index, row in (proven or {}).items():
         reused.setdefault(index, dict(row))
+    selections = {
+        commands[index]: dict(selection)
+        for index, selection in (native or {}).items()
+        if 0 <= index < len(commands)
+        and index not in reused
+        and selection.get("declared_command") == commands[index]
+    }
     pending = [index for index in range(len(commands)) if index not in reused]
     if not pending:
         return [reused[index] for index in range(len(commands))]
     token = (
         _DECLARED_COMMAND_SUBSET.set(tuple((index, commands[index]) for index in pending))
-        if reused
+        if reused or selections
         else None
     )
+    native_token = _NATIVE_ROW_SELECTIONS.set(selections) if selections else None
     narrowed_failure_unaligned = False
     try:
         executed = run_declared()
@@ -1907,6 +2008,8 @@ def _run_declared_incrementally(
     finally:
         if token is not None:
             _DECLARED_COMMAND_SUBSET.reset(token)
+        if native_token is not None:
+            _NATIVE_ROW_SELECTIONS.reset(native_token)
     if narrowed_failure_unaligned:
         return run_declared()
     merged = _merge_accept_rows(commands, pending, reused, executed)
@@ -1978,6 +2081,7 @@ def run_union_validations_once(
         ),
         run_declared,
         proven,
+        _native_row_selections(semantic_evidence),
     )
     if identity is None:
         return rows, None
@@ -2185,8 +2289,168 @@ def _semantic_prior_passed(row: Any, command: str) -> bool:
     )
 
 
+# --- NF-2026-02797: the declared full native row, narrowed by the native plan ----------
+#
+# ``native_test_impact.native_row_proof`` names the declared rows that ARE the project's
+# declared full test command, and plans the changed paths.  A proven plan runs only its
+# affected commands under the declared row's name, the receipt recording which and why;
+# a plan proving no affected test carries the earlier row over; anything else -- and a
+# canonical that moved after the proof -- runs the full row exactly as before.
+NATIVE_EXECUTED_COMMANDS_KEY = "executed_commands"
+NATIVE_ROW_SELECTION_KEY = "native_row_selection"
+_NATIVE_PIN_HEAD_KEY = "native_canonical_head"
+_NATIVE_PIN_CANONICAL_KEY = "native_canonical_sha256"
+_NATIVE_EVIDENCE_FIELDS = ("selection_method", "native_test_impact")
+
+
+def _native_proof_rows(native: Any) -> frozenset[str]:
+    """The declared commands a native proof decides; empty without one.
+
+    A plain pytest row stays its own selector proof's, even when the project
+    declares it as its full test command: pytest reuse behaves exactly as before.
+    """
+    rows = native.get("commands") if isinstance(native, Mapping) else None
+    if not isinstance(rows, (list, tuple)):
+        return frozenset()
+    return frozenset(str(row) for row in rows if semantic_row_targets(str(row)) is None)
+
+
+def _native_commands_valid(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and all(isinstance(command, str) and command.strip() for command in value)
+    )
+
+
+def _native_row_decision(
+    index: int, command: str, rows: list[Any] | None, count: int, native: Mapping[str, Any]
+) -> dict[str, Any]:
+    """``rerun`` narrowed to the plan's commands, ``reused``, or the full ``rerun`` and why."""
+    entry: dict[str, Any] = {
+        "index": index,
+        "command": command,
+        "decision": SEMANTIC_DECISION_RERUN,
+        "reason": "",
+        "selector_digest": str(native.get("digest") or ""),
+    }
+    executed = native.get(NATIVE_EXECUTED_COMMANDS_KEY)
+    head = native.get(_NATIVE_PIN_HEAD_KEY)
+    if native.get("ok") is not True:
+        reason = f"native_selection_refused:{native.get('reason') or 'unproven'}"
+    elif rows is None or len(rows) != count:
+        reason = "prior_rows_misaligned"
+    elif not _semantic_prior_passed(rows[index], command):
+        reason = "no_passing_prior_row"
+    elif not isinstance(head, str) or not head:
+        reason = "native_selection_refused:canonical_head_unknown"
+    elif executed != [] and not _native_commands_valid(executed):
+        reason = "native_selection_refused:executed_commands_invalid"
+    else:
+        entry.update({key: native[key] for key in _NATIVE_EVIDENCE_FIELDS if key in native})
+        entry[_NATIVE_PIN_HEAD_KEY] = head
+        if isinstance(native.get(_NATIVE_PIN_CANONICAL_KEY), str):
+            entry[_NATIVE_PIN_CANONICAL_KEY] = native[_NATIVE_PIN_CANONICAL_KEY]
+        if executed == []:
+            entry.update(decision=SEMANTIC_DECISION_REUSED, reason="native_no_affected_test")
+        else:
+            entry["reason"] = f"native_selection:{native.get('selection_method') or ''}"
+            entry[NATIVE_EXECUTED_COMMANDS_KEY] = list(executed)
+        return entry
+    entry["reason"] = reason[:_SEMANTIC_REASON_CHARS]
+    return entry
+
+
+def _native_pin_moved(item: Mapping[str, Any], identity: Any) -> bool:
+    """True unless ``identity`` (the tree about to run) sits on the proven canonical."""
+    head = item.get(_NATIVE_PIN_HEAD_KEY)
+    if not isinstance(head, str) or not head or head != getattr(identity, "head_oid", None):
+        return True
+    pinned = item.get(_NATIVE_PIN_CANONICAL_KEY)
+    return pinned is not None and pinned != getattr(identity, "canonical", None)
+
+
+def _native_row_selections(evidence: Any) -> dict[int, dict[str, Any]]:
+    """``index -> selection`` for each narrowed row the carried-over evidence still holds."""
+    decisions = evidence.get("decisions") if isinstance(evidence, Mapping) else None
+    selected: dict[int, dict[str, Any]] = {}
+    for item in decisions if isinstance(decisions, list) else ():
+        if (
+            isinstance(item, Mapping)
+            and item.get("decision") == SEMANTIC_DECISION_RERUN
+            and isinstance(item.get("index"), int)
+            and not isinstance(item.get("index"), bool)
+            and _native_commands_valid(item.get(NATIVE_EXECUTED_COMMANDS_KEY))
+        ):
+            selected[item["index"]] = {
+                "schema_id": SEMANTIC_REVALIDATION_SCHEMA_ID,
+                "declared_command": str(item.get("command") or ""),
+                NATIVE_EXECUTED_COMMANDS_KEY: list(item[NATIVE_EXECUTED_COMMANDS_KEY]),
+                "selector_digest": str(item.get("selector_digest") or ""),
+                **{key: item[key] for key in _NATIVE_EVIDENCE_FIELDS if key in item},
+            }
+    return selected
+
+
+def _semantic_native_proof(
+    repo: Path,
+    commands: Iterable[str],
+    paths: Iterable[str],
+    *,
+    worktree: Any,
+    worktree_paths: Iterable[str],
+    identity: Any = None,
+) -> dict[str, Any]:
+    """The native proof over ``paths``, pinned to the canonical it was measured on.
+
+    A path is deleted when the tree about to run lacks it: ``worktree`` for the
+    candidate or corrected ``worktree_paths``, canonical ``repo`` for the rest.
+    """
+    from . import native_test_impact as _native
+
+    changed = sorted({str(path).replace("\\", "/") for path in paths})
+    local = {str(path).replace("\\", "/") for path in worktree_paths}
+    deleted: list[str] = []
+    refusal = ""
+    try:
+        for path in changed:
+            base = Path(worktree) if path in local and worktree is not None else Path(repo)
+            target = _confined_candidate_path(base, path)
+            if target is None:
+                refusal = f"changed_path_unconfined:{path[:200]}"
+                break
+            if not os.path.lexists(target):
+                deleted.append(path)
+    except Exception as exc:  # noqa: BLE001 -- an unknown deletion proves nothing
+        refusal = f"deleted_paths_unknown:{type(exc).__name__}"
+    proof = _native.native_row_proof(
+        Path(repo), [str(command) for command in commands], changed, deleted,
+        path_limit=SEMANTIC_PATH_LIMIT, refusal=refusal,
+    )
+    if proof.get("ok") is not True:
+        return proof
+    try:
+        head = _worker_workspace._run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=Path(repo)
+        )
+        oid = head.stdout.strip() if head.returncode == 0 else ""
+    except Exception:  # noqa: BLE001 -- no pin, no narrowing
+        oid = ""
+    if not oid:
+        return {**proof, "ok": False, "reason": "canonical_head_unknown"}
+    proof[_NATIVE_PIN_HEAD_KEY] = oid
+    canonical = getattr(identity, "canonical", None)
+    if isinstance(canonical, str):
+        proof[_NATIVE_PIN_CANONICAL_KEY] = canonical
+    return proof
+
+
 def semantic_row_decisions(
-    commands: Iterable[str], prior_rows: Any, proof: Mapping[str, Any]
+    commands: Iterable[str],
+    prior_rows: Any,
+    proof: Mapping[str, Any],
+    *,
+    native: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """``reused`` or ``rerun`` with its reason and the selector digest, per declared row.
 
@@ -2222,7 +2486,14 @@ def semantic_row_decisions(
             else None
         )
         decisions: list[dict[str, Any]] = []
+        native_rows = _native_proof_rows(native)
         for index, command in enumerate(command_list):
+            if command in native_rows:
+                # NF-2026-02797: the declared full native row is the native proof's alone.
+                decisions.append(
+                    _native_row_decision(index, command, rows, len(command_list), native)
+                )
+                continue
             if not proved:
                 reason = refusal
             elif rows is None or len(rows) != len(command_list):
@@ -2282,6 +2553,7 @@ def semantic_row_reuse(
     proof: Mapping[str, Any],
     *,
     trigger: str,
+    native: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The ``reuse`` mapping that carries per-row decisions into the next run.
 
@@ -2289,7 +2561,7 @@ def semantic_row_reuse(
     the neighbour-test reuse can mistake it for a whole-tree record.
     """
     command_list = [str(command) for command in commands]
-    decisions = semantic_row_decisions(command_list, prior_rows, proof)
+    decisions = semantic_row_decisions(command_list, prior_rows, proof, native=native)
     rows = [
         dict(prior_rows[item["index"]])
         if item["decision"] == SEMANTIC_DECISION_REUSED
@@ -2350,11 +2622,28 @@ def _semantic_proven_rows(
     recorded: list[dict[str, Any]] = []
     for index, (item, row) in enumerate(zip(decisions, rows, strict=True)):
         item = dict(item) if isinstance(item, Mapping) else {}
+        # NF-2026-02797: a native decision holds only on the canonical it was proven on.
+        # One that lost its pin proves nothing, so it counts as moved.
+        moved = (
+            _NATIVE_PIN_HEAD_KEY in item
+            or NATIVE_EXECUTED_COMMANDS_KEY in item
+            or item.get("reason") == "native_no_affected_test"
+        ) and _native_pin_moved(item, identity)
+        refused = "canonical_moved_since_proof" if moved else "semantic_reuse_misaligned"
         if item.get("decision") == SEMANTIC_DECISION_REUSED and (
-            item.get("command") != commands[index]
+            moved
+            or item.get("command") != commands[index]
             or not _semantic_prior_passed(row, commands[index])
         ):
-            item.update(decision=SEMANTIC_DECISION_RERUN, reason="semantic_reuse_misaligned")
+            item.update(decision=SEMANTIC_DECISION_RERUN, reason=refused)
+        if NATIVE_EXECUTED_COMMANDS_KEY in item and (
+            moved
+            or item.get("command") != commands[index]
+            or item.get("decision") != SEMANTIC_DECISION_RERUN
+            or not _native_commands_valid(item[NATIVE_EXECUTED_COMMANDS_KEY])
+        ):
+            item.pop(NATIVE_EXECUTED_COMMANDS_KEY)
+            item["reason"] = refused
         if item.get("decision") == SEMANTIC_DECISION_REUSED:
             proven[index] = {
                 **dict(row),
@@ -2388,14 +2677,22 @@ def head_move_semantic_reuse(
     over the drifted and the candidate paths together.  Any failure to build
     that tree leaves the proof unproven, so every row runs again.
     """
+    drift, changed = list(drift), list(changed)
     proof = _head_move_proof(
         workspace, Path(repo), str(pinned_head or ""), drift, changed
     )
+    commands = declared_validation_commands(authority)
     return semantic_row_reuse(
-        declared_validation_commands(authority),
+        commands,
         prior_rows,
         proof,
         trigger=SEMANTIC_TRIGGER_HEAD_MOVE,
+        # NF-2026-02797: the declared full native row, narrowed by the native plan.
+        native=_semantic_native_proof(
+            Path(repo), commands, {*drift, *changed},
+            worktree=getattr(workspace, "path", None),
+            worktree_paths=changed,
+        ),
     )
 
 
@@ -2630,7 +2927,13 @@ def correction_semantic_reuse(
             f"selector_error:{type(exc).__name__}",
         )
     return semantic_row_reuse(
-        commands, matched[0], proof, trigger=SEMANTIC_TRIGGER_MANAGER_CORRECTION
+        commands, matched[0], proof, trigger=SEMANTIC_TRIGGER_MANAGER_CORRECTION,
+        native=_semantic_native_proof(
+            Path(canonical_root), commands, paths,
+            worktree=getattr(workspace, "path", None),
+            worktree_paths=paths,
+            identity=identity,
+        ),
     )
 
 
@@ -2748,7 +3051,13 @@ def drift_correction_semantic_reuse(
             f"selector_error:{type(exc).__name__}",
         )
     reuse = semantic_row_reuse(
-        commands, rows, proof, trigger=SEMANTIC_TRIGGER_DRIFT_PLUS_CORRECTION
+        commands, rows, proof, trigger=SEMANTIC_TRIGGER_DRIFT_PLUS_CORRECTION,
+        native=_semantic_native_proof(
+            repo, commands, {*drift, *candidate_list, *paths},
+            worktree=getattr(workspace, "path", None),
+            worktree_paths={*candidate_list, *paths},
+            identity=identity,
+        ),
     )
     reuse[SEMANTIC_ROW_REUSE_KEY][_SEMANTIC_CANONICAL_PIN_KEY] = getattr(
         identity, "canonical", None
