@@ -386,6 +386,7 @@ const ALLOWED_INBOUND_MESSAGE_TYPES = new Set([
   "requestSettings",
   "updateFeatureSetting",
   "updateClaudeAdvisorModel",
+  "updateTimeoutSettings",
   "updateExchangeSettings",
   "updateCheckoutSettings",
   "exchangeSetToken",
@@ -11816,6 +11817,86 @@ function writeClaudeAdvisorSettingFile(file, model) {
   }
 }
 
+// NF-2026-03005: the per-repository timeouts.json, mirrored from
+// src/aiworkhub/timeout_settings.py (schema, keys, bounds and the 300 s
+// defaults); tests/test_timeout_settings_nf03005.py asserts the Python side.
+const TIMEOUT_SETTING_SCHEMA_ID = "aiworkhub.timeout_settings.v1";
+const TIMEOUT_SETTING_DEFAULTS = Object.freeze({ reviewer_launch_seconds: 300, validation_seconds: 300 });
+const TIMEOUT_SETTING_MIN_SECONDS = 10;
+const TIMEOUT_SETTING_MAX_SECONDS = 86400;
+const TIMEOUT_SETTING_MAX_BYTES = 4096;
+
+function validTimeoutSeconds(value) {
+  return Number.isInteger(value)
+    && value >= TIMEOUT_SETTING_MIN_SECONDS && value <= TIMEOUT_SETTING_MAX_SECONDS;
+}
+
+/** The bound repository's .aiworkhub/config/timeouts.json, or null when nothing
+ * is bound or the repository is uninitialized (initializedRepositoryRoot). */
+function timeoutSettingFile(repoIdentity) {
+  const root = initializedRepositoryRoot(repoIdentity);
+  return root ? path.join(root, ".aiworkhub", "config", "timeouts.json") : null;
+}
+
+/** The bound repository's timeouts exactly as the Python reader judges them:
+ * a missing, unreadable, oversized or malformed file, a foreign schema and any
+ * invalid value read as that key's default. Never throws. */
+function readTimeoutSettings(repoIdentity) {
+  const values = { ...TIMEOUT_SETTING_DEFAULTS };
+  const file = timeoutSettingFile(repoIdentity);
+  if (!file) return values;
+  let descriptor;
+  try {
+    descriptor = fs.openSync(file, "r");
+    const buffer = Buffer.alloc(TIMEOUT_SETTING_MAX_BYTES + 1);
+    let length = 0;
+    let count;
+    do {
+      count = fs.readSync(descriptor, buffer, length, buffer.length - length, length);
+      length += count;
+    } while (count > 0 && length < buffer.length);
+    if (length > TIMEOUT_SETTING_MAX_BYTES) return values;
+    const payload = JSON.parse(buffer.toString("utf8", 0, length));
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)
+      || payload.schema_id !== TIMEOUT_SETTING_SCHEMA_ID) return values;
+    for (const key of Object.keys(TIMEOUT_SETTING_DEFAULTS)) {
+      if (validTimeoutSeconds(payload[key])) values[key] = payload[key];
+    }
+  } catch (_err) {
+    return { ...TIMEOUT_SETTING_DEFAULTS };
+  } finally {
+    if (descriptor !== undefined) {
+      try {
+        fs.closeSync(descriptor);
+      } catch (_err) {
+        // The bytes already read decide the result.
+      }
+    }
+  }
+  return values;
+}
+
+/** The one writer of a timeouts.json, through atomicWriteJson. Returns null once
+ * written, else a literal error code or "write_failed" -- never the raw fs
+ * error, whose message names absolute paths. */
+function writeTimeoutSettingFile(file, values) {
+  try {
+    atomicWriteJson(file, {
+      schema_id: TIMEOUT_SETTING_SCHEMA_ID,
+      reviewer_launch_seconds: values.reviewer_launch_seconds,
+      validation_seconds: values.validation_seconds,
+    });
+    debugTrace("timeout_settings.written", values);
+    return null;
+  } catch (err) {
+    const code = err && typeof err.code === "string" && /^[A-Z][A-Z0-9_]{0,31}$/.test(err.code)
+      ? err.code
+      : "write_failed";
+    debugTrace("timeout_settings.write_failed", { code });
+    return code;
+  }
+}
+
 /** Seed the bound repository's claude_advisor.json with the VS Code setting,
  * and only while that repository has no file yet. Activation, a repository
  * switch, the dashboard initialize rebind and a configuration change in ANY
@@ -14257,6 +14338,8 @@ async function pushSettings(view) {
         ? {
           ...payload,
           claude_advisor: { model: claudeAdvisorRepositoryModel(activeRepoIdentity), options: [...CLAUDE_ADVISOR_MODELS] },
+          // NF-2026-03005: the repository's own timeouts.json, defaults when unset.
+          timeouts: readTimeoutSettings(activeRepoIdentity),
         }
         : payload;
       // The exchange url and label are the user's own editable values, so they
@@ -14300,6 +14383,34 @@ async function updateClaudeAdvisorModel(view, model, options = {}) {
   }
   await pushSettings(view, options);
   view.postMessage({ type: OUTBOUND_TYPES.notification, message: `Claude advisor set to ${model} for this repository` });
+}
+
+/** Dashboard Settings → the bound repository's timeouts.json (NF-2026-03005):
+ * the reviewer-launch owner ceiling and the declared-check validation timeout,
+ * in whole seconds within the range the Python reader accepts. Anything else,
+ * a non-integer included, is refused as invalid_timeout_settings_update before
+ * any file is touched; nothing bound or an uninitialized repository is refused
+ * as repository_uninitialized (B850), never bootstrapped. `options` is
+ * forwarded to pushSettings (options.client binds a test client). */
+async function updateTimeoutSettings(view, reviewerLaunchSeconds, validationSeconds, options = {}) {
+  if (!validTimeoutSeconds(reviewerLaunchSeconds) || !validTimeoutSeconds(validationSeconds)) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: "invalid_timeout_settings_update" });
+    return;
+  }
+  const file = timeoutSettingFile(activeRepoIdentity);
+  const failure = file
+    ? writeTimeoutSettingFile(file, {
+      reviewer_launch_seconds: reviewerLaunchSeconds,
+      validation_seconds: validationSeconds,
+    })
+    : "repository_uninitialized";
+  if (failure !== null) {
+    view.postMessage({ type: OUTBOUND_TYPES.error, message: `timeout_settings_update_failed: ${failure}` });
+    await pushSettings(view, options);
+    return;
+  }
+  await pushSettings(view, options);
+  view.postMessage({ type: OUTBOUND_TYPES.notification, message: "Timeouts saved for this repository" });
 }
 
 /** Dashboard Settings → the bound repository's exchange client.json url and
@@ -15360,6 +15471,9 @@ function handleInboundMessage(view, message) {
       break;
     case "updateClaudeAdvisorModel":
       updateClaudeAdvisorModel(view, message.model);
+      break;
+    case "updateTimeoutSettings":
+      updateTimeoutSettings(view, message.reviewer_launch_seconds, message.validation_seconds);
       break;
     case "updateExchangeSettings":
       updateExchangeSettings(view, message.server_url, message.label);
@@ -18854,6 +18968,8 @@ module.exports = {
     claudeAdvisorModelSetting, claudeAdvisorSettingFile, readClaudeAdvisorSettingFile,
     claudeAdvisorRepositoryModel, seedClaudeAdvisorSetting, claudeAdvisorConfigurationChanged,
     updateClaudeAdvisorModel,
+    // NF-2026-03005: the per-repository timeouts.json reader/writer and update path.
+    timeoutSettingFile, readTimeoutSettings, writeTimeoutSettingFile, updateTimeoutSettings,
     // NF-2026-02935: the per-repository exchange client.json -- the B850 guard it
     // shares with claude_advisor.json, its one writer, the dashboard's reader, its
     // url/label update and "Set API key" paths, the token command, the URL, token and

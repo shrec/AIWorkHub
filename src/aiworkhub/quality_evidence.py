@@ -35,6 +35,7 @@ from . import (
     quality_review,
     quality_reviewer,
     runtime_temp,
+    timeout_settings,
 )
 
 # ---------------------------------------------------------------------------
@@ -4870,14 +4871,14 @@ def _run_command_array(
         if candidate_src.is_dir():
             inherited = env.get("PYTHONPATH", "")
             env["PYTHONPATH"] = str(candidate_src) + (_pathsep + inherited if inherited else "")
-        completed = subprocess.run(
+        # NF-2026-03005: the timeout extends once when host load exceeds the
+        # core count (recorded in the receipt) before the child is killed.
+        completed = timeout_settings.run_load_aware(
             argv,
-            cwd=str(cwd),
+            cwd=cwd,
             env=env,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
+            timeout_seconds=timeout_seconds,
+            receipt=execution_receipt,
         )
     except FileNotFoundError:
         return STATUS_NOT_AVAILABLE, "", "command_not_found", time.monotonic() - start
@@ -5455,7 +5456,7 @@ def run_declared_checks(
     repo_root: Path | str,
     *,
     changed_paths: Iterable[str] | None = None,
-    timeout_seconds: int = DEFAULT_COMMAND_TIMEOUT_SECONDS,
+    timeout_seconds: int | None = None,
     effective_risk_tier: str = RISK_LOW,
     policy_root: Path | str | None = None,
     toolchain_root: Path | str | None = None,
@@ -5477,6 +5478,14 @@ def run_declared_checks(
     """
 
     root = Path(repo_root)
+    if timeout_seconds is None:
+        # NF-2026-03005: the repository's validation_seconds setting; a missing
+        # or invalid setting is the original 300 s default.
+        timeout_seconds = int(timeout_settings.setting_seconds(
+            policy_root if policy_root is not None else root,
+            timeout_settings.VALIDATION_KEY,
+            DEFAULT_COMMAND_TIMEOUT_SECONDS,
+        ))
     # The coordinator may supply canonical policy for an omitted sparse input;
     # commands and generated reports still belong to the validation tree.
     config = load_repo_config(policy_root if policy_root is not None else root)
@@ -5653,7 +5662,11 @@ def run_declared_checks(
                 duration_seconds=duration,
                 affected_paths=affected,
                 summary=summary,
-                provenance=base_provenance,
+                provenance=base_provenance + (
+                    # NF-2026-03005: the one load-aware extension is recorded.
+                    ":timeout_extended_once_under_load"
+                    if execution_receipt.get("timeout_extension") else ""
+                ),
                 error=(
                     timeout_line if timed_out
                     else "" if status != STATUS_NOT_AVAILABLE

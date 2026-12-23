@@ -6672,6 +6672,34 @@ function renderSettings(payload, options = {}) {
     row.append(copy, select);
     sections.features.append(row);
   }
+  // NF-2026-03005: the reviewer-launch and validation timeouts are a
+  // per-repository setting. extension.js attaches the bound repository's own
+  // .aiworkhub/config/timeouts.json values (defaults when unset) and enforces
+  // the same bounds on update. Values are set through .value / textContent only.
+  const timeouts = payload.timeouts && typeof payload.timeouts === "object" ? payload.timeouts : null;
+  if (timeouts) {
+    const row = createElement("div", "settings-row");
+    row.dataset.timeoutSettings = "true";
+    const copy = createElement("span", "settings-copy");
+    copy.append(
+      createElement("strong", "", "Timeouts"),
+      createElement("small", "", "Seconds before a reviewer launch or the combined-tree validation is stopped; a timeout that fires while the host is overloaded is extended once."),
+    );
+    const controls = createElement("span", "settings-controls");
+    for (const [key, label] of [["reviewer_launch_seconds", "Reviewer launch timeout (seconds)"], ["validation_seconds", "Validation timeout (seconds)"]]) {
+      const input = document.createElement("input");
+      input.type = "number";
+      input.min = "10";
+      input.max = "86400";
+      input.step = "1";
+      input.value = String(timeouts[key] ?? "");
+      input.dataset.timeoutSetting = key;
+      input.setAttribute("aria-label", label);
+      controls.append(input);
+    }
+    row.append(copy, controls);
+    sections.features.append(row);
+  }
   // NF-2026-02935: the Exchange server is a per-repository setting too.
   // extension.js attaches the bound repository's own
   // .aiworkhub/runtime/exchange/client.json url and label, and only whether it
@@ -10539,6 +10567,21 @@ elements.settingsList.addEventListener("change", (event) => {
   const advisorSelect = event.target.closest("[data-claude-advisor]");
   if (advisorSelect) {
     vscode.postMessage({ type: "updateClaudeAdvisorModel", model: String(advisorSelect.value || "") });
+    return;
+  }
+  // NF-2026-03005: either timeout input posts BOTH current values; extension.js
+  // refuses non-integers and out-of-range values itself.
+  const timeoutInput = event.target.closest("[data-timeout-setting]");
+  if (timeoutInput) {
+    const timeoutValue = (key) => {
+      const field = elements.settingsList.querySelector(`[data-timeout-setting="${key}"]`);
+      return Number(field ? field.value : "");
+    };
+    vscode.postMessage({
+      type: "updateTimeoutSettings",
+      reviewer_launch_seconds: timeoutValue("reviewer_launch_seconds"),
+      validation_seconds: timeoutValue("validation_seconds"),
+    });
     return;
   }
   const input = event.target.closest("[data-feature-setting]");

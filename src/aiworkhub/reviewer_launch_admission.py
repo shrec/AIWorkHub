@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from . import launch_admission
 from . import reviewer_prewarm_capacity
+from . import timeout_settings
 
 if TYPE_CHECKING:
     from .process_launcher import ProcessManager
@@ -37,6 +38,28 @@ _REVIEWER_ADMISSION_ENDED_AT: dict[int, float | None] = {}
 _REVIEWER_ADMISSION_WAIT_GRACE_SECONDS = float(
     launch_admission.DEFAULT_POLL_SECONDS
 )
+
+
+def _extend_once_under_load(
+    self: ProcessManager,
+    extension: timeout_settings.TimeoutExtension,
+    request_id: str,
+    ceiling: float,
+) -> bool:
+    """Grant the one load-aware owner extension and record it as an event."""
+
+    record = extension.extend(ceiling)
+    if record is None:
+        return False
+    try:
+        self._publish_reviewer_progress(
+            request_id,
+            "launch_timeout_extended",
+            json.dumps(record, sort_keys=True, separators=(",", ":")),
+        )
+    except Exception:  # noqa: BLE001 - the evidence event must not cost the launch
+        pass
+    return True
 
 
 def _reviewer_launch_owner_join(
@@ -64,7 +87,15 @@ def _reviewer_launch_owner_join(
     admission wait plus one poll of grace, and one post-admission ceiling.
     """
 
-    ceiling = self._QUALITY_REVIEW_LAUNCH_OWNER_SECONDS
+    # NF-2026-03005: the repository's reviewer_launch_seconds setting, else the
+    # class constant; a timeout that fires under host load > cores is extended
+    # once (recorded as a ``launch_timeout_extended`` progress event).
+    ceiling = timeout_settings.setting_seconds(
+        getattr(self, "repo", None),
+        timeout_settings.REVIEWER_LAUNCH_KEY,
+        self._QUALITY_REVIEW_LAUNCH_OWNER_SECONDS,
+    )
+    extension = timeout_settings.TimeoutExtension()
     admission_span = (
         launch_admission.configured_wait_seconds()
         + _REVIEWER_ADMISSION_WAIT_GRACE_SECONDS
@@ -103,6 +134,9 @@ def _reviewer_launch_owner_join(
             if self._reviewer_provider_committed(request_id):
                 return "provider_committed"
             if now >= outer_deadline:
+                if _extend_once_under_load(self, extension, request_id, ceiling):
+                    slice_deadline = outer_deadline = now + ceiling
+                    continue
                 return "timeout"
             waited = self._reviewer_admission_wait_seconds(launcher)
             if waited is not None:
@@ -115,6 +149,10 @@ def _reviewer_launch_owner_join(
             if ended_at is not None and now < ended_at + ceiling:
                 # Fresh spawn ceiling from the admission moment.
                 slice_deadline = min(ended_at + ceiling, outer_deadline)
+                continue
+            if _extend_once_under_load(self, extension, request_id, ceiling):
+                slice_deadline = now + ceiling
+                outer_deadline = max(outer_deadline, slice_deadline)
                 continue
             return "timeout"
         return "completed"
