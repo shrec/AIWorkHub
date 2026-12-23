@@ -8783,6 +8783,7 @@ def amend_pending_card(
     checkout: str | None = None,
     materialize: list[str] | None = None,
     read_first_remove: list[str] | None = None,
+    deny_read: list[str] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Amend one pending card with no live launch in place (NF-2026-02241/02283).
 
@@ -8794,6 +8795,8 @@ def amend_pending_card(
     row's ``runner`` column; the caller folds and route-checks it first.
     ``checkout`` / ``materialize`` (NF-2026-02553, when given) replace the
     card's values; the caller validates them with ``validate_card_checkout``.
+    ``deny_read`` (NF-2026-00998, when given) replaces the card's deny globs
+    (``[]`` drops the key); the caller validates it with ``validate_read_surface``.
     Before/after values land in the reply, the history entry and the event.
     The eligibility check (``unlaunched_pending_refusal``) and the write run in
     one immediate transaction whose ``card_json`` compare-and-swap enforces
@@ -8857,6 +8860,20 @@ def amend_pending_card(
             checkout_detail.update(
                 materialize_before=materialize_before, materialize_after=list(materialize)
             )
+        # NF-2026-00998: deny_read replaces the list and [] drops the key, as
+        # read_surface_fields would; the caller ran validate_read_surface.
+        deny_read_changed = False
+        if deny_read is not None:
+            deny_read_before = list(card.get("deny_read") or [])
+            deny_read_changed = list(deny_read) != deny_read_before
+            if deny_read_changed:
+                if deny_read:
+                    card["deny_read"] = list(deny_read)
+                else:
+                    card.pop("deny_read", None)
+            checkout_detail.update(
+                deny_read_before=deny_read_before, deny_read_after=list(deny_read)
+            )
         fields = [
             name
             for name, applied in (
@@ -8866,6 +8883,7 @@ def amend_pending_card(
                 ("runner", runner_changed),
                 ("checkout", checkout_changed),
                 ("materialize", materialize_changed),
+                ("deny_read", deny_read_changed),
             )
             if applied
         ]

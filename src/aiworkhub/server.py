@@ -6140,6 +6140,7 @@ def aiworkhub_task_amend_pending(
     checkout: str | None = None,
     materialize: list[str] | None = None,
     read_first_remove: list[str] | None = None,
+    deny_read: list[str] | None = None,
 ) -> dict[str, Any]:
     """MANAGER WRITE: amend a pending card that no request was ever launched for.
 
@@ -6193,6 +6194,7 @@ def aiworkhub_task_amend_pending(
         checkout: Replacement checkout, "sparse" or "full" (NF-2026-02553); reply carries checkout_before/checkout_after. Omit to keep it.
         materialize: Replacement materialize glob list ([] clears it), validated like task_create. Omit to keep it.
         read_first_remove: Exact read_first entries to REMOVE (NF-2026-02999), reported as read_first_removed; an entry not on the card is refused as read_first_remove_not_on_card:<entry>. Omit to remove none.
+        deny_read: Replacement deny_read glob list ([] clears it, NF-2026-00998), validated by task_create's validate_read_surface against the card's read_roots and refused with its exact deny_read_* code and deny_read_hint; reply carries deny_read_before/deny_read_after. Omit to keep it.
     """
     result = manager_card_amend.amend_pending(
         task_id,
@@ -6207,6 +6209,7 @@ def aiworkhub_task_amend_pending(
         checkout=checkout,
         materialize=materialize,
         read_first_remove=read_first_remove,
+        deny_read=deny_read,
     )
     if isinstance(result, dict) and result.get("ok"):
         # Best effort: the amendment already committed, so an unreadable

@@ -504,6 +504,7 @@ def amend_pending(
     checkout: str | None = None,
     materialize: list[str] | None = None,
     read_first_remove: list[str] | None = None,
+    deny_read: list[str] | None = None,
 ) -> dict[str, Any]:
     """Amend one pending card with no live launch: add-only paths, replacement validation.
 
@@ -565,6 +566,16 @@ def amend_pending(
     ``checkout_invalid:...``/``materialize_invalid:...``) and the reply and
     the ``card_amended_pending`` event carry ``checkout_before``/
     ``checkout_after`` and ``materialize_before``/``materialize_after``.
+
+    ``deny_read`` (NF-2026-00998) REPLACES the card's deny globs (``[]`` clears
+    them; omitted keeps them) under the same eligibility as ``materialize``, so
+    a card whose deny_read the launch refuses is fixable in place. It is
+    validated by task_create's own ``validate_read_surface`` against the
+    card's ``read_roots`` (including the launch's bounded deny scan); a refusal
+    carries that exact code (``deny_read_invalid:...``,
+    ``deny_read_glob_invalid:...``, ``deny_read_refused:...``, ...) plus any
+    ``deny_read_hint``, with the card unchanged. The reply, history entry and
+    event carry ``deny_read_before``/``deny_read_after``.
     """
     from . import core, quality_evidence, task_templates
 
@@ -636,11 +647,13 @@ def amend_pending(
         if materialize is not None:
             new_materialize = card_checkout_fields(globs, "sparse").get("materialize", [])
     checkout_requested = new_checkout is not None or new_materialize is not None
+    # NF-2026-00998: [] is a request (it clears deny_read); only None keeps it.
+    deny_read_requested = deny_read is not None
     if validation_roles is not None and not commands:
         return _refusal("validation_roles_require_validation")
     if not (
         writes or reads or removals or commands or requested_runner or contract_requested
-        or checkout_requested
+        or checkout_requested or deny_read_requested
     ):
         return _refusal("task_amend_pending_empty")
     root = core.repo_root()
@@ -728,6 +741,16 @@ def amend_pending(
             )
         except ValueError as exc:
             return _refusal(str(exc), task_id=task_id)
+    new_deny_read: list[str] | None = None
+    if deny_read_requested:
+        # NF-2026-00998: task_create's own read-surface validator (incl. the
+        # launch's bounded scan) against the card's read_roots, same code + hint.
+        from .linux_read_roots import validate_read_surface
+
+        try:
+            _roots, new_deny_read = validate_read_surface(card.get("read_roots"), deny_read, root)
+        except ValueError as exc:
+            return _refusal(str(exc), task_id=task_id, **getattr(exc, "fields", {}))
     if cancel_first:
         # Every input above is valid for this card, so the cancel cannot be
         # wasted on an amendment that would be refused anyway; the reloaded
@@ -746,13 +769,17 @@ def amend_pending(
             checkout=checkout,
             materialize=materialize,
             read_first_remove=read_first_remove,
+            deny_read=deny_read,
         )
         result["cancelled_request_id"] = cancelled_request_id
         return result
     actor = core._verified_manager_actor()
     detail: dict[str, Any] = {"fields": []}
     reason = "unchanged"
-    if writes or reads or removals or commands or requested_runner or checkout_requested:
+    if (
+        writes or reads or removals or commands or requested_runner or checkout_requested
+        or deny_read_requested
+    ):
         ok, reason, detail = task_store.amend_pending_card(
             root,
             task_id,
@@ -765,6 +792,7 @@ def amend_pending(
             checkout=new_checkout,
             materialize=new_materialize,
             read_first_remove=removals,
+            deny_read=new_deny_read,
         )
         if not ok:
             return _refusal(f"task_amend_pending_refused:{reason}", task_id=task_id)
