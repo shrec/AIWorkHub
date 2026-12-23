@@ -12,6 +12,8 @@ from __future__ import annotations
 RECIPE_RUN_TOOL = "aiworkhub_manager_recipe_run"
 # NF-2026-02742: enqueues the whole-suite test-impact map refresh; the hub runs it.
 TEST_IMPACT_REFRESH_RECIPE_ID = "aiworkhub.operator.test_impact_refresh"
+# NF-2026-03111: read-only answer to "is the pushed commit's CI red, and why".
+CI_FAILURES_RECIPE_ID = "aiworkhub.operator.ci_failures"
 
 # The hand-typed command each operator recipe replaces, as (command, recipe_id).
 HAND_COMMAND_RECIPES: tuple[tuple[str, str], ...] = (
@@ -47,6 +49,7 @@ OPERATOR_RECIPE_IDS: tuple[str, ...] = (
     "aiworkhub.operator.repo_test_subset",
     "aiworkhub.operator.reviewer_eval_replay",
     TEST_IMPACT_REFRESH_RECIPE_ID,
+    CI_FAILURES_RECIPE_ID,
 )
 
 OPERATOR_RECIPES_CONTRACT: dict[str, object] = {
@@ -60,6 +63,7 @@ OPERATOR_RECIPES_CONTRACT: dict[str, object] = {
 }
 
 __all__ = [
+    "CI_FAILURES_RECIPE_ID",
     "HAND_COMMAND_RECIPES",
     "OPERATOR_RECIPES_CONTRACT",
     "OPERATOR_RECIPE_IDS",

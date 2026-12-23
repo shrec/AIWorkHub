@@ -63,6 +63,7 @@ from . import task_templates
 from . import tool_recipes as tr
 from . import tool_recipes_store as store
 from .manager_operator_recipes import (
+    CI_FAILURES_RECIPE_ID,
     HAND_COMMAND_RECIPES,
     OPERATOR_RECIPE_IDS,
     TEST_IMPACT_REFRESH_RECIPE_ID,
@@ -2104,6 +2105,52 @@ CANONICAL_RECIPES: tuple[tr.Recipe, ...] = (
             tr.lit("aiworkhub.test_impact_refresh"),
             tr.lit("--action"),
             tr.slot("action"),
+        ),
+    ),
+    # ---- CI of the pushed commit (NF-2026-03111) ------------------------------
+    #
+    # Read-only: it only runs ``gh run list`` (through ci_status) and ``gh run
+    # view`` reads. No recipe declares CAPABILITY_NETWORK -- a declared network
+    # capability makes a recipe unrunnable unless the caller grants it -- so
+    # this declares none, like every other read in the catalogue.
+    tr.Recipe(
+        id=CI_FAILURES_RECIPE_ID,
+        version="1.0.0",
+        purpose=(
+            "Is the CI of the PUSHED commit red, which workflow/job/step failed, "
+            "what does the failing log excerpt say, and which NeedFix would "
+            "record it. ref 'none' = @{upstream}, the commit the remote has (the "
+            "local base commit has no runs while canonical is ahead of its "
+            "upstream); any other git ref or sha is read as given. Exit 0 for "
+            "green, red, pending and no_runs; exit 2 with a reason when the "
+            "commit or gh is unavailable. needfix_drafts are argument objects "
+            "for aiworkhub_needfix_add; nothing is written. Runs "
+            "src/aiworkhub/recipes/ci_failures.py as a package module. "
+            "Catalogue: src/aiworkhub/manager_recipe_tools.py."
+        ),
+        task_kind=tr.TaskKind.SCAN,
+        parameters=(
+            tr.ParamSpec(name="ref", type=tr.ParamType.STR, default="none"),
+            tr.ParamSpec(
+                name="max_lines",
+                type=tr.ParamType.INT,
+                default=60,
+                minimum=5,
+                maximum=200,
+            ),
+        ),
+        outputs=(_STDOUT_JSON,),
+        risk_class=tr.RiskClass.NONE,
+        resource_bounds=tr.ResourceBounds(max_runtime_seconds=300),
+        cache_policy=tr.CachePolicy.NEVER,
+        argv=(
+            tr.lit("python"),
+            tr.lit("-m"),
+            tr.lit("aiworkhub.recipes.ci_failures"),
+            tr.lit("--ref"),
+            tr.slot("ref"),
+            tr.lit("--max-lines"),
+            tr.slot("max_lines"),
         ),
     ),
 )

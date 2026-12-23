@@ -94,3 +94,19 @@ def test_ssh_version_runs_through_recipe_runner(tmp_path, monkeypatch):
     assert Path(digest["executable"]).resolve() == (openssh_dir / "ssh.exe").resolve()
     assert digest["spawn_error"] == ""
     assert digest["returncode"] == 0, digest["stderr_tail"]
+
+
+def test_windows_env_passes_appdata_for_gh_login_and_still_drops_the_rest(
+    windows_host, tmp_path
+):
+    """NF-2026-03111: gh keeps its login pointer under APPDATA (a path, not a secret)."""
+    windows_host.setenv("APPDATA", r"C:\Users\someone\AppData\Roaming")
+    env = rr.build_environment(tmp_path)
+    assert env["APPDATA"] == r"C:\Users\someone\AppData\Roaming"
+    assert "AIWORKHUB_FAKE_API_KEY" not in env
+
+
+def test_posix_env_does_not_pass_appdata(monkeypatch, tmp_path):
+    monkeypatch.setattr(rr, "_is_windows", lambda: False)
+    monkeypatch.setenv("APPDATA", "/ignored")
+    assert "APPDATA" not in rr.build_environment(tmp_path)

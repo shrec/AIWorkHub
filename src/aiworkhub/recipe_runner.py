@@ -116,6 +116,9 @@ _WINDOWS_ENV_NAMES = (
     "HOMEDRIVE",
     "HOMEPATH",
     "USERNAME",
+    # gh keeps its login pointer under APPDATA; without it gh answers 'not
+    # logged into any GitHub hosts' (measured). A path, not a secret.
+    "APPDATA",
     # Win32-OpenSSH exits 255 with empty stderr when PROGRAMDATA is absent;
     # without TEMP/TMP, GetTempPath falls back to USERPROFILE.
     "PROGRAMDATA",

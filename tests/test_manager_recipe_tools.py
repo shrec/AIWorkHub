@@ -345,6 +345,8 @@ def test_read_only_catalogue_entries_declare_no_write_capability():
         # entry of that family that declares ``write``.
         "aiworkhub.operator.accept_readiness_bundle",
         "aiworkhub.operator.attempt_validation",
+        # NF-2026-03111: only reads CI state through ``gh``; writes nothing.
+        "aiworkhub.operator.ci_failures",
         "aiworkhub.operator.blocked_queue_triage",
         "aiworkhub.operator.preflight_card_winnability",
         "aiworkhub.operator.process_liveness",
