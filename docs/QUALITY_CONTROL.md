@@ -223,6 +223,37 @@ check are declared. The hint names only what is missing: when valid development
 rules exist but no quality checks do, it states the rule count and points at
 this page; when neither is declared it keeps the generic text.
 
+## Fitted versus held-out data provenance
+
+An experiment run JSON says what every fitted component read
+(`fit_provenance`, every row is FIT) and what was held out (`held_out`, role
+`CALIB` or `TEST`). The built-in check `builtin:fit_provenance:<path>`
+(`src/aiworkhub/fit_provenance_gate.py`) runs for every changed run JSON:
+
+```json
+{
+  "fit_provenance": [{"component": "scaler", "source": "data/x.csv", "ranges": [[0, 8000]], "c": 64, "v": 10}],
+  "held_out": [{"role": "TEST", "source": "data/x.csv", "ranges": [[8100, 9000]], "c": 64, "v": 10}]
+}
+```
+
+A range is half-open `[start, end)` in the source's own units; `c` is the
+context read before a sample and `v` the value span read after it. The check
+compares TOUCH SPANS `[start - c, end + v)` per normalized `source`, never the
+bare ranges, and refuses FIT/CALIB, FIT/TEST and CALIB/TEST overlap; spans that
+only meet end-to-start are disjoint. The example is disjoint: `[-64, 8010)`
+ends before `[8036, 9010)` starts. The verdict is `disjoint` (passed), `overlap`
+(failed, `fit_provenance_overlap`, naming both rows, the source and the
+interval) or `unproven` (failed, `fit_provenance_unproven`): any missing,
+empty, non-finite, boolean or negative field, an unknown role, `start >= end`,
+an absent list, invalid JSON or a file over the size limit. A run that states
+top-level `"held_out_verdict": "unproven"` turns an unproven verdict into a
+skipped row that says so; it can never waive an overlap. A changed `*.json` is
+a run when it carries `fit_provenance` or a `held_out` list of objects; the
+optional `run_json_paths` array in `quality.json` (read from the policy
+repository) adds globs whose changed files are always checked, unproven when
+they carry neither key. A malformed `run_json_paths` is a config error.
+
 ## Development rules manifest
 
 A repository declares the rules workers and reviewers receive in

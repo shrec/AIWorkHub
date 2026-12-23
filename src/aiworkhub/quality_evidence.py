@@ -27,6 +27,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from . import (
     eval_artifact_gate,
     evidence_levels,
+    fit_provenance_gate,
     host_heavy_slots,
     known_bug_scanner,
     msbuild_project_check,
@@ -4514,20 +4515,36 @@ def _declared_check_applicability(
     )
     if not patterns or not changed_paths:
         return True, ""
-    positive = tuple(pattern for pattern in patterns if not pattern.startswith("!"))
-    negated = tuple(
-        pattern[1:].strip() for pattern in patterns if pattern.startswith("!")
-    )
+    positive, negated = split_negated_globs(patterns)
     if not positive:
         # Fail closed: a negation-only selector never proves irrelevance.
         return True, ""
     for relative in changed_paths:
-        normalized = relative.replace("\\", "/")
-        if any(fnmatch.fnmatchcase(normalized, pattern) for pattern in positive) and not any(
-            fnmatch.fnmatchcase(normalized, pattern) for pattern in negated
-        ):
+        if path_matches_globs(relative, positive, negated):
             return True, ""
     return False, APPLICABILITY_SKIP_CHANGED_PATHS
+
+
+def split_negated_globs(patterns: Iterable[str]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Split repo path globs into (positive, ``!``-negated) pattern tuples."""
+
+    patterns = tuple(patterns)
+    positive = tuple(pattern for pattern in patterns if not pattern.startswith("!"))
+    negated = tuple(
+        pattern[1:].strip() for pattern in patterns if pattern.startswith("!")
+    )
+    return positive, negated
+
+
+def path_matches_globs(
+    relative: str, positive: Sequence[str], negated: Sequence[str] = ()
+) -> bool:
+    """The one changed-path glob matcher (declared checks, run_json_paths)."""
+
+    normalized = relative.replace("\\", "/")
+    return any(fnmatch.fnmatchcase(normalized, pattern) for pattern in positive) and not any(
+        fnmatch.fnmatchcase(normalized, pattern) for pattern in negated
+    )
 
 
 def _windows_noncanonical_path_alias(value: str) -> bool:
@@ -6563,15 +6580,19 @@ def run_builtin_static_checks(
     changed_paths: Iterable[str] | None = None,
     timeout_seconds: int = 60,
     baseline_root: Path | str | None = None,
+    policy_root: Path | str | None = None,
 ) -> list[EvidenceCheck]:
     """Always-available, diff-scoped syntax/static checks.
 
     This is the deterministic floor beneath optional Semgrep/CodeQL gates.
     It never walks the repository and never downloads a tool or rule pack.
-    Only exact changed paths are inspected, capped by ``MAX_AFFECTED_PATHS``.
+    Only exact changed paths are inspected, capped by ``MAX_AFFECTED_PATHS``;
+    the fit-provenance check alone sees every changed path, and reads its
+    ``run_json_paths`` from ``policy_root`` when one is given.
     """
     root = Path(repo_root).resolve()
-    paths = tuple(sorted(dict.fromkeys(str(p) for p in (changed_paths or ()))))[:MAX_AFFECTED_PATHS]
+    all_paths = tuple(sorted(dict.fromkeys(str(p) for p in (changed_paths or ()))))
+    paths = all_paths[:MAX_AFFECTED_PATHS]
     baseline_base = Path(baseline_root).resolve(strict=False) if baseline_root is not None else None
     checks: list[EvidenceCheck] = []
     for relative in paths:
@@ -6712,6 +6733,35 @@ def run_builtin_static_checks(
             ),
             provenance="builtin:registry_driven_eval_artifact_gate.v1",
             error="" if eval_status != STATUS_FAILED else "eval_artifact_evidence_diverged",
+        ))
+    # NF-2026-03110: every changed experiment run JSON must prove that its
+    # fitted and held-out touch spans never meet; fit_provenance_gate owns the
+    # contract. The FULL changed list is passed, never the capped one, and no
+    # row is added when no run JSON changed.
+    fit_rows = fit_provenance_gate.evaluate(
+        root,
+        changed_paths=all_paths,
+        run_globs=fit_provenance_gate.load_run_globs(
+            Path(policy_root) if policy_root is not None else root
+        ) if all_paths else (),
+    )
+    for fit_row in fit_rows:
+        fit_verdict = fit_row["verdict"]
+        fit_status, fit_error = (
+            (STATUS_PASSED, "") if fit_verdict == fit_provenance_gate.VERDICT_DISJOINT
+            else (STATUS_FAILED, "fit_provenance_overlap")
+            if fit_verdict == fit_provenance_gate.VERDICT_OVERLAP
+            else (STATUS_SKIPPED, "") if fit_row["stated_unproven"]
+            else (STATUS_FAILED, "fit_provenance_unproven")
+        )
+        checks.append(EvidenceCheck(
+            check_id=f"builtin:fit_provenance:{fit_row['path']}",
+            kind="requirements",
+            status=fit_status,
+            affected_paths=(str(fit_row["path"]),),
+            summary=fit_provenance_gate.summarize(fit_row)[:MAX_SUMMARY_CHARS],
+            provenance="builtin:fit_provenance_gate.v1",
+            error=fit_error,
         ))
     return checks
 
@@ -7049,7 +7099,9 @@ def run_completion_quality_gate(
                 "required_reviewer_lenses": [],
             }
         checks = run_builtin_static_checks(
-            root, changed_paths=affected, baseline_root=baseline_root
+            root, changed_paths=affected, baseline_root=baseline_root,
+            # NF-2026-03110: run_json_paths is read from the policy authority.
+            policy_root=policy_root,
         )
         declared = run_declared_checks(
             root,
