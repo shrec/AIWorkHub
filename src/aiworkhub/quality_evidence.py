@@ -939,17 +939,212 @@ def fold_host_behavioral_measurement(
     return folded
 
 
+# NF-2026-03062: the production-path markers that floor ``concurrency`` by
+# default, and the primitives a measured diff must touch to keep it. Matching
+# is case-insensitive with letters and digits as the only word characters, so
+# ``self._lock`` and ``with lock:`` match while ``block``/``clock`` do not.
+# Over-matching only keeps the signal; it can never clear it.
+CONCURRENCY_PATH_MARKERS = (
+    "thread", "concurr", "callback", "queue", "process_launcher", "worker_workspace",
+)
+CONCURRENCY_EVIDENCE_SCHEMA_ID = "aiworkhub.concurrency_signal_evidence.v1"
+CONCURRENCY_DIFF_CONTEXT_LINES = 10
+CONCURRENCY_EVIDENCE_MAX_BYTES = 4 * 1024 * 1024
+# difflib is quadratic at worst; a longer file keeps the marker unmeasured.
+CONCURRENCY_EVIDENCE_MAX_LINES = 20_000
+_CONCURRENCY_PRIMITIVE_PATTERNS = (
+    re.compile(
+        r"(?<![a-z0-9])(?:threading|j?threads?|memory_order\w*|(?:un|dead|f|r|rw)?lock(?:s|ed|ing)?"
+        r"|semaphores?|queues?|asyncio|async|await|multiprocessing|\w*executor"
+        r"|popen|subprocess|mutex(?:es)?|atomic\w*|volatile|condition_variable"
+        r"|goroutines?|chan|go\s+func|synchronized|interlocked|isolates?|waitgroup"
+        r"|concurrent\w*|busy_timeout|o_excl|begin\s+immediate)(?![a-z0-9])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![a-z0-9])(?:signal\.|kill\(|os\.replace\b|msvcrt\.locking|fcntl|arc<|monitor\.)",
+        re.IGNORECASE,
+    ),
+    # Capitalised only: a lower-case "condition" or "event(" is ordinary prose.
+    re.compile(r"(?<![A-Za-z0-9])(?:Condition|Event\()"),
+    # CamelCase parts: FileLock, ThreadPool, PriorityQueue, AsyncClient, lockFile.
+    re.compile(
+        r"(?:Lock|Thread|Queue|Semaphore|Mutex|Atomic)(?:s|ed|ing)?(?![a-z])"
+        r"|(?:Async|Concurrent)(?![a-z])"
+        r"|(?<![A-Za-z0-9])(?:lock|thread|queue|semaphore|mutex|atomic|async)"
+        r"(?:s|ed|ing)?(?=[A-Z0-9])"
+    ),
+)
+
+
+class ConcurrencyEvidenceError(ValueError):
+    """A named reason one path's change cannot be measured (keeps the marker)."""
+
+
+def concurrency_diff_touches_primitive(
+    before: str, after: str, *, context_lines: int = CONCURRENCY_DIFF_CONTEXT_LINES
+) -> bool:
+    """Whether changing ``before`` into ``after`` touches a concurrency primitive.
+
+    Pure (NF-2026-03062). Every hunk counts whole: its removed lines, its added
+    lines and at least ``CONCURRENCY_DIFF_CONTEXT_LINES`` unchanged lines on each
+    side, so an edit inside a ``with lock:`` block keeps the signal. Identical
+    texts have no hunk and touch nothing.
+    """
+    import difflib
+
+    old, new = before.splitlines(), after.splitlines()
+    context = max(CONCURRENCY_DIFF_CONTEXT_LINES, int(context_lines))
+    for group in difflib.SequenceMatcher(None, old, new).get_grouped_opcodes(context):
+        for _tag, i1, i2, j1, j2 in group:
+            for line in (*old[i1:i2], *new[j1:j2]):
+                if any(pattern.search(line) for pattern in _CONCURRENCY_PRIMITIVE_PATTERNS):
+                    return True
+    return False
+
+
+def _concurrency_side_text(root: Path, relative: str) -> str:
+    path = root / relative
+    if path.is_symlink() or not path.is_file():
+        raise ConcurrencyEvidenceError("path_absent_or_link")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ConcurrencyEvidenceError("path_outside_root")
+    with path.open("rb") as handle:
+        data = handle.read(CONCURRENCY_EVIDENCE_MAX_BYTES + 1)
+    if len(data) > CONCURRENCY_EVIDENCE_MAX_BYTES:
+        raise ConcurrencyEvidenceError(f"diff_truncated:max_bytes={CONCURRENCY_EVIDENCE_MAX_BYTES}")
+    if b"\0" in data:
+        raise ConcurrencyEvidenceError("binary")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConcurrencyEvidenceError("unreadable_encoding") from exc
+    if len(text.splitlines()) > CONCURRENCY_EVIDENCE_MAX_LINES:
+        raise ConcurrencyEvidenceError(f"diff_truncated:max_lines={CONCURRENCY_EVIDENCE_MAX_LINES}")
+    return text
+
+
+def measure_concurrency_evidence(
+    baseline_root: Path | str, candidate_root: Path | str, *, changed_paths: Iterable[str]
+) -> dict[str, Any]:
+    """Measure, per concurrency-marked changed path, whether its diff touches a primitive.
+
+    Coordinator-side only: ``run_review_ready_quality_gate`` passes the
+    canonical tree and the candidate tree; worker prose never reaches it. Each
+    record is bound to the candidate bytes by accept's own hash rule and fails
+    closed with a named ``error`` (``touches_primitive`` stays ``None``) when a
+    side is absent or a link (deleted, added, renamed), binary, not UTF-8, over
+    the byte cap, past ``MAX_AFFECTED_PATHS``, or the helper raised.
+    """
+    from types import SimpleNamespace
+
+    from .process_launcher_acceptance import changed_path_hashes
+
+    baseline, candidate = Path(baseline_root), Path(candidate_root)
+    marked = sorted({
+        normalized
+        for normalized in (str(path).replace("\\", "/") for path in changed_paths)
+        if any(marker in normalized.lower() for marker in CONCURRENCY_PATH_MARKERS)
+    })
+    hashes = changed_path_hashes(SimpleNamespace(path=candidate), marked)  # type: ignore[arg-type]
+    records: dict[str, dict[str, Any]] = {}
+    for index, relative in enumerate(marked):
+        record: dict[str, Any] = {
+            "sha256": hashes.get(relative),
+            "touches_primitive": None,
+            "error": "",
+        }
+        try:
+            if index >= MAX_AFFECTED_PATHS:
+                raise ConcurrencyEvidenceError(f"path_cap_exceeded:max={MAX_AFFECTED_PATHS}")
+            record["touches_primitive"] = concurrency_diff_touches_primitive(
+                _concurrency_side_text(baseline, relative),
+                _concurrency_side_text(candidate, relative),
+            )
+        except ConcurrencyEvidenceError as exc:
+            record["error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001 -- any helper error keeps the marker
+            record["error"] = f"helper_error:{type(exc).__name__}"[:300]
+        records[relative] = record
+    return {
+        "schema_id": CONCURRENCY_EVIDENCE_SCHEMA_ID,
+        "context_lines": CONCURRENCY_DIFF_CONTEXT_LINES,
+        "paths": records,
+    }
+
+
+def concurrency_evidence_clears(evidence: Any, concurrency_paths: Iterable[str]) -> bool:
+    """True only when measured evidence shows no marked path touches a primitive.
+
+    Total and fail closed: absent, foreign or malformed evidence, a path with
+    no record, a record with an error, an unmeasured verdict or no bound
+    sha256 all answer False, which keeps the path marker.
+    """
+    if not isinstance(evidence, Mapping):
+        return False
+    if evidence.get("schema_id") != CONCURRENCY_EVIDENCE_SCHEMA_ID:
+        return False
+    records = evidence.get("paths")
+    wanted = [str(path).replace("\\", "/").lower() for path in concurrency_paths]
+    if not isinstance(records, Mapping) or not wanted:
+        return False
+    by_path = {str(key).replace("\\", "/").lower(): value for key, value in records.items()}
+    if len(by_path) != len(records):
+        return False  # two records collide on case: never guess which one counts
+    for path in wanted:
+        record = by_path.get(path)
+        if not (
+            isinstance(record, Mapping)
+            and record.get("touches_primitive") is False
+            and not record.get("error")
+            and isinstance(record.get("sha256"), str)
+            and len(record["sha256"]) == 64
+        ):
+            return False
+    return True
+
+
+def concurrency_evidence_bound_to(
+    evidence: Any, decided_path_hashes: Any
+) -> dict[str, Any] | None:
+    """``evidence`` when every recorded sha256 equals the bytes being decided, else None.
+
+    ``decided_path_hashes`` is ``{path: sha256}`` under accept's hash rule for
+    the candidate the caller is deciding; a missing, ``None`` or different hash
+    for any recorded path (manager-corrected or re-finalized bytes) drops the
+    whole evidence, so the path marker applies again.
+    """
+    if not isinstance(evidence, Mapping) or not isinstance(decided_path_hashes, Mapping):
+        return None
+    if evidence.get("schema_id") != CONCURRENCY_EVIDENCE_SCHEMA_ID:
+        return None
+    records = evidence.get("paths")
+    if not isinstance(records, Mapping) or not records:
+        return None
+    for path, record in records.items():
+        expected = record.get("sha256") if isinstance(record, Mapping) else None
+        if not isinstance(expected, str) or not expected:
+            return None
+        if decided_path_hashes.get(path) != expected:
+            return None
+    return dict(evidence)
+
+
 def derive_risk_signals(
     card: Mapping[str, Any],
     changed_paths: Iterable[str],
     *,
     destructive_checks: Iterable[EvidenceCheck | Mapping[str, Any]] = (),
+    concurrency_evidence: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Derive monotonic quality floors from the exact card and candidate diff.
 
     Manager-supplied signals may add stricter floors later, but cannot erase
     these observed signals. Detection is deliberately deterministic and
-    path/card based; worker prose is never an authority source.
+    path/card based; worker prose is never an authority source. The one
+    content-aware exception (NF-2026-03062): ``concurrency_evidence`` from
+    :func:`measure_concurrency_evidence`, already bound to the decided bytes,
+    may clear the ``concurrency`` path marker and nothing else.
     """
 
     paths = tuple(sorted(dict.fromkeys(str(value) for value in changed_paths)))
@@ -994,7 +1189,14 @@ def derive_risk_signals(
         for token in re.split(r"[^a-z0-9]+", path)
     ):
         signals.add("authority_boundary")
-    if path_has("thread", "concurr", "callback", "queue", "process_launcher", "worker_workspace"):
+    concurrency_paths = [
+        path for path in production if any(marker in path for marker in CONCURRENCY_PATH_MARKERS)
+    ]
+    # NF-2026-03062: the path marker stays the default; only coordinator-measured
+    # evidence that no hunk of ANY marked path touches a primitive clears it.
+    if concurrency_paths and not concurrency_evidence_clears(
+        concurrency_evidence, concurrency_paths
+    ):
         signals.add("concurrency")
     if path_has("migration", "schema", "sqlite", "database", "task_store.py", "storage.py"):
         signals.add("schema_migration")
@@ -6762,6 +6964,7 @@ def review_ready_risk_observation(
     destructive_checks: Iterable[EvidenceCheck | Mapping[str, Any]] = (),
     requested_risk_tier: str = RISK_LOW,
     canonical_repo: Path | str | None = None,
+    concurrency_evidence: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Name the risk tier and reviewer lenses this candidate will be held to.
 
@@ -6795,11 +6998,16 @@ def review_ready_risk_observation(
         "changed_path_count": len(paths),
         "error": "",
     }
+    if isinstance(concurrency_evidence, Mapping):
+        # NF-2026-03062: persisted (only when measured) so accept_preview and
+        # accept_review reuse it while each bound sha256 equals the decided bytes.
+        observation["concurrency_evidence"] = dict(concurrency_evidence)
     try:
         signals = derive_risk_signals(
             card if isinstance(card, Mapping) else {},
             paths,
             destructive_checks=destructive_checks,
+            concurrency_evidence=concurrency_evidence,
         )
         if canonical_repo is not None and PROTECTED_PATH_SIGNAL not in signals:
             # NF-2026-03057: fold in the canonical repository's OWN list, as
@@ -6880,6 +7088,7 @@ def run_review_ready_quality_gate(
     hidden_unicode_checks: list[EvidenceCheck] = []
     hidden_unicode_error = ""
     hidden_unicode_refusal = ""
+    concurrency_evidence: dict[str, Any] | None = None
     if canonical_repo is not None and affected:
         try:
             destructive_checks = list(
@@ -6890,6 +7099,14 @@ def run_review_ready_quality_gate(
         except Exception:  # noqa: BLE001 -- a signal source, never a gate failure
             destructive_checks = []
         destructive_rows = [check.to_dict() for check in destructive_checks]
+        # NF-2026-03062: the coordinator-measured diff that may clear the
+        # concurrency path marker; any failure leaves no evidence (the marker).
+        try:
+            concurrency_evidence = measure_concurrency_evidence(
+                Path(canonical_repo), Path(candidate_root), changed_paths=affected
+            )
+        except Exception:  # noqa: BLE001 -- absent evidence keeps the path marker
+            concurrency_evidence = None
         try:
             citation_drift_rows = run_citation_drift_checks(
                 Path(canonical_repo),
@@ -6918,6 +7135,7 @@ def run_review_ready_quality_gate(
         destructive_checks=destructive_checks,
         requested_risk_tier=requested_risk_tier,
         canonical_repo=canonical_repo,
+        concurrency_evidence=concurrency_evidence,
     )
     # NF-2026-02344: a sparse worker tree omits the policy file on disk, so
     # unless the candidate changes it, read the canonical policy -- exactly as

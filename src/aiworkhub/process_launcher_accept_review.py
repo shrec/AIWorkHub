@@ -937,6 +937,23 @@ def _latest_request_identity_event(
     )
 
 
+def _sealed_review_risk_profile(card: Any) -> Mapping[str, Any] | None:
+    """The finalizer's sealed ``review_risk_profile``, or None when absent or errored.
+
+    The one reader behind :func:`server_derived_risk_tier` and
+    :func:`review_ready_concurrency_evidence` (NF-2026-03062).
+    """
+    if not isinstance(card, Mapping):
+        return None
+    terminal = card.get("terminal_review")
+    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
+    gate = evidence.get("quality_gate") if isinstance(evidence, Mapping) else None
+    profile = gate.get("review_risk_profile") if isinstance(gate, Mapping) else None
+    if not isinstance(profile, Mapping) or str(profile.get("error") or ""):
+        return None
+    return profile
+
+
 def server_derived_risk_tier(card: Any) -> str:
     """The tier the FINALIZER measured for this candidate, or "" when unrecorded.
 
@@ -948,16 +965,37 @@ def server_derived_risk_tier(card: Any) -> str:
     re-derivation cannot (a destructive diff against a canonical tree that has
     since moved), it is a floor the accept fold keeps rather than loses.
     """
-    if not isinstance(card, Mapping):
-        return ""
-    terminal = card.get("terminal_review")
-    evidence = terminal.get("evidence") if isinstance(terminal, Mapping) else None
-    gate = evidence.get("quality_gate") if isinstance(evidence, Mapping) else None
-    profile = gate.get("review_risk_profile") if isinstance(gate, Mapping) else None
-    if not isinstance(profile, Mapping) or str(profile.get("error") or ""):
+    profile = _sealed_review_risk_profile(card)
+    if profile is None:
         return ""
     tier = str(profile.get("effective_tier") or "")
     return tier if tier in quality_evidence._RISK_RANK else ""
+
+
+def review_ready_concurrency_evidence(card: Any) -> Mapping[str, Any] | None:
+    """The concurrency evidence ``review_ready`` persisted, or None (NF-2026-03062).
+
+    Read from the same sealed ``review_risk_profile`` as
+    :func:`server_derived_risk_tier`; a profile that recorded an ``error`` is
+    not evidence. The caller still binds it to the decided bytes.
+    """
+    profile = _sealed_review_risk_profile(card)
+    recorded = profile.get("concurrency_evidence") if profile is not None else None
+    return recorded if isinstance(recorded, Mapping) else None
+
+
+def decided_candidate_path_hashes(workspace: Any, changed: Any) -> dict[str, Any] | None:
+    """``{path: sha256}`` of the retained candidate accept decides, or None.
+
+    Accept's own hash rule (``process_launcher_acceptance.changed_path_hashes``);
+    an unreadable workspace answers None, which keeps the concurrency marker.
+    """
+    from .process_launcher_acceptance import changed_path_hashes
+
+    try:
+        return dict(changed_path_hashes(workspace, [str(path) for path in changed]))
+    except Exception:  # noqa: BLE001 -- no hashes means no evidence (fail closed)
+        return None
 
 
 def effective_requested_risk_tier(card: Any, requested_risk_tier: Any) -> str:
@@ -1002,6 +1040,7 @@ def derive_effective_risk_profile(
     destructive_checks: Any = None,
     protected_patterns: Any = None,
     qe: Any = None,
+    decided_path_hashes: Any = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """The ONE derivation of tier, signals, lenses and approval need (NF-2026-02641).
 
@@ -1011,6 +1050,12 @@ def derive_effective_risk_profile(
     tier identically in the preview and in the accept. The preview has no
     retained worktree, so it passes no ``destructive_checks``. An unreadable
     protected-path list raises, never silently drops the signal.
+
+    NF-2026-03062: ``decided_path_hashes`` (``{path: sha256}`` of the bytes this
+    caller decides) lets the review_ready concurrency evidence clear the
+    ``concurrency`` path marker, but only when every bound hash equals it.
+    ``None`` -- the hand-promotion verifier, a manager correction -- keeps the
+    marker exactly as before.
     """
     from . import protected_paths_gate
 
@@ -1018,11 +1063,20 @@ def derive_effective_risk_profile(
     if protected_patterns is None:
         protected_patterns = protected_paths_gate.load_protected_patterns(repo)
     changed_paths = [str(path) for path in changed]
-    signals = list(
-        qe.derive_risk_signals(card, changed_paths, destructive_checks=destructive_checks)
-        if destructive_checks is not None
-        else qe.derive_risk_signals(card, changed_paths)
-    )
+    concurrency_evidence = None
+    if decided_path_hashes is not None:
+        bind = getattr(
+            qe, "concurrency_evidence_bound_to", quality_evidence.concurrency_evidence_bound_to
+        )
+        concurrency_evidence = bind(
+            review_ready_concurrency_evidence(card), decided_path_hashes
+        )
+    derive_kwargs: dict[str, Any] = {}
+    if destructive_checks is not None:
+        derive_kwargs["destructive_checks"] = destructive_checks
+    if concurrency_evidence is not None:
+        derive_kwargs["concurrency_evidence"] = concurrency_evidence
+    signals = list(qe.derive_risk_signals(card, changed_paths, **derive_kwargs))
     signals.extend(str(signal) for signal in extra_signals or ())
     if protected_paths_gate.protected_changed_paths(changed_paths, protected_patterns):
         signals.append(getattr(qe, "PROTECTED_PATH_SIGNAL", quality_evidence.PROTECTED_PATH_SIGNAL))
@@ -4591,6 +4645,13 @@ def accept_preview(self, request_id: str, task_id: str, **overrides: Any) -> dic
             requested_risk_tier=overrides.get("requested_risk_tier"),
             extra_signals=overrides.get("risk_signals") or (),
             qe=quality_evidence,
+            # NF-2026-03062: the sealed candidate bytes accept will decide; a
+            # manager correction changes them, so it gets no evidence here.
+            decided_path_hashes=(
+                None
+                if overrides.get("manager_correction") is not None
+                else evidence.get("changed_path_hashes")
+            ),
         )
     except Exception as exc:  # noqa: BLE001
         return {
@@ -6738,6 +6799,13 @@ def accept_review(
                 destructive_checks=destructive_checks,
                 protected_patterns=protected_patterns,
                 qe=quality_evidence,
+                # NF-2026-03062: the review_ready concurrency evidence counts
+                # only for these exact bytes; a manager correction never.
+                decided_path_hashes=(
+                    None
+                    if manager_correction is not None
+                    else decided_candidate_path_hashes(workspace, changed)
+                ),
             )
             # ---- the cheap fold, BEFORE anything expensive --------------
             #
