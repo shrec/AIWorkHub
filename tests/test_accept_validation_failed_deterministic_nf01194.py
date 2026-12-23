@@ -17,7 +17,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-
+from pathlib import Path
+from typing import Any
 import pytest
 
 _TESTS = Path(__file__).resolve().parent
@@ -52,6 +53,11 @@ def _env(
     return manager
 
 
+def _refusal(result: dict[str, Any]) -> str:
+    """The refusal code, without the card state the accept appends to it."""
+    return str(result["error"]).split(":status=")[0]
+
+
 def test_correction_is_not_refused_at_the_deterministic_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -72,7 +78,7 @@ def test_without_a_correction_the_refusal_is_unchanged(
     result = _nf01845._accept(manager)
 
     assert result["ok"] is False
-    assert result["error"] == "terminal_substatus_not_review_ready:validation_failed"
+    assert _refusal(result) == "terminal_substatus_not_review_ready:validation_failed"
     _nf01845._assert_nothing_landed(manager)
 
 
@@ -88,7 +94,7 @@ def test_non_validation_failed_substatus_is_still_refused_with_a_correction(
     result = _nf01845._accept(manager, manager_correction=_nf01845._correction())
 
     assert result["ok"] is False
-    assert result["error"] == "terminal_substatus_not_review_ready:worker_failed"
+    assert _refusal(result) == "terminal_substatus_not_review_ready:worker_failed"
     _nf01845._assert_nothing_landed(manager)
 
 
@@ -108,5 +114,5 @@ def test_claim_epoch_mismatch_is_still_refused(
         assert result["error"].startswith(EPOCH_MISMATCH), result["error"]
     else:
         # No correction: the substatus pre-check refuses first, as before.
-        assert result["error"] == "terminal_substatus_not_review_ready:validation_failed"
+        assert _refusal(result) == "terminal_substatus_not_review_ready:validation_failed"
     _nf01845._assert_nothing_landed(manager)

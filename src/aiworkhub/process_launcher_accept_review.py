@@ -5357,6 +5357,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "certain_blind_refusal",
     # NF-2026-01189: lenses a correction's repaired gate check may still clear.
     "correction_clearable_blind_lenses",
+    # NF-2026-03006: the hashes a decided candidate's risk signals are read from.
+    "decided_candidate_path_hashes",
     "NEIGHBOUR_PATH_SKIPPED",
     # NF-2026-02664: the already-decided finding filter for needfix_candidates.
     "drop_decided_needfix_candidates",

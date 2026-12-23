@@ -259,6 +259,8 @@ def _fake_quality_evidence(
         repository_requires_explicit_human_approval=lambda _repo: False,
         # NF-2026-02834: the low-finding debt policy stays real (absent = off).
         low_debt_policy_refusal=quality_evidence.low_debt_policy_refusal,
+        # NF-2026-01189: which failed gate checks a correction may clear stays real.
+        correction_gate_check_ids=quality_evidence.correction_gate_check_ids,
         high_risk_approval_satisfied=quality_evidence.high_risk_approval_satisfied,
     )
 

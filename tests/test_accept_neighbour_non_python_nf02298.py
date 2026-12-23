@@ -170,12 +170,14 @@ def test_referencing_is_capped_and_counts_the_omitted(
 
 def test_a_generic_basename_matches_only_by_its_path(tmp_path: Path) -> None:
     root, candidate = _trees(tmp_path, with_extension=False)
-    (root / "tests/test_generic.py").write_text(
-        "def test_g():\n    assert 'index.js' and 'web/index.js'\n", encoding="utf-8"
-    )
-    (root / "tests/test_other_index.py").write_text(
-        "def test_i():\n    assert 'index.js'\n", encoding="utf-8"
-    )
+    # In both trees: a test absent from the tree the run executes in is dropped (NF-2026-02951).
+    for tree in (root, candidate):
+        (tree / "tests/test_generic.py").write_text(
+            "def test_g():\n    assert 'index.js' and 'web/index.js'\n", encoding="utf-8"
+        )
+        (tree / "tests/test_other_index.py").write_text(
+            "def test_i():\n    assert 'index.js'\n", encoding="utf-8"
+        )
     selection = _select(root, candidate, ["web/index.js"])
     assert selection.tests == ("tests/test_generic.py",)
 

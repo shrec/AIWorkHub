@@ -382,7 +382,12 @@ def test_the_neighbour_stage_is_skipped_on_a_certain_refusal() -> None:
         if isinstance(node, ast.Assign)
         and ast.unparse(node.targets[0]) == "neighbour_skip_reason"
     ]
-    assert ast.unparse(assigned) == "certain_blind_refusal(accept_fold['blockers'], reviewers)"
+    # NF-2026-01189: a blind lens the correction's repaired gate check may clear is exempt.
+    assert ast.unparse(assigned) == (
+        "certain_blind_refusal(accept_fold['blockers'], reviewers,"
+        " exempt_lenses=correction_clearable_blind_lenses("
+        "reviewers, reviewer_request_ids, correction_cleared_gate_checks))"
+    )
     [skip] = [
         node
         for node in ast.walk(module)
