@@ -7160,6 +7160,58 @@ def automatic_retries_since(task_id: str, *, actor: str, since: str) -> int:
     return count
 
 
+# NF-2026-03002: ``launch_quality_reviewer`` passes this reason prefix when it
+# requeues an auth-failed reviewer card itself (reviewer_launch_refusal); that
+# caller relaunches with the binding, so only it is exempt from the refusal.
+_REVIEWER_INTERNAL_RETRY_REASON_PREFIX = "reviewer_auth_relaunch:"
+
+
+def _reviewer_card_retry_refusal(card: Mapping[str, Any], reason: str) -> str:
+    """Name why a plain terminal retry must not requeue this reviewer card.
+
+    A ``quality_review`` card is only launchable with the reviewer binding
+    (parent candidate, lens, reviewed tree) that ``aiworkhub_quality_reviewer_launch``
+    supplies; a plain retry would requeue it and the relaunch would then be
+    refused with ``quality_review_binding_required``.  Returns ``""`` for every
+    other card.  Parent task/request and lens are named only where the card
+    records them.
+    """
+
+    if str(card.get("topic") or "") != "quality_review":
+        return ""
+    if reason.startswith(_REVIEWER_INTERNAL_RETRY_REASON_PREFIX):
+        return ""
+    terminal_failure = card.get("terminal_failure")
+    evidence = terminal_failure.get("evidence") if isinstance(terminal_failure, Mapping) else None
+    binding = evidence.get("quality_review") if isinstance(evidence, Mapping) else None
+    sources = [card] + ([binding] if isinstance(binding, Mapping) else [])
+    named: list[str] = []
+    for label, keys in (
+        ("parent_task", ("review_target_task_id", "target_task_id")),
+        ("parent_request", ("review_target_request_id", "target_request_id")),
+        ("lens", ("lens", "review_lens")),
+    ):
+        value = next(
+            (
+                str(source.get(key)).strip()[:120]
+                for source in sources
+                for key in keys
+                if str(source.get(key) or "").strip()
+            ),
+            "",
+        )
+        if value:
+            named.append(f"{label}={value}")
+    detail = f" ({', '.join(named)})" if named else ""
+    return (
+        "terminal_retry_reviewer_card_requires_reviewer_launch:"
+        f"task={str(card.get('task_id') or '')[:120]}{detail}: "
+        "a quality-reviewer card cannot be relaunched through retry_terminal; "
+        "relaunch it with aiworkhub_quality_reviewer_launch against the parent "
+        "task/request and lens"
+    )
+
+
 def retry_terminal_task(
     task_id: str,
     request_id: str,
@@ -7221,6 +7273,11 @@ def retry_terminal_task(
         return _lifecycle_error("task has no exact topic identity")
     if topic is not None and topic != live_topic:
         return _lifecycle_error(f"topic mismatch expected={live_topic} got={topic}")
+    # NF-2026-03002: refuse before any state change; a plain retry would requeue
+    # the card and the relaunch would then fail quality_review_binding_required.
+    reviewer_refusal = _reviewer_card_retry_refusal(card, bounded_reason)
+    if reviewer_refusal:
+        return _lifecycle_error(reviewer_refusal)
     if automatic:
         refusal = automatic_terminal_retry_refusal(card)
         if refusal:
