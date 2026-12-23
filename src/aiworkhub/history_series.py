@@ -97,8 +97,19 @@ DASHBOARD_MIN_RECOMPUTE_SECONDS = 30.0
 # ``updated_at`` alone) leaves the mark unchanged, so an exact hit is trusted
 # for at most this long (twice it when a persisted payload seeds the memo).
 MAX_PAYLOAD_AGE_SECONDS = 300.0
+# NF-2026-02455: a positive floor is stretched to this many times the last
+# measured recompute (capped at MAX_PAYLOAD_AGE_SECONDS), so a store that
+# changes continuously spends at most 1/20 of wall time recomputing. A 1 s
+# recompute keeps the 30 s floor; a 5 s one is served for up to 100 s.
+RECOMPUTE_DUTY_FACTOR = 20.0
 # Cross-process persisted payload (NF-2026-02346), under .aiworkhub/runtime/.
 _PERSISTED_HISTORY_NAME = "history_series_persisted.json"
+
+
+def _clock() -> float:
+    """The memo's monotonic clock: one seam, resolved per call (testable)."""
+    return time.monotonic()
+
 
 _POSITIVE_INFINITY_DAYS = 10_000
 
@@ -526,12 +537,43 @@ def _change_mark(repo_root: Path | str | None) -> tuple[Any, ...] | None:
         return None
 
 
-def _tagged(payload: Mapping[str, Any], cache_state: str) -> dict[str, Any]:
+def _tagged(
+    payload: Mapping[str, Any],
+    cache_state: str,
+    stale_floor_seconds: float | None = None,
+) -> dict[str, Any]:
     served = dict(payload)
     cost = dict(served.get("query_cost") or {})
     cost["cache"] = cache_state
+    if stale_floor_seconds is not None:
+        # NF-2026-02455: a rate-limited (stale) payload says when it was
+        # computed -- its age is now minus ``cache_generated_at`` -- and the
+        # interval it may be served for, so it is never mistaken for a fresh
+        # one. Both are fixed for the memo's lifetime: a per-poll age would
+        # change the history section's digest and resend it on every poll.
+        cost["cache_generated_at"] = payload.get("generated_at")
+        cost["cache_min_recompute_seconds"] = round(max(0.0, float(stale_floor_seconds)), 3)
     served["query_cost"] = cost
     return served
+
+
+def _rate_limited_floor(floor: float) -> float:
+    """The stale-while-revalidate floor stretched by the last recompute's cost.
+
+    NF-2026-02455: with every worker write moving the mark, a fixed 30 s floor
+    still spent 18% of the dashboard reader's CPU in ``_query_payload`` on a
+    store whose seven queries take seconds. A positive floor is raised to
+    ``RECOMPUTE_DUTY_FACTOR`` times the last measured recompute, so recompute
+    time stays at most ``1 / RECOMPUTE_DUTY_FACTOR`` of wall time, capped at
+    ``MAX_PAYLOAD_AGE_SECONDS``. A zero floor (direct callers: always exact
+    against the mark) is never raised.
+    """
+    if floor <= 0.0:
+        return floor
+    with _cache_lock:
+        entry = _cache.get("entry")
+        last = float(entry.get("compute_seconds") or 0.0) if entry is not None else 0.0
+    return max(floor, min(MAX_PAYLOAD_AGE_SECONDS, RECOMPUTE_DUTY_FACTOR * last))
 
 
 def _memo_lookup(
@@ -551,13 +593,13 @@ def _memo_lookup(
         entry = _cache.get("entry")
         if entry is None or entry["scope"] != scope:
             return None
-        age = time.monotonic() - entry["computed_at"]
+        age = _clock() - entry["computed_at"]
         if entry["mark"] == mark and age < MAX_PAYLOAD_AGE_SECONDS:
             CACHE_STATS["hits"] += 1
             return _tagged(entry["payload"], "hit")
         if any_age or age < min_recompute_seconds:
             CACHE_STATS["stale_serves"] += 1
-            return _tagged(entry["payload"], "stale")
+            return _tagged(entry["payload"], "stale", min_recompute_seconds)
     return None
 
 
@@ -571,14 +613,19 @@ def _payload_age_seconds(payload: Mapping[str, Any]) -> float:
 
 
 def _memo_store(
-    scope: tuple[Any, ...], mark: tuple[Any, ...], payload: dict[str, Any]
+    scope: tuple[Any, ...],
+    mark: tuple[Any, ...],
+    payload: dict[str, Any],
+    *,
+    compute_seconds: float = 0.0,
 ) -> None:
     with _cache_lock:
         _cache["entry"] = {
             "scope": scope,
             "mark": mark,
-            "computed_at": time.monotonic(),
+            "computed_at": _clock(),
             "payload": payload,
+            "compute_seconds": max(0.0, float(compute_seconds)),
         }
 
 
@@ -614,7 +661,7 @@ def build_history_series(
     db_path = Path(task_store.canonical_db_path(repo_root))
     since = _since_bound(window_days, now)
     scope = (str(db_path), window_days, since)
-    floor = max(0.0, float(min_recompute_seconds or 0.0))
+    floor = _rate_limited_floor(max(0.0, float(min_recompute_seconds or 0.0)))
     mark = _change_mark(repo_root) if use_cache else None
     if use_cache and mark is None:
         with _cache_lock:
@@ -691,14 +738,16 @@ def _recompute(
                 CACHE_STATS["persisted_hits"] += 1
             return loaded
 
+    started = _clock()
     payload = _query_payload(db_path, window_days, since)
+    compute_seconds = max(0.0, _clock() - started)
     with _cache_lock:
         CACHE_STATS["recomputes"] += 1
     if payload.get("measured") is not True:
         # An unreadable store or a failed query is rechecked, never memoized.
         return payload
     if mark is not None:
-        _memo_store(scope, mark, payload)
+        _memo_store(scope, mark, payload, compute_seconds=compute_seconds)
     if persist_path is not None and persist_key is not None:
         from aiworkhub import cost_ledger
 

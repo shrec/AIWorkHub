@@ -58,6 +58,7 @@ from . import process_launcher_ext14
 from . import process_launcher_ext15
 from . import process_launcher_ext16
 from . import process_launcher_ext17
+from . import process_launcher_ext18
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -9126,6 +9127,7 @@ class ProcessManager:
         start_ticks: Any,
     ) -> None:
         unknown_streak = 0
+        match_streak = 0
         adoption_tried = False
         adopted = None
         try:
@@ -9136,6 +9138,7 @@ class ProcessManager:
                     return
                 if verdict is PidIdentityVerdict.MATCH:
                     unknown_streak = 0
+                    match_streak += 1
                     if not adoption_tried:
                         # NF-2026-02484: a supervisor that outlived the server
                         # that launched it is live work again, not just watched.
@@ -9145,10 +9148,12 @@ class ProcessManager:
                         except Exception:  # noqa: BLE001 - this watcher still finalizes it
                             adopted = None
                 else:
+                    match_streak = 0
                     unknown_streak += 1
                     if unknown_streak >= _PERSISTED_WATCH_UNKNOWN_MAX_CONSECUTIVE:
                         return
-                time.sleep(0.2)
+                # NF-2026-02455: a long-lived MATCH backs off; any other verdict polls at 0.2 s.
+                time.sleep(process_launcher_ext18.persisted_watch_delay(match_streak))
         finally:
             with self._lock:
                 self._watching.discard(request_id)
@@ -9322,6 +9327,8 @@ class ProcessManager:
     def _reconcile_persisted_requests(self) -> dict[str, int]:
         watched = 0
         finalized = 0
+        if process_launcher_ext18.persisted_watch_disabled():  # NF-2026-02455: read-only reader
+            return {"watched": watched, "finalized": finalized}
         candidates = {
             request_id: event
             for request_id, event in self._latest_by_request().items()

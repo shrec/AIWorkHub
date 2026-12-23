@@ -380,6 +380,109 @@ def _protected_attempt_ids(
     return protected, True, pinned_by, terminal_tasks, unfinished_cards
 
 
+# NF-2026-02455: the janitor re-ran the full card-lineage scan above on every
+# sweep -- 19% of an idle MCP server's CPU as a leaf. Only the janitor
+# (:func:`_janitor_liveness`) reads through this memo; the preview, the
+# quarantine commit-time recheck and restore keep calling the scan directly.
+# An entry is reused only while (a) the task store's change mark -- the newest
+# non-usage ``task_events`` row (claims, terminal outcomes, reviews) and the
+# ``tasks`` row count and newest update -- and the NeedFix lineage file stamps
+# are unchanged, and (b) it is younger than the TTL, which bounds what no mark
+# can see (a ``tasks`` UPDATE that leaves ``updated_at`` alone, the rework-delta
+# blobs ``has_verified_rework_delta`` reads; a blob vanishing is the only
+# fail-open direction, so the TTL stays short). ``usage_record`` appends are
+# deliberately outside the mark: the scan reads no event, and workers append
+# usage continuously. The mark is read BEFORE the scan, so a write racing the
+# scan leaves a mark the next sweep no longer matches. Unverified lineage and
+# an unreadable mark are never cached (fail closed).
+LINEAGE_MEMO_TTL_SECONDS = 60.0
+_LINEAGE_MEMO_MAX_REPOS = 8
+_LINEAGE_MEMO_LOCK = threading.Lock()
+_LINEAGE_MEMO: dict[str, dict[str, Any]] = {}
+LINEAGE_MEMO_STATS: dict[str, int] = {
+    "hits": 0, "misses": 0, "mark_unavailable": 0, "unverified": 0,
+}
+
+
+def _lineage_clock() -> float:
+    return time.monotonic()
+
+
+def _file_stamp(path: Path) -> tuple[int, int] | None:
+    """``(mtime_ns, size)``; ``None`` when absent. Any other error propagates."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return (info.st_mtime_ns, info.st_size)
+
+
+def _lineage_change_mark(repo_root: Path) -> tuple[Any, ...]:
+    """Everything the card-lineage scan reads that a cheap mark can see."""
+    marks = task_store.cost_ledger_marks(repo_root)
+    needfix_db = repo_root / ".aiworkhub" / "tasking" / "needfix.sqlite"
+    return (
+        str(repo_root),
+        tuple(marks["store_fingerprint"]),
+        _file_stamp(needfix_db),
+        _file_stamp(needfix_db.with_name(needfix_db.name + "-wal")),
+    )
+
+
+def _copy_lineage(
+    result: tuple[dict[str, str], bool, dict[str, list[str]], set[str], set[str]],
+) -> tuple[dict[str, str], bool, dict[str, list[str]], set[str], set[str]]:
+    """An independent copy: callers own (and may mutate) what they receive."""
+    protected, verified, pinned_by, terminal_tasks, unfinished_cards = result
+    return (
+        dict(protected),
+        verified,
+        {key: list(holders) for key, holders in pinned_by.items()},
+        set(terminal_tasks),
+        set(unfinished_cards),
+    )
+
+
+def _janitor_protected_attempt_ids(
+    repo_root: Path,
+) -> tuple[dict[str, str], bool, dict[str, list[str]], set[str], set[str]]:
+    """:func:`_protected_attempt_ids`, reused while the task store is unchanged."""
+    key = str(repo_root)
+    try:
+        mark = _lineage_change_mark(repo_root)
+    except (task_store.TaskStoreError, sqlite3.Error, OSError, KeyError, TypeError, ValueError):
+        with _LINEAGE_MEMO_LOCK:
+            LINEAGE_MEMO_STATS["mark_unavailable"] += 1
+        return _protected_attempt_ids(repo_root)
+    now = _lineage_clock()
+    # The scan itself is part of the key: a replaced scanner (a reload, a test
+    # double) is never answered with the previous one's result.
+    scan = _protected_attempt_ids
+    with _LINEAGE_MEMO_LOCK:
+        entry = _LINEAGE_MEMO.get(key)
+        if (
+            entry is not None
+            and entry["scan"] is scan
+            and entry["mark"] == mark
+            and 0.0 <= now - entry["at"] < LINEAGE_MEMO_TTL_SECONDS
+        ):
+            LINEAGE_MEMO_STATS["hits"] += 1
+            return _copy_lineage(entry["result"])
+        LINEAGE_MEMO_STATS["misses"] += 1
+    result = scan(repo_root)
+    with _LINEAGE_MEMO_LOCK:
+        _LINEAGE_MEMO.pop(key, None)
+        if not result[1]:
+            LINEAGE_MEMO_STATS["unverified"] += 1
+            return result
+        while len(_LINEAGE_MEMO) >= _LINEAGE_MEMO_MAX_REPOS:
+            _LINEAGE_MEMO.pop(next(iter(_LINEAGE_MEMO)))
+        _LINEAGE_MEMO[key] = {
+            "scan": scan, "mark": mark, "at": now, "result": _copy_lineage(result),
+        }
+    return result
+
+
 _COMBINED_VALIDATION_PREFIXES = ("union2_", "union_")
 # NF-2026-02954: the base trees a stage builds beside a union. Neither name
 # carries its source attempt: ``nbase_`` + 16 hex
@@ -4539,7 +4642,7 @@ def _janitor_liveness(root: Path, manager: Any) -> dict[str, Any]:
 
     latest = manager._latest_by_request()
     active = manager._active_request_ids(latest)
-    protected, verified, _pinned, _terminal, unfinished = _protected_attempt_ids(root)
+    protected, verified, _pinned, _terminal, unfinished = _janitor_protected_attempt_ids(root)
 
     def process_dead(event: Mapping[str, Any]) -> bool:
         return bool(process_launcher._process_proven_dead(

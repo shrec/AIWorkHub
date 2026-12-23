@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -79,6 +80,37 @@ _PID_IDENTITY_MAX_ATTEMPTS = 3
 _PID_IDENTITY_RETRY_DELAY_SECONDS = 0.01
 _WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _WINDOWS_ERROR_INVALID_PARAMETER = 87
+# NF-2026-02455: one configured kernel32 per ``ctypes.WinDLL`` loader. Every
+# identity probe used to reload the library and re-declare its prototypes, and
+# the persisted-request watcher probes each live worker repeatedly. Keyed on
+# the loader object itself, so a replaced loader (a test fake, a reloaded
+# ctypes) is never answered with the previous one's library. Bounded to
+# _KERNEL32_CACHE_MAX_ENTRIES: a store evicts every older entry first.
+_KERNEL32_CACHE_MAX_ENTRIES = 1
+_KERNEL32_CACHE_LOCK = threading.Lock()
+_KERNEL32_CACHE: dict[str, tuple[Any, Any]] = {}
+KERNEL32_CACHE_STATS: dict[str, int] = {"loads": 0, "hits": 0}
+
+
+def _kernel32() -> Any:
+    """kernel32 with the prototypes this module calls; raises ``OSError`` as WinDLL does."""
+    loader = getattr(ctypes, "WinDLL")
+    with _KERNEL32_CACHE_LOCK:
+        cached = _KERNEL32_CACHE.get("kernel32")
+        if cached is not None and cached[0] is loader:
+            KERNEL32_CACHE_STATS["hits"] += 1
+            return cached[1]
+    kernel32 = loader("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    with _KERNEL32_CACHE_LOCK:
+        while len(_KERNEL32_CACHE) >= _KERNEL32_CACHE_MAX_ENTRIES:
+            _KERNEL32_CACHE.popitem()
+        _KERNEL32_CACHE["kernel32"] = (loader, kernel32)
+        KERNEL32_CACHE_STATS["loads"] += 1
+    return kernel32
 
 
 def _windows_pid_identity_once(
@@ -90,11 +122,7 @@ def _windows_pid_identity_once(
     """Perform one Windows identity probe and capture failure provenance."""
 
     try:
-        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
-        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-        kernel32.OpenProcess.restype = ctypes.c_void_p
-        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32 = _kernel32()
         getattr(ctypes, "set_last_error")(0)
         handle = kernel32.OpenProcess(
             _WINDOWS_PROCESS_QUERY_LIMITED_INFORMATION,

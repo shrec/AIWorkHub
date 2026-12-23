@@ -491,6 +491,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Anything a view module prints must never corrupt the reply stream.
     sys.stdout = sys.stderr
     install_single_thread_fence()
+    # NF-2026-02455: this process owns no worker. A ProcessManager built by a
+    # view must never adopt or watch persisted requests here (20% of the
+    # reader's CPU was one polling thread per live worker); the MCP server
+    # that launched them keeps doing that.
+    from aiworkhub import process_launcher_ext18
+
+    process_launcher_ext18.disable_persisted_watch("dashboard_reader")
     tools = dashboard_tools()
     return serve(sys.stdin.buffer, reply_stream, tools)
 
