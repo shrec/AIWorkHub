@@ -17,6 +17,10 @@ Sandboxes grant the canonical directory, never the link, read-only
 commands run without a sandbox, so :func:`link` makes nothing when any command
 of the card (:func:`card_commands`, host lane included) runs a package manager
 with a verb that may rewrite the installed tree.
+
+A repository may name more directories to link (NF-2026-03106) in the
+canonical ``project.json`` (:func:`configured_dirs`); they follow the same
+rules and are always read from the canonical repository, never from a tree.
 """
 
 from __future__ import annotations
@@ -56,6 +60,9 @@ _EXECUTABLE_SUFFIXES = (".cmd", ".exe", ".bat", ".ps1", ".phar")
 _JUNCTION_TAG = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
 MAX_MANIFESTS = 512
 MAX_LINKS = 4096
+# NF-2026-03106: ``"linked_dirs": [...]`` in the canonical .aiworkhub/config/project.json.
+LINKED_DIRS_KEY = "linked_dirs"
+MAX_LINKED_DIRS = 32
 GIT_TIMEOUT_SECONDS = 60.0
 
 
@@ -351,7 +358,87 @@ def _per_entry_links(
     return (links, dirs) if found else None
 
 
-def _plan(repo: Path, tree: Path, manifests: list[str]) -> tuple[list[dict[str, str]], list[str], list[str]]:
+def configured_dirs(repo: str | os.PathLike[str]) -> list[str]:
+    """``linked_dirs`` of the canonical repository's ``project.json``; absent is ``[]``.
+
+    At most :data:`MAX_LINKED_DIRS` repo-relative POSIX directories: no absolute
+    path, no ``..``, no ``.git``, no ``.aiworkhub``, no glob.  An invalid
+    setting raises ``ValueError("<reason>:<detail>")``; callers that only
+    remove or grant treat it as :func:`_configured_or_empty` does.
+    """
+    from .worker_materialize import CardCheckoutError, _check_glob, _project_config
+
+    key = LINKED_DIRS_KEY
+    try:
+        raw = _project_config(repo, key).get(key)
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise CardCheckoutError(key, "not_a_list", type(raw).__name__)
+        if len(raw) > MAX_LINKED_DIRS:
+            raise CardCheckoutError(key, "too_many", f"{len(raw)}>{MAX_LINKED_DIRS}")
+        rows: list[str] = []
+        for item in raw:
+            value = _check_glob(key, item)  # string, no control character, backslash, absolute, '..', .git
+            if any(char in value for char in "*?[]{}"):
+                raise CardCheckoutError(key, "glob", value)
+            if any(part.casefold() == ".aiworkhub" for part in value.split("/")):
+                raise CardCheckoutError(key, "aiworkhub_metadata", value)
+            if not _safe_relative(value):
+                raise CardCheckoutError(key, "unsafe_path", value)
+            rows.append(value)
+    except CardCheckoutError as exc:
+        raise ValueError(f"{exc.reason}:{exc.detail}") from exc
+    return list(dict.fromkeys(rows))
+
+
+def _configured_or_empty(repo: str | os.PathLike[str]) -> list[str]:
+    """:func:`configured_dirs`, with an invalid setting naming no directory."""
+    try:
+        return configured_dirs(repo)
+    except ValueError:
+        return []
+
+
+def _missing_parents(tree: Path, relative: str) -> list[str] | None:
+    """Parents of ``relative`` the tree lacks (top-down), or ``None`` when one is not a real directory."""
+    parts = PurePosixPath(relative).parts[:-1]
+    missing: list[str] = []
+    for index in range(len(parts)):
+        current = tree.joinpath(*parts[: index + 1])
+        if missing or not os.path.lexists(current):
+            missing.append("/".join(parts[: index + 1]))
+        elif not _is_real_dir(current) or not _within(os.path.realpath(current), os.path.realpath(tree)):
+            return None
+    return missing
+
+
+def _configured_candidates(repo: Path, tree: Path, configured: list[str]) -> list[tuple[str, Path, list[str]]]:
+    """Configured directories to link: installed for real in ``repo``, absent from ``tree``, none tracked."""
+    rows: list[tuple[str, Path, list[str]]] = []
+    for relative in sorted(configured, key=lambda item: (item.count("/"), item)):
+        canonical = repo / relative
+        # No link on the way: the grant and the target are exactly <repo>/<relative>.
+        if not _is_real_dir(canonical) or _key(os.path.realpath(canonical)) != _key(canonical):
+            continue
+        parents = None if os.path.lexists(tree / relative) else _missing_parents(tree, relative)
+        if parents is not None:
+            rows.append((relative, canonical, parents))
+    if not rows:
+        return rows
+    result = _git(repo, ["ls-files", "-z", "--", *(relative for relative, _canonical, _parents in rows)])
+    if result.returncode != 0:
+        raise DependencyTreeError(f"dependency_tree_git_ls_files_failed:{result.returncode}")
+    tracked = [raw.decode("utf-8", "surrogateescape") for raw in result.stdout.split(b"\0") if raw]
+    return [
+        row for row in rows
+        if not any(path == row[0] or path.startswith(row[0] + "/") for path in tracked)
+    ]
+
+
+def _plan(
+    repo: Path, tree: Path, manifests: list[str], configured: list[str] | None = None
+) -> tuple[list[dict[str, str]], list[str], list[str]]:
     candidates: list[tuple[str, Path]] = []
     for manifest in manifests:
         manifest_path = PurePosixPath(manifest)
@@ -365,15 +452,18 @@ def _plan(repo: Path, tree: Path, manifests: list[str]) -> tuple[list[dict[str, 
         if not _is_real_dir(tree_parent) or not _within(os.path.realpath(tree_parent), os.path.realpath(tree)):
             continue
         candidates.append((relative, canonical))
-    if not candidates:
+    extra = _configured_candidates(repo, tree, configured) if configured else []
+    if not candidates and not extra:
         return [], [], []
-    ignored = _ignored(repo, [relative for relative, _canonical in candidates])
+    ignored = _ignored(repo, [relative for relative, _canonical in candidates] + [row[0] for row in extra])
     links: list[dict[str, str]] = []
     dirs: list[str] = []
     grants: list[str] = []
+    claimed: set[str] = set()
     for relative, canonical in candidates:
         if relative not in ignored:
             continue  # a tracked or unignored directory is candidate content, never linked
+        claimed.add(relative)
         per_entry = (
             _per_entry_links(repo, tree, relative, canonical)
             if relative.rsplit("/", 1)[-1] == "node_modules"
@@ -384,6 +474,14 @@ def _plan(repo: Path, tree: Path, manifests: list[str]) -> tuple[list[dict[str, 
         else:
             links.extend(per_entry[0])
             dirs.extend(per_entry[1])
+        grants.append(str(canonical))
+    for relative, canonical, parents in extra:
+        inside_link = any(parent.as_posix() in claimed for parent in PurePosixPath(relative).parents)
+        if relative not in ignored or relative in claimed or inside_link:
+            continue
+        claimed.add(relative)
+        dirs.extend(parent for parent in parents if parent not in dirs)  # unlink's rmdir removes them again
+        links.append({"path": relative, "target": str(canonical)})
         grants.append(str(canonical))
     if len(links) > MAX_LINKS:
         raise DependencyTreeError(f"dependency_tree_link_limit_exceeded:{len(links)}")
@@ -411,10 +509,14 @@ def link(
     repo_path = Path(repo).resolve()
     tree_path = Path(tree).resolve()
     try:
+        configured = configured_dirs(repo_path)
+    except ValueError as exc:
+        return {"status": "skipped", "reason": f"dependency_tree_config_invalid:{exc}"[:300]}
+    try:
         manifests = _tracked_manifests(repo_path)
-        if not manifests:
+        if not manifests and not configured:
             return {"status": "none"}
-        links, dirs, grants = _plan(repo_path, tree_path, manifests)
+        links, dirs, grants = _plan(repo_path, tree_path, manifests, configured)
     except (OSError, subprocess.SubprocessError) as exc:
         return {"status": "skipped", "reason": f"dependency_tree_plan_failed:{type(exc).__name__}:{exc}"[:300]}
     if not links:
@@ -500,10 +602,13 @@ def unlink(
     junction, ``os.unlink`` for a symlink), never recursively; a recorded path
     that is no longer a link is ordinary tree content and left to the caller.
     The record sits in a writable home, so the tree is always the record's own
-    sibling (whatever the payload claims) and only dependency paths are acted
-    on.  A link that cannot be removed, or a record that cannot be read,
-    raises ``error(<named reason>)`` so the caller keeps the tree.  Returns the
-    number of links removed.
+    sibling (whatever the payload claims) and a row is acted on only when it is
+    a safe relative path inside the tree and a link there.  The current
+    ``linked_dirs`` setting is never consulted: every recorded link goes, also
+    after the setting was changed or removed, so no recursive delete of the tree
+    can reach the canonical directory.  A link that cannot be removed, or a
+    record that cannot be read, raises ``error(<named reason>)`` so the caller
+    keeps the tree.  Returns the number of links removed.
     """
     base = Path(os.path.abspath(root))
     removed = 0
@@ -516,7 +621,7 @@ def unlink(
         if name in ("", ".", "..", "home") or is_link(tree) or not (_within(tree, base) or _within(record, base)):
             continue
         for row in reversed(list(payload.get("links") or [])):
-            relative = _dependency_path(row.get("path") if isinstance(row, Mapping) else "")
+            relative = _safe_relative(row.get("path") if isinstance(row, Mapping) else "")
             path = _inside(tree, relative)
             if path is None or not is_link(path):
                 continue
@@ -555,13 +660,32 @@ def rmtree_after_unlink(path: str | os.PathLike[str]) -> None:
 # ------------------------------------------------- observation and sandboxes
 
 
+def _configured_link(root: Path, relative: str) -> bool:
+    """Is ``root/relative`` a link to ``<base>/<relative>``, ``<base>`` outside the request
+    directory and naming ``relative`` in its own ``project.json``?
+
+    Nothing here comes from the record but the path: ``<base>`` is read off the
+    link itself, and the worker cannot write the setting it is checked against.
+    """
+    path = _inside(root, relative)
+    if path is None or not is_link(path):
+        return False
+    names = [os.path.normcase(part) for part in PurePosixPath(relative).parts]
+    resolved = Path(os.path.realpath(path)).parts
+    if len(resolved) <= len(names) or [os.path.normcase(part) for part in resolved[-len(names):]] != names:
+        return False
+    base = Path(*resolved[: -len(names)])
+    return not _within(base, root.parent) and relative in _configured_or_empty(base)
+
+
 def live_links(tree: str | os.PathLike[str]) -> frozenset[str]:
     """Recorded link paths that are still links to their recorded target.
 
     The record sits in a writable home, so a row counts only at a dependency
     path (:func:`_dependency_path`) and only while it resolves into a
-    dependency directory or into the tree itself (a workspace entry); a
-    tampered row naming ordinary tree content is never dropped.
+    dependency directory or into the tree itself (a workspace entry), or as a
+    configured directory proven without the record (:func:`_configured_link`);
+    a tampered row naming ordinary tree content is never dropped.
     """
     payload = _tree_record(tree)
     if payload is None:
@@ -572,9 +696,14 @@ def live_links(tree: str | os.PathLike[str]) -> frozenset[str]:
         if not isinstance(row, Mapping):
             continue
         relative = _dependency_path(row.get("path"))
+        if not relative:
+            configured = _safe_relative(row.get("path"))
+            if configured and _configured_link(root, configured):
+                live.add(configured)
+            continue
         target = str(row.get("target") or "")
         path = root / relative
-        if not relative or not target or not is_link(path) or not _same_target(path, target):
+        if not target or not is_link(path) or not _same_target(path, target):
             continue
         resolved = os.path.realpath(target)
         if _within(resolved, root) or set(Path(resolved).parts) & set(DEPENDENCY_DIRS.values()):
@@ -604,20 +733,23 @@ def grant_targets(repo: str | os.PathLike[str], tree: str | os.PathLike[str]) ->
     """Canonical dependency directories ``tree`` links to, for read-only sandbox grants.
 
     The record lives in a writable home, so each target is re-checked: a real
-    directory named ``node_modules`` or ``vendor`` beneath ``repo``.
+    directory beneath ``repo`` that is named ``node_modules`` or ``vendor`` or
+    whose path relative to ``repo`` the canonical setting names
+    (:func:`configured_dirs`, read from ``repo``, never from the record).
     """
     payload = _tree_record(tree)
     if payload is None:
         return []
     repo_path = Path(repo).resolve()
+    configured = set(_configured_or_empty(repo_path))
     targets: list[str] = []
     for value in payload.get("grants") or []:
         target = Path(str(value))
-        if (
-            target.is_absolute()
-            and target.name in DEPENDENCY_DIRS.values()
-            and _is_real_dir(target)
-            and _within(target, repo_path)
+        if not (target.is_absolute() and _is_real_dir(target) and _within(target, repo_path)):
+            continue
+        relative = os.path.relpath(target, repo_path).replace(os.sep, "/")
+        if target.name in DEPENDENCY_DIRS.values() or (
+            relative in configured and _key(os.path.realpath(target)) == _key(target)
         ):
             targets.append(str(target))
     return sorted(set(targets))
@@ -646,16 +778,20 @@ def install_identity(repo: str | os.PathLike[str]) -> list[str]:
     """Install marker of every canonical dependency directory a card tree may link.
 
     Part of the combined tree's identity, so a result measured against one
-    install is never reused after a reinstall.
+    install is never reused after a reinstall.  A directory the repository
+    configures (:func:`configured_dirs`) counts too, by its mtime marker.
     """
     root = Path(repo)
-    rows: list[str] = []
+    relatives: list[str] = []
     for manifest in _tracked_manifests(root):
         path = PurePosixPath(manifest)
-        relative = (path.parent / DEPENDENCY_DIRS[path.name]).as_posix()
-        if _is_real_dir(root / relative):
-            rows.append(f"{relative}:{install_marker(root / relative)}")
-    return rows
+        relatives.append((path.parent / DEPENDENCY_DIRS[path.name]).as_posix())
+    relatives.extend(_configured_or_empty(root))
+    return [
+        f"{relative}:{install_marker(root / relative)}"
+        for relative in dict.fromkeys(relatives)
+        if _is_real_dir(root / relative)
+    ]
 
 
 def npm_package_support(
