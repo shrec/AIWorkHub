@@ -24,11 +24,9 @@ if TYPE_CHECKING:  # names used only in annotations, which are never evaluated
     from .worker_workspace import WorkerWorkspace as _WorkerWorkspaceT
 
 __all__ = [
-    "all_relaunch_input_paths",
     "bind_review_contract",
     "launch_isolated",
     "register_relaunched_worker",
-    "relaunch_fresh_after_missing_transcript",
     "relaunch_input_paths",
     "spawn_relaunched_supervisor",
     "spawn_with_stdin_payload",
@@ -310,18 +308,6 @@ def relaunch_input_paths(process_dir: _PathT, request_id: str) -> tuple[_PathT, 
     )
 
 
-def all_relaunch_input_paths(process_dir: _PathT, request_id: str) -> tuple[_PathT, ...]:
-    """Every file a relaunch keeps for one request: the auth-replay pair plus the
-    NF-2026-02671 full prompt a fresh relaunch needs.  The finalizer removes all
-    of them once no relaunch can follow."""
-    from . import rework_session_resume as _rsr
-
-    return (
-        *relaunch_input_paths(process_dir, request_id),
-        _rsr.fresh_prompt_path(process_dir, request_id),
-    )
-
-
 def spawn_relaunched_supervisor(
     manager: Any,
     *,
@@ -476,140 +462,6 @@ def register_relaunched_worker(
     )
     thread.start()
     return event
-
-
-def relaunch_fresh_after_missing_transcript(
-    manager: Any,
-    *,
-    request_id: str,
-    metadata_path: Any,
-    metadata: dict[str, Any],
-    workspace: Any,
-) -> dict[str, Any] | None:
-    """NF-2026-02671 backstop: relaunch ONCE fresh when ``--resume`` found nothing.
-
-    A resumed claude run whose logs carry the "No conversation found" exit had
-    no session to resume.  The same request is relaunched without the
-    ``--resume`` pair and with the full worker prompt parked at launch, and
-    ``transcript_missing`` is recorded on the request.  Returns the running
-    event (or the supervisor-shaped spawn refusal), or ``None`` whenever any
-    precondition is unproven -- the caller then settles ``worker_failed``
-    exactly as before.  The persisted count makes a second miss final.
-    """
-    from . import process_launcher as _pl
-    from . import rework_session_resume as _rsr
-
-    resume = metadata.get("rework_session_resume")
-    session_id = _rsr.valid_session_id(
-        resume.get("resume_session_id")
-        if isinstance(resume, dict) and resume.get("resumed") is True
-        else None
-    )
-    if (
-        session_id is None
-        or str(metadata.get("adapter_id") or "") != "claude_cli"
-        or int(metadata.get("fresh_relaunch_count") or 0) != 0
-    ):
-        return None
-    status_path = _pl.Path(str(metadata["supervisor_status_path"]))
-    stdout_path = _pl.Path(str(metadata["stdout_path"]))
-    stderr_path = _pl.Path(str(metadata["stderr_path"]))
-    cancel_path = _pl.Path(str(metadata["cancel_path"]))
-    if not _rsr.output_signals_missing_transcript(stdout_path, stderr_path):
-        return None
-    prompt_path, relaunch_spec_path = relaunch_input_paths(manager.process_dir, request_id)
-    try:
-        stdin_payload = _rsr.fresh_prompt_path(manager.process_dir, request_id).read_bytes()
-        relaunch_spec = _pl.json.loads(relaunch_spec_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    worker_argv = list(metadata["worker_argv"])
-    fresh_argv = _rsr.strip_resume_args(worker_argv, session_id)
-    if (
-        fresh_argv is None
-        or not stdin_payload
-        or not isinstance(relaunch_spec, dict)
-        or relaunch_spec.get("argv") != worker_argv
-    ):
-        return None
-    fresh_spec = {
-        **relaunch_spec,
-        "argv": fresh_argv,
-        _pl.runtime_adapters.WORKER_PROMPT_BYTES_SPEC_KEY: len(stdin_payload),
-    }
-    # The resumed attempt's logs are the miss's evidence: rotated beside them
-    # (0600), never deleted, and under a name the auth retry's own ``attempt1``
-    # rotation cannot overwrite.
-    rotated: dict[str, str] = {}
-    for label, path in (
-        ("status", status_path), ("stdout", stdout_path),
-        ("stderr", stderr_path), ("cancel", cancel_path),
-    ):
-        if path.is_file():
-            kept = path.with_name(f"{request_id}.resume-miss{path.name[len(request_id):]}")
-            _pl.atomic_replace(path, kept)
-            _pl.chmod_path(kept, 0o600)
-            rotated[label] = str(kept)
-    _pl._touch_0600(stdout_path)
-    _pl._touch_0600(stderr_path)
-    record = _rsr.fresh_fallback_record(session_id)
-    # Persisted before anything is spawned (a re-entered finalizer can never
-    # relaunch twice), with the argv/prompt identity a later auth retry replays,
-    # so it can never resurrect ``--resume``.
-    _pl.write_json_0600(metadata_path, {
-        **metadata,
-        "fresh_relaunch_count": 1,
-        "fresh_relaunch": {**record, "attempt1_paths": rotated},
-        "rework_session_resume": record,
-        "worker_argv": fresh_argv,
-        "stdin_payload_sha256": _pl.hashlib.sha256(stdin_payload).hexdigest(),
-    })
-    _pl.write_json_0600(relaunch_spec_path, fresh_spec)
-    _pl._touch_0600(prompt_path)
-    prompt_path.write_bytes(stdin_payload)
-    manager._append_event({
-        "request_id": request_id,
-        **{key: metadata.get(key) for key in ("task_id", "runner", "topic", "model")},
-        "adapter_id": "claude_cli", "state": "finalizing",
-        "provider_process_alive": False, "rework_session_resume": record,
-    })
-    process, start_ticks, refusal = spawn_relaunched_supervisor(
-        manager,
-        request_id=request_id,
-        metadata=metadata,
-        workspace=workspace,
-        worker_argv=fresh_argv,
-        worker_cwd=str(metadata["worker_cwd"]).strip(),
-        status_path=status_path,
-        spec_path=manager.process_dir / f"{request_id}.supervisor-spec.json",
-        stdin_payload=stdin_payload,
-        relaunch_spec=fresh_spec,
-        rejected_token_evidence=None,
-    )
-    if refusal:
-        refused = {
-            "state": "spawn_failed",
-            "exit_code": 126,
-            "spawn_phase": "worker_prompt_delivery",
-            "error": f"worker_prompt_not_delivered:rework_fresh_relaunch:{refusal}"[:500],
-            "finished_at_epoch": _pl.time.time(),
-        }
-        _pl.write_json_0600(status_path, refused)
-        return refused
-    return register_relaunched_worker(
-        manager,
-        request_id=request_id,
-        metadata_path=metadata_path,
-        metadata=metadata,
-        process=process,
-        start_ticks=start_ticks,
-        status_path=status_path,
-        stdout_path=stdout_path,
-        stderr_path=stderr_path,
-        timeout_seconds=int(metadata.get("timeout_seconds") or 30),
-        event_extra={"fresh_relaunch_count": 1, "rework_session_resume": record},
-        thread_suffix="fresh-relaunch",
-    )
 
 
 def _is_windows_host() -> bool:
@@ -927,12 +779,9 @@ def launch_isolated(
                 pass
         if spec_path is not None:
             # NF-2026-01354: a launch that never went live leaves no relaunch inputs.
-            from . import rework_session_resume as _rsr
-
             for launch_file in (
                 spec_path,
                 *relaunch_input_paths(spec_path.parent, str(request_id)),
-                _rsr.fresh_prompt_path(spec_path.parent, str(request_id)),
             ):
                 unlink_if_regular(launch_file)
         if authority_path is not None:
@@ -1583,9 +1432,6 @@ def launch_isolated(
                         + reason[:300]
                     )
             launch_phase = "prompt_and_adapter_plan"
-            resume_session_id: str | None = None
-            resume_record: dict[str, Any] | None = None
-            fresh_prompt: str | None = None
             if quality_review_binding is not None:
                 private_tool_name = "aiworkhub_worker_quality_review_submit"
                 prompt = quality_review.assemble_reviewer_prompt(
@@ -1620,39 +1466,6 @@ def launch_isolated(
                 }
             else:
                 prompt_budget = {}
-                # NF-2026-02519: an eligible claude_cli rework resumes its own
-                # predecessor session with a findings-only prompt; any doubt
-                # (a new worktree is cwd_changed) runs the fresh full prompt.
-                # A local import: pure, never monkeypatched, and no new seam.
-                from . import rework_session_resume as _rework_session_resume
-
-                # NF-2026-02671: resume only when the provider transcript is on
-                # disk under the config dir this launch uses (the request HOME
-                # of a sandboxed launch, or an explicit CLAUDE_CONFIG_DIR); an
-                # unsandboxed or unknown location probes as missing -> fresh.
-                resume_cwd = _worker_launch_cwd(workspace.path)
-                resume_config_dir = _rework_session_resume.claude_config_dir(
-                    workspace.home if sandbox_backend else None,
-                    provider_env,
-                )
-                resume_prompt, resume_session_id, resume_record = (
-                    _rework_session_resume.plan_rework_launch(
-                        card,
-                        task_id=task_id,
-                        request_id=request_id,
-                        adapter_id=adapter_id,
-                        model=model,
-                        cwd=_worker_launch_cwd(workspace.path),
-                        load_predecessor_events=getattr(self, "_request_events", None),
-                        transcript_exists=_rework_session_resume.claude_transcript_probe(
-                            resume_config_dir, resume_cwd
-                        ),
-                    )
-                    # NF-2026-02723: a findings-only resume prompt would drop the
-                    # base-drift conflict block, so conflicts force the fresh one.
-                    if not rework_conflicts
-                    else ("", None, None)
-                )
                 full_prompt_args: dict[str, Any] = {
                     "task_id": task_id,
                     "runner": runner,
@@ -1668,15 +1481,11 @@ def launch_isolated(
                     "repo_root": self.repo,
                 }
                 if rework_conflicts:
-                    # NF-2026-02723: both the sent and the parked fresh prompt.
+                    # NF-2026-02723: base-drift conflicts ride in the prompt.
                     full_prompt_args["rework_conflicts"] = rework_conflicts
-                prompt = resume_prompt or build_worker_prompt(
+                prompt = build_worker_prompt(
                     **full_prompt_args, _budget_report=prompt_budget
                 )
-                if resume_prompt:
-                    # NF-2026-02671: parked for the one fresh relaunch a missing
-                    # provider transcript can still force; never sent otherwise.
-                    fresh_prompt = build_worker_prompt(**full_prompt_args, _budget_report={})
             include_partial_messages = (
                 adapter_id == "claude_cli"
                 and isinstance(card.get("token_budget"), dict)
@@ -1785,11 +1594,6 @@ def launch_isolated(
                     ),
                     reasoning_decision=reasoning_decision,
                     context_capacity=context_capacity,
-                    **(
-                        {"resume_session_id": resume_session_id}
-                        if resume_session_id
-                        else {}
-                    ),
                 )
             if not getattr(plan, "launchable", False):
                 reason = getattr(plan, "reason", "adapter_not_launchable")
@@ -2106,8 +1910,6 @@ def launch_isolated(
                 "cancel_path": str(cancel_path),
                 "metadata_path": str(metadata_path),
                 "prompt_sha256": prompt_hash,
-                # NF-2026-02519: resumed session or the named fallback reason.
-                "rework_session_resume": resume_record,
                 "stdin_payload_sha256": (
                     hashlib.sha256(stdin_payload).hexdigest()
                     if stdin_payload is not None
@@ -2353,15 +2155,6 @@ def launch_isolated(
                 write_json_0600(relaunch_spec_path, supervisor_spec)
                 _touch_0600(prompt_path)
                 prompt_path.write_bytes(stdin_payload)
-                if fresh_prompt:
-                    # NF-2026-02671: a resumed run that finds no transcript is
-                    # relaunched fresh, which needs the FULL prompt, not the
-                    # findings-only one this launch sends.
-                    fresh_prompt_file = _rework_session_resume.fresh_prompt_path(
-                        self.process_dir, request_id
-                    )
-                    _touch_0600(fresh_prompt_file)
-                    fresh_prompt_file.write_bytes(fresh_prompt.encode("utf-8"))
 
             supervisor = _worker_supervisor_script()
             # landlock confines the *real* isolated workspace.home
@@ -2471,10 +2264,7 @@ def launch_isolated(
                 "metadata_path": str(metadata_path),
                 "supervisor_status_path": str(status_path),
                 "prompt_sha256": prompt_hash,
-                # NF-2026-02519: the real worker cwd and the resume decision on
-                # the request ledger, so a later rework compares against them.
                 "worker_cwd": launch_cwd,
-                "rework_session_resume": resume_record,
                 "prompt_budget": prompt_budget,
                 "project_context": (
                     context_result.metadata if context_result is not None else None
@@ -2705,12 +2495,9 @@ def launch_isolated(
             reason += ":" + release_error
         if spec_path is not None:
             # NF-2026-01354: a launch that never went live leaves no relaunch inputs.
-            from . import rework_session_resume as _rsr
-
             for launch_file in (
                 spec_path,
                 *relaunch_input_paths(spec_path.parent, str(request_id)),
-                _rsr.fresh_prompt_path(spec_path.parent, str(request_id)),
             ):
                 unlink_if_regular(launch_file)
         if authority_path is not None:

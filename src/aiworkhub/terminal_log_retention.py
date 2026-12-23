@@ -128,19 +128,16 @@ _LAUNCHER_SUFFIXES = (
     ".pre_provider_failure.json",
 )
 # ``_retry_claude_auth_refresh`` rotates status/stdout/stderr/cancel to
-# ``<rid>.attempt1<suffix>`` and the resume-miss path rotates the same four to
-# ``<rid>.resume-miss<suffix>`` (``process_launcher_launch_isolated``).
+# ``<rid>.attempt1<suffix>``.
 _ROTATED_BASE_SUFFIXES = (".supervisor.json", ".stdout.log", ".stderr.log", ".cancel.json")
 _ATTEMPT1_SUFFIXES = tuple(
     f".attempt1{suffix}" for suffix in dict.fromkeys(_OWNED_SUFFIXES + _ROTATED_BASE_SUFFIXES)
 )
-_RESUME_MISS_SUFFIXES = tuple(f".resume-miss{suffix}" for suffix in _ROTATED_BASE_SUFFIXES)
 _ALL_OWNED_SUFFIXES = (
     _OWNED_SUFFIXES
     + _LAUNCHER_SUFFIXES
     + _RELAUNCH_SUFFIXES
     + _ATTEMPT1_SUFFIXES
-    + _RESUME_MISS_SUFFIXES
 )
 
 

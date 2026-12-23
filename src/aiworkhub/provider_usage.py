@@ -10,14 +10,14 @@ events differently.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
-try:
-    from .rework_session_resume import valid_session_id
-except ImportError:  # loaded as a sibling script module by worker_supervisor
-    from rework_session_resume import valid_session_id  # type: ignore[no-redef]
-
+SESSION_ID_CHARS = 36
+_SESSION_ID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 
 DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 MAX_JSON_EVENTS = 8192
@@ -36,6 +36,16 @@ ADVISOR_ITERATION_TYPE = "advisor_message"
 # ``result.usage.server_tool_use`` does not count it (measured 2026-12-02).
 ADVISOR_SERVER_TOOL_TYPE = "server_tool_use"
 ADVISOR_SERVER_TOOL_NAME = "advisor"
+
+
+def valid_session_id(value: Any) -> str | None:
+    """Return ``value`` when it is exactly one uuid-shaped session id, else None."""
+
+    if not isinstance(value, str) or len(value) != SESSION_ID_CHARS:
+        return None
+    if _SESSION_ID_RE.fullmatch(value) is None:
+        return None
+    return value
 
 
 def _as_int(value: Any) -> int:
@@ -234,8 +244,8 @@ def _claude_init_summary(event: dict[str, Any]) -> dict[str, Any]:
             if len(names) == MAX_INIT_PLUGIN_NAMES:
                 break
         summary["plugins"] = names
-    # NF-2026-02519: keep the provider session id so a rework can resume it;
-    # only an exact uuid-shaped id is kept, anything else records nothing.
+    # Keep the provider session id; only an exact uuid-shaped id is kept,
+    # anything else records nothing.
     session_id = valid_session_id(event.get("session_id"))
     if session_id is not None:
         summary["session_id"] = session_id

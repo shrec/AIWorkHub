@@ -842,12 +842,8 @@ _LAUNCHER_FILE_SUFFIXES = (
     ".read-layer.json",
     ".reserved-cancel.json",
 )
-# ``<rid>.resume-miss<suffix>`` and ``<rid>.attempt1.cancel.json`` rotations.
+# ``<rid>.attempt1.cancel.json`` rotation.
 _ROTATED_FILE_SUFFIXES = (
-    ".resume-miss.supervisor.json",
-    ".resume-miss.stdout.log",
-    ".resume-miss.stderr.log",
-    ".resume-miss.cancel.json",
     ".attempt1.cancel.json",
 )
 
@@ -866,7 +862,6 @@ def test_owned_request_id_matches_every_launcher_written_suffix() -> None:
         f"{request_id}.cancel.json.bak",
         f"{request_id[:-1]}.cancel.json",
         f"{request_id}.attempt2.cancel.json",
-        f"{request_id}.resume-miss.request.json",
         "worker-mcp.stderr.log",
     ):
         assert terminal_log_retention._owned_request_id(lookalike) == ""

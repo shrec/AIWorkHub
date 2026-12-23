@@ -10096,24 +10096,6 @@ class ProcessManager:
                     provider_launch_failure = _provider_model_rejection_from_output(
                         provider_output_path, str(metadata.get("model") or "")
                     )
-                if provider_launch_failure is None and provider_route_failure is None:
-                    # NF-2026-02671: a resumed run whose provider transcript is
-                    # gone is relaunched fresh once instead of ending here.
-                    fresh_event = _launch_isolated_mod.relaunch_fresh_after_missing_transcript(
-                        self,
-                        request_id=request_id,
-                        metadata_path=metadata_path,
-                        metadata=metadata,
-                        workspace=workspace,
-                    )
-                    if fresh_event is not None and fresh_event.get("state") != "spawn_failed":
-                        return fresh_event
-                    if fresh_event is not None:
-                        supervisor_status = fresh_event
-                        supervisor_state = "spawn_failed"
-                        exit_code = 126
-                        error = str(fresh_event["error"])
-                        reason = terminal_failure_classification.recognised_reason(error)
                 if provider_launch_failure is not None:
                     retry_event = self._retry_claude_auth_refresh(
                         request_id=request_id,
@@ -11254,7 +11236,7 @@ class ProcessManager:
             # NF-2026-01354: no auth relaunch can follow a terminal event, so
             # the prompt bytes and spec kept for one go with the request.  Best
             # effort: a 0600 leftover must never cost the terminal event.
-            for relaunch_input in _launch_isolated_mod.all_relaunch_input_paths(
+            for relaunch_input in _launch_isolated_mod.relaunch_input_paths(
                 self.process_dir, request_id
             ):
                 try:
