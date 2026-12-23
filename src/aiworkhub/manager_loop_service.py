@@ -116,6 +116,8 @@ class _Entry:
     wake_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     wake_cap_per_hour: int = manager_loop_wake.DEFAULT_CAP_PER_HOUR
     suspended: bool = False
+    # (count, client ids) a stop dropped while the turn still bound; see _flush_pending_drop.
+    pending_drop: tuple[int, list[str]] | None = None
 
 
 def _seat_env_provider(repo_key: str) -> Callable[[str, str], Mapping[str, str]]:
@@ -342,11 +344,12 @@ def _enqueue_send(entry: _Entry, queued: _QueuedSend | None) -> dict[str, Any]:
     """Queue an owner message behind the running turn; the caller holds ``queue_lock``.
 
     Only a send queues, and only behind a background turn: a synchronous holder
-    (start, rename, close...) or a turn still binding its session refuses as before.
+    (start, rename, close...) refuses as before. A turn still binding its session
+    counts as running (``status`` already says so): NF-2026-00981 lost the owner's
+    message there. A bind that then fails runs the queue instead of stranding it.
     """
 
-    # running_turn is None while the turn binds: a bind failure would strand the message.
-    if queued is None or not entry.turn_running or entry.running_turn is None:
+    if queued is None or not entry.turn_running:
         return {"ok": False, "error": "manager_turn_in_progress"}
     if len(entry.send_queue) >= SEND_QUEUE_LIMIT:
         return {"ok": False, "error": "manager_send_queue_full"}
@@ -384,17 +387,77 @@ def _enqueue_wake(entry: _Entry, queued: _QueuedWake) -> dict[str, Any]:
     }
 
 
+def _bound_route(session: ManagerSession | None) -> tuple[str, str] | None:
+    """The route a non-passive session runs on, or None."""
+
+    if session is None or session.passive or not session.backend_id or not session.model:
+        return None
+    return session.backend_id, session.model
+
+
+def _flush_pending_drop(entry: _Entry, running: tuple[str, int] | None) -> None:
+    """Write the ``queue_dropped`` marker a stop deferred while the turn still bound.
+
+    The binding turn may yet land on another session (a first send pins a route and
+    opens one), so the marker waits for the turn's own session and turn number. With
+    ``running`` None (the turn never got one) it goes on the attached conversation.
+    """
+
+    with entry.queue_lock:
+        pending, entry.pending_drop = entry.pending_drop, None
+    if pending is None:
+        return
+    if running is None:
+        current = entry.orchestrator.session
+        running = (current.session_id, current.turn_count + 1) if current is not None else None
+    if running is None:
+        return
+    try:
+        entry.orchestrator.record_queue_dropped(running[0], running[1], pending[0], pending[1])
+    except Exception:  # noqa: BLE001 - display-only event; its failed write must not fail the turn
+        pass
+
+
+def _set_running_turn(entry: _Entry, running: tuple[str, int]) -> None:
+    """Name the turn a stop marks from now on, then write any marker a stop deferred for it."""
+
+    with entry.queue_lock:
+        entry.running_turn = running
+    _flush_pending_drop(entry, running)
+
+
 def _queued_send_action(
-    entry: _Entry, repo: str | Path, queued: _QueuedSend
+    entry: _Entry,
+    repo: str | Path,
+    queued: _QueuedSend,
+    follow_route: tuple[str, str] | None = None,
 ) -> Callable[[ManagerOrchestrator], dict[str, Any]]:
-    """A queued message's turn: it binds its own route first, exactly as a direct send does."""
+    """A queued message's turn: it binds its own route first, exactly as a direct send does.
+
+    ``follow_route`` is the route of the session the message queued behind. When
+    that turn ended the session (a rotation) and the message names no route of its
+    own, it follows to the successor on that route -- re-authorized, exactly as a
+    wake re-binds its session's route -- instead of falling back to the catalog
+    route, which may be none at all (NF-2026-00981: the message was lost).
+    """
 
     def action(orchestrator: ManagerOrchestrator) -> dict[str, Any]:
-        _, refused = _bind_turn_session(
-            entry, repo, route=queued.route, pin_passive_route=bool(queued.text.strip())
+        route = queued.route
+        if route is None and orchestrator.session is None and follow_route is not None:
+            route = authorize_selected_route(repo, *follow_route)
+            if route is None:
+                raise ManagerLoopError(
+                    f"manager_backend_unavailable:{follow_route[0]}:{follow_route[1]}"
+                )
+        session, refused = _bind_turn_session(
+            entry, repo, route=route, pin_passive_route=bool(queued.text.strip())
         )
-        if refused is not None:
-            raise ManagerLoopError(str(refused.get("error") or "manager_send_queue_bind_failed"))
+        if refused is not None or session is None:
+            raise ManagerLoopError(
+                str((refused or {}).get("error") or "manager_send_queue_bind_failed")
+            )
+        # The bound session may be a successor: a stop from here on marks this turn there.
+        _set_running_turn(entry, (session.session_id, session.turn_count + 1))
         return orchestrator.send(
             queued.text, reasoning=queued.level, images=queued.images, client_id=queued.client_id
         )
@@ -414,8 +477,7 @@ def _run_turn(
     session = entry.orchestrator.session
     turn = session.turn_count + 1 if session is not None else 0
     if session is not None:
-        with entry.queue_lock:
-            entry.running_turn = (session.session_id, turn)
+        _set_running_turn(entry, (session.session_id, turn))
     try:
         raw = action(entry.orchestrator)
     except Exception as exc:  # noqa: BLE001 - a dead thread must still record the turn's outcome
@@ -469,24 +531,36 @@ def _dispatch_turn(
         entry.turn_running = True
         entry.running_turn = None
     session, err = _bind_turn_session(entry, repo, route=route, pin_passive_route=pin_passive_route)
+    # A send typed while this turn bound is queued (see _enqueue_send). When the bind
+    # is refused, the turn thread still runs: it starts on the first queued message.
+    first: _QueuedSend | None = None
     if err is not None:
         with entry.queue_lock:
             # A stop armed for this refused turn must not reach the next one.
             entry.orchestrator.disarm_stop()
-            entry.turn_running = False
-            entry.turn_lock.release()
-        return err
-    turn = session.turn_count + 1
-    session_id = session.session_id
+            first = entry.send_queue.popleft() if entry.send_queue else None
+            if first is None:
+                entry.turn_running = False
+                entry.turn_lock.release()
+        if first is None:
+            _flush_pending_drop(entry, None)
+            return err
 
     def run() -> None:
-        step, finished, queued_text = action, on_finished, None
-        # Only the dispatched action may skip the last-turn record (rotate); a
-        # queued send or wake after it is an ordinary turn and records its own.
-        recording = record_last_turn
+        # The route of the session each queued message waited behind (see _queued_send_action).
+        follow_route = _bound_route(entry.orchestrator.session)
+        if first is None:
+            step, finished, queued_text = action, on_finished, None
+            # Only the dispatched action may skip the last-turn record (rotate); a
+            # queued send or wake after it is an ordinary turn and records its own.
+            recording = record_last_turn
+        else:
+            step = _queued_send_action(entry, repo, first, follow_route)
+            finished, queued_text, recording = None, first.text, True
         holding = True
         try:
             while True:
+                follow_route = _bound_route(entry.orchestrator.session) or follow_route
                 delivered, errors = _run_turn(
                     entry, step, record_last_turn=recording, queued_text=queued_text
                 )
@@ -522,7 +596,7 @@ def _dispatch_turn(
                     step = _wake_turn_action(repo, wake_next.member)
                     finished, queued_text = wake_next.done, None
                     continue
-                step = _queued_send_action(entry, repo, following)
+                step = _queued_send_action(entry, repo, following, follow_route)
                 finished, queued_text = None, following.text
                 # This send's resume ran when it queued, before the turn above
                 # could park the wake on an auth failure: repeat it as it runs.
@@ -537,6 +611,8 @@ def _dispatch_turn(
                     entry.wake_queue.clear()
                     entry.turn_running = False
                     entry.turn_lock.release()
+            # A marker a stop deferred for a turn that never named its session.
+            _flush_pending_drop(entry, None)
             # Only an escaped error reaches here still holding the lock: every
             # wake still queued is reported undelivered, so its consumer requeues
             # it on the backoff instead of waiting forever for a done().
@@ -555,8 +631,13 @@ def _dispatch_turn(
 
     thread = threading.Thread(target=run, daemon=True)
     entry.thread = thread
-    with entry.queue_lock:
-        entry.running_turn = (session_id, turn)
+    if session is None:
+        # The refused turn's error is this caller's answer; the queue runs on regardless.
+        thread.start()
+        return err or {"ok": False, "error": "no_active_manager_session"}
+    turn = session.turn_count + 1
+    session_id = session.session_id
+    _set_running_turn(entry, (session_id, turn))
     thread.start()
     return {"ok": True, "session_id": session_id, "turn": turn, "state": "running"}
 
@@ -1132,7 +1213,10 @@ def stop(repo: str | Path) -> dict[str, Any]:
 
     Stop pauses the current turn only. The queued owner sends waiting behind it
     are dropped and counted (``dropped_queued``) and logged as one
-    ``queue_dropped`` event on the turn that was running. The wake consumer stays:
+    ``queue_dropped`` event on the turn that was running. A stop that lands while
+    that turn still binds its session defers the event until the turn names its
+    session (a first send may open a new one), so the marker shows where the panel
+    looks. The wake consumer stays:
     a queued callback wake is still delivered after the stopped turn, and a
     stopped wake turn fails undelivered, so its callback stays un-acked and is
     retried on the consumer's backoff. ``stopped`` is true when the turn held
@@ -1153,6 +1237,10 @@ def stop(repo: str | Path) -> dict[str, Any]:
         entry.send_queue.clear()
         entry.orchestrator.arm_stop()
         running = entry.running_turn
+        if running is None and dropped:
+            # Still binding: _flush_pending_drop writes it on the turn's own session.
+            count, ids = entry.pending_drop or (0, [])
+            entry.pending_drop = (count + dropped, ids + dropped_client_ids)
     try:
         if running is not None:
             try:

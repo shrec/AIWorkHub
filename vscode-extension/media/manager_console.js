@@ -133,8 +133,7 @@ function managerChatEventNode(event, chat = null) {
     return managerConsoleBlock(type, createElement("div", "manager-chat-marker mc-stopped", "Stopped"));
   }
   if (type === "queue_dropped") {
-    const count = managerConsoleDroppedCount(payload);
-    return managerConsoleBlock(type, createElement("div", "manager-chat-marker", `${count} queued message${count === 1 ? "" : "s"} dropped`));
+    return managerConsoleBlock(type, createElement("div", "manager-chat-marker", managerConsoleDroppedText(payload)));
   }
   if (type === "reasoning") {
     const row = createElement("details", "manager-chat-thinking-block");
@@ -161,6 +160,33 @@ function managerChatEventNode(event, chat = null) {
 function managerConsoleDroppedCount(payload) {
   const value = [payload.dropped_queued, payload.count, payload.dropped, payload.n].find((item) => item !== undefined && item !== null);
   return Math.max(0, numberValue(value));
+}
+
+const MANAGER_CONSOLE_DROPPED_PREVIEW = 80;
+
+// The texts of the sends a queue_dropped event dropped, in queue order (NF-2026-00981). Its client_ids
+// are bookkeeping and never shown: each resolves to the owner's own echo of that send.
+function managerConsoleDroppedTexts(payload) {
+  const ids = Array.isArray(payload.client_ids) ? payload.client_ids.filter((id) => typeof id === "string" && id) : [];
+  if (!ids.length) return [];
+  const events = state && Array.isArray(state.managerChatEvents) ? state.managerChatEvents : [];
+  const texts = new Map();
+  for (const event of events) {
+    const sent = event && event.type === "user_message" ? managerConsolePayload(event) : null;
+    if (sent && typeof sent.client_id === "string" && ids.includes(sent.client_id)) texts.set(sent.client_id, String(sent.text || ""));
+  }
+  return ids.filter((id) => texts.has(id)).map((id) => texts.get(id));
+}
+
+// "N queued messages dropped", then each dropped send it can name; a send it cannot name is counted.
+function managerConsoleDroppedText(payload) {
+  const names = managerConsoleDroppedTexts(payload);
+  const count = Math.max(managerConsoleDroppedCount(payload), names.length);
+  const head = `${count} queued message${count === 1 ? "" : "s"} dropped`;
+  if (!names.length) return head;
+  const unnamed = count - names.length;
+  const listed = names.map((name) => `"${limitText(name, MANAGER_CONSOLE_DROPPED_PREVIEW)}"`).join(", ");
+  return `${head}: ${listed}${unnamed > 0 ? ` (+${unnamed} more)` : ""}`;
 }
 
 // The size of a tool result's output in UTF-8 bytes; null when the result carries no output.
@@ -900,6 +926,8 @@ function managerConsoleRowSignature(event, chat = null) {
   // The status is explicit because a result can add only undefined keys, which JSON drops,
   // and because a terminal event changes it without touching the payload.
   if (type === "tool_call") return JSON.stringify([type, managerConsoleToolStatus(payload, event, chat), payload]);
+  // A drop marker names sends from the owner's echoes, which live outside its own event.
+  if (type === "queue_dropped") return JSON.stringify([type, managerConsoleDroppedText(payload)]);
   // Every other row reads only its own event, and a merged event object is never changed in place (a
   // settled echo is a new object), so its signature is serialized once, not on every poll's render.
   const cached = managerConsoleSignatureCache.get(event);

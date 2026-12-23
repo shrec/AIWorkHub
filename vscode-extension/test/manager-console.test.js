@@ -718,6 +718,28 @@ test("turn_stopped renders a Stopped row and finishes its turn", () => {
   assert.equal(state.managerChatThinkingKey, "mls-fixture:4");
 });
 
+test("NF-2026-00981: a queue_dropped marker names each dropped send in queue order, never its client ids", () => {
+  const { api, elements, state } = load([
+    { seq: 1, turn: 1, type: "user_message", payload: { text: "go", client_id: "run-1" } },
+    { seq: 0, type: "user_message", local: "dropped", payload: { text: "second thought", client_id: "q-a" } },
+    { seq: 0, type: "user_message", local: "dropped", payload: { text: "<b>third</b>", client_id: "q-b" } },
+  ]);
+  const dropped = { seq: 2, turn: 1, type: "queue_dropped", payload: { count: 3, client_ids: ["q-b", "q-a"] } };
+  const marker = text(api.managerChatEventNode(dropped));
+  assert.ok(marker.includes("3 queued messages dropped"), marker);
+  assert.ok(marker.includes('"<b>third</b>", "second thought"'), "each dropped send is named, in the queue's order");
+  assert.ok(marker.includes("(+1 more)"), "a dropped send without a client id is counted, not guessed");
+  assert.ok(!marker.includes("q-a") && !marker.includes("q-b") && !marker.includes("run-1"), "client ids are never shown");
+  assert.ok(!flat(api.managerChatEventNode(dropped)).some((node) => node.tag === "b"), "a dropped text stays a text node");
+  // Rendered in the transcript, the marker row carries the names too.
+  state.managerChatEvents.push(dropped);
+  api.renderManagerChatEvents();
+  assert.ok(text(elements.managerChatTranscript).includes('3 queued messages dropped: "<b>third</b>", "second thought" (+1 more)'));
+  // A drop the panel holds no echo for still says how many went.
+  const bare = text(api.managerChatEventNode({ type: "queue_dropped", payload: { count: 2, client_ids: ["gone"] } }));
+  assert.ok(bare.includes("2 queued messages dropped") && !bare.includes("gone") && !bare.includes(":"), bare);
+});
+
 test("queue_dropped and a continuation session_start render their rows", () => {
   const { api } = load();
   assert.ok(text(api.managerChatEventNode({ type: "queue_dropped", payload: { dropped_queued: 2 } })).includes("2 queued messages dropped"));

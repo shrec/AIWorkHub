@@ -1464,9 +1464,11 @@ def test_an_unavailable_route_leaves_the_persisted_passive_conversation_untouche
     ]
 
 
-def test_racing_first_sends_pin_one_route_and_every_other_call_is_refused(
+def test_racing_first_sends_pin_one_route_and_queue_every_other_send(
     monkeypatch: Any, tmp_path: Path
 ) -> None:
+    # NF-2026-00981: a send typed while the first send still pins its route used to be
+    # refused (manager_turn_in_progress) and lost; it queues and runs after the winner.
     backends = _install_fakes(monkeypatch)
     orchestrator = manager_loop_service._entry_for(tmp_path).orchestrator
     passive = orchestrator.ensure()
@@ -1482,14 +1484,14 @@ def test_racing_first_sends_pin_one_route_and_every_other_call_is_refused(
     monkeypatch.setattr(manager_loop_service, "resolve_manager_route", resolve)
     racers = 6
     starting_line = threading.Barrier(racers)
-    outcomes: list[dict[str, Any]] = []
+    outcomes: list[tuple[int, dict[str, Any]]] = []
     guard = threading.Lock()
 
     def race(number: int) -> None:
         starting_line.wait(timeout=10)
         outcome = manager_loop_service.send(tmp_path, f"message-{number}")
         with guard:
-            outcomes.append(outcome)
+            outcomes.append((number, outcome))
 
     threads = [threading.Thread(target=race, args=(n,), daemon=True) for n in range(racers)]
     for thread in threads:
@@ -1503,8 +1505,11 @@ def test_racing_first_sends_pin_one_route_and_every_other_call_is_refused(
                     break
             time.sleep(0.01)
         with guard:
-            refused = list(outcomes)
-        assert refused == [{"ok": False, "error": "manager_turn_in_progress"}] * (racers - 1)
+            waiting = [outcome for _, outcome in outcomes]
+        assert len(waiting) == racers - 1
+        assert all(outcome["ok"] is True and outcome["queued"] is True for outcome in waiting)
+        assert sorted(outcome["position"] for outcome in waiting) == list(range(1, racers))
+        # Only a send queues: every other call is still refused while the turn binds.
         assert manager_loop_service.start(tmp_path, "fake", "model-b") == {
             "ok": False, "error": "manager_turn_in_progress",
         }
@@ -1516,11 +1521,15 @@ def test_racing_first_sends_pin_one_route_and_every_other_call_is_refused(
 
     assert not any(thread.is_alive() for thread in threads)
     assert manager_loop_service.wait_for_idle(tmp_path, timeout=5) is True
-    (winner,) = [outcome for outcome in outcomes if outcome["ok"]]
+    ((winner_number, winner),) = [(n, outcome) for n, outcome in outcomes if not outcome.get("queued")]
     assert len(outcomes) == racers and len(asked) == 1
     assert (winner["state"], winner["turn"]) == ("running", 1)
+    queue_order = [n for n, outcome in sorted(
+        ((n, outcome) for n, outcome in outcomes if outcome.get("queued")),
+        key=lambda item: item[1]["position"],
+    )]
     (backend,) = backends
-    assert len(backend.messages) == 1 and backend.messages[0].startswith("message-")
+    assert backend.messages == [f"message-{n}" for n in [winner_number, *queue_order]]
     assert {item.session_id: item.status for item in orchestrator.store.sessions()} == {
         passive.session_id: "closed",
         winner["session_id"]: "active",
