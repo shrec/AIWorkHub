@@ -4250,8 +4250,14 @@ def _timeout_stream_tail(captured: bytes | str | None) -> str:
 # repositoryRoot reads (src/aiworkhub/_version.py, vscode-extension/package.json,
 # vscode-extension/extension.js) are already under src and vscode-extension; the
 # extension suite reads no other repo-root path.
+# NF-2026-03055: the root-level tool config files the declared checks read
+# (ruff, pytest, mypy settings) are file entries of the same listing: without
+# pyproject.toml ruff runs with no project config. The git pathspec lists a
+# file exactly as it lists a directory, and the fill, containment and
+# remove-after-checks rules are identical.
 SPARSE_TOOLCHAIN_INPUT_ROOTS = (
     "docs/assets", "scripts", "src", "tests", "vscode-extension",
+    "pyproject.toml", "ruff.toml", ".ruff.toml",
 )
 _SPARSE_FILL_SKIPPED_DIRS = frozenset({"__pycache__"})
 SPARSE_FILL_GIT_TIMEOUT_SECONDS = 60

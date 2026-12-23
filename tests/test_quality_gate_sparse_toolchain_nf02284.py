@@ -493,3 +493,63 @@ def test_docs_assets_raster_is_filled_for_checks_and_removed_afterwards(
     assert not (union / raster).exists()
     assert not (union / "docs").exists()
     assert not (union / "docs" / "GUIDE.md").exists()
+
+
+@requires_git
+def test_root_tool_config_is_filled_for_checks_and_removed_afterwards(
+    tmp_path: Path,
+) -> None:
+    """NF-2026-03055: a sparse tree lacking pyproject.toml gets it for the checks.
+
+    ruff reads the project rules from the root ``pyproject.toml``; without it
+    every python-critical-lint card failed. The tracked file is filled for the
+    run and removed afterwards, and a candidate that changed or deleted it is
+    never overwritten or refilled.
+    """
+
+    config = "pyproject.toml"
+    canonical = tmp_path / "canonical"
+    union = tmp_path / "union"
+    check = {"id": DECLARED_CHECK, "kind": "test",
+             "command": [sys.executable, "-c",
+                         "import sys; from pathlib import Path; "
+                         "p = Path(sys.argv[1]); "
+                         "sys.exit(0 if p.read_text() == '[tool.ruff]\\n' else 3)",
+                         config]}
+    _declare(canonical, [check])
+    _write(canonical, config, "[tool.ruff]\n")
+    _write(canonical, "ruff.toml", "# canonical ruff\n")
+    _sparse_union(union, [check])
+
+    gate = _gate(union, canonical)
+
+    row = _check(gate, DECLARED_CHECK)
+    assert row["status"] == "passed", row["summary"]
+    assert row["provenance"].endswith(":sparse_inputs_filled=2")
+    assert gate["passed"] is True, gate["blocking_checks"]
+    assert not (union / config).exists()
+    assert not (union / "ruff.toml").exists()
+
+    # A candidate-changed file is kept byte for byte and is not reported filled.
+    changed = tmp_path / "changed"
+    _sparse_union(changed, [check])
+    _write(changed, config, "[tool.ruff]\nline-length = 7\n")
+    result = quality_evidence._fill_sparse_toolchain_inputs(
+        changed, canonical, [CONFIG, config],
+    )
+    assert result.error == ""
+    assert config not in result.filled
+    assert "ruff.toml" in result.filled
+    assert (changed / config).read_text(encoding="utf-8") == (
+        "[tool.ruff]\nline-length = 7\n"
+    )
+
+    # A candidate deletion is a changed path: it stays deleted, not refilled.
+    deleted = tmp_path / "deleted"
+    _sparse_union(deleted, [check])
+    result = quality_evidence._fill_sparse_toolchain_inputs(
+        deleted, canonical, [CONFIG, config],
+    )
+    assert result.error == ""
+    assert config not in result.filled
+    assert not (deleted / config).exists()
