@@ -60,7 +60,7 @@ def canonical_interpreter() -> Path:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--paths", nargs="+", required=True, help="repository-relative test paths"
+        "--paths", nargs="+", required=True, help="repository-relative test paths or node ids"
     )
     parser.add_argument(
         "--timeout", type=int, default=900, help="wall-clock seconds (default: 900)"
@@ -84,7 +84,8 @@ def main(argv: list[str] | None = None) -> int:
             return common.fail(
                 SCHEMA_ID, "unsafe_path", f"{raw!r} must be repository-relative"
             )
-        if not (common.REPO_ROOT / candidate).exists():
+        # NF-2026-02639: a pytest node id ("file::test") exists when its file does.
+        if not (common.REPO_ROOT / str(raw).split("::", 1)[0]).exists():
             missing.append(str(raw))
         paths.append(candidate.as_posix())
     if missing:
