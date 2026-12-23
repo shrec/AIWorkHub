@@ -1,6 +1,6 @@
 """NF-2026-01195: CPU-heavy background children start below normal priority.
 
-Release host_tests, worker validation (run_watched) and AppContainer / restricted-token
+Release host_tests, worker validation (run_watched) and AppContainer
 sandboxed children ran at NORMAL priority and starved the interactive MCP server and the
 dashboard reader. Each now starts at BELOW_NORMAL_PRIORITY_CLASS on Windows and with
 raised niceness on POSIX (best effort, after spawn, never via preexec_fn). Every test
@@ -21,7 +21,6 @@ import pytest
 
 from aiworkhub import validation_stall as vs
 from aiworkhub import windows_appcontainer as wac
-from aiworkhub import windows_restricted_token as wrt
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "release_cut.py"
@@ -92,7 +91,6 @@ class _FakePopen:
 def test_shared_constant_has_one_owner():
     assert vs.BELOW_NORMAL_PRIORITY_CLASS == BELOW_NORMAL
     assert wac.BELOW_NORMAL_PRIORITY_CLASS is vs.BELOW_NORMAL_PRIORITY_CLASS
-    assert wrt.BELOW_NORMAL_PRIORITY_CLASS is vs.BELOW_NORMAL_PRIORITY_CLASS
 
 
 def test_background_creationflags_per_platform(monkeypatch):
@@ -255,4 +253,3 @@ def test_sandbox_creation_flags_include_below_normal(create_no_window):
 
     assert wac._creation_flags(validation) & BELOW_NORMAL
     assert not wac._creation_flags(agent) & BELOW_NORMAL
-    assert wrt._creation_flags(validation) & BELOW_NORMAL

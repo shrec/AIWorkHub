@@ -171,6 +171,53 @@ The other ways out still work: a Makefiles generator (`-G "MinGW Makefiles"`
 with `mingw32-make`, or `-G "NMake Makefiles"`) built serially, or the host
 lane.
 
+## LLVM compilers inside the sandbox
+
+An LLVM driver (`clang`, `clang++`, or llvm-mingw's `gcc.exe`/`g++.exe`
+wrappers around `clang-<N>.exe`) expands its own path at startup. Each
+8.3-shaped component in that path, such as `Users`, has to be listed in its
+parent directory. An AppContainer may not list `C:\` or a profile ancestor, so
+the driver prints `<path>: Permission denied` and exits 1. A row that would
+start such a driver is refused before spawn as `llvm_long_path_appcontainer`,
+and the refusal names the tool and the parent it cannot list (NF-2026-02670).
+
+The first default-named compiler on `PATH` is not always the one CMake picks
+(NF-2026-03066). For a `cmake` configure that names no compiler, the lane
+starts from what CMake would find: no `-DCMAKE_C_COMPILER`/`-DCMAKE_CXX_COMPILER`,
+no `CC`/`CXX`, no preset value and no `CMakeCache.txt`, so CMake falls back to
+its default names (`gcc`, `cc`, `clang`; `g++`, `c++`, `clang++`) on `PATH`.
+If that compiler is an LLVM driver the container cannot start, the lane:
+
+- removes the `PATH` entry where that compiler was found, for this row only,
+  so CMake finds the next one. It repeats this at most once per `PATH` entry.
+  The row's argv is never edited;
+- records the removed directories in the row result as
+  `llvm_path_skipped: [<dir>, ...]`. A row with nothing removed has no such
+  field.
+
+The row is still refused by name as `llvm_long_path_appcontainer` before
+spawn, with `PATH` unchanged, when:
+
+| Case | Why |
+| --- | --- |
+| the unstartable compiler was selected explicitly: a `-D` define, `CC`/`CXX`, a configure preset that sets a compiler (or a preset that cannot be resolved), an existing `CMakeCache.txt`, or the row's own command head | the row asked for that compiler, so no other one is substituted |
+| no startable compiler is left on `PATH` for C or C++ | removing more entries would only turn the refusal into CMake's "no compiler found" |
+| the entry also holds `cmake`, `ctest` or `ninja` | the row needs that directory |
+| removing the entry would change what an explicitly named tool resolves to (e.g. `CC=gcc` with no `CXX`) | an explicit choice is never redirected |
+
+Remedies: run the build in the host lane (`host_commands`), drop the explicit
+selection so a startable compiler on `PATH` is used, or install the toolchain
+under `Program Files` or in a directory whose own name is not 8.3-shaped.
+
+## A refused row is final
+
+Every refusal before spawn (`ninja_named_pipe_appcontainer`,
+`llvm_long_path_appcontainer`, `flutter_dart_appcontainer_unsupported`, and
+every other `AppContainerError`) ends the row at once as
+`windows_appcontainer_validation_launch_failed:<reason>: <detail>`. No other
+sandbox launches the row a second time, and no switch enables a fallback.
+Every row that does run records `sandbox_rung: "appcontainer"`.
+
 ## When to use `host_commands`
 
 Use the host lane (the card's `host_commands`: argv lists run by the host

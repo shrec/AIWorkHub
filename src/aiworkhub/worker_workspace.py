@@ -11789,6 +11789,7 @@ def _run_appcontainer_validation(
     from .windows_appcontainer import (
         APPCONTAINER_ANCESTORS_ENV,
         APPCONTAINER_PYTHON_SITE,
+        SANDBOX_RUNG_APPCONTAINER,
         AppContainerError,
         AppContainerLifecycleState,
         AppContainerRequest,
@@ -11797,13 +11798,10 @@ def _run_appcontainer_validation(
         appcontainer_worker_kind,
         is_python_executable,
         launch_appcontainer,
+        llvm_path_lane,
         native_handle,
         python_read_grants,
         request_scoped_grants,
-    )
-    from .windows_restricted_token import (  # NF-2026-02930: native-build fallback rung
-        restricted_token_validation_launch,
-        sandbox_rung_fields,
     )
 
     repo_id = inspect_repository(workspace.repo).manifest.repo_id
@@ -11831,7 +11829,7 @@ def _run_appcontainer_validation(
             effective_argv, workspace=workspace, cwd=cwd, env=env
         )
     output_dir = appcontainer_output_dir_lane(effective_argv, workspace=workspace, cwd=cwd)
-    from .windows_build_env import appcontainer_ninja_lane, build_tool_env
+    from .windows_build_env import LLVM_PATH_SKIPPED_FIELD, appcontainer_ninja_lane, build_tool_env
     if is_windows():
         # NF-2026-01337: every command, python scripts included -- a downstream
         # validation script spawns cmake from one, so gating on argv[0] never fires.
@@ -11840,6 +11838,9 @@ def _run_appcontainer_validation(
     if toolchain is not None:
         # NF-2026-02811: launch_env plus every registered root ahead of the ambient PATH.
         env = toolchain_row_env(toolchain, env)
+    # NF-2026-03066: an LLVM compiler the container cannot start that only CMake's
+    # default PATH lookup reaches leaves PATH, so CMake finds the next compiler.
+    env, llvm_skipped = llvm_path_lane(effective_argv, env, cwd)
     # NF-2026-03064: a Ninja row gets the LOCAL-pipe copy of its PATH ninja first
     # on PATH (granted read_execute below); argv is untouched, other rows unchanged.
     env, ninja_dir = appcontainer_ninja_lane(effective_argv, env, cwd, repo=workspace.repo)
@@ -11946,15 +11947,9 @@ def _run_appcontainer_validation(
                 )
             )
         except AppContainerError as exc:
-            # NF-2026-02930: a NINJA_NAMED_PIPE / LLVM_LONG_PATH refusal reruns
-            # the declared argv (no TEMP trampoline: this rung keeps the env)
-            # on the restricted-token rung, writable only in the worktree and
-            # its own slot; any other refusal raises the same OSError as before.
-            launch = restricted_token_validation_launch(
-                exc, effective_argv, workspace=workspace, repo_id=repo_id, cwd=cwd,
-                env=env, stdout_handle=native_handle(stdout_write),
-                stderr_handle=native_handle(stderr_write),
-            )
+            # NF-2026-03066: a refusal (ninja, LLVM, flutter/dart, ...) is the row's
+            # answer, named at once; nothing launches the row a second time.
+            raise OSError(f"windows_appcontainer_validation_launch_failed:{exc}") from exc
         # The child holds its own duplicates of both write ends now.  Releasing
         # ours is what lets each drain thread observe EOF when the child exits.
         os.close(stdout_write)
@@ -12006,8 +12001,10 @@ def _run_appcontainer_validation(
             captured["stdout"].decode("utf-8", errors="replace"),
             captured["stderr"].decode("utf-8", errors="replace"),
         ))
-        completed.appcontainer_record_fields = {  # NF-2026-02930: the rung that ran
-            **getattr(completed, "appcontainer_record_fields", {}), **sandbox_rung_fields(launch),
+        completed.appcontainer_record_fields = {  # NF-2026-03066: rung, and PATH dirs skipped
+            **getattr(completed, "appcontainer_record_fields", {}),
+            "sandbox_rung": SANDBOX_RUNG_APPCONTAINER,
+            **({LLVM_PATH_SKIPPED_FIELD: list(llvm_skipped)} if llvm_skipped else {}),
         }
         return attach_starvation(completed, watchdog.starvation)  # NF-2026-02931
     finally:

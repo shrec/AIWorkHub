@@ -129,7 +129,6 @@ LEGACY: tuple[str, ...] = (
     "tests/test_windows_launch_lock_regression.py::test_launch_reservation_releases_registry_before_expensive_setup",
     "tests/test_windows_launch_lock_regression.py::test_long_request_finalization_does_not_block_launch_registry",
     "tests/test_windows_launch_lock_regression.py::test_long_review_promotion_does_not_block_launch_registry",
-    "tests/test_windows_restricted_token_live.py::test_a_restricted_child_reaches_its_own_slot_and_nothing_above_it",
     "tests/test_windows_review_git_probe.py::test_acceptance_scope_reads_detached_head_metadata_without_rev_parse",
     "tests/test_windows_review_git_probe.py::test_review_git_timeout_is_structured_bounded_and_reaps_child",
     "tests/test_worker_supervisor.py::test_terminate_child_tree_kill_timeout_falls_back_and_raises",

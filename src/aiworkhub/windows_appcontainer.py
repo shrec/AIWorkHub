@@ -78,6 +78,12 @@ __all__ = [
 ]
 
 
+# NF-2026-03066: the ``sandbox_rung`` every validation row run in an
+# AppContainer records (readers key on it).  There is no other rung: a row the
+# container refuses reports that named refusal and is never launched again.
+SANDBOX_RUNG_APPCONTAINER = "appcontainer"
+
+
 # ---------------------------------------------------------------------------
 # Structured reason taxonomy
 # ---------------------------------------------------------------------------
@@ -3112,33 +3118,69 @@ def _ninja_refusal(request: AppContainerRequest) -> str | None:
     return None if refusal is None else refusal.split(": ", 1)[-1]
 
 
+def llvm_listable_trees(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | os.PathLike[str]
+) -> list[str]:
+    """The trees an LLVM driver of ``argv`` may list inside the container.
+
+    The system trees ALL APPLICATION PACKAGES reads (:func:`_sensitive_roots`)
+    and the toolchain roots this launch grants (:func:`_native_toolchain_plan`
+    plans ``windows_build_env.native_toolchain_roots`` of the same ``env``).
+    """
+    try:
+        from .windows_build_env import native_toolchain_roots
+    except ImportError:  # direct-script entrypoint
+        from windows_build_env import native_toolchain_roots  # type: ignore[no-redef]
+
+    roots = [root for root, _tool in native_toolchain_roots(argv, env, cwd)]
+    return [*_sensitive_roots()[1], *roots]
+
+
 def _llvm_refusal(request: AppContainerRequest) -> str | None:
     """NF-2026-02670: why a row whose LLVM driver cannot start here may not launch.
 
     The owner is :func:`windows_build_env.appcontainer_llvm_refusal`.  The trees
-    the container may list are the system trees ALL APPLICATION PACKAGES reads
-    (:func:`_sensitive_roots`) and the toolchain roots this launch grants
-    (:func:`_native_toolchain_plan`); they are resolved only for an LLVM row.
-    Returns the text after the reason prefix, as :func:`_ninja_refusal` does.
+    the container may list are :func:`llvm_listable_trees`, resolved only for
+    an LLVM row.  Returns the text after the reason prefix, as
+    :func:`_ninja_refusal` does.
     """
     try:
-        from .windows_build_env import appcontainer_llvm_refusal, native_toolchain_roots
+        from .windows_build_env import appcontainer_llvm_refusal
     except ImportError:  # direct-script entrypoint
-        from windows_build_env import (  # type: ignore[no-redef]
-            appcontainer_llvm_refusal,
-            native_toolchain_roots,
-        )
+        from windows_build_env import appcontainer_llvm_refusal  # type: ignore[no-redef]
 
     env = os.environ if request.environment is None else request.environment
     argv = _validation_command(request.argv)
     cwd = request.working_directory or os.getcwd()
 
     def _listable() -> list[str]:
-        roots = [root for root, _tool in native_toolchain_roots(argv, env, cwd)]
-        return [*_sensitive_roots()[1], *roots]
+        return llvm_listable_trees(argv, env, cwd)
 
     refusal = appcontainer_llvm_refusal(argv, env, cwd, listable=_listable)
     return None if refusal is None else refusal.split(": ", 1)[-1]
+
+
+def llvm_path_lane(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | os.PathLike[str]
+) -> tuple[Mapping[str, str], tuple[str, ...]]:
+    """NF-2026-03066: ``(row env, PATH dirs removed)`` before an AppContainer launch.
+
+    :func:`windows_build_env.appcontainer_llvm_path_lane` against
+    :func:`llvm_listable_trees` of each candidate env: a compiler the container
+    cannot start that only CMake's default PATH lookup reaches leaves ``PATH``,
+    so :func:`_llvm_refusal` sees the env the row really runs with.
+    """
+    try:
+        from .windows_build_env import appcontainer_llvm_path_lane
+    except ImportError:  # direct-script entrypoint
+        from windows_build_env import appcontainer_llvm_path_lane  # type: ignore[no-redef]
+
+    command = _validation_command(argv)
+
+    def _listable(row_env: Mapping[str, str]) -> list[str]:
+        return llvm_listable_trees(command, row_env, cwd)
+
+    return appcontainer_llvm_path_lane(command, env, cwd, listable=_listable)
 
 
 def _native_toolchain_plan(

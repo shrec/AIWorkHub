@@ -17,7 +17,6 @@ import pytest
 
 import aiworkhub.toolchain_grants as tg
 import aiworkhub.windows_appcontainer as wac
-import aiworkhub.windows_restricted_token as rt
 from aiworkhub.windows_appcontainer import (
     AppContainerError,
     AppContainerReason,
@@ -123,31 +122,12 @@ def test_a_flutter_request_gets_no_sdk_grant_and_no_flutter_environment(tmp_path
     assert "PUB_CACHE" not in (planned.environment or {})
 
 
-def test_the_restricted_token_rung_declines_the_refusal_by_its_reason():
+def test_the_refusal_is_reported_by_its_reason_with_no_fallback():
+    """NF-2026-03066: no rung retries a refused row; the lane's own launch test
+    (tests/test_llvm_path_skip_nf03066.py) pins the single launch and the OSError."""
     exc = AppContainerError(
         AppContainerReason.FLUTTER_DART_APPCONTAINER_UNSUPPORTED,
         detail=f"validation command head 'flutter' cannot run: {wac.FLUTTER_DART_APPCONTAINER_HINT}",
     )
-    assert rt.native_build_fallback_reason(exc) is None
-
-    def _never():
-        raise AssertionError("a flutter/dart refusal never reaches the fallback rung")
-
-    with pytest.raises(OSError) as excinfo:
-        rt.restricted_token_validation_launch(
-            exc,
-            ["flutter", "analyze"],
-            workspace=object(),
-            repo_id="repo_57de971f",
-            cwd=".",
-            env={},
-            stdout_handle=None,
-            stderr_handle=None,
-            toolchain_directories=_never,
-        )
-    message = str(excinfo.value)
-    assert message.startswith(
-        "windows_appcontainer_validation_launch_failed:flutter_dart_appcontainer_unsupported: "
-    )
-    assert "host_commands" in message
-    assert excinfo.value.__cause__ is exc
+    assert str(exc).startswith("flutter_dart_appcontainer_unsupported: ")
+    assert "host_commands" in str(exc)

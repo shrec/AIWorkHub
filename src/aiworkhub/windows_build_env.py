@@ -1002,16 +1002,13 @@ def _preset_cache_variable(preset: Mapping[str, object], key: str) -> dict[str, 
     return view
 
 
-def _preset_registered_tools(
-    tokens: Sequence[str], path: str, cwd: str | Path
-) -> dict[str, str]:
-    """``{cache key: tool}`` the row's active CMake preset names under a registered root.
+def _preset_tool_values(tokens: Sequence[str], cwd: str | Path) -> dict[str, str] | None:
+    """``{cache key: raw value}`` the row's active CMake preset sets for each
+    ``_NATIVE_TOOLS`` key, unexpanded and unresolved.
 
-    NF-2026-02847.  The candidate writes ``CMakePresets.json`` and a tool named
-    here gets a persistent ``read_execute`` grant on its root, so a tool counts
-    only when its resolved path lies under a root the operator registered in the
-    canonical ``toolchains.json``.  A preset that cannot be pinned down, a value
-    holding a macro, and a registry that cannot be read all add nothing.
+    ``{}`` when the row names no preset; ``None`` when it names one that cannot
+    be pinned down (NF-2026-03066: then nobody can say the preset leaves the
+    compiler to PATH, so the LLVM lane never edits that row's PATH).
     """
     try:
         from .worker_workspace_appcontainer_cmake import (
@@ -1045,17 +1042,34 @@ def _preset_registered_tools(
                 return {}
             tables, configure, _source_dir = chosen
     except _Unresolved:
-        return {}
-    named: dict[str, str] = {}
+        return None
+    values: dict[str, str] = {}
     for key, _variable, _defaults in _NATIVE_TOOLS:
         presets = {
             name: _preset_cache_variable(preset, key)
             for name, preset in tables["configurePresets"].items()
         }
         try:
-            value = _field(presets, configure, key)
+            values[key] = _field(presets, configure, key)
         except _Unresolved:  # not set, unset by null, or not a string
             continue
+    return values
+
+
+def _preset_registered_tools(
+    tokens: Sequence[str], path: str, cwd: str | Path
+) -> dict[str, str]:
+    """``{cache key: tool}`` the row's active CMake preset names under a registered root.
+
+    NF-2026-02847.  The candidate writes ``CMakePresets.json`` and a tool named
+    here gets a persistent ``read_execute`` grant on its root, so a tool counts
+    only when its resolved path lies under a root the operator registered in the
+    canonical ``toolchains.json``.  A preset that cannot be pinned down, a value
+    holding a macro, and a registry that cannot be read all add nothing.  The
+    values are :func:`_preset_tool_values`.
+    """
+    named: dict[str, str] = {}
+    for key, value in (_preset_tool_values(tokens, cwd) or {}).items():
         if "$" in value or "\0" in value:
             continue  # $env{}, ${sourceDir}, ...: not expanded, not guessed
         if value.startswith(("\\\\", "//")):
@@ -1074,6 +1088,71 @@ def _preset_registered_tools(
     return {key: tool for key, tool in named.items() if _under(Path(tool), roots)}
 
 
+# NF-2026-03066: where a native row's tool comes from.  Only TOOL_FROM_PATH --
+# CMake's default names looked up on PATH -- is a choice the lane may change by
+# editing PATH (:func:`appcontainer_llvm_path_lane`); every other one is explicit.
+TOOL_FROM_ARGV = "argv"
+TOOL_FROM_DEFINE = "define"
+TOOL_FROM_PRESET = "preset"
+TOOL_FROM_CACHE = "cmake_cache"
+TOOL_FROM_ENV = "env"
+TOOL_FROM_PATH = "path"
+
+
+def _native_tool_names(
+    tokens: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> list[tuple[str, str, str]]:
+    """``(cache key, origin, name)`` for each tool a native-head row names.
+
+    The head first (key ``""``, :data:`TOOL_FROM_ARGV`), then for cmake and
+    ctest the selection :func:`native_toolchain_tools` documents, each with the
+    ``TOOL_FROM_*`` source that chose it.  Names are not resolved here.
+    """
+    head = PureWindowsPath(tokens[0]).stem.casefold()
+    names: list[tuple[str, str, str]] = [("", TOOL_FROM_ARGV, tokens[0])]
+    if head not in _CMAKE_FAMILY_STEMS:
+        return names
+    try:
+        from .worker_workspace_appcontainer_cmake import (
+            cmake_cache_entries,
+            is_build_output_row,
+            row_build_dir,
+        )
+    except ImportError:  # direct-script entrypoint
+        from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
+            cmake_cache_entries,
+            is_build_output_row,
+            row_build_dir,
+        )
+    if not (head == "ctest" or is_build_output_row(tokens)):
+        return names
+    path = _env_text(env, "PATH")
+    cached = cmake_cache_entries(
+        row_build_dir(tokens, cwd=cwd), (key for key, _env, _names in _NATIVE_TOOLS)
+    )
+    configure = head == "cmake" and tokens[1:2] != ["--build"] and not cached
+    preset_tools = _preset_registered_tools(tokens, path, cwd)
+    for key, variable, defaults in _NATIVE_TOOLS:
+        defined = _row_anchored(_defined(tokens[1:], key), cwd)
+        preset_tool = "" if defined else preset_tools.get(key, "")  # -D wins in CMake
+        if preset_tool:
+            names.append((key, TOOL_FROM_PRESET, preset_tool))
+        origin, chosen = TOOL_FROM_DEFINE, defined
+        if not chosen:
+            origin = TOOL_FROM_CACHE
+            chosen = _cached_tool_on_path(_row_anchored(cached.get(key, ""), cwd), path)
+        if not chosen and configure and not preset_tool:
+            from_env = _env_text(env, variable) if variable else ""
+            origin = TOOL_FROM_ENV if from_env else TOOL_FROM_PATH
+            chosen = from_env or next(
+                (name for name in defaults if shutil.which(name, path=path)), ""
+            )
+        chosen = _row_anchored(chosen, cwd)
+        if chosen:
+            names.append((key, origin, chosen if os.path.isfile(chosen) else chosen.split()[0]))
+    return names
+
+
 def native_toolchain_tools(
     argv: Sequence[str], env: Mapping[str, str], cwd: str | Path
 ) -> list[str]:
@@ -1088,53 +1167,17 @@ def native_toolchain_tools(
     else, for a configure with no cache yet, ``CC``/``CXX`` or the first of
     CMake's default names on ``PATH``.  A name that resolves nowhere is
     skipped: the build itself then names what it could not find.  Off Windows
-    nothing is planned.
+    nothing is planned.  The selection is :func:`_native_tool_names`.
     """
     tokens = [str(arg) for arg in argv]
     if not is_windows() or not tokens:
         return []
-    head = PureWindowsPath(tokens[0]).stem.casefold()
-    if head not in NATIVE_TOOLCHAIN_EXECUTABLES:
+    if PureWindowsPath(tokens[0]).stem.casefold() not in NATIVE_TOOLCHAIN_EXECUTABLES:
         return []
     path = _env_text(env, "PATH")
-    names = [tokens[0]]
-    if head in _CMAKE_FAMILY_STEMS:
-        try:
-            from .worker_workspace_appcontainer_cmake import (
-                cmake_cache_entries,
-                is_build_output_row,
-                row_build_dir,
-            )
-        except ImportError:  # direct-script entrypoint
-            from worker_workspace_appcontainer_cmake import (  # type: ignore[no-redef]
-                cmake_cache_entries,
-                is_build_output_row,
-                row_build_dir,
-            )
-        if head == "ctest" or is_build_output_row(tokens):
-            cached = cmake_cache_entries(
-                row_build_dir(tokens, cwd=cwd), (key for key, _env, _names in _NATIVE_TOOLS)
-            )
-            configure = head == "cmake" and tokens[1:2] != ["--build"] and not cached
-            preset_tools = _preset_registered_tools(tokens, path, cwd)
-            for key, variable, defaults in _NATIVE_TOOLS:
-                defined = _row_anchored(_defined(tokens[1:], key), cwd)
-                preset_tool = "" if defined else preset_tools.get(key, "")  # -D wins in CMake
-                if preset_tool:
-                    names.append(preset_tool)
-                chosen = defined or _cached_tool_on_path(
-                    _row_anchored(cached.get(key, ""), cwd), path
-                )
-                if not chosen and configure and not preset_tool:
-                    chosen = (_env_text(env, variable) if variable else "") or next(
-                        (name for name in defaults if shutil.which(name, path=path)), ""
-                    )
-                chosen = _row_anchored(chosen, cwd)
-                if chosen:
-                    names.append(chosen if os.path.isfile(chosen) else chosen.split()[0])
     resolved: list[str] = []
     seen: set[str] = set()
-    for name in names:
+    for _key, _origin, name in _native_tool_names(tokens, env, cwd):
         found = shutil.which(name, path=path)
         if not found:
             continue
@@ -1284,3 +1327,136 @@ def appcontainer_llvm_refusal(
                 f"{parent!r} to expand {component!r}; {LLVM_REFUSAL_HINT}"
             )
     return None
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-03066: skip an unstartable compiler that only default PATH lookup reaches
+# ---------------------------------------------------------------------------
+
+# The row result field naming the PATH directories the lane removed.
+LLVM_PATH_SKIPPED_FIELD = "llvm_path_skipped"
+# What a cmake row also runs from PATH: a directory holding one of these is
+# never removed, so the row is refused by name instead.
+_LLVM_SKIP_KEPT_TOOLS = ("cmake", "ctest", "ninja")
+_COMPILER_KEYS = ("CMAKE_C_COMPILER", "CMAKE_CXX_COMPILER")
+
+
+def _path_default_compilers(
+    tokens: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> dict[str, str]:
+    """``{cache key: PATH hit}`` for each compiler a cmake configure reaches only
+    through CMake's default names on ``PATH`` -- no ``-D``, preset, cache,
+    ``CC``/``CXX`` or command head names it (:data:`TOOL_FROM_PATH`)."""
+    if PureWindowsPath(tokens[0]).stem.casefold() != "cmake":
+        return {}
+    path = _env_text(env, "PATH")
+    found: dict[str, str] = {}
+    for key, origin, name in _native_tool_names(tokens, env, cwd):
+        if key in _COMPILER_KEYS and origin == TOOL_FROM_PATH:
+            hit = shutil.which(name, path=path)
+            if hit:
+                found[key] = hit
+    return found
+
+
+def _without_path_entry(env: Mapping[str, str], directory: str) -> Mapping[str, str]:
+    """``env`` with every ``PATH`` entry naming ``directory`` removed (any key case)."""
+    key = next((name for name in env if name.upper() == "PATH"), "PATH")
+    target = _path_key(directory)
+    kept = [entry for entry in _split_path(str(env.get(key) or "")) if _path_key(entry) != target]
+    return {**env, key: os.pathsep.join(kept)}
+
+
+def appcontainer_llvm_path_lane(
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    cwd: str | Path,
+    *,
+    listable: Callable[[Mapping[str, str]], Iterable[str]],
+) -> tuple[Mapping[str, str], tuple[str, ...]]:
+    """``(row env, PATH directories removed)`` for one AppContainer row.
+
+    A cmake configure whose C or C++ compiler is only CMake's first default
+    name on ``PATH`` (:data:`TOOL_FROM_PATH`) and is an LLVM driver the
+    container cannot start (:func:`llvm_unlistable_parent` against
+    ``listable(env)``, asked again for each candidate env) loses the ``PATH``
+    entry ``shutil.which`` found it in, so CMake finds the next compiler; the
+    loop is bounded by the ``PATH`` entry count.  ``env`` comes back unchanged,
+    with nothing removed, so :func:`appcontainer_llvm_refusal` refuses the row
+    by name, when the compiler was chosen explicitly (``-D``, ``CC``/``CXX``,
+    a preset that sets a compiler or cannot be resolved, ``CMakeCache.txt``,
+    command head: never skipped), when a compiler would be left with no
+    startable one on ``PATH``, when the entry also holds cmake, ctest or ninja,
+    or when the pruned env would move an explicitly named tool or still be
+    refused.  Off Windows nothing changes.
+    """
+    tokens = [str(arg) for arg in argv]
+    if not is_windows() or not tokens:
+        return env, ()
+    wanted = _path_default_compilers(tokens, env, cwd)
+    if not wanted:
+        return env, ()
+    preset = _preset_tool_values(tokens, cwd)
+    if preset is None or any(key in preset for key in _COMPILER_KEYS):
+        return env, ()  # the preset chose (or may choose) the compiler: refused by name
+    current = env
+    removed: list[str] = []
+    for _attempt in range(len(_split_path(_env_text(env, "PATH"))) + 1):
+        compilers = _path_default_compilers(tokens, current, cwd)
+        if compilers.keys() != wanted.keys():
+            return env, ()  # no startable compiler left for a key: refused by name
+        trees: list[str] | None = None
+        blocked = None
+        for hit in compilers.values():
+            real = os.path.realpath(hit)
+            if not is_llvm_driver(real):
+                continue
+            if trees is None:
+                trees = list(listable(current))
+            if llvm_unlistable_parent(real, trees) is not None:
+                blocked = os.path.dirname(hit)
+                break
+        if blocked is None:
+            return _verified_path_skip(tokens, env, current, cwd, removed, listable)
+        if any(shutil.which(name, path=blocked) for name in _LLVM_SKIP_KEPT_TOOLS):
+            return env, ()  # the row needs that directory: refused by name
+        candidate = _without_path_entry(current, blocked)
+        if _env_text(candidate, "PATH") == _env_text(current, "PATH"):
+            return env, ()  # not reached through a PATH entry: refused by name
+        current = candidate
+        removed.append(blocked)
+    return env, ()
+
+
+def _explicit_tool_keys(
+    tokens: Sequence[str], env: Mapping[str, str], cwd: str | Path
+) -> dict[tuple[str, str, str], str]:
+    """``{(key, origin, name): real path key}`` for every tool not chosen by default
+    PATH lookup (``""`` where it resolves nowhere)."""
+    path = _env_text(env, "PATH")
+    resolved: dict[tuple[str, str, str], str] = {}
+    for entry in _native_tool_names(tokens, env, cwd):
+        if entry[1] != TOOL_FROM_PATH:
+            hit = shutil.which(entry[2], path=path)
+            resolved[entry] = _path_key(os.path.realpath(hit)) if hit else ""
+    return resolved
+
+
+def _verified_path_skip(
+    tokens: Sequence[str],
+    env: Mapping[str, str],
+    current: Mapping[str, str],
+    cwd: str | Path,
+    removed: Sequence[str],
+    listable: Callable[[Mapping[str, str]], Iterable[str]],
+) -> tuple[Mapping[str, str], tuple[str, ...]]:
+    """``(current, removed)`` only when the pruned env changes nothing but the
+    default compilers and passes :func:`appcontainer_llvm_refusal`; otherwise
+    ``(env, ())``, so the row is refused by name on the env it came with."""
+    if not removed:
+        return env, ()
+    if _explicit_tool_keys(tokens, current, cwd) != _explicit_tool_keys(tokens, env, cwd):
+        return env, ()  # an explicitly named tool would move or vanish
+    if appcontainer_llvm_refusal(tokens, current, cwd, listable=lambda: listable(current)):
+        return env, ()
+    return current, tuple(removed)
