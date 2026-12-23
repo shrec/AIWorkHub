@@ -4648,7 +4648,10 @@ def prestart_with_reviewers(
 
 def prestart_record(repo_root: str | os.PathLike[str], request_id: str) -> dict[str, Any] | None:
     """The stored ``prestart.json`` of *request_id*, or ``None`` when absent or not this request's."""
-    payload = _read_json(stage_dir(repo_root, request_id) / PRESTART_FILE)
+    try:
+        payload = _read_json(stage_dir(repo_root, request_id) / PRESTART_FILE)
+    except HostStageError:
+        return None
     if not isinstance(payload, dict) or payload.get("request_id") != request_id:
         return None
     return {key: payload.get(key) for key in ("trigger", "started_at", "answer")}

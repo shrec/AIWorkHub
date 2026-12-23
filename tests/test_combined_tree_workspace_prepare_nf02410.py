@@ -122,6 +122,7 @@ def test_repo_without_hook_builds_the_tree_exactly_as_before(tmp_path, monkeypat
     try:
         combined, record = ww.create_combined_validation_workspace(candidate, CARD, CANDIDATE)
         try:
+            assert record.pop("validation_tree")["validation_checkout"] == "full"
             assert record == {
                 "schema_id": "aiworkhub.combined_tree.v1",
                 "candidate_paths": CANDIDATE,
