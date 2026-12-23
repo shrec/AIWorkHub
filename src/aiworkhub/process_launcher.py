@@ -5469,6 +5469,7 @@ class ProcessManager:
         card: dict[str, Any],
         authorization: dict[str, Any],
         request_id: str | None = None,
+        preflight_card: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run a provider-free replay through the normal finalizer."""
 
@@ -5477,6 +5478,7 @@ class ProcessManager:
         )
         request_id = str(request_id or card.get("request_id") or uuid.uuid4().hex)
         receipt = card.get(_toolchain_authority.RECEIPT_CARD_KEY)
+        minted_card = dict(preflight_card or card)  # NF-2026-01047: the receipt's own card
         workspace: WorkerWorkspace | None = None
         claimed = False
         contention: dict[str, Any] | None = None
@@ -5552,10 +5554,10 @@ class ProcessManager:
                     raise LaunchRejected("validation_only_replay_committed_grant_mismatch")
                 authorization = committed_authorization
                 receipt_refresh: dict[str, str] = {}
-                if isinstance(receipt, Mapping):  # NF-2026-02970 cache_identity re-mint
+                if isinstance(receipt, Mapping):  # NF-2026-02970/01047 re-mint
                     try:
-                        remint = _toolchain_authority.reverify_cache_identity_drift
-                        receipt, receipt_refresh = remint(receipt, self.repo, card)
+                        remint = _toolchain_authority.reverify_replay_launch_receipt
+                        receipt, receipt_refresh = remint(receipt, self.repo, card, minted_card)
                     except ValueError as exc:
                         raise LaunchRejected(str(exc)) from None
                 predecessor_mcp_receipt = self._validation_replay_predecessor_mcp_receipt(

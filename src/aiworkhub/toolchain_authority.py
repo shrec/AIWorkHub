@@ -592,6 +592,15 @@ def _authority_secret(repo: Path, *, create: bool) -> bytes:
     return _authority_secret_with_reason(repo, create=create)[0]
 
 
+def _receipt_validation_commands(card: Mapping[str, Any]) -> list[str]:
+    """The card's validation commands exactly as the receipt identity binds them."""
+    return [
+        command.strip()
+        for command in card.get("validation") or ()
+        if isinstance(command, str) and command.strip()
+    ]
+
+
 def _receipt_card_identity(card: Mapping[str, Any]) -> str:
     payload = {
         "task_id": str(card.get("task_id") or ""),
@@ -601,11 +610,7 @@ def _receipt_card_identity(card: Mapping[str, Any]) -> str:
             or card.get("accepted_request_id")
             or ""
         ),
-        "validation": [
-            command.strip()
-            for command in card.get("validation") or ()
-            if isinstance(command, str) and command.strip()
-        ],
+        "validation": _receipt_validation_commands(card),
         "immutable_inputs": [
             str(item) for item in card.get("immutable_inputs") or ()
         ],
@@ -663,10 +668,47 @@ def _metadata_fingerprint(repo: Path) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _normalized_path_entries(raw: str) -> list[str]:
+    """PATH as the executable resolver reads it, minus lexical noise.
+
+    NF-2026-01047: the launcher, the finalizer/supervisor and the MCP server
+    each hash their own ``os.environ["PATH"]``; byte-different spellings of the
+    same search order (a trailing separator, a repeated directory, a quoted or
+    case-folded Windows entry) failed finalization with ``path_mismatch``
+    although every lookup resolves identically. Order is kept, because it
+    decides resolution; only a later duplicate of an earlier entry is dropped.
+    An empty entry is the current directory on POSIX and ignored on Windows,
+    matching each platform's resolver. An added, removed or reordered
+    directory still changes the result, so a real PATH change stays refused.
+    """
+    windows = platform_io.is_windows()
+    entries: list[str] = []
+    seen: set[str] = set()
+    for entry in raw.split(os.pathsep):
+        text = entry.strip()
+        if windows:
+            text = text.strip('"').strip()
+        if not text:
+            if windows:
+                continue
+            text = "."
+        # normpath collapses "..", which a symlink may resolve elsewhere.
+        if ".." not in text.replace("\\", "/").split("/"):
+            text = os.path.normpath(text)
+        text = os.path.normcase(text)
+        if text not in seen:
+            seen.add(text)
+            entries.append(text)
+    return entries
+
+
 def _path_fingerprint() -> str:
-    return "sha256:" + hashlib.sha256(
-        os.environ.get("PATH", "").encode("utf-8", errors="surrogateescape")
-    ).hexdigest()
+    encoded = json.dumps(
+        _normalized_path_entries(os.environ.get("PATH", "")),
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def _platform_fingerprint() -> str:
@@ -1537,6 +1579,59 @@ def reverify_cache_identity_drift(
         "refreshed_code": code,
         "previous_cache_identity": str(receipt.get("cache_identity") or ""),
         "cache_identity": cache_identity,
+    }
+
+
+# NF-2026-01047: the drift a validation-only replay launch re-binds when the
+# committed claim card no longer hashes to the card its receipt was minted for.
+RECEIPT_CARD_IDENTITY_DRIFT_CODE = "validation_toolchain_authority_receipt_card_identity_mismatch"
+
+
+def reverify_replay_launch_receipt(
+    receipt: Mapping[str, Any] | None,
+    repo: Path,
+    card: Mapping[str, Any],
+    minted_card: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, object] | None, dict[str, str]]:
+    """Verify a replay launch receipt against the committed claim ``card``.
+
+    NF-2026-01047: the launch preflight mints the receipt over the card it
+    read, then ``claim_start_exact`` commits the card the replay actually runs.
+    After ``recover_blocked_rework(validation_only_replay=true)`` the two can
+    hash differently, so the first replay launch was refused with
+    ``receipt_card_identity_mismatch`` (provider_launched=false) and only a
+    second recover+launch, whose preflight read the already-committed card,
+    succeeded. ``reverify_cache_identity_drift`` decides first; when it fails
+    ONLY with a tamper-free card-identity drift, the receipt is held to the
+    full verification against ``minted_card`` (the card it was minted for,
+    cache-identity drift tolerated as there) and then re-minted for ``card``
+    exactly like ``rebind_authority_receipt``. Fail closed: no ``minted_card``,
+    a different task, or different validation commands (whose executables the
+    receipt never attested) re-raise the original code; any tamper, executable
+    or other drift raises unchanged.
+    """
+    try:
+        return reverify_cache_identity_drift(receipt, repo, card)
+    except ValueError as exc:
+        code = str(exc)
+    wrapped = f"{RECEIPT_REFRESH_REQUIRED_PREFIX}:{RECEIPT_CARD_IDENTITY_DRIFT_CODE}"
+    if (
+        receipt is None
+        or minted_card is None
+        or code != wrapped
+        or str(minted_card.get("task_id") or "") != str(card.get("task_id") or "")
+        or _receipt_validation_commands(minted_card) != _receipt_validation_commands(card)
+    ):
+        raise ValueError(code)
+    verified, cache_fact = reverify_cache_identity_drift(receipt, repo, minted_card)
+    if verified is None:
+        raise ValueError(code)
+    rebound = rebind_authority_receipt(verified, repo, minted_card, card)
+    return rebound, {
+        **cache_fact,
+        "refreshed_code": RECEIPT_CARD_IDENTITY_DRIFT_CODE,
+        "previous_card_identity": str(receipt.get("card_identity") or ""),
+        "card_identity": str(rebound.get("card_identity") or ""),
     }
 
 

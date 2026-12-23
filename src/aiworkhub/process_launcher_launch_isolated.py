@@ -1044,6 +1044,7 @@ def launch_isolated(
                 card=card,
                 authorization=replay_authorization,
                 request_id=request_id,
+                preflight_card=preflight_card,  # NF-2026-01047: the receipt's minting card
             )
             conflict_paths = replay_receipt.get("replay_base_conflict_paths")
             if replay_receipt.get("state") != "replay_base_conflict" or not conflict_paths:
