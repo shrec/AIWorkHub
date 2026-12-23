@@ -1200,8 +1200,126 @@ def _missing_package_gates(
     return missing
 
 
+_JS_RUNNER_RE = re.compile(r"(?<![\w-])(?:jest|vitest|mocha)(?![\w-])")
+_JS_RUNNER_NAMES = frozenset({"jest", "vitest", "mocha"})
+_MAX_PACKAGE_JSON_BYTES = 1 << 20
+
+
+def _package_json_runs_js_tests(data: Any) -> bool:
+    """Whether a parsed package.json has a test script and names a known runner."""
+    if not isinstance(data, dict):
+        return False
+    scripts = data.get("scripts")
+    script = scripts.get("test") if isinstance(scripts, dict) else None
+    if not isinstance(script, str) or not script.strip():
+        return False
+    if _JS_RUNNER_RE.search(script):
+        return True
+    return any(
+        isinstance(data.get(field), dict) and not _JS_RUNNER_NAMES.isdisjoint(data[field])
+        for field in ("dependencies", "devDependencies")
+    )
+
+
+def _manifest_runs_js_tests(root: Path, parts: Sequence[str]) -> bool | None:
+    """``None`` without a package.json here, else whether it runs jest/vitest/mocha.
+
+    An oversized, unreadable, malformed or out-of-root manifest is present but
+    unusable (``False``); it never raises and never reads outside ``root``.
+    """
+    try:
+        candidate = root.joinpath(*parts, "package.json")
+        if not candidate.is_file():
+            return None
+        resolved = candidate.resolve()
+        resolved.relative_to(root)
+        if resolved.stat().st_size > _MAX_PACKAGE_JSON_BYTES:
+            return False
+        return _package_json_runs_js_tests(
+            json.loads(resolved.read_text(encoding="utf-8"))
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _js_package_dirs(node_tests: Sequence[str], repo_root: Path) -> dict[str, str]:
+    """Test path -> package dir (``""`` = root) for tests whose nearest package runs jest/vitest/mocha.
+
+    Only the nearest ancestor ``package.json`` inside ``repo_root`` decides; a
+    test whose manifest is missing, unusable, without a test script or without
+    a known runner is left out and keeps the ``node --test`` row.
+    """
+    try:
+        root = Path(repo_root).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    verdicts: dict[tuple[str, ...], bool | None] = {}
+    found: dict[str, str] = {}
+    for path in node_tests:
+        parts = tuple(path.split("/")[:-1])
+        for depth in range(len(parts), -1, -1):
+            key = parts[:depth]
+            if key not in verdicts:
+                verdicts[key] = _manifest_runs_js_tests(root, key)
+            if verdicts[key] is None:
+                continue
+            if verdicts[key]:
+                found[path] = "/".join(key)
+            break
+    return found
+
+
+def _stored_js_package_dirs(validation: Any) -> dict[str, str]:
+    """Test path -> package dir carried by a stored card's npm test rows (no disk read)."""
+    dirs: dict[str, str] = {}
+    for row in validation if isinstance(validation, (list, tuple)) else ():
+        tokens = row.split() if isinstance(row, str) else []
+        if tokens[:3] == ["npm", "test", "--"]:
+            directory, rels = "", tokens[3:]
+        elif (
+            len(tokens) > 5 and tokens[:2] == ["npm", "--prefix"] and tokens[3:5] == ["test", "--"]
+        ):
+            directory, rels = tokens[2], tokens[5:]
+        else:
+            continue
+        for rel in rels:
+            dirs[f"{directory}/{rel}" if directory else rel] = directory
+    return dirs
+
+
+def _node_test_rows(node_tests: Sequence[str], js_package_dirs: Mapping[str, str]) -> list[str]:
+    """One ``npm test`` row per runner package, then one ``node --test`` row.
+
+    Rows keep first-seen order. A path maps to a package only when that
+    package directory is one of its ancestors and its relative path cannot
+    read as an option; everything else stays in the single ``node --test`` row.
+    """
+    groups: dict[str | None, list[str]] = {}
+    for path in node_tests:
+        directory = js_package_dirs.get(path)
+        if directory is not None and (
+            (directory and not path.startswith(directory + "/"))
+            or (path[len(directory) + 1 :] if directory else path).startswith("-")
+        ):
+            directory = None
+        groups.setdefault(directory, []).append(path)
+    rows: list[str] = []
+    for directory, paths in groups.items():
+        if directory is None:
+            rows.append(" ".join([COMMAND_NODE, "--test", *paths]))
+        elif directory:
+            rels = [path[len(directory) + 1 :] for path in paths]
+            rows.append(" ".join(["npm", "--prefix", directory, "test", "--", *rels]))
+        else:
+            rows.append(" ".join(["npm", "test", "--", *paths]))
+    return rows
+
+
 def _validation_commands_for(
-    spec: TaskTemplateSpec, production: list[str], tests: list[str]
+    spec: TaskTemplateSpec,
+    production: list[str],
+    tests: list[str],
+    js_package_dirs: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Language/toolchain-aware validation commands in one deterministic order.
 
@@ -1231,7 +1349,7 @@ def _validation_commands_for(
             )
         )
     if spec.generates_pytest and node_tests:
-        validation.append(" ".join([COMMAND_NODE, "--test", *node_tests]))
+        validation.extend(_node_test_rows(node_tests, js_package_dirs or {}))
     if spec.generates_diff_check:
         validation.append(DIFF_CHECK_COMMAND)
     for gate in [] if spec.read_only else _package_gate_commands(production):
@@ -1574,6 +1692,7 @@ def expand_template(
     package_root: Path | str | None = None,
     repo_root: Path | None = None,
     windows_host: bool | None = None,
+    js_package_dirs: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Expand one template plus explicit bounded paths into card fields.
 
@@ -1614,6 +1733,13 @@ def expand_template(
     ``host_commands`` (argv lists the coordinator runs on the full candidate
     tree) and ``validation`` is empty; elsewhere the payload is unchanged.
     Provenance re-expansion passes the layout the stored card carries.
+
+    ``repo_root`` also selects the JS runner (NF-2026-03075): a test path whose
+    nearest ``package.json`` has a ``scripts.test`` and names jest, vitest or
+    mocha runs as ``npm [--prefix <dir>] test -- <paths>``; every other JS/TS
+    test keeps ``node --test``. ``js_package_dirs`` (test path -> package dir,
+    ``""`` for the root) replaces that disk lookup; provenance re-expansion
+    passes what the stored card's npm rows carry.
     """
     spec = resolve_template(template_id)
     caller_validated = spec.name == CALLER_VALIDATION_TEMPLATE_NAME
@@ -1664,7 +1790,15 @@ def expand_template(
             host_commands = [split_command_argv(command) for command in validation]
             validation = []
     else:
-        validation = _validation_commands_for(spec, production, tests)
+        if js_package_dirs is None:
+            js_package_dirs = (
+                _js_package_dirs([p for p in tests if _is_node_path(p)], repo_root)
+                if repo_root is not None
+                else {}
+            )
+        validation = _validation_commands_for(
+            spec, production, tests, js_package_dirs
+        )
     if package_root is not None:
         check_validation_package_scripts(validation, package_root)
     resolved_title = spec.title if title is None else title
@@ -1987,6 +2121,8 @@ def _authenticated_current_provenance(
             "production_paths": production,
             "test_paths": tests,
             "mandatory_changed_outputs": list(card.get("required_outputs") or []),
+            # NF-2026-03075: the JS runner choice is read back from the card.
+            "js_package_dirs": _stored_js_package_dirs(card.get("validation")),
         }
     try:
         expected = expand_template(name, **expansion_inputs)
@@ -2723,6 +2859,7 @@ def _classify_task_card_unbound(
                     production_paths=production,
                     test_paths=tests,
                     mandatory_changed_outputs=outputs,
+                    js_package_dirs=_stored_js_package_dirs(commands),
                 )
         except TaskTemplateError:
             rank = field_rank["expand_error"]

@@ -6288,6 +6288,7 @@ def aiworkhub_task_create_from_template(
             mandatory_changed_outputs=mandatory_changed_outputs,
             title=title,
             objective=objective,
+            repo_root=core.repo_root(),  # NF-2026-03075: JS runner from package.json
             **({"validation": validation} if caller_validated else {}),
         )
         override_requested = validation is not None or validation_roles is not None
