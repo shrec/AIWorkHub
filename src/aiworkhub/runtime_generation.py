@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import runpy
 import stat
 import sys
 from pathlib import Path
@@ -166,3 +167,101 @@ def status(own_path: Path | str | None = None) -> dict[str, object]:
                 f"stable launcher: python {launcher}"
             )
     return report
+
+
+def generation_runtime_dir(runtime_root: Path | str, generation: str) -> Path | None:
+    """``<runtime_root>/generations/<generation>/runtime`` when it holds the package; else None."""
+
+    if not valid_generation_name(generation):
+        return None
+    candidate = Path(runtime_root) / "generations" / generation / "runtime"
+    return candidate if (candidate / "aiworkhub" / "__init__.py").is_file() else None
+
+
+def successor_runtime(own_path: Path | str | None = None) -> Path | None:
+    """The runtime dir of the generation ``current.json`` names when it is not this one.
+
+    NF-2026-02592: a long-lived ``--follow`` watcher re-execs into it.  None
+    for a dev checkout, an unreadable pointer, the same generation, or a
+    generation whose package is not on disk (fail closed: keep running).
+    """
+
+    located = _generation_root(own_path)
+    if located is None:
+        return None
+    pointer = read_current_pointer(located[1])
+    if pointer is None or str(pointer[1]["generation"]) == located[0]:
+        return None
+    return generation_runtime_dir(located[1], str(pointer[1]["generation"]))
+
+
+STABLE_ENTRY_NAME = "aiworkhub-runtime-entry.py"
+_ENTRY_MODULE_PREFIX = "aiworkhub."
+
+
+def ensure_stable_entry(own_path: Path | str | None = None) -> Path | None:
+    """``<runtime_root>/bin/aiworkhub-runtime-entry.py``: a byte copy of this module.
+
+    NF-2026-02592: the copy sits outside every generation directory, so a
+    command that names it survives a hot swap and the collection of the
+    generation that published it.  Run as a script it resolves
+    ``current.json`` with this module's own :func:`read_current_pointer` (see
+    :func:`run_current`).  None for a dev checkout or when the copy cannot be
+    written; the caller then keeps its generation-bound command.
+    """
+
+    located = _generation_root(own_path)
+    if located is None:
+        return None
+    target = located[1] / "bin" / STABLE_ENTRY_NAME
+    temporary = target.with_name(f".{STABLE_ENTRY_NAME}.{os.getpid()}.tmp")
+    try:
+        source = Path(__file__).resolve().read_bytes()
+        if target.is_file() and target.read_bytes() == source:
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_bytes(source)
+        os.replace(temporary, target)
+    except OSError:
+        return None
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return target
+
+
+def run_current(module: str, argv: list[str], runtime_root: Path | str) -> int:
+    """Run ``python -m <module> <argv>`` from the generation ``current.json`` names."""
+
+    if not module.startswith(_ENTRY_MODULE_PREFIX):
+        sys.stderr.write(f"runtime_entry_module_refused: {module!r} is not an aiworkhub module\n")
+        return 2
+    pointer = read_current_pointer(runtime_root)
+    if pointer is None:
+        sys.stderr.write(f"runtime_pointer_unreadable: no valid current.json under {runtime_root}\n")
+        return 2
+    runtime = generation_runtime_dir(runtime_root, str(pointer[1]["generation"]))
+    if runtime is None:
+        sys.stderr.write(
+            f"runtime_generation_missing: generation {pointer[1]['generation']} has no aiworkhub package\n"
+        )
+        return 2
+    sys.path.insert(0, str(runtime))
+    previous = os.environ.get("PYTHONPATH", "")
+    os.environ["PYTHONPATH"] = str(runtime) + (os.pathsep + previous if previous else "")
+    sys.argv = [module, *argv]
+    runpy.run_module(module, run_name="__main__", alter_sys=True)
+    return 0
+
+
+def _entry_main(argv: list[str]) -> int:
+    if not argv:
+        sys.stderr.write("usage: aiworkhub-runtime-entry.py <aiworkhub module> [args...]\n")
+        return 2
+    return run_current(argv[0], argv[1:], Path(__file__).resolve().parent.parent)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_entry_main(sys.argv[1:]))

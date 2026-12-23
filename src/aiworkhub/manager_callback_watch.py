@@ -46,17 +46,22 @@ resets it.  Every other sqlite3 error still exits 2 at once.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Sequence
 
-from . import callback_store
+from . import callback_store, runtime_generation
+from .process_identity import _pid_alive
 from .sqlite_readonly import connect_readonly
 from .tool_guard_hook import (
+    WATCHER_MODULE,
     manager_watch_heartbeat_path,
     remove_manager_watch_heartbeat,
     write_manager_watch_heartbeat,
@@ -65,6 +70,7 @@ from .tool_guard_hook import (
 EXIT_PENDING = 0
 EXIT_ERROR = 2
 EXIT_TIMEOUT = 3
+EXIT_PARENT_EXITED = 4
 
 
 def _emit(payload: dict) -> None:
@@ -101,6 +107,116 @@ def _batch_identity(batch: dict) -> str:
     if batch_id:
         return f"batch_id:{batch_id}"
     return "json:" + json.dumps(batch, sort_keys=True)
+
+
+def _identity_digest(identity: str) -> str:
+    """The fixed-size key the seen-set (and its hand-off) holds for an identity."""
+
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+# One hex digest is 64 characters; JSON quoting and a comma bring it to 67.
+_SEEN_HANDOFF_BYTES_PER_DIGEST = 80
+
+
+def _load_seen_handoff(enabled: bool) -> list[str]:
+    """Digests the replaced generation had already emitted, read from stdin (NF-2026-02592).
+
+    The read is bounded at ``FOLLOW_SEEN_LIMIT`` digests.  Unreadable input is
+    named on stderr and ignored: the worst outcome is a repeated
+    ``callback_pending`` line, never a lost one.
+    """
+
+    if not enabled:
+        return []
+    try:
+        loaded = json.loads(sys.stdin.read(FOLLOW_SEEN_LIMIT * _SEEN_HANDOFF_BYTES_PER_DIGEST))
+        if not isinstance(loaded, list) or not all(isinstance(item, str) for item in loaded):
+            raise ValueError("not a list of strings")
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"seen_handoff_unreadable: {type(exc).__name__}: {exc}\n")
+        return []
+    return loaded[-FOLLOW_SEEN_LIMIT:]
+
+
+def _parent_gone(args: argparse.Namespace) -> bool:
+    """True when this watcher was started by another watcher that no longer runs."""
+
+    parent = getattr(args, "parent_pid", None)
+    return parent is not None and not _pid_alive(parent)
+
+
+def _successor_argv(args: argparse.Namespace, remaining: float) -> list[str]:
+    # Every value travels as one ``--opt=value`` word, so a value that starts
+    # with "-" is never read as an option by the successor's argparse.
+    argv = [
+        sys.executable or "python",
+        "-m",
+        WATCHER_MODULE,
+        f"--repo={args.repo}",
+        f"--provider={args.provider}",
+        f"--origin-thread-id={args.origin_thread_id}",
+        f"--timeout={max(0.0, remaining)!r}",
+        f"--poll-interval={args.poll_interval!r}",
+        f"--parent-pid={os.getpid()}",
+        "--follow",
+        "--seen-handoff",
+    ]
+    if args.no_heartbeat:
+        argv.append("--no-heartbeat")
+    return argv
+
+
+def _stop_child(child: subprocess.Popen) -> None:
+    child.terminate()
+    child.wait()
+
+
+def _run_successor(
+    args: argparse.Namespace, runtime: Path, seen: OrderedDict[str, None], remaining: float
+) -> int | None:
+    """Re-exec this ``--follow`` watcher into the generation at ``runtime``.
+
+    NF-2026-02592: the successor gets the remaining timeout and the digests of
+    every batch already announced on its stdin, so no callback is lost or
+    announced twice (the watcher only peeks).  It inherits stdout/stderr, and
+    this process -- which keeps its own heartbeat cleanup -- returns the
+    successor's exit code once it ends.  While it waits it checks that its own
+    parent watcher still runs, and the successor does the same for this
+    process, so a hard kill anywhere in the chain leaves no orphan.  None when
+    the successor could not be started: the caller keeps watching from the
+    generation it already runs.
+    """
+
+    env = {**os.environ, "PYTHONPATH": str(runtime)}
+    payload = json.dumps(list(seen), separators=(",", ":")).encode("utf-8")
+    try:
+        child = subprocess.Popen(_successor_argv(args, remaining), env=env, stdin=subprocess.PIPE)
+    except OSError as exc:
+        sys.stderr.write(f"watcher_successor_not_started: {type(exc).__name__}: {exc}\n")
+        return None
+    with child:
+        try:
+            try:
+                assert child.stdin is not None
+                child.stdin.write(payload)
+                child.stdin.close()
+            except OSError as exc:
+                sys.stderr.write(f"watcher_successor_not_started: {type(exc).__name__}: {exc}\n")
+                _stop_child(child)
+                return None
+            wait_seconds = max(0.05, args.poll_interval)
+            while True:
+                try:
+                    return child.wait(timeout=wait_seconds)
+                except subprocess.TimeoutExpired:
+                    if _parent_gone(args):
+                        _stop_child(child)
+                        _emit({"status": "parent_exited", "parent_pid": args.parent_pid})
+                        return EXIT_PARENT_EXITED
+        except BaseException:
+            _stop_child(child)
+            raise
 
 
 def _peek_once(db_path: Path, args: argparse.Namespace, include_seed: bool) -> dict | None:
@@ -150,6 +266,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="write no heartbeat: the caller holds it (the --watch-wake Stop hook)",
     )
+    parser.add_argument(
+        "--seen-handoff",
+        action="store_true",
+        help="internal: read the JSON list of already-emitted batch digests from stdin (the replaced generation)",
+    )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=None,
+        help="internal: the pid of the watcher that started this one; exit once it is gone",
+    )
     args = parser.parse_args(argv)
     poll_interval = max(0.05, args.poll_interval)
     deadline = time.monotonic() + max(0.0, args.timeout)
@@ -162,14 +289,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, RuntimeError, ValueError):
         heartbeat = None
     last_seed_at: float | None = None
-    # --follow only: identities already emitted, oldest first, capped at FOLLOW_SEEN_LIMIT.
-    seen: OrderedDict[str, None] = OrderedDict()
+    # --follow only: identity digests already emitted, oldest first, capped at FOLLOW_SEEN_LIMIT.
+    seen: OrderedDict[str, None] = OrderedDict(
+        (digest, None) for digest in _load_seen_handoff(args.seen_handoff)
+    )
     # --follow only: when the store first reported not-ready (monotonic), and how often in a row.
     not_ready_since: float | None = None
     not_ready_attempt = 0
     db_path: Path | None = None
+    refused_runtime: Path | None = None
     try:
         while True:
+            if args.follow and _parent_gone(args):
+                _emit({"status": "parent_exited", "parent_pid": args.parent_pid})
+                return EXIT_PARENT_EXITED
+            if args.follow:
+                # NF-2026-02592: current.json names another generation: continue there.
+                successor = runtime_generation.successor_runtime()
+                if successor is not None and successor != refused_runtime:
+                    code = _run_successor(args, successor, seen, deadline - time.monotonic())
+                    if code is not None:
+                        return code
+                    refused_runtime = successor
             _write_heartbeat(heartbeat, poll_interval, args.provider)
             now = time.monotonic()
             include_seed = last_seed_at is None or (now - last_seed_at) >= SEED_PEEK_INTERVAL_SECONDS
@@ -216,7 +357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if not args.follow:
                     _emit({"status": "callback_pending", **batch})
                     return EXIT_PENDING
-                identity = _batch_identity(batch)
+                identity = _identity_digest(_batch_identity(batch))
                 if identity not in seen:
                     _emit({"status": "callback_pending", **batch})
                 seen[identity] = None

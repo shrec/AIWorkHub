@@ -2675,10 +2675,34 @@ def module_launcher(
     return [python, "-m", module], ({"PYTHONPATH": parent} if parent else {})
 
 
+def _stable_module_launcher(module: str) -> tuple[list[str], dict[str, str]] | None:
+    """NF-2026-02592: ``(argv_prefix, {})`` through the generation-independent entry.
+
+    The entry is ``runtime_generation.ensure_stable_entry()`` -- a copy of the
+    one pointer reader that lives beside ``runtime/current.json``, outside every
+    generation directory -- so the command resolves the current generation
+    when it starts and survives a hot swap.  None for a source checkout (no
+    pointer) or where ``aiworkhub`` is not importable (the byte-pinned
+    ``.claude/hooks`` copy): the caller keeps the generation-bound launcher.
+    """
+
+    try:
+        import importlib
+
+        runtime_generation = importlib.import_module("aiworkhub.runtime_generation")
+    except ImportError:
+        return None
+    entry = runtime_generation.ensure_stable_entry()
+    if entry is None:
+        return None
+    python = Path(sys.executable).as_posix() if sys.executable else "python"
+    return [python, entry.as_posix(), module], {}
+
+
 def watcher_launcher(root: str | Path | None = None) -> tuple[list[str], dict[str, str]]:
     """``(argv_prefix, env)`` that start the callback watcher module."""
 
-    return module_launcher(WATCHER_MODULE, root)
+    return _stable_module_launcher(WATCHER_MODULE) or module_launcher(WATCHER_MODULE, root)
 
 
 def manager_watch_command(
@@ -2702,7 +2726,7 @@ def manager_watch_command(
     """
 
     argv, env = watcher_launcher(root)
-    if "PYTHONPATH" not in env:
+    if "PYTHONPATH" not in env and argv[1:2] == ["-m"]:
         # Never publish a command already known to fail with ModuleNotFoundError.
         return (
             f"{WATCHER_MODULE} cannot start: aiworkhub is not importable here; set "
