@@ -3436,20 +3436,13 @@ class _SeedDecision(NamedTuple):
     recover_row: Any
 
 
-def _deferred_review_chain_state(conn: sqlite3.Connection, task_id: str, card: dict) -> str:
-    """The target's newest review chain: ``dead``, ``live`` or ``missing``.
-
-    ``dead`` only when the chain exists, has at least one action, and every
-    action is terminal (NF-2026-02109); ``live`` when any action is not.
-    The chain is matched on target_task_id + any request id the card records.
-    No request id, no review_lifecycle tables, no chain row or a chain with no
-    actions yet is ``missing``, NOT evidence of death: the chain may still be
-    created, so the caller keeps the grace. Read-only."""
+def _card_review_request_ids(card: dict) -> list[str]:
+    """Every request id a card records for its current review, sorted."""
     terminal_review = card.get("terminal_review")
     terminal_review = terminal_review if isinstance(terminal_review, dict) else {}
     evidence = terminal_review.get("evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
-    request_ids = sorted(
+    return sorted(
         {
             candidate.strip()
             for candidate in (
@@ -3461,6 +3454,11 @@ def _deferred_review_chain_state(conn: sqlite3.Connection, task_id: str, card: d
             if isinstance(candidate, str) and candidate.strip()
         }
     )
+
+
+def _review_chain_state(conn: sqlite3.Connection, task_id: str, request_ids: list[str]) -> str:
+    """Target ``task_id``'s newest review chain for ``request_ids``: ``dead``,
+    ``live`` or ``missing`` (see ``_deferred_review_chain_state``). Read-only."""
     if not request_ids:
         return "missing"
     if not (_table_exists(conn, "review_chains") and _table_exists(conn, "review_action_outbox")):
@@ -3481,6 +3479,70 @@ def _deferred_review_chain_state(conn: sqlite3.Connection, task_id: str, card: d
     if not states:
         return "missing"
     return "dead" if states <= _REVIEW_CHAIN_TERMINAL_ACTION_STATES else "live"
+
+
+def _deferred_review_chain_state(conn: sqlite3.Connection, task_id: str, card: dict) -> str:
+    """The target's newest review chain: ``dead``, ``live`` or ``missing``.
+
+    ``dead`` only when the chain exists, has at least one action, and every
+    action is terminal (NF-2026-02109); ``live`` when any action is not.
+    The chain is matched on target_task_id + any request id the card records.
+    No request id, no review_lifecycle tables, no chain row or a chain with no
+    actions yet is ``missing``, NOT evidence of death: the chain may still be
+    created, so the caller keeps the grace. Read-only."""
+    return _review_chain_state(conn, task_id, _card_review_request_ids(card))
+
+
+def _reviewer_target_announced(conn: sqlite3.Connection, task_id: str, card: dict) -> bool:
+    """Was this reviewer card's target already announced, with no live review
+    chain left that will announce it again? (NF-2026-03058)
+
+    A reviewer card always finishes with its wake deferred, because a system
+    review chain later publishes manager_ready on the TARGET; the reviewer's
+    own task id never keys a chain. A reviewer the manager launched after the
+    target was announced has no such chain, so its wake is not held when the
+    target's chain for the bound request is not live and the target already
+    carries a manager_ready_receipt, had its wake claimed or delivered
+    (callback row inflight/delivered for its current episode), or had its
+    deferred wake explicitly released. An unbound, self-bound, missing or
+    unreadable target is False: the existing hold decides. Read-only."""
+    from .quality_review import reviewer_card_binding  # lazy, as _stale_reviewer_member
+
+    binding = reviewer_card_binding(card)
+    target_task_id = str(binding.get("target_task_id") or "").strip()
+    if not target_task_id or target_task_id == task_id or not _table_exists(conn, "tasks"):
+        return False
+    try:
+        row = conn.execute(
+            "SELECT card_json FROM tasks WHERE task_id=?", (target_task_id,)
+        ).fetchone()
+        target_card = json.loads(row[0] or "{}") if row is not None else None
+    except (sqlite3.Error, TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(target_card, dict):
+        return False
+    bound_request_id = str(binding.get("target_request_id") or "").strip()
+    request_ids = sorted(
+        set(_card_review_request_ids(target_card)) | ({bound_request_id} - {""})
+    )
+    # A live chain will still publish manager_ready: hold exactly as before.
+    if _review_chain_state(conn, target_task_id, request_ids) == "live":
+        return False
+    episode_id = str(target_card.get("claim_epoch") or 0)
+    if target_card.get("manager_ready_receipt") or _review_wake_released(
+        conn, target_task_id, episode_id
+    ):
+        return True
+    if not _table_exists(conn, "callback_outbox"):
+        return False
+    return (
+        conn.execute(
+            "SELECT 1 FROM callback_outbox WHERE task_id=? AND episode_id=? "
+            "AND state IN ('inflight', 'delivered') LIMIT 1",
+            (target_task_id, episode_id),
+        ).fetchone()
+        is not None
+    )
 
 
 def _review_wake_released(conn: sqlite3.Connection, task_id: str, episode_id: str) -> bool:
@@ -3517,7 +3579,9 @@ def _deferred_review_wake_held(conn: sqlite3.Connection, task_id: str, card: dic
       DEFERRED_REVIEW_WAKE_GRACE.
 
     A missing/unparseable recorded_at, or an explicit
-    ``release_deferred_review_wake`` for this episode, is never held."""
+    ``release_deferred_review_wake`` for this episode, is never held; nor is a
+    reviewer card whose target was already announced with no live chain left
+    to announce it again (NF-2026-03058, ``_reviewer_target_announced``)."""
     terminal_review = card.get("terminal_review")
     terminal_evidence = (
         terminal_review.get("evidence") if isinstance(terminal_review, dict) else None
@@ -3527,6 +3591,8 @@ def _deferred_review_wake_held(conn: sqlite3.Connection, task_id: str, card: dic
         and isinstance(terminal_evidence.get("manager_callback_deferred"), dict)
         and not card.get("manager_ready_receipt")
     ):
+        return False
+    if _reviewer_target_announced(conn, task_id, card):
         return False
     deferred_at = _parse_instant(terminal_review.get("recorded_at"))
     chain_state = _deferred_review_chain_state(conn, task_id, card)

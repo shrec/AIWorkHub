@@ -511,15 +511,11 @@ def _callback_review_waiting(
                     for row in outbox
                 ):
                     continue
-                review = card.get("terminal_review")
-                evidence = review.get("evidence") if isinstance(review, dict) else None
                 if any(row["origin_thread_id"] != session_id for row in outbox):
                     reason = "other_origin"
-                elif (
-                    isinstance(evidence, dict)
-                    and isinstance(evidence.get("manager_callback_deferred"), dict)
-                    and not card.get("manager_ready_receipt")
-                ):
+                elif core.callback_store._deferred_review_wake_held(conn, task_id, card):
+                    # The one hold predicate the seed, claim and peek use, so a
+                    # released wake is never named deferred (NF-2026-03058).
                     reason = "deferred_review_chain"
                 else:
                     reason = "no_callback_row"
