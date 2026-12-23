@@ -56,6 +56,7 @@ from . import process_launcher_ext12
 from . import process_launcher_ext13
 from . import process_launcher_ext15
 from . import process_launcher_ext16
+from . import process_launcher_ext17
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -5327,6 +5328,15 @@ class ProcessManager:
         a processing/review card instead of serializing behind it.
         """
         launch_phase_timing.request_parallel_overlap(parallel_overlap)
+        # NF-2026-03038: the override drops the edges a serialization refusal added.
+        overlap_refusal = (
+            process_launcher_ext17.parallel_overlap_refusal(self.repo, task_id) if parallel_overlap else None
+        )
+        if overlap_refusal:
+            return self._blocked(
+                task_id, str(runner or ""), str(topic or ""), str(adapter_id or ""),
+                overlap_refusal, state="refused",
+            )
         if request_id is not None:
             return launch_request_reservation.launch_pinned(
                 self, request_id, ProcessManager.launch.__wrapped__, {
@@ -12701,10 +12711,10 @@ class ProcessManager:
 
         The implementation lives in
         :func:`process_launcher_accept_review.accept_review`; this method is the
-        delegation and holds no logic of its own.  See that module for the
-        contract, which is unchanged by the move.
+        delegation plus the post-accept dependent start (NF-2026-03049).  See
+        that module for the contract, which is unchanged by the move.
         """
-        return _accept_review_impl(
+        result = _accept_review_impl(
             self,
             request_id,
             task_id,
@@ -12716,6 +12726,8 @@ class ProcessManager:
             confirm_high_risk=confirm_high_risk,
             manager_correction=manager_correction,
         )
+        # NF-2026-03049: the accept that lands here never reached mark_done's hook.
+        return process_launcher_ext17.start_dependents_after_accept(self.repo, task_id, result)
 
     def accept_preview(
         self,

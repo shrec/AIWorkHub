@@ -399,6 +399,10 @@ SERIALIZATION_RELEASE_RACE = "serialization_release_race"
 # Card key naming the serialization blockers a launch dropped once released,
 # so ``reconcile`` keeps owning the card's launch after ``depends_on`` empties.
 SERIALIZATION_RELEASED_KEY = "serialization_released"
+# NF-2026-03038: an explicit ``parallel_overlap`` launch dropped the edges.
+LAUNCH_SERIALIZATION_OVERRIDDEN_EVENT = "launch_serialization_overridden"
+# NF-2026-03049: why an accept's reconcile did not start this dependent.
+DEPENDENT_NOT_STARTED_KEY = "dependency_autolaunch_not_started"
 
 
 def _card_id_list(card: Mapping[str, Any], key: str) -> list[str]:
@@ -1100,8 +1104,13 @@ def add_launch_serialization(
 
 
 def _release_serialization(
-    db: Path, child: _TaskRow, release: Iterable[str]
-) -> _TaskRow | None:
+    db: Path,
+    task_id: str,
+    release: Iterable[str] | None,
+    *,
+    event: str = LAUNCH_SERIALIZATION_RELEASED_EVENT,
+    remember: bool = True,
+) -> tuple[_TaskRow | None, list[str]]:
     """NF-2026-03033: drop released, never-accepted serialization blockers.
 
     The launch dependency gate judges every ``depends_on`` id by acceptance, so
@@ -1110,16 +1119,18 @@ def _release_serialization(
     ``depends_on`` and ``serialized_behind`` right before the launch.  One
     ``BEGIN IMMEDIATE`` transaction re-reads the row, drops only ids still
     recorded as serialized (never an authored one), compares-and-sets on
-    pending/unclaimed and records one ``launch_serialization_released`` event.
-    Returns the updated row, or ``None`` when the card is no longer
-    pending/unclaimed.
+    pending/unclaimed and records one ``event``.  ``release=None`` drops every
+    serialized id (NF-2026-03038, the ``parallel_overlap`` override);
+    ``remember`` adds the dropped ids to ``serialization_released`` so
+    ``reconcile`` keeps owning the launch.  Returns the updated row (``None``
+    when the card is no longer pending/unclaimed) and the dropped ids.
     """
     with _write_connection(db) as conn:
         conn.execute("BEGIN IMMEDIATE")
         found = conn.execute(
             "SELECT task_id, runner, topic, status, worker_status, card_json, updated_at "
             "FROM tasks WHERE task_id=? AND COALESCE(archived_at, '') = ''",
-            (child.task_id,),
+            (task_id,),
         ).fetchone()
         live = _task_row(found) if found is not None else None
         if (
@@ -1128,32 +1139,34 @@ def _release_serialization(
             or live.worker_status.strip().lower() not in ACTIVE_WORKER_STATUSES
         ):
             conn.rollback()
-            return None
+            return None, []
         serialized = _serialized_behind(live.card)
-        drop = [dep for dep in dict.fromkeys(release) if dep in serialized]
+        wanted = serialized if release is None else list(dict.fromkeys(release))
+        drop = [dep for dep in wanted if dep in serialized]
         if not drop:
             conn.rollback()
-            return live
+            return live, []
         card = dict(live.card)
         card["depends_on"] = [dep for dep in _depends_on(card) if dep not in drop]
         card["serialized_behind"] = [dep for dep in serialized if dep not in drop]
-        card[SERIALIZATION_RELEASED_KEY] = list(
-            dict.fromkeys([*_serialization_released(live.card), *drop])
-        )
+        if remember:
+            card[SERIALIZATION_RELEASED_KEY] = list(
+                dict.fromkeys([*_serialization_released(live.card), *drop])
+            )
         now = _now()
         cur = conn.execute(
             "UPDATE tasks SET card_json=?, updated_at=? WHERE task_id=? "
             "AND status='pending' AND COALESCE(worker_status, '') IN ('', 'unclaimed')",
-            (json.dumps(card, ensure_ascii=False), now, child.task_id),
+            (json.dumps(card, ensure_ascii=False), now, task_id),
         )
         if cur.rowcount != 1:
             conn.rollback()
-            return None
+            return None, []
         conn.execute(
             "INSERT INTO task_events(task_id,event,runner,payload_json,created_at) VALUES(?,?,?,?,?)",
             (
-                child.task_id,
-                LAUNCH_SERIALIZATION_RELEASED_EVENT,
+                task_id,
+                event,
                 "codex",
                 json.dumps(
                     {
@@ -1167,7 +1180,7 @@ def _release_serialization(
             ),
         )
         conn.commit()
-    return _TaskRow(
+    row = _TaskRow(
         task_id=live.task_id,
         runner=live.runner,
         topic=live.topic,
@@ -1176,6 +1189,36 @@ def _release_serialization(
         card=card,
         updated_at=now,
     )
+    return row, drop
+
+
+def override_launch_serialization(repo_root: Path | str, task_id: str) -> dict[str, Any]:
+    """NF-2026-03038: ``parallel_overlap=True`` drops exactly the serialization edges.
+
+    A ``serialized_behind`` refusal already wrote its blockers into
+    ``depends_on``, so the override that refusal advertises was then refused
+    ``dependency_not_done``.  The explicit override removes every id the card
+    records under ``serialized_behind`` -- never an authored ``depends_on`` id,
+    which the launch dependency gate still judges -- and records one
+    ``launch_serialization_overridden`` event.  The dropped ids are not
+    remembered as released: the caller's own launch owns this card now, and a
+    later launch without the override serializes afresh.  Returns ``{"ok",
+    "dropped"}``; a missing task DB or a card no longer pending/unclaimed drops
+    nothing (``reason`` names which), and a storage error is ``ok`` False with
+    a named ``reason``.
+    """
+    db = _repo_db(Path(repo_root))
+    if not db.exists():
+        return {"ok": True, "dropped": [], "reason": "task_db_missing"}
+    try:
+        row, dropped = _release_serialization(
+            db, task_id, None, event=LAUNCH_SERIALIZATION_OVERRIDDEN_EVENT, remember=False
+        )
+    except sqlite3.Error as exc:
+        return {"ok": False, "dropped": [], "reason": f"override:{type(exc).__name__}"}
+    if row is None:
+        return {"ok": True, "dropped": [], "reason": "card_not_pending"}
+    return {"ok": True, "dropped": dropped}
 
 
 def _reread_row(db: Path, task_id: str) -> _TaskRow | None:
@@ -1614,7 +1657,7 @@ def reconcile(
             )
             continue
         if release:
-            released_child = _release_serialization(db, child, release)
+            released_child, _dropped = _release_serialization(db, child.task_id, release)
             if released_child is None:
                 outcome["skipped"].append(
                     {"task_id": child.task_id, "reason": SERIALIZATION_RELEASE_RACE}
@@ -1671,7 +1714,78 @@ def reconcile(
 
 
 def reconcile_after_accept(repo_root: Path | str, accepted_task_id: str, launch: LaunchFn) -> dict[str, Any]:
-    return reconcile(repo_root, trigger_task_id=accepted_task_id, launch=launch)
+    """Start the dependents ``accepted_task_id`` held back, once it is accepted.
+
+    NF-2026-03049: a dependent of the accepted card that this pass does not
+    start carries the reason on its own card (``DEPENDENT_NOT_STARTED_KEY``),
+    so a card still pending after its blocker's accept names why instead of
+    stalling silently until a manager launches it by hand.
+    """
+    outcome = reconcile(repo_root, trigger_task_id=accepted_task_id, launch=launch)
+    _record_not_started(Path(repo_root), accepted_task_id, outcome)
+    return outcome
+
+
+def _record_not_started(root: Path, trigger: str, outcome: dict[str, Any]) -> None:
+    """Write each unstarted dependent's reason onto its card (NF-2026-03049).
+
+    Only a card that names ``trigger`` in ``depends_on`` or among its
+    serialization ids, and is still pending, is annotated; a card skipped as
+    not pending is someone else's.  ``updated_at`` is deliberately left alone:
+    a denial hold compares it to tell an owner edit from this annotation, and
+    bumping it would release every hold on the next pass.
+    """
+    entries: dict[str, dict[str, Any]] = {}
+    for bucket in ("delayed", "blocked", "skipped"):
+        for entry in outcome.get(bucket) or []:
+            task_id = str(entry.get("task_id") or "")
+            reason = str(entry.get("reason") or ("dependency_blocked" if bucket == "blocked" else ""))
+            if task_id and task_id not in entries and not reason.startswith("not_pending_unclaimed"):
+                entries[task_id] = {**entry, "reason": reason}
+    recorded: list[str] = []
+    if not outcome.get("ok") or not entries:
+        outcome["not_started_recorded"] = recorded
+        return
+    now = _now()
+    try:
+        with _write_connection(_repo_db(root)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for task_id in sorted(entries):
+                found = conn.execute(
+                    "SELECT card_json FROM tasks WHERE task_id=? AND status='pending' "
+                    "AND COALESCE(archived_at, '') = ''",
+                    (task_id,),
+                ).fetchone()
+                try:
+                    card = json.loads(found["card_json"] or "{}") if found is not None else None
+                except (TypeError, ValueError):
+                    card = None
+                if not isinstance(card, dict):
+                    continue
+                named = {*_depends_on(card), *_serialized_behind(card), *_serialization_released(card)}
+                if trigger not in named:
+                    continue
+                entry = entries[task_id]
+                card[DEPENDENT_NOT_STARTED_KEY] = {
+                    "schema_id": SCHEMA_ID,
+                    "trigger_task_id": trigger,
+                    "reason": entry["reason"][:240],
+                    "detail": {
+                        key: value[:240] if isinstance(value, str) else value
+                        for key, value in entry.items()
+                        if key not in ("task_id", "reason")
+                    },
+                    "recorded_at": now,
+                }
+                conn.execute(
+                    "UPDATE tasks SET card_json=? WHERE task_id=?",
+                    (json.dumps(card, ensure_ascii=False, default=str), task_id),
+                )
+                recorded.append(task_id)
+            conn.commit()
+    except sqlite3.Error as exc:
+        outcome["not_started_record_error"] = f"{type(exc).__name__}:{exc}"[:240]
+    outcome["not_started_recorded"] = recorded
 
 
 def reconcile_startup(repo_root: Path | str, launch: LaunchFn, *, capacity: int | None = None) -> dict[str, Any]:

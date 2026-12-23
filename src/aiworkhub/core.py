@@ -4694,6 +4694,19 @@ def mark_done(task_id: str, runner: str | None = None, topic: str | None = None)
     card2 = task_store.get_task(repo_root(), task_id)
     stdout = json.dumps(card2, ensure_ascii=False, default=str) if card2 else ""
     result = _canonical_result(ok=True, returncode=0, stdout=stdout, command=command)
+    result.update(start_dependents_after_accept(repo_root(), task_id))
+    _reconcile_retained_workspaces(result)
+    return result
+
+
+def start_dependents_after_accept(repo: Path, task_id: str) -> dict[str, Any]:
+    """Refresh Source Graph, then launch ``task_id``'s now-ready dependents.
+
+    The one post-accept dependent start: ``mark_done`` and the review-first
+    accept (``ProcessManager.accept_review``, NF-2026-03049) both call it.
+    Returns ``{"source_graph_refresh", "dependency_autolaunch"}`` for the reply.
+    """
+    result: dict[str, Any] = {}
     # Issue 5 (stale Source Graph false blocker): this task's outputs were
     # promoted into the canonical working tree (uncommitted) before this
     # finalize. Refresh the Source Graph index BEFORE launching any depends_on
@@ -4707,16 +4720,15 @@ def mark_done(task_id: str, runner: str | None = None, topic: str | None = None)
     # test suite, where no daemon is running).
     try:
         sg = _source_graph_daemon_module()
-        if sg.get_daemon(repo_root()) is not None:
+        if sg.get_daemon(repo) is not None:
             result["source_graph_refresh"] = source_graph_refresh_now()
         else:
             result["source_graph_refresh"] = {"ok": True, "triggered": False, "reason": "no_running_daemon"}
     except Exception as exc:  # noqa: BLE001 -- refresh must never fail mark_done
         result["source_graph_refresh"] = {"ok": False, "error": f"{type(exc).__name__}:{exc}"[:200]}
     result["dependency_autolaunch"] = dependency_autolaunch.reconcile_after_accept(
-        repo_root(), task_id, dependency_autolaunch.launch_registered
+        repo, task_id, dependency_autolaunch.launch_registered
     )
-    _reconcile_retained_workspaces(result)
     return result
 
 
