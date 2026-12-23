@@ -59,8 +59,8 @@ function assertNoDirectoryOnlyStorageReady(source) {
   )];
   assert.strictEqual(journals.length, 1, "exact journal function boundary required");
   const journal = journals[0][0];
-  const privateHomeGuard = 'if (!parent.isDirectory() || (process.platform !== "win32" && ((parent.mode & 0o077) || ' +
-    '(typeof process.getuid === "function" && parent.uid !== process.getuid())))) ' +
+  const privateHomeGuard = 'if (!parent.isDirectory() || (process.platform !== "win32" && ((parent.mode & 0o077n) || ' +
+    '(typeof process.getuid === "function" && parent.uid !== BigInt(process.getuid()))))) ' +
     'throw new Error("vscode_lm_activity_owner_invalid");';
   assert.ok(journal.replace(/\s+/g, " ").includes(privateHomeGuard),
     "journal exception requires rejecting non-directory, nonprivate or foreign-owned home");
@@ -111,10 +111,10 @@ assert.throws(() => assertNoDirectoryOnlyStorageReady(ext.replace(
 )), /exchange exception permits exactly one/);
 for (const [before, after] of [
   ["!parent.isDirectory() || ", ""],
-  ["(parent.mode & 0o077)", "false"],
-  ["parent.uid !== process.getuid()", "false"],
+  ["(parent.mode & 0o077n)", "false"],
+  ["parent.uid !== BigInt(process.getuid())", "false"],
   ["function createVscodeLmActivityJournal(request)", "function renamedJournal(request)"],
-  ["const parent = fs.lstatSync(home);", "const parent = fs.lstatSync(home); parent.isDirectory();"],
+  ["const parent = fs.lstatSync(home, { bigint: true });", "const parent = fs.lstatSync(home, { bigint: true }); parent.isDirectory();"],
 ]) {
   assert.ok(ext.includes(before), "mutation must modify the verified production boundary");
   assert.throws(() => assertNoDirectoryOnlyStorageReady(ext.replace(before, after)),

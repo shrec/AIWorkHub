@@ -146,6 +146,27 @@ try {
     readRepositoryManifestInfo(brokenRoot, "broken").repoId,
     "repo_nf8_identity_binding",
   );
+
+  // NTFS file IDs exceed Number.MAX_SAFE_INTEGER, so two different files can
+  // collapse to one Number inode. A one-off identity must still be refused.
+  const nearRoot = path.join(scratch, "near");
+  fs.mkdirSync(nearRoot, { recursive: true });
+  writeRepo(nearRoot, "repo_near_identity", "near");
+  const realFstatSync = fs.fstatSync;
+  fs.fstatSync = (descriptor, options) => {
+    const exact = realFstatSync(descriptor, { bigint: true });
+    // Pick the neighbour that rounds to the same Number, when one does.
+    exact.ino += Number(exact.ino + 1n) === Number(exact.ino) ? 1n : -1n;
+    if (options && options.bigint) return exact;
+    const rounded = realFstatSync(descriptor);
+    rounded.ino = Number(exact.ino);
+    return rounded;
+  };
+  try {
+    assert.strictEqual(readRepositoryManifestInfo(nearRoot, "near").repoId, "manifest-unreadable");
+  } finally {
+    fs.fstatSync = realFstatSync;
+  }
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }

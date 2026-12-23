@@ -824,7 +824,7 @@ function readRepositoryManifestInfo(root, label) {
   if (cachedIdentity) {
     let currentStat = null;
     try {
-      currentStat = fs.lstatSync(manifestPath);
+      currentStat = fs.lstatSync(manifestPath, { bigint: true });
     } catch (_err) {
       currentStat = null;
     }
@@ -851,7 +851,7 @@ function readRepositoryManifestInfo(root, label) {
 
   let manifestStat;
   try {
-    manifestStat = fs.lstatSync(manifestPath);
+    manifestStat = fs.lstatSync(manifestPath, { bigint: true });
   } catch (err) {
     if (err && err.code === "ENOENT") return missing;
     return unreadable;
@@ -877,7 +877,9 @@ function readRepositoryManifestInfo(root, label) {
     let operationFailed = false;
     try {
       descriptor = fs.openSync(manifestPath, fs.constants.O_RDONLY | noFollow);
-      const openedStat = fs.fstatSync(descriptor);
+      // BigInt stats: NTFS file IDs exceed Number.MAX_SAFE_INTEGER, so Number
+      // inodes of two different files compare equal after rounding.
+      const openedStat = fs.fstatSync(descriptor, { bigint: true });
       // NF-2026-00008: on Windows Node reports lstat().dev as 0 while
       // fstat().dev carries the real volume serial, so comparing the two
       // strictly declared every VALID manifest "manifest-unreadable" and no
@@ -885,7 +887,7 @@ function readRepositoryManifestInfo(root, label) {
       // device", not "a different volume". The inode -- the NTFS file index
       // here -- must still match exactly, and a zero/absent inode is refused,
       // so the identity binding is never weakened, only stated correctly.
-      const devicesComparable = openedStat.dev !== 0 && manifestStat.dev !== 0;
+      const devicesComparable = openedStat.dev !== 0n && manifestStat.dev !== 0n;
       if (
         !openedStat.isFile()
         || !openedStat.ino
@@ -984,7 +986,7 @@ const manifestIdentityCache = new Map();
 // File type/mode, device, inode, size, mtime and ctime: a rewrite, a rename
 // over the manifest or a swap to a link changes at least one of them.
 function manifestStatSignature(stat) {
-  return [stat.mode, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
+  return [stat.mode, stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
 function invalidateRepositoryIdentityCaches() {
@@ -4940,9 +4942,9 @@ function createVscodeLmActivityJournal(request) {
   const status = () => failed ? "unavailable" : dropped ? "limited" : "available";
   const samePath = (left, right) => process.platform === "win32"
     ? path.resolve(left).toLowerCase() === path.resolve(right).toLowerCase() : path.resolve(left) === path.resolve(right);
-  const metadataSafe = metadata => metadata.isFile() && !metadata.isSymbolicLink() && metadata.nlink === 1 &&
-    (process.platform === "win32" || ((metadata.mode & 0o077) === 0 &&
-      (typeof process.getuid !== "function" || metadata.uid === process.getuid())));
+  const metadataSafe = metadata => metadata.isFile() && !metadata.isSymbolicLink() && metadata.nlink === 1n &&
+    (process.platform === "win32" || ((metadata.mode & 0o077n) === 0n &&
+      (typeof process.getuid !== "function" || metadata.uid === BigInt(process.getuid()))));
   // Windows named and opened snapshots expose different dev values (NF1270); inode is stable.
   const key = metadata => (process.platform === "win32" ? "" : String(metadata.dev) + ":") + String(metadata.ino);
   // The AppContainer lane denies realpath of some ancestors (EPERM/EACCES); fall back to the resolved path
@@ -4965,9 +4967,9 @@ function createVscodeLmActivityJournal(request) {
       if (meta.isSymbolicLink() || !samePath(realpathOrResolved(ancestor), ancestor)) throw new Error("vscode_lm_activity_path_escape");
       if (path.dirname(ancestor) === ancestor) break;
     }
-    const parent = fs.lstatSync(home);
-    if (!parent.isDirectory() || (process.platform !== "win32" && ((parent.mode & 0o077) ||
-        (typeof process.getuid === "function" && parent.uid !== process.getuid())))) throw new Error("vscode_lm_activity_owner_invalid");
+    const parent = fs.lstatSync(home, { bigint: true });
+    if (!parent.isDirectory() || (process.platform !== "win32" && ((parent.mode & 0o077n) ||
+        (typeof process.getuid === "function" && parent.uid !== BigInt(process.getuid()))))) throw new Error("vscode_lm_activity_owner_invalid");
     const row = Buffer.from(JSON.stringify({
       schema_id:"aiworkhub.vscode_lm.activity.v1", request_id:request.requestId, repo_id:request.repo_id,
       sequence:sequence + 1, updated_at:new Date().toISOString(), ...fields,
@@ -4977,19 +4979,19 @@ function createVscodeLmActivityJournal(request) {
     if (typeof fs.constants.O_NOFOLLOW === "number") flags |= fs.constants.O_NOFOLLOW;
     if (identity === null) flags |= fs.constants.O_CREAT | fs.constants.O_EXCL;
     else {
-      const named = fs.lstatSync(file);
-      if (!metadataSafe(named) || key(named) !== identity || named.size !== bytes) throw new Error("vscode_lm_activity_identity_changed");
+      const named = fs.lstatSync(file, { bigint: true });
+      if (!metadataSafe(named) || key(named) !== identity || named.size !== BigInt(bytes)) throw new Error("vscode_lm_activity_identity_changed");
     }
     const fd = fs.openSync(file, flags, 0o600);
     try {
-      const opened = fs.fstatSync(fd), named = fs.lstatSync(file);
-      const parentNow = fs.lstatSync(home);
+      const opened = fs.fstatSync(fd, { bigint: true }), named = fs.lstatSync(file, { bigint: true });
+      const parentNow = fs.lstatSync(home, { bigint: true });
       if (parentNow.isSymbolicLink() || key(parentNow) !== key(parent) ||
           !samePath(realpathOrResolved(home), home) || !samePath(realpathOrResolved(file), file)) {
         throw new Error("vscode_lm_activity_path_escape");
       }
       if (!metadataSafe(opened) || !metadataSafe(named) || key(opened) !== key(named) ||
-          (identity !== null && key(opened) !== identity) || opened.size !== bytes) throw new Error("vscode_lm_activity_identity_changed");
+          (identity !== null && key(opened) !== identity) || opened.size !== BigInt(bytes)) throw new Error("vscode_lm_activity_identity_changed");
       // Ordered, synchronous single-request append: no per-event thread/race or snapshot overwrite.
       let written = 0;
       while (written < row.length) {
