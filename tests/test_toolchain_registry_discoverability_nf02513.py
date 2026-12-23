@@ -91,7 +91,9 @@ def test_valid_reachable_registry_reports_rows(tmp_path):
     assert status["state"] == "valid"
     assert status["path"] == _REL
     assert status["schema"] == "aiworkhub.toolchains.v1"
-    assert status["toolchains"] == [{"name": "mycc", "reachable": True, "reason": "ok"}]
+    assert status["toolchains"] == [
+        {"name": "mycc", "source": "repository", "reachable": True, "reason": "ok"}
+    ]
 
 
 def test_valid_registry_with_missing_root_or_executable_is_unreachable(tmp_path):
@@ -133,7 +135,14 @@ def test_reachability_ignores_an_executable_in_the_current_directory(tmp_path, m
 
     rows = toolchain_registry.registry_status(root)["toolchains"]
 
-    assert rows == [{"name": "cwdcc", "reachable": False, "reason": "executable_not_found:cwdcc"}]
+    assert rows == [
+        {
+            "name": "cwdcc",
+            "source": "repository",
+            "reachable": False,
+            "reason": "executable_not_found:cwdcc",
+        }
+    ]
 
 
 def test_invalid_registry_carries_parse_refusal_reason(tmp_path):

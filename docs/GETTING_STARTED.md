@@ -132,6 +132,106 @@ toolchain *requirements* declaration, and it is the file recipe seeding's
 `declares_toolchain` reads, so `declares_toolchain` can be false while
 `.aiworkhub/config/toolchains.json` exists and is valid.
 
+The machine file registers an SDK once for every repository, on any OS and
+under any user profile. It is `~/.config/aiworkhub/toolchains.json` (the
+directory of the coordinator token file), or the file named by the
+environment variable `AIWORKHUB_TOOLCHAINS_FILE`. It has the same schema
+`aiworkhub.toolchains.v1`, the same limits and the same checks as the
+repository file. AIWorkHub only reads it; it never creates or writes it, and
+a worker process never reads it (a worker has another `HOME`), so the
+coordinator merges it before the registry is sealed for the worker.
+
+Merge order: the repository file wins. Entries are united by toolchain id;
+when both files use the same id the repository entry is used, and an
+executable the repository registers is dropped from the machine entries (an
+entry left with no executable disappears), so the same executable in two
+ids across the two files never refuses. Inside one file it still does.
+An invalid machine file refuses like an invalid repository file and names
+its own path, so you know which one to fix.
+
+Two tokens are expanded by the coordinator in `roots`, `path_prepend` and
+`env` values of either file, before the registry is sealed:
+
+- `{home}` is the coordinator user's home directory.
+- `{env:NAME}` is the value of the coordinator's environment variable
+  `NAME`. An unset or empty variable refuses with
+  `toolchain_registry_invalid:env_variable_unset:NAME:<file>`.
+
+`{request_temp}` is not expanded here: it stays late-bound to each request's
+temp directory. A path is validated after expansion: absolute, outside the
+repository, never writable by the container.
+
+Qt:
+
+```json
+{
+  "schema_id": "aiworkhub.toolchains.v1",
+  "toolchains": {
+    "qt": {
+      "executables": ["qmake", "windeployqt"],
+      "roots": ["{home}/Qt/6.7.0/msvc2019_64"],
+      "path_prepend": ["{home}/Qt/6.7.0/msvc2019_64/bin"],
+      "env": {"QTDIR": "{home}/Qt/6.7.0/msvc2019_64"}
+    }
+  }
+}
+```
+
+Android / Gradle (a read-only dependency cache, a writable Gradle home under
+the request's temp directory):
+
+```json
+{
+  "schema_id": "aiworkhub.toolchains.v1",
+  "toolchains": {
+    "android": {
+      "executables": ["gradle", "adb"],
+      "roots": ["{env:ANDROID_HOME}", "{home}/.gradle/caches"],
+      "path_prepend": ["{env:ANDROID_HOME}/platform-tools"],
+      "env": {
+        "ANDROID_HOME": "{env:ANDROID_HOME}",
+        "GRADLE_RO_DEP_CACHE": "{home}/.gradle/caches",
+        "GRADLE_USER_HOME": "{request_temp}/gradle"
+      }
+    }
+  }
+}
+```
+
+PlatformIO:
+
+```json
+{
+  "schema_id": "aiworkhub.toolchains.v1",
+  "toolchains": {
+    "platformio": {
+      "executables": ["pio", "platformio"],
+      "roots": ["{home}/.platformio"],
+      "path_prepend": ["{home}/.platformio/penv/bin"],
+      "env": {"PLATFORMIO_CORE_DIR": "{home}/.platformio"}
+    }
+  }
+}
+```
+
+Cargo:
+
+```json
+{
+  "schema_id": "aiworkhub.toolchains.v1",
+  "toolchains": {
+    "rust": {
+      "executables": ["cargo", "rustc"],
+      "roots": ["{home}/.cargo", "{home}/.rustup"],
+      "path_prepend": ["{home}/.cargo/bin"],
+      "env": {"CARGO_HOME": "{home}/.cargo", "RUSTUP_HOME": "{home}/.rustup"}
+    }
+  }
+}
+```
+
+`registry_status` names each entry's `source` (`repository` or `machine`).
+
 ## 3. Multi-repository isolation
 
 Every opened repository gets its own `.aiworkhub/` state and its own MCP

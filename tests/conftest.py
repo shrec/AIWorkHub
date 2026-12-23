@@ -34,6 +34,14 @@ import pytest
 # tests/test_validation_host_slot_nf01904.py deletes this to exercise slots.
 os.environ.setdefault("AIWORKHUB_HOST_HEAVY_SLOT_HELD", "1")
 
+# NF-2026-03104: the machine-level toolchain registry is read from this variable's
+# path.  Forced (never setdefault) to a path that does not exist, so a developer's
+# real ~/.config/aiworkhub/toolchains.json never changes a test result; a test that
+# needs a machine file points the variable at its own tmp_path file.
+os.environ["AIWORKHUB_TOOLCHAINS_FILE"] = os.path.join(
+    tempfile.gettempdir(), "aiworkhub-tests-no-machine-toolchains", "toolchains.json"
+)
+
 
 def _scrub_inherited_git_env() -> None:
     """NF-2026-02744: bisect run/hooks/rebase --exec export GIT_DIR; a fixture's

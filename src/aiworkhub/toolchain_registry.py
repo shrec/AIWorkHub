@@ -9,6 +9,11 @@ the Windows AppContainer launch gives that command (only) read/execute on those
 roots plus the entry's environment.  A missing registry file is an empty
 registry: every existing command behaves exactly as before.
 
+NF-2026-03104: one machine file (``machine_registry_path``) registers an SDK for
+every repository.  The coordinator merges it under the repository file (the
+repository wins by id and by executable) and expands ``{home}``/``{env:NAME}``
+before sealing; a launched worker process never reads it.
+
 The Linux (Landlock/bubblewrap) bind of these roots is a later card; non-Windows
 backends report ``backend_not_probed`` and never refuse.
 """
@@ -42,6 +47,15 @@ if TYPE_CHECKING:
 REGISTRY_SCHEMA_ID = "aiworkhub.toolchains.v1"
 REGISTRY_RELATIVE_PATH = Path(".aiworkhub") / "config" / "toolchains.json"
 REQUEST_TEMP_TOKEN = "{request_temp}"
+# NF-2026-03104: the machine-level registry, valid for every repository.  It sits in
+# the directory of ``core.DEFAULT_COORDINATOR_TOKEN_FILE`` unless the variable names
+# another file.  ``{home}`` and ``{env:NAME}`` are expanded by the coordinator.
+MACHINE_REGISTRY_ENV = "AIWORKHUB_TOOLCHAINS_FILE"
+MACHINE_REGISTRY_NAME = "toolchains.json"
+MACHINE_REGISTRY_DISPLAY = f"~/.config/aiworkhub/{MACHINE_REGISTRY_NAME}"
+# Every worker MCP binding (``worker_ai_tools_mcp.BOUND_ENV_VARS``) starts with this.
+WORKER_BINDING_ENV_PREFIX = "AIWORKHUB_WORKER_MCP_"
+_TOKEN_RE = re.compile(r"\{(?:home|env:([^{}]*))\}")
 # NF-2026-02847: the worker contract packet key holding ``seal_registry_bundle``'s
 # result, the digest of "no registry file", and the refusal for a registry that
 # existed at launch but that the sandbox can neither verify nor read.
@@ -297,8 +311,8 @@ class LaunchBoundRegistry:
         raw, cause = self.bundled_bytes()
         if raw is not None:
             return raw
-        try:
-            raw = _read_registry_bytes(Path(self.root).resolve())
+        try:  # in-sandbox fallback: the repository file only, never the machine file
+            raw = _read_repository_bytes(Path(self.root).resolve())
         except Exception as exc:
             raise _refusal(f"{REGISTRY_UNAVAILABLE_IN_SANDBOX}:{cause}:{exc}") from exc
         if raw is None:
@@ -373,21 +387,174 @@ def registry_consulted(root: Path | LaunchBoundRegistry | None = None) -> dict[s
             row["launch_bundle"] = REGISTRY_ABSENT_DIGEST
         else:
             row["launch_bundle"] = root.bundled_bytes()[1] or "valid"
+    if not _in_worker_sandbox():  # a worker never reads the machine file, so never names it
+        try:
+            machine = machine_registry_path()
+            row["machine_path"] = str(machine)
+            row["machine_found"] = machine.is_file()
+        except Exception as exc:  # unreadable is named, never reported as absent
+            row["machine_unreadable"] = type(exc).__name__
     return row
 
 
-def _read_registry_bytes(root: Path) -> bytes | None:
-    """The bounded registry bytes under ``root``; ``None`` when absent, refusal otherwise."""
+def _read_bounded(path: Path, suffix: str = "") -> bytes | None:
+    """The bounded bytes of one registry file; ``None`` when absent, refusal otherwise.
+
+    ``suffix`` is appended to a refusal so the machine file's own path is named.
+    """
     try:
-        with (root / REGISTRY_RELATIVE_PATH).open("rb") as handle:
+        with path.open("rb") as handle:
             raw = handle.read(MAX_REGISTRY_BYTES + 1)
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
-        raise _refusal(f"toolchain_registry_unreadable:{type(exc).__name__}") from exc
+        raise _refusal(f"toolchain_registry_unreadable:{type(exc).__name__}{suffix}") from exc
     if len(raw) > MAX_REGISTRY_BYTES:
-        raise _invalid("too_large")
+        raise _invalid(f"too_large{suffix}")
     return raw
+
+
+def _read_repository_bytes(root: Path) -> bytes | None:
+    """The repository file's bounded bytes under ``root``; ``None`` when absent."""
+    return _read_bounded(root / REGISTRY_RELATIVE_PATH)
+
+
+def machine_registry_path() -> Path:
+    """The machine-level registry file: the override variable, else beside the coordinator token."""
+    override = os.environ.get(MACHINE_REGISTRY_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    from . import core  # lazy: a sparse worker closure never reads the machine file
+
+    return core.DEFAULT_COORDINATOR_TOKEN_FILE.parent / MACHINE_REGISTRY_NAME
+
+
+def _in_worker_sandbox() -> bool:
+    """True in a launched worker process: the worker MCP binding is in its environment.
+
+    Every worker's MCP server is bound through ``worker_ai_tools_mcp.BOUND_ENV_VARS``
+    (all start with :data:`WORKER_BINDING_ENV_PREFIX`); the coordinator never has them.
+    Such a process has another HOME and may not read the developer's machine file.
+    """
+    return any(name.startswith(WORKER_BINDING_ENV_PREFIX) and value for name, value in os.environ.items())
+
+
+def _has_token(raw: bytes) -> bool:
+    return b"{home}" in raw or b"{env:" in raw
+
+
+def _expand_tokens(text: str, path: Path) -> str:
+    """``{home}`` and ``{env:NAME}`` in ``text``; an unset variable refuses naming it and ``path``."""
+
+    def replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        if name is None:
+            return str(Path.home())
+        if not _ENV_NAME_RE.match(name):
+            raise _invalid(f"env_token_invalid:{name!r}:{path}")
+        value = os.environ.get(name, "")
+        if not value:
+            raise _invalid(f"env_variable_unset:{name}:{path}")
+        return value
+
+    return _TOKEN_RE.sub(replace, text)
+
+
+def _expand_registry(raw: bytes, path: Path) -> bytes:
+    """``raw`` with tokens expanded in roots, path_prepend and env; ``raw`` itself when none.
+
+    A document that is not well formed is returned unchanged: ``parse_registry``
+    names what is wrong with it.  ``{request_temp}`` stays for ``launch_env``.
+    """
+    if not _has_token(raw):
+        return raw
+    try:
+        document = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return raw
+    entries = document.get("toolchains") if isinstance(document, dict) else None
+    if not isinstance(entries, dict):
+        return raw
+    for entry in entries.values():
+        if not isinstance(entry, dict):
+            continue
+        for field in ("roots", "path_prepend"):
+            if isinstance(entry.get(field), list):
+                entry[field] = [
+                    _expand_tokens(item, path) if isinstance(item, str) else item
+                    for item in entry[field]
+                ]
+        if isinstance(entry.get("env"), dict):
+            entry["env"] = {
+                name: _expand_tokens(value, path) if isinstance(value, str) else value
+                for name, value in entry["env"].items()
+            }
+    return _canonical_json(document)
+
+
+def _canonical_json(document: Mapping[str, Any]) -> bytes:
+    return json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _parse_machine(raw: bytes, root: Path, path: Path) -> ToolchainRegistry:
+    """:func:`parse_registry` whose refusal names the machine file ``path``."""
+    from .worker_workspace import WorkspaceError
+
+    try:
+        return parse_registry(raw, root)
+    except WorkspaceError as exc:
+        raise _refusal(f"{exc}:{path}") from exc
+
+
+def _merged_registry_bytes(
+    root: Path, repo_raw: bytes | None, machine_raw: bytes | None, machine_path: Path
+) -> bytes:
+    """One canonical document: the repository's entries, then the machine's that do not clash.
+
+    Each file is validated alone (so a duplicate executable inside one file still
+    refuses).  A machine entry whose id the repository registers is dropped; an
+    executable the repository registers is dropped from the machine entries and
+    an entry left with none disappears.
+    """
+    repo_entries: dict[str, Any] = {}
+    taken: set[str] = set()
+    if repo_raw is not None:
+        raw = _expand_registry(repo_raw, root / REGISTRY_RELATIVE_PATH)
+        taken.update(n for tc in parse_registry(raw, root).toolchains for n in tc.executables)
+        repo_entries = json.loads(raw)["toolchains"]
+    machine_entries: dict[str, Any] = {}
+    if machine_raw is not None:
+        raw = _expand_registry(machine_raw, machine_path)
+        _parse_machine(raw, root, machine_path)  # validated alone: a refusal names the file
+        declared = json.loads(raw)["toolchains"]
+        for toolchain_id, entry in declared.items():
+            kept = [name for name in entry["executables"] if name not in taken]
+            if toolchain_id not in repo_entries and kept:
+                machine_entries[toolchain_id] = {**entry, "executables": kept}
+    merged = {**machine_entries, **repo_entries}
+    if len(merged) > MAX_TOOLCHAINS:
+        raise _invalid("merged_toolchains_exceed_limit")
+    out = _canonical_json({"schema_id": REGISTRY_SCHEMA_ID, "toolchains": merged})
+    if len(out) > MAX_REGISTRY_BYTES:
+        raise _invalid("merged_too_large")
+    return out
+
+
+def _read_registry_bytes(root: Path) -> bytes | None:
+    """The registry bytes that decide for ``root``; ``None`` when no file exists, refusal otherwise.
+
+    Without a machine file and without a token in the repository file these are
+    the repository file's exact bytes.  A worker process reads the repository
+    file only.  Otherwise one merged canonical document.
+    """
+    repo_raw = _read_repository_bytes(root)
+    if _in_worker_sandbox():
+        return repo_raw
+    machine_path = machine_registry_path()
+    machine_raw = _read_bounded(machine_path, f":{machine_path}")
+    if machine_raw is None and (repo_raw is None or not _has_token(repo_raw)):
+        return repo_raw
+    return _merged_registry_bytes(root, repo_raw, machine_raw, machine_path)
 
 
 def _registry_bytes(source: Path | LaunchBoundRegistry | None, resolved: Path) -> bytes | None:
@@ -437,8 +604,8 @@ def registry_digest(root: Path | LaunchBoundRegistry | None = None) -> str:
 
 REGISTRY_DOC_RELPATH = "docs/GETTING_STARTED.md#toolchain-registry"
 REGISTRY_ABSENT_HINT = (  # <= 160 chars: the bootstrap block caps hint/reason text there
-    f"Register compilers outside system trees in {REGISTRY_RELATIVE_PATH.as_posix()} "
-    f"(schema {REGISTRY_SCHEMA_ID}); see {REGISTRY_DOC_RELPATH}."
+    f"Register compilers in {REGISTRY_RELATIVE_PATH.as_posix()} or {MACHINE_REGISTRY_DISPLAY} "
+    f"(schema {REGISTRY_SCHEMA_ID}); see {REGISTRY_DOC_RELPATH.partition('#')[0]}."
 )
 
 
@@ -460,12 +627,23 @@ def _toolchain_reachability(toolchain: Toolchain) -> dict[str, Any]:
     return {"reachable": True, "reason": "ok"}
 
 
-def registry_status(repo_root: Path) -> dict[str, Any]:
-    """Discoverable state of ``<repo_root>/.aiworkhub/config/toolchains.json``; never raises.
+def _repository_ids(root: Path) -> frozenset[str]:
+    """The toolchain ids the repository file itself registers; empty when unreadable."""
+    try:
+        raw = _read_repository_bytes(root)
+        document = json.loads(raw.decode("utf-8")) if raw is not None else {}
+        return frozenset(k for k in document.get("toolchains", {}) if isinstance(k, str))
+    except Exception:  # only labels a source; the real refusal comes from the merged read
+        return frozenset()
 
-    ``state`` is ``absent`` (with a hint naming the file, schema and doc),
-    ``valid`` (one row per toolchain with a stat-only reachability probe) or
-    ``invalid`` (the :func:`parse_registry` refusal reason, or the error type).
+
+def registry_status(repo_root: Path) -> dict[str, Any]:
+    """Discoverable state of the repository and machine toolchain registries; never raises.
+
+    ``state`` is ``absent`` (with a hint naming both files, the schema and doc),
+    ``valid`` (one row per toolchain with its ``source`` -- ``repository`` or
+    ``machine`` -- and a stat-only reachability probe) or ``invalid`` (the
+    :func:`parse_registry` refusal reason, or the error type).
     """
     status: dict[str, Any] = {
         "state": "invalid",
@@ -485,9 +663,14 @@ def registry_status(repo_root: Path) -> dict[str, Any]:
         except WorkspaceError as exc:  # the same refusal text load_registry raises
             status["reason"] = str(exc)
             return status
+        repository_ids = _repository_ids(root)
         status["state"] = "valid"
         status["toolchains"] = [
-            {"name": toolchain.id, **_toolchain_reachability(toolchain)}
+            {
+                "name": toolchain.id,
+                "source": "repository" if toolchain.id in repository_ids else "machine",
+                **_toolchain_reachability(toolchain),
+            }
             for toolchain in registry.toolchains
         ]
     except Exception as exc:  # never raises: an unknown failure is invalid, never valid
