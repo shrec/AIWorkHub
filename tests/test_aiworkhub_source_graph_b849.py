@@ -4367,8 +4367,9 @@ def test_bodygrep_oversized_file_cursor_advances_forward(tmp_path, monkeypatch):
 
     first = sg.bodygrep_query(repo, "needle", budget=2)
     # The oversized file is reported rather than silently dropped, so a caller
-    # can tell "not present" from "never opened".
-    assert first["scan_truncated"] is True
+    # can tell "not present" from "never opened". The scan itself runs on past
+    # the cap (NF-2026-03006), so the reply is incomplete, not truncated.
+    assert first["result_state"] == "incomplete"
     assert first["oversized_files_skipped"] == 1
     assert first["oversized_files"] == ["000-oversized.md"]
     # And the file behind it is reached on this same page.
