@@ -282,6 +282,11 @@ def test_fastmcp_path_advertises_portable_schemas_for_every_tool(tmp_path: Path)
     source = tools["aiworkhub_worker_source_graph_query"]
     assert source["properties"]["target"]["type"] == "string"
     assert "target" not in source["required"]
+    # NF-2026-03061: the one added validation_run parameter, optional like target.
+    run = tools["aiworkhub_worker_validation_run"]
+    assert set(run["properties"]) == {"index", "force", "command"}
+    assert run["properties"]["command"]["type"] == "string"
+    assert "command" not in run.get("required", [])
     finding = tools["aiworkhub_worker_quality_review_submit"]["properties"]["findings"]["items"]
     assert frozenset(finding["properties"]) == quality_reviewer.QUALITY_REVIEW_FINDING_INPUT_KEYS
     assert frozenset(finding["required"]) == quality_reviewer.QUALITY_REVIEW_FINDING_INPUT_REQUIRED_KEYS

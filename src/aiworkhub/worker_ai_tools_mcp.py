@@ -44,7 +44,11 @@ Hard invariants:
     (measured 2026-09-08: validation was 42.7% of all worker tool-result bytes,
     82.0 MB on the Codex lane alone, one pytest call returning 988,306 bytes),
     and it is advisory: the coordinator's post-exit ``run_validations`` remains
-    the only acceptance evidence.
+    the only acceptance evidence.  Its one caller-supplied form is the optional
+    ``command`` of a Windows AppContainer worker, which has no shell
+    (NF-2026-03061): one shell-free argv line with a trusted head, run through
+    that same contained ``run_validations`` lane, never on this host, and
+    reported as feedback that is never evidence.
 
 Binding note (B834 authority repair): this module receives TWO separate,
 immutable repository bindings, never one conflated path:
@@ -11205,6 +11209,7 @@ def validation_run(
     index: Any = "all",
     force: bool = False,
     timeout_seconds: int | None = None,
+    command: Any = None,
 ) -> dict[str, Any]:
     """Run the card's own declared validation command(s) and return a digest.
 
@@ -11233,8 +11238,16 @@ def validation_run(
     explicit ``timeout_seconds`` is ignored and reported as
     ``timeout_seconds_ignored``, because the reuse record must match the
     declared timeouts the finalizer itself uses.
+
+    ``command`` (NF-2026-03061) is handled by ``_worker_command_run`` before
+    anything above: one worker argv line on the AppContainer lane only, as
+    feedback that never counts.  Without it this function is unchanged.
     """
 
+    if command is not None:
+        return _worker_command_run(
+            ctx, command=command, index=index, timeout_seconds=timeout_seconds
+        )
     timeout_override = timeout_seconds is not None
     if timeout_seconds is None:
         timeout_seconds = 1800
@@ -11349,6 +11362,182 @@ def validation_run(
         if attached is not None:
             result["exit_preflight"] = attached
     return result
+
+
+WORKER_COMMAND_REFUSED = "worker_command_refused"
+
+
+def _worker_command_refusal(code: str, detail: str) -> dict[str, Any]:
+    """A refused worker ``command`` (NF-2026-03061): one stable reason plus why."""
+
+    return {
+        "ok": False,
+        "tool": "validation_run",
+        "reason": WORKER_COMMAND_REFUSED,
+        "refusal_code": code,
+        "detail": detail,
+        "advisory_only": True,
+        "evidence": False,
+    }
+
+
+def _routes_to_host_git(head: str) -> bool:
+    """``run_validations``' host-git predicate, read with both separators.
+
+    Its AppContainer branch runs a head whose ``Path(...).stem.lower()`` is
+    ``git`` on the host (NF-40).  The Windows path flavour reads ``/`` and
+    ``\\`` alike, so this is that predicate or a superset of it on every OS.
+    """
+
+    from pathlib import PureWindowsPath
+
+    return PureWindowsPath(head).stem.lower() == "git"
+
+
+def _worker_command_route(workspace: Any, command: str) -> tuple[str, str]:
+    """``("", "")`` when ``run_validations`` routes ``command`` into the container.
+
+    An ALLOW decision from the AppContainer lane's own predicates in its own
+    order (NF-2026-03061): ``recipe:`` and ``lane:`` rows are executed
+    elsewhere, the argv comes from the lane's shell-free parser, and the head
+    must be one the AppContainer interpreter resolver or the trusted
+    executable resolver vouched for and not the host-side git.  Anything else
+    -- an absolute or unresolved head, or a host-side form a later lane adds --
+    stays refused.  Returns ``(refusal_code, detail)``.
+    """
+
+    from . import recipe_runner, worker_workspace as ww
+    from .build_lane import LANE_PREFIX
+
+    if not command.strip():
+        return "command_empty", "command is empty"
+    if recipe_runner.is_recipe_ref(command):
+        return "recipe_row", "a recipe: row resolves from the canonical store, not in this lane"
+    if command.startswith(LANE_PREFIX):
+        return "lane_row", "a lane: row runs in a host build-lane container, not this one"
+    host_git = "git runs on the host outside the container (HOST_READONLY_GIT_BOUNDARY)"
+    try:
+        tokens = list(ww._parse_validation_command_with_env(command)[0])
+        declared = str(tokens[0]) if tokens else ""
+        if _routes_to_host_git(declared):
+            return "host_git", host_git
+        tokens, interpreter = ww._normalize_validation_interpreter_argv(
+            workspace, tokens, workspace_local=False
+        )
+        if ww._is_pytest_validation_command(tokens):
+            tokens = ww._normalize_pytest_validation_argv(tokens)
+        tokens, roots, module_authority = (
+            ww._normalize_trusted_validation_executable_argv_with_authority(
+                tokens, workspace.repo
+            )
+        )
+    except (ww.WorkspaceError, OSError, ValueError) as exc:
+        return "command_unresolved", (str(exc) or type(exc).__name__)[:300]
+    if not tokens or not declared:
+        return "command_empty", "command has no executable head"
+    head = str(tokens[0])
+    if _routes_to_host_git(head):
+        return "host_git", host_git
+    vouched = (
+        interpreter is not None or bool(roots) or module_authority is not None
+        or head != declared
+    )
+    if not vouched:
+        return "untrusted_head", f"{declared[:120]} is not a trusted validation head"
+    return "", ""
+
+
+def _worker_command_run(
+    ctx: WorkerToolContext,
+    *,
+    command: Any,
+    index: Any,
+    timeout_seconds: int | None,
+) -> dict[str, Any]:
+    """Run ONE worker-supplied argv line in the contained lane (NF-2026-03061).
+
+    Only a Windows AppContainer worker with a bound adapter gets this: it has no
+    shell, so one build target or one test would otherwise cost every declared
+    row.  The line goes through exactly the declared-row lane
+    (``_contained_validation_workspace``, ``_contained_validation_blocker``,
+    ``_run_contained_validations`` -> ``run_validations``) with
+    ``feedback_only``: no memo read or write, no reuse record, no exit
+    preflight, and the reply says ``evidence: false``.
+    """
+
+    from . import worker_workspace
+
+    use_shell = "run the command with your own shell there"
+    if not ctx.contained_worker:
+        return _worker_command_refusal(
+            "not_contained", f"this server is not bridged to an AppContainer worker; {use_shell}"
+        )
+    if ctx.contained_worker != worker_workspace.WINDOWS_APPCONTAINER_BACKEND:
+        return _worker_command_refusal(
+            "backend_has_shell",
+            f"a {ctx.contained_worker} worker runs commands itself; {use_shell}",
+        )
+    if not ctx.contained_worker_adapter:
+        return _worker_command_refusal(
+            "adapter_unbound", "no adapter id is bound, so the worker's own container is unknown"
+        )
+    if not (isinstance(index, str) and index.strip().lower() == "all"):
+        return _worker_command_refusal(
+            "command_with_index", "pass either command or index, never both"
+        )
+    if not isinstance(command, str):
+        return _worker_command_refusal("command_invalid", "command must be one string")
+    packet = _contract_packet(ctx)
+    if packet.get("read_only"):
+        return _worker_command_refusal("read_only_card", "a read-only card executes nothing")
+    workspace = _packet_workspace(ctx, packet)
+    code, detail = _worker_command_route(workspace, command)
+    if code:
+        return _worker_command_refusal(code, detail)
+    declared = [str(v) for v in (packet.get("validation") or [])]
+    candidate_digest = _candidate_bytes_digest(
+        Path(workspace.path), workspace.allowed_writes
+    )
+    run_dir = _validation_run_dir(ctx, getattr(workspace, "repo", None))
+    with _contained_validation_workspace(ctx, workspace) as lane_workspace:
+        blocker = _contained_validation_blocker(ctx, lane_workspace)
+        if blocker:
+            return _worker_command_refusal("validation_home_blocked", blocker)
+        [row] = _run_contained_validations(
+            ctx,
+            workspace=lane_workspace,
+            commands=[command],
+            selected=[0],
+            candidate_digest=candidate_digest,
+            run_dir=run_dir,
+            force=True,
+            timeout_seconds=1800 if timeout_seconds is None else timeout_seconds,
+            feedback_only=True,
+        )
+    row["index"] = None
+    matches = [position for position, text in enumerate(declared) if text == command]
+    return {
+        "ok": True,
+        "tool": "validation_run",
+        "schema_id": "aiworkhub.worker_validation_run.v1",
+        "mode": "worker_command",
+        "command": command,
+        "declared_command_count": len(declared),
+        "matches_declared_row": matches,
+        "candidate_bytes_sha256": candidate_digest,
+        "advisory_only": True,
+        "evidence": False,
+        "evidence_note": (
+            "worker feedback only: never a declared row's result, never memoized, "
+            "never exit_preflight or validation evidence"
+            + (" even though it equals a declared row" if matches else "")
+            + "; full_output_path and full_output_sha256 locate the log, which "
+            "validation_output_page does not serve"
+        ),
+        "acceptance_evidence": "coordinator_post_exit_run_validations",
+        "passed": row.get("returncode") == 0,
+        "results": [row],
+    }
 
 
 def _run_one_validation(
@@ -11577,6 +11766,7 @@ def _run_contained_validations(
     run_dir: Path,
     force: bool,
     timeout_seconds: int,
+    feedback_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Run the selected commands in an AppContainer, never on the host.
 
@@ -11586,6 +11776,8 @@ def _run_contained_validations(
     process's security context.  A failing batch still carries its rows
     (``ValidationRunError``); any other ``WorkspaceError`` or ``OSError``
     becomes a ``tool_unavailable`` row per command, never a traceback.
+    ``feedback_only`` (a worker ``command``, NF-2026-03061) neither reads nor
+    writes the memo, so it can never answer or replace a declared row.
     """
 
     from . import worker_workspace
@@ -11597,7 +11789,8 @@ def _run_contained_validations(
         memo_key = _validation_memo_key(
             ctx, command_sha256, candidate_digest, getattr(workspace, "repo", None)
         )
-        cached = None if force else _cached_validation_receipt(ctx, memo_key, position)
+        reuse = not (force or feedback_only)
+        cached = _cached_validation_receipt(ctx, memo_key, position) if reuse else None
         if cached is None:
             pending.append((position, command_sha256, memo_key))
         else:
@@ -11632,6 +11825,7 @@ def _run_contained_validations(
             row=rows[offset] if offset < len(rows) else None,
             failure=failure,
             run_dir=run_dir,
+            feedback_only=feedback_only,
         )
     return [receipts[position] for position in selected]
 
@@ -11695,11 +11889,14 @@ def _contained_validation_receipt(
     row: Mapping[str, Any] | None,
     failure: str,
     run_dir: Path,
+    feedback_only: bool = False,
 ) -> dict[str, Any]:
     """Reduce one ``run_validations`` row to ``_run_one_validation``'s receipt.
 
     That lane keeps only a bounded head and tail of each stream, so the digest
     -- and the log ``validation_output_page`` serves -- are its stream tails.
+    ``feedback_only`` (a worker ``command``, NF-2026-03061) keeps the shape but
+    writes no memo entry, so no declared row or page lookup ever reads it.
     """
 
     timed_out = bool(row is not None and row.get("timed_out"))
@@ -11739,7 +11936,12 @@ def _contained_validation_receipt(
     stderr = str(row.get("stderr_tail") or "")
     text = stdout + ("\n" if stdout and stderr and not stdout.endswith("\n") else "") + stderr
     raw = text.encode("utf-8")
-    output_path = run_dir / f"validation_{index}_{command_sha256[:16]}.log"
+    log_name = (
+        f"worker_command_{command_sha256[:16]}.log"
+        if feedback_only
+        else f"validation_{index}_{command_sha256[:16]}.log"
+    )
+    output_path = run_dir / log_name
     try:
         output_path.write_bytes(raw)
     except OSError:
@@ -11764,7 +11966,8 @@ def _contained_validation_receipt(
             text=text, returncode=returncode, timed_out=timed_out, total_bytes=len(raw)
         ),
     }
-    _remember_validation_receipt(memo_key, receipt)
+    if not feedback_only:  # NF-2026-03061: a worker command never enters a row memo
+        _remember_validation_receipt(memo_key, receipt)
     _append_audit(
         ctx,
         tool="validation_command",
@@ -11773,7 +11976,7 @@ def _contained_validation_receipt(
         hit_count=1,
         bytes_returned=len(raw),
         authority_source="worker_advisory",
-        authority_state="validation_executed",
+        authority_state="worker_command_executed" if feedback_only else "validation_executed",
     )
     return receipt
 
@@ -12989,12 +13192,22 @@ def register_tools(mcp: Any, ctx: WorkerToolContext) -> tuple[str, ...]:
             "path:line refs, plus the full log's path and sha256 for optional "
             "paging. Never retype a validation command and never run pytest, "
             "ruff or mypy through Bash: this is the surface for them. Advisory "
-            "only -- the coordinator re-runs canonical validation after exit."
+            "only -- the coordinator re-runs canonical validation after exit. "
+            "Optional command (Windows AppContainer workers only, no shell "
+            "there): ONE shell-free argv line with a trusted validation head, "
+            "e.g. 'cmake --build build --target foo', 'ctest -R bar', "
+            "'python -m pytest tests/x.py::test_y', run in the same container "
+            "lane; never with index, never recipe:/lane:/git, refused on a "
+            "read-only card and anywhere else (use your shell there). Its "
+            "result is feedback only (evidence: false): never a declared "
+            "row's result, never memoized, never exit_preflight evidence."
         ),
     )
-    def _validation_run(index: int | str = "all", force: bool = False) -> dict[str, Any]:
-        """Run card.validation[index] (or all) with bounded output."""
-        return validation_run(ctx, index=index, force=force)
+    def _validation_run(
+        index: int | str = "all", force: bool = False, command: str | None = None
+    ) -> dict[str, Any]:
+        """Run card.validation[index] (or all), or one contained worker command."""
+        return validation_run(ctx, index=index, force=force, command=command)
 
     @mcp.tool(
         name="aiworkhub_worker_validation_output_page",

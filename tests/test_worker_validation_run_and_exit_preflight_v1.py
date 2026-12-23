@@ -655,7 +655,8 @@ def test_the_worker_never_retypes_the_command_and_an_index_is_bounded(
     with pytest.raises(w.WorkerToolError, match="validation_index_invalid"):
         w.validation_run(ctx, index="tests")
 
-    # No caller-supplied argv exists on the registered surface at all.
+    # The registered surface takes no caller-supplied argv beyond the
+    # contained-lane ``command`` (NF-2026-03061).
     import inspect
 
     from aiworkhub import worker_ai_tools_mcp as module
@@ -675,7 +676,9 @@ def test_the_worker_never_retypes_the_command_and_an_index_is_bounded(
     params = set(
         inspect.signature(fake.registered["aiworkhub_worker_validation_run"]).parameters
     )
-    assert params == {"index", "force"}
+    # NF-2026-03061: ``command`` is the one addition, AppContainer-lane only and
+    # refused everywhere else (tests/test_contained_worker_command_nf03061.py).
+    assert params == {"index", "force", "command"}
 
 
 # ---------------------------------------------------------------------------
