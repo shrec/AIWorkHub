@@ -346,6 +346,18 @@ def test_preflight_refuses_an_unreachable_toolchain_and_memoizes(env, monkeypatc
     assert len(launch.calls) == 1
 
 
+def test_only_a_timed_out_probe_expires(env, monkeypatch) -> None:
+    env.write(_document(env.tools))
+    gcc = env.make("esp/bin/xtensa-esp32-elf-gcc")
+    monkeypatch.setattr(registry.shutil, "which", _fake_which(gcc, []))
+    monkeypatch.setattr(registry, "PROBE_TIMEOUT_TTL_SECONDS", 0)
+    slow = _Launch(error=subprocess.TimeoutExpired("x", 1))
+    assert registry.probe_toolchain(env.repo, "esp32", launch=slow).reason == "timeout"
+    refused = _Launch(3)
+    assert registry.probe_toolchain(env.repo, "esp32", launch=refused).reason == "exit_3"
+    assert registry.probe_toolchain(env.repo, "esp32", launch=_Launch(0)).reason == "exit_3"
+    assert len(refused.calls) == 1
+
 def test_preflight_passes_a_reachable_toolchain_and_never_refuses_off_windows(env, monkeypatch) -> None:
     env.write(_document(env.tools))
     gcc = env.make("esp/bin/xtensa-esp32-elf-gcc")

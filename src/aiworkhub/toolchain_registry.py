@@ -28,12 +28,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field as dataclass_field
 from pathlib import Path
@@ -74,6 +76,10 @@ MAX_LIST_ITEMS = 64
 MAX_ENV_VALUE_CHARS = 4096
 MAX_MEMOIZED_PROBES = 64
 PROBE_TIMEOUT_SECONDS = 30
+PROBE_TIMEOUT_REASON = "timeout"
+# NF-2026-03114: long enough that one preflight pays a timeout once, however many
+# rows use the tool; short enough that a busy moment is not remembered for good.
+PROBE_TIMEOUT_TTL_SECONDS = 60
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _EXECUTABLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
@@ -1156,7 +1162,8 @@ class ToolchainProbe:
     reason: str = ""
 
 
-_PROBES: dict[tuple[str, str], ToolchainProbe] = {}
+# (result, ``time.monotonic()`` until which it may be reused)
+_PROBES: dict[tuple[str, str], tuple[ToolchainProbe, float]] = {}
 
 
 def _launch_in_appcontainer(argv: list[str], repo: Path) -> subprocess.CompletedProcess[str]:
@@ -1199,7 +1206,7 @@ def _probe(
         executable = _resolve_trusted_system_validation_executable(toolchain.executables[0], repo)
         result = launch([str(executable), "--version"], repo)
     except subprocess.TimeoutExpired:
-        return ToolchainProbe("unreachable", "timeout")
+        return ToolchainProbe("unreachable", PROBE_TIMEOUT_REASON)
     except Exception as exc:  # a probe that cannot launch is unreachable, never a preflight crash
         return ToolchainProbe("unreachable", " ".join(str(exc).split())[:160] or type(exc).__name__)
     if result.returncode != 0:
@@ -1213,7 +1220,10 @@ def probe_toolchain(
     *,
     launch: Callable[[list[str], Path], subprocess.CompletedProcess[str]] | None = None,
 ) -> ToolchainProbe:
-    """Run ``<first executable> --version`` through the launch path; memoized per (id, registry sha256)."""
+    """Run ``<first executable> --version`` through the launch path; memoized per (id, registry sha256).
+
+    A timeout says the machine was busy, not that the tool is missing, so it expires.
+    """
     registry = load_registry()
     toolchain = registry.get(toolchain_id)
     if toolchain is None:
@@ -1224,12 +1234,13 @@ def probe_toolchain(
         launch = _launch_in_appcontainer
     key = (toolchain_id, registry.sha256)
     cached = _PROBES.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and time.monotonic() < cached[1]:
+        return cached[0]
     probe = _probe(repo, toolchain, launch)
     if len(_PROBES) >= MAX_MEMOIZED_PROBES:
         _PROBES.pop(next(iter(_PROBES)))
-    _PROBES[key] = probe
+    timed_out = probe.reason == PROBE_TIMEOUT_REASON
+    _PROBES[key] = (probe, time.monotonic() + PROBE_TIMEOUT_TTL_SECONDS if timed_out else math.inf)
     return probe
 
 
