@@ -137,8 +137,8 @@ def test_absent_required_output_is_not_seeded_and_creation_passes(
     repo = _repo(tmp_path)
     monkeypatch.setenv(worker_workspace.WORKTREE_ROOT_ENV, str(tmp_path / "worktrees"))
     card = {
-        "allowed_writes": ["out/result.txt", NEW_MODULE, "out/extra.txt"],
-        "required_outputs": ["out/result.txt", NEW_MODULE],
+        "allowed_writes": ["out/result.txt", NEW_MODULE, "out/extra.txt", "root_new.py"],
+        "required_outputs": ["out/result.txt", NEW_MODULE, "root_new.py"],
         "read_first": ["read/input.txt", "out/result.txt", NEW_MODULE],
     }
     workspace = worker_workspace.create_workspace(repo, "nf00647-new", card, "validation")
@@ -147,6 +147,8 @@ def test_absent_required_output_is_not_seeded_and_creation_passes(
         # No zero-byte placeholder; only the parent exists so it can be created.
         assert not new_path.exists() and not new_path.is_symlink()
         assert new_path.parent.is_dir()
+        # Landlock cannot create in the root, so that output keeps a placeholder.
+        assert (workspace.path / "root_new.py").is_file()
         assert NEW_MODULE not in workspace.workspace_baseline or (
             workspace.workspace_baseline[NEW_MODULE] is None
         )

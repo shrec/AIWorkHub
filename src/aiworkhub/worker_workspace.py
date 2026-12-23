@@ -3740,7 +3740,9 @@ def create_workspace(
             for relative in allowed:
                 if any(ch in relative for ch in "*?["):
                     continue
-                if _relative_repo_path(relative) in planned:
+                # Landlock grants no creation in the worktree root, so a
+                # root-level output keeps its placeholder.
+                if "/" in _relative_repo_path(relative) and _relative_repo_path(relative) in planned:
                     target = path / _relative_repo_path(relative)
                     _require_beneath(path, target)
                     target.parent.mkdir(parents=True, exist_ok=True)
