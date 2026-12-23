@@ -553,7 +553,7 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
     trailer, then ``no_new_lesson_reason=mechanical_change_only``. A commit or
     disposition failure never undoes an accept that landed.
     """
-    from . import accept_commit, learning_commit_store, task_store
+    from . import accept_commit, accept_overlap_steer, learning_commit_store, task_store
 
     with _accept_scope(task_id):
         snapshot = accept_commit.snapshot_before_accept(repo, auto_commit=True)
@@ -590,6 +590,14 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
     except Exception as exc:  # noqa: BLE001 -- the accept already landed
         disposition = {"ok": False, "error": f"learning_closeout_failed:{type(exc).__name__}"}
     paths = result.get("promoted_paths")
+    # NF-2026-02998: tell overlapping running workers; best effort, never raises.
+    overlap = accept_overlap_steer.steer_after_accept(
+        repo,
+        {**result, "commit": commit},
+        task_id=task_id,
+        request_id=request_id,
+        manager={"provider": ACTOR, "session_id": f"{ACTOR}:{request_id}"[:128]},
+    )
     reply: dict[str, Any] = {
         "ok": True,
         "accepted_by": ACTOR,
@@ -597,6 +605,7 @@ def run_accept(manager: Any, *, repo: str | Path, task_id: str, request_id: str)
         "promoted_path_count": len(paths) if isinstance(paths, list) else 0,
         "learning_disposition": disposition,
         "callback_settled": settle.get("callback_settled", []),
+        "overlap_steering": overlap,
     }
     if settle.get("callback_settle_error"):
         reply["callback_settle_error"] = settle["callback_settle_error"]

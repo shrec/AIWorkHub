@@ -11057,6 +11057,11 @@ def aiworkhub_agent_accept_review(
                 )
         # Promotion and commit are done: leave the section before the close-out.
         section.leave()
+        from . import accept_overlap_steer  # NF-2026-02998: best effort, shared helper
+
+        receipt["overlap_steering"] = accept_overlap_steer.steer_after_accept(
+            core.repo_root(), receipt, task_id=task_id, request_id=request_id
+        )
         receipt[phase_key] = with_residual(phases, accept_started)
         closed_out = _with_learning_closeout(
             receipt,
