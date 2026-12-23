@@ -2,10 +2,9 @@
 
 Eleven of these harnesses existed, each with real teeth, and NONE of them ran:
 ``pytest`` collects ``test_*.py`` only, they are named ``mcp_*.py``, and no CI
-workflow invokes any of them -- only
-``scripts/audit_task_mcp_finishline_status_b116_v1.py`` even mentions two by
-name. Two (B108 and B109) had been RED for months without saying so, which is
-the whole point: a gate nobody runs cannot tell you it is red.
+workflow invokes any of them. Two (B108 and B109) had been RED for months
+without saying so, which is the whole point: a gate nobody runs cannot tell you
+it is red.
 
 Each harness is a ``__main__`` script that exits non-zero on failure, so it is
 driven here as a subprocess rather than imported -- importing one would run its
@@ -48,25 +47,7 @@ COLLECTED_GATES: tuple[tuple[str, int], ...] = (
 # declaration, not an excuse: the accounting test below fails if a file is in
 # neither list, and a reason that stops being true is a reason to move the file
 # into COLLECTED_GATES or delete it.
-UNCOLLECTED_GATES: dict[str, str] = {
-    "mcp_unified_contract_freeze_gate.py": (
-        "B110 aggregator over the B108/B109 outputs and the committed manifest "
-        "eval/mcp_unified_contract_freeze_manifest_b110_v1.json. That manifest "
-        "is stale after the 2026-09-08 re-freeze AND binds a "
-        "result_skeleton_fp for all 11 read-only tools -- including the two "
-        "B109 has now MEASURED to be repository-state dependent rather than "
-        "contract (see STATE_DEPENDENT_RESULT_TOOLS). Regenerating it honestly "
-        "means writing eval/ and rewriting its driver "
-        "test_mcp_unified_contract_freeze_gate_b110_v1.sh, which still points "
-        "at tools/geoai-task-mcp/ and AITools/taskctl.py -- neither of which "
-        "exists in this repository."
-    ),
-    "mcp_unified_contract_manifest_selftest.py": (
-        "B111 byte-identity self-test for the same committed manifest, blocked "
-        "on the same regeneration; its FROZEN_MANIFEST_SCAFFOLD also encodes "
-        "the 11-skeleton binding B109 no longer produces."
-    ),
-}
+UNCOLLECTED_GATES: dict[str, str] = {}
 
 
 @pytest.fixture(scope="session")
