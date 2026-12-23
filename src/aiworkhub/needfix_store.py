@@ -2529,18 +2529,105 @@ def reject_needfix(
     return result
 
 
+def _close_task_created_with_card(
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    target_status: str,
+    event: str,
+    detail: dict[str, Any],
+    extra_sets: dict[str, Any],
+    retire_card_fn: Callable[[str, str], Mapping[str, Any]],
+    reason: str,
+) -> dict[str, Any]:
+    """Close a ``task_created`` NeedFix and retire its unlaunched card as one step.
+
+    NF-2026-02600. The NeedFix and the task queue live in two databases, so the
+    order is the atomicity story: every NeedFix gate has already passed, the
+    NeedFix write lock is held (``BEGIN IMMEDIATE``), the card is retired by
+    ``retire_card_fn`` (which raises ``NeedFixConflictError`` for a launched,
+    claimed or processing card, leaving nothing written), and only then does the
+    NeedFix row change and commit.  A refusal rolls the NeedFix back untouched.
+    """
+    needfix_id = str(row["id"])
+    task_id = str(row["converted_task_id"] or "").strip()
+    terminal = sorted(NEEDFIX_TERMINAL_STATUSES)
+    marks = ", ".join("?" for _ in terminal)
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        fresh = conn.execute("SELECT * FROM needfix WHERE id = ?", (needfix_id,)).fetchone()
+        if (
+            fresh is None
+            or fresh["status"] != "task_created"
+            or str(fresh["converted_task_id"] or "").strip() != task_id
+            or fresh["updated_at"] != row["updated_at"]
+        ):
+            raise NeedFixConflictError(
+                f"needfix_close_unlaunched_card_row_changed:{needfix_id}"
+            )
+        others = conn.execute(
+            "SELECT id FROM needfix WHERE converted_task_id = ? AND id != ? "
+            f"AND status NOT IN ({marks}) ORDER BY id",
+            (task_id, needfix_id, *terminal),
+        ).fetchall()
+        if others:
+            raise NeedFixConflictError(
+                f"needfix_close_unlaunched_card_shared:{task_id}:{others[0]['id']}"
+            )
+        retired = {
+            "task_id": task_id,
+            **{str(k)[:64]: str(v)[:200] for k, v in dict(retire_card_fn(task_id, reason)).items()},
+        }
+        sets = ["status = ?", "updated_at = ?", *(f"{col} = ?" for col in extra_sets)]
+        cur = conn.execute(
+            f"UPDATE needfix SET {', '.join(sets)} "
+            "WHERE id = ? AND status = 'task_created' AND converted_task_id = ?",
+            (target_status, _utcnow_iso(), *extra_sets.values(), needfix_id, task_id),
+        )
+        if cur.rowcount != 1:
+            raise NeedFixConflictError(
+                f"needfix_close_unlaunched_card_lost_race:{needfix_id}"
+            )
+        event_id = _record_event(
+            conn,
+            needfix_id,
+            event,
+            dict(detail, prior_status="task_created", retired_card=retired),
+        )
+        updated = conn.execute("SELECT * FROM needfix WHERE id = ?", (needfix_id,)).fetchone()
+        conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    result = _row_to_dict(updated)
+    result["transition"] = {
+        "event": event,
+        "event_id": event_id,
+        "status_before": "task_created",
+        "status_after": target_status,
+        "retired_card": retired,
+    }
+    return result
+
+
 def mark_duplicate(
     repo_root: str | Path,
     needfix_id: str,
     duplicate_parent_id: str,
     *,
     reason: str | None = None,
+    retire_card_fn: Callable[[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Manager action: mark as duplicate of another needfix with cycle guard.
 
     The duplicate-parent cycle guard traverses the duplicate_parent_id chain
     from ``duplicate_parent_id`` to ensure it does not point (directly or
     transitively) back to ``needfix_id``, failing closed on any cycle.
+
+    A ``task_created`` row is refused unless ``retire_card_fn`` is supplied and
+    the row names its card; then the unlaunched card is retired and the row is
+    closed in one call (:func:`_close_task_created_with_card`).
     """
     conn = _connect(repo_root)
     try:
@@ -2553,6 +2640,23 @@ def mark_duplicate(
                 f"duplicate parent {duplicate_parent_id} not found or archived"
             )
         _check_duplicate_cycle(conn, needfix_id, duplicate_parent_id)
+        row = conn.execute("SELECT * FROM needfix WHERE id = ?", (needfix_id,)).fetchone()
+        if (
+            row is not None
+            and row["status"] == "task_created"
+            and retire_card_fn is not None
+            and str(row["converted_task_id"] or "").strip()
+        ):
+            return _close_task_created_with_card(
+                conn,
+                row,
+                target_status="duplicate",
+                event="marked_duplicate",
+                detail={"duplicate_parent_id": duplicate_parent_id, "reason": reason},
+                extra_sets={"duplicate_parent_id": duplicate_parent_id},
+                retire_card_fn=retire_card_fn,
+                reason=str(reason or f"duplicate of {duplicate_parent_id}"),
+            )
         return _apply_transition(
             conn, needfix_id, "duplicate", "marked_duplicate",
             detail={"duplicate_parent_id": duplicate_parent_id, "reason": reason},
@@ -2727,6 +2831,7 @@ def resolve_verified_needfix(
     needfix_id: str,
     *,
     resolution_note: str,
+    retire_card_fn: Callable[[str, str], Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Resolve a NeedFix from manager-verified evidence.
 
@@ -2774,7 +2879,15 @@ def resolve_verified_needfix(
             }
             return already
         prior_status = row["status"]
-        if prior_status not in RESOLVE_VERIFIED_FROM_STATUSES:
+        # NF-2026-02600: a task_created row closes in one call only when the
+        # caller injected the card retirer and the row names its card; every
+        # other task_created row keeps the fail-closed refusal below.
+        card_close = (
+            prior_status == "task_created"
+            and retire_card_fn is not None
+            and bool(str(row["converted_task_id"] or "").strip())
+        )
+        if prior_status not in RESOLVE_VERIFIED_FROM_STATUSES and not card_close:
             raise NeedFixConflictError(
                 "manager-verified resolution requires current_status in "
                 f"{list(RESOLVE_VERIFIED_FROM_STATUSES)!r}; "
@@ -2808,6 +2921,21 @@ def resolve_verified_needfix(
             )
 
         now = _utcnow_iso()
+        if card_close:
+            return _close_task_created_with_card(
+                conn,
+                row,
+                target_status="resolved",
+                event="manager_verified_resolved",
+                detail={
+                    "resolution_note": note,
+                    "readiness_score": 100,
+                    "evidence_ref_count": len(evidence_refs),
+                },
+                extra_sets={"resolved_at": now},
+                retire_card_fn=retire_card_fn,
+                reason=note,
+            )
         cur = conn.execute(
             "UPDATE needfix SET status = 'resolved', updated_at = ?, resolved_at = ? "
             "WHERE id = ? AND status = ?",

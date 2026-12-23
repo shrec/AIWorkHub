@@ -309,12 +309,86 @@ def needfix_reject(needfix_id: str, *, reason: str) -> dict[str, Any]:
     return ns.reject_needfix(repo_root(), needfix_id, reason=reason)
 
 
+def retire_unlaunched_card(
+    root: Any,
+    task_id: str,
+    reason: str,
+    *,
+    task_store: Any,
+    ns: Any,
+    close_requests: Any = None,
+) -> dict[str, Any]:
+    """Archive the never-launched pending card of a ``task_created`` NeedFix.
+
+    NF-2026-02600. Fail closed: anything but a pristine pending card (never
+    claimed, no launch request, not accepted) raises
+    ``ns.NeedFixConflictError`` and nothing is written.  ``task_store.archive_task``
+    adds its own refusal of a held launch reservation or a processing card.
+    ``core.archive_task`` is deliberately not used: it refuses a card that an
+    open NeedFix holds, and the NeedFix being closed is that holder.
+    """
+    card = task_store.get_task(root, task_id)
+    if card is None:
+        raise ns.NeedFixConflictError(f"needfix_close_unlaunched_card_not_found:{task_id}")
+    status = task_store.canonical_status(card)
+    if (
+        status != "pending"
+        or str(card.get("accepted_at") or "").strip()
+        or not task_store.is_pristine_pending_card(card)
+    ):
+        raise ns.NeedFixConflictError(
+            f"needfix_close_unlaunched_card_not_unlaunched:{task_id}:{status}"
+        )
+    ok, state = task_store.archive_task(
+        root, task_id, actor="manager", reason=str(reason)[:200], operation="archived"
+    )
+    if not ok:
+        raise ns.NeedFixConflictError(
+            f"needfix_close_unlaunched_card_archive_refused:{task_id}:{state}"
+        )
+    outcome: dict[str, Any] = {"operation": "archived", "state": state}
+    if close_requests is not None:
+        closed = close_requests(task_id).get("never_launched_closed") or []
+        outcome["never_launched_closed"] = ",".join(str(item) for item in closed)
+    return outcome
+
+
+def _unlaunched_card_retirer() -> Any:
+    """The ``retire_card_fn`` the store calls for a ``task_created`` close."""
+    from . import core as _core
+    from . import process_launcher_ext2
+
+    task_store = _core.task_store
+    root = _core.repo_root()
+    ns = _core._needfix_store_module()
+
+    def retire(task_id: str, reason: str) -> dict[str, Any]:
+        return retire_unlaunched_card(
+            root,
+            task_id,
+            reason,
+            task_store=task_store,
+            ns=ns,
+            close_requests=lambda tid: (
+                process_launcher_ext2.close_never_launched_requests_after_decision(root, tid)
+            ),
+        )
+
+    return retire
+
+
 def needfix_mark_duplicate(needfix_id: str, duplicate_parent_id: str, *, reason: str | None = None) -> dict[str, Any]:
     from . import core as _core
     _needfix_store_module = _core._needfix_store_module
     repo_root = _core.repo_root
     ns = _needfix_store_module()
-    return ns.mark_duplicate(repo_root(), needfix_id, duplicate_parent_id, reason=reason)
+    return ns.mark_duplicate(
+        repo_root(),
+        needfix_id,
+        duplicate_parent_id,
+        reason=reason,
+        retire_card_fn=_unlaunched_card_retirer(),
+    )
 
 
 def needfix_defer(needfix_id: str, *, reason: str | None = None) -> dict[str, Any]:
@@ -347,7 +421,10 @@ def needfix_resolve_verified(needfix_id: str, *, resolution_note: str) -> dict[s
     repo_root = _core.repo_root
     ns = _needfix_store_module()
     return ns.resolve_verified_needfix(
-        repo_root(), needfix_id, resolution_note=resolution_note
+        repo_root(),
+        needfix_id,
+        resolution_note=resolution_note,
+        retire_card_fn=_unlaunched_card_retirer(),
     )
 
 
