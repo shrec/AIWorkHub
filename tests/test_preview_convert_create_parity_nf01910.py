@@ -60,16 +60,15 @@ def test_reserved_quality_review_topic_is_not_convertible(needfix_repo: Path) ->
     assert "reserved_topic:quality_review" in preview["refusal_reason"]
 
 
-def test_forbidden_path_named_in_objective_is_not_convertible(
+def test_forbidden_path_named_only_in_objective_is_convertible(
     needfix_repo: Path,
 ) -> None:
     rec = _accepted_needfix(needfix_repo)
-    plan = _plan(objective=f"Fix the bug by editing {OTHER} as well.", forbidden=[OTHER])
+    plan = _plan(objective=f"Fix the bug without editing {OTHER}.", forbidden=[OTHER])
 
     preview = needfix_store.preview_convert(needfix_repo, rec["id"], plan)
 
-    assert preview["convertible"] is False, preview
-    assert "contradictory_task_path_contract" in preview["refusal_reason"]
+    assert preview["convertible"] is True, preview
 
 
 def test_forbidden_path_overlapping_allowed_writes_is_not_convertible(

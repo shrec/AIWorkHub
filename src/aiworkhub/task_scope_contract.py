@@ -134,8 +134,8 @@ def task_card_path_conflicts(card: Mapping[str, Any]) -> list[dict[str, str]]:
                     {"field": field, "path": declared, "forbidden": denied}
                 ):
                     return conflicts
-    text_fields = [("objective", str(card.get("objective") or ""))]
-    text_fields.extend(("validation", str(value)) for value in card.get("validation") or [])
+    # The objective is prose ("do not edit <path>"), so only commands are scanned.
+    text_fields = [("validation", str(value)) for value in card.get("validation") or []]
     for field, text in text_fields:
         for token in text_path_tokens(text):
             for denied in forbidden:

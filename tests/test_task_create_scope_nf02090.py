@@ -142,13 +142,21 @@ def test_objective_mentioning_nested_path_is_not_a_bare_forbidden_match(repo: Pa
     assert result.get("created") is True, result
 
 
-def test_objective_naming_the_forbidden_root_path_is_refused_by_token(repo: Path) -> None:
+def test_objective_naming_the_forbidden_root_path_is_not_a_conflict(repo: Path) -> None:
     card = {
         "objective": "Do not just patch ./CMakeLists.txt, fix the module.",
         "forbidden": ["CMakeLists.txt"],
     }
+    assert task_scope_contract.task_card_path_conflicts(card) == []
+
+
+def test_validation_naming_the_forbidden_root_path_is_refused_by_token(repo: Path) -> None:
+    card = {
+        "validation": ["pytest -q ./CMakeLists.txt"],
+        "forbidden": ["CMakeLists.txt"],
+    }
     assert task_scope_contract.task_card_path_conflicts(card) == [
-        {"field": "objective", "path": "CMakeLists.txt", "forbidden": "CMakeLists.txt"}
+        {"field": "validation", "path": "CMakeLists.txt", "forbidden": "CMakeLists.txt"}
     ]
 
 
