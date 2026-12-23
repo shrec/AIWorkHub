@@ -4370,6 +4370,12 @@ def _build_index_locked(repo_root: Path, *, db_path: Path | None = None, increme
         # merge's own COMMIT -- not just by a statement -- is typed and marks
         # the generation corrupt instead of escaping as raw sqlite text.
         with malformed_write_backstop(conn, operation_name="build_merge"), conn:
+            # ``with conn`` opens no transaction by itself: the first per-file
+            # SAVEPOINT would be the outermost one and its RELEASE a full COMMIT
+            # with an fsync per file (~100 ms each), publishing a half-merged
+            # index on the way. An explicit BEGIN makes the merge one transaction.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             if pending_stat_updates:
                 conn.executemany(
                     "UPDATE files SET file_size=?, mtime_ns=? WHERE file_path=?",
