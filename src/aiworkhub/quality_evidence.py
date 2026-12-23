@@ -1871,9 +1871,19 @@ _LANGUAGE_MANIFESTS: dict[str, tuple[str, ...]] = {
     "node": ("package.json",),
     "rust": ("Cargo.toml",),
     "go": ("go.mod",),
-    "java": ("pom.xml", "build.gradle", "build.gradle.kts"),
+    "java": (
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+    ),
     "c_cpp": ("CMakeLists.txt", "Makefile"),
-    "dotnet": tuple(),  # detected via extension-free glob is out of scope; exact only
+    "dotnet": tuple(),  # no fixed name: detect_languages scans the root once for project files
+    "dart": ("pubspec.yaml",),
+    "php": ("composer.json",),
+    "ruby": ("Gemfile",),
+    "platformio": ("platformio.ini",),
 }
 
 # Bounded, exact tool-config paths -- presence implies the tool is "declared"
@@ -3824,15 +3834,151 @@ def _exact_exists(repo_root: Path, relative: str) -> bool:
     return candidate.is_file()
 
 
+_DOTNET_ROOT_SUFFIXES = (".sln", ".slnx", ".csproj", ".fsproj", ".vbproj")
+
+
+def _root_holds_dotnet_project(root: Path) -> bool:
+    """True when the root directory itself holds a .NET project file.
+
+    One non-recursive scandir of the root; nothing below it is read. An
+    unreadable root means False.
+    """
+
+    try:
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if not entry.name.lower().endswith(_DOTNET_ROOT_SUFFIXES):
+                    continue
+                try:
+                    if entry.is_file():
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
 def detect_languages(repo_root: Path | str) -> dict[str, bool]:
-    """Bounded exact-path detection of declared languages. No globbing."""
+    """Bounded exact-path detection of declared languages. No recursion."""
 
     root = Path(repo_root)
-    return {
+    languages = {
         lang: any(_exact_exists(root, rel) for rel in manifests)
         for lang, manifests in _LANGUAGE_MANIFESTS.items()
         if manifests
     }
+    languages["dotnet"] = _root_holds_dotnet_project(root)
+    return languages
+
+
+_SUGGESTED_MANIFEST_MAX_BYTES = 1024 * 1024
+_DART_FLUTTER_SDK_LINE = re.compile(
+    r"^[ \t]*sdk:[ \t]*flutter[ \t]*(?:#[^\r\n]*)?\r?$", re.MULTILINE
+)
+
+
+def _read_small_manifest(root: Path, relative: str) -> str | None:
+    """Manifest text read at most 1 MiB; None when absent, oversized or unreadable."""
+
+    try:
+        with (root / relative).open("rb") as handle:
+            raw = handle.read(_SUGGESTED_MANIFEST_MAX_BYTES + 1)
+        if len(raw) > _SUGGESTED_MANIFEST_MAX_BYTES:
+            return None
+        return raw.decode("utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _suggest_fixed(argv: Sequence[str], *required_any: str) -> Any:
+    """Gate for a fixed argv, optionally needing one of the root files."""
+
+    def gate(root: Path) -> list[str] | None:
+        if required_any and not any(_exact_exists(root, rel) for rel in required_any):
+            return None
+        return list(argv)
+
+    return gate
+
+
+def _suggest_dart(root: Path) -> list[str] | None:
+    text = _read_small_manifest(root, "pubspec.yaml")
+    if text is None:
+        return None
+    if _DART_FLUTTER_SDK_LINE.search(text):
+        return ["flutter", "test"]
+    return ["dart", "test"]
+
+
+def _suggest_node(root: Path) -> list[str] | None:
+    text = _read_small_manifest(root, "package.json")
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    test = scripts.get("test") if isinstance(scripts, dict) else None
+    if isinstance(test, str) and test.strip():
+        return ["npm", "test"]
+    return None
+
+
+def _suggest_python(root: Path) -> list[str] | None:
+    if detect_declared_tools(root).get("pytest"):
+        return ["python", "-m", "pytest"]
+    return None
+
+
+def _suggest_java(root: Path) -> list[str] | None:
+    if _exact_exists(root, "gradlew"):
+        return ["./gradlew", "test"]
+    if _exact_exists(root, "gradlew.bat"):
+        return ["gradlew.bat", "test"]
+    if _exact_exists(root, "pom.xml"):
+        return ["mvn", "test"]
+    return None
+
+
+# One row per language, in the order suggestions are reported. A gate returns
+# the argv list or None when the root files do not support a suggestion.
+_SUGGESTED_CHECK_RULES: tuple[tuple[str, Any], ...] = (
+    (
+        "c_cpp",
+        _suggest_fixed(["ctest", "--test-dir", "build", "--output-on-failure"], "CMakeLists.txt"),
+    ),
+    ("dotnet", _suggest_fixed(["dotnet", "test"])),
+    ("dart", _suggest_dart),
+    ("php", _suggest_fixed(["php", "vendor/bin/phpunit"], "phpunit.xml", "phpunit.xml.dist")),
+    ("go", _suggest_fixed(["go", "test", "./..."])),
+    ("rust", _suggest_fixed(["cargo", "test"])),
+    ("node", _suggest_node),
+    ("python", _suggest_python),
+    ("platformio", _suggest_fixed(["pio", "test"])),
+    ("java", _suggest_java),
+    ("ruby", _suggest_fixed(["bundle", "exec", "rake", "test"], "Rakefile")),
+)
+
+
+def suggested_checks(repo_root: Path | str) -> list[dict[str, Any]]:
+    """Checks the repository's own root manifests suggest. Never executed.
+
+    Suggestions are not declared, passed or required checks and nothing is
+    written. A malformed or oversized manifest yields no suggestion.
+    """
+
+    root = Path(repo_root)
+    languages = detect_languages(root)
+    suggestions: list[dict[str, Any]] = []
+    for language, gate in _SUGGESTED_CHECK_RULES:
+        if not languages.get(language):
+            continue
+        argv = gate(root)
+        if argv:
+            suggestions.append({"language": language, "command": argv})
+    return suggestions
 
 
 def detect_declared_tools(repo_root: Path | str) -> dict[str, bool]:
@@ -3938,12 +4084,17 @@ def repo_config_status(repo_root: Path | str) -> dict[str, Any]:
 
     path = _quality_config_path(repo_root)
     if path is None:
-        return {
+        missing: dict[str, Any] = {
             "config_present": False,
             "declared_check_count": 0,
             "status": "unverified",
             "reason": "quality_config_missing",
         }
+        # Suggestions only: never counted as declared, passed or required.
+        suggestions = suggested_checks(repo_root)
+        if suggestions:
+            missing["suggested_checks"] = suggestions
+        return missing
     config = load_repo_config(repo_root)
     count = len(config.get("checks") or [])
     return {
