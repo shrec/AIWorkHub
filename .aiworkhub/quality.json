@@ -8,6 +8,8 @@
         "-m",
         "pytest",
         "-q",
+        "-p",
+        "no:cacheprovider",
         "tests/test_completion_quality_gate.py",
         "tests/test_quality_verdict_v2.py",
         "tests/test_combined_tree_workspace.py"
