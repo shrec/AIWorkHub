@@ -1,0 +1,389 @@
+{
+  "aiworkhub_revision": "031caad07bc9c23a8c3a59765d948e4b5b8af022",
+  "corpus_id": "ts-vscode",
+  "exit_code": 0,
+  "network_used": true,
+  "os": {
+    "machine": "AMD64",
+    "release": "11",
+    "system": "Windows"
+  },
+  "outcome": {
+    "accepted_commit": "568273ca2e5673a2166cb79b3f7c9707794adc94",
+    "adapter_id": "claude_cli",
+    "attempts": [
+      {
+        "cause": null,
+        "failure_class": null,
+        "failure_kind": null,
+        "reason": "",
+        "request_id": "0dffd4bb5af44072b6370723dbd91526",
+        "state": "review_ready"
+      }
+    ],
+    "cancelled": [],
+    "card": {
+      "acceptance": [
+        "A point on any of the three edges, and each of the three corners, returns true, e.g. (0.5, 0.5) for the triangle (0,0), (1,0), (0,1).",
+        "A point just outside edge b-c, e.g. (0.51, 0.51) for the same triangle, returns false, and a degenerate triangle returns false.",
+        "The new file test/unit/node/numbers.test.mjs uses only node:test and node:assert, imports ../../../src/vs/base/common/numbers.ts directly, and covers an inside point, an outside point, the three edges, the three corners and the degenerate triangle. The workspace has no node_modules, so mocha is not available."
+      ],
+      "allowed_writes": [
+        "src/vs/base/common/numbers.ts",
+        "test/unit/node/numbers.test.mjs"
+      ],
+      "objective": "In src/vs/base/common/numbers.ts, isPointWithinTriangle accepts a point that lies on edge a-b or a-c (u >= 0, v >= 0) but rejects a point that lies on edge b-c, because the last comparison is strict (u + v < 1). The existing test 'should return true if the point is on the edge of the triangle' states that an edge point is inside, so the third edge must count as inside too. Points outside the triangle and degenerate triangles (three collinear points) must keep returning false.",
+      "read_first": [
+        "src/vs/base/common/numbers.ts",
+        "test/unit/node/numbers.test.mjs"
+      ],
+      "required_outputs": [
+        "src/vs/base/common/numbers.ts",
+        "test/unit/node/numbers.test.mjs"
+      ],
+      "title": "isPointWithinTriangle treats all three edges of the triangle the same way",
+      "validation": [
+        "node --test test/unit/node/numbers.test.mjs"
+      ]
+    },
+    "changed_paths": [
+      "src/vs/base/common/numbers.ts",
+      "test/unit/node/numbers.test.mjs"
+    ],
+    "cost_reason": "",
+    "cost_usd": 0.14166979999999998,
+    "deadline_seconds": 5400,
+    "decision": "accepted",
+    "decline_reasons": [],
+    "elapsed_seconds": {
+      "accept": 15.25,
+      "create_launch": 71.438,
+      "review": 212.563,
+      "worker": 164.64
+    },
+    "events_reason": "",
+    "model": null,
+    "request_ids": [
+      "0dffd4bb5af44072b6370723dbd91526"
+    ],
+    "reviewers": 1,
+    "reviewers_reason": "",
+    "runner": "claude_sonnet-5",
+    "server": {
+      "calls": [
+        "aiworkhub_task_create",
+        "aiworkhub_agent_launch_task",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_agent_task_status",
+        "aiworkhub_task_cost_ledger"
+      ],
+      "close_error": "",
+      "exit_code": 0,
+      "server_exited": true,
+      "tree_gone": null,
+      "tree_reason": "tree_unprobed_on_windows"
+    },
+    "task_id": "first_contact_20261223T194746Z-b20dd6a8",
+    "tokens": 178416,
+    "tokens_reason": ""
+  },
+  "provider_tokens": 178416,
+  "python_version": "3.12.4",
+  "repository_revision": "912bb683695358a54ae0c670461738984cbb5b95",
+  "repository_url": "https://github.com/microsoft/vscode",
+  "room": {
+    "cleanup_error": "",
+    "kept": false,
+    "path": ".aiworkhub/runtime/first_contact/20261223T194746Z-b20dd6a8/repo",
+    "removed": true
+  },
+  "run_id": "20261223T194746Z-b20dd6a8",
+  "schema_id": "aiworkhub.first_contact.v1",
+  "steps": [
+    {
+      "elapsed_seconds": 9.037,
+      "facts": {
+        "revision": "912bb683695358a54ae0c670461738984cbb5b95",
+        "room": "repo",
+        "submodules": "none_declared"
+      },
+      "name": "clean_room",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.0369,
+      "facts": {
+        "durable_dirs": [
+          ".aiworkhub/config",
+          ".aiworkhub/kb",
+          ".aiworkhub/memory",
+          ".aiworkhub/sessions",
+          ".aiworkhub/source_graph",
+          ".aiworkhub/tasking"
+        ],
+        "manifest": ".aiworkhub/project.json",
+        "runtime_dir": ".aiworkhub/runtime"
+      },
+      "name": "bootstrap",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 109.3251,
+      "facts": {
+        "edges_written": 418704,
+        "entities_written": 150963,
+        "error_count": 3,
+        "errors": [
+          {
+            "error": "unexpected character after line continuation character:4",
+            "file": "extensions/vscode-colorize-tests/test/colorize-fixtures/test-freeze-56377.py",
+            "status": "parse_error_fail_closed"
+          },
+          {
+            "error": "Missing parentheses in call to 'print'. Did you mean print(...)?:47",
+            "file": "extensions/vscode-colorize-tests/test/colorize-fixtures/test.py",
+            "status": "parse_error_fail_closed"
+          },
+          {
+            "error": "duplicate (file_path, qualname) collapsed: qualname='src/vs/base/test/common/lifecycle.test.ts::dispose@106' kind='method' extractor='aiworkhub.source_graph.tree_sitter.javascript_typescript.v2'",
+            "file": "src/vs/base/test/common/lifecycle.test.ts",
+            "status": "duplicate_entity_dropped"
+          }
+        ],
+        "extraction_seconds": 15.343,
+        "files_changed": 6750,
+        "files_removed": 0,
+        "files_seen": 6750,
+        "files_skipped": 0,
+        "files_unchanged": 0,
+        "incremental": true,
+        "index_db": ".aiworkhub/source_graph/source_graph.sqlite",
+        "index_db_bytes": 493858816,
+        "lsp_configured_languages": [],
+        "phase_seconds": {
+          "extraction": 15.343,
+          "git_metrics": 0.125,
+          "hash": 0.0,
+          "merge": 31.828,
+          "quality": 4.718,
+          "resolution": 45.812,
+          "total": 102.765
+        },
+        "source_bytes": null,
+        "source_bytes_reason": "BuildReport carries no source byte count"
+      },
+      "name": "index_cold",
+      "reason": "index_reported_errors:3",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 8.3188,
+      "facts": {
+        "edges_written": 0,
+        "entities_written": 0,
+        "error_count": 0,
+        "errors": [],
+        "extraction_seconds": 0.016,
+        "files_changed": 0,
+        "files_removed": 0,
+        "files_seen": 6750,
+        "files_skipped": 0,
+        "files_unchanged": 6750,
+        "incremental": true,
+        "index_db": ".aiworkhub/source_graph/source_graph.sqlite",
+        "index_db_bytes": 493862912,
+        "phase_seconds": {
+          "extraction": 0.016,
+          "git_metrics": 0.078,
+          "hash": 1.687,
+          "merge": 0.0,
+          "quality": 0.0,
+          "resolution": 0.0,
+          "total": 6.734
+        },
+        "source_bytes": null,
+        "source_bytes_reason": "BuildReport carries no source byte count"
+      },
+      "name": "index_warm",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.074,
+      "facts": {
+        "checked_directory_names": 21,
+        "indexed_files": 6750,
+        "offender_count": 0,
+        "offenders": []
+      },
+      "name": "exclusions",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 0.0384,
+      "facts": {
+        "declared_not_installed": [
+          "eslint",
+          "jest"
+        ],
+        "declared_tools": [
+          "eslint",
+          "jest"
+        ],
+        "installed_tools": [],
+        "languages": [
+          "node"
+        ],
+        "toolchain_registry": {
+          "hint": "Register compilers in .aiworkhub/config/toolchains.json or ~/.config/aiworkhub/toolchains.json (schema aiworkhub.toolchains.v1); see docs/GETTING_STARTED.md.",
+          "path": ".aiworkhub/config/toolchains.json",
+          "schema": "aiworkhub.toolchains.v1",
+          "state": "absent"
+        }
+      },
+      "name": "toolchain",
+      "reason": "declared_tools_not_installed:eslint,jest",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 0.0022,
+      "facts": {
+        "commands": [],
+        "derivation": "quality_evidence.load_repo_config",
+        "status": {
+          "config_present": false,
+          "declared_check_count": 0,
+          "reason": "quality_config_missing",
+          "status": "unverified",
+          "suggested_checks": [
+            {
+              "command": [
+                "npm",
+                "test"
+              ],
+              "language": "node"
+            }
+          ]
+        }
+      },
+      "name": "validation",
+      "reason": "product_derived_no_validation:quality_config_missing",
+      "state": "unknown"
+    },
+    {
+      "elapsed_seconds": 0.0204,
+      "facts": {
+        "classification_reason": "compatible_implementation_with_tests",
+        "classified_as": "implementation_with_tests",
+        "inputs": {
+          "mandatory_changed_outputs": [
+            ".eslint-plugin-local/code-amd-node-module.ts",
+            ".vscode/extensions/vscode-selfhost-test-provider/src/v8CoverageWrangling.test.ts"
+          ],
+          "production_paths": [
+            ".eslint-plugin-local/code-amd-node-module.ts"
+          ],
+          "test_paths": [
+            ".vscode/extensions/vscode-selfhost-test-provider/src/v8CoverageWrangling.test.ts"
+          ]
+        },
+        "launched": false,
+        "stored": false,
+        "template": "implementation_with_tests",
+        "validation": [
+          "npm --prefix .vscode/extensions/vscode-selfhost-test-provider test -- src/v8CoverageWrangling.test.ts",
+          "git diff --check"
+        ]
+      },
+      "name": "card",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 35.8677,
+      "facts": {
+        "auto_accept_config": ".aiworkhub/config/auto_accept.json",
+        "card_keys": [
+          "acceptance",
+          "allowed_writes",
+          "objective",
+          "read_first",
+          "required_outputs",
+          "title",
+          "validation"
+        ],
+        "stored": true,
+        "task_id": "first_contact_20261223T194746Z-b20dd6a8"
+      },
+      "name": "outcome_card",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 200.1966,
+      "facts": {
+        "attempts": 1,
+        "request_ids": [
+          "0dffd4bb5af44072b6370723dbd91526"
+        ],
+        "status": "review",
+        "substatus": "review_ready",
+        "task_id": "first_contact_20261223T194746Z-b20dd6a8"
+      },
+      "name": "outcome_worker",
+      "reason": "",
+      "state": "pass"
+    },
+    {
+      "elapsed_seconds": 227.8776,
+      "facts": {
+        "accepted_commit": "568273ca2e5673a2166cb79b3f7c9707794adc94",
+        "attempts": 1,
+        "changed_paths": [
+          "src/vs/base/common/numbers.ts",
+          "test/unit/node/numbers.test.mjs"
+        ],
+        "request_ids": [
+          "0dffd4bb5af44072b6370723dbd91526"
+        ],
+        "task_id": "first_contact_20261223T194746Z-b20dd6a8"
+      },
+      "name": "outcome_decision",
+      "reason": "",
+      "state": "pass"
+    }
+  ],
+  "summary": {
+    "fail": 0,
+    "pass": 8,
+    "unknown": 3
+  }
+}
