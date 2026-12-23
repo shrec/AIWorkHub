@@ -1098,6 +1098,54 @@ def _node_options_with_preload(existing: str, preload: Path) -> str:
     return _appcontainer_node_options(base) or base
 
 
+# NF-2026-03092: node resolves a ``--require`` preload through trySelf, which walks
+# up from the working directory to the nearest package.json.  A tree without one
+# lets that walk leave the granted tree and meet an ancestor's file the container
+# may not read.  The request root (the tree's parent, which the lane grants
+# read-only and which holds only ``worktree`` and ``home``) is the first
+# directory above the tree, so a minimal package.json there ends the walk inside
+# what the lane owns.  Nothing is written into the tree and nothing above the
+# tree is ever stat-ed, opened, copied or granted.
+NODE_SCOPE_MARKER_NAME = "package.json"
+_NODE_SCOPE_MARKER = b"{}\n"
+
+
+def is_node_scope_marker(directory: str | Path) -> bool:
+    """Whether ``directory/package.json`` is exactly the lane's own scope marker."""
+    return _sha256_of(
+        Path(directory) / NODE_SCOPE_MARKER_NAME, len(_NODE_SCOPE_MARKER)
+    ) == hashlib.sha256(_NODE_SCOPE_MARKER).digest()
+
+
+def node_package_scope_marker(
+    scratch: str | Path, worktree: str | Path, cwd: str | Path
+) -> Path | None:
+    """Place ``scratch/package.json`` when the walk from ``cwd`` would leave ``worktree``, else ``None``.
+
+    Only when ``scratch`` is the parent of ``worktree``, ``cwd`` lies in
+    ``worktree`` and no ``package.json`` exists from ``cwd`` up to the
+    ``worktree`` root (a tree with its own root package.json is left exactly as
+    it is).  Only directories inside the tree are looked at.  A different file
+    already at the target is never replaced.
+    """
+    tree = Path(os.path.abspath(worktree))
+    if os.path.normcase(str(tree.parent)) != os.path.normcase(os.path.abspath(scratch)):
+        return None
+    walk = []
+    here = Path(os.path.abspath(cwd))
+    while os.path.normcase(str(here)) != os.path.normcase(str(tree)):
+        if here.parent == here:
+            return None  # cwd is outside the tree: nothing to say about its walk
+        walk.append(here)
+        here = here.parent
+    if any(os.path.lexists(directory / NODE_SCOPE_MARKER_NAME) for directory in (*walk, tree)):
+        return None
+    target = Path(os.path.abspath(scratch)) / NODE_SCOPE_MARKER_NAME
+    if os.path.lexists(target) and not is_node_scope_marker(target.parent):
+        return None
+    return _place_host_file(target.parent, NODE_SCOPE_MARKER_NAME, _NODE_SCOPE_MARKER, 64)
+
+
 def _npm_entrypoint(kind: str, head: str, path: str, cwd: str | Path) -> tuple[str, str] | None:
     """``(node.exe, <kind>-cli.js)`` of the standard npm install ``head`` names, else ``None``.
 

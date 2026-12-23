@@ -11742,16 +11742,20 @@ def _appcontainer_request_root(workspace: WorkerWorkspace) -> Path:
     ``pytest`` validation failed with WinError 5 on that directory.  Reading
     it exposes only its two children, which the lane already grants.
     """
+    from .windows_build_env import NODE_SCOPE_MARKER_NAME, is_node_scope_marker
+
     path, home = Path(workspace.path), Path(workspace.home)
     root = path.parent
     if (
-        path.name == "worktree"
-        and home == root / "home"
-        and root.name == getattr(workspace, "request_id", None)
-        and set(os.listdir(root)) <= {"worktree", "home"}
+        path.name != "worktree"
+        or home != root / "home"
+        or root.name != getattr(workspace, "request_id", None)
     ):
-        return root
-    return path
+        return path
+    names = set(os.listdir(root))
+    if NODE_SCOPE_MARKER_NAME in names and is_node_scope_marker(root):
+        names.discard(NODE_SCOPE_MARKER_NAME)  # NF-2026-03092: the lane's own file, not a candidate's
+    return root if names <= {"worktree", "home"} else path
 
 
 # NF-2026-01341: the declared command, run as a nested child so it inherits the
@@ -11829,12 +11833,17 @@ def _run_appcontainer_validation(
     effective_argv = list(argv)
     request_root = _appcontainer_request_root(workspace)
     from .windows_build_env import appcontainer_node_lane, path_first, request_owned_path
+    from .windows_build_env import node_package_scope_marker
     # NF-2026-03087: node/npm/npx run a LOCAL-pipe node copy (granted below), own isolation kept.
     # A node the request itself can write is never copied or probed on the host.
     owned = (workspace.path, workspace.home)
     env, effective_argv, node_dir = appcontainer_node_lane(
         argv, env, cwd, repo=workspace.repo, request_roots=owned
     )
+    if node_dir:
+        # NF-2026-03092: a tree without a package.json ends node's preload scope walk at
+        # the request root (granted below), not at an ancestor the container cannot read.
+        node_package_scope_marker(request_root, workspace.path, cwd)
     if _is_appcontainer_node_executable(executable):
         # NF-2026-01009: node's counterpart of the Python env shim below; the sibling has the why.
         host_run = not node_dir and not request_owned_path(executable, workspace.repo, *owned)
