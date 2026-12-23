@@ -44,6 +44,11 @@ import math
 import re
 from typing import TYPE_CHECKING, Any
 
+from .needfix_store import (
+    ACCEPTED_OUTCOME_RECEIPT_FIELDS,
+    ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS,
+    accepted_outcome_receipt_keys_admitted,
+)
 from .task_engine import ACCEPTED_OUTCOME_RECEIPT_SCHEMA, _canonical_json_hash
 from .task_engine import _validate_accepted_outcome_receipt as _canonical_receipt_authority
 
@@ -54,20 +59,11 @@ if TYPE_CHECKING:
     # non-None receipt is the only authentication result.
     AcceptanceAuthority = Callable[[dict[str, Any]], "tuple[dict[str, Any] | None, str]"]
 
-# The exact field set ``task_engine._validate_accepted_outcome_receipt`` admits.
-# Nothing in this module may admit a receipt that authority would reject.
-ACCEPTED_OUTCOME_RECEIPT_FIELDS: frozenset[str] = frozenset({
-    "schema_id",
-    "receipt_id",
-    "task_id",
-    "request_id",
-    "claim_epoch",
-    "base_oid",
-    "promoted_paths",
-    "changed_path_hashes",
-    "attempt_artifact_manifest_id",
-    "repository_revision",
-})
+# ``ACCEPTED_OUTCOME_RECEIPT_FIELDS`` / ``..._OPTIONAL_FIELDS`` (imported above
+# from their one definition in needfix_store, NF-2026-03082) are the field sets
+# ``task_engine._validate_accepted_outcome_receipt`` admits: the required set
+# plus any of the optional ones. Nothing in this module may admit a receipt
+# that authority would reject.
 
 CORPUS_MANIFEST_SCHEMA = "aiworkhub.external_qualification.corpus_manifest.v1"
 CORPUS_SPECIFICATION_SCHEMA = "aiworkhub.external_qualification.corpus_specification.v1"
@@ -678,12 +674,19 @@ def _validate_accepted_outcome_receipt(
     """
     if not isinstance(raw, dict):
         raise error(f"{field}: accepted outcome receipt must be a mapping")
-    if set(raw) != ACCEPTED_OUTCOME_RECEIPT_FIELDS:
+    if not accepted_outcome_receipt_keys_admitted(raw):
         missing = sorted(ACCEPTED_OUTCOME_RECEIPT_FIELDS - set(raw))
-        unexpected = sorted(set(raw) - ACCEPTED_OUTCOME_RECEIPT_FIELDS)
+        unexpected = sorted(
+            set(raw) - ACCEPTED_OUTCOME_RECEIPT_FIELDS - ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS
+        )
+        not_mapping = sorted(
+            name for name in ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS & set(raw)
+            if not isinstance(raw[name], dict)
+        )
         raise error(
             f"{field}: exact {ACCEPTED_OUTCOME_RECEIPT_SCHEMA} field set required "
-            f"(missing={missing}, unexpected={unexpected})"
+            f"(missing={missing}, unexpected={unexpected}, "
+            f"optional_not_mapping={not_mapping})"
         )
     if raw.get("schema_id") != ACCEPTED_OUTCOME_RECEIPT_SCHEMA:
         raise error(f"{field}.schema_id: must be {ACCEPTED_OUTCOME_RECEIPT_SCHEMA!r}")

@@ -79,6 +79,16 @@ MAINTAIN_RESUME = "maintain_resume_after"
 # a stages part the pass budget deferred; cleared when the cursor advances.
 STAGES_RESUME = "stages_resume_after"
 PASS_BUDGET_EXHAUSTED = "pass_budget_exhausted"
+# NF-2026-03082: a NeedFix whose attribution raised is retried with exponential
+# backoff from one scan interval, capped here -- never dropped, so a runtime
+# upgrade that fixes the cause is picked up within the cap.
+ATTRIBUTION_BACKOFF_MAX_SECONDS = 6 * 60 * 60.0
+ATTRIBUTION_REASON_MAX_CHARS = 200
+_ATTRIBUTION_BACKOFF_COLUMNS = (
+    ("attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_reason", "TEXT NOT NULL DEFAULT ''"),
+    ("next_attempt_at", "REAL NOT NULL DEFAULT 0"),
+)
 _FIX_CARD_TASK_ID = re.compile(r"needfix-(NF-\d{4}-\d+)(?:-r\d+)?")
 
 
@@ -127,6 +137,70 @@ def _read_pending(path: Path) -> set[str]:
     finally:
         conn.close()
     return {str(needfix_id) for (needfix_id,) in rows}
+
+
+def _now() -> float:
+    """Wall-clock seconds: a retry time must survive a restart, unlike monotonic time."""
+
+    return time.time()
+
+
+def _read_attribution_backoff(path: Path) -> dict[str, tuple[int, str, float]]:
+    """``needfix_id -> (attempts, last_reason, next_attempt_at)`` of failed attributions.
+
+    A file written before NF-2026-03082 has no such columns yet: nothing waits,
+    so every pending id is due -- never dropped.
+    """
+
+    if not path.is_file():
+        return {}
+    conn = connect_readonly(path)
+    try:
+        try:
+            rows = conn.execute(
+                "SELECT needfix_id, attempts, last_reason, next_attempt_at "
+                "FROM pending_attribution WHERE attempts > 0"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return {}
+    finally:
+        conn.close()
+    return {
+        str(needfix_id): (int(attempts), str(reason), float(next_at))
+        for needfix_id, attempts, reason, next_at in rows
+    }
+
+
+def _attribution_due(record: tuple[int, str, float] | None, now: float) -> bool:
+    """Whether an id may be attributed now; a retry time beyond the cap (a clock
+    that jumped backwards) is due rather than waited out."""
+
+    if record is None:
+        return True
+    next_at = record[2]
+    return next_at <= now or next_at - now > ATTRIBUTION_BACKOFF_MAX_SECONDS
+
+
+def _attribution_base_interval() -> float:
+    """One reconciler scan interval, the first retry delay (its one definition)."""
+
+    from .task_reconciler import _scan_interval_seconds  # the reconciler imports this module
+
+    return float(_scan_interval_seconds())
+
+
+def _attribution_retry_delay(attempts: int, interval: float) -> float:
+    """``interval * 2**(attempts - 1)``, never above ``ATTRIBUTION_BACKOFF_MAX_SECONDS``."""
+
+    exponent = min(max(int(attempts), 1) - 1, 32)
+    return min(max(float(interval), 0.0) * (2 ** exponent), ATTRIBUTION_BACKOFF_MAX_SECONDS)
+
+
+def _attribution_failure_reason(exc: BaseException) -> str:
+    """The exception's type name plus its message, bounded."""
+
+    text = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+    return text[:ATTRIBUTION_REASON_MAX_CHARS]
 
 
 def _read_release(path: Path) -> dict[str, str]:
@@ -246,8 +320,13 @@ def _write_state(
     pending_add: set[str] | None = None,
     pending_done: set[str] | None = None,
     release: dict[str, str] | None = None,
+    pending_failed: dict[str, tuple[int, str, float]] | None = None,
 ) -> None:
-    """Upsert cursors, per-task stage states and attribution retries in one short write transaction."""
+    """Upsert cursors, per-task stage states and attribution retries in one short write transaction.
+
+    ``pending_failed`` maps a NeedFix id to ``(attempts, last_reason,
+    next_attempt_at)``; ``pending_done`` deletes the row and its retry record.
+    """
 
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sdlc_case_store.connect_writer(path)
@@ -265,8 +344,18 @@ def _write_state(
                 "states_json TEXT NOT NULL, reasons_json TEXT NOT NULL)"
             )
             conn.execute(
-                "CREATE TABLE IF NOT EXISTS pending_attribution (needfix_id TEXT PRIMARY KEY)"
+                "CREATE TABLE IF NOT EXISTS pending_attribution (needfix_id TEXT PRIMARY KEY, "
+                + ", ".join(f"{name} {ddl}" for name, ddl in _ATTRIBUTION_BACKOFF_COLUMNS)
+                + ")"
             )
+            # NF-2026-03082: a file written before the backoff columns gains
+            # them in place; its pending ids are kept and start out due.
+            present = {
+                str(row[1]) for row in conn.execute("PRAGMA table_info(pending_attribution)")
+            }
+            for name, ddl in _ATTRIBUTION_BACKOFF_COLUMNS:
+                if name not in present:
+                    conn.execute(f"ALTER TABLE pending_attribution ADD COLUMN {name} {ddl}")
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS sync_release_cursor ("
                 "name TEXT PRIMARY KEY, value TEXT NOT NULL)"
@@ -282,6 +371,14 @@ def _write_state(
                 conn.execute(
                     "INSERT OR IGNORE INTO pending_attribution(needfix_id) VALUES (?)",
                     (needfix_id,),
+                )
+            for needfix_id, (attempts, reason, next_at) in sorted((pending_failed or {}).items()):
+                conn.execute(
+                    "INSERT INTO pending_attribution"
+                    "(needfix_id, attempts, last_reason, next_attempt_at) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(needfix_id) DO UPDATE SET attempts=excluded.attempts, "
+                    "last_reason=excluded.last_reason, next_attempt_at=excluded.next_attempt_at",
+                    (needfix_id, int(attempts), str(reason), float(next_at)),
                 )
             for needfix_id in sorted(pending_done or ()):
                 conn.execute(
@@ -765,6 +862,17 @@ def sync_once(
         pending = queue_attribution()
         if not pending:
             return {"summary": {"state": "idle"}}
+        # NF-2026-03082: an id whose attribution raised waits out its backoff;
+        # with no id due, the pass returns before the catalog is ever loaded.
+        backoff = _read_attribution_backoff(state_path)
+        now = _now()
+        due = [needfix_id for needfix_id in pending if _attribution_due(backoff.get(needfix_id), now)]
+        waiting = len(pending) - len(due)
+        if not due:
+            return {"summary": {
+                "state": "backoff", "waiting": waiting,
+                "next_attempt_at": min(backoff[needfix_id][2] for needfix_id in pending),
+            }}
         attributed: dict[str, str] = {}
         failed: dict[str, str] = {}
         # One catalog per pass: every NeedFix shares its card index and its
@@ -779,12 +887,12 @@ def sync_once(
             catalog.use_walk_store(HoldingWalkStore(state_path))
         remaining = 0
         if catalog is None:
-            remaining = len(pending)
+            remaining = len(due)
         else:
-            for position, needfix_id in enumerate(pending):
+            for position, needfix_id in enumerate(due):
                 if _expired():
                     # Unprocessed ids never reach pending_done, so they stay pending.
-                    remaining = len(pending) - position
+                    remaining = len(due) - position
                     break
                 try:
                     outcome = sdlc_attribution.attribute_needfix(
@@ -792,28 +900,41 @@ def sync_once(
                     )
                 except sdlc_attribution.BudgetExceeded:
                     # Never reaches pending_done: stays pending for the next pass.
-                    remaining = len(pending) - position
+                    remaining = len(due) - position
                     break
-                except Exception as exc:  # noqa: BLE001 -- retried next pass
-                    failed[needfix_id] = type(exc).__name__[:80]
+                except Exception as exc:  # noqa: BLE001 -- retried after its backoff
+                    failed[needfix_id] = _attribution_failure_reason(exc)
                     continue
                 attributed[needfix_id] = "attributed" if outcome.attributed else outcome.reason[:80]
-        _write_state(state_path, pending_done=set(attributed))
+        retries: dict[str, tuple[int, str, float]] = {}
+        if failed:
+            interval, recorded_at = _attribution_base_interval(), _now()
+            for needfix_id, reason in failed.items():
+                attempts = (backoff.get(needfix_id) or (0, "", 0.0))[0] + 1
+                retries[needfix_id] = (
+                    attempts, reason, recorded_at + _attribution_retry_delay(attempts, interval),
+                )
+        # Successes and failure records share one write: a success deletes the
+        # pending row and with it any retry record it carried.
+        _write_state(state_path, pending_done=set(attributed), pending_failed=retries)
         if failed:
             marker = "sdlc_sync:attribution:failed"
             if marker not in result["failures"]:
                 result["failures"].append(marker)
+        extra: dict[str, Any] = {"waiting": waiting} if waiting else {}
         if remaining:
             summary: dict[str, Any] = {
                 "state": "deferred", "reason": PASS_BUDGET_EXHAUSTED,
-                "remaining": remaining, "attributed": attributed,
+                "remaining": remaining, "attributed": attributed, **extra,
             }
             if failed:
                 summary["failed"] = failed
             return {"summary": summary}
         if not failed:
-            return {"summary": {"state": "ok", "attributed": attributed}}
-        return {"summary": {"state": "partial", "attributed": attributed, "failed": failed}}
+            return {"summary": {"state": "ok", "attributed": attributed, **extra}}
+        return {"summary": {
+            "state": "partial", "attributed": attributed, "failed": failed, **extra,
+        }}
 
     def run_bands() -> dict[str, Any]:
         decided = max([entry["decided"] for entry in window["tasks"].values()] or [0])

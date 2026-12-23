@@ -408,16 +408,22 @@ def test_failed_attribution_is_retried_after_the_cursor_moves_past_the_accept(
         return working(root, repository_id, needfix_id, catalog=catalog, deadline=deadline)
 
     monkeypatch.setattr(sdlc_sync.sdlc_attribution, "attribute_needfix", flaky)
+    clock = [1_000_000.0]
+    monkeypatch.setattr(sdlc_sync, "_now", lambda: clock[0])
     first = sdlc_sync.sync_once(repo.root, repo.repo_id)
 
     assert first["failures"] == ["sdlc_sync:attribution:failed"]
-    assert first["parts"]["attribution"]["failed"] == {"NF-2026-00001": "RuntimeError"}
+    assert first["parts"]["attribution"]["failed"] == {
+        "NF-2026-00001": "RuntimeError: attribution exploded"
+    }
     # The loop did not abort: the other NeedFix in the same pass is attributed.
     assert spies.attributed == ["NF-2026-00002"]
     # The event cursor still advanced, so case creation is never stalled.
     assert first["parts"]["cursor"]["state"] == "advanced"
 
     monkeypatch.setattr(sdlc_sync.sdlc_attribution, "attribute_needfix", working)
+    # NF-2026-03082: the retry waits out its backoff (one scan interval first).
+    clock[0] += sdlc_sync.ATTRIBUTION_BACKOFF_MAX_SECONDS
     second = sdlc_sync.sync_once(repo.root, repo.repo_id)
 
     assert second["failures"] == []

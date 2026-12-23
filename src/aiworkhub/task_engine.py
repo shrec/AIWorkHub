@@ -40,6 +40,10 @@ from . import core
 from . import db_writer
 from . import dependency_successor
 from . import task_store
+from .needfix_store import (
+    ACCEPTED_OUTCOME_RECEIPT_FIELDS,
+    ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS,
+)
 
 
 def _effective_topic(row: Any) -> str:
@@ -1100,16 +1104,13 @@ def _validate_accepted_outcome_receipt(
 ) -> tuple[dict[str, Any] | None, str]:
     if not isinstance(receipt, dict):
         return None, "accepted_outcome_receipt_missing"
-    required = {
-        "schema_id", "receipt_id", "task_id", "request_id", "claim_epoch",
-        "base_oid", "promoted_paths", "changed_path_hashes",
-        "attempt_artifact_manifest_id", "repository_revision",
-    }
+    required = ACCEPTED_OUTCOME_RECEIPT_FIELDS
     # ``manager_correction`` (NF-2026-01436), ``promotion_merge``
     # (NF-2026-01518) and ``hand_promotion`` (NF-2026-02524) are the OPTIONAL
-    # fields. A receipt without them is validated exactly as before, down to
-    # the error string; a receipt with any must also carry a well-formed one.
-    optional = {"manager_correction", "promotion_merge", "hand_promotion"} & set(receipt)
+    # fields, named once in needfix_store (NF-2026-03082). A receipt without
+    # them is validated exactly as before, down to the error string; a receipt
+    # with any must also carry a well-formed one.
+    optional = ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS & set(receipt)
     if (
         set(receipt) != required | optional
         or receipt.get("schema_id") != ACCEPTED_OUTCOME_RECEIPT_SCHEMA

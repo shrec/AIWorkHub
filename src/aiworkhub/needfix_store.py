@@ -71,6 +71,27 @@ ACCEPTED_OUTCOME_RECEIPT_FIELDS = frozenset({
     "base_oid", "promoted_paths", "changed_path_hashes",
     "attempt_artifact_manifest_id", "repository_revision",
 })
+# The OPTIONAL receipt fields task_engine.accept_review may seal beside the
+# required set: ``manager_correction`` (NF-2026-01436), ``promotion_merge``
+# (NF-2026-01518) and ``hand_promotion`` (NF-2026-02524). The one definition
+# every receipt reader admits (NF-2026-03082); deep shape stays with task_engine.
+ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS = frozenset({
+    "manager_correction", "promotion_merge", "hand_promotion",
+})
+
+
+def accepted_outcome_receipt_keys_admitted(receipt: Mapping[str, Any]) -> bool:
+    """``required <= keys <= required | optional``, each present optional a mapping."""
+
+    keys = set(receipt)
+    return (
+        ACCEPTED_OUTCOME_RECEIPT_FIELDS <= keys
+        and keys <= ACCEPTED_OUTCOME_RECEIPT_FIELDS | ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS
+        and all(
+            isinstance(receipt[name], Mapping)
+            for name in ACCEPTED_OUTCOME_RECEIPT_OPTIONAL_FIELDS & keys
+        )
+    )
 _PREFIXED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 HUB_DIRNAME = ".aiworkhub"
@@ -384,7 +405,7 @@ def accepted_outcome_receipt_is_well_formed(
 
     if (
         not isinstance(receipt, Mapping)
-        or set(receipt) != ACCEPTED_OUTCOME_RECEIPT_FIELDS
+        or not accepted_outcome_receipt_keys_admitted(receipt)
         or receipt.get("schema_id") != ACCEPTED_OUTCOME_RECEIPT_SCHEMA_ID
         or receipt.get("task_id") != task_id
         or receipt.get("request_id") != request_id
