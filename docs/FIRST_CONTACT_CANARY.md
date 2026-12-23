@@ -104,7 +104,7 @@ launch options without `--launch-card` is refused (exit 2) as
 `CARD.json` is one JSON object of `aiworkhub_task_create` fields, at most 64 KiB.
 
 - **Required:** `title`, `objective`, `acceptance`, `allowed_writes`, `required_outputs`, `validation`.
-- **Optional:** `validation_roles`, `work_kind`, `read_first`.
+- **Optional:** `validation_roles`, `work_kind`, `read_first`. `aiworkhub_task_create` matches a card to a registered template, and an ordinary card matches only when `read_first` lists the same paths as `allowed_writes`.
 - **Set by the canary:** `task_id` (`first_contact_<run id>`), `runner` (from `--runner`) and `topic` (`first_contact_outcome`). The card must not contain them.
 
 The canary refuses any other card by name:
@@ -126,6 +126,7 @@ Example:
   "objective": "Add sub(a, b) to pkg/mod.py and a test for it.",
   "acceptance": ["sub(3, 1) == 2"],
   "allowed_writes": ["pkg/mod.py", "tests/test_mod.py"],
+  "read_first": ["pkg/mod.py", "tests/test_mod.py"],
   "required_outputs": ["pkg/mod.py", "tests/test_mod.py"],
   "validation": ["python -m pytest -q tests/test_mod.py"]
 }
@@ -137,7 +138,7 @@ These steps run after `card`. Each one is recorded like the steps above.
 
 | step | what happens | pass means |
 |---|---|---|
-| `outcome_card` | Validates the card. Writes `.aiworkhub/config/auto_accept.json` `{"enabled": true}` inside the room only. Starts this checkout's stdio MCP server (`python -m aiworkhub.server`) and calls `aiworkhub_task_create`. | the card is stored |
+| `outcome_card` | Validates the card. Writes `.aiworkhub/config/auto_accept.json` `{"enabled": true}` inside the room only. Initializes the room's task database. Starts this checkout's stdio MCP server (`python -m aiworkhub.server`) and calls `aiworkhub_task_create`. | the card is stored |
 | `outcome_worker` | Calls `aiworkhub_agent_launch_task`, then reads `aiworkhub_agent_task_status` by task id until the card leaves `pending`/`processing`. If the product relaunches the card by itself (validation auto-rework, provider retry), the canary follows the newest request and records each attempt with its terminal state. | a candidate reached `review_ready`, or the card is finished; a failed attempt is `unknown` (`worker_terminal:<substatus>`), because the product may still rework it |
 | `outcome_decision` | Waits for the auto-accept lane's `auto_accepted` / `auto_accept_declined` task event in the room's task database, read-only. | the card is accepted and the promoted commit exists in the room |
 
@@ -154,6 +155,17 @@ variable is dropped, along with the manager and session route variables in
 `MANAGER_ROUTE_ENV_VARS`. This way the room can never bind to the calling
 manager's session or repository, and the calling checkout's own config is never
 written.
+
+Before the server starts, the canary runs the product's own repository
+initialization (`task_store.initialize_repository`) on the room, because the
+earlier steps create only the manifest and the index. A refusal is recorded as
+`initialize_refused:<reason>`.
+
+`aiworkhub_task_create` needs a verified manager, so before the server starts the
+canary opens a Manager Chat seat inside the room: a session record and a `0600`
+token under the room's `.aiworkhub/runtime`. Only the room's server receives
+that seat's environment. No provider turn is started for the seat, and it is
+removed with the room.
 
 ### Deadline, Ctrl-C and shutdown
 

@@ -350,7 +350,7 @@ def _card(ctx: dict[str, Any]) -> StepResult:
         template, inputs = CARD_FALLBACK_TEMPLATE, {"production_paths": [(production or tests)[0]]}
     facts: dict[str, Any] = {"template": template, "inputs": inputs, "stored": False, "launched": False}
     try:
-        card = task_templates.expand_template(template, **inputs)
+        card = task_templates.expand_template(template, repo_root=ctx.get("room"), **inputs)
         facts["validation"] = list(card["validation"])
         classification = task_templates.classify_task_card(
             allowed_writes=card["allowed_writes"],
@@ -487,6 +487,36 @@ def server_env(room: Path) -> dict[str, str]:
     return env
 
 
+def _open_manager_seat(room: Path) -> dict[str, str]:
+    """Open the product's own Manager Chat seat inside ``room``; returns its server environment.
+
+    ``aiworkhub_task_create`` needs a verified manager. Every other route is the
+    calling manager's own session, which must never reach the room. The record and
+    the 0600 token live under the room's ``.aiworkhub/runtime`` and go with it. No
+    provider turn is started for the seat.
+    """
+    from aiworkhub import manager_loop, manager_loop_backends
+
+    backend = "claude_cli"
+    now = datetime.now(timezone.utc).isoformat()
+    state = repository_state.inspect_repository(room, env={})
+    store = manager_loop.SessionStore.for_repository(state)
+    session = manager_loop.ManagerSession(
+        session_id=f"mls-{secrets.token_hex(16)}",
+        repo_id=state.manifest.repo_id,
+        backend_id=backend,
+        model="first-contact-canary",
+        status="active",
+        created_at=now,
+        updated_at=now,
+    )
+    store.save(session)
+    store.write_selection(session.session_id)
+    return manager_loop_backends.provision_manager_seat_env(
+        room, backend, python_executable=sys.executable, package_import_root=_SRC
+    )
+
+
 class _McpServer(mcp_stdio_smoke.ServerProcess):
     """The room's stdio server: newline JSON-RPC with any integer id; reaping is inherited."""
 
@@ -583,7 +613,8 @@ def _tool_payload(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _reply_reason(reply: dict[str, Any]) -> str:
-    return str(reply.get("reason") or reply.get("error") or reply.get("code") or "no_reason_named")[:200]
+    named = (reply.get(key) for key in ("reason", "error", "code", "blocked_reason", "stderr"))
+    return str(next(filter(None, named), "no_reason_named"))[:200]
 
 
 def _new_outcome(launch: dict[str, Any], run_id: str) -> dict[str, Any]:
@@ -790,7 +821,7 @@ def _outcome_card(ctx: dict[str, Any]) -> StepResult:
         card = _load_card(launch["card"])
     except _CardRefused as exc:
         return "fail", str(exc), {"stored": False}
-    from aiworkhub import auto_accept_lane
+    from aiworkhub import auto_accept_lane, task_store
 
     room: Path = ctx["room"]
     config = room.joinpath(*auto_accept_lane.CONFIG_REL)
@@ -804,8 +835,18 @@ def _outcome_card(ctx: dict[str, Any]) -> StepResult:
         "auto_accept_config": _rel(config, room),
         "stored": False,
     }
+    try:
+        # Indexing needs only the manifest; the task queue exists after the product's own init.
+        initialized = task_store.initialize_repository(room)
+    except (task_store.InitializationRefusedError, repository_state.RepositoryStateError) as exc:
+        return "fail", f"initialize_refused:{exc}", facts
+    if initialized["ok"] is not True:
+        return "fail", "initialize_refused:storage_not_ready", facts
     server = _McpServer(
-        server_command(), server_env(room), room, launch["deadline_seconds"] + CANCEL_MARGIN_SECONDS
+        server_command(),
+        {**server_env(room), **_open_manager_seat(room)},
+        room,
+        launch["deadline_seconds"] + CANCEL_MARGIN_SECONDS,
     )
     stack = contextlib.ExitStack()
     ctx["outcome_stack"] = stack

@@ -164,6 +164,7 @@ CARD = {
     "objective": "Add sub(a, b) to pkg/mod.py and a test for it.",
     "acceptance": ["sub(3, 1) == 2"],
     "allowed_writes": ["pkg/mod.py", "tests/test_mod.py"],
+    "read_first": ["pkg/mod.py", "tests/test_mod.py"],
     "required_outputs": ["pkg/mod.py", "tests/test_mod.py"],
     "validation": ["python -m pytest -q tests/test_mod.py"],
 }
@@ -398,6 +399,37 @@ def test_server_dying_mid_run_is_a_named_fail_and_the_room_is_removed(canary, tm
     assert artifact["outcome"]["server"]["exit_code"] == 3
     _assert_canary_only_observed(canary, artifact, entries)
     helpers._assert_no_host_leak(text, tmp_path, Path.home(), ROOT)
+
+
+@requires_git
+def test_the_real_server_stores_the_card_for_the_rooms_own_manager_seat(canary, tmp_path, monkeypatch):
+    """No fake here: ``aiworkhub_task_create`` refuses a server without a verified manager."""
+    _fast_prelude(canary, monkeypatch)
+    for name in ("_outcome_worker", "_outcome_decision"):  # nothing is launched
+        monkeypatch.setattr(canary, name, lambda _ctx: ("pass", "", {"stubbed": True}))
+    monkeypatch.setenv("AIWORKHUB_MANAGER_SESSION_ID", "calling-manager")
+    source = helpers._make_source(tmp_path / "src_repo")
+    out = tmp_path / "artifact.json"
+
+    canary.main([
+        "--source", str(source), "--out", str(out), "--launch-card", str(_card_file(tmp_path)),
+        "--runner", "claude_opus-5", "--adapter-id", "claude_cli", "--deadline-seconds", "300",
+    ])
+
+    text = out.read_text(encoding="utf-8")
+    artifact = json.loads(text)
+    step = helpers._steps(artifact)["outcome_card"]
+    assert (step["state"], step["reason"]) == ("pass", ""), step
+    assert step["facts"]["stored"] is True
+    assert artifact["outcome"]["server"]["calls"] == ["aiworkhub_task_create"]
+    assert artifact["room"]["removed"] is True  # the seat's token and record go with the room
+    helpers._assert_no_host_leak(text, tmp_path, Path.home(), ROOT)
+
+
+def test_a_refusal_is_named_wherever_the_server_put_it(canary):
+    refused = {"ok": False, "returncode": 126, "stderr": "manager_identity_required:task_create"}
+    assert canary._reply_reason(refused) == "manager_identity_required:task_create"
+    assert canary._reply_reason({"ok": False, "stderr": ""}) == "no_reason_named"
 
 
 @requires_git
