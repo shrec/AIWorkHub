@@ -886,19 +886,25 @@ _COMMIT_RESOLVES_LINE_RE = re.compile(
 )
 
 
-def _git_resolves_trailer_log(repo: Path, shas: list[str]) -> list[tuple[str, str]] | None:
-    """Return ``(sha, resolves_value)`` pairs for exactly the commits ``shas``
+def _git_resolves_trailer_log_timed(
+    repo: Path, shas: list[str]
+) -> list[tuple[str, str, int | None]] | None:
+    """Return ``(sha, resolves_value, committer_epoch)`` for exactly ``shas``
     (no history walk); ``None`` on any git failure. The value is git's own
     ``Resolves`` trailer value (final paragraph only) plus the value of every
     message line, in ANY paragraph, that is wholly ``Resolves: NF-...`` (ids
     comma-separated, nothing else on the line). A line with prose after the
     id, an indented line or a quoted ``> Resolves:`` line never matches.
+
+    ``committer_epoch`` is git's ``%ct`` from the SAME log call (no extra
+    per-commit process); ``None`` when it is not a plain integer, which the
+    caller must treat as unverifiable (fail closed).
     """
     try:
         result = subprocess.run(
             [
                 "git", "-C", str(repo), "log", "--no-walk=unsorted", "--stdin",
-                "--format=%x1e%H%x1f%(trailers:key=Resolves,valueonly,unfold)%x1f%B",
+                "--format=%x1e%H%x1f%ct%x1f%(trailers:key=Resolves,valueonly,unfold)%x1f%B",
             ],
             input="".join(f"{sha}\n" for sha in shas),
             cwd=str(repo),
@@ -913,7 +919,7 @@ def _git_resolves_trailer_log(repo: Path, shas: list[str]) -> list[tuple[str, st
         return None
     if result.returncode != 0:
         return None
-    entries: list[tuple[str, str]] = []
+    entries: list[tuple[str, str, int | None]] = []
     for record in result.stdout.split("\x1e"):
         if not record:
             continue
@@ -921,6 +927,12 @@ def _git_resolves_trailer_log(repo: Path, shas: list[str]) -> list[tuple[str, st
         sha = sha.strip()
         if not sha:
             continue
+        epoch_text, _, rest = rest.partition("\x1f")
+        committed_ts: int | None
+        try:
+            committed_ts = int(epoch_text.strip())
+        except ValueError:
+            committed_ts = None
         trailer_value, _, message = rest.partition("\x1f")
         seen = set(_COMMIT_TRAILER_NF_ID_RE.findall(trailer_value))
         extra: list[str] = []
@@ -934,8 +946,42 @@ def _git_resolves_trailer_log(repo: Path, shas: list[str]) -> list[tuple[str, st
                     extra.append(nfid)
         if extra:
             trailer_value = trailer_value.rstrip("\n") + "\n" + ", ".join(extra) + "\n"
-        entries.append((sha, trailer_value))
+        entries.append((sha, trailer_value, committed_ts))
     return entries
+
+
+def _git_resolves_trailer_log(repo: Path, shas: list[str]) -> list[tuple[str, str]] | None:
+    """Return ``(sha, resolves_value)`` pairs for exactly the commits ``shas``;
+    ``None`` on any git failure. The ``(sha, resolves_value, committer_epoch)``
+    reader is :func:`_git_resolves_trailer_log_timed`; this drops the time.
+    """
+    timed = _git_resolves_trailer_log_timed(repo, shas)
+    if timed is None:
+        return None
+    return [(sha, value) for sha, value, _ in timed]
+
+
+def _resolve_trailer_unless_older(
+    repo: Path, nfid: str, sha: str, committed_ts: int | None
+) -> None:
+    """Resolve ``nfid`` from trailer commit ``sha`` unless the commit predates the row.
+
+    NeedFix ids were reused after a store reset, so an old ``Resolves:``
+    trailer may name a different, earlier row under the same id. Only a
+    commit whose committer time is at or after the row's ``created_at``
+    resolves it; an older one leaves the row unchanged and records a
+    ``trailer_predates_row`` row event (``trailer_time_unverified`` when a
+    time is unusable, which also fails closed). An unknown id is a no-op.
+    """
+    try:
+        row = needfix_store.get_needfix(repo, nfid)
+    except needfix_store.NeedFixNotFoundError:
+        return
+    verdict = needfix_store.trailer_time_verdict(row.get("created_at"), committed_ts)
+    if verdict == "ok":
+        needfix_store.resolve_from_commit_trailer(repo, nfid, sha)
+        return
+    needfix_store.record_trailer_not_applied(repo, nfid, sha, committed_ts, verdict)
 
 
 def _git_rev_list_unseen(
@@ -1039,10 +1085,10 @@ def _reconcile_commit_trailers_on_read(repo: Path) -> None:
             return
         batch = commits[:_COMMIT_TRAILER_MAX_COUNT]
         if batch:
-            entries = _git_resolves_trailer_log(repo, [sha for sha, _ in batch])
+            entries = _git_resolves_trailer_log_timed(repo, [sha for sha, _ in batch])
             if entries is None:
                 return
-            for sha, trailer_value in entries:
+            for sha, trailer_value, committed_ts in entries:
                 for nfid in _COMMIT_TRAILER_NF_ID_RE.findall(trailer_value):
                     # Two failure classes. sqlite3.OperationalError (a locked
                     # or busy database) is retryable: stop without advancing
@@ -1053,7 +1099,7 @@ def _reconcile_commit_trailers_on_read(repo: Path) -> None:
                     # trailer; the manager can still resolve it through
                     # needfix_link_existing_task.
                     try:
-                        needfix_store.resolve_from_commit_trailer(repo, nfid, sha)
+                        _resolve_trailer_unless_older(repo, nfid, sha, committed_ts)
                     except sqlite3.OperationalError:
                         return
                     except Exception:

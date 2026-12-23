@@ -2902,6 +2902,93 @@ def resolve_from_commit_trailer(
         conn.close()
 
 
+_TRAILER_NOT_APPLIED_EVENTS = {
+    "predates_row": "trailer_predates_row",
+    "time_unverified": "trailer_time_unverified",
+}
+
+
+def trailer_time_verdict(created_at: object, committed_ts: object) -> str:
+    """Classify a trailer commit's committer time against the row's creation.
+
+    Returns ``"ok"`` only when the commit is at or after the row's
+    ``created_at``; ``"predates_row"`` when it is older (a trailer from before
+    the store reset, resolving a different row that held the same id); and
+    ``"time_unverified"`` when either time is unusable. ``committed_ts`` is
+    git's ``%ct`` (whole epoch seconds), so ``created_at`` is floored to whole
+    seconds first: a commit made in the same second as the row is not misread
+    as older. Fail closed: only ``"ok"`` may resolve a row.
+    """
+    if isinstance(committed_ts, bool) or not isinstance(committed_ts, int):
+        return "time_unverified"
+    try:
+        created = datetime.fromisoformat(str(created_at))
+        if created.tzinfo is None:
+            return "time_unverified"
+        created_floor = int(created.timestamp() // 1)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return "time_unverified"
+    return "ok" if committed_ts >= created_floor else "predates_row"
+
+
+def record_trailer_not_applied(
+    repo_root: str | Path,
+    needfix_id: str,
+    commit_sha: str,
+    committed_ts: int | None,
+    reason: str,
+) -> bool:
+    """Record why a ``Resolves:`` trailer did not close a NeedFix row.
+
+    ``reason`` is ``predates_row`` (the commit is older than the row, so it
+    belongs to a different row that reused the id before the store reset;
+    event ``trailer_predates_row``) or ``time_unverified`` (event
+    ``trailer_time_unverified``). The row itself is never changed. Idempotent
+    per (event, commit); a missing, terminal or ``converting`` row records
+    nothing. Returns ``True`` when an event was written.
+    """
+    event = _TRAILER_NOT_APPLIED_EVENTS.get(reason)
+    if event is None:
+        raise NeedFixError(f"unknown trailer not-applied reason: {reason!r}")
+    sha = str(commit_sha or "").strip()
+    if not sha:
+        return False
+    conn = _connect(repo_root)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            row = conn.execute("SELECT * FROM needfix WHERE id = ?", (needfix_id,)).fetchone()
+            if row is None:
+                conn.rollback()
+                return False
+            if row["status"] in NEEDFIX_TERMINAL_STATUSES or row["status"] == "converting":
+                conn.rollback()
+                return False
+            for prior in conn.execute(
+                "SELECT detail_json FROM needfix_events WHERE needfix_id = ? AND event = ?",
+                (needfix_id, event),
+            ).fetchall():
+                try:
+                    prior_detail = json.loads(prior["detail_json"] or "{}")
+                except ValueError:
+                    continue
+                if isinstance(prior_detail, dict) and prior_detail.get("commit") == sha:
+                    conn.rollback()
+                    return False
+            _record_event(conn, needfix_id, event, {
+                "commit": sha,
+                "committed_at_epoch": committed_ts if isinstance(committed_ts, int) else None,
+                "row_created_at": row["created_at"],
+            })
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        return True
+    finally:
+        conn.close()
+
+
 SIGNAL_CLEARED_EVENT = "signal_cleared"
 # What a cleared detector signal may resolve: every card-derived status except
 # the in-flight ``converting`` claim, so a terminal row, a claim and a status

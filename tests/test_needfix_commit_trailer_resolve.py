@@ -12,6 +12,7 @@ import math
 import sqlite3
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,14 @@ def init_store(repo_root: Path) -> Path:
     result = needfix_store.initialize_repository(repo_root)
     assert result["initialized"] is True
     return repo_root
+
+
+@pytest.fixture(autouse=True)
+def _commits_postdate_their_rows(monkeypatch):
+    # A trailer only resolves a row whose created_at is not newer than the
+    # commit (NF-2026-02463). These tests create a row and then commit within
+    # the same second, so pin the committer date a day ahead of every row.
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{int(time.time()) + 86400} +0000")
 
 
 def _git(cwd: Path, *args: str) -> str:
