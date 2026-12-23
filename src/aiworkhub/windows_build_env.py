@@ -1,4 +1,4 @@
-r"""NF-2026-01337 / EntryLink NF-44: the Windows build environment, derived.
+r"""NF-2026-01337 / NF-44: the Windows build environment, derived.
 
 Measured inside an AppContainer -- the validation lane and the worker sandbox
 both -- no C or C++ build ran at all, for three independent reasons.

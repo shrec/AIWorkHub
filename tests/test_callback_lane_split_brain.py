@@ -1,6 +1,6 @@
 """NF-2026-00843 / NF-2026-00972: one callback lane per wake, owned by the verified manager.
 
-Measured in EntryLink on 2026-10-04: 275 pending manager_chat rows for ONE
+Measured in a downstream project on 2026-10-04: 275 pending manager_chat rows for ONE
 (task, blocked, episode 7) wake. The Codex dispatcher's seed looked for the
 row under ``codex`` while enqueue_callback files an ``mls-`` origin under
 ``manager_chat``; the Manager Chat rebind then moved each new copy off the

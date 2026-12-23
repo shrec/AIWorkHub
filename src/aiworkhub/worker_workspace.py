@@ -11819,8 +11819,8 @@ def _run_appcontainer_validation(
     output_dir = appcontainer_output_dir_lane(effective_argv, workspace=workspace, cwd=cwd)
     from .windows_build_env import build_tool_env
     if is_windows():
-        # NF-2026-01337: every command, python scripts included -- EntryLink
-        # 006a spawns cmake from one, so gating on argv[0] never fires.
+        # NF-2026-01337: every command, python scripts included -- a downstream
+        # validation script spawns cmake from one, so gating on argv[0] never fires.
         env = {**env, **build_tool_env(env, appcontainer=True)}
     toolchain = toolchain_for_launch(executable)
     if toolchain is not None:

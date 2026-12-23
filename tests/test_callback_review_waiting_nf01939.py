@@ -1,7 +1,7 @@
 """NF-2026-01939: review_waiting drops dead QUALITY_REVIEW_* cards and shows why
 a failed reviewer failed.
 
-Field report (EntryLink, 0.12.83): every callback_wait reply listed ~20 old
+Field report (downstream project, 0.12.83): every callback_wait reply listed ~20 old
 QUALITY_REVIEW_* entries (other_origin; worker_failed / launch_failed /
 cancelled / timed_out) and a fresh reviewer's worker_failed cause was invisible.
 

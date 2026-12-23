@@ -350,7 +350,7 @@ def _line_slice(text: str, start_line: object, end_line: object) -> tuple[list[s
 
 # NF-2026-01533: a model derives line numbers by counting un-numbered Source
 # Graph text, so a range a few lines off was bound and applied silently (GLM 5.3
-# in EntryLink: shifts 0/-2/-1/-1 with the right replacement text).  Content
+# in a downstream project: shifts 0/-2/-1/-1 with the right replacement text).  Content
 # anchors -- the text of the first and last line the caller means to replace --
 # verify the range, move it by one nearby unique shift, or refuse it.
 _ANCHOR_SHIFT_LIMIT = 16

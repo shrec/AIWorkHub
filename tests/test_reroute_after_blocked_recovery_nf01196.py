@@ -1,6 +1,6 @@
 """NF-2026-01196: reroute a card the manager recovered out of blocked rework.
 
-Field report EntryLink NF-2026-00046 (AIWorkHub 0.12.14): a card rejected for
+Field report NF-2026-00046 (AIWorkHub 0.12.14): a card rejected for
 rework, blocked by its rework attempt and recovered with
 ``recover_blocked_rework`` back to pending cannot be rerouted to another
 runner/model -- ``aiworkhub_task_reroute_launch_identity`` answers

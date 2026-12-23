@@ -1333,7 +1333,7 @@ test("a manager_turn_in_progress reply shows a notice and sends nothing else", (
 });
 
 test("a session_close for the current session pulls status even when the panel is idle", () => {
-  // EntryLink 0.12.26: a callback turn crossed the context threshold while the
+  // A downstream report (0.12.26): a callback turn crossed the context threshold while the
   // panel was idle; the panel stayed on the closed session because only a
   // running panel ever pulled status after a terminal batch.
   const harness = loadWebviewSlice();

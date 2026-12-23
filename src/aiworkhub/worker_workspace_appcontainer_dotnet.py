@@ -65,7 +65,7 @@ _DOTNET_PROJECT_SUFFIXES = (
     ".fsproj",
     ".vbproj",
     ".sln",
-    # The XML solution format. NF-2026-01366 measured EntryLink.Edge.slnx being
+    # The XML solution format. NF-2026-01366 measured a downstream .slnx being
     # skipped as "not a project", which sent the pre-restore to the cwd
     # fallback and restored a different solution entirely.
     ".slnx",
@@ -406,7 +406,7 @@ def _appcontainer_dotnet_prerestore(
     of the same name then adds a SECOND, supplementary restore of the
     AIWorkHub-authored synthetic project, which is how a card that adds a
     project or a ``PackageReference`` to an existing solution gets its packages
-    (EntryLink 003c adds ``apps/edge`` to a canonical ``EntryLink.Edge.slnx``).
+    (a downstream .NET solution adds ``apps/edge`` to a canonical ``.slnx``).
     When the canonical tree lacks the target entirely, that synthetic project is
     the only thing restored.  Either way the candidate XML is read as DATA and
     the candidate file itself never reaches the CLI.  The cwd fallback is

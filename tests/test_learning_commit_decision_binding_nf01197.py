@@ -1,4 +1,4 @@
-"""Regression tests for NF-2026-01197 (field report EntryLink NF-2026-00047).
+"""Regression tests for NF-2026-01197 (field report NF-2026-00047).
 
 A learning commit's "rejected" outcome must bind to a LANDED manager
 disposition for the exact request being committed -- the ``review_feedback``

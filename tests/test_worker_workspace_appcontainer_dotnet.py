@@ -395,7 +395,7 @@ def _write(path: Path, text: str) -> Path:
 def test_slnx_is_recognised_wherever_a_project_suffix_is(tmp_path: Path):
     """Cause 1, at the vocabulary: ``.slnx`` is a project suffix like ``.sln``."""
     assert ".slnx" in dotnet_lane._DOTNET_PROJECT_SUFFIXES
-    directory = _write(tmp_path / "s" / "EntryLink.Edge.slnx", "<Solution />").parent
+    directory = _write(tmp_path / "s" / "SampleApp.Edge.slnx", "<Solution />").parent
     assert dotnet_lane._canonical_project_in(directory)
 
 
@@ -403,7 +403,7 @@ def test_prerestore_restores_a_canonical_slnx_argument(tmp_path, monkeypatch):
     """Cause 1: a ``.slnx`` the canonical tree carries reaches the host restore."""
     workspace = _workspace(tmp_path)
     _write(
-        workspace.repo / "EntryLink.Edge.slnx",
+        workspace.repo / "SampleApp.Edge.slnx",
         '<Solution><Project Path="apps/edge/Edge.csproj" /></Solution>',
     )
     runs: list[tuple[list[str], dict]] = []
@@ -411,7 +411,7 @@ def test_prerestore_restores_a_canonical_slnx_argument(tmp_path, monkeypatch):
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.Edge.slnx"],
+            ["dotnet", "restore", "SampleApp.Edge.slnx"],
             workspace,
             workspace.path,
             workspace.home,
@@ -419,17 +419,17 @@ def test_prerestore_restores_a_canonical_slnx_argument(tmp_path, monkeypatch):
         is None
     )
 
-    assert Path(runs[0][0][2]) == workspace.repo / "EntryLink.Edge.slnx"
+    assert Path(runs[0][0][2]) == workspace.repo / "SampleApp.Edge.slnx"
 
 
 def test_a_named_target_never_restores_a_different_solution_in_the_cwd(
     tmp_path, monkeypatch
 ):
-    """Cause 2: the cwd fallback must never substitute ``EntryLink.sln``."""
+    """Cause 2: the cwd fallback must never substitute ``SampleApp.sln``."""
     workspace = _workspace(tmp_path)
-    _write(workspace.repo / "EntryLink.sln", "Microsoft Visual Studio Solution File")
+    _write(workspace.repo / "SampleApp.sln", "Microsoft Visual Studio Solution File")
     _write(
-        workspace.path / "EntryLink.Edge.slnx",
+        workspace.path / "SampleApp.Edge.slnx",
         '<Solution><Project Path="apps/edge/Edge.csproj" /></Solution>',
     )
     _write(workspace.path / "apps" / "edge" / "Edge.csproj", _EDGE_CSPROJ)
@@ -438,7 +438,7 @@ def test_a_named_target_never_restores_a_different_solution_in_the_cwd(
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.Edge.slnx"],
+            ["dotnet", "restore", "SampleApp.Edge.slnx"],
             workspace,
             workspace.path,
             workspace.home,
@@ -447,7 +447,7 @@ def test_a_named_target_never_restores_a_different_solution_in_the_cwd(
     )
 
     command = runs[0][0]
-    assert not any("EntryLink.sln" in token for token in command)
+    assert not any("SampleApp.sln" in token for token in command)
     assert Path(command[2]).parent == workspace.home / _SEED_DIR
 
 
@@ -489,7 +489,7 @@ def test_the_candidate_closure_follows_references_and_central_versions(
     """A ``.slnx`` closure, a ProjectReference and central package versions."""
     workspace = _workspace(tmp_path)
     _write(
-        workspace.path / "EntryLink.Edge.slnx",
+        workspace.path / "SampleApp.Edge.slnx",
         '<Solution><Folder Name="/apps/">'
         '<Project Path="apps\\edge\\Edge.csproj" /></Folder></Solution>',
     )
@@ -519,7 +519,7 @@ def test_the_candidate_closure_follows_references_and_central_versions(
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.Edge.slnx"],
+            ["dotnet", "restore", "SampleApp.Edge.slnx"],
             workspace,
             workspace.path,
             workspace.home,
@@ -593,7 +593,7 @@ def test_a_named_target_in_neither_tree_is_a_named_environment_reason(
 ):
     """Cause 2 again: a missing named target blocks, it does not fall back."""
     workspace = _workspace(tmp_path)
-    _write(workspace.repo / "EntryLink.sln", "Microsoft Visual Studio Solution File")
+    _write(workspace.repo / "SampleApp.sln", "Microsoft Visual Studio Solution File")
     runs: list[tuple[list[str], dict]] = []
     _install_fake_run(monkeypatch, sink=runs)
 
@@ -746,15 +746,15 @@ def test_no_environment_decision_is_derived_from_candidate_authored_output(
 def test_a_canonical_target_also_seeds_the_project_the_candidate_adds(
     tmp_path, monkeypatch
 ):
-    """EntryLink 003c: the ``.slnx`` is canonical, the card adds ``apps/edge``.
+    """A downstream card: the ``.slnx`` is canonical, the card adds ``apps/edge``.
 
     The canonical restore stays first and unchanged; a second host restore then
     seeds what the candidate added, naming only the AIWorkHub-authored file.
     """
     workspace = _workspace(tmp_path)
-    _write(workspace.repo / "EntryLink.Edge.slnx", "<Solution />")
+    _write(workspace.repo / "SampleApp.Edge.slnx", "<Solution />")
     _write(
-        workspace.path / "EntryLink.Edge.slnx",
+        workspace.path / "SampleApp.Edge.slnx",
         '<Solution><Project Path="apps/edge/Edge.csproj" /></Solution>',
     )
     _write(workspace.path / "apps" / "edge" / "Edge.csproj", _EDGE_CSPROJ)
@@ -763,7 +763,7 @@ def test_a_canonical_target_also_seeds_the_project_the_candidate_adds(
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.Edge.slnx"],
+            ["dotnet", "restore", "SampleApp.Edge.slnx"],
             workspace,
             workspace.path,
             workspace.home,
@@ -772,7 +772,7 @@ def test_a_canonical_target_also_seeds_the_project_the_candidate_adds(
     )
 
     assert len(runs) == 2
-    assert Path(runs[0][0][2]) == workspace.repo / "EntryLink.Edge.slnx"
+    assert Path(runs[0][0][2]) == workspace.repo / "SampleApp.Edge.slnx"
     seed = Path(runs[1][0][2])
     assert seed == workspace.home / _SEED_DIR / dotnet_restore.SEED_PROJECT_NAME
     assert all(str(workspace.path) not in token for token in runs[1][0])
@@ -1092,7 +1092,7 @@ def test_a_supplementary_seed_still_refuses_unsafe_candidate_xml(
 
 
 _EDGE_SLNF = (
-    '{"solution": {"path": "EntryLink.sln",'
+    '{"solution": {"path": "SampleApp.sln",'
     ' "projects": ["apps/edge/Edge.csproj"]}}'
 )
 # A classic solution row for a project the card deleted from the worktree.
@@ -1115,14 +1115,14 @@ def test_a_canonical_slnf_target_is_not_blocked_by_the_kind_gate(
     canonical ``.slnf`` validation.
     """
     workspace = _workspace(tmp_path)
-    _write(workspace.repo / "EntryLink.Edge.slnf", _EDGE_SLNF)
-    _write(workspace.path / "EntryLink.Edge.slnf", _EDGE_SLNF)
+    _write(workspace.repo / "SampleApp.Edge.slnf", _EDGE_SLNF)
+    _write(workspace.path / "SampleApp.Edge.slnf", _EDGE_SLNF)
     runs: list[tuple[list[str], dict]] = []
     _install_fake_run(monkeypatch, sink=runs)
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.Edge.slnf"],
+            ["dotnet", "restore", "SampleApp.Edge.slnf"],
             workspace,
             workspace.path,
             workspace.home,
@@ -1131,7 +1131,7 @@ def test_a_canonical_slnf_target_is_not_blocked_by_the_kind_gate(
     )
 
     assert len(runs) == 1
-    assert Path(runs[0][0][2]) == workspace.repo / "EntryLink.Edge.slnf"
+    assert Path(runs[0][0][2]) == workspace.repo / "SampleApp.Edge.slnf"
 
 
 def test_a_project_the_card_deleted_does_not_block_a_canonical_solution(
@@ -1144,16 +1144,16 @@ def test_a_project_the_card_deleted_does_not_block_a_canonical_solution(
     -- instead of this seed filing it as an environment block.
     """
     workspace = _workspace(tmp_path)
-    _write(workspace.repo / "EntryLink.sln", _SLN_LISTING_OLD)
+    _write(workspace.repo / "SampleApp.sln", _SLN_LISTING_OLD)
     _write(workspace.repo / "libs" / "Old.csproj", "<Project />")
     # The candidate copy still lists libs/Old.csproj; the card deleted the file.
-    _write(workspace.path / "EntryLink.sln", _SLN_LISTING_OLD)
+    _write(workspace.path / "SampleApp.sln", _SLN_LISTING_OLD)
     runs: list[tuple[list[str], dict]] = []
     _install_fake_run(monkeypatch, sink=runs)
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.sln"],
+            ["dotnet", "restore", "SampleApp.sln"],
             workspace,
             workspace.path,
             workspace.home,
@@ -1162,7 +1162,7 @@ def test_a_project_the_card_deleted_does_not_block_a_canonical_solution(
     )
 
     assert len(runs) == 1
-    assert Path(runs[0][0][2]) == workspace.repo / "EntryLink.sln"
+    assert Path(runs[0][0][2]) == workspace.repo / "SampleApp.sln"
 
 
 def test_a_strict_seed_still_names_a_project_the_solution_lists_but_lacks(
@@ -1170,13 +1170,13 @@ def test_a_strict_seed_still_names_a_project_the_solution_lists_but_lacks(
 ):
     """Nothing else seeds a candidate-only solution, so the row still refuses."""
     workspace = _workspace(tmp_path)
-    _write(workspace.path / "EntryLink.sln", _SLN_LISTING_OLD)
+    _write(workspace.path / "SampleApp.sln", _SLN_LISTING_OLD)
     runs: list[tuple[list[str], dict]] = []
     _install_fake_run(monkeypatch, sink=runs)
 
     assert (
         dotnet_lane._appcontainer_dotnet_prerestore(
-            ["dotnet", "restore", "EntryLink.sln"],
+            ["dotnet", "restore", "SampleApp.sln"],
             workspace,
             workspace.path,
             workspace.home,

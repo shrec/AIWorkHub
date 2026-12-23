@@ -1293,7 +1293,7 @@ def test_failed_live_source_graph_calls_void_injected_orientation(
 ):
     """Injected orientation is the COORDINATOR's own pre-launch query.
 
-    NF-2026-01370 (b), measured on EntryLink 006a: a worker whose live
+    NF-2026-01370 (b), measured on a downstream card: a worker whose live
     Source Graph calls ALL failed (failed >= 1, successful 0, live 0) still
     had the gate satisfied by ``supervisor_injected_orientation``, so an
     attempt that discovered nothing read as fully oriented. The gate now

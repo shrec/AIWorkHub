@@ -3629,9 +3629,9 @@ def test_appcontainer_validation_seeds_a_candidate_only_slnx_target(
     result, launches, prerestores, _declared, workspace = _run_dotnet_lane_validation(
         tmp_path,
         monkeypatch,
-        ["dotnet", "restore", "EntryLink.Edge.slnx"],
+        ["dotnet", "restore", "SampleApp.Edge.slnx"],
         candidate_files={
-            "EntryLink.Edge.slnx": (
+            "SampleApp.Edge.slnx": (
                 '<Solution><Project Path="apps/edge/Edge.csproj" /></Solution>'
             ),
             "apps/edge/Edge.csproj": (
@@ -3657,7 +3657,7 @@ def test_appcontainer_validation_seeds_a_candidate_only_slnx_target(
 
 
 # ---------------------------------------------------------------------------
-# NF-2026-01337 / EntryLink NF-44: the Windows build environment reaches the
+# NF-2026-01337 / NF-44: the Windows build environment reaches the
 # container and the worker, and no other backend
 # ---------------------------------------------------------------------------
 
@@ -3726,7 +3726,7 @@ def test_worker_launch_env_adds_the_build_overlay_for_one_backend_only(
 def test_appcontainer_validation_carries_the_build_overlay_for_every_command(
     tmp_path: Path, monkeypatch, python_script
 ) -> None:
-    """EntryLink 006a validates through a python script that itself spawns cmake.
+    """A downstream card validates through a python script that itself spawns cmake.
 
     Gating the overlay on ``argv[0]`` would therefore never fire for the case
     that needs it, so the lane applies it to every command on Windows.
@@ -3761,7 +3761,7 @@ def test_appcontainer_validation_carries_the_build_overlay_for_every_command(
         interpreter = venv / "Scripts" / "python.exe"
         interpreter.write_bytes(b"MZ")
         (venv / "pyvenv.cfg").write_text(f"home = {base}\n", encoding="utf-8")
-        argv = [str(interpreter), "validate_entrylink_006a.py"]
+        argv = [str(interpreter), "validate_sampleapp.py"]
     declared = {"HOME": str(home), "TEMP": str(scratch), "PATH": "x"}
 
     worker_workspace._run_appcontainer_validation(

@@ -1,6 +1,6 @@
 """NF-2026-01370 (a): a zero-delta rework is blocked, never ``review_ready``.
 
-The measured defect on EntryLink 006a: a provider-relaunched rework attempt
+The measured defect on a downstream card: a provider-relaunched rework attempt
 that edited nothing still reached ``review_ready``.
 ``worker_workspace.validate_required_outputs`` counts the SEALED inherited
 predecessor delta as a change -- correct for a ``validation_only_replay``,

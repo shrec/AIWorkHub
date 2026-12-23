@@ -1630,7 +1630,7 @@ def test_crash_retry_packet_bounds_large_inherited_path_list_nf01347(
     failing = [
         {
             "returncode": 1,
-            "argv": ["dotnet", "test", f"tests/EntryLink.Edge.Tests/Suite{i}.csproj"],
+            "argv": ["dotnet", "test", f"tests/SampleApp.Edge.Tests/Suite{i}.csproj"],
             "stderr_tail": f"Assert.Equal() Failure {i}: " + ("expected local-cloud " * 60),
         }
         for i in range(12)
@@ -1641,7 +1641,7 @@ def test_crash_retry_packet_bounds_large_inherited_path_list_nf01347(
         review={"target_state": "validation_failed", "error": "validation_failed"},
     )
     paths = tuple(
-        f"src/EntryLink.Edge/LocalCloud/Feature{i:03d}/LocalCloudEdgeSyncService.cs"
+        f"src/SampleApp.Edge/LocalCloud/Feature{i:03d}/LocalCloudEdgeSyncService.cs"
         for i in range(108)
     )
     workspace = replace(workspace, inherited_rework_paths=paths)

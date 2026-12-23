@@ -3,7 +3,7 @@
 NF-2026-01533 (measured): models derive 1-based line numbers by counting
 un-numbered Source Graph text, and ``prepare`` bound whatever range it was
 handed, so a range a few lines off was applied silently -- GLM 5.3 in
-EntryLink shifted 0/-2/-1/-1 with the correct replacement text.  The caller
+a downstream project shifted 0/-2/-1/-1 with the correct replacement text.  The caller
 now passes the exact text of the first and last line it means to replace;
 ``semantic_edit.prepare_line_target`` is the one definition that keeps,
 relocates or refuses the range, and every surface passes the anchors through.
