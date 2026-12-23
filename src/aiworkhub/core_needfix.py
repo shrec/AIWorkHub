@@ -817,6 +817,7 @@ def needfix_convert(
             skill_task_family=card.get("skill_task_family"),
             custom_template_escape=task_templates.AUDITED_CUSTOM_ESCAPE,
             evidence=evidence,
+            **({"blind": card["blind"]} if "blind" in card else {}),  # NF-2026-03051
         )
 
     def _task_card_builder(needfix_snapshot: dict[str, Any]) -> dict[str, Any]:

@@ -138,6 +138,7 @@ def _create_payload_from_card(existing_card: Mapping[str, Any]) -> dict[str, Any
             if isinstance(existing_card.get("token_budget"), dict)
             else None
         ),
+        "blind": existing_context.get("blind") is True,  # NF-2026-03051
         **{key: existing_card.get(key) for key in (
             "template_provenance", "wave_goal_binding", "resource_class",
             *host_validation_stage.HOST_FIELDS)},
@@ -243,6 +244,7 @@ def create_task(
     checkout: str | None = None,
     evidence: str | None = None,
     resource_class: str | None = None,
+    blind: bool | None = None,
 ) -> dict[str, Any]:
     """Create one new canonical task card for the verified manager chat.
 
@@ -595,6 +597,8 @@ def create_task(
         host_fields = card_host_fields(host_commands, host_sweep)
         from .host_heavy_slots import resource_class_fields  # NF-2026-03041, opt-in
         resource_fields = resource_class_fields(resource_class)
+        if blind is not None and not isinstance(blind, bool):  # NF-2026-03051
+            raise ValueError("project_context.blind_must_be_bool")
     except ValueError as exc:
         return {**_lifecycle_error(str(exc), 2), **getattr(exc, "fields", {})}
     # NF-2026-02999: a read_first path absent from the repository can never be
@@ -1244,9 +1248,8 @@ def create_task(
             if max_live_tokens is not None
             else None
         ),
-        # ``project_context`` also accepts ``"blind": true`` (bool, default
-        # false; see create_task's docstring). Unset here, so a created card's
-        # contract is unchanged.
+        # ``project_context.blind`` (NF-2026-03051): written only when true, so a
+        # card created without it keeps exactly the contract it always had.
         "project_context": {
             "required": True,
             "task_type": task_type,
@@ -1260,6 +1263,7 @@ def create_task(
             "session": {"topic": session_topic, "limit": 8},
             "ai_memory": {"query": semantic_query, "limit": 5},
             "kb": {"query": semantic_query, "limit": 5},
+            **({"blind": True} if blind is True else {}),
         },
     }
 
@@ -1304,6 +1308,7 @@ def create_task(
         **{"read_roots": read_roots2, "deny_read": deny_read2},
         **dict.fromkeys(HOST_FIELDS), **host_fields,
         "resource_class": resource_fields.get("resource_class"),  # NF-2026-03041
+        "blind": blind is True,  # NF-2026-03051
         "materialize": materialize2,
         "checkout": checkout2,
         "immutable_inputs": immutable_inputs2,

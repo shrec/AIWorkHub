@@ -5956,6 +5956,12 @@ def aiworkhub_task_create(
         "after the objective. The objective keeps its own limit. Omit for none.",
         ["pytest tests/test_export.py::test_retry fails: TimeoutError after 1 attempt"],
     )] = None,
+    blind: typing.Annotated[bool, _task_create_hint(
+        "true writes project_context.blind on the card: the worker sees only its own "
+        "contract (no injected context; AI memory, KB and session reads refused). A "
+        "non-boolean is refused with project_context.blind_must_be_bool. Default false.",
+        [True],
+    )] = False,
 ) -> dict[str, Any]:
     """MANAGER WRITE: create one new canonical repo-local task card.
 
@@ -6064,6 +6070,7 @@ def aiworkhub_task_create(
         **({"materialize": materialize} if materialize is not None else {}),
         **({"checkout": checkout} if checkout is not None else {}),
         **({"evidence": evidence} if evidence is not None else {}),
+        **({"blind": blind} if blind is not False else {}),  # NF-2026-03051
     )
     return _task_create_receipt(created, echo_card=echo_card)
 
@@ -6197,6 +6204,7 @@ def aiworkhub_task_create_from_template(
     skill_path_scope: str | None = None,
     echo_card: bool = False,
     wave_goal_binding: dict[str, Any] | None = None,
+    blind: bool = False,
 ) -> dict[str, Any]:
     """MANAGER WRITE: create one task from an authenticated template.
 
@@ -6261,6 +6269,7 @@ def aiworkhub_task_create_from_template(
         skill_path_scope: Repo-relative path or symbol that scopes skill selection; absolute paths and '..' are refused. Derivable from the write set, so it may be omitted.
         echo_card: Set true to return the full CLI envelope with the persisted card in stdout instead of the compact creation receipt. Default false.
         wave_goal_binding: Exactly {roadmap_id, goal_id, predecessor_task_id}: makes this card the active wave goal's current task in place of the predecessor. Never inferred; a malformed binding is refused. Omit for none.
+        blind: true writes project_context.blind on the card: the worker sees only its contract (no injected context, no AI memory/KB/session reads). A non-boolean is refused with project_context.blind_must_be_bool. Default false.
     """
     try:
         # The language-neutral template has no generated validation: its
@@ -6378,6 +6387,7 @@ def aiworkhub_task_create_from_template(
             if wave_goal_binding is not None
             else {}
         ),
+        **({"blind": blind} if blind is not False else {}),  # NF-2026-03051
     )
     original_title_length = (
         task_templates.clip_title(title.strip())[1] if isinstance(title, str) else None

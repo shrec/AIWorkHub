@@ -4529,7 +4529,8 @@ _TASK_PLAN_STR_FIELDS: tuple[str, ...] = (
     "risk_tier",
     "difficulty",
 )
-_TASK_PLAN_BOOL_FIELDS: tuple[str, ...] = ("callback_required", "read_only")
+# NF-2026-03051: ``blind`` writes project_context.blind on the converted card.
+_TASK_PLAN_BOOL_FIELDS: tuple[str, ...] = ("callback_required", "read_only", "blind")
 _TASK_PLAN_INT_FIELDS: tuple[str, ...] = ("max_live_tokens",)
 # NF-2026-02677: parsed by host_validation_stage.card_host_fields, not by the
 # generic list/str checks, so they are the only non-generic allowed fields.
