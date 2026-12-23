@@ -943,6 +943,7 @@ from . import toolchain_registry
 from . import quality_calibration
 from . import mcp_summary_folds
 from . import evidence_paging
+from . import server_ext5
 from . import manager_card_amend
 from . import validation_failed_packet
 from . import repo_policy
@@ -2370,7 +2371,8 @@ def _request_id_for_tool(
     if require_task_id and not shown_task.strip():
         return "", "", {"ok": False, "tool": tool, "error": "task_id_required"}
     if request_id:
-        return request_id, "caller", None
+        full, prefix_refusal = server_ext5.resolve_request_id_prefix(request_id, tool)
+        return full, "caller", prefix_refusal
     if not shown_task.strip():
         return "", "", {"ok": False, "tool": tool, "error": "request_id_or_task_id_required"}
     resolved, source = _resolve_task_request_id(task_id, prefer=prefer)
