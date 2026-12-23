@@ -58,6 +58,15 @@ _ATTEMPT_MARKER = b'"reasoning_context_attempt"'
 _REVIEW_READY_MARKER = b'"finalization_duration_ms"'
 # The isolated launch's running event records its plan's advisor decision under this key.
 _ADVISOR_MARKER = b'"advisor_status"'
+# A native CLI launch's running event records the applied effort under this key.
+_LAUNCH_MARKER = b'"reasoning_effort"'
+_LAUNCH_EFFORT_FIELDS = (
+    "applied", "applied_key", "context_capacity", "profile", "provider_family", "status",
+)
+_LAUNCH_STAMP_FIELDS = ("timestamp", "started_at", "created_at")
+# The provider's own name for the effort option, by the receipt's provider_family.
+_NATIVE_EFFORT_OPTION = {"claude": "effort", "codex": "model_reasoning_effort"}
+_NATIVE_CAPACITY_SOURCE = "native_launch_receipt"
 ADVISOR_SCHEMA_ID = "aiworkhub.advisor_outcome_partition.v1"
 # What the launch records for a route that makes no advisor decision.
 ADVISOR_STATUS_NOT_APPLICABLE = "not_applicable"
@@ -176,6 +185,9 @@ class AttemptEvidence:
     truncation_causes: tuple[str, ...] = ()
     # Finalization timings of ``review_ready`` rows, read in the same pass as ``rows``.
     review_ready_rows: tuple[Mapping[str, Any], ...] = ()
+    # Running launch events carrying a ``reasoning_effort`` mapping (native CLI routes), read in
+    # the same pass; the arm of a request that wrote no ``reasoning_context_attempt`` receipt.
+    launch_rows: tuple[Mapping[str, Any], ...] = ()
     # ``{request_id, advisor_status}`` of every event that recorded one, read in the same pass.
     advisor_rows: tuple[Mapping[str, Any], ...] = ()
     advisor_rows_truncated: bool = False
@@ -577,6 +589,48 @@ def _task_risk(card: Mapping[str, Any]) -> str:
     return risk if risk in _RISK_TIERS else "unknown"
 
 
+def _native_launch_verdict(
+    task_id: str, launch: Mapping[str, Any] | None, ready: Mapping[str, Any] | None
+) -> _Verdict:
+    """Join a native CLI request to the effort its launch event recorded, or type why not.
+
+    The effort is read from the launch receipt only; nothing here infers or defaults one.
+    """
+
+    if launch is None:
+        return _Verdict("attempt_receipt_not_written_by_route")
+    owner = launch.get("task_id")
+    if not isinstance(owner, str) or not owner:
+        return _Verdict("attempt_receipt_malformed", "launch_task_missing")
+    ready_owner = ready.get("task_id") if ready is not None else None
+    if owner != task_id or (ready_owner is not None and ready_owner != task_id):
+        return _Verdict("attempt_identity_foreign")
+    effort = launch.get("reasoning_effort")
+    if not isinstance(effort, Mapping):
+        return _Verdict("attempt_receipt_malformed", "launch_effort_missing")
+    if effort.get("applied") is not True:
+        return _Verdict("attempt_receipt_malformed", "launch_effort_not_applied")
+    names = tuple(launch.get(key) for key in _IDENTITY_NAMES)
+    if not all(isinstance(name, str) and name for name in names):
+        return _Verdict("attempt_receipt_malformed", "launch_identity_missing")
+    option = _NATIVE_EFFORT_OPTION.get(effort.get("provider_family"))
+    if option is None:
+        return _Verdict("attempt_receipt_malformed", "launch_provider_family_unknown")
+    setting = (effort.get("profile"), effort.get("status"), option, effort.get("applied_key"))
+    if not all(isinstance(item, str) and item for item in (setting[0], setting[1], setting[3])):
+        return _Verdict("attempt_receipt_malformed", "launch_effort_incomplete")
+    capacity = effort.get("context_capacity")
+    usage = ready.get("usage") if ready is not None else None
+    return _Verdict(joined=_Joined(
+        names[0],
+        names[1],
+        setting,
+        (capacity if type(capacity) is int and capacity >= 0 else None, _NATIVE_CAPACITY_SOURCE),
+        _observed_cost(usage),
+        _observed_tokens(usage),
+    ))
+
+
 def _task_verdict(
     task_id: str,
     acceptance: _Acceptance,
@@ -585,23 +639,30 @@ def _task_verdict(
     cards: TaskCardEvidence,
     repository_id: str,
     ready_requests: frozenset[str] = frozenset(),
+    launches: Mapping[str, Mapping[str, Any]] | None = None,
+    ready_rows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> _Verdict:
     """Type one decided task: joined to its exact attempt and matchable, or excluded."""
 
     if not attempts.available:
         return _Verdict("attempt_ledger_unavailable")
-    row = indexed.get(acceptance.request_id)
-    if row is None:
+    request_id = acceptance.request_id
+    row = indexed.get(request_id)
+    if row is not None:
+        verdict = _attempt_verdict(task_id, acceptance, row, repository_id)
+    elif request_id in ready_requests:
         # NF-2026-00985: a request whose terminal ``review_ready`` line was read but carries no
         # receipt ran on a route that writes none (only VS Code LM launches do); it was not
         # missed by the scan, so it is neither ``missing`` nor ``outside_scan_bound``.
-        if acceptance.request_id in ready_requests:
-            return _Verdict("attempt_receipt_not_written_by_route")
+        # NF-2026-00949: a native CLI launch's own event names the effort it applied.
+        verdict = _native_launch_verdict(
+            task_id, (launches or {}).get(request_id), (ready_rows or {}).get(request_id)
+        )
+    else:
         # Only a complete scan can call an absent row missing; a cut scan can only say UNKNOWN.
         return _Verdict(
             "attempt_receipt_outside_scan_bound" if attempts.truncated else "attempt_receipt_missing"
         )
-    verdict = _attempt_verdict(task_id, acceptance, row, repository_id)
     if verdict.joined is None:
         return verdict
     # An unread card store says nothing about family or risk; only a read card can lack them.
@@ -843,11 +904,13 @@ def _compare_matched_outcomes(
         row["request_id"] for row in attempts.review_ready_rows
         if isinstance(row.get("request_id"), str) and row["request_id"]
     )
+    launches, _ = _index_attempts(attempts.launch_rows)
+    ready_rows, _ = _index_attempts(attempts.review_ready_rows, "finished_at")
     for task_id in selected:
         if task_id in accepted:
             verdict = _task_verdict(
                 task_id, accepted[task_id], indexed, attempts, cards, repository_id,
-                ready_requests,
+                ready_requests, launches, ready_rows,
             )
         else:
             verdict = _Verdict(unjoined[task_id])
@@ -1420,11 +1483,32 @@ def _project_review_ready_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
+def _project_launch_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The launch event's identity and its reasoning_effort receipt, scalar fields only."""
+
+    effort = row["reasoning_effort"]
+    stamp = next(
+        (row[name] for name in _LAUNCH_STAMP_FIELDS if isinstance(row.get(name), str)), None
+    )
+    return {
+        "request_id": row.get("request_id"),
+        "task_id": row.get("task_id"),
+        "adapter_id": row.get("adapter_id"),
+        "model": row.get("model"),
+        "timestamp": stamp,
+        "reasoning_effort": {
+            name: effort.get(name) for name in _LAUNCH_EFFORT_FIELDS
+            if isinstance(effort.get(name), (str, int, bool, type(None)))
+        },
+    }
+
+
 def _collect_ledger_row(
     line: bytes,
     rows: list[dict[str, Any]] | None,
     review_ready: list[dict[str, Any]] | None,
     advisor: list[dict[str, Any]] | None = None,
+    launch: list[dict[str, Any]] | None = None,
 ) -> None:
     """Parse one marked line once; a ``None`` target means its marker was not on the line."""
 
@@ -1446,6 +1530,13 @@ def _collect_ledger_row(
             "request_id": row["request_id"],
             "advisor_status": status if isinstance(status, str) else None,
         })
+    # A native CLI launch's running event is the only place its applied effort is written.
+    if (
+        launch is not None
+        and row.get("state") == "running"
+        and isinstance(row.get("reasoning_effort"), Mapping)
+    ):
+        launch.append(_project_launch_row(row))
 
 
 class _RangeScan(NamedTuple):
@@ -1457,6 +1548,7 @@ class _RangeScan(NamedTuple):
     committed_oversized: int
     review_ready: list[dict[str, Any]]
     advisor: list[dict[str, Any]]
+    launch: list[dict[str, Any]]
 
 
 def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -> _RangeScan:
@@ -1474,6 +1566,7 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
     oversized = committed_oversized = 0
     review_ready: list[dict[str, Any]] = []
     advisor: list[dict[str, Any]] = []
+    launch: list[dict[str, Any]] = []
     discarded_tail = False
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "rb") as handle:
@@ -1503,23 +1596,26 @@ def _scan_range(path: Path, start: int, size: int, rows: list[dict[str, Any]]) -
                 attempt = _ATTEMPT_MARKER in line
                 ready = _REVIEW_READY_MARKER in line
                 advised = _ADVISOR_MARKER in line
-                if attempt or ready or advised:
+                launched = _LAUNCH_MARKER in line
+                if attempt or ready or advised or launched:
                     _collect_ledger_row(
                         line,
                         rows if attempt else None,
                         review_ready if ready else None,
                         advisor if advised else None,
+                        launch if launched else None,
                     )
         grew = bool(handle.read(1))
     return _RangeScan(
         consumed, oversized, discarded_tail, grew, committed, committed_oversized, review_ready,
-        advisor,
+        advisor, launch,
     )
 
 
 # 4: review_ready rows carry the terminal event's usage, so an older cache is rescanned.
 # 5: that usage keeps the advisor call count and cost share.
-_SEGMENT_CACHE_VERSION = 5
+# 6: segments also keep the launch rows that carry a reasoning_effort receipt.
+_SEGMENT_CACHE_VERSION = 6
 _SEGMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _SEGMENT_CACHE_INT_FIELDS = ("size", "mtime_ns", "ino", "row_limit", "committed",
                              "committed_oversized", "oversized")
@@ -1541,13 +1637,15 @@ def _valid_cache_entry(entry: Any) -> bool:
     # An entry written before advisor rows were collected lacks them: it is rescanned, never
     # served as a segment that recorded no advisor decision.
     advisor = entry.get("advisor")
+    launch = entry.get("launch")
     return (
         entry["committed"] <= entry["size"]
         and entry["committed_oversized"] <= entry["oversized"]
         and isinstance(rows, list)
         and isinstance(ready, list)
         and isinstance(advisor, list)
-        and all(isinstance(row, dict) for row in (*rows, *ready, *advisor))
+        and isinstance(launch, list)
+        and all(isinstance(row, dict) for row in (*rows, *ready, *advisor, *launch))
     )
 
 
@@ -1659,6 +1757,7 @@ def read_attempt_evidence(
     entries: dict[str, dict[str, Any]] = {}
     rows: list[dict[str, Any]] = []
     review_ready: list[dict[str, Any]] = []
+    launch: list[dict[str, Any]] = []
     advisor: list[dict[str, Any]] = []
     advisor_cut = False
     scanned = bytes_scanned = oversized = 0
@@ -1682,6 +1781,7 @@ def read_attempt_evidence(
                 segment_rows, skipped = list(entry["rows"]), entry["oversized"]
                 segment_ready = list(entry["review_ready"])
                 segment_advisor = list(entry["advisor"])
+                segment_launch = list(entry["launch"])
                 changed = entry["discarded_tail"]
                 entries[key] = entry
             else:
@@ -1713,6 +1813,7 @@ def read_attempt_evidence(
                 scan = _scan_range(segment, start, size, segment_rows)
                 segment_ready = [*(resume["review_ready"] if resume else ()), *scan.review_ready]
                 segment_advisor = [*(resume["advisor"] if resume else ()), *scan.advisor]
+                segment_launch = [*(resume["launch"] if resume else ()), *scan.launch]
                 consumed = scan.end - start
                 skipped = (resume["committed_oversized"] if resume else 0) + scan.oversized
                 changed = scan.discarded_tail or scan.end != size or scan.grew
@@ -1729,7 +1830,7 @@ def read_attempt_evidence(
                         ),
                         "oversized": skipped, "discarded_tail": scan.discarded_tail,
                         "rows": segment_rows, "review_ready": segment_ready,
-                        "advisor": segment_advisor,
+                        "advisor": segment_advisor, "launch": segment_launch,
                     }
         except OSError:
             # Older segments are still read, so the skipped rows may be any request's newest.
@@ -1737,6 +1838,7 @@ def read_attempt_evidence(
             continue
         rows.extend(segment_rows)
         review_ready.extend(segment_ready)
+        launch.extend(segment_launch)
         # Advisor rows are bounded on their own: past the bound older segments' decisions are
         # dropped and reported, and the attempt receipts are read exactly as before.
         if not advisor_cut:
@@ -1756,7 +1858,7 @@ def read_attempt_evidence(
             # may be joined across that gap.
             break
         # A segment is read whole, so the newest rows are never the ones a row bound drops.
-        if len(rows) > MAX_LEDGER_ROWS or len(review_ready) > MAX_LEDGER_ROWS:
+        if any(len(kept) > MAX_LEDGER_ROWS for kept in (rows, review_ready, launch)):
             causes.add("row_bound")
             break
     if cache_path is not None:
@@ -1782,6 +1884,7 @@ def read_attempt_evidence(
         oversized_rows=oversized,
         truncation_causes=tuple(sorted(causes)),
         review_ready_rows=tuple(review_ready),
+        launch_rows=tuple(launch),
         advisor_rows=tuple(advisor),
         advisor_rows_truncated=advisor_cut,
     )
