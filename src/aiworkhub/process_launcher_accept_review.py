@@ -3459,16 +3459,52 @@ def supplemental_rounds_exhausted(reviewers: list[dict[str, Any]]) -> set[str]:
 NEIGHBOUR_PATH_SKIPPED = "skipped_certain_refusal"
 
 
+def correction_clearable_blind_lenses(
+    reviewers: list[dict[str, Any]],
+    reviewer_request_ids: list[str] | None,
+    gate_check_ids: frozenset[str],
+) -> frozenset[str]:
+    """NF-2026-01189: lenses a correction's repaired gate check MAY still clear.
+
+    A lens whose selected, usable report has every finding a ``process_limit``
+    one citing a check in ``gate_check_ids``
+    (``quality_evidence.report_correction_cleared_checks``, the one rule the
+    gate's fold reads too). It decides nothing: it only keeps
+    :func:`certain_blind_refusal` from calling that lens' refusal certain
+    before the gate has measured the check green, so it can only make the
+    accept skip LESS. Empty for no ids.
+    """
+    if not gate_check_ids:
+        return frozenset()
+    rows = [
+        row
+        for row in select_accept_reviewer_set(reviewers, reviewer_request_ids)["rows"]
+        if row.get("usable")
+    ]
+    reports, _unreachable = reviewer_hub_inspection.blind_inputs(rows)
+    return frozenset(
+        str(report["lens"])
+        for report in reports
+        if isinstance(report, Mapping)
+        and isinstance(report.get("lens"), str)
+        and quality_evidence.report_correction_cleared_checks(report, gate_check_ids)
+    )
+
+
 def certain_blind_refusal(
-    blockers: list[Mapping[str, Any]], reviewers: list[dict[str, Any]]
+    blockers: list[Mapping[str, Any]],
+    reviewers: list[dict[str, Any]],
+    exempt_lenses: frozenset[str] = frozenset(),
 ) -> str:
     """NF-2026-02667: the fold's error for a blind lens with no round left, else ``""``.
 
     The accept fold's ``reviewer_could_not_inspect`` blocker of a lens
     :func:`supplemental_rounds_exhausted` names: the gate refuses it with no
     round to launch, so the neighbour stage before that refusal buys nothing.
+    NF-2026-01189: a lens in ``exempt_lenses``
+    (:func:`correction_clearable_blind_lenses`) is never certain.
     """
-    exhausted = supplemental_rounds_exhausted(reviewers)
+    exhausted = supplemental_rounds_exhausted(reviewers) - exempt_lenses
     for blocker in blockers:
         if blocker.get("kind") == "reviewer_could_not_inspect" and blocker.get(
             "lens"
@@ -5258,6 +5294,8 @@ ACCEPT_REVIEW_LOCAL_NAMES: tuple[str, ...] = (
     "_ACCEPT_PHASE_RECORDER",
     # NF-2026-02667: the certain blind-lens refusal that skips the neighbour stage.
     "certain_blind_refusal",
+    # NF-2026-01189: lenses a correction's repaired gate check may still clear.
+    "correction_clearable_blind_lenses",
     "NEIGHBOUR_PATH_SKIPPED",
     # NF-2026-02664: the already-decided finding filter for needfix_candidates.
     "drop_decided_needfix_candidates",
@@ -6920,8 +6958,29 @@ def accept_review(
             # before that refusal (needfix-NF-2026-02641): the stage is skipped,
             # the gate still refuses with its own reason and supplemental record,
             # and a gate that unexpectedly passes refuses on the skip (fail closed).
+            # NF-2026-01189: the sealed-FAILED gate checks a validated correction
+            # repaired. Only the gate's own fold may clear a lens with them (it
+            # measures each check green); here they merely stop the stage skip
+            # from calling such a lens' refusal "certain" before the gate runs.
+            correction_cleared_gate_checks: frozenset[str] = frozenset()
+            if correction_record is not None:
+                sealed_evidence = terminal_review.get("evidence")
+                correction_cleared_gate_checks = quality_evidence.correction_gate_check_ids(
+                    sealed_evidence.get("quality_gate")
+                    if isinstance(sealed_evidence, Mapping)
+                    else None,
+                    [
+                        relative
+                        for relative in correction_record["paths"]
+                        if relative not in (correction_record.get(DELETED_PATHS_KEY) or ())
+                    ],
+                )
             neighbour_skip_reason = certain_blind_refusal(
-                accept_fold["blockers"], reviewers
+                accept_fold["blockers"],
+                reviewers,
+                exempt_lenses=correction_clearable_blind_lenses(
+                    reviewers, reviewer_request_ids, correction_cleared_gate_checks
+                ),
             )
             # NF-2026-02586: the identity of the exact tree the finalizer
             # validated, measured before any corrected byte lands, so a
@@ -7686,6 +7745,14 @@ def accept_review(
                     **(
                         {"corrected_finding_ids": reviewer_corrected_ids}
                         if reviewer_corrected_ids
+                        else {}
+                    ),
+                    # NF-2026-01189: the sealed-failed gate checks the validated
+                    # correction repaired; the gate's fold still requires each to
+                    # be green in THIS run before it clears anything.
+                    **(
+                        {"corrected_gate_check_ids": correction_cleared_gate_checks}
+                        if correction_cleared_gate_checks
                         else {}
                     ),
                     # NF-2026-02308: reviewers the hub MEASURED as never having

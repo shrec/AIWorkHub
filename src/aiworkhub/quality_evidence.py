@@ -2031,6 +2031,78 @@ def reviewer_report_blind_branch(
     return None
 
 
+#: NF-2026-01189: the one gate-check family whose id names its own path
+#: (``builtin:syntax:<relative path>``), so a correction's paths decide it.
+CORRECTABLE_GATE_CHECK_PREFIX = "builtin:syntax:"
+#: Rows of a sealed gate read; a longer list is truncated, which only drops ids.
+MAX_CORRECTABLE_GATE_ROWS = 512
+
+
+def correction_gate_check_ids(
+    sealed_gate: Any, corrected_paths: Iterable[str]
+) -> frozenset[str]:
+    """NF-2026-01189: sealed-FAILED ``builtin:syntax`` checks on a corrected path.
+
+    ``sealed_gate`` is the candidate's own sealed ``quality_gate`` record. An id
+    is returned only when its sealed row FAILED and the path it names is one the
+    validated correction changed, so a check that never failed, or sits on an
+    untouched path, can never be named. Absent, malformed or empty input yields
+    the empty set (no lift). Whether the check is green NOW is measured later,
+    by :func:`fold_quality_verdict`, never here. No I/O.
+    """
+
+    rows = sealed_gate.get("checks") if isinstance(sealed_gate, Mapping) else None
+    paths = frozenset(path for path in corrected_paths if isinstance(path, str) and path)
+    if not isinstance(rows, (list, tuple)) or not paths:
+        return frozenset()
+    ids: set[str] = set()
+    for row in rows[:MAX_CORRECTABLE_GATE_ROWS]:
+        check_id = row.get("check_id") if isinstance(row, Mapping) else None
+        if (
+            isinstance(check_id, str)
+            and check_id.startswith(CORRECTABLE_GATE_CHECK_PREFIX)
+            and row.get("status") == STATUS_FAILED
+            and check_id[len(CORRECTABLE_GATE_CHECK_PREFIX) :] in paths
+        ):
+            ids.add(check_id)
+    return frozenset(ids)
+
+
+def report_correction_cleared_checks(
+    report: Any, corrected_gate_check_ids: Iterable[str]
+) -> tuple[str, ...]:
+    """NF-2026-01189: the corrected checks that account for ALL of ``report``'s findings.
+
+    Non-empty only when the report has findings and EVERY one is a
+    ``process_limit`` finding whose ``evidence_reference`` is a ``check`` naming
+    an id in ``corrected_gate_check_ids``: then the report's blindness is
+    provably the corrected check's. One finding of any other kind, one citing
+    another check or nothing, or no findings at all returns ``()``. No I/O.
+    """
+
+    ids = frozenset(corrected_gate_check_ids or ())
+    findings = report.get("findings") if isinstance(report, Mapping) else None
+    if not ids or not isinstance(findings, list) or not findings:
+        return ()
+    cited: set[str] = set()
+    for finding in findings:
+        if (
+            not isinstance(finding, Mapping)
+            or finding.get("disposition") != FINDING_DISPOSITION_PROCESS_LIMIT
+        ):
+            return ()
+        reference = finding.get("evidence_reference")
+        check_id = (
+            reference.get("check_id")
+            if isinstance(reference, Mapping) and reference.get("kind") == "check"
+            else None
+        )
+        if not isinstance(check_id, str) or check_id not in ids:
+            return ()
+        cited.add(check_id)
+    return tuple(sorted(cited))
+
+
 def reviewer_report_could_not_inspect(
     report: Mapping[str, Any],
     *,
@@ -2565,6 +2637,7 @@ def reviewer_report_blind_reasons(
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+    corrected_gate_check_ids: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     """Every reason ``report`` cannot be the report that clears its lens.
 
@@ -2585,8 +2658,17 @@ def reviewer_report_blind_reasons(
     """
 
     reasons: list[str] = []
+    # NF-2026-01189: a report whose EVERY finding is a process_limit one citing
+    # a gate check a validated correction turned green is judged without those
+    # findings by the could-not-inspect branch only. The binding and constant
+    # rules keep the ORIGINAL report: the check explains neither of them.
+    judged = (
+        {**report, "findings": []}
+        if report_correction_cleared_checks(report, corrected_gate_check_ids)
+        else report
+    )
     branch = reviewer_report_blind_branch(
-        report,
+        judged,
         disposed_finding_ids=disposed_finding_ids,
         overlay_unreachable_reviewers=overlay_unreachable_reviewers,
         candidate_changed_path_hashes=candidate_changed_path_hashes,
@@ -2623,6 +2705,7 @@ def blind_reviewer_lens_reasons(
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
+    corrected_gate_check_ids: frozenset[str] = frozenset(),
 ) -> dict[str, tuple[str, ...]]:
     """:func:`blind_reviewer_lenses`, with each blind lens's sorted reasons."""
 
@@ -2675,6 +2758,7 @@ def blind_reviewer_lens_reasons(
             overlay_unreachable_reviewers=overlay_unreachable_reviewers,
             candidate_changed_path_hashes=candidate_changed_path_hashes,
             other_candidate_digests=other_candidate_digests,
+            corrected_gate_check_ids=corrected_gate_check_ids,
         )
         if reasons:
             blind.setdefault(lens, set()).update(reasons)
@@ -2943,6 +3027,7 @@ def fold_quality_verdict(
     supplemental_rounds: Mapping[str, int] | None = None,
     finding_dispositions: Iterable[Mapping[str, Any]] | None = None,
     corrected_finding_ids: Iterable[str] = (),
+    corrected_gate_check_ids: Iterable[str] = (),
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
     other_candidate_digests: Mapping[str, Iterable[str]] | None = None,
@@ -2964,11 +3049,21 @@ def fold_quality_verdict(
     ``debt_lifts_low`` (NF-2026-02834) is the canonical repository's policy,
     resolved by the caller with :func:`low_debt_policy_refusal`. Only then does
     a ``debt`` row lift a LOW finding; with it off, such a row changes nothing.
+
+    ``corrected_gate_check_ids`` (NF-2026-01189) names gate checks a VALIDATED
+    manager correction repaired (:func:`correction_gate_check_ids`). Each is
+    intersected here with this run's own PASSED ``checks``; a report whose every
+    finding is a ``process_limit`` one citing such a check is read without those
+    findings (:func:`reviewer_report_blind_reasons`). Every other blind reason
+    stays, and with the default empty set the fold is unchanged.
     """
 
     dismissed_by_finding = dismissed_finding_receipts(finding_dispositions)
     manager_dismissed: list[dict[str, Any]] = []
     corrected_ids = frozenset(str(value) for value in corrected_finding_ids)
+    corrected_gate_ids = frozenset(
+        value for value in corrected_gate_check_ids if isinstance(value, str) and value
+    )
     manager_corrected: list[dict[str, Any]] = []
     debt_by_finding = debt_finding_receipts(finding_dispositions) if debt_lifts_low else {}
     manager_debt: list[dict[str, Any]] = []
@@ -3085,12 +3180,28 @@ def fold_quality_verdict(
     # and reviewer REUSE is refused with it too (NF-2026-01158), so the preview,
     # the acceptance and the decision to buy a fresh reviewer cannot disagree
     # about which lens nothing inspected.
+    # NF-2026-01189: "turned green" is MEASURED here, never claimed by the
+    # caller. Only a caller-named check that is in this run's own ``checks`` and
+    # PASSED on every row carrying its id can clear a ``process_limit`` finding.
+    green_corrected_checks = frozenset(
+        check_id
+        for check_id in corrected_gate_ids
+        if (
+            statuses := [
+                str(check["status"])
+                for check in normalized_checks
+                if str(check["check_id"]) == check_id
+            ]
+        )
+        and all(status == STATUS_PASSED for status in statuses)
+    )
     blind_lens_reasons = blind_reviewer_lens_reasons(
         raw_reports,
         dismissed_by_finding=dismissed_by_finding,
         overlay_unreachable_reviewers=overlay_unreachable_reviewers,
         candidate_changed_path_hashes=candidate_changed_path_hashes,
         other_candidate_digests=other_candidate_digests,
+        corrected_gate_check_ids=green_corrected_checks,
     )
     blind_lenses: set[str] = set(blind_lens_reasons)
 
@@ -3230,6 +3341,17 @@ def fold_quality_verdict(
     for lens, reasons in blind_lens_reasons.items():
         if set(reasons) - {REVIEWER_BLIND_COULD_NOT_INSPECT}:
             lens_rows[lens]["blind_reasons"] = list(reasons)
+    # NF-2026-01189: NAME the gate checks a sighted lens was cleared by, so the
+    # lift is on the record. Recorded only; nothing here adds or removes a blocker.
+    for report in raw_reports:
+        cleared_checks = report_correction_cleared_checks(report, green_corrected_checks)
+        cleared_lens = report.get("lens") if isinstance(report, Mapping) else None
+        if cleared_checks and isinstance(cleared_lens, str) and cleared_lens in lens_rows:
+            if cleared_lens not in blind_lenses:
+                named = lens_rows[cleared_lens].setdefault(
+                    "correction_cleared_gate_checks", []
+                )
+                named.extend(check for check in cleared_checks if check not in named)
     # NF-2026-01068: and WHICH candidate paths nothing of that lens read.
     blind_missing = blind_lens_missing_paths(raw_reports, candidate_changed_path_hashes)
     for lens in blind_lenses:
@@ -6383,6 +6505,8 @@ def run_completion_quality_gate(
     replay_binding: Mapping[str, Any] | None = None,
     finding_dispositions: Iterable[Mapping[str, Any]] | None = None,
     corrected_finding_ids: Iterable[str] = (),
+    # NF-2026-01189: see :func:`fold_quality_verdict`; default-off.
+    corrected_gate_check_ids: Iterable[str] = (),
     overlay_unreachable_reviewers: frozenset[str] = frozenset(),
     baseline_root: Path | str | None = None,
     candidate_changed_path_hashes: Mapping[str, Any] | None = None,
@@ -6506,6 +6630,7 @@ def run_completion_quality_gate(
             supplemental_rounds=supplemental_rounds,
             finding_dispositions=finding_dispositions,
             corrected_finding_ids=corrected_finding_ids,
+            corrected_gate_check_ids=corrected_gate_check_ids,
             overlay_unreachable_reviewers=overlay_unreachable_reviewers,
             # NF-2026-01056: the candidate binding and the constant-report
             # digests reach the one blind-lens rule (blind_reviewer_lenses).
