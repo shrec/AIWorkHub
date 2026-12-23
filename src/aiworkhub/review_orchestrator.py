@@ -1790,6 +1790,23 @@ def _route_attempt_exclusions(
     return excluded, excluded_adapters
 
 
+def _recent_auth_failed_adapters(manager: Any) -> frozenset[str]:
+    """Adapters whose provider recently failed authentication (NF-2026-00974).
+
+    Reuses the launcher's own ledger scan (``recent_provider_auth_failed_lanes``,
+    window ``LANE_AUTH_FAILURE_WINDOW_SECONDS``) so the first reviewer selection
+    and the fallback hop share ONE predicate. An unreadable ledger excludes
+    nothing: today's selection then runs unchanged.
+    """
+    from . import process_launcher_quality_reviewer as _qr
+
+    try:
+        adapters, _runners = _qr.recent_provider_auth_failed_lanes(manager)
+    except Exception:  # noqa: BLE001 -- ledger/manager unreadable: select as before
+        return frozenset()
+    return frozenset(adapters)
+
+
 def reviewer_recovery_dispatch(
     status: Any, *, attempts_made: int = 0, hold_count: int = 0,
 ) -> dict[str, Any]:
@@ -6478,28 +6495,41 @@ class ReviewOrchestrator:
         profile = self._candidate_profile(target)
         if profile is not None:
             floor["candidate_profile"] = profile
-        try:
-            route = self._select_attempt_route(
-                reviewer_task_id, lens, excluded,
-                excluded_adapters=excluded_adapters,
-                started_routes=started_routes,
-                **floor,
-            )
-        except RuntimeError as exc:
-            if not str(exc).startswith("review_route_unavailable:"):
-                raise
-            _same, narrowed_adapters = _route_attempt_exclusions(
-                rows, could_not_inspect_adapter_wide=False
-            )
-            if narrowed_adapters == excluded_adapters:
-                raise
-            route = self._select_attempt_route(
-                reviewer_task_id, lens, excluded,
-                excluded_adapters=narrowed_adapters,
-                started_routes=started_routes,
-                **floor,
-            )
-        return _with_timeout_fallback(route, timed_out)
+
+        def _pick(extra_adapters: frozenset[str]) -> dict[str, Any]:
+            try:
+                return self._select_attempt_route(
+                    reviewer_task_id, lens, excluded,
+                    excluded_adapters=excluded_adapters | extra_adapters,
+                    started_routes=started_routes,
+                    **floor,
+                )
+            except RuntimeError as exc:
+                if not str(exc).startswith("review_route_unavailable:"):
+                    raise
+                _same, narrowed_adapters = _route_attempt_exclusions(
+                    rows, could_not_inspect_adapter_wide=False
+                )
+                if narrowed_adapters == excluded_adapters:
+                    raise
+                return self._select_attempt_route(
+                    reviewer_task_id, lens, excluded,
+                    excluded_adapters=narrowed_adapters | extra_adapters,
+                    started_routes=started_routes,
+                    **floor,
+                )
+
+        # NF-2026-00974: the FIRST (and every) selection skips adapters whose
+        # provider just failed authentication, as the fallback hop already does.
+        # When that leaves no route the unrestricted selection runs instead.
+        auth_adapters = _recent_auth_failed_adapters(self.manager)
+        if auth_adapters:
+            try:
+                return _with_timeout_fallback(_pick(auth_adapters), timed_out)
+            except RuntimeError as exc:
+                if not str(exc).startswith("review_route_unavailable:"):
+                    raise
+        return _with_timeout_fallback(_pick(frozenset()), timed_out)
 
     def _plan_route_attempt(
         self, action: review_lifecycle.ReviewAction
