@@ -10478,13 +10478,19 @@ def _transient_retry_rework_carry(
     )
 
 
-def _infra_reject_replay_refusal(card: Mapping[str, Any], status: str) -> str | None:
+def _infra_reject_replay_refusal(
+    card: Mapping[str, Any], status: str, *, auto_mechanical: bool = False
+) -> str | None:
     """Why this card may not take the reject handler's automatic replay, or None.
 
     NF-2026-02189: read under the recovery lease.  The card's own rejection is
     the authority, so a pending card reaches the replay only straight after an
     infrastructure reject that pinned this exact predecessor, and a predecessor
     is never synthesized from a terminal event on this path.
+
+    NF-2026-03028: ``auto_mechanical`` (``_auto_mechanical_rejection``, proven
+    under the same lease) also admits the pending card the review
+    orchestrator's automatic mechanical return leaves; every other check holds.
     """
     from .accept_failure_cause import INFRA_REJECT_REPLAY_CATEGORIES
     from .validation_replay_policy import base_drift_replay_refusal
@@ -10500,6 +10506,7 @@ def _infra_reject_replay_refusal(card: Mapping[str, Any], status: str) -> str | 
         or (
             rejection.get("failure_category") not in INFRA_REJECT_REPLAY_CATEGORIES
             and rejection.get("validation_only") is not True
+            and not auto_mechanical
         )
     ):
         return "infra_reject_replay_rejection_not_infrastructure"
@@ -10523,7 +10530,11 @@ def _infra_reject_replay_refusal(card: Mapping[str, Any], status: str) -> str | 
 
 
 def _infra_replay_cap(
-    conn: sqlite3.Connection, task_id: str, card: Mapping[str, Any]
+    conn: sqlite3.Connection,
+    task_id: str,
+    card: Mapping[str, Any],
+    *,
+    capped: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """``(replay_key, already_replayed)`` for the reject handler's replay.
 
@@ -10533,7 +10544,9 @@ def _infra_replay_cap(
     newest terminal failure, and an earlier ``blocked_rework_recovery`` that
     replayed the same candidate for the same failure signature refuses the
     replay.  A history row that cannot be read counts as that earlier replay.
-    Other categories are not capped and get no key.
+    Other categories are not capped and get no key, unless ``capped``
+    (NF-2026-03028: an automatic mechanical return's replay) puts them under
+    the same once-per-(candidate, failure signature) cap.
     """
     from . import validation_replay_policy as policy
 
@@ -10541,7 +10554,7 @@ def _infra_replay_cap(
     category = (
         str(rejection.get("failure_category") or "") if isinstance(rejection, dict) else ""
     )
-    if category not in policy.CAPPED_CATEGORIES:
+    if category not in policy.CAPPED_CATEGORIES and not capped:
         return None, False
     terminal_row = conn.execute(
         "SELECT payload_json FROM task_events WHERE task_id=? "
@@ -10576,6 +10589,74 @@ def _infra_replay_cap(
         ):
             return key, True
     return key, False
+
+
+def _auto_mechanical_rejection(
+    conn: sqlite3.Connection, task_id: str, card: Mapping[str, Any]
+) -> bool:
+    """True when the card's pending rejection is the automatic mechanical return.
+
+    NF-2026-03028: the review orchestrator returns a measured red candidate to
+    ``pending`` with ``mechanical_failure_reason`` as the reject reason, and
+    pins neither an infrastructure category nor ``validation_only``.  The proof
+    is structured and system-written: the newest retained ``terminal_review``
+    row of the rejected request must still measure that failure, and the
+    rejection's pinned ``reason_identity`` must be that exact reason's
+    identity.  Manager prose cannot pass it; an unreadable row refuses.
+    """
+    from .review_orchestrator import mechanical_failure_reason
+    from .validation_replay_policy import MAX_HISTORY_EVENTS
+
+    rejection = card.get("rejection_disposition")
+    if not isinstance(rejection, Mapping) or rejection.get("to") != "pending":
+        return False
+    request_id = str(rejection.get("request_id") or "").strip()
+    identity = rejection.get("reason_identity")
+    if not request_id or not isinstance(identity, Mapping):
+        return False
+    for (payload_json,) in conn.execute(
+        "SELECT payload_json FROM task_events WHERE task_id=? "
+        "AND event='terminal_review' ORDER BY rowid DESC LIMIT ?",
+        (task_id, MAX_HISTORY_EVENTS),
+    ).fetchall():
+        try:
+            terminal = json.loads(str(payload_json or "{}"))
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(terminal, dict):
+            return False
+        if str(terminal.get("request_id") or "").strip() != request_id:
+            continue
+        reason = mechanical_failure_reason(
+            {"terminal_review": terminal}, str(terminal.get("claim_epoch") or "")
+        ).encode("utf-8")
+        return (
+            bool(reason)
+            and identity.get("bytes") == len(reason)
+            and identity.get("sha256") == hashlib.sha256(reason).hexdigest()
+        )
+    return False
+
+
+def auto_mechanical_rejection_pending(
+    root: str | Path, task_id: str, card: Mapping[str, Any]
+) -> bool:
+    """Read-only ``_auto_mechanical_rejection`` for the manager's replay route.
+
+    NF-2026-03028: only routes the request; the recovery lease decides again.
+    A store that cannot be read answers False, so the ordinary path refuses.
+    """
+    try:
+        _readiness, db_path = _require_ready(root)
+        conn = _connect(db_path, readonly=True)
+    except (TaskStoreError, sqlite3.Error, OSError):
+        return False
+    try:
+        return _auto_mechanical_rejection(conn, task_id, card)
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
 
 
 # NF-2026-02597: a replay-of-a-replay whose identity-matching terminal row is
@@ -10832,11 +10913,17 @@ def recover_blocked_rework(
         infra_reject_pending = False
         infra_replay_key: dict[str, Any] | None = None
         if infra_reject_replay:
-            infra_refusal = _infra_reject_replay_refusal(card, current_canonical)
+            # NF-2026-03028: an automatic mechanical return, proven here.
+            auto_mechanical = _auto_mechanical_rejection(conn, task_id, card)
+            infra_refusal = _infra_reject_replay_refusal(
+                card, current_canonical, auto_mechanical=auto_mechanical
+            )
             if infra_refusal is not None:
                 return False, infra_refusal
             # NF-2026-02253: one automatic replay per failure signature.
-            infra_replay_key, repeated = _infra_replay_cap(conn, task_id, card)
+            infra_replay_key, repeated = _infra_replay_cap(
+                conn, task_id, card, capped=auto_mechanical
+            )
             if repeated:
                 from .validation_replay_policy import REPEATED_REFUSAL
 

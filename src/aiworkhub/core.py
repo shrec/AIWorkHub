@@ -6899,12 +6899,18 @@ def recover_blocked_rework(
     # NF-2026-02848: an infrastructure reject leaves the card pending, so a
     # pending card that owes its replay takes the same task-store admission
     # checks as the automatic one.  Every other card keeps the ordinary path.
+    # NF-2026-03028: so does a pending card the review orchestrator returned
+    # as a mechanically failing candidate (its bytes sealed, no validation_only
+    # pin): the lease proves that return again and caps it per failure.
     preimage_out = infra_reject_preimage_out
     if (
         preimage_out is None
         and validation_only_replay
         and live_status == "pending"
-        and REPLAY_OWED_KEY in card
+        and (
+            REPLAY_OWED_KEY in card
+            or task_store.auto_mechanical_rejection_pending(repo_root(), task_id, card)
+        )
     ):
         preimage_out = {}
     if (
