@@ -6278,6 +6278,20 @@ _BODYGREP_LITERAL_WALK_MAX_PAGES = 8
 _BODYGREP_LITERAL_WALK_MAX_BYTES = 64 * 1024 * 1024
 
 
+def _bodygrep_fallback_kwargs(ctx: WorkerToolContext, query_repo: Path) -> dict[str, Path]:
+    """NF-2026-03080: bodygrep over a non-canonical (sparse) tree falls back to canonical.
+
+    A candidate/reviewer overlay lists every canonical file while its worktree
+    holds only the materialized ones; the canonical root serves the rest.  An
+    unreadable canonical root makes those files count as missing, never complete.
+    """
+
+    canonical = getattr(ctx, "authority_repo", None)
+    if canonical is None or Path(canonical).resolve() == Path(query_repo).resolve():
+        return {}
+    return {"fallback_root": Path(canonical)}
+
+
 def _bodygrep_resume_page(
     sg_module: Any,
     query_repo: Path,
@@ -6285,6 +6299,7 @@ def _bodygrep_resume_page(
     budget: int,
     scope: str | None,
     cursor: str | None,
+    **fallback: Path,
 ) -> tuple[dict[str, Any], str]:
     """One bodygrep page; a token-fallback cursor resumes under its own kind.
 
@@ -6298,7 +6313,7 @@ def _bodygrep_resume_page(
     try:
         return (
             sg_module.bodygrep_query(
-                query_repo, query, budget, target=scope, cursor=cursor,
+                query_repo, query, budget, target=scope, cursor=cursor, **fallback,
             ),
             "",
         )
@@ -6309,7 +6324,7 @@ def _bodygrep_resume_page(
         try:
             page = sg_module.bodygrep_query(
                 query_repo, query, budget, target=scope, cursor=cursor,
-                match_kind=kind,
+                match_kind=kind, **fallback,
             )
         except engine_error:
             continue
@@ -6327,6 +6342,7 @@ def _bodygrep_literal_walk(
     budget: int,
     scope: str | None,
     first_page: Any,
+    **fallback: Path,
 ) -> tuple[Any, str]:
     """Follow a literal zero page's cursor until a page has hits or the walk ends.
 
@@ -6364,6 +6380,7 @@ def _bodygrep_literal_walk(
             return page, "incomplete"
         page = sg_module.bodygrep_query(
             query_repo, query, budget, target=scope, cursor=str(page["next_cursor"]),
+            **fallback,
         )
         pages += 1
         scanned += int(page.get("bytes_scanned") or 0) if isinstance(page, dict) else 0
@@ -6482,6 +6499,7 @@ def _source_graph_zero_hit_fallback(
     # 3. bodygrep token-AND for whitespace phrases: one line, then one file,
     #    on the requested scope first, then each declared target.
     grep = getattr(sg_module, "bodygrep_query", None)
+    fallback = _bodygrep_fallback_kwargs(ctx, query_repo)
     if callable(grep) and (len(tokens) > 1 or mode == "bodygrep"):
         scan_targets: list[str | None] = [path_scope] if path_scope is not None else [None]
         if path_scope is not None:
@@ -6495,6 +6513,7 @@ def _source_graph_zero_hit_fallback(
                 try:
                     candidate = grep(
                         query_repo, query, budget, target=scan_target, match_kind=kind,
+                        **fallback,
                     )
                 except TypeError:
                     unsupported = True  # engine without token kinds
@@ -6518,7 +6537,7 @@ def _source_graph_zero_hit_fallback(
         if mode == "bodygrep" and path_scope is not None:
             for scan_target in [target for target in targets if target != path_scope][:8]:
                 try:
-                    candidate = grep(query_repo, query, budget, target=scan_target)
+                    candidate = grep(query_repo, query, budget, target=scan_target, **fallback)
                 except (TypeError, engine_error):
                     continue
                 if isinstance(candidate, dict) and _json_hit_count(candidate) > 0:
@@ -7381,11 +7400,14 @@ def source_graph_query(
                     ),
                 )
             elif mode == "bodygrep":
+                fallback = _bodygrep_fallback_kwargs(ctx, query_repo)
                 payload, resumed_fallback_step = _bodygrep_resume_page(
                     _source_graph_mod, query_repo, bounded_query, budget, scope, cursor,
+                    **fallback,
                 )
                 payload, literal_walk_state = _bodygrep_literal_walk(
                     _source_graph_mod, query_repo, bounded_query, budget, scope, payload,
+                    **fallback,
                 )
             elif mode == "impact":
                 payload = _source_graph_mod.impact(query_repo, bounded_query, budget)

@@ -5860,13 +5860,21 @@ def _refresh_literal_index_after_publish(repo_root: Path) -> None:
         logger.warning("bodygrep literal index unavailable: %s", report.status)
 
 
-def _bodygrep_literal_probe(repo_root: Path, needle: str) -> sgliteral.LiteralProbe:
+def _bodygrep_literal_probe(
+    repo_root: Path, needle: str, *, ignore_db_override: bool = False,
+) -> sgliteral.LiteralProbe:
     if not BODYGREP_LITERAL_INDEX_ENABLED:
         return sgliteral.LiteralProbe(sgliteral.STATUS_DISABLED)
+    # NF-2026-03080: a fallback root is probed through ITS registry index, never
+    # through the overlay DB bound to this context; any failure reads everything.
+    token = _DB_PATH_OVERRIDE.set(None) if ignore_db_override else None
     try:
         index_db = bodygrep_literal_index_path(repo_root)
-    except SourceGraphError:
+    except (SourceGraphError, OSError):
         return sgliteral.LiteralProbe(sgliteral.STATUS_UNAVAILABLE)
+    finally:
+        if token is not None:
+            _DB_PATH_OVERRIDE.reset(token)
     return sgliteral.probe(index_db, needle)
 
 
@@ -5971,6 +5979,7 @@ def bodygrep_query(
     target: str | None = None,
     cursor: str | None = None,
     match_kind: str = "literal",
+    fallback_root: Path | None = None,
 ) -> dict[str, Any]:
     """One bodygrep reply, continued past truncated pages that hold too few matches.
 
@@ -5981,11 +5990,17 @@ def bodygrep_query(
     manual paging concatenated) until the budget is met, the scan completes, or a
     bound is reached -- ``BODYGREP_EXTRA_PAGES`` extra pages or
     ``BODYGREP_EXTRA_PAGES_SECONDS``. Matches of all pages are kept in page order.
+
+    ``fallback_root`` (NF-2026-03080): an indexed file absent from ``repo_root``
+    (a sparse worktree) is read at the same relative path under this root; a
+    listed file no root can read is counted in ``missing_files_skipped``.
     """
 
     started = time.monotonic()
+    fallback = {"fallback_root": fallback_root} if fallback_root is not None else {}
     page = _bodygrep_query_page(
         repo_root, term, budget, target=target, cursor=cursor, match_kind=match_kind,
+        **fallback,
     )
     if "files_scanned" not in page:
         return page
@@ -6001,6 +6016,8 @@ def bodygrep_query(
     oversized_names = list(page.get("oversized_files") or [])
     index_pruned = int(page.get("literal_index_pruned") or 0)
     regex_skipped = list(page.get("regex_files_skipped") or [])
+    missing_count = int(page.get("missing_files_skipped") or 0)
+    missing_names = list(page.get("missing_files") or [])
     # NF-2026-03006: matches of every scanned page, in page order. The last page
     # keeps all its rows (never trimmed: its cursor would skip them).
     merged = list(page.get("matches") or [])
@@ -6013,7 +6030,7 @@ def bodygrep_query(
     ):
         page = _bodygrep_query_page(
             repo_root, term, budget, target=target,
-            cursor=page["next_cursor"], match_kind=match_kind,
+            cursor=page["next_cursor"], match_kind=match_kind, **fallback,
         )
         pages_scanned += 1
         merged.extend(page.get("matches") or [])
@@ -6024,6 +6041,8 @@ def bodygrep_query(
         oversized_names.extend(page.get("oversized_files") or [])
         index_pruned += int(page.get("literal_index_pruned") or 0)
         regex_skipped.extend(page.get("regex_files_skipped") or [])
+        missing_count += int(page.get("missing_files_skipped") or 0)
+        missing_names.extend(page.get("missing_files") or [])
     if pages_scanned > 1:
         page["matches"] = merged
         page["candidate_files"] = _candidate_files(
@@ -6040,13 +6059,17 @@ def bodygrep_query(
         page["literal_index_pruned"] = index_pruned
     if "regex_files_skipped" in page:
         page["regex_files_skipped"] = regex_skipped
+    if missing_count:
+        page["missing_files_skipped"] = missing_count
+        page["missing_files"] = missing_names[:8]
     # NF-2026-01059: name whether the scan covered the whole scope. A page whose
     # scan stopped at a cap (or skipped an oversized file) is "incomplete" -- a
     # zero hit_count there means "not found YET", never "does not exist".
     # NF-2026-02508: so is any page with a regex file killed at its deadline.
+    # NF-2026-03080: so is any page with a listed file no root could read.
     incomplete = bool(
         page.get("scan_truncated") or page.get("next_cursor") or oversized_count
-        or regex_skipped
+        or regex_skipped or missing_count
     )
     page["result_state"] = "incomplete" if incomplete else "complete"
     if cursor is None:
@@ -6065,17 +6088,24 @@ def bodygrep_query(
     reply_hits = len(page.get("matches") or [])
     if incomplete and (
         not reply_hits
+        or missing_count
         or (page.get("next_cursor") and reply_hits < int(page.get("budget") or budget))
     ):
         files_total = _bodygrep_indexed_file_count(repo_root)
         if not page.get("target"):
             # Only an unscoped walk is bounded by the indexed file count.
             page["files_total"] = files_total
+        # NF-2026-03080: listed files no root could read are named in every hint.
+        missing_reason = (
+            f"{missing_count} indexed file(s) could not be read from disk (missing_files)"
+            if missing_count else ""
+        )
         if page.get("next_cursor"):
             hint = (
                 f"{len(page.get('matches') or [])} hits in the first {files_scanned} of "
                 f"{files_total} indexed files; "
-                "pass next_cursor or a target prefix"
+                + (f"{missing_reason}; " if missing_reason else "")
+                + "pass next_cursor or a target prefix"
             )
         else:
             reasons: list[str] = []
@@ -6089,8 +6119,10 @@ def bodygrep_query(
                 )
             if regex_skipped:
                 reasons.append(f"{len(regex_skipped)} file(s) exceeded the regex deadline")
+            if missing_reason:
+                reasons.append(missing_reason)
             hint = (
-                f"incomplete search: 0 hits in {files_scanned} scanned files; "
+                f"incomplete search: {reply_hits} hits in {files_scanned} scanned files; "
                 + "; ".join(reasons)
                 + "; pass a target prefix to narrow the scope"
             )
@@ -6130,6 +6162,7 @@ def _bodygrep_scan_page(
     cursor: str | None = None,
     match_kind: str = "literal",
     regex_pool: Any = None,
+    fallback_root: Path | None = None,
 ) -> dict[str, Any]:
     """Search literal/body text only inside canonical indexed source files.
 
@@ -6283,11 +6316,34 @@ def _bodygrep_scan_page(
     # changed since it was indexed, or any file when the index is missing or
     # corrupt -- is read and verified exactly as before (fail closed).
     literal_probe: sgliteral.LiteralProbe | None = None
+    probe_needle: str | None = None
     if not normalized_target and match_kind == "literal":
-        literal_probe = _bodygrep_literal_probe(repo_root, needle)
+        probe_needle = needle
     elif not normalized_target and regex_batch is not None and regex_batch.regex.required:
         # NF-2026-02508: every regex match holds this literal verbatim; none proven, no probe.
-        literal_probe = _bodygrep_literal_probe(repo_root, regex_batch.regex.required.casefold())
+        probe_needle = regex_batch.regex.required.casefold()
+    if probe_needle is not None:
+        literal_probe = _bodygrep_literal_probe(repo_root, probe_needle)
+    # NF-2026-03080: files a sparse worktree does not hold are read from
+    # ``fallback_root`` under the same deny, cap, cursor and cache rules, and
+    # pruned by THAT root's literal index (stat-checked on the fallback file).
+    fallback_probe: sgliteral.LiteralProbe | None = None
+    fallback_usable = True
+    if fallback_root is not None:
+        fallback_root = Path(fallback_root).resolve()
+        try:
+            # The fallback root's own policy denies too: a sparse tree may not hold it.
+            deny_globs = tuple(dict.fromkeys((*deny_globs, *_deny_read_globs(fallback_root))))
+        except SourceGraphError:
+            # Unreadable fallback policy: nothing is read from that root and every
+            # file it would serve is counted missing (fail closed).
+            fallback_usable = False
+        if probe_needle is not None and fallback_usable:
+            fallback_probe = _bodygrep_literal_probe(
+                fallback_root, probe_needle, ignore_db_override=True,
+            )
+    missing_count = 0
+    missing_names: list[str] = []
     index_pruned = 0
     matches: list[dict[str, Any]] = []
     files_scanned = 0
@@ -6318,28 +6374,47 @@ def _bodygrep_scan_page(
             )
         return stop_at is not None
 
+    def note_missing(file_path: str) -> None:
+        """NF-2026-03080: count a listed file no root could stat or read (first 8 named)."""
+        nonlocal missing_count
+        missing_count += 1
+        if len(missing_names) < 8:
+            missing_names.append(file_path)
+
     for file_path in candidates:
         if deny_globs and _deny_lexical_rule(file_path, deny_globs) is not None:
             # Decided on the indexed path alone: no stat, cache probe or open.
             continue
-        if literal_probe is not None and literal_probe.absent:
+        root, probe = repo_root, literal_probe
+        if fallback_root is not None:
+            try:
+                os.lstat(repo_root / file_path)
+            except OSError:
+                # NF-2026-03080: not materialized in this sparse worktree. A path
+                # the candidate changed is on disk and a deleted one has no
+                # composed index row, so only untouched files come from canonical.
+                if not fallback_usable:
+                    note_missing(file_path)
+                    continue
+                root, probe = fallback_root, fallback_probe
+        if probe is not None and probe.absent:
             # Prove absence from the plain path's stat (the same stat the index
             # recorded) before resolving: a pruned file is never opened, so it
             # never pays the per-file resolve below.
             try:
-                probe_stat = (repo_root / file_path).stat()
+                probe_stat = (root / file_path).stat()
             except OSError:
                 probe_stat = None
-            if probe_stat is not None and literal_probe.proves_absent(
+            if probe_stat is not None and probe.proves_absent(
                 file_path, probe_stat.st_mtime_ns, probe_stat.st_size,
             ):
                 index_pruned += 1
                 continue
-        candidate = (repo_root / file_path).resolve()
-        if not candidate.is_relative_to(repo_root):
+        candidate = (root / file_path).resolve()
+        if not candidate.is_relative_to(root):
             continue
         if deny_globs and _deny_lexical_rule(
-            candidate.relative_to(repo_root).as_posix(), deny_globs,
+            candidate.relative_to(root).as_posix(), deny_globs,
         ) is not None:
             # A symlink reaching a denied file is judged on what it reaches.
             continue
@@ -6349,6 +6424,9 @@ def _bodygrep_scan_page(
         try:
             file_stat = candidate.stat()
         except OSError:
+            # Listed but on disk under no root (sparse tree, stale row, or an
+            # unreadable canonical root): counted, never a silent complete.
+            note_missing(file_path)
             continue
         file_size = file_stat.st_size
         # A file served from the bodygrep cache costs no disk bytes and does not
@@ -6458,6 +6536,7 @@ def _bodygrep_scan_page(
         try:
             raw, from_cache = _bodygrep_file_bytes(candidate, file_stat)
         except OSError:
+            note_missing(file_path)
             continue
         if from_cache:
             cache_hits += 1
@@ -6615,6 +6694,12 @@ def _bodygrep_scan_page(
         # (missing, corrupt, stale_schema, unavailable, not_applicable, disabled).
         payload["literal_index"] = literal_probe.status
         payload["literal_index_pruned"] = index_pruned
+    if fallback_probe is not None:
+        payload["fallback_literal_index"] = fallback_probe.status
+    if missing_count:
+        # NF-2026-03080: listed files no root could stat or read; never silent.
+        payload["missing_files_skipped"] = missing_count
+        payload["missing_files"] = missing_names
     if match_kind != "literal":
         payload["match_kind"] = match_kind
     if match_kind in _BODYGREP_TOKEN_KINDS:
