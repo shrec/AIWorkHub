@@ -84,12 +84,12 @@ def accept(request_id):
 
 def lifecycle(n):
     """(request_id, card status, substatus) for status call ``n``."""
-    if scenario in ("accepted", "declined", "worker_failed"):
+    if scenario in ("accepted", "slow_launch", "declined", "worker_failed"):
         if n == 1:
             return "r1", "processing", ""
         if scenario == "worker_failed":
             return "r1", "review", "worker_failed"
-        if scenario == "accepted" and n >= 3:
+        if scenario in ("accepted", "slow_launch") and n >= 3:
             # Like the real lane: the card is stored finished before the commit exists.
             if n >= 5:
                 accept("r1")
@@ -114,8 +114,18 @@ def tool(name, arguments):
     if name == "aiworkhub_agent_launch_task":
         if scenario == "dies":
             os._exit(3)
+        if scenario in ("slow_launch", "slow_refusal"):
+            return {"ok": None, "state": "dispatching", "request_id": "r1", "task_id": state["task_id"]}
         return {"ok": True, "request_id": "r1"}
     if name == "aiworkhub_agent_task_status":
+        if arguments.get("request_id") and scenario in ("slow_launch", "slow_refusal"):
+            state["dispatch_calls"] = state.get("dispatch_calls", 0) + 1
+            done = "running" if scenario == "slow_launch" else "blocked"
+            current = "dispatching" if state["dispatch_calls"] < 3 else done
+            event_row = {"state": current}
+            if current == "blocked" and arguments.get("detail") == "full":
+                event_row["blocked_reason"] = "adapter_missing"
+            return {"ok": True, "request_id": "r1", "state": current, "latest_event": event_row}
         state["status_calls"] += 1
         request_id, status, substatus = lifecycle(state["status_calls"])
         reply = {
@@ -367,6 +377,30 @@ def test_relaunch_is_followed_to_the_newer_request(canary, tmp_path, monkeypatch
     ]
     assert outcome["decision"] == "accepted"
     assert _calls(entries).count("aiworkhub_agent_launch_task") == 1  # the product relaunched, not the canary
+    _assert_canary_only_observed(canary, artifact, entries)
+
+
+@requires_git
+def test_a_launch_past_the_reply_bound_is_followed_not_called_refused(canary, tmp_path, monkeypatch):
+    code, artifact, _text, entries = _run(canary, tmp_path, monkeypatch, "slow_launch")
+
+    steps = helpers._steps(artifact)
+    assert code == 0, artifact["steps"]
+    assert steps["outcome_worker"]["state"] == "pass", steps["outcome_worker"]
+    assert artifact["outcome"]["decision"] == "accepted"
+    assert _calls(entries).count("aiworkhub_agent_launch_task") == 1
+    _assert_canary_only_observed(canary, artifact, entries)
+
+
+@requires_git
+def test_a_slow_launch_that_ends_refused_is_named_and_not_polled_to_the_deadline(canary, tmp_path, monkeypatch):
+    code, artifact, _text, entries = _run(canary, tmp_path, monkeypatch, "slow_refusal")
+
+    steps = helpers._steps(artifact)
+    assert code == 1
+    assert steps["outcome_worker"]["state"] == "fail"
+    assert steps["outcome_worker"]["reason"] == "launch_refused:adapter_missing"
+    assert artifact["outcome"]["cancelled"] == []
     _assert_canary_only_observed(canary, artifact, entries)
 
 

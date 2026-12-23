@@ -869,6 +869,33 @@ def _outcome_card(ctx: dict[str, Any]) -> StepResult:
     return "pass", "", facts
 
 
+def _settled_launch(ctx: dict[str, Any], reply: dict[str, Any]) -> dict[str, Any]:
+    """Follow a launch that outlived the tool's reply bound until the launch itself answers.
+
+    ``dispatching`` is neither a success nor a refusal: closing the room on it
+    kills the launch still being prepared and reports the product's work as refused.
+    """
+    from aiworkhub import launch_request_reservation as reservation
+
+    request_id = str(reply.get("request_id") or "")
+    state = str(reply.get("state") or "")
+    if state != reservation.DISPATCH_RESERVATION_STATE or not request_id:
+        return reply
+    out, server = ctx["outcome"], ctx["outcome_server"]
+    out["live_request"] = request_id
+    status = {"request_id": request_id, "detail": "brief"}
+    while state == reservation.DISPATCH_RESERVATION_STATE and _remaining(ctx) > 0:
+        time.sleep(max(0.0, min(POLL_SECONDS, _remaining(ctx))))
+        state = _status_view(server.call_tool("aiworkhub_agent_task_status", status))["state"] or state
+    if state not in reservation._MIRRORED_REFUSAL_STATES:
+        return {"ok": True, "request_id": request_id}
+    out["live_request"] = None
+    # The brief reply names no refusal reason; the reserved id's own row does.
+    full = server.call_tool("aiworkhub_agent_task_status", {**status, "detail": "full"})
+    latest = full.get("latest_event") if isinstance(full.get("latest_event"), dict) else {}
+    return {"ok": False, "reason": latest.get("blocked_reason") or state}
+
+
 def _outcome_worker(ctx: dict[str, Any]) -> StepResult:
     out = ctx["outcome"]
     launch = out["launch"]
@@ -883,7 +910,7 @@ def _outcome_worker(ctx: dict[str, Any]) -> StepResult:
         arguments["model"] = launch["model"]
     started = time.monotonic()
     try:
-        reply = server.call_tool("aiworkhub_agent_launch_task", arguments)
+        reply = _settled_launch(ctx, server.call_tool("aiworkhub_agent_launch_task", arguments))
         out["elapsed"]["create_launch"] += time.monotonic() - started
         if reply.get("ok") is not True:
             return "fail", f"launch_refused:{_reply_reason(reply)}", _outcome_facts(ctx)
