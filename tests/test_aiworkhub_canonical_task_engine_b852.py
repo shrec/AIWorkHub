@@ -1779,7 +1779,11 @@ def test_manager_create_rejects_research_task_with_write_scope_and_no_validation
 
     assert result["ok"] is False
     assert result["stderr"] == "validation_required"
-    assert result["allowed_validation_exemptions"] == ["read_only_no_write_scope"]
+    # NF-2026-03068 added host_commands_only (needs a non-empty host_commands list).
+    assert result["allowed_validation_exemptions"] == [
+        "read_only_no_write_scope",
+        "host_commands_only",
+    ]
     assert task_store.get_task(writable_repo, "TASK_RESEARCH_WITHOUT_VALIDATION") is None
 
 

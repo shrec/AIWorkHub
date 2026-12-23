@@ -222,14 +222,21 @@ def test_dart_flutter_card_classifies_without_custom_escape(work_kind, roles):
 
 
 def test_dart_template_expansion_is_exact():
-    card = expand_template(DART_FLUTTER_TEMPLATE_NAME, production_paths=WRITES, work_kind="bugfix")
+    # The sandbox layout, pinned explicitly: on a Windows host the same template
+    # puts these rows in host_commands (NF-2026-03068, test_host_commands_only_nf03068).
+    card = expand_template(
+        DART_FLUTTER_TEMPLATE_NAME, production_paths=WRITES, work_kind="bugfix", windows_host=False
+    )
     assert card["validation"] == FLUTTER
+    assert "host_commands" not in card
     assert card["validation_roles"] == ["reproduction", "regression"]
     assert card["allowed_writes"] == WRITES
     assert card["required_outputs"] == WRITES
     assert card["read_first"] == WRITES
     assert card["work_kind"] == "bugfix"
-    generic = expand_template(DART_FLUTTER_TEMPLATE_NAME, production_paths=WRITES)
+    generic = expand_template(
+        DART_FLUTTER_TEMPLATE_NAME, production_paths=WRITES, windows_host=False
+    )
     assert generic["work_kind"] == "generic"
     assert generic["validation_roles"] == ["generic", "generic"]
     assert DART_FLUTTER_TEMPLATE_NAME not in TEMPLATE_IDS

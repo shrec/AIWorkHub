@@ -245,6 +245,7 @@ def create_task(
     evidence: str | None = None,
     resource_class: str | None = None,
     blind: bool | None = None,
+    windows_host: bool | None = None,
 ) -> dict[str, Any]:
     """Create one new canonical task card for the verified manager chat.
 
@@ -701,7 +702,27 @@ def create_task(
         writes2 = widening.allowed_writes
         pin_dependents = widening.appended
         pin_scan_truncated = widening.truncation_causes
-    if task_type == "code" and (writes2 or outputs2) and not validation2:
+    # NF-2026-03068: flutter/dart cannot start in the Windows AppContainer, so a
+    # validation row launching one is refused here, by index and head, naming the
+    # argv to move to host_commands. Never moved silently: host_commands run
+    # outside the sandbox, so that stays the author's explicit choice.
+    unsupported_row = task_templates.windows_sandbox_unsupported_row(
+        validation2, windows_host=windows_host
+    )
+    if unsupported_row is not None:
+        return {
+            **_lifecycle_error(unsupported_row["reason"], 2),
+            "unsupported_validation_row": unsupported_row["row"],
+            "move_to_host_commands": unsupported_row["move_to_host_commands"],
+        }
+    # A non-empty host_commands list is the card's measurement (host_commands_only);
+    # host_sweep alone is not.
+    if (
+        task_type == "code"
+        and (writes2 or outputs2)
+        and not validation2
+        and not host_fields.get("host_commands")
+    ):
         return _lifecycle_error("code_task_validation_required", 2)
     # NF-2026-00735: an ``npm [--prefix <dir>] run <script>`` row whose
     # package.json declares no such script fails ``Missing script`` whatever
@@ -736,6 +757,7 @@ def create_task(
             allowed_writes=writes2,
             required_outputs=outputs2,
             declared=validation_exemption,
+            host_commands=host_fields.get("host_commands"),  # NF-2026-03068
         )
     except task_templates.TaskTemplateError as exc:
         result = _lifecycle_error(str(exc), 2)

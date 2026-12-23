@@ -6390,6 +6390,13 @@ def aiworkhub_task_create_from_template(
             else {}
         ),
         **({"blind": blind} if blind is not False else {}),  # NF-2026-03051
+        # NF-2026-03068: the Windows-host Dart/Flutter expansion carries its rows
+        # as host_commands; a validation override replaces that layout.
+        **(
+            {"host_commands": card["host_commands"]}
+            if card.get("host_commands") and not override_requested
+            else {}
+        ),
     )
     original_title_length = (
         task_templates.clip_title(title.strip())[1] if isinstance(title, str) else None

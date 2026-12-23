@@ -93,6 +93,7 @@ __all__ = [
     "TaskTemplateError",
     "TaskTemplateSpec",
     "VALIDATION_EXEMPTIONS",
+    "VALIDATION_EXEMPTION_HOST_COMMANDS_ONLY",
     "VALIDATION_EXEMPTION_READ_ONLY",
     "classify_task_card",
     "expand_template",
@@ -1422,6 +1423,91 @@ def _caller_validation_commands(
     return commands
 
 
+def resolve_windows_host(windows_host: bool | None = None) -> bool:
+    """``windows_host`` when given, else ``platform_io.is_windows()`` for this host.
+
+    NF-2026-03068: the one place create-time checks resolve the host platform,
+    so both branches stay testable by passing ``True``/``False`` explicitly.
+    The platform probe itself is owned by ``platform_io`` (the sanctioned OS
+    dependency boundary).
+    """
+    if windows_host is None:
+        from . import platform_io  # Lazy: keeps the module's import surface unchanged.
+
+        return platform_io.is_windows()
+    if not isinstance(windows_host, bool):
+        raise TaskTemplateError("windows_host_must_be_bool")
+    return windows_host
+
+
+WINDOWS_SANDBOX_ROW_REFUSAL = "validation_row_unsupported_in_windows_sandbox"
+
+
+def windows_sandbox_unsupported_row(
+    validation: Sequence[Any], *, windows_host: bool | None = None
+) -> dict[str, Any] | None:
+    """The first validation row the Windows AppContainer cannot start, else ``None``.
+
+    NF-2026-03068: flutter and dart fail there before running anything
+    (GetFinalPathNameByHandle / GetLongPathName answer error 5 for every path),
+    so on a Windows host a row whose command head is one of them is refused at
+    create with ``validation_row_unsupported_in_windows_sandbox:<index>:<head>``
+    and the exact argv to move to ``host_commands``.  The head is found the way
+    the AppContainer launcher finds it (``toolchain_grants.command_heads``,
+    matched on ``TOOLCHAIN_HEAD_STEMS``), after the row's leading
+    ``NAME=VALUE`` assignments; an argument or path that merely contains the
+    word (``python tools/dart_check.py``) is not a head.  Off Windows nothing is
+    refused.  The row is read both with POSIX quoting, as the validation lane
+    reads it on every platform, and split on whitespace, so a Windows path head
+    (``C:\\sdk\\bin\\flutter.bat``, whose backslashes POSIX quoting consumes)
+    or an untokenisable row is still recognised.
+    """
+    if not resolve_windows_host(windows_host):
+        return None
+    from pathlib import PureWindowsPath
+
+    # Lazy: keeps ``import aiworkhub.server`` within its NF-2026-01988 budget.
+    from .toolchain_grants import TOOLCHAIN_HEAD_STEMS, command_heads
+    from .validation_row_env import ASSIGNMENT_TOKEN_RE
+
+    for index, command in enumerate(validation):
+        text = str(command)
+        readings: list[list[str]] = []
+        try:
+            readings.append(shlex.split(text))
+        except ValueError:
+            pass
+        readings.append(text.split())
+        match = None
+        for argv in readings:
+            start = 0
+            while start < len(argv) and ASSIGNMENT_TOKEN_RE.match(argv[start]):
+                start += 1
+            stems = [
+                PureWindowsPath(head).stem.casefold()
+                for head in command_heads(argv[start:])
+            ]
+            stem = next((name for name in stems if name in TOOLCHAIN_HEAD_STEMS), None)
+            if stem is not None:
+                match = (argv, stem)
+                break
+        if match is not None:
+            argv, stem = match
+            return {
+                "reason": f"{WINDOWS_SANDBOX_ROW_REFUSAL}:{index}:{stem}",
+                "row": {"index": index, "head": stem, "command": text[:1000]},
+                "move_to_host_commands": {
+                    "argv": argv,
+                    "instruction": (
+                        f"{stem} cannot start in the Windows worker sandbox: remove "
+                        f"validation[{index}] and add this exact argv to host_commands, "
+                        "which the coordinator runs on the full candidate tree before accept"
+                    ),
+                },
+            }
+    return None
+
+
 def _dart_flutter_validation(
     write_set: Sequence[str], required_outputs: Sequence[str], work_kind: Any
 ) -> list[str]:
@@ -1487,6 +1573,7 @@ def expand_template(
     work_kind: Any = None,
     package_root: Path | str | None = None,
     repo_root: Path | None = None,
+    windows_host: bool | None = None,
 ) -> dict[str, Any]:
     """Expand one template plus explicit bounded paths into card fields.
 
@@ -1520,6 +1607,13 @@ def expand_template(
     required outputs absent from that canonical tree, which launch treats as
     outputs to create rather than read_first inputs (see ``split_read_first``).
     Omitted, the payload is byte-identical to before.
+
+    ``windows_host`` (NF-2026-03068) only affects ``dart_flutter_with_tests``:
+    flutter and dart cannot start in the Windows AppContainer, so on a Windows
+    host (``None`` resolves via ``resolve_windows_host``) its two Flutter rows move to
+    ``host_commands`` (argv lists the coordinator runs on the full candidate
+    tree) and ``validation`` is empty; elsewhere the payload is unchanged.
+    Provenance re-expansion passes the layout the stored card carries.
     """
     spec = resolve_template(template_id)
     caller_validated = spec.name == CALLER_VALIDATION_TEMPLATE_NAME
@@ -1559,12 +1653,16 @@ def expand_template(
     read_first: list[str] = []
     for field_name in spec.read_first_fields:
         read_first.extend(production if field_name == "production" else tests)
+    host_commands: list[list[str]] = []
     if caller_validated:
         if not required_outputs:
             raise TaskTemplateError("caller_validation_requires_required_outputs")
         validation = _caller_validation_commands(validation, write_set)
     elif dart:
         validation = _dart_flutter_validation(write_set, required_outputs, work_kind)
+        if resolve_windows_host(windows_host):
+            host_commands = [split_command_argv(command) for command in validation]
+            validation = []
     else:
         validation = _validation_commands_for(spec, production, tests)
     if package_root is not None:
@@ -1603,6 +1701,10 @@ def expand_template(
         "write_set": list(write_set),
         "validation": validation,
         "validation_roles": validation_roles,
+        # NF-2026-03068: present only for the Windows-host Dart/Flutter layout;
+        # outside ``expanded_contract_digest``'s whitelist, so every persisted
+        # provenance keeps authenticating unchanged.
+        **({"host_commands": host_commands} if host_commands else {}),
         **(
             {"minimality_contract": CANONICAL_MINIMALITY_CONTRACT}
             if not spec.read_only
@@ -2114,7 +2216,17 @@ def reject_unchanged_public_test_outputs(
 # and all 39 are already terminal (22 archived, 9 superseded, 8 finished); no
 # pending or in-flight card is refused.
 VALIDATION_EXEMPTION_READ_ONLY = "read_only_no_write_scope"
-VALIDATION_EXEMPTIONS: tuple[str, ...] = (VALIDATION_EXEMPTION_READ_ONLY,)
+# NF-2026-03068: a writable card whose checks cannot run in the worker sandbox
+# (flutter/dart in the Windows AppContainer) declares them as ``host_commands``,
+# which the coordinator runs on the full candidate tree; accept refuses anything
+# but a passed host stage (``host_validation_stage.accept_gate``). The
+# precondition is a non-empty, already validated ``host_commands`` list;
+# ``host_sweep`` alone does not qualify.
+VALIDATION_EXEMPTION_HOST_COMMANDS_ONLY = "host_commands_only"
+VALIDATION_EXEMPTIONS: tuple[str, ...] = (
+    VALIDATION_EXEMPTION_READ_ONLY,
+    VALIDATION_EXEMPTION_HOST_COMMANDS_ONLY,
+)
 
 
 def resolve_validation_exemption(
@@ -2124,6 +2236,7 @@ def resolve_validation_exemption(
     allowed_writes: Any,
     required_outputs: Any,
     declared: Any = None,
+    host_commands: Any = None,
 ) -> str | None:
     """Name why a card may reach review with nothing measured, or fail closed.
 
@@ -2134,6 +2247,10 @@ def resolve_validation_exemption(
     the card's own explicit ``read_only``/write-scope declarations and stamped
     on the card by name, so the reason a card measured nothing is always
     readable downstream instead of being inferred from an empty list.
+
+    ``host_commands`` is the card's validated host-stage argv list (see
+    ``host_validation_stage.card_host_fields``); a non-empty list makes an
+    otherwise writable card ``host_commands_only`` (NF-2026-03068).
     """
     declared_given = declared is not None
     if declared_given and (not isinstance(declared, str) or not declared.strip()):
@@ -2150,15 +2267,20 @@ def resolve_validation_exemption(
         and not list(allowed_writes or [])
         and not list(required_outputs or [])
     )
+    host_eligible = isinstance(host_commands, (list, tuple)) and bool(host_commands)
     if declared_given:
         token = declared.strip()
         if token not in VALIDATION_EXEMPTIONS:
             raise TaskTemplateError("unknown_validation_exemption")
         if token == VALIDATION_EXEMPTION_READ_ONLY and not eligible:
             raise TaskTemplateError("validation_exemption_precondition_unmet")
+        if token == VALIDATION_EXEMPTION_HOST_COMMANDS_ONLY and not host_eligible:
+            raise TaskTemplateError("validation_exemption_precondition_unmet")
         return token
     if eligible:
         return VALIDATION_EXEMPTION_READ_ONLY
+    if host_eligible:
+        return VALIDATION_EXEMPTION_HOST_COMMANDS_ONLY
     raise TaskTemplateError("validation_required")
 
 
@@ -2390,11 +2512,16 @@ def _card_scoped_inputs(name: str, card: Mapping[str, Any]) -> dict[str, Any]:
     """Expansion inputs for a template whose scope and work kind are the card's.
 
     The Dart/Flutter template derives its own validation, so it gets the
-    caller-validated inputs minus ``validation``.
+    caller-validated inputs minus ``validation``.  Its layout is read from the
+    card itself, never from the host running the check (NF-2026-03068): an
+    empty ``validation`` is the Windows host layout (the Flutter rows live in
+    ``host_commands``), anything else the sandbox layout.  A card stored before
+    that change, or created on another platform, therefore re-expands to
+    exactly what it carries on every host.
     """
     inputs = _caller_validation_inputs(card)
     if name == DART_FLUTTER_TEMPLATE_NAME:
-        del inputs["validation"]
+        inputs["windows_host"] = not inputs.pop("validation")
     return inputs
 
 
