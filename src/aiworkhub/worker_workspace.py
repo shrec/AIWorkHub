@@ -6182,7 +6182,20 @@ def provision_validation_exec_scratch(
             and parent.parent != parent
         ):
             request_boundary = parent
+        # NF-2026-03086: the worker lane's private mkdtemp home directly below
+        # <request_id>/home is authenticated alike; it only names the leaf the
+        # AppContainer branch uses and never becomes a candidate root itself.
+        lane_dir = parent.parent
         request_id_tail = workspace.request_id[-12:]
+        if (
+            parent.name == "home"
+            and lane_dir.name == workspace.request_id
+            and workspace.path.name == "worktree"
+            and lane_dir.parent != lane_dir
+            and Path(workspace.path).resolve().parent == lane_dir.resolve()
+            and len(request_id_tail) < len(workspace.request_id)
+        ):
+            windows_short_leaf = f"vx_{request_id_tail}"
         if request_boundary is not None and len(request_id_tail) < len(workspace.request_id):
             windows_short_leaf = f"vx_{request_id_tail}"
             try:
@@ -6248,9 +6261,10 @@ def provision_validation_exec_scratch(
     if backend == WINDOWS_APPCONTAINER_BACKEND:
         # NF-2026-01341: only home is granted inside the sandbox root; the request
         # dir keeps only ``worktree``/``home``.  NF-2026-01795: an authenticated
-        # home takes the short leaf so a union2 probe stays under MAX_PATH.
+        # home (or NF-2026-03086 lane home) takes the short leaf so a union2 probe
+        # stays under MAX_PATH; the short leaf is set only for those two homes.
         candidate_roots = [workspace.home]
-        if request_boundary is not None:
+        if windows_short_leaf != name:
             windows_short_leaf_roots.add(workspace.home.resolve())
     elif windows_default_scratch and repo_temp_validation is not None:
         # Windows needs no system-temp executable mount. Prefer the existing

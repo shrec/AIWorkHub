@@ -60,6 +60,7 @@ EXIT_OK, EXIT_STEP_FAILED, EXIT_REFUSED = 0, 1, 2
 CARD_TEMPLATE = "implementation_with_tests"
 CARD_FALLBACK_TEMPLATE = "read_only_analysis"
 MAX_LISTED = 50
+WINDOWS_TEMP_PATH_LIMIT = 260  # a longer TMP/TEMP hangs CreateProcess (NF-2026-03086)
 # A drive-letter path, or a POSIX path under a host/user root, left after labelling.
 _RESIDUAL_ABSOLUTE = re.compile(
     r"\b[A-Za-z]:[\\/][^\s\"'<>|]*"
@@ -1091,7 +1092,14 @@ def run_steps(
 
 @contextlib.contextmanager
 def _scoped_temp(directory: Path) -> Iterator[None]:
-    """Point every temp-file consumer of this run at the run directory."""
+    """Point every temp-file consumer of this run at the run directory.
+
+    NF-2026-03086: on Windows CreateProcess never returns while TEMP is longer
+    than MAX_PATH, so such a directory is refused before anything uses it.
+    """
+    length = len(str(directory))
+    if sys.platform == "win32" and length > WINDOWS_TEMP_PATH_LIMIT:
+        raise Refused("temp_path_too_long", f"{length} characters > limit {WINDOWS_TEMP_PATH_LIMIT}")
     directory.mkdir(parents=True, exist_ok=True)
     names = ("TMPDIR", "TEMP", "TMP")
     saved = {name: os.environ.get(name) for name in names}
@@ -1248,6 +1256,8 @@ def main(argv: list[str] | None = None) -> int:
             finally:
                 # Cancel a live worker, then close the server, before the room goes.
                 _close_outcome(ctx)
+    except Refused as exc:  # NF-2026-03086: _scoped_temp refuses before its enter
+        refused = exc
     finally:
         cleanup_error = "" if args.keep else remove_tree(run_dir)
     if refused is not None:

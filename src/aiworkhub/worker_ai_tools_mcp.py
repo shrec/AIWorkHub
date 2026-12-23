@@ -11225,6 +11225,12 @@ def _coordinator_lane_applies_toolchain_env() -> bool:
     return platform_io.is_windows()
 
 
+# NF-2026-03086: the worker lane's default row limit.  1800 s equalled the MCP
+# client's own 1800 s idle limit, so a row that ran out was never reported in
+# the first call; half of it leaves the client room to receive the timeout.
+WORKER_ROW_TIMEOUT_SECONDS = 900
+
+
 def validation_run(
     ctx: WorkerToolContext,
     *,
@@ -11259,7 +11265,9 @@ def validation_run(
     On the combined full-snapshot lane (``index="all"``, NF-2026-02052) an
     explicit ``timeout_seconds`` is ignored and reported as
     ``timeout_seconds_ignored``, because the reuse record must match the
-    declared timeouts the finalizer itself uses.
+    declared timeouts the finalizer itself uses.  Omitted, ``timeout_seconds``
+    is ``WORKER_ROW_TIMEOUT_SECONDS`` (900 s); a row known to be longer needs
+    an explicit ``timeout_seconds``.
 
     ``command`` (NF-2026-03061) is handled by ``_worker_command_run`` before
     anything above: one worker argv line on the AppContainer lane only, as
@@ -11272,7 +11280,7 @@ def validation_run(
         )
     timeout_override = timeout_seconds is not None
     if timeout_seconds is None:
-        timeout_seconds = 1800
+        timeout_seconds = WORKER_ROW_TIMEOUT_SECONDS
     contained = bool(ctx.contained_worker)
     if contained:
         from . import worker_workspace
@@ -11533,7 +11541,9 @@ def _worker_command_run(
             candidate_digest=candidate_digest,
             run_dir=run_dir,
             force=True,
-            timeout_seconds=1800 if timeout_seconds is None else timeout_seconds,
+            timeout_seconds=(
+                WORKER_ROW_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+            ),
             feedback_only=True,
         )
     row["index"] = None
