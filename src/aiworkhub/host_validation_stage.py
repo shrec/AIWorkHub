@@ -60,7 +60,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -2903,6 +2903,228 @@ def _retire_foreign_marker(directory: Path) -> str:
     return skew
 
 
+# ------------------------------------------------- per-row reuse (NF-2026-02833)
+#
+# Accept re-ran every host command whenever the whole-result stamps missed --
+# e.g. the accept-time card adds the NF-2026-02547 neighbour route to the
+# pre-review spec, so the whole-spec base digest differs -- although most rows
+# ran on byte-identical inputs minutes before. Each stored row now carries its
+# own input digest: the command as run, the canonical base digest of THAT
+# command's own selected test inputs, the sealed candidate hashes, the
+# canonical bytes under the candidate paths, the manager correction and this
+# stage implementation. A later run of the same request reuses a stored row
+# only on an exact digest match; any empty component, an unreadable or
+# foreign source, a source that generated files, or a row that did not pass
+# runs the command (fail closed). The sweep is never reused.
+ROW_DIGEST_FIELD = "input_digest"
+ROW_REUSED_FIELD = "reused_from"
+ROW_REUSE_KEY = "row_reuse"
+ROW_REUSE_SCHEMA_ID = "aiworkhub.host_stage_row_reuse.v1"
+ROW_DIGEST_SCHEMA = b"aiworkhub.host_stage_row_input.v1\0"
+# Bounded: the newest prior results of this request directory that are read.
+MAX_ROW_REUSE_SOURCES = 8
+MAX_ROW_REUSE_SOURCE_BYTES = 8 * 1024 * 1024
+ROW_REUSE_UNAVAILABLE = "row_digest_unavailable"
+_SUPERSEDED_GLOB = "result.superseded.*.json"
+# NF-2026-02833: wall seconds of each stage phase, stamped on the result.
+PHASE_WALL_KEY = "phase_wall_seconds"
+
+
+def _ascii_value(value: str) -> str:
+    """*value* when ASCII, else its sha256 (``_entries_digest`` hashes ASCII values)."""
+    return value if value.isascii() else "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def row_input_digest(
+    spec: HostStageSpec,
+    argv: Sequence[str],
+    *,
+    base_root: Path | None,
+    sealed_hashes: Mapping[str, str | None],
+    changed_digest: str,
+    correction_digest: str = "",
+) -> str:
+    """The input digest of one host command row; ``""`` (never reused) when any input is unknown."""
+    implementation = implementation_digest()
+    if base_root is None or not sealed_hashes or not changed_digest or not implementation:
+        return ""
+    command = tuple(argv)
+    own = _dc_replace(
+        spec,
+        commands=(command,),
+        sweep_tests=(),
+        env_skip_paths=tuple(entry for entry in spec.env_skip_paths if tuple(entry[0]) == command),
+    )
+    base = canonical_base_digest(base_root, own)
+    if not base:
+        return ""
+    entries = {
+        "argv": _ascii_value(json.dumps(host_command_argv(spec, command), ensure_ascii=False)),
+        "base": base,
+        "changed": changed_digest,
+        "correction": _ascii_value(correction_digest),
+        "implementation": _ascii_value(implementation),
+    }
+    for relative, digest in sealed_hashes.items():
+        entries["sealed:" + relative] = _ascii_value(str(digest) if digest else "absent")
+    return _entries_digest(ROW_DIGEST_SCHEMA, entries)
+
+
+def _generated_empty(result: Mapping[str, Any]) -> bool:
+    """Whether *result* recorded a ``generated`` section in which no command produced a file."""
+    generated = result.get("generated")
+    if not isinstance(generated, Mapping):
+        return False
+    return not any(
+        generated.get(key) for key in ("joined", "outside_allowed_writes", "outside_count", "refused", "not_joined")
+    )
+
+
+def _row_reusable(spec: HostStageSpec, argv: Sequence[str], row: object, digest: str) -> bool:
+    """A stored row that passed on exactly *digest*, with its unexempt-skip verdict persisted."""
+    return (
+        isinstance(row, Mapping)
+        and bool(digest)
+        and row.get(ROW_DIGEST_FIELD) == digest
+        and row.get("returncode") == 0
+        and not row.get("failure_class")
+        and _persisted_unexempt_skips(row) is not None
+        and not host_command_failed(spec, argv, row)
+    )
+
+
+def _row_reuse_sources(directory: Path, request_id: str, implementation: str) -> list[tuple[str, Mapping[str, Any]]]:
+    """``[(file name, result)]`` of the newest bounded prior results this request may reuse rows from."""
+    candidates: list[tuple[float, Path]] = []
+    for path in [directory / RESULT_FILE, *directory.glob(_SUPERSEDED_GLOB)]:
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_size <= MAX_ROW_REUSE_SOURCE_BYTES:
+            candidates.append((stat.st_mtime, path))
+    candidates.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+    sources: list[tuple[str, Mapping[str, Any]]] = []
+    for _mtime, path in candidates[:MAX_ROW_REUSE_SOURCES]:
+        payload = _read_json(path)
+        if (
+            isinstance(payload, Mapping)
+            and payload.get("request_id") == request_id
+            # A transient ``error`` (a host-killed row, an environment failure) is
+            # re-run whole, exactly as before: only a judged result lends rows.
+            and payload.get("state") in _FINAL_STATES
+            and payload.get(DIGEST_FIELD) == implementation
+            and not payload.get("sealed_candidate_mutated")
+            and _generated_empty(payload)
+        ):
+            sources.append((path.name, payload))
+    return sources
+
+
+class RowReuse:
+    """The reusable stored rows of one stage run, keyed by row input digest."""
+
+    def __init__(
+        self,
+        spec: HostStageSpec,
+        digests: Mapping[tuple[str, ...], str],
+        sources: Sequence[tuple[str, Mapping[str, Any]]],
+    ) -> None:
+        self._spec = spec
+        self._digests = dict(digests)
+        self._sources = list(sources)
+        self.reused = 0
+        self.ran = 0
+        self.reused_seconds = 0.0
+
+    @classmethod
+    def load(
+        cls,
+        directory: Path,
+        request_id: str,
+        spec: HostStageSpec,
+        *,
+        base_root: Path | None,
+        sealed_hashes: Mapping[str, str | None],
+        changed_digest: str,
+        correction_digest: str = "",
+    ) -> RowReuse:
+        digests = {
+            tuple(argv): row_input_digest(
+                spec,
+                argv,
+                base_root=base_root,
+                sealed_hashes=sealed_hashes,
+                changed_digest=changed_digest,
+                correction_digest=correction_digest,
+            )
+            for argv in spec.commands
+        }
+        implementation = implementation_digest()
+        sources = (
+            _row_reuse_sources(directory, request_id, implementation)
+            if implementation and any(digests.values())
+            else []
+        )
+        return cls(spec, digests, sources)
+
+    def stamp(self, argv: Sequence[str]) -> dict[str, Any]:
+        """The digest field a freshly run row's summary carries."""
+        return {ROW_DIGEST_FIELD: self._digests.get(tuple(argv), "")}
+
+    def take(self, argv: Sequence[str]) -> dict[str, Any] | None:
+        """A copy of the newest stored passing row of exactly *argv*'s digest, or ``None``."""
+        digest = self._digests.get(tuple(argv), "")
+        if digest:
+            for name, source in self._sources:
+                rows = source.get("host_commands")
+                for row in rows if isinstance(rows, list) else ():
+                    if _row_reusable(self._spec, argv, row, digest):
+                        self.reused += 1
+                        seconds = row.get("duration_seconds")
+                        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+                            self.reused_seconds += float(seconds)
+                        return {
+                            **dict(row),
+                            ROW_REUSED_FIELD: {"source": name, "finished_at": source.get("finished_at")},
+                        }
+        self.ran += 1
+        return None
+
+    def record(self) -> dict[str, Any]:
+        """The result's bounded ``row_reuse`` record."""
+        record: dict[str, Any] = {
+            "schema_id": ROW_REUSE_SCHEMA_ID,
+            "reused": self.reused,
+            "ran": self.ran,
+            "reused_seconds": round(self.reused_seconds, 3),
+            "sources_read": len(self._sources),
+        }
+        if self._digests and not any(self._digests.values()):
+            record["reason"] = ROW_REUSE_UNAVAILABLE
+        return record
+
+
+class _PhaseClock:
+    """Wall seconds per named stage phase; a phase entered twice accumulates."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._phase = ""
+        self._since = clock()
+        self.seconds: dict[str, float] = {}
+
+    def enter(self, phase: str) -> None:
+        now = self._clock()
+        if self._phase:
+            self.seconds[self._phase] = round(self.seconds.get(self._phase, 0.0) + now - self._since, 3)
+        self._phase, self._since = phase, now
+
+    def record(self) -> dict[str, float]:
+        self.enter("")
+        return dict(self.seconds)
+
+
 # ----------------------------------------------------------------- orchestration
 
 
@@ -3025,6 +3247,8 @@ def _run_host_stage_claimed(
     base_digest = ""
     changed_digest = ""
     step = "resource_wait"
+    phase_clock = _PhaseClock()
+    phase_clock.enter(step)
     try:
         workers, declared = stage_resources(spec, cpu_capacity)
         with hub_resource_queue.held(
@@ -3035,6 +3259,7 @@ def _run_host_stage_claimed(
             **{"resources": declared, **dict(resource_kwargs or {})},
         ) as lease:
             result["resource"] = lease.as_record()
+            phase_clock.enter("tree_build")
             step = "previous_tree_discard"
             result["previous_tree"] = _discard_previous_tree(directory, request_id, tree_ops)
             _write_tree_state(directory, request_id, "building", None)
@@ -3082,15 +3307,44 @@ def _run_host_stage_claimed(
                 )
                 step = "sealed_snapshot"
                 sealed_hashes = sealed_candidate_snapshot(candidate_root, sealed)
+                step = "row_reuse"
+                # NF-2026-02833: a stored row of this request whose input digest
+                # still matches is reused instead of re-run on unchanged bytes.
+                row_reuse = RowReuse.load(
+                    directory,
+                    request_id,
+                    spec,
+                    base_root=base_root,
+                    sealed_hashes=sealed_hashes,
+                    changed_digest=changed_digest,
+                    correction_digest=correction_digest,
+                )
                 step = "host_commands"
+                phase_clock.enter(step)
                 command_rows: list[Row] = []
+                summaries: list[dict[str, Any]] = []
                 command_runner = _xdist_capped(tree_runner, workers)
                 for argv in spec.commands:
+                    reused_row = row_reuse.take(argv)
+                    if reused_row is not None:
+                        # A stored summary keeps its persisted skip verdicts; it is
+                        # never re-scanned (its tails are truncated, NF-2026-03030).
+                        command_rows.append(reused_row)
+                        summaries.append(reused_row)
+                        continue
                     command_row = _classified(
                         command_runner(host_command_argv(spec, argv), tree.path)
                     )
                     _record_platform_skips(spec, argv, command_row, candidate_root, base_root)
                     command_rows.append(command_row)
+                    summaries.append(
+                        _row_summary(
+                            command_row,
+                            **_platform_skip_extra(command_row),
+                            **_unexempt_skips_extra(spec, argv, command_row),
+                            **row_reuse.stamp(argv),
+                        )
+                    )
                     # NF-2026-02989: every routed command runs, so the verdict
                     # covers every routed file; only a timeout, stall or cancel
                     # stops the stage early (commands_ok then fails on length).
@@ -3100,12 +3354,8 @@ def _run_host_stage_claimed(
                     host_command_failed(spec, argv, row)
                     for argv, row in zip(spec.commands, command_rows)
                 )
-                result["host_commands"] = [
-                    _row_summary(
-                        row, **_platform_skip_extra(row), **_unexempt_skips_extra(spec, argv, row)
-                    )
-                    for argv, row in zip(spec.commands, command_rows)
-                ]
+                result["host_commands"] = summaries
+                result[ROW_REUSE_KEY] = row_reuse.record()
                 generated = detect_generated(before, tree.path, tree.changed()) if spec.commands else {}
                 joinable, outside, refused = partition_generated(
                     generated, allowed_writes, sealed=sealed
@@ -3133,6 +3383,7 @@ def _run_host_stage_claimed(
                 sweep = None
                 if spec.sweep_tests and commands_ok and mutated is None:
                     step = "sweep"
+                    phase_clock.enter(step)
                     # The shards are the parallelism: an ``-n auto`` inside one adds none.
                     sweep = run_sweep(
                         tree.path,
@@ -3152,6 +3403,7 @@ def _run_host_stage_claimed(
                 if sweep is not None and sweep.get("detail"):
                     result["detail"] = sweep["detail"]
                 step = "sealed_verify"
+                phase_clock.enter(step)
                 mutated = mutated or sealed_candidate_mutation(candidate_root, sealed_hashes)
                 if mutated is not None:
                     result["detail"] = mutated
@@ -3201,6 +3453,8 @@ def _run_host_stage_claimed(
             result["error"] = f"{type(exc).__name__}:{exc}"[:500]
         result["failed_step"] = failing_step_record(step, exc)
     result["finished_at"] = _now()
+    # NF-2026-02833: per-phase wall seconds, so the post-worker chain saving is measured.
+    result[PHASE_WALL_KEY] = phase_clock.record()
     result[DIGEST_FIELD] = implementation_digest()
     result[BASE_DIGEST_FIELD] = base_digest
     result[CORRECTION_DIGEST_FIELD] = correction_digest
@@ -4192,6 +4446,105 @@ def accept_step(
     return skew or marker_skew or PENDING_REFUSAL
 
 
+# NF-2026-02833: the accept-time stage used to start only at the FIRST accept,
+# i.e. after every required reviewer had reported, so host tests and reviewers
+# ran strictly in sequence. It now starts as the required reviewers launch, on
+# the sealed review_ready candidate, through :func:`accept_step` itself (the
+# one start path: same routing, marker, attempt bound and digests). Accept
+# still requires both: it reads the result exactly as before, and a result
+# whose digests no longer hold is re-run there (per row, see ``RowReuse``).
+PRESTART_FILE = "prestart.json"
+PRESTART_KEY = "prestart"
+PRESTART_SCHEMA_ID = "aiworkhub.host_stage_prestart.v1"
+PRESTART_TRIGGER = "reviewer_launch"
+PRESTART_EVIDENCE_MISSING = "host_prestart_evidence_missing"
+PRESTART_WORKSPACE_INVALID = "host_prestart_workspace_invalid"
+PRESTART_NOT_OPTED_IN = "host_prestart_not_opted_in"
+PRESTART_RAISED = "host_prestart_raised"
+
+
+def _prestart_workspace(root: Path, request_id: str, evidence: Mapping[str, Any]) -> tuple[Any, str]:
+    """``(workspace, "")`` of *evidence*'s sealed worker workspace, or ``(None, refusal)``.
+
+    The same identity and shape checks accept applies before its own stage call.
+    """
+    from .worker_workspace import WorkerWorkspace, assert_gc_safe_workspace_shape
+
+    meta = evidence.get("workspace")
+    if not isinstance(meta, dict):
+        return None, PRESTART_EVIDENCE_MISSING
+    try:
+        workspace = WorkerWorkspace.from_metadata(meta)
+        if Path(workspace.repo) != root or workspace.request_id != request_id:
+            return None, f"{PRESTART_WORKSPACE_INVALID}:identity"
+        assert_gc_safe_workspace_shape(request_id, workspace.path, workspace.home, repo=root)
+    except Exception as exc:  # noqa: BLE001 -- a named refusal; accept still gates
+        return None, f"{PRESTART_WORKSPACE_INVALID}:{type(exc).__name__}"[:200]
+    path = Path(workspace.path)
+    if path.is_symlink() or not path.is_dir():
+        return None, f"{PRESTART_WORKSPACE_INVALID}:missing"
+    return workspace, ""
+
+
+def prestart_with_reviewers(
+    repo_root: str | os.PathLike[str],
+    card: object,
+    request_id: str,
+    task_id: str,
+    *,
+    evidence: Mapping[str, Any] | None = None,
+) -> str:
+    """Start this request's accept-time host stage beside its reviewers; never blocks, never raises.
+
+    Returns :func:`accept_step`'s answer (``host_validation_pending`` once it
+    started or while it runs, ``""`` for an already final pass, or the final
+    refusal), else a ``host_prestart_*`` code naming why nothing started: no
+    review_ready evidence of exactly *request_id*, a workspace accept would
+    refuse, or a card that routes no host command. The first answer is kept
+    in ``prestart.json`` (with its wall clock) so the review packet shows when
+    host validation began relative to the reviewers.
+    """
+    try:
+        root = Path(repo_root)
+        if evidence is None:
+            evidence = _review_ready_evidence(root, task_id, request_id)
+        if not isinstance(card, Mapping) or not isinstance(evidence, Mapping):
+            return PRESTART_EVIDENCE_MISSING
+        workspace, refusal = _prestart_workspace(root, request_id, evidence)
+        if workspace is None:
+            return refusal
+        routed = card_with_env_skip_host_commands(
+            card, _evidence_validation_rows(evidence), evidence=evidence, tree=workspace.path
+        )
+        if not card_requests_host_stage(routed):
+            return PRESTART_NOT_OPTED_IN
+        started = _now()
+        answer = accept_step(root, card, request_id, task_id, workspace, evidence)
+        directory = stage_dir(root, request_id)
+        if not (directory / PRESTART_FILE).exists():
+            _write_json(
+                directory / PRESTART_FILE,
+                {
+                    "schema_id": PRESTART_SCHEMA_ID,
+                    "request_id": request_id,
+                    "trigger": PRESTART_TRIGGER,
+                    "started_at": started,
+                    "answer": str(answer)[:200],
+                },
+            )
+        return answer
+    except Exception as exc:  # noqa: BLE001 -- accept starts the stage itself
+        return f"{PRESTART_RAISED}:{type(exc).__name__}"[:200]
+
+
+def prestart_record(repo_root: str | os.PathLike[str], request_id: str) -> dict[str, Any] | None:
+    """The stored ``prestart.json`` of *request_id*, or ``None`` when absent or not this request's."""
+    payload = _read_json(stage_dir(repo_root, request_id) / PRESTART_FILE)
+    if not isinstance(payload, dict) or payload.get("request_id") != request_id:
+        return None
+    return {key: payload.get(key) for key in ("trigger", "started_at", "answer")}
+
+
 def accept_gate(repo_root: Path, card: Mapping[str, Any], request_id: str) -> str:
     """Refuse acceptance of a host-stage card unless this request's stage passed."""
     if not card_requests_host_stage(card):
@@ -4408,6 +4761,14 @@ def review_packet_section(
         "candidate_tree": candidate_tree(repo_root, request_id),
         "finished_at": result.get("finished_at"),
     }
+    # NF-2026-02833: what was reused, the per-phase wall time and when the stage
+    # was started beside the reviewers; shown only when the result/record has it.
+    for key in (ROW_REUSE_KEY, PHASE_WALL_KEY, "started_at"):
+        if isinstance(result.get(key), (Mapping, str)):
+            section[key] = result[key]
+    prestart = prestart_record(repo_root, request_id)
+    if prestart is not None:
+        section[PRESTART_KEY] = prestart
     if routed_paths:
         section[NEIGHBOUR_ENV_SKIP_RESULT_KEY] = routed_paths
     # NF-2026-02492: the declared env-skipped files the stage was routed to run.

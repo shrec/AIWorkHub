@@ -989,6 +989,25 @@ def launch_quality_reviewer(
         name=f"aiworkhub-reviewer-{request_id[:8]}",
         daemon=False,
     ).start()
+    # NF-2026-02833: the accept-time host stage starts now, beside this required
+    # reviewer (whose owner is already running), on the sealed review_ready
+    # candidate -- not at the first accept after every reviewer reported.
+    # Never raising; a second lens finds the live marker and starts nothing. It
+    # stays on this thread, never a daemon one, so a process exit cannot cut a
+    # claimed marker off before its detached stage child is spawned. A
+    # validation_failed target is accepted only with a correction, whose own
+    # stage accept runs.
+    _prestart_repo = getattr(self, "repo", None)
+    if (
+        _prestart_repo is not None
+        and isinstance(_target_card, Mapping)
+        and str(_target_card.get("terminal_substatus") or "") != "validation_failed"
+    ):
+        from . import host_validation_stage as _host_stage
+
+        _host_stage.prestart_with_reviewers(
+            _prestart_repo, _target_card, target_request_id, target_task_id
+        )
     return {
         "ok": True,
         "launch_implemented": LAUNCH_IMPLEMENTED,
