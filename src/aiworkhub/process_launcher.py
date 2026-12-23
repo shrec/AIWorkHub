@@ -59,6 +59,7 @@ from . import process_launcher_ext15
 from . import process_launcher_ext16
 from . import process_launcher_ext17
 from . import process_launcher_ext18
+from . import process_launcher_ext19
 from .required_output_glob import GLOB_SIBLING_UNCHANGED_REASON, split_glob_unchanged
 from .platform_io import (
     AdvisoryLockTimeout,
@@ -1881,7 +1882,8 @@ def _validation_only_replay_authorization(
     card: Mapping[str, Any], task_id: str
 ) -> dict[str, Any] | None:
     try:
-        return validation_only_replay_authorization(card, task_id)
+        return validation_only_replay_authorization(card, task_id) or (  # NF-2026-00463
+            process_launcher_ext19.fresh_replay_authorization(card, task_id))
     except ValueError as exc:
         raise LaunchRejected(str(exc)) from None
 
@@ -5126,6 +5128,8 @@ class ProcessManager:
     ) -> dict[str, Any] | None:
         """Return exact authenticated predecessor MCP truth for a code replay."""
 
+        if process_launcher_ext19.is_fresh_grant(authorization):  # NF-2026-00463: no predecessor,
+            return None  # no worker MCP call: the live-call gate stays ungated
         context = card.get("project_context")
         context = context if isinstance(context, dict) else {}
         task_type = str(context.get("task_type") or "")
@@ -5509,7 +5513,8 @@ class ProcessManager:
                 _touch_0600(stdout_path)
                 _touch_0600(stderr_path)
 
-                workspace = create_workspace(self.repo, request_id, card, adapter_id)
+                workspace = create_workspace(
+                    self.repo, request_id, process_launcher_ext19.workspace_card(card, authorization), adapter_id)
                 _worker_workspace.prepare_worker_tree(workspace, self.process_dir, LaunchRejected)
                 residual_contract_manifest = build_residual_contract_manifest(
                     workspace, card
@@ -5544,7 +5549,8 @@ class ProcessManager:
                 card["request_id"] = request_id
                 claimed = True
 
-                committed_authorization = _validation_only_replay_authorization(card, task_id)
+                committed_authorization = process_launcher_ext19.bind_committed_grant(  # NF-2026-00463
+                    _validation_only_replay_authorization(card, task_id), card, request_id, self.repo)
                 expected_authorization = {
                     **authorization,
                     "next_claim_epoch": card["claim_epoch"],
@@ -5572,7 +5578,7 @@ class ProcessManager:
                     "runner": runner,
                     "topic": topic,
                     "claim_epoch": card["claim_epoch"],
-                    "rework_predecessor": dict(card["rework_predecessor"]),
+                    "rework_predecessor": process_launcher_ext19.metadata_predecessor(card, authorization),
                     "validation_only_replay_authorization": authorization,
                     "execution_mode": "validation_only_replay",
                     "provider_launched": False,
@@ -10665,7 +10671,8 @@ class ProcessManager:
                         if rework_refusal and not rework_outcome:
                             raise WorkspaceError(rework_refusal)
                         if not changed:
-                            if validation_only_replay_records:
+                            if validation_only_replay_records or process_launcher_ext19.is_fresh_grant(
+                                    metadata.get("validation_only_replay_authorization")):  # NF-2026-00463
                                 # Exact, manager-authorized replay is itself the
                                 # intended effect: validations ran against the
                                 # hash-pinned inherited candidate, while no

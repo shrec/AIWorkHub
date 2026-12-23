@@ -1808,6 +1808,27 @@ def _authenticated_legacy_v1_provenance(
     return validated
 
 
+def authenticated_template_name(card: Mapping[str, Any]) -> str | None:
+    """The built-in template a stored card provably expands from, else ``None``.
+
+    NF-2026-00463: the launcher selects the provider-free replay lane from this
+    authenticated identity -- the card's ``template_provenance`` validated by
+    ``validate_template_provenance`` against the card's OWN expanded contract
+    (definition digest plus expanded-contract digest) -- never from a look-alike
+    field such as ``work_kind`` alone. Absent, forged or drifted provenance, and
+    the audited custom escape, return ``None``.
+    """
+    provenance = card.get("template_provenance")
+    if not isinstance(provenance, dict):
+        return None
+    try:
+        validated = validate_template_provenance(dict(provenance), expanded_card=card)
+    except TaskTemplateError:
+        return None
+    name = validated.get("template_name")
+    return name if isinstance(name, str) and name in _TEMPLATE_SPECS else None
+
+
 def _authenticated_current_provenance(
     card: Mapping[str, Any],
 ) -> dict[str, Any] | None:
