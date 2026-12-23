@@ -116,7 +116,9 @@ def full_map(tmp_path_factory: pytest.TempPathFactory) -> bytes:
     return _record(_plain_tree(tmp_path_factory.mktemp("full") / "repo"), "0")
 
 
-@pytest.fixture(scope="module")
+# Function scope: the harvest consumes the recorded worker shards (NF-2026-02979),
+# so every test needs its own recorded tree.
+@pytest.fixture
 def beta_candidate(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A candidate copy with beta's body edited, after a recorded neighbour run of test_beta."""
     tree = _candidate(tmp_path_factory.mktemp("beta") / "candidate", BETA_BODY)
@@ -284,7 +286,13 @@ def test_a_failed_merge_leaves_the_map_byte_identical(
 
 
 def test_reject_and_supersede_delete_the_request_shard(canonical: Path, beta_candidate: Path) -> None:
+    shards = recorder.shard_directory(beta_candidate)
+    recorded = {path.name: path.read_bytes() for path in shards.glob("*.json")}
+
     def write(request_id: str, task_id: str) -> None:
+        shards.mkdir(parents=True, exist_ok=True)  # each harvest consumes them (NF-2026-02979)
+        for name, data in recorded.items():
+            (shards / name).write_bytes(data)
         result = recorder.write_request_shard(beta_candidate, canonical, request_id=request_id, task_id=task_id)
         assert result.reason is None
 
