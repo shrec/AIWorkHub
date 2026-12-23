@@ -30,7 +30,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -641,24 +641,17 @@ def mark_terminal_review(
     }
 
 
-def mark_launch_failed(
+def _transition_blocked_and_notify(
     repo: Path,
     task_id: str,
-    runner: str,
-    *,
-    reason: str,
-    request_id: str = "",
+    command: list[str],
+    store_call: Callable[[], tuple[bool, str]],
+    transition: str,
+    request_id: str,
 ) -> dict[str, Any]:
-    """Truthfully block a task whose worker process never launched."""
-    command = ["launch-failed", task_id, "--runner", runner]
+    """Run one store transition, then enqueue its manager callback."""
     try:
-        ok, state = task_store.mark_launch_failed(
-            repo,
-            task_id,
-            runner=runner,
-            reason=reason,
-            request_id=request_id,
-        )
+        ok, state = store_call()
     except task_store.TaskStoreError as exc:
         return {
             "ok": False,
@@ -685,7 +678,7 @@ def mark_launch_failed(
                     conn,
                     task_id,
                     origin_thread_id,
-                    callback_store.resolve_callback_transition("launch_failed"),
+                    callback_store.resolve_callback_transition(transition),
                     provider=provider,
                     episode_id=str(card.get("claim_epoch") or 0),
                     request_id=request_id,
@@ -703,6 +696,31 @@ def mark_launch_failed(
         "stderr": "" if ok else state,
         "callback_enqueued": callback_enqueued,
     }
+
+
+def mark_launch_failed(
+    repo: Path,
+    task_id: str,
+    runner: str,
+    *,
+    reason: str,
+    request_id: str = "",
+) -> dict[str, Any]:
+    """Truthfully block a task whose worker process never launched."""
+    return _transition_blocked_and_notify(
+        repo,
+        task_id,
+        ["launch-failed", task_id, "--runner", runner],
+        lambda: task_store.mark_launch_failed(
+            repo,
+            task_id,
+            runner=runner,
+            reason=reason,
+            request_id=request_id,
+        ),
+        "launch_failed",
+        request_id,
+    )
 
 
 def mark_terminal_failure(
@@ -715,60 +733,21 @@ def mark_terminal_failure(
     request_id: str = "",
 ) -> dict[str, Any]:
     """Truthfully block one launched worker failure and notify the manager."""
-    command = ["terminal-failure", task_id, "--runner", runner, "--substatus", substatus]
-    try:
-        ok, state = task_store.mark_terminal_failure(
+    return _transition_blocked_and_notify(
+        repo,
+        task_id,
+        ["terminal-failure", task_id, "--runner", runner, "--substatus", substatus],
+        lambda: task_store.mark_terminal_failure(
             repo,
             task_id,
             runner=runner,
             substatus=substatus,
             evidence=evidence or {},
             request_id=request_id,
-        )
-    except task_store.TaskStoreError as exc:
-        return {
-            "ok": False,
-            "returncode": 1,
-            "command": command,
-            "stdout": "",
-            "stderr": str(exc),
-            "callback_enqueued": False,
-        }
-    callback_enqueued = False
-    if ok:
-        card = task_store.get_task(repo, task_id) or {}
-        try:
-            _readiness, db_path = task_store._require_ready(repo)
-            conn = task_store._connect(db_path)
-            try:
-                callback_store.init_db(conn)
-                origin_thread_id = (
-                    callback_store.read_origin_thread(conn, task_id)
-                    or str(card.get("origin_thread_id") or "").strip()
-                )
-                provider = str(card.get("coordinator_provider") or "").strip().lower()
-                callback_enqueued = callback_store.enqueue_callback(
-                    conn,
-                    task_id,
-                    origin_thread_id,
-                    callback_store.resolve_callback_transition(substatus),
-                    provider=provider,
-                    episode_id=str(card.get("claim_epoch") or 0),
-                    request_id=request_id,
-                )
-                conn.commit()
-            finally:
-                conn.close()
-        except task_store.TaskStoreError:
-            callback_enqueued = False
-    return {
-        "ok": ok,
-        "returncode": 0 if ok else 1,
-        "command": command,
-        "stdout": json.dumps({"task_id": task_id, "status": state}, ensure_ascii=False),
-        "stderr": "" if ok else state,
-        "callback_enqueued": callback_enqueued,
-    }
+        ),
+        substatus,
+        request_id,
+    )
 
 
 def mark_review_workspace_missing(
@@ -781,59 +760,20 @@ def mark_review_workspace_missing(
 ) -> dict[str, Any]:
     """Block an exact unusable review and notify its canonical manager."""
 
-    command = ["review-workspace-missing", task_id, "--request-id", request_id]
-    try:
-        ok, state = task_store.mark_review_workspace_missing(
+    return _transition_blocked_and_notify(
+        repo,
+        task_id,
+        ["review-workspace-missing", task_id, "--request-id", request_id],
+        lambda: task_store.mark_review_workspace_missing(
             repo,
             task_id,
             runner=runner,
             request_id=request_id,
             reason=reason,
-        )
-    except task_store.TaskStoreError as exc:
-        return {
-            "ok": False,
-            "returncode": 1,
-            "command": command,
-            "stdout": "",
-            "stderr": str(exc),
-            "callback_enqueued": False,
-        }
-    callback_enqueued = False
-    if ok:
-        card = task_store.get_task(repo, task_id) or {}
-        try:
-            _readiness, db_path = task_store._require_ready(repo)
-            conn = task_store._connect(db_path)
-            try:
-                callback_store.init_db(conn)
-                origin_thread_id = (
-                    callback_store.read_origin_thread(conn, task_id)
-                    or str(card.get("origin_thread_id") or "").strip()
-                )
-                provider = str(card.get("coordinator_provider") or "").strip().lower()
-                callback_enqueued = callback_store.enqueue_callback(
-                    conn,
-                    task_id,
-                    origin_thread_id,
-                    callback_store.resolve_callback_transition("finalize_failed"),
-                    provider=provider,
-                    episode_id=str(card.get("claim_epoch") or 0),
-                    request_id=request_id,
-                )
-                conn.commit()
-            finally:
-                conn.close()
-        except task_store.TaskStoreError:
-            callback_enqueued = False
-    return {
-        "ok": ok,
-        "returncode": 0 if ok else 1,
-        "command": command,
-        "stdout": json.dumps({"task_id": task_id, "status": state}, ensure_ascii=False),
-        "stderr": "" if ok else state,
-        "callback_enqueued": callback_enqueued,
-    }
+        ),
+        "finalize_failed",
+        request_id,
+    )
 
 
 def retry_finalize_failed(

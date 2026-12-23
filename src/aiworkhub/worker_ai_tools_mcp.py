@@ -798,6 +798,46 @@ def _json_container_hit_count(value: Any) -> int:
     return 0
 
 
+# Canonical bounded-preview helpers (NF-2026-00683).  ``project_context``
+# imports this module, so it is the cycle-free owner; it reuses these names.
+PREVIEW_PRIORITY_KEYS = (
+    "ranked_symbols",
+    "related_tests",
+    "risks",
+    "todos",
+    "recommended_next_steps",
+)
+_PREVIEW_SEMANTIC_KEYS = (
+    "name", "qualname", "file_path", "kind", "signature",
+    "line_start", "line_end", "priority_score", "risk_reasons",
+    "metrics_evidence", "confidence", "evidence_label",
+)
+
+
+def ordered_mapping_keys(value: dict[Any, Any]) -> list[Any]:
+    ordered = [key for key in _PREVIEW_SEMANTIC_KEYS if key in value]
+    ordered.extend(key for key in sorted(value, key=str) if key not in ordered)
+    return ordered
+
+
+def preview_value(value: Any, depth: int = 0) -> Any:
+    if depth >= 3:
+        if isinstance(value, list):
+            return {"truncated": True, "original_items": len(value)}
+        if isinstance(value, dict):
+            return {"truncated": True, "original_keys": len(value)}
+    if isinstance(value, str):
+        return value if len(value) <= 768 else value[:768] + "…"
+    if isinstance(value, list):
+        return [preview_value(item, depth + 1) for item in value[:3]]
+    if isinstance(value, dict):
+        return {
+            str(key): preview_value(value[key], depth + 1)
+            for key in ordered_mapping_keys(value)[:10]
+        }
+    return value
+
+
 def _canonical_json_output(
     name: str, text: str, *, max_bytes: int, repo: Path | str
 ) -> tuple[str, bool]:
@@ -848,44 +888,11 @@ def _canonical_json_output(
             "spill_unavailable_detail": spilled.detail,
         }
 
-    priority_keys = (
-        "ranked_symbols",
-        "related_tests",
-        "risks",
-        "todos",
-        "recommended_next_steps",
-    )
+    priority_keys = PREVIEW_PRIORITY_KEYS
     identity_keys = (
         "schema_id", "ok", "tool", "mode", "query", "target", "hit_count", "budget",
         "coverage", "cursor", "next_cursor",
     )
-    semantic_keys = (
-        "name", "qualname", "file_path", "kind", "signature",
-        "line_start", "line_end", "priority_score", "risk_reasons",
-        "metrics_evidence", "confidence", "evidence_label",
-    )
-
-    def ordered_mapping_keys(value: dict[Any, Any]) -> list[Any]:
-        ordered = [key for key in semantic_keys if key in value]
-        ordered.extend(key for key in sorted(value, key=str) if key not in ordered)
-        return ordered
-
-    def preview_value(value: Any, depth: int = 0) -> Any:
-        if depth >= 3:
-            if isinstance(value, list):
-                return {"truncated": True, "original_items": len(value)}
-            if isinstance(value, dict):
-                return {"truncated": True, "original_keys": len(value)}
-        if isinstance(value, str):
-            return value if len(value) <= 768 else value[:768] + "…"
-        if isinstance(value, list):
-            return [preview_value(item, depth + 1) for item in value[:3]]
-        if isinstance(value, dict):
-            return {
-                str(key): preview_value(value[key], depth + 1)
-                for key in ordered_mapping_keys(value)[:10]
-            }
-        return value
 
     wrapper: dict[str, Any] = {
         "schema_id": "aiworkhub.task_mcp.bounded_json_preview.v1",

@@ -549,43 +549,11 @@ def _canonical_json_output(
     encoded = canonical.encode("utf-8")
     if len(encoded) <= max_bytes:
         return canonical, False
-    priority_keys = (
-        "ranked_symbols",
-        "related_tests",
-        "risks",
-        "todos",
-        "recommended_next_steps",
-    )
+    priority_keys = _worker_tools.PREVIEW_PRIORITY_KEYS
+    preview_value = _worker_tools.preview_value
     identity_keys = (
         "schema_id", "ok", "tool", "mode", "query", "target", "hit_count", "budget",
     )
-    semantic_keys = (
-        "name", "qualname", "file_path", "kind", "signature",
-        "line_start", "line_end", "priority_score", "risk_reasons",
-        "metrics_evidence", "confidence", "evidence_label",
-    )
-
-    def ordered_mapping_keys(value: dict[Any, Any]) -> list[Any]:
-        ordered = [key for key in semantic_keys if key in value]
-        ordered.extend(key for key in sorted(value, key=str) if key not in ordered)
-        return ordered
-
-    def preview_value(value: Any, depth: int = 0) -> Any:
-        if depth >= 3:
-            if isinstance(value, list):
-                return {"truncated": True, "original_items": len(value)}
-            if isinstance(value, dict):
-                return {"truncated": True, "original_keys": len(value)}
-        if isinstance(value, str):
-            return value if len(value) <= 768 else value[:768] + "…"
-        if isinstance(value, list):
-            return [preview_value(item, depth + 1) for item in value[:3]]
-        if isinstance(value, dict):
-            return {
-                str(key): preview_value(value[key], depth + 1)
-                for key in ordered_mapping_keys(value)[:10]
-            }
-        return value
 
     wrapper = {
         "schema_id": "aiworkhub.task_mcp.bounded_json_preview.v1",
