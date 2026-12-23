@@ -25,6 +25,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from aiworkhub import (  # noqa: E402
+    db_writer,
     launch_zero_delta,
     needfix_store,
     platform_io,
@@ -10851,6 +10852,8 @@ def _quality_reviewer_launch_harness(tmp_path, monkeypatch):
 
     monkeypatch.setattr(process_launcher.core, "create_task", fake_create)
     monkeypatch.setattr(process_launcher.task_engine, "claim_start_exact", fake_claim)
+    # The Thread patch below is process-wide: keep the write-lease watchdog out.
+    monkeypatch.setattr(db_writer, "_ensure_watchdog", lambda: None)
     monkeypatch.setattr(process_launcher.threading, "Thread", FakeThread)
     monkeypatch.setattr(
         process_launcher.ProcessManager,

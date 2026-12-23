@@ -877,7 +877,8 @@ def _live_relay(tmp_path: Path) -> Iterator[types.SimpleNamespace]:
     spec = plan.seal()
     assert spec is not None
     repo_id, worker_kind = "aiworkhub-probe", "probe"
-    sid = wac.container_sid(repo_id, worker_kind)
+    launch_scope = wac.new_launch_scope()
+    sid = wac.container_sid(repo_id, worker_kind, launch_scope=launch_scope)
     mcp_name = wac.new_worker_pipe_name("relaycanary")
     system32 = os.path.join(os.environ["SystemRoot"], "System32")
     env = dict(os.environ)
@@ -897,6 +898,7 @@ def _live_relay(tmp_path: Path) -> Iterator[types.SimpleNamespace]:
                 argv=argv,
                 repo_id=repo_id,
                 worker_kind=worker_kind,
+                launch_scope=launch_scope,
                 working_directory=system32,
                 environment=env,
                 stdin_handle=stdin,
