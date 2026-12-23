@@ -47,6 +47,12 @@ _COMBINED_TREE_QUALITY_PREFIX = "combined_tree_quality_failed:"
 _MAX_ERROR_CHARS = 2_000
 _MAX_COMMANDS = 32
 _MAX_PAYLOAD_BYTES = 64 * 1024
+# NF-2026-03109: the reply names the failed tests, so a skip-heavy stdout tail
+# cannot hide them; the list is bounded and the error text carries only a few.
+_FAILED_TESTS_MAX = 20
+_ERROR_NAMES_MAX = 5
+_ERROR_NAMES_CHARS = 400
+_NAMES_FIELD = ":failed_tests="
 # Another accept holds this request, or its marker is unreadable: this call
 # attempted nothing and must write nothing (NF-2026-01626), so it gets no row.
 _NOT_A_FAILED_ACCEPT = frozenset({"accept_in_progress", "accept_in_flight_marker_unreadable"})
@@ -60,7 +66,7 @@ _AcceptFn = TypeVar("_AcceptFn", bound=Callable[..., dict[str, Any]])
 
 
 def record_accept_failures(accept: _AcceptFn) -> _AcceptFn:
-    """Wrap ``accept_review``: pop the private key, record a failed attempt's ``ok: False``."""
+    """Wrap ``accept_review``: pop the private key, name the failed tests, record ``ok: False``."""
 
     @functools.wraps(accept)
     def wrapper(self: Any, request_id: str, task_id: str, **kwargs: Any) -> dict[str, Any]:
@@ -69,6 +75,21 @@ def record_accept_failures(accept: _AcceptFn) -> _AcceptFn:
             return result
         results = result.pop(PRIVATE_RESULTS_KEY, None)
         if result.get("ok") is False and result.get("error") not in _NOT_A_FAILED_ACCEPT:
+            rows = _validation_rows(results)
+            if rows:
+                # One packet answers both the reply's names and the row's commands.
+                carried = _RowsWithFacts(rows)
+                results = carried
+                try:
+                    packet = _failing_packet(request_id, task_id, rows)
+                    carried.commands = _packet_commands(packet)
+                    _name_failed_tests(result, _packet_nodeids(packet))
+                except Exception as exc:  # noqa: BLE001 -- naming never changes accept's reply
+                    carried.facts_failed = True
+                    logger.warning(
+                        "accept_failure_cause: no triage for request %s: %s",
+                        request_id, type(exc).__name__,
+                    )
             try:
                 _record_failure(self, request_id, task_id, str(result.get("error") or ""), results)
             except Exception as exc:  # noqa: BLE001 -- recording never changes accept's reply
@@ -95,21 +116,71 @@ def _triage_may_apply(error: str) -> bool:
     return not code.startswith((NEIGHBOUR_FAILURE_PREFIX, _COMBINED_TREE_QUALITY_PREFIX))
 
 
+def _failing_packet(request_id: str, task_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """The validation_failed packet of ``rows``: the one place that defines a failing row."""
+    from . import validation_failed_packet
+
+    return validation_failed_packet.packet_from_evidence(
+        task_id=task_id, request_id=request_id, evidence={"validation": rows}, roles=None
+    )
+
+
+def _packet_entries(packet: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    failing = packet.get("failing")
+    return [entry for entry in failing if isinstance(entry, Mapping)] if isinstance(failing, list) else []
+
+
+def _packet_commands(packet: Mapping[str, Any]) -> list[str]:
+    return [str(entry.get("command")) for entry in _packet_entries(packet) if entry.get("command")]
+
+
+def _packet_nodeids(packet: Mapping[str, Any]) -> list[str]:
+    """Every failing node id of the packet, in order and without repeats."""
+    found: list[str] = []
+    for entry in _packet_entries(packet):
+        ids = entry.get("failing_nodeids")
+        for nodeid in ids if isinstance(ids, list) else []:
+            if isinstance(nodeid, str) and nodeid and nodeid not in found:
+                found.append(nodeid)
+    return found
+
+
 def _failing_commands(
     request_id: str, task_id: str, rows: list[dict[str, Any]]
 ) -> list[str]:
     """The failing commands, by the packet's own definition of a failing row."""
-    from . import validation_failed_packet
+    return _packet_commands(_failing_packet(request_id, task_id, rows))
 
-    packet = validation_failed_packet.packet_from_evidence(
-        task_id=task_id, request_id=request_id, evidence={"validation": rows}, roles=None
-    )
-    commands = [
-        str(entry.get("command"))
-        for entry in packet.get("failing") or []
-        if isinstance(entry, Mapping) and entry.get("command")
-    ]
-    return commands
+
+def _named_error(error: str, names: list[str]) -> str:
+    """``error`` with the first few ``names`` just before its first stream part, else ``error``."""
+    if not error.startswith(_REVALIDATION_PREFIX) or not _triage_may_apply(error):
+        return error
+    cuts = [at for at in (error.find(":stdout="), error.find(":stderr=")) if at >= 0]
+    if not cuts:
+        return error
+    shown: list[str] = []
+    size = len(_NAMES_FIELD)
+    for name in names[:_ERROR_NAMES_MAX]:
+        size += len(name) + 1
+        if shown and size > _ERROR_NAMES_CHARS:
+            break
+        shown.append(name[:_ERROR_NAMES_CHARS])
+    at = min(cuts)
+    return f"{error[:at]}{_NAMES_FIELD}{','.join(shown)}{error[at:]}"
+
+
+def _name_failed_tests(result: dict[str, Any], names: list[str]) -> None:
+    """Add the bounded ``failed_tests`` list to the reply and the names to its error text."""
+    if not names:
+        return
+    error = result.get("error")
+    named = _named_error(error, names) if isinstance(error, str) else None
+    result["failed_tests"] = names[:_FAILED_TESTS_MAX]
+    if len(names) > _FAILED_TESTS_MAX:
+        result["failed_tests_omitted"] = len(names) - _FAILED_TESTS_MAX
+    if named is not None:
+        result["error"] = named
 
 
 def _base_triage(
@@ -161,24 +232,38 @@ def _bounded_payload(payload: Mapping[str, Any]) -> str:
     return json.dumps(slim, ensure_ascii=False, sort_keys=True, default=str)
 
 
+class _RowsWithFacts(list):  # type: ignore[type-arg]
+    """Validation rows that carry the wrapper's packet answer to ``_record_failure``.
+
+    It compares equal to the plain row list, so the recorder keeps its five
+    positional arguments while the packet is still built once per refusal.
+    """
+
+    commands: list[str] | None = None
+    facts_failed: bool = False
+
+
 def _record_failure(
     manager: Any, request_id: str, task_id: str, error: str, results: Any
 ) -> None:
     # Checked first so an unready store costs nothing, least of all a base run.
     _readiness, db_path = task_store._require_ready(manager.repo)
     rows = _validation_rows(results)
-    commands: list[str] = []
+    carried = getattr(results, "commands", None)
+    known: list[str] = list(carried or [])
     triage: dict[str, Any] | None = None
-    if rows:
+    if rows and not getattr(results, "facts_failed", False):
         try:
-            commands = _failing_commands(request_id, task_id, rows)
-            if _triage_may_apply(error) and len(commands) <= _MAX_COMMANDS:
-                triage = _base_triage(manager, request_id, task_id, commands, rows)
+            if carried is None:
+                known = _failing_commands(request_id, task_id, rows)
+            if _triage_may_apply(error) and len(known) <= _MAX_COMMANDS:
+                triage = _base_triage(manager, request_id, task_id, known, rows)
         except Exception as exc:  # noqa: BLE001 -- the failure itself is still recorded
             logger.warning(
                 "accept_failure_cause: no triage for request %s: %s",
                 request_id, type(exc).__name__,
             )
+    commands = known
     payload: dict[str, Any] = {
         "schema_id": SCHEMA_ID,
         "request_id": str(request_id),
