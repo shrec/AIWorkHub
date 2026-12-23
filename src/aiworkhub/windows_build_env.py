@@ -52,6 +52,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -64,12 +65,14 @@ try:
     from .validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES
     from .worker_workspace_appcontainer_node import (
         _APPCONTAINER_NODE_PRESERVE_SYMLINK_FLAGS,
+        _appcontainer_node_version,
     )
 except ImportError:  # direct-script entrypoint
     from platform_io import is_windows  # type: ignore[no-redef]
     from validation_toolchains import NATIVE_TOOLCHAIN_EXECUTABLES  # type: ignore[no-redef]
     from worker_workspace_appcontainer_node import (  # type: ignore[no-redef]
         _APPCONTAINER_NODE_PRESERVE_SYMLINK_FLAGS,
+        _appcontainer_node_version,
     )
 
 # vswhere.exe ships at this fixed location with every Visual Studio installer
@@ -608,28 +611,83 @@ _NINJA_ORIGIN_REMEDY = {
 }
 
 
+def _local_copy_root(repo: str | Path, dirname: str) -> Path:
+    """``<repo>/.aiworkhub/runtime/<dirname>``: host-written copies, one dir per source digest."""
+    return Path(repo).resolve() / ".aiworkhub" / "runtime" / dirname
+
+
 def ninja_local_copy_root(repo: str | Path) -> Path:
     """Where the LOCAL-pipe ninja copies of ``repo`` live, one dir per source digest.
 
     Beside ``runtime/worktrees`` (like the grammar mirror), never beneath a
     request-scoped grant path: only the host writes here; a row reads it.
     """
-    return Path(repo).resolve() / ".aiworkhub" / "runtime" / NINJA_LOCAL_COPY_DIRNAME
+    return _local_copy_root(repo, NINJA_LOCAL_COPY_DIRNAME)
 
 
-def _bounded_bytes(path: str | Path) -> bytes | None:
-    """``path``'s bytes, or ``None`` when unreadable or over ``_MAX_NINJA_BYTES``."""
+def _bounded_bytes(path: str | Path, limit: int | None = None) -> bytes | None:
+    """``path``'s bytes, or ``None`` when unreadable or over ``limit`` (``_MAX_NINJA_BYTES``)."""
+    bound = _MAX_NINJA_BYTES if limit is None else limit
     try:
         with open(path, "rb") as handle:
-            data = handle.read(_MAX_NINJA_BYTES + 1)
+            data = handle.read(bound + 1)
     except OSError:
         return None
-    return None if len(data) > _MAX_NINJA_BYTES else data
+    return None if len(data) > bound else data
 
 
-def _sha256_of(path: str | Path) -> bytes | None:
-    data = _bounded_bytes(path)
+def _sha256_of(path: str | Path, limit: int | None = None) -> bytes | None:
+    data = _bounded_bytes(path, limit)
     return None if data is None else hashlib.sha256(data).digest()
+
+
+def _place_host_file(directory: Path, name: str, payload: bytes, limit: int) -> Path | None:
+    """``directory/name`` holding exactly ``payload``, else ``None``.
+
+    An existing file with those bytes is reused untouched; otherwise the bytes
+    are written under a temporary name in ``directory`` and ``os.replace``-d
+    into place.  A failed replace is accepted only when a concurrent row left
+    the same bytes there.
+    """
+    expected = hashlib.sha256(payload).digest()
+    target = directory / name
+    if _sha256_of(target, limit) == expected:
+        return target
+    temp = directory / f".{name}.{os.getpid()}.{os.urandom(6).hex()}.partial"
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        descriptor = os.open(
+            temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o755
+        )
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, target)
+    except OSError:
+        pass  # a concurrent row may have placed -- and be running -- the same file
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+    return target if _sha256_of(target, limit) == expected else None
+
+
+def _local_pipe_copy(
+    data: bytes, repo: str | Path, *, old: bytes, new: bytes, dirname: str, name: str, limit: int
+) -> Path | None:
+    """``data`` with ``old`` -> ``new`` at ``<runtime>/<dirname>/<sha256 of data>/<name>``.
+
+    ``old`` must occur exactly once; ``new`` is NUL-padded to its length, so
+    the copy keeps the source's size.  Anything else, or a copy that cannot be
+    placed (:func:`_place_host_file`): ``None``.
+    """
+    if len(new) > len(old) or data.count(old) != 1:
+        return None
+    patched = data.replace(old, new.ljust(len(old), b"\0"))
+    directory = _local_copy_root(repo, dirname) / hashlib.sha256(data).hexdigest()
+    return _place_host_file(directory, name, patched, limit)
 
 
 def ninja_pipe_state(data: bytes) -> tuple[str, int]:
@@ -661,7 +719,7 @@ def local_pipe_ninja(ninja: str | Path, repo: str | Path) -> Path | None:
     or several times, or a copy that cannot be placed: ``None``.
     """
     source = Path(os.path.realpath(str(ninja)))
-    data = _bounded_bytes(source)
+    data = _bounded_bytes(source, _MAX_NINJA_BYTES)
     if data is None:
         return None
     state, _count = ninja_pipe_state(data)
@@ -669,34 +727,10 @@ def local_pipe_ninja(ninja: str | Path, repo: str | Path) -> Path | None:
         return source
     if state != NINJA_PIPE_PATCHABLE:
         return None
-    patched = data.replace(
-        NINJA_GLOBAL_PIPE_FORMAT,
-        NINJA_LOCAL_PIPE_FORMAT.ljust(len(NINJA_GLOBAL_PIPE_FORMAT), b"\0"),
+    return _local_pipe_copy(
+        data, repo, old=NINJA_GLOBAL_PIPE_FORMAT, new=NINJA_LOCAL_PIPE_FORMAT,
+        dirname=NINJA_LOCAL_COPY_DIRNAME, name=_NINJA_COPY_NAME, limit=_MAX_NINJA_BYTES,
     )
-    expected = hashlib.sha256(patched).digest()
-    directory = ninja_local_copy_root(repo) / hashlib.sha256(data).hexdigest()
-    target = directory / _NINJA_COPY_NAME
-    if _sha256_of(target) == expected:
-        return target
-    temp = directory / f".{_NINJA_COPY_NAME}.{os.getpid()}.{os.urandom(6).hex()}.partial"
-    try:
-        directory.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(
-            temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o755
-        )
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(patched)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, target)
-    except OSError:
-        pass  # a concurrent row may have placed -- and be running -- the same copy
-    finally:
-        try:
-            temp.unlink()
-        except OSError:
-            pass
-    return target if _sha256_of(target) == expected else None
 
 
 def _first_on_path(names: Sequence[str], path: str) -> str | None:
@@ -865,6 +899,289 @@ def appcontainer_ninja_lane(
         return env, None
     directory = str(copy.parent)
     return _with_path_first(env, directory), directory
+
+
+def path_first(env: Mapping[str, str], directory: str | None) -> Mapping[str, str]:
+    """``env`` with ``directory`` first on its ``PATH``; ``env`` itself for ``None``."""
+    return _with_path_first(env, directory) if directory else env
+
+
+# ---------------------------------------------------------------------------
+# NF-2026-03087: node, npm and npx inside the container, through a LOCAL-pipe copy
+# ---------------------------------------------------------------------------
+
+# libuv names every pipe it creates (piped child stdio, IPC, worker pools) from
+# this one string in node.exe.  An AppContainer may only create
+# ``\\.\pipe\LOCAL\*``; libuv reads the ACCESS_DENIED as a name collision and
+# retries forever at 100% CPU.  Measured: six node builds v18-v24 each hold it
+# exactly once, and with the copy jest, npm test, vitest's default pool and
+# node --test with child processes all exit 0 in 1.5-3 s.
+NODE_GLOBAL_PIPE_FORMAT = rb"\\?\pipe\uv\%llu-%lu"
+NODE_LOCAL_PIPE_FORMAT = rb"\\.\pipe\LOCAL\%llx"
+NODE_LOCAL_COPY_DIRNAME = "node-local-pipe"
+NODE_REALPATH_PRELOAD_NAME = "realpath.cjs"
+_NODE_COPY_NAME = "node.exe"
+_MAX_NODE_BYTES = 256 << 20  # node.exe is ~90 MB
+# The head names a row is run through the copy for, by the node it starts.
+_NODE_LANE_HEADS = {
+    "node": "node", "node.exe": "node",
+    "npm": "npm", "npm.cmd": "npm",
+    "npx": "npx", "npx.cmd": "npx",
+}
+# A placed copy, by (source, repo root, source size, source mtime_ns): the copy
+# and its size and mtime_ns, or ``None`` for source bytes holding the format
+# zero or several times.  Bounded FIFO; an unreadable source or a failed
+# placement is never remembered.
+_NODE_COPY_CACHE_MAX_ENTRIES = 16
+_NODE_COPY_CACHE: dict[tuple[str, str, int, int], tuple[Path, int, int] | None] = {}
+_NODE_COPY_CACHE_STATS = {"hits": 0, "misses": 0}
+_NODE_COPY_CACHE_LOCK = threading.Lock()
+# jest resolves every path through realpath, which a container refuses
+# (GetFinalPathNameByHandle, the drive-root lstat).  ``--require``-d into every
+# node of the row; plain ASCII, no backslash, so it is written as is.
+_NODE_REALPATH_PRELOAD = """'use strict';
+// NF-2026-03087, written by the AIWorkHub host: inside an AppContainer realpath
+// answers EPERM or EACCES for a path that exists.  Such a path resolves to
+// path.resolve(p); every other error passes through unchanged.
+const fs = require('fs');
+const path = require('path');
+const { fileURLToPath } = require('url');
+const accessSync = fs.accessSync;
+const DENIED = new Set(['EPERM', 'EACCES']);
+function fallback(error, p, options) {
+  if (!error || !DENIED.has(error.code)) return undefined;
+  let text;
+  try {
+    text = p instanceof URL ? fileURLToPath(p) : Buffer.isBuffer(p) ? p.toString() : String(p);
+    accessSync(text);
+  } catch (_) {
+    return undefined;
+  }
+  const resolved = path.resolve(text);
+  const encoding = typeof options === 'string' ? options : options && options.encoding;
+  return encoding === 'buffer' ? Buffer.from(resolved) : resolved;
+}
+function wrapSync(original) {
+  return function realpathSync(p, options) {
+    try {
+      return original.call(this, p, options);
+    } catch (error) {
+      const resolved = fallback(error, p, options);
+      if (resolved === undefined) throw error;
+      return resolved;
+    }
+  };
+}
+function wrapCallback(original) {
+  return function realpath(p, options, callback) {
+    if (typeof options === 'function') {
+      callback = options;
+      options = undefined;
+    }
+    return original.call(this, p, options, (error, resolved) => {
+      const answer = error ? fallback(error, p, options) : undefined;
+      if (answer !== undefined) callback(null, answer);
+      else callback(error, resolved);
+    });
+  };
+}
+const promiseRealpath = fs.promises.realpath;
+const realpathSync = wrapSync(fs.realpathSync);
+realpathSync.native = wrapSync(fs.realpathSync.native);
+const realpath = wrapCallback(fs.realpath);
+realpath.native = wrapCallback(fs.realpath.native);
+fs.realpathSync = realpathSync;
+fs.realpath = realpath;
+fs.promises.realpath = async function realpath(p, options) {
+  try {
+    return await promiseRealpath.call(this, p, options);
+  } catch (error) {
+    const resolved = fallback(error, p, options);
+    if (resolved === undefined) throw error;
+    return resolved;
+  }
+};
+require('module').syncBuiltinESMExports();
+"""
+
+
+def node_local_copy_root(repo: str | Path) -> Path:
+    """Where the LOCAL-pipe node copies of ``repo`` live, one dir per source digest."""
+    return _local_copy_root(repo, NODE_LOCAL_COPY_DIRNAME)
+
+
+def node_local_copy_cache_info() -> dict[str, int]:
+    """``hits``, ``misses`` and ``entries`` of the placed-copy cache (measured hit rate)."""
+    with _NODE_COPY_CACHE_LOCK:
+        return {**_NODE_COPY_CACHE_STATS, "entries": len(_NODE_COPY_CACHE)}
+
+
+def _stat_key(path: str | Path) -> tuple[int, int] | None:
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns
+
+
+def local_pipe_node(node: str | Path, repo: str | Path) -> Path | None:
+    """The LOCAL-pipe copy of ``node``, else ``None``.
+
+    ``<repo>/.aiworkhub/runtime/node-local-pipe/<sha256 of the source>/node.exe``,
+    placed exactly as :func:`local_pipe_ninja` places its copy: same length,
+    written once under a temporary name and ``os.replace``-d, a correct copy
+    reused untouched, the source only ever read.  Unreadable, over
+    ``_MAX_NODE_BYTES``, or the format found zero or several times: ``None``.
+    A placed copy is remembered by the path, size and mtime_ns of the source
+    and of the copy, so a repeated row does not read ~90 MB again; so is a
+    format count other than one, a fact about those very source bytes.  An
+    oversized source is refused from its size alone; an unreadable source or
+    a copy that could not be placed is rechecked on every call.
+    """
+    source = Path(os.path.realpath(str(node)))
+    source_stat = _stat_key(source)
+    if source_stat is None or source_stat[0] > _MAX_NODE_BYTES:
+        return None
+    root = os.path.normcase(str(Path(repo).resolve()))
+    key = (os.path.normcase(str(source)), root, *source_stat)
+    with _NODE_COPY_CACHE_LOCK:
+        known = key in _NODE_COPY_CACHE
+        cached = _NODE_COPY_CACHE.get(key)
+    if known and (cached is None or _stat_key(cached[0]) == cached[1:]):
+        with _NODE_COPY_CACHE_LOCK:
+            _NODE_COPY_CACHE_STATS["hits"] += 1
+        return None if cached is None else cached[0]
+    with _NODE_COPY_CACHE_LOCK:
+        _NODE_COPY_CACHE_STATS["misses"] += 1
+    data = _bounded_bytes(source, _MAX_NODE_BYTES)
+    if data is None:
+        return None
+    entry: tuple[Path, int, int] | None = None
+    if data.count(NODE_GLOBAL_PIPE_FORMAT) == 1:
+        copy = _local_pipe_copy(
+            data, repo, old=NODE_GLOBAL_PIPE_FORMAT, new=NODE_LOCAL_PIPE_FORMAT,
+            dirname=NODE_LOCAL_COPY_DIRNAME, name=_NODE_COPY_NAME, limit=_MAX_NODE_BYTES,
+        )
+        copy_stat = _stat_key(copy) if copy is not None else None
+        if copy is None or copy_stat is None:
+            return None  # not placed: rechecked next time
+        entry = (copy, *copy_stat)
+    with _NODE_COPY_CACHE_LOCK:
+        while len(_NODE_COPY_CACHE) >= _NODE_COPY_CACHE_MAX_ENTRIES:
+            _NODE_COPY_CACHE.pop(next(iter(_NODE_COPY_CACHE)))
+        _NODE_COPY_CACHE[key] = entry
+    return None if entry is None else entry[0]
+
+
+def _node_realpath_preload(directory: Path) -> Path | None:
+    """The realpath preload beside the copy, placed like the copy itself."""
+    payload = _NODE_REALPATH_PRELOAD.encode("utf-8")
+    return _place_host_file(directory, NODE_REALPATH_PRELOAD_NAME, payload, _MAX_NODE_BYTES)
+
+
+def _node_copy_answers(source: str | Path, copy: Path) -> bool:
+    """Whether the copy prints the source's own non-empty ``--version`` on the host."""
+    version = _appcontainer_node_version(str(source))
+    return bool(version) and _appcontainer_node_version(str(copy)) == version
+
+
+def _node_options_with_preload(existing: str, preload: Path) -> str:
+    """``existing`` kept, plus ``--require "<preload>"`` once and the preserve-symlinks flags.
+
+    Forward slashes inside double quotes: node's NODE_OPTIONS parser keeps a
+    quoted path with spaces whole, and a backslash there is an escape.
+    """
+    require = f'--require "{preload.as_posix()}"'
+    base = existing.strip()
+    if require not in base:
+        base = " ".join(part for part in (base, require) if part)
+    return _appcontainer_node_options(base) or base
+
+
+def _npm_entrypoint(kind: str, head: str, path: str, cwd: str | Path) -> tuple[str, str] | None:
+    """``(node.exe, <kind>-cli.js)`` of the standard npm install ``head`` names, else ``None``.
+
+    The layout ``quality_evidence._windows_native_command_argv`` runs for
+    ``npm.cmd`` -- the wrapper's adjacent node.exe and
+    ``node_modules/npm/bin/npm-cli.js`` -- and its npx twin; a bare head is
+    looked up as ``<kind>.cmd`` on the row's own ``PATH``.
+    """
+    if "$" in head or "\0" in head or head.startswith(("\\\\", "//")):
+        return None
+    anchored = _row_anchored(head, cwd)
+    if os.path.isabs(anchored) or "/" in anchored or "\\" in anchored:
+        candidates = [anchored, f"{anchored}.cmd"]
+    else:
+        candidates = [os.path.join(entry, f"{kind}.cmd") for entry in _split_path(path)]
+    found = next((name for name in candidates if os.path.isfile(name)), None)
+    wrapper = Path(os.path.realpath(found)) if found else None
+    if wrapper is None or wrapper.name.casefold() != f"{kind}.cmd":
+        return None
+    node = wrapper.parent / _NODE_COPY_NAME
+    cli = wrapper.parent / "node_modules" / "npm" / "bin" / f"{kind}-cli.js"
+    if not (node.is_file() and cli.is_file()) or node.is_symlink() or cli.is_symlink():
+        return None
+    return str(node), str(cli)
+
+
+def request_owned_path(path: str | Path, repo: str | Path, *roots: str | Path) -> bool:
+    """Whether ``path`` really lies where a request can write: ``roots`` or ``<repo>/.aiworkhub``.
+
+    A program there may be the candidate's own, so the host never runs it, not
+    even for ``--version``.  Links and 8.3 names are resolved first.
+    """
+    real = os.path.realpath(str(path))
+    return any(
+        _under(real, os.path.realpath(str(root))) for root in (Path(repo) / ".aiworkhub", *roots)
+    )
+
+
+def appcontainer_node_lane(
+    argv: Sequence[str], env: Mapping[str, str], cwd: str | Path, *, repo: str | Path,
+    request_roots: Sequence[str | Path] = (),
+) -> tuple[Mapping[str, str], list[str], str | None]:
+    """``(row env, argv, copy dir to grant read_execute)`` for one AppContainer row.
+
+    For a row whose head is node, npm or npx, the node it starts -- argv[0]
+    itself, the node.exe beside a standard ``npm.cmd``/``npx.cmd`` (then run
+    as ``<copy> <kind>-cli.js``), else the first node on the row's own
+    ``PATH`` -- is replaced by its LOCAL-pipe copy (:func:`local_pipe_node`):
+    the copy runs, its directory goes first on ``PATH`` and ``NODE_OPTIONS``
+    gains ``--require`` of the realpath preload beside it, after whatever the
+    row already set.  Everything else -- another head, no node, a node that
+    cannot be patched, or a copy that does not answer ``--version`` with the
+    source's version -- gets ``env`` back as given, argv unchanged and ``None``.
+    """
+    tokens = [str(arg) for arg in argv]
+    kind = _NODE_LANE_HEADS.get(PureWindowsPath(tokens[0]).name.casefold()) if tokens else None
+    if kind is None:
+        return env, tokens, None
+    path = _env_text(env, "PATH")
+    entry = _npm_entrypoint(kind, tokens[0], path, cwd) if kind != "node" else None
+    source = entry[0] if entry else _resolve_named_tool(
+        tokens[0] if kind == "node" else "node", path, cwd
+    )
+    if source and _under(source, node_local_copy_root(repo)):
+        copy: Path | None = Path(source)  # already the copy (a lane env first on PATH)
+    elif source and request_owned_path(source, repo, *request_roots):
+        return env, tokens, None  # maybe the candidate's own binary: container only
+    else:
+        copy = local_pipe_node(source, repo) if source else None
+    if source is None or copy is None or not _node_copy_answers(source, copy):
+        return env, tokens, None
+    preload = _node_realpath_preload(copy.parent)
+    if preload is None:
+        return env, tokens, None
+    directory = str(copy.parent)
+    if kind == "node":
+        tokens = [str(copy), *tokens[1:]]
+    elif entry is not None:
+        tokens = [str(copy), entry[1], *tokens[1:]]
+    lane_env = dict(_with_path_first(env, directory))
+    lane_env[_NODE_OPTIONS] = _node_options_with_preload(
+        str(env.get(_NODE_OPTIONS) or ""), preload
+    )
+    return lane_env, tokens, directory
 
 
 def _ninja_refusal_cause(

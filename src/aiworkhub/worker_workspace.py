@@ -11822,9 +11822,17 @@ def _run_appcontainer_validation(
     executable = str(argv[0]) if argv else ""
     effective_argv = list(argv)
     request_root = _appcontainer_request_root(workspace)
+    from .windows_build_env import appcontainer_node_lane, path_first, request_owned_path
+    # NF-2026-03087: node/npm/npx run a LOCAL-pipe node copy (granted below), own isolation kept.
+    # A node the request itself can write is never copied or probed on the host.
+    owned = (workspace.path, workspace.home)
+    env, effective_argv, node_dir = appcontainer_node_lane(
+        argv, env, cwd, repo=workspace.repo, request_roots=owned
+    )
     if _is_appcontainer_node_executable(executable):
         # NF-2026-01009: node's counterpart of the Python env shim below; the sibling has the why.
-        node_version = _appcontainer_node_version(executable)
+        host_run = not node_dir and not request_owned_path(executable, workspace.repo, *owned)
+        node_version = _appcontainer_node_version(executable) if host_run else ""
         fanned_out = _run_appcontainer_node_row_per_file(
             _run_appcontainer_validation, effective_argv, node_version, workspace=workspace,
             adapter_id=adapter_id, cwd=cwd, env=env, timeout_seconds=timeout_seconds,
@@ -11858,6 +11866,7 @@ def _run_appcontainer_validation(
     # NF-2026-03064: a Ninja row gets the LOCAL-pipe copy of its PATH ninja first
     # on PATH (granted read_execute below); argv is untouched, other rows unchanged.
     env, ninja_dir = appcontainer_ninja_lane(effective_argv, env, cwd, repo=workspace.repo)
+    env = path_first(env, node_dir)  # NF-2026-03087: the node copy stays first after the lanes
     launch_argv = effective_argv
     if (
         env.get("TMPDIR")
@@ -11905,6 +11914,7 @@ def _run_appcontainer_validation(
         *mirror_read_grants(workspace.repo, env),
         # NF-2026-03064: the host-written ninja copy dir, shared by rows, like the mirror.
         *([ContainerGrant(ninja_dir, "read_execute", persistent=True)] if ninja_dir else []),
+        *([ContainerGrant(node_dir, "read_execute", persistent=True)] if node_dir else []),
     ]
     covered = [grant.path for grant in request_grants if grant.access != "traverse"]
     try:
