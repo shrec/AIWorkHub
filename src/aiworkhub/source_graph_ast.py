@@ -47,6 +47,7 @@ import hashlib
 import io
 import re
 import tokenize
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -794,6 +795,26 @@ def _line_for_offset(text: str, position: int) -> int:
     return bisect.bisect_left(cached[1], max(0, position)) + 1
 
 
+def _collapse_whitespace(masked: str) -> tuple[str, Callable[[int], int]]:
+    """Cut each whitespace run to one character; also return the offset map back.
+
+    Masked comments leave whitespace runs of up to megabytes, and the C++
+    function pattern backtracks over them for hours. It never needs two
+    whitespace characters in a row, so the shorter text has the same matches.
+    """
+
+    pieces: list[str] = []
+    starts, dropped = [0], [0]
+    last = 0
+    for run in re.finditer(r"\s{2,}", masked):
+        pieces.append(masked[last:run.start() + 1])
+        starts.append(run.start() + 1 - dropped[-1])
+        dropped.append(dropped[-1] + run.end() - run.start() - 1)
+        last = run.end()
+    pieces.append(masked[last:])
+    return "".join(pieces), lambda at: at + dropped[bisect.bisect_right(starts, at) - 1]
+
+
 def _cpp_signature(text: str, start: int, opening_brace: int) -> str:
     return " ".join(text[start:opening_brace].strip().split())[:500]
 
@@ -829,7 +850,7 @@ def _extract_cpp_lexical(
 
     import_text = _mask_comments_preserve_strings(text)
     for match in re.finditer(
-        r"(?m)^\s*#\s*include\s*[<\"]([^>\"]+)[>\"]", import_text,
+        r"(?m)^[ \t]*#\s*include\s*[<\"]([^>\"]+)[>\"]", import_text,
     ):
         name = match.group(1).strip()
         line = _line_for_offset(masked, match.start())
@@ -847,7 +868,7 @@ def _extract_cpp_lexical(
             source_hash=source_hash, build_revision=build_revision,
         ))
 
-    for match in re.finditer(r"(?m)^\s*#\s*define\s+([A-Za-z_]\w*)\b([^\n]*)", masked):
+    for match in re.finditer(r"(?m)^[ \t]*#\s*define\s+([A-Za-z_]\w*)\b([^\n]*)", masked):
         name = match.group(1)
         line = _line_for_offset(masked, match.start())
         entities.append(Entity(
@@ -917,25 +938,27 @@ def _extract_cpp_lexical(
         re.compile(r"\b([A-Za-z_]\w*)\s*<<<[^;{}]*?>>>\s*\("),
         re.compile(r"\b([A-Za-z_]\w*)\s*\("),
     )
-    for match in function_pattern.finditer(masked):
+    collapsed, original_offset = _collapse_whitespace(masked)
+    for match in function_pattern.finditer(collapsed):
         full_name = re.sub(r"\s+", "", match.group("name"))
         short_name = full_name.split("::")[-1]
         if short_name in _CPP_CONTROL_NAMES:
             continue
-        opening = masked.rfind("{", match.start(), match.end())
+        start = original_offset(match.start())
+        opening = original_offset(match.end() - 1)
         ending = _matching_delimiter(masked, opening, "{", "}")
         if ending <= opening:
             continue
-        owner = next((row for row in type_ranges if row[0] < match.start() < row[1]), None)
+        owner = next((row for row in type_ranges if row[0] < start < row[1]), None)
         kind = "method" if "::" in full_name or owner is not None else "function"
         semantic_name = full_name if "::" in full_name else (f"{owner[2]}::{short_name}" if owner else short_name)
         qualname = _cpp_qualname(rel, semantic_name, counts)
-        start_line = _line_for_offset(masked, match.start())
+        start_line = _line_for_offset(masked, start)
         end_line = _line_for_offset(masked, ending)
         entities.append(Entity(
             kind=kind, name=short_name, qualname=qualname, file_path=rel,
             line_start=start_line, line_end=end_line,
-            signature=_cpp_signature(text, match.start(), opening),
+            signature=_cpp_signature(text, start, opening),
             evidence_label=EXTRACTED, extractor=CPP_LEXICAL_EXTRACTOR_ID,
             confidence=0.95, source_hash=source_hash, build_revision=build_revision,
         ))
@@ -1042,7 +1065,7 @@ def _rust_imports(text: str) -> list[tuple[str, int, str]]:
 
     rows: list[tuple[str, int, str]] = []
     pattern = re.compile(
-        r"(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);"
+        r"(?m)^[ \t]*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);"
     )
     for match in pattern.finditer(text):
         signature = " ".join(match.group(0).split())[:500]
@@ -1067,16 +1090,16 @@ def _polyglot_imports(
 
     patterns: dict[str, tuple[re.Pattern[str], ...]] = {
         "javascript": (
-            re.compile(r"(?m)^\s*import\s+.*?\s+from\s+['\"]([^'\"]+)['\"]"),
-            re.compile(r"(?m)^\s*(?:const|let|var)\s+\w+\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)"),
+            re.compile(r"(?m)^[ \t]*import\s+.*?\s+from\s+['\"]([^'\"]+)['\"]"),
+            re.compile(r"(?m)^[ \t]*(?:const|let|var)\s+\w+\s*=\s*require\(\s*['\"]([^'\"]+)['\"]\s*\)"),
         ),
         "typescript": (
-            re.compile(r"(?m)^\s*import\s+.*?\s+from\s+['\"]([^'\"]+)['\"]"),
-            re.compile(r"(?m)^\s*import\s+['\"]([^'\"]+)['\"]"),
+            re.compile(r"(?m)^[ \t]*import\s+.*?\s+from\s+['\"]([^'\"]+)['\"]"),
+            re.compile(r"(?m)^[ \t]*import\s+['\"]([^'\"]+)['\"]"),
         ),
-        "go": (re.compile(r"(?m)^\s*(?:import\s+)?(?:[A-Za-z_.]\w*\s+)?\"([\w./-]+)\""),),
-        "java": (re.compile(r"(?m)^\s*import\s+(?:static\s+)?([\w.]+)\s*;"),),
-        "csharp": (re.compile(r"(?m)^\s*using\s+(?:static\s+)?([\w.]+)\s*;"),),
+        "go": (re.compile(r"(?m)^[ \t]*(?:import\s+)?(?:[A-Za-z_.]\w*\s+)?\"([\w./-]+)\""),),
+        "java": (re.compile(r"(?m)^[ \t]*import\s+(?:static\s+)?([\w.]+)\s*;"),),
+        "csharp": (re.compile(r"(?m)^[ \t]*using\s+(?:static\s+)?([\w.]+)\s*;"),),
     }
     rows: list[tuple[str, int, str]] = []
     for pattern in patterns.get(language, ()):
@@ -1128,24 +1151,24 @@ def _polyglot_function_patterns(language: str) -> tuple[re.Pattern[str], ...]:
     if language in {"javascript", "typescript"}:
         return (
             re.compile(
-                r"(?m)^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+"
+                r"(?m)^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+"
                 r"(?P<name>[$A-Za-z_]\w*)\s*(?:<[^>{}]*>)?\s*"
                 r"\((?:[^;(){}]|\{[^;(){}]*\})*\)\s*"
                 r"(?:\:\s*[^={]+)?\{"
             ),
             re.compile(
-                r"(?m)^\s*(?:module\.exports|exports\.[$A-Za-z_]\w*|[$A-Za-z_]\w*(?:\.[$A-Za-z_]\w*)*)"
+                r"(?m)^[ \t]*(?:module\.exports|exports\.[$A-Za-z_]\w*|[$A-Za-z_]\w*(?:\.[$A-Za-z_]\w*)*)"
                 r"\s*=\s*(?:async\s+)?function\s+(?P<name>[$A-Za-z_]\w*)\s*"
                 r"\((?:[^;(){}]|\{[^;(){}]*\})*\)\s*\{"
             ),
             re.compile(
-                r"(?m)^\s*(?:export\s+)?(?:const|let|var)\s+(?P<name>[$A-Za-z_]\w*)"
+                r"(?m)^[ \t]*(?:export\s+)?(?:const|let|var)\s+(?P<name>[$A-Za-z_]\w*)"
                 r"(?:\s*:\s*[^=]+)?\s*=\s*(?:async\s+)?"
                 r"(?:\((?:[^;(){}]|\{[^;(){}]*\})*\)|[$A-Za-z_]\w*)"
                 r"\s*=>\s*\{"
             ),
             re.compile(
-                r"(?m)^\s*(?:(?:public|private|protected|static|async|abstract|override|readonly)\s+)*"
+                r"(?m)^[ \t]*(?:(?:public|private|protected|static|async|abstract|override|readonly)\s+)*"
                 r"(?P<name>[$A-Za-z_]\w*)\s*(?:<[^>{}]*>)?\s*"
                 r"\((?:[^;(){}]|\{[^;(){}]*\})*\)\s*"
                 r"(?:\:\s*[^={]+)?\{"
@@ -1154,7 +1177,7 @@ def _polyglot_function_patterns(language: str) -> tuple[re.Pattern[str], ...]:
     if language == "rust":
         return (
             re.compile(
-                r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
+                r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?"
                 r"(?:extern\s+\"[^\"]+\"\s+)?fn\s+(?P<name>[A-Za-z_]\w*)"
                 r"\s*(?:<[^>{}]*>)?\s*\([^;{}]*\)[^{;]*\{"
             ),
@@ -1162,7 +1185,7 @@ def _polyglot_function_patterns(language: str) -> tuple[re.Pattern[str], ...]:
     if language == "go":
         return (
             re.compile(
-                r"(?m)^\s*func\s+(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_]\w*)"
+                r"(?m)^[ \t]*func\s+(?:\([^)]*\)\s*)?(?P<name>[A-Za-z_]\w*)"
                 r"\s*\([^;{}]*\)[^{;]*\{"
             ),
         )
@@ -1172,7 +1195,7 @@ def _polyglot_function_patterns(language: str) -> tuple[re.Pattern[str], ...]:
     )
     return (
         re.compile(
-            rf"(?m)^\s*(?:\[[^\]]+\]\s*|@\w+(?:\([^)]*\))?\s*)*{modifiers}"
+            rf"(?m)^[ \t]*(?:\[[^\]]+\]\s*|@\w+(?:\([^)]*\))?\s*)*{modifiers}"
             r"(?:<[^>{}]*>\s*)?(?:[A-Za-z_]\w*(?:[<>,.?\[\]\s]*\w)?\s+)?"
             r"(?P<name>[A-Za-z_]\w*)\s*\([^;{}]*\)\s*"
             r"(?:throws\s+[\w,.\s]+)?\{"
