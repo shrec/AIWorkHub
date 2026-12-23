@@ -369,6 +369,64 @@ def _host_env_skip_run_section(record: Mapping[str, Any]) -> dict[str, Any]:
         "failed": strings(record.get("failed")),
         "finished_at": str(record.get("finished_at") or "")[:100],
     }
+# NF-2026-02461: the card's read_first entries are the project rules the worker
+# was told to follow.  Measured: a reviewer that never saw them reported a fixed
+# worker count, mandated by a read_first standard doc, as a defect.  The packet
+# carries each entry as path plus sha256 and a short excerpt, bounded below.
+MAX_READ_FIRST_ENTRIES = 20
+MAX_READ_FIRST_EXCERPT_CHARS = 1_200
+MAX_READ_FIRST_BYTES = 32 * 1024
+READ_FIRST_PRECEDENCE_INSTRUCTION = (
+    "A project rule cited by the card (contract.read_first, contract.acceptance "
+    "or development_rules) outranks a generic best practice, and a finding that "
+    "contradicts a cited rule must quote the rule it overrides.\n"
+)
+UNCONFIRMED_GATE_RESULT_INSTRUCTION = (
+    "A mechanical gate result you could not confirm is an observation, never a "
+    "process_limit; process_limit is only for code you could not read.\n"
+)
+
+
+def _read_first_rows(values: Iterable[object] | None) -> list[dict[str, Any]]:
+    """Bounded packet rows for the card's read_first entries; ``None`` adds none.
+
+    An entry is a path string or a mapping with ``path`` and optional ``sha256``
+    and ``excerpt``.  Rows keep first-seen order, a repeated path is kept once,
+    each excerpt is cut at ``MAX_READ_FIRST_EXCERPT_CHARS`` (``excerpt_truncated``
+    says so) and a section over the entry or byte bound is refused, never cut.
+    """
+    if values is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for value in values:
+        raw = value.get("path") if isinstance(value, Mapping) else value
+        if not isinstance(raw, str):
+            raise ReviewerEvidenceError("invalid_read_first_path")
+        path = raw.replace("\\", "/")
+        if not path or path.startswith("/") or ".." in path.split("/"):
+            raise ReviewerEvidenceError("invalid_read_first_path")
+        if path in seen:
+            continue
+        seen.add(path)
+        if len(rows) >= MAX_READ_FIRST_ENTRIES:
+            raise _packet_overflow()
+        digest_raw = value.get("sha256") if isinstance(value, Mapping) else None
+        digest = None if digest_raw is None else str(digest_raw)
+        if digest is not None and not _SHA256_RE.fullmatch(digest):
+            raise ReviewerEvidenceError("invalid_read_first_hash")
+        row: dict[str, Any] = {"path": path[:MAX_TEXT_CHARS], "sha256": digest}
+        excerpt = value.get("excerpt") if isinstance(value, Mapping) else None
+        if isinstance(excerpt, str) and excerpt:
+            row["excerpt"] = excerpt[:MAX_READ_FIRST_EXCERPT_CHARS]
+            if len(excerpt) > MAX_READ_FIRST_EXCERPT_CHARS:
+                row["excerpt_truncated"] = True
+        rows.append(row)
+    if len(_canonical_bytes(rows)) > MAX_READ_FIRST_BYTES:
+        raise _packet_overflow()
+    return rows
+
+
 # A rework round whose predecessor's sealed delta authenticated carries the
 # predecessor->candidate diff in candidate.delta, so what the predecessor round
 # already reviewed is not review surface again and the whole surface is in the
@@ -773,6 +831,7 @@ def build_review_packet(
     development_rules: Mapping[str, Any] | None = None,
     review_scope: Mapping[str, Any] | None = None,
     host_env_skip_run: Mapping[str, Any] | None = None,
+    read_first: Iterable[object] | None = None,
 ) -> dict[str, Any]:
     """Build the only evidence packet an independent reviewer may receive.
 
@@ -978,6 +1037,12 @@ def build_review_packet(
         "mechanical_checks": checks(mechanical_checks),
         "combined_tree_checks": checks(combined_tree_checks),
     }
+    # NF-2026-02461: the card's read_first rules are contract the reviewer must
+    # weigh.  An absent or empty argument leaves the key out, so the packet
+    # stays byte-identical to one built without it.
+    read_first_rows = _read_first_rows(read_first)
+    if read_first_rows:
+        body["contract"]["read_first"] = read_first_rows
     if prior_findings is not None:
         body["prior_review"] = _prior_findings_rows(
             prior_findings, changed_paths={row["path"] for row in path_rows}
@@ -2117,6 +2182,8 @@ def build_review_prompt(
         f"{development_rules_instruction}"
         f"{HUNK_REVIEW_SURFACE_INSTRUCTION}"
         f"{INSPECT_EVERY_CANDIDATE_PATH_INSTRUCTION}"
+        f"{UNCONFIRMED_GATE_RESULT_INSTRUCTION}"
+        f"{READ_FIRST_PRECEDENCE_INSTRUCTION}"
         f"{host_run_instruction}"
         f"{_rework_rebase_instruction(packet)}"
         f"{rework_instruction}"
